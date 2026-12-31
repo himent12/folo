@@ -1,8 +1,8 @@
 # Python SDK (`folo`)
 
 The native FOLO Python SDK (`python/folo/`) gives Python 3.9–3.13 applications direct, typed access to FOLO's Rust
-object detection, instance segmentation, pose estimation, hardware preset profiling, multi-object tracking (ByteTrack,
-BoT-SORT, OC-SORT), and `.folo`/ONNX export engine over [`folo-ffi`](FFI.md) (`ctypes`).
+object detection, instance segmentation, pose estimation, image classification, oriented boxes, hardware preset profiling,
+multi-object tracking (ByteTrack, BoT-SORT, OC-SORT), and `.folo`/ONNX export engine over [`folo-ffi`](FFI.md) (`ctypes`).
 
 There are three ways to use it:
 
@@ -10,8 +10,9 @@ There are three ways to use it:
   trains, profiles and exports. It also [runs exported models](#exported-models-onnx-openvino-tensorrt). Start here.
 - [`folo.solutions`](#video-analytics-folosolutions): counting, zones, speed, heat maps and anonymization on top of its
   results.
-- [`folo.Detector`](#the-detector-directly), [`folo.Segmenter`, `folo.PoseEstimator`](#segmentation-and-pose-directly) and
-  [`folo.Tracker`](#multi-object-tracking): the native handles that `Folo` is built on, with nothing in between.
+- [`folo.Detector`](#the-detector-directly), [`folo.Segmenter`, `folo.PoseEstimator`, `folo.Classifier`,
+  `folo.ObbDetector`](#models-of-the-other-tasks-directly) and [`folo.Tracker`](#multi-object-tracking): the native handles
+  that `Folo` is built on, with nothing in between.
 
 - **Zero required dependencies**: installs and runs on Python 3.9–3.13 stdlib alone — no PyTorch, ONNX Runtime,
   CUDA, or CPython C-extension build toolchain (`python3-dev` / `maturin`).
@@ -117,8 +118,8 @@ downloaded with `auto_download=True`, which runs `folo weights pull`. `pretraine
 `folo2-n` instead and trains it from scratch. The network is loaded the first time this process needs it, so an object
 that only trains, validates or exports takes no memory for it.
 
-The file decides what the model does: detection, [instance segmentation or pose](#segmentation-and-pose). `model.task`
-tells which.
+The file decides what the model does: detection, [instance segmentation or pose](#segmentation-and-pose),
+[image classification or oriented boxes](#classification-and-oriented-boxes). `model.task` tells which.
 
 ### Predict
 
@@ -163,13 +164,13 @@ has to keep them. With `stream=True` and `batch=1` each result holds the iterato
 |---|---|
 | `result.boxes` | A sequence of `DetectionBox` with one list per column: `.xyxy`, `.xywh` (centre and size), `.xyxyn`, `.xywhn` (fractions of the image), `.conf`, `.cls`, `.id` (`None` unless tracked), `.data`, and `.numpy()`. |
 | `result.masks`, `.keypoints` | What [segmentation and pose models](#segmentation-and-pose) add to each box, else `None`. |
+| `result.obb`, `.probs` | The rotated boxes of an oriented-box model and the class probabilities of a [classification model](#classification-and-oriented-boxes), else `None`. |
 | `result.names`, `.orig_shape`, `.speed`, `.path` | Class names by id, `(height, width)`, milliseconds per stage, and the source file. |
-| `result.summary()`, `.to_json()`, `.to_df()` | One entry per box, with its `polygons` or `keypoints`. `normalize=True` gives fractions. `to_df()` needs pandas. |
-| `result.plot()`, `.save(path)` | The image with its boxes, masks and skeletons, as a `PIL.Image` or a file. `boxes=False`, `masks=False` and `keypoints=False` leave them out. Needs Pillow. |
-| `result.save_txt(path, save_conf=False)` | YOLO labels of the task: `class cx cy w h [keypoints] [conf] [track id]`, or `class` and an outline for masks. Replaces an existing file. |
+| `result.summary()`, `.to_json()`, `.to_df()` | One entry per box, with its `polygons`, `keypoints` or `corners`, or one per class of a classification. `normalize=True` gives fractions. `to_df()` needs pandas. |
+| `result.plot()`, `.save(path)` | The image with its boxes, masks, skeletons or class names, as a `PIL.Image` or a file. `boxes=False`, `masks=False`, `keypoints=False` and `probs=False` leave them out. Needs Pillow. |
+| `result.save_txt(path, save_conf=False)` | YOLO labels of the task: `class cx cy w h [keypoints] [conf] [track id]`, `class` and an outline for masks, or `class` and four corners for rotated boxes. Replaces an existing file. |
 | `result.save_crop(folder)` | Each box as an image, in one folder per class. Needs Pillow. |
-| `result.prediction`, `.tracks` | The native `PredictionResult` and, when tracked, `TrackResult`. |
-| `result.probs`, `.obb` | Typed containers for tasks that the SDK does not run yet. Always `None`. |
+| `result.prediction`, `.tracks` | The native `PredictionResult`, or `ClassifyResult`, and, when tracked, `TrackResult`. |
 
 The columns are plain Python lists. One image gives one `Results`, not a list, and it is true even when nothing was
 found. It keeps the image you passed, not a copy, so draw before you change it.
@@ -215,6 +216,45 @@ metrics = model.val("my-shapes/data.yaml")
 print(metrics.map50_95, metrics.masks.map50_95)                   # boxes, masks. For pose: metrics.keypoints
 ```
 
+### Classification and oriented boxes
+
+```python
+scene = folo.Folo("scenes-cls.folo")("photo.jpg", top_k=3)
+print(scene.names[scene.probs.top1], scene.probs.top1conf)
+for best in scene.prediction.top:                # the 3 most likely classes
+    print(best.class_name, best.conf)
+
+ships = folo.Folo("harbor-obb.folo")("aerial.jpg", conf=0.4, classes=["ship"])
+for (cx, cy, w, h, angle), corners in zip(ships.obb.xywhr, ships.obb.xyxyxyxy):
+    print(cx, cy, w, h, angle, corners)
+ships.plot().save("ships.jpg")
+```
+
+| | |
+|---|---|
+| `probs.top1`, `.top1conf`, `.top5`, `.top5conf` | The most likely class ids and their probabilities. |
+| `probs.data`, `.numpy()` | The probability of every class, by class id. |
+| `obb.xywhr` | Centre, sides and angle of each box in pixels and radians. The width lies along the angle, which is from 0 to under π/2 and turns clockwise on the screen, as in OpenCV. |
+| `obb.xyxyxyxy`, `.xyxyxyxyn` | The four corners in the order that draws the box, in pixels or as fractions of the image. They can lie outside the image. |
+| `obb.xyxy` | The upright box around each rotated one. |
+| `obb.conf`, `.cls`, `.id` | Scores, class ids, and track ids (`None` unless tracked). |
+| `obb.data`, `.numpy()` | Rows `(cx, cy, w, h, angle, [track id,] conf, class)`. |
+
+**Classification.** `top_k=` (5) is how many classes `prediction.top`, `summary()`, `plot()` and `save_txt` name. The model
+sees the square in the middle of the image, as in validation. To classify an object in it, pass that part, such as
+`frame[y1:y2, x1:x2]`. `result.boxes` is empty, so there is no `conf=` or `iou=`, and `track` refuses such a model.
+`save_txt` writes a line `probability name` per class.
+
+**Oriented boxes.** `conf=` (0.25), `iou=` (0.45) and `max_det=` (300) work as for detectors, but boxes are compared by their
+rotated shapes and a score of exactly `conf` counts. `classes=` are the ids or names of the only classes to look for, and
+`agnostic_nms=True` lets boxes of different classes drop each other. `result.boxes` has the upright box around each rotated
+one, in the same order, so [`track`](#track), `save_crop` and [`folo.solutions`](#video-analytics-folosolutions) work with
+those. A label file cannot have corners outside the image: for a box over the edge, `save_txt` writes the largest box at the
+same angle that fits inside both that one and the image.
+
+Like the models above, these take one image at a time, have no presets and do not read videos. The `folo` program does not
+train, validate or export them, so neither does `Folo`. Train them with the [Rust API](VISION.md#image-classification-classify).
+
 ### Track
 
 ```python
@@ -227,10 +267,11 @@ while (frame := camera.read()) is not None:      # your own loop: one frame per 
 
 `track` takes what `predict` takes and gives every box an `id`. `persist=True` continues the tracks of the previous call,
 and `reset_tracker()` ends them. Leave `conf` out unless you want weak boxes gone: a tracker uses them to keep a track
-through an occlusion. With `conf`, only boxes that score over it are tracked. A tracked frame without boxes has an empty
-`id` list, not `None`. Masks and keypoints belong to the tracked boxes, one for each. When detections of one class have
-exactly the same score, it is not known which of them a track has. For that frame, such a track gets an empty mask, or
-keypoints with probability 0. From a model without probabilities it gets no keypoints.
+through an occlusion. With `conf`, only boxes that score over it are tracked, or at least that much for
+[oriented boxes](#classification-and-oriented-boxes). A tracked frame without boxes has an empty `id` list, not `None`.
+Masks, keypoints and rotated boxes belong to the tracked boxes, one for each. When detections of one class have exactly the
+same score, it is not known which of them a track has. For that frame, such a track gets an empty mask, a rotated box of NaN,
+or keypoints with probability 0. From a model without probabilities it gets no keypoints.
 
 `tracker=` is the name of a [tracker](#multi-object-tracking), or a dict with its options and, unless it is ByteTrack, its
 `kind`:
@@ -630,10 +671,10 @@ with folo.Detector("folo-s.folo", device="auto") as det:
         print(f"  {entry.preset:8s} median={entry.median_ms:.2f} ms ({entry.fps:.1f} FPS)")
 ```
 
-## Segmentation and pose directly
+## Models of the other tasks directly
 
-`folo.Segmenter` and `folo.PoseEstimator` open like `folo.Detector` and take the same images.
-`folo.inspect_task("model.folo")` says which of the three a file needs, without loading its weights.
+`folo.Segmenter`, `folo.PoseEstimator`, `folo.Classifier` and `folo.ObbDetector` open like `folo.Detector` and take the same
+images. `folo.inspect_task("model.folo")` says which of them a file needs, without loading its weights.
 
 ```python
 with folo.Segmenter("shapes-seg.folo", device="auto") as seg:
@@ -645,9 +686,18 @@ with folo.PoseEstimator("people-pose.folo") as pose:
     print(pose.info.kpt_shape)                   # (17, 3): 17 points with a visibility score
     for points in pose.predict(frame, bgr=True).keypoints:
         x, y, conf = points[0]
+
+with folo.Classifier("scenes-cls.folo") as scenes:
+    shown = scenes.predict("photo.jpg", top_k=3)
+    print(shown[0].class_name, shown[0].conf, shown.probs[shown[0].class_id])
+
+with folo.ObbDetector("harbor-obb.folo") as harbor:
+    for box in harbor.predict(frame, classes=["ship", 4], agnostic_nms=True, bgr=True):
+        print(box.class_name, box.conf, box.xywhr, box.corners)
 ```
 
-Here the outlines are only traced with `polygons=True`. `Folo` asks for them by default.
+Here the outlines are only traced with `polygons=True`. `Folo` asks for them by default. An `OrientedBox` is a
+`DetectionBox` whose `xyxy` is the upright box around it.
 
 ## Multi-object tracking
 
@@ -705,10 +755,11 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
   native prediction/JSON buffer is freed immediately in `finally:` blocks.
 - **Typed results** (`folo/py.typed`): `DetectionBox` (`.xyxy`, `.xywh`, `.tlwh`, `.area`, `.conf`/`.score`,
   `.class_id`, `.class_name`, `.track_id`, `.age`, `.hits`), `Timing`, `EffectiveInference`, `PredictionResult`,
-  `SegmentResult`, `InstanceMask`, `PoseResult`, `TrackResult`, `DeviceInfo`, `DevicesReport`, `DetectorInfo`, `PresetProfileEntry`, `ProfileReport`,
-  `ExportResult`, and from `Folo` also `Results`, `Boxes`, `Masks`, `Keypoints`, `ValMetrics`, `ClassMetrics`, `TaskMetrics`,
-  `TrainResult`, `ExportPlan` and `BenchmarkReport`. `.raw_json` of a prediction or track result is parsed the first time you read it, so a loop that
-  only uses the typed fields does not pay for it.
+  `SegmentResult`, `InstanceMask`, `PoseResult`, `ClassifyResult`, `ClassScore`, `ObbResult`, `OrientedBox`, `TrackResult`,
+  `DeviceInfo`, `DevicesReport`, `DetectorInfo`, `PresetProfileEntry`, `ProfileReport`, `ExportResult`, and from `Folo` also
+  `Results`, `Boxes`, `Masks`, `Keypoints`, `Probs`, `ObbBoxes`, `ValMetrics`, `ClassMetrics`, `TaskMetrics`, `TrainResult`,
+  `ExportPlan` and `BenchmarkReport`. `.raw_json` of a prediction or track result is parsed the first time you read it, so a
+  loop that only uses the typed fields does not pay for it.
 - **Exception hierarchy**: every native error raises a typed subclass of `folo.FoloError` carrying `.status`
   (`FoloStatus`) and `.code` (snake_case): `FoloLibraryNotFoundError`, `FoloAbiMismatchError`,
   `FoloNullPointerError`, `FoloInvalidUtf8Error`, `FoloInvalidConfigError`, `FoloInvalidHandleError`,

@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union, overload
+from typing import (
+    TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic, Iterator, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union, overload,
+)
 
 from .errors import FoloMissingToolError
 
@@ -45,11 +47,12 @@ def _from_spec(
     return cls(**kw)
 
 
-_R = TypeVar("_R", bound="_NativeResult")
+_R = TypeVar("_R", bound="_NativeResult[Any]")
+_Item = TypeVar("_Item")
 
 
-class _NativeResult:
-    """A box sequence whose ``raw_json`` is parsed from the native JSON text the first time it is read."""
+class _NativeResult(Generic[_Item]):
+    """A sequence of what was found, whose ``raw_json`` is parsed from the native JSON text the first time it is read."""
 
     _items_attr: ClassVar[str]
 
@@ -73,20 +76,20 @@ class _NativeResult:
                     return state["raw_json"]
             raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
-    def _items(self) -> Tuple[DetectionBox, ...]:
+    def _items(self) -> Tuple[_Item, ...]:
         return getattr(self, self._items_attr)
 
     def __len__(self) -> int:
         return len(self._items())
 
-    def __iter__(self) -> Iterator[DetectionBox]:
+    def __iter__(self) -> Iterator[_Item]:
         return iter(self._items())
 
     @overload
-    def __getitem__(self, index: int) -> DetectionBox: ...
+    def __getitem__(self, index: int) -> _Item: ...
     @overload
-    def __getitem__(self, index: slice) -> Tuple[DetectionBox, ...]: ...
-    def __getitem__(self, index: Union[int, slice]) -> Union[DetectionBox, Tuple[DetectionBox, ...]]:
+    def __getitem__(self, index: slice) -> Tuple[_Item, ...]: ...
+    def __getitem__(self, index: Union[int, slice]) -> Union[_Item, Tuple[_Item, ...]]:
         return self._items()[index]
 
 
@@ -145,6 +148,48 @@ class DetectionBox:
 
 
 @dataclass(frozen=True)
+class OrientedBox(DetectionBox):
+    """One rotated box. Its :attr:`xyxy`, :attr:`xywh` and :attr:`tlwh` are those of the upright box around it.
+
+    That one can reach outside the image, like the rotated box itself.
+    """
+
+    cx: float = 0.0
+    cy: float = 0.0
+    #: The side along :attr:`angle`, and the one across it.
+    w: float = 0.0
+    h: float = 0.0
+    #: In radians, from 0 to under π/2, clockwise on the screen.
+    angle: float = 0.0
+    #: The four corners ``(x, y)`` in the order that draws the box.
+    corners: Tuple[Tuple[float, float], ...] = ()
+
+    @property
+    def xywhr(self) -> Tuple[float, float, float, float, float]:
+        """Centre, sides and angle ``(cx, cy, w, h, angle)`` in original image pixels and radians."""
+        return self.cx, self.cy, self.w, self.h, self.angle
+
+    @property
+    def area(self) -> float:
+        """Area of the rotated box in square pixels."""
+        return self.w * self.h
+
+
+@dataclass(frozen=True)
+class ClassScore:
+    """One class that an image may belong to, and its probability."""
+
+    class_id: int
+    conf: float
+    class_name: str = ""
+
+    @property
+    def score(self) -> float:
+        """Probability in ``[0, 1]`` (alias for :attr:`conf`)."""
+        return self.conf
+
+
+@dataclass(frozen=True)
 class Timing:
     """Per-stage inference timing breakdown in milliseconds."""
 
@@ -183,6 +228,12 @@ class EffectiveInference:
     notes: Tuple[str, ...] = ()
     #: A pixel belongs to an object when its probability is over this. ``None`` for models without masks.
     mask_threshold: Optional[float] = None
+    #: How many classes a classification model names. ``None`` for other models.
+    top_k: Optional[int] = None
+    #: The ids of the only classes that an oriented-box model looked for, or ``None`` for all of them.
+    classes: Optional[Tuple[int, ...]] = None
+    #: Whether boxes of different classes could drop each other, for oriented-box models.
+    agnostic_nms: bool = False
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> EffectiveInference:
@@ -193,11 +244,12 @@ class EffectiveInference:
             "fusion_iou": (float, 0.0), "score": (str, ""), "nms_kind": (str, ""),
             "nms_sigma": (_opt_float, None), "iou_alpha": (float, 0.0), "refine_edges": (bool, False),
             "overrides": (_str_tuple, ()), "notes": (_str_tuple, ()), "mask_threshold": (_opt_float, None),
+            "top_k": (None, None), "classes": (_opt_ints, None), "agnostic_nms": (bool, False),
         })
 
 
 @dataclass(frozen=True)
-class PredictionResult(_NativeResult):
+class PredictionResult(_NativeResult[DetectionBox]):
     """Single-image detection result returned by :meth:`folo.Detector.predict`."""
 
     _items_attr = "boxes"
@@ -286,7 +338,39 @@ class PoseResult(PredictionResult):
 
 
 @dataclass(frozen=True)
-class TrackResult(_NativeResult):
+class ObbResult(PredictionResult):
+    """Rotated boxes of one image, returned by :meth:`folo.ObbDetector.predict`."""
+
+    boxes: Tuple[OrientedBox, ...]
+
+
+@dataclass(frozen=True)
+class ClassifyResult(_NativeResult[ClassScore]):
+    """What an image shows as a whole, returned by :meth:`folo.Classifier.predict`. As a sequence it is :attr:`top`."""
+
+    _items_attr = "top"
+    width: int
+    height: int
+    #: The most likely classes, the best first: ``top_k`` of them, or all if the model has fewer.
+    top: Tuple[ClassScore, ...]
+    #: The probability of every class, by class id.
+    probs: Tuple[float, ...] = field(repr=False)
+    timing: Timing
+    device: str
+    precision: str
+    effective: EffectiveInference
+    raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
+    #: Every class that the model knows, by class id.
+    class_names: Union[Sequence[str], Mapping[int, str]] = field(default=(), repr=False, compare=False)
+
+    @property
+    def boxes(self) -> Tuple[DetectionBox, ...]:
+        """Always empty: a classification model does not say where something is."""
+        return ()
+
+
+@dataclass(frozen=True)
+class TrackResult(_NativeResult[DetectionBox]):
     """Active tracked objects returned by :meth:`folo.Tracker.update`."""
 
     _items_attr = "tracks"
@@ -374,6 +458,8 @@ class DetectorInfo:
     kpt_shape: Optional[Tuple[int, int]] = None
     #: For pose models, the keypoint that takes the place of each one in a mirror image, when the dataset said so.
     flip_idx: Optional[Tuple[int, ...]] = None
+    #: For classification models, how many values describe an image before the last layer.
+    embed: Optional[int] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> DetectorInfo:
@@ -386,6 +472,7 @@ class DetectorInfo:
             "head_mode": (str, ""), "has_o2o": (bool, False), "has_iou_head": (bool, False),
             "coco_fit": (bool, False), "checkpoint_profile": (str, ""), "is_int8": (bool, False),
             "num_protos": (None, None), "kpt_shape": (_opt_ints, None), "flip_idx": (_opt_ints, None),
+            "embed": (None, None),
         }, raw_json=data)
 
 

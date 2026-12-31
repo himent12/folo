@@ -1,14 +1,14 @@
-"""Draws boxes, masks and skeletons with Pillow, which is only imported when something is drawn."""
+"""Draws boxes, masks, skeletons and class names with Pillow, which is only imported when something is drawn."""
 
 from __future__ import annotations
 
 import os
-from typing import Any, Iterable, Optional, Sequence, Tuple
+from typing import Any, Callable, Iterable, Optional, Sequence, Tuple
 
 from ._images import MemoryImageSource, _is_pil_image, normalize_source
 from ._pillow import to_rgb
 from .errors import FoloMissingToolError
-from .types import DetectionBox, InstanceMask
+from .types import ClassScore, DetectionBox, InstanceMask
 
 # Told apart at a glance next to each other, and dark or light enough for the text colour picked below.
 _PALETTE = (
@@ -84,31 +84,55 @@ def _font(ImageFont: Any, size: int) -> Any:
         return ImageFont.load_default()
 
 
+def _write(
+    draw: Any, font: Any, text: str, colors: Tuple[str, str], line: int, place: Callable[[float, float], Tuple[float, float]],
+) -> float:
+    """Writes ``text`` on a filled box, whose corner ``place`` picks by its size. Returns where the box ends below."""
+    try:
+        left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+    except UnicodeEncodeError:  # The old built-in font knows only Latin-1.
+        text = text.encode("ascii", "replace").decode("ascii")
+        left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+    w, h = right - left + 2 * line, bottom - top + 2 * line
+    x, y = place(w, h)
+    draw.rectangle((x, y, x + w, y + h), fill=colors[0])
+    draw.text((x + line - left, y + line - top), text, fill=colors[1], font=font)
+    return y + h
+
+
 def draw_boxes(
     image: Any, boxes: Iterable[DetectionBox], *, line_width: Optional[int] = None, labels: bool = True, conf: bool = True,
+    corners: Optional[Sequence[Optional[Sequence[Tuple[float, float]]]]] = None,
 ) -> Any:
-    """Draws on ``image`` and returns it."""
+    """Draws on ``image`` and returns it. A box with ``corners`` is drawn through those."""
     _, ImageDraw, ImageFont, _ = _pillow()
     draw, width, line = ImageDraw.Draw(image), image.width, _line_width(image, line_width)
-    font = _font(ImageFont, max(12, line * 6))
+    font, boxes = _font(ImageFont, max(12, line * 6)), list(boxes)
     # The best boxes come first, so draw them last, on top of the others.
-    for box in reversed(list(boxes)):
-        fill, ink = _box_color(box)
+    for box, rotated in reversed(list(zip(boxes, corners or [None] * len(boxes)))):
+        colors = _box_color(box)
         x1, y1, x2, y2 = box.xyxy
-        draw.rectangle((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)), outline=fill, width=line)
-        if not labels:
-            continue
-        text = _label(box, conf)
-        try:
-            left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
-        except UnicodeEncodeError:  # The old built-in font knows only Latin-1.
-            text = text.encode("ascii", "replace").decode("ascii")
-            left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
-        w, h = right - left + 2 * line, bottom - top + 2 * line
-        # Above the box, or inside it at the top edge of the image, and never past the right edge.
-        x, y = max(0.0, min(x1, width - w)), y1 - h if y1 >= h else y1
-        draw.rectangle((x, y, x + w, y + h), fill=fill)
-        draw.text((x + line - left, y + line - top), text, fill=ink, font=font)
+        if rotated is None:
+            draw.rectangle((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)), outline=colors[0], width=line)
+        else:
+            # One side twice, so that the line also turns smoothly where it began.
+            draw.line([*rotated, *rotated[:2]], fill=colors[0], width=line, joint="curve")
+            highest, x1 = min((y, x) for x, y in rotated)
+            y1 = max(0.0, highest)
+        if labels:
+            # Above the box, or inside it at the top edge of the image, and never past the right edge.
+            _write(draw, font, _label(box, conf), colors, line, lambda w, h: (max(0.0, min(x1, width - w)), y1 - h if y1 >= h else y1))
+    return image
+
+
+def draw_classes(image: Any, classes: Sequence[ClassScore], *, line_width: Optional[int] = None, conf: bool = True) -> Any:
+    """Lists the classes of an image in its upper left corner, the best first. Draws on ``image``."""
+    _, ImageDraw, ImageFont, _ = _pillow()
+    draw, line, below = ImageDraw.Draw(image), _line_width(image, line_width), 0.0
+    font = _font(ImageFont, max(12, line * 6))
+    for one in classes:
+        text = f"{one.class_name} {one.conf:.2f}" if conf else one.class_name
+        below = _write(draw, font, text, _color(one.class_id), line, lambda w, h: (0.0, below)) + 1
     return image
 
 

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import ctypes, gc, io, math, os, re, sys, types, unittest
+from typing import Any
 from unittest import mock
 
 import _helpers  # noqa: F401 - ensures python/ is on sys.path
 import folo
 from folo._ffi import (
-    CFoloBatchPrediction, CFoloDetection, CFoloImageView, CFoloMask, CFoloPoseResult, CFoloPrediction, CFoloSegmentResult,
-    CFoloTiming, CFoloTrackedDetection, CFoloTrackList, FoloLib, _NativeHandle, _candidate_paths, encode_cstr,
+    CFoloBatchPrediction, CFoloClassifyResult, CFoloClassScore, CFoloDetection, CFoloImageView, CFoloMask, CFoloObbDetection,
+    CFoloObbResult, CFoloPoseResult, CFoloPrediction, CFoloSegmentResult, CFoloTiming, CFoloTrackedDetection, CFoloTrackList, FoloLib, _NativeHandle, _candidate_paths, encode_cstr,
 )
 from folo._images import FileImageSource, MemoryImageSource, normalize_source, runs_no_user_code
 from folo._pillow import _ArrowArray, _ArrowSchema, borrow_pixels
@@ -107,12 +108,21 @@ class TestAbiAndDevices(unittest.TestCase):
     def test_the_header_and_the_bindings_declare_the_same(self) -> None:
         if not (header := _helpers.REPO_ROOT / "crates/folo-ffi/include/folo.h").is_file(): self.skipTest("no checkout")
         text = re.sub(r"/\*.*?\*/", "", header.read_text("utf-8"), flags=re.S)
+        c_types: dict[str, Any] = {
+            "uint32_t": ctypes.c_uint32, "uint64_t": ctypes.c_uint64, "size_t": ctypes.c_size_t, "float": ctypes.c_float,
+            "double": ctypes.c_double, "float*": ctypes.POINTER(ctypes.c_float), "const char*": ctypes.c_char_p,
+            "uint8_t*": ctypes.c_void_p, "const uint8_t*": ctypes.c_void_p,
+        }
         for struct in (CFoloDetection, CFoloTiming, CFoloPrediction, CFoloBatchPrediction, CFoloImageView, CFoloMask, CFoloSegmentResult,
-                       CFoloPoseResult, CFoloTrackedDetection, CFoloTrackList):
+                       CFoloPoseResult, CFoloClassScore, CFoloClassifyResult, CFoloObbDetection, CFoloObbResult, CFoloTrackedDetection, CFoloTrackList):
             name = struct.__name__[1:]
             body = re.search(r"typedef struct %s \{(.*?)\} %s;" % (name, name), text, re.S)
             assert body is not None, name
-            self.assertEqual(re.findall(r"(\w+);", body.group(1)), [field[0] for field in struct._fields_], name)
+            fields: list[Any] = []
+            for kind, field, length in re.findall(r"([^;]+?)\s+(\w+)(?:\[(\d+)\])?;", body.group(1)):
+                fields.append((field, c_types[kind.strip()] * int(length) if length else c_types[kind.strip()]))
+            self.assertEqual(fields, [tuple(field) for field in struct._fields_], name)
+            c_types.update({name: struct, name + "*": ctypes.POINTER(struct)})  # For the structs after it.
 
         class Library:  # Answers every name, and remembers it.
             def __init__(self) -> None: self.names: list[str] = []
