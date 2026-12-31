@@ -61,14 +61,12 @@ fn modulated_norm(
     };
     let stats = Tensor::wrap(stats, Shape::new(&shape), op)?;
     let saved = smallvec::smallvec![stats.saved_cell()];
-    let (input, x) = (x.clone(), x.detach());
-    let params = params.map(|p| p.cloned());
+    let [dw, db, dscale, dshift] = params.map(|p| p.is_some_and(Tensor::requires_grad));
+    let need = [x.requires_grad(), dw, db, dscale, dshift];
+    let (x, params) = (x.captured(), params.map(|p| p.map(Tensor::captured)));
     Ok(out.track_saved_cells(op, &inputs, saved, move |g| {
         let f32_on_f16 = check_bwd_grad_f16(&x, g, op)?;
         let params = params.each_ref().map(Option::as_ref);
-        let dx = input.requires_grad();
-        let [dw, db, dscale, dshift] = params.map(|p| p.is_some_and(Tensor::requires_grad));
-        let need = [dx, dw, db, dscale, dshift];
         let result = if f32_on_f16 {
             None
         } else {
@@ -336,14 +334,14 @@ impl Tensor {
         }
         let stats = Tensor::wrap(ss, Shape::new(&[n * num_groups, 3]), op)?;
         let saved: SmallVec<[_; 1]> = smallvec::smallvec![stats.saved_cell()];
-        let (x_inp, x, w_inp, b_inp) = (self.clone(), self.detach(), weight.cloned(), bias.cloned());
+        let need = (
+            self.requires_grad(),
+            weight.is_some_and(Tensor::requires_grad),
+            bias.is_some_and(Tensor::requires_grad),
+        );
+        let (x, w_inp, b_inp) = (self.captured(), weight.map(Tensor::captured), bias.map(Tensor::captured));
         Ok(out.track_saved_cells(op, &ts, saved, move |g| {
             let f32_on_f16 = check_bwd_grad_f16(&x, g, op)?;
-            let need = (
-                x_inp.requires_grad(),
-                w_inp.as_ref().is_some_and(Tensor::requires_grad),
-                b_inp.as_ref().is_some_and(Tensor::requires_grad),
-            );
             let res = if f32_on_f16 {
                 None
             } else {
@@ -435,11 +433,11 @@ impl Tensor {
             saved.push(m.saved_cell());
         }
         saved.push(rstd.saved_cell());
-        let (x, w_inp, b_inp) = (self.captured(), weight.cloned(), bias.cloned());
+        let (need_w, need_b) =
+            (weight.is_some_and(Tensor::requires_grad), bias.is_some_and(Tensor::requires_grad));
+        let (x, w_inp, b_inp) = (self.captured(), weight.map(Tensor::captured), bias.map(Tensor::captured));
         Ok(out.track_saved_cells(op, &ts, saved, move |g| {
             let f32_on_f16 = check_bwd_grad_f16(&x, g, op)?;
-            let need_w = w_inp.as_ref().is_some_and(Tensor::requires_grad);
-            let need_b = b_inp.as_ref().is_some_and(Tensor::requires_grad);
             let res = if f32_on_f16 {
                 None
             } else {

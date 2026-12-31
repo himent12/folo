@@ -41,15 +41,10 @@ where
     if !Tensor::needs_track(&[cls, alpha_raw, gate_logit]) {
         return out;
     }
-    let (cls_inp, cls_d) = (cls.clone(), cls.detach());
-    let (alpha_inp, alpha_d) = (alpha_raw.clone(), alpha_raw.detach());
-    let (gate_inp, gate_d) = (gate_logit.clone(), gate_logit.detach());
+    let need = [cls.requires_grad(), alpha_raw.requires_grad(), gate_logit.requires_grad()];
+    let (cls_d, alpha_d, gate_d) = (cls.captured(), alpha_raw.captured(), gate_logit.captured());
     out.track_saved_cells(OP, &[cls, alpha_raw, gate_logit], SmallVec::new(), move |g| {
         check_ps_grad(g, cls_d.device(), dims, OP)?;
-        let need = [cls_inp.requires_grad(), alpha_inp.requires_grad(), gate_inp.requires_grad()];
-        if !need.iter().any(|&v| v) {
-            return Ok(grads![None, None, None]);
-        }
         bwd(&cls_d, &alpha_d, &gate_d, g, need)
     })
 }

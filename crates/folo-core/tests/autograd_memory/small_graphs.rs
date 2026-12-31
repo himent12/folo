@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use folo_core::backend::register_backend;
+use folo_core::backend::{Conv2dParams, NormAct, UnaryOp, register_backend};
 use folo_core::rng::Rng;
 use folo_core::{AllDims, DType, Device, Error, Grads, Result, Tensor};
 
@@ -241,6 +241,91 @@ fn a_leaf_saved_before_it_required_grad_is_seen_to_be_dropped() -> Result<()> {
         assert!(g.iter().any(|(i, _)| i == id), "dropped");
     }
     assert_eq!(early.sum_all()?.backward()?.len(), 1);
+    Ok(())
+}
+
+/// Every op with several inputs, for each of them: switched off it gets no gradient, and once it is dropped it gets the
+/// one it had before.
+#[test]
+fn any_input_is_seen_to_be_dropped() -> Result<()> {
+    type Op = fn(&[Tensor]) -> Result<Tensor>;
+    const CONV: Conv2dParams = Conv2dParams { stride: [1; 2], padding: [1; 2], dilation: [1; 2], groups: 1 };
+    let ops: [(&str, &[&[usize]], Op); 25] = [
+        ("add", &[&[3, 4], &[4]], |x| x[0].add(&x[1])),
+        ("div", &[&[3, 4], &[4]], |x| x[0].div(&x[1])),
+        ("maximum", &[&[3, 4], &[3, 4]], |x| x[0].maximum(&x[1])),
+        ("where_cond", &[&[3, 4], &[3, 4]], |x| x[0].detach().gt_scalar(0.0)?.where_cond(&x[0], &x[1])),
+        ("cat", &[&[3, 4], &[2, 4]], |x| Tensor::cat(x, 0)),
+        ("matmul", &[&[3, 4], &[4, 5]], |x| x[0].matmul(&x[1])),
+        ("matmul_scaled_as", &[&[3, 4], &[4, 5]], |x| x[0].matmul_scaled_as(&x[1], 0.5, DType::F32)),
+        ("conv2d", &[&[2, 3, 6, 6], &[4, 3, 3, 3], &[4]], |x| x[0].conv2d_with(&x[1], Some(&x[2]), &CONV)),
+        ("conv2d_act", &[&[2, 3, 6, 6], &[4, 3, 3, 3], &[4]], |x| {
+            x[0].conv2d_act(&x[1], Some(&x[2]), &CONV, Some(UnaryOp::Silu))
+        }),
+        ("conv2d_act_cat", &[&[2, 1, 6, 6], &[2, 2, 6, 6], &[4, 3, 3, 3], &[4]], |x| {
+            Tensor::conv2d_act_cat(&[&x[0], &x[1]], &x[2], Some(&x[3]), &CONV, Some(UnaryOp::Silu))
+        }),
+        ("conv2d_add", &[&[2, 3, 6, 6], &[4, 3, 3, 3], &[4], &[2, 4, 6, 6]], |x| {
+            x[0].conv2d_add(&x[1], Some(&x[2]), &x[3], &CONV)
+        }),
+        ("conv2d_up2x", &[&[2, 3, 6, 6], &[4, 3, 3, 3], &[4]], |x| x[0].conv2d_up2x(&x[1], Some(&x[2]))),
+        ("flash_attn", &[&[1, 2, 5, 8], &[1, 2, 7, 8], &[1, 2, 7, 8]], |x| {
+            Tensor::flash_attn(&x[0], &x[1], &x[2], 0.4, false)
+        }),
+        ("fused_qkv_flash_attn", &[&[1, 6, 48], &[8], &[8]], |x| {
+            x[0].fused_qkv_flash_attn(2, true, Some(&x[1]), Some(&x[2]), 1e-6, 1e-6, None, 0.4, false, false)
+        }),
+        ("rope2d", &[&[1, 2, 6, 8], &[2, 2], &[2, 2], &[3, 2], &[3, 2]], |x| {
+            x[0].rope2d(&x[1], &x[2], &x[3], &x[4])
+        }),
+        ("swiglu", &[&[3, 8], &[3, 8]], |x| x[0].swiglu(&x[1])),
+        ("peak_suppress", &[&[2, 3, 5, 5], &[3], &[2, 1, 5, 5]], |x| x[0].peak_suppress(&x[1], &x[2])),
+        ("rms_norm", &[&[3, 8], &[8]], |x| x[0].rms_norm(Some(&x[1]), 1e-5)),
+        ("layer_norm", &[&[3, 8], &[8], &[8]], |x| x[0].layer_norm(Some(&x[1]), Some(&x[2]), 1e-5)),
+        ("group_norm", &[&[2, 8, 3, 3], &[8], &[8]], |x| x[0].group_norm(4, Some(&x[1]), Some(&x[2]), 1e-5)),
+        ("layer_norm_adaln, plain", &[&[2, 5, 8], &[2, 8], &[2, 8]], |x| {
+            x[0].layer_norm_adaln(None, None, Some(&x[1]), Some(&x[2]), 1e-5)
+        }),
+        ("layer_norm_adaln", &[&[2, 5, 8], &[8], &[8], &[2, 8], &[2, 8]], |x| {
+            x[0].layer_norm_adaln(Some(&x[1]), Some(&x[2]), Some(&x[3]), Some(&x[4]), 1e-5)
+        }),
+        ("group_norm_act", &[&[2, 8, 3, 3], &[8], &[8]], |x| {
+            x[0].group_norm_act(4, Some(&x[1]), Some(&x[2]), 1e-5, NormAct::Silu)
+        }),
+        ("group_norm_film_act, gelu", &[&[2, 8, 3, 3], &[8], &[8], &[2, 8], &[2, 8]], |x| {
+            let film = (Some(&x[3]), Some(&x[4]));
+            x[0].group_norm_film_act(4, Some(&x[1]), Some(&x[2]), film.0, film.1, 1e-5, NormAct::Gelu)
+        }),
+        ("group_norm_film_act, silu", &[&[2, 8, 3, 3], &[8], &[8], &[2, 8], &[2, 8]], |x| {
+            let film = (Some(&x[3]), Some(&x[4]));
+            x[0].group_norm_film_act(4, Some(&x[1]), Some(&x[2]), film.0, film.1, 1e-5, NormAct::Silu)
+        }),
+    ];
+    let mut lost = vec![];
+    for (name, shapes, op) in ops {
+        for i in 0..shapes.len() {
+            let mut rng = Rng::seed(5);
+            let mut x: Vec<Tensor> =
+                shapes.iter().map(|&s| Tensor::randn(s, 0.0, 1.0, &mut rng).requires_grad_()).collect();
+            let loss = op(&x)?.square()?.sum_all()?;
+            let want = loss.backward()?;
+            assert_eq!(want.len(), x.len(), "{name}");
+            x[i].set_requires_grad(false);
+            let id = x[i].id();
+            let off = loss.backward()?;
+            assert!(off.len() == x.len() - 1 && off.get(&x[i]).is_none(), "{name}: input {i} switched off");
+            let find = |g: &Grads| g.iter().find(|(k, _)| *k == id).map(|(_, g)| g.clone());
+            let want = find(&want).expect("checked above");
+            drop(x.remove(i));
+            for g in [loss.backward()?, loss.backward_consuming()?] {
+                match find(&g) {
+                    Some(g) => assert_bit_exact(&format!("{name}, input {i}"), &g, &want)?,
+                    None => lost.push(format!("{name} {i}")),
+                }
+            }
+        }
+    }
+    assert!(lost.is_empty(), "no gradient for the dropped inputs {lost:?}");
     Ok(())
 }
 

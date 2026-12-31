@@ -1,7 +1,7 @@
 //! Fused GPU `LayerNorm + AdaLN` and `SwiGLU` / `SwiGLU-split` parity, F16/AMP, zero-copy strided
 //! views, selective grads, edge cases, dispatch traces, and `ForwardPlans::run_many` tests against CPU.
 
-use folo_core::{DType, Tensor};
+use folo_core::{DType, Grads, NormAct, Result, Tensor};
 
 use super::fixtures::{
     assert_close_t, assert_registered, assert_traced_ops, check, check_modulated_norm,
@@ -350,4 +350,47 @@ fn swiglu_split_rejects_dtype_before_layout() {
         result,
         Err(folo_core::Error::UnsupportedDType { op: "swiglu_split", dtype: DType::U32 })
     ));
+}
+
+/// The fused backward passes must not keep the handle of a leaf: switched off it gets no gradient, and once it is
+/// dropped it gets the one it had before. Core's `any_input_is_seen_to_be_dropped` covers the ops the CPU fuses.
+#[test]
+fn fused_norms_and_swiglu_see_dropped_inputs() {
+    type Op = fn(&[Tensor]) -> Result<Tensor>;
+    let dev = dev!();
+    let ops: [(&str, &[&[usize]], Op); 5] = [
+        ("swiglu", &[&[3, 8], &[3, 8]], |x| x[0].swiglu(&x[1])),
+        ("layer_norm", &[&[3, 8], &[8], &[8]], |x| x[0].layer_norm(Some(&x[1]), Some(&x[2]), 1e-5)),
+        ("group_norm", &[&[2, 8, 3, 3], &[8], &[8]], |x| x[0].group_norm(4, Some(&x[1]), Some(&x[2]), 1e-5)),
+        ("layer_norm_adaln", &[&[2, 5, 8], &[8], &[8], &[2, 8], &[2, 8]], |x| {
+            x[0].layer_norm_adaln(Some(&x[1]), Some(&x[2]), Some(&x[3]), Some(&x[4]), 1e-5)
+        }),
+        ("group_norm_film_act", &[&[2, 8, 3, 3], &[8], &[8], &[2, 8], &[2, 8]], |x| {
+            let film = (Some(&x[3]), Some(&x[4]));
+            x[0].group_norm_film_act(4, Some(&x[1]), Some(&x[2]), film.0, film.1, 1e-5, NormAct::Silu)
+        }),
+    ];
+    let mut lost = vec![];
+    for (name, shapes, op) in ops {
+        for i in 0..shapes.len() {
+            let mut x: Vec<Tensor> = (6000..)
+                .zip(shapes)
+                .map(|(seed, s)| to_dev(&randn(s, seed), dev, DType::F32).requires_grad_())
+                .collect();
+            let out = op(&x).unwrap();
+            assert_eq!(out.grad_fn_name(), Some(name), "not fused");
+            let (id, loss) = (x[i].id(), out.square().unwrap().sum_all().unwrap());
+            let find = |g: Grads| g.iter().find(|(k, _)| *k == id).map(|(_, g)| f32_v(g));
+            let want = find(loss.backward().unwrap());
+            assert!(want.is_some(), "{name}: input {i}");
+            x[i].set_requires_grad(false);
+            assert_eq!(find(loss.backward().unwrap()), None, "{name}: input {i} switched off");
+            drop(x.remove(i));
+            match find(loss.backward().unwrap()) {
+                None => lost.push(format!("{name} {i}")),
+                got => assert_eq!(got, want, "{name}: input {i} dropped"),
+            }
+        }
+    }
+    assert!(lost.is_empty(), "no gradient for the dropped inputs {lost:?}");
 }
