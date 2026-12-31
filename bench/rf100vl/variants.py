@@ -21,6 +21,9 @@ _RESERVED = {
     "val": {"--data", "--model", "--split", "--conf", "--max-det", "--imgsz", "--batch", "--device", "--workers", "--coco", "--save-json", "--diagnostics", "--worst", "--diag-conf", "--diag-tp-iou", "--diag-bg-iou", "--json"},
 }
 
+# `folo describe` does not list the keys of --set. These came in the same version as another option, which it does list.
+_CAME_WITH = {"v2_sta_rich": ("--recipe", "convnext")}
+
 
 @dataclass(frozen=True)
 class Variant:
@@ -92,6 +95,10 @@ def choose(variants: dict[str, Variant], spec: str) -> list[Variant]:
     return list(out.values())
 
 
+def _choices(option: dict) -> list[str]:
+    return [p["value"] for p in option.get("possible_values") or []]
+
+
 @dataclass
 class Folo:
     """The `folo` program: its version, the options it knows and where its weights are."""
@@ -134,9 +141,14 @@ class Folo:
                     if i == len(args):
                         out.append(f"`folo {command} {flag}` needs a value"); break
                     value, i = args[i], i + 1
-                allowed = [p["value"] for p in option.get("possible_values") or []]
+                allowed = _choices(option)
                 if allowed and value not in allowed:
                     out.append(f"`folo {command} {flag}` takes {', '.join(allowed)}, not {value}")
+                key = value.partition("=")[0].strip()
+                if flag == "--set" and key in _CAME_WITH:
+                    other, choice = _CAME_WITH[key]
+                    if choice not in _choices(known.get(other, {})):
+                        out.append(f"`folo {command} --set {key}` needs a newer build, one with {other} {choice}")
         return out
 
     def weights(self, name: str) -> tuple[str, str]:
