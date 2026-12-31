@@ -8,6 +8,7 @@ use folo_nn::init;
 use folo_nn::io::ModelFile;
 use folo_test_support::TestDir;
 use folo_vision::Error;
+use folo_vision::classify::{ClassifierBackbone, ClassifyHeadConfig, FoloClassifier, classification_loss};
 use folo_vision::export::onnx::proto::Dim;
 use folo_vision::export::onnx::{
     DynamicAxes, OnnxExport, OnnxOptions, export_detector, export_detector_with_axes, export_file,
@@ -19,6 +20,7 @@ use folo_vision::model::v2::{
 };
 use folo_vision::model::{Detector, HeadOutput};
 use folo_vision::nms::topk_detections;
+use folo_vision::semseg::FoloSemSegModel;
 use serde_json::{Value, json};
 
 use crate::*;
@@ -624,26 +626,30 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
     run_onnx_check(&py, &dir, cases);
 }
 
-/// `folo2-n` with a ConvNeXt backbone of the published layout, but small, so that the test files stay small.
-fn small_convnext_v2(seed: u64) -> FoloV2Model {
-    let cfg = v2_cfg("n", 5).with_convnext_backbone(Some("convnext_t".into()));
-    let mut m = v2_model(cfg, Some(seed));
-    let mut rng = CoreRng::seed(seed + 1);
+/// A ConvNeXt backbone of the published layout, but small, so that the test files stay small.
+fn small_convnext(widths: [usize; 4], seed: u64) -> V2Backbone {
+    let mut rng = CoreRng::seed(seed);
     let spec = ConvNeXtSpec { name: "custom", dims: [8, 16, 24, 32], depths: [1, 1, 3, 1] };
-    let widths = m.backbone.as_convnext().unwrap().out_channels;
     let backbone = ConvNeXtBackbone::new(spec, 3, widths, &mut Init::new(&mut rng)).unwrap();
     for blk in backbone.stages.iter().flat_map(|s| s.items()) {
         init::copy_(&blk.gamma, &Tensor::rand_uniform([blk.dim], 0.2, 0.6, &mut rng)).unwrap();
     }
-    m.backbone = V2Backbone::ConvNeXt(Box::new(backbone));
+    V2Backbone::ConvNeXt(Box::new(backbone))
+}
+
+/// `folo2-n` with a small ConvNeXt backbone, not fused.
+fn small_convnext_v2(seed: u64) -> FoloV2Model {
+    let cfg = v2_cfg("n", 5).with_convnext_backbone(Some("convnext_t".into()));
+    let mut m = v2_model(cfg, Some(seed));
+    m.backbone = small_convnext(m.backbone.as_convnext().unwrap().out_channels, seed + 1);
     randomize_bn_params(&m, seed + 2, (0.4, 0.5), (-0.1, 0.1));
-    m.fuse().unwrap();
     m
 }
 
 #[test]
 fn convnext_backbone_matches_folo_in_onnxruntime() {
-    let (m, dir) = (small_convnext_v2(81), TestDir::new("vision-onnx-convnext"));
+    let (mut m, dir) = (small_convnext_v2(81), TestDir::new("vision-onnx-convnext"));
+    m.fuse().unwrap();
     let raw = OnnxOptions::new(128);
     let exp = m.to_onnx_with_axes(&raw, DynamicAxes::ALL).unwrap();
     assert_eq!(exp.metadata["folo.v2.convnext_backbone"], "convnext_t");
@@ -673,5 +679,63 @@ fn convnext_backbone_matches_folo_in_onnxruntime() {
             ref_v2(&m.forward(x).unwrap(), decode, opts.max_det, &dir, &format!("{name}-{i}"))
         });
     }
+    run_onnx_check(&py, &dir, cases);
+}
+
+#[test]
+fn convnext_classifier_trains_and_matches_folo_in_onnxruntime() {
+    let mut cfg = ModelConfig::new_v2("n", 3).unwrap();
+    cfg.convnext_backbone = Some("convnext_t".into());
+    let head = ClassifyHeadConfig { embed: 48, dropout: 0.0 };
+    let mut m = FoloClassifier::with_rng(&cfg, head, &mut CoreRng::seed(91)).unwrap();
+    let ClassifierBackbone::V2(bb) = &mut m.backbone else { panic!("a folo2 classifier has a v2 backbone") };
+    **bb = small_convnext(bb.as_convnext().unwrap().out_channels, 92);
+    randomize_bn_params(&m, 93, (0.4, 0.5), (-0.1, 0.1));
+
+    // The classifier reads P5 only, so just the projections to P2, P3 and P4 get no gradient.
+    let loss =
+        classification_loss(&m.forward(&rand_img_tensor(2, 64, 64, 94)).unwrap(), &[2, 0], 0.1).unwrap();
+    let grads = loss.backward().unwrap();
+    for (name, p) in m.named_parameters() {
+        let peak = grads.get(&p).map_or(0.0, |g| f32s(g).iter().fold(0f32, |a, v| a.max(v.abs())));
+        let unused = ["cnx_p2.", "cnx_p3.", "cnx_p4."].iter().any(|n| name.contains(n));
+        assert_eq!(peak > 0.0, !unused, "{name}: peak gradient {peak}");
+    }
+
+    m.fuse().unwrap();
+    let Some(py) = python_or_skip() else { return };
+    let (dir, mut cases) = (TestDir::new("vision-onnx-convnext-classify"), Vec::new());
+    let raw = OnnxOptions::new(64);
+    let half = OnnxOptions { half: true, decode: true, dynamic: true, ..raw.clone() };
+    let xs = [rand_img_tensor(1, 64, 64, 95), rand_img_tensor(2, 96, 64, 96)];
+    for (name, opts, xs) in [("cnx-cls-raw", raw, &xs[..1]), ("cnx-cls-f16-probs-dyn", half, &xs[..])] {
+        let exp = m.to_onnx(&opts).unwrap();
+        push_case(&mut cases, &dir, name, &exp, &opts, xs, |i, x| {
+            let _g = no_grad();
+            let logits = m.forward(x).unwrap();
+            let (key, t) =
+                if opts.decode { ("probs", logits.softmax(1).unwrap()) } else { ("logits", logits) };
+            json!({ key: dump(&dir, &format!("{name}-{i}.f32"), &t) })
+        });
+    }
+    run_onnx_check(&py, &dir, cases);
+}
+
+#[test]
+fn convnext_semantic_segmentation_matches_folo_in_onnxruntime() {
+    // Its decoder also reads the backbone's P2.
+    let detector = Detector::V2(Box::new(small_convnext_v2(101)));
+    let mut m = FoloSemSegModel::from_detector(detector, 255, &mut CoreRng::seed(102)).unwrap();
+    randomize_bn_params(&m, 103, (0.4, 0.5), (-0.1, 0.1));
+    m.fuse().unwrap();
+    let opts = OnnxOptions::new(64);
+    let exp = m.to_onnx_with_axes(&opts, DynamicAxes::ALL).unwrap();
+    let Some(py) = python_or_skip() else { return };
+    let (dir, mut cases) = (TestDir::new("vision-onnx-convnext-semseg"), Vec::new());
+    let xs = [rand_img_tensor(1, 64, 64, 104), rand_img_tensor(2, 96, 64, 105)];
+    push_case(&mut cases, &dir, "cnx-semseg", &exp, &opts, &xs, |i, x| {
+        let _g = no_grad();
+        json!({ "logits": dump(&dir, &format!("cnx-semseg-{i}.f32"), &m.forward(x).unwrap()) })
+    });
     run_onnx_check(&py, &dir, cases);
 }
