@@ -1,6 +1,7 @@
 # FOLO
 > Forecast Outcomes, Look Once: a from-scratch Rust vision and world-model framework. It has its own tensors, autograd,
 > CPU kernels and wgpu/WGSL GPU kernels, YOLO-style object detectors (`folo-n/s/m/l/x`, `folo2-n/s/m/l/x`),
+> models for segmentation, pose, classification, oriented boxes and depth,
 > action-conditioned Rectified Flow world models (`folo-world-n/s/m`), unified Vision + World + RL models (`folo-omni-tiny/n/s/m`),
 > and training, evaluation and export. It ships one
 > `folo` CLI (every command supports `--json`, with stable exit codes), an HTTP + SSE API (`folo serve`), an MCP
@@ -77,12 +78,14 @@ Fastest path for an agent:
   folo-nn, folo-data, folo-vision, folo-world, folo-omni, folo-api, folo-bench, folo-client, folo-cloud, folo-server, folo-mcp,
   folo-cli, folo-wasm, folo-ffi, folo-test-support), how they fit together, the main flows, and a "Where do I change ...?" table
   from a change to the files it touches
-- [Server internals](docs/SERVER.md): how folo-server is built: the router, the Store and the services behind the API
+- [Server internals](docs/SERVER.md): how folo-server is built: the router, the Store and the services behind the API,
+  and monitoring (`/healthz`, `/readyz`, Prometheus `/metrics`)
 - [Detector spec](docs/MODEL.md): the normative spec of folo-n/s/m/l/x. It covers the blocks, the head, the loss
   (CIoU/R-PIoU/NWD-IoU, BCE/MAL, DFL/OT-DFL), the task-aligned assigner, the training recipe (MuSGD with Polar-FOLO /
   Conv-GeoMuon, dense/BCKD/GT-verified distillation), and the inference path (SEBF/DFL-CGR post-processing, int8 CPU)
 - [Vision internals](docs/VISION.md): a tour of folo-vision's code: `FoloModel` and `FoloV2Model` (FOLO v2-Iso), loss,
-  assigner, fusion/NMS (SEBF, ELC/DFL-CGR), trainer, predictor, int8 quantisation and ONNX export
+  assigner, fusion/NMS (SEBF, ELC/DFL-CGR), trainer, predictor, model ensembles, plots, int8 quantisation and ONNX export.
+  [Vision tasks](docs/VISION.md#vision-tasks) shows which of the seven tasks run from the CLI, Python, C and the browser
 - [World models](docs/WORLD.md): `folo-world` action-conditioned flow-matching world models (`FlowWorldModel`,
   `folo-world-n/s/m`), Rectified Flow objective, ODE rollout engine (`ForwardPlans::run_many`), WSD + `PC-PEMA` trainer,
   evaluator, `.folo` (`TaskKind::World`) weights, and RTX 4080 SUPER rollout benchmarks
@@ -94,20 +97,23 @@ Fastest path for an agent:
 - [Core](docs/CORE.md): folo-core in depth: tensors, CPU kernels (BLIS GEMM, Winograd F(2×2) and F(4×4, 3×3), AVX-VNNI
   int8 and direct u8 stem) and autograd
 - [Data](docs/DATA.md): YOLO and COCO detection rules, label parsing, robustness, augmentation, the bit-exact AVX2
-  warp/resize/HSV L1-fused planar data loader, dataset checks and conversion
-- [Metrics](docs/METRICS.md): how mAP, precision, recall and the confusion matrix are computed (pycocotools parity)
+  warp/resize/HSV L1-fused planar data loader, dataset checks and conversion, and the labels of the other vision tasks
+- [Metrics](docs/METRICS.md): how mAP, precision, recall and the confusion matrix are computed (pycocotools parity), and
+  the scores of masks, keypoints, semantic segmentation and depth
 - [NN](docs/NN.md): modules, init, optimizers (SGD, AdamW, MuSGD with Polar-FOLO and Conv-GeoMuon), LR schedules, EMA,
   and `.folo` IO
 - [File format](docs/FORMAT.md): `.folo` weights and checkpoints (safetensors-compatible) and its metadata
 - [GPU](docs/GPU.md): the wgpu backend, buffer pool and WGSL kernels, adapter selection (`FOLO_GPU_ADAPTER`,
-  `FOLO_GPU_BACKEND`) and testing
+  `FOLO_GPU_BACKEND`), tensor cores (`FOLO_GPU_TENSOR_CORES`) and testing
 - [In the browser](docs/WASM.md): folo-wasm. It covers the build (`scripts/build-wasm.sh`), the JS API
-  (`FoloDetector.load` / `detect`, the /api/predict result shape), WebGPU vs wasm-CPU performance and the browser
-  test
+  (`FoloDetector.load` / `detect`, the /api/predict result shape; `inspectModelTask` names the class for a model of
+  another task, such as `FoloSegmenter`), WebGPU vs wasm-CPU performance and the browser test
 - [Native C ABI](docs/FFI.md): `folo-ffi` (`crates/folo-ffi/include/folo.h`), the versioned panic-safe C99/C++ shared
-  library (`cdylib` + `rlib`) exposing device discovery, v1/v2 detection, preset profiling, ByteTrack tracking, and export
+  library (`cdylib` + `rlib`) exposing device discovery, v1/v2 detection, models of other tasks (such as segmentation,
+  pose, classification and oriented boxes), preset profiling, tracking (ByteTrack, BoT-SORT, OC-SORT), and export
 - [Python SDK](docs/PYTHON.md): zero-required-dep typed Python 3.9–3.13 SDK (`python/folo/`) backed by `folo-ffi` via
-  `ctypes`, with optional zero-copy NumPy `ndarray` and Pillow `Image` interop, `Detector`, `Tracker`, `devices`, and `export`
+  `ctypes`, with optional zero-copy NumPy `ndarray` and Pillow `Image` interop. `Folo` predicts, tracks, trains, validates
+  and exports detection, segmentation and pose models; `folo.solutions` has counting, zones, speed, heat maps and blurring
 - [Docker](docs/DOCKER.md): build and run the container image (`Dockerfile`): Studio and the API, training, GPU passthrough
 - [Detector benchmarks](docs/BENCHMARKS.md) compare the released FOLO Nano and Small files with YOLO26.
   [COCO accuracy](docs/BENCHMARKS.md#one-pass-at-640-pixels) covers 5,000 validation images in FP32.
@@ -139,7 +145,8 @@ Fastest path for an agent:
   and the other folders under `bench/`)
 - [Tools](tools/README.md): CI and development helpers, including `file-size.sh`, `test-tmp.sh` and the chart
   generator in `tools/charts/`
-- [Scripts](scripts/README.md): `build-wasm.sh` / `build-wasm.ps1` and the install scripts
+- [Scripts](scripts/README.md): `build-wasm.sh` / `build-wasm.ps1`, the install scripts, `build_wheel.py` (the Python
+  wheel) and `convert_backbone.py` (pretrained ConvNeXt and DINOv2 weights for `folo train --weights`)
 
 ## Examples
 - [Shapes](https://github.com/himent12/folo-examples/blob/main/shapes/README.md): the convergence test (folo-n on synthetic shapes at 320 px). It has the

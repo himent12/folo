@@ -57,15 +57,28 @@ You can [fine-tune either model](docs/QUICKSTART.md#fine-tune-from-pretrained-we
 We [measured both models](docs/BENCHMARKS.md#current-detector-downloads) at 640×640 with the optional `--refine-edges` flag.
 Average precision (AP) covers all 5,000 COCO val2017 images. Latency is the median time from decoded pixels to boxes on one i7-14700KF core.
 
+On a GPU, add `--half` to predict in FP16. NVIDIA cards that have [tensor cores](docs/GPU.md#tensor-cores-cooperative-matrices)
+then use them by default with NVIDIA's Vulkan driver 580 or newer.
+
 ## What to try next
 
-- **Track objects.** Use [`folo predict --track`](docs/CLI.md#live-streaming-in-folo-predict) to follow the same car across video frames with ByteTrack.
+- **Track objects.** Use [`folo predict --track`](docs/CLI.md#live-streaming-in-folo-predict) to follow the same car across video frames with ByteTrack. [Python](docs/PYTHON.md#multi-object-tracking) also has BoT-SORT and OC-SORT.
+- **Find masks and keypoints.** Train with [`folo train --task segment` or `--task pose`](docs/CLI.md#segmentation-and-pose). From Rust, you can also train image classification, oriented boxes, semantic segmentation and depth. [See where each task runs](docs/VISION.md#vision-tasks).
+- **Try another backbone.** [`--recipe vit` or `--recipe convnext`](docs/QUICKSTART.md#4-train-on-your-own-data) trains FOLO v2 with a vision transformer or a ConvNeXt.
 - **Simulate a turn.** Pause a [world model](docs/HOME.md#world-models) in Studio and compare turning left with driving straight from the same point.
 - **Train a controller.** [FOLO-Omni](docs/OMNI.md#cli-quickstart-folo-omni) predicts frames and bounding boxes together. Use simulator rewards to [learn a steering policy](docs/OMNI.md#learning-to-steer-from-simulator-rewards).
 - **Inspect a run.** Review labels and compare checkpoints in [FOLO Studio](docs/QUICKSTART.md#7-folo-studio) or [FOLO Desktop](apps/desktop/README.md).
 - **Automate training.** [`folo mcp`](docs/MCP.md#client-setup) gives agents 57 tools to label data, train models and inspect results. For scripts, add `--json` to [CLI commands](docs/CLI.md).
 
-[Python](docs/PYTHON.md) · [C/C++](docs/FFI.md) · [WebGPU & Wasm](docs/WASM.md) · [ONNX export](docs/QUICKSTART.md#6-export) · [HTTP API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md)
+## Use FOLO in your project
+
+- **Python.** The [SDK](docs/PYTHON.md) predicts, tracks, trains and exports without PyTorch. [`folo.solutions`](docs/PYTHON.md#video-analytics-folosolutions) counts objects that cross a line, times visits to a zone and estimates speed.
+- **C and C++.** A [shared library with one C99 header](docs/FFI.md) runs models on image files or camera frames in memory.
+- **Browser.** [WebGPU or Wasm](docs/WASM.md) runs detection, segmentation, pose, oriented boxes and classification in the page.
+- **Rust.** [Fuse the boxes of several detectors](docs/VISION.md#model-ensembles), or save [precision–recall curves and confusion matrices](docs/VISION.md#diagnostic-plots-plots) as images.
+- **Server.** `folo serve` has an [HTTP API](docs/API.md), with [health checks for Kubernetes and metrics for Prometheus](docs/SERVER.md#monitoring).
+
+[ONNX export](docs/QUICKSTART.md#6-export) · [Docker](docs/DOCKER.md) · [Architecture](docs/ARCHITECTURE.md)
 
 ## Contributing
 

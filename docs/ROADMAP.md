@@ -87,6 +87,14 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [ ] still open after #175 and hill-climb 4: a whole distilled COCO run with the teacher from epoch 1 (hill-climb 5 ran a continuation of v4 instead); a second seed per side; the teacher's training cost without other load; resume the folo-n 300-epoch run (paused at epoch 62); folo-m / folo-l weights; an equal-budget COCO comparison with Ultralytics (same schedule and data on both trainers); MuSGD against SGD at full scale; the incumbent's GPU batch-1 latency measured again with FOLO's warm-up (at least a second of calls, not only the 25 or 10; docs/BENCHMARKS.md, Summary)
 - [x] `Model.head` / `trained_with` (#117); [x] `Model.precision` / `fused` (#123); [x] operating-point conf, resolved optimizer/LR, queue control, ONNX download (#129); [x] measured throughput, run estimates, benchmark probe (#130)
 
+- [x] vision tasks beyond detection: instance segmentation and pose (#1680), image classification and oriented boxes
+  (#1686), semantic segmentation (#1696) and depth (#1700). [One table](VISION.md#vision-tasks) shows where each one
+  runs. `folo` commands (#1694) and Python (#1704) have segmentation and pose so far
+- [x] [plots](VISION.md#diagnostic-plots-plots) of runs, evaluations and datasets, and contact sheets of five tasks,
+  drawn in Rust (#1693, #1710). Still open: `folo train` and `folo val` do not write them
+- [x] [model ensembles](VISION.md#model-ensembles) (#1708), ConvNeXt backbones and Rich-STA detail for FOLO v2 (#1689),
+  and tensor cores by default on tested NVIDIA drivers (#1701)
+- [x] [health checks and Prometheus metrics](SERVER.md#monitoring) in `folo serve` (#1692)
 - [x] agent labeling: unlabeled images → boxes by Claude Code, Codex or Antigravity (one tool-free model request per
   batch) → review in Studio, FOLO Desktop, `folo label` or MCP tools → a registered YOLO dataset (`/api/label`,
   `folo label`, 10 MCP tools, docs/LABELING.md; #165, #423, #740)

@@ -12,7 +12,8 @@ offline from the recording. Compare the recorded frames in the top row with the 
   Other models find masks, keypoints and [more](VISION.md#vision-tasks).
 - **Simulate actions.** Branch a [world model](#world-models) at any step to compare turning left with going straight.
 - **Learn a policy.** [FOLO-Omni](OMNI.md) predicts future boxes and frames together. Fit a controller from recorded actions and rewards.
-- **Run locally.** One binary includes the CPU and GPU engines, CLI and server. Run models in the [browser](WASM.md) with WebGPU or Wasm.
+- **Run locally.** One binary includes the CPU and GPU engines, CLI and server. Run models in the [browser](WASM.md) with WebGPU or Wasm,
+  or call FOLO from [Python](PYTHON.md), [C or C++](FFI.md).
 
 > **FOLO v0.1 is in development.** Interfaces can change. See the [project status](#project-status) and [roadmap](ROADMAP.md).
 
@@ -329,7 +330,7 @@ The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both repla
 | [AGENT_COOKBOOK](AGENT_COOKBOOK.md) | Recipes for agents as MCP tool calls and `--json` commands |
 | [MCP](MCP.md) | Client setup, tools, resources, prompts and errors |
 | [API](API.md) | The HTTP + SSE API behind Studio and Desktop |
-| [SERVER](SERVER.md) | Inside `folo-server`: router, Store, and background services |
+| [SERVER](SERVER.md) | Inside `folo-server`: router, Store, background services, health checks and Prometheus metrics |
 | [BENCHMARKS](BENCHMARKS.md) | FOLO and YOLO26 on COCO, matched prediction times, model sizes and training results |
 | [ARCHITECTURE](ARCHITECTURE.md) | Repository map: crates, execution flows, where to change what |
 | [MODEL](MODEL.md) | Detector architecture, losses, and training recipe (normative spec) |
@@ -342,7 +343,7 @@ The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both repla
 | [PYTHON](PYTHON.md) | Native Python SDK (`python/folo`) for detection, segmentation, pose and tracking: zero-dep `ctypes` binding over `folo-ffi`, optional NumPy/Pillow interop |
 | [DOCKER](DOCKER.md) | The container image: Studio and the API, training, NVIDIA, AMD and Intel GPUs |
 | [CORE](CORE.md) | `folo-core` in depth: tensors, CPU/SIMD/INT8 kernels, autograd |
-| [GPU](GPU.md) | The `wgpu` backend, buffer pool, and WGSL kernels |
+| [GPU](GPU.md) | The `wgpu` backend, buffer pool, WGSL kernels, and tensor cores |
 | [NN](NN.md) | Layers, optimizers, LR schedules, EMA, and `.folo` IO |
 | [FORMAT](FORMAT.md) | The `.folo` weights and checkpoint format |
 | [METRICS](METRICS.md) | How mAP, precision, recall, COCOeval, and the mask, keypoint and depth scores are computed |
