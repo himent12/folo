@@ -37,6 +37,13 @@ fn public_angle(angle: f64, turn: f64) -> f32 {
     if angle >= end { -end } else { angle }
 }
 
+/// The angle of a detection. `f32` holds no quarter turn exactly, so the value nearest to one stands for it. Otherwise
+/// the descriptions of one long box along an axis would not be the same box.
+fn exact_angle(angle: f32) -> f64 {
+    let quarters = (angle as f64 / FRAC_PI_2).round() * FRAC_PI_2;
+    if quarters as f32 == angle { quarters } else { angle as f64 }
+}
+
 impl Shape for Gaussian {
     type Public = ObbBox;
     /// The largest squared distance of the centers, in standard deviations of both boxes together.
@@ -116,7 +123,8 @@ impl Candidate<Gaussian> {
     /// Described by its long side first, so that a new track does not depend on the detector's choice, and with the
     /// angle that callers see, so that a tracker recognizes the boxes it has returned.
     pub(super) fn turned((source, d): (usize, &ObbDetection)) -> Self {
-        let [cx, cy, w, h, angle] = d.bbox.to_array().map(f64::from);
+        let [cx, cy, w, h, _] = d.bbox.to_array().map(f64::from);
+        let angle = exact_angle(d.bbox.angle);
         let (w, h, angle) = if w > h {
             (w, h, public_angle(angle, PI))
         } else if w < h {

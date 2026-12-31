@@ -413,6 +413,34 @@ fn still_rotated_boxes_do_not_change_at_all() {
     }
 }
 
+/// A box along an axis has many exact descriptions, but `f32` holds none of its quarter turns exactly.
+#[test]
+fn quarter_turns_of_a_thin_box_are_exact() {
+    let (long, thin) = (100_000.0, 0.001);
+    for quarter in [0, 1] {
+        // Every way to write the same box, with up to two whole turns.
+        let ways: Vec<ObbBox> = (-8..=8)
+            .map(|k| {
+                let (w, h) = if (k + quarter) % 2 == 0 { (long, thin) } else { (thin, long) };
+                ObbBox::new(500.0, 500.0, w, h, (k as f64 * std::f64::consts::FRAC_PI_2) as f32)
+            })
+            .collect();
+        for mut cfg in all() {
+            cfg.shared_mut().match_iou = 1.0;
+            let mut tracker = ObbTracker::new(cfg.clone()).unwrap();
+            for b in &ways {
+                let tracks = tracker.update(&[turned(*b, 1.0, 0)]);
+                assert_eq!(tracks.iter().map(|t| t.track_id).collect::<Vec<_>>(), [1], "{cfg:?} {b:?}");
+                let (got, want) = (tracks[0].bbox, -FRAC_PI_2 * quarter as f32);
+                assert!(
+                    [got.w, got.h] == [long, thin] && (got.angle - want).abs() < 1e-12,
+                    "{cfg:?} {b:?} {got:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Boxes whose corners are beyond the end of `f32` break nothing, and other tracks go on.
 #[test]
 fn enormous_rotated_boxes_do_no_harm() {
