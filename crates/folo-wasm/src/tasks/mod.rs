@@ -1,19 +1,21 @@
-//! Instance segmentation ([`Segmenter`]), pose estimation ([`PoseEstimator`]), oriented boxes ([`ObbDetector`]) and
-//! image classification ([`Classifier`]) behind the JS classes `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`
-//! and `FoloClassifier`, and [`inspect_model_task`], which tells what a `.folo` file holds. Free of `wasm-bindgen`
-//! types, so native tests run the same code.
+//! Instance segmentation ([`Segmenter`]), pose estimation ([`PoseEstimator`]), oriented boxes ([`ObbDetector`]), image
+//! classification ([`Classifier`]) and semantic segmentation ([`SemSegmenter`]) behind the JS classes `FoloSegmenter`,
+//! `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier` and `FoloSemSeg`, and [`inspect_model_task`], which tells
+//! what a `.folo` file holds. Free of `wasm-bindgen` types, so native tests run the same code.
 //!
 //! All load like a [`crate::detector::Detector`]: on WebGPU or the CPU, where `auto` checks WebGPU with one test pass
 //! and falls back to the CPU. A call fits the RGBA pixels straight into the network's input, runs the network, awaits
 //! its outputs and leaves the rest to `folo-vision`'s own post-processing on the host. The result is that of the
-//! model's own `predict` on the same image, for detections with `rect: false`.
+//! model's own `predict` on the same image, for all but classification with `rect: false`.
 
 mod classify;
 mod inspect;
 mod obb;
+mod paint;
 mod pose;
 mod runtime;
 mod segment;
+mod semseg;
 
 use std::collections::BTreeMap;
 
@@ -27,8 +29,10 @@ pub use classify::{ClassScore, Classifier, ClassifyOptions, ClassifyResult};
 pub(crate) use inspect::{check_task, header_len};
 pub use inspect::{inspect_model_task, loader_of};
 pub use obb::{ObbDetector, ObbResult, OrientedBox};
+pub use paint::PaintOptions;
 pub use pose::{PoseBox, PoseEstimator, PoseResult};
 pub use segment::{MaskFormat, MaskRle, SegmentBox, SegmentOptions, SegmentResult, Segmenter};
+pub use semseg::{ClassShare, SemSegOptions, SemSegResult, SemSegmenter};
 
 /// Options of a call that finds objects: all that [`PoseEstimator::predict`] and [`ObbDetector::predict`] take. `None`
 /// stands for the default. (JS: `FoloPoseOptions`, `FoloObbOptions`; camelCase, unknown fields ignored.)
@@ -116,11 +120,12 @@ impl<B> TaskResult<B> {
     }
 }
 
-/// A loaded task model. (JS: `FoloTaskInfo`, and `FoloSegmenterInfo` or `FoloPoseEstimatorInfo` with its own field.)
+/// A loaded task model. (JS: `FoloTaskInfo`, and with a field of their own `FoloSegmenterInfo`, `FoloPoseEstimatorInfo`
+/// and `FoloSemSegInfo`.)
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskInfo {
-    /// `folo.task` of the file: `segment`, `pose`, `obb` or `classify`.
+    /// `folo.task` of the file: `segment`, `pose`, `obb`, `classify` or `semseg`.
     pub task: String,
     /// The backend in use.
     pub backend: Backend,
@@ -154,4 +159,8 @@ pub struct TaskInfo {
     /// Pose: number of keypoints, and of values that the network predicts for each (3 with a visibility, else 2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kpt_shape: Option<[usize; 2]>,
+    /// Semantic segmentation: the colour of each class in [`SemSegmenter::colorize`] and [`SemSegmenter::overlay`], as
+    /// `#rrggbb`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colors: Option<Vec<String>>,
 }

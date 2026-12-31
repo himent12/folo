@@ -58,6 +58,7 @@ pub(super) struct NetInfo {
     pub(super) imgsz: u32,
     pub(super) num_protos: Option<usize>,
     pub(super) kpt_shape: Option<[usize; 2]>,
+    pub(super) colors: Option<Vec<String>>,
 }
 
 /// The tensors of a detector's prediction. Drops those that only training reads.
@@ -159,6 +160,7 @@ impl<M: TaskNet> TaskRuntime<M> {
             model_id: opts.model_id.clone().unwrap_or_default(),
             num_protos: net.num_protos,
             kpt_shape: net.kpt_shape,
+            colors: net.colors,
         };
         Ok(TaskRuntime { model, info, gpu, device, dtype, scratch: RefCell::default() })
     }

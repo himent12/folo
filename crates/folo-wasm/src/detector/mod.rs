@@ -57,7 +57,7 @@ use crate::simd::{RgbaScratch, letterbox_rgba_planar_f32_with_scratch, rgba_to_r
 use crate::tasks::check_task;
 
 pub use filter::ClassRef;
-pub(crate) use filter::{PlainNms, picking};
+pub(crate) use filter::{PlainNms, picking, resolve_classes};
 use gpu::{BatchError, CachedAnchors};
 pub use options::{
     Backend, BackendChoice, DetectOptions, DetectResult, DetectorInfo, FrameFitMode, LoadOptions, Precision,

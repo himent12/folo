@@ -123,7 +123,16 @@ fn check_keys(
 pub(crate) fn validate_option_f64_ranges(map: &Map<String, Value>) -> Result<(), String> {
     check_keys(
         map,
-        &["conf", "iou", "fusionIou", "iouRankBlend", "mergeThreshold", "mergeIou", "maskThreshold"],
+        &[
+            "conf",
+            "iou",
+            "fusionIou",
+            "iouRankBlend",
+            "mergeThreshold",
+            "mergeIou",
+            "maskThreshold",
+            "opacity",
+        ],
         ok_unit,
         "finite and in [0, 1]",
     )?;

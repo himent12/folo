@@ -1,12 +1,13 @@
-//! Native tests of segmentation, pose estimation, oriented boxes, classification and task inspection: parity with
-//! `folo_vision`'s own prediction on the CPU and WebGPU, mask formats and their memory bound, options, and files of the
-//! wrong task.
+//! Native tests of instance and semantic segmentation, pose estimation, oriented boxes, classification and task
+//! inspection: parity with `folo_vision`'s own prediction on the CPU and WebGPU, mask formats and their memory bound,
+//! options, and files of the wrong task.
 
 #[macro_use]
 #[path = "../common/mod.rs"]
 mod common;
 mod classify;
 mod obb;
+mod semseg;
 
 use folo_api::ScoredBox;
 use folo_core::{Tensor, no_grad, rng::Rng};
@@ -21,8 +22,8 @@ use folo_vision::{FoloV2Config, ModelConfig};
 use folo_wasm::detector::rgba_to_image;
 use folo_wasm::{
     Backend, BackendChoice, Classifier, Detector, LoadOptions, MaskRle, ObbDetector, PoseEstimator,
-    PoseResult, Precision, SegmentOptions, SegmentResult, Segmenter, TaskOptions, TrackInputBox, Tracker,
-    inspect_model_task,
+    PoseResult, Precision, SegmentOptions, SegmentResult, Segmenter, SemSegmenter, TaskOptions,
+    TrackInputBox, Tracker, inspect_model_task,
 };
 
 use common::{
@@ -420,12 +421,15 @@ fn loading_checks_the_task_and_explains_the_precision() {
     let whole = |bytes| block_on(Classifier::load(bytes, cpu())).err();
     assert_eq!(turned(classify::classify_v1()), message("classify", "obb", "FoloClassifier"));
     assert_eq!(whole(obb::obb_v1()), message("obb", "classify", "FoloObbDetector"));
+    let pixels = |bytes| block_on(SemSegmenter::load(bytes, cpu())).err();
+    assert_eq!(pixels(segment_v1()), message("segment", "semseg", "FoloSegmenter"));
+    assert_eq!(segment(semseg::semseg_v1()), message("semseg", "segment", "FoloSemSeg"));
     let cut = |bytes: Vec<u8>| bytes[..bytes.len() - 4].to_vec();
     for bad in [Vec::new(), vec![7; 64], cut(segment_v1())] {
         assert!(
             segment(bad.clone()).is_some() && pose(bad.clone()).is_some() && detect(bad.clone()).is_some()
         );
-        assert!(turned(bad.clone()).is_some() && whole(bad).is_some());
+        assert!(turned(bad.clone()).is_some() && whole(bad.clone()).is_some() && pixels(bad).is_some());
     }
 }
 
@@ -437,6 +441,7 @@ fn the_header_alone_tells_the_task() {
         (pose_v2(), "pose"),
         (obb::obb_v1(), "obb"),
         (classify::classify_v1(), "classify"),
+        (semseg::semseg_v1(), "semseg"),
     ] {
         let end = 8 + u64::from_le_bytes(*bytes.first_chunk().unwrap()) as usize;
         assert_eq!(inspect_model_task(&bytes).as_deref(), Ok(task));

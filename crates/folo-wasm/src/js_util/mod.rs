@@ -20,7 +20,7 @@ use crate::tasks::header_len;
 use crate::tracker::TrackerOptions;
 use crate::world::{WorldLoadOptions, WorldPlanOptions, WorldStepOptions};
 
-pub(crate) use call::ImageCall;
+pub(crate) use call::{ImageCall, class_mask_of};
 pub(crate) use track::parse_track_boxes;
 pub(crate) use validate::*;
 

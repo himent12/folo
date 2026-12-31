@@ -11,8 +11,8 @@ const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const pkg = resolve(process.argv[2] ?? join(repo, "apps/studio/public/folo-wasm"));
 const folo = await import(pathToFileURL(join(pkg, "folo_wasm.js")));
 const {
-  FoloClassifier, FoloDetector, FoloObbDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloTracker, FoloWorld,
-  inspectModelTask,
+  FoloClassifier, FoloDetector, FoloObbDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloSemSeg, FoloTracker,
+  FoloWorld, inspectModelTask,
 } = folo;
 await folo.default({ module_or_path: readFileSync(join(pkg, "folo_wasm_bg.wasm")) });
 
@@ -207,9 +207,9 @@ test("boxes of the task classes are tracked as they are", () => {
   assert.equal(message(Object.assign([], { toJSON: () => "boxes" })), "update: expected an array of detection boxes");
 });
 
-/** A `.folo` file with these metadata and no weights. */
-const file = (metadata, rest = 0) => {
-  const header = new TextEncoder().encode(JSON.stringify({ __metadata__: metadata }));
+/** A `.folo` file with these metadata and tensors, whose `rest` bytes of data are zeros. */
+const file = (metadata, rest = 0, tensors = {}) => {
+  const header = new TextEncoder().encode(JSON.stringify({ __metadata__: metadata, ...tensors }));
   const bytes = new Uint8Array(8 + header.length + rest);
   new DataView(bytes.buffer).setBigUint64(0, BigInt(header.length), true);
   bytes.set(header, 8);
@@ -244,9 +244,99 @@ test("loading a model with the wrong class names the right one", async () => {
   await assert.rejects(FoloPoseEstimator.load(task("omni"), options), error("omni", "pose", "FoloOmni"));
   await assert.rejects(FoloObbDetector.load(task("classify"), options), error("classify", "obb", "FoloClassifier"));
   await assert.rejects(FoloClassifier.load(task("obb"), options), error("obb", "classify", "FoloObbDetector"));
+  await assert.rejects(FoloSemSeg.load(task("segment"), options), error("segment", "semseg", "FoloSegmenter"));
+  await assert.rejects(FoloSegmenter.load(task("semseg"), options), error("semseg", "segment", "FoloSemSeg"));
   await assert.rejects(FoloObbDetector.load(task("depth"), options), {
     message: "this .folo file holds a `depth` model, not a `obb` model",
   });
+});
+
+/** A semantic segmentation model that gives every pixel class 2: its weights are zeros, but for the bias of that class. */
+async function semsegModel(classes) {
+  const detector = {
+    family: "folo", spec: 1, scale: "n", depth: 0.5, width: 0.25, max_channels: 1024, num_classes: classes.length,
+    in_channels: 3, strides: [8, 16, 32], reg_max: 16, head: "o2m", bn_eps: 0.001, bn_momentum: 0.03,
+  };
+  const config = { family: "folo-semseg", spec: 1, arch: "folo-n", classes, imgsz: 32, detector, ignore_index: 255 };
+  const metadata = { ...described, "folo.task": "semseg", "folo.arch": "folo-n-semseg", "folo.config": JSON.stringify(config) };
+  const weights = (shapes) => {
+    const tensors = {};
+    let end = 0;
+    for (const [name, shape] of shapes) {
+      const start = end;
+      end += 4 * shape.reduce((n, d) => n * d, 1);
+      tensors[name] = { dtype: "F32", shape, data_offsets: [start, end] };
+    }
+    const bytes = file(metadata, end, tensors);
+    const bias = tensors["decoder.out.bias"];
+    if (bias?.shape[0] === classes.length) {
+      new DataView(bytes.buffer).setFloat32(bytes.length - end + bias.data_offsets[0] + 4 * 2, 1, true);
+    }
+    return bytes;
+  };
+  // The loader names the tensors that a file lacks, and then the shapes that it wants.
+  const problems = (shapes) => FoloSemSeg.load(weights(shapes), { backend: "cpu" }).then(() => assert.fail("loaded"), (e) => e.message);
+  const names = [...(await problems([])).matchAll(/missing `([^`]+)`/g)].map((m) => m[1]);
+  const empty = await problems(names.map((name) => [name, [0]]));
+  const wanted = empty.matchAll(/`([^`]+)` has shape \[0\] in the file, \[([\d, ]+)\] in the model/g);
+  const shapes = [...wanted].map((m) => [m[1], m[2].split(", ").map(Number)]);
+  assert.ok(names.length > 100 && shapes.length === names.length, `${names.length} names, ${shapes.length} shapes`);
+  return weights(shapes);
+}
+
+test("semantic segmentation returns a mask as bytes and paints it", async () => {
+  const classes = ["road", "person", "sky"];
+  const model = await FoloSemSeg.load(await semsegModel(classes), { backend: "cpu", modelId: "m" });
+  const { colors, task: of } = model.info();
+  assert.deepEqual([of, model.backend, colors], ["semseg", "cpu", ["#4cc9f0", "#f72585", "#ffb703"]]);
+  const image = { data: Uint8ClampedArray.from({ length: 6 * 4 * 4 }, (_, i) => i), width: 6, height: 4 };
+  const { timing, ...result } = await model.predict(image);
+  assert.deepEqual(result, {
+    model_id: "m",
+    image: { width: 6, height: 4 },
+    mask: { width: 6, height: 4, data: new Uint8Array(24).fill(2) },
+    classes: [{ class: 2, name: "sky", pixels: 24, fraction: 1 }],
+    device: "cpu",
+    backend: "cpu",
+  });
+  assert.ok(timing.total_ms > 0);
+  assert.equal((await model.predict(image.data, 6, 4, { rect: false })).mask.data.length, 24);
+  await assert.rejects(model.predict(image, undefined, undefined, { maskSize: 31 }), /^Error: mask_size must be in 32/);
+
+  // A mask over an image twice as large, with a value that is no class.
+  const mask = { width: 3, height: 2, data: Uint8Array.of(0, 1, 2, 255, 0, 1) };
+  const rgb = [[0x4c, 0xc9, 0xf0], [0xf7, 0x25, 0x85], [0xff, 0xb7, 0x03]];
+  const layer = (of, alpha) => Uint8ClampedArray.from([...of].flatMap((c) => (c < 3 ? [...rgb[c], alpha] : [0, 0, 0, 0])));
+  assert.deepEqual(model.colorize(mask), layer(mask.data, 128));
+  assert.deepEqual(model.colorize(mask, { opacity: 1, classes: ["Person"] }), layer([9, 1, 9, 9, 9, 1], 255));
+  const own = model.colorize(mask, { opacity: 1, colors: ["#010203", "#040506", "#070809"] });
+  assert.deepEqual([...own.subarray(0, 12)], [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255]);
+  const before = image.data.slice();
+  const painted = model.overlayRgba(mask, image, undefined, undefined, { opacity: 1 });
+  const want = before.map((v, i) => {
+    const [pixel, channel] = [i >> 2, i % 4];
+    const c = mask.data[3 * Math.floor(pixel / 12) + Math.floor((pixel % 6) / 2)];
+    return channel < 3 && c < 3 ? rgb[c][channel] : v;
+  });
+  assert.deepEqual(painted, want);
+  assert.deepEqual(model.overlayRgba(mask, image.data, 6, 4, { opacity: 1 }), want);
+  assert.deepEqual(image.data, before, "the image stays as it is");
+
+  const detached = Uint8Array.of(0, 1, 2, 255, 0, 1);
+  structuredClone(detached, { transfer: [detached.buffer] });
+  for (const [bad, message] of [
+    [undefined, "colorize: expected a mask { data, width, height }"],
+    [mask.data, "colorize: expected a mask { data, width, height }"],
+    [{ ...mask, width: 4 }, "colorize: expected one byte per pixel of a 4x2 mask, got 6"],
+    [{ ...mask, height: 0 }, "colorize: height must be a positive integer, got 0"],
+    [{ ...mask, data: [0, 1, 2, 0, 1, 2] }, "colorize: expected a Uint8Array, Uint8ClampedArray or ArrayBuffer"],
+    [{ ...mask, data: detached }, "colorize: the buffer is detached (it was transferred)"],
+  ]) {
+    assert.throws(() => model.colorize(bad), { message });
+  }
+  assert.throws(() => model.colorize(mask, { opacity: 2 }), /opacity must be finite and in \[0, 1\], got 2/);
+  assert.throws(() => model.overlayRgba(mask, image.data), { message: "overlayRgba: width and height are required" });
+  model.free();
 });
 
 test("auto loading rejects bytes that are not a .folo file without asking for a WebGPU adapter", async () => {
