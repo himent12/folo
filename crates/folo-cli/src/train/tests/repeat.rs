@@ -97,6 +97,8 @@ const OTHER_VALUES: &str = r#"{
     "transfer_bias_lr_cap": 0.05, "save_every_steps": 50, "keep_last_epochs": 5, "repeat_factor_t": 0.01,
     "grad_checkpoint": true, "lora_rank": 8, "lora_alpha": 4.0, "lora_target": "all_conv1x1",
     "lora_train_bn": true, "lora_save_adapter": false,
+    "max_time_secs": 5400.0, "classes": ["car", "id:3"], "single_cls": true, "fraction": 0.5, "rect_train": true,
+    "cls_weights": [0.5, 1.25], "auto_cls_weights": 0.5,
     "augment.hsv": [0.1, 0.2, 0.3], "augment.copy_paste_min_weight": 0.7, "augment.scale_min": 0.25,
     "augment.scale_max": 1.75, "augment.decay_epochs": 20,
     "loss.cls_loss": "vfl", "loss.box_loss": "ciou", "loss.golsd_weight": 0.5, "loss.golsd_temp": 2.5,
