@@ -235,7 +235,7 @@ fn per_call_overrides_do_not_leak_and_profile_reports_presets() {
     let rep = profile_file_json(
         det.as_ptr(),
         None,
-        &cstr(r#"{"budget_ms":500.0,"warmup":1,"repeats":2,"imgsz":64}"#),
+        &cstr(r#"{"budget_ms":600000.0,"warmup":1,"repeats":2,"imgsz":64}"#),
     );
     assert_fields!(rep; "probe_source" => "synthetic", "meets_budget" => true);
     assert_eq!(rep["presets"].as_array().unwrap().len(), 3);

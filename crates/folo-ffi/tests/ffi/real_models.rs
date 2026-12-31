@@ -25,7 +25,7 @@ fn checkpoints_dir() -> Option<PathBuf> {
     None
 }
 
-fn has_gpu() -> bool {
+pub(crate) fn has_gpu() -> bool {
     let val = take_json(output(|out| unsafe { folo_devices_json(out) }));
     val["devices"].as_array().is_some_and(|arr| arr.iter().any(|d| d["kind"] == "gpu"))
 }

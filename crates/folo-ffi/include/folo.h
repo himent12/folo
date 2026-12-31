@@ -2,9 +2,9 @@
  * FOLO Native C ABI Header (folo-ffi)
  *
  * Versioned, panic-safe C99/C++ interface to FOLO's Rust engine: object
- * detection, instance segmentation, pose estimation, hardware preset
- * profiling, multi-object tracking (ByteTrack, BoT-SORT, OC-SORT) and model
- * export.
+ * detection, instance segmentation, pose estimation, image classification,
+ * oriented boxes, hardware preset profiling, multi-object tracking (ByteTrack,
+ * BoT-SORT, OC-SORT) and model export.
  *
  * Conventions:
  * - Every function returning int32_t returns FOLO_OK (0) on success and a
@@ -15,17 +15,21 @@
  *   same thread).
  * - Output pointer parameters (`out_*`) are always set to NULL on failure.
  * - Opaque handle cleanup (`folo_detector_free`, `folo_segment_free`,
- *   `folo_pose_free`, `folo_tracker_free`) is safe on NULL, double-free, and
- *   subsequent use-after-free (returns FOLO_ERR_INVALID_HANDLE).
+ *   `folo_pose_free`, `folo_classify_free`, `folo_obb_free`,
+ *   `folo_tracker_free`) is safe on NULL, double-free, and subsequent
+ *   use-after-free (returns FOLO_ERR_INVALID_HANDLE).
  * - Heap-allocated result pointers (`char*`, `FoloPrediction*`,
  *   `FoloBatchPrediction*`, `FoloSegmentResult*`, `FoloPoseResult*`,
- *   `FoloTrackList*`) are NULL-safe and must be freed at most once with their
- *   matching `*_free` function. Pass the pointer that the call returned.
+ *   `FoloClassifyResult*`, `FoloObbResult*`, `FoloTrackList*`) are NULL-safe and
+ *   must be freed at most once with their matching `*_free` function. Pass the
+ *   pointer that the call returned.
  * - Do not change the pointers, sizes, counts and strides in a result struct:
  *   its `*_free` function needs them to release the memory. To drop objects,
- *   copy the ones to keep. Boxes, keypoints and mask pixels may be changed.
- * - The `json` member of a result struct is a `const char*` owned by that
- *   struct; do NOT pass it to folo_string_free().
+ *   copy the ones to keep. Boxes, keypoints, scores and mask pixels may be
+ *   changed.
+ * - The `json` member of a result struct, and the `name` of a FoloClassScore,
+ *   are `const char*` owned by that result; do NOT pass them to
+ *   folo_string_free().
  * - Symbols, enum values and structs are only ever added within one
  *   FOLO_ABI_VERSION. Existing ones keep their layout and meaning.
  */
@@ -66,9 +70,8 @@ typedef enum FoloStatus {
  * the byte order in memory. The low byte is the number of bytes per pixel, so
  * the plain channel counts 3 and 4 mean RGB and RGBA. Alpha is ignored.
  *
- * The same pixels give bit-identical results in every format. Detection,
- * segmentation and pose read all of them in place, without a converted copy of
- * the frame.
+ * The same pixels give bit-identical results in every format. Every kind of
+ * model reads all of them in place, without a converted copy of the frame.
  */
 typedef enum FoloPixelFormat {
     FOLO_PIXEL_RGB24 = 3,
@@ -107,6 +110,12 @@ typedef struct FoloSegmentModel FoloSegmentModel;
 
 /** Opaque handle to a loaded pose model (`folo.task` is "pose"). */
 typedef struct FoloPoseModel FoloPoseModel;
+
+/** Opaque handle to a loaded image classifier (`folo.task` is "classify"). */
+typedef struct FoloClassifyModel FoloClassifyModel;
+
+/** Opaque handle to a loaded oriented-box detector (`folo.task` is "obb"). */
+typedef struct FoloObbModel FoloObbModel;
 
 /** Opaque handle to a multi-object tracker. */
 typedef struct FoloTracker FoloTracker;
@@ -228,6 +237,59 @@ typedef struct FoloPoseResult {
     const char* json;
 } FoloPoseResult;
 
+/** One class of a classified image. */
+typedef struct FoloClassScore {
+    uint32_t class_id;
+    /** Probability of the class in [0, 1]. */
+    float score;
+    /** Class name (owned by the FoloClassifyResult; do not free separately). */
+    const char* name;
+} FoloClassScore;
+
+/** Class probabilities of one image (free with folo_classify_result_free). */
+typedef struct FoloClassifyResult {
+    uint32_t width;
+    uint32_t height;
+    /** The `num_top` most likely classes, best first: `top[0]` is the answer. */
+    FoloClassScore* top;
+    /** The `top_k` option, or `num_classes` if there are fewer classes. */
+    size_t num_top;
+    /** Probability of every class: `scores[class_id]`. They add up to 1. */
+    float* scores;
+    size_t num_classes;
+    FoloTiming timing;
+    /** Full JSON response (owned by this FoloClassifyResult; do not free separately). */
+    const char* json;
+} FoloClassifyResult;
+
+/** One detected oriented box in original image pixels. */
+typedef struct FoloObbDetection {
+    /** Centre. */
+    float cx;
+    float cy;
+    /** Side along the direction of `angle`, and the other side. */
+    float w;
+    float h;
+    /** Rotation in radians in [0, pi/2), clockwise on screen, as in OpenCV. */
+    float angle;
+    /** The corners `x0, y0, x1, y1, x2, y2, x3, y3` in drawing order. They can lie outside the image. */
+    float corners[8];
+    float score;
+    uint32_t class_id;
+} FoloObbDetection;
+
+/** Oriented boxes of one image (free with folo_obb_result_free). */
+typedef struct FoloObbResult {
+    uint32_t width;
+    uint32_t height;
+    /** Best first. NULL when there are none. */
+    FoloObbDetection* detections;
+    size_t num_detections;
+    FoloTiming timing;
+    /** Full JSON response (owned by this FoloObbResult; do not free separately). */
+    const char* json;
+} FoloObbResult;
+
 /** One active tracked object. */
 typedef struct FoloTrackedDetection {
     uint64_t track_id;
@@ -300,9 +362,9 @@ int32_t folo_devices_json(char** out_json);
 /* -------------------------------------------------------------------------- */
 
 /**
- * Reads the task of a `.folo` file without loading its weights, to choose
- * between folo_detector_load(), folo_segment_load() and folo_pose_load():
- * "detect", "segment", "pose", "classify", "obb" or another name.
+ * Reads the task of a `.folo` file without loading its weights, to choose the
+ * function that loads it: "detect" (folo_detector_load()), "segment", "pose",
+ * "classify", "obb" (folo_<task>_load()) or another name.
  * Free `*out_task` with folo_string_free().
  */
 int32_t folo_model_inspect_task(
@@ -322,7 +384,7 @@ int32_t folo_model_inspect_task(
  * - `precision`: `"f32"` (default), `"f16"`, `"int8"`
  * - `imgsz`: optional positive multiple of 32 in `32..=8192`
  * - `tensor_cores`: optional bool. `true` asks for the GPU's tensor cores also where they are not on by default, and
- *   `false` turns them off (docs/GPU.md, Tensor cores). The first detector on a GPU decides for the process.
+ *   `false` turns them off (docs/GPU.md, Tensor cores). The first model on a GPU decides for the process.
  */
 int32_t folo_detector_load(
     const char* model_path,
@@ -564,6 +626,121 @@ int32_t folo_pose_predict_file(
 
 /** Frees a FoloPoseResult with its keypoints. Safe on NULL; each non-NULL pointer must be freed at most once. */
 void folo_pose_result_free(FoloPoseResult* result);
+
+/* -------------------------------------------------------------------------- */
+/* Image classification                                                       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Loads a `.folo` image classifier for inference. `options_json` is as for
+ * folo_detector_load(), without precision "int8".
+ */
+int32_t folo_classify_load(
+    const char* model_path,
+    const char* options_json,
+    FoloClassifyModel** out_model
+);
+
+/**
+ * Returns classifier metadata as JSON (arch, family, task, device, precision,
+ * imgsz, classes, embed, ...).
+ * Free `*out_json` with folo_string_free().
+ */
+int32_t folo_classify_info_json(
+    const FoloClassifyModel* model,
+    char** out_json
+);
+
+/** Frees a FoloClassifyModel handle. Safe on NULL and double-free safe. */
+void folo_classify_free(FoloClassifyModel* model);
+
+/**
+ * Classifies a borrowed FoloImageView. The model sees the central square of the
+ * image, as in validation. For another part, pass a view of that part, with
+ * the row pitch of the whole image in `stride_bytes` (not 0).
+ *
+ * `options_json` may be NULL or empty for defaults. Supported JSON fields:
+ * - `top_k` (5): how many of the most likely classes to list in `top`
+ * - `imgsz` (the model's), `detailed_timing`
+ *
+ * Fails with FOLO_ERR_INTERNAL if the scores of the model are not finite
+ * numbers: its weights are damaged, or too large for f16.
+ */
+int32_t folo_classify_predict_image(
+    const FoloClassifyModel* model,
+    const FoloImageView* image,
+    const char* options_json,
+    FoloClassifyResult** out_result
+);
+
+/** folo_classify_predict_image() for an image file on disk. */
+int32_t folo_classify_predict_file(
+    const FoloClassifyModel* model,
+    const char* image_path,
+    const char* options_json,
+    FoloClassifyResult** out_result
+);
+
+/** Frees a FoloClassifyResult with its arrays and class names. Safe on NULL; each non-NULL pointer must be freed at most once. */
+void folo_classify_result_free(FoloClassifyResult* result);
+
+/* -------------------------------------------------------------------------- */
+/* Oriented boxes                                                             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Loads a `.folo` oriented-box detector for inference. `options_json` is as for
+ * folo_detector_load(), without precision "int8".
+ */
+int32_t folo_obb_load(
+    const char* model_path,
+    const char* options_json,
+    FoloObbModel** out_model
+);
+
+/**
+ * Returns oriented-box detector metadata as JSON (arch, family, task, device,
+ * precision, imgsz, classes, head_mode, has_o2o, ...).
+ * Free `*out_json` with folo_string_free().
+ */
+int32_t folo_obb_info_json(
+    const FoloObbModel* model,
+    char** out_json
+);
+
+/** Frees a FoloObbModel handle. Safe on NULL and double-free safe. */
+void folo_obb_free(FoloObbModel* model);
+
+/**
+ * Finds the oriented boxes of the objects in a borrowed FoloImageView.
+ *
+ * `options_json` may be NULL or empty for defaults. Supported JSON fields:
+ * - `conf` (0.25), `imgsz` (the model's), `max_det` (300), `detailed_timing`
+ * - `iou` (0.45): exact IoU of the rotated boxes above which the one with the
+ *   lower score is dropped
+ * - `agnostic_nms` (false): let boxes of different classes drop each other
+ * - `classes`: ids or names of the only classes to look for, such as
+ *   `[0, "ship"]`. Applies before `iou` and `max_det`. An unknown class is an
+ *   error, and an empty list finds nothing.
+ * Models with a one-to-one head run no NMS: `iou` and `agnostic_nms` do nothing.
+ */
+int32_t folo_obb_predict_image(
+    const FoloObbModel* model,
+    const FoloImageView* image,
+    const char* options_json,
+    FoloObbResult** out_result
+);
+
+/** folo_obb_predict_image() for an image file on disk. */
+int32_t folo_obb_predict_file(
+    const FoloObbModel* model,
+    const char* image_path,
+    const char* options_json,
+    FoloObbResult** out_result
+);
+
+/** Frees a FoloObbResult with its boxes. Safe on NULL; each non-NULL pointer must be freed at most once. */
+void folo_obb_result_free(FoloObbResult* result);
 
 /* -------------------------------------------------------------------------- */
 /* Multi-object trackers                                                      */
