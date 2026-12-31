@@ -495,6 +495,34 @@ at the requested dimensions before running the fused HSV, flips and planar pass;
 identical, pinned by `tests/golden.rs`). With `augment: None` (validation) it only letterboxes straight into the
 planar slot and records the geometry.
 
+### Images that already have the training size
+Validation and prediction resize an image unless its long side is exactly `imgsz`. A 640 x 640 or 640 x 480 image is
+read pixel for pixel at `--imgsz 640`, but the default augmentation still resamples every training image, also after
+mosaic closes, because scale jitter and translation stay on. The model is then tested on unresampled images and never
+trains on one. On fine detail, such as defects on circuit boards, that can cost many AP.
+
+Two signs of it: validation AP peaks early and then falls, or `folo val` scores much higher at another `--imgsz`. On
+the circuit boards of the RF100-VL dataset `deeppcb` (640 x 640 images), a late checkpoint of a `folo2-l` run with a
+DINOv2-S backbone and the default augmentation had a validation AP of 51.7 at 640 px, 81.5 at 544 px and 83.7 at 736
+px. If such a size suits you, predicting at it needs no new training.
+
+To keep the training size instead, train the last 20 epochs on unresampled images:
+
+```sh
+folo train --data data.yaml --model folo-s --epochs 100 --imgsz 640 --close-mosaic 20 --translate 0 \
+  --set augment.decay_epochs=20
+```
+
+`decay_epochs` fades out mosaic and scale jitter over the 20 epochs before mosaic closes, and `translate` is 0 from
+the first epoch. In the last 20 epochs only colour changes and flips remain. Keep `degrees`, `shear`, `perspective`
+and `multi_scale` at 0, their defaults (the `frontier` and `vit` recipes turn `multi_scale` on). On `deeppcb`, test AP
+rose from 74.0 to 81.0 for `folo-s` and from 64.9 to 81.3 for `folo2-l` (one run each, 100 epochs).
+
+Use them only when most images have a long side of exactly `imgsz` and you will predict at that size. The model
+becomes tied to it: this `folo-s` has a validation AP of 81.9 at 640 px but 69.5 at 800 px. They are not the defaults:
+on six other RF100-VL datasets, 10 such epochs left the average test AP of `folo2-l` unchanged (one run each, `nbs=16`
+with and without them), and 20 were not tried there.
+
 ### RandAugment
 `augment::randaugment` applies a few operations picked at random, all with one strength, as in RandAugment (Cubuk et al.
 2019). It suits classification, and `apply_sample` also moves the boxes of an image. It is a function to call on an
