@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import array, copy, ctypes, json, pickle, struct, sys, unittest, zlib
+import array, copy, ctypes, dataclasses, gc, json, pickle, struct, sys, threading, unittest, zlib
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 from unittest import mock
 
 import _helpers
@@ -16,6 +16,7 @@ from folo.errors import (
     FoloInternalError, FoloInvalidConfigError, FoloInvalidHandleError, FoloInvalidImageError, FoloInvalidWeightsError, FoloIoError,
     FoloMissingToolError,
 )
+from folo.maps import NativeResult, NativeValues, own
 
 CLASSES = ("road", 'a"],"timing":{b', "sky")
 NAMES = dict(enumerate(CLASSES))
@@ -35,20 +36,29 @@ def _report(**fields: object) -> bytes:
     return json.dumps(text, separators=(",", ":")).encode()
 
 
-def segmented() -> folo.SemsegResult:
-    """What the native library would return for ``CLASS_IDS``, decoded."""
+def segmented(free: Callable[[Any], None] = lambda result: None) -> folo.SemsegResult:
+    """What the native library would return for ``CLASS_IDS``, decoded. ``free`` gets the native result at the end of its life."""
     shares = [(i, CLASS_IDS.count(i), CLASS_IDS.count(i) / 12) for i in (2, 0, 1)]
     table = (CFoloClassShare * 3)(*(CFoloClassShare(*share, CLASSES[share[0]].encode()) for share in shares))
     text = _report(classes=[{"class": i, "name": CLASSES[i], "pixels": n, "fraction": part} for i, n, part in shares])
     native = CFoloSemsegResult(WIDTH, HEIGHT, (ctypes.c_uint8 * 12)(*CLASS_IDS), 12, table, 3, CFoloTiming(1.0, 2.0, 0.5, 3.5), text)
-    return _decode.decode_class_map(_decode.SEMSEG_RESULT.unpack_from(native), CLASSES)
+    return _decode.decode_class_map(_decode.SEMSEG_RESULT.unpack_from(native), CLASSES, own(native, free))
 
 
-def measured() -> folo.DepthResult:
-    """What the native library would return for ``DEPTHS``, decoded."""
+def measured(free: Callable[[Any], None] = lambda result: None) -> folo.DepthResult:
+    """What the native library would return for ``DEPTHS``, decoded. ``free`` gets the native result at the end of its life."""
     mean = sum(DEPTHS) / 12
     native = CFoloDepthResult(WIDTH, HEIGHT, (ctypes.c_float * 12)(*DEPTHS), 12, 0.25, 8.0, mean, CFoloTiming(1.0, 2.0, 0.5, 3.5), _report(depth={"min": 0.25, "max": 8.0, "mean": mean}))
-    return _decode.decode_depth(_decode.DEPTH_RESULT.unpack_from(native))
+    return _decode.decode_depth(_decode.DEPTH_RESULT.unpack_from(native), own(native, free))
+
+
+def map_of(result: Any) -> Any:
+    return result.class_map if isinstance(result, folo.SemsegResult) else result.depth
+
+
+#: Whether maps stay in native memory. They do unless the garbage collector of this Python looks into their owner.
+IN_PLACE = not gc.is_tracked(own(None, lambda result: None))
+MAKERS: Tuple[Tuple[Callable[..., Any], Any], ...] = ((segmented, CLASS_IDS), (measured, DEPTHS))
 
 
 def read_gray_png(path: str) -> Tuple[int, int, int, List[int]]:
@@ -103,6 +113,140 @@ class TestNativeResults(unittest.TestCase):
         self.assertNotEqual(segmented().class_map, folo.ClassMap(3, 4, bytes(CLASS_IDS)))
 
 
+    @unittest.skipUnless(IN_PLACE, "this Python copies the maps")
+    def test_native_memory_lives_as_long_as_something_uses_it(self) -> None:
+        freed: List[Any] = []
+        for make, values in MAKERS:
+            freed.clear()
+            native = map_of(make(freed.append))
+            sent, copied, fields = pickle.loads(pickle.dumps(native)), copy.deepcopy(native), dataclasses.asdict(native)
+            self.assertEqual([type(one) for one in (sent._data, copied._data, fields["_data"])], [bytes] * 3)
+            twin, _ = copy.copy(native), gc.collect()
+            self.assertEqual((freed, native == sent == copied == twin, len({native, sent, copied, twin})), ([], True, 1))
+            del native
+            self.assertEqual(freed, [])  # `twin` has the same memory.
+            pixels = twin.pixels  # These are a copy, and the map uses it as well.
+            self.assertEqual((len(freed), type(pixels.obj), sum(pixels.tolist(), []), twin), (1, bytes, list(values), sent))
+            with self.assertRaises(TypeError): pixels.obj[0] = 0
+            self.assertIn(twin, {sent})
+
+    @unittest.skipUnless(IN_PLACE, "this Python copies the maps")
+    def test_arrays_keep_native_memory(self) -> None:
+        if _helpers.optional_import("numpy") is None: self.skipTest("needs NumPy")
+        freed: List[Any] = []
+        for make, values in MAKERS:
+            freed.clear()
+            native = map_of(make(freed.append))
+            rows = native.numpy()[1:]
+            native.pixels  # The map lets go of the native memory, and the array does not.
+            del native
+            gc.collect()
+            self.assertEqual((freed, rows.ravel().tolist()), ([], list(values[4:])))
+            with self.assertRaises(ValueError): rows.flags.writeable = True
+            base = rows
+            while (below := getattr(base, "base", None)) is not None: base = below
+            self.assertIsInstance(base, NativeValues)  # And not a `memoryview`, whose `release()` would free the result.
+            with self.assertRaises(TypeError): memoryview(base)
+            self.assertEqual([name for name in dir(base) if not name.startswith("_")], ["of"])  # Nothing that gives the memory away.
+            del base
+            self.assertTrue(memoryview(rows).readonly)
+            del rows
+            self.assertEqual(len(freed), 1)
+
+    def test_maps_can_be_saved_while_another_thread_reads_pixels(self) -> None:
+        for make, _ in MAKERS:
+            found, reads = map_of(make()), []
+
+            class Racing(type(found)):  # type: ignore[misc]
+                """Its storage becomes `bytes` right after it is read, as if another thread had asked for ``pixels``."""
+
+                def __getattribute__(self, name: str) -> Any:
+                    value = object.__getattribute__(self, name)
+                    if name == "_data":
+                        reads.append(type(value))
+                        vars(self)["_data"] = bytes(value)
+                    return value
+
+            object.__setattr__(found, "__class__", Racing)
+            self.assertEqual(bytes(found._buffer()), bytes(vars(found)["_data"]))
+            self.assertEqual(reads, [NativeValues] if IN_PLACE else [bytes])
+
+    def test_native_results_have_one_owner(self) -> None:
+        freed: List[Any] = []
+        owner = NativeResult(ctypes.pointer(ctypes.c_int(1)), freed.append)
+        for action in (copy.copy, copy.deepcopy, pickle.dumps):
+            with self.assertRaisesRegex(TypeError, "cannot be copied or pickled"): action(owner)
+        owner.__del__()
+        del owner
+        self.assertEqual(len(freed), 1)
+        NativeResult(ctypes.POINTER(ctypes.c_int)(), freed.append)  # A call that failed: there is nothing to free.
+        self.assertEqual(len(freed), 1)
+
+    @unittest.skipUnless(IN_PLACE, "this Python copies the maps")
+    def test_reference_cycles_do_not_free_memory_too_early(self) -> None:
+        # The garbage collector calls every `__del__` of such a group before it takes the group apart.
+        seen: List[Any] = []
+        kept: List[Any] = []
+        freed: List[Any] = []
+
+        class Worker:
+            def __init__(self, found: Any, end: Callable[[Any], None]) -> None: self.found, self.end, self.me = found, end, self
+            def __del__(self) -> None: self.end(self.found)
+
+        def reads(found: Any) -> Any:
+            try: yield
+            finally: seen.append(bytes(found._data))
+
+        def free(native: Any) -> None:
+            freed.append(native)
+            ctypes.memset(native.class_map if hasattr(native, "class_map") else native.depth, 0, 12)
+
+        for make, values in MAKERS:
+            want = bytes(map_of(make())._data)
+            read: Callable[[Any], None] = lambda found: seen.append(bytes(found._data))
+            for case in ("result first", "worker first", "generator", "rescued", "rescued twice"):
+                with self.subTest(make=make.__name__, case=case):
+                    for log in (seen, kept, freed): log.clear()
+                    if case == "result first": Worker(map_of(make(free)), read)
+                    elif case == "worker first":
+                        worker = Worker(None, read)
+                        worker.found = map_of(make(free))
+                        del worker
+                    elif case == "generator":
+                        worker = Worker(None, lambda found: None)
+                        worker.found = reads(map_of(make(free)))
+                        next(worker.found)
+                        del worker
+                    else:
+                        Worker(map_of(make(free)), kept.append)
+                        gc.collect()
+                        self.assertEqual((freed, bytes(kept[0]._data)), ([], want))
+                        if case == "rescued twice": Worker(kept.pop(), read)
+                        else: read(kept.pop())
+                    gc.collect()
+                    self.assertEqual((seen, len(freed)), ([want], 1))
+
+    def test_maps_are_copied_if_the_collector_sees_their_owner(self) -> None:
+        if sys.implementation.name == "cpython" and sys.version_info < (3, 15): self.assertTrue(IN_PLACE)
+        for make, values in MAKERS:
+            freed: List[Any] = []
+            with mock.patch.object(gc, "is_tracked", lambda owner: True): found = map_of(make(freed.append))
+            self.assertEqual((type(found._data), len(freed), sum(found.pixels.tolist(), [])), (bytes, 1, list(values)))
+
+    def test_native_values_equal_their_bytes(self) -> None:
+        size = (1 << 16) + 3  # More than one piece.
+        plain = bytes(range(256)) * 256 + b"abc"
+        def native(data: bytes) -> NativeValues:
+            memory = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+            return NativeValues(own(memory, lambda result: None), ctypes.addressof(memory), len(data))
+        values = native(plain)
+        self.assertEqual((len(values), bytes(values), hash(values)), (size, plain, hash(plain)))
+        self.assertTrue(values == plain and plain == values and values == native(plain) and values == values)
+        for other in (plain[:-1] + b"x", b"x" + plain[1:], plain[:-1], b""):
+            self.assertFalse(values == other or other == values or values == native(other))
+        self.assertNotEqual(values, 5)
+
+
 class TestMaps(unittest.TestCase):
     def test_pixels_are_a_view_that_cannot_be_changed(self) -> None:
         for pixels, last in ((segmented().class_map.pixels, 1), (measured().depth.pixels, 0.25)):
@@ -115,6 +259,19 @@ class TestMaps(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "are not the values of"): folo.ClassMap(*size, data)
         with self.assertRaisesRegex(ValueError, "12 bytes are not the values of 4x3 pixels"): folo.DepthMap(4, 3, bytes(12), min=0.0, max=0.0, mean=0.0)
         with self.assertRaises(TypeError): folo.ClassMap(4.0, 3, bytes(12))  # type: ignore[arg-type]
+
+    def test_maps_copy_what_they_are_given(self) -> None:
+        classes, depth = segmented().class_map, measured().depth
+        numbers = {"min": 0.25, "max": 8.0, "mean": depth.mean}
+        with classes.pixels.cast("B") as flat, depth.pixels.cast("B") as raw:
+            again, far = folo.ClassMap(4, 3, flat), folo.DepthMap(4, 3, raw, **numbers)
+            rows = folo.ClassMap(2, 3, flat[::2])  # Every second value.
+        self.assertEqual((again, far, rows.pixels.tolist()), (classes, depth, [[2, 2], [2, 0], [2, 0]]))
+        self.assertEqual((folo.ClassMap(4, 3, classes.pixels), folo.DepthMap(4, 3, depth.pixels, **numbers)), (classes, depth))
+        changing = bytearray(CLASS_IDS)
+        again = folo.ClassMap(4, 3, memoryview(changing))
+        changing[0] = 1
+        self.assertEqual((again, again.pixels.readonly), (classes, True))
 
     def test_a_map_cannot_be_changed(self) -> None:
         for one, fields in ((segmented().class_map, ("width", "height", "_data")), (measured().depth, ("width", "height", "min", "max", "mean"))):
@@ -131,7 +288,9 @@ class TestMaps(unittest.TestCase):
         for found, want, kind in ((classes, CLASS_IDS, np.uint8), (depths, DEPTHS, np.float32)):
             values = found.numpy()
             self.assertEqual((values.dtype, values.shape, values.flags.writeable, values.ravel().tolist()), (kind, (3, 4), False, list(want)))
-            self.assertTrue(np.shares_memory(values, found.numpy()) and np.shares_memory(values, np.asarray(found.pixels)), "copied")
+            self.assertTrue(np.shares_memory(values, found.numpy()), "copied")
+            self.assertTrue(np.array_equal(values, np.asarray(found.pixels)))
+            self.assertTrue(np.shares_memory(found.numpy(), np.asarray(found.pixels)), "copied more than once")
         self.assertEqual(int((classes.numpy() == 0).sum()), segmented().shares[1].pixels)
         self.assertEqual(float(depths.numpy()[1:, :2].min()), 0.75)
 
@@ -156,7 +315,7 @@ class TestMaps(unittest.TestCase):
         self.assertEqual(saved(65.535, 65.5354), [65535, 65535])
         with self.assertRaisesRegex(ValueError, "65.5355 does not fit"): saved(1.0, 65.5355)
         with self.assertRaisesRegex(ValueError, "8 does not fit into 16 bits with scale=8192: use a smaller one"): depth.save(tmp / "d.png", scale=8192)
-        for scale in (0, -1.0, float("nan"), float("inf"), "1000", True, 1e-50, 1e50):
+        for scale in (0, -1.0, float("nan"), float("inf"), "1000", True, 1e-50, 1e50, 10**400):
             with self.subTest(scale), self.assertRaisesRegex(ValueError, "scale must be a number above 0"): depth.save(tmp / "d.png", scale=scale)  # type: ignore[arg-type]
         for one in (segmented().class_map, depth):
             with self.assertRaisesRegex(ValueError, r"must end in \.png"): one.save(tmp / "d.jpg")
@@ -357,6 +516,38 @@ class TestRealModels(unittest.TestCase):
             (self.tmp / f"{task}.folo").write_bytes(raw)
             with self.subTest(task), folo.Folo(self.tmp / f"{task}.folo", device="cpu", imgsz=64) as model:
                 with self.assertRaisesRegex(FoloInternalError, "not finite"): model(self.frame)
+
+    @unittest.skipUnless(IN_PLACE, "this Python copies the maps")
+    def test_maps_stay_valid_without_their_model(self) -> None:
+        other_frame = (bytes(reversed(self.rgb)), self.WIDTH, self.HEIGHT)
+        for task, kind, field in (("semseg", folo.SemanticSegmenter, "class_map"), ("depth", folo.DepthEstimator, "depth")):
+            freed: List[bool] = []
+            find = kind._function
+
+            def function(model: Any, lib: Any, name: str) -> Any:
+                native = find(model, lib, name)
+                return (lambda result: (freed.append(bool(result)), native(result))) if name == "result_free" else native
+
+            with self.subTest(task), mock.patch.object(kind, "_function", function):
+                model: Any = kind(self.models[task], device="cpu", imgsz=64)
+                held = getattr(model.predict(self.frame), field)  # Only the map is kept, not its result.
+                copied = pickle.loads(pickle.dumps(held))
+                want = copied.pixels.tolist()
+                rows = held.numpy()[2:4] if _helpers.optional_import("numpy") is not None else None
+                for _ in range(3): self.assertNotEqual(getattr(model.predict(other_frame), field), held)
+                self.assertEqual((freed, held), ([True] * 3, copied))
+                with self.assertRaises(FoloIoError): model.predict(self.tmp / "missing.png")
+                model.close()
+                gc.collect()
+                self.assertEqual((freed, held, copy.deepcopy(held)), ([True] * 3, copied, copied))
+                pixels = held.pixels
+                del held
+                if rows is not None: self.assertEqual((freed, rows.tolist()), ([True] * 3, want[2:4]))  # Two rows keep the whole map.
+                left = [rows]
+                rows = None
+                thread = threading.Thread(target=left.clear)
+                thread.start(); thread.join()
+                self.assertEqual((freed, pixels.tolist()), ([True] * 4, want))
 
     def test_folo_runs_both(self) -> None:
         for task, kind, field in (("semseg", folo.SemanticSegmenter, "class_map"), ("depth", folo.DepthEstimator, "depth")):

@@ -279,8 +279,8 @@ for box in folo.Folo("folo-n")("photo.jpg").boxes:
 
 | | |
 |---|---|
-| `class_map.pixels[y, x]`, `depth.pixels[y, x]` | One value: a class id, or a distance in the unit of the training data, which is metres for metric data. `pixels` is a `memoryview` and needs no other package. |
-| `class_map.numpy()`, `depth.numpy()` | All values as a `(height, width)` array of `uint8` or `float32`. Read-only and not a copy: take `.copy()` to change it. |
+| `class_map.pixels[y, x]`, `depth.pixels[y, x]` | One value: a class id, or a distance in the unit of the training data, which is metres for metric data. `pixels` is a read-only `memoryview` and needs no other package. The first use copies the map once. |
+| `class_map.numpy()`, `depth.numpy()` | All values as a `(height, width)` array of `uint8` or `float32`. Read-only and not a copy: take `.copy()` to change it. Arrays stay valid when the model is closed. A part of one keeps the whole map in memory. |
 | `class_map.save(path)` | A gray PNG with the class ids, as in [datasets for semantic segmentation](DATA.md#semantic-segmentation-masks). It looks almost black. Needs Pillow. |
 | `depth.save(path, scale=1000)` | A gray PNG with 16 bits and `scale` steps per metre, as in [datasets for depth](DATA.md#depth-maps). 1000 gives millimetres and reaches 65.5 metres. Needs Pillow. |
 | `depth.min`, `.max`, `.mean` | The nearest and the farthest pixel, and the mean of all. |
@@ -848,8 +848,9 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
 ## Resource management, types, and errors
 
 - **Deterministic cleanup**: use `with folo.Detector(...) as det:` and `with folo.Tracker(...) as trk:`, or call
-  `.close()` explicitly (idempotent). Finalizers (`__del__`) also release native handles on GC, and every per-call
-  native prediction/JSON buffer is freed immediately in `finally:` blocks.
+  `.close()` explicitly (idempotent). Finalizers (`__del__`) also release native handles on GC. Every per-call
+  native prediction/JSON buffer is freed before the call returns, except a class or depth map: that is freed when
+  nothing uses it any more, also after `.close()`.
 - **Typed results** (`folo/py.typed`): `DetectionBox` (`.xyxy`, `.xywh`, `.tlwh`, `.area`, `.conf`/`.score`,
   `.class_id`, `.class_name`, `.track_id`, `.age`, `.hits`), `Timing`, `EffectiveInference`, `PredictionResult`,
   `SegmentResult`, `InstanceMask`, `PoseResult`, `ClassifyResult`, `ClassScore`, `ObbResult`, `OrientedBox`, `SemsegResult`,
