@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Mapping, 
 from ._cli import EventHook, Record, build_flags, find_cli, run_cli
 from ._ffi import PathLike, _is_strict_int, _require_bool
 from ._sources import Item, SaveNames, Sources, expand_sources, fresh_dir, input_keys, own_frame
-from ._training import public_settings, training_keys
+from ._training import public_settings, read_overrides, training_keys
 from ._video import is_live, is_video, predict_flags, score_floor, track_flags, video_command, video_results, video_target
 from ._weights import class_names, exported_format, is_architecture, read_metadata, resolve_weights
 from .benchmark import BenchmarkReport, run_benchmark
@@ -445,10 +445,12 @@ class Folo:
             "lora_save_adapter": lora_save_adapter,
         }
         trackers = {"csv": csv, "tensorboard": tensorboard, "jsonl": jsonl, "webhook": webhook}
+        overrides = read_overrides(overrides)
         keys = training_keys(lora, trackers, overrides, resumed=resume is not None)
+        if device is None and resume is None:  # A resumed run goes on where it was.
+            device = self.device
         shown = public_settings({
-            "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe, "device": device or self.device,
-            **lora, **trackers, **options, **(overrides or {}),
+            "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe, "device": device, **lora, **trackers, **options, **overrides,
         })
         run = TrainRun(model=self._training_name(resume), name=name, settings=shown, resumed=resume is not None)
         followers = _Followers(callbacks, run)
@@ -458,8 +460,7 @@ class Folo:
             start = {"model": self._architecture} if self._weights is None else {"weights": self._weights}
         flags = {
             **start, "resume": resume, "data": data, "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe,
-            "device": device if device is not None or resume is not None else self.device,
-            "project": project, "name": name, "set": keys or None,
+            "device": device, "project": project, "name": name, "set": keys or None,
         }
         args = ["train", *_merge_flags("train", flags, options, cli)]
         self._unload()  # Training wants the GPU memory, and the weights change afterwards anyway.
@@ -494,14 +495,14 @@ class Folo:
         return result
 
     def _training_name(self, resume: Optional[PathLike]) -> str:
-        """The architecture that a run trains, for its callbacks. A file that cannot be read is for the program to refuse."""
+        """The architecture that a run trains, for its callbacks, or nothing if its file does not say. The name of the file can be private."""
         path = self._weights if resume is None else Path(os.fsdecode(resume))
         if path is None:
             return self._architecture or ""
         try:
-            return read_metadata(path).get("folo.arch") or path.stem
-        except FoloError:
-            return path.stem
+            return read_metadata(path).get("folo.arch", "")
+        except FoloError:  # For the program to refuse.
+            return ""
 
     def profile(self, source: Optional[Any] = None, *, budget_ms: Optional[float] = None, **options: Any) -> ProfileReport:
         """Times the inference presets on this machine and recommends one. See :meth:`folo.Detector.profile`."""

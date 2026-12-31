@@ -9,7 +9,7 @@ from unittest import mock
 
 import _helpers
 import folo
-from folo._training import public_settings
+from folo._training import _CHOICES, public_settings
 from folo.callbacks import (
     ClearmlCallback, CsvCallback, MlflowCallback, TrainCallback, TrainEpoch, TrainRun, WandbCallback, _Followers,
 )
@@ -130,6 +130,8 @@ class TestOrder(unittest.TestCase):
 
         diary = Diary()
         with self.assertRaises(KeyboardInterrupt): feed([Interrupted(), diary], started()).finish(outcome())
+        # A program may catch the error of the first one and go on, but not the interrupt.
+        with self.assertRaises(KeyboardInterrupt): feed([Diary(fails="end"), Interrupted()], started()).finish(outcome())
         with self.assertWarnsRegex(RuntimeWarning, "KeyboardInterrupt"): feed([Interrupted(), diary], started()).fail(OSError())
         self.assertEqual([entry for entry in diary.log if entry[0] == "end"], [("end", "completed"), ("end", "failed")])
 
@@ -163,7 +165,7 @@ class TestTraining(unittest.TestCase):
 
         self_model = self.model
         result = self.model.train(
-            "secret.yaml", epochs=1, name="exp", lora_rank=8, lora_target=["neck", "http://10.0.0.1/key"], csv=True, webhook="http://10.0.0.1/key", optimizer="muon", patience=5,
+            "secret.yaml", epochs=1, name="exp", lora_rank=8, lora_target=["neck", "http://10.0.0.1/key"], csv=True, webhook="http://10.0.0.1/key", optimizer="musgd", patience=5,
             token="t0ken", overrides={"momentum": 0.9, "distill": {"teacher": "a/b.folo"}, "note": "private"}, callbacks=iter([diary, Last()]),
             on_event=events.append, verbose=False,
         )
@@ -173,8 +175,8 @@ class TestTraining(unittest.TestCase):
         self.assertIs(run.result, result)
         self.assertEqual((weights, result.lora_adapter), (self.tmp / "best.folo", None))  # It has switched to the new weights already.
         # No path, address, password or name of a dataset.
-        self.assertEqual((run.model, run.name, run.resumed, run.settings), ("mine", "exp", False, {
-            "epochs": 1, "device": "cpu", "lora_rank": 8, "lora_target": "custom", "csv": True, "optimizer": "muon", "patience": 5,
+        self.assertEqual((run.model, run.name, run.resumed, run.settings), ("", "exp", False, {
+            "epochs": 1, "device": "cpu", "lora_rank": 8, "lora_target": "custom", "csv": True, "optimizer": "musgd", "patience": 5,
             "momentum": 0.9,
         }))
 
@@ -184,6 +186,27 @@ class TestTraining(unittest.TestCase):
             ({"custom_patterns": ["a/b"]}, {"lora_target": "custom"}), (None, {}),
         ):
             self.assertEqual(public_settings({"lora_target": target, "head": {"a": "b"}, "webhook": "http://10.0.0.1"}), want)
+
+    def test_only_known_choices_are_shown(self) -> None:
+        for device in ("auto", "cpu", "gpu", "gpu:all", "gpu:0,1"): self.assertEqual(public_settings({"device": device}), {"device": device})
+        address = "http://10.0.0.1/key"
+        self.assertEqual(public_settings({**dict.fromkeys(_CHOICES, address), "device": address, f"project={address}": 5}), {"lora_target": "custom"})
+        self.assertEqual(public_settings({"device": "gpu:0\nkey", "optimizer": "sgd ", "batch": "auto", "epochs": 3}), {"batch": "auto", "epochs": 3})
+
+    def test_the_known_choices_are_those_of_the_program(self) -> None:
+        if (cli := _helpers.find_folo_cli()) is None: self.skipTest("no built folo program")
+        args = {arg["name"]: arg["possible_values"] for arg in folo._cli.run_cli(["train"], cli=str(cli), prefix=("describe",))[-1]["args"]}
+        for name in ("recipe", "optimizer", "head", "lr_schedule", "cache"):
+            self.assertEqual(sorted(_CHOICES[name]), sorted(text for value in args[name] for text in (value["value"], *value["aliases"])), name)
+
+    def test_a_resumed_run_shows_no_device_that_it_does_not_use(self) -> None:
+        diaries = [Diary(), Diary(), Diary()]
+        runs: List[TrainRun] = []
+        for diary in diaries: diary.on_train_end = runs.append  # type: ignore[method-assign]
+        self.model.train(resume="last.folo", callbacks=[diaries[0]], verbose=False)
+        self.model.train(resume="last.folo", device="gpu:1", callbacks=[diaries[1]], verbose=False)
+        self.model.train("data.yaml", callbacks=[diaries[2]], verbose=False)
+        self.assertEqual([run.settings for run in runs], [{}, {"device": "gpu:1"}, {"device": "cpu"}])
 
     def test_a_failed_run_ends_them_and_raises_its_error(self) -> None:
         diary = Diary(fails="end")
@@ -307,6 +330,15 @@ class TestLoggers(unittest.TestCase):
         feed([ClearmlCallback(name="mine", auto_connect_frameworks=False)], started()).fail(OSError())
         kind.init.assert_called_with(project_name="folo", task_name="mine", auto_connect_frameworks=False)
         task.mark_failed.assert_called_once_with(force=True)
+
+    def test_other_names_of_our_options_are_refused(self) -> None:
+        self.mlflow()
+        self.package("clearml", Task=mock.Mock())
+        for make, options, why in (
+            (MlflowCallback, {"run_name": "mine"}, "give name= instead of run_name="), (ClearmlCallback, {"task_name": "mine"}, "give name= instead of task_name="),
+            (ClearmlCallback, {"project_name": "mine"}, "give project= instead of project_name="),
+        ):
+            with self.subTest(why), self.assertRaisesRegex(folo.FoloInvalidConfigError, why): make(**options)
 
     def test_a_logger_that_breaks_does_not_end_the_training(self) -> None:
         run = mock.Mock()

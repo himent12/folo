@@ -102,7 +102,7 @@ class TrainRun:
 
     def __init__(self, *, model: str = "", name: Optional[str] = None, settings: Optional[Mapping[str, Any]] = None, resumed: bool = False) -> None:
         """:meth:`folo.Folo.train` makes one per run."""
-        #: The architecture, such as ``folo-n``, or the name of the weights file.
+        #: The architecture, such as ``folo-n``. Empty if the weights file does not say.
         self.model = model
         #: The ``name`` that was given to the run.
         self.name = name
@@ -199,10 +199,10 @@ class _Followers:
             self._started.append(callback)
 
     def finish(self, result: TrainResult) -> None:
-        """Ends every callback. The first exception of one is raised after all of them were called."""
+        """Ends every callback, and then raises the first exception of one. Ctrl+C goes before errors, which a caller may catch."""
         self.run.status, self.run.result = result.status, result
         if errors := self._end():
-            raise errors[0]
+            raise next((error for error in errors if not isinstance(error, Exception)), errors[0])
 
     def fail(self, error: BaseException) -> None:
         """Ends every callback after an error, which the caller raises. So an exception of a callback is only a warning."""
@@ -315,6 +315,13 @@ def _package(name: str, needs: str, user: _Logger) -> Any:
     raise FoloMissingToolError(f"{type(user).__name__} needs {name}: pip install {name}", code="missing_tool") from cause
 
 
+def _refuse(options: Mapping[str, Any], **ours: str) -> None:
+    """Options of a package that have another name here. They would be replaced without a word."""
+    for name, our in ours.items():
+        if name in options:
+            raise _invalid_config(f"give {our}= instead of {name}=")
+
+
 def _finite(epoch: TrainEpoch) -> Dict[str, float]:
     """The numbers that a service can draw."""
     return {name: value for name, value in epoch.scalars().items() if math.isfinite(value)}
@@ -378,6 +385,7 @@ class MlflowCallback(_Logger):
         params: Optional[Mapping[str, Any]] = None, upload_weights: bool = False, **start: Any,
     ) -> None:
         """``name`` is by default that of the training run. ``params`` adds to the settings. ``start`` goes to ``mlflow.start_run``."""
+        _refuse(start, run_name="name")
         self._mlflow = _package("mlflow", "start_run", self)
         self._experiment, self._name, self._uri, self._start = experiment, name, tracking_uri, start
         self._params, self._upload = dict(params or {}), upload_weights
@@ -419,6 +427,7 @@ class ClearmlCallback(_Logger):
         upload_weights: bool = False, **init: Any,
     ) -> None:
         """``name`` is by default that of the training run. ``config`` adds to the settings. ``init`` goes to ``Task.init``."""
+        _refuse(init, project_name="project", task_name="name")
         self._task_type = _package("clearml", "Task", self).Task
         self._init = {**init, "project_name": project, "task_name": name}
         self._config, self._upload = dict(config or {}), upload_weights

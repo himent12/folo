@@ -141,6 +141,11 @@ class TestCliBridge(unittest.TestCase):
             ({"csv": True, "overrides": {"trackers": {"csv": False, "jsonl": True}}}, "^`trackers.csv` is set twice"),
             ({"webhook": "http://127.0.0.1:9", "lora_rank": 8, "overrides": {" trackers": {"webhook": ""}, "lora_rank ": 0}}, "^`lora_rank`, `trackers.webhook` is set twice"),
             ({"lora_rank": 8, "lora_target": ["neck"], "overrides": {"lora_target": {"custom_patterns": ["a"]}}}, "^`lora_target` is set twice"),
+            ({"csv": True, "overrides": {"trackers": '{"csv": false}'}}, "^`trackers.csv` is set twice"),
+            ({"csv": True, "overrides": {"trackers": None}}, "^`trackers.csv` is set twice"),
+            ({"overrides": {"optimizer": "a/b", " optimizer ": "auto"}}, "^`optimizer` is set twice in overrides"),
+            ({"overrides": {"trackers.csv": True, "trackers": {"csv": False}}}, "^`trackers.csv` is set twice in overrides"),
+            ({"overrides": {"trackers.webhook=http://a/?b": "c"}}, "cannot contain `=`"),
         ):
             with self.subTest(why), self.assertRaisesRegex(folo.FoloInvalidConfigError, why): train(**options)
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "a resumed run keeps its settings: leave `lora_rank`, `csv` out"):
