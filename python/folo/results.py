@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
@@ -300,8 +301,8 @@ class Keypoints:
     def numpy(self) -> Any:
         """:attr:`data` as an ``(N, K, 3)`` or ``(N, K, 2)`` ``float32`` array. Needs NumPy.
 
-        What a model returns has its ``K`` also without any object, so the arrays of several images can be joined. An object
-        without keypoints is all NaN.
+        What a model returns has its ``K`` also without any object, so the arrays of several images can be joined. A track whose
+        detection is not known has the probability 0 for each point, or is all NaN when the model gives no probabilities.
         """
         rows, columns = self.data, 2 if self.conf is None else 3
         count = self.__dict__.get("_per_object", max(map(len, rows), default=0))
@@ -310,16 +311,17 @@ class Keypoints:
 
 
 def _detections_of(tracks: TrackResult, found: Sequence[DetectionBox]) -> List[Optional[int]]:
-    """The index in ``found`` of the detection that each track was matched to in this frame, or ``None`` when that is not sure."""
-    matched: Optional[Sequence[DetectionBox]] = tracks.__dict__.get("_matched")
-    if matched is not None:
-        at = {box: index for index, box in enumerate(found)}
-        return [at.get(box) for box in matched]
-    # A tracker that only got the boxes. A track repeats the class and the exact score of its detection, but moves its box.
+    """The index in ``found`` of the detection that each track was matched to in this frame, or ``None`` when that is not sure.
+
+    The library does not say which one it is. A track repeats the class and the exact score of its detection, but its box is
+    smoothed and can be closer to that of another one. So detections with the same class and score cannot be told apart.
+    """
+    def key(box: DetectionBox) -> Tuple[int, float]: return box.class_id, ctypes.c_float(box.conf).value  # As the library has it.
+
     alike: Dict[Tuple[int, float], List[int]] = {}
     for index, box in enumerate(found):
-        alike.setdefault((box.class_id, box.conf), []).append(index)
-    rows = [alike.get((track.class_id, track.conf), ()) for track in tracks.tracks]
+        alike.setdefault(key(box), []).append(index)
+    rows = [alike.get(key(track), ()) for track in tracks.tracks]
     return [row[0] if len(row) == 1 else None for row in rows]
 
 

@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Type, Union
 
 from ._cli import EventHook, Record, build_flags, find_cli, run_cli
-from ._decode import with_more
 from ._ffi import PathLike, _is_strict_int, _require_bool
 from ._sources import Item, SaveNames, Sources, expand_sources, fresh_dir, input_keys, own_frame
 from ._training import public_settings, read_overrides, training_keys
@@ -26,7 +25,7 @@ from .export_formats import ExportPlan, export_model, get_format
 from .results import Results
 from .tasks import PoseEstimator, Segmenter, inspect_task
 from .tracker import Tracker, tracker_kind
-from .types import DetectorInfo, ExportResult, PoseResult, PredictionResult, ProfileReport, SegmentResult, TrainResult, ValMetrics
+from .types import DetectorInfo, ExportResult, PredictionResult, ProfileReport, TrainResult, ValMetrics
 
 if TYPE_CHECKING:
     from .runtimes import ExportedDetector
@@ -342,11 +341,7 @@ class Folo:
                 for item, prediction in zip(items, predictions):
                     tracks = None
                     if tracker is not None:
-                        boxes: Any = prediction
-                        if over is not None:
-                            boxes = [box for box in prediction.boxes if box.conf >= over]
-                            if isinstance(prediction, (SegmentResult, PoseResult)):  # So that it says which box a track has.
-                                boxes = with_more(prediction, type(prediction), boxes=tuple(boxes))
+                        boxes = prediction if over is None else [box for box in prediction.boxes if box.conf >= over]
                         frame = item.source if tracker.uses_frames else None
                         tracks = tracker.update(boxes, class_names=detector.classes, frame=frame, bgr=bgr and item.path is None)
                     result = Results(

@@ -226,7 +226,9 @@ while (frame := camera.read()) is not None:      # your own loop: one frame per 
 `track` takes what `predict` takes and gives every box an `id`. `persist=True` continues the tracks of the previous call,
 and `reset_tracker()` ends them. Leave `conf` out unless you want weak boxes gone: a tracker uses them to keep a track
 through an occlusion. With `conf`, only boxes that score over it are tracked. A tracked frame without boxes has an empty
-`id` list, not `None`. Masks and keypoints belong to the tracked boxes, one for each.
+`id` list, not `None`. Masks and keypoints belong to the tracked boxes, one for each. When detections of one class have
+exactly the same score, it is not known which of them a track has. For that frame, such a track gets an empty mask, or
+keypoints with probability 0. From a model without probabilities it gets no keypoints.
 
 `tracker=` is the name of a [tracker](#multi-object-tracking), or a dict with its options and, unless it is ByteTrack, its
 `kind`:

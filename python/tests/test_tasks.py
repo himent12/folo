@@ -185,11 +185,12 @@ class TestResults(unittest.TestCase):
             found = folo.Results(poses(), NAMES).keypoints
             self.assertEqual(np.concatenate([k.numpy() for k in (empty[0], found, none[0]) if k is not None]).shape, (3, 2, 3))
 
-    def test_tracks_that_only_got_boxes(self) -> None:
+    def test_a_track_has_the_only_detection_with_its_class_and_score(self) -> None:
         def box(x: float, conf: float = 0.5, class_id: int = 0) -> folo.DetectionBox: return folo.DetectionBox(x, 0.0, x + 10, 10.0, conf, class_id)
         def rows(*tracks: folo.DetectionBox) -> List[Optional[int]]: return _detections_of(folo.TrackResult(1, len(tracks), 0, tracks), found)
-        found = [box(0.0), box(4.0), box(30.0, class_id=1), box(30.0, 0.25)]
-        self.assertEqual(rows(box(31.0, class_id=1), box(0.0, 0.25)), [2, 3])
+        found = [box(0.0), box(4.0), box(30.0, class_id=1), box(30.0, 0.25), box(0.0, 0.6)]
+        # The library has 32 bits for a score.
+        self.assertEqual(rows(box(31.0, class_id=1), box(0.0, 0.25), box(9.0, 0.6000000238418579)), [2, 3, 4])
         # Two detections have this class and score, and no detection has the other: better no mask than one of another object.
         self.assertEqual(rows(box(0.0), box(0.0, 0.75)), [None, None])
 
@@ -436,10 +437,17 @@ class TestRealTaskModels(unittest.TestCase):
                         self.assertGreater(len(frames[1].boxes), 3)
                         self.assertEqual(frames[1].boxes.id, frames[0].boxes.id)
                         # The picture stands still, so every track is still where its detection is.
+                        sure = 0
                         for i, box in enumerate(frames[1].boxes):
-                            same = [j for j, d in enumerate(result.prediction.boxes) if d.conf == box.conf and all(abs(a - b) < 0.5 for a, b in zip(d.xyxy, box.xyxy))]
+                            alike = [j for j, d in enumerate(result.prediction.boxes) if (d.class_id, d.conf) == (box.class_id, box.conf)]
                             mine = part(frames[1]).data[i]
-                            self.assertIn(mine, [part(result).data[j] for j in same])
+                            if len(alike) == 1:
+                                sure += 1
+                                self.assertEqual(mine, part(result).data[alike[0]])
+                                for a, b in zip(result.prediction.boxes[alike[0]].xyxy, box.xyxy): self.assertAlmostEqual(a, b, delta=0.5)
+                            else:  # This model has seen so little that some of its scores are equal.
+                                self.assertFalse(mine.area if name == "segment" else any(map(any, mine)))
+                        self.assertGreater(sure, 3)
                 if _helpers.optional_import("PIL.Image") is not None:
                     self.assertNotEqual(result.plot(boxes=False).tobytes(), self.rgb)
 

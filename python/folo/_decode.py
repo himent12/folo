@@ -101,7 +101,7 @@ def decode_prediction(prediction: Tuple[Any, ...], classes: Tuple[str, ...]) -> 
     )
 
 
-def with_more(prediction: PredictionResult, kind: Type[_P], **fields: Any) -> _P:
+def _with_more(prediction: PredictionResult, kind: Type[_P], **fields: Any) -> _P:
     """A new prediction of ``kind`` with other or more ``fields``."""
     result = _new(kind)
     result.__dict__.update(prediction.__dict__, **fields)
@@ -119,7 +119,7 @@ def decode_segments(result: Tuple[Any, ...], classes: Tuple[str, ...], polygons:
     for x, y, w, h, stride, area, data in MASK.iter_unpack(ctypes.string_at(table, count * MASK.size) if count else b""):
         first = data - start if data else 0
         masks.append(InstanceMask(x, y, w, h, area, pixels[first : first + stride * h]))
-    found = with_more(decode_prediction((width, height, detections, count, *timing, text), classes), SegmentResult, masks=tuple(masks))
+    found = _with_more(decode_prediction((width, height, detections, count, *timing, text), classes), SegmentResult, masks=tuple(masks))
     if not polygons:
         found.__dict__["_polygons"] = None
     return found
@@ -133,7 +133,7 @@ def decode_poses(result: Tuple[Any, ...], classes: Tuple[str, ...], kpt_shape: T
     points = [values[i : i + 3] for i in range(0, total, stride)] if total else []
     keypoints = tuple(tuple(points[i * per_object : (i + 1) * per_object]) for i in range(count))
     found = decode_prediction((width, height, detections, count, *timing, text), classes)
-    return with_more(found, PoseResult, keypoints=keypoints, kpt_shape=kpt_shape)
+    return _with_more(found, PoseResult, keypoints=keypoints, kpt_shape=kpt_shape)
 
 
 def _track_counts(raw: bytes, active: int) -> Tuple[int, int]:
