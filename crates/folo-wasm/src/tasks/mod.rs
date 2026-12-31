@@ -1,7 +1,8 @@
 //! Instance segmentation ([`Segmenter`]), pose estimation ([`PoseEstimator`]), oriented boxes ([`ObbDetector`]), image
-//! classification ([`Classifier`]) and semantic segmentation ([`SemSegmenter`]) behind the JS classes `FoloSegmenter`,
-//! `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier` and `FoloSemSeg`, and [`inspect_model_task`], which tells
-//! what a `.folo` file holds. Free of `wasm-bindgen` types, so native tests run the same code.
+//! classification ([`Classifier`]), semantic segmentation ([`SemSegmenter`]) and monocular depth ([`DepthEstimator`])
+//! behind the JS classes `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier`, `FoloSemSeg` and
+//! `FoloDepth`, and [`inspect_model_task`], which tells what a `.folo` file holds. Free of `wasm-bindgen` types, so
+//! native tests run the same code.
 //!
 //! All load like a [`crate::detector::Detector`]: on WebGPU or the CPU, where `auto` checks WebGPU with one test pass
 //! and falls back to the CPU. A call fits the RGBA pixels straight into the network's input, runs the network, awaits
@@ -9,6 +10,7 @@
 //! model's own `predict` on the same image, for all but classification with `rect: false`.
 
 mod classify;
+mod depth;
 mod inspect;
 mod obb;
 mod paint;
@@ -26,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::detector::{Backend, CamelCase, ClassRef, PlainNms, Precision};
 
 pub use classify::{ClassScore, Classifier, ClassifyOptions, ClassifyResult};
+pub use depth::{DepthEstimator, DepthOptions, DepthPaintOptions, DepthPrediction, DepthResult};
 pub(crate) use inspect::{check_task, header_len};
 pub use inspect::{inspect_model_task, loader_of};
 pub use obb::{ObbDetector, ObbResult, OrientedBox};
@@ -120,12 +123,12 @@ impl<B> TaskResult<B> {
     }
 }
 
-/// A loaded task model. (JS: `FoloTaskInfo`, and with a field of their own `FoloSegmenterInfo`, `FoloPoseEstimatorInfo`
-/// and `FoloSemSegInfo`.)
+/// A loaded task model. (JS: `FoloTaskInfo`, and with a field of their own `FoloSegmenterInfo`,
+/// `FoloPoseEstimatorInfo`, `FoloSemSegInfo` and `FoloDepthInfo`.)
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskInfo {
-    /// `folo.task` of the file: `segment`, `pose`, `obb`, `classify` or `semseg`.
+    /// `folo.task` of the file: `segment`, `pose`, `obb`, `classify`, `semseg` or `depth`.
     pub task: String,
     /// The backend in use.
     pub backend: Backend,
@@ -149,7 +152,7 @@ pub struct TaskInfo {
     pub arch: String,
     /// Longest side of the network's input.
     pub imgsz: u32,
-    /// Class names by id.
+    /// Class names by id. Empty for depth.
     pub classes: Vec<String>,
     /// [`crate::detector::LoadOptions::model_id`].
     pub model_id: String,
@@ -163,4 +166,7 @@ pub struct TaskInfo {
     /// `#rrggbb`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub colors: Option<Vec<String>>,
+    /// Depth: the smallest and the largest depth that the model can predict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth_range: Option<[f32; 2]>,
 }

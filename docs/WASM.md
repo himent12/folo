@@ -2,8 +2,8 @@
 
 `crates/folo-wasm` runs FOLO detectors, instance segmentation (`FoloSegmenter`), semantic segmentation (`FoloSemSeg`),
 pose estimation (`FoloPoseEstimator`), oriented boxes (`FoloObbDetector`), image classification (`FoloClassifier`),
-multi-object tracking (`FoloTracker`: ByteTrack, BoT-SORT, OC-SORT), interactive flow-matching world models
-(`FoloWorld`), and unified FOLO-Omni Vision + World models (`FoloOmni`) entirely in the page: it loads a `.folo` file from bytes and runs
+monocular depth (`FoloDepth`), multi-object tracking (`FoloTracker`: ByteTrack, BoT-SORT, OC-SORT), interactive
+flow-matching world models (`FoloWorld`), and unified FOLO-Omni Vision + World models (`FoloOmni`) entirely in the page: it loads a `.folo` file from bytes and runs
 inference on **WebGPU** (folo-gpu's kernels through wgpu's browser backend) or, without WebGPU, on the **CPU**
 (folo-core's kernels compiled to wasm with SIMD128). Detection results have the shape of `POST /api/predict`
 (docs/API.md), so a page can switch between the server and the browser without changing how it reads them; world and
@@ -217,14 +217,15 @@ Tells which class loads a `.folo` file, from its `folo.task`:
 | `"obb"` | `FoloObbDetector` |
 | `"classify"` | `FoloClassifier` |
 | `"semseg"` | `FoloSemSeg` |
+| `"depth"` | `FoloDepth` |
 | `"world"` | `FoloWorld` |
 | `"omni"` | `FoloOmni` |
 
-Other names, such as `"depth"` or `"world-vae"`, come back as they are ([FORMAT.md](FORMAT.md)). No class
+Other names, such as `"world-vae"`, come back as they are ([FORMAT.md](FORMAT.md)). No class
 here loads such a file by itself. Only the file's header is copied into wasm memory and checked, so the size of the
 weights does not matter, and `bytes` may even end after the header. Throws an `Error` if `bytes` do not start with the header of a `.folo` file. The `load` of
-`FoloDetector`, `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier` and `FoloSemSeg` makes the same
-check and names the right class in its error.
+`FoloDetector`, `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier`, `FoloSemSeg` and `FoloDepth`
+makes the same check and names the right class in its error.
 
 ### `FoloSegmenter` (instance segmentation)
 
@@ -381,13 +382,55 @@ A legend can take its colours from `info().colors`. They are fixed: the first 16
 that a mask can hold differ. Mask values that are no class of the model, such as the 255 of unlabelled pixels, are not
 painted.
 
+### `FoloDepth` (monocular depth)
+
+```js
+const estimator = await FoloDepth.load(bytes, { backend: "auto" });
+const { depth } = await estimator.predict(imageData);
+console.log(`${depth.minDepth.toFixed(1)} to ${depth.maxDepth.toFixed(1)} m`);
+ctx.putImageData(new ImageData(estimator.colorize(depth), depth.width), 0, 0);
+estimator.free();
+```
+
+`FoloDepth.load` takes the options of `FoloSegmenter.load` and a `.folo` file with `folo.task` `"depth"`
+([VISION.md](VISION.md#monocular-depth)). `estimator.predict(image, width?, height?, options?)` takes the image like
+`detect` and estimates how far away every pixel is. Options (all optional):
+
+| option | default | meaning |
+|---|---|---|
+| `rect` | `true` | pad the image only to multiples of 32. `false` pads to a square, which takes longer and gives exactly the depths of `FoloDepthModel::predict` for images up to `mapSize` |
+| `mapSize` | `2048` | longest side of the depth map (`32..=8192`). Larger images get a coarser map, which has the depths at the centres of its cells |
+
+It resolves to `{ model_id, image, depth, timing, device, backend }`. `depth` has:
+
+- `width`, `height`: the size of the image, or less if that exceeds `mapSize`.
+- `data`: a `Float32Array` of depths, row by row: pixel `(x, y)` has the depth `data[y * width + x]`. The unit is that of
+  the model's training data, so metres for a model trained on metres. Every depth lies in `info().depthRange`, the range
+  that the model was trained for, even where the scene is nearer or farther.
+- `minDepth`, `maxDepth`, `meanDepth`: the smallest, largest and mean depth in `data`.
+
+Two methods paint a depth map. Both return RGBA bytes for `new ImageData(bytes, width)` and also work in a worker or in
+Node. They take any `{ width, height, data }` with a `Float32Array`, for example a measured map:
+
+- `estimator.colorize(depth, options?)` gives a picture with the size of the map.
+- `estimator.overlayRgba(depth, image, width?, height?, options?)` blends the colours into the image and keeps its alpha.
+  The result has the size of the image, over which the map is stretched.
+
+| option | default | meaning |
+|---|---|---|
+| `colormap` | `"turbo"` | `"turbo"` separates close depths best: near is dark red, far dark blue. `"inferno"` goes from light yellow (near) to black (far), and its lightness changes evenly |
+| `range` | the map's | `[near, far]`: the depths that get the nearest and the farthest colour, as do depths beyond them. Set it for video, for example to `info().depthRange`, or the colours change with the nearest and the farthest pixel of each frame |
+| `opacity` | `1` for `colorize`, `0.5` for `overlayRgba` | strength of the colours: `0` is invisible, `1` hides the image |
+
+The colours are those of `colorize` in Rust. Values that are no depth (`0`, negative or not finite) are not painted.
+
 ### `info()` of the task classes
 
-`info()` of `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier` and `FoloSemSeg` returns `{ task,
-backend, device, adapter, fallback, precision, precisionFallback, simd128, threads, family, arch, imgsz, classes,
-modelId }`, which mean what they do for `FoloDetector` (`family` and `arch` are those of the detector that the model is
-built on), plus `numProtos` (instance segmentation), `kptShape` (pose) or `colors` (semantic segmentation). `backend` is
-a property, as on `FoloDetector`.
+`info()` of `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier`, `FoloSemSeg` and `FoloDepth`
+returns `{ task, backend, device, adapter, fallback, precision, precisionFallback, simd128, threads, family, arch, imgsz,
+classes, modelId }`, which mean what they do for `FoloDetector` (`family` and `arch` are those of the detector that the
+model is built on, and `classes` is empty for depth), plus `numProtos` (instance segmentation), `kptShape` (pose),
+`colors` (semantic segmentation) or `depthRange` (depth). `backend` is a property, as on `FoloDetector`.
 
 ### `new FoloTracker(options?) → FoloTracker`
 Stateful multi-object tracker backed by `folo_vision::track::MultiObjectTracker`, for tracking objects across video or
@@ -747,7 +790,8 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
 `FoloPoseBox`, `FoloKeypoint`, `FoloPoseEstimatorInfo`, `FoloObbDetector`, `FoloObbOptions`, `FoloObbResult`,
 `FoloObbBox`, `FoloObbDetectorInfo`, `FoloClassifier`, `FoloClassifyOptions`, `FoloClassifyResult`, `FoloClassScore`,
 `FoloClassifierInfo`, `FoloSemSeg`, `FoloSemSegOptions`, `FoloPaintOptions`, `FoloSemSegResult`, `FoloClassMask`,
-`FoloClassShare`, `FoloSemSegInfo`,
+`FoloClassShare`, `FoloSemSegInfo`, `FoloDepth`, `FoloDepthOptions`, `FoloDepthPaintOptions`, `FoloDepthResult`,
+`FoloDepthMap`, `FoloDepthInfo`,
 `FoloTracker`, `FoloTrackerKind`, `FoloGmcMethod`, `FoloTrackOptions`, `FoloTrackConfig`, `FoloTrackInputBox`,
 `FoloTrackState`, `FoloTrackedBox`, `FoloTrackerInfo`, `FoloWorld`, `WorldOdeSolver`, `WorldPrecisionChoice`,
 `WorldPrecision`, `WorldActionSpace`, `WorldLoadOptions`, `WorldStepOptions`, `WorldInfo`, `WorldStepJsResult`,
@@ -772,10 +816,10 @@ and reuse it per image: loading parses and fuses the model and, on WebGPU, compi
   `finish`) for both `folo-*` (v1) and `folo2-*` (v2-Iso, including `o2o` and `iou_head` score fusion), SAHI tiling (`folo_vision::tile`), TTA (`folo_vision::tta`), multi-object tracking (`folo_vision::track::MultiObjectTracker`), `folo_world::RolloutEngine` / `WorldPlanner`, and `folo_omni::OmniRolloutEngine` / `TemporalDetectEngine` / `OmniPlanner`; `crates/folo-wasm/src/detector/`, `crates/folo-wasm/src/tasks/`, `crates/folo-wasm/src/tracker/`, `crates/folo-wasm/src/world/`, and `crates/folo-wasm/src/omni/` have
   no wasm-bindgen types and are tested natively (`cargo test -p folo-wasm`: identical boxes to `Predictor` on the
   CPU for single-pass, tiled, and TTA across both `folo` and `folo2`, the GPU paths against the CPU/native GPU `Predictor`, `Tracker` against `MultiObjectTracker`, and `WorldRuntime` / `OmniRuntime` CPU and WebGPU parity).
-- **Segmentation, pose, oriented boxes and classification.** `tasks/` runs the task model's forward pass, brings its
+- **Segmentation, pose, oriented boxes, classification and depth.** `tasks/` runs the task model's forward pass, brings its
   outputs to the CPU in one awaited `download_many_async` on WebGPU, and hands them to folo-vision's own decoding:
-  `segment::postprocess`, `pose::postprocess`, `ObbOutput::detections` with `obb_nms`, `semseg::class_masks`, or the
-  softmax of a classifier.
+  `segment::postprocess`, `pose::postprocess`, `ObbOutput::detections` with `obb_nms`, `semseg::class_masks`,
+  `depth::depth_maps`, or the softmax of a classifier.
   Given the same input, the results therefore equal the native ones on the CPU.
 - **WebGPU.** The browser creates adapters and devices asynchronously and never lets the page's thread block, so
   folo-gpu has async entry points used on every target: `GpuContext::new_async` / `shared_async`,
@@ -879,8 +923,9 @@ score within 0.01), or does not reject bad inputs (detached buffers, wrong or ov
   desktop GPUs; WebGPU on D3D12 through Dawn may not). It is not benchmarked in the browser yet; natively it is a
   modest gain at large batches (docs/BENCHMARKS.md) and none at batch 1, which is what the page runs.
 - No video / webcam streaming helper yet (call `detect` per frame); no batching (`predictBatch`) in the JS API.
-- Segmentation, pose, oriented boxes and classification have no presets, tiling, test-time augmentation or
+- Segmentation, pose, oriented boxes, classification and depth have no presets, tiling, test-time augmentation or
   candidate-first decode, and load as f32 when asked for int8. On WebGPU they read back every output of the network,
   which for `FoloClassifier` is one row of logits; its `predict` has no option but `topK`. `FoloSemSeg` reads back the
-  logits of every class and picks the class of each pixel on the CPU, on the calling thread.
+  logits of every class and picks the class of each pixel on the CPU, on the calling thread. `FoloDepth` reads back one
+  depth per 4×4 pixels of the network's input and interpolates them there.
 - Training is not exposed (folo-vision's trainer compiles for wasm but needs threads and files).

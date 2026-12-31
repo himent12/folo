@@ -2,6 +2,7 @@
 //   sh scripts/build-wasm.sh && apps/studio/node_modules/.bin/tsc -p crates/folo-wasm/demo/tsconfig.json
 import init, {
   FoloClassifier,
+  FoloDepth,
   FoloDetector,
   FoloObbDetector,
   FoloOmni,
@@ -18,6 +19,11 @@ import init, {
   type FoloClassScore,
   type FoloClassShare,
   type FoloClassifierInfo,
+  type FoloDepthInfo,
+  type FoloDepthMap,
+  type FoloDepthOptions,
+  type FoloDepthPaintOptions,
+  type FoloDepthResult,
   type FoloClassifyOptions,
   type FoloClassifyResult,
   type FoloDetectResult,
@@ -253,13 +259,29 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   // @ts-expect-error a mask needs its size
   const _badMask = () => semseg.colorize(mask.data);
   void [_badMask, semsegInfo.task, largest?.fraction, largest?.pixels, classAt];
+  const estimator: FoloDepth = await FoloDepth.load(bytes, taskOpts);
+  const depthInfo: FoloDepthInfo = estimator.info();
+  const depthOpts: FoloDepthOptions = { rect: false, mapSize: 512 };
+  const room: FoloDepthResult = await estimator.predict(rgba, 64, 48, depthOpts);
+  const depth: FoloDepthMap = room.depth;
+  const metres: number | undefined = depth.data[3 * depth.width + 5];
+  const depthPaint: FoloDepthPaintOptions = { colormap: "inferno", range: depthInfo.depthRange, opacity: 0.6 };
+  ctx.putImageData(new ImageData(estimator.colorize(depth), depth.width), 0, 0);
+  ctx.putImageData(new ImageData(estimator.overlayRgba(depth, img, undefined, undefined, depthPaint), img.width), 0, 0);
+  const measured = { width: 2, height: 1, data: Float32Array.of(1, 2.5) };
+  ctx.putImageData(new ImageData(estimator.colorize(measured, depthPaint), 2), 0, 0);
+  // @ts-expect-error depths are floats
+  const _badDepth = () => estimator.colorize({ ...measured, data: new Uint8Array(2) });
+  // @ts-expect-error no such colours
+  const _badColormap: FoloDepthPaintOptions = { colormap: "jet" };
+  void [_badDepth, _badColormap, depthInfo.task, metres, depth.minDepth, depth.maxDepth, depth.meanDepth, room.backend];
   void [_badMasks, obbInfo.task, ship?.angle, corner?.[0], classifierInfo.classes, winner?.name, winner?.score];
   ocSort.update(turned.boxes);
   ocSort.update(seg1.boxes);
   botSort.update(people.boxes, img);
   void [task, _badKind, _badPrecision, _badPreset, segInfo.numProtos, poseInfo.kptShape[0], outline, rle?.size[1]];
   void [keypoint?.[2], seg1.backend, people.timing.total_ms, seg.backend];
-  for (const model of [seg, pose, obb, classifier, semseg, botSort, ocSort]) model.free();
+  for (const model of [seg, pose, obb, classifier, semseg, estimator, botSort, ocSort]) model.free();
 
   const worldOpts: WorldLoadOptions = {
     backend: "auto",

@@ -1,21 +1,25 @@
 //! `wasm-bindgen` JS wrappers over [`crate::tasks`]: [`FoloSegmenter`], [`FoloPoseEstimator`], [`FoloObbDetector`],
-//! [`FoloClassifier`], [`FoloSemSeg`] and `inspectModelTask`. Their TypeScript declarations are in `ts_tasks.rs`.
+//! [`FoloClassifier`], [`FoloSemSeg`], [`FoloDepth`] and `inspectModelTask`. Their TypeScript declarations are in
+//! `ts_tasks.rs`.
 
 use std::rc::Rc;
 
-use js_sys::{Promise, Reflect, Uint8Array, Uint8ClampedArray};
+use js_sys::{Float32Array, Promise, Reflect, Uint8Array, Uint8ClampedArray};
 use wasm_bindgen::prelude::*;
 
-use crate::js_util::{ImageCall, bytes_of, class_mask_of, header_bytes_of, js_err, parse_options, to_js};
+use crate::js_util::{
+    ImageCall, bytes_of, class_mask_of, depth_map_of, header_bytes_of, js_err, parse_options, to_js,
+};
 use crate::runtime::RgbaPool;
 use crate::tasks::{
-    Classifier, ObbDetector, PoseEstimator, Segmenter, SemSegResult, SemSegmenter, inspect_model_task,
+    Classifier, DepthEstimator, DepthPaintOptions, DepthResult, ObbDetector, PoseEstimator, Segmenter,
+    SemSegResult, SemSegmenter, inspect_model_task,
 };
 
 /// The task of the model in a `.folo` file (`Uint8Array` or `ArrayBuffer`): `"detect"` (`FoloDetector`), `"segment"`
 /// (`FoloSegmenter`), `"pose"` (`FoloPoseEstimator`), `"obb"` (`FoloObbDetector`), `"classify"` (`FoloClassifier`),
-/// `"semseg"` (`FoloSemSeg`), `"world"` (`FoloWorld`), `"omni"` (`FoloOmni`) or another name. Reads the header only, so
-/// it is quick whatever the size of the file. Throws if the bytes are not a `.folo` file.
+/// `"semseg"` (`FoloSemSeg`), `"depth"` (`FoloDepth`), `"world"` (`FoloWorld`), `"omni"` (`FoloOmni`) or another name.
+/// Reads the header only, so it is quick whatever the size of the file. Throws if the bytes are not a `.folo` file.
 #[wasm_bindgen(js_name = inspectModelTask, unchecked_return_type = "FoloModelTask")]
 pub fn inspect_task(
     #[wasm_bindgen(unchecked_param_type = "Uint8Array | ArrayBuffer")] bytes: JsValue,
@@ -108,6 +112,11 @@ task_class! {
     FoloSemSeg(SemSegmenter), info: "FoloSemSegInfo", result: semseg_to_js
 }
 
+task_class! {
+    /// A monocular depth model loaded from `.folo` bytes. Create with `FoloDepth.load`; call `free()` to release it.
+    FoloDepth(DepthEstimator), info: "FoloDepthInfo", result: depth_to_js
+}
+
 /// JSON, with the values of the mask as a `Uint8Array`.
 fn semseg_to_js(result: &SemSegResult) -> Result<JsValue, JsValue> {
     let js = to_js(result)?;
@@ -141,6 +150,43 @@ impl FoloSemSeg {
         let call = ImageCall { image, width, height, options: options_ };
         let (mut rgba, w, h, opts) = call.read(OP, &self.pool)?;
         self.inner.overlay(&mask, &mut rgba.buf, w, h, &opts).map_err(js_err)?;
+        Ok(Uint8ClampedArray::from(&rgba.buf[..]))
+    }
+}
+
+/// JSON, with the depths as a `Float32Array`.
+fn depth_to_js(result: &DepthResult) -> Result<JsValue, JsValue> {
+    let js = to_js(result)?;
+    let depth = Reflect::get(&js, &"depth".into())?;
+    Reflect::set(&depth, &"data".into(), &Float32Array::from(&result.depth.map.data[..]))?;
+    Ok(js)
+}
+
+#[wasm_bindgen]
+impl FoloDepth {
+    /// Paint a depth map: RGBA pixels at its size.
+    #[wasm_bindgen(skip_typescript)]
+    pub fn colorize(&self, depth: JsValue, options_: Option<JsValue>) -> Result<Uint8ClampedArray, JsValue> {
+        let map = depth_map_of(&depth, "colorize")?;
+        let opts: DepthPaintOptions = parse_options(options_.as_ref())?;
+        Ok(Uint8ClampedArray::from(&opts.colorize(&map).map_err(js_err)?[..]))
+    }
+
+    /// The RGBA pixels of an image, given as for `predict`, with the colours of a depth map blended in.
+    #[wasm_bindgen(js_name = overlayRgba, skip_typescript)]
+    pub fn overlay_rgba(
+        &self,
+        depth: JsValue,
+        image: JsValue,
+        width: Option<JsValue>,
+        height: Option<JsValue>,
+        options_: Option<JsValue>,
+    ) -> Result<Uint8ClampedArray, JsValue> {
+        const OP: &str = "overlayRgba";
+        let map = depth_map_of(&depth, OP)?;
+        let call = ImageCall { image, width, height, options: options_ };
+        let (mut rgba, w, h, opts) = call.read::<DepthPaintOptions>(OP, &self.pool)?;
+        opts.overlay(&map, &mut rgba.buf, w, h).map_err(js_err)?;
         Ok(Uint8ClampedArray::from(&rgba.buf[..]))
     }
 }

@@ -1,5 +1,7 @@
 //! Depth metrics: absolute and squared relative error, RMSE, log errors and the δ accuracies (Eigen et al. 2014).
+//! [`depth_maps`] turns the output of the network into the depth maps that they compare.
 
+use folo_core::Tensor;
 use folo_data::Letterbox;
 use folo_data::dataset::depth::DepthMap;
 use folo_data::dataset::task::Unreadable;
@@ -7,7 +9,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::DepthRange;
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::task_head::host_f32;
 
 /// How [`DepthEvaluator`] compares depths.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -160,6 +163,34 @@ impl DepthEvaluator {
             unreadable: Vec::new(),
         }
     }
+}
+
+/// The depth of every pixel of the original images, given the depths `[B, 1, h, w]` that
+/// [`FoloDepthModel::forward`](super::FoloDepthModel::forward) predicts for their letterboxed versions. Depths between
+/// two cells are interpolated, and padding is never read.
+///
+/// `Letterbox::orig` is the size of a map. It may differ from the size of the image, for a coarser or finer map.
+pub fn depth_maps(depths: &Tensor, letterboxes: &[Letterbox]) -> Result<Vec<DepthMap>> {
+    let dims = depths.dims();
+    config_error_if!(
+        dims.len() != 4 || dims[0] != letterboxes.len() || dims[1] != 1 || dims[2] * dims[3] == 0,
+        "depth_maps: expected depths [{}, 1, h, w], got {}",
+        letterboxes.len(),
+        depths.shape()
+    );
+    let usable = |lb: &Letterbox| {
+        let bytes = lb.orig.iter().try_fold(size_of::<f32>(), |n, &v| n.checked_mul(v as usize));
+        lb.out.iter().chain(&lb.resized).all(|&v| v > 0)
+            && lb.pad.iter().all(|v| v.is_finite())
+            && bytes.is_some_and(|n| n <= isize::MAX as usize)
+    };
+    if let Some(lb) = letterboxes.iter().find(|lb| !usable(lb)) {
+        return Err(Error::Config(format!("depth_maps: {lb:?} gives no depth map")));
+    }
+    let cells = [dims[3], dims[2]];
+    let depths = host_f32(depths)?;
+    let maps = depths.chunks_exact(cells[0] * cells[1]).zip(letterboxes);
+    Ok(maps.map(|(depths, lb)| unletterbox(depths, cells, lb, lb.orig)).collect())
 }
 
 /// Where one output row or column reads from: the first cell, the second one and its weight.

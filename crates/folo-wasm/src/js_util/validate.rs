@@ -167,6 +167,11 @@ pub(crate) fn validate_option_f64_ranges(map: &Map<String, Value>) -> Result<(),
             ));
         }
     }
+    if let Some(v) = map.get("range").filter(|v| !v.is_null())
+        && !v.as_array().is_some_and(|ends| ends.len() == 2 && ends.iter().all(Value::is_number))
+    {
+        return Err("invalid options: range must be [near, far], two numbers".into());
+    }
     if let Some(v) = map.get("perClassConf").filter(|v| !v.is_null()) {
         let entries = v.as_object().ok_or_else(|| {
             "invalid options: perClassConf must be an object mapping class IDs to thresholds".to_string()

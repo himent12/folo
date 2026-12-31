@@ -1,5 +1,6 @@
 //! FOLO detectors, instance and semantic segmentation, pose estimation, oriented boxes, image classification,
-//! multi-object tracking, interactive world models, and unified FOLO-Omni Vision + World models in the browser:
+//! monocular depth, multi-object tracking, interactive world models, and unified FOLO-Omni Vision + World models in the
+//! browser:
 //! [wasm-bindgen](https://wasm-bindgen.github.io/wasm-bindgen/) bindings over `folo-vision`'s predictor (`folo-*` and
 //! `folo2-*`), task models and trackers, `folo-world`'s [`folo_world::RolloutEngine`], and `folo-omni`'s [`folo_omni::OmniRolloutEngine`] /
 //! [`folo_omni::TemporalDetectEngine`] / [`folo_omni::OmniPlanner`], running on WebGPU (`folo-gpu`) or
@@ -9,8 +10,8 @@
 //!
 //! ```js
 //! import init, {
-//!   FoloClassifier, FoloDetector, FoloObbDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloSemSeg, FoloTracker,
-//!   FoloWorld, hasWebGpu, inspectModelTask,
+//!   FoloClassifier, FoloDepth, FoloDetector, FoloObbDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloSemSeg,
+//!   FoloTracker, FoloWorld, hasWebGpu, inspectModelTask,
 //! } from "./folo-wasm/folo_wasm.js";
 //! await init();
 //! const det = await FoloDetector.load(bytes, { backend: "auto" }); // "auto" | "webgpu" | "cpu"
@@ -33,6 +34,9 @@
 //! const semseg = await FoloSemSeg.load(semsegBytes, { backend: "auto" });
 //! const { mask, classes } = await semseg.predict(imageData); // mask.data[y * mask.width + x]: class id
 //! ctx.putImageData(new ImageData(semseg.overlayRgba(mask, imageData), imageData.width), 0, 0);
+//! const estimator = await FoloDepth.load(depthBytes, { backend: "auto" });
+//! const { depth } = await estimator.predict(imageData); // depth.data[y * depth.width + x]: metres, for metric data
+//! ctx.putImageData(new ImageData(estimator.colorize(depth), depth.width), 0, 0);
 //! const world = await FoloWorld.load(worldBytes, { backend: "auto", precision: "auto" });
 //! const initRgba = world.resetEnv("arena", 42);
 //! const step = await world.step(1);
@@ -82,12 +86,15 @@ pub use omni::{
 pub use omni_js::FoloOmni;
 use runtime::{PooledBytes, RgbaPool};
 pub use tasks::{
-    ClassScore, ClassShare, Classifier, ClassifyOptions, ClassifyResult, MaskFormat, MaskRle, ObbDetector,
-    ObbResult, OrientedBox, PaintOptions, PoseBox, PoseEstimator, PoseResult, SegmentBox, SegmentOptions,
-    SegmentResult, Segmenter, SemSegOptions, SemSegResult, SemSegmenter, TaskInfo, TaskOptions, TaskResult,
+    ClassScore, ClassShare, Classifier, ClassifyOptions, ClassifyResult, DepthEstimator, DepthOptions,
+    DepthPaintOptions, DepthPrediction, DepthResult, MaskFormat, MaskRle, ObbDetector, ObbResult,
+    OrientedBox, PaintOptions, PoseBox, PoseEstimator, PoseResult, SegmentBox, SegmentOptions, SegmentResult,
+    Segmenter, SemSegOptions, SemSegResult, SemSegmenter, TaskInfo, TaskOptions, TaskResult,
     inspect_model_task,
 };
-pub use tasks_js::{FoloClassifier, FoloObbDetector, FoloPoseEstimator, FoloSegmenter, FoloSemSeg};
+pub use tasks_js::{
+    FoloClassifier, FoloDepth, FoloObbDetector, FoloPoseEstimator, FoloSegmenter, FoloSemSeg,
+};
 pub use tracker::{
     BotSortSettings, OcSortSettings, TrackInputBox, TrackStateLabel, TrackedBox, Tracker, TrackerConfig,
     TrackerInfo, TrackerOptions,

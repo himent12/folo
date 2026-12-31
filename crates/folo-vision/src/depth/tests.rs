@@ -425,6 +425,44 @@ fn predictions_map_back_onto_the_picture() {
 }
 
 #[test]
+fn the_output_of_the_network_becomes_a_map_per_letterbox() {
+    let mut m = model(&configs(1)[0], 6);
+    m.fuse().unwrap();
+    let images = [Image::new(80, 60, [90; 3]), Image::new(33, 70, [200, 10, 60])];
+    let (input, mut letterboxes) = network_input(&images, 64, m.detector()).unwrap();
+    // Like `predict`: with gradients, activations round differently.
+    let _g = no_grad();
+    let out = m.forward(&input).unwrap();
+    assert_eq!(depth_maps(&out, &letterboxes).unwrap(), m.predict(&images, 64).unwrap());
+    // Every third pixel of a map has the depth of a map with a third of the size.
+    letterboxes.truncate(1);
+    let one = out.narrow(0, 0, 1).unwrap();
+    letterboxes[0].orig = [240, 180];
+    let fine = depth_maps(&one, &letterboxes).unwrap().remove(0);
+    letterboxes[0].orig = [80, 60];
+    let coarse = depth_maps(&one, &letterboxes).unwrap().remove(0);
+    for (i, &d) in coarse.data.iter().enumerate() {
+        let centre = fine.data[(3 * (i / 80) + 1) * 240 + 3 * (i % 80) + 1];
+        assert!((d - centre).abs() < 1e-4, "{i}: {d}, not {centre}");
+    }
+
+    assert_eq!(
+        error(depth_maps(&out, &letterboxes)),
+        "invalid config: depth_maps: expected depths [1, 1, h, w], got [2, 1, 16, 16]"
+    );
+    assert!(error(depth_maps(&one.squeeze(1).unwrap(), &letterboxes)).contains("got [1, 16, 16]"));
+    let good = letterboxes[0];
+    for bad in [
+        Letterbox { orig: [u32::MAX; 2], ..good },
+        Letterbox { out: [0, 64], ..good },
+        Letterbox { resized: [64, 0], ..good },
+        Letterbox { pad: [f32::NAN, 0.0], ..good },
+    ] {
+        assert!(error(depth_maps(&one, &[bad])).contains("gives no depth map"), "{bad:?}");
+    }
+}
+
+#[test]
 fn predicting_returns_a_map_per_image() {
     let mut m = model(&configs(1)[1], 5);
     let images = [Image::new(80, 60, [90; 3]), Image::new(33, 70, [200, 10, 60])];

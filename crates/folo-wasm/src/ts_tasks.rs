@@ -1,5 +1,5 @@
 //! Hand-written TypeScript declarations of `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier`,
-//! `FoloSemSeg` and `inspectModelTask`, emitted into `folo_wasm.d.ts` after those of `ts_types.rs`.
+//! `FoloSemSeg`, `FoloDepth` and `inspectModelTask`, emitted into `folo_wasm.d.ts` after those of `ts_types.rs`.
 
 use wasm_bindgen::prelude::*;
 
@@ -7,9 +7,12 @@ use wasm_bindgen::prelude::*;
 const TS_TASKS: &'static str = r#"
 /** What `inspectModelTask` returns. Other names, such as `"world-vae"`, are of files that no class here loads alone. */
 export type FoloModelTask =
-  "detect" | "segment" | "pose" | "obb" | "classify" | "semseg" | "world" | "omni" | (string & {});
+  "detect" | "segment" | "pose" | "obb" | "classify" | "semseg" | "depth" | "world" | "omni" | (string & {});
 
-/** Options of `load` of `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier` and `FoloSemSeg`. */
+/**
+ * Options of `load` of `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier`, `FoloSemSeg` and
+ * `FoloDepth`.
+ */
 export interface FoloTaskLoadOptions {
   backend?: "auto" | "webgpu" | "cpu";
   modelId?: string;
@@ -79,6 +82,24 @@ export interface FoloPaintOptions {
   classes?: (number | string)[];
 }
 
+/** Options of `FoloDepth.predict`. */
+export interface FoloDepthOptions {
+  /** Pad the image only to the next multiple of 32 (default `true`), or to a square (`false`). */
+  rect?: boolean;
+  /** Longest side of the depth map, 32..=8192 (default 2048). Larger images get a coarser map. */
+  mapSize?: number;
+}
+
+/** Options of `FoloDepth.colorize` and `FoloDepth.overlayRgba`. */
+export interface FoloDepthPaintOptions {
+  /** Google's Turbo (default) or Matplotlib's Inferno. The last colour is near, the first far. */
+  colormap?: "turbo" | "inferno";
+  /** `[near, far]`: the depths of the last and the first colour. Default: the smallest and the largest of the map. */
+  range?: [near: number, far: number];
+  /** Strength of the colours, from 0 (invisible) to 1. Default 1 for `colorize` and 0.5 for `overlayRgba`. */
+  opacity?: number;
+}
+
 /** COCO's uncompressed run lengths: column by column, counts of cells outside and inside in turn, outside first. */
 export interface FoloMaskRle {
   /** `[height, width]` of the mask: the image's, or less if that exceeds `maskSize`. */
@@ -141,6 +162,22 @@ export interface FoloClassShare {
   fraction: number;
 }
 
+/** The depth of every pixel. */
+export interface FoloDepthMap {
+  /** Size of the map: the image's, or less if that exceeds `mapSize`. */
+  width: number;
+  height: number;
+  /**
+   * Depths row by row: that of pixel `(x, y)` is `data[y * width + x]`. Their unit is that of the model's training data,
+   * such as metres.
+   */
+  data: Float32Array;
+  /** Smallest, largest and mean depth of the map. */
+  minDepth: number;
+  maxDepth: number;
+  meanDepth: number;
+}
+
 /** docs/API.md's /api/predict response with task-specific boxes, plus the backend that ran it. */
 export type FoloSegmentResult = Omit<FoloDetectResult, "boxes" | "effective"> & { boxes: FoloSegmentBox[] };
 export type FoloPoseResult = Omit<FoloDetectResult, "boxes" | "effective"> & { boxes: FoloPoseBox[] };
@@ -153,9 +190,11 @@ export type FoloSemSegResult = Omit<FoloDetectResult, "boxes" | "effective"> & {
   classes: FoloClassShare[];
 };
 
-/** What `info()` of the five task classes shares. */
+export type FoloDepthResult = Omit<FoloDetectResult, "boxes" | "effective"> & { depth: FoloDepthMap };
+
+/** What `info()` of the six task classes shares. */
 export interface FoloTaskInfo {
-  task: "segment" | "pose" | "obb" | "classify" | "semseg";
+  task: "segment" | "pose" | "obb" | "classify" | "semseg" | "depth";
   backend: "webgpu" | "cpu";
   device: string;
   adapter: string | null;
@@ -167,6 +206,7 @@ export interface FoloTaskInfo {
   family: "folo" | "folo2";
   arch: string;
   imgsz: number;
+  /** Class names by id. Empty for `FoloDepth`. */
   classes: string[];
   modelId: string;
 }
@@ -194,6 +234,12 @@ export interface FoloSemSegInfo extends FoloTaskInfo {
   task: "semseg";
   /** The colour of each class in `colorize` and `overlayRgba`, as `#rrggbb`. */
   colors: string[];
+}
+
+export interface FoloDepthInfo extends FoloTaskInfo {
+  task: "depth";
+  /** The smallest and the largest depth that the model can predict. */
+  depthRange: [min: number, max: number];
 }
 
 export interface FoloSegmenter {
@@ -238,5 +284,24 @@ export interface FoloSemSeg {
 }
 export declare namespace FoloSemSeg {
   function load(bytes: Uint8Array | ArrayBuffer, options?: FoloTaskLoadOptions): Promise<FoloSemSeg>;
+}
+
+export interface FoloDepth {
+  predict(image: FoloImage, width?: number, height?: number, options?: FoloDepthOptions): Promise<FoloDepthResult>;
+  /**
+   * A depth map in colours: RGBA pixels at the size of the map. Values that are no depth (0, negative or not finite) are
+   * transparent.
+   */
+  colorize(
+    depth: Pick<FoloDepthMap, "width" | "height" | "data">, options?: FoloDepthPaintOptions,
+  ): ImageData["data"];
+  /** The image's RGBA pixels with the colours of a depth map blended in. The map is stretched over the image. */
+  overlayRgba(
+    depth: Pick<FoloDepthMap, "width" | "height" | "data">, image: FoloImage, width?: number, height?: number,
+    options?: FoloDepthPaintOptions,
+  ): ImageData["data"];
+}
+export declare namespace FoloDepth {
+  function load(bytes: Uint8Array | ArrayBuffer, options?: FoloTaskLoadOptions): Promise<FoloDepth>;
 }
 "#;

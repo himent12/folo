@@ -1,4 +1,5 @@
-//! Class masks as pictures: [`PaintOptions`] and the colours of the classes.
+//! Maps over an image as pictures: blending for all of them, and [`PaintOptions`] and the colours of the classes for
+//! class masks.
 
 use folo_vision::semseg::ClassMask;
 use serde::Deserialize;
@@ -6,8 +7,8 @@ use serde::Deserialize;
 use crate::detector::{ClassRef, resolve_classes};
 use crate::runtime::with_len;
 
-/// Default of [`PaintOptions::opacity`].
-const OPACITY: f32 = 0.5;
+/// Default opacity of what is painted over an image.
+pub(super) const OPACITY: f32 = 0.5;
 
 /// Colours of the first classes: the class palette of `design/tokens.json`.
 const PALETTE: [u32; 16] = [
@@ -35,10 +36,7 @@ impl PaintOptions {
     /// The settings for a model with the classes `names`. Values that are no class, such as the 255 of unlabelled
     /// pixels, stay unpainted.
     fn resolve(&self, names: &[String]) -> Result<(Colors, f32), String> {
-        let opacity = self.opacity.unwrap_or(OPACITY);
-        if !(0.0..=1.0).contains(&opacity) {
-            return Err(format!("opacity must be in 0..=1, got {opacity}"));
-        }
+        let opacity = opacity(self.opacity, OPACITY)?;
         let own = self.colors.as_ref().map(|list| list.iter().map(|c| parse_color(c)).collect());
         let own: Option<Vec<_>> = own.transpose()?;
         if let Some(own) = own.as_ref().filter(|own| own.len() != names.len()) {
@@ -60,13 +58,8 @@ impl PaintOptions {
     /// RGBA pixels of `mask` in the colours of its classes, transparent where nothing is painted.
     pub(super) fn colorize(&self, mask: &ClassMask, names: &[String]) -> Result<Vec<u8>, String> {
         let (colors, opacity) = self.resolve(names)?;
-        let alpha = (opacity * 255.0).round() as u8;
-        let table = colors.map(|c| c.map_or([0; 4], |[r, g, b]| [r, g, b, alpha]));
-        let mut out = rgba_of(mask.data().len())?;
-        for (pixel, &class) in out.as_chunks_mut().0.iter_mut().zip(mask.data()) {
-            *pixel = table[usize::from(class)];
-        }
-        Ok(out)
+        let table = colors.map(|color| rgba_pixel(color, opacity));
+        layer(mask.data(), |class| table[usize::from(class)])
     }
 
     /// Blends the colours into `rgba`, rows of `width` pixels. Each pixel takes the class of the mask at its centre.
@@ -81,26 +74,74 @@ impl PaintOptions {
         if mask.data().is_empty() {
             return Err(format!("the mask is empty ({}x{})", mask.width(), mask.height()));
         }
-        // In 256ths, where 256 leaves nothing of the image: `(pixel * keep + add) >> 8` rounds and fits 16 bits.
+        let table = colors.map(|color| Blend::new(color, opacity));
+        blend(mask.data(), mask.width(), rgba, width, |class| table[usize::from(class)])
+    }
+}
+
+/// An option `opacity`, or its default.
+pub(super) fn opacity(given: Option<f32>, default: f32) -> Result<f32, String> {
+    match given.unwrap_or(default) {
+        v if (0.0..=1.0).contains(&v) => Ok(v),
+        v => Err(format!("opacity must be in 0..=1, got {v}")),
+    }
+}
+
+/// The RGBA pixel of a colour, or a transparent one.
+pub(super) fn rgba_pixel(color: Option<[u8; 3]>, opacity: f32) -> [u8; 4] {
+    color.map_or([0; 4], |[r, g, b]| [r, g, b, (opacity * 255.0).round() as u8])
+}
+
+/// A picture of a map, where `of` gives the pixel of each value.
+pub(super) fn layer<T: Copy>(map: &[T], of: impl Fn(T) -> [u8; 4]) -> Result<Vec<u8>, String> {
+    let mut out = rgba_of(map.len())?;
+    for (pixel, &value) in out.as_chunks_mut().0.iter_mut().zip(map) {
+        *pixel = of(value);
+    }
+    Ok(out)
+}
+
+/// What blending does to a pixel, in 256ths: `(pixel * keep + add) >> 8` rounds and fits 16 bits.
+#[derive(Clone, Copy)]
+pub(super) struct Blend {
+    keep: u16,
+    add: [u16; 3],
+}
+
+impl Blend {
+    /// Blends in `color`, or leaves the pixel as it is.
+    pub(super) fn new(color: Option<[u8; 3]>, opacity: f32) -> Self {
         let share = (opacity * 256.0).round() as u16;
-        let table = colors
-            .map(|c| c.map_or((256, [128; 3]), |rgb| (256 - share, rgb.map(|v| u16::from(v) * share + 128))));
-        let mut columns = Vec::new();
-        columns.try_reserve_exact(width).map_err(|_| format!("cannot allocate {width} columns"))?;
-        columns.extend((0..width).map(|x| nearest_cell(x, width, mask.width())));
-        let height = rgba.len() / (4 * width);
-        for (y, pixels) in rgba.chunks_exact_mut(4 * width).enumerate() {
-            let row = nearest_cell(y, height, mask.height());
-            let classes = &mask.data()[row * mask.width()..][..mask.width()];
-            for (pixel, &x) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
-                let (keep, add) = table[usize::from(classes[x])];
-                for (v, add) in pixel.iter_mut().zip(add) {
-                    *v = ((u16::from(*v) * keep + add) >> 8) as u8;
-                }
+        color.map_or(Blend { keep: 256, add: [128; 3] }, |rgb| Blend {
+            keep: 256 - share,
+            add: rgb.map(|v| u16::from(v) * share + 128),
+        })
+    }
+}
+
+/// Blends a map with rows of `columns` values, at least one, into `rgba`, which has rows of `width` pixels. Each pixel
+/// takes the value at its centre. Keeps the alpha.
+pub(super) fn blend<T: Copy>(
+    map: &[T],
+    columns: usize,
+    rgba: &mut [u8],
+    width: usize,
+    of: impl Fn(T) -> Blend,
+) -> Result<(), String> {
+    let mut nearest = Vec::new();
+    nearest.try_reserve_exact(width).map_err(|_| format!("cannot allocate {width} columns"))?;
+    nearest.extend((0..width).map(|x| nearest_cell(x, width, columns)));
+    let (rows, height) = (map.len() / columns, rgba.len() / (4 * width));
+    for (y, pixels) in rgba.chunks_exact_mut(4 * width).enumerate() {
+        let values = &map[nearest_cell(y, height, rows) * columns..][..columns];
+        for (pixel, &x) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&nearest) {
+            let Blend { keep, add } = of(values[x]);
+            for (v, add) in pixel.iter_mut().zip(add) {
+                *v = ((u16::from(*v) * keep + add) >> 8) as u8;
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 /// Transparent RGBA pixels. Too many are an `Err`, not a trap: a mask that fits into the 4 GiB of wasm32 can have a

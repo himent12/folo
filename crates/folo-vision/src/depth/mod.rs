@@ -54,11 +54,10 @@ use folo_data::dataset::task::Unreadable;
 use rayon::prelude::*;
 
 use crate::error::{Error, Result};
-use crate::task_head::{host_f32, network_input};
+use crate::task_head::network_input;
 
 pub use colormap::{Colormap, colorize};
-use eval::unletterbox;
-pub use eval::{DepthEvalConfig, DepthEvaluator, DepthMetrics, DepthReport};
+pub use eval::{DepthEvalConfig, DepthEvaluator, DepthMetrics, DepthReport, depth_maps};
 pub use io::TASK;
 pub use loss::{DepthLoss, DepthLossConfig, DepthLossItems, depth_loss};
 pub use model::{DEPTH_STRIDE, DepthDecoder, DepthRange, FoloDepthModel, FusionStage};
@@ -83,12 +82,9 @@ impl FoloDepthModel {
             return Ok(Vec::new());
         }
         let _g = no_grad();
-        let (input, letterboxes) = network_input(images, imgsz, self.detector())?;
-        let out = self.forward(&input)?;
-        let [rows, cols] = [2, 3].map(|i| out.dims()[i]);
-        let depths = host_f32(&out)?;
-        let maps = depths.chunks_exact(rows * cols).zip(&letterboxes).zip(sizes);
-        Ok(maps.map(|((d, lb), &size)| unletterbox(d, [cols, rows], lb, size)).collect())
+        let (input, mut letterboxes) = network_input(images, imgsz, self.detector())?;
+        letterboxes.iter_mut().zip(sizes).for_each(|(lb, &size)| lb.orig = size);
+        depth_maps(&self.forward(&input)?, &letterboxes)
     }
 
     /// Measures the model on a dataset, at the resolution of its depth maps. The model must be in evaluation mode.
