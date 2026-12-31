@@ -11,13 +11,13 @@ use folo_core::Device;
 use folo_data::{DataError, Image};
 use folo_vision::model::HeadMode;
 use folo_vision::model::quant::Calibration;
+use folo_vision::predict::ImageView;
 use folo_vision::preset::{CheckpointProfile, ResolvedInference, profile_predictor, resolve_all_presets};
 use folo_vision::{Detector, PredictConfig, Prediction, Predictor};
 use rayon::prelude::*;
 
 use crate::device::{adapter_name, resolve_target, tensor_core_info};
 use crate::error::{FfiError, FfiResult, check_non_empty_path, lock_unpoisoned, read_model_file, to_json};
-use crate::ingest::FramePool;
 use crate::options::{LoadOptions, MAX_MATRIX_NMS_CANDIDATES, PredictOptions, ProfileOptions};
 use crate::results::{Metadata, MetadataJson, batch_json, prediction_json};
 use crate::types::{
@@ -64,8 +64,6 @@ impl Drop for HeadRestoreGuard<'_> {
 /// Thread-safe handle payload stored in the global detector table.
 pub(crate) struct DetectorHandle {
     inner: Mutex<DetectorInner>,
-    /// Outside `inner`, so a second caller can copy its frames while the first one predicts.
-    pub(crate) frames: FramePool,
 }
 
 pub(crate) static DETECTORS: HandleTable<DetectorHandle, FoloDetector> = HandleTable::new("detector");
@@ -112,7 +110,6 @@ pub(crate) fn load_detector(path: &Path, opts: &LoadOptions) -> FfiResult<Detect
             default_head,
             precision_fallback: target.precision_fallback,
         }),
-        frames: FramePool::default(),
     })
 }
 
@@ -181,15 +178,15 @@ fn add_decode_time(pred: &mut Prediction, decode_ms: f64) {
     }
 }
 
-/// Runs single-image prediction on an already-decoded RGB [`Image`], adding `extra_decode_ms` to preprocess timing.
-pub(crate) fn predict_image_owned(
+/// Runs single-image prediction on borrowed pixels, adding `extra_decode_ms` to preprocess timing.
+pub(crate) fn predict_view(
     handle: &DetectorHandle,
-    img: &Image,
+    view: ImageView<'_>,
     opts: &PredictOptions,
     extra_decode_ms: f64,
 ) -> FfiResult<*mut FoloPrediction> {
     with_predictor(handle, opts, false, |predictor, resolved| {
-        let mut pred = predictor.predict(img).map_err(FfiError::from_vision)?;
+        let mut pred = predictor.predict_view(view).map_err(FfiError::from_vision)?;
         add_decode_time(&mut pred, extra_decode_ms);
         let metadata = metadata_json(predictor, resolved)?;
         let json = prediction_json(&pred, predictor.classes(), &metadata)?;
@@ -214,21 +211,21 @@ pub(crate) fn predict_file(
     validate_predict_opts(handle, opts)?;
     let t0 = Instant::now();
     let img = folo_data::read_image(path).map_err(FfiError::from_data)?;
-    predict_image_owned(handle, &img, opts, t0.elapsed().as_secs_f64() * 1e3)
+    predict_view(handle, (&img).into(), opts, t0.elapsed().as_secs_f64() * 1e3)
 }
 
-/// Runs batched prediction on a slice of owned RGB [`Image`]s.
-pub(crate) fn predict_batch_owned(
+/// Runs batched prediction on borrowed pixels.
+pub(crate) fn predict_batch_views(
     handle: &DetectorHandle,
-    imgs: &[Image],
+    views: &[ImageView<'_>],
     opts: &PredictOptions,
     per_image_decode_ms: f64,
 ) -> FfiResult<*mut FoloBatchPrediction> {
-    with_predictor(handle, opts, imgs.is_empty(), |predictor, resolved| {
-        let mut preds = if imgs.is_empty() {
+    with_predictor(handle, opts, views.is_empty(), |predictor, resolved| {
+        let mut preds = if views.is_empty() {
             Vec::new()
         } else {
-            predictor.predict_batch(imgs).map_err(FfiError::from_vision)?
+            predictor.predict_batch_views(views).map_err(FfiError::from_vision)?
         };
         for pred in &mut preds {
             add_decode_time(pred, per_image_decode_ms);
@@ -520,7 +517,8 @@ pub(crate) fn predict_batch_files(
     let imgs = decode_files(paths).map_err(FfiError::from_data)?;
     let per_image_decode_ms =
         if imgs.is_empty() { 0.0 } else { (t0.elapsed().as_secs_f64() * 1e3) / imgs.len() as f64 };
-    predict_batch_owned(handle, &imgs, opts, per_image_decode_ms)
+    let views: Vec<_> = imgs.iter().map(ImageView::from).collect();
+    predict_batch_views(handle, &views, opts, per_image_decode_ms)
 }
 
 /// Validates [`ProfileOptions`] against `handle`'s checkpoint profile up front (before disk I/O).
@@ -935,9 +933,9 @@ fn embedded_tables_predict_and_profile_agree_and_validate_conflicts_up_front() {
     let img = Image::new(64, 64, [120, 80, 40]);
 
     let pred_opts = PredictOptions::default();
-    let pred_ptr = predict_image_owned(&handle, &img, &pred_opts, 0.0).unwrap();
+    let pred_ptr = predict_view(&handle, (&img).into(), &pred_opts, 0.0).unwrap();
     let pred_json: serde_json::Value = {
-        // SAFETY: `pred_ptr` was allocated by `predict_image_owned` with a valid NUL-terminated JSON string.
+        // SAFETY: `pred_ptr` was allocated by `predict_view` with a valid NUL-terminated JSON string.
         let parsed = unsafe {
             let pred_ref = &*pred_ptr;
             serde_json::from_str(std::ffi::CStr::from_ptr(pred_ref.json).to_str().unwrap()).unwrap()

@@ -10,6 +10,7 @@ use std::path::Path;
 use std::ptr;
 
 use folo_core::rng::Rng;
+use folo_core::{Tensor, no_grad};
 use folo_data::Image;
 use folo_ffi::{
     FoloBatchPrediction, FoloDetection, FoloDetector, FoloImageView, FoloPrediction, FoloStatus,
@@ -222,6 +223,16 @@ pub(crate) fn borrow_json(ptr: *const c_char) -> serde_json::Value {
     serde_json::from_str(s).expect("embedded FFI JSON is valid")
 }
 
+/// Batch norm takes its statistics from the one batch of [`warm_up`].
+pub(crate) const WARM_UP_MOMENTUM: f64 = 0.999;
+
+/// Sets the batch norm statistics of a new model through its `forward`. Without them its signal fades out on the way
+/// to the head, and it finds the same boxes in every image.
+pub(crate) fn warm_up<T, E: std::fmt::Debug>(forward: impl FnOnce(&Tensor) -> Result<T, E>) {
+    let _guard = no_grad();
+    forward(&Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(5))).unwrap();
+}
+
 pub(crate) fn save_tiny(is_v2: bool, path: &Path, classes: Vec<String>, imgsz: u32, coco_fit: bool) {
     if is_v2 {
         save_v2_with(path, FoloV2Config::new("n", classes.len()).unwrap(), 23, classes, imgsz, coco_fit);
@@ -231,8 +242,10 @@ pub(crate) fn save_tiny(is_v2: bool, path: &Path, classes: Vec<String>, imgsz: u
 }
 
 pub(crate) fn save_tiny_v1(path: &Path, classes: Vec<String>, imgsz: u32, coco_fit: bool) {
-    let mut model =
-        FoloModel::with_rng(ModelConfig::new("n", classes.len()).unwrap(), &mut Rng::seed(17)).unwrap();
+    let mut cfg = ModelConfig::new("n", classes.len()).unwrap();
+    cfg.bn_momentum = WARM_UP_MOMENTUM;
+    let mut model = FoloModel::with_rng(cfg, &mut Rng::seed(17)).unwrap();
+    warm_up(|x| model.forward(x));
     model.set_classes(classes).unwrap();
     model.set_imgsz(imgsz);
     model.set_coco_fit(coco_fit);
@@ -247,8 +260,17 @@ pub(crate) fn save_tiny_v2_o2o_iou(path: &Path, classes: Vec<String>, imgsz: u32
     save_v2_with(path, cfg, 29, classes, imgsz, false);
 }
 
-fn save_v2_with(path: &Path, cfg: FoloV2Config, seed: u64, classes: Vec<String>, imgsz: u32, coco_fit: bool) {
+fn save_v2_with(
+    path: &Path,
+    mut cfg: FoloV2Config,
+    seed: u64,
+    classes: Vec<String>,
+    imgsz: u32,
+    coco_fit: bool,
+) {
+    cfg.bn_momentum = WARM_UP_MOMENTUM;
     let mut model = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap();
+    warm_up(|x| model.forward(x));
     model.set_classes(classes).unwrap();
     model.set_imgsz(imgsz);
     if coco_fit {

@@ -45,14 +45,13 @@ flags.
   `FOLO_ERR_INVALID_HANDLE` instead of dereferencing invalid memory, and `folo_detector_free()` /
   `folo_tracker_free()` are safe on `NULL` and double-free.
 - **Caller pixels are only borrowed for the call**: `folo_detector_predict_rgb`, `_rgba`, `_image` and `_batch_rgb`
-  check every view first, then copy it to packed RGB, large ones on several threads. All `data_len` bytes, row padding
-  included, must be initialized, and no thread may write to them until the call returns. After that you may reuse or
-  free the source.
-- **Detectors keep idle frame buffers**: after a call, a detector keeps its packed RGB copies for the next one, so a
-  video loop does not allocate a large buffer per frame. This applies to frames of 256 KiB to 64 MiB of packed RGB
-  (`width * height * 3`, so 640x480 but not 320x240). Smaller and larger frames are allocated and freed on each call.
-  The idle buffers of one detector total at most 64 MiB. Calls in progress hold their own frames on top of that.
-  `folo_detector_free()` releases the idle buffers.
+  check every view first, then read the pixels where they are. They make no full-size copy on the host, and a detector
+  keeps no frame buffers between calls. On a GPU the frame is written once, into its upload buffer. All `data_len`
+  bytes, row padding included, must be initialized, and no thread may write to them until the call returns: edge
+  refinement on a GPU reads them again after the network has run. After that you may reuse or free the source.
+  `folo_detector_profile_rgb` copies its probe once, because it predicts it many times.
+- **Channel order is RGB or RGBA**: there is no BGR layout. Swap red and blue before the call, as the Python SDK does
+  for `bgr=True`. Alpha is ignored.
 - **Heap result ownership**:
   - Free `out_json` strings with `folo_string_free()`, predictions with `folo_prediction_free()`, batch predictions
     with `folo_batch_prediction_free()`, and track lists with `folo_track_list_free()`.
@@ -115,6 +114,7 @@ Every single-image prediction returns both compact C structs (`FoloPrediction.de
 `max_det`, `rect`, `head`, `fusion`, `score`, `nms_kind`, `refine_edges`, `multi_label`, plus top-level
 `iou_rank_blend` when non-zero). Batched calls return `FoloBatchPrediction.items[0..count]` plus
 `FoloBatchPrediction.json` (`count`, `device`, `precision`, `effective`, optional `iou_rank_blend`, and `results`).
+`preprocess_ms` covers all work from the caller's pixels to the network input. Files add their read and decode time.
 
 Filename batches, including Python's `Detector.predict_batch`, preserve input order and report the first
 failing path. After validation, FOLO decodes regular JPEG and PNG files of up to 8 MiB and 4096 pixels per side in

@@ -3,10 +3,10 @@
 use std::ptr;
 
 use crate::{
-    PRESETS, assert_fields, assert_pred_matches_rust, borrow_json, cstr, export, info_json, load, path_cstr,
-    predict_batch_files, predict_batch_rgb, predict_file, predict_image, predict_rgb, predict_rgba,
-    profile_file_json, profile_rgb_json, rgb_view, rust_predictor, rust_ref_pred, save_tiny, save_tiny_v1,
-    save_tiny_v2_o2o_iou, synthetic_rgb_image,
+    PRESETS, WARM_UP_MOMENTUM, assert_fields, assert_pred_matches_rust, borrow_json, cstr, export, info_json,
+    load, path_cstr, predict_batch_files, predict_batch_rgb, predict_file, predict_image, predict_rgb,
+    predict_rgba, profile_file_json, profile_rgb_json, rgb_view, rust_predictor, rust_ref_pred, save_tiny,
+    save_tiny_v1, save_tiny_v2_o2o_iou, synthetic_rgb_image, warm_up,
 };
 use folo_data::{Image, ImageFormat, write_image};
 use folo_ffi::{
@@ -131,36 +131,93 @@ fn check_filename_batch_order() {
     assert_eq!(predict_batch_files(det.as_ptr(), &[], opts).get().count, 0);
 }
 
+/// The pixels of `img` with `channels` per pixel and `pad` bytes after each row, and their view.
+fn caller_frame(img: &Image, channels: usize, pad: usize) -> (Vec<u8>, FoloImageView) {
+    let stride = img.width as usize * channels + pad;
+    let mut data: Vec<u8> = (0..stride * img.height as usize).map(|i| (i * 37 + 11) as u8).collect();
+    for (row, src) in data.chunks_mut(stride).zip(img.data.chunks(img.width as usize * 3)) {
+        for (px, rgb) in row.chunks_mut(channels).zip(src.as_chunks::<3>().0) {
+            px[..3].copy_from_slice(rgb);
+        }
+    }
+    let view = FoloImageView {
+        data: data.as_ptr(),
+        data_len: data.len(),
+        width: img.width,
+        height: img.height,
+        channels: channels as u32,
+        stride_bytes: if pad == 0 { 0 } else { stride },
+    };
+    (data, view)
+}
+
 #[test]
-fn reused_frame_buffers_match_rust_across_sizes_threads_and_rejected_batches() {
-    let dir = TestDir::new("ffi-frame-reuse");
+fn borrowed_frames_match_owned_images_across_layouts_threads_and_rejected_batches() {
+    let dir = TestDir::new("ffi-borrowed-frames");
     let weights = dir.join("tiny.folo");
     save_tiny_v1(&weights, vec!["object".into()], 64, false);
     let det = load(&weights, cr#"{"device":"cpu"}"#);
-    let opts = cr#"{"preset":"fast","conf":0.01,"max_det":8}"#;
-    let ov = PresetOverrides { conf: Some(0.01), max_det: Some(8), ..Default::default() };
-    let rust = rust_predictor(&weights, InferencePreset::Fast, &ov, false);
-    // All but the last are large enough for the detector to keep their buffers.
-    let imgs = [(640, 360), (401, 303), (360, 640), (50, 40)].map(|(w, h)| synthetic_rgb_image(w, h));
-    let expected: Vec<_> = imgs.iter().map(|img| rust.predict(img).unwrap()).collect();
+    // Whole and fractional reductions, an enlargement and a single pixel, at a 64 px model input.
+    let imgs = [(640, 360), (401, 303), (128, 256), (50, 40)].map(|(w, h)| synthetic_rgb_image(w, h));
+    let imgs = [&imgs[..], &[Image::new(1, 1, [200, 30, 90])]].concat();
 
     let token = det.as_ptr().addr();
     std::thread::scope(|scope| {
-        for thread in 0..3 {
-            let (imgs, expected) = (&imgs, &expected);
+        for (preset, name, edges) in [
+            (InferencePreset::Fast, "fast", false),
+            (InferencePreset::Balanced, "balanced", false),
+            (InferencePreset::Accurate, "accurate", true),
+        ] {
+            let (weights, imgs) = (&weights, &imgs);
             scope.spawn(move || {
                 let det: *const FoloDetector = ptr::without_provenance(token);
-                for i in (thread..).take(2 * imgs.len()).map(|i| i % imgs.len()) {
-                    assert_pred_matches_rust(predict_rgb(det, &imgs[i], Some(opts)).get(), &expected[i]);
-                    // A bad view after a good one rejects the batch and leaves the detector usable.
-                    let views = [rgb_view(&imgs[i]), FoloImageView { stride_bytes: 1, ..rgb_view(&imgs[i]) }];
-                    let mut out = ptr::null_mut();
-                    // SAFETY: The handle, views, options and output slot live through the call.
-                    let status = unsafe {
-                        folo_detector_predict_batch_rgb(det, views.as_ptr(), 2, opts.as_ptr(), &mut out)
-                    };
-                    assert_eq!((status, out.is_null()), (FoloStatus::InvalidImage.code(), true));
+                let opts =
+                    cstr(&format!(r#"{{"preset":"{name}","conf":0.01,"max_det":8,"refine_edges":{edges}}}"#));
+                let ov = PresetOverrides {
+                    conf: Some(0.01),
+                    max_det: Some(8),
+                    refine_edges: Some(edges),
+                    ..Default::default()
+                };
+                let rust = rust_predictor(weights, preset, &ov, false);
+                let (mut owned, mut frames) = (Vec::new(), Vec::new());
+                for img in imgs {
+                    let expected = rust.predict(img).unwrap();
+                    let negative = img.data.iter().map(|v| !v).collect();
+                    let negative = Image::from_raw(img.width, img.height, negative).unwrap();
+                    // Otherwise the comparisons below would pass on any pixels.
+                    assert_ne!(expected.detections, rust.predict(&negative).unwrap().detections);
+                    let mut packed = None;
+                    for (channels, pad) in [(3, 0), (3, 7), (4, 0), (4, 9)] {
+                        let frame = caller_frame(img, channels, pad);
+                        let mut json =
+                            assert_pred_matches_rust(predict_image(det, &frame.1, &opts).get(), &expected);
+                        json["timing"].take();
+                        assert_eq!(&json, packed.get_or_insert_with(|| json.clone()));
+                        frames.push(frame);
+                        owned.push(img.clone());
+                    }
                 }
+                let expected = rust.predict_batch(&owned).unwrap();
+                let mut views: Vec<_> = frames.iter().map(|(_, view)| *view).collect();
+                let batch = predict_batch_rgb(det, Some(&views), Some(&opts));
+                let (b, json) = (batch.get(), borrow_json(batch.get().json));
+                assert_eq!(b.count, expected.len());
+                // SAFETY: The batch owns this many predictions until it drops.
+                let items = unsafe { std::slice::from_raw_parts(b.items, b.count) };
+                for (i, (item, expected)) in items.iter().zip(&expected).enumerate() {
+                    assert_eq!(assert_pred_matches_rust(item, expected), json["results"][i]);
+                }
+
+                // A bad view after good ones rejects the batch and leaves the detector usable.
+                views.push(FoloImageView { stride_bytes: 1, ..views[0] });
+                let mut out = ptr::null_mut();
+                // SAFETY: The handle, views, options and output slot live through the call.
+                let status = unsafe {
+                    folo_detector_predict_batch_rgb(det, views.as_ptr(), views.len(), opts.as_ptr(), &mut out)
+                };
+                assert_eq!((status, out.is_null()), (FoloStatus::InvalidImage.code(), true));
+                predict_image(det, &views[0], &opts);
             });
         }
     });
@@ -228,17 +285,20 @@ fn int8_quantized_checkpoint_loads_and_matches_rust_open_int8() {
 
     let dir = TestDir::new("ffi-int8");
     let qpath = dir.join("quant-n.folo");
-    let mut m = FoloModel::with_rng(ModelConfig::new("n", 2).unwrap(), &mut Rng::seed(31)).unwrap();
+    let mut cfg = ModelConfig::new("n", 2).unwrap();
+    cfg.bn_momentum = WARM_UP_MOMENTUM;
+    let mut m = FoloModel::with_rng(cfg, &mut Rng::seed(31)).unwrap();
+    warm_up(|x| m.forward(x));
     m.set_classes(vec!["a".into(), "b".into()]).unwrap();
     m.set_imgsz(64);
     m.eval();
     m.fuse().unwrap();
-    let sample_t = Tensor::from_vec(vec![0.25f32; 3 * 64 * 64], [1, 3, 64, 64]).unwrap();
+    let sample_t = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(7));
     let cal = calibrate(&m, || std::iter::once(Ok(sample_t.clone())), Method::MinMax).unwrap();
     m.set_int8(Some(cal)).unwrap();
     m.save(&qpath).unwrap();
 
-    let img = synthetic_rgb_image(64, 64);
+    let img = synthetic_rgb_image(200, 130);
     let ov = PresetOverrides { conf: Some(0.01), max_det: Some(10), ..Default::default() };
     let ref_pred = rust_predictor(&qpath, InferencePreset::Fast, &ov, true).predict(&img).unwrap();
 
@@ -247,6 +307,8 @@ fn int8_quantized_checkpoint_loads_and_matches_rust_open_int8() {
 
     let pred_opts = cstr(r#"{"preset":"fast","conf":0.01,"max_det":10}"#);
     assert_pred_matches_rust(predict_rgb(det.as_ptr(), &img, Some(&pred_opts)).get(), &ref_pred);
+    let (_rgba, view) = caller_frame(&img, 4, 5);
+    assert_pred_matches_rust(predict_image(det.as_ptr(), &view, &pred_opts).get(), &ref_pred);
 
     // Exporting an int8-calibrated checkpoint to folo-f16 strips stale folo.quant metadata.
     let f16_dst = dir.join("quant-n-f16.folo");

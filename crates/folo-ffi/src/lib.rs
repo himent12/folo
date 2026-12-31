@@ -19,9 +19,11 @@ use std::ffi::{CStr, c_char};
 use std::path::Path;
 use std::sync::Arc;
 
+use folo_vision::predict::ImageView;
+
 use crate::detector::{
-    DETECTORS, DetectorHandle, detector_info_json, load_detector, predict_batch_files, predict_batch_owned,
-    predict_file, predict_image_owned, profile_detector_handle, validate_profile_options,
+    DETECTORS, DetectorHandle, detector_info_json, load_detector, predict_batch_files, predict_batch_views,
+    predict_file, predict_view, profile_detector_handle, validate_profile_options,
 };
 use crate::device::devices_report;
 use crate::error::{
@@ -30,7 +32,7 @@ use crate::error::{
     to_json,
 };
 use crate::export::export_model;
-use crate::ingest::Pixels;
+use crate::ingest::borrow_image;
 use crate::options::{ExportOptions, LoadOptions, PredictOptions, ProfileOptions, TrackerOptions};
 use crate::tracker::{TRACKERS, create_tracker, reset_tracker, update_tracker_handle};
 use crate::types::{free_batch_prediction, free_prediction, free_track_list};
@@ -273,8 +275,7 @@ ffi_out_fns! {
             return Err(FfiError::null_ptr("image"));
         }
         let opts = PredictOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
-        let frame = handle.frames.ingest(&[Pixels::new(&*image)?]);
-        predict_image_owned(&handle, &frame[0], &opts, 0.0)
+        predict_view(&handle, borrow_image(&*image)?, &opts, 0.0)
     };
     /// Runs batched inference on `count` image file paths. Free `*out_batch` at most once with [`folo_batch_prediction_free`].
     ///
@@ -300,11 +301,11 @@ ffi_out_fns! {
     /// - `out_batch` must be a valid, aligned, writable pointer to `*mut FoloBatchPrediction`.
     fn folo_detector_predict_batch_rgb(detector: *const FoloDetector, images: *const FoloImageView, count: usize, options_json: *const c_char) -> (out_batch: *mut *mut FoloBatchPrediction) => {
         let (handle, opts) = predict_context(detector, options_json)?;
-        let (views, mut pixels) = read_batch_and_reserve::<FoloImageView, Pixels<'_>>(images, count, "images")?;
-        for view in views {
-            pixels.push(Pixels::new(view)?);
+        let (images, mut views) = read_batch_and_reserve::<FoloImageView, ImageView<'_>>(images, count, "images")?;
+        for image in images {
+            views.push(borrow_image(image)?);
         }
-        predict_batch_owned(&handle, &handle.frames.ingest(&pixels), &opts, 0.0)
+        predict_batch_views(&handle, &views, &opts, 0.0)
     };
     /// Profiles `fast`, `balanced`, and `accurate` presets on the detector's live device and weights.
     /// Pass `image_path == NULL` (or `""`) to use FOLO's deterministic synthetic probe image.
@@ -330,7 +331,7 @@ ffi_out_fns! {
             if rgb_data.is_null() && rgb_len == 0 && width == 0 && height == 0 {
                 Ok(None)
             } else {
-                Ok(Some(Pixels::new(&FoloImageView::packed(rgb_data, rgb_len, width, height, 3))?.to_image()))
+                Ok(Some(borrow_image(&FoloImageView::packed(rgb_data, rgb_len, width, height, 3))?.to_image()))
             }
         })
     };
