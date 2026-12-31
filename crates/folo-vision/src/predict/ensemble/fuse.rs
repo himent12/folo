@@ -1,0 +1,153 @@
+//! Fusion of the detections several models found in one image.
+
+use super::{EnsembleConfig, EnsembleFusion};
+use crate::boxes::{Xyxy, box_iou};
+use crate::error::Result;
+use crate::nms::{Detection, NmsConfig, nms_detections};
+
+/// Fuse the detections of several models for one image, `dets[i]` being those of model `i`, highest score first.
+///
+/// [`super::EnsemblePredictor`] does this after running its models. Call it directly for detections from elsewhere,
+/// all in the same pixels and with the same class ids. With a single model there is nothing to fuse: its detections
+/// only pass `conf`, `classes` and `max_det`.
+pub fn merge_ensemble_detections(dets: &[Vec<Detection>], cfg: &EnsembleConfig) -> Result<Vec<Detection>> {
+    cfg.validate(dets.len())?;
+    let all: f64 = (0..dets.len()).map(|i| cfg.weight(i)).sum();
+    Ok(fuse(&dets.iter().map(Vec::as_slice).collect::<Vec<_>>(), cfg, |_| all))
+}
+
+/// [`merge_ensemble_detections`] with valid settings, where `class_weight` is the weight of the models that look for
+/// a class.
+pub(super) fn fuse(
+    dets: &[&[Detection]],
+    cfg: &EnsembleConfig,
+    class_weight: impl Fn(u32) -> f64,
+) -> Vec<Detection> {
+    let usable = |d: &&Detection| {
+        d.score.is_finite() && d.score > 0.0 && d.bbox.is_finite() && cfg.keeps_class(d.class)
+    };
+    let mut out = match (dets, cfg.fusion) {
+        ([only], _) => only.iter().filter(usable).copied().collect(),
+        (_, EnsembleFusion::Wbf) => {
+            let boxes = dets.iter().enumerate().flat_map(|(model, dets)| {
+                dets.iter().filter(usable).map(move |&det| Weighted { det, model, weight: cfg.weight(model) })
+            });
+            weighted_boxes(boxes.collect(), cfg, class_weight)
+        }
+        (_, EnsembleFusion::Nms { nms_kind, box_fusion }) => {
+            let top = (0..dets.len()).map(|i| cfg.weight(i)).fold(0.0, f64::max);
+            let scaled = dets.iter().enumerate().flat_map(|(model, dets)| {
+                let scale = cfg.weight(model) / top;
+                dets.iter()
+                    .filter(usable)
+                    .map(move |d| Detection { score: (f64::from(d.score) * scale) as f32, ..*d })
+            });
+            let nms = NmsConfig {
+                conf: cfg.conf,
+                iou: cfg.iou,
+                max_det: cfg.max_det,
+                agnostic: cfg.agnostic,
+                fusion: box_fusion,
+                nms_kind,
+                ..NmsConfig::default()
+            };
+            nms_detections(&scaled.collect::<Vec<_>>(), &nms)
+        }
+    };
+    out.retain(|d| d.score > cfg.conf);
+    out.truncate(cfg.max_det);
+    out
+}
+
+struct Weighted {
+    det: Detection,
+    model: usize,
+    weight: f64,
+}
+
+impl Weighted {
+    fn mass(&self) -> f64 {
+        self.weight * f64::from(self.det.score)
+    }
+}
+
+/// The boxes of one object.
+struct Cluster {
+    class: u32,
+    /// The average of the boxes so far, which the next ones are compared with.
+    bbox: Xyxy,
+    /// Sum of the edges, each times the mass of its box.
+    edges: [f64; 4],
+    mass: f64,
+    weight: f64,
+    models: Vec<usize>,
+    /// Weight of `models`.
+    found_by: f64,
+}
+
+impl Cluster {
+    fn new(first: &Weighted) -> Self {
+        let mut cluster = Self {
+            class: first.det.class,
+            bbox: first.det.bbox,
+            edges: [0.0; 4],
+            mass: 0.0,
+            weight: 0.0,
+            models: Vec::new(),
+            found_by: 0.0,
+        };
+        cluster.add(first);
+        cluster
+    }
+
+    fn add(&mut self, b: &Weighted) {
+        let mass = b.mass();
+        self.mass += mass;
+        self.weight += b.weight;
+        for (sum, edge) in self.edges.iter_mut().zip(b.det.bbox.to_array()) {
+            *sum += mass * f64::from(edge);
+        }
+        let [x1, y1, x2, y2] = self.edges.map(|sum| (sum / self.mass) as f32);
+        self.bbox = Xyxy::new(x1, y1, x2, y2);
+        if !self.models.contains(&b.model) {
+            self.models.push(b.model);
+            self.found_by += b.weight;
+        }
+    }
+}
+
+/// Weighted Boxes Fusion: from the heaviest box down, each joins the cluster whose average it overlaps most, or
+/// starts one. The order does not depend on that of the models.
+fn weighted_boxes(
+    mut boxes: Vec<Weighted>,
+    cfg: &EnsembleConfig,
+    class_weight: impl Fn(u32) -> f64,
+) -> Vec<Detection> {
+    boxes.sort_by(|a, b| b.mass().total_cmp(&a.mass()).then_with(|| Detection::cmp_desc(&a.det, &b.det)));
+    let mut clusters: Vec<Cluster> = Vec::new();
+    for b in &boxes {
+        let mut best: Option<(f32, usize)> = None;
+        for (i, cluster) in clusters.iter().enumerate() {
+            if cfg.agnostic || cluster.class == b.det.class {
+                let iou = box_iou(&cluster.bbox, &b.det.bbox);
+                if iou > best.map_or(cfg.iou, |(iou, _)| iou) {
+                    best = Some((iou, i));
+                }
+            }
+        }
+        match best {
+            Some((_, i)) => clusters[i].add(b),
+            None => clusters.push(Cluster::new(b)),
+        }
+    }
+    let mut out: Vec<Detection> = clusters
+        .iter()
+        .map(|c| Detection {
+            bbox: c.bbox,
+            score: (c.mass / c.weight * (c.found_by / class_weight(c.class)).min(1.0)) as f32,
+            class: c.class,
+        })
+        .collect();
+    out.sort_by(Detection::cmp_desc);
+    out
+}

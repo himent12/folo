@@ -3,6 +3,7 @@
 mod area;
 mod auto_size;
 mod config;
+mod ensemble;
 mod letterbox;
 mod paired;
 mod view;
@@ -22,6 +23,7 @@ pub(crate) use area::area_canvas;
 pub(crate) use auto_size::AutoSize;
 pub use config::{Precision, PredictConfig, Prediction, Timing, f16_unavailable};
 pub(crate) use config::{validate_nms_rules, validate_ranking};
+pub use ensemble::{EnsembleConfig, EnsembleFusion, EnsemblePredictor, merge_ensemble_detections};
 pub(crate) use letterbox::upload_images_on_device;
 pub use letterbox::{letterbox_on_device, letterbox_on_device_as, letterbox_on_host};
 use letterbox::{letterbox_on_device_views, letterbox_on_host_rgb0, letterbox_on_host_views};

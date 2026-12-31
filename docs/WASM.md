@@ -100,10 +100,9 @@ Options match `/api/predict` (docs/API.md), resolved centrally through `folo_vis
 - `confInclusive`: optional boolean (default `false`). When `true`, uses inclusive (`score >= conf`) thresholding
   matching `folo val`'s calibrated F1 operating points (`ThresholdCalibration`); when `false`, uses strict `score > conf`.
   Both `perClassConf` and `confInclusive` are inherited by `detectTiled` and `detectTta` on both CPU and WebGPU paths.
-- `classes`: optional array of class ids and names. Only these classes are kept, before NMS and before `maxDet` counts.
-  This holds for an `o2o` head too, where `folo predict` counts `maxDet` over all classes first and so can return fewer
-  boxes. A name matches exactly, or else in any letter case. A class that the model does not have rejects the call, and
-  an empty array keeps nothing. `FoloOmni.detect` takes it too.
+- `classes`: optional array of class ids and names. Only these classes are kept, before NMS and before `maxDet` counts,
+  with an `o2o` head too. A name matches exactly, or else in any letter case. A class that the model does not have
+  rejects the call, and an empty array keeps nothing. `FoloOmni.detect` takes it too.
 - `agnosticNms`: optional boolean (default `false`). When `true`, boxes of different classes suppress each other, also
   where `detectTiled` and `detectTta` merge their passes (as with `classAgnostic`). An `o2o` head runs no NMS on a
   single view, which `effective.notes` then says. `FoloOmni.detect` takes it too.

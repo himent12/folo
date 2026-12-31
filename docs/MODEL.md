@@ -635,6 +635,10 @@ both branches and are trained with dual assignment; `head = "o2m"` files (every 
   then applies `conf`: the same detections, minus the second class of an anchor, exactly as o2m prediction is
   single-label. `iou` is unused. Anchors whose best score is not `> conf` are dropped before ranking, which changes
   nothing (they contribute no pair above `conf`).
+  A class filter (`classes`) also acts before the cut, so boxes of other classes never take one of the `max_det` places.
+  Single-label prediction then ranks only the anchors whose best class is wanted. Multi-label prediction ranks each
+  anchor by its best wanted class and builds pairs of wanted classes only. Per-class confidence thresholds still act
+  after the cut.
 - The branch is a switch on the model (`FoloModel::set_head_mode`, `folo predict/val --head o2m`), so the same
   `o2o` model can also predict with its o2m branch and NMS (to compare them). An `o2m` model has no o2o branch.
 - Export: `.folo` exports keep both branches. ONNX exports the predicting branch only; `--decode` of an o2o model

@@ -19,11 +19,28 @@ fn top_sorted<K: Ord + Copy>(v: &mut Vec<(f32, K)>, k: usize) {
     v.sort_unstable_by(by_score);
 }
 
-fn keep_det(d: &Detection, cfg: &NmsConfig) -> bool {
-    cfg.score_passes(d.score, cfg.conf_for_class(d.class)) && class_allowed(cfg, d.class)
+/// The per-class thresholds act after the cut, unlike the class filter.
+fn passes_class_conf(d: &Detection, cfg: &NmsConfig) -> bool {
+    cfg.score_passes(d.score, cfg.conf_for_class(d.class))
+}
+
+/// The class an anchor competes with, and its score. With one label per anchor that is the best of all classes, if it
+/// is a wanted one. With several labels it is the best of the wanted classes.
+fn best_wanted(row: &[f32], cfg: &NmsConfig, min_conf: f32) -> Option<(usize, f32)> {
+    match &cfg.classes {
+        Some(wanted) if cfg.multi_label => wanted
+            .iter()
+            .filter_map(|&c| Some((*row.get(c as usize)?, c as usize)))
+            .filter(|&(s, _)| cfg.score_passes(s, min_conf))
+            .min_by(by_score)
+            .map(|(s, c)| (c, s)),
+        _ => best_class(row, min_conf).filter(|&(c, _)| class_allowed(cfg, c as u32)),
+    }
 }
 
 /// Post-process of the one-to-one (NMS-free) head for one image (docs/MODEL.md §6.6).
+///
+/// Boxes of a class outside [`NmsConfig::classes`] do not count towards `max_det`.
 ///
 /// # Panics
 /// If `scores.len() != boxes.len() * num_classes`, or there are more than `u32::MAX` anchors.
@@ -43,7 +60,7 @@ pub fn topk_detections(
         .chunks_exact(num_classes)
         .enumerate()
         .filter_map(|(a, row)| {
-            let (bc, bs) = best_class(row, min_conf)?;
+            let (bc, bs) = best_wanted(row, cfg, min_conf)?;
             cfg.score_passes(bs, min_conf).then_some((bs, (a as u32, bc as u32)))
         })
         .collect();
@@ -56,7 +73,7 @@ pub fn topk_detections(
                 scores[a as usize * num_classes..(a as usize + 1) * num_classes]
                     .iter()
                     .enumerate()
-                    .filter(|&(_, &s)| cfg.score_passes(s, min_conf))
+                    .filter(|&(c, &s)| cfg.score_passes(s, min_conf) && class_allowed(cfg, c as u32))
                     .map(move |(c, &s)| (s, (rank as u32, c as u32)))
             })
             .collect();
@@ -72,7 +89,7 @@ pub fn topk_detections(
     } else {
         anchors.iter().map(|&(s, (a, c))| Detection { bbox: boxes[a as usize], score: s, class: c }).collect()
     };
-    dets.into_iter().filter(|d| keep_det(d, cfg)).collect()
+    dets.into_iter().filter(|d| passes_class_conf(d, cfg)).collect()
 }
 
 /// [`topk_detections`] single-label from pre-extracted [`Candidate`]s.
@@ -82,7 +99,7 @@ pub fn topk_candidates(cands: &[Candidate], cfg: &NmsConfig) -> Vec<Detection> {
     let mut ranked: Vec<(f32, (u32, u32))> = cands
         .iter()
         .enumerate()
-        .filter(|(_, c)| cfg.score_passes(c.score, min_conf))
+        .filter(|(_, c)| cfg.score_passes(c.score, min_conf) && class_allowed(cfg, c.class))
         .map(|(i, c)| (c.score, (c.anchor, i as u32)))
         .collect();
     top_sorted(&mut ranked, cfg.max_det);
@@ -90,6 +107,6 @@ pub fn topk_candidates(cands: &[Candidate], cfg: &NmsConfig) -> Vec<Detection> {
         .into_iter()
         .map(|(_, (_, i))| cands[i as usize])
         .map(|c| Detection { bbox: c.bbox, score: c.score, class: c.class })
-        .filter(|d| keep_det(d, cfg))
+        .filter(|d| passes_class_conf(d, cfg))
         .collect()
 }
