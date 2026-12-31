@@ -94,19 +94,34 @@ fn event() -> Message {
 /// `tensorboard --logdir <run directory>`.
 ///
 /// Each process writes its own file. A resumed run marks the epoch it continues from, so TensorBoard hides points of
-/// later epochs from the abandoned attempt.
+/// later epochs from the abandoned attempt. After a failed write the next epoch starts another file, because TensorBoard
+/// stops reading at a damaged record.
 pub struct TensorBoardTracker {
     dir: PathBuf,
-    file: Option<(PathBuf, File)>,
+    pub(super) file: Option<(PathBuf, File)>,
+    /// First epoch that no file has yet.
+    next: u32,
 }
 
 impl TensorBoardTracker {
     /// Write an event file into `dir`.
     pub fn new(dir: impl AsRef<Path>) -> Self {
-        Self { dir: dir.as_ref().to_path_buf(), file: None }
+        Self { dir: dir.as_ref().to_path_buf(), file: None, next: 1 }
     }
 
-    fn create(&mut self) -> Result<&mut (PathBuf, File)> {
+    /// Start a file if there is none.
+    fn open(&mut self) -> Result<()> {
+        if self.file.is_none() {
+            self.file = Some(self.create()?);
+            self.write(event().bytes(3, b"brain.Event:2"))?;
+            // SessionLog { status: START } drops the points from this step on that earlier files have.
+            let start = Message::default().int(1, 1);
+            self.write(event().int(2, u64::from(self.next)).bytes(7, &start.0))?;
+        }
+        Ok(())
+    }
+
+    fn create(&self) -> Result<(PathBuf, File)> {
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut n = 0;
         loop {
@@ -114,7 +129,7 @@ impl TensorBoardTracker {
             let name = format!("events.out.tfevents.{secs:010}.folo.{}.{n}", std::process::id());
             let path = self.dir.join(name);
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(f) => return Ok(self.file.insert((path, f))),
+                Ok(f) => return Ok((path, f)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
                 Err(e) => return Err(Error::io(path, e)),
             }
@@ -122,11 +137,13 @@ impl TensorBoardTracker {
     }
 
     fn write(&mut self, event: Message) -> Result<()> {
-        let Some((path, file)) = &mut self.file else {
-            return Err(Error::Failed("the TensorBoard file could not be created".into()));
+        let Some((path, mut file)) = self.file.take() else {
+            return Err(Error::Failed("no TensorBoard file is open".into()));
         };
         // One write per record, so a reader never waits for the rest of one.
-        file.write_all(&record(&event.0)).map_err(|e| Error::io(&*path, e))
+        file.write_all(&record(&event.0)).map_err(|e| Error::io(&path, e))?;
+        self.file = Some((path, file));
+        Ok(())
     }
 }
 
@@ -136,19 +153,19 @@ impl TrainTracker for TensorBoardTracker {
     }
 
     fn run_started(&mut self, run: &RunInfo) -> Result<()> {
-        self.create()?;
-        self.write(event().bytes(3, b"brain.Event:2"))?;
-        // SessionLog { status: START } drops the points from this step on that earlier files have.
-        let start = Message::default().int(1, 1);
-        self.write(event().int(2, u64::from(run.completed_epochs) + 1).bytes(7, &start.0))
+        (self.file, self.next) = (None, run.completed_epochs + 1);
+        self.open()
     }
 
     fn epoch_ended(&mut self, epoch: &EpochInfo<'_>) -> Result<()> {
+        self.open()?;
         let mut summary = Message::default();
         for (tag, v) in epoch.scalars() {
             let value = Message::default().bytes(1, tag.as_bytes()).float(2, v as f32);
             summary = summary.bytes(1, &value.0);
         }
-        self.write(event().int(2, u64::from(epoch.epoch)).bytes(5, &summary.0))
+        self.write(event().int(2, u64::from(epoch.epoch)).bytes(5, &summary.0))?;
+        self.next = epoch.epoch + 1;
+        Ok(())
     }
 }

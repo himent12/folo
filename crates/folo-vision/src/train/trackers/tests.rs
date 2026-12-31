@@ -82,6 +82,78 @@ fn csv_keeps_rows_it_could_not_write() {
     let text = std::fs::read_to_string(&path).unwrap();
     let first: Vec<&str> = text.lines().map(|l| l.split(',').next().unwrap()).collect();
     assert_eq!(first, ["epoch", "1", "2", "3"]);
+
+    // The last epoch has no next one, so the end of the run tries again.
+    std::fs::rename(dir.join("later"), dir.join("away")).unwrap();
+    assert!(feed(&mut t, 4, 4.0).is_err());
+    std::fs::rename(dir.join("away"), dir.join("later")).unwrap();
+    t.run_ended(&DONE).unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().lines().last().unwrap().starts_with("4,4,"));
+}
+
+/// Make `path` unreadable and unwritable, on every system: a directory is in its place. Returns the undo.
+fn block(path: &Path) -> impl FnOnce() + use<> {
+    let (path, away) = (path.to_path_buf(), path.with_extension("away"));
+    let existed = std::fs::rename(&path, &away).is_ok();
+    std::fs::create_dir(&path).unwrap();
+    move || {
+        std::fs::remove_dir(&path).unwrap();
+        if existed {
+            std::fs::rename(&away, &path).unwrap();
+        }
+    }
+}
+
+#[test]
+fn csv_sorts_out_old_rows_later_if_it_cannot_at_the_start() {
+    let dir = TestDir::new("tracker-csv-blocked");
+    let path = dir.join("results.csv");
+    let cells = |n: u32| format!("{n}.1,{n}.2,{n}.3,0.6,0.7,0.5,0.4,0.01,0.002\n");
+    for (completed, kept, times) in
+        [(1, format!("1,1.5,{}", cells(1)), ["2.5", "3.5"]), (0, String::new(), ["1", "2"])]
+    {
+        let mut t = CsvTracker::new(&path);
+        t.run_started(&run_info(0)).unwrap();
+        feed(&mut t, 1, 1.5).unwrap();
+        feed(&mut t, 2, 3.0).unwrap();
+        let old = std::fs::read_to_string(&path).unwrap();
+
+        let unblock = block(&path);
+        let mut t = CsvTracker::new(&path);
+        assert!(t.run_started(&run_info(completed)).is_err());
+        assert!(feed(&mut t, completed + 1, 1.0).is_err());
+        unblock();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old, "a failed start loses nothing");
+        feed(&mut t, completed + 2, 2.0).unwrap();
+        let new: String = (1..)
+            .zip(times)
+            .map(|(i, s)| format!("{},{s},{}", completed + i, cells(completed + i)))
+            .collect();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{HEADER}\n{kept}{new}"));
+    }
+    assert_eq!(files(&dir), ["results.csv"], "no temporary file is left");
+}
+
+/// The same with a real lock, as a spreadsheet program holds it.
+#[cfg(windows)]
+#[test]
+fn csv_waits_for_a_locked_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = TestDir::new("tracker-csv-lock");
+    let path = dir.join("results.csv");
+    let mut t = CsvTracker::new(&path);
+    t.run_started(&run_info(0)).unwrap();
+    feed(&mut t, 1, 1.0).unwrap();
+    feed(&mut t, 2, 2.0).unwrap();
+    let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    let mut t = CsvTracker::new(&path);
+    assert!(t.run_started(&run_info(1)).is_err());
+    drop(lock);
+    feed(&mut t, 2, 5.0).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let start: Vec<String> =
+        text.lines().map(|l| l.split(',').take(2).collect::<Vec<_>>().join(",")).collect();
+    assert_eq!(start, ["epoch,time", "1,1", "2,6"]);
 }
 
 /// CRC-32C bit by bit, independent of the table in the tracker.
@@ -249,6 +321,35 @@ fn tensorboard_files_decode_to_the_metrics() {
     assert!(starts.contains(&(2, Wire::Int(3))) && starts.contains(&(2, Wire::Int(1))), "{starts:?}");
 }
 
+#[test]
+fn tensorboard_starts_another_file_after_a_failure() {
+    let dir = TestDir::new("tracker-tb-late");
+    let logs = dir.join("later");
+    let mut t = TensorBoardTracker::new(&logs);
+    assert!(t.run_started(&run_info(2)).is_err() && feed(&mut t, 3, 1.0).is_err());
+    std::fs::create_dir(&logs).unwrap();
+    feed(&mut t, 4, 2.0).unwrap();
+    // A handle that cannot be written to stands for a disk that is full.
+    let (path, _) = t.file.take().unwrap();
+    let read_only = std::fs::File::open(&path).unwrap();
+    t.file = Some((path, read_only));
+    assert!(feed(&mut t, 5, 3.0).is_err());
+    feed(&mut t, 6, 4.0).unwrap();
+
+    // Every file is whole. Its first step is the one after the last that was written, so nothing old shows up again.
+    let mut got: Vec<_> = event_files(&logs)
+        .iter()
+        .map(|f| {
+            let start = fields(&records(&std::fs::read(f).unwrap())[1])[1].clone();
+            let mut steps: Vec<u64> = scalars(f).iter().map(|s| s.0).collect();
+            steps.dedup();
+            (start, steps)
+        })
+        .collect();
+    got.sort_by_key(|(_, steps)| steps.clone());
+    assert_eq!(got, [((2, Wire::Int(3)), vec![4]), ((2, Wire::Int(5)), vec![6])]);
+}
+
 fn json_lines(path: &Path) -> Vec<Value> {
     std::fs::read_to_string(path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
@@ -279,6 +380,18 @@ fn json_lines_are_flat_records() {
     );
     assert_eq!(got[2]["train/box_loss"], Value::Null);
     assert_eq!(got[3], json!({ "type": "run_ended", "status": "failed" }));
+
+    // Records that could not be written come with the next one, after half a line of a process that was killed.
+    std::fs::write(&path, std::fs::read_to_string(&path).unwrap() + r#"{"type":"epo"#).unwrap();
+    let unblock = block(&path);
+    let mut t = JsonlTracker::new(&path);
+    assert!(t.run_started(&run_info(2)).is_err() && feed(&mut t, 3, 1.0).is_err());
+    unblock();
+    t.run_ended(&DONE).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let kinds: Vec<Value> =
+        text.lines().skip(5).map(|l| serde_json::from_str::<Value>(l).unwrap()["type"].clone()).collect();
+    assert_eq!(kinds, ["run_started", "epoch", "run_ended"]);
 }
 
 #[test]
@@ -286,6 +399,7 @@ fn webhook_addresses_cannot_hold_secrets() {
     let ok = |s: &str| Address::parse(s).unwrap();
     assert_eq!(ok("http://localhost:8080/hook"), ok("http://localhost:8080/hook"));
     assert_ne!(ok("http://localhost"), ok("http://localhost:81"));
+    assert_eq!(ok("HTTP://localhost/A"), ok("http://localhost/A"));
     assert_eq!(ok("http://[::1]:80/"), ok("http://[::1]"));
     for (bad, why) in [
         ("https://example.com/hook", "http://"),
@@ -382,15 +496,19 @@ fn webhook_failures_are_reported_and_do_not_block() {
         0 => reply(s, "500 Oops"),
         1 => reply(s, "302 Found\r\nLocation: http://127.0.0.1:1/"),
         2 => s.write_all(b"220 mail server\r\n").unwrap(),
+        3 => reply(s, "2xx OK"),
+        4 => reply(s, "204"),
         _ => reply(s, "200 OK"),
     });
-    for want in ["status 500", "status 302", "no HTTP answer"] {
+    for want in ["status 500", "status 302", "no HTTP answer", "no HTTP answer"] {
         let mut t = WebhookTracker::new(&url).unwrap();
         let e = t.run_ended(&DONE).unwrap_err().to_string();
         assert!(e.contains(want), "{e}");
     }
-    WebhookTracker::new(&url).unwrap().run_ended(&DONE).unwrap();
-    assert_eq!(requests.try_iter().count(), 4);
+    for _ in ["204 without a reason", "200 OK"] {
+        WebhookTracker::new(&url).unwrap().run_ended(&DONE).unwrap();
+    }
+    assert_eq!(requests.try_iter().count(), 6);
 
     // A receiver that takes the connection and never answers holds up only its own thread.
     let (hold, held) = channel();
@@ -427,20 +545,57 @@ impl TrainTracker for Flaky {
     }
 }
 
+fn epoch_event(n: u32) -> RunEvent {
+    let (train_loss, val) = (NO_LOSS, no_metrics());
+    RunEvent::Epoch(Epoch { epoch: n, train_loss, val, duration_s: 0.0 })
+}
+
 #[test]
-fn a_tracker_is_dropped_after_three_failures_in_a_row() {
+fn a_failing_tracker_stays_on_but_does_not_fill_the_log() {
     let calls: Arc<Mutex<Vec<String>>> = Arc::default();
     let mut set = TrackerSet::new();
-    set.add(Box::new(Flaky { bad: vec![1, 2, 4, 5, 6], calls: calls.clone() }));
-    let epoch = |n| {
-        let (train_loss, val) = (NO_LOSS, no_metrics());
-        RunEvent::Epoch(Epoch { epoch: n, train_loss, val, duration_s: 0.0 })
-    };
-    let warnings: Vec<usize> = (1..=7).map(|n| set.observe(&epoch(n)).len()).collect();
-    assert_eq!(warnings, [1, 1, 0, 1, 1, 1, 0]);
-    assert_eq!(calls.lock().unwrap().len(), 6);
-    let status = StatusEvent::new(RunStatus::Failed, Some("x".into()));
-    assert!(set.observe(&RunEvent::Status(status)).is_empty());
+    set.add(Box::new(Flaky { bad: vec![1, 2, 4, 5, 6, 7, 9], calls: calls.clone() }));
+    let warnings: Vec<Vec<String>> = (1..=9).map(|n| set.observe(&epoch_event(n))).collect();
+    assert_eq!(warnings.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 0, 1, 1, 1, 0, 0, 1]);
+    assert!(warnings[5][0].ends_with("without more warnings"), "{warnings:?}");
+    assert_eq!(calls.lock().unwrap().len(), 9);
+}
+
+#[test]
+fn a_locked_csv_file_gets_every_row_in_the_end() {
+    let dir = TestDir::new("tracker-csv-long");
+    let path = dir.join("results.csv");
+    let mut set = TrackerSet::new();
+    set.add(Box::new(CsvTracker::new(&path)));
+    let unblock = block(&path);
+    let warned = (1..=6).filter(|n| !set.observe(&epoch_event(*n)).is_empty()).count();
+    assert_eq!(warned, 3);
+    let ended = RunEvent::Status(StatusEvent::new(RunStatus::Completed, None));
+    assert_eq!(set.observe(&ended).len(), 1, "a file that is incomplete at the end is always reported");
+    unblock();
+    assert!(set.observe(&epoch_event(7)).is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 8);
+}
+
+#[test]
+fn a_tracker_that_panics_is_dropped() {
+    struct Broken;
+    impl TrainTracker for Broken {
+        fn name(&self) -> &str {
+            "broken"
+        }
+        fn epoch_ended(&mut self, _: &EpochInfo<'_>) -> Result<()> {
+            panic!("a bug in the tracker");
+        }
+    }
+    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut set = TrackerSet::new();
+    set.add(Box::new(Broken));
+    set.add(Box::new(Flaky { bad: Vec::new(), calls: calls.clone() }));
+    let warnings = set.observe(&epoch_event(1));
+    assert!(warnings.len() == 1 && warnings[0].contains("the broken tracker panicked"), "{warnings:?}");
+    assert!(set.observe(&epoch_event(2)).is_empty());
+    assert_eq!(calls.lock().unwrap().len(), 2, "the others go on");
 }
 
 fn options(dir: &Path) -> TrainOptions {

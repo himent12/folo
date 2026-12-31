@@ -137,7 +137,9 @@ impl Trainer {
             self.log_info("head o2o: dual assignment (one-to-many + one-to-one losses, weights 0.8 / 0.2 → 0.1 / 0.9 over the run); validation uses the one-to-one head without NMS");
         }
         if let Some(lora) = &self.lora {
-            self.log_info(lora.summary(&self.model));
+            let (summary, warning) = (lora.summary(&self.model), lora.size_warning());
+            self.log_info(summary);
+            warning.into_iter().for_each(|w| self.log_warn(w));
         }
         if let Some(aux) = &self.aux_head {
             self.log_info(format!(
@@ -295,6 +297,10 @@ impl Trainer {
             }
         }
         self.settle_write()?;
+        // A stop inside an epoch comes before the averaged weights are brought up to date.
+        if let Some(lora) = &self.lora {
+            lora.sync_ema(self.ema.as_ref())?;
+        }
         let status = if stopped {
             self.log_info(format!("stopped after {} completed epochs", self.epoch));
             RunStatus::Stopped

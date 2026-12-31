@@ -157,7 +157,7 @@ impl LoraRun {
         let total = model.num_parameters();
         let skipped = match self.adapters.grouped_layers().len() {
             0 => String::new(),
-            n => format!("; {n} depthwise or grouped convolutions have no low-rank form and stay frozen"),
+            n => format!("; depthwise and grouped convolutions have no low-rank form and stay frozen ({n})"),
         };
         format!(
             "LoRA: rank {}, alpha {} (scale {}) on {} layers of a model with {total} parameters; trains {adapters} in \
@@ -168,6 +168,21 @@ impl LoraRun {
             self.adapters.factors().0.len(),
             if self.train_bn { " and BatchNorm layers" } else { "; other BatchNorm layers are frozen" },
         )
+    }
+}
+
+impl LoraRun {
+    /// A warning if the adapters are not small, which is the point of them.
+    pub(super) fn size_warning(&self) -> Option<String> {
+        let weight = |p: &LoraPair| p.b.dims()[0] * p.a.dims()[1..].iter().product::<usize>();
+        let weights: usize = self.adapters.factors().0.iter().map(weight).sum();
+        let factors = self.num_parameters();
+        (factors > weights).then(|| {
+            format!(
+                "LoRA: the adapters have {factors} parameters, more than the {weights} of the weights they adapt; a \
+                 lower lora_rank needs less memory and makes smaller files"
+            )
+        })
     }
 }
 

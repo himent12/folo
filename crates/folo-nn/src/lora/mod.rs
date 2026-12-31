@@ -52,6 +52,7 @@ pub use target::LoraTarget;
 
 use crate::Result;
 use crate::init::{FanMode, kaiming_uniform};
+use crate::module::Module;
 
 /// Name of the down projection `A` in a layer.
 pub(crate) const LORA_A: &str = "lora_a";
@@ -121,6 +122,17 @@ impl LoraConfig {
     }
 }
 
+/// Name of the tensor `name` of the layer at `path`, which is empty if the layer is the whole model.
+fn join(path: &str, name: &str) -> String {
+    if path.is_empty() { name.to_string() } else { format!("{path}.{name}") }
+}
+
+/// Call `f` on `model`, with an empty path, and on every module in it.
+fn visit_modules(model: &dyn Module, f: &mut dyn FnMut(&str, &dyn Module)) {
+    f("", model);
+    model.for_each_module(f);
+}
+
 /// Fresh factors of a weight `[out, in]` or `[out, in, k, k]`: `A` Kaiming uniform with PyTorch's `a = √5`, which is
 /// `U(±1 / √fan_in)`, and `B` zero.
 fn new_factors(weight: &Tensor, rank: usize, rng: &mut Rng) -> Result<(Tensor, Tensor)> {
@@ -136,6 +148,7 @@ fn factor_dims(weight: &[usize], rank: usize) -> Result<(Vec<usize>, Vec<usize>)
         !matches!(weight.len(), 2 | 4) || weight.contains(&0),
         "LoRA adapts [out, in] and [out, in, k, k] weights, got {weight:?}"
     );
+    invalid_if!(rank == 0, "LoRA: rank must be at least 1");
     let (mut a, mut b) = (weight.to_vec(), vec![weight[0], rank]);
     a[0] = rank;
     b.resize(weight.len(), 1);

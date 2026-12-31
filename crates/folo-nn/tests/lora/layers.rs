@@ -148,6 +148,43 @@ fn half_precision_layers_merge_too() {
     assert_eq!(bits(&layer.base().weight.to_dtype(folo_core::DType::F32).unwrap()), base);
 }
 
+/// A merged layer does not list its factors, so a conversion of the model cannot reach them. The CPU computes only in
+/// `F32`, so `tests/gpu/lora.rs` has the forward in `F16`.
+#[test]
+fn factors_follow_a_conversion_made_while_merged() {
+    use folo_core::DType::{F16, F32};
+    let trained = || {
+        let cases = cases(&LoraConfig::new(3).alpha(4.5));
+        cases.iter().for_each(|c| randomize(&c.1.named_parameters(), &mut Rng::seed(9)));
+        cases
+    };
+    for ((what, mut layer, _, x), (_, mut twin, ..)) in trained().into_iter().zip(trained()) {
+        layer.merge();
+        layer.to_dtype(F16).unwrap();
+        layer.unmerge();
+        assert!(layer.named_tensors().iter().all(|t| t.tensor.dtype() == F16), "{what}");
+        assert!(layer.named_parameters().iter().all(|(_, t)| t.requires_grad()), "{what}");
+
+        // The same as converting it unmerged.
+        twin.to_dtype(F16).unwrap();
+        layer.to_dtype(F32).unwrap();
+        twin.to_dtype(F32).unwrap();
+        assert_bits_eq(&layer.forward(&x).unwrap(), &twin.forward(&x).unwrap(), &what);
+    }
+}
+
+#[test]
+fn a_half_precision_layer_cannot_be_adapted() {
+    let r = &mut Rng::seed(4);
+    let (mut fc, mut conv) = (linear(1), Conv2d::new(convs()[1], r));
+    fc.to_dtype(folo_core::DType::F16).unwrap();
+    conv.to_dtype(folo_core::DType::F16).unwrap();
+    let cfg = LoraConfig::new(2);
+    for e in [LoraLinear::new(fc, &cfg, r).err().unwrap(), LoraConv2d::new(conv, &cfg, r).err().unwrap()] {
+        assert!(e.to_string().contains("training needs F32"), "{e}");
+    }
+}
+
 #[test]
 fn dropout_acts_only_in_training_and_keeps_the_mean() {
     let cfg = LoraConfig::new(4).dropout(0.25);

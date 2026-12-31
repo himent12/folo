@@ -6,14 +6,15 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Grads, Tensor, TensorId, no_grad};
 
 use super::layers::Adaptable;
-use super::{LORA_A, LORA_B, LoraConfig, add_delta, as_matrix, new_factors};
+use super::{LORA_A, LORA_B, LoraConfig, add_delta, as_matrix, join, new_factors, visit_modules};
 use crate::module::{Module, TensorKind};
 use crate::{Error, Result};
 
 /// The factors of one layer.
 #[derive(Debug, Clone)]
 pub struct LoraPair {
-    /// Path of the layer in its model, such as `backbone.stage2.cv1.conv`. Its weight is `<layer>.weight`.
+    /// Path of the layer in its model, such as `backbone.stage2.cv1.conv`. Its weight is `<layer>.weight`. The path is
+    /// empty if the layer is the whole model, and the names then have no `<layer>.`.
     pub layer: String,
     /// Down projection, `[r, in]` or `[r, in, k, k]`.
     pub a: Tensor,
@@ -24,7 +25,7 @@ pub struct LoraPair {
 impl LoraPair {
     /// Name of the adapted weight.
     pub fn weight_name(&self) -> String {
-        format!("{}.weight", self.layer)
+        join(&self.layer, "weight")
     }
 }
 
@@ -49,8 +50,8 @@ impl LoraFactors {
 impl Module for LoraFactors {
     fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
         for p in &self.0 {
-            f(&format!("{}.{LORA_A}", p.layer), &p.a, TensorKind::Parameter);
-            f(&format!("{}.{LORA_B}", p.layer), &p.b, TensorKind::Parameter);
+            f(&join(&p.layer, LORA_A), &p.a, TensorKind::Parameter);
+            f(&join(&p.layer, LORA_B), &p.b, TensorKind::Parameter);
         }
     }
 }
@@ -121,7 +122,7 @@ impl LoraAdapters {
              for; use LoraLinear and LoraConv2d, or set it to 0"
         );
         let (mut paths, mut grouped) = (HashSet::new(), Vec::new());
-        model.for_each_module(&mut |path, m| {
+        visit_modules(model, &mut |path, m| {
             if Adaptable::of(m).is_some() {
                 paths.insert(path.to_string());
             } else if (m as &dyn std::any::Any).is::<crate::Conv2d>() && eligible(path) {
@@ -130,7 +131,7 @@ impl LoraAdapters {
         });
         let (mut factors, mut weights) = (Vec::new(), Vec::new());
         let (mut seen, mut failed) = (HashSet::new(), None);
-        model.for_each_module(&mut |path, m| {
+        visit_modules(model, &mut |path, m| {
             let Some(layer) = Adaptable::of(m) else { return };
             let weight = layer.weight();
             let covered = eligible(path) && config.target.covers(path, &layer, &|p| paths.contains(p));
@@ -140,7 +141,8 @@ impl LoraAdapters {
             let mut add = || -> Result<()> {
                 invalid_if!(
                     weight.dtype() != DType::F32,
-                    "LoraAdapters: `{path}.weight` is {}, training needs F32",
+                    "LoraAdapters: `{}` is {}, training needs F32",
+                    join(path, "weight"),
                     weight.dtype()
                 );
                 let (a, b) = new_factors(weight, config.rank, rng)?;
@@ -221,21 +223,39 @@ impl LoraAdapters {
 
     /// Set the covered weights of `model`, another copy of the adapted one, to `W₀ + scale · B·A` with `factors`.
     /// For example, `factors` can be the moving average of [`Self::factors`] and `model` the averaged model.
+    ///
+    /// The factors are matched by layer and can be in any order. Nothing is changed if anything does not fit.
     pub fn write_weights_to(&self, factors: &LoraFactors, model: &dyn Module) -> Result<()> {
         let _g = no_grad();
+        let given: HashMap<&str, &LoraPair> = factors.0.iter().map(|p| (p.layer.as_str(), p)).collect();
         invalid_if!(
-            factors.0.len() != self.weights.len(),
-            "LoraAdapters: got factors of {} layers, the adapters have {}",
+            factors.0.len() != self.weights.len() || given.len() != self.weights.len(),
+            "LoraAdapters: got factors of {} different layers in {} pairs, the adapters have {}",
+            given.len(),
             factors.0.len(),
             self.weights.len()
         );
         let tensors: HashMap<String, Tensor> =
             model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
-        for (p, (_, base)) in factors.0.iter().zip(&self.weights) {
-            let weight =
-                tensors.get(&p.weight_name()).filter(|t| t.shape() == base.shape()).ok_or_else(|| {
-                    Error::Invalid(format!("LoraAdapters: the model has no `{}`", p.weight_name()))
+        let mut updates = Vec::new();
+        for (own, (_, base)) in self.factors.0.iter().zip(&self.weights) {
+            let p = given
+                .get(own.layer.as_str())
+                .filter(|p| p.a.shape() == own.a.shape() && p.b.shape() == own.b.shape())
+                .ok_or_else(|| {
+                    Error::Invalid(format!("LoraAdapters: no factors of the right shape for `{}`", own.layer))
                 })?;
+            let weight =
+                tensors.get(&own.weight_name()).filter(|t| t.shape() == base.shape()).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "LoraAdapters: the model has no `{}` of shape {:?}",
+                        own.weight_name(),
+                        base.dims()
+                    ))
+                })?;
+            updates.push((weight, base, p));
+        }
+        for (weight, base, p) in updates {
             weight.copy_from(&base.to_dtype(weight.dtype())?.to_device(weight.device())?)?;
             add_delta(weight, &p.a, &p.b, self.config.scale())?;
         }
@@ -247,7 +267,7 @@ impl Module for LoraAdapters {
     fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
         self.factors.visit_tensors(f);
         for (p, (_, base)) in self.factors.0.iter().zip(&self.weights) {
-            f(&format!("{}.base", p.layer), base, TensorKind::Buffer);
+            f(&join(&p.layer, "base"), base, TensorKind::Buffer);
         }
     }
 }

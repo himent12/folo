@@ -126,7 +126,10 @@ fn try_hardlink_temp(src: &Path, dst: &Path) -> std::io::Result<PathBuf> {
     ))
 }
 
-fn write_atomic(path: &Path, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<()> {
+pub(super) fn write_atomic(
+    path: &Path,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     let (tmp, mut f) = folo_nn::io::safetensors::create_temp_beside(path)?;
     #[cfg_attr(target_arch = "wasm32", allow(clippy::drop_non_drop))]
     let written = fill(&mut f).and_then(|_| f.sync_all()).and_then(|_| {

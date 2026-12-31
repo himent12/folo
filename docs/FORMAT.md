@@ -314,7 +314,7 @@ output of `folo_nn::lora::save_lora_adapters`. It is a `weights` file with `folo
 ```jsonc
 { "family": "lora", "spec": 1,
   "lora": { "rank": 8, "alpha": 16.0, "dropout": 0.0, "target": "backbone_and_neck" },
-  "base": "fnv1a64:0123456789abcdef",  // fingerprint of the frozen weights; optional
+  "base": "fnv1a64:0123456789abcdef",  // fingerprint of the frozen weights; without it the base cannot be checked
   "model": { "folo.arch": "folo-n", "...": "..." } }  // metadata of the merged model file; optional
 ```
 
@@ -323,10 +323,18 @@ output of `folo_nn::lora::save_lora_adapters`. It is a `weights` file with `folo
 | `<layer>.lora_a`, `<layer>.lora_b` | the factors of a layer, always both: `[r, in]` and `[out, r]` for a linear layer, `[r, in, k, k]` and `[out, r, 1, 1]` for a convolution |
 | any other name | a tensor that was trained in full, such as the detection head. It replaces the base model's |
 
+If the model is a single layer, `<layer>.` is left out of the names.
+
 To apply it, add `alpha / rank · B·A` to `<layer>.weight` of the base model in `F32`, before fusing. The product is
-`B` times `A` with each flattened to a matrix. A reader must refuse a base with other shapes. `folo-nn` also refuses one
-with another fingerprint unless it is told not to check. A detector loader refuses an adapter file, because it is
-not a detection model.
+`B` times `A` with each flattened to a matrix. A reader must refuse:
+
+- a file without factors, or with factors of another rank than `lora.rank` (the scale would be wrong),
+- tensors that are not floats, or with NaN or infinite values,
+- a tensor for `<layer>.weight` beside the factors of that layer,
+- a base with other shapes.
+
+`folo-nn` also refuses a base with another fingerprint, and a file without one, unless it is told not to check. A
+detector loader refuses an adapter file, because it is not a detection model.
 
 A build from before the `lora.` namespace cannot resume or open a LoRA run's checkpoints. Export the weights with
 `folo export` to use them there.

@@ -1,12 +1,11 @@
 //! `tracker.jsonl` and the records it shares with the webhook.
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use super::{EpochInfo, RunEnd, RunInfo, TrainTracker};
-use crate::error::{Error, Result};
+use super::{EpochInfo, RunEnd, RunInfo, TrainTracker, append};
+use crate::error::Result;
 
 /// `{"type": "run_started", ...}`. It holds no path, dataset or other setting of the run.
 pub(super) fn started(run: &RunInfo) -> Value {
@@ -34,22 +33,23 @@ pub(super) fn ended(end: &RunEnd<'_>) -> Value {
 /// Appends one JSON object per line: the start of the run, every epoch and the end.
 ///
 /// A resumed run appends to the same file. Its `run_started` record has `completed_epochs`, and earlier records of
-/// later epochs are from the abandoned attempt.
+/// later epochs are from the abandoned attempt. A record that cannot be written is kept and written with the next one.
 pub struct JsonlTracker {
     path: PathBuf,
+    pending: String,
 }
 
 impl JsonlTracker {
     /// Append to `path`.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self { path: path.into(), pending: String::new() }
     }
 
-    fn append(&self, record: &Value) -> Result<()> {
-        let mut line = record.to_string();
-        line.push('\n');
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path);
-        file.and_then(|mut f| f.write_all(line.as_bytes())).map_err(|e| Error::io(&self.path, e))
+    fn record(&mut self, record: &Value) -> Result<()> {
+        self.pending.push_str(&format!("{record}\n"));
+        append(&self.path, &self.pending)?;
+        self.pending.clear();
+        Ok(())
     }
 }
 
@@ -58,12 +58,12 @@ impl TrainTracker for JsonlTracker {
         "JSON lines"
     }
     fn run_started(&mut self, run: &RunInfo) -> Result<()> {
-        self.append(&started(run))
+        self.record(&started(run))
     }
     fn epoch_ended(&mut self, e: &EpochInfo<'_>) -> Result<()> {
-        self.append(&epoch(e))
+        self.record(&epoch(e))
     }
     fn run_ended(&mut self, end: &RunEnd<'_>) -> Result<()> {
-        self.append(&ended(end))
+        self.record(&ended(end))
     }
 }

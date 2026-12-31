@@ -4,9 +4,9 @@ use std::any::Any;
 use std::sync::Mutex;
 
 use folo_core::rng::Rng;
-use folo_core::{Conv2dParams, Tensor};
+use folo_core::{Conv2dParams, DType, Tensor};
 
-use super::{LORA_A, LORA_B, LoraConfig, add_delta, new_factors};
+use super::{LORA_A, LORA_B, LoraConfig, add_delta, new_factors, visit_modules};
 use crate::init::copy_;
 use crate::module::{Forward, Mode, Module, TensorKind};
 use crate::{Conv2d, Linear, Result};
@@ -50,6 +50,11 @@ struct Path {
 impl Path {
     fn new(weight: &Tensor, bias: Option<&Tensor>, cfg: &LoraConfig, rng: &mut Rng) -> Result<Self> {
         cfg.validate()?;
+        invalid_if!(
+            weight.dtype() != DType::F32,
+            "LoRA: the layer to adapt is {}, training needs F32; convert it first, and the adapted layer afterwards",
+            weight.dtype()
+        );
         let (a, b) = new_factors(weight, cfg.rank, rng)?;
         let rng = Mutex::new(if cfg.dropout > 0.0 { rng.fork() } else { Rng::seed(0) });
         weight.set_requires_grad(false);
@@ -86,6 +91,11 @@ impl Path {
     fn unmerge(&mut self, weight: &Tensor) -> Result<()> {
         if let Some(base) = &self.unmerged {
             copy_(weight, &base.to_dtype(weight.dtype())?.to_device(weight.device())?)?;
+            // A merged layer does not list its factors, so a conversion of the model passed them by.
+            for t in [&self.a, &self.b] {
+                t.to_dtype_(weight.dtype())?;
+                t.to_device_(weight.device())?;
+            }
             self.unmerged = None;
         }
         Ok(())
@@ -141,7 +151,8 @@ macro_rules! lora_layer {
                 self.path.merge(&self.base.weight)
             }
 
-            /// Take the adapter out of the weight again. This restores the frozen weight bit for bit.
+            /// Take the adapter out of the weight again. This restores the frozen weight bit for bit. If the layer was
+            /// moved or converted while merged, its factors follow.
             pub fn unmerge_weights(&mut self) -> Result<()> {
                 self.path.unmerge(&self.base.weight)
             }
@@ -210,7 +221,7 @@ lora_layer! {
 }
 
 impl LoraLinear {
-    /// Freeze `base` and give it a new adapter.
+    /// Freeze `base`, which must be `F32`, and give it a new adapter.
     pub fn new(base: Linear, config: &LoraConfig, rng: &mut Rng) -> Result<Self> {
         let path = Path::new(&base.weight, base.bias.as_ref(), config, rng)?;
         Ok(Self { base, path })
@@ -218,8 +229,8 @@ impl LoraLinear {
 }
 
 impl LoraConv2d {
-    /// Freeze `base` and give it a new adapter. `base` must have one group: a depthwise or grouped convolution has
-    /// no low-rank form that saves weights.
+    /// Freeze `base` and give it a new adapter. `base` must be `F32` and have one group: a depthwise or grouped
+    /// convolution has no low-rank form that saves weights.
     pub fn new(base: Conv2d, config: &LoraConfig, rng: &mut Rng) -> Result<Self> {
         let groups = base.config().groups;
         invalid_if!(groups != 1, "LoraConv2d: needs a convolution with one group, got {groups}");
@@ -253,8 +264,7 @@ pub fn freeze_base(model: &dyn Module) {
             factors.extend([a.id(), b.id()]);
         }
     };
-    note(model);
-    model.for_each_module(&mut |_, m| note(m));
+    visit_modules(model, &mut |_, m| note(m));
     for t in model.named_tensors() {
         if !factors.contains(&t.tensor.id()) {
             t.tensor.set_requires_grad(false);

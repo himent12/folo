@@ -8,7 +8,7 @@ use folo_core::{Device, no_grad};
 use folo_nn::io::{
     FileKind, FileMetadata, FloatDType, FoloFile, ModelFile, Namespace, Purpose, export_module_any,
 };
-use folo_nn::lora::LoraTarget;
+use folo_nn::lora::{LoraFile, LoraTarget};
 use folo_nn::{GradScaler, Module};
 use folo_test_support::TestDir;
 use folo_vision::model::{Detector, DetectorOutput};
@@ -128,6 +128,13 @@ fn check_run(device: &str, tag: &str) {
     // Any other base is refused: here the run's own result.
     let err = Detector::open_with_lora(&best, &adapter).err().expect("another base").to_string();
     assert!(err.contains("not the one this LoRA adapter was trained on"), "{err}");
+    // So is a file that does not say what its base was.
+    let mut file = LoraFile::open(&adapter).unwrap();
+    file.base = None;
+    file.save(dir.join("no-base.folo")).unwrap();
+    let err =
+        Detector::open_with_lora(&base, dir.join("no-base.folo")).err().expect("no fingerprint").to_string();
+    assert!(err.contains("cannot be checked"), "{err}");
 }
 
 /// The averaged weights of a checkpoint in the unfused layout.
@@ -277,6 +284,42 @@ fn a_half_precision_base_is_accepted() {
     let merged = Detector::open_with_lora(&base, run.join("weights/best.lora.folo")).unwrap();
     let best = ModelFile::open(run.join("weights/best.folo")).unwrap();
     assert_eq!(module_bits(&merged), module_bits(&averaged(&best)));
+}
+
+/// The averaged weights are brought up to date at the end of an epoch, and also when the run stops before it.
+#[test]
+fn a_stop_inside_an_epoch_leaves_an_averaged_model_that_fits_together() {
+    let dir = TestDir::new("lora-mid-stop");
+    let base = pretrained(&dir);
+    let mut opts = with_weights(&dir.join("run"), &base);
+    let stop = opts.stop.clone();
+    opts.events = Some(Box::new(move |e| {
+        if matches!(e, folo_api::RunEvent::Step(_)) {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }));
+    let mut t = Trainer::new(lora_cfg(1), new_domain(), opts).unwrap();
+    let before = without_head(module_bits(t.detector()));
+    let summary = t.run().unwrap();
+    assert_eq!(summary.epochs_completed, 0);
+    let live = changed(&before, module_bits(t.detector()));
+    assert!(!live.is_empty());
+    assert_eq!(changed(&before, module_bits(t.ema_detector().unwrap())), live);
+}
+
+#[test]
+fn adapters_larger_than_their_weights_are_warned_about() {
+    let dir = TestDir::new("lora-large");
+    let base = pretrained(&dir);
+    for (rank, warns) in [(4, false), (1024, true)] {
+        let (opts, log) = train_opts(Some(&dir.join("run")));
+        let opts = TrainOptions { weights: Some(base.clone()), ..opts };
+        opts.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let cfg = TrainConfig { lora_rank: rank, ..lora_cfg(1) };
+        Trainer::new(cfg, new_domain(), opts).unwrap().run().unwrap();
+        let warned = log_messages(&log).iter().any(|m| m.contains("a lower lora_rank needs less memory"));
+        assert_eq!(warned, warns, "rank {rank}");
+    }
 }
 
 struct NoPeer;

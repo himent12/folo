@@ -516,10 +516,12 @@ stays the complete record of a run, with every step.
 
 - **When:** an epoch reaches the trackers after its validation, once its checkpoint is on disk. One call
   has the training losses and the validation metrics.
-- **Failures:** a tracker that fails logs a warning and never stops the run. After three failures in a row it is
-  off. `CsvTracker` keeps rows that it could not write, for example while a spreadsheet program locks the file, and writes
-  them with the next one.
-- **Resume:** the CSV file loses rows of epochs after the checkpoint and continues. TensorBoard gets a new
+- **Failures:** a tracker that fails logs a warning and never stops the run. It is tried again with every epoch. After
+  three failures in a row only the end of the run reports another one. The CSV and JSON lines files then get all that
+  is missing, for example once a spreadsheet program has closed the file. TensorBoard gets another event file. A tracker
+  that panics is off for the rest of the run.
+- **Resume:** the CSV file loses rows of epochs after the checkpoint and continues. It is replaced as a whole, so a
+  failure keeps the old rows. TensorBoard gets a new
   event file that hides the abandoned points. `tracker.jsonl` gets another `run_started` record.
 - **Webhook:** requests come from a thread of their own, with 3 s timeouts and without following redirects. At the end
   of the run the trainer waits up to 10 s for the last records. They have the run's name, model size and numbers, and no

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::adapters::{LoraAdapters, LoraFactors, LoraPair};
 use super::layers::{is_merged_layer, lora_layer};
-use super::{LORA_A, LORA_B, LoraConfig, add_delta, factor_dims};
+use super::{LORA_A, LORA_B, LoraConfig, add_delta, factor_dims, join, visit_modules};
 use crate::io::{CustomMetadata, FileContents, FileKind, FoloFile, Namespace, TaskKind, safetensors};
 use crate::module::{Module, TensorKind};
 use crate::{Error, Result};
@@ -32,7 +32,7 @@ struct FileConfig {
 /// Whether applying an adapter checks that the model is the one it was trained on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoraBaseCheck {
-    /// Fail if the frozen weights differ from the training run's.
+    /// Fail if the frozen weights differ from the training run's, or if the file does not say what they were.
     Require,
     /// Apply it to any model with the same layers. The result is only useful if the weights are close.
     Ignore,
@@ -115,8 +115,43 @@ impl LoraFile {
         Ok(Self { config: config.clone(), factors, trained, base, model: BTreeMap::new() })
     }
 
+    /// Check what does not depend on the model: the factors have the configured rank, and no two tensors of the file
+    /// set the same weight.
+    fn validate(&self) -> Result<()> {
+        let bad = |why: String| Err(Error::Load(format!("LoRA adapter: {why}")));
+        self.config.validate()?;
+        if self.factors.0.is_empty() {
+            return bad("it has no factors".into());
+        }
+        for p in &self.factors.0 {
+            let (a, b, rank) = (p.a.dims(), p.b.dims(), self.config.rank);
+            // The shape of the weight that these factors are for.
+            let weight: Vec<usize> = b.iter().take(1).chain(a.iter().skip(1)).copied().collect();
+            if !factor_dims(&weight, rank).is_ok_and(|(want_a, want_b)| want_a == a && want_b == b) {
+                return bad(format!(
+                    "`{}` has factors {a:?} and {b:?}, which are not of rank {rank}",
+                    p.layer
+                ));
+            }
+        }
+        let mut tensors = Vec::new();
+        self.factors.visit_tensors(&mut |name, t, _| tensors.push((name.to_string(), t.dtype())));
+        tensors.extend(self.trained.iter().map(|(name, t)| (name.clone(), t.dtype())));
+        if let Some((name, dtype)) = tensors.iter().find(|(_, d)| !d.is_float()) {
+            return bad(format!("`{name}` is {dtype}, not a float tensor"));
+        }
+        let mut names: HashSet<String> = self.factors.0.iter().map(LoraPair::weight_name).collect();
+        let count = self.factors.0.len() + tensors.len();
+        names.extend(tensors.into_iter().map(|(name, _)| name));
+        if names.len() != count {
+            return bad("two of its tensors set the same weight".into());
+        }
+        Ok(())
+    }
+
     /// Metadata and tensors of the file, on the CPU as `F32`.
     pub fn contents(&self) -> Result<FileContents> {
+        self.validate()?;
         let config = FileConfig {
             family: LORA_TASK.into(),
             spec: SPEC,
@@ -160,26 +195,41 @@ impl LoraFile {
                 meta.spec
             )));
         }
+        if meta.kind != FileKind::Weights || meta.family != LORA_TASK {
+            return Err(Error::Load(format!(
+                "not a LoRA adapter file (it is a {} file of the family `{}`)",
+                meta.kind.as_str(),
+                meta.family
+            )));
+        }
         let config: FileConfig = meta.parse_config()?;
         config.lora.validate().map_err(|e| Error::Metadata(e.to_string()))?;
+        /// The layer of the factor `name`, if it is one.
+        fn layer_of<'a>(name: &'a str, factor: &str) -> Option<&'a str> {
+            let path = name.strip_suffix(factor)?;
+            if path.is_empty() { Some(path) } else { path.strip_suffix('.') }
+        }
         let (mut pairs, mut trained) = (Vec::new(), Vec::new());
         for name in file.names(Namespace::Model) {
-            if let Some(layer) = name.strip_suffix(LORA_A).and_then(|n| n.strip_suffix('.')) {
-                let b = format!("{layer}.{LORA_B}");
+            if let Some(layer) = layer_of(name, LORA_A) {
+                let b = join(layer, LORA_B);
                 if file.info(&b).is_none() {
                     return Err(Error::Load(format!("LoRA adapter: `{name}` has no `{b}`")));
                 }
                 pairs.push(LoraPair { layer: layer.into(), a: file.tensor(name)?, b: file.tensor(&b)? });
-            } else if let Some(layer) = name.strip_suffix(LORA_B).and_then(|n| n.strip_suffix('.')) {
-                if file.info(&format!("{layer}.{LORA_A}")).is_none() {
-                    return Err(Error::Load(format!("LoRA adapter: `{name}` has no `{layer}.{LORA_A}`")));
+            } else if let Some(layer) = layer_of(name, LORA_B) {
+                let a = join(layer, LORA_A);
+                if file.info(&a).is_none() {
+                    return Err(Error::Load(format!("LoRA adapter: `{name}` has no `{a}`")));
                 }
             } else {
                 trained.push((name.to_string(), file.tensor(name)?));
             }
         }
         let FileConfig { lora, base, model, .. } = config;
-        Ok(Self { config: lora, factors: LoraFactors(pairs), trained, base, model })
+        let file = Self { config: lora, factors: LoraFactors(pairs), trained, base, model };
+        file.validate()?;
+        Ok(file)
     }
 
     /// Apply the adapter to its base `model`.
@@ -189,6 +239,14 @@ impl LoraFile {
     ///
     /// Apply it to the model as trained: in `F32`, with BatchNorm not yet fused. Afterwards convert or fuse it.
     pub fn apply(&self, model: &dyn Module, check: LoraBaseCheck) -> Result<LoraLoadReport> {
+        self.validate()?;
+        if check == LoraBaseCheck::Require && self.base.is_none() {
+            return Err(Error::Load(
+                "the LoRA adapter does not say which base weights it was trained on, so they cannot be checked \
+                 (`LoraBaseCheck::Ignore` applies it anyway)"
+                    .into(),
+            ));
+        }
         let tensors: HashMap<String, Tensor> =
             model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
         let (mut layers, mut problems) = (HashMap::new(), Vec::new());
@@ -199,23 +257,22 @@ impl LoraFile {
                 layers.insert(path.to_string(), (scale, a.clone(), b.clone()));
             }
         });
-        let mut check_shape = |name: &str, model: Option<&Tensor>, file: &[usize]| match model {
+        let mut check_shape = |name: &str, model: Option<&[usize]>, file: &[usize]| match model {
             None => problems.push(format!("the model has no `{name}`")),
-            Some(t) if t.dims() != file => {
-                problems.push(format!("`{name}` is {file:?} in the adapter, {:?} in the model", t.dims()));
+            Some(dims) if dims != file => {
+                problems.push(format!("`{name}` is {file:?} in the adapter, {dims:?} in the model"));
             }
             Some(_) => {}
         };
         let mut scales = Vec::new();
         for p in &self.factors.0 {
-            let weight = tensors.get(&p.weight_name());
-            let rank = p.a.dims().first().copied().unwrap_or(0);
-            match (weight.map(|w| factor_dims(w.dims(), rank)), layers.get(&p.layer)) {
+            let weight = tensors.get(&p.weight_name()).filter(|t| t.dtype().is_float());
+            match (weight.map(|w| factor_dims(w.dims(), self.config.rank)), layers.get(&p.layer)) {
                 (Some(Ok((a, b))), layer) => {
-                    check_shape(&format!("{}.{LORA_A}", p.layer), Some(&p.a), &a);
-                    check_shape(&format!("{}.{LORA_B}", p.layer), Some(&p.b), &b);
+                    check_shape(&join(&p.layer, LORA_A), Some(&a), p.a.dims());
+                    check_shape(&join(&p.layer, LORA_B), Some(&b), p.b.dims());
                     if let Some((scale, la, _)) = layer {
-                        check_shape(&format!("{}.{LORA_A}", p.layer), Some(la), p.a.dims());
+                        check_shape(&join(&p.layer, LORA_A), Some(la.dims()), p.a.dims());
                         if *scale != self.config.scale() {
                             scales.push(format!(
                                 "`{}` has scale {scale}, the adapter {}",
@@ -229,7 +286,7 @@ impl LoraFile {
             }
         }
         for (name, t) in &self.trained {
-            check_shape(name, tensors.get(name), t.dims());
+            check_shape(name, tensors.get(name).filter(|t| t.dtype().is_float()).map(Tensor::dims), t.dims());
         }
         problems.extend(scales);
         if !problems.is_empty() {
@@ -237,6 +294,12 @@ impl LoraFile {
                 "the LoRA adapter does not fit the model: {}",
                 problems.join("; ")
             )));
+        }
+        for (name, t) in self.factors.named_parameters().iter().chain(&self.trained) {
+            let values = t.detach().to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+            if values.iter().any(|v| !v.is_finite()) {
+                return Err(Error::Load(format!("LoRA adapter: `{name}` has a NaN or infinite value")));
+            }
         }
         if let (LoraBaseCheck::Require, Some(want)) = (check, &self.base) {
             let got = base_fingerprint(&frozen_tensors(model, &self.factors, &self.trained))?;
@@ -304,12 +367,6 @@ impl LoraAdapters {
     }
 }
 
-/// `f` on `model` and every module in it.
-fn visit_modules(model: &dyn Module, f: &mut dyn FnMut(&str, &dyn Module)) {
-    f("", model);
-    model.for_each_module(f);
-}
-
 fn trained_tensors(model: &dyn Module, adapted: &HashSet<TensorId>) -> Vec<(String, Tensor)> {
     let mut out = Vec::new();
     visit_modules(model, &mut |path, m| {
@@ -323,8 +380,7 @@ fn trained_tensors(model: &dyn Module, adapted: &HashSet<TensorId>) -> Vec<(Stri
         if any {
             m.visit_tensors(&mut |name, t, k| {
                 if trains(t, k) || (k == TensorKind::Buffer && t.dtype().is_float()) {
-                    let dot = if path.is_empty() { "" } else { "." };
-                    out.push((format!("{path}{dot}{name}"), t.clone()));
+                    out.push((join(path, name), t.clone()));
                 }
             });
         }

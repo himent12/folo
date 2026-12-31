@@ -229,6 +229,12 @@ distillation during those epochs. With the default `distill.anneal=none`, the sc
 mosaic closes. Add `--set distill.anneal=cosine` or `--set distill.anneal=linear` to reduce the gains
 smoothly from epoch zero to the first closed epoch, or to the final epoch if mosaic never closes.
 
+To fine-tune only small adapters and the detection head, start from `--weights` and use `--set lora_rank=8`. The run then
+also writes `weights/best.lora.folo`, unless `--set lora_save_adapter=false` is given. [MODEL.md](MODEL.md) §8.10 explains
+`lora_alpha`, `lora_target` and `lora_train_bn`. `--set trackers.csv=true`, `trackers.tensorboard=true`,
+`trackers.jsonl=true` and `trackers.webhook=http://localhost:8080/hook` record the run for other tools
+([VISION.md](VISION.md#experiment-trackers)).
+
 For pretrained detectors, `--set backbone_lr_scale=0.5 --set backbone_layer_decay=0.8` uses half the
 base LR in the last backbone stage and multiplies it by 0.8 for each stage toward the input.
 The decay must be greater than zero and at most one. The default of one keeps flat rates.

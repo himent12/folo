@@ -62,6 +62,31 @@ fn layers_match_the_cpu() {
     check(|| linear(1), &[2, 5, 12], dev, |l| l.merge_weights().unwrap(), "linear");
 }
 
+/// A merged layer does not list its factors, so they have to follow the weight when it is unmerged.
+#[test]
+fn factors_follow_a_move_and_a_conversion_made_while_merged() {
+    let dev = gpu!();
+    fn go<L: Layer>(mut l: L, dims: &[usize], dev: Device, merge: fn(&mut L), unmerge: fn(&mut L)) {
+        fill(&l.named_parameters(), 2);
+        let x = Tensor::randn(dims, 0.0, 1.0, &mut Rng::seed(3));
+        let want = l.forward(&x).unwrap();
+        merge(&mut l);
+        l.to_device(dev).unwrap();
+        unmerge(&mut l);
+        assert!(l.named_tensors().iter().all(|t| t.tensor.device() == dev));
+        close(&l.forward(&to_dev(&x, dev)).unwrap(), &want, 1e-5, 1e-4, "after the move");
+
+        merge(&mut l);
+        l.to_dtype(DType::F16).unwrap();
+        unmerge(&mut l);
+        assert!(l.named_tensors().iter().all(|t| t.tensor.dtype() == DType::F16));
+        let half = l.forward(&to_dev(&x, dev).to_dtype(DType::F16).unwrap()).unwrap();
+        close(&half.to_dtype(DType::F32).unwrap(), &want, 2e-2, 2e-2, "after the conversion");
+    }
+    go(conv(1), &[2, 6, 9, 9], dev, |l| l.merge_weights().unwrap(), |l| l.unmerge_weights().unwrap());
+    go(linear(1), &[2, 5, 12], dev, |l| l.merge_weights().unwrap(), |l| l.unmerge_weights().unwrap());
+}
+
 fn net() -> Sequential {
     let r = &mut Rng::seed(5);
     Sequential::new()

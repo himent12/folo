@@ -2,7 +2,8 @@
 //! webhook. All are off by default ([`TrackerConfig`]).
 //!
 //! A tracker sees what the run's event stream sees: an epoch reaches it once its checkpoint is on disk. A
-//! tracker that fails is reported in the run's log and never stops the training.
+//! tracker that fails is reported in the run's log and tried again with the next epoch. One that panics is dropped.
+//! Neither stops the training.
 //!
 //! [`Trainer::add_tracker`](super::Trainer::add_tracker) adds one of your own:
 //!
@@ -28,6 +29,8 @@ mod tensorboard;
 mod tests;
 mod webhook;
 
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::time::Instant;
 
@@ -41,10 +44,10 @@ pub use webhook::WebhookTracker;
 
 use super::Trainer;
 use super::config::f32_decimal;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
-/// A tracker is dropped after this many failures in a row.
-const MAX_FAILURES: usize = 3;
+/// How many failures in a row are reported. A receiver that is gone for good would fill the log.
+const MAX_WARNINGS: usize = 3;
 
 /// Which trackers a run has (`trackers` in the training config).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +148,26 @@ pub trait TrainTracker: Send {
     }
 }
 
+/// Append `text` to the file at `path`, all of it or nothing.
+fn append(path: &Path, text: &str) -> Result<()> {
+    let write = || {
+        let mut file =
+            std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(path)?;
+        let (end, mut last) = (file.seek(SeekFrom::End(0))?, *b"\n");
+        if end > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+        }
+        // A process that was killed can leave half a line. What follows gets a line of its own.
+        let gap = if last == *b"\n" { "" } else { "\n" };
+        file.write_all(format!("{gap}{text}").as_bytes()).inspect_err(|_| {
+            // Half a line, for example on a full disk, would spoil the one that follows.
+            let _ = file.set_len(end);
+        })
+    };
+    write().map_err(|e| Error::io(path, e))
+}
+
 struct Entry {
     tracker: Box<dyn TrainTracker>,
     failures: usize,
@@ -168,9 +191,7 @@ impl TrackerSet {
     pub(crate) fn build(cfg: &TrackerConfig, run_dir: Option<&Path>) -> Result<Option<Self>> {
         let dir = |key: &str| {
             run_dir.ok_or_else(|| {
-                crate::error::Error::Config(format!(
-                    "trackers.{key} writes a file, so the run needs a run directory"
-                ))
+                Error::Config(format!("trackers.{key} writes a file, so the run needs a run directory"))
             })
         };
         let mut set = Self::new();
@@ -193,19 +214,29 @@ impl TrackerSet {
         self.entries.push(Entry { tracker, failures: 0 });
     }
 
-    /// Call `f` on every tracker. Returns a warning for each that failed.
-    fn each(&mut self, mut f: impl FnMut(&mut dyn TrainTracker) -> Result<()>) -> Vec<String> {
+    /// Call `f` on every tracker. Returns the warnings to log. The `last` call reports every failure.
+    fn each(&mut self, last: bool, mut f: impl FnMut(&mut dyn TrainTracker) -> Result<()>) -> Vec<String> {
         let mut warnings = Vec::new();
         self.entries.retain_mut(|e| {
-            let Err(err) = f(e.tracker.as_mut()) else {
+            let result = catch_unwind(AssertUnwindSafe(|| f(e.tracker.as_mut())));
+            let Ok(result) = result else {
+                let name = e.tracker.name();
+                warnings.push(format!("the {name} tracker panicked; it is off for the rest of the run"));
+                return false;
+            };
+            let Err(err) = result else {
                 e.failures = 0;
                 return true;
             };
             e.failures += 1;
-            let keep = e.failures < MAX_FAILURES;
-            let note = if keep { "" } else { "; it is off for the rest of the run" };
-            warnings.push(format!("the {} tracker failed: {}{note}", e.tracker.name(), err.summary()));
-            keep
+            if e.failures <= MAX_WARNINGS || last {
+                let note = match e.failures {
+                    MAX_WARNINGS if !last => "; it is tried again every epoch, without more warnings",
+                    _ => "",
+                };
+                warnings.push(format!("the {} tracker failed: {}{note}", e.tracker.name(), err.summary()));
+            }
+            true
         });
         warnings
     }
@@ -216,18 +247,18 @@ impl TrackerSet {
             RunEvent::Status(s) if s.status == RunStatus::Running => {
                 self.started = Instant::now();
                 self.staged.clear();
-                self.run.take().map_or_else(Vec::new, |run| self.each(|t| t.run_started(&run)))
+                self.run.take().map_or_else(Vec::new, |run| self.each(false, |t| t.run_started(&run)))
             }
             RunEvent::Status(s) => {
                 let end = RunEnd { status: s.status, error: s.error.as_deref() };
-                self.each(|t| t.run_ended(&end))
+                self.each(true, |t| t.run_ended(&end))
             }
             RunEvent::Epoch(e) => {
                 let staged = self.staged.iter().position(|(n, ..)| *n == e.epoch);
                 let (_, lr, elapsed_s) = staged.map(|i| self.staged.swap_remove(i)).unwrap_or_default();
                 let info =
                     EpochInfo { epoch: e.epoch, elapsed_s, train: &e.train_loss, val: &e.val, lr: &lr };
-                self.each(|t| t.epoch_ended(&info))
+                self.each(false, |t| t.epoch_ended(&info))
             }
             _ => Vec::new(),
         }

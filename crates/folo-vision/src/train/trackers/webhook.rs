@@ -31,7 +31,8 @@ pub(super) struct Address {
 impl Address {
     /// Parse `http://host[:port][/path]`. The errors do not repeat the address, which might contain a secret.
     pub(super) fn parse(url: &str) -> std::result::Result<Self, String> {
-        let rest = url.strip_prefix("http://").ok_or(
+        let scheme = url.get(..7).filter(|s| s.eq_ignore_ascii_case("http://"));
+        let rest = scheme.map(|s| &url[s.len()..]).ok_or(
             "webhook must be an http:// address; for https, run a local bridge that forwards the records",
         )?;
         let (host, path) = rest.find('/').map_or((rest, "/"), |i| rest.split_at(i));
@@ -88,11 +89,12 @@ impl Address {
         let mut line = String::new();
         // A status line is short. Do not read without a limit from an unknown server.
         BufReader::new(stream.take(1024)).read_line(&mut line)?;
-        let status = line.strip_prefix("HTTP/1.").and_then(|l| l.split(' ').nth(1)).unwrap_or("");
-        if status.len() == 3 && status.starts_with('2') {
+        let status = line.strip_prefix("HTTP/1.").and_then(|l| l.split_whitespace().nth(1));
+        let status = status.filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()));
+        if status.is_some_and(|s| s.starts_with('2')) {
             return Ok(());
         }
-        let answer = if status.is_empty() { "no HTTP answer".into() } else { format!("status {status}") };
+        let answer = status.map_or("no HTTP answer".into(), |s| format!("status {s}"));
         Err(std::io::Error::other(format!("the webhook gave {answer}")))
     }
 }

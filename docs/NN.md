@@ -85,7 +85,8 @@ the training rules). `B` starts at zero, so a new adapter changes no output bit.
 - **`LoraLinear` and `LoraConv2d`** wrap one layer and compute the low-rank path beside the frozen one. The base
   tensors are buffers, so only the factors are parameters. `merge_weights` adds the product to the weight, and
   `unmerge_weights` brings back the exact bits because the layer keeps a copy. A merged layer lists only plain
-  tensors. `LoraConfig::dropout` acts on the input of the low-rank path in training mode.
+  tensors, and its factors follow a move or conversion of the model when it is unmerged. The layer to wrap must be
+  `F32`. `LoraConfig::dropout` acts on the input of the low-rank path in training mode.
 - **`LoraAdapters`** adapts the `Linear` and `Conv2d` layers of an existing model without changing its types. The model's
   weights hold the merged values all the time. `project_grads` turns the gradient of each into the gradients of its
   factors, and `write_weights` puts the new product into the model after a step. Both ways train alike

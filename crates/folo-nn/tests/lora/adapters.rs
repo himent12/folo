@@ -1,7 +1,8 @@
 //! [`LoraAdapters`] over a plain model.
 
-use folo_nn::lora::{LoraAdapters, LoraConv2d, LoraFactors, LoraLinear};
+use folo_nn::lora::{LoraAdapters, LoraConv2d, LoraFile, LoraLinear, LoraPair};
 use folo_nn::optim::{GradAccumulator, Optimizer, ParamGroup, Sgd};
+use folo_test_support::TestDir;
 
 use super::*;
 
@@ -139,8 +140,53 @@ fn averaged_factors_give_the_averaged_model() {
         let half = live.tensor.add(&base.tensor).unwrap().mul_scalar(0.5).unwrap();
         close_tol(&avg.tensor, &half, 1e-6, 1e-5, &base.name);
     }
-    let e = l.write_weights_to(&LoraFactors::default(), &avg).unwrap_err().to_string();
-    assert!(e.contains("0 layers"), "{e}");
+}
+
+/// A file lists its tensors by name, which need not be the order of the model.
+#[test]
+fn factors_in_another_order_reach_their_own_layers() {
+    let model = |seed| {
+        let r = &mut Rng::seed(seed);
+        let mut fc = || Linear::new(4, 4, true, r);
+        Sequential::new().push_named("z", fc()).push_named("a", fc())
+    };
+    let dir = TestDir::new("lora-order");
+    let (net, copy) = (model(1), model(2));
+    let cfg = LoraConfig::new(2).target(LoraTarget::AllLinear);
+    let l = LoraAdapters::attach(&net, &cfg, &|_| true, &mut Rng::seed(3)).unwrap();
+    randomize(&l.named_factors(), &mut Rng::seed(4));
+    l.write_weights().unwrap();
+    let (factors, base) = (l.factors().clone(), Some(l.base_fingerprint(&net).unwrap()));
+    let file = LoraFile { config: cfg, factors, trained: Vec::new(), base, model: Default::default() };
+    file.save(dir.join("a.folo")).unwrap();
+    let factors = LoraFile::open(dir.join("a.folo")).unwrap().factors;
+    assert_eq!(factors.0.iter().map(|p| p.layer.as_str()).collect::<Vec<_>>(), ["a", "z"]);
+    l.write_weights_to(&factors, &copy).unwrap();
+    for (got, want) in copy.named_tensors().iter().zip(net.named_tensors()) {
+        if got.name.ends_with("weight") {
+            assert_bits_eq(&got.tensor, &want.tensor, &got.name);
+        }
+    }
+
+    // Factors that do not fit are refused before the first weight changes.
+    let weights = || copy.named_tensors().iter().map(|t| bits(&t.tensor)).collect::<Vec<_>>();
+    let before = weights();
+    let with = |change: &dyn Fn(&mut Vec<LoraPair>)| {
+        let mut f = factors.clone();
+        change(&mut f.0);
+        l.write_weights_to(&f, &copy).unwrap_err().to_string()
+    };
+    for (want, e) in [
+        ("0 different layers", with(&|f| f.clear())),
+        ("1 different layers in 2 pairs", with(&|f| f[1] = f[0].clone())),
+        ("no factors of the right shape for `z`", with(&|f| f[1].layer = "y".into())),
+        ("no factors of the right shape for `z`", with(&|f| f[1].a = f[1].b.clone())),
+    ] {
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    let other = Sequential::new().push_named("z", Linear::new(4, 4, true, &mut Rng::seed(1)));
+    assert!(l.write_weights_to(&factors, &other).unwrap_err().to_string().contains("no `a.weight`"));
+    assert_eq!(weights(), before);
 }
 
 #[test]
