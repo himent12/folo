@@ -39,6 +39,7 @@ for frame in model.track("clip.mp4", stream=True):
 masks = folo.Folo("shapes-seg.folo")("photo.jpg").masks    # a pose model gives .keypoints
 print(masks.xy[0], masks.data[0].area)
 print(folo.Folo("harbor-obb.folo")("aerial.jpg").obb.xywhr)    # rotated boxes. A classification model gives .probs
+print(folo.Folo("street-depth.folo")("photo.jpg").depth.pixels[400, 320])    # distance. Semantic segmentation: .class_map
 
 model.train("data.yaml", epochs=50)
 print(model.val("data.yaml").map50_95)

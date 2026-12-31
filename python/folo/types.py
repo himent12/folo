@@ -10,6 +10,7 @@ from typing import (
 )
 
 from .errors import FoloMissingToolError
+from .maps import ClassMap, DepthMap
 
 _T = TypeVar("_T")
 #: A closed line through these points in image pixels.
@@ -47,14 +48,12 @@ def _from_spec(
     return cls(**kw)
 
 
-_R = TypeVar("_R", bound="_NativeResult[Any]")
+_R = TypeVar("_R", bound="_NativeReport")
 _Item = TypeVar("_Item")
 
 
-class _NativeResult(Generic[_Item]):
-    """A sequence of what was found, whose ``raw_json`` is parsed from the native JSON text the first time it is read."""
-
-    _items_attr: ClassVar[str]
+class _NativeReport:
+    """A result whose ``raw_json`` is parsed from the native JSON text the first time it is read."""
 
     @classmethod
     def _with_json(cls: Type[_R], raw: bytes, **fields: Any) -> _R:
@@ -75,6 +74,12 @@ class _NativeResult(Generic[_Item]):
                 if "raw_json" in state:
                     return state["raw_json"]
             raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+
+class _NativeResult(_NativeReport, Generic[_Item]):
+    """A report that is also a sequence of what was found."""
+
+    _items_attr: ClassVar[str]
 
     def _items(self) -> Tuple[_Item, ...]:
         return getattr(self, self._items_attr)
@@ -187,6 +192,17 @@ class ClassScore:
     def score(self) -> float:
         """Probability in ``[0, 1]`` (alias for :attr:`conf`)."""
         return self.conf
+
+
+@dataclass(frozen=True)
+class ClassShare:
+    """How much of an image one class covers."""
+
+    class_id: int
+    #: The number of pixels of the class, and their part of the image: over 0, and at most 1.
+    pixels: int
+    fraction: float
+    class_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -370,6 +386,51 @@ class ClassifyResult(_NativeResult[ClassScore]):
 
 
 @dataclass(frozen=True)
+class SemsegResult(_NativeResult[ClassShare]):
+    """The class of every pixel of one image, returned by :meth:`folo.SemanticSegmenter.predict`. As a sequence it is :attr:`shares`."""
+
+    _items_attr = "shares"
+    width: int
+    height: int
+    #: The class of every pixel, at the size of the image.
+    class_map: ClassMap
+    #: The classes in the image, the largest first.
+    shares: Tuple[ClassShare, ...]
+    timing: Timing
+    device: str
+    precision: str
+    effective: EffectiveInference
+    raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
+    #: Every class that the model knows, by class id.
+    class_names: Union[Sequence[str], Mapping[int, str]] = field(default=(), repr=False, compare=False)
+
+    @property
+    def boxes(self) -> Tuple[DetectionBox, ...]:
+        """Always empty: a class of pixels is not divided into objects."""
+        return ()
+
+
+@dataclass(frozen=True)
+class DepthResult(_NativeReport):
+    """How far away every pixel of one image is, returned by :meth:`folo.DepthEstimator.predict`."""
+
+    width: int
+    height: int
+    #: The depth of every pixel, at the size of the image.
+    depth: DepthMap
+    timing: Timing
+    device: str
+    precision: str
+    effective: EffectiveInference
+    raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def boxes(self) -> Tuple[DetectionBox, ...]:
+        """Always empty: a depth model does not look for objects."""
+        return ()
+
+
+@dataclass(frozen=True)
 class TrackResult(_NativeResult[DetectionBox]):
     """Active tracked objects returned by :meth:`folo.Tracker.update`."""
 
@@ -460,6 +521,11 @@ class DetectorInfo:
     flip_idx: Optional[Tuple[int, ...]] = None
     #: For classification models, how many values describe an image before the last layer.
     embed: Optional[int] = None
+    #: For semantic segmentation models, the value of pixels without a class in the masks that they learned from.
+    ignore_index: Optional[int] = None
+    #: For depth models, the smallest and the largest depth that they can give.
+    min_depth: Optional[float] = None
+    max_depth: Optional[float] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> DetectorInfo:
@@ -472,7 +538,7 @@ class DetectorInfo:
             "head_mode": (str, ""), "has_o2o": (bool, False), "has_iou_head": (bool, False),
             "coco_fit": (bool, False), "checkpoint_profile": (str, ""), "is_int8": (bool, False),
             "num_protos": (None, None), "kpt_shape": (_opt_ints, None), "flip_idx": (_opt_ints, None),
-            "embed": (None, None),
+            "embed": (None, None), "ignore_index": (None, None), "min_depth": (_opt_float, None), "max_depth": (_opt_float, None),
         }, raw_json=data)
 
 

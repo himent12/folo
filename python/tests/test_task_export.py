@@ -118,7 +118,7 @@ class TestTaskExport(unittest.TestCase):
                 for dry_run in (True, False):
                     with self.subTest(task, why=why), self.assertRaisesRegex(folo.FoloInvalidConfigError, f"{why} for detection models.*`{task}` model"):
                         model.export(format, dry_run=dry_run, **options)  # type: ignore[arg-type]
-        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "is for detection, segmentation and pose models.*`depth` model"): self.model("depth").export()
+        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "is for detection, instance segmentation and pose models.*`depth` model"): self.model("depth").export()
         self.assertFalse((self.bin / "calls.jsonl").exists())
 
     def test_without_the_program(self) -> None:

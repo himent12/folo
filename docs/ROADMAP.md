@@ -89,7 +89,8 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 
 - [x] vision tasks beyond detection: instance segmentation and pose (#1680), image classification and oriented boxes
   (#1686), semantic segmentation (#1696) and depth (#1700). [One table](VISION.md#vision-tasks) shows where each one
-  runs. `folo` commands (#1694) and Python (#1704) have segmentation and pose so far
+  runs. C and Python run models of all seven tasks. `folo` commands (#1694) have detection, instance segmentation and
+  pose so far
 - [x] [plots](VISION.md#diagnostic-plots-plots) of runs, evaluations and datasets, and contact sheets of five tasks,
   drawn in Rust (#1693, #1710)
 - [ ] `folo train` and `folo val` write these plots

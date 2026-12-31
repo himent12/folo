@@ -1147,11 +1147,11 @@ do not cover all tasks yet:
 | [Pose](#instance-segmentation-and-pose) | `pose` | yes | yes | yes | yes | `draw_pose_mosaic` |
 | [Image classification](#image-classification-classify) | `classify` | no | yes | yes | yes | `draw_classify_grid` |
 | [Oriented boxes](#oriented-boxes-obb) | `obb` | no | yes | yes | yes | `draw_obb_mosaic` |
-| [Semantic segmentation](#semantic-segmentation) | `semseg` | no | no | yes | yes | no |
-| [Monocular depth](#monocular-depth) | `depth` | no | no | yes | yes | no |
+| [Semantic segmentation](#semantic-segmentation) | `semseg` | no | yes | yes | yes | no |
+| [Monocular depth](#monocular-depth) | `depth` | no | yes | yes | yes | no |
 
-- **`folo` commands and Python** also train, validate and export detectors, segmentation and pose models. Python only runs
-  the other two. C and the browser only run models, except that C also exports detectors.
+- **`folo` commands and Python** also train, validate and export detectors, instance segmentation and pose models. Python
+  only runs the other four. C and the browser only run models, except that C also exports detectors.
 - **Server, Studio and Desktop** list the files of every task and run only detectors ([API.md](API.md)).
 - **Contact sheets** are Rust functions that draw a batch with its labels or predictions. `draw_classify_grid` needs
   predictions and marks them right or wrong if it also gets the true classes ([Diagnostic plots](#diagnostic-plots-plots)).
@@ -1323,7 +1323,7 @@ P2 -> 1x1 --------------------+-> 3x3 -> 1x1 -> logits [B, classes, H/s, W/s]
   `folo train` nor Studio offers this task.
 - **Prediction.** `predict` returns one `ClassMask` per image, at the image's own size. It goes from the logits to the
   image in one bilinear step and takes the class with the largest logit. [`FoloSemSeg`](WASM.md#folosemseg-semantic-segmentation)
-  runs these models in the browser.
+  runs these models in the browser, and [`folo.Folo`](PYTHON.md#semantic-segmentation-and-depth) in Python.
 - **Metric.** `validate` and `SemSegEvaluator` give mean, frequency-weighted and per-class IoU and pixel accuracy
   ([METRICS.md](METRICS.md#mean-iou)).
 - **Files.** `.folo` with `folo.task` `semseg` ([FORMAT.md](FORMAT.md#semantic-segmentation-metadata)). ONNX graphs come
@@ -1377,7 +1377,8 @@ model. It does not run, does not learn and is not saved.
 - **Prediction.** `predict` letterboxes each image and returns a `DepthMap` at its original size, interpolated between
   the predicted cells. Padding never leaks into it. `depth_maps` does that last step alone, for code that runs `forward`
   itself. `colorize` paints a map with `Colormap::Turbo` or `Inferno`, near pixels in the last colour. In the browser,
-  `FoloDepth` does all of this ([WASM.md](WASM.md#folodepth-monocular-depth)).
+  `FoloDepth` does all of this ([WASM.md](WASM.md#folodepth-monocular-depth)), and
+  [`folo.Folo`](PYTHON.md#semantic-segmentation-and-depth) in Python.
 - **Metrics.** `DepthEvaluator` ([METRICS.md](METRICS.md#depth-metrics)) compares at the resolution of the measured maps.
 - **Files.** `.folo` with `folo.task` `depth` ([FORMAT.md](FORMAT.md#depth-metadata)). `to_onnx` writes a graph with one
   output, `depth`, which is what `forward` returns.

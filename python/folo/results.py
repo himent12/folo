@@ -12,7 +12,11 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, 
 
 from ._ffi import PathLike
 from .errors import FoloMissingToolError
-from .types import ClassifyResult, DetectionBox, InstanceMask, ObbResult, Outline, PoseResult, PredictionResult, SegmentResult, TrackResult
+from .maps import ClassMap, DepthMap
+from .types import (
+    ClassifyResult, ClassShare, DepthResult, DetectionBox, InstanceMask, ObbResult, Outline, PoseResult, PredictionResult, SegmentResult,
+    SemsegResult, TrackResult,
+)
 
 Point = Tuple[float, float]
 Row = Tuple[float, ...]
@@ -372,15 +376,15 @@ class Results:
 
     ``orig_img`` is what the caller passed, not a copy: :meth:`plot` draws on what it holds at that moment.
 
-    ``boxes`` is empty for a classification model, which has ``probs``. For an oriented-box model it has the upright box
-    around each rotated one.
+    ``boxes`` has the upright box around each rotated one for an oriented-box model. It is empty for models that do not look
+    for objects: those have ``probs``, ``class_map`` or ``depth``.
     """
 
     #: Where :meth:`save` last wrote the drawing.
     save_path: Optional[str]
 
     def __init__(
-        self, prediction: Union[PredictionResult, ClassifyResult], names: Mapping[int, str], *, orig_img: Any = None, path: Optional[str] = None,
+        self, prediction: Union[PredictionResult, ClassifyResult, SemsegResult, DepthResult], names: Mapping[int, str], *, orig_img: Any = None, path: Optional[str] = None,
         bgr: bool = False, tracks: Optional[TrackResult] = None, task: str = "detect", probs: Optional[Probs] = None,
         obb: Optional[ObbBoxes] = None, masks: Optional[Masks] = None, keypoints: Optional[Keypoints] = None,
     ) -> None:
@@ -403,6 +407,11 @@ class Results:
         #: The rotated box of each of :attr:`boxes`, in the same order, or ``None`` when the model has none.
         self.obb = obb
         self._top = prediction.top if isinstance(prediction, ClassifyResult) else None
+        #: The class of every pixel, or ``None`` when the model is not for semantic segmentation.
+        self.class_map: Optional[ClassMap] = prediction.class_map if isinstance(prediction, SemsegResult) else None
+        #: How far away every pixel is, or ``None`` when the model does not say.
+        self.depth: Optional[DepthMap] = prediction.depth if isinstance(prediction, DepthResult) else None
+        self._shares: Tuple[ClassShare, ...] = prediction.shares if isinstance(prediction, SemsegResult) else ()
         #: The mask of each of :attr:`boxes`, in the same order, or ``None`` when the model has no masks.
         self.masks = masks
         #: The keypoints of each of :attr:`boxes`, in the same order, or ``None`` when the model has none.
@@ -445,9 +454,21 @@ class Results:
         return f"Results({self.verbose()!r}, path={self.path!r}, orig_shape={self.orig_shape})"
 
     def verbose(self) -> str:
-        """One line for a log, such as ``2 person, 1 dog, 14.2 ms``, or ``cat 0.91, dog 0.05, 3.1 ms`` for a classification."""
+        """One line for a log, such as ``2 person, 1 dog, 14.2 ms``.
+
+        For a classification it is ``cat 0.91, dog 0.05, 3.1 ms``, for semantic segmentation ``road 62%, sky 21%, 9.8 ms`` with
+        the five largest classes, and for depth ``1.24 to 8.93, mean 3.1, 9.8 ms``.
+        """
         if self._top is not None:
             return ", ".join([*(f"{one.class_name} {one.conf:.2f}" for one in self._top), f"{self.prediction.timing.total_ms:.1f} ms"])
+        if self.depth is not None:
+            return f"{self.depth.min:.3g} to {self.depth.max:.3g}, mean {self.depth.mean:.3g}, {self.prediction.timing.total_ms:.1f} ms"
+        if self.class_map is not None:
+            from ._draw import percent
+
+            shown = [f"{one.class_name} {percent(one)}" for one in self._shares[:5]]
+            more = [f"{len(self._shares) - 5} more"] if len(self._shares) > 5 else []
+            return ", ".join([*shown, *more, f"{self.prediction.timing.total_ms:.1f} ms"])
         counts: Dict[str, int] = {}
         for box in self.boxes:
             label = box.class_name or str(box.class_id)
@@ -462,11 +483,21 @@ class Results:
         for. With keypoints there are ``keypoints``, a list of ``[x, y, conf]``, or ``[x, y]`` without visibility scores.
 
         For rotated boxes there are ``corners``, four of ``[x, y]``, and ``obb`` with ``cx``, ``cy``, ``w``, ``h`` and
-        ``angle``. ``normalize=True`` leaves ``obb`` out: its sides are not along those of the image. A classification has one
-        dictionary per class in ``prediction.top``, without a box.
+        ``angle``. ``normalize=True`` leaves ``obb`` out: its sides are not along those of the image.
+
+        Models without boxes have other dictionaries. A classification has one per class in ``prediction.top``, with ``name``,
+        ``class`` and ``confidence``. Semantic segmentation has one per class in the image, with ``name``, ``class``,
+        ``pixels`` and ``fraction``. Depth has a single one with ``min``, ``max`` and ``mean``.
         """
         if self._top is not None:
             return [{"name": one.class_name, "class": one.class_id, "confidence": round(one.conf, decimals)} for one in self._top]
+        if self.class_map is not None:
+            return [
+                {"name": one.class_name, "class": one.class_id, "pixels": one.pixels, "fraction": round(one.fraction, decimals)}
+                for one in self._shares
+            ]
+        if self.depth is not None:
+            return [{name: round(getattr(self.depth, name), decimals) for name in _DEPTHS}]
         height, width = self.orig_shape if normalize else (1, 1)
 
         def point(x: float, y: float, *conf: float) -> List[float]:
@@ -503,18 +534,29 @@ class Results:
 
     def plot(
         self, *, line_width: Optional[int] = None, labels: bool = True, conf: bool = True, boxes: bool = True,
-        masks: bool = True, keypoints: bool = True, probs: bool = True,
+        masks: bool = True, keypoints: bool = True, probs: bool = True, class_map: bool = True, depth: bool = True,
+        depth_range: Optional[Tuple[float, float]] = None,
     ) -> Any:
         """The image with everything that was found in it, as a new ``PIL.Image``. Needs Pillow.
 
         That is the boxes with their class names, scores and track ids, the masks as a tint with an outline, and the keypoints
         with a probability of at least 0.5. The 17 keypoints of a COCO person are joined to a skeleton. Rotated boxes are
-        drawn as they are. The classes of a classification are listed in the corner. ``boxes``, ``masks``, ``keypoints`` and
-        ``probs`` can each be switched off.
+        drawn as they are. The classes of a classification are listed in the corner.
+
+        For semantic segmentation every pixel is tinted in the colour of its class, and the classes are listed in the corner. A
+        depth map takes the place of the image: near is red and far is blue, and the corner says how near and how far. To give
+        the frames of a video the same colours, set both ends with ``depth_range``, such as ``(0, 20)``.
+
+        ``boxes``, ``masks``, ``keypoints``, ``probs``, ``class_map`` and ``depth`` can each be switched off, and ``labels``
+        for all text.
         """
-        from ._draw import draw_boxes, draw_classes, draw_keypoints, draw_masks, open_rgb
+        from ._draw import draw_boxes, draw_class_map, draw_classes, draw_depth, draw_keypoints, draw_masks, open_rgb
 
         image = open_rgb(self._image(), bgr=self._bgr)
+        if class_map and self.class_map is not None:
+            draw_class_map(image, self.class_map, self._shares, line_width=line_width, labels=labels, conf=conf)
+        if depth and self.depth is not None:
+            draw_depth(image, self.depth, line_width=line_width, labels=labels, depth_range=depth_range)
         if masks and self.masks is not None:
             draw_masks(image, self.boxes, self.masks.data)
         if boxes:
@@ -559,7 +601,12 @@ class Results:
 
         Labels cannot say what a whole image shows, so a classification model gets one line ``probability name`` for each
         class in ``prediction.top``. Line breaks in a name become spaces.
+
+        A value for every pixel does not fit into such a file: save ``class_map`` or ``depth`` as a PNG with its ``save``.
         """
+        if self.class_map is not None or self.depth is not None:
+            name = "class_map" if self.depth is None else "depth"
+            raise ValueError(f"a label file has a line per object, and this result has a value per pixel: use {name}.save('labels.png')")
         if self._top is not None:
             # A line break in a name would make two lines of one.
             return _write_lines(path, [f"{one.conf:.6f} {' '.join(one.class_name.splitlines())}" for one in self._top])
@@ -619,14 +666,17 @@ class Results:
         """One row per box as a ``pandas.DataFrame``: ``name, class, confidence, x1, y1, x2, y2`` and ``track_id``.
 
         Rotated boxes also have ``cx, cy, w, h, angle``, unless ``normalize`` is on. The rows of a classification are its
-        most likely classes and have the first three columns only.
+        most likely classes and have the first three columns only. For semantic segmentation and depth the columns are the keys
+        of :meth:`summary`.
         """
         try:
             import pandas
         except ImportError as exc:
             raise FoloMissingToolError("Results.to_df() needs pandas: pip install pandas") from exc
         columns = ["name", "class", "confidence"]
-        if self._top is None:
+        if self.class_map is not None or self.depth is not None:
+            columns = ["name", "class", "pixels", "fraction"] if self.depth is None else list(_DEPTHS)
+        elif self._top is None:
             columns += ["x1", "y1", "x2", "y2", *(_XYWHR if self.obb is not None and not normalize else ())]
         columns += ["track_id"] if self.tracks is not None else []
         rows = [{**row.pop("box", {}), **row.pop("obb", {}), **row} for row in self.summary(normalize=normalize, decimals=decimals)]
@@ -634,6 +684,7 @@ class Results:
 
 
 _XYWHR = ("cx", "cy", "w", "h", "angle")
+_DEPTHS = ("min", "max", "mean")
 
 
 def _is_known(corners: Sequence[Point]) -> bool:

@@ -23,9 +23,13 @@ from .detector import Detector
 from .errors import FoloError, FoloStatus, _invalid_config, _status_error
 from .export_formats import ExportPlan, export_model, get_format
 from .results import Results
-from .tasks import Classifier, ObbDetector, PoseEstimator, Segmenter, _TaskModel, _wanted_classes, inspect_task
+from .tasks import (
+    Classifier, DepthEstimator, ObbDetector, PoseEstimator, Segmenter, SemanticSegmenter, _TaskModel, _wanted_classes, inspect_task,
+)
 from .tracker import Tracker, tracker_kind
-from .types import ClassifyResult, DetectorInfo, ExportResult, PredictionResult, ProfileReport, TrainResult, ValMetrics
+from .types import (
+    ClassifyResult, DepthResult, DetectorInfo, ExportResult, PredictionResult, ProfileReport, SemsegResult, TrainResult, ValMetrics,
+)
 
 if TYPE_CHECKING:
     from .runtimes import ExportedDetector
@@ -38,11 +42,15 @@ _TRACKER_OPTIONS = frozenset(signature(Tracker).parameters) - {"lib"}
 
 ResultsOrList = Union[Results, List[Results], Iterator[Results]]
 # An exported model behaves like the native detector, as far as its outputs allow.
-AnyDetector = Union[Detector, Segmenter, PoseEstimator, Classifier, ObbDetector, "ExportedDetector"]
+TaskModel = Union[Segmenter, PoseEstimator, Classifier, ObbDetector, SemanticSegmenter, DepthEstimator]
+AnyDetector = Union[Detector, TaskModel, "ExportedDetector"]
 # The native models that are not detectors, by `folo.task`. They take one image at a time and have no presets.
-_TASK_MODELS: Dict[str, Type[Union[Segmenter, PoseEstimator, Classifier, ObbDetector]]] = {
-    "segment": Segmenter, "pose": PoseEstimator, "classify": Classifier, "obb": ObbDetector,
+_TASK_MODELS: Dict[str, Type[TaskModel]] = {
+    "segment": Segmenter, "pose": PoseEstimator, "classify": Classifier, "obb": ObbDetector, "semseg": SemanticSegmenter,
+    "depth": DepthEstimator,
 }
+# Those that do not look for objects.
+_WITHOUT_BOXES = ("classify", "semseg", "depth")
 _TASK_OPTIONS = {kind: frozenset(signature(kind.predict).parameters) for kind in _TASK_MODELS.values()}
 # What the `folo` program trains and validates besides detectors.
 _PROGRAM_TASKS = ("segment", "pose")
@@ -110,8 +118,9 @@ class Folo:
     @property
     def detector(self) -> AnyDetector:
         """The native model, loaded on first use: a :class:`folo.Detector`, or by the task that the weights file names a
-        :class:`folo.Segmenter`, :class:`folo.PoseEstimator`, :class:`folo.Classifier` or :class:`folo.ObbDetector`. For an
-        exported model, a :class:`folo.runtimes.ExportedDetector`.
+        :class:`folo.Segmenter`, :class:`folo.PoseEstimator`, :class:`folo.Classifier`, :class:`folo.ObbDetector`,
+        :class:`folo.SemanticSegmenter` or :class:`folo.DepthEstimator`. For an exported model, a
+        :class:`folo.runtimes.ExportedDetector`.
         """
         with self._lock:
             self._require_open()
@@ -140,7 +149,7 @@ class Folo:
 
     @property
     def task(self) -> str:
-        """What the model does: ``detect``, ``segment``, ``pose``, ``classify`` or ``obb``."""
+        """What the model does: ``detect``, ``segment``, ``pose``, ``classify``, ``obb``, ``semseg`` or ``depth``."""
         return self.info.task or "detect"
 
     @property
@@ -183,7 +192,7 @@ class Folo:
         """The task of the weights, if the ``folo`` program has ``method`` for it."""
         weights = self._require_native(method)
         if (task := _task_of(weights)) in _TASK_MODELS and task not in _PROGRAM_TASKS:
-            raise _invalid_config(f"{method}() is for detection, segmentation and pose models, and {weights} is a `{task}` model")
+            raise _invalid_config(f"{method}() is for detection, instance segmentation and pose models, and {weights} is a `{task}` model")
         return task
 
     def _unload(self) -> None:
@@ -276,8 +285,8 @@ class Folo:
         _require_bool(persist, name="persist")
         self._require_open()
         task = self._current_task()
-        if task == "classify":
-            raise _invalid_config(f"track() follows boxes, and {self._weights} is a `classify` model")
+        if task in _WITHOUT_BOXES:
+            raise _invalid_config(f"track() follows boxes, and {self._weights} is a `{task}` model")
         if is_video(source):
             if persist:
                 raise _invalid_config("persist=True continues tracks between frames: a video is tracked in one call")
@@ -384,7 +393,7 @@ class Folo:
 
     def _batches(
         self, detector: AnyDetector, sources: Sources, batch: int, bgr: bool, options: Dict[str, Any], low_thresh: Optional[float],
-    ) -> Iterator[Tuple[List[Item], Sequence[Union[PredictionResult, ClassifyResult]]]]:
+    ) -> Iterator[Tuple[List[Item], Sequence[Union[PredictionResult, ClassifyResult, SemsegResult, DepthResult]]]]:
         remaining = iter(sources.items)
         while items := list(islice(remaining, batch)):
             if low_thresh is not None:

@@ -9,8 +9,9 @@ from unittest import mock
 import _helpers  # noqa: F401 - ensures python/ is on sys.path
 import folo
 from folo._ffi import (
-    CFoloBatchPrediction, CFoloClassifyResult, CFoloClassScore, CFoloDetection, CFoloImageView, CFoloMask, CFoloObbDetection,
-    CFoloObbResult, CFoloPoseResult, CFoloPrediction, CFoloSegmentResult, CFoloTiming, CFoloTrackedDetection, CFoloTrackList, FoloLib, _NativeHandle, _candidate_paths, encode_cstr,
+    CFoloBatchPrediction, CFoloClassifyResult, CFoloClassScore, CFoloClassShare, CFoloDepthResult, CFoloDetection, CFoloImageView,
+    CFoloMask, CFoloObbDetection, CFoloObbResult, CFoloPoseResult, CFoloPrediction, CFoloSegmentResult, CFoloSemsegResult,
+    CFoloTiming, CFoloTrackedDetection, CFoloTrackList, FoloLib, _NativeHandle, _candidate_paths, encode_cstr,
 )
 from folo._images import FileImageSource, MemoryImageSource, normalize_source, runs_no_user_code
 from folo._pillow import _ArrowArray, _ArrowSchema, borrow_pixels
@@ -111,16 +112,18 @@ class TestAbiAndDevices(unittest.TestCase):
         c_types: dict[str, Any] = {
             "uint32_t": ctypes.c_uint32, "uint64_t": ctypes.c_uint64, "size_t": ctypes.c_size_t, "float": ctypes.c_float,
             "double": ctypes.c_double, "float*": ctypes.POINTER(ctypes.c_float), "const char*": ctypes.c_char_p,
-            "uint8_t*": ctypes.c_void_p, "const uint8_t*": ctypes.c_void_p,
+            "uint8_t*": ctypes.c_void_p, "const uint8_t*": ctypes.c_void_p, "uint8_t* class_map": ctypes.POINTER(ctypes.c_uint8),
         }
         for struct in (CFoloDetection, CFoloTiming, CFoloPrediction, CFoloBatchPrediction, CFoloImageView, CFoloMask, CFoloSegmentResult,
-                       CFoloPoseResult, CFoloClassScore, CFoloClassifyResult, CFoloObbDetection, CFoloObbResult, CFoloTrackedDetection, CFoloTrackList):
+                       CFoloPoseResult, CFoloClassScore, CFoloClassifyResult, CFoloObbDetection, CFoloObbResult, CFoloClassShare,
+                       CFoloSemsegResult, CFoloDepthResult, CFoloTrackedDetection, CFoloTrackList):
             name = struct.__name__[1:]
             body = re.search(r"typedef struct %s \{(.*?)\} %s;" % (name, name), text, re.S)
             assert body is not None, name
             fields: list[Any] = []
             for kind, field, length in re.findall(r"([^;]+?)\s+(\w+)(?:\[(\d+)\])?;", body.group(1)):
-                fields.append((field, c_types[kind.strip()] * int(length) if length else c_types[kind.strip()]))
+                c_type = c_types.get(f"{kind.strip()} {field}") or c_types[kind.strip()]
+                fields.append((field, c_type * int(length) if length else c_type))
             self.assertEqual(fields, [tuple(field) for field in struct._fields_], name)
             c_types.update({name: struct, name + "*": ctypes.POINTER(struct)})  # For the structs after it.
 

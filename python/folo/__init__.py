@@ -1,4 +1,4 @@
-"""Native Python SDK for FOLO: detection, segmentation, pose, classification, oriented boxes, tracking, training, export, and analytics."""
+"""Native Python SDK for FOLO: detection, segmentation, pose, classification, oriented boxes, depth, tracking, training, export, and analytics."""
 
 from __future__ import annotations
 
@@ -16,14 +16,15 @@ from .errors import (
     FoloNotSupportedError, FoloNullPointerError, FoloPanicError, FoloStatus,
 )
 from .export_formats import SUPPORTED_EXPORT_FORMATS, ExportFormat, ExportPlan, ExportStep
+from .maps import ClassMap, DepthMap
 from .model import Folo
 from .results import Boxes, Keypoints, Masks, ObbBoxes, Probs, Results
-from .tasks import Classifier, ObbDetector, PoseEstimator, Segmenter, inspect_task
+from .tasks import Classifier, DepthEstimator, ObbDetector, PoseEstimator, Segmenter, SemanticSegmenter, inspect_task
 from .tracker import Tracker
 from .types import (
-    ClassifyResult, ClassMetrics, ClassScore, DetectionBox, DetectorInfo, DeviceInfo, DevicesReport, EffectiveInference,
-    ExportResult, ImageInput, InstanceMask, ObbResult, OrientedBox, PoseResult, PredictionResult, PresetProfileEntry, ProfileReport,
-    SegmentResult, TaskMetrics, Timing, TrackResult, TrainResult, ValMetrics,
+    ClassifyResult, ClassMetrics, ClassScore, ClassShare, DepthResult, DetectionBox, DetectorInfo, DeviceInfo, DevicesReport,
+    EffectiveInference, ExportResult, ImageInput, InstanceMask, ObbResult, OrientedBox, PoseResult, PredictionResult, PresetProfileEntry,
+    ProfileReport, SegmentResult, SemsegResult, TaskMetrics, Timing, TrackResult, TrainResult, ValMetrics,
 )
 
 #: :class:`Folo` under the name that code written for other YOLO packages uses.
@@ -44,12 +45,12 @@ def library_version(*, lib: Optional[Union[str, os.PathLike[str]]] = None) -> st
 
 __all__ = [
     "EXPECTED_ABI_VERSION", "__version__", "abi_version", "library_version",
-    "Folo", "YOLO", "Results", "Boxes", "Probs", "ObbBoxes", "Masks", "Keypoints",
+    "Folo", "YOLO", "Results", "Boxes", "Probs", "ObbBoxes", "Masks", "Keypoints", "ClassMap", "DepthMap",
     "ValMetrics", "ClassMetrics", "TaskMetrics", "TrainResult", "BenchmarkReport", "BenchmarkRow", "callbacks", "solutions",
     "SUPPORTED_EXPORT_FORMATS", "ExportFormat", "ExportPlan", "ExportStep",
-    "Detector", "Segmenter", "PoseEstimator", "Classifier", "ObbDetector", "Tracker", "devices", "export", "inspect_task",
-    "ImageInput", "DetectionBox", "OrientedBox", "ClassScore", "Timing", "EffectiveInference", "PredictionResult", "SegmentResult",
-    "InstanceMask", "PoseResult", "ClassifyResult", "ObbResult", "TrackResult", "DeviceInfo",
+    "Detector", "Segmenter", "PoseEstimator", "Classifier", "ObbDetector", "SemanticSegmenter", "DepthEstimator", "Tracker",
+    "devices", "export", "inspect_task", "ImageInput", "DetectionBox", "OrientedBox", "ClassScore", "ClassShare", "Timing", "EffectiveInference", "PredictionResult", "SegmentResult",
+    "InstanceMask", "PoseResult", "ClassifyResult", "ObbResult", "SemsegResult", "DepthResult", "TrackResult", "DeviceInfo",
     "DevicesReport", "DetectorInfo", "PresetProfileEntry", "ProfileReport", "ExportResult",
     "FoloStatus", "FoloError", "FoloLibraryNotFoundError", "FoloAbiMismatchError",
     "FoloNullPointerError", "FoloInvalidUtf8Error", "FoloInvalidConfigError",
