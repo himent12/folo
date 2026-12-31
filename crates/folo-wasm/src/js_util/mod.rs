@@ -478,6 +478,14 @@ pub(crate) fn prepare_rgba_input(
     Ok((copy_exact_rgba(&data, expected, w, h, op, |len| pool.take(len))?, w, h))
 }
 
+/// Rejects a buffer that was transferred, for example to a worker.
+fn check_attached(buffer: &JsValue, what: &str) -> Result<(), JsValue> {
+    if Reflect::get(buffer, &"detached".into()).is_ok_and(|d| d.is_truthy()) {
+        return Err(js_err(format!("{what}: the buffer is detached (it was transferred)")));
+    }
+    Ok(())
+}
+
 pub(crate) fn byte_view(v: &JsValue, what: &str) -> Result<(Option<Uint8Array>, usize), JsValue> {
     let bad = || js_err(format!("{what}: expected a Uint8Array, Uint8ClampedArray or ArrayBuffer"));
     let (buf, off, len) = if v.is_instance_of::<js_sys::ArrayBuffer>() {
@@ -489,9 +497,7 @@ pub(crate) fn byte_view(v: &JsValue, what: &str) -> Result<(Option<Uint8Array>, 
         }
         (buf, num(v, "byteOffset").ok_or_else(bad)?, num(v, "byteLength").ok_or_else(bad)?)
     };
-    if Reflect::get(&buf, &"detached".into()).is_ok_and(|d| d.is_truthy()) {
-        return Err(js_err(format!("{what}: the buffer is detached (it was transferred)")));
-    }
+    check_attached(&buf, what)?;
     if !off.is_finite() || off < 0.0 || !len.is_finite() || len < 0.0 || len > isize::MAX as f64 {
         return Err(bad());
     }

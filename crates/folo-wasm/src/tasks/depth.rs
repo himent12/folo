@@ -6,7 +6,7 @@ use folo_nn::io::{FoloFile, Purpose};
 use folo_vision::Timing;
 use folo_vision::depth::{Colormap, FoloDepthModel, TASK, depth_maps};
 use serde::ser::SerializeStruct;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::TaskInfo;
 use super::paint::{Blend, OPACITY, blend, layer, opacity, rgba_pixel};
@@ -161,10 +161,17 @@ pub struct DepthPaintOptions {
     pub colormap: Option<Colormap>,
     /// `[near, far]`: the depths that get the last and the first colour of the map, as do those beyond them. Default:
     /// the smallest and the largest depth of the map. A fixed range paints the frames of a video alike.
+    #[serde(deserialize_with = "near_and_far")]
     pub range: Option<[f32; 2]>,
     /// Strength of the colours, from 0 (invisible) to 1. Default 1 for [`Self::colorize`] and 0.5 for
     /// [`Self::overlay`].
     pub opacity: Option<f32>,
+}
+
+/// Reads [`DepthPaintOptions::range`], with an error that names it.
+fn near_and_far<'de, D: Deserializer<'de>>(value: D) -> Result<Option<[f32; 2]>, D::Error> {
+    Deserialize::deserialize(value)
+        .map_err(|_| serde::de::Error::custom("range must be [near, far], two numbers"))
 }
 
 impl DepthPaintOptions {
@@ -175,13 +182,19 @@ impl DepthPaintOptions {
         map: &DepthMap,
         of: impl Fn(Option<[u8; 3]>) -> P,
     ) -> Result<impl Fn(f32) -> P, String> {
+        let &DepthMap { width, height, ref data } = map;
+        if data.len() as u64 != u64::from(width) * u64::from(height) {
+            return Err(format!("a {width}x{height} depth map cannot have {} values", data.len()));
+        }
         let [near, far] = match self.range {
-            Some([near, far]) if near.is_finite() && far.is_finite() && near < far => [near, far],
+            Some([near, far]) if near < far && (far - near).is_finite() => [near, far],
             Some([near, far]) => {
-                return Err(format!("range must be [near, far] with near < far, got [{near}, {far}]"));
+                return Err(format!(
+                    "range must be [near, far] with near < far and a finite span, got [{near}, {far}]"
+                ));
             }
             None => {
-                let depths = map.data.iter().copied().filter(|&d| DepthMap::is_valid(d));
+                let depths = data.iter().copied().filter(|&d| DepthMap::is_valid(d));
                 depths.fold([f32::INFINITY, 0.0], |[near, far], d| [near.min(d), far.max(d)])
             }
         };
@@ -194,8 +207,9 @@ impl DepthPaintOptions {
             }
             // A map with one depth everywhere is all near.
             let closeness = if span > 0.0 { (far - depth) / span } else { 1.0 };
-            // Rounds like `Colormap::rgb`. wasm has no instruction for `f32::round`.
-            table[(closeness.clamp(0.0, 1.0) * 255.0 + 0.5) as usize]
+            // Rounds like `Colormap::rgb`. wasm has no instruction for `f32::round`, and adding 0.5 would round the
+            // number just below 0.5 up.
+            table[(closeness.clamp(0.0, 1.0) * 255.0 + 0.5f32.next_down()) as usize]
         })
     }
 

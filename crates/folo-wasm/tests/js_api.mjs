@@ -322,6 +322,7 @@ test("semantic segmentation returns a mask as bytes and paints it", async () => 
   assert.deepEqual(model.colorize(mask, { opacity: 1, classes: ["Person"] }), layer([9, 1, 9, 9, 9, 1], 255));
   const own = model.colorize(mask, { opacity: 1, colors: ["#010203", "#040506", "#070809"] });
   assert.deepEqual([...own.subarray(0, 12)], [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255]);
+  assert.deepEqual(model.colorize(mask, { range: "auto" }), model.colorize(mask), "an option of depth maps");
   const before = image.data.slice();
   const painted = model.overlayRgba(mask, image, undefined, undefined, { opacity: 1 });
   const want = before.map((v, i) => {
@@ -401,17 +402,22 @@ test("depth estimation returns a map of floats and paints it", async () => {
     [{ ...map, width: 65536, height: 65536 }, "colorize: depth map is too large (65536x65536)"],
     [{ ...map, data: [...map.data] }, "colorize: expected the depths in a Float32Array"],
     [{ ...map, data: new Uint8Array(24) }, "colorize: expected the depths in a Float32Array"],
+    [
+      { ...map, data: new Float32Array(new SharedArrayBuffer(24)) },
+      "colorize: the depths are in shared memory: pass a copy, such as data.slice()",
+    ],
     [{ ...map, data: detached(Float32Array.of(1, 2, 3, 4, 5, 6)) }, "colorize: the buffer is detached (it was transferred)"],
   ]) {
     assert.throws(() => model.colorize(bad), { message });
   }
-  for (const range of [[4, 2], [2, 2], [0, 1e39]]) {
-    assert.throws(() => model.colorize(map, { range }), /^Error: range must be \[near, far\] with near < far, got/);
+  for (const range of [[4, 2], [2, 2], [0, 1e39], [-3e38, 3e38]]) {
+    assert.throws(() => model.colorize(map, { range }), /^Error: range must be \[near, far\] with near < far and a finite/);
   }
   assert.throws(() => model.colorize(map, { range: [0, NaN] }), { message: "invalid options: range[1] must be finite, got NaN" });
   for (const range of [[1], [1, 2, 3], ["1", 2], "auto", 5]) {
     const message = "invalid options: range must be [near, far], two numbers";
     assert.throws(() => model.colorize(map, { range }), { message }, String(range));
+    assert.throws(() => model.overlayRgba(map, image, undefined, undefined, { range }), { message }, String(range));
   }
   assert.throws(() => model.colorize(map, { colormap: "jet" }), /unknown variant `jet`, expected `turbo` or `inferno`/);
   assert.throws(() => model.colorize(map, { opacity: 2 }), /opacity must be finite and in \[0, 1\], got 2/);

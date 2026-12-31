@@ -5,14 +5,14 @@ use std::rc::Rc;
 
 use folo_data::dataset::depth::DepthMap;
 use folo_vision::semseg::ClassMask;
-use js_sys::{Float32Array, Promise, Reflect};
+use js_sys::{ArrayBuffer, Float32Array, Promise, Reflect};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::prelude::*;
 
 use super::{
-    byte_view, checked_rgba_len, copy_detached_safe_bytes, extract_rgba_source, js_err, object_dim,
-    parse_options, to_js, zeroed,
+    byte_view, check_attached, checked_rgba_len, copy_detached_safe_bytes, extract_rgba_source, js_err,
+    object_dim, parse_options, to_js, zeroed,
 };
 use crate::runtime::{PooledBytes, RgbaPool};
 
@@ -120,8 +120,13 @@ pub(crate) fn depth_map_of(map: &JsValue, op: &str) -> Result<DepthMap, JsValue>
     let data = data
         .dyn_into::<Float32Array>()
         .map_err(|_| js_err(format!("{op}: expected the depths in a Float32Array")))?;
-    // Says so when the buffer is detached.
-    byte_view(&data, op)?;
+    let buffer = data.buffer();
+    if !buffer.is_instance_of::<ArrayBuffer>() {
+        return Err(js_err(format!(
+            "{op}: the depths are in shared memory: pass a copy, such as data.slice()"
+        )));
+    }
+    check_attached(&buffer, op)?;
     let len = data.length() as usize;
     if u64::from(w) * u64::from(h) != len as u64 {
         return Err(js_err(len_err(len)));

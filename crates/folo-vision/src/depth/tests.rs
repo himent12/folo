@@ -12,7 +12,7 @@ use folo_nn::io::{FoloFile, ModelConfig, Purpose};
 use folo_nn::{Module, RunningStats};
 use folo_test_support::TestDir;
 
-use super::eval::unletterbox;
+use super::eval::{taps, unletterbox};
 use super::*;
 use crate::export::onnx::proto::Dim;
 use crate::export::onnx::{DynamicAxes, OnnxOptions};
@@ -410,7 +410,7 @@ fn predictions_map_back_onto_the_picture() {
             if centres[0].contains(&x) && centres[1].contains(&y) { ramp(x, y) } else { 1e6 }
         };
         let pred: Vec<f32> = (0..256).map(cell).collect();
-        let map = unletterbox(&pred, [16, 16], &lb, [w, h]);
+        let map = unletterbox(&pred, [16, 16], &lb, [w, h]).unwrap();
         assert_eq!((map.width, map.height, map.data.len() as u32), (w, h, w * h));
         for (i, &d) in map.data.iter().enumerate() {
             let at = [i as u32 % w, i as u32 / w].map(|v| v as f32 + 0.5);
@@ -459,6 +459,21 @@ fn the_output_of_the_network_becomes_a_map_per_letterbox() {
         Letterbox { pad: [f32::NAN, 0.0], ..good },
     ] {
         assert!(error(depth_maps(&one, &[bad])).contains("gives no depth map"), "{bad:?}");
+    }
+    // The long side of an empty map takes no memory.
+    for [width, height] in [[0, u32::MAX], [u32::MAX, 0], [0, 0]] {
+        let empty = depth_maps(&one, &[Letterbox { orig: [width, height], ..good }]).unwrap();
+        assert_eq!(empty, [DepthMap { width, height, data: Vec::new() }]);
+    }
+}
+
+#[test]
+fn interpolation_stays_in_the_prediction_when_f32_rounds_the_cells() {
+    let lb = Letterbox { pad: [1.0, 0.0], ..Letterbox::identity(1, 1) };
+    for cells in [(1 << 24) + 4, (1 << 25) + 3, (1 << 26) - 1] {
+        for (x0, x1, share) in taps(&lb, 0, cells, 3).unwrap() {
+            assert!(x0 < cells && x1 < cells && (0.0..=1.0).contains(&share), "{cells}: {x0} {x1} {share}");
+        }
     }
 }
 

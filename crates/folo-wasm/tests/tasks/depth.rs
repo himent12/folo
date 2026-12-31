@@ -186,6 +186,11 @@ fn pictures_of_depth_maps_have_the_colours_of_the_native_ones() {
         |depth| DepthPaintOptions::default().colorize(&DepthMap::new(1, 1, vec![depth]).unwrap()).unwrap();
     let [r, g, b] = Colormap::Turbo.table()[255];
     assert_eq!((paint(3.0), paint(0.0)), (vec![r, g, b, 255], vec![0; 4]));
+
+    // This depth is as close to the middle between the first two colours as an `f32` can be.
+    let map = DepthMap::new(1, 1, vec![0.248_039_22]).unwrap();
+    let opts = DepthPaintOptions { range: Some([-0.75, 0.25]), ..Default::default() };
+    assert_eq!(opts.colorize(&map).unwrap()[..3], colorize(&map, Colormap::Turbo, opts.range).data[..]);
 }
 
 #[test]
@@ -197,18 +202,30 @@ fn painting_rejects_what_it_cannot_paint() {
     };
     for (json, message) in [
         (r#"{"opacity":1.5}"#, "opacity must be in 0..=1, got 1.5"),
-        (r#"{"range":[5,2]}"#, "range must be [near, far] with near < far, got [5, 2]"),
-        (r#"{"range":[2,2]}"#, "range must be [near, far] with near < far, got [2, 2]"),
-        (r#"{"range":[-3,-3.5]}"#, "range must be [near, far] with near < far, got [-3, -3.5]"),
+        (r#"{"range":[5,2]}"#, "range must be [near, far] with near < far and a finite span, got [5, 2]"),
+        (r#"{"range":[2,2]}"#, "range must be [near, far] with near < far and a finite span, got [2, 2]"),
+        (
+            r#"{"range":[-3,-3.5]}"#,
+            "range must be [near, far] with near < far and a finite span, got [-3, -3.5]",
+        ),
     ] {
         assert_eq!(from_json::<DepthPaintOptions>(json).colorize(&map).unwrap_err(), message);
         assert_eq!(overlay(&map, json, 2), message);
     }
-    let endless = DepthPaintOptions { range: Some([0.0, f32::INFINITY]), ..Default::default() };
-    assert!(endless.colorize(&map).unwrap_err().ends_with("got [0, inf]"));
+    // The last one has finite ends, but the distance between them is not.
+    for range in [[0.0, f32::INFINITY], [f32::NEG_INFINITY, 1.0], [f32::NAN, 1.0], [f32::MIN, f32::MAX]] {
+        let opts = DepthPaintOptions { range: Some(range), ..Default::default() };
+        assert!(opts.colorize(&map).unwrap_err().contains("and a finite span, got ["), "{range:?}");
+    }
     assert!(overlay(&map, "{}", 3).contains("RGBA bytes for a 4x3 image"));
     let empty = DepthMap::new(0, 3, Vec::new()).unwrap();
     assert_eq!(overlay(&empty, "{}", 2), "the depth map is empty (0x3)");
+    for (width, height, values) in [(0, 1, 1), (2, 1, 1), (2, 2, 6)] {
+        let odd = DepthMap { width, height, data: vec![1.0; values] };
+        let message = format!("a {width}x{height} depth map cannot have {values} values");
+        assert_eq!(overlay(&odd, "{}", 2), message);
+        assert_eq!(DepthPaintOptions::default().colorize(&odd).unwrap_err(), message);
+    }
     assert_json_err_all::<DepthPaintOptions>(&[
         r#"{"colormap":"jet"}"#,
         r#"{"range":[1]}"#,
