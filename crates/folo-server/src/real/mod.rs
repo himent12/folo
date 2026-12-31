@@ -194,16 +194,19 @@ impl RealStore {
     pub fn check_layout(data_dir: &Path) -> std::result::Result<(), String> {
         for name in ["runs", "label", "bench", "datasets", "models", "uploads", "world", "rl"] {
             let p = data_dir.join(name);
-            let Ok(meta) = std::fs::metadata(&p) else { continue };
+            let unread = |e| format!("cannot read the folder {}: {e}", p.display());
+            let meta = match std::fs::metadata(&p) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(unread(e)),
+            };
             if !meta.is_dir() {
                 return Err(format!(
                     "{} is a file, where the data dir keeps the folder {name}/: move the file away and start again",
                     p.display()
                 ));
             }
-            if let Err(e) = std::fs::read_dir(&p) {
-                return Err(format!("cannot read the folder {}: {e}", p.display()));
-            }
+            std::fs::read_dir(&p).map_err(unread)?;
         }
         Ok(())
     }

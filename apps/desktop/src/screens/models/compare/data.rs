@@ -7,7 +7,7 @@ use crate::api::{Head, Model, ModelEval};
 use crate::arch::ModelArch;
 use crate::screens::models::fmt_pair;
 use crate::screens::models::groups::{eval_set, eval_set_with_report, group_models};
-use crate::store::Store;
+use crate::store::{Store, is_detector};
 use crate::ui::{escape_md_cell, push_csv_safe_text};
 
 /// Maximum number of models compared side by side.
@@ -31,15 +31,13 @@ pub(super) const SUMMARY_METRICS: [SummaryMetric; 5] = [
     ),
 ];
 
-/// Picks up to 2 sensible default models to compare.
+/// Picks up to 2 sensible default models to compare. Only detectors have evaluations.
 pub fn default_compare_models(store: &Store, models: &[Model], seed: Option<&str>) -> Vec<String> {
-    if models.is_empty() {
-        return Vec::new();
-    }
+    let detectors = || models.iter().filter(|m| is_detector(m));
     let score = |m: &Model| m.metrics.as_ref().map_or(-1.0_f32, |x| x.map50_95);
-    if let Some(first) = seed.and_then(|sid| models.iter().find(|m| m.id == sid)) {
+    if let Some(first) = seed.and_then(|sid| detectors().find(|m| m.id == sid)) {
         let first_set = eval_set(store, first).key;
-        let mut peers: Vec<&Model> = models.iter().filter(|m| m.id != first.id).collect();
+        let mut peers: Vec<&Model> = detectors().filter(|m| m.id != first.id).collect();
         peers.sort_by(|a, b| {
             (eval_set(store, b).key == first_set)
                 .cmp(&(eval_set(store, a).key == first_set))
@@ -51,21 +49,21 @@ pub fn default_compare_models(store: &Store, models: &[Model], seed: Option<&str
         }
         return out;
     }
-    let groups = group_models(store, models, Some(("map", true)));
+    let groups = group_models(store, detectors(), Some(("map", true)));
     if let Some(g) = groups.iter().find(|g| g.set.ranked && g.rows.len() >= 2) {
         return g.rows.iter().take(2).map(|m| m.id.clone()).collect();
     }
-    let mut ranked: Vec<&Model> = models.iter().collect();
+    let mut ranked: Vec<&Model> = detectors().collect();
     ranked.sort_by(|a, b| score(b).total_cmp(&score(a)));
     ranked.into_iter().take(2).map(|m| m.id.clone()).collect()
 }
 
-/// Drops deleted or duplicate ids, caps at [`MODEL_COMPARE_MAX`], and backfills up to 2 models.
+/// Drops ids that are duplicate or not a listed detector, caps at [`MODEL_COMPARE_MAX`], and backfills up to 2 models.
 pub fn reconcile_compare_models(ids: &mut Vec<String>, store: &Store, models: &[Model]) {
     let mut seen = std::collections::HashSet::new();
-    ids.retain(|id| models.iter().any(|m| m.id == *id) && seen.insert(id.clone()));
+    ids.retain(|id| models.iter().any(|m| m.id == *id && is_detector(m)) && seen.insert(id.clone()));
     ids.truncate(MODEL_COMPARE_MAX);
-    if ids.len() < 2 && models.len() >= 2 {
+    if ids.len() < 2 {
         let seed = ids.first().map(String::as_str);
         for candidate in default_compare_models(store, models, seed) {
             if ids.len() >= 2 {

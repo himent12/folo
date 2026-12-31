@@ -404,6 +404,7 @@ impl SimRun {
             fused: Some(false),
             source: Some(ModelSource::Run),
             about: None,
+            task: None,
             path: None,
             v2: self.v2,
         };

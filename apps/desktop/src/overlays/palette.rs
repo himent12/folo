@@ -200,7 +200,7 @@ impl FoloApp {
                 |t, w, cx| t.open_run_compare(None, w, cx)
             );
         }
-        if self.store.models.ready().is_some_and(|l| l.len() >= 2) {
+        if self.store.detectors().nth(1).is_some() {
             push_act!(
                 "icons/git-compare-arrows.svg",
                 "Compare models",

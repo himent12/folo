@@ -43,7 +43,11 @@ impl FoloApp {
         /// The New loop form's teacher was deleted while the form was open.
         pub fn loop_teacher_deleted(&self) -> bool => self.bench.new_loop.as_ref().and_then(|f| f.teacher.as_ref()).is_some_and(|id| self.store.models.ready().is_some_and(|l| !l.iter().any(|m| m.id == *id)));
         /// The models that can teach a loop on `b` (its classes, in its order), newest first.
-        pub fn bench_teachers(&self, b: &Bench) -> Vec<Model> => self.store.models.ready().into_iter().flatten().filter(|m| model_teaches(&m.classes, &b.classes)).cloned().collect();
+        pub fn bench_teachers(&self, b: &Bench) -> Vec<Model> => self.store.detectors().filter(|m| model_teaches(&m.classes, &b.classes)).cloned().collect();
+        /// The detectors that cannot teach a loop on `b`, for the menu to show with the reason.
+        pub fn bench_non_teachers(&self, b: &Bench) -> Vec<Model> => self.store.detectors().filter(|m| !model_teaches(&m.classes, &b.classes)).cloned().collect();
+        /// The detectors that know none of the classes of `b`, for the menu to show with the reason.
+        pub fn bench_unfit(&self, b: &Bench) -> Vec<Contender> => self.store.detectors().filter(|m| !model_fits(&m.classes, &b.classes)).map(|m| Contender::Model(m.id.clone())).collect();
     }
 
     /// Loads the server's coding agents and labeling jobs, once each.
@@ -106,14 +110,8 @@ impl FoloApp {
             }
             _ => None,
         };
-        let mut models: Vec<&Model> = self
-            .store
-            .models
-            .ready()
-            .into_iter()
-            .flatten()
-            .filter(|m| model_fits(&m.classes, &b.classes))
-            .collect();
+        let mut models: Vec<&Model> =
+            self.store.detectors().filter(|m| model_fits(&m.classes, &b.classes)).collect();
         let elsewhere = |m: &Model| dataset.is_none_or(|d| self.store.model_dataset(m) != Some(d));
         models.sort_by(|a, b| elsewhere(a).cmp(&elsewhere(b)).then_with(|| better_model(a, b)));
         models

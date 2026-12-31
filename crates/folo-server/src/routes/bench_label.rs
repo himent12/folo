@@ -758,14 +758,7 @@ mod tests {
         let req = serde_json::json!({ "name": "cats", "classes": ["cat"] });
         let id = labeler.create(serde_json::from_value(req).unwrap()).unwrap().id;
         let job = labeler.subscribe_sse(&id).unwrap().2.upgrade().unwrap();
-        let app = crate::routes::api().with_state(AppState {
-            store: store.clone(),
-            probe: Arc::default(),
-            system_ready: Arc::default(),
-            shutdown: Arc::new(tokio::sync::watch::channel(false).0),
-            web_wasm: false,
-            swarm_worker: false,
-        });
+        let app = crate::routes::api().with_state(AppState::new(store.clone()));
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
 

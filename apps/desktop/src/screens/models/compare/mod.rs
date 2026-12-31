@@ -350,9 +350,11 @@ impl FoloApp {
 
     /// Options in the same order as the visible menu. Each slot owns its current model.
     pub(crate) fn comparison_options(&self, slot: Option<usize>) -> Vec<&Model> {
-        let Some(all) = self.store.models.ready() else { return Vec::new() };
         let current = slot.and_then(|i| self.model_compare.ids.get(i));
-        all.iter().filter(|m| current == Some(&m.id) || !self.model_compare.ids.contains(&m.id)).collect()
+        self.store
+            .detectors()
+            .filter(|m| current == Some(&m.id) || !self.model_compare.ids.contains(&m.id))
+            .collect()
     }
 
     fn comparison_labels(

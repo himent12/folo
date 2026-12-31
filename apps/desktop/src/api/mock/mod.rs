@@ -463,6 +463,7 @@ impl MockBackend {
                 fused: Some(false),
                 source: Some(ModelSource::Run),
                 about: None,
+                task: None,
                 path: None,
                 v2: None,
             }

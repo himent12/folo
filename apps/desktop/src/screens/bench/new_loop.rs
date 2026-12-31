@@ -15,15 +15,7 @@ impl FoloApp {
     pub(super) fn new_loop_form(&mut self, t: &Theme, b: &Bench, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = *t;
         let teachers = self.bench_teachers(b);
-        let others: Vec<_> = self
-            .store
-            .models
-            .ready()
-            .into_iter()
-            .flatten()
-            .filter(|m| !teachers.iter().any(|t| t.id == m.id))
-            .cloned()
-            .collect();
+        let others = self.bench_non_teachers(b);
         let off: Vec<Option<SharedString>> = (0..teachers.len() + others.len())
             .map(|i| {
                 (i >= teachers.len()).then(|| "Its classes aren't this benchmark's, in the same order".into())

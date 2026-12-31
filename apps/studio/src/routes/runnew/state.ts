@@ -2,6 +2,7 @@
 import { computed, deep, effect, onCleanup, onDocument, signal, tick, untrack } from 'fw';
 import { followedDatasets, listedName } from '$lib/api/datasetReads';
 import { ApiError, hub } from '$lib/api/index';
+import { isDetector } from '$lib/api/models';
 import { closeMosaicEpochs } from '$lib/api/progress';
 import { Resource } from '$lib/api/resource';
 import { runsChanged } from '$lib/api/runs';
@@ -223,7 +224,7 @@ export function runNewState() {
   const resolvingWeights = computed(() => resolvingModelId.get() !== null && weights.get() === resolvingModelId.get());
   const startable = computed(() => {
     const overrides = resolvedModelArchs.get();
-    return (models.data ?? []).filter((m) => m.fused !== true).map((m) => (overrides[m.id] && overrides[m.id] !== m.arch ? { ...m, arch: overrides[m.id]! } : m));
+    return (models.data ?? []).filter((m) => m.fused !== true && isDetector(m)).map((m) => (overrides[m.id] && overrides[m.id] !== m.arch ? { ...m, arch: overrides[m.id]! } : m));
   });
 
   // ---------- ?from= and ?weights= prefill ----------
@@ -273,6 +274,7 @@ export function runNewState() {
       weights.set('none');
       untrack(() => toast.show(raw?.fused === true
         ? { tone: 'info', title: 'Cannot fine-tune from fused weights', detail: `${raw.name} is an exported inference model. Starting from scratch instead.`, key: WEIGHTS_TOAST }
+        : raw ? { tone: 'info', title: 'Cannot fine-tune from this model', detail: `${raw.name} is a ${raw.task} model, and runs train detectors. Starting from scratch instead.`, key: WEIGHTS_TOAST }
         : { tone: 'info', title: 'Linked weights not found', detail: 'That model was deleted or the link is wrong. Starting from scratch instead.', key: WEIGHTS_TOAST }));
     }
     pendingWeights.set(null);

@@ -41,3 +41,15 @@ export function modelsResource(): Resource<Model[]> {
   refreshOnModelsChange(r);
   return r;
 }
+
+/** Whether a model finds boxes. The server lists models of other vision tasks, but cannot run, score or train them yet. */
+export const isDetector = (m: Pick<Model, 'task'>): boolean => !m.task;
+/** The models to choose from where a detector is needed. */
+export const loadDetectors = async (s?: AbortSignal): Promise<Model[]> => (await hub.api.models(s)).filter(isDetector);
+
+/** `modelsResource` for pages that predict with, score or train from the model picked. */
+export function detectorsResource(): Resource<Model[]> {
+  const r = new Resource(loadDetectors);
+  refreshOnModelsChange(r);
+  return r;
+}

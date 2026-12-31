@@ -2,12 +2,12 @@
 //! instances, watches never-found launches ([`LISTED_WITHIN`]), and prunes expired records.
 
 use std::path::Path;
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use folo_api::{CloudInstance, CloudInstanceStatus};
 use folo_cloud::InstanceState;
 
+use super::background::Background;
 use super::ledger::Paces;
 use super::{Core, files};
 use crate::error::Result;
@@ -189,8 +189,8 @@ impl Core {
     }
 }
 
-pub(crate) fn spawn(core: std::sync::Arc<Core>) -> std::io::Result<JoinHandle<()>> {
-    std::thread::Builder::new().name("folo-cloud-reaper".into()).spawn(move || {
+pub(crate) fn spawn(core: std::sync::Arc<Core>) -> std::io::Result<Background> {
+    Background::spawn("folo-cloud-reaper".into(), move || {
         loop {
             core.sweep();
             if core.halt.pause(core.tuning.reaper_every) {

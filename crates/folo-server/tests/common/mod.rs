@@ -597,7 +597,7 @@ pub fn walk_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn build_model(size: &str, classes: &[&str], imgsz: u32, seed: u64) -> folo_vision::FoloModel {
+pub fn build_model(size: &str, classes: &[&str], imgsz: u32, seed: u64) -> folo_vision::FoloModel {
     let mut m = folo_vision::FoloModel::with_rng(
         folo_nn::io::ModelConfig::new(size, classes.len()).unwrap(),
         &mut folo_core::rng::Rng::seed(seed),

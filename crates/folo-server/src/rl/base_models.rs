@@ -153,7 +153,8 @@ pub(crate) fn append_store_base_models(
     out: &mut Vec<RlBaseModel>,
 ) {
     if let Ok(models) = store.list_models_with_arch() {
-        for (m, arch) in models {
+        // Models of other tasks have no detector weights to start from.
+        for (m, arch) in models.into_iter().filter(|(m, _)| m.task.is_none()) {
             let id = format!("detect:{}", m.id);
             if seen.insert(id.clone()) {
                 out.push(detector_descriptor(id, m, arch));
@@ -413,6 +414,7 @@ impl RlBaseModels {
             && let Ok((m, arch)) = store.get_model_with_arch(mid)
             && let Some(ref p) = m.path
         {
+            crate::models::require_detector(&m)?;
             let sample_dataset_id = m
                 .run_id
                 .as_deref()

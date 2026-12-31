@@ -196,6 +196,8 @@ impl Labeler {
         fn job(&self, id: &str) -> Result<Arc<Job>> => self.jobs.read().unwrap().iter().find(|j| j.id == id).cloned().ok_or_else(|| Error::not_found("label_job", id));
         /// `GET /api/label/agents`.
         pub fn agents(&self) -> Vec<LabelAgent> => self.agents.iter().map(|a| a.info()).collect();
+        /// How many jobs an agent is working on.
+        pub fn running(&self) -> usize => self.jobs.read().unwrap().iter().filter(|j| j.lock().active.is_some()).count();
         /// `GET /api/label/jobs`: newest first.
         pub fn list(&self) -> Vec<LabelJob> => self.jobs.read().unwrap().iter().rev().map(|j| j.lock().job()).collect();
         /// `GET /api/label/jobs/{id}`.

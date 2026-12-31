@@ -114,7 +114,7 @@ impl Inner {
                 let (name, num_classes, classes) =
                     (short(&m.name, MAX_NAME_CHARS), m.classes.len(), summary_classes(&m.classes));
                 map_fields!(m => ModelSummary {
-                    id, arch, imgsz, metrics, head, trained_with, precision, fused, source, about, v2;
+                    id, arch, imgsz, metrics, head, trained_with, precision, fused, source, about, task, v2;
                     name: name, arch_name: arch_name, num_classes: num_classes, classes: classes,
                 })
             })

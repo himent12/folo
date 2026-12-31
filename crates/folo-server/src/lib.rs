@@ -7,11 +7,13 @@ mod engine;
 pub mod error;
 mod index;
 pub mod label;
+mod metrics;
 pub mod mock;
 mod models;
 mod probe;
 mod raster;
 pub mod real;
+mod request_id;
 pub mod rl;
 mod routes;
 mod runs;
@@ -131,9 +133,27 @@ pub struct AppState {
     store: Arc<dyn Store>,
     probe: Arc<system::SystemProbe>,
     system_ready: Arc<routes::system::Preparation>,
+    readiness: Arc<routes::ops::Readiness>,
+    metrics: Arc<metrics::Metrics>,
     shutdown: Arc<watch::Sender<bool>>,
     web_wasm: bool,
     swarm_worker: bool,
+}
+
+impl AppState {
+    /// The state of a server without a web app or swarm worker.
+    fn new(store: Arc<dyn Store>) -> AppState {
+        AppState {
+            store,
+            probe: Arc::default(),
+            system_ready: Arc::default(),
+            readiness: Arc::default(),
+            metrics: Arc::default(),
+            shutdown: Arc::new(watch::channel(false).0),
+            web_wasm: false,
+            swarm_worker: false,
+        }
+    }
 }
 
 /// Configured HTTP server with router and SSE shutdown channel.
@@ -147,7 +167,7 @@ pub struct Server {
 crate::util::delegate_methods! {
     /// True when `dir` holds an `index.html`.
     pub fn web_dir_ready(dir: &Path) -> bool => dir.join("index.html").is_file();
-    fn request_span(req: &Request) -> tracing::Span => tracing::info_span!("request", method = %req.method(), uri = req.uri().path(), version = ?req.version());
+    fn request_span(req: &Request) -> tracing::Span => tracing::info_span!("request", method = %req.method(), uri = req.uri().path(), version = ?req.version(), request_id = req.headers().get(request_id::HEADER).and_then(|id| id.to_str().ok()));
 }
 
 fn is_loopback_origin(origin: &HeaderValue) -> bool {
@@ -321,20 +341,17 @@ impl Server {
         opts: Options,
         embedded: Option<&'static [web::EmbeddedFile]>,
     ) -> Server {
-        let shutdown = Arc::new(watch::channel(false).0);
         let web_wasm = match (&opts.web, embedded) {
             (WebSource::Dir(dir), _) if web_dir_ready(dir) => web::dir_has_folo_wasm(dir),
             (_, Some(files)) => web::has_folo_wasm(files),
             _ => false,
         };
         let state = AppState {
-            store: store.clone(),
-            probe: Arc::new(system::SystemProbe::default()),
-            system_ready: Arc::default(),
-            shutdown: shutdown.clone(),
             web_wasm,
             swarm_worker: opts.token.is_some() && store.swarm_worker().is_some(),
+            ..AppState::new(store.clone())
         };
+        let (shutdown, metrics) = (state.shutdown.clone(), state.metrics.clone());
         let token = opts.token.is_some();
         let check_host = opts.bind.is_none_or(|ip| ip.to_canonical().is_loopback());
         let allow_hosts: Arc<[String]> =
@@ -343,10 +360,11 @@ impl Server {
         if state.swarm_worker {
             api = api.merge(swarm::routes());
         }
-        if let Some(t) = opts.token {
-            api = api.layer(axum::middleware::from_fn_with_state(t, require_token));
+        if let Some(t) = &opts.token {
+            api = api.layer(axum::middleware::from_fn_with_state(t.clone(), require_token));
         }
-        let mut router = Router::new().nest("/api", api).with_state(state);
+        let mut router =
+            Router::new().nest("/api", api).merge(routes::ops::routes(opts.token)).with_state(state);
         router = match (opts.web, embedded) {
             (WebSource::Dir(dir), _) if web_dir_ready(&dir) => {
                 let shell = axum::routing::any_service(ServeFile::new(dir.join("index.html")))
@@ -375,7 +393,7 @@ impl Server {
                     Method::OPTIONS,
                 ])
                 .allow_headers(tower_http::cors::Any)
-                .expose_headers([header::ETAG, header::CONTENT_DISPOSITION]),
+                .expose_headers([header::ETAG, header::CONTENT_DISPOSITION, request_id::HEADER]),
         };
         let mut router = router
             .layer(axum::middleware::from_fn_with_state(opts.cors, guard_origin))
@@ -387,11 +405,15 @@ impl Server {
         if check_host {
             router = router.layer(axum::middleware::from_fn_with_state(allow_hosts, guard_host));
         }
-        let router = router.layer(axum::middleware::from_fn(log_request)).layer(
-            TraceLayer::new_for_http()
-                .make_span_with(request_span)
-                .on_response(DefaultOnResponse::new().level(Level::DEBUG)),
-        );
+        let router = router
+            .layer(axum::middleware::from_fn_with_state(metrics, metrics::observe))
+            .layer(axum::middleware::from_fn(log_request))
+            .layer(
+                TraceLayer::new_for_http()
+                    .make_span_with(request_span)
+                    .on_response(DefaultOnResponse::new().level(Level::DEBUG)),
+            )
+            .layer(axum::middleware::from_fn(request_id::assign));
         Server { router, shutdown, store, token }
     }
 

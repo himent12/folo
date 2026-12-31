@@ -1,7 +1,7 @@
 // Ordered URL selection, list reconciliation and one independently retryable evaluation per selected checkpoint.
 import { computed, createRoot, effect, onCleanup, ReactiveMap, signal, untrack } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
-import { modelsResource, refreshOnModelsChange } from '$lib/api/models';
+import { detectorsResource, refreshOnModelsChange } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
 import { reuse } from '$lib/api/share';
 import type { Model, ModelEval } from '$lib/api/types';
@@ -58,7 +58,7 @@ const failureText = (e: unknown) => e instanceof ApiError && e.code === 'no_matc
 
 /** Build page state inside the screen's server-epoch key. */
 export function modelCompareState() {
-  const models = modelsResource(), runs = new Resource((s) => hub.api.runs(s), { startFrom: () => watched.source }), datasets = new Resource((s) => hub.api.datasets(s));
+  const models = detectorsResource(), runs = new Resource((s) => hub.api.runs(s), { startFrom: () => watched.source }), datasets = new Resource((s) => hub.api.datasets(s));
   refreshOnModelsChange(runs); refreshOnModelsChange(datasets);
 
   const choices = computed(() => {

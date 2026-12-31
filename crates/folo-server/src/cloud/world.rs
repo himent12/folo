@@ -6,7 +6,6 @@
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use folo_api::{
@@ -18,6 +17,7 @@ use folo_client::sse::SseEnd;
 use folo_client::transfer::{self, Control, TransferError};
 use folo_data::world::{LoadedWorldDataset, WorldDataset as _, pack_world, packed_world_len};
 
+use super::background::Background;
 use super::executor::{
     ATTEMPTS, CloudHost, Endpoint, boot_worker, disk_for, ended_in, format_hours, is_instance_ended,
     mark_instance_running, provision_instance, publish_staged, run_limit, should_emit_progress, size,
@@ -38,8 +38,8 @@ pub(crate) struct WorldJob {
     pub connected: Connected,
 }
 
-pub(crate) fn spawn(core: Arc<Core>, job: WorldJob, lock: RunLock) -> std::io::Result<JoinHandle<()>> {
-    std::thread::Builder::new().name(format!("folo-cloud-world-{}", job.entry.id())).spawn(move || {
+pub(crate) fn spawn(core: Arc<Core>, job: WorldJob, lock: RunLock) -> std::io::Result<Background> {
+    Background::spawn(format!("folo-cloud-world-{}", job.entry.id()), move || {
         let entry = job.entry.clone();
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             WorldExec::new(core, job, lock).drive();

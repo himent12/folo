@@ -111,6 +111,7 @@ pub fn check(store: &dyn Store, slot: &Slot, req: StartBenchLoop) -> Result<Chec
         return Err(invalid(format!("student.imgsz must be a multiple of 32 in 32..=4096, got {i}")));
     }
     let teacher = store.get_model(&req.teacher)?;
+    crate::models::require_detector(&teacher)?;
     let (classes, sizes, hashes) = {
         let f = &slot.live()?.file;
         (

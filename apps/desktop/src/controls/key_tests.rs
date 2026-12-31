@@ -2,6 +2,7 @@
 
 use folo_ui::HeadlessApp;
 
+use crate::api::Model;
 use crate::app::Route;
 use crate::app::test_helpers::AppHarness;
 use crate::theme::Mode;
@@ -297,4 +298,12 @@ fn accessible_chart_readout_and_public_descriptions() {
             AccessibleRole::ComboBox { value: "No options".into(), expanded: false, enabled: false }
         ))
     );
+
+    // The model menus leave out models of other tasks, and the descriptions follow the menus.
+    h.mutate_settle(|t| {
+        let seg = Model { imgsz: 96, task: Some("segment".into()), ..t.model_list()[0].clone() };
+        t.model_list_mut().insert(0, seg);
+    });
+    let first = h.read(|t| t.public_option("play-model", 0)).unwrap();
+    assert!(first.contains(" pixels") && !first.contains(" 96 pixels"), "{first}");
 }

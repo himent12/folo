@@ -4,6 +4,7 @@ import Target from '$icons/target';
 import { computed, css, defaults, effect, onCleanup, signal } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
 import { LiveBench } from '$lib/api/liveBench';
+import { loadDetectors } from '$lib/api/models';
 import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
 import type { BenchEntry, LabelAgent, SystemInfo } from '$lib/api/types';
@@ -155,7 +156,7 @@ export function useBenchLive(benchId: () => string) {
   const auxResources = () => ({
     catalog: whenBench((s) => hub.api.benchCatalog(s)),
     agents: whenBench((s) => hub.api.labelAgents(s), { labelOnly: true }),
-    models: whenBench((s) => hub.api.models(s)),
+    models: whenBench(loadDetectors),
     datasets: whenBench((s) => hub.api.datasets(s)),
     jobs: whenBench((s) => hub.api.labelJobs(s), { labelOnly: true }),
   });

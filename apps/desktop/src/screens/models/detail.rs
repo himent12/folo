@@ -5,6 +5,7 @@ use crate::screens::kit::prelude::*;
 use super::{arch_badge, col, eval_dataset_split, hover_bg, model_eval, row, run_dataset_split};
 use crate::api::{Model, ModelEval, ModelMetrics, time};
 use crate::screens::{detail_header, page_header};
+use crate::store::is_detector;
 
 impl FoloApp {
     pub fn model_view(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) -> El {
@@ -35,7 +36,10 @@ impl FoloApp {
             };
             return self.page_frame(&t, header, body, cx);
         };
-        self.ensure_eval(id, cx);
+        let detects = is_detector(&m);
+        if detects {
+            self.ensure_eval(id, cx);
+        }
         let now = self.store.api.now();
         let run = m.run_id.as_ref().and_then(|r| self.store.run(r)).cloned();
         let created = time::parse(&m.created).map_or(String::new(), |c| time::ago(c, now));
@@ -76,8 +80,8 @@ impl FoloApp {
                     t.navigate(Route::Run(rid.clone()), w, cx)
                 }));
         }
-        let header_actions = {
-            let has_cmp = self.store.models.ready().is_some_and(|l| l.len() >= 2);
+        let header_actions = if detects {
+            let has_cmp = self.store.detectors().nth(1).is_some();
             let rl_on = self.rl_on();
             let mut u = self.kit(window, cx);
             let mut acts = Vec::with_capacity(4);
@@ -109,6 +113,8 @@ impl FoloApp {
                 .any();
             acts.extend([export_btn, try_btn]);
             acts
+        } else {
+            Vec::new()
         };
         let header = detail_header(&t, title, subtitle, header_actions);
 
@@ -182,7 +188,7 @@ impl FoloApp {
                 small(0.144, "File size", b, bu, ".folo".into()),
             );
 
-        let export_cli = self.export_cli_panel(&m, window, cx);
+        let export_cli = detects.then(|| self.export_cli_panel(&m, window, cx));
         let eval = self.store.evals.get(id).cloned();
         let details = self.details_panel(
             &m,
@@ -191,6 +197,19 @@ impl FoloApp {
             cx,
         );
         let mid: Vec<AnyElement> = match eval {
+            _ if !detects => vec![
+                panel(&t)
+                    .child(empty_state(
+                        &t,
+                        "icons/chart-line.svg",
+                        "Not evaluated",
+                        &format!(
+                            "Its task is {}. The server can run, evaluate, export and train detectors only.",
+                            m.task.as_deref().unwrap_or_default()
+                        ),
+                    ))
+                    .any(),
+            ],
             Some(Load::Ready(ev)) => {
                 let prepared = self.model_eval_cache.get_or_build(&ev);
                 let pr = self.pr_panel(&m, &ev, &prepared, window, cx);
@@ -210,7 +229,12 @@ impl FoloApp {
             Some(Load::Failed(e)) => vec![self.error_panel(&e, "eval-retry", window, cx)],
             _ => vec![div().h(px(360.)).child(skeleton(&t, "eval")).any()],
         };
-        self.page_frame(&t, header, col(16.).child(kpis).children(mid).pair(details, export_cli), cx)
+        self.page_frame(
+            &t,
+            header,
+            col(16.).child(kpis).children(mid).child(details).children(export_cli),
+            cx,
+        )
     }
 
     fn export_menu(&mut self, m: &Model, window: &mut Window, cx: &mut Cx<'_>) -> El {

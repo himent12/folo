@@ -10,8 +10,11 @@ folo-cli and folo-mcp sit on it. The contracts live elsewhere and are not repeat
 ```text
 lib.rs             Server: the router and its middleware, Options, AppState, serve / serve_tls
 tls.rs             native TLS (rustls + aws-lc-rs): TlsConfig PEM validation and HTTPS accept / graceful drain loop
+request_id.rs      X-Request-Id: keeps the caller's id or makes one, on every response and request log line
+metrics.rs         request counters by method, route and status, and the Prometheus text of GET /metrics
 routes/            handler modules grouped by area (`mod.rs`, `system.rs`, `assets.rs`, `infer.rs`, `runs.rs`,
-                   `bench_label.rs`, `world.rs`, `rl.rs`); `routes::blocking` runs a Store call on tokio's blocking
+                   `bench_label.rs`, `world.rs`, `rl.rs`, and `ops.rs` for `/healthz`, `/readyz` and `/metrics`
+                   outside `/api`); `routes::blocking` runs a Store call on tokio's blocking
                    pool; `mod.rs` reports full request paths via `OriginalUri` on 404/405; `assets.rs` serves weak-ETag
                    conditional JSON responses
 store.rs, store_diag.rs   the Store trait (everything a handler needs, whatever the data source, plus pre-serialized
@@ -29,7 +32,8 @@ models/            models: finished runs' weights, <data dir>/models, published 
                    (mod, meta, weights, eval, profile, export)
 uploads/           upload sessions (/api/uploads): cached uploads.json, condvar sweeper, streaming tar unpacker
                    (mod, fingerprints, pipe, unpack)
-cloud/             the cloud control plane: connections, ledger, reaper, world.rs, executor/ (one thread per cloud run)
+cloud/             the cloud control plane: connections, ledger, reaper, world.rs, executor/ (one thread per cloud run),
+                   background.rs (threads whose work shutdown can wait for with a deadline)
 label/             agent labeling: jobs, parallel image probes, the Agent trait, claude.rs, codex/, antigravity/, splits/
 bench/             vision benchmarks: storage, single-flight variant render caches, entries, scheduling and loops
 world/             world models (/api/world/*): envs, datasets, FIFO training runs + SSE, models, interactive sessions and RL Lab
@@ -46,7 +50,7 @@ service, the file under `real/` connects it to `RealStore`.
 ## Router
 `Server::new(store, options)` builds the router (`Server::with_embedded`), from the inside out:
 1. `routes::api()` nested under `/api`, behind the token check (`require_token`) when the server has a token
-   (`folo serve --token`);
+   (`folo serve --token`), and beside it `routes::ops`: `/healthz` and `/readyz` without a token check, `/metrics` with it;
 2. the web app as the fallback: a built `apps/studio/dist`-style folder, or the copy compiled in by the `embed-web` feature;
    both cache the same way (`web::cache_control`): Vite's content-hashed `assets/` for a year (`public,
    max-age=31536000, immutable`), and `no-cache` (stored, revalidated before every use) for `index.html`, the SPA
@@ -65,7 +69,9 @@ service, the file under `real/` connects it to `RealStore`.
    (loopback origins only unless the server was started to allow any);
 4. the Host guard when the server listens on loopback (no bind address given, or a loopback one), so nothing runs for
    a foreign Host;
-5. the request log and trace layer (without headers, so a token never reaches the log).
+5. the request counters (`metrics::observe`), which see the final status of every request, also the refused ones;
+6. the request log and trace layer (without headers other than the request id, so a token never reaches the log);
+7. the request id (`request_id::assign`), outermost, so every response has one, whichever layer answered.
 
 Handlers are thin: they parse the request and call the `Store`, through `routes::blocking` for calls that may touch
 the disk or burn CPU (including `list_datasets` and `label_logs`). All five SSE streams (`GET /api/runs/{id}/events`,
@@ -84,11 +90,13 @@ labeling jobs send `reload` followed by a fresh `job` snapshot; benchmarks send 
          ▼
   ┌──────────────────────────────────────────────────────────────────────┐
   │ Middleware (outer → inner, Server::with_embedded in lib.rs)          │
-  │  TraceLayer (no headers/query) → log_request → guard_host (loopback) │
+  │  request_id::assign → TraceLayer (id, no other header, no query)     │
+  │  → log_request → metrics::observe → guard_host (loopback)            │
   │  → CorsLayer → compress_large → CompressionLayer (skip octet-stream) │
   │  → guard_origin                                                      │
   └───────────────────┬──────────────────────────────┬───────────────────┘
-                      │ /api/*                       │ /* (fallback)
+                      │ /api/*, /metrics             │ /* (fallback)
+                      │                              │ /healthz, /readyz: routes::ops, no token
                       ▼                              ▼
            require_token (--token;             Studio web app
            /api/health & OPTIONS open)         (WebSource::Dir / Embedded)
@@ -144,6 +152,12 @@ the optional services through `Store::labeler`, `Store::benches`, `Store::worlds
   `cache/eval/`), derived `/weights?format=…` exports serialize per `(model, variant)` (with versioned cache keys and
   verified `folo.coco_fit` propagation on `f16` exports for both v1 and v2 models), and `GET /api/models`,
   `GET /api/models/{id}` and `GET /api/models/{id}/eval` support conditional weak-`ETag` (`304` / `412`) caching.
+- A `.folo` file of another vision task (`folo.task` = `segment`, `pose`, `classify`, `obb`, `semseg` or `depth`) is a
+  model too: `models/meta.rs` reads its `task`, `arch`, `classes` and `imgsz` from `folo.config` through
+  `FileMetadata::from_map`, without the detector's own checks. The server lists such a model and hands out its file,
+  and `require_detector` refuses what needs a detector (inference, evaluation, export, conversion, fine-tuning, a
+  benchmark entry, an RL base) with `501 not_implemented`. A file whose `folo.config` has no `imgsz`, or whose task is
+  none of these, is skipped with a warning like any unreadable file.
 - `POST /api/predict` and `POST /api/label/jobs/{id}/images` accept multipart requests up to 64 MiB.
   Both handlers consume each buffered `image` field as a `Vec<u8>`. This lets `Bytes` reuse the field's
   allocation when uniquely owned and copy when necessary. The buffer grows with the bytes that arrive: nothing is
@@ -313,7 +327,7 @@ When `Ctrl+C` or `SIGTERM` resolves `shutdown_signal()`:
 1. `Server::serve` (`lib.rs`) / `Server::serve_tls` (`tls.rs`) sets the `watch` shutdown channel (`shutdown.send_replace(true)`), ending all open SSE streams and any pending TLS handshakes, and lets `axum::serve` (or `hyper-util` `GracefulShutdown` for HTTPS) drain in-flight HTTP requests.
 2. `Server::serve` runs `Store::shutdown()` on tokio's blocking pool (`RealStore::shutdown` in `real/store.rs`):
    1. `uploads.shutdown()` — closes and deletes in-progress upload sessions and joins their unpacker threads.
-   2. `cloud.shutdown()` — sets `Halt`, lets `training` runs keep training on their workers and leaves `collecting` runs' instances alive so the next server recovers them and finishes collecting weights (earlier phases release their instances), stops `folo-cloud-reaper`, waits up to `cloud::SHUTDOWN_WAIT` (30 s) for tracked executors and the reaper, and joins those that finished (in-flight `folo-cloud-copy-*` threads are cancelled separately and may outlive their executor).
+   2. `cloud.shutdown()` — sets `Halt`, lets `training` runs keep training on their workers and leaves `collecting` runs' instances alive so the next server recovers them and finishes collecting weights (earlier phases release their instances), stops `folo-cloud-reaper`, and waits up to `cloud::SHUTDOWN_WAIT` (30 s) in all for the work of tracked executors and the reaper. Each of them is a `cloud::background::Background`, whose channel closes when its work ends, so the wait is over with the last of them instead of at the next poll. The threads are not joined, because a join has no deadline (in-flight `folo-cloud-copy-*` threads are cancelled separately and may outlive their executor).
    3. `benches.shutdown()` — sets `closing`, fails open external entries, cancels active entries and loops, drains the model queue, unparks `folo-bench-expiry` and joins benchmark threads (before `runs`, because a loop may stop the run it follows).
    4. `labeler.shutdown()` — cancels active labeling jobs (killing in-flight agent CLI process trees) and joins `folo-label-*` threads.
    5. `rl.shutdown(Some(SHUTDOWN_WAIT))` — rejects new RL runs (`503 shutting_down`), cancels queued/active RL runs and waits up to `SHUTDOWN_WAIT` (60 s) for the active RL run to finish.
@@ -321,6 +335,39 @@ When `Ctrl+C` or `SIGTERM` resolves `shutdown_signal()`:
    7. `runs.shutdown(Some(SHUTDOWN_WAIT))` — rejects new runs (`503 shutting_down`), marks queued runs `stopped` (`interrupted`), signals the active local run to stop after its current batch (keeping its last checkpoint) and waits up to `SHUTDOWN_WAIT` (60 s) for the active-run slot to clear (the `folo-runs` thread's handle is not retained or joined).
    8. `throughput.flush()` — writes buffered throughput measurements to `throughput.json`.
 3. Dropping `RealStore` lets weak-referenced sweepers (`folo-gpu-idle`, `folo-uploads`) exit; `Drop for RealStore` (and `Drop for Cloud`) also run `benches`, `labeler`, `cloud` and non-waiting `rl`, `worlds` and `runs` shutdown as a safety net when a store is dropped without `Server::serve`.
+
+## Monitoring
+Three endpoints outside `/api` serve orchestrators and monitoring ([API.md](API.md#system) has the contract):
+- `/healthz` answers as long as the process serves requests. Restart the server when it fails.
+- `/readyz` also asks the store (`Store::ready`) and answers `503` while the server shuts down or its data folder
+  cannot be read. It writes nothing, so it does not notice a full disk. Send no work while it fails. One check runs at a time and a probe waits 5 s at most, so a disk that
+  hangs holds one thread rather than one per probe. The answer names no paths; the log has the cause, once per outage.
+- `/metrics` is the Prometheus text format. The counters live in memory, so they start again at 0 with the server.
+  Labels hold route templates and never ids, so the number of series is bounded by the routes.
+
+A server started with `--token` wants it for `/metrics` too, and leaves the two probes open:
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: folo
+    authorization: { credentials_file: /etc/prometheus/folo-token }
+    static_configs: [{ targets: ["folo.internal:7878"] }]
+```
+
+```yaml
+# Kubernetes container
+livenessProbe:  { httpGet: { path: /healthz, port: 7878 } }
+readinessProbe: { httpGet: { path: /readyz, port: 7878 }, timeoutSeconds: 6 }
+```
+
+Both reach the server under a name or address that is not loopback, so bind it beyond loopback (`--host 0.0.0.0` with
+`--token`): a server on loopback refuses any other `Host` (`403 forbidden_host`) unless `--allow-host` names it.
+
+Every request has an id, the caller's `X-Request-Id` or a new one. It is on the response and, as `request_id`, on
+the log lines written while the request is handled, those of its `Store` calls included. Work that the server keeps
+for itself has none: runs and jobs, the services' own threads, and the one-time preparation of `/api/system`, which all
+requests share. To find what a failed call did, search the log for the id of its response.
 
 ## folo-cli on the server
 - `folo serve` (`crates/folo-cli/src/serve.rs`) opens `RealStore` on the data dir (or `MockStore` with `--mock`) and
@@ -391,8 +438,8 @@ Long histories and busy servers, medians of four alternated pairs (same PC, agai
 
 ## Tests
 `crates/folo-server/tests/` holds the integration tests, grouped into seven multi-file binaries plus four focused single-file binaries:
-- `api/` (`http.rs`, `runs.rs`, `datasets_models.rs`, `presets.rs`): HTTP/API endpoints across mock and real stores through `tower::ServiceExt::oneshot` (including real-store dataset, validation, preset/profile and prediction checks in `datasets_models.rs` and `presets.rs`, and real-store `folo2` training, validation, prediction and export in `runs.rs`), plus SSE, cloud mock offers, auth tokens, TLS, static files, CORS and compression (labeling and benchmark endpoint suites live in `label/` and `bench/`);
-- `real/` (`runs.rs`, `datasets.rs`, `queue_hw.rs`, `uploads.rs`, `weights_worker.rs`): the real store's runs, datasets, models, uploads, weights, worker transfers and inference end to end on tiny synthetic datasets;
+- `api/` (`http.rs`, `ops.rs`, `runs.rs`, `datasets_models.rs`, `presets.rs`): HTTP/API endpoints across mock and real stores through `tower::ServiceExt::oneshot` (including real-store dataset, validation, preset/profile and prediction checks in `datasets_models.rs` and `presets.rs`, and real-store `folo2` training, validation, prediction and export in `runs.rs`), plus SSE, cloud mock offers, auth tokens, TLS, static files, CORS and compression, and the probes, metrics and request ids of `ops.rs` (labeling and benchmark endpoint suites live in `label/` and `bench/`);
+- `real/` (`runs.rs`, `datasets.rs`, `queue_hw.rs`, `tasks.rs`, `uploads.rs`, `weights_worker.rs`): the real store's runs, datasets, models (`tasks.rs`: those of other tasks than detection), uploads, weights, worker transfers and inference end to end on tiny synthetic datasets;
 - `cloud/` (`lifecycle.rs`, `recovery.rs`, `swarm.rs`, `harness.rs`): the cloud control plane against in-process workers, including preemption recovery and Colab swarm lifecycles;
 - `label/` (`jobs.rs`, `runs.rs`, `video_splits.rs`, `video_holdout_guards.rs`) and `bench/` (`benchmarks.rs`, `external_loops.rs`, `agents_restarts.rs`): agent labeling (including video provenance and leakage-safe temporal splits) and vision benchmarks over HTTP, with scripted agents;
 - `world/` (`main.rs`, `regressions.rs`, `cloud_and_knobs.rs`, `cloud_sse_fallback.rs`, `latent_and_augment.rs`): world models end to end (`/api/world/*`) across mock and real stores, including cloud world training, SSE-to-REST fallback, latent VAE/augmentation knobs, and concurrency, budget, cache, PNG/JSON validation, and deletion regressions;

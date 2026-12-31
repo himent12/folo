@@ -12,7 +12,7 @@ import { computed, css, effect, onCleanup, signal, tick } from 'fw';
 import { ApiError } from '$lib/api/client';
 import { fromModelEval } from '$lib/api/evaluation';
 import { hub } from '$lib/api/index';
-import { refreshOnModelsChange } from '$lib/api/models';
+import { isDetector, refreshOnModelsChange } from '$lib/api/models';
 import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
 import { RL_FEATURE, type Dataset, type Model as ModelT, type Run } from '$lib/api/types';
@@ -73,8 +73,8 @@ export default function Model() {
   const sys = useSystem(), hasRl = computed(() => !hub.lacks(RL_FEATURE) && hasFeature(sys.data, RL_FEATURE));
 
   pageCommands((): PageCommand[] => {
-    const m = model.data;
-    return !m ? [] : [
+    const m = model.data, copyId: PageCommand[] = m ? [{ id: 'model-copy-id', label: 'Copy model id', match: [m.id], icon: Copy, run: () => void copyText(m.id, 'model id') }] : [];
+    return !m || !isDetector(m) ? copyId : [
       ...(m.fused !== true ? [{ id: 'model-finetune', label: `Fine-tune from ${m.name}`, match: ['Fine-tune', 'New run', 'Train'], icon: Play, run: () => router.go(finetunePath(m.id)) }] : []),
       ...(hasRl.get() ? [{ id: 'model-rl', label: `RL ${m.name}`, match: ['RL this model', 'Reinforcement learning', 'Environments'], icon: Sparkles, run: () => router.go(rlPath(m.id)) }] : []),
       { id: 'model-export', label: `Export ${m.name}`, match: ['Export model', 'ONNX'], icon: Download, run: () => exportOpen.set(true) },
@@ -83,7 +83,7 @@ export default function Model() {
         { id: 'model-apply-playground', label: 'Apply calibrated thresholds in Playground', match: ['Playground', 'thresholds'], icon: ScanSearch, run: () => applyThresholdsInPlayground() },
       ] : []),
       { id: 'model-try', label: `Try ${m.name} in Playground`, match: ['Try model'], icon: ScanSearch, run: () => router.go(tryPath(m.id)) },
-      { id: 'model-copy-id', label: 'Copy model id', match: [m.id], icon: Copy, run: () => void copyText(m.id, 'model id') },
+      ...copyId,
     ];
   });
 
@@ -112,7 +112,7 @@ export default function Model() {
   refreshOnModelsChange(context);
   const lineage = computed(() => (context.data?.run ? origin(context.data.run.config.weights, context.data.parent ? [context.data.parent] : []) : null));
   const evaluation = new Resource((s) => hub.api.modelEval(id.get(), s)), tp = new Resource((s) => loadThroughput(hub.api, s));
-  const unevaluable = computed(() => evaluation.error instanceof ApiError && evaluation.error.code === 'no_matching_dataset');
+  const otherTask = computed(() => model.data?.task ?? null), unevaluable = computed(() => !!otherTask.get() || evaluation.error instanceof ApiError && evaluation.error.code === 'no_matching_dataset');
   const evalHint = computed(() => (evaluation.error instanceof ApiError && evaluation.error.code === 'path_not_found' && /\bis gone\b/.test(evaluation.error.message) ? 'Move the dataset’s folder back where it was, then Retry.' : undefined));
   const ev = computed(() => {
     if (!evaluation.data) return null;
@@ -211,7 +211,9 @@ export default function Model() {
   );
 
   const evalFallback = (skeleton: () => JSX.Element) =>
-    unevaluable.get() ? (
+    otherTask.get() ? (
+      <EmptyState title="Not evaluated" description={`Its task is \`${otherTask.get()}\`. The server can run, evaluate, export and train detectors only.`} />
+    ) : unevaluable.get() ? (
       <EmptyState title="Not evaluated" description={`No registered dataset has this model's ${m().classes.length === 1 ? 'class' : `${num(m().classes.length)} classes`}. Register one with the same classes, in the same order, to see its curves and per-class figures.`} />
     ) : evaluation.error ? (
       <ErrorState error={evaluation.error} retry={() => evaluation.refresh()} compact title="Could not load the evaluation" hint={evalHint.get()} />
@@ -241,7 +243,7 @@ export default function Model() {
               ) : <Meta><Ident value={m().arch} /><span class="num">{m().classes.length} classes</span><span class="num">{m().imgsz} px</span>{provenance()}</Meta>}</>
             )}
             actions={() => (
-              <>{phone.current ? (
+              <>{otherTask.get() ? null : phone.current ? (
                 <>
                   <Button variant="primary" icon={ScanSearch} aria-label="Try in Playground" href={href(tryPath(m().id))}>Try</Button>
                   <Menu label="More model actions" items={[

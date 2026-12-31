@@ -42,7 +42,7 @@ api_structs! {
     Model {
         pub id: String => "Opaque id, e.g. `m_31aa`.", pub name: String => "Display name.", pub arch: Arch => "Architecture.",
         pub imgsz: u32 => "Training / inference image size.", pub classes: Vec<String> => "Class names.", pub params: u64 => "Parameter count.",
-        pub flops_g: f64 => "GFLOPs per image at `imgsz`.", pub bytes: u64 => "File size in bytes.", pub created: String => "RFC 3339 creation time.",
+        pub flops_g: f64 => "GFLOPs per image at `imgsz`. For a model with a `task`: of the detector inside it, or 0 without one.", pub bytes: u64 => "File size in bytes.", pub created: String => "RFC 3339 creation time.",
         pub run_id: Option<String> => "The run that produced it, if any.", pub metrics: Option<ModelMetrics> => "Validation metrics of these weights, if known.",
         @def pub head: Head => "Detection head (docs/MODEL.md §6.6), from the file's `folo.config`: `o2o` models predict with the NMS-free one-to-one branch. Additive: older servers leave it out, which reads as `o2m`.",
         @def pub trained_with: Option<TrainedWith> => "How the weights were trained, from the file's `folo.train` (training checkpoints have it); `null` for files without it (exports, imported weights). Additive: missing reads as `null`.",
@@ -51,6 +51,7 @@ api_structs! {
         @opt pub fused: Option<bool> => "Whether Conv+BN are fused (`folo.fused`): an inference-only tensor set, as `folo export` writes; run checkpoints are unfused. Left out when unknown (older servers, a `folo.fused` value other than `\"true\"` / `\"false\"`).",
         @opt pub source: Option<ModelSource> => "Where the model comes from: a run, a file under the server's models folder, or published weights downloaded with `folo weights pull` (their id is the published name, e.g. `folo-n`). Left out by older servers.",
         @opt pub about: Option<String> => "What published weights are (the line `folo weights list` prints); absent for other models.",
+        @opt pub task: Option<String> => "What the model does when it is not a plain object detector, from the file's `folo.task` (docs/FORMAT.md): `segment`, `pose`, `classify`, `obb`, `semseg` or `depth`. The server lists and serves such files, but it can only run, evaluate, export and train detectors. Left out for detectors and by older servers.",
         @opt pub path: Option<String> => "The weights file on the server's machine (`/` separators): what `folo train --weights`, `val --model` and `export --model` take there. Left out by the mock server and older servers.",
         @opt pub v2: Option<ModelV2Config> => "Structural FOLO v2 recipe from the file's `folo.config` (docs/MODEL.md §11): spec, depth tier, stem/head flags, and active frontier modules (`fdr_loops`, `mhc_neck`, `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_cls_ctx`, `fdr_edge_sample`, `sparse_refine_k`, `sparse_refine_layers`, `sparse_refine_iter`). Present for `folo2-*` models; omitted for v1 models and older servers.",
     }

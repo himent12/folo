@@ -52,6 +52,8 @@ mod run_page_tests;
 #[cfg(test)]
 mod select_driving;
 #[cfg(test)]
+mod task_models_tests;
+#[cfg(test)]
 pub(crate) mod test_helpers;
 #[cfg(test)]
 pub(crate) mod tests;

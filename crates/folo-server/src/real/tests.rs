@@ -421,6 +421,8 @@ fn layout_claim_generated_and_unread_registry_checks() {
     use folo_data::unfinished::MARKER;
     let t = TestDir::new("real-layout-claim-unread");
     assert_eq!(RealStore::check_layout(&t.join("fresh")), Ok(()));
+    // Only a folder that is not there yet is fine. No system can look up a path with a NUL.
+    assert!(RealStore::check_layout(&t.join("un\0readable")).unwrap_err().contains("cannot read the folder"));
     for name in ["runs", "label", "bench"] {
         let home = t.join(name);
         std::fs::create_dir_all(home.join("models")).unwrap();

@@ -139,7 +139,7 @@ impl FoloApp {
                 let ep = state.page.ready()?.episodes.get(i)?;
                 format!("Episode {}, {}, {} frames", state.offset + i as u64 + 1, ep.split.label(), ep.frames)
             }
-            "play-model" | "play-model-b" => describe_model(self, self.store.models.ready()?.get(i)?),
+            "play-model" | "play-model-b" => describe_model(self, self.store.detectors().nth(i)?),
             "model-cmp-add" => describe_model(self, self.comparison_options(None).get(i)?),
             _ if key.starts_with("model-cmp-slot-") => {
                 let slot = key.strip_prefix("model-cmp-slot-")?.parse::<usize>().ok()?;

@@ -21,7 +21,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use folo_api::{Bench, BenchCatalog, BenchEvent, BenchLoop, BenchLoopStatus, BenchRemoved, StartBenchLoop};
+use folo_api::{
+    Bench, BenchCatalog, BenchEntryStatus, BenchEvent, BenchLoop, BenchLoopStatus, BenchRemoved,
+    StartBenchLoop,
+};
 use tokio::sync::broadcast;
 
 pub use benchmarks::{CreateGeneratedBench, GENERATED_SOURCE_ID, check_create};
@@ -126,6 +129,19 @@ impl Benches {
         pub fn get(&self, id: &str) -> Result<Bench> => Ok(self.slot(id)?.live()?.bench());
         pub fn loops(&self, id: &str) -> Result<Vec<BenchLoop>> => Ok(self.slot(id)?.live()?.loops.iter().rev().map(|l| l.lp.clone()).collect());
         pub fn get_loop(&self, id: &str, loop_id: &str) -> Result<BenchLoop> => Ok(self.slot(id)?.live()?.lp(loop_id)?.lp.clone());
+    }
+
+    /// Entries that wait, entries that run, and loops that run, over all benchmarks.
+    pub fn active(&self) -> [usize; 3] {
+        let mut n = [0; 3];
+        for bench in self.benches.read().unwrap().iter() {
+            let state = bench.lock();
+            for status in state.entries.iter().map(|e| e.entry.status).filter(|s| s.is_active()) {
+                n[usize::from(status != BenchEntryStatus::Queued)] += 1;
+            }
+            n[2] += state.loops.iter().filter(|l| l.lp.status.is_active()).count();
+        }
+        n
     }
 
     fn spawn_tracked(&self, name: String, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {

@@ -25,7 +25,9 @@ pub use compare::{
     COMPARE_CLS_SHOWN, COMPARE_MAX, COMPARE_SLOTS, best_in_row, compare_caveats, compare_class_rows,
     compare_condition_rows, default_compare_entries, intervals_domain, intervals_verdict, is_comparable,
 };
-pub use contestants::{loop_pool_likely_empty, loop_pool_overlaps, model_fits};
+#[cfg(test)]
+pub use contestants::model_fits;
+pub use contestants::{loop_pool_likely_empty, loop_pool_overlaps};
 pub use external::validate_box_scores;
 #[cfg(test)]
 pub use external::{

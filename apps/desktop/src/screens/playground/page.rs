@@ -149,7 +149,7 @@ impl FoloApp {
 
     pub fn playground(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
-        let no_models = self.store.models.ready().is_some_and(|m| m.is_empty());
+        let no_models = self.store.no_detectors();
         let blocked = self.open_image_blocked();
         let actions = if no_models {
             Vec::new()
@@ -193,8 +193,7 @@ impl FoloApp {
         let summary = self.play_compare_on().then(|| self.play_comparison());
         let stage = self.stage(summary.as_ref(), window, cx);
         self.probe_local_gpu(cx);
-        let side = (!self.store.models.ready().is_some_and(|m| m.is_empty()))
-            .then(|| self.play_side(summary.as_ref(), window, cx));
+        let side = (!self.store.no_detectors()).then(|| self.play_side(summary.as_ref(), window, cx));
         col(16.)
             .size_full()
             .px(px(self.gutter()))

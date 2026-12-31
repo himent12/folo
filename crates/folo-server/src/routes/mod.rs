@@ -10,6 +10,7 @@
 //! - `bench_label`: `/label/*` and `/bench/*` with live SSE;
 //! - `world`: `/world/*` (envs, datasets, runs + SSE, models, sessions);
 //! - `rl`: `/rl/*` (agents, base models, procedural envs + agent generation + preview, RL runs + SSE, policies);
+//! - `ops`: `/healthz`, `/readyz` and `/metrics`, which live outside `/api`;
 //! - `large`: serializing and compressing large JSON answers off the async workers;
 //! - `mod.rs`: `/uploads*`, `/cloud/*`, shared response/ETag/SSE helpers, and `404`/`405` fallbacks.
 
@@ -91,6 +92,7 @@ mod assets;
 mod bench_label;
 mod infer;
 mod large;
+pub(crate) mod ops;
 mod rl;
 mod runs;
 pub(crate) mod system;
@@ -110,6 +112,7 @@ use folo_api::{CloudConnectionList, CloudInstanceList, CloudProviderList, Connec
 use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::task::JoinHandle;
 
 use crate::AppState;
 use crate::error::{ApiBytes, ApiJson, ApiPath, Error, Result};
@@ -209,9 +212,13 @@ pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce(&dyn Store) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let store = st.store.clone();
-    tokio::task::spawn_blocking(move || f(&*store))
-        .await
-        .map_err(|e| Error::internal(format!("task failed: {e}")))?
+    on_blocking_pool(move || f(&*store)).await.map_err(|e| Error::internal(format!("task failed: {e}")))?
+}
+
+/// `spawn_blocking` in the caller's span, so that what `f` logs names the request it works for.
+fn on_blocking_pool<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(f))
 }
 
 pub(super) async fn json<T: Serialize>(

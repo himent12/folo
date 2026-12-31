@@ -11,7 +11,7 @@ use folo_ui::{Bounds, Pixels};
 
 use super::box_class_name;
 use crate::api::{Model, PredictResponse, ScoredBox, Timing};
-use crate::store::Load;
+use crate::store::{Load, is_detector};
 
 /// Active inspection tab in the Playground side rail while Compare A/B is enabled.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -154,16 +154,16 @@ impl CompareSummary {
     }
 }
 
-/// Picks a sensible default Model B for `model_a`: prefers another model with the same class
-/// list, then any other distinct model, falling back to `model_a` in single-model workspaces.
+/// Picks a sensible default Model B for `model_a`: prefers another detector with the same class
+/// list, then any other distinct detector, falling back to `model_a` in single-model workspaces.
 pub fn pick_default_model_b<'a>(model_a: Option<&Model>, models: &'a [Model]) -> Option<&'a Model> {
-    let Some(a) = model_a else { return models.get(1).or_else(|| models.first()) };
-    models
-        .iter()
+    let detectors = || models.iter().filter(|m| is_detector(m));
+    let Some(a) = model_a else { return detectors().nth(1).or_else(|| detectors().next()) };
+    detectors()
         .find(|m| m.id != a.id && m.classes == a.classes)
-        .or_else(|| models.iter().find(|m| m.id != a.id))
-        .or_else(|| models.iter().find(|m| m.id == a.id))
-        .or_else(|| models.first())
+        .or_else(|| detectors().find(|m| m.id != a.id))
+        .or_else(|| detectors().find(|m| m.id == a.id))
+        .or_else(|| detectors().next())
 }
 
 /// Summarizes detection count delta, latency A vs B, and shared/unique class breakdowns.

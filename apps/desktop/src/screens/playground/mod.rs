@@ -102,7 +102,7 @@ impl kit::ScreenUi<'_, '_, '_, '_> {
 
 impl FoloApp {
     crate::impl_fns! {
-        pub(super) fn play_compare_on(&self) -> bool => self.play_compare.enabled && self.store.models.ready().is_none_or(|m| !m.is_empty());
+        pub(super) fn play_compare_on(&self) -> bool => self.play_compare.enabled && !self.store.no_detectors();
         pub(super) fn play_stage_width(&self, window: &Window) -> f32 => (self.content_width(window) - rail_width(window) - 18.).max(0.);
         /// Borrow the settings used to validate, filter and export Model A batch results.
         pub(crate) fn batch_view(&self) -> BatchView<'_> => BatchView { batch: &self.play_batch, model_id: self.play_model.as_deref(), iou: self.play_iou_setting(), target: self.play_target, conf: self.play_conf, per_class: &self.play_thresholds.per_class, class: self.play_class, e2e: self.play_shown_model().is_some_and(|m| self.model_e2e(m)) };

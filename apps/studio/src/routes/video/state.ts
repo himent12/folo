@@ -1,7 +1,7 @@
 // Reactive fw state controller for the 4-step Video Active Learning workflow (#/datasets/label/video).
 import { computed, effect, onCleanup, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
-import { modelsResource } from '$lib/api/models';
+import { detectorsResource } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
 import type { LabelJob, Model } from '$lib/api/types';
 import { UploadIncomplete, type UploadProgress } from '$lib/api/upload';
@@ -54,7 +54,7 @@ export function createVideoActiveLearningState() {
   const system = useSystem(), saw501 = signal(false);
   effect(() => { void hub.epoch; void hub.back; saw501.set(false); });
   const noLabel = computed(() => labelUnavailable(system.data) || saw501.get());
-  const models = modelsResource(), datasets = new Resource((s) => hub.api.datasets(s));
+  const models = detectorsResource(), datasets = new Resource((s) => hub.api.datasets(s));
   const labelJobs = new Resource<LabelJob[] | undefined>(
     (s) => (noLabel.get() ? Promise.resolve(undefined) : hub.api.labelJobs(s).catch((e) => {
       if (isNotImplemented(e)) saw501.set(true);
