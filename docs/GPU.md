@@ -2318,9 +2318,10 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   gigabytes per second to between 10 and 200 MB/s for as long as the block lives. So upload memory starts with
   4 MiB blocks, which fit small gaps. A staging buffer larger than the current block size gets a mapping of its own;
   blocks grow from 4 to 128 MiB while more of them are in use. A new staging buffer of 4 MiB or more that the CPU
-  still writes at less than 300 MB/s is replaced (`context/staging.rs`). The search holds the slow ones, so that the
-  driver runs out of that window and takes system memory, and gives up once they would add up to more than 256 MiB.
-  In `/proc/<pid>/smaps` such a mapping of `/dev/nvidia*` lacks the `ar` flag.
+  still writes at less than 300 MB/s is replaced (`context/staging.rs`). That is measured on 64 KiB, before wgpu fills
+  the whole buffer with zeros, which takes seconds in such memory. The search holds the slow ones, so that the driver
+  runs out of that window and takes system memory, and gives up once they would add up to more than 256 MiB. In
+  `/proc/<pid>/smaps` such a mapping of `/dev/nvidia*` lacks the `ar` flag.
 
 ### Benchmark: a YOLOv8n-shaped network
 
