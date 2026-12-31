@@ -29,8 +29,12 @@ fn unknown_enums_additive_fields_and_events() {
 
     let m: Model = serde_json::from_str(OLD_MODEL).unwrap();
     assert_eq!((m.head, m.trained_with, m.precision, m.fused, m.v2), (Head::O2m, None, None, None, None));
-    let mv = test_util::assert_omits_keys(&m, &["precision", "fused", "v2"]);
+    assert_eq!(m.task, None);
+    let mut mv = test_util::assert_omits_keys(&m, &["precision", "fused", "task", "v2"]);
     assert!(mv["head"] == "o2m" && mv["trained_with"].is_null());
+    mv["task"] = json!("segment");
+    let segment: Model = serde_json::from_value(mv.clone()).unwrap();
+    assert_eq!((segment.task.as_deref(), serde_json::to_value(&segment).unwrap()), (Some("segment"), mv));
     let compact_v2 = ModelV2Config::compact_default();
     assert_eq!(
         serde_json::to_value(compact_v2).unwrap(),
