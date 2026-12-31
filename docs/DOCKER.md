@@ -77,7 +77,9 @@ docker build --build-arg GPU_PACKAGES=mesa-vulkan-drivers -t folo:mesa .
 docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" folo:mesa doctor
 ```
 
-Mesa also brings `llvmpipe`, a software renderer that runs on the CPU. FOLO prefers any real GPU to it.
+Mesa also brings `llvmpipe`, a software renderer that runs on the CPU. FOLO prefers any real GPU to it, but uses it when
+it is the only adapter. If `folo doctor` lists nothing else, the GPU did not reach the container; pass `--device cpu` to
+run on FOLO's own CPU kernels.
 
 The release workflow builds the image and runs it on a CPU ([RELEASE.md](RELEASE.md#what-the-workflow-builds)). The
 GPU commands above are not part of that check.
