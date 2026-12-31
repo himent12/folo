@@ -226,7 +226,9 @@ fn conv_both_tile_configs() {
         TileConfig::SMALL,
         TileConfig::MEDIUM,
         TileConfig::LARGE,
+        TileConfig::SMALL_8X8,
         TileConfig::ROWS32,
+        TileConfig::HALF,
         TileConfig::ROWS16,
         TileConfig::DEEP,
     ];
@@ -389,30 +391,27 @@ fn conv_gradients_on_every_weight_gradient_tile() {
     let ctx = private_gpu!();
     ctx.set_tensor_cores(false);
     let (s1, s2, p1) = (sq(3, 1, 1), sq(3, 2, 1), sq(1, 1, 0));
-    let same = |t: (u32, u32)| [t, t];
-    // (shape, tile in F32 and F16)
     let cases = [
-        ((2, 3, 21, 19, 16, 1, s2), same((16, 32))),
-        ((2, 3, 21, 19, 40, 1, s2), same((32, 32))),
-        ((2, 8, 11, 13, 16, 1, s1), same((16, 64))),
-        ((2, 16, 11, 13, 24, 1, s1), same((32, 128))),
-        ((2, 8, 11, 13, 40, 1, s1), same((64, 64))),
-        ((2, 16, 11, 13, 40, 1, s1), same((64, 128))),
-        ((2, 16, 11, 13, 120, 1, s1), same((128, 128))),
-        ((2, 48, 11, 13, 30, 1, p1), same((32, 32))),
-        ((2, 130, 11, 13, 70, 1, p1), same((32, 64))),
-        ((2, 130, 5, 5, 70, 1, p1), same((32, 64))),
-        ((1, 260, 9, 9, 272, 1, p1), [(32, 64), (64, 128)]),
-        ((1, 520, 9, 9, 530, 1, p1), same((128, 128))),
-        // Input gradients on `SMALL` (F16) and, one phase at a time, on `DEEP`.
-        ((8, 128, 20, 20, 64, 1, p1), same((32, 64))),
-        ((4, 128, 40, 40, 64, 1, s2), same((64, 128))),
+        ((2, 3, 21, 19, 16, 1, s2), (16, 32)),
+        ((2, 3, 21, 19, 40, 1, s2), (32, 32)),
+        ((2, 8, 11, 13, 16, 1, s1), (16, 64)),
+        ((2, 16, 11, 13, 24, 1, s1), (32, 64)),
+        ((2, 8, 11, 13, 40, 1, s1), (64, 64)),
+        ((2, 16, 11, 13, 120, 1, s1), (64, 64)),
+        ((2, 116, 6, 7, 260, 1, s1), (64, 128)),
+        ((2, 48, 11, 13, 30, 1, p1), (32, 32)),
+        ((2, 130, 11, 13, 70, 1, p1), (64, 64)),
+        ((2, 130, 5, 5, 70, 1, p1), (64, 64)),
+        ((2, 30, 5, 5, 130, 1, p1), (32, 64)),
+        ((1, 100, 64, 65, 70, 1, p1), (32, 32)),
+        ((1, 120, 64, 65, 70, 1, p1), (32, 64)),
+        // Input gradients on `SMALL`, on `SMALL_8X8`, and on `SMALL_8X8` one phase at a time.
+        ((8, 128, 20, 20, 64, 1, p1), (64, 64)),
+        ((4, 256, 32, 33, 40, 1, p1), (64, 64)),
+        ((4, 256, 64, 66, 16, 1, s2), (16, 64)),
     ];
-    for (i, (c, tiles)) in cases.into_iter().enumerate() {
-        for (dtype, want) in [DType::F32, DType::F16].into_iter().zip(tiles) {
-            if dtype == DType::F16 && !ctx.caps().shader_f16 {
-                continue;
-            }
+    for (i, (c, want)) in cases.into_iter().enumerate() {
+        for &dtype in super::f16_dtypes(&ctx) {
             let tile = check_grads(&ctx, &Conv2dDesc { dtype, ..dc(c) }, 800 + i as u64);
             if ctx.caps().max_workgroup_storage >= 32768 {
                 assert_eq!(tile, want, "{c:?} {dtype:?}");
@@ -473,6 +472,34 @@ fn stride_2_input_gradient_with_a_million_channels() {
             assert_eq!(tall, on, "{dtype:?}: one pass with 128-row tiles");
             let (atol, rtol) = if dtype == DType::F16 { (1e-4, 1e-3) } else { (1e-7, 1e-6) };
             super::assert_close(&out.to_vec().unwrap(), &want, atol, rtol, &format!("{dtype:?}, {on}"));
+        }
+    }
+}
+
+/// Windows with more taps than one mask holds, with gaps or uneven steps, and larger than the image.
+#[test]
+fn conv_gradients_of_unusual_windows() {
+    let ctx = private_gpu!();
+    let dilated = |s, p| win((3, 3), (s, s), (p, p), (2, 2));
+    let cases = [
+        (2, 6, 13, 12, 20, 1, sq(7, 1, 3)),
+        (1, 5, 17, 18, 36, 1, sq(7, 2, 3)),
+        (2, 40, 9, 10, 72, 1, sq(7, 1, 3)),
+        (2, 12, 14, 13, 40, 1, dilated(1, 2)),
+        (1, 20, 15, 16, 33, 1, dilated(2, 1)),
+        (2, 16, 12, 9, 24, 2, win((1, 3), (2, 1), (0, 1), (1, 1))),
+        (1, 9, 11, 20, 64, 1, win((5, 3), (1, 3), (2, 0), (1, 2))),
+        (3, 8, 3, 2, 48, 1, sq(5, 1, 2)),
+        (2, 8, 1, 7, 16, 1, sq(3, 1, 1)),
+    ];
+    for tensor_cores in [false, true] {
+        if ctx.set_tensor_cores(tensor_cores) != tensor_cores {
+            continue;
+        }
+        // Tensor cores only take part in F16.
+        let dtypes = super::f16_dtypes(&ctx).iter().filter(|&&dt| !tensor_cores || dt == DType::F16);
+        for (&dtype, (i, c)) in dtypes.flat_map(|dt| cases.into_iter().enumerate().map(move |c| (dt, c))) {
+            check_grads(&ctx, &Conv2dDesc { dtype, ..dc(c) }, 900 + i as u64);
         }
     }
 }

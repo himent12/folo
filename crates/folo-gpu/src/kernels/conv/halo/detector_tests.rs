@@ -40,7 +40,7 @@ fn detector_strips_require_complete_inputs_and_exact_chunks() {
         assert_eq!(plan(&make(n, ci, co, h, w, s), off), want);
     }
     let down3 = make(1, 64, 128, 80, 80, 2);
-    assert_eq!(detector(&down3, &down3.gemm_view(80, 80, true), TileConfig::LARGE_BK16), Some((DOWN, 4)));
+    assert_eq!(detector(&down3, &down3.gemm_view(80, 80, true), TileConfig::MEDIUM), Some((DOWN, 4)));
     // The same shape can take either path. SMALL splits a four-channel
     // packet, while MEDIUM keeps the four 144-tap chunks intact.
     let d = make(1, 64, 64, 64, 160, 2);

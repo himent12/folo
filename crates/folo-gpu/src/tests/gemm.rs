@@ -89,8 +89,17 @@ fn run(d: &GemmDesc, cfg: Option<TC>, seed: u64) {
 
 #[test]
 fn gemm_all_transposes_odd_sizes() {
-    let cfgs =
-        [TC::SMALL, TC::SMALL_16K, TC::MEDIUM, TC::LARGE, TC::LARGE_BK16, TC::ROWS32, TC::ROWS16, TC::DEEP];
+    let cfgs = [
+        TC::SMALL,
+        TC::SMALL_16K,
+        TC::MEDIUM,
+        TC::LARGE,
+        TC::SMALL_8X8,
+        TC::ROWS32,
+        TC::HALF,
+        TC::ROWS16,
+        TC::DEEP,
+    ];
     let shapes = [(1, 1, 1), (3, 5, 7), (67, 45, 33), (130, 129, 17), (64, 64, 64), (128, 256, 48)];
     for (seed, (m, n, k)) in shapes.into_iter().enumerate() {
         for (ta, tb) in TRANS {
@@ -172,7 +181,7 @@ fn gemm_rejects_bad_configs_and_sizes() {
         assert!(!cfg.valid());
         assert!(gemm::gemm_with_config(&ctx, &d, buf.raw(), buf.raw(), None, buf.raw(), cfg).is_err());
     }
-    assert!([TC::LARGE_BK16, TC::LARGE, TC::MEDIUM, TC::SMALL, TC::SMALL_16K].iter().all(TC::valid));
+    assert!([TC::LARGE, TC::MEDIUM, TC::SMALL, TC::SMALL_8X8, TC::SMALL_16K].iter().all(TC::valid));
     for (m, n, k) in [(1usize << 40, 1 << 40, 1 << 40), (usize::MAX, 1, 1), (128, 128, 128)] {
         let d = GemmDesc::new(m, n, k, false, false, 1);
         assert!(gemm::gemm(&ctx, &d, buf.raw(), buf.raw(), None, buf.raw()).is_err());

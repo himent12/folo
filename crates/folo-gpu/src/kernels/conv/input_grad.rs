@@ -425,7 +425,7 @@ fn conv2d_backward_input_phased(
         if coop && coop::encode_conv_backward_input_phase(ctx, d, &g, ph, vec_a, packed.raw(), grad, gx)? {
             continue;
         }
-        let cfg = gemm::phase_dx_config(ctx, &g);
+        let cfg = gemm::sparse_config(ctx, &g);
         let spec = ph.spec(conv_spec(
             matmul_spec(base_spec(&g, cfg), &g, (cfg.bm, cfg.bn, cfg.bk), (vec_a, false, false), 2),
             d,
@@ -491,7 +491,7 @@ pub fn conv2d_backward_input(
         if coop && coop::encode_gemm(ctx, &g, DType::F16, weight, grad, ctx.dummy(), gx, cfg)? {
             return Ok(());
         }
-        return gemm::gemm_with_config(ctx, &g, weight, grad, None, gx, gemm::pointwise_dx_config(ctx, &g));
+        return gemm::gemm_with_config(ctx, &g, weight, grad, None, gx, gemm::sparse_config(ctx, &g));
     }
     let k_dim = cout_g * khkw;
     let g = dx_gemm_desc(d, (cin_g, hw_in, k_dim), (oh, ow), 0, false);

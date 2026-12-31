@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 use super::{CoopConfig, FRAG, PAD};
 use crate::kernels::conv;
 use crate::kernels::gemm::shader::{
-    CommonSpec, a_load_stmt, b_load_stmt, bias_col_vec4, emit_bindings, emit_c_store, emit_conv_setup,
-    emit_header_offsets, emit_res_add, guarded_assign, load_dims, wgsl_ty,
+    CommonSpec, a_load_stmt, b_load_stmt, bias_col_vec4, conv_setup, emit_bindings, emit_c_store,
+    emit_header_offsets, emit_res_add, emit_wgrad_setup, guarded_assign, load_dims, wgsl_ty,
 };
 use crate::pipeline::{Access, KernelDef, Spec, SpecVal};
 
@@ -176,7 +176,12 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
     );
     let wb = (c.mode == 3 && !pointwise_b)
         .then(|| conv::wgrad_b_units(threads, c.bk, c.bn, spec.get_u32("WG_RUN", 8)));
-    emit_conv_setup(&mut s, &c, spec, &pb.inner_expr(), "wbase", wb.as_ref());
+    if c.mode == 3 {
+        emit_wgrad_setup(&mut s, &c, spec, wb.as_ref());
+    } else {
+        let st = conv_setup(&c, spec, &pb.inner_expr(), "wbase");
+        let _ = writeln!(s, "{}{}  {}", st.dims, st.column, st.consts);
+    }
 
     for u in 0..pa.count {
         let _ = writeln!(s, "  var ra{u} = {a_reg}(0.0);");
