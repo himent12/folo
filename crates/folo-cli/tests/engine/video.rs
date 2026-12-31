@@ -40,25 +40,25 @@ fn assert_pid_dead(pid_file: &Path) {
     assert!(!is_pid_alive(pid), "fake ffmpeg reader pid {pid} was left orphaned");
 }
 
-struct FakeFfmpeg {
+pub(super) struct FakeFfmpeg {
     ffmpeg: PathBuf,
     ffmpeg_no_probe: PathBuf,
 }
 
 impl FakeFfmpeg {
-    fn predict(&self, model: &Path, sources: &[&str]) -> Command {
+    pub(super) fn predict(&self, model: &Path, sources: &[&str]) -> Command {
         let mut cmd = predict_cmd(model);
         cmd.args(sources).arg("--ffmpeg").arg(&self.ffmpeg);
         cmd
     }
 
-    fn video(&self, model: &Path, sources: &[&str], frames: &Path) -> Command {
+    pub(super) fn video(&self, model: &Path, sources: &[&str], frames: &Path) -> Command {
         let mut cmd = self.predict(model, sources);
         cmd.env("FAKE_FFPROBE_JSON", PROBE_30).env("FAKE_FFMPEG_FRAMES", frames);
         cmd
     }
 
-    fn create(root: &TestDir) -> Self {
+    pub(super) fn create(root: &TestDir) -> Self {
         let (with_probe, without_probe) = (root.join("bin"), root.join("bin-only-ffmpeg"));
         std::fs::create_dir_all(&with_probe).unwrap();
         std::fs::create_dir_all(&without_probe).unwrap();

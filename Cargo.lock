@@ -809,6 +809,7 @@ dependencies = [
  "folo-test-support",
  "folo-vision",
  "folo-world",
+ "glob",
  "image",
  "jsonschema",
  "rcgen",

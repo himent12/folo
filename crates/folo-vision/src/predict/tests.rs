@@ -179,3 +179,76 @@ fn tta_hflip_equivariance_single_and_pyramid_and_false_parity() {
     assert_ne!(off_single.detections, s_orig.detections);
     assert_ne!(pred_off.predict_refined_pyramid(&img, sides).unwrap().detections, rp_orig.detections);
 }
+
+#[test]
+fn classes_and_agnostic_nms_apply_to_every_kind_of_view() {
+    use crate::boxes::box_iou;
+    use crate::{TileConfig, TtaConfig};
+
+    let def = PredictConfig::default();
+    let json = serde_json::to_string(&def).unwrap();
+    assert!(!json.contains("\"classes\"") && !json.contains("\"agnostic\""), "{json}");
+    let set = PredictConfig { classes: Some(vec![0, 2]), agnostic: true, ..def.clone() };
+    assert_eq!(serde_json::from_str::<PredictConfig>(&serde_json::to_string(&set).unwrap()).unwrap(), set);
+    assert!(set.nms().agnostic && set.nms().classes == set.classes);
+
+    let model = ModelConfig::new("n", 3).unwrap();
+    let model = FoloModel::with_rng(model, &mut folo_core::rng::Rng::seed(3)).unwrap();
+    // Every box reaches one stride to each side, so boxes of different anchors stay below the NMS threshold.
+    let mut one_stride = [-20.0f32; 64];
+    (0..4).for_each(|side| one_stride[side * 16 + 1] = 20.0);
+    let guard = folo_core::no_grad();
+    for level in &model.head.levels {
+        let bias = level.box_branch.out.bias.as_ref().unwrap();
+        bias.copy_from(&folo_core::Tensor::from_vec(one_stride.to_vec(), [64]).unwrap()).unwrap();
+    }
+    drop(guard);
+    let base = PredictConfig { imgsz: 64, conf: 0.0, ..def };
+    let mut pred = Predictor::new(model, base.clone()).unwrap();
+    // Each anchor then has the same box for every class.
+    pred.set_multi_label(true);
+    let mut img = Image::new(96, 80, [90, 120, 60]);
+    img.fill_rect(10, 12, 50, 60, [240, 30, 20]);
+    let sides = [64, 96, 64, 96];
+    let views = |pred: &mut Predictor, cfg: &PredictConfig| {
+        pred.set_config(PredictConfig { tta_hflip: true, ..cfg.clone() }).unwrap();
+        let hflip = pred.predict(&img).unwrap();
+        pred.set_config(cfg.clone()).unwrap();
+        let tile = TileConfig {
+            tile_width: 64,
+            tile_height: 64,
+            merge_metric: crate::TileMergeMetric::Iou,
+            merge_threshold: cfg.iou,
+            class_agnostic: cfg.agnostic,
+            max_det: cfg.max_det,
+            ..TileConfig::default()
+        };
+        let tta = TtaConfig { class_agnostic: cfg.agnostic, ..TtaConfig::default() };
+        [
+            ("single", pred.predict(&img).unwrap()),
+            ("hflip", hflip),
+            ("pyramid", pred.predict_pyramid(&img, sides).unwrap()),
+            ("pair", pred.predict_adaptive_pair(&img, [64, 96, 128, 160]).unwrap().0),
+            ("tile", pred.predict_tiled(&img, &tile).unwrap()),
+            ("tta", pred.predict_tta(&img, &tta).unwrap()),
+        ]
+        .map(|(view, p)| (view, p.detections))
+    };
+    // Whether two boxes of different classes overlap by more than the NMS threshold.
+    let rivals = |dets: &[Detection]| {
+        dets.iter().enumerate().any(|(i, a)| {
+            dets[i + 1..].iter().any(|b| a.class != b.class && box_iou(&a.bbox, &b.bbox) > base.iou)
+        })
+    };
+    for (view, dets) in views(&mut pred, &base) {
+        assert!(rivals(&dets), "{view}: the default keeps overlapping boxes of different classes");
+    }
+    for (view, dets) in views(&mut pred, &PredictConfig { agnostic: true, ..base.clone() }) {
+        assert!(!dets.is_empty() && !rivals(&dets), "{view}: class-agnostic NMS removes them");
+    }
+    for class in 0..3 {
+        for (view, dets) in views(&mut pred, &PredictConfig { classes: Some(vec![class]), ..base.clone() }) {
+            assert!(!dets.is_empty() && dets.iter().all(|d| d.class == class), "{view}: only class {class}");
+        }
+    }
+}

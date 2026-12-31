@@ -9,7 +9,7 @@ use crate::output::ExitCode;
 use super::parser::MjpegParser;
 use super::{
     HttpStreamKind, MjpegSource, extract_url_secrets, parse_content_type, redact_url, redact_urls_in_text,
-    url_has_video_ext,
+    url_file_name, url_has_video_ext,
 };
 
 struct SlowReader {
@@ -225,4 +225,18 @@ fn parser_handles_prefixed_boundary_header_limits_lwsp_and_errors() {
     mixed.extend_from_slice(b"\r\n--cam--\r\n");
     let mut p_mix = mk_cur(&mixed, "cam", 1024 * 1024);
     assert_eq!((p_mix.next_frame_bytes().unwrap(), p_mix.next_frame_bytes().unwrap()), (Some(j1), None));
+}
+
+#[test]
+fn url_file_name_decodes_the_last_path_segment_only() {
+    for (url, want) in [
+        ("http://h/a/b%20c+d.jpg?x=/e.png#f/g", Some("b c+d.jpg")),
+        // Decoded separators stay in the name, so its user has to make it safe.
+        ("http://h/%2e%2e%2Fup.jpg", Some("../up.jpg")),
+        ("http://h/dir/", Some("")),
+        ("http://h", None),
+        ("http://h?q=/a.jpg", None),
+    ] {
+        assert_eq!(url_file_name(url).as_deref(), want, "{url}");
+    }
 }

@@ -686,6 +686,8 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
         ["tta_scales", "no_tta_hflip"]: &["tta"],
         ["track_high_thresh", "track_low_thresh", "track_new_thresh", "track_match_iou", "track_buffer", "track_min_hits", "track_class_agnostic"]: &["track"],
         ["reset_tags"]: &["stdin_rgb24"],
+        ["save_txt", "save_crop"]: &["save"],
+        ["save_conf"]: &["save_txt"],
     },
     "folo bench create" => { ["images", "classes", "imgsz", "vary_aspect"]: &["generated"] },
     "folo bench compare" => { ["min_delta"]: &["fail_on_regression"] },

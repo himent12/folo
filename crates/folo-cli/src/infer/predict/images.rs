@@ -12,13 +12,17 @@ use crate::cli::PredictArgs;
 use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
-use super::saver::{Frame, Report, Saver};
+use super::input::{image_record_path, image_url};
+use super::mjpeg::{fetch_image, url_file_name};
+use super::saver::{Frame, Outputs, Report, Saver};
+use super::sidecar::{Sidecars, safe_name, unique_stems};
 use super::video_writer::VideoWriter;
 use super::{PredictSession, box_summary, boxes_json, image_line, save};
 
 /// Retain the directory walk's file-type information for save planning.
 #[derive(Default)]
 pub(super) struct Images {
+    /// Each file or image URL with its name below the `--save` folder.
     pub(super) paths: Vec<(PathBuf, PathBuf)>,
     may_have_dangling_links: bool,
 }
@@ -63,7 +67,9 @@ pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Images, CliError> {
     }
     let mut out = Images::default();
     for s in sources {
-        if s.is_dir() {
+        if let Some(name) = image_url(s).and_then(url_file_name) {
+            out.paths.push((s.clone(), safe_name(&name).into()));
+        } else if s.is_dir() {
             let mut ancestors = std::fs::canonicalize(s).into_iter().collect();
             walk(s, s, &mut ancestors, &mut out)
                 .map_err(|e| io_err(format!("cannot read {}: {e}", json::path(s))))?;
@@ -80,7 +86,7 @@ pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Images, CliError> {
     Ok(out)
 }
 
-type DecodedChunk = (Vec<Result<folo_data::Image, String>>, f64);
+type DecodedChunk = (Vec<Result<folo_data::Image, CliError>>, f64);
 
 /// What [`for_each_chunk`] tells its caller, in order.
 enum Step<'a> {
@@ -90,10 +96,19 @@ enum Step<'a> {
     Decoded(usize, DecodedChunk),
 }
 
+/// Reads a file, or downloads an image URL.
+fn read_input(path: &Path) -> Result<folo_data::Image, CliError> {
+    let decoded = match image_url(path) {
+        Some(url) => folo_data::decode(&fetch_image(url)?),
+        None => folo_data::read_image(path),
+    };
+    decoded.map_err(|e| rt_err("image_decode_failed", e.to_string()))
+}
+
 /// Decodes a chunk of image paths in parallel (capped at 8 threads) while preserving input order.
 fn decode_chunk(chunk: &[(PathBuf, PathBuf)]) -> DecodedChunk {
     let t = Instant::now();
-    let decode = |(p, _): &(PathBuf, PathBuf)| folo_data::read_image(p).map_err(|e| e.to_string());
+    let decode = |(p, _): &(PathBuf, PathBuf)| read_input(p);
     if chunk.len() <= 1 {
         let out = chunk.iter().map(decode).collect();
         return (out, t.elapsed().as_secs_f64() * 1e3);
@@ -170,6 +185,26 @@ pub(super) fn run_images(
         .as_deref()
         .map(|dir| save::plan(dir, &images, args.vid_stride, limit, may_have_dangling_links))
         .transpose()?;
+    let mut sidecars = Sidecars::from_args(args, session.predictor.classes());
+    if let Some(sidecars) = &mut sidecars {
+        sidecars.protect_inputs(&images, may_have_dangling_links)?;
+    }
+    let labels_dir = sidecars.as_ref().and_then(Sidecars::labels_dir).map(Path::to_path_buf);
+    let labels = labels_dir
+        .as_deref()
+        .map(|dir| save::plan_labels(dir, &images, args.vid_stride, limit, may_have_dangling_links))
+        .transpose()?;
+    // Crops take the names of the label files, so both show which image they belong to.
+    let stems = match labels.as_ref().zip(labels_dir.as_deref()) {
+        Some((labels, dir)) => {
+            let stem = |path: &Path| path.strip_prefix(dir).unwrap_or(path).with_extension("");
+            labels.iter().map(|label| stem(label.path())).collect()
+        }
+        None if sidecars.is_some() => {
+            unique_stems(images.iter().step_by(args.vid_stride).take(limit).map(|(_, name)| name.as_path()))
+        }
+        None => Vec::new(),
+    };
     if args.vid_stride > 1 {
         images = images.into_iter().step_by(args.vid_stride).take(limit).collect();
     } else if limit < images.len() {
@@ -185,6 +220,8 @@ pub(super) fn run_images(
     let batch_size = args.batch as usize;
     let threads = if dests.is_some() { Saver::threads(images.len()) } else { 0 };
     let mut saver = Saver::new(out, VideoWriter::from_args(args), threads);
+    saver.sidecars = sidecars;
+    let mut failure: Option<CliError> = None;
 
     let gpu = session.predictor.device().is_gpu();
     for_each_chunk(&images, batch_size, gpu, decode_chunk, |step| {
@@ -208,10 +245,11 @@ pub(super) fn run_images(
         for (offset, slot) in slots.into_iter().enumerate() {
             let i = base_i + offset;
             let (path, _) = &images[i];
-            if let Err(msg) = slot {
+            if let Err(e) = slot {
                 failed += 1;
-                let record = json!({ "event": "error", "file": json::path(path), "error": { "code": "image_decode_failed", "message": msg } });
-                let line = format!("{}: {msg}", json::path(path));
+                let line = format!("{}: {}", image_record_path(path), e.message);
+                let record = json!({ "event": "error", "file": image_record_path(path), "error": { "code": e.code, "message": e.message } });
+                failure.get_or_insert(e);
                 saver.report(Report { record: Some(record), line })?;
                 continue;
             }
@@ -223,15 +261,20 @@ pub(super) fn run_images(
             let count = tracks.as_ref().map_or(p.detections.len(), Vec::len);
             boxes += count;
             let destination = dests.as_ref().map(|d| &d[i]);
+            let size = (canvas.width, canvas.height);
+            let files = saver.sidecars.as_ref().map_or_else(Default::default, |sidecars| {
+                sidecars.image_files(&stems[i], size, &p.detections, tracks.as_deref())
+            });
             let classes = session.predictor.classes();
             let record = out.json.then(|| {
                 let mut rec = json!({
-                    "event": "prediction", "file": record_path(path), "image": { "width": p.width, "height": p.height },
+                    "event": "prediction", "file": image_record_path(path), "image": { "width": p.width, "height": p.height },
                     "boxes": null, "timing": ti.to_api(), "device": session.device, "dtype": session.precision,
                     "saved": destination.map(|d| record_path(d.path())),
                 });
                 // Move the array into its original field position. json! would serialize it again.
                 rec["boxes"] = boxes_json(&p, tracks.as_deref(), classes);
+                files.record(&mut rec);
                 view.record(&mut rec);
                 if tracks.is_some() {
                     rec["frame_index"] = json!(frame_index);
@@ -240,10 +283,14 @@ pub(super) fn run_images(
                 rec
             });
             let summary = box_summary(&p, tracks.as_deref(), classes);
-            let report = Report { record, line: image_line(&json::path(path), count, &summary, ti.total_ms) };
+            let report =
+                Report { record, line: image_line(&image_record_path(path), count, &summary, ti.total_ms) };
             let frame = Frame { canvas, detections: p.detections, tracks };
             match destination {
-                Some(destination) => saver.save(destination, frame, report)?,
+                Some(copy) => {
+                    let label = labels.as_ref().map(|labels| &labels[i]);
+                    saver.save(Outputs { copy, label, files }, frame, report)?;
+                }
                 None => saver.draw(frame, report)?,
             }
         }
@@ -272,7 +319,11 @@ pub(super) fn run_images(
         mean[3], mean[0], mean[1], mean[2]
     ));
     if failed == images.len() {
-        return Err(rt_err("image_decode_failed", "no image could be decoded"));
+        return Err(match failure {
+            // One failed download explains itself. With more inputs, each has had its own record.
+            Some(e) if failed == 1 && image_url(&images[0].0).is_some() => e,
+            _ => rt_err("image_decode_failed", "no image could be decoded"),
+        });
     }
     Ok(())
 }
