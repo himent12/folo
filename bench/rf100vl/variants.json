@@ -13,8 +13,9 @@
   "s-scratch": {"about": "Small without pretrained weights, to see what they add", "model": "folo2-s"},
 
   "s-frontier": {"about": "Small with the CNN frontier recipe and its pretrained weights", "weights": "folo2-s-frontier.folo", "train": ["--amp", "--recipe", "frontier"]},
-  "s-vit": {"about": "Small with a DINOv2 backbone and the STA detail branch", "weights": "folo2-s-vit.folo", "train": ["--amp", "--recipe", "vit"]},
-  "s-convnext": {"about": "Small with a ConvNeXt backbone", "weights": "folo2-s-convnext.folo"},
+  "s-vit": {"about": "Small with a DINOv2 backbone and the STA detail branch, without Rich-STA", "weights": "folo2-s-vit.folo", "train": ["--amp", "--recipe", "vit", "--set", "v2_sta_rich=false"]},
+  "s-vit-rich": {"about": "The same as s-vit, with Rich-STA", "weights": "folo2-s-vit.folo", "train": ["--amp", "--recipe", "vit", "--set", "v2_sta_rich=true"]},
+  "s-convnext": {"about": "Small with a ConvNeXt backbone", "weights": "folo2-s-convnext.folo", "train": ["--amp", "--recipe", "convnext"]},
 
   "s-max100": {"about": "Checkpoints of s, at most 100 boxes per image", "from": "s", "max_det": 100},
   "s-fast": {"about": "Checkpoints of s, fast preset", "from": "s", "val": ["--preset", "fast"]},

@@ -82,12 +82,25 @@ The scorer gave the same AP, AP50, AP75 and recall as a separately written one o
 | `s-multiscale` | fixed with varying training size | |
 | `s-lora16` | full fine-tuning with LoRA | a build with `folo train --lora-rank` |
 | `s-scratch` | what pretrained weights add | |
-| `s-frontier`, `s-vit`, `s-convnext` | backbones | their weights, named in `variants.json` |
+| `s-frontier`, `s-vit`, `s-convnext` | backbones, each with its own recipe | their weights, and a build with `folo train --recipe convnext` |
+| `s-vit-rich` | with `s-vit`: what Rich-STA adds ([MODEL.md](../../docs/MODEL.md) §11.7) | the weights of `s-vit`, and the same build |
 | `s-max100`, `s-fast`, `s-accurate`, `s-flip`, `s-800` | box limit, preset, mirrored view and test size | the checkpoints of `s`, so no training |
 
 Weights that are not [published](../../docs/CLI.md#weights) go into one folder, passed as `--weights-dir`. Before any
 training starts, the runner asks `folo describe` whether the build knows every option. To add a variant, add a line to
 `variants.json` or pass your own file with `--variants-file`.
+
+For `s-vit`, `s-vit-rich` and `s-convnext`, [`convert_backbone.py`](../../scripts/README.md#convert_backbonepy) makes
+files from pretrained backbones:
+
+```sh
+python scripts/convert_backbone.py --backbone convnext_t --scale s --output weights/folo2-s-convnext.folo
+python scripts/convert_backbone.py --backbone dinov2_s_reg4 --scale s --output weights/folo2-s-vit.folo
+```
+
+Such a file holds only the backbone, so the neck and the head start fresh. `s` starts from a whole detector that was
+trained on COCO. Compare these three with each other and not with `s`, unless you first train them on COCO and use those
+checkpoints.
 
 ## What the report explains
 
@@ -154,7 +167,8 @@ it when its jobs are done and packs the results into `rf100vl-0-of-8.tgz`. Nothi
 - **Colab:** mount Google Drive, upload the script and run `!WORK=/content/drive/MyDrive/rf100vl bash shard0.sh`.
 - `WORK` must be a new folder, or one that this script made. Only a `weights/` folder may be there before: put the files
   for `--weights-dir` in it.
-- The folder keeps the first `folo` build and harness it installed. Pick them with `--folo-version` and `--ref`.
+- The folder keeps the first `folo` build and harness it installed. Pick them with `--folo-version` and `--ref`. The
+  release must contain the `folo` program, and that build must know every option of your variants.
 
 Merge the archives and compare:
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib, gzip, io, json, shutil, sys, unittest
+import ast, contextlib, gzip, io, json, shutil, sys, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -11,7 +11,7 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
 from _common import read_json, sha256_file, write_json  # noqa: E402
 from _test_support import TempDirCase  # noqa: E402
-import fake_folo, runners, suite as suites  # noqa: E402
+import fake_folo, runners, suite as suites, variants as variant_file  # noqa: E402
 
 VARIANTS = {
     "format": 1,
@@ -365,6 +365,42 @@ class Runs(RunnerCase):
             runners.acquire_file_lock(lock)
             self.assertIn("another runner", self.run_main()[1])
             runners.release_file_lock(lock)
+
+
+class Shipped(RunnerCase):
+    """The variants of variants.json, as far as a stand-in can tell."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        shutil.copy(variant_file.VARIANTS, self.root / "variants.json")
+
+    def test_every_option_is_one_that_folo_has(self) -> None:
+        folo = runners.Folo("folo")
+        with mock.patch.dict(fake_folo.OPTIONS["train"], {"--lora-rank": "integer"}):  # left out for the test of a build without it
+            for name, variant in variant_file.load_variants().items():
+                with self.subTest(name):
+                    self.assertEqual(folo.check(variant), [])
+
+    def test_the_stand_in_takes_the_recipes_of_folo(self) -> None:
+        # CI compares this list of the Python package with the real program.
+        tree = ast.parse((_HERE.parents[1] / "python" / "folo" / "_training.py").read_text(encoding="utf-8"))
+        known = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_CHOICES")
+        for option in ("recipe", "optimizer"):
+            self.assertEqual(sorted(fake_folo.OPTIONS["train"][f"--{option}"]), sorted(known[option]), option)
+
+    def test_a_recipe_the_build_lacks_is_found_before_training(self) -> None:
+        (self.root / "folo2-s-convnext.folo").write_text("backbone", encoding="utf-8")
+        with mock.patch.dict(fake_folo.OPTIONS["train"], {"--recipe": ("standard", "frontier", "vit")}), self.assertRaisesRegex(SystemExit, "s-convnext: .*takes standard, frontier, vit, not convnext"):
+            self.run_main("--weights-dir", str(self.root), variants="s,s-convnext")
+        self.assertEqual(self.calls("train"), [])
+
+    def test_the_backbone_variants_train_with_their_recipe_and_weights(self) -> None:
+        for name in ("frontier", "vit", "convnext"):
+            (self.root / f"folo2-s-{name}.folo").write_text(name, encoding="utf-8")
+        self.assertEqual(self.run_main("--weights-dir", str(self.root), variants="s-frontier,s-vit,s-vit-rich,s-convnext")[0], 0)
+        got = [(Path(a["weights"]).name, a["recipe"], a.get("set")) for a in map(fake_folo.parse, self.calls("train"))]
+        self.assertEqual(got, [("folo2-s-frontier.folo", "frontier", None), ("folo2-s-vit.folo", "vit", "v2_sta_rich=false"), ("folo2-s-vit.folo", "vit", "v2_sta_rich=true"), ("folo2-s-convnext.folo", "convnext", None)])
+        self.assertEqual([self.result(v)["metrics"]["ap"] for v in ("s-frontier", "s-vit", "s-vit-rich", "s-convnext")], [1.0] * 4)
 
 
 class Parts(unittest.TestCase):
