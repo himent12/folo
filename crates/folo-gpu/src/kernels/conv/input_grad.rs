@@ -551,14 +551,11 @@ mod tests {
     fn subpixel_respects_grid_and_binding_limits() {
         let normal = s2_desc(128, 80, 80, 128);
         assert!(subpixel_fits(&normal, true, coop::stride2_dx_tile(4 * 128, 1600, 1), 65_535, 128 << 20));
-        let huge_cin = s2_desc(1_100_000, 3, 3, 1);
-        assert!(!subpixel_fits(
-            &huge_cin,
-            true,
-            coop::stride2_dx_tile(4 * 1_100_000, 4, 1),
-            65_535,
-            u64::MAX
-        ));
+        // Four rows per channel: 128-row tiles cover up to 65,535 × 128 = 8,388,480.
+        for (c_in, fits) in [(1_100_000, true), (2_097_120, true), (2_097_121, false)] {
+            let tile = coop::stride2_dx_tile(4 * c_in, 4, 1);
+            assert_eq!(subpixel_fits(&s2_desc(c_in, 3, 3, 1), true, tile, 65_535, u64::MAX), fits, "{c_in}");
+        }
         let huge_hw = s2_desc(16, 8192, 4096, 16);
         assert!(!subpixel_fits(&huge_hw, true, coop::stride2_dx_tile(64, 4096 * 2048, 1), 65_535, u64::MAX));
         let big_w = s2_desc(2048, 8, 8, 2048);

@@ -276,8 +276,14 @@ const SQUARE32: TileConfig = TileConfig { bm: 32, bn: 32, bk: 32, tm: 4, tn: 4 }
 const MEDIUM: TileConfig = TileConfig { tm: 4, ..TileConfig::MEDIUM };
 const SMALL: TileConfig = TileConfig { tm: 4, ..TileConfig::SMALL };
 
-/// `cfg`, made shallower or replaced by a small tile where the device has less workgroup memory.
-fn fit_or_small(mut cfg: TileConfig, limit: u32) -> TileConfig {
+/// `cfg`, replaced by a larger tile where it doesn't cover `m × n` within the dispatch limit, and made shallower or
+/// replaced by a small one where the device has less workgroup memory.
+fn fit_tile(mut cfg: TileConfig, limit: u32, m: usize, n: usize) -> TileConfig {
+    if !gemm::covers(cfg, m, n) {
+        let larger = [SMALL, TileConfig::SMALL_16K, TileConfig::ROWS32, TileConfig::LARGE];
+        let fits = |c: &TileConfig| gemm::covers(*c, m, n) && c.workgroup_bytes() <= limit;
+        cfg = larger.into_iter().find(fits).unwrap_or(cfg);
+    }
     while cfg.workgroup_bytes() > limit && cfg.bk > 16 {
         cfg.bk /= 2;
     }
@@ -302,7 +308,7 @@ fn pick_config_pointwise_wgrad(limit: u32, (m, n): (usize, usize), plane: usize,
     } else {
         TileConfig { bk: if plane >= 32 { 32 } else { 16 }, ..TileConfig::DEEP }
     };
-    fit_or_small(cfg, limit)
+    fit_tile(cfg, limit, m, n)
 }
 
 pub(crate) fn pick_config_weight_grad(limit: u32, m: usize, n: usize) -> TileConfig {
@@ -315,7 +321,7 @@ pub(crate) fn pick_config_weight_grad(limit: u32, m: usize, n: usize) -> TileCon
         _ if m.div_ceil(128) * 128 * 4 <= m * 5 => TileConfig::LARGE,
         _ => MEDIUM,
     };
-    fit_or_small(cfg, limit)
+    fit_tile(cfg, limit, m, n)
 }
 
 pub(crate) fn wgrad_pad(cfg: TileConfig, limit: u32) -> bool {
@@ -637,6 +643,30 @@ mod tests {
                     }
                     for cfg in tiles {
                         assert!(cfg.valid() && cfg.workgroup_bytes() <= limit, "{limit}: {m}x{n} {cfg:?}");
+                    }
+                }
+            }
+        }
+        // More rows or columns than 65,535 of the preferred tiles cover.
+        for (m, n) in [(2_097_121, 9), (4_194_240, 100), (4_194_241, 1), (4_194_241, 200)] {
+            for limit in [16384, 32768, 49152] {
+                for dt in [DType::F32, DType::F16] {
+                    for (name, cfg, (m, n)) in [
+                        ("tall", pick_config_weight_grad(limit, m, n), (m, n)),
+                        ("tall 1x1", pick_config_pointwise_wgrad(limit, (m, n), 400, dt), (m, n)),
+                        ("wide", pick_config_weight_grad(limit, n, m), (n, m)),
+                        ("wide 1x1", pick_config_pointwise_wgrad(limit, (n, m), 400, dt), (n, m)),
+                    ] {
+                        assert!(
+                            cfg.valid() && cfg.workgroup_bytes() <= limit,
+                            "{limit}: {name} {m}x{n} {cfg:?}"
+                        );
+                        // No tile with 128 rows or columns that weight gradients use fits in 16 KiB.
+                        let covered = m.div_ceil(cfg.bm as usize).max(n.div_ceil(cfg.bn as usize)) <= 65_535;
+                        assert!(
+                            covered || limit == 16384 && m.max(n) > 4_194_240,
+                            "{limit}: {name} {m}x{n} {cfg:?}"
+                        );
                     }
                 }
             }

@@ -421,6 +421,62 @@ fn conv_gradients_on_every_weight_gradient_tile() {
     }
 }
 
+/// `1×1` convolutions to and from more channels than 65,535 small tiles cover, with and without tensor cores. Every
+/// output is one product, so rounding stays out of the comparison.
+#[test]
+fn conv_and_gradients_with_millions_of_channels() {
+    let (ctx, mut rng) = (private_gpu!(), Rng::new(830));
+    for (channels, storage) in [(2_100_000, 0), (4_194_304, 32768)] {
+        if ctx.caps().max_workgroup_storage < storage {
+            continue;
+        }
+        for &dtype in super::f16_dtypes(&ctx) {
+            let (many, one) = (draw(&mut rng, channels, 1.0, dtype), draw(&mut rng, 1, 1.0, dtype));
+            let want: Vec<f32> = many.iter().map(|v| v * one[0]).collect();
+            let (many, one) = (upload_tensor(&ctx, &many, dtype), upload_tensor(&ctx, &one, dtype));
+            let (many, one, out) = (many.raw(), one.raw(), empty(&ctx, channels, dtype));
+            let desc = |ci, co| Conv2dDesc { dtype, ..dc((1, ci, 1, 1, co, 1, sq(1, 1, 0))) };
+            let (to, from) = (desc(1, channels), desc(channels, 1));
+            for tensor_cores in [true, false] {
+                let on = ctx.set_tensor_cores(tensor_cores);
+                let check = |what: &str, result: crate::error::Result<()>| {
+                    let what = format!("{what}, {channels} channels, {dtype:?}, tensor cores {on}");
+                    result.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let (atol, rtol) = if dtype == DType::F16 { (1e-4, 1e-3) } else { (1e-7, 1e-6) };
+                    super::assert_close(&out.to_vec().unwrap(), &want, atol, rtol, &what);
+                };
+                check("forward", conv::conv2d(&ctx, &to, one, many, None, out.raw()).map(drop));
+                check("dW, tall", conv::conv2d_backward_weight(&ctx, &to, one, many, out.raw()));
+                check("dX", conv::conv2d_backward_input(&ctx, &from, one, many, out.raw()));
+                check("dW, wide", conv::conv2d_backward_weight(&ctx, &from, many, one, out.raw()));
+            }
+        }
+    }
+}
+
+/// Tensor cores compute four rows per channel of a stride-2 input gradient at once, here 4.4 million. Every output
+/// is one product again: a `2×2` input meets the last four taps of its one kernel position.
+#[test]
+fn stride_2_input_gradient_with_a_million_channels() {
+    let (ctx, mut rng, channels) = (private_gpu!(), Rng::new(831), 1_100_000);
+    for &dtype in super::f16_dtypes(&ctx) {
+        let d = Conv2dDesc { dtype, ..dc((1, channels, 2, 2, 1, 1, sq(3, 2, 1))) };
+        let (w, g) = (draw(&mut rng, channels * 9, 1.0, dtype), draw(&mut rng, 1, 1.0, dtype));
+        let want: Vec<f32> = w.chunks(9).flat_map(|w| [4, 5, 7, 8].map(|tap| w[tap] * g[0])).collect();
+        let (w, g) = (upload_tensor(&ctx, &w, dtype), upload_tensor(&ctx, &g, dtype));
+        let out = empty(&ctx, want.len(), dtype);
+        for tensor_cores in [true, false] {
+            let on = ctx.set_tensor_cores(tensor_cores) && dtype == DType::F16;
+            ctx.trace_begin();
+            conv::conv2d_backward_input(&ctx, &d, g.raw(), w.raw(), out.raw()).unwrap();
+            let tall = ctx.trace_end().iter().any(|op| op.spec.split_whitespace().any(|p| p == "BM=128"));
+            assert_eq!(tall, on, "{dtype:?}: one pass with 128-row tiles");
+            let (atol, rtol) = if dtype == DType::F16 { (1e-4, 1e-3) } else { (1e-7, 1e-6) };
+            super::assert_close(&out.to_vec().unwrap(), &want, atol, rtol, &format!("{dtype:?}, {on}"));
+        }
+    }
+}
+
 #[test]
 fn conv_f32_backward_formulas() {
     let ctx = gpu!();
