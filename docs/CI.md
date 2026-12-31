@@ -147,7 +147,7 @@ variables move a platform to a self-hosted runner, each a JSON `runs-on` value:
 
 | variable | example | effect |
 |---|---|---|
-| `RUNS_ON_LINUX` | `["self-hosted","linux"]` | the Linux jobs of every workflow run on that runner |
+| `RUNS_ON_LINUX` | `["self-hosted","linux"]` | the Linux jobs of every workflow run on that runner, except `sdk (linux, 3.9)`, which needs GitHub's Ubuntu 24.04 for its Python |
 | `RUNS_ON_WINDOWS` | `["self-hosted","folo-win"]` | the Windows jobs run on that runner; with a GPU there, the GPU tests run in CI |
 
 The maintainers ran the Windows jobs this way, on a machine with an RTX 4080 SUPER, while the repository was private:
