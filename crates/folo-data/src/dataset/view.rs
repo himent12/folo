@@ -62,6 +62,29 @@ impl ClassMap {
         self.to.get(old as usize).copied().flatten()
     }
 
+    /// This map and then `next`.
+    fn then(self, next: &ClassMap) -> ClassMap {
+        let to = self.to.into_iter().map(|new| new.and_then(|class| next.get(class))).collect();
+        ClassMap { to, names: next.names.clone() }
+    }
+
+    /// The boxes of `image` that stay, with their new classes and their weights.
+    fn relabel(&self, image: usize, boxes: &[BBox], weights: Option<&[f32]>) -> Result<Labels> {
+        if let Some(b) = boxes.iter().find(|b| b.class as usize >= self.to.len()) {
+            return Err(DataError::Format(format!(
+                "image {image} has a box of class {}, but the dataset names {} classes",
+                b.class,
+                self.to.len()
+            )));
+        }
+        let stays = |b: &BBox| self.get(b.class).is_some();
+        Ok(Labels {
+            boxes: boxes.iter().filter_map(|b| self.get(b.class).map(|class| BBox { class, ..*b })).collect(),
+            weights: weights
+                .map(|w| boxes.iter().zip(w).filter(|(b, _)| stays(b)).map(|(_, &w)| w).collect()),
+        })
+    }
+
     fn is_identity(&self) -> bool {
         self.to.iter().enumerate().all(|(old, new)| *new == Some(old as u32))
     }
@@ -105,6 +128,8 @@ pub struct DatasetView {
     /// Images of `base` in the view; `None` for all of them.
     images: Option<Vec<u32>>,
     classes: Vec<String>,
+    /// From the classes of `base`, when they change.
+    map: Option<ClassMap>,
     /// The labels of each image in the view, when they differ from those of `base`.
     labels: Option<Vec<Labels>>,
 }
@@ -113,7 +138,7 @@ impl DatasetView {
     /// All of `base`.
     pub fn new(base: Arc<dyn Dataset>) -> Self {
         let classes = base.class_names().to_vec();
-        DatasetView { base, images: None, classes, labels: None }
+        DatasetView { base, images: None, classes, map: None, labels: None }
     }
 
     /// Keeps `fraction` of the images (rounded, at least one), in their order. `seed` alone chooses them, and a smaller
@@ -140,28 +165,22 @@ impl DatasetView {
     }
 
     /// Changes the classes as `map` says. Boxes of a class that is left out are dropped; their images stay, as
-    /// background when no box is left.
+    /// background when no box is left. `map` has to know all classes of the dataset.
     pub fn with_classes(mut self, map: &ClassMap) -> Result<Self> {
+        if map.to.len() < self.classes.len() {
+            bail_cfg!(
+                "the class map is for {} classes, but the dataset has {}",
+                map.to.len(),
+                self.classes.len()
+            );
+        }
         self.classes = map.names.clone();
         if map.is_identity() {
             return Ok(self);
         }
-        let mut labels = Vec::with_capacity(self.len());
-        for i in 0..self.len() {
-            let boxes = self.boxes(i);
-            if let Some(b) = boxes.iter().find(|b| b.class as usize >= map.to.len()) {
-                return Err(DataError::Format(format!(
-                    "image {i} has a box of class {}, but the dataset names {} classes",
-                    b.class,
-                    map.to.len()
-                )));
-            }
-            let kept = |b: &BBox| map.get(b.class).map(|class| BBox { class, ..*b });
-            let weights = self.weights(i).map(|w| {
-                boxes.iter().zip(w).filter(|(b, _)| map.get(b.class).is_some()).map(|(_, &w)| w).collect()
-            });
-            labels.push(Labels { boxes: boxes.iter().filter_map(kept).collect(), weights });
-        }
+        let labels =
+            (0..self.len()).map(|i| map.relabel(i, self.boxes(i), self.weights(i))).collect::<Result<_>>()?;
+        self.map = Some(self.map.map_or_else(|| map.clone(), |first| first.then(map)));
         self.labels = Some(labels);
         Ok(self)
     }
@@ -182,9 +201,10 @@ impl Dataset for DatasetView {
     fn get(&self, index: usize) -> Result<Sample> {
         let base = self.known(index).ok_or(DataError::OutOfRange { index, len: self.len() })?;
         let mut sample = self.base.get(base)?;
-        if let Some(labels) = &self.labels {
-            sample.boxes.clone_from(&labels[index].boxes);
-            sample.weights.clone_from(&labels[index].weights);
+        // Not `self.labels`: a dataset may give scores here that `Dataset::weights` does not know.
+        if let Some(map) = &self.map {
+            let labels = map.relabel(index, &sample.boxes, sample.weights.as_deref())?;
+            (sample.boxes, sample.weights) = (labels.boxes, labels.weights);
         }
         Ok(sample)
     }
@@ -348,6 +368,52 @@ mod tests {
         let map = ClassMap::new(&ds.classes, None, true).unwrap();
         let e = DatasetView::new(Arc::new(ds)).with_classes(&map).err().unwrap().to_string();
         assert!(e.contains("image 1 has a box of class 3"), "{e}");
+    }
+
+    #[test]
+    fn a_view_keeps_scores_that_only_get_knows_and_maps_classes_twice() {
+        struct Late(Arc<InMemoryDataset>);
+        impl Dataset for Late {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn get(&self, index: usize) -> Result<Sample> {
+                self.0.get(index)
+            }
+            fn boxes(&self, index: usize) -> &[BBox] {
+                self.0.boxes(index)
+            }
+            fn class_names(&self) -> &[String] {
+                self.0.class_names()
+            }
+            fn split(&self) -> Split {
+                Split::Train
+            }
+        }
+        let ds = base(3);
+        let keep =
+            |names: &[String], keep: &[&str]| ClassMap::new(names, Some(&strings(keep)), false).unwrap();
+        let late = DatasetView::new(Arc::new(Late(ds.clone())));
+        let two = late.with_classes(&keep(&ds.classes, &["cat", "bird"])).unwrap();
+        let one = keep(two.class_names(), &["bird"]);
+        // Image 2 has bird (score 0.25) and cat.
+        let s = two.get(2).unwrap();
+        assert_eq!(
+            (s.boxes.iter().map(|b| b.class).collect::<Vec<_>>(), s.weights),
+            (vec![1, 0], Some(vec![0.25, 0.75]))
+        );
+        assert!(two.weights(2).is_none());
+        let s = two.with_classes(&one).unwrap().get(2).unwrap();
+        assert_eq!((s.boxes[0].class, s.boxes.len(), s.weights), (0, 1, Some(vec![0.25])));
+    }
+
+    #[test]
+    fn a_view_refuses_a_map_that_misses_classes() {
+        let map = |names: &[&str]| ClassMap::new(&strings(names), None, false).unwrap();
+        let view = |map| DatasetView::new(base(3)).with_classes(&map);
+        let e = view(map(&["a", "b"])).err().unwrap().to_string();
+        assert!(e.contains("for 2 classes, but the dataset has 3"), "{e}");
+        assert_eq!(view(map(&["a", "b", "c", "d"])).unwrap().class_names().len(), 4);
     }
 
     /// The loader reads files itself, or from the RAM cache; both must see the labels of the view.

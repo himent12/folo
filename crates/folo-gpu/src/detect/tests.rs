@@ -794,4 +794,10 @@ fn class_weights_keep_f16_heads_exact_and_refuse_a_wrong_tensor() {
     let short = weights.narrow(0, 0, 2).unwrap();
     let err = check(&short).unwrap().to_string();
     assert!(err.contains("one per class"), "{err}");
+
+    // The gradient needs the weights of the forward pass.
+    let leaf = f.cx.detach().requires_grad_();
+    let (loss, _) = detection_loss_weighted(&f.bx, &leaf, &anchors, &gts, &cfg, Some(&weights)).unwrap();
+    folo_core::with_no_grad(|| weights.mul_scalar_assign(2.0)).unwrap();
+    assert!(matches!(loss.total.backward(), Err(Error::ModifiedInPlace { .. })));
 }

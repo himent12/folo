@@ -80,6 +80,34 @@ fn time_that_runs_out_inside_an_epoch_leaves_the_last_whole_epoch() {
 }
 
 #[test]
+fn a_resumed_run_ends_its_first_epoch_too() {
+    let dir = TestDir::new("time-limit-resumed");
+    trainer(cfg(Some(1e-9)), &dir).0.run().unwrap();
+    // The limit is stored, so it is over again at once.
+    let opts = || TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() };
+    let last = dir.join("weights/last.folo");
+    let mut t = Trainer::resume(&last, data(), opts(), ResumeOverrides::default()).unwrap();
+    let s = t.run().unwrap();
+    assert_eq!((s.status, s.time_limit, s.epochs_completed), (RunStatus::Stopped, true, 2));
+    resumes_like_an_uninterrupted_run(&dir);
+}
+
+#[test]
+fn without_a_run_folder_a_run_stops_where_it_can_be_saved() {
+    let mut t = Trainer::new(cfg(Some(1500.0)), data(), TrainOptions::default()).unwrap();
+    // The time is read after each epoch, and never inside epoch 2, which would leave nothing to resume.
+    let reads = AtomicU32::new(0);
+    t.time.clock = Some(Box::new(move || f64::from(reads.fetch_add(1, Ordering::Relaxed) + 1) * 1000.0));
+    let s = t.run().unwrap();
+    assert_eq!((s.status, s.time_limit, s.epochs_completed), (RunStatus::Stopped, true, 2));
+    assert!(s.last.is_none());
+    let dir = TestDir::new("time-limit-memory");
+    std::fs::create_dir_all(dir.join("weights")).unwrap();
+    t.save_checkpoint(dir.join("weights/last.folo")).unwrap();
+    resumes_like_an_uninterrupted_run(&dir);
+}
+
+#[test]
 fn an_epoch_that_does_not_fit_does_not_start() {
     let dir = TestDir::new("time-limit-fit");
     let (mut t, rx) = trainer(cfg(Some(10.0 + 1e-6)), &dir);
@@ -92,6 +120,18 @@ fn an_epoch_that_does_not_fit_does_not_start() {
     let logs: Vec<String> =
         rx.try_iter().filter_map(|e| if let RunEvent::Log(l) = e { Some(l.message) } else { None }).collect();
     assert!(logs.iter().any(|l| l.contains("the next epoch takes about")), "{logs:?}");
+}
+
+#[test]
+fn the_time_of_an_epoch_leaves_out_the_first_one() {
+    let t = Trainer::new(cfg(Some(1e9)), data(), TrainOptions::default()).unwrap();
+    let mut clock = Clock::default();
+    for (seconds, want) in [(80.0, 80.0), (4.0, 4.0), (6.0, 5.0)] {
+        clock.batches = clock.batches.map(|n| n + 4);
+        clock.wall = clock.wall.map(|s| s + seconds);
+        clock.ended_epoch(0.0, 0.0);
+        assert!((t.epoch_seconds(1, &clock) - want).abs() < 1e-9, "{seconds}");
+    }
 }
 
 #[test]
@@ -113,7 +153,7 @@ fn a_swarm_stops_together() {
         LocalSwarmTrainer::new(cfg(Some(1e-9)), vec![Device::Cpu, Device::Cpu], data(), opts).unwrap();
     let s = swarm.run().unwrap();
     assert_eq!((s.status, s.time_limit, s.epochs_completed), (RunStatus::Stopped, true, 1));
-    assert!(swarm.trainers().iter().all(|t| t.epochs_completed() == 1));
+    assert!(swarm.trainers().iter().all(|t| t.epochs_completed() == 1 && t.time.reached));
 }
 
 #[test]

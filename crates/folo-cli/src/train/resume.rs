@@ -214,7 +214,8 @@ const RESUME_MAY_CHANGE: &[&str] = &[
 pub(super) fn check_resume_flags(args: &TrainArgs, stored: &TrainConfig) -> Result<(), CliError> {
     let have = serde_json::to_value(stored).expect("configs serialize");
     let check_pair = |k: &str, stored_value: Value, given: Value| -> Result<(), CliError> {
-        let f32_setting = !matches!(k, "lrf" | "warmup_epochs" | "auto_batch_target" | "fraction");
+        let f32_setting =
+            !matches!(k, "lrf" | "warmup_epochs" | "auto_batch_target" | "fraction" | "auto_cls_weights");
         if same(&stored_value, &given, f32_setting) {
             return Ok(());
         }

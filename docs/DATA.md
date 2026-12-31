@@ -658,9 +658,11 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   image once. For each epoch it sorts the shuffled images by the shape they need, cuts the sorted list into batches and
   shuffles the batches, so the images of a batch have a similar shape and still change every epoch. The images that do not fill
   a batch are picked by the shuffle, too, and come last. A batch is the smallest canvas in multiples of 32, at least 64,
-  that holds each of its images at the size it has in the square. `epoch_shard` first takes its part of the epoch and then
-  groups it. The batches do not depend on workers or caching. The RAM cache keeps the decoded images, as with
-  `multi_scale`. Not for validation canvases, and `imgsz` must be a multiple of 32.
+  that holds each of its images at the size it has in the square. Augmentation mixes only images of the same shape (of
+  the neighbouring shapes, too, if fewer than 16 images have it), so the images it adds are not shrunk to fit.
+  `epoch_shard` first takes its part of the epoch and then groups it. The batches do not depend on workers or caching.
+  The RAM cache keeps the decoded images, as with `multi_scale`. Not for validation canvases, and `imgsz` must be a
+  multiple of 32.
   With the image sizes of COCO val2017, batches of 16 at 640 pixels have 26% fewer pixels than squares. This is computed
   from the sizes alone. The time saved also depends on the model and on decoding.
 - **Repeat-Factor Sampling (`src/loader/rfs.rs`, opt-in `LoaderConfig::repeat_factor_t` in `[0.0, 1.0]`, default `0.0`):**

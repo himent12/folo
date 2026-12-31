@@ -975,4 +975,10 @@ fn rect_and_class_weights_reach_the_config_and_stay_fixed_on_resume() {
     for flags in ["--cls-weights 1,0.1,3", "--auto-cls-weights"] {
         assert_eq!(resume(flags).unwrap_err().code, "invalid_config", "{flags}");
     }
+    let auto = TrainConfig { auto_cls_weights: 0.5, ..TrainConfig::default() };
+    let resume = |power: &str| {
+        let cmd = format!("folo train --resume r/weights/last.folo --auto-cls-weights={power}");
+        check_resume_flags(&parse_train_cmd(&cmd), &auto)
+    };
+    assert!(resume("0.5").is_ok() && resume("0.50000001").is_err());
 }

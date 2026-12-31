@@ -609,7 +609,9 @@ impl Saved {
         let (cls_b, dense_b) = (buf(&self.cls_raw)?, buf(&self.dense)?);
         k::bce_backward(&self.ctx, d, &cls_b, &dense_b, &stats_b, &gbuf, &dcls_b, weights.as_ref())
             .map_err(gpu)?;
-        Ok(vec![Some(dbox), Some(dcls), None, None, None, None])
+        let mut grads = vec![Some(dbox), Some(dcls), None, None, None, None];
+        grads.extend(self.class_weights.as_ref().map(|_| None));
+        Ok(grads)
     }
 }
 
@@ -724,14 +726,12 @@ pub fn detection_loss_weighted(
         slots: asg.slots.clone(),
         dense: asg.dense.clone(),
         stats,
-        class_weights,
+        class_weights: class_weights.clone(),
     });
-    let total = Tensor::custom_op(
-        "detection_loss_gpu",
-        &[box_raw, cls_raw, &asg.meta, &asg.picks, &asg.slots, &asg.dense],
-        total,
-        move |g| saved.backward(g),
-    )?;
+    // The backward pass reads all of these, so a change before it is an error.
+    let mut inputs = vec![box_raw, cls_raw, &asg.meta, &asg.picks, &asg.slots, &asg.dense];
+    inputs.extend(&class_weights);
+    let total = Tensor::custom_op("detection_loss_gpu", &inputs, total, move |g| saved.backward(g))?;
     Ok((DeviceLoss { total, stats: public }, asg))
 }
 

@@ -5,6 +5,7 @@ use folo_core::{Device, Tensor};
 use folo_data::Dataset;
 
 use super::TrainConfig;
+use crate::assign::is_pseudo_ignore;
 use crate::error::{Error, Result};
 
 /// The weights of `cfg` for `classes` as a tensor on `device`, with a line for the log. `None` when `cfg` weights all
@@ -26,7 +27,12 @@ pub(super) fn resolve(
     } else if cfg.auto_cls_weights > 0.0 {
         let mut counts = vec![0u64; classes.len()];
         for i in 0..train.len() {
-            for b in train.boxes(i) {
+            let scores = train.weights(i).unwrap_or_default();
+            for (k, b) in train.boxes(i).iter().enumerate() {
+                // The loss does not learn from these.
+                if scores.get(k).is_some_and(|&s| is_pseudo_ignore(s, cfg.loss.pseudo_ignore_below)) {
+                    continue;
+                }
                 *counts.get_mut(b.class as usize).ok_or_else(|| {
                     Error::Dataset(format!("a training box has class {}, of {}", b.class, classes.len()))
                 })? += 1;
@@ -55,6 +61,8 @@ fn inverse_frequency(counts: &[u64], power: f64) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    use folo_data::{BBox, Image, InMemoryDataset, Sample, Split};
+
     use super::*;
 
     #[test]
@@ -70,5 +78,24 @@ mod tests {
         near(inverse_frequency(&[100, 0, 50, 25], 0.5), [1.0 / mean, 1.0, r / mean, 2.0 / mean]);
         assert_eq!(inverse_frequency(&[7, 7], 1.0), [1.0, 1.0]);
         assert_eq!(inverse_frequency(&[0, 0], 1.0), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn boxes_that_the_loss_ignores_do_not_count() {
+        let names = ["a", "b"].map(String::from).to_vec();
+        let boxes = [0, 1, 1, 1].map(|c| BBox::new(c, 0.5, 0.5, 0.5, 0.5)).to_vec();
+        let image = Image::new(8, 8, [0; 3]);
+        let weights = Some(vec![0.9, 0.9, 0.1, 0.1]);
+        let samples = vec![Sample { image, boxes, weights }];
+        let ds = InMemoryDataset { samples, classes: names.clone(), split: Split::Train };
+        let ratio = |below: f32| {
+            let mut cfg = TrainConfig { auto_cls_weights: 1.0, ..TrainConfig::default() };
+            cfg.loss.pseudo_ignore_below = below;
+            let (w, _) = resolve(&cfg, &names, &ds, Device::Cpu).unwrap().unwrap();
+            let w = w.to_vec::<f32>().unwrap();
+            w[0] / w[1]
+        };
+        assert!((ratio(0.0) - 3.0).abs() < 1e-5);
+        assert_eq!(ratio(0.5), 1.0);
     }
 }

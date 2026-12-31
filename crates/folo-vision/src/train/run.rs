@@ -170,7 +170,7 @@ impl Trainer {
                 .map_err(|e| Error::io(&p, e))?;
         }
         self.emit_startup_logs();
-        self.time.start();
+        self.time.start(self.epoch);
         let (run_start, mut clock, epochs) = (Instant::now(), Clock::default(), self.cfg.epochs);
         let (mut stopped, mut early_stopped, mut epoch_logs) = (false, false, Vec::new());
         if self.epoch < epochs && early_stopped_at(u64::from(self.epoch), &self.best, self.cfg.patience) {
@@ -236,8 +236,9 @@ impl Trainer {
             // early-stop decision and counters before entering the next shuffled epoch.
             if follower {
                 self.epoch = e + 1;
-                early_stopped = self.finish_swarm_epoch(false)?;
-                stopped = self.stopping();
+                let ended = self.finish_swarm_epoch(false)?;
+                early_stopped = ended && !self.time.reached;
+                stopped = self.stopping() || self.time.reached;
                 if stopped {
                     break;
                 }
@@ -278,7 +279,7 @@ impl Trainer {
             epoch_logs.push(ep.clone());
             self.stage_epoch_for_trackers();
             self.write_epoch_files(files, RunEvent::Epoch(ep))?;
-            let no_time = !stop && self.no_time_for_next_epoch(&clock);
+            let no_time = !stop && !self.stopping() && self.no_time_for_next_epoch(&clock);
             if self.swarm.is_some() {
                 self.finish_swarm_epoch(stop || no_time)?;
             }

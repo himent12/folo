@@ -146,16 +146,9 @@ impl Shared {
             want_p4: self.cfg.vfm_p4,
             want_p3: self.cfg.vfm_p3,
         });
+        let fetch = |i: usize| self.fetch(self.rect.as_ref().map_or(i, |rect| rect.partner(index, i)));
         let run = || {
-            transform.apply_into_planar(
-                size,
-                index,
-                self.ds.len(),
-                &|i| self.fetch(i),
-                &mut rng,
-                dst,
-                vfm_ctx.as_ref(),
-            )
+            transform.apply_into_planar(size, index, self.ds.len(), &fetch, &mut rng, dst, vfm_ctx.as_ref())
         };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|p| {
             let msg = p

@@ -607,7 +607,7 @@ impl Trainer {
     /// About how long epoch `e` takes, with its validation and files.
     pub(super) fn epoch_seconds(&self, e: u32, clock: &Clock) -> f64 {
         let after = clock.val.unwrap_or(0.0) + clock.other.unwrap_or(0.0);
-        self.nb as f64 * clock.per_batch(self.mosaic_phase(e)) + after
+        self.nb as f64 * clock.without_first_epoch().per_batch(self.mosaic_phase(e)) + after
     }
     fn mosaic_phase(&self, e: u32) -> usize {
         let a = &self.cfg.augment;
@@ -615,19 +615,34 @@ impl Trainer {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Clock {
     pub(super) batches: [usize; 2],
     pub(super) wall: [f64; 2],
     pub(super) step: [f64; 2],
     pub(super) val: Option<f64>,
     pub(super) other: Option<f64>,
+    /// `batches`, `wall` and `step` after the first epoch.
+    pub(super) first: Option<([usize; 2], [f64; 2], [f64; 2])>,
 }
 
 impl Clock {
     pub(super) fn ended_epoch(&mut self, val: f64, other: f64) {
         let lean = |old: Option<f64>, new: f64| Some(old.map_or(new, |o| (o + new) / 2.0));
         (self.val, self.other) = (lean(self.val, val), lean(self.other, other));
+        self.first.get_or_insert((self.batches, self.wall, self.step));
+    }
+    /// The first epoch also compiles shaders. This leaves it out once there is another.
+    fn without_first_epoch(&self) -> Clock {
+        let mut later = *self;
+        if let Some((batches, wall, step)) = self.first.filter(|f| f.0 != self.batches) {
+            for phase in 0..2 {
+                later.batches[phase] -= batches[phase];
+                later.wall[phase] -= wall[phase];
+                later.step[phase] -= step[phase];
+            }
+        }
+        later
     }
     fn per_batch(&self, phase: usize) -> f64 {
         let other = 1 - phase;

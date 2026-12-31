@@ -293,6 +293,13 @@ fn flags_and_files_that_do_not_fit_are_refused() {
     for (flags, needle) in [
         ("--mosaic 0.5", "--mosaic is for detectors"),
         ("--resume @segment.folo", "--resume is for detectors"),
+        ("--max-hours 1", "--max-hours is for detectors"),
+        ("--classes circle", "--classes is for detectors"),
+        ("--single-cls", "--single-cls is for detectors"),
+        ("--fraction 0.5", "--fraction is for detectors"),
+        ("--rect", "--rect is for detectors"),
+        ("--cls-weights 1,2,1", "--cls-weights is for detectors"),
+        ("--auto-cls-weights", "--auto-cls-weights is for detectors"),
         ("--weights @segment.folo --model folo-s", "cannot be used with '--model"),
         ("--batch auto", "--batch auto"),
         ("--optimizer musgd", "musgd"),

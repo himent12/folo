@@ -870,7 +870,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
   the box terms do not change. All detection losses of a step take the weights: the one-to-many and one-to-one
   branches, the auxiliary head and the refiner's intermediate layers. Distillation and denoising (CDN) do not.
   `cls_weights` is used as given, one value per trained class. `auto_cls_weights = p` counts the training boxes `n[c]`
-  and uses `n[c]^−p`, scaled to a mean of 1 over the classes that have boxes. Classes without a box get 1. `p = 1` is the
+  (without pseudo-boxes below `loss.pseudo_ignore_below`) and uses `n[c]^−p`, scaled to a mean of 1 over the classes that have boxes. Classes without a box get 1. `p = 1` is the
   inverse frequency; on a long-tailed dataset it makes the frequent classes count very little, and a smaller `p` is
   milder. The first log lines name the lowest and the highest weight. On a GPU the kernels `det_bce_fwd_cw` and
   `det_bce_bwd_cw` have the weights as one more buffer; without weights the kernels are the ones from before.
@@ -1455,15 +1455,16 @@ The model has the classes of the view. `folo val` compares it with a dataset tha
 **Rectangular batches.** With `rect_train`, images of a similar shape share a batch. The batch has the long side
 `imgsz` (or the size `multi_scale` picks) and is only as large as its images need, in multiples of 32. Images keep the
 size they have in a square, so only padding is saved: a 16:9 image at 640 needs 640 × 384 pixels, 60% of the square.
-Square images gain nothing. Augmentation runs on the batch's shape. Mosaic fills that shape, too, with four images,
-so it also trains on wide or tall inputs. Validation stays square. [DATA.md](DATA.md#dataloader-and-determinism)
-describes how the batches are made.
+Square images gain nothing. Augmentation runs on the batch's shape. Mosaic, mixup, cutmix and copy-paste take their
+other images from those of the same shape, or of the neighbouring shapes if fewer than 16 images have it. So these
+images keep their size, too. Validation stays square. [DATA.md](DATA.md#dataloader-and-determinism) describes how the
+batches are made.
 
 On a GPU, the first run with `rect_train` starts slowly: FOLO compiles programs for each batch size it meets, and keeps
 them on disk for later runs. A run also needs more memory than with squares, because buffers of the last sizes stay
 allocated, up to half of the most that was in use at once.
-Measured on an RTX 4080 SUPER with 1920 COCO images, batch 16 and 640 pixels: a `folo-n` epoch takes 4.9 s in place of
-6.0 s (median of 12 each, runs alternated). The peak memory of the process is 8.5 GiB in place of 6.5 GiB, and about
+Measured on an RTX 4080 SUPER with 1920 COCO images, batch 16 and 640 pixels: a `folo-n` epoch takes 4.3 s in place of
+5.6 s (median of 12 each, runs alternated). The peak memory of the process is 8.7 GiB in place of 6.3 GiB, and about
 13 GiB in place of 9.7 GiB for `folo-s`. The first epoch of the very first run took 86 s in place of 21 s, on a busy machine.
 
 ### 8.7 Validation schedule and checkpoints
@@ -1496,12 +1497,14 @@ Measured on an RTX 4080 SUPER with 1920 COCO images, batch 16 and 640 pixels: a 
   Add `--top-k K` to `--greedy-data DIR` to average the K highest-scoring snapshots with equal weights.
   This ranks the supplied snapshots on the same split, independently of the training optimizer groups.
 - Time limit (`max_time_secs`, `folo train --max-hours`): the time from the start of training, checked before each
-  epoch and after each optimizer step. When it is over inside an epoch, or the next epoch would not fit (judged
-  by the time of the epochs before it), the run ends with the state after the last whole epoch: `last.folo` and `best.folo`
-  are those of that epoch. Its status is `stopped` with the reason `time_limit`. The first epoch always ends, so there is
-  always a checkpoint. A resume gets the whole time again. The learning rate follows `epochs`, not the time, so a run
-  that stops early never reached its low final rate: choose `epochs` so that they fit. A local swarm checks before each
-  epoch only, on the clock of its first worker.
+  epoch and after each batch. When it is over inside an epoch, or the next epoch would not fit, the run ends with the
+  state after the last whole epoch: `last.folo` and `best.folo` are those of that epoch. Whether an epoch fits is judged
+  by the epochs before it, without the first one if there are others, because that one also compiles GPU programs. The
+  status of the run is `stopped` with the reason `time_limit`. The first epoch after a start or a resume always ends, so
+  there is always a checkpoint and each resume gets further. A resume gets the whole time again. Without a run folder
+  (Rust API), the time is checked between epochs only, where `save_checkpoint` works. The learning rate follows `epochs`,
+  not the time, so a run that stops early never reached its low final rate: choose `epochs` so that they fit. A local
+  swarm checks before each epoch only, on the clock of its first worker.
 - v1 reports training losses only (API `Epoch.train_loss`). Validation loss is not computed.
 
 ### 8.8 Mixed precision (`amp`)

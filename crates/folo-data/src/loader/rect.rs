@@ -1,6 +1,8 @@
 //! Rectangular training batches ([`LoaderConfig::rect`]): images of a similar shape share a batch, and the batch is
 //! only as large as they need, in place of a square that is mostly padding for wide or tall images.
 
+use std::ops::Range;
+
 use super::{Dataset, LoaderConfig, Result};
 use crate::error::bail_cfg;
 use crate::rng::Rng;
@@ -11,9 +13,23 @@ const MIN_SIDE: u32 = 64;
 /// RNG stream of the order of the batches.
 const ORDER_STREAM: u64 = 0x7265_6374_0000_0001;
 
-/// The size of every image of a dataset.
+/// Augmentation mixes at least this many different images into an image, if the dataset has them.
+const MIN_PARTNERS: usize = 16;
+
+/// The images of a dataset by their shape.
 pub(super) struct Rect {
     sizes: Box<[[u32; 2]]>,
+    long: u32,
+    /// All images from wide to tall.
+    by_shape: Box<[u32]>,
+    /// Each canvas, and which part of `by_shape` is mixed into the images that need it.
+    partners: Vec<([u32; 2], Range<usize>)>,
+}
+
+/// Where a canvas is in the order from wide to tall.
+fn wide_first(a: [u32; 2], b: [u32; 2]) -> std::cmp::Ordering {
+    let [a, b] = [a, b].map(|wh| wh.map(u64::from));
+    (b[0] * a[1]).cmp(&(a[0] * b[1]))
 }
 
 /// The smallest `[width, height]` in multiples of 32, at least 64, that holds an image of `[w, h]` pixels resized to a
@@ -36,8 +52,36 @@ impl Rect {
         if output_size[0] != output_size[1] || !cfg.imgsz.is_multiple_of(STRIDE) {
             bail_cfg!("rect needs a square imgsz that is a multiple of 32, got {output_size:?}");
         }
-        let sizes = (0..ds.len()).map(|i| ds.image_size(i).map_or([0; 2], |(w, h)| [w, h])).collect();
-        Ok(Rect { sizes })
+        let sizes: Box<[_]> =
+            (0..ds.len()).map(|i| ds.image_size(i).map_or([0; 2], |(w, h)| [w, h])).collect();
+        let (n, long) = (sizes.len(), cfg.imgsz);
+        let shape = |i: u32| canvas(sizes[i as usize], long);
+        let mut by_shape: Box<[u32]> = (0..n as u32).collect();
+        by_shape.sort_by(|&a, &b| wide_first(shape(a), shape(b)));
+        let mut partners = Vec::new();
+        let mut start = 0usize;
+        for same in by_shape.chunk_by(|&a, &b| shape(a) == shape(b)) {
+            let len = same.len().max(MIN_PARTNERS.min(n));
+            let first = start.saturating_sub((len - same.len()) / 2).min(n - len);
+            partners.push((shape(same[0]), first..first + len));
+            start += same.len();
+        }
+        Ok(Rect { sizes, long, by_shape, partners })
+    }
+
+    /// The image that augmentation mixes into image `index` when it draws `drawn` from the whole dataset: one that needs
+    /// the same canvas, or a neighbouring one if few images do. So it keeps its size in the batch, as `index` does. The
+    /// images of a canvas are drawn about equally often.
+    pub(super) fn partner(&self, index: usize, drawn: usize) -> usize {
+        let shape = canvas(self.sizes[index], self.long);
+        match self.partners.iter().find(|(s, _)| *s == shape) {
+            Some((_, part)) if drawn != index => {
+                // Without `index`, some images would get more of the values of `drawn` than others in every batch.
+                let at = drawn * part.len() / self.sizes.len() + index;
+                self.by_shape[part.start + at % part.len()] as usize
+            }
+            _ => index,
+        }
     }
 
     /// The size of a batch of `images` for a long side of `long`.
@@ -53,10 +97,8 @@ impl Rect {
         let full = order.len() / cfg.batch_size;
         let order = &mut order[..full * cfg.batch_size];
         // Equal shapes stay in shuffled order (the sort is stable), so they meet others in each epoch.
-        order.sort_by(|&a, &b| {
-            let [a, b] = [a, b].map(|i| canvas(self.sizes[i], cfg.imgsz).map(u64::from));
-            (b[0] * a[1]).cmp(&(a[0] * b[1]))
-        });
+        order
+            .sort_by(|&a, &b| wide_first(canvas(self.sizes[a], self.long), canvas(self.sizes[b], self.long)));
         if cfg.shuffle {
             let mut batches: Vec<usize> = (0..full).collect();
             Rng::derive(&[cfg.seed, u64::from(epoch), ORDER_STREAM]).shuffle(&mut batches);
@@ -179,6 +221,47 @@ mod tests {
         };
         assert_ne!(sets(&orders[0]), sets(&orders[1]));
         assert_ne!(sorted(orders[0][40..].to_vec()), sorted(orders[1][40..].to_vec()));
+    }
+
+    #[test]
+    fn augmentation_mixes_images_of_the_same_shape_and_draws_all_as_often() {
+        // The class of a box is the canvas of its image. Two of the five shapes need the same one.
+        let canvas_of = |i: usize| [0, 1, 2, 3, 1][i % 5];
+        let mut ds = InMemoryDataset::clone(&dataset(100));
+        ds.classes = SHAPES.iter().map(|s| format!("{s:?}")).collect();
+        for (i, s) in ds.samples.iter_mut().enumerate() {
+            s.boxes[0].class = canvas_of(i) as u32;
+        }
+        let rect = Rect::new(&ds, &cfg(0), [128; 2]).unwrap();
+        let mut drawn = [0; 100];
+        for index in 0..100 {
+            assert_eq!(rect.partner(index, index), index);
+            for d in (0..100).filter(|&d| d != index) {
+                let p = rect.partner(index, d);
+                assert_eq!(canvas_of(p), canvas_of(index));
+                drawn[p] += 1;
+            }
+        }
+        assert!(drawn.iter().all(|n| (98..=100).contains(n)), "{drawn:?}");
+
+        let augment = AugmentConfig { mosaic: 1.0, mixup: 0.5, copy_paste: 0.5, ..AugmentConfig::default() };
+        let loader =
+            DataLoader::new(Arc::new(ds), LoaderConfig { augment: Some(augment), ..cfg(0) }).unwrap();
+        let got = batches(&loader, 0);
+        assert!(got.iter().map(|b| b.targets.len()).sum::<usize>() > 150);
+        for b in &got {
+            assert!(b.targets.iter().all(|t| t[1] as usize == canvas_of(b.meta[t[0] as usize].index)));
+        }
+
+        // With few images of a shape, the neighbouring shapes help out.
+        let rect = Rect::new(&*dataset(15), &cfg(0), [128; 2]).unwrap();
+        assert!(rect.partners.iter().all(|(_, part)| *part == (0..15)));
+        let rect = Rect::new(&*dataset(35), &cfg(0), [128; 2]).unwrap();
+        for index in 0..35 {
+            let mixed: std::collections::BTreeSet<_> = (0..35).map(|d| rect.partner(index, d)).collect();
+            assert!((MIN_PARTNERS - 1..=MIN_PARTNERS + 1).contains(&mixed.len()), "{mixed:?}");
+            assert!((0..35).filter(|&i| canvas_of(i) == canvas_of(index)).all(|i| mixed.contains(&i)));
+        }
     }
 
     #[test]
