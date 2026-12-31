@@ -19,29 +19,33 @@ fn random_upright(rng: &mut Rng, sw: u32, sh: u32) -> Affine {
         .then(&Affine::translate(tx, ty))
 }
 
-/// The warp from its definition: each pixel's four taps looked up on their own, in `i128`.
-fn reference(plane: &Plane, m: &Affine, w: u32, h: u32) -> Image {
-    let [a, b, c, d, e, f] = m.inverse().unwrap().0;
-    let fixed = |v: f64| (v * 65536.0).round() as i64;
+/// The colour at a 16.16 position from its definition: four taps looked up on their own.
+fn blend(plane: &Plane, u: i64, v: i64) -> [u8; 3] {
     let px = |x: i64, y: i64| {
         let covers = |t: &&Tile| x >= t.dst[0] && x < t.dst[2] && y >= t.dst[1] && y < t.dst[3];
         plane.tiles.iter().filter(covers).last().map_or(plane.fill, |t| {
             t.img.pixel((x - t.dst[0] + t.src[0]) as u32, (y - t.dst[1] + t.src[1]) as u32)
         })
     };
+    let (ix, iy, wx, wy) = (u >> 16, v >> 16, (u >> 5 & 2047) as u64, (v >> 5 & 2047) as u64);
+    let taps = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| px(ix + i, iy + j));
+    let weights = [(2048 - wx) * (2048 - wy), wx * (2048 - wy), (2048 - wx) * wy, wx * wy];
+    std::array::from_fn(|ch| {
+        let sum: u64 = taps.iter().zip(weights).map(|(t, w)| t[ch] as u64 * w).sum();
+        ((sum + (1 << 21)) >> 22) as u8
+    })
+}
+
+/// The warp from its definition: each pixel on its own, its position in `i128`.
+fn reference(plane: &Plane, m: &Affine, w: u32, h: u32) -> Image {
+    let [a, b, c, d, e, f] = m.inverse().unwrap().0;
+    let fixed = |v: f64| (v * 65536.0).round() as i64;
     crate::test_util::xy_img(w, h, |x, y| {
         let at = |s: f64, t: f64, o: f64, step: f64| {
             let first = fixed(s * 0.5 + t * (y as f64 + 0.5) + o - 0.5) as i128;
             (first + x as i128 * fixed(step) as i128) as i64
         };
-        let (u, v) = (at(a, b, c, a), at(d, e, f, d));
-        let (ix, iy, wx, wy) = (u >> 16, v >> 16, (u >> 5 & 2047) as u64, (v >> 5 & 2047) as u64);
-        let taps = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| px(ix + i, iy + j));
-        let weights = [(2048 - wx) * (2048 - wy), wx * (2048 - wy), (2048 - wx) * wy, wx * wy];
-        std::array::from_fn(|ch| {
-            let sum: u64 = taps.iter().zip(weights).map(|(t, w)| t[ch] as u64 * w).sum();
-            ((sum + (1 << 21)) >> 22) as u8
-        })
+        blend(plane, at(a, b, c, a), at(d, e, f, d))
     })
 }
 
@@ -67,10 +71,34 @@ fn random_plane<'a>(rng: &mut Rng, images: &'a [Image]) -> Plane<'a> {
     Plane { width: pw as u32, height: ph as u32, fill: [114, rng.below(256) as u8, 3], tiles }
 }
 
+/// [`reference`] with perspective: each position takes its own division.
+fn projective_reference(plane: &Plane, m: &Projective, w: u32, h: u32) -> Image {
+    let inv = m.inverse().unwrap();
+    crate::test_util::xy_img(w, h, |x, y| {
+        let [u, v, d] = inv.homogeneous(0.5, y as f64 + 0.5);
+        let (x, step) = (x as f64, [inv.0[0], inv.0[3], inv.0[6]]);
+        let (u, v, d) = (x * step[0] + u, x * step[1] + v, x * step[2] + d);
+        if d <= 0.0 {
+            return plane.fill;
+        }
+        let fixed = |p: f64| ((p * (1.0 / d) - 0.5) * 65536.0).round_ties_even() as i64;
+        blend(plane, fixed(u), fixed(v))
+    })
+}
+
+/// The general path for any affine transform, given its inverse.
+fn general(plane: &Plane, inv: &Affine, w: usize, out: &mut [u8]) {
+    warp_general(&LineWarp::new(plane, inv, w), plane.fill, w, out);
+}
+
 /// Every output of a warp against [`reference`]: interleaved, planar bytes and floats, flipped, with and without HSV.
 fn check_warp(plane: &Plane, m: &Affine, w: u32, h: u32, hsv: Option<&HsvTables>, ctx: &str) {
-    let want = reference(plane, m, w, h);
-    assert_eq!(warp_plane(plane, m, w, h), want, "{ctx}: {m:?} into {w}x{h}");
+    check_outputs(plane, &m.into(), &reference(plane, m, w, h), hsv, ctx);
+}
+
+fn check_outputs(plane: &Plane, m: &Projective, want: &Image, hsv: Option<&HsvTables>, ctx: &str) {
+    let (w, h) = (want.width, want.height);
+    assert!(warp_plane(plane, m, w, h) == *want, "{ctx}: {m:?} into {w}x{h}");
     let area = (w * h) as usize;
     for flips in 0..4 {
         let (ud, lr) = (flips & 1 != 0, flips & 2 != 0);
@@ -117,6 +145,104 @@ fn warps_of_random_planes_match_the_definition() {
         let hsv = HsvTables::new(rng.uniform(-0.1, 0.1), rng.uniform(0.0, 2.2), rng.uniform(0.3, 2.2));
         check_warp(&plane, &m, w, h, hsv.as_ref().filter(|_| case % 3 != 0), &format!("case {case}"));
     }
+}
+
+/// The same with perspective: mild and steep tilts, the horizon inside the picture, any angle.
+#[test]
+fn warps_with_perspective_match_the_definition() {
+    let mut rng = Rng::new(77);
+    let images: Vec<Image> = [(1, 1), (2, 9), (5, 3), (7, 70), (64, 48), (90, 90), (150, 31)]
+        .into_iter()
+        .map(|(w, h)| crate::test_util::noisy_image(w as u64, w, h))
+        .collect();
+    let (mut hidden, mut blended) = (0, 0);
+    for case in 0..600 {
+        let plane = random_plane(&mut rng, &images);
+        let (w, h) = (1 + rng.below(75) as u32, 1 + rng.below(12) as u32);
+        let side = plane.width.max(plane.height).max(1) as f32;
+        let p = [0.1, 1.0, 5.0][case % 3] / side;
+        let tilt = match case % 5 {
+            0 => Projective::tilt(rng.uniform(-p, p) as f64, 0.0),
+            1 => Projective::tilt(0.0, rng.uniform(-p, p) as f64),
+            _ => Projective::tilt(rng.uniform(-p, p) as f64, rng.uniform(-p, p) as f64),
+        };
+        let scale = 2f64.powf(rng.uniform(-3.0, 2.0) as f64);
+        let turn = if case % 4 == 0 { 0.0 } else { rng.uniform(-180.0, 180.0) as f64 };
+        let (cx, cy) = (rng.below(plane.width as usize + 1), rng.below(plane.height as usize + 1));
+        let place = Affine::rotate(turn)
+            .then(&Affine::scale(scale, scale))
+            .then(&Affine::translate(rng.below(w as usize + 1) as f64, rng.uniform(0.0, h as f32) as f64));
+        let m =
+            Projective::from(Affine::translate(-(cx as f64), -(cy as f64))).then(&tilt).then(&place.into());
+        let want = projective_reference(&plane, &m, w, h);
+        let hsv = HsvTables::new(rng.uniform(-0.1, 0.1), rng.uniform(0.0, 2.2), rng.uniform(0.3, 2.2));
+        check_outputs(&plane, &m, &want, hsv.as_ref().filter(|_| case % 3 != 0), &format!("case {case}"));
+        let inv = m.inverse().unwrap();
+        hidden +=
+            (0..w * h).filter(|i| inv.apply((i % w) as f64 + 0.5, (i / w) as f64 + 0.5).is_none()).count();
+        blended += want.data.as_chunks::<3>().0.iter().filter(|&&px| px != plane.fill).count();
+    }
+    assert!(hidden > 1000 && blended > 10_000, "{hidden} pixels behind the viewer, {blended} of the images");
+}
+
+/// Images and planes at the limits of the vector kernel's 16-bit coordinates and strides.
+#[test]
+fn wide_images_match_the_definition() {
+    for (w, h) in [(10_922, 4), (10_923, 4), (32_767, 4), (32_769, 4), (40_000, 5), (4, 33_000)] {
+        let img = crate::test_util::noisy_image(3, w, h);
+        for (x, dst_x) in [(0i64, 0i64), (w as i64 - 40, 0), (w as i64 - 40, w as i64 - 40)] {
+            let (x, dst_x) = (x.max(0), dst_x.max(0));
+            let y = (h as i64 - 40).max(0);
+            let dst = [dst_x, y, dst_x + w as i64 - x, h as i64];
+            let tiles = PlaneTiles::single(Tile { img: &img, dst, src: [x, y] });
+            let plane = Plane { width: w, height: h, fill: [114; 3], tiles };
+            for near in [0.0, (dst[2] - 45) as f64] {
+                let turn = Affine::translate(-near, -y as f64).then(&Affine::rotate(3.0));
+                check_warp(&plane, &turn, 40, 6, None, &format!("{w}x{h}"));
+                let m = Projective::from(turn).then(&Projective::tilt(1e-3, -2e-3));
+                check_outputs(
+                    &plane,
+                    &m,
+                    &projective_reference(&plane, &m, 40, 6),
+                    None,
+                    &format!("{w}x{h}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn projective_transforms_compose_and_invert() {
+    let a = Affine::translate(-30.0, 12.0).then(&Affine::rotate(20.0)).then(&Affine::shear(3.0, -8.0));
+    assert_eq!(Projective::from(a).as_affine(), Some(a));
+    assert_eq!(Projective::from(a).inverse(), a.inverse().map(Into::into));
+    assert!(Projective::from(Affine::IDENTITY).is_identity() && !Projective::tilt(1e-3, 0.0).is_identity());
+    let m = Projective::from(a).then(&Projective::tilt(1e-3, -2e-3)).then(&Affine::scale(2.0, 0.5).into());
+    assert_eq!(m.as_affine(), None);
+    let inv = m.inverse().unwrap();
+    let mut behind = 0;
+    for (x, y) in [(0.0, 0.0), (100.0, 50.0), (-300.0, 200.0), (2500.0, 40.0), (0.0, 900.0), (-1500.0, 0.0)] {
+        let (p, q) = a.apply(x, y);
+        let w = 1e-3 * p - 2e-3 * q + 1.0;
+        match m.apply(x, y) {
+            Some((u, v)) => {
+                assert!(w > 0.0 && (u - 2.0 * p / w).abs() < 1e-9 && (v - 0.5 * q / w).abs() < 1e-9);
+                let (x2, y2) = inv.apply(u, v).unwrap();
+                assert!(
+                    (x2 - x).abs() < 1e-7 && (y2 - y).abs() < 1e-7,
+                    "({x}, {y}) came back as ({x2}, {y2})"
+                );
+            }
+            None => {
+                assert!(w <= 0.0);
+                behind += 1;
+            }
+        }
+    }
+    assert!((1..5).contains(&behind));
+    assert_eq!(Projective([1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 1.0, 0.0, 1.0]).inverse(), None);
+    assert_eq!(Projective([f64::NAN; 9]).inverse(), None);
 }
 
 /// A step of -2^63, the least there is, stays the same when a mirrored row negates it.
@@ -170,12 +296,12 @@ fn overlapping_tiles_shear_and_extreme_transforms_match_the_definition() {
         for k in 0..6 {
             let mut m = Affine::rotate(10.0);
             m.0[k] = bad;
-            assert_eq!(warp_plane(&plane, &m, 19, 5).data.len(), 19 * 5 * 3);
+            assert_eq!(warp_plane(&plane, &m.into(), 19, 5).data.len(), 19 * 5 * 3);
             let mut m = Affine::IDENTITY;
             m.0[k] = bad;
             let mut out = vec![0f32; 3 * 19 * 5];
             let mut dst = PlanarDst::from_f32_div255(&mut out, 19 * 5);
-            warp_plane_fused(&plane, &m, 19, 5, None, true, true, &mut dst);
+            warp_plane_fused(&plane, &m.into(), 19, 5, None, true, true, &mut dst);
         }
     }
 }
@@ -216,10 +342,10 @@ fn row_path_matches_the_general_path() {
         assert_eq!((inv.0[3] * (1 << FRAC) as f64).round(), 0.0);
         let (w, h) = (1 + rng.below(70), 1 + rng.below(50));
         let border = [rng.below(256) as u8, 114, 7];
-        let (mut rows, mut general) = (vec![0u8; w * h * 3], vec![0u8; w * h * 3]);
+        let (mut rows, mut lines) = (vec![0u8; w * h * 3], vec![0u8; w * h * 3]);
         warp_rows(&Plane::image(img, border), &inv, w, &mut rows);
-        warp_general(&Plane::image(img, border), &inv, w, &mut general);
-        assert_eq!(rows, general, "case {case}: {m:?} into {w}x{h}");
+        general(&Plane::image(img, border), &inv, w, &mut lines);
+        assert_eq!(rows, lines, "case {case}: {m:?} into {w}x{h}");
     }
 }
 
@@ -248,11 +374,11 @@ fn plane_warps_as_its_rendered_image() {
         } else {
             random_upright(&mut rng, plane.width, plane.height)
         };
-        let warped = warp_plane(&plane, &m, w, h);
+        let warped = warp_plane(&plane, &m.into(), w, h);
         assert_eq!(warped, warp_affine(&rendered, &m, w, h, [114; 3]), "case {case}");
-        let mut general = vec![0u8; (w * h * 3) as usize];
-        warp_general(&plane, &m.inverse().unwrap(), w as usize, &mut general);
-        assert_eq!(warped.data, general, "case {case}");
+        let mut lines = vec![0u8; (w * h * 3) as usize];
+        general(&plane, &m.inverse().unwrap(), w as usize, &mut lines);
+        assert_eq!(warped.data, lines, "case {case}");
     }
 }
 
@@ -313,7 +439,10 @@ fn plane_row_gap_fill_and_cropped_tiles_match_reference() {
             Affine::rotate(20.0).then(&Affine::scale(2.0, 2.0)),
         ] {
             for (w, h) in [(1, 1), (5, 4)] {
-                assert_eq!(warp_plane(&plane, &m, w, h), warp_affine(&plane.render(), &m, w, h, [114; 3]));
+                assert_eq!(
+                    warp_plane(&plane, &m.into(), w, h),
+                    warp_affine(&plane.render(), &m, w, h, [114; 3])
+                );
             }
         }
     }
@@ -334,15 +463,15 @@ fn empty_overflow_huge_step_and_parallel_edge_cases() {
         let r = plane.render();
         assert_eq!((r.width, r.height, r.data.len()), (pw, ph, 0));
         for m in [Affine::translate(1.0, 2.0), Affine::rotate(10.0)] {
-            assert_eq!(warp_plane(&plane, &m, 3, 2), Image::new(3, 2, [9, 8, 7]));
+            assert_eq!(warp_plane(&plane, &m.into(), 3, 2), Image::new(3, 2, [9, 8, 7]));
         }
     }
 
     // Huge step where `du * (width - 1)` overflows `i64` while every running position fits.
     let m_huge = Affine::scale(2f64.powi(-39), 1.0).then(&Affine::translate(128.5, 0.0));
-    let mut general = vec![0u8; 257 * 3];
-    warp_general(&Plane::image(&src, [114; 3]), &m_huge.inverse().unwrap(), 257, &mut general);
-    assert_eq!(warp_affine(&src, &m_huge, 257, 1, [114; 3]).data, general);
+    let mut lines = vec![0u8; 257 * 3];
+    general(&Plane::image(&src, [114; 3]), &m_huge.inverse().unwrap(), 257, &mut lines);
+    assert_eq!(warp_affine(&src, &m_huge, 257, 1, [114; 3]).data, lines);
 
     // Positions leaving `i64` or step > 32 src px/dst px take the general path; LSJ scales down to 0.05 fit.
     let m_wrap = Affine::scale(2f64.powi(-39), 1.0).then(&Affine::translate(-0.5, 0.0));
@@ -355,7 +484,7 @@ fn empty_overflow_huge_step_and_parallel_edge_cases() {
     {
         let zero = Image::new(1, 1, [0; 3]);
         let mut g = vec![0u8; 512 * 3];
-        warp_general(&Plane::image(&zero, [114; 3]), &inv_wrap, 512, &mut g);
+        general(&Plane::image(&zero, [114; 3]), &inv_wrap, 512, &mut g);
         assert_eq!(&g[511 * 3..], &[57; 3]);
         assert_eq!(warp_affine(&zero, &m_wrap, 512, 1, [114; 3]).data, g);
     }
@@ -393,7 +522,7 @@ fn warp_rows_fused_reverse_row_cache_and_paired_general_match_reference() {
         .then(&Affine::translate(31.0, 29.0));
     for m in [m_upright, m_rot] {
         for &(ow, oh) in &[(1u32, 1u32), (5, 7), (17, 19), (63, 49)] {
-            let mut ref_img = warp_plane(&plane, &m, ow, oh);
+            let mut ref_img = warp_plane(&plane, &m.into(), ow, oh);
             let (stride, h) = (ref_img.stride(), oh as usize);
             for y in 0..h / 2 {
                 let (top, bot) = ref_img.data.split_at_mut((h - 1 - y) * stride);
@@ -401,7 +530,16 @@ fn warp_rows_fused_reverse_row_cache_and_paired_general_match_reference() {
             }
             let (area, want) = (ow as usize * oh as usize, planar_from_rgb(&ref_img.data).0);
             let mut got = vec![0xEEu8; 3 * area];
-            warp_plane_fused(&plane, &m, ow, oh, None, true, false, &mut PlanarDst::from_u8(&mut got, area));
+            warp_plane_fused(
+                &plane,
+                &m.into(),
+                ow,
+                oh,
+                None,
+                true,
+                false,
+                &mut PlanarDst::from_u8(&mut got, area),
+            );
             assert_eq!(got, want, "{ow}x{oh} {m:?}");
         }
     }

@@ -22,7 +22,7 @@ mod warp;
 
 pub(crate) use warp::{
     PasteOp, VfmContext, VfmSamples, VfmTile, apply_copy_paste_vfm, blend_mixup_vfm, check_vfm_output_size,
-    collate_vfm, flip_vfm_in_place, warp_vfm_from_tiles,
+    collate_vfm, flip_vfm_in_place, paste_vfm_rect, warp_vfm_from_tiles,
 };
 pub use warp::{VFM_P3_STRIDE, VFM_P4_STRIDE, VFM_P5_STRIDE, VfmSample};
 

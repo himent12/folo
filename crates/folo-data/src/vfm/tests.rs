@@ -205,7 +205,7 @@ fn vfm_pyramid_reuses_donor_reads_across_levels() {
     let run = |want_p4, want_p3| {
         let ctx = VfmContext { store: &store, lookup: &lookup, want_p4, want_p3 };
         store.reset_reads();
-        let mut s = warp_vfm_from_tiles(&ctx, &tiles, &m, [128, 128], false, false).unwrap();
+        let mut s = warp_vfm_from_tiles(&ctx, &tiles, &m.into(), [128, 128], false, false).unwrap();
         let r_warp = store.total_reads();
         apply_copy_paste_vfm(&ctx, &mut s, 4, [128, 128], &pastes).unwrap();
         (s, r_warp, store.total_reads() - r_warp)

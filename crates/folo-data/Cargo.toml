@@ -43,6 +43,10 @@ name = "letterbox"
 harness = false
 
 [[bench]]
+name = "jpeg_warp"
+harness = false
+
+[[bench]]
 name = "loader_throughput"
 harness = false
 

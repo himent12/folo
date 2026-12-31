@@ -1,7 +1,7 @@
 //! Bilinear VFM warping at P5 and opt-in P4 and P3, sharing each donor record read.
 
 use crate::error::Result;
-use crate::warp::Affine;
+use crate::warp::Projective;
 use std::cell::RefCell;
 
 use super::{VfmLoc, VfmStore};
@@ -156,7 +156,7 @@ fn empty_sample(channels: usize, gh: usize, gw: usize) -> VfmSample {
 /// donor tile and normalized `(u, v) ∈ [0, 1]^2`. Applied independently at each enabled stride.
 fn map_tiles_to_grid(
     tiles: &[VfmTile],
-    inv: &Affine,
+    inv: &Projective,
     [ow, oh]: [u32; 2],
     stride: u32,
     flip_ud: bool,
@@ -172,7 +172,7 @@ fn map_tiles_to_grid(
         for gx in 0..gw {
             let src_gx = if flip_lr { gw - 1 - gx } else { gx };
             let cx = (src_gx as f64 + 0.5) * stride_f;
-            let (px, py) = inv.apply(cx, cy);
+            let Some((px, py)) = inv.apply(cx, cy) else { continue };
             for (ti, tile) in tiles.iter().enumerate() {
                 if px >= tile.dst[0] as f64
                     && px < tile.dst[2] as f64
@@ -210,12 +210,12 @@ fn fill_cells(
     }
 }
 
-/// Bilinearly warp precomputed VFM features from `tiles` through affine `m` (and optional flips)
+/// Bilinearly warp precomputed VFM features from `tiles` through `m` (and optional flips)
 /// onto each enabled grid in one pass over each donor record buffer.
 pub(crate) fn warp_vfm_from_tiles(
     ctx: &VfmContext<'_>,
     tiles: &[VfmTile],
-    m: &Affine,
+    m: &Projective,
     out_size: [u32; 2],
     flip_ud: bool,
     flip_lr: bool,
@@ -390,6 +390,26 @@ pub(crate) fn blend_mixup_vfm(a: &mut VfmSamples, b: &VfmSamples, wa: u32) {
     for (sa, sb) in [(&mut a.p4, &b.p4), (&mut a.p3, &b.p3)] {
         if let (Some(sa), Some(sb)) = (sa, sb) {
             blend_mixup_sample(sa, sb, wa);
+        }
+    }
+}
+
+/// Copies the cells of `src` whose centres lie in the pixel rectangle `[x0, y0, x1, y1)`.
+pub(crate) fn paste_vfm_rect(dst: &mut VfmSamples, src: &VfmSamples, [x0, y0, x1, y1]: [u32; 4]) {
+    let sources = [Some(&src.p5), src.p4.as_ref(), src.p3.as_ref()];
+    for ((stride, dst), src) in dst.levels_mut().into_iter().zip(sources) {
+        let (Some(dst), Some(src)) = (dst, src) else { continue };
+        debug_assert_eq!((dst.channels, dst.gh, dst.gw), (src.channels, src.gh, src.gw));
+        // The first cell whose centre, half a stride in, is at `v` or after it.
+        let cell = |v: u32, n: usize| (v.saturating_sub(stride / 2).div_ceil(stride) as usize).min(n);
+        let (columns, rows) = (cell(x0, dst.gw)..cell(x1, dst.gw), cell(y0, dst.gh)..cell(y1, dst.gh));
+        let hw = dst.gh * dst.gw;
+        let planes = dst.target.chunks_exact_mut(hw).zip(src.target.chunks_exact(hw));
+        for (dst_plane, src_plane) in planes.chain([(&mut dst.mask[..], &src.mask[..])]) {
+            for row in rows.clone() {
+                let cells = row * dst.gw + columns.start..row * dst.gw + columns.end;
+                dst_plane[cells.clone()].copy_from_slice(&src_plane[cells]);
+            }
         }
     }
 }

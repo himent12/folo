@@ -224,7 +224,7 @@ fn warp_plane_fused_matches_unfused_pipeline_bit_exact() {
         let (do_ud, do_lr) = (case % 2 == 1, (case / 2) % 2 == 1);
 
         let mut ref_sample =
-            Sample { image: warp_plane(&plane, &m, ow, oh), boxes: Vec::new(), weights: None };
+            Sample { image: warp_plane(&plane, &m.into(), ow, oh), boxes: Vec::new(), weights: None };
         if let Some(t) = &hsv {
             hsv_row_inplace_scalar(&mut ref_sample.image.data, t);
         }
@@ -240,7 +240,7 @@ fn warp_plane_fused_matches_unfused_pipeline_bit_exact() {
         let (mut got_u8, mut got_f32, mut got_serial) =
             (vec![0xAAu8; 3 * area], vec![f32::NAN; 3 * area], vec![0x55u8; 3 * area]);
         let run = |dst: &mut PlanarDst<'_>| {
-            warp_plane_fused(&plane, &m, ow, oh, hsv.as_ref(), do_ud, do_lr, dst);
+            warp_plane_fused(&plane, &m.into(), ow, oh, hsv.as_ref(), do_ud, do_lr, dst);
         };
         run(&mut PlanarDst::from_u8(&mut got_u8, area));
         run(&mut PlanarDst::from_f32_div255(&mut got_f32, area));

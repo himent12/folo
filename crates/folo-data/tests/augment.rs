@@ -6,10 +6,11 @@ mod common;
 use common::loader::{assert_workers_parity, in_mem_ds, load_batches, loader_cfg, permissive};
 use common::*;
 use folo_data::augment::{
-    BoxFilter, MAX_IOA, affine_sample, box_blur_3x3, box_ioa, copy_paste, flip_lr, flip_ud, mixup, mosaic4,
-    random_affine, random_erasing, random_hsv, resize_long_side, to_grayscale, transform_boxes,
+    BoxFilter, MAX_IOA, MAX_PERSPECTIVE, affine_sample, box_blur_3x3, box_ioa, copy_paste, cutmix, flip_lr,
+    flip_ud, mixup, mosaic4, projective_sample, random_affine, random_affine_matrix, random_erasing,
+    random_hsv, random_projective_matrix, resize_long_side, swap_red_blue, to_grayscale, transform_boxes,
 };
-use folo_data::warp::Affine;
+use folo_data::warp::{Affine, Projective};
 use folo_data::{
     AugmentConfig, BBox, CacheMode, DataLoader, Image, InMemoryDataset, LetterboxOptions, LoaderConfig,
     PAD_VALUE, Rng, Sample, Split, TrainTransform, decode, letterbox_sample,
@@ -58,6 +59,228 @@ fn affine_with_rotation_and_shear() {
             &mut Rng::new(seed),
         );
         assert_consistent(&out, 1.5, 0.35, &format!("rotated affine seed {seed}"));
+    }
+}
+
+#[test]
+fn perspective_keeps_boxes_on_pixels() {
+    let cfg = AugmentConfig { perspective: 0.002, ..geometric() };
+    for seed in 0..20 {
+        let s = random_rect_sample(300 + seed, 240, 180, 6);
+        let out = random_affine(&s, 220, 200, &cfg, &mut Rng::new(seed));
+        assert_consistent(&out, 1.5, 0.25, &format!("perspective seed {seed}"));
+    }
+}
+
+/// The box of a lone rectangle holds its pixels and ends where its outline or the picture does, on every side: inside
+/// the picture, cut by its edges, and where the rectangle runs to the horizon and on behind the viewer.
+#[test]
+fn boxes_in_perspective_are_tight() {
+    let filter = BoxFilter { min_px: 12.0, min_area_ratio: 0.0, max_aspect: 1e9 };
+    let mut rng = Rng::new(31);
+    let (mut kept, mut cut, mut behind) = (0, 0, 0);
+    for case in 0..240 {
+        let (x, y) = (rng.range_inclusive(0, 120), rng.range_inclusive(0, 90));
+        let rect = [x, y, x + rng.range_inclusive(30, 80), y + rng.range_inclusive(30, 60)];
+        let s = rect_sample(200, 150, &[(1, rect)]);
+        let p = [0.001, 0.008, 0.03][case % 3];
+        let m = Projective::from(Affine::translate(-100.0, -75.0))
+            .then(&Projective::tilt(rng.uniform(-p, p) as f64, rng.uniform(-p, p) as f64))
+            .then(&Affine::rotate(rng.uniform(-30.0, 30.0) as f64).into())
+            .then(
+                &Affine::translate(rng.uniform(40.0, 160.0) as f64, rng.uniform(40.0, 160.0) as f64).into(),
+            );
+
+        // The points of the outline that the picture shows, and the corners of the picture that show the rectangle.
+        let [l, t, r, b] = rect.map(|v| v as f64);
+        let corners = [(l, t), (r, t), (r, b), (l, b)];
+        let outline = (0..40_000).filter_map(|i| {
+            let ((x0, y0), (x1, y1), k) = (corners[i / 10_000], corners[(i / 10_000 + 1) % 4], i % 10_000);
+            let k = k as f64 / 1e4;
+            m.apply(x0 + k * (x1 - x0), y0 + k * (y1 - y0))
+        });
+        let shown = outline.filter(|&(u, v)| (0.0..=200.0).contains(&u) && (0.0..=200.0).contains(&v));
+        let inv = m.inverse().unwrap();
+        let of_picture =
+            [(0.0, 0.0), (200.0, 0.0), (0.0, 200.0), (200.0, 200.0)].into_iter().filter(|&(u, v)| {
+                inv.apply(u, v).is_some_and(|(x, y)| (l..=r).contains(&x) && (t..=b).contains(&y))
+            });
+        let want = shown.chain(of_picture).fold([200.0, 200.0, 0.0, 0.0], |w: [f64; 4], (u, v)| {
+            [w[0].min(u), w[1].min(v), w[2].max(u), w[3].max(v)]
+        });
+
+        let out = projective_sample(&s, &m, 200, 200, &filter);
+        let Some(b) = out.boxes.first() else {
+            assert!(want[2] - want[0] < 12.5 || want[3] - want[1] < 12.5, "case {case}: {want:?} is gone");
+            continue;
+        };
+        let got = b.pixel_xyxy(200, 200);
+        let off = got.iter().zip(want).map(|(&a, b)| (a as f64 - b).abs()).fold(0.0, f64::max);
+        assert!(off < 0.5, "case {case}: box {got:?} is not {want:?}, {m:?}");
+        assert_consistent(&out, 1.0, 0.1, &format!("case {case}"));
+        kept += 1;
+        cut += usize::from(got.iter().any(|&v| v == 0.0 || v == 200.0));
+        behind += usize::from(corners.iter().any(|&(x, y)| m.apply(x, y).is_none()));
+    }
+    assert!(
+        kept > 120 && cut > 40 && behind > 5,
+        "{kept} kept, {cut} cut, {behind} reaching behind the viewer"
+    );
+}
+
+#[test]
+fn perspective_projects_all_four_corners() {
+    let s = rect_sample(200, 100, &[(0, [120, 60, 180, 90])]);
+    // About the centre of the image: w = 1 + 0.002 (x - 100) - 0.001 (y - 50).
+    let m = Projective::from(Affine::translate(-100.0, -50.0))
+        .then(&Projective::tilt(0.002, -0.001))
+        .then(&Affine::translate(100.0, 50.0).into());
+    let filter = BoxFilter { min_px: 0.0, min_area_ratio: 1.0, max_aspect: 1e9 };
+    let out = projective_sample(&s, &m, 200, 100, &filter);
+    let corner = |x: f32, y: f32| {
+        let w = 1.0 + 0.002 * (x - 100.0) - 0.001 * (y - 50.0);
+        (100.0 + (x - 100.0) / w, 50.0 + (y - 50.0) / w)
+    };
+    let corners = [corner(120.0, 60.0), corner(180.0, 60.0), corner(180.0, 90.0), corner(120.0, 90.0)];
+    let bound = |f: fn(f32, f32) -> f32, v: [f32; 4]| v.into_iter().reduce(f).unwrap();
+    let (xs, ys) = (corners.map(|c| c.0), corners.map(|c| c.1));
+    let want = [bound(f32::min, xs), bound(f32::min, ys), bound(f32::max, xs), bound(f32::max, ys)];
+    let got = out.boxes[0].pixel_xyxy(200, 100);
+    assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{got:?} is not {want:?}");
+    // The filter counts how much of the box itself is visible: moved a third of the way out, two thirds of it are.
+    let moved = m.then(&Affine::translate(0.0, -20.0).into());
+    let at_top = rect_sample(200, 100, &[(0, [120, 60, 180, 90]), (1, [90, 0, 110, 60])]);
+    for (ratio, left) in [(0.3, 2), (0.9, 1)] {
+        let filter = BoxFilter { min_area_ratio: ratio, ..filter };
+        assert_eq!(projective_sample(&at_top, &moved, 200, 100, &filter).boxes.len(), left);
+    }
+}
+
+#[test]
+fn perspective_off_changes_no_draw_and_no_bit() {
+    let off = geometric();
+    for seed in 0..5 {
+        let (mut a, mut b, mut c) = (Rng::new(seed), Rng::new(seed), Rng::new(seed));
+        let affine = random_affine_matrix(300, 200, 160, 120, &off, &mut a);
+        let same = random_projective_matrix(300, 200, 160, 120, &off, &mut b);
+        assert_eq!((same.as_affine(), b.next_u64()), (Some(affine), a.next_u64()));
+        // On, it keeps where the centre goes, and everything around it only tilts.
+        let on = AugmentConfig { perspective: 0.001, ..off };
+        let tilted = random_projective_matrix(300, 200, 160, 120, &on, &mut c);
+        let ((u, v), (x, y)) = (tilted.apply(150.0, 100.0).unwrap(), affine.apply(150.0, 100.0));
+        assert!((u - x).abs() < 1e-9 && (v - y).abs() < 1e-9 && tilted.as_affine().is_none());
+    }
+    for (perspective, ok) in
+        [(0.0, true), (MAX_PERSPECTIVE, true), (0.02, false), (-0.001, false), (f32::NAN, false)]
+    {
+        assert_eq!(AugmentConfig { perspective, ..off }.validate().is_ok(), ok, "{perspective}");
+    }
+}
+
+/// Every pixel comes from one image or the other, and the boxes of both follow what is left of them.
+#[test]
+fn cutmix_keeps_boxes_on_pixels() {
+    let filter = BoxFilter { min_px: 2.0, min_area_ratio: 0.1, max_aspect: 100.0 };
+    let (mut cuts, mut shrunk, mut clipped, mut dropped) = (0, 0, 0, 0);
+    for seed in 0..60 {
+        // Classes 0 and 1 in the base, 2 and 3 in the other.
+        let halve = |mut s: Sample, first: u32| {
+            let rects: Vec<_> = s
+                .boxes
+                .iter()
+                .map(|b| (first + b.class % 2, b.pixel_xyxy(160, 120).map(|v| v.round() as i64)))
+                .collect();
+            s = rect_sample(160, 120, &rects);
+            s.weights = Some((0..rects.len()).map(|i| (first as f32 * 10.0 + i as f32) / 100.0).collect());
+            s
+        };
+        let base = halve(random_rect_sample(500 + seed, 160, 120, 9), 0);
+        let other = halve(random_rect_sample(900 + seed, 160, 120, 5), 2);
+        let mut out = base.clone();
+        cutmix(&mut out, &other, &filter, &mut Rng::new(seed));
+        if out == base {
+            continue;
+        }
+        cuts += 1;
+        let pixels = |s: &Sample| s.image.data.as_chunks::<3>().0.to_vec();
+        for ((px, a), b) in pixels(&out).iter().zip(pixels(&base)).zip(pixels(&other)) {
+            assert!(*px == a || *px == b);
+        }
+        // Rectangles do not overlap, so each box is filled but for what the cut covers. A part of a box that is
+        // dropped may show without one, so only the kept ones are checked for their pixels.
+        let weights = out.weights.as_ref().unwrap();
+        assert_eq!(weights.len(), out.boxes.len());
+        let (mine, theirs): (Vec<_>, Vec<_>) = out.boxes.iter().zip(weights).partition(|(b, _)| b.class < 2);
+        assert!(!theirs.is_empty(), "seed {seed}: a cut without a box of the other image");
+        for (group, source) in [(&mine, &base), (&theirs, &other)] {
+            for (b, w) in group {
+                let i = source.weights.as_ref().unwrap().iter().position(|v| v == *w).unwrap();
+                let (new, old) = (b.pixel_xyxy(160, 120), source.boxes[i].pixel_xyxy(160, 120));
+                assert_eq!(b.class, source.boxes[i].class);
+                assert!((0..2).all(|k| new[k] >= old[k] - 1e-3 && new[k + 2] <= old[k + 2] + 1e-3));
+                // The class's pixels reach every side of the box.
+                let mut seen = [i64::MAX, i64::MAX, 0, 0];
+                let mut count = 0;
+                let [l, t, r, d] = new.map(|v| v.round() as i64);
+                for (x, y) in (t..d).flat_map(|y| (l..r).map(move |x| (x, y))) {
+                    if class_of(out.image.pixel(x as u32, y as u32)) == Some(b.class as usize) {
+                        seen = [seen[0].min(x), seen[1].min(y), seen[2].max(x + 1), seen[3].max(y + 1)];
+                        count += 1;
+                    }
+                }
+                assert_eq!(seen, [l, t, r, d], "seed {seed}: {b:?}");
+                let area = source.boxes[i].area() * 160.0 * 120.0;
+                assert!(count as f32 >= if b.class < 2 { 0.199 } else { 0.099 } * area);
+                shrunk += usize::from(b.class < 2 && new != old);
+                clipped += usize::from(b.class >= 2 && new != old);
+            }
+        }
+        dropped += base.boxes.len() - mine.len();
+    }
+    assert!(
+        cuts > 40 && shrunk > 5 && clipped > 20 && dropped > 5,
+        "{cuts} cuts, {shrunk} shrunk, {clipped} clipped, {dropped} dropped"
+    );
+}
+
+#[test]
+fn cutmix_without_a_box_to_show_changes_nothing_but_the_draws() {
+    let base = random_rect_sample(1, 64, 48, 3);
+    let empty = sample(Image::new(64, 48, [9; 3]), vec![]);
+    let (mut out, mut a, mut b) = (base.clone(), Rng::new(4), Rng::new(4));
+    cutmix(&mut out, &empty, &BoxFilter::default(), &mut a);
+    assert_eq!(out, base);
+    // As many draws as with boxes, so what follows in the stream does not depend on them.
+    cutmix(&mut out, &random_rect_sample(2, 64, 48, 5), &BoxFilter::default(), &mut b);
+    assert_eq!(a.next_u64(), b.next_u64());
+    // Without boxes of its own the base takes the other's, with weights where either has them.
+    let whole = Sample { weights: Some(vec![0.5]), ..rect_sample(64, 48, &[(2, [0, 0, 64, 48])]) };
+    let mut out = empty.clone();
+    cutmix(&mut out, &whole, &BoxFilter { min_area_ratio: 0.0, ..Default::default() }, &mut Rng::new(4));
+    assert_eq!((out.boxes.len(), out.weights), (1, Some(vec![0.5])));
+}
+
+#[test]
+fn channel_swap_exchanges_red_and_blue_last() {
+    let ds = in_mem_ds(
+        (0..4).map(|k| random_rect_sample(k, 90, 70, 4)).collect(),
+        &["a", "b", "c", "d"],
+        Split::Train,
+    );
+    let plain = AugmentConfig { mixup: 0.5, blur_prob: 0.5, flipud: 0.5, ..Default::default() };
+    for seed in 0..6 {
+        let run = |aug| {
+            let t = TrainTransform::train(96, aug, 0, 0);
+            t.apply_dataset(ds.as_ref(), 1, &mut Rng::new(seed)).unwrap().sample
+        };
+        let mut want = run(plain);
+        let got = run(AugmentConfig { bgr_prob: 1.0, ..plain });
+        assert!(got.image != want.image);
+        for (a, b) in got.image.data.as_chunks::<3>().0.iter().zip(want.image.data.as_chunks::<3>().0) {
+            assert_eq!(*a, [b[2], b[1], b[0]]);
+        }
+        swap_red_blue(&mut want.image);
+        assert_eq!(got, want);
     }
 }
 
@@ -311,6 +534,10 @@ fn fused_planar_loader_matches_apply_bit_exact() {
             ..flip
         },
         AugmentConfig { mosaic: 0.0, blur_prob: 1.0, gray_prob: 1.0, erasing_prob: 1.0, ..def },
+        AugmentConfig { perspective: 0.001, ..flip },
+        AugmentConfig { cutmix: 1.0, bgr_prob: 0.5, ..flip },
+        AugmentConfig { cutmix: 0.7, mixup: 0.7, copy_paste: 0.5, bgr_prob: 0.5, perspective: 0.002, ..rot },
+        AugmentConfig { cutmix: 0.5, mixup: 0.5, erasing_prob: 0.5, blur_prob: 0.3, bgr_prob: 1.0, ..flip },
     ];
     for (ds, seed, configs) in [(ds1, 77u64, &configs1[..]), (ds2, 101u64, &configs2[..])] {
         for &aug in configs {
@@ -494,6 +721,9 @@ fn photometric_ops_properties_and_zero_prob_noop() {
         blur_prob: 0.0,
         gray_prob: 0.0,
         erasing_prob: 0.0,
+        cutmix: 0.0,
+        perspective: 0.0,
+        bgr_prob: 0.0,
         ..AugmentConfig::none()
     };
     let out_zero =

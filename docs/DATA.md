@@ -320,6 +320,10 @@ keeps one, as the YOLO reader drops duplicate label lines.
   copy-paste share that code (`src/simd/bilinear/separable.rs`). With rotation or shear the warp samples each tile
   along a slanted line, eight pixels at a time. On x86-64 CPUs with AVX2 all of this and horizontal flips run
   bit-exact 256-bit SIMD kernels (`src/simd/`, scalar elsewhere). Blending straight into planar `f32` also needs FMA.
+- `warp_projective` does the same for a 3×3 matrix (`Projective`), dividing once per output pixel. Output pixels that
+  look behind the viewer get the fill colour. A matrix without perspective takes the affine path.
+- `encode` writes baseline JPEGs on x86-64 CPUs with AVX2 through `src/jpeg_enc/`, on several threads for larger
+  images. The files are those of the `image` crate's encoder, byte for byte; other CPUs use that encoder.
 
 ## Augmentation
 `AugmentConfig` deserialises from `TrainConfig.augment` (missing fields take the defaults):
@@ -328,19 +332,22 @@ keeps one, as the YOLO reader drops duplicate label lines.
 |---|---|---|
 | `mosaic` | 1.0 | probability of a 4-image mosaic (random centre in `[s/2, 3s/2)` of a `2s` canvas) |
 | `mixup` | 0.0 | probability of blending in a second augmented sample (weight ≈ Beta(32, 32)) |
+| `cutmix` | 0.0 | probability of replacing a random rectangle, with the boxes in it, by the same rectangle of a second augmented sample (see below) |
 | `copy_paste` | 0.0 | probability of pasting up to half of a donor sample's box crops with IoA ≤ 0.5 guard (disabled during `close_mosaic` epochs) |
 | `copy_paste_min_weight` | 0.0 | minimum per-box soft confidence weight in `[0, 1]` for a donor box to be pasted by `copy_paste` (unweighted donors have implicit weight `1.0` and always qualify) |
 | `blur_prob` | 0.0 | probability of applying a separable 3×3 box blur |
 | `gray_prob` | 0.0 | probability of luminance grayscale conversion (`(77*R + 150*G + 29*B + 128) >> 8`) |
 | `erasing_prob` | 0.0 | probability of mild random erasing (1–2 grey-114 rectangles covering 2–10% of image area, dropping boxes with < 20% visible area) |
+| `bgr_prob` | 0.0 | probability of swapping the red and the blue channel |
 | `hsv` | `[0.015, 0.7, 0.4]` | hue shift (fraction of a turn), saturation and value gains: `1 ± U(-1, 1) * g` |
 | `fliplr` / `flipud` | 0.5 / 0.0 | flip probabilities |
 | `scale` | 0.5 | random scale `1 ± scale` |
 | `scale_min` / `scale_max` | unset | large-scale jitter (LSJ) overrides `scale` with a uniform draw between two finite bounds, `0.05 ≤ scale_min ≤ scale_max ≤ 4` |
 | `translate` | 0.1 | random translation, fraction of the output size |
 | `degrees` / `shear` | 0.0 / 0.0 | rotation and shear ranges in degrees |
-| `close_mosaic` | 10 | mosaic, copy-paste and mixup are off for the last N epochs, at most half of the run (`min(N, floor(epochs / 2))`; needs `LoaderConfig::epochs`) |
-| `decay_epochs` | 0 | linearly reduce mosaic, copy-paste, mixup and scale jitter before mosaic closes |
+| `perspective` | 0.0 | random perspective, `± perspective` per pixel from the image centre in each axis, at most 0.01. As in YOLO it does not scale with the image; 0.0005 to 0.001 suit 640 px |
+| `close_mosaic` | 10 | mosaic, copy-paste, mixup and CutMix are off for the last N epochs, at most half of the run (`min(N, floor(epochs / 2))`; needs `LoaderConfig::epochs`) |
+| `decay_epochs` | 0 | linearly reduce mosaic, copy-paste, mixup, CutMix and scale jitter before mosaic closes |
 | `min_box_px`, `min_area_ratio`, `max_aspect` | 2, 0.1, 100 | boxes narrower than 2 px, keeping < 10 % of their area, or thinner than 1:100 after a geometric op are dropped |
 
 Set both LSJ bounds together. Equal bounds fix the scale. For example, `0.2` and `2.0` let the affine step
@@ -349,30 +356,42 @@ same transform. The output dimensions and box filters stay unchanged. When the b
 `1 − scale` and `1 + scale` in `f32`, FOLO omits the redundant pair from saved configs and uses the
 symmetric calculation throughout decay, so both recipes produce identical batches.
 
-With `decay_epochs = 0`, mosaic, copy-paste and mixup stop abruptly and scale jitter continues.
-With decay enabled, all three probabilities and the distance of each scale bound from 1 taper together.
+`cutmix` draws three rectangles of the image's shape around random points, each with a uniformly random share of
+its area, and takes the one that hides the least of the sample's own boxes among those that show a box of the second
+sample. If none shows one, the sample stays as it is. Boxes of the second sample are clipped to the rectangle and pass
+the box filters of the last table row. Boxes of the first shrink to what is still visible, and are dropped below 20 %
+of their area or when they fail the same filters.
+
+`perspective` tilts the image about its centre before the affine step. A box becomes the smallest one around the
+visible part of its four projected corners. `min_area_ratio` then counts the share of the original box that is still
+in view. `perspective`, `cutmix` and `bgr_prob` draw no random number while they are 0, so a recipe
+without them gives the same batches as before they existed.
+
+With `decay_epochs = 0`, mosaic, copy-paste, mixup and CutMix stop abruptly and scale jitter continues.
+With decay enabled, all four probabilities and the distance of each scale bound from 1 taper together.
 For 20 epochs, `close_mosaic = 4` and `decay_epochs = 6`, zero-based epochs 10 through 15 use
 `6/6, 5/6, 4/6, 3/6, 2/6, 1/6` of the original strength. Epochs 16 through 19 use zero and scale stays
-at 1. Translation, rotation, shear, colour and flips keep their configured settings.
+at 1. Translation, rotation, shear, perspective, colour and flips keep their configured settings.
 See [the training recipe](MODEL.md#86-data-and-augmentation-folo-data-implements-the-trainer-configures)
 for the schedule on short runs.
 
 `TrainTransform` runs, per sample: mosaic (4 images resized to long side `s`, with each image's boxes clipped to
-its visible tile on the `2s x 2s` canvas) or letterbox to `s x s` → random affine (centre, rotate + scale,
-shear, translate) to `s x s` → copy-paste → mixup → HSV (integer hexcone HSV) → flips → photometric jitter (box
-blur, luminance grayscale, random erasing). The mosaic and its affine run as one step (`mosaic_affine`, matching
-`random_affine` of `mosaic4` pixel for pixel while carrying pre-clip box areas into `min_area_ratio` filtering):
-the warp reads the four tiles where they lie on the `2s x 2s` canvas instead of painting the canvas first, also
-with rotation or shear. Inside `TrainTransform`, tile resizing is deferred until after the affine matrix is
-sampled and cropped to the exact warp viewport (`resize_region`), skipping off-viewport rows and columns (and
-unvisited tiles) bit-exact on multi-scale and non-cached runs. On CPUs with AVX2 and FMA, HSV handles 32 pixels
-at a time in 16-bit lanes. It gives the bytes of the scalar per-pixel kernel, which other CPUs run, for all 2^24
-colours. Inside `DataLoader`, workers write straight into their disjoint planar batch slots, fusing warp or
-letterbox, HSV, flips and planar `u8`/`f32` conversion in a single L1-resident row pass without allocating an
-intermediate warp output HWC buffer or a separate collator copy pass (when mixup triggers, it blends two
-materialised interleaved images at the requested dimensions before running the fused HSV, flips and planar pass;
-every path stays bit for bit identical, pinned by `tests/golden.rs`). With `augment: None` (validation) it only
-letterboxes straight into the planar slot and records the geometry.
+its visible tile on the `2s x 2s` canvas) or letterbox to `s x s` → random affine (centre, perspective, rotate +
+scale, shear, translate) to `s x s` → copy-paste → mixup → CutMix → HSV (integer hexcone HSV) → flips →
+photometric jitter (box blur, luminance grayscale, random erasing, red and blue swapped). The mosaic and its
+affine run as one step (`mosaic_affine`, matching `random_affine` of `mosaic4` pixel for pixel while carrying
+pre-clip box areas into `min_area_ratio` filtering): the warp reads the four tiles where they lie on the `2s x
+2s` canvas instead of painting the canvas first, also with rotation, shear or perspective. Inside
+`TrainTransform`, tile resizing is deferred until after the affine matrix is sampled and cropped to the exact
+warp viewport (`resize_region`), skipping off-viewport rows and columns (and unvisited tiles) bit-exact on
+multi-scale and non-cached runs. On CPUs with AVX2 and FMA, HSV handles 32 pixels at a time in 16-bit lanes. It
+gives the bytes of the scalar per-pixel kernel, which other CPUs run, for all 2^24 colours. Inside `DataLoader`,
+workers write straight into their disjoint planar batch slots, fusing warp or letterbox, HSV, flips and planar
+`u8`/`f32` conversion in a single L1-resident row pass without allocating an intermediate warp output HWC buffer
+or a separate collator copy pass (when mixup or CutMix triggers, it combines two materialised interleaved images
+at the requested dimensions before running the fused HSV, flips and planar pass; every path stays bit for bit
+identical, pinned by `tests/golden.rs`). With `augment: None` (validation) it only letterboxes straight into the
+planar slot and records the geometry.
 
 ## DataLoader and determinism
 
@@ -461,9 +480,10 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   suffixes, and unambiguous basename (`Path::file_name`, masking colliding entry names and basenames), and
   reads records concurrently across worker threads with positional file I/O (`pread` / `seek_read`, zero mmap crate).
   For every training sample, `TrainTransform` tracks the exact geometric path — letterbox padding, 4-donor mosaic4 +
-  `mosaic_affine` (mapping each output cell center `((gx + 0.5)·stride, (gy + 0.5)·stride)` through the inverted `2×3`
-  affine matrix into the matching donor quadrant's normalized `(u, v) ∈ [0, 1]²`), non-mosaic random affine,
-  `copy_paste`, `mixup` (valid-aware `lam·f1 + (1 − lam)·f2` blending), `flipud` / `fliplr`, and `multi_scale` —
+  `mosaic_affine` (mapping each output cell center `((gx + 0.5)·stride, (gy + 0.5)·stride)` through the inverted `3×3`
+  matrix into the matching donor quadrant's normalized `(u, v) ∈ [0, 1]²`), non-mosaic random affine,
+  `copy_paste`, `mixup` (valid-aware `lam·f1 + (1 − lam)·f2` blending), `cutmix` (cells whose centre lies in the
+  rectangle take the second sample's features), `flipud` / `fliplr`, and `multi_scale` —
   bilinearly samples the donor HWC `i8·scale` grid, and L2-normalizes every valid token vector. Padding, out-of-bounds
   cells, and dataset images absent from `VfmStore` emit `mask = 0.0` cleanly without failing training.
 - Without the RAM cache, a JPEG is decoded only where the sample shows it (`src/jpeg/`). The loader reads the file and

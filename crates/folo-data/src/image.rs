@@ -552,6 +552,12 @@ impl ImageFormat {
 /// Encodes an image to JPEG or PNG bytes.
 pub fn encode(img: &Image, format: ImageFormat) -> Result<Vec<u8>> {
     use image::ImageEncoder;
+    #[cfg(target_arch = "x86_64")]
+    if let ImageFormat::Jpeg(q) = format
+        && let Some(jpeg) = crate::jpeg_enc::encode(&img.data, img.width, img.height, q.clamp(1, 100))
+    {
+        return Ok(jpeg);
+    }
     let mut out = Vec::new();
     let color = image::ExtendedColorType::Rgb8;
     let res = match format {

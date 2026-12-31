@@ -15,7 +15,7 @@ use crate::resize::{region_source, resize_region};
 use crate::rng::Rng;
 use crate::simd::PlanarDst;
 use crate::vfm::{VfmContext, VfmSamples, VfmTile, warp_vfm_from_tiles};
-use crate::warp::{Affine, Plane, PlaneTiles, Tile};
+use crate::warp::{Affine, Plane, PlaneTiles, Projective, Tile};
 
 crate::data_structs! {
     /// A sample as the transform's `fetch` delivers it.
@@ -150,8 +150,14 @@ impl FetchedSample {
         let (orig_size, index) = (self.orig_size(), self.index());
         let (boxes, letterbox) = map_letterbox_boxes(src, orig_size, lb, size, &opts);
         let weights = src.weights.clone();
-        let vfm_out =
-            warp_vfm_opt(vfm, &[letterbox_vfm_tile(index, lb)], &Affine::IDENTITY, size, false, false)?;
+        let vfm_out = warp_vfm_opt(
+            vfm,
+            &[letterbox_vfm_tile(index, lb)],
+            &Affine::IDENTITY.into(),
+            size,
+            false,
+            false,
+        )?;
         self.recycle();
         Ok(ProducedMeta { index, orig_size, letterbox, boxes, weights, vfm: vfm_out })
     }
@@ -265,7 +271,7 @@ pub(crate) struct ProducedMeta {
 pub(super) fn warp_vfm_opt(
     vfm: Option<&VfmContext<'_>>,
     tiles: &[VfmTile],
-    m: &Affine,
+    m: &Projective,
     size: [u32; 2],
     flip_ud: bool,
     flip_lr: bool,

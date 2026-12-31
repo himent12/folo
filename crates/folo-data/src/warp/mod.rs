@@ -1,22 +1,26 @@
-//! Affine transforms and a fast bilinear warp for 8-bit RGB images.
+//! Affine and projective transforms and a fast bilinear warp for 8-bit RGB images.
 //!
 //! Coordinates are continuous with pixel `i` covering `[i, i + 1)`, so the same matrix maps both pixel positions
 //! and box corners. The warp inverts the matrix, steps the source position along each destination row in 16.16
 //! fixed point and samples with 11-bit bilinear weights; rows run in parallel.
 //!
 //! The source is a [`Plane`] of inline tiles, read from the tiles themselves: no mosaic canvas is painted. Warps without
-//! rotation or shear take the faster path of `rows.rs`, the others that of `general.rs`, to the same bytes.
+//! rotation or shear take the faster path of `rows.rs`, other affine ones that of `general.rs`, to the same bytes, and
+//! those with perspective that of `projective.rs`.
 
 mod general;
+mod projective;
 mod rows;
 
 use crate::buffers::ScratchU8;
 use crate::image::Image;
 use crate::par::for_bands;
-use crate::simd::bilinear::{WBITS, WONE};
+use crate::simd::bilinear::{WBITS, WONE, bilerp_px};
 use crate::simd::hsv::{HsvTables, rgb_row_to_planar_fused};
 use crate::simd::{PlanarDst, assert_image_data, for_planar_bands, rgb_len};
-use general::{warp_general, warp_general_fused};
+use general::{LineWarp, warp_general, warp_general_fused};
+pub use projective::Projective;
+use projective::ProjectiveWarp;
 use rows::{rows_fit, warp_rows, warp_rows_fused};
 
 /// A 2x3 affine matrix `[a, b, c, d, e, f]` mapping `(x, y)` to `(a x + b y + c, d x + e y + f)`.
@@ -242,6 +246,33 @@ impl<'a> Plane<'a> {
         })
     }
 
+    /// The colour at a 16.16 fixed-point position, each tap from whichever tile covers it.
+    #[inline]
+    fn sample(&self, fu: i64, fv: i64) -> [u8; 3] {
+        let (ix, iy) = (fu >> FRAC, fv >> FRAC);
+        let near = self
+            .tiles
+            .iter()
+            .any(|t| ix + 1 >= t.dst[0] && ix < t.dst[2] && iy + 1 >= t.dst[1] && iy < t.dst[3]);
+        if !near {
+            return self.fill;
+        }
+        let taps = [(ix, iy), (ix + 1, iy), (ix, iy + 1), (ix + 1, iy + 1)];
+        bilerp_px(taps.map(|(x, y)| self.px(x, y)), weight(fu), weight(fv))
+    }
+
+    /// Smallest rectangle `[x0, y0, x1, y1]` around the tiles.
+    fn bounds(&self) -> [i64; 4] {
+        let around =
+            |a: [i64; 4], b: [i64; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+        self.tiles.iter().map(|t| t.dst).reduce(around).unwrap_or([0; 4])
+    }
+
+    /// Whether no tile covers another, so that each can be read on its own.
+    fn disjoint(&self) -> bool {
+        (0..self.tiles.len).all(|i| !self.overlapped(i))
+    }
+
     /// Whether tile `i` shares a pixel with another one, so that it cannot be read on its own.
     fn overlapped(&self, i: usize) -> bool {
         let t = self.tiles.get(i).dst;
@@ -299,11 +330,16 @@ fn linear_range(f0: i128, df: i128, lo: i128, hi_excl: i128, width: usize) -> (u
 
 /// Warps `src` by `m` (source → destination) into a `width x height` image; uncovered pixels get `border`.
 pub fn warp_affine(src: &Image, m: &Affine, width: u32, height: u32, border: [u8; 3]) -> Image {
+    warp_projective(src, &m.into(), width, height, border)
+}
+
+/// [`warp_affine`] with a projective transform. Pixels behind the viewer get `border` too.
+pub fn warp_projective(src: &Image, m: &Projective, width: u32, height: u32, border: [u8; 3]) -> Image {
     warp_plane(&Plane::image(src, border), m, width, height)
 }
 
 /// Warps `plane` by `m` into a `width x height` image without rendering the plane.
-pub(crate) fn warp_plane(plane: &Plane, m: &Affine, width: u32, height: u32) -> Image {
+pub(crate) fn warp_plane(plane: &Plane, m: &Projective, width: u32, height: u32) -> Image {
     plane.tiles.iter().for_each(|t| assert_image_data(t.img));
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 {
@@ -314,10 +350,10 @@ pub(crate) fn warp_plane(plane: &Plane, m: &Affine, width: u32, height: u32) -> 
         fill_rgb(&mut out, plane.fill);
         return Image { width, height, data: out };
     };
-    if rows_fit(&inv, w) {
-        warp_rows(plane, &inv, w, &mut out);
-    } else {
-        warp_general(plane, &inv, w, &mut out);
+    match inv.as_affine() {
+        Some(inv) if rows_fit(&inv, w) => warp_rows(plane, &inv, w, &mut out),
+        Some(inv) => warp_general(&LineWarp::new(plane, &inv, w), plane.fill, w, &mut out),
+        None => warp_general(&ProjectiveWarp::new(plane, &inv, w), plane.fill, w, &mut out),
     }
     Image { width, height, data: out }
 }
@@ -326,7 +362,7 @@ pub(crate) fn warp_plane(plane: &Plane, m: &Affine, width: u32, height: u32) -> 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn warp_plane_fused(
     plane: &Plane,
-    m: &Affine,
+    m: &Projective,
     width: u32,
     height: u32,
     hsv: Option<&HsvTables>,
@@ -363,10 +399,18 @@ pub(crate) fn warp_plane_fused(
         (0..h).for_each(|dy| dst.row_slices(dy, w).fill_range(0, w, fill_post));
         return;
     };
-    if rows_fit(&inv, w) {
-        warp_rows_fused(plane, &inv, w, h, fill_post, hsv, flip_ud, flip_lr, dst);
-    } else {
-        warp_general_fused(plane, &inv, w, h, fill_post, hsv, flip_ud, flip_lr, dst);
+    match inv.as_affine() {
+        Some(inv) if rows_fit(&inv, w) => {
+            warp_rows_fused(plane, &inv, w, h, fill_post, hsv, flip_ud, flip_lr, dst);
+        }
+        Some(inv) => {
+            let warp = LineWarp::new(plane, &inv, w);
+            warp_general_fused(&warp, w, h, fill_post, hsv, flip_ud, flip_lr, dst);
+        }
+        None => {
+            let warp = ProjectiveWarp::new(plane, &inv, w);
+            warp_general_fused(&warp, w, h, fill_post, hsv, flip_ud, flip_lr, dst);
+        }
     }
 }
 

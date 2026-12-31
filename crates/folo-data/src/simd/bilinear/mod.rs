@@ -3,9 +3,11 @@
 //! Every pixel is `(Σ c_ij * wx_i * wy_j + 2^21) >> 22` over its four neighbours, with weights of 11 bits.
 
 mod general;
+mod projective;
 mod separable;
 
 pub(crate) use general::{Line, sample_line};
+pub(crate) use projective::{Curve, Window, sample_curve};
 pub(crate) use separable::{
     Columns, RowPair, Scale, blend_to_planar_f32, blend_to_planar_u8, blend_to_rgb, blend_to_rgb0_u32,
 };

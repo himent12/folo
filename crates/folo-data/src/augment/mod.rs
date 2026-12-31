@@ -2,28 +2,35 @@
 //!
 //! Every function here keeps boxes consistent with pixels: geometric ops transform boxes by their corners, clip
 //! them to the output and drop the ones that became too small or too thin ([`BoxFilter`]). [`TrainTransform`]
-//! chains them the way YOLO training does: mosaic → random affine → copy-paste → mixup → HSV → flips → photometric
-//! jitter (blur, grayscale, random erasing).
+//! chains them the way YOLO training does: mosaic → random affine and perspective → copy-paste → mixup → CutMix →
+//! HSV → flips → photometric jitter (blur, grayscale, random erasing, red and blue swapped).
 //!
 //! - `copy_paste.rs`: box-level [`copy_paste`] / [`copy_paste_with_min_weight`] with [`box_ioa`] occlusion guard.
+//! - `cutmix.rs`: [`cutmix`], a rectangle of another sample with the boxes in it.
 //! - `geometry.rs`: random affine, flips, [`resize_long_side`] and the box transform ([`transform_boxes`],
 //!   [`BoxFilter`]).
 //! - `hsv.rs`: HSV colour jitter ([`random_hsv`], [`apply_hsv`]).
 //! - `mosaic.rs`: [`mosaic4`], [`mosaic_affine`], and [`mixup`].
-//! - `photometric.rs`: separable 3×3 [`box_blur_3x3`], luminance [`to_grayscale`], and mild [`random_erasing`].
+//! - `perspective.rs`: random perspective ([`random_projective_matrix`]) and boxes seen through it
+//!   ([`projective_sample`]).
+//! - `photometric.rs`: separable 3×3 [`box_blur_3x3`], luminance [`to_grayscale`], mild [`random_erasing`], and
+//!   [`swap_red_blue`].
 //! - `source.rs`: [`Fetched`], internal `FetchedSample`, viewport-cropped `LetterboxTile`, and `ProducedMeta`.
 //! - `pipeline.rs`: [`TrainTransform`], the training transform.
 //! - This file: [`AugmentConfig`], the parameters (`TrainConfig.augment` in docs/API.md).
 
 mod copy_paste;
+mod cutmix;
 mod geometry;
 mod hsv;
 mod mosaic;
+mod perspective;
 mod photometric;
 mod pipeline;
 mod source;
 
 pub use copy_paste::{MAX_IOA, box_ioa, copy_paste, copy_paste_with_min_weight};
+pub use cutmix::cutmix;
 pub use geometry::{
     BoxFilter, affine_sample, flip_lr, flip_ud, random_affine, random_affine_matrix, resize_long_side,
     transform_boxes,
@@ -31,8 +38,9 @@ pub use geometry::{
 pub(crate) use geometry::{compact_boxes_and_weights, fit_rect_dims, resize_fit_rect};
 pub use hsv::{apply_hsv, random_hsv};
 pub use mosaic::{mixup, mosaic_affine, mosaic4};
+pub use perspective::{projective_sample, random_projective_matrix};
 pub(crate) use photometric::grayscale_rgb_slice;
-pub use photometric::{MIN_VISIBLE_AREA_RATIO, box_blur_3x3, random_erasing, to_grayscale};
+pub use photometric::{MIN_VISIBLE_AREA_RATIO, box_blur_3x3, random_erasing, swap_red_blue, to_grayscale};
 pub use pipeline::{TrainTransform, Transformed};
 pub use source::Fetched;
 pub(crate) use source::{FetchedSample, ProducedMeta};
@@ -47,6 +55,9 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+/// The largest [`AugmentConfig::perspective`]: ten times what YOLO documents for 640 pixels, for images a tenth as wide.
+pub const MAX_PERSPECTIVE: f32 = 0.01;
+
 /// Augmentation parameters. The JSON shape matches `TrainConfig.augment` in `docs/API.md`; fields missing from the
 /// JSON take the defaults below (the YOLO defaults).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -56,6 +67,9 @@ pub struct AugmentConfig {
     pub mosaic: f32,
     /// Probability of mixing in a second (augmented) sample (default 0.0).
     pub mixup: f32,
+    /// Probability of replacing a random rectangle, with the boxes in it, by that of a second (augmented) sample
+    /// (default 0.0; off during `close_mosaic` epochs).
+    pub cutmix: f32,
     /// Probability of pasting box crops from a donor sample (default 0.0; disabled during `close_mosaic` epochs).
     pub copy_paste: f32,
     /// Minimum per-box soft confidence weight required for a donor box to be pasted by `copy_paste` (default `0.0`,
@@ -69,6 +83,8 @@ pub struct AugmentConfig {
     pub gray_prob: f32,
     /// Probability of applying mild random erasing / cutout (default 0.0).
     pub erasing_prob: f32,
+    /// Probability of swapping the red and the blue channel (default 0.0).
+    pub bgr_prob: f32,
     /// HSV gains `[hue, saturation, value]` (default `[0.015, 0.7, 0.4]`). Hue is a fraction of a full turn.
     pub hsv: [f32; 3],
     /// Probability of a horizontal flip (default 0.5).
@@ -89,8 +105,11 @@ pub struct AugmentConfig {
     pub degrees: f32,
     /// Random shear range in degrees, `± shear` (default 0.0).
     pub shear: f32,
-    /// Turn mosaic (and mixup / copy-paste) off for the last `close_mosaic` epochs (default 10), at most half of
-    /// the run ([`AugmentConfig::close_mosaic_epochs`]).
+    /// Random perspective, `± perspective` per pixel from the centre in each axis (default 0.0, at most
+    /// [`MAX_PERSPECTIVE`]). As in YOLO it is not relative to the image size: 0.0005 to 0.001 suit 640 pixels.
+    pub perspective: f32,
+    /// Turn mosaic (and mixup / CutMix / copy-paste) off for the last `close_mosaic` epochs (default 10), at most
+    /// half of the run ([`AugmentConfig::close_mosaic_epochs`]).
     pub close_mosaic: u32,
     /// Epochs before mosaic closes over which to taper mixing probabilities and scale jitter (0 disables).
     #[serde(skip_serializing_if = "is_zero_u32")]
@@ -127,11 +146,13 @@ impl Default for AugmentConfig {
         AugmentConfig {
             mosaic: 1.0,
             mixup: 0.0,
+            cutmix: 0.0,
             copy_paste: 0.0,
             copy_paste_min_weight: 0.0,
             blur_prob: 0.0,
             gray_prob: 0.0,
             erasing_prob: 0.0,
+            bgr_prob: 0.0,
             hsv: [0.015, 0.7, 0.4],
             fliplr: 0.5,
             flipud: 0.0,
@@ -141,6 +162,7 @@ impl Default for AugmentConfig {
             translate: 0.1,
             degrees: 0.0,
             shear: 0.0,
+            perspective: 0.0,
             close_mosaic: 10,
             decay_epochs: 0,
             min_box_px: 2.0,
@@ -213,6 +235,7 @@ impl AugmentConfig {
         let strength = remaining as f32 / window as f32;
         self.mosaic *= strength;
         self.mixup *= strength;
+        self.cutmix *= strength;
         self.copy_paste *= strength;
         self.scale *= strength;
         let taper = |bound: f32| 1.0 + (bound - 1.0) * strength;
@@ -235,10 +258,12 @@ impl AugmentConfig {
         for (name, p) in [
             ("mosaic", self.mosaic),
             ("mixup", self.mixup),
+            ("cutmix", self.cutmix),
             ("copy_paste", self.copy_paste),
             ("blur_prob", self.blur_prob),
             ("gray_prob", self.gray_prob),
             ("erasing_prob", self.erasing_prob),
+            ("bgr_prob", self.bgr_prob),
             ("fliplr", self.fliplr),
             ("flipud", self.flipud),
         ] {
@@ -259,6 +284,12 @@ impl AugmentConfig {
             if !(v.is_finite() && v >= 0.0) {
                 return Err(format!("augment.{name} must be finite and >= 0, got {v}"));
             }
+        }
+        if !(0.0..=MAX_PERSPECTIVE).contains(&self.perspective) {
+            return Err(format!(
+                "augment.perspective must be in [0, {MAX_PERSPECTIVE}], got {}",
+                self.perspective
+            ));
         }
         if !(0.0..=1.0).contains(&self.copy_paste_min_weight) {
             return Err(format!(

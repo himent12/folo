@@ -1,11 +1,11 @@
-//! Box-aware geometric augmentations: random affine, flips.
+//! Box-aware geometric augmentations: random affine and perspective, flips.
 
 use super::AugmentConfig;
+use super::perspective::{BoxProjection, projective_sample, random_projective_matrix};
 use crate::bbox::BBox;
 use crate::image::Sample;
-use crate::letterbox::PAD_VALUE;
 use crate::rng::Rng;
-use crate::warp::{Affine, Plane, warp_affine, warp_plane};
+use crate::warp::{Affine, Plane, Projective, warp_plane};
 
 crate::data_structs! {
     /// Rules for dropping boxes that an augmentation made useless.
@@ -42,23 +42,7 @@ impl BoxFilter {
 /// corners, clipping to the output and dropping boxes that fail `filter`.
 /// The identity at the same size returns the sample unchanged (no filtering: nothing was transformed).
 pub fn affine_sample(s: &Sample, m: &Affine, width: u32, height: u32, filter: &BoxFilter) -> Sample {
-    if m.is_identity() && s.image.width == width && s.image.height == height {
-        return s.clone();
-    }
-    let mut boxes = s.boxes.clone();
-    let mut weights = s.weights.clone();
-    transform_boxes_in_place(
-        &mut boxes,
-        weights.as_mut(),
-        None,
-        s.image.width,
-        s.image.height,
-        m,
-        width,
-        height,
-        filter,
-    );
-    Sample { image: warp_affine(&s.image, m, width, height, [PAD_VALUE; 3]), boxes, weights }
+    projective_sample(s, &m.into(), width, height, filter)
 }
 
 /// Transforms normalised boxes of a `src_w x src_h` image through `m` into normalised boxes of `width x height`.
@@ -86,7 +70,7 @@ fn transform_boxes_with_areas(
     filter: &BoxFilter,
 ) -> Vec<BBox> {
     let mut out = boxes.to_vec();
-    transform_boxes_in_place(&mut out, None, orig_areas, src_w, src_h, m, width, height, filter);
+    transform_boxes_in_place(&mut out, None, orig_areas, src_w, src_h, &m.into(), width, height, filter);
     out
 }
 
@@ -290,7 +274,7 @@ pub(crate) fn transform_boxes_in_place(
     orig_areas: Option<&[f32]>,
     src_w: u32,
     src_h: u32,
-    m: &Affine,
+    m: &Projective,
     width: u32,
     height: u32,
     filter: &BoxFilter,
@@ -304,14 +288,14 @@ pub(crate) fn transform_boxes_in_place(
     if boxes.is_empty() {
         return;
     }
-    let Some(xf) = BoxTransform::new(src_w, src_h, m, width, height, filter) else {
-        boxes.clear();
-        if let Some(ws) = weights {
-            ws.clear();
-        }
-        return;
-    };
-    compact_boxes_and_weights(boxes, weights, |read, b| xf.map(&b, orig_areas.map(|a| a[read])));
+    let area = |read: usize| orig_areas.map(|a| a[read]);
+    if let Some(m) = m.as_affine() {
+        let xf = BoxTransform::new(src_w, src_h, &m, width, height, filter);
+        compact_boxes_and_weights(boxes, weights, |read, b| xf.as_ref()?.map(&b, area(read)));
+    } else {
+        let xf = BoxProjection::new([src_w, src_h], [width, height], m, filter);
+        compact_boxes_and_weights(boxes, weights, |read, b| xf.as_ref()?.map(&b, area(read)));
+    }
 }
 
 /// Builds the YOLO-style random affine for a `src_w x src_h` input rendered into `out_w x out_h`: centre, rotate and
@@ -339,10 +323,10 @@ pub fn random_affine_matrix(
         .then(&Affine::translate(tx * out_w as f64, ty * out_h as f64))
 }
 
-/// Random affine (scale, translate, shear, rotation) of a sample into `out_w x out_h`.
+/// Random affine (scale, translate, shear, rotation), and perspective if it is on, of a sample into `out_w x out_h`.
 pub fn random_affine(s: &Sample, out_w: u32, out_h: u32, cfg: &AugmentConfig, rng: &mut Rng) -> Sample {
-    let m = random_affine_matrix(s.image.width, s.image.height, out_w, out_h, cfg, rng);
-    affine_sample(s, &m, out_w, out_h, &cfg.box_filter())
+    let m = random_projective_matrix(s.image.width, s.image.height, out_w, out_h, cfg, rng);
+    projective_sample(s, &m, out_w, out_h, &cfg.box_filter())
 }
 
 /// [`random_affine`] of the sample whose image is `plane`'s source image ([`Plane::render`]) and whose boxes are
@@ -360,7 +344,7 @@ pub(crate) fn random_affine_plane(
     rng: &mut Rng,
 ) -> Sample {
     let (w, h) = (plane.width, plane.height);
-    let m = random_affine_matrix(w, h, out_w, out_h, cfg, rng);
+    let m = random_projective_matrix(w, h, out_w, out_h, cfg, rng);
     if m.is_identity() && (w, h) == (out_w, out_h) {
         return Sample {
             image: plane.render(),
@@ -464,6 +448,7 @@ pub(crate) fn resize_fit_rect(s: Sample, out_w: u32, out_h: u32) -> Sample {
 mod tests {
     use super::*;
     use crate::image::Image;
+    use crate::letterbox::PAD_VALUE;
     use crate::test_util::{assert_boxes_bit_exact, assert_panics};
 
     fn mk_sample(image: Image, boxes: Vec<BBox>) -> Sample {
@@ -540,7 +525,7 @@ mod tests {
     ) -> Vec<BBox> {
         let out = transform_boxes_with_areas(b, areas, src[0], src[1], m, out_sz[0], out_sz[1], f);
         let mut ip = b.to_vec();
-        transform_boxes_in_place(&mut ip, None, areas, src[0], src[1], m, out_sz[0], out_sz[1], f);
+        transform_boxes_in_place(&mut ip, None, areas, src[0], src[1], &m.into(), out_sz[0], out_sz[1], f);
         assert_eq!(out, ip);
         out
     }
