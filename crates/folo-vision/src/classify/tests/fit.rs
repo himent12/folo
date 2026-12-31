@@ -134,6 +134,9 @@ fn an_update_is_the_mean_gradient_of_its_images_in_any_batches() {
             bias.copy_from(&Tensor::from_vec(vec![1.0, -1.0], [2]).unwrap()).unwrap();
         });
         let mut t = ClassifyTrainer::new(m, cfg, &data).unwrap();
+        // A batch that is refused, here for want of gradients, does not count.
+        let first = data.epoch(0).next().unwrap().unwrap();
+        assert!(folo_core::with_no_grad(|| t.train_step(&first)).is_err());
         t.train_epoch(&data).unwrap();
         f32v(t.model().head.linear.bias.as_ref().unwrap())
     };

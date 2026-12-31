@@ -131,27 +131,33 @@ impl<M: Module> Fitter<M> {
         Ok(Fitter { model, cfg, ema, opt, acc, sched, accumulate, images: 0, epoch: 0 })
     }
 
-    /// Adds the gradients of `loss`, a sum over images, and updates the weights when enough batches have been summed. `value` is the
-    /// loss's value; one that is not finite stops the run before it reaches the weights.
+    /// Adds the gradients of `loss`, a sum over images, and updates the weights when enough batches have been summed.
+    /// `value` is the loss's value; one that is not finite stops the run before it reaches the weights. A batch that
+    /// is refused leaves no trace in later updates.
     pub(crate) fn backward(&mut self, loss: Tensor, value: f32) -> Result<()> {
-        if !value.is_finite() {
-            return Err(Error::Failed(format!("the loss became {value}; try a lower learning rate")));
-        }
-        self.acc.add_owned(loss.backward_consuming()?)?;
-        if self.acc.passes() >= self.accumulate { self.update() } else { Ok(()) }
+        self.add(loss, value, 0)
     }
 
     /// [`Fitter::backward`] for the mean loss of `images` images. The update is the mean gradient of all its images,
     /// however many batches they come in, and also when an epoch ends before the update is full.
     pub(crate) fn backward_mean(&mut self, loss: Tensor, value: f32, images: usize) -> Result<()> {
+        self.add(loss.mul_scalar(images as f32)?, value, images)
+    }
+
+    fn add(&mut self, loss: Tensor, value: f32, images: usize) -> Result<()> {
+        if !value.is_finite() {
+            return Err(Error::Failed(format!("the loss became {value}; try a lower learning rate")));
+        }
+        self.acc.add_owned(loss.backward_consuming()?)?;
         self.images += images;
-        self.backward(loss.mul_scalar(images as f32)?, value)
+        if self.acc.passes() >= self.accumulate { self.update() } else { Ok(()) }
     }
 
     fn update(&mut self) -> Result<()> {
-        // Unlike `clip_grad_norm`, this also sees a gradient that is not finite on a GPU.
         let share = 1.0 / std::mem::take(&mut self.images).max(1) as f32;
+        // Unlike `clip_grad_norm`, this also sees a gradient that is not finite on a GPU.
         if !self.acc.unscale_clip(share, self.cfg.clip_grad_norm)? {
+            self.acc.zero();
             return Err(Error::Failed("a gradient is not finite; try a lower learning rate".into()));
         }
         self.sched.apply(&mut *self.opt);
@@ -216,47 +222,68 @@ mod tests {
     use super::*;
     use crate::test_util::{f32v, test_gpu};
 
+    /// One SGD step of size 0.1 per batch.
+    fn fitter(device: Device, clip_grad_norm: f64) -> Fitter<Linear> {
+        let mut model = Linear::new(2, 1, true, &mut Rng::seed(0));
+        Module::to_device(&mut model, device).unwrap();
+        let cfg = FitConfig {
+            optimizer: OptimKind::Sgd,
+            lr0: 0.1,
+            lrf: 1.0,
+            momentum: 0.0,
+            weight_decay: 0.0,
+            warmup_epochs: 0.0,
+            nominal_batch: 1,
+            clip_grad_norm,
+            ema: false,
+            ..FitConfig::default()
+        };
+        Fitter::new(model, device, |_| unreachable!("no averaging"), cfg, 1, 4).unwrap()
+    }
+
+    /// A loss whose gradient by the weights is `g`.
+    fn loss(f: &Fitter<Linear>, g: [f32; 2]) -> Tensor {
+        let w = &f.model.weight;
+        let g = Tensor::from_vec(g.to_vec(), w.dims()).unwrap().to_device(w.device()).unwrap();
+        w.mul(&g).unwrap().sum_all().unwrap()
+    }
+
+    fn assert_step(before: &[f32], after: &[f32], want: [f32; 2]) {
+        for ((b, a), w) in before.iter().zip(after).zip(want) {
+            assert!((b - a - w).abs() < 1e-4, "{before:?} -> {after:?}, not {want:?}");
+        }
+    }
+
     #[test]
     fn updates_clip_the_gradient_and_stop_at_a_bad_one() {
         for device in [Some(Device::Cpu), test_gpu()].into_iter().flatten() {
-            for clip_grad_norm in [0.0, 10.0] {
-                let mut model = Linear::new(2, 1, true, &mut Rng::seed(0));
-                Module::to_device(&mut model, device).unwrap();
-                let cfg = FitConfig {
-                    optimizer: OptimKind::Sgd,
-                    lr0: 0.1,
-                    lrf: 1.0,
-                    momentum: 0.0,
-                    weight_decay: 0.0,
-                    warmup_epochs: 0.0,
-                    nominal_batch: 1,
-                    clip_grad_norm,
-                    ema: false,
-                    ..FitConfig::default()
-                };
-                let mut f = Fitter::new(model, device, |_| unreachable!("no averaging"), cfg, 1, 4).unwrap();
-                // A loss whose gradient by the weights is `g`.
-                let loss = |f: &Fitter<Linear>, g: [f32; 2]| {
-                    let g = Tensor::from_vec(g.to_vec(), f.model.weight.dims())
-                        .unwrap()
-                        .to_device(device)
-                        .unwrap();
-                    f.model.weight.mul(&g).unwrap().sum_all().unwrap()
-                };
+            for (clip_grad_norm, step) in [(0.0, [3.0, 4.0]), (10.0, [0.6, 0.8])] {
+                let mut f = fitter(device, clip_grad_norm);
                 let before = f32v(&f.model.weight);
                 f.backward(loss(&f, [30.0, 40.0]), 1.0).unwrap();
                 let after = f32v(&f.model.weight);
-                let scale = if clip_grad_norm > 0.0 { 0.2 } else { 1.0 };
-                for ((a, b), g) in after.iter().zip(&before).zip([30.0, 40.0]) {
-                    assert!(
-                        (b - a - 0.1 * scale * g).abs() < 1e-4,
-                        "{device:?}, clip {clip_grad_norm}: {b} -> {a}"
-                    );
-                }
+                assert_step(&before, &after, step);
                 // The loss's value looks fine, but its gradient is not.
                 assert!(f.backward(loss(&f, [f32::INFINITY, 1.0]), 1.0).is_err(), "{device:?}");
                 assert_eq!(f32v(&f.model.weight), after);
             }
+        }
+    }
+
+    #[test]
+    fn a_refused_batch_leaves_no_trace() {
+        for device in [Some(Device::Cpu), test_gpu()].into_iter().flatten() {
+            let mut f = fitter(device, 0.0);
+            let before = f32v(&f.model.weight);
+            let detached = folo_core::with_no_grad(|| loss(&f, [1.0, 1.0]));
+            for (bad, value) in
+                [(loss(&f, [1.0, 1.0]), f32::NAN), (detached, 1.0), (loss(&f, [f32::INFINITY, 1.0]), 1.0)]
+            {
+                assert!(f.backward_mean(bad, value, 5).is_err(), "{device:?}");
+                assert_eq!(f32v(&f.model.weight), before);
+            }
+            f.backward_mean(loss(&f, [30.0, 40.0]), 1.0, 5).unwrap();
+            assert_step(&before, &f32v(&f.model.weight), [3.0, 4.0]);
         }
     }
 }
