@@ -556,9 +556,11 @@ updating them after every batch can score higher:
 folo train --data data.yaml --weights folo-n --epochs 100 --batch 16 --set nbs=16
 ```
 
-Try it when the training split has at most about 1,600 images and an image has 5 or more boxes on average
-(`folo dataset stats data.yaml` prints the number of images and boxes). Keep the default for larger datasets and for
-fewer boxes. Test AP of `folo-n` on RF100-VL, with 95% intervals over the datasets:
+Try it when the training split has at most about 1,600 images and an image has 5 or more boxes on average, counting
+images without boxes. For an estimate, divide the boxes by the images of all splits, which
+`folo dataset stats data.yaml` prints. Keep the default for larger datasets and for fewer boxes.
+
+Test AP of `folo-n` on RF100-VL, with 95% intervals over the datasets:
 
 | datasets | runs each | mean change with `nbs=16` | datasets that gain |
 |---|---:|---:|---:|
@@ -568,16 +570,18 @@ fewer boxes. Test AP of `folo-n` on RF100-VL, with 95% intervals over the datase
 
 - **Large datasets can lose more.** The two largest, with 5,252 and 8,791 training images, lost 1.5 and 2.6 points. The
   four with 1,752 to 4,473 gained 0.1 to 0.7, but from one run each, so 1,600 is a cautious limit and not a sharp one.
-- **It does not help every small dataset.** Among the 21, the change went from −1.6 to +2.0 points. If you can, train
-  with both settings and compare them on your validation images.
-- **Few boxes can cost a lot.** `brain-tumor`, with about one box per image, fell from 38.5 to 34.2 on average over
-  three runs.
-- **Other models are less certain.** `folo-s` gained 1.7 points on 16 datasets with many boxes (one run each).
-  `folo2-l` gained on four of six (one run each). Training from scratch was not tested.
+- **It does not help every small dataset.** Among the 21, the change went from −1.6 to +2.0 points. BCCD, which is not in
+  RF100-VL, has many boxes and did not change (three runs). If you can, train with both settings and compare them on
+  your validation images.
+- **Few boxes can cost a lot.** `brain-tumor`, also not in RF100-VL, has about one box per image and fell from 38.5 to
+  34.2 on average over three runs.
+- **Other models are less certain.** `folo-s` gained 1.7 points on 16 datasets with many boxes (one run each),
+  but the pattern was found on these datasets, so they cannot confirm it. `folo2-l` gained on four of six (one run
+  each). Training from scratch was not tested.
 - **Cost:** an epoch takes about 10% longer.
 
-All runs used a batch of 16. With a larger batch, set `nbs` to the batch size: a smaller `nbs` would also raise the
-weight decay.
+All runs used a batch of 16. With a batch of 17 to 42, set `nbs` to the batch size: a smaller `nbs` would also raise
+the weight decay. From 43 on, the default already updates the weights after every batch.
 
 ### RandAugment
 `augment::randaugment` applies a few operations picked at random, all with one strength, as in RandAugment (Cubuk et al.
