@@ -244,7 +244,7 @@ fn run(cli: Cli, out: Out) -> Result<(), CliError> {
                 _ => describe::describe(&Cli::command(), &args.command, !args.no_mcp_tools)?,
             };
             if out.json {
-                out.record(&surface);
+                out.record_value(surface);
             } else {
                 println!("{}", serde_json::to_string_pretty(&surface).expect("JSON value serializes"));
             }

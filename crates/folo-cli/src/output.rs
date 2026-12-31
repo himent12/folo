@@ -166,6 +166,11 @@ impl Out {
         let _ = self.try_record(value);
     }
 
+    /// [`Out::record`] for a value that is already JSON: nothing is copied.
+    pub(crate) fn record_value(&self, value: Value) {
+        let _ = self.try_record_value(value);
+    }
+
     /// Write and flush a record, allowing streaming producers to notice a closed reader.
     pub(crate) fn try_record<T: Serialize>(&self, value: &T) -> std::io::Result<()> {
         if !self.json {
