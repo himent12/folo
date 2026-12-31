@@ -3,8 +3,10 @@ use std::collections::BTreeMap;
 use folo_core::{DType, Device, Tensor, f16};
 use folo_test_support::TestDir;
 
+use super::fast::Simd;
 use super::*;
 use crate::copy::nbytes;
+use crate::io::file::PAR_VALIDATE_BYTES;
 use crate::io::{
     self, FileKind, FloatDType, FoloFile, LoadOptions, Metadata, ModelConfig, ModelFile, Purpose,
 };
@@ -418,7 +420,8 @@ fn strict_load_matches_scalar_bits_for_aligned_and_cross_byte_groups() {
         for escape in [false, true] {
             for group in [1, 3, 64, 96, 108, 128] {
                 let file = load(matrix(bits, escape, group)).unwrap();
-                let expected = file.tensor("layer.weight").unwrap().to_dtype(DType::F32).unwrap();
+                let data = matrix(bits, escape, group);
+                let expected = scalar(Table::parse(&data).unwrap().0, &data).unwrap();
                 let bits_of =
                     |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
                 // A contiguous subview must update exactly its range and version.
@@ -427,7 +430,9 @@ fn strict_load_matches_scalar_bits_for_aligned_and_cross_byte_groups() {
                 let version = storage.storage_version();
                 file.load(&target, &LoadOptions::strict(Purpose::Inference)).unwrap();
                 assert_eq!(storage.storage_version(), version + 1);
-                assert_eq!(bits_of(&target.1), bits_of(&expected), "{bits} {escape} {group}");
+                assert_eq!(bits_of(&target.1), expected, "{bits} {escape} {group}");
+                let half = file.tensor("layer.weight").unwrap();
+                assert_eq!(bits_of(&half.to_dtype(DType::F32).unwrap()), expected, "{bits} {escape} {group}");
                 for row in [0, 4] {
                     assert_eq!(storage.narrow(0, row, 1).unwrap().to_vec::<f32>().unwrap(), vec![1.; group]);
                 }
@@ -436,27 +441,67 @@ fn strict_load_matches_scalar_bits_for_aligned_and_cross_byte_groups() {
     }
 }
 
+fn scalar(table: Table, data: &[u8]) -> Result<Vec<u32>> {
+    let mut bits = Vec::new();
+    table.visit(data, |v| bits.push(v.to_f32().to_bits()))?;
+    Ok(bits)
+}
+
+/// The packed widths, each with the escape setting for which [`Packed::validate`] has a fast path.
+const FAST: [(u8, bool); 6] = [(4, false), (4, true), (5, false), (5, true), (6, false), (8, false)];
+
+/// Runs that end inside a vector, groups that start inside a byte, and groups larger than an unpacked run.
+#[test]
+fn every_group_size_expands_to_the_scalar_bits_with_and_without_simd() {
+    for (bits, escape) in FAST {
+        for group in (16..=70).chain([108, 127, 128, 1023, 1025, 2100]) {
+            let data = matrix(bits, escape, group);
+            let block = Packed::Lookup(Table::parse(&data).unwrap().0);
+            let Packed::Lookup(table) = block else { unreachable!() };
+            let expected = scalar(table, &data).unwrap();
+            for simd in [None, Simd::detect()] {
+                // The portable loop leaves small groups and those that start inside a byte to the scalar reader.
+                let direct = simd.is_some() || (group >= 64 && group * usize::from(bits) % 8 == 0);
+                let checked = block.validate_with(simd, &data).unwrap();
+                assert_eq!(checked.is_some(), direct);
+                let Some(checked) = checked else { continue };
+                let (mut full, mut half) = (vec![f32::NAN; 3 * group], vec![f16::NAN; 3 * group]);
+                checked.expand(&mut full);
+                checked.expand(&mut half);
+                for got in [full, half.into_iter().map(f16::to_f32).collect()] {
+                    let got: Vec<u32> = got.into_iter().map(f32::to_bits).collect();
+                    assert!(got == expected, "{bits} bits, escape {escape}, group {group}, {simd:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn preflight_matches_scalar_for_each_payload_bit_flip() {
-    for (bits, escape) in [(4, true), (5, true), (6, false), (8, false)] {
-        let mut data = matrix(bits, escape, 96);
+    // Groups of 17, 33 and 108 leave padding after the last code of some widths.
+    let cases =
+        FAST.into_iter().flat_map(|(bits, escape)| [17, 33, 96, 108].map(|group| (bits, escape, group)));
+    for (bits, escape, group) in cases {
+        let mut data = matrix(bits, escape, group);
         let (table, _) = Table::parse(&data).unwrap();
         let block = Packed::Lookup(table);
-        assert!(block.validate(&data).unwrap().is_some());
+        let mut got = vec![0.; 3 * group];
         for bit in HEADER * 8..data.len() * 8 {
             data[bit / 8] ^= 1 << (bit % 8);
-            let mut expected = Vec::new();
-            let reference = table.visit(&data, |v| expected.push(v.to_f32().to_bits()));
-            let checked = block.validate(&data);
-            assert_eq!(
-                checked.as_ref().err().map(ToString::to_string),
-                reference.err().map(|e| e.to_string()),
-                "width {bits}, bit {bit}"
-            );
-            if let Ok(Some(fast)) = checked {
-                let mut got = [f32::NAN; 3 * 96];
-                fast.expand(&mut got);
-                assert_eq!(got.map(f32::to_bits).as_slice(), expected, "width {bits}, bit {bit}");
+            let reference = scalar(table, &data).map_err(|e| e.to_string());
+            for simd in [None, Simd::detect()] {
+                let at = || format!("width {bits}, escape {escape}, group {group}, bit {bit}, {simd:?}");
+                match (block.validate_with(simd, &data), &reference) {
+                    (Ok(fast), Ok(expected)) => {
+                        if let Some(fast) = fast {
+                            fast.expand(&mut got);
+                            assert!(got.iter().map(|v| v.to_bits()).eq(expected.iter().copied()), "{}", at());
+                        }
+                    }
+                    (Err(got), Err(expected)) => assert_eq!(got.to_string(), *expected, "{}", at()),
+                    (got, _) => panic!("{}: {:?}", at(), got.map(|fast| fast.is_some())),
+                }
             }
             data[bit / 8] ^= 1 << (bit % 8);
         }
@@ -534,15 +579,57 @@ fn preflight_reports_first_error_in_decode_order() {
     assert!(error(&data).contains("nonfinite LUT1 coefficient"));
 }
 
+struct Net(Vec<(String, Tensor)>);
+impl Module for Net {
+    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
+        self.0.iter().for_each(|(n, t)| f(n, t, TensorKind::Parameter));
+    }
+}
+
+/// Enough packed bytes that several threads validate them.
+#[test]
+fn parallel_validation_reports_the_first_bad_block_and_writes_nothing() {
+    let group = 60_000;
+    let good = matrix(8, false, group);
+    let names: Vec<String> = (10..22).map(|i| format!("l{i}.weight")).collect();
+    assert!(names.len() * good.len() >= PAR_VALIDATE_BYTES);
+    let load = |threads, bad: &[(usize, usize)]| {
+        let entry = |(i, name): (usize, &String)| {
+            let mut data = good.clone();
+            for &(_, at) in bad.iter().filter(|b| b.0 == i) {
+                data[at..at + 2].copy_from_slice(&f16::NAN.to_le_bytes());
+            }
+            (name.clone(), Tensor::from_vec(data, [good.len()]).unwrap())
+        };
+        let mut buf = Vec::new();
+        let entries: Vec<_> = names.iter().enumerate().map(entry).collect();
+        io::safetensors::write(&mut buf, Some(&header()), &entries).unwrap();
+        let file = ModelFile::from_bytes(buf).unwrap();
+        let net = Net(names.iter().map(|n| (n.clone(), Tensor::zeros([3, group]))).collect());
+        let done = in_threads(threads, || file.load(&net, &LoadOptions::strict(Purpose::Inference)));
+        (done.map_err(|e| e.to_string()), net)
+    };
+    let (table, _) = Table::parse(&good).unwrap();
+    let expected = scalar(table, &good).unwrap();
+    for threads in [1, 4] {
+        let (done, net) = load(threads, &[]);
+        assert_eq!(done.unwrap().loaded, names);
+        for (name, t) in &net.0 {
+            assert!(
+                t.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).eq(expected.iter().copied()),
+                "{name}"
+            );
+        }
+        // The last scale of block 4 takes longer to find than the first coefficient of block 9.
+        let (done, net) = load(threads, &[(9, HEADER), (4, table.end_scales - 2)]);
+        assert!(done.unwrap_err().contains("invalid LUT1 group scale"));
+        assert!(net.0.iter().all(|(_, t)| t.storage_version() == 0));
+    }
+}
+
 /// More than 1 MiB of packed weights, so that they expand on several threads, and into device batches.
 #[test]
 fn packed_weights_load_the_same_in_parallel_and_on_a_device() {
-    struct Net(Vec<(&'static str, Tensor)>);
-    impl Module for Net {
-        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-            self.0.iter().for_each(|(n, t)| f(n, t, TensorKind::Parameter));
-        }
-    }
     let _g = device(None);
     // 4 and 8 bits take the checked fast path, 3 bits the scalar decoder.
     let packed = [("a.weight", 4, true), ("b.weight", 8, false), ("c.weight", 3, true)];
@@ -564,7 +651,7 @@ fn packed_weights_load_the_same_in_parallel_and_on_a_device() {
     assert!(decoded.iter().map(nbytes).sum::<usize>() > 1 << 20);
     for (threads, to) in [(1, Device::Cpu), (4, Device::Cpu), (4, DEV)] {
         let zeros = |t: &Tensor| Tensor::zeros_with(t.shape(), DType::F32, to).unwrap();
-        let net = Net(names.into_iter().zip(decoded.iter().map(zeros)).collect());
+        let net = Net(names.map(String::from).into_iter().zip(decoded.iter().map(zeros)).collect());
         in_threads(threads, || file.load(&net, &LoadOptions::strict(Purpose::Inference))).unwrap();
         for ((name, got), want) in net.0.iter().zip(&decoded) {
             assert!(bits_of(got) == bits_of(want), "{name}, {threads} threads, {to}");

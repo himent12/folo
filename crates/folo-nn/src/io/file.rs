@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use folo_core::{DType, Tensor};
+use rayon::prelude::*;
 
 use super::checkpoint::{self, CheckpointMeta};
 use super::ensure_err;
@@ -14,6 +15,9 @@ use super::task::{CustomMetadata, FileMetadata, TaskKind};
 use crate::copy::copy_each;
 use crate::module::Module;
 use crate::{Error, Result};
+
+/// Fewer packed bytes than this are validated on the calling thread: waking the pool would cost more.
+pub(super) const PAR_VALIDATE_BYTES: usize = 2 << 20;
 
 /// Tensor namespace, decided by the first dotted segment (docs/FORMAT.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -560,11 +564,19 @@ impl FoloFile {
         // A malformed late block must fail before changing earlier parameters.
         // Visit only selected weights, without retaining a second decoded model.
         if !self.packed.is_empty() {
-            for (_, _, i, checked) in &mut plan {
-                if let Some(block) = &self.packed[*i] {
-                    *checked =
-                        block.validate(self.container.data(&self.bytes, &self.container.tensors[*i]))?;
-                }
+            let data = |i: usize| self.container.data(&self.bytes, &self.container.tensors[i]);
+            let validate = |&(_, _, i, _): &(_, _, usize, _)| {
+                self.packed[i].as_ref().map_or(Ok(None), |block| block.validate(data(i)))
+            };
+            let packed = plan.iter().filter(|p| self.packed[p.2].is_some()).map(|p| data(p.2).len());
+            // On a fresh mapping this is also the first read of every page.
+            let checked: Vec<_> = if packed.sum::<usize>() >= PAR_VALIDATE_BYTES {
+                folo_core::cpu::in_pool(|| plan.par_iter().map(validate).collect())
+            } else {
+                plan.iter().map(validate).collect()
+            };
+            for (item, checked) in plan.iter_mut().zip(checked) {
+                item.3 = checked?;
             }
         }
         copy_each(
@@ -580,7 +592,13 @@ impl FoloFile {
                 }
                 self.try_load_dense(i, host)
             },
-            |&(dst, _, i, _)| Ok(self.tensor_at(i)?.to_dtype(dst.dtype())?),
+            |&(dst, _, i, ref checked)| {
+                let value = match checked {
+                    Some(block) => block.tensor(&self.container.tensors[i])?,
+                    None => self.tensor_at(i)?,
+                };
+                Ok(value.to_dtype(dst.dtype())?)
+            },
         )?;
         let loaded: Vec<String> = plan.iter().map(|&(_, name, ..)| name.to_string()).collect();
         skipped.sort_by(|a, b| a.name.cmp(&b.name));
