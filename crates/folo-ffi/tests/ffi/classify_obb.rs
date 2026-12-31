@@ -56,6 +56,20 @@ pub(crate) fn save_classify(path: &Path, is_v2: bool) {
     model.save(path).unwrap();
 }
 
+/// A classifier with every value of some parameters replaced.
+fn save_damaged_classify(path: &Path, damage: &[(&str, f32)]) {
+    save_classify(path, false);
+    let model = FoloClassifier::open(path).unwrap();
+    let params = model.named_parameters();
+    let _guard = no_grad();
+    for (name, value) in damage {
+        let (_, param) = params.iter().find(|(n, _)| n == name).unwrap();
+        let values = vec![*value; param.dims().iter().product()];
+        param.copy_from(&Tensor::from_vec(values, param.dims()).unwrap()).unwrap();
+    }
+    model.save(path).unwrap();
+}
+
 pub(crate) fn save_obb(path: &Path, is_v2: bool, head: HeadMode) {
     let config = ModelConfig { head: head.as_str().into(), ..config(is_v2) };
     let mut model = obb::FoloObbModel::with_rng(&config, &mut Rng::seed(53)).unwrap();
@@ -184,6 +198,20 @@ fn classes_match_the_engine_in_every_pixel_format() {
         let (_pixels, view) = caller_frame(&img, FoloPixelFormat::Bgra32, 5);
         assert_classes(classify(&model, &view, c"").get(), &want, 5);
 
+        // A part of a packed image, with the row pitch of the whole.
+        let part = img.data.chunks(270).skip(4).take(32).flat_map(|row| &row[30..126]).copied().collect();
+        let first = 4 * 270 + 30;
+        let view = FoloImageView {
+            data: img.data[first..].as_ptr(),
+            data_len: img.data.len() - first,
+            width: 32,
+            height: 32,
+            channels: FoloPixelFormat::Rgb24.code(),
+            stride_bytes: 270,
+        };
+        let want = scores(&Image { data: part, width: 32, height: 32 }, IMGSZ);
+        assert_classes(classify(&model, &view, c"").get(), &want, 5);
+
         // A file at another input size.
         let (img, file) = (&images()[0], dir.join("a.png"));
         write_image(img, &file, ImageFormat::Png).unwrap();
@@ -195,6 +223,27 @@ fn classes_match_the_engine_in_every_pixel_format() {
             folo_classify_result_free,
         );
         assert_eq!(assert_classes(result.get(), &scores(img, 96), 3)["effective"]["imgsz"], 96);
+    }
+}
+
+/// Softmax makes every probability NaN when one logit is NaN or infinite. That is not an answer.
+#[test]
+fn a_classifier_whose_scores_are_not_finite_gives_an_error() {
+    let dir = TestDir::new("ffi-classify-nan");
+    let (_pixels, view) = caller_frame(&synthetic_rgb_image(64, 64), FoloPixelFormat::Rgb24, 0);
+    // The weights of the second file are finite. Their products are not.
+    let damages: [&[(&str, f32)]; 2] =
+        [&[("head.linear.bias", f32::NAN)], &[("head.conv.bn.bias", 10.0), ("head.linear.weight", f32::MAX)]];
+    for (i, damage) in damages.into_iter().enumerate() {
+        let weights = dir.join(format!("{i}.folo"));
+        save_damaged_classify(&weights, damage);
+        let model = open_classify(&weights, CPU);
+        let mut out = ptr::dangling_mut();
+        let status = unsafe { folo_classify_predict_image(model.as_ptr(), &view, c"".as_ptr(), &mut out) };
+        assert_eq!((status, out.is_null()), (FoloStatus::Internal.code(), true), "{damage:?}");
+        let (message, code) = last_err();
+        assert!(message.unwrap().contains("not finite numbers"), "{damage:?}: {:?}", last_err());
+        assert_eq!(code.as_deref(), Some("internal"));
     }
 }
 

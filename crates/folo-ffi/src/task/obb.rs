@@ -1,5 +1,7 @@
 //! Oriented-box detectors: boxes with an angle.
 
+use std::mem::replace;
+
 use folo_core::Tensor;
 use folo_data::Letterbox;
 use folo_data::dataset::obb::unletterbox;
@@ -65,7 +67,7 @@ impl TaskNet for obb::FoloObbModel {
         lb: Letterbox,
         settings: &ObbSettings,
     ) -> Result<Vec<Vec<ObbDetection>>> {
-        let mut images = detections(&out, settings)?;
+        let mut images = detections(out, settings)?;
         for found in &mut images {
             found.retain_mut(|d| unletterbox(&d.bbox, &lb).map(|b| d.bbox = b).is_some());
         }
@@ -75,15 +77,17 @@ impl TaskNet for obb::FoloObbModel {
 
 /// [`ObbOutput::detections`] of the wanted classes alone. Those of other classes neither suppress one of these nor count
 /// towards `max_det`.
-fn detections(out: &ObbOutput, ObbSettings { nms, classes }: &ObbSettings) -> Result<Vec<Vec<ObbDetection>>> {
+fn detections(
+    mut out: ObbOutput,
+    ObbSettings { nms, classes }: &ObbSettings,
+) -> Result<Vec<Vec<ObbDetection>>> {
     let Some(classes) = classes else { return out.detections(nms) };
-    // No IoU is above 1, so this gives every candidate, best first.
-    let every =
-        ObbNmsConfig { iou: 1.0, max_det: usize::MAX, max_candidates: usize::MAX, agnostic: false, ..*nms };
-    let mut images = out.detections(&every)?;
+    // Read as an NMS-free output without a limit, it gives every candidate, best first.
+    let head = replace(&mut out.mode, HeadMode::O2o);
+    let mut images = out.detections(&ObbNmsConfig { max_det: usize::MAX, ..*nms })?;
     for found in &mut images {
         found.retain(|d| classes.binary_search(&d.class).is_ok());
-        match out.mode {
+        match head {
             HeadMode::O2m => *found = obb_nms(found, nms),
             HeadMode::O2o => found.truncate(nms.max_det),
         }

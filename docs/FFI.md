@@ -237,13 +237,21 @@ to the device, and `postprocess_ms` includes waiting for it.
 `options_json` fields: `top_k` (5), `imgsz` and `detailed_timing`.
 
 The model sees the central square of the image, scaled to `imgsz`, as in validation. The rest does not count. To
-classify another part, such as the box of a detector, pass a view of it: move `data` to its first pixel, keep
-`stride_bytes`, and count `data_len` from there.
+classify another part, such as the box of a detector, pass a view of it:
+
+- `data`: the first pixel of the part.
+- `width` and `height`: those of the part.
+- `stride_bytes`: the bytes from one row of the whole image to the next. Do not pass `0`, even if the whole image has no
+  padding: its rows are `width * bytes per pixel` of the whole image apart.
+- `data_len`: the bytes from `data` to the end of the whole image.
 
 `FoloClassifyResult` holds the `num_top` most likely classes in `top`, best first, each with `class_id`, `score` and
 `name`. There are `top_k` of them, or all classes if the model has fewer. `scores[class_id]` is the probability of every
 class. `FoloClassifyResult.json` has `image`, `top` (`class`, `name`, `score`), `timing`, `device`, `precision` and
 `effective` (`imgsz`, `top_k`). It leaves out the other probabilities.
+
+A probability is always a finite number. If a model gives others, because its weights are damaged or too large for
+`f16`, the call fails with `FOLO_ERR_INTERNAL`.
 
 `inference_ms` always includes waiting for the device, because the probabilities are read back with it.
 
@@ -267,20 +275,22 @@ class. `FoloClassifyResult.json` has `image`, `top` (`class`, `name`, `score`), 
 | `detailed_timing` | `false` | Wait for the device before `inference_ms` ends |
 
 `classes` applies before `iou` and `max_det`, so objects of other classes neither drop a wanted box nor use up
-`max_det`. An exact name wins over one in another letter case. An unknown class is an error, and an empty list finds
-nothing. Models with a one-to-one head (`head_mode` is `"o2o"`) run no NMS, so `iou` and `agnostic_nms` do nothing.
+`max_det`. The letters A to Z in a name match in either case, but an exact name wins. An unknown class is an error, and
+an empty list finds nothing. Models with a one-to-one head (`head_mode` is `"o2o"`) run no NMS, so `iou` and
+`agnostic_nms` do nothing.
 
 A `FoloObbDetection` has the centre `cx, cy`, the sides `w` and `h`, and `angle` in radians in `[0, π/2)`: `w` lies
-along the angle, which turns clockwise on screen, as in OpenCV. `corners` has the same box as `x0, y0, …, x3, y3` in drawing
-order. All are in image pixels, and corners can lie outside the image. `FoloObbResult.json` has `image`, `boxes`,
-`timing`, `device`, `precision` and `effective`. A box has `class`, `name`, `score`, `cx`, `cy`, `w`, `h`, `angle` and
-`corners` as a list of `[x, y]`.
+along the angle, which turns clockwise on screen, as in OpenCV. `corners` has the same box as `x0, y0, …, x3, y3` in
+drawing order. All are in image pixels, and corners can lie outside the image. `FoloObbResult.json` has `image`,
+`boxes`, `timing`, `device`, `precision` and `effective`. A box has `class`, `name`, `score`, `cx`, `cy`, `w`, `h`,
+`angle` and `corners` as a list of `[x, y]`.
 
 ### How close results are to the Rust API
 
 Detection, segmentation and pose give exactly the results of the Rust API. Classification and oriented boxes scale
 pixels to `[0, 1]` as detection does, and `FoloClassifier::predict` and the Rust `FoloObbModel::predict` round this
-scaling differently in the last bit. Their scores and boxes can therefore differ in the last digits.
+scaling differently in the last bit. Their scores and boxes can therefore differ in the last digits. When two classes or
+boxes are almost equal, or a score is very close to `conf`, this can also change which one is in the result.
 
 ### Tracking & model export
 

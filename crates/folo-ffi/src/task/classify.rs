@@ -10,7 +10,7 @@ use folo_vision::classify::{ClassificationResult, FoloClassifier};
 use serde_json::json;
 
 use super::{About, RESULT_BYTES, Source, TaskHandle, TaskNet};
-use crate::error::{FfiResult, make_cstring};
+use crate::error::{FfiError, FfiResult, ensure_ffi, make_cstring};
 use crate::options::ClassifyOptions;
 use crate::results::{Json, write_class};
 use crate::types::{FoloClassifyModel, FoloClassifyResult, HandleTable, alloc_classify_result};
@@ -70,13 +70,17 @@ impl TaskNet for FoloClassifier {
 /// The `k` classes with the highest scores, best first, in the order of [`ClassificationResult::top5`]: equal scores by
 /// id, NaN last.
 fn best_classes(scores: &[f32], k: usize) -> Vec<u32> {
-    let rank = |id: u32| {
-        let score = scores[id as usize];
+    let rank = |id: &u32| {
+        let score = scores[*id as usize];
         if score.is_nan() { f32::NEG_INFINITY } else { score }
     };
+    let order = |a: &u32, b: &u32| rank(b).total_cmp(&rank(a)).then(a.cmp(b));
     let mut ids: Vec<u32> = (0..scores.len() as u32).collect();
-    ids.sort_by(|&a, &b| rank(b).total_cmp(&rank(a)));
-    ids.truncate(k);
+    if k < ids.len() {
+        ids.select_nth_unstable_by(k, order);
+        ids.truncate(k);
+    }
+    ids.sort_unstable_by(order);
     ids
 }
 
@@ -100,6 +104,13 @@ pub(crate) fn predict_classify(
     handle.predict(source, opts.call(), &top_k, |_, mut found| {
         let [width, height] = found.size;
         let Scores { all, top } = found.objects.pop().expect("one result per image");
+        ensure_ffi!(
+            all.iter().all(|p| p.is_finite()),
+            FfiError::internal(format!(
+                "the scores of the model are not finite numbers: its weights are damaged, or too large for {}",
+                handle.dtype
+            ))
+        );
         let mut out = Json::with_capacity(RESULT_BYTES + top.len() * CLASS_BYTES);
         out.field("{\"image\":", &json!({ "width": width, "height": height }))?;
         out.text(",\"top\":[");

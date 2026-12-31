@@ -656,11 +656,15 @@ void folo_classify_free(FoloClassifyModel* model);
 
 /**
  * Classifies a borrowed FoloImageView. The model sees the central square of the
- * image, as in validation. For another part, pass a view of that part.
+ * image, as in validation. For another part, pass a view of that part, with
+ * the row pitch of the whole image in `stride_bytes` (not 0).
  *
  * `options_json` may be NULL or empty for defaults. Supported JSON fields:
  * - `top_k` (5): how many of the most likely classes to list in `top`
  * - `imgsz` (the model's), `detailed_timing`
+ *
+ * Fails with FOLO_ERR_INTERNAL if the scores of the model are not finite
+ * numbers: its weights are damaged, or too large for f16.
  */
 int32_t folo_classify_predict_image(
     const FoloClassifyModel* model,
