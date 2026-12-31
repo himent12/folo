@@ -21,10 +21,6 @@ crate::util::delegate_methods! {
     pub fn recorded_distill(run_dir: &std::path::Path) -> Option<folo_vision::DistillConfig> => serde_json::from_value(recorded_train(run_dir)?.get("distill")?.clone()).ok();
     /// Architecture recorded in a run's `config.json` / checkpoint (`arch`), `None` when unrecorded.
     pub fn recorded_arch(run_dir: &std::path::Path) -> Option<String> => recorded_train(run_dir)?.get("arch")?.as_str().map(str::to_string);
-    /// Optimizer recorded in a run's `config.json` / checkpoint (`optimizer`), `None` when unrecorded.
-    pub fn recorded_optimizer(run_dir: &std::path::Path) -> Option<Optimizer> => serde_json::from_value(recorded_train(run_dir)?.get("optimizer")?.clone()).ok();
-    /// Initial learning rate recorded in a run's `config.json` / checkpoint (`lr0`), `None` when unrecorded.
-    pub fn recorded_lr0(run_dir: &std::path::Path) -> Option<f32> => recorded_train(run_dir)?.get("lr0")?.as_f64().map(|v| v as f32);
     fn targets_v2_model(cmd: &CliCommand) -> bool => cmd.argv.windows(2).any(|w| w[0] == "--model" && w[1].starts_with("folo2-")) || cmd.argv.iter().any(|a| a.starts_with("--model=folo2-"));
     fn targets_vit_backbone(cmd: &CliCommand) -> bool => cmd.argv.windows(2).any(|w| w[0] == "--set" && w[1].starts_with("v2_vit_backbone="));
     fn starts_from_weights(cmd: &CliCommand) -> bool => cmd.argv.iter().any(|a| a == "--weights" || a.starts_with("--weights="));
@@ -33,6 +29,75 @@ crate::util::delegate_methods! {
     fn refresh_cli(cmd: CliCommand) -> CliCommand => CliCommand { cli: shell_join(&cmd.argv), argv: cmd.argv };
     /// `argv` as one command line, quoted for PowerShell (as Studio shows commands).
     pub fn shell_join(argv: &[String]) -> String => argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
+}
+
+/// The command that repeats the run in `run_dir`, which was started with `config`: [`train_command`] with the settings
+/// that the run recorded. `arch` and `auto_batch` are the run's own.
+pub fn run_command(
+    config: &TrainConfig,
+    run_dir: &std::path::Path,
+    data: &str,
+    format: DatasetFormat,
+    weights: Option<&str>,
+    arch: Option<&str>,
+    auto_batch: Option<crate::store::AutoBatchOptions>,
+) -> crate::error::Result<CliCommand> {
+    let config = &with_recorded_flags(config, run_dir);
+    check_optimizer(config)?;
+    let rule = recorded_auto_rule(run_dir);
+    let cmd = with_arch(train_command(config, data, format, weights), arch);
+    let cmd = with_recorded_v2_recipe(cmd, config, arch, run_dir);
+    check_lora(&cmd)?;
+    let cmd = with_auto_rule(cmd, config, rule);
+    let (transfer, musgd) = (recorded_transfer(run_dir), recorded_musgd_weights(run_dir));
+    let cmd = with_transfer(cmd, config, rule, transfer, musgd);
+    let cmd = with_warmup_floor(cmd, recorded_warmup_floor(run_dir));
+    let cmd = with_ema_run_fraction(cmd, recorded_ema_run_fraction(run_dir));
+    let cmd = with_distill(cmd, recorded_distill(run_dir));
+    Ok(with_auto_batch(cmd, config, auto_batch))
+}
+
+/// `config` with the recorded value of each setting that [`train_command`] gives as a flag. A run that continued a
+/// checkpoint trained with the checkpoint's settings, whatever its own `config` says. `device` stays, and so does the
+/// batch that auto-batch started from. A swarm cannot continue a checkpoint.
+fn with_recorded_flags(config: &TrainConfig, run_dir: &std::path::Path) -> TrainConfig {
+    if config.compute.as_ref().is_some_and(|c| c.swarm_size > 1) {
+        return config.clone();
+    }
+    let Some(run) = recorded_train(run_dir) else { return config.clone() };
+    let mut flags = serde_json::to_value(config).expect("configs serialize");
+    for key in [
+        "epochs",
+        "batch",
+        "imgsz",
+        "optimizer",
+        "lr0",
+        "seed",
+        "amp",
+        "head",
+        "cos_lr",
+        "patience",
+        "lrf",
+        "warmup_epochs",
+    ] {
+        if let Some(v) = run.get(key)
+            && !(key == "batch" && run.get("auto_batch") == Some(&Value::Bool(true)))
+        {
+            flags[key] = v.clone();
+        }
+    }
+    let augment = flags["augment"].as_object_mut().expect("`augment` is an object");
+    for (key, v) in augment.iter_mut() {
+        if let Some(recorded) = run.get("augment").and_then(|a| a.get(key)) {
+            *v = recorded.clone();
+        }
+    }
+    let mut flags: TrainConfig = serde_json::from_value(flags).unwrap_or_else(|_| config.clone());
+    let arch = run.get("arch").and_then(Value::as_str);
+    if let Ok(Some(arch)) = crate::store::check_arch_override(arch) {
+        flags.arch = arch;
+    }
+    flags
 }
 
 /// The command that trains `config` on the dataset at `data` (a path on the server's machine) read as `format`
@@ -209,6 +274,18 @@ pub fn check_optimizer(config: &TrainConfig) -> crate::error::Result<()> {
         "this run's optimizer is unknown to this server (made by a newer FOLO): no folo train command here repeats it",
     )
     .hint("use the CLI of the FOLO version that made the run, or start a new run with --optimizer auto, sgd, adamw or musgd"))
+}
+
+/// Refuses (`invalid_config`) the command of a LoRA run without `--weights`: LoRA adapts a pretrained model, and the
+/// server does not know which one a continued checkpoint started from.
+fn check_lora(cmd: &CliCommand) -> crate::error::Result<()> {
+    if starts_from_weights(cmd) || !cmd.argv.iter().any(|a| a.starts_with("lora_rank=")) {
+        return Ok(());
+    }
+    Err(crate::error::Error::invalid_config(
+        "this run continued a LoRA checkpoint, and this server does not know its pretrained weights: no folo train command here repeats it",
+    )
+    .hint("run folo train with --weights <the original weights> and the run's lora_* settings, or continue the checkpoint again"))
 }
 
 fn recorded_train(run_dir: &std::path::Path) -> Option<serde_json::Value> {
@@ -393,7 +470,7 @@ pub fn with_arch(mut cmd: CliCommand, arch: Option<&str>) -> CliCommand {
 
 /// Recorded settings that [`with_recorded_v2_recipe`] does not pin.
 const NOT_PINNED: [&str; 24] = [
-    // The flags of `train_command`.
+    // The flags of `train_command` that `with_recorded_flags` sets, and the ones of this run.
     "name",
     "dataset",
     "data_format",
@@ -456,17 +533,28 @@ pub fn with_recorded_v2_recipe(
     let mut pins = Vec::new();
     changed_settings("", &json(&r), &json(&d), &mut pins);
 
+    let from_weights = starts_from_weights(&cmd);
+    // Rule 7 replaces an untouched default, also the old one. A pin would turn it into a choice.
+    let same_vit_decay = r.uses_auto_vit() && !r.weight_decay_explicit && {
+        let new = folo_vision::TrainConfig { weight_decay: d.weight_decay, ..r.clone() };
+        new.resolved_train(1, 1).weight_decay == r.resolved_train(1, 1).weight_decay
+    };
     // The swarm API can only obtain compact_box or cls_channels from the registered weights.
     // Reusing those weights reproduces the choice without an unsupported --set.
     let swarm_weights = config.weights.is_some() && config.compute.as_ref().is_some_and(|c| c.swarm_size > 1);
     // From rule 5 on, `auto` ignores these from scratch, and `with_transfer` pins them for a transfer without weights.
-    let own_musgd = r.optimizer != OptimizerChoice::Auto || r.auto_rule < 5 || starts_from_weights(&cmd);
+    let own_musgd = r.optimizer != OptimizerChoice::Auto || r.auto_rule < 5 || from_weights;
     pins.retain(|(key, _)| match key.as_str() {
         "compact_box" => !(r.compact_box == Some(true) && swarm_weights),
         "cls_channels" => !swarm_weights,
+        // A run takes it from its weights, as the API cannot set it. Without weights, 0 is the default.
+        "dfl_margin" => !from_weights && r.dfl_margin != Some(0),
+        "weight_decay" => !same_vit_decay,
         "musgd.muon" | "musgd.sgd" => own_musgd,
         // Auto-batch sized it for that machine.
         "val_batch" => !r.auto_batch,
+        // These act on the weights that a run starts from.
+        k if k.starts_with("transfer_") => from_weights,
         k => r.lora_rank > 0 || !k.starts_with("lora_"),
     });
     // Rule 7 replaces the defaults of these for a ViT backbone, so a chosen default needs a pin too.

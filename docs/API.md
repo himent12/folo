@@ -962,14 +962,22 @@ i7-14700KF, scaled by compute to other sizes; `note` says which and how).
   fine-tune's scaled EMA); an `auto` rule-5+ run that trained from pretrained
   weights (`transfer`) but whose command has no `--weights` (a run continued from an imported checkpoint) ends with
   `--set auto_rule=4` (and `--set musgd.muon=.. --set musgd.sgd=..` when its weights were not the defaults), which
-  resolves the same optimizer with `lr0 = 0.01` and the MuSGD step weights it used (docs/MODEL.md §8.2). Every other
-  recorded setting that a new run would not take is pinned with `--set` too, such as `nbs` or `loss.box_loss`: because
-  a default has changed since (docs/MODEL.md §11.5), or because the run continued a checkpoint of `folo train --set`.
-  Left out are settings that depend on the machine (`workers`, and the `val_batch` that auto-batch chose) and
-  `trackers`, as a webhook's address can hold a secret.
-  A run whose optimizer this
-  server does not know (made by a newer FOLO) gets `400 invalid_config` instead of a command that would train `auto`. `cli` is quoted for PowerShell,
-  as Studio shows commands: arguments with spaces or shell characters are single-quoted, a quote inside doubled
+  resolves the same optimizer with `lr0 = 0.01` and the MuSGD step weights it used (docs/MODEL.md §8.2).
+
+  Every other recorded setting that a new run would not take is pinned with `--set` too, such as `nbs` or
+  `loss.box_loss`: because a default has changed since (docs/MODEL.md §11.5), or because the run continued a checkpoint
+  of `folo train --set`. A run that continued a checkpoint trained with the checkpoint's settings, so the flags
+  (`--model`, `--epochs`, `--batch`, `--imgsz`, `--seed`, ...) come from there too, not from the run's `config`.
+  Left out are `workers` and, with auto-batch, `val_batch`, because they depend on the machine. The record does not say
+  whether auto-batch or the user chose `val_batch`, so add your own value to the command. `trackers` is left out
+  because a webhook's address can hold a secret.
+
+  The server does not know which weights a continued checkpoint started from. The command of such a run therefore
+  trains from random weights, without the `transfer_*` settings, which act on starting weights only. A LoRA run gets
+  `400 invalid_config`, because LoRA needs pretrained weights.
+
+  A run whose optimizer this server does not know (made by a newer FOLO) gets `400 invalid_config` instead of a
+  command that would train `auto`. `cli` is quoted for PowerShell, as Studio shows commands: arguments with spaces or shell characters are single-quoted, a quote inside doubled
   (`'O''Brien'`, also for the typographic quotes PowerShell reads as quotes); POSIX shells read the same words
   unless an argument holds a quote. `argv` is the same command unquoted, for spawning without a shell (the
   folo-cli tests split `cli` by PowerShell's rules, compare it with `argv` and parse it with the real arguments). `run_not_found` for an unknown run;

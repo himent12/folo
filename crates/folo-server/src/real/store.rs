@@ -180,17 +180,7 @@ impl Store for RealStore {
                 "folo train --cloud cannot continue a checkpoint. Use the run API with checkpoint instead.",
             ));
         }
-        let mut cli_config = config.clone();
         let dir = e.dir();
-        if let Some(optimizer) = crate::cli::recorded_optimizer(dir) {
-            cli_config.optimizer = optimizer;
-            if optimizer != folo_api::Optimizer::Auto
-                && let Some(lr0) = crate::cli::recorded_lr0(dir)
-            {
-                cli_config.lr0 = lr0;
-            }
-        }
-        crate::cli::check_optimizer(&cli_config)?;
         let weights = match (&config.weights, e.weights()) {
             (Some(w), _) if folo_api::weights::find(w).is_some() => Some(w.clone()),
             (_, Some(p)) => Some(folo_api::json::path(&p)),
@@ -198,26 +188,19 @@ impl Store for RealStore {
         };
         let ds = e.dataset();
         let arch = crate::cli::recorded_arch(dir).or_else(|| e.arch_override());
-        let rule = crate::cli::recorded_auto_rule(dir);
         let persisted_auto = e.auto_batch();
         let auto_batch =
             crate::cli::recorded_auto_batch(dir).or_else(|| persisted_auto.enabled.then_some(persisted_auto));
-        let cmd = crate::cli::train_command(&cli_config, &ds.path, ds.format, weights.as_deref());
-        let cmd = crate::cli::with_arch(cmd, arch.as_deref());
-        let cmd = crate::cli::with_recorded_v2_recipe(cmd, &cli_config, arch.as_deref(), dir);
-        let cmd = crate::cli::with_auto_rule(cmd, &cli_config, rule);
-        let cmd = crate::cli::with_transfer(
-            cmd,
-            &cli_config,
-            rule,
-            crate::cli::recorded_transfer(dir),
-            crate::cli::recorded_musgd_weights(dir),
-        );
-        let cmd = crate::cli::with_warmup_floor(cmd, crate::cli::recorded_warmup_floor(dir));
-        let cmd = crate::cli::with_ema_run_fraction(cmd, crate::cli::recorded_ema_run_fraction(dir));
-        let cmd = crate::cli::with_distill(cmd, crate::cli::recorded_distill(dir));
-        let cmd = crate::cli::with_auto_batch(cmd, &cli_config, auto_batch);
-        crate::cli::with_swarm_options(cmd, &cli_config, arch.as_deref(), e.max_preempt_retries())
+        let cmd = crate::cli::run_command(
+            &config,
+            dir,
+            &ds.path,
+            ds.format,
+            weights.as_deref(),
+            arch.as_deref(),
+            auto_batch,
+        )?;
+        crate::cli::with_swarm_options(cmd, &config, arch.as_deref(), e.max_preempt_retries())
     }
 
     fn benchmark(&self, req: BenchmarkRequest) -> Result<BenchmarkReport> {

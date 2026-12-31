@@ -575,11 +575,14 @@ async fn cli_reproduction_recipes_for_legacy_transfer_and_folo2() {
         write_run(&home, id, &data, None, Some(&train));
     }
 
-    // A run continued from the checkpoint of `folo train` with settings that the run API does not have.
-    let mut continued = folo_vision::TrainConfig::for_arch("folo-n");
+    // A run continued from the checkpoint of `folo train`: its API config says folo-n, batch 16, seed 0 and size 64.
+    let mut continued = folo_vision::TrainConfig::for_arch("folo-s");
+    (continued.batch, continued.seed) = (8, 42);
     (continued.epochs, continued.nbs, continued.clip_grad_norm) = (3, 16, 1.0);
     (continued.augment.degrees, continued.loss.cls_gain) = (5.0, 0.7);
     write_run(&home, "run_continued", &data, None, Some(&serde_json::to_value(&continued).unwrap()));
+    continued.lora_rank = 4;
+    write_run(&home, "run_lora", &data, None, Some(&serde_json::to_value(&continued).unwrap()));
 
     // folo2 legacy, transfer, current, optimizer mismatch, wd_eff, and named lr.
     let base_cfg = json!({ "dataset_id": "ds_legacy", "epochs": 3, "imgsz": 64 });
@@ -658,10 +661,10 @@ async fn cli_reproduction_recipes_for_legacy_transfer_and_folo2() {
         ["musgd.ortho=ns5", "auto_rule=4", "musgd.muon=0.3", "musgd.sgd=0.7"]
     );
     assert_eq!(sets(&cli(&app, "run_scratch").await), ["musgd.ortho=ns5"]);
-    assert_eq!(
-        sets(&cli(&app, "run_continued").await),
-        ["nbs=16", "clip_grad_norm=1", "augment.degrees=5", "loss.cls_gain=0.7"]
-    );
+    let c0 = cli(&app, "run_continued").await;
+    assert_eq!(sets(&c0), ["nbs=16", "clip_grad_norm=1", "augment.degrees=5", "loss.cls_gain=0.7"]);
+    assert!(c0.cli.contains(" --model folo-s --epochs 3 --batch 8 --seed 42 --set "), "{}", c0.cli);
+    app.err_get("/api/runs/run_lora/cli", 400, "invalid_config").await;
 
     let c1 = cli(&app, "run_v2_legacy_scratch").await;
     let s1 = sets(&c1);

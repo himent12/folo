@@ -1,7 +1,7 @@
 //! The command the server shows for a run (`GET /api/runs/{id}/cli`) brings back every setting the run recorded.
 
-use folo_api::{DatasetFormat, Optimizer};
-use folo_server::cli::{train_command, with_recorded_v2_recipe};
+use folo_api::{CliCommand, DatasetFormat};
+use folo_server::cli::run_command;
 use folo_test_support::TestDir;
 use folo_vision::TrainConfig;
 use folo_vision::train::OptimizerChoice;
@@ -10,34 +10,50 @@ use serde_json::{Value, json};
 
 use super::{parse_train, to_cfg_args, wr};
 
-/// Settings that this test does not change: flags repeat them, or other `with_*` functions with their own tests. The
-/// last line belongs to the machine and is not repeated, or notes how another setting was chosen.
-const ELSEWHERE: [&str; 24] = [
+/// Settings that this test does not change.
+const ELSEWHERE: [&str; 12] = [
+    // The run's own.
     "name",
     "dataset",
     "data_format",
-    "arch",
-    "epochs",
-    "batch",
-    "imgsz",
     "device",
-    "optimizer",
-    "lr0",
-    "amp",
-    "head",
-    "seed", //
-    "auto_rule",
-    "transfer",
-    "warmup_floor",
-    "ema_run_fraction",
-    "distill",
-    "auto_batch",
-    "auto_batch_target", //
     "workers",
     "trackers",
+    // What the trainer notes about the run.
+    "transfer",
     "weight_decay_explicit",
     "backbone_lr_explicit",
+    // Other tests cover these flags.
+    "distill",
+    "auto_batch",
+    "auto_batch_target",
 ];
+
+/// The API config of a run that continued a checkpoint: nothing in it has to match what the run trained with.
+fn other_api_config() -> folo_api::TrainConfig {
+    serde_json::from_value(json!({
+        "dataset_id": "ds_1", "arch": "folo-m", "epochs": 7, "batch": 12, "imgsz": 416, "optimizer": "adamw", "lr0": 0.3,
+        "seed": 9, "amp": true, "head": "o2o", "cos_lr": true, "patience": 4, "lrf": 0.5, "warmup_epochs": 1.0,
+        "augment": {
+            "mosaic": 0.1, "mixup": 0.2, "hsv": [0.3, 0.4, 0.5], "fliplr": 0.6, "scale": 0.7, "translate": 0.8,
+            "close_mosaic": 3
+        }
+    }))
+    .unwrap()
+}
+
+/// The repeat command of a run that recorded `train`, and the config that it trains with.
+fn repeat(
+    dir: &TestDir,
+    train: &TrainConfig,
+    api: &folo_api::TrainConfig,
+    weights: Option<&str>,
+) -> (CliCommand, TrainConfig) {
+    wr(dir.join("config.json"), json!({ "train": train }).to_string());
+    let cmd = run_command(api, dir, "d", DatasetFormat::Auto, weights, Some(&train.arch), None).unwrap();
+    let got = to_cfg_args(parse_train(&cmd.argv.iter().map(String::as_str).collect::<Vec<_>>()));
+    (cmd, got)
+}
 
 /// Collects the field names of a struct, also of fields its JSON leaves out at their default.
 struct Names<'a>(&'a mut Vec<&'static str>);
@@ -70,6 +86,7 @@ fn field_names<T: DeserializeOwned>(_: &T) -> Vec<&'static str> {
 
 /// Other values for the settings that a number or a switch cannot be derived for.
 const OTHER_VALUES: &str = r#"{
+    "arch": "folo-s", "imgsz": 320, "optimizer": "sgd", "head": "o2o", "auto_rule": 3,
     "lr_schedule": "wsd", "wsd_tail": "sqrt", "ema_mode": "power", "wd_eff": 0.006, "dfl_margin": 1,
     "compact_box": true, "cls_channels": 80, "backbone_layer_decay": 0.85, "aux_head_gain": 0.3,
     "v2_plus": true, "v2_iou_head": true, "v2_spd_stem": true, "v2_fullpad": true, "v2_fdr_loops": 2,
@@ -91,8 +108,7 @@ const OTHER_VALUES: &str = r#"{
 #[test]
 fn server_cli_commands_repeat_every_recorded_setting() {
     let dir = TestDir::new("cli-repeat-settings");
-    let api: folo_api::TrainConfig =
-        serde_json::from_value(json!({ "dataset_id": "ds_1", "optimizer": Optimizer::Musgd })).unwrap();
+    let api = other_api_config();
     // A named optimizer uses the `musgd.*` keys, which `auto` replaces when training from scratch.
     let base = TrainConfig::for_arch_and_optimizer("folo-n", OptimizerChoice::Musgd);
     let base_json = serde_json::to_value(&base).unwrap();
@@ -126,18 +142,23 @@ fn server_cli_commands_repeat_every_recorded_setting() {
             if key.starts_with("lora_") {
                 recorded["lora_rank"] = json!(8);
             }
+            if key == "auto_rule" {
+                recorded["optimizer"] = json!("auto");
+            }
             let mut want: TrainConfig = serde_json::from_value(recorded).unwrap();
             assert_ne!(want, base, "`{key}` has its default value in this test");
-            wr(dir.join("config.json"), json!({ "train": want }).to_string());
 
-            let cmd = train_command(&api, "d", DatasetFormat::Auto, None);
-            let cmd = with_recorded_v2_recipe(cmd, &api, None, &dir);
-            let got = to_cfg_args(parse_train(&cmd.argv.iter().map(String::as_str).collect::<Vec<_>>()));
+            // These act on the weights that a run starts from.
+            let weights = ["lora_", "transfer_", "ema_run_fraction"].iter().any(|k| key.starts_with(k));
+            let (_, got) = repeat(&dir, &want, &api, weights.then_some("folo-n"));
+            let resolved = |c: &TrainConfig| (c.resolved_train(1000, 3), c.resolved_backbone_lr());
+            let same = resolved(&got) == resolved(&want);
             (want.name, want.dataset, want.workers) = (got.name.clone(), got.dataset.clone(), got.workers);
+            want.device = got.device.clone();
             // `--set weight_decay` and `--set backbone_l*` also note that the value was chosen.
             want.weight_decay_explicit = got.weight_decay_explicit;
             want.backbone_lr_explicit = got.backbone_lr_explicit;
-            if got != want {
+            if got != want || !same {
                 lost.push(key);
             }
         }
@@ -156,12 +177,31 @@ fn server_cli_commands_repeat_the_documented_recipes() {
         (tail, json!({})),
     ] {
         let mut want = super::to_cfg(&format!("folo train --data d --model folo-n {flags}"));
-        wr(dir.join("config.json"), json!({ "train": want }).to_string());
         let api = serde_json::from_value(json!({ "dataset_id": "ds_1", "augment": augment })).unwrap();
-        let cmd = train_command(&api, "d", DatasetFormat::Auto, None);
-        let cmd = with_recorded_v2_recipe(cmd, &api, None, &dir);
-        let got = to_cfg_args(parse_train(&cmd.argv.iter().map(String::as_str).collect::<Vec<_>>()));
+        let (cmd, got) = repeat(&dir, &want, &api, None);
         want.workers = got.workers;
         assert!(got == want, "{flags}: {}", cmd.cli);
+    }
+}
+
+/// `auto` rule 7 replaces untouched defaults for a ViT backbone, so a pin must not turn one into a choice.
+#[test]
+fn server_cli_commands_keep_what_auto_chooses_for_a_vit() {
+    let dir = TestDir::new("cli-repeat-vit");
+    let mut base = TrainConfig::for_arch("folo2-n");
+    base.v2_vit_backbone = Some("dinov2_s_reg4".into());
+    // The default decay of folo2 runs was 0.0005 once.
+    for (weight_decay, chosen, effective) in
+        [(0.004, false, 0.05), (0.0005, false, 0.05), (0.01, false, 0.01), (0.0005, true, 0.0005)]
+    {
+        for backbone in [(1.0, 1.0, false), (1.0, 1.0, true), (0.7, 1.0, false)] {
+            let mut want = TrainConfig { weight_decay, weight_decay_explicit: chosen, ..base.clone() };
+            (want.backbone_lr_scale, want.backbone_layer_decay, want.backbone_lr_explicit) = backbone;
+            let (cmd, got) = repeat(&dir, &want, &other_api_config(), None);
+            let resolved = want.resolved_train(1000, 3);
+            assert!((resolved.weight_decay - effective).abs() < 1e-12, "{}", resolved.weight_decay);
+            assert_eq!(got.resolved_train(1000, 3), resolved, "{}", cmd.cli);
+            assert_eq!(got.resolved_backbone_lr(), want.resolved_backbone_lr(), "{}", cmd.cli);
+        }
     }
 }
