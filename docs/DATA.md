@@ -713,9 +713,9 @@ an i7-14700KF with other work running, with all files in the operating system's 
 | 1920 x 1080 | in full | 5.60 ms, 3.09 ms | 1.08 ms, 0.67 ms | 365 KB, 6221 KB |
 | 1920 x 1080 | 640 px | 5.99 ms, 0.23 ms | 1.03 ms, 0.11 ms | 365 KB, 691 KB |
 
-- Large images stored at the training size gain the most: 5 to 27 times.
-- Through `DataLoader` with 8 workers the gain was 0 to 11 %, because images are stored in full there and the loader
-  decodes only the pixels of a JPEG that a sample shows.
+- Large images stored at the training size gain the most: 4 to 27 times.
+- Through `DataLoader` with 8 workers there was no clear gain: three runs gave 0.86 to 1.20 times the images per second.
+  Images are stored in full there, and the loader decodes only the pixels of a JPEG that a sample shows.
 - When the files do not fit in memory, the drive decides. For the 8 threads of the COCO row it would have to deliver
   4.3 GB/s for the cache to be as fast as decoding, and 0.35 GB/s for 1920 x 1080 images stored at 640 px.
 - If the decoded images fit in memory, use `CacheMode::Ram`, which needs no reads at all.
