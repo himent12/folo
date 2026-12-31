@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Set
 
 from ._ffi import _require_bool
 from .errors import _invalid_config
@@ -31,11 +31,20 @@ def training_keys(
     if isinstance(target := lora.get("lora_target"), (list, tuple)):
         lora["lora_target"] = {"custom_patterns": list(target)}
     keys = {**lora, **{f"trackers.{name}": value for name, value in trackers.items()}}
-    nested = overrides.get("trackers")  # {"trackers": {"csv": True}} sets the same key as {"trackers.csv": True}.
-    also = {f"trackers.{name}" for name in nested} if isinstance(nested, Mapping) else set()
-    if clash := sorted(set(keys) & (set(overrides) | also)):
+    if clash := sorted(set(keys) & _leaves(overrides)):
         raise _invalid_config(f"`{'`, `'.join(clash)}` is set twice: in overrides, and by an argument of train()")
     return {**keys, **overrides}
+
+
+def _leaves(overrides: Mapping[str, Any]) -> Set[str]:
+    """The keys that are set, as the program reads them: it ignores spaces around a key, and an object sets the keys in it."""
+    leaves: Set[str] = set()
+    for key, value in overrides.items():
+        name = str(key).strip()
+        leaves.add(name)
+        if isinstance(value, Mapping):
+            leaves.update(f"{name}.{leaf}" for leaf in value)
+    return leaves
 
 
 def public_settings(settings: Mapping[str, Any]) -> Dict[str, Any]:

@@ -242,7 +242,7 @@ model.train("data.yaml", epochs=50, callbacks=[Notify(), WandbCallback("shapes")
 | Method | Called |
 |---|---|
 | `on_train_start(run)` | when the dataset and the model are ready |
-| `on_step_end(run, step)` | after steps of the optimizer, up to about ten times per second |
+| `on_step_end(run, step)` | after a batch, up to about ten times per second: a fast run skips some. One update of the weights can take several batches |
 | `on_val_end(run, metrics)` | after the validation of an epoch, with its `ValMetrics` |
 | `on_epoch_end(run, epoch)` | right after that, once the checkpoint is on disk: `train_loss`, `metrics`, `duration_s`, `lr` |
 | `on_train_end(run)` | when the run has `completed`, was `stopped` or has `failed` |

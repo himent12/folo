@@ -39,11 +39,15 @@ def _losses(record: Optional[Mapping[str, Any]]) -> Dict[str, float]:
 
 @dataclass(frozen=True)
 class TrainStep:
-    """One step of the optimizer. A fast run reports only some of them, about ten per second."""
+    """One batch of training images. A fast run reports only some of them, about ten per second.
 
-    #: The epoch that the step belongs to, from 1.
+    It is not always an update of the weights: the optimizer waits for about 64 images (the training key ``nbs``), which are
+    four batches of 16. So do not count steps to drive a schedule of your own.
+    """
+
+    #: The epoch that the batch belongs to, from 1.
     epoch: int
-    #: Number of the step in the whole run, from 1.
+    #: Number of the batch in the whole run, from 1.
     step: int
     lr: float
     #: Losses of this batch: ``box``, ``cls``, ``dfl`` and their weighted sum ``total``.
@@ -73,7 +77,7 @@ class TrainEpoch:
     metrics: ValMetrics
     #: Seconds for training and validation.
     duration_s: float
-    #: Learning rate of the last step that the run reported in this epoch, if any.
+    #: Learning rate of the last batch that the run reported in this epoch, if any.
     lr: Optional[float] = None
 
     @classmethod
@@ -106,11 +110,11 @@ class TrainRun:
         self.settings: Dict[str, Any] = dict(settings or {})
         #: Whether the run continues a checkpoint.
         self.resumed = resumed
-        #: Epochs and steps per epoch of the whole run, known from the start of training.
+        #: Epochs of the whole run, and batches per epoch. Known from the start of training.
         self.epochs = self.steps_per_epoch = 0
         #: The epochs so far. A resumed run starts with the first one that it trains.
         self.history: List[TrainEpoch] = []
-        #: The newest step that was reported.
+        #: The newest batch that was reported.
         self.last_step: Optional[TrainStep] = None
         #: ``running``, then ``completed``, ``stopped`` or ``failed``.
         self.status = "running"
@@ -140,7 +144,7 @@ class TrainCallback:
         """The dataset and the model are ready, and training starts."""
 
     def on_step_end(self, run: TrainRun, step: TrainStep) -> None:
-        """The optimizer made a step. Called up to about ten times per second."""
+        """A batch was trained. Called up to about ten times per second, so a fast run skips some."""
 
     def on_val_end(self, run: TrainRun, metrics: ValMetrics) -> None:
         """The validation of an epoch ended. ``on_epoch_end`` follows at once."""
