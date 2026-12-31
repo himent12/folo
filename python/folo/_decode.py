@@ -6,15 +6,19 @@ import ctypes
 import json
 import struct
 from functools import lru_cache
-from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Type, TypeVar, Union
 
-from .types import DetectionBox, EffectiveInference, PredictionResult, Timing, TrackResult
+from .types import DetectionBox, EffectiveInference, InstanceMask, PoseResult, PredictionResult, SegmentResult, Timing, TrackResult
 
 # Layouts of the structs in ``crates/folo-ffi/include/folo.h`` (``_ffi.py`` declares the same ones for ``ctypes``).
 PREDICTION = struct.Struct("@IIPN4dP")
 DETECTION = struct.Struct("@5fI")
 TRACK = struct.Struct("@QIII5f")
+SEGMENT_RESULT = struct.Struct("@IIPPNPNI4dP")
+MASK = struct.Struct("@4INQP")
+POSE_RESULT = struct.Struct("@IIPNPII4dP")
 
+_P = TypeVar("_P", bound=PredictionResult)
 _new = object.__new__
 
 
@@ -43,10 +47,10 @@ def _metadata_of_tail(tail: bytes) -> _Metadata:
 def prediction_metadata(raw: bytes) -> _Metadata:
     """Reads the fields after ``"timing"`` without parsing the boxes before it, or parses everything if it must.
 
-    A quote inside a JSON string is always escaped, so the unescaped ``],"timing":{`` can only be the end of the
-    top-level ``boxes``, whatever the class names hold.
+    A quote inside a JSON string is always escaped, so the unescaped ``,"timing":{`` can only be the top-level key after
+    ``boxes``, whatever the class names hold.
     """
-    if (timing := raw.rfind(b'],"timing":{')) >= 0:
+    if (timing := raw.rfind(b',"timing":{')) >= 0:
         end = raw.find(b"}", timing)
         if end >= 0 and raw.startswith(b',"device":', end + 1):
             return _metadata_of_tail(raw[end + 2 :])
@@ -95,6 +99,41 @@ def decode_prediction(prediction: Tuple[Any, ...], classes: Tuple[str, ...]) -> 
         timing=Timing(preprocess, inference, postprocess, total), device=meta.device, precision=meta.precision,
         effective=meta.effective, iou_rank_blend=meta.iou_rank_blend, class_names=classes,
     )
+
+
+def _with_more(prediction: PredictionResult, kind: Type[_P], **fields: Any) -> _P:
+    """A new prediction of ``kind`` with other or more ``fields``."""
+    result = _new(kind)
+    result.__dict__.update(prediction.__dict__, **fields)
+    return result
+
+
+def decode_segments(result: Tuple[Any, ...], classes: Tuple[str, ...], polygons: bool) -> SegmentResult:
+    """Copies a ``FoloSegmentResult`` with masks of one bit per pixel, unpacked with :data:`SEGMENT_RESULT`.
+
+    ``polygons`` says whether it was asked for outlines: without any object, the JSON looks the same.
+    """
+    width, height, detections, table, count, start, size, _, *timing, text = result
+    pixels = ctypes.string_at(start, size) if size else b""
+    masks = []
+    for x, y, w, h, stride, area, data in MASK.iter_unpack(ctypes.string_at(table, count * MASK.size) if count else b""):
+        first = data - start if data else 0
+        masks.append(InstanceMask(x, y, w, h, area, pixels[first : first + stride * h]))
+    found = _with_more(decode_prediction((width, height, detections, count, *timing, text), classes), SegmentResult, masks=tuple(masks))
+    if not polygons:
+        found.__dict__["_polygons"] = None
+    return found
+
+
+def decode_poses(result: Tuple[Any, ...], classes: Tuple[str, ...], kpt_shape: Tuple[int, int]) -> PoseResult:
+    """Copies a ``FoloPoseResult``, unpacked with :data:`POSE_RESULT`, out of native memory."""
+    width, height, detections, count, start, per_object, stride, *timing, text = result
+    total = count * per_object * stride
+    values = struct.unpack(f"@{total}f", ctypes.string_at(start, total * 4)) if total else ()
+    points = [values[i : i + 3] for i in range(0, total, stride)] if total else []
+    keypoints = tuple(tuple(points[i * per_object : (i + 1) * per_object]) for i in range(count))
+    found = decode_prediction((width, height, detections, count, *timing, text), classes)
+    return _with_more(found, PoseResult, keypoints=keypoints, kpt_shape=kpt_shape)
 
 
 def _track_counts(raw: bytes, active: int) -> Tuple[int, int]:

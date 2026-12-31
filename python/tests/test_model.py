@@ -55,9 +55,9 @@ class TestFolo(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = _helpers.make_temp_dir("model")
         self.addCleanup(_helpers.remove_temp_dir, self.tmp)
-        patch = mock.patch("folo.model.Detector", _Detector)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (mock.patch("folo.model.Detector", _Detector), mock.patch("folo.model.inspect_task", return_value="detect")):
+            patch.start()
+            self.addCleanup(patch.stop)
         self.model = folo.Folo(_helpers.write_folo_header(self.tmp / "m.folo"), device="cpu")
         self.addCleanup(self.model.close)
 

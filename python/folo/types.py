@@ -7,7 +7,11 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union, overload
 
+from .errors import FoloMissingToolError
+
 _T = TypeVar("_T")
+#: A closed line through these points in image pixels.
+Outline = Tuple[Tuple[float, float], ...]
 
 
 def _number(value: Any) -> float:
@@ -17,6 +21,10 @@ def _number(value: Any) -> float:
 
 def _opt_float(val: Any) -> Optional[float]:
     return float(val) if val is not None else None
+
+
+def _opt_ints(val: Any) -> Optional[Tuple[int, ...]]:
+    return tuple(int(x) for x in val) if val is not None else None
 
 
 def _str_tuple(val: Any) -> Tuple[str, ...]:
@@ -173,6 +181,8 @@ class EffectiveInference:
     refine_edges: bool
     overrides: Tuple[str, ...] = ()
     notes: Tuple[str, ...] = ()
+    #: A pixel belongs to an object when its probability is over this. ``None`` for models without masks.
+    mask_threshold: Optional[float] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> EffectiveInference:
@@ -182,7 +192,7 @@ class EffectiveInference:
             "max_det": (int, 0), "multi_label": (bool, False), "head": (str, ""), "fusion": (str, ""),
             "fusion_iou": (float, 0.0), "score": (str, ""), "nms_kind": (str, ""),
             "nms_sigma": (_opt_float, None), "iou_alpha": (float, 0.0), "refine_edges": (bool, False),
-            "overrides": (_str_tuple, ()), "notes": (_str_tuple, ()),
+            "overrides": (_str_tuple, ()), "notes": (_str_tuple, ()), "mask_threshold": (_opt_float, None),
         })
 
 
@@ -202,6 +212,77 @@ class PredictionResult(_NativeResult):
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
     #: Every class that the model knows, by class id, or empty when that is not known.
     class_names: Union[Sequence[str], Mapping[int, str]] = field(default=(), repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class InstanceMask:
+    """The pixels of one object, as a window of the image around all of them.
+
+    ``bits`` holds one bit per pixel of the window, row after row. The leftmost pixel is in the highest bit of a byte, and
+    every row is padded to whole bytes. An object without any pixel has a window of size 0.
+    """
+
+    x: int
+    y: int
+    width: int
+    height: int
+    #: The number of pixels that belong to the object.
+    area: int
+    bits: bytes = field(repr=False)
+
+    @property
+    def stride_bytes(self) -> int:
+        """Bytes per row of :attr:`bits`."""
+        return (self.width + 7) // 8
+
+    @property
+    def xyxy(self) -> Tuple[int, int, int, int]:
+        """The window's corners ``(x1, y1, x2, y2)`` in image pixels. The last two are not part of it."""
+        return self.x, self.y, self.x + self.width, self.y + self.height
+
+    def numpy(self) -> Any:
+        """The window as a ``(height, width)`` array of ``bool``. Needs NumPy."""
+        try:
+            import numpy as np
+        except ImportError as exc:
+            raise FoloMissingToolError("InstanceMask.numpy() needs NumPy: pip install numpy") from exc
+        rows = np.frombuffer(self.bits, np.uint8).reshape(self.height, self.stride_bytes)
+        return np.unpackbits(rows, axis=1, count=self.width).view(np.bool_)
+
+
+@dataclass(frozen=True)
+class SegmentResult(PredictionResult):
+    """Boxes and masks of one image, returned by :meth:`folo.Segmenter.predict`."""
+
+    #: One mask per box, in the same order.
+    masks: Tuple[InstanceMask, ...] = ()
+
+    @property
+    def polygons(self) -> Optional[Tuple[Tuple[Outline, ...], ...]]:
+        """The outlines of each mask in image pixels, or ``None`` when they were not asked for with ``polygons=True``.
+
+        The largest one of a mask comes first. Separate parts and holes have outlines of their own, so filling all of them
+        with the even-odd rule gives the mask again.
+        """
+        state = self.__dict__
+        if "_polygons" not in state:
+            found = [box.get("polygons") for box in self.raw_json.get("boxes", ())]
+            # A result that was not made by the library may have no report.
+            state["_polygons"] = None if None in found or len(found) != len(self.boxes) else tuple(
+                tuple(tuple((float(x), float(y)) for x, y in outline) for outline in outlines) for outlines in found
+            )
+        return state["_polygons"]
+
+
+@dataclass(frozen=True)
+class PoseResult(PredictionResult):
+    """Boxes and keypoints of one image, returned by :meth:`folo.PoseEstimator.predict`."""
+
+    #: The keypoints ``(x, y, conf)`` of each box, in image pixels and in the order of the model's dataset. ``conf`` is the
+    #: probability that a keypoint is there, and 1 for a model that does not predict it.
+    keypoints: Tuple[Tuple[Tuple[float, float, float], ...], ...] = ()
+    #: Keypoints per object, and 3 when the model predicts ``conf``, else 2.
+    kpt_shape: Tuple[int, int] = (0, 3)
 
 
 @dataclass(frozen=True)
@@ -263,7 +344,7 @@ class DevicesReport:
 
 @dataclass(frozen=True)
 class DetectorInfo:
-    """Loaded checkpoint metadata returned by :attr:`folo.Detector.info`."""
+    """Loaded checkpoint metadata returned by :attr:`folo.Detector.info`, and by ``info`` of the other models."""
 
     arch: str
     family: str
@@ -287,6 +368,12 @@ class DetectorInfo:
     checkpoint_profile: str
     is_int8: bool
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
+    #: For segmentation models, how many prototypes a mask is mixed from.
+    num_protos: Optional[int] = None
+    #: For pose models, the keypoints per object and the values of each: 3 with a probability, else 2.
+    kpt_shape: Optional[Tuple[int, int]] = None
+    #: For pose models, the keypoint that takes the place of each one in a mirror image, when the dataset said so.
+    flip_idx: Optional[Tuple[int, ...]] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> DetectorInfo:
@@ -298,6 +385,7 @@ class DetectorInfo:
             "in_channels": (int, 3), "num_classes": (int, 0), "classes": (_str_tuple, ()),
             "head_mode": (str, ""), "has_o2o": (bool, False), "has_iou_head": (bool, False),
             "coco_fit": (bool, False), "checkpoint_profile": (str, ""), "is_int8": (bool, False),
+            "num_protos": (None, None), "kpt_shape": (_opt_ints, None), "flip_idx": (_opt_ints, None),
         }, raw_json=data)
 
 

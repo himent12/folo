@@ -100,4 +100,7 @@ def read_metadata(path: Path) -> Dict[str, str]:
 
 def class_names(path: Path) -> Tuple[str, ...]:
     """The class names stored in a ``.folo`` file, by class id."""
-    return tuple(str(name) for name in json.loads(read_metadata(path).get("folo.classes", "[]")))
+    metadata = read_metadata(path)
+    if (names := metadata.get("folo.classes")) is None:  # Files of other tasks have them in their config.
+        return tuple(str(name) for name in json.loads(metadata.get("folo.config", "{}")).get("classes", ()))
+    return tuple(str(name) for name in json.loads(names))

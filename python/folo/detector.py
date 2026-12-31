@@ -6,7 +6,7 @@ import ctypes
 import os
 from functools import lru_cache
 from itertools import groupby
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union, cast
+from typing import Any, Callable, ClassVar, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union, cast
 
 from ._decode import PREDICTION, decode_prediction
 from ._ffi import (
@@ -70,27 +70,33 @@ def _build_predict_options(**opts: Any) -> Optional[bytes]:
     return _encode_predict_options(**opts)
 
 
-class Detector(_NativeHandle):
-    """Loaded native FOLO v1 (``folo-*``) or v2 (``folo2-*``) object detector."""
+class LoadedModel(_NativeHandle):
+    """A ``.folo`` network in the native library: what :class:`Detector` and the models of :mod:`folo.tasks` share."""
+
+    #: Its functions in the C ABI are called ``folo_<this>_*``.
+    _symbols: ClassVar[str]
 
     def __init__(
         self, weights: PathLike, device: str = "auto", precision: str = "f32",
         *, imgsz: Optional[int] = None, tensor_cores: bool = False, lib: Optional[PathLike] = None,
     ) -> None:
         native = get_lib(lib)
-        super().__init__(native, "Detector", native.folo_detector_free)
+        super().__init__(native, type(self).__name__, self._function(native, "free"))
         weights_bytes = encode_cstr(_fspath_str(weights, name="weights"), name="weights")
         load_opts = {**_options(device=device, precision=precision, imgsz=imgsz), **_enabled_flags(tensor_cores=tensor_cores)}
-        self._open(self._lib.folo_detector_load, weights_bytes, encode_options_json(load_opts))
+        self._open(self._function(native, "load"), weights_bytes, encode_options_json(load_opts))
         try:
-            self._info = DetectorInfo.from_dict(native._call_json(native.folo_detector_info_json, self._require_handle_unlocked()))
+            self._info = DetectorInfo.from_dict(native._call_json(self._function(native, "info_json"), self._require_handle_unlocked()))
         except BaseException:
             self.close()
             raise
 
+    def _function(self, lib: Any, name: str) -> Callable[..., Any]:
+        return getattr(lib, f"folo_{self._symbols}_{name}")
+
     @property
     def info(self) -> DetectorInfo:
-        """Metadata of the loaded checkpoint (family, classes, device, precision, profile tier)."""
+        """Metadata of the loaded checkpoint, such as its family, classes, device and precision."""
         with self._lock:
             self._require_handle_unlocked()
             return self._info
@@ -99,6 +105,12 @@ class Detector(_NativeHandle):
     def classes(self) -> Tuple[str, ...]:
         """Tuple of class names indexed by ``class_id``."""
         return self.info.classes
+
+
+class Detector(LoadedModel):
+    """Loaded native FOLO v1 (``folo-*``) or v2 (``folo2-*``) object detector."""
+
+    _symbols = "detector"
 
     def __call__(self, source: Any, **kwargs: Any) -> PredictionResult:
         """Shorthand alias for :meth:`predict`."""
@@ -115,7 +127,10 @@ class Detector(_NativeHandle):
         per_class_conf: Optional[Mapping[Union[int, str], float]] = None,
         conf_inclusive: bool = False, detailed_timing: bool = False, bgr: bool = False,
     ) -> PredictionResult:
-        """Runs single-image object detection on a path, NumPy array, PIL image, or raw buffer."""
+        """Runs single-image object detection on a path, NumPy array, PIL image, or raw buffer.
+
+        ``bgr=True`` says that a frame in memory has blue first, as OpenCV's do. It is read where it is, like an RGB one.
+        """
         opts_bytes = _build_predict_options(
             preset=preset, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, rect=rect,
             head=head, fusion=fusion, fusion_iou=fusion_iou, score=score, nms_kind=nms_kind,
@@ -132,7 +147,7 @@ class Detector(_NativeHandle):
                 rc = self._lib.folo_detector_predict_file(
                     handle, encode_cstr(normalized.path, name="source"), opts_bytes, ctypes.byref(pred_ptr),
                 )
-            elif normalized.stride_bytes == 0:
+            elif normalized.stride_bytes == 0 and not normalized.bgr:
                 fn = self._lib.folo_detector_predict_rgb if normalized.channels == 3 else self._lib.folo_detector_predict_rgba
                 rc = fn(handle, normalized.ptr, normalized.data_len, normalized.width, normalized.height, opts_bytes, ctypes.byref(pred_ptr))
             else:

@@ -14,8 +14,8 @@ from ._pillow import borrow_pixels, to_rgb
 from .errors import FoloError, FoloStatus, _status_error
 from .types import ImageInput
 
-# Pixel bytes swapped per step of the NumPy BGR copy: small enough for the source and destination to stay in L2.
-_SWAP_BLOCK_BYTES = 128 << 10
+# Added to the bytes per pixel, it says that blue comes first (``FOLO_PIXEL_BGR24`` and ``FOLO_PIXEL_BGRA32``).
+_BLUE_FIRST = 0x100
 
 
 @dataclass(frozen=True)
@@ -32,27 +32,26 @@ def _pack_rows(src: Union[bytes, bytearray, memoryview], height: int, row_bytes:
 
 
 class MemoryImageSource(NamedTuple):
-    """Normalized in-memory HWC ``uint8`` RGB/RGBA image buffer with pointer and keepalive."""
+    """Normalized in-memory HWC ``uint8`` image buffer with pointer and keepalive. ``bgr``: blue comes first, not red."""
 
-    ptr: int; data_len: int; width: int; height: int; channels: int; stride_bytes: int; keepalive: Any
+    ptr: int; data_len: int; width: int; height: int; channels: int; stride_bytes: int; keepalive: Any; bgr: bool = False
 
     def to_c_view(self) -> CFoloImageView:
-        return CFoloImageView(self.ptr, self.data_len, self.width, self.height, self.channels, self.stride_bytes)
+        """The native library's view of the same memory. It reads every channel order in place."""
+        return CFoloImageView(
+            self.ptr, self.data_len, self.width, self.height, self.channels | (_BLUE_FIRST if self.bgr else 0), self.stride_bytes,
+        )
 
     def to_tight_rgb_bytes(self) -> Tuple[bytes, int, int]:
-        """Returns tightly packed RGB ``bytes`` (stripping alpha or padding if needed)."""
-        row_rgb, raw = self.width * 3, ctypes.string_at(self.ptr, self.data_len)
-        if self.channels == 3 and self.stride_bytes in (0, row_rgb): return raw[: self.height * row_rgb], self.width, self.height
-        stride = self.stride_bytes or self.width * self.channels
-        if self.channels == 3: return bytes(_pack_rows(raw, self.height, row_rgb, stride)), self.width, self.height
-        out, row_rgba, mv = bytearray(self.height * row_rgb), self.width * 4, memoryview(raw)
-        if stride == row_rgba:
-            for c in range(3): out[c::3] = mv[c : self.height * stride : 4]
-            return bytes(out), self.width, self.height
-        for y in range(self.height):
-            row, dst = mv[y * stride : y * stride + row_rgba], y * row_rgb
-            for c in range(3): out[dst + c : dst + row_rgb : 3] = row[c::4]
-        return bytes(out), self.width, self.height
+        """Copies the image into tightly packed RGB ``bytes``, without its alpha and padding."""
+        width, height, count = self.width, self.height, self.channels
+        raw: Any = ctypes.string_at(self.ptr, self.data_len)
+        if self.stride_bytes not in (0, width * count): raw = _pack_rows(raw, height, width * count, self.stride_bytes)
+        elif len(raw) > height * width * count: raw = raw[: height * width * count]
+        if count == 3 and not self.bgr: return bytes(raw), width, height
+        out = bytearray(height * width * 3)
+        for to, at in enumerate((2, 1, 0) if self.bgr else (0, 1, 2)): out[to::3] = raw[at::count]
+        return bytes(out), width, height
 
 
 NormalizedSource = Union[FileImageSource, MemoryImageSource]
@@ -88,50 +87,6 @@ def _loaded(module: str, attr: str) -> Any:
     return getattr(sys.modules.get(module), attr, None)
 
 
-def _swap_with_cv2(np: Any, source: Any) -> Any:
-    """OpenCV's packed copy of ``source`` with red and blue swapped, or ``None`` unless it returned exactly that."""
-    if (cv2 := sys.modules.get("cv2")) is None: return None
-    try:  # An incomplete or mocked module may lack any of these or answer with anything.
-        rgb = cv2.cvtColor(source, cv2.COLOR_BGR2RGB if source.shape[2] == 3 else cv2.COLOR_BGRA2RGBA)
-        if type(rgb) is np.ndarray and rgb.shape == source.shape and rgb.dtype == np.uint8 and rgb.flags.c_contiguous:
-            return None if np.may_share_memory(rgb, source) else rgb
-    except Exception: pass
-    return None
-
-
-def _swap_ndarray(source: Any) -> Any:
-    """Copies a plain HWC ``uint8`` BGR/BGRA ndarray into a packed RGB/RGBA one."""
-    np, (height, width, channels), strides = sys.modules["numpy"], source.shape, source.strides
-    if strides[2] == 1 and strides[1] == channels and strides[0] >= width * channels and (rgb := _swap_with_cv2(np, source)) is not None:
-        return rgb
-    rgb = np.empty(source.shape, dtype=np.uint8)
-    # Whole rows, then red and blue over them, a few rows at a time so all three copies of a block stay in cache.
-    rows = max(1, _SWAP_BLOCK_BYTES // (width * channels))
-    for top in range(0, height, rows):
-        dst, src = rgb[top : top + rows], source[top : top + rows]
-        dst[...] = src
-        dst[..., 0] = src[..., 2]
-        dst[..., 2] = src[..., 0]
-    return rgb
-
-
-def _swap_bgr_bytes(raw: Union[bytes, bytearray, memoryview], width: int, height: int, channels: int, stride_bytes: int) -> Any:
-    """Swaps channel 0 and channel 2 (BGR/BGRA -> RGB/RGBA) into a tightly packed ``bytearray`` or ndarray."""
-    with memoryview(raw) as base, base.cast("B") as mv:
-        row_bytes, stride = _check_buffer_len(len(mv), width, height, channels, stride_bytes, bgr=True)
-        if (ndarray := _loaded("numpy", "ndarray")) is not None:
-            # One row may declare any stride, also one too large for NumPy.
-            return _swap_ndarray(ndarray((height, width, channels), dtype="u1", buffer=mv, strides=(row_bytes if height == 1 else stride, channels, 1)))
-        out = _pack_rows(mv, height, row_bytes, stride)
-    out[::channels], out[2::channels] = out[2::channels], out[::channels]
-    return out
-
-
-def _packed_ndarray_source(array: Any) -> MemoryImageSource:
-    height, width, channels = array.shape
-    return MemoryImageSource(array.__array_interface__["data"][0], array.nbytes, width, height, channels, 0, array)
-
-
 def _pack_view(view: memoryview, width: int, height: int, channels: int, stride_bytes: int) -> Tuple[bytes, int]:
     """The bytes that a stepped ``view`` shows, and their row stride, which is another one without the skipped bytes."""
     raw = view.tobytes()
@@ -152,18 +107,16 @@ def _buffer_to_memory_source(
     if isinstance(buf, memoryview) and not buf.c_contiguous:
         buf, stride_bytes = _pack_view(buf, width, height, channels, stride_bytes)
 
-    if bgr:
-        buf, stride_bytes = _swap_bgr_bytes(buf, width, height, channels, stride_bytes), 0
-        if not isinstance(buf, bytearray): return _packed_ndarray_source(buf)
-    else:
-        if isinstance(buf, memoryview): buf = buf.cast("B")
-        _check_buffer_len(len(buf), width, height, channels, stride_bytes)
+    if isinstance(buf, memoryview): buf = buf.cast("B")
+    row_bytes, _ = _check_buffer_len(len(buf), width, height, channels, stride_bytes, bgr=bgr)
+    if not borrow: buf = bytes(buf)
     actual_len = len(buf)
+    if height == 1: actual_len, stride_bytes = row_bytes, 0  # One row may declare any stride, also one too large for C.
     if isinstance(buf, memoryview) and buf.readonly:
         # ctypes cannot take the address of a read-only view; NumPy can.
-        if borrow and (frombuffer := _loaded("numpy", "frombuffer")) is not None:
+        if (frombuffer := _loaded("numpy", "frombuffer")) is not None:
             view = frombuffer(buf, dtype="u1")
-            return MemoryImageSource(view.__array_interface__["data"][0], actual_len, width, height, channels, stride_bytes, view)
+            return MemoryImageSource(view.__array_interface__["data"][0], actual_len, width, height, channels, stride_bytes, view, bgr)
         buf = buf.tobytes()
     if isinstance(buf, bytes):
         ptr = ctypes.cast(buf, ctypes.c_void_p).value
@@ -172,11 +125,17 @@ def _buffer_to_memory_source(
     else:
         arr = (ctypes.c_uint8 * actual_len).from_buffer(buf)
         ptr, keepalive = ctypes.addressof(arr), (buf, arr)
-    return MemoryImageSource(ptr, actual_len, width, height, channels, stride_bytes, keepalive)
+    return MemoryImageSource(ptr, actual_len, width, height, channels, stride_bytes, keepalive, bgr)
 
 
-def _normalize_array_interface(source: Any, *, bgr: bool) -> MemoryImageSource:
-    """Zero-copy (when C-contiguous or row-strided RGB/RGBA uint8) NumPy-like array adapter."""
+def _serializes_itself(source: Any) -> bool:
+    """Whether an array type has a ``tobytes()`` of its own, as masked arrays do to fill what is masked."""
+    ndarray = _loaded("numpy", "ndarray")
+    return isinstance(ndarray, type) and isinstance(source, ndarray) and type(source).tobytes is not ndarray.tobytes
+
+
+def _normalize_array_interface(source: Any, *, bgr: bool, borrow: bool = True) -> MemoryImageSource:
+    """NumPy-like array adapter, without a copy when the ``uint8`` pixels are packed or have a row stride."""
     iface = source.__array_interface__
     shape, typestr = iface.get("shape"), str(iface.get("typestr", ""))
     if not isinstance(shape, tuple) or len(shape) != 3: raise _invalid_image(f"array image must have 3 dimensions (H, W, C), got shape {shape!r}")
@@ -194,27 +153,11 @@ def _normalize_array_interface(source: Any, *, bgr: bool) -> MemoryImageSource:
         elif isinstance(strides, tuple) and len(strides) == 3 and strides[2] == 1 and strides[1] == channels and _is_strict_int(strides[0]) and strides[0] >= row_bytes:
             row_stride = strides[0]
 
-    # Only plain ndarrays: subclasses (especially masked arrays) can customize indexing and tobytes().
-    if bgr and type(source) is _loaded("numpy", "ndarray"): return _packed_ndarray_source(_swap_ndarray(source))
-
-    # Packed BGRA arrays can swap directly on the buffer; skip masked arrays so fill_value semantics match.
-    if bgr and channels == 4 and valid_ptr is not None and strides is None and offset == 0 and not hasattr(source, "mask") and not hasattr(source, "_mask"):
-        try: pixels = memoryview(source)
-        except (TypeError, ValueError, BufferError): pass
-        else:
-            with pixels:
-                if pixels.c_contiguous and pixels.itemsize == 1 and pixels.shape == shape:
-                    return _buffer_to_memory_source(pixels, width, height, channels, 0, bgr=True)
-
-    view = None
-    if valid_ptr is not None and row_stride is not None:
-        view = MemoryImageSource(valid_ptr, (height - 1) * row_stride + row_bytes, width, height, channels, 0 if row_stride == row_bytes else row_stride, (source, iface))
-        if not bgr: return view
-    if bgr:
-        try: return _buffer_to_memory_source(source[..., [2, 1, 0] if channels == 3 else [2, 1, 0, 3]].tobytes(), width, height, channels, 0, bgr=False)
-        except Exception: pass
+    if valid_ptr is not None and row_stride is not None and not _serializes_itself(source):
+        size, stride = (height - 1) * row_stride + row_bytes, 0 if row_stride == row_bytes else row_stride
+        if borrow: return MemoryImageSource(valid_ptr, size, width, height, channels, stride, (source, iface), bgr)
+        return _buffer_to_memory_source(ctypes.string_at(valid_ptr, size), width, height, channels, stride, bgr)
     if hasattr(source, "tobytes"): return _buffer_to_memory_source(source.tobytes(), width, height, channels, 0, bgr=bgr)
-    if bgr and view is not None: return _buffer_to_memory_source(ctypes.string_at(view.ptr, view.data_len), width, height, channels, view.stride_bytes, bgr=True)
     raise _invalid_image("non-contiguous array does not support tobytes()")
 
 
@@ -240,10 +183,9 @@ def _normalize_pillow(source: Any, *, bgr: bool, borrow: bool) -> MemoryImageSou
     img, channels = source if mode in ("RGB", "RGBA") else to_rgb(source), 4 if mode == "RGBA" else 3
     if not _has_pillow_pixels(img): return _buffer_to_memory_source(img.tobytes(), *img.size, channels, 0, bgr=bgr)
     width, height, _, _ = _validate_dims(*img.size, channels, 0)
-    if bgr: return _buffer_to_memory_source(img.tobytes("raw", "BGRA" if channels == 4 else "BGR"), width, height, channels, 0, bgr=False)
     if borrow and (pixels := borrow_pixels(img, width, height)) is not None:
-        return MemoryImageSource(pixels.ptr, width * height * 4, width, height, 4, 0, (img, pixels.owner))
-    return _buffer_to_memory_source(img.tobytes(), width, height, channels, 0, bgr=False)
+        return MemoryImageSource(pixels.ptr, width * height * 4, width, height, 4, 0, (img, pixels.owner), bgr)
+    return _buffer_to_memory_source(img.tobytes(), width, height, channels, 0, bgr=bgr)
 
 
 def runs_no_user_code(source: Any) -> bool:
@@ -259,10 +201,11 @@ def runs_no_user_code(source: Any) -> bool:
 def normalize_source(source: Any, *, bgr: bool = False, borrow: bool = True) -> NormalizedSource:
     """Normalizes any supported Python image source into a :class:`FileImageSource` or :class:`MemoryImageSource`.
 
-    ``borrow=False`` copies Pillow images and read-only buffers, for a caller that runs more of the user's code before
-    it uses the result: ``PIL.ImageSequence`` decodes every frame of a file into one image's storage.
+    The pixels are borrowed where their layout allows it, with ``bgr=True`` as well. ``borrow=False`` copies them, for a
+    caller that runs more of the user's code before it uses the result: a capture loop reads every frame into one array,
+    and ``PIL.ImageSequence`` decodes every frame of a file into one image's storage.
     """
-    if type(source) is _loaded("numpy", "ndarray"): return _normalize_array_interface(source, bgr=bgr)
+    if type(source) is _loaded("numpy", "ndarray"): return _normalize_array_interface(source, bgr=bgr, borrow=borrow)
     if isinstance(source, (str, os.PathLike)):
         if bgr: raise _invalid_image("bgr=True only applies to in-memory image buffers, not file paths")
         return FileImageSource(path=_decode_fspath(source, name="source", status=FoloStatus.INVALID_IMAGE, prefix="image path"))
@@ -273,7 +216,7 @@ def normalize_source(source: Any, *, bgr: bool = False, borrow: bool = True) -> 
         return _buffer_to_memory_source(source[0], source[1], source[2], source[3] if len(source) >= 4 else 3, source[4] if len(source) == 5 else 0, bgr=bgr, borrow=borrow)
     # Check Pillow BEFORE __array_interface__ so non-RGB modes convert cleanly.
     if _is_pil_image(source): return _normalize_pillow(source, bgr=bgr, borrow=borrow)
-    if hasattr(source, "__array_interface__"): return _normalize_array_interface(source, bgr=bgr)
+    if hasattr(source, "__array_interface__"): return _normalize_array_interface(source, bgr=bgr, borrow=borrow)
     if isinstance(source, (bytes, bytearray, memoryview)):
         raise _invalid_image("raw byte buffers require explicit dimensions: pass folo.ImageInput(data, width, height, channels=3) or a tuple (data, width, height)")
     raise _invalid_image(

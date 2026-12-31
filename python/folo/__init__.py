@@ -1,4 +1,4 @@
-"""Native Python SDK for FOLO real-time object detection: prediction, tracking, training, profiling, export, and analytics."""
+"""Native Python SDK for FOLO: object detection, segmentation, pose, tracking, training, profiling, export, and analytics."""
 
 from __future__ import annotations
 
@@ -18,11 +18,12 @@ from .errors import (
 from .export_formats import SUPPORTED_EXPORT_FORMATS, ExportFormat, ExportPlan, ExportStep
 from .model import Folo
 from .results import Boxes, Keypoints, Masks, ObbBoxes, Probs, Results
+from .tasks import PoseEstimator, Segmenter, inspect_task
 from .tracker import Tracker
 from .types import (
     ClassMetrics, DetectionBox, DetectorInfo, DeviceInfo, DevicesReport, EffectiveInference,
-    ExportResult, ImageInput, PredictionResult, PresetProfileEntry, ProfileReport,
-    Timing, TrackResult, TrainResult, ValMetrics,
+    ExportResult, ImageInput, InstanceMask, PoseResult, PredictionResult, PresetProfileEntry, ProfileReport,
+    SegmentResult, Timing, TrackResult, TrainResult, ValMetrics,
 )
 
 #: :class:`Folo` under the name that code written for other YOLO packages uses.
@@ -46,8 +47,8 @@ __all__ = [
     "Folo", "YOLO", "Results", "Boxes", "Probs", "ObbBoxes", "Masks", "Keypoints",
     "ValMetrics", "ClassMetrics", "TrainResult", "BenchmarkReport", "BenchmarkRow", "callbacks", "solutions",
     "SUPPORTED_EXPORT_FORMATS", "ExportFormat", "ExportPlan", "ExportStep",
-    "Detector", "Tracker", "devices", "export", "ImageInput", "DetectionBox",
-    "Timing", "EffectiveInference", "PredictionResult", "TrackResult", "DeviceInfo",
+    "Detector", "Segmenter", "PoseEstimator", "Tracker", "devices", "export", "inspect_task", "ImageInput", "DetectionBox",
+    "Timing", "EffectiveInference", "PredictionResult", "SegmentResult", "InstanceMask", "PoseResult", "TrackResult", "DeviceInfo",
     "DevicesReport", "DetectorInfo", "PresetProfileEntry", "ProfileReport", "ExportResult",
     "FoloStatus", "FoloError", "FoloLibraryNotFoundError", "FoloAbiMismatchError",
     "FoloNullPointerError", "FoloInvalidUtf8Error", "FoloInvalidConfigError",

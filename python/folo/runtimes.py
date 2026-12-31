@@ -321,7 +321,8 @@ def _pixels(source: Any, bgr: bool, borrow: bool = True) -> Tuple[Any, Any]:
     memory = (ctypes.c_uint8 * normalized.data_len).from_address(normalized.ptr)
     stride = normalized.stride_bytes or normalized.width * normalized.channels
     view = np.ndarray(size, np.uint8, buffer=memory, strides=(stride, normalized.channels, 1))
-    return (view[..., :3], normalized) if borrow else (view[..., :3].copy(), None)
+    rgb = view[..., 2::-1] if normalized.bgr else view[..., :3]
+    return (rgb, normalized) if borrow else (rgb.copy(), None)
 
 
 def _fraction(value: Any, name: str) -> float:

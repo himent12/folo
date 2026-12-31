@@ -9,7 +9,7 @@ from dataclasses import replace
 from inspect import signature
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Type, Union
 
 from ._cli import EventHook, Record, build_flags, find_cli, run_cli
 from ._ffi import PathLike, _is_strict_int, _require_bool
@@ -23,7 +23,8 @@ from .detector import Detector
 from .errors import FoloError, FoloStatus, _invalid_config, _status_error
 from .export_formats import ExportPlan, export_model, get_format
 from .results import Results
-from .tracker import Tracker
+from .tasks import PoseEstimator, Segmenter, inspect_task
+from .tracker import Tracker, tracker_kind
 from .types import DetectorInfo, ExportResult, PredictionResult, ProfileReport, TrainResult, ValMetrics
 
 if TYPE_CHECKING:
@@ -37,7 +38,10 @@ _TRACKER_OPTIONS = frozenset(signature(Tracker).parameters) - {"lib"}
 
 ResultsOrList = Union[Results, List[Results], Iterator[Results]]
 # An exported model behaves like the native detector, as far as its outputs allow.
-AnyDetector = Union[Detector, "ExportedDetector"]
+AnyDetector = Union[Detector, Segmenter, PoseEstimator, "ExportedDetector"]
+# The native models that are not detectors, by `folo.task`. They take one image at a time and have no presets.
+_TASK_MODELS: Dict[str, Type[Union[Segmenter, PoseEstimator]]] = {"segment": Segmenter, "pose": PoseEstimator}
+_TASK_OPTIONS = {kind: frozenset(signature(kind.predict).parameters) for kind in _TASK_MODELS.values()}
 
 
 class Folo:
@@ -101,7 +105,10 @@ class Folo:
 
     @property
     def detector(self) -> AnyDetector:
-        """The native detector, loaded on first use. For an exported model, a :class:`folo.runtimes.ExportedDetector`."""
+        """The native model, loaded on first use: a :class:`folo.Detector`, or by the task that the weights file names a
+        :class:`folo.Segmenter` or :class:`folo.PoseEstimator`. For an exported model, a
+        :class:`folo.runtimes.ExportedDetector`.
+        """
         with self._lock:
             self._require_open()
             if self._detector is None and self._exported is not None:
@@ -109,9 +116,11 @@ class Folo:
 
                 self._detector = ExportedDetector(self._require_weights(), self.device, imgsz=self._imgsz, names=self._class_names)
             elif self._detector is None:
-                self._detector = Detector(
-                    self._require_weights(), self.device, self.precision, imgsz=self._imgsz,
-                    tensor_cores=self._tensor_cores, lib=self._lib,
+                weights = self._require_weights()
+                # Of a task without a model here, the detector says what the file holds.
+                kind = _TASK_MODELS.get(inspect_task(weights, lib=self._lib), Detector)
+                self._detector = kind(
+                    weights, self.device, self.precision, imgsz=self._imgsz, tensor_cores=self._tensor_cores, lib=self._lib,
                 )
             return self._detector
 
@@ -127,7 +136,7 @@ class Folo:
 
     @property
     def task(self) -> str:
-        """What the model does, such as ``detect``."""
+        """What the model does: ``detect``, ``segment`` or ``pose``."""
         return self.info.task or "detect"
 
     @property
@@ -150,6 +159,13 @@ class Folo:
         if self._exported is not None:
             raise _invalid_config(f"{method}() needs the .folo weights that {self._weights} was exported from")
         return self._require_weights()
+
+    def _require_detector(self, method: str) -> Path:
+        """:meth:`_require_native`, for what only works with detection models."""
+        weights = self._require_native(method)
+        if (task := _task_of(weights)) != "detect":
+            raise _invalid_config(f"{method}() is for detection models, and {weights} is a `{task}` model")
+        return weights
 
     def _unload(self) -> None:
         with self._lock:
@@ -193,6 +209,13 @@ class Folo:
         folder, and ``save_dir`` alone is enough to ask for them. ``options`` are those of :meth:`folo.Detector.predict`.
         In batches of more than one, images of different shapes share a square canvas, which can move scores slightly.
 
+        The weights file decides what is found. A segmentation model also fills ``results.masks``, and a pose model
+        ``results.keypoints``. Their ``options`` are those of :meth:`folo.Segmenter.predict` and
+        :meth:`folo.PoseEstimator.predict`. They have no presets and take one image at a time, whatever ``batch`` is.
+
+        ``bgr=True`` says that the images in memory have blue first, like the frames that OpenCV reads. They are not copied
+        to change that.
+
         Images in memory are borrowed, not copied: do not change one until the call returns. Frames of an iterator are
         only copied when they are kept, for a list or a batch. With ``stream=True`` and ``batch=1`` a result holds the
         iterator's own frame, so copy it yourself if you keep results and the iterator reuses one buffer.
@@ -210,16 +233,23 @@ class Folo:
         return self._deliver(results, sources, stream, self._saver(save, save_dir, "predict"))
 
     def track(
-        self, source: Any, *, persist: bool = False, tracker: Optional[Mapping[str, Any]] = None, conf: Optional[float] = None,
+        self, source: Any, *, persist: bool = False, tracker: Optional[Union[str, Mapping[str, Any]]] = None, conf: Optional[float] = None,
         iou: Optional[float] = None, preset: Optional[str] = "balanced", batch: int = 1, stream: bool = False,
         save: bool = False, save_dir: Optional[PathLike] = None, bgr: bool = False, **options: Any,
     ) -> ResultsOrList:
-        """Follows objects through frames in order with ByteTrack. Every box of the results has an ``id``.
+        """Follows objects through frames in order. Every box of the results has an ``id``.
 
         ``source`` is what :meth:`predict` takes. To pass one frame at a time, use ``persist=True``, which continues the
-        tracks of the previous call. ``tracker`` holds options of :class:`folo.Tracker`, such as ``track_buffer``.
+        tracks of the previous call.
+
+        ``tracker`` is ``"bytetrack"`` (the default), ``"botsort"`` for a camera that moves, or ``"ocsort"``, or the options
+        of :class:`folo.Tracker` with the name as ``kind``, such as ``{"kind": "botsort", "with_reid": True}``. BoT-SORT
+        looks at the pixels of every frame. Those of image files are read with Pillow. A video file or stream is tracked by
+        the ``folo`` program, which has ByteTrack only.
+
         Only boxes that score over ``conf`` reach the tracker. Without it every box down to the tracker's low threshold
-        does, because ByteTrack uses weak boxes to keep a track through an occlusion.
+        does, because trackers use weak boxes to keep a track through an occlusion. A track has the mask or the keypoints of
+        the box that it was matched to.
         """
         _require_bool(persist, name="persist")
         if is_video(source):
@@ -227,11 +257,11 @@ class Folo:
                 raise _invalid_config("persist=True continues tracks between frames: a video is tracked in one call")
             flags = {
                 **predict_flags({**options, "iou": iou, "preset": preset}), "conf": conf,
-                **track_flags(_tracker_settings(tracker or {}), conf),
+                **track_flags(_tracker_settings(tracker), conf),
             }
             return self._video(source, flags, batch, stream, save, save_dir, "track")
         sources = self._sources(source, batch, stream, save)
-        settings = _tracker_settings(tracker or {})
+        settings = _tracker_settings(tracker)
         # A preset may move scores after the detector's own cut, so that one is set lower and `over` decides.
         inclusive = _require_bool(options.get("conf_inclusive", False), name="conf_inclusive")
         over = None if conf is None else score_floor(conf, inclusive)
@@ -272,7 +302,10 @@ class Folo:
         if is_live(source) and not stream and flags.get("max_frames") is None:
             raise _invalid_config("a live stream has no end: pass stream=True, or max_frames= to stop after so many frames")
         imgsz = flags.pop("imgsz", None)
-        cli, weights = find_cli(self._cli), self._require_weights()
+        weights = self._require_weights()
+        if (task := _task_of(weights)) in _TASK_MODELS:
+            raise _invalid_config(f"videos are for detection models: decode the frames and pass them to this `{task}` model instead")
+        cli = find_cli(self._cli)
         saver = self._saver(save, save_dir, kind)
         saved = video_target(source, saver) if saver is not None else None
         own = {
@@ -303,13 +336,14 @@ class Folo:
     ) -> Iterator[Tuple[Item, Results]]:
         try:
             detector = self.detector
-            names, task = self.names, self.task
+            names, task, options = self.names, self.task, _options_for(detector, options)
             for items, predictions in self._batches(detector, sources, batch, bgr, options, low_thresh):
                 for item, prediction in zip(items, predictions):
                     tracks = None
                     if tracker is not None:
                         boxes = prediction if over is None else [box for box in prediction.boxes if box.conf >= over]
-                        tracks = tracker.update(boxes, class_names=detector.classes)
+                        frame = item.source if tracker.uses_frames else None
+                        tracks = tracker.update(boxes, class_names=detector.classes, frame=frame, bgr=bgr and item.path is None)
                     result = Results(
                         prediction, names, orig_img=item.source, path=item.path, bgr=bgr and item.path is None,
                         tracks=tracks, task=task,
@@ -328,7 +362,7 @@ class Folo:
             if low_thresh is not None:
                 options = {**options, "conf": self._track_floor(detector, items[0], bgr, options, low_thresh)}
                 low_thresh = None
-            if batch == 1 or (bgr and any(item.path is not None for item in items)):
+            if batch == 1 or isinstance(detector, (Segmenter, PoseEstimator)) or (bgr and any(item.path is not None for item in items)):
                 # Files are always RGB, so a mix of files and BGR frames cannot share one call.
                 yield items, [detector.predict(item.source, bgr=bgr and item.path is None, **options) for item in items]
             else:
@@ -339,6 +373,8 @@ class Folo:
 
         Which score rule a preset uses depends on the checkpoint, so the first frame is asked once and then remembered.
         """
+        if isinstance(detector, (Segmenter, PoseEstimator)):
+            return low
         key = (low, repr(sorted(options.items(), key=lambda kv: kv[0])))
         with self._lock:
             floor = self._track_floors.get(key)
@@ -385,6 +421,9 @@ class Folo:
         ``options`` are the command's other flags with underscores, such as ``coco=True`` or ``save_json="boxes.json"``.
         ``verbose`` shows its output while it runs.
 
+        For a segmentation or pose model these are the metrics of its boxes. Those of its masks or keypoints are in
+        ``raw["masks"]`` or ``raw["keypoints"]``.
+
         An exported model runs here, on the images and labels that the program would use, and is measured the same way. Of
         the other flags it takes ``max_det``.
         """
@@ -420,7 +459,8 @@ class Folo:
         """Trains with ``folo train``, starting from this model's weights, then switches this object to the best ones.
 
         ``resume`` continues a checkpoint. ``overrides`` sets any other training key (``--set``), and ``options`` are the
-        command's other flags with underscores, such as ``patience=20`` or ``cos_lr=True``.
+        command's other flags with underscores, such as ``patience=20`` or ``cos_lr=True``. ``task="segment"`` and
+        ``task="pose"`` make such a model from a detector's weights. The weights of one go on with their own task.
 
         ``lora_rank`` above 0 trains low-rank adapters and the detection head, and keeps the rest of the weights.
         ``lora_target`` says which layers get one: ``backbone_and_neck`` (the default), ``all_conv1x1``, ``all_linear``,
@@ -458,6 +498,8 @@ class Folo:
         start: Dict[str, Any] = {}
         if resume is None:
             start = {"model": self._architecture} if self._weights is None else {"weights": self._weights}
+            if self._weights is not None and (task := _task_of(self._weights)) in _TASK_MODELS:
+                options.setdefault("task", task)
         flags = {
             **start, "resume": resume, "data": data, "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe,
             "device": device, "project": project, "name": name, "set": keys or None,
@@ -506,7 +548,7 @@ class Folo:
 
     def profile(self, source: Optional[Any] = None, *, budget_ms: Optional[float] = None, **options: Any) -> ProfileReport:
         """Times the inference presets on this machine and recommends one. See :meth:`folo.Detector.profile`."""
-        self._require_native("profile")
+        self._require_detector("profile")
         detector: Any = self.detector
         return detector.profile(source, budget_ms=budget_ms, **options)
 
@@ -523,7 +565,7 @@ class Folo:
         The graph decodes its boxes by default, unlike :func:`folo.export`: one ``detections`` output with corners in
         input pixels and a score per class. ``decode=False`` gives the raw head outputs, which ncnn always gets.
         """
-        weights = self._require_native("export")
+        weights = self._require_detector("export")
         if imgsz is None and (int8 or get_format(format).name != "folo"):  # Weights have no fixed size.
             imgsz = self._imgsz
         return export_model(
@@ -547,7 +589,7 @@ class Folo:
         This needs Pillow, which decodes the images before they are timed, and a split with labels.
         The exports go to a temporary folder, or stay in ``output``.
         """
-        weights = self._require_native("benchmark")
+        weights = self._require_detector("benchmark")
         return run_benchmark(
             self, weights, data, formats=formats, split=split, imgsz=imgsz, batch=batch, half=half, runs=runs, tolerance=tolerance,
             output=output, verbose=verbose,
@@ -560,13 +602,33 @@ def _merge_flags(command: str, flags: Dict[str, Any], options: Mapping[str, Any]
     return build_flags(command, {**flags, **options}, cli=cli)
 
 
-def _tracker_settings(options: Mapping[str, Any]) -> Dict[str, Any]:
+def _task_of(weights: Path) -> str:
+    """The task of a ``.folo`` file, also where only the ``folo`` program is installed and not the library."""
+    return read_metadata(weights).get("folo.task", "detect")
+
+
+def _options_for(detector: AnyDetector, options: Dict[str, Any]) -> Dict[str, Any]:
+    """The options of a call as this kind of model takes them."""
+    if not isinstance(detector, (Segmenter, PoseEstimator)):
+        return options
+    # `balanced` is what the caller gets by not saying anything, and other models have nothing to balance.
+    options = {name: value for name, value in options.items() if value is not None and (name, value) != ("preset", "balanced")}
+    if unknown := sorted(set(options) - _TASK_OPTIONS[type(detector)]):
+        raise _invalid_config(f"`{'`, `'.join(unknown)}` is not an option of `{detector.info.task}` models")
+    return {"polygons": True, **options} if isinstance(detector, Segmenter) else options
+
+
+def _tracker_settings(tracker: Optional[Union[str, Mapping[str, Any]]]) -> Dict[str, Any]:
     """Tracker options with thresholds that fit together when only one is given, as ``folo predict --track`` does it."""
+    options = {"kind": tracker} if isinstance(tracker, str) else tracker or {}
+    if not isinstance(options, Mapping):
+        raise _invalid_config(f"tracker must be a name or a mapping of options, got {type(tracker).__name__}")
     if "lib" in options:
         raise _invalid_config("the tracker uses the model's own library: pass lib= to Folo")
     if unknown := sorted(set(map(str, options)) - _TRACKER_OPTIONS):
         raise _invalid_config(f"unknown tracker option `{'`, `'.join(unknown)}`")
     settings = {name: value for name, value in options.items() if value is not None}
+    settings["kind"] = tracker_kind(settings.get("kind", "bytetrack"))
     high = settings.get("high_thresh", 0.5)
     try:
         settings.setdefault("low_thresh", min(0.1, high))

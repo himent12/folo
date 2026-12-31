@@ -97,8 +97,10 @@ def _check_tracker(settings: Mapping[str, Any]) -> None:
 
 def track_flags(settings: Mapping[str, Any], conf: Optional[float]) -> Dict[str, Any]:
     """Options of :class:`folo.Tracker` as options of ``folo predict --track``."""
-    _refuse_for_videos(sorted(set(settings) - {*_TRACKER_FLAGS, "class_aware"}))
-    flags = {name: value for name, value in settings.items() if name != "class_aware"}
+    if (kind := settings.get("kind", "bytetrack")) != "bytetrack":
+        raise _invalid_config(f"videos are tracked with bytetrack: decode the frames and pass them instead for {kind}")
+    _refuse_for_videos(sorted(set(settings) - {*_TRACKER_FLAGS, "class_aware", "kind"}))
+    flags = {name: value for name, value in settings.items() if name not in ("class_aware", "kind")}
     _check_tracker(settings)  # Before `conf` raises the thresholds, which would hide some mistakes from the command.
     if conf is not None:
         # The command lowers its detector to the tracker's low threshold whatever --conf is. Raising the thresholds keeps

@@ -79,6 +79,32 @@ class CFoloTrackList(ctypes.Structure):
     _fields_ = [("tracks", ctypes.POINTER(CFoloTrackedDetection)), ("count", _c_sz), ("frame_id", _c_u64), ("json", _c_cp)]
 
 
+class CFoloMask(ctypes.Structure):
+    """Matches ``struct FoloMask`` in ``crates/folo-ffi/include/folo.h``."""
+    _fields_ = [
+        ("x", _c_u32), ("y", _c_u32), ("width", _c_u32), ("height", _c_u32),
+        ("stride_bytes", _c_sz), ("area", _c_u64), ("data", _c_vp),
+    ]
+
+
+class CFoloSegmentResult(ctypes.Structure):
+    """Matches ``struct FoloSegmentResult`` in ``crates/folo-ffi/include/folo.h``."""
+    _fields_ = [
+        ("width", _c_u32), ("height", _c_u32), ("detections", ctypes.POINTER(CFoloDetection)),
+        ("masks", ctypes.POINTER(CFoloMask)), ("num_detections", _c_sz), ("mask_data", _c_vp), ("mask_data_len", _c_sz),
+        ("mask_format", _c_u32), ("timing", CFoloTiming), ("json", _c_cp),
+    ]
+
+
+class CFoloPoseResult(ctypes.Structure):
+    """Matches ``struct FoloPoseResult`` in ``crates/folo-ffi/include/folo.h``."""
+    _fields_ = [
+        ("width", _c_u32), ("height", _c_u32), ("detections", ctypes.POINTER(CFoloDetection)), ("num_detections", _c_sz),
+        ("keypoints", ctypes.POINTER(_c_f32)), ("kpt_count", _c_u32), ("kpt_stride", _c_u32), ("timing", CFoloTiming),
+        ("json", _c_cp),
+    ]
+
+
 def _platform_lib_name() -> str:
     return {"win32": "folo_ffi.dll", "darwin": "libfolo_ffi.dylib"}.get(sys.platform, "libfolo_ffi.so")
 
@@ -162,7 +188,7 @@ def resolve_library_path(lib_path: Optional[PathLike] = None) -> Tuple[str, Opti
 
 
 class FoloLib:
-    """Loaded ``folo_ffi`` shared library with all 26 C ABI symbols bound and validated."""
+    """Loaded ``folo_ffi`` shared library with every symbol of the C ABI bound and validated."""
 
     def __init__(self, path: str) -> None:
         self.path: str = path
@@ -180,7 +206,9 @@ class FoloLib:
         p_pred, p_batch, p_trk = (
             ctypes.POINTER(CFoloPrediction), ctypes.POINTER(CFoloBatchPrediction), ctypes.POINTER(CFoloTrackList),
         )
+        p_seg, p_pose = ctypes.POINTER(CFoloSegmentResult), ctypes.POINTER(CFoloPoseResult)
         pp_pred, pp_batch, pp_trk = ctypes.POINTER(p_pred), ctypes.POINTER(p_batch), ctypes.POINTER(p_trk)
+        pp_seg, pp_pose = ctypes.POINTER(p_seg), ctypes.POINTER(p_pose)
         specs = (
             ("folo_abi_version", [], u32), ("folo_version", [], cp),
             ("folo_last_error", [], cp), ("folo_last_error_code", [], cp),
@@ -199,11 +227,22 @@ class FoloLib:
             ("folo_tracker_new", [cp, p_vp], i32), ("folo_tracker_update", [vp, p_det, sz, pp_trk], i32),
             ("folo_tracker_reset", [vp], i32), ("folo_tracker_free", [vp], None),
             ("folo_track_list_free", [p_trk], None), ("folo_export", [cp, cp, cp, cp, p_vp], i32),
+            ("folo_model_inspect_task", [cp, p_vp], i32),
+            ("folo_segment_load", [cp, cp, p_vp], i32), ("folo_segment_info_json", [vp, p_vp], i32),
+            ("folo_segment_free", [vp], None), ("folo_segment_predict_image", [vp, p_img, cp, pp_seg], i32),
+            ("folo_segment_predict_file", [vp, cp, cp, pp_seg], i32), ("folo_segment_result_free", [p_seg], None),
+            ("folo_pose_load", [cp, cp, p_vp], i32), ("folo_pose_info_json", [vp, p_vp], i32),
+            ("folo_pose_free", [vp], None), ("folo_pose_predict_image", [vp, p_img, cp, pp_pose], i32),
+            ("folo_pose_predict_file", [vp, cp, cp, pp_pose], i32), ("folo_pose_result_free", [p_pose], None),
+            ("folo_tracker_new_kind", [i32, cp, p_vp], i32),
+            ("folo_tracker_update_pixels", [vp, p_det, sz, p_img, pp_trk], i32),
         )
         for name, argtypes, restype in specs:
             try: fn = getattr(self._cdll, name)
             except AttributeError as exc:
-                raise FoloLibraryNotFoundError(f"loaded library {self.path} is missing required symbol `{name}`") from exc
+                raise FoloLibraryNotFoundError(
+                    f"loaded library {self.path} is missing required symbol `{name}`: it is older than this SDK, so build or install it again"
+                ) from exc
             fn.argtypes, fn.restype = argtypes, restype
             setattr(self, name, fn)
 
@@ -223,12 +262,15 @@ class FoloLib:
         out = ctypes.c_void_p(); self.check(fn(*args, ctypes.byref(out)))
         return self.take_json(out)
 
-    def take_json(self, ptr: ctypes.c_void_p) -> Dict[str, Any]:
-        """Decodes and frees a heap-allocated UTF-8 JSON string returned by FOLO."""
-        if not ptr.value: raise error_for_status(int(FoloStatus.INTERNAL), "native FOLO call returned NULL JSON")
-        try: raw = ctypes.string_at(ptr.value).decode("utf-8")
+    def take_text(self, ptr: ctypes.c_void_p) -> str:
+        """Decodes and frees a heap-allocated UTF-8 string returned by FOLO."""
+        if not ptr.value: raise error_for_status(int(FoloStatus.INTERNAL), "native FOLO call returned a NULL string")
+        try: return ctypes.string_at(ptr.value).decode("utf-8")
         finally: self.folo_string_free(ptr)
-        if not isinstance(data := json.loads(raw), dict):
+
+    def take_json(self, ptr: ctypes.c_void_p) -> Dict[str, Any]:
+        """:meth:`take_text` for a JSON object."""
+        if not isinstance(data := json.loads(self.take_text(ptr)), dict):
             raise error_for_status(int(FoloStatus.INTERNAL), f"expected JSON object from native FOLO, got {type(data).__name__}")
         return data
 

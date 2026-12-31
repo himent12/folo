@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "folo"
 version = "0.1.0"
-description = "Native Python SDK for FOLO real-time object detection, preset profiling, ByteTrack tracking, training, and export"
+description = "Native Python SDK for FOLO real-time object detection, instance segmentation, pose, multi-object tracking, training, and export"
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
 requires-python = ">=3.9"
 authors = [{ name = "FOLO contributors" }]
-keywords = ["folo", "object-detection", "yolo", "computer-vision", "bytetrack", "onnx", "wgpu", "rust"]
+keywords = ["folo", "object-detection", "instance-segmentation", "pose-estimation", "tracking", "yolo", "computer-vision", "bytetrack", "botsort", "onnx", "wgpu", "rust"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
