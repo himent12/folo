@@ -1,6 +1,6 @@
 # CI
 
-Six workflows check the code, one per part of the repo (a seventh, `release.yml`, builds releases: docs/RELEASE.md).
+Seven workflows check the code, one per part of the repo (an eighth, `release.yml`, builds releases: docs/RELEASE.md).
 A pull request runs only the ones whose files it touches (`paths` filters); every push to `main` runs all of them, so
 a filter that misses a dependency shows up there.
 
@@ -11,6 +11,7 @@ a filter that misses a dependency shows up there.
 | `site.yml` | every pull request (the Markdown links to files all over the repo) | `bash tools/file-size.sh` (no source file of 1000 lines or more, AGENTS.md), `node tools/charts/render.mjs --check` (the committed charts match their data, docs/BENCHMARKS.md, Charts), then the docs site: `npm ci && npm run check && npm run build` in `site/`, which fails on a broken link, anchor or image in the Markdown (site/README.md). Chrome checks figure layouts, interactive settings and downloads with `npm run check:charts` and `npm run check:detectors`. Runners without Chrome use Playwright’s headless Chromium for both checks. Successful pushes to `main` also package the [offline detector chart](../site/README.md#compare-detectors-offline) as the `folo-detectors` artifact |
 | `wasm.yml` | `crates/folo-wasm/` and the crates it depends on, `Cargo.toml`, `Cargo.lock`, `.cargo/**`, `rust-toolchain.toml`, `scripts/build-wasm.sh` and `.github/workflows/wasm.yml` | the browser build: `cargo clippy --target wasm32-unknown-unknown -p folo-wasm -- -D warnings`, `scripts/build-wasm.sh` with the wasm-bindgen CLI matching `Cargo.lock` (docs/WASM.md), `node crates/folo-wasm/tests/js_api.mjs` (Node 22) to check how the built module reads JS values, and `tsc -p crates/folo-wasm/demo/tsconfig.json` to type-check the documented JS API against the generated declarations |
 | `desktop.yml` | `apps/desktop/` (the app and folo-ui), `design/`, the crates the app builds, root `Cargo.toml`, `.cargo/**`, `tools/ci-retry.sh`, `tools/test-tmp.sh` and `.github/workflows/desktop.yml` | FOLO Desktop and folo-ui (below). `desktop (windows)`: fmt, clippy and the tests of both, again for folo-ui with its portable-text and winit features, and the temp-dir hygiene test. `desktop (linux)`: clippy and the tests, a headless screenshot, and folo-ui type-checked for macOS |
+| `python.yml` | `python/`, `tools/test-tmp.sh` and `.github/workflows/python.yml` | the Python SDK's tests without its native library and without a Rust build: `sdk (linux, 3.9)` on the oldest Python that it supports, and `sdk (windows, 3.12)`. Both run them with no package installed, and again with NumPy and Pillow. Tests of native code skip here and run in `ci.yml` |
 | `wheels.yml` | `scripts/*.py`, `python/folo/`, `python/pyproject.toml`, `python/README.md`, the license files and `.github/workflows/wheels.yml` | `python -m unittest discover -s scripts` on Linux and Windows: the packager of the Python wheels (`scripts/build_wheel.py`) on synthetic binaries, with Python 3.11, in seconds and without a Rust build. `release.yml` builds the real wheels, installs them and runs them (docs/RELEASE.md, Python wheels) |
 
 ## Rust workspace
@@ -37,6 +38,10 @@ The Linux `apps` job similarly builds `folo-ffi` and `folo-cli` and runs the std
 `libfolo_ffi.so` ([PYTHON.md](PYTHON.md)). It then runs `TestImageNormalization`, `test_runtimes` and
 `test_solutions` with the pinned ONNX interpreter, requiring its packages so that the array tests and the parity of
 exported models with the weights run even on a clean runner.
+
+The Windows `apps` job runs the same suite with Python 3.12. It uses the `folo.exe` and `folo_ffi.dll` that `test apps`
+has just built, so it only costs the time of the tests. `FOLO_LIB` names the library in both jobs: then a missing one fails the tests
+instead of skipping them.
 
 On GitHub-hosted runners, each shard sets `CARGO_BUILD_JOBS=$(nproc)` to match the available CPUs and uses its
 own `Swatinem/rust-cache` key. The default `jobs = 8` in `.cargo/config.toml` would schedule twice as many build

@@ -458,6 +458,8 @@ class TrainResult:
     #: The ``epoch`` record of every epoch, with ``train_loss``, ``val`` and ``duration_s``.
     history: Tuple[Dict[str, Any], ...] = field(default=(), repr=False)
     raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+    #: What a run with ``lora_rank`` trained, without the pretrained weights: ``best.lora.folo`` next to the best weights.
+    lora_adapter: Optional[str] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any], history: Tuple[Dict[str, Any], ...] = (), names: Tuple[str, ...] = ()) -> TrainResult:

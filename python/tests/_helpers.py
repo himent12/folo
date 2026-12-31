@@ -93,6 +93,22 @@ def optional_import(module: str, attr: Optional[str] = None) -> Any:
         return None
 
 
+@lru_cache(maxsize=None)
+def _has_library() -> bool:
+    from folo import FoloLibraryNotFoundError, abi_version
+
+    try:
+        return abi_version() > 0
+    except FoloLibraryNotFoundError:
+        if os.environ.get("FOLO_LIB", "").strip(): raise  # A run that names a library must not skip its tests.
+        return False
+
+
+def needs_library(test: Any) -> Any:
+    """Skips a test that calls native code when no ``folo_ffi`` library was built."""
+    return unittest.skipUnless(_has_library(), "no built folo library")(test)
+
+
 def bgra_to_rgba(pixels: Union[bytes, bytearray]) -> bytes:
     """Reference BGRA->RGBA byte swap for unit tests."""
     return bytes(pixels[i + c] for i in range(0, len(pixels), 4) for c in (2, 1, 0, 3))

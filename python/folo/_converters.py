@@ -31,7 +31,7 @@ COREML_INSTALL = 'pip install coremltools onnx2torch "torch==2.7.*"'
 
 
 # These packages report their use to their makers, unless this variable was set before they load.
-_OPT_OUT = {"onnxruntime": "ORT_DISABLE_TELEMETRY", "openvino": "OPENVINO_TELEMETRY_OPTOUT"}
+_OPT_OUT = {"onnxruntime": "ORT_DISABLE_TELEMETRY", "openvino": "OPENVINO_TELEMETRY_OPTOUT", "mlflow": "MLFLOW_DISABLE_TELEMETRY"}
 
 
 def load_package(name: str) -> Any:

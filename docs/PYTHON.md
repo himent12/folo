@@ -193,12 +193,84 @@ of the command works as a keyword with underscores: `patience=20` is `--patience
   `recall`, `per_class`, and the whole record in `raw`.
 - `train(data, epochs=, imgsz=, batch=, recipe=, project=, name=, resume=, overrides=)` starts from the object's weights
   and returns `TrainResult`: `best_weights`, `last_weights`, `metrics`, `run_dir`, `history`. `overrides` sets any other
-  training key (`--set KEY=VALUE`). `on_event` gets every progress record while it runs (`step`, `epoch`, `log`, `done`).
-  An exception from it, or Ctrl+C, stops the run after its current batch. The call returns when the run has ended. A run
-  that needs over a minute for that is ended by force, and so is any run when you press Ctrl+C again.
-- `lora_rank` is passed on as `--lora-rank`. A `folo` program without that flag refuses it.
+  training key (`--set KEY=VALUE`). `on_event` gets every progress record while it runs (`status`, `step`, `epoch`, `log`,
+  `done`), and [callbacks](#training-callbacks) get them as objects. An exception from either, or Ctrl+C, stops the run
+  after its current batch. The call returns when the run has ended. A run that needs over a minute for that is ended by
+  force, and so is any run when you press Ctrl+C again.
 
 A failed command raises `FoloCliError` with the program's message, `.code`, `.hint` and `.exit_code`.
+
+**LoRA.** `lora_rank` above 0 trains low-rank adapters and the detection head, and keeps the rest of the pretrained weights
+([MODEL.md](MODEL.md) §8.10):
+
+```python
+result = model.train("data.yaml", epochs=30, lora_rank=8, lora_target=["neck", "backbone.*.cv1"])
+result.best_weights                              # with the adapters merged in: opens like any other weights
+result.lora_adapter                              # best.lora.folo: only what was trained
+```
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `lora_rank` | 0 | rank of the adapters. 0 trains the whole model |
+| `lora_alpha` | 16 | the update is scaled by `lora_alpha / lora_rank` |
+| `lora_target` | `backbone_and_neck` | also `all_conv1x1`, `all_linear`, `attention_qkv_proj`, or a list of layer patterns |
+| `lora_train_bn` | `False` | also train the BatchNorm layers |
+| `lora_save_adapter` | `True` | write `best.lora.folo` |
+
+**Records for other tools.** `csv=True` writes `results.csv` into the folder of the run, `tensorboard=True` a TensorBoard
+event file and `jsonl=True` `tracker.jsonl`. `webhook="http://..."` posts the same records
+([VISION.md](VISION.md#experiment-trackers)). The `folo` program writes all of these itself. A resumed run keeps the
+settings that it was started with, so none of them, and no LoRA setting, goes together with `resume=`.
+
+### Training callbacks
+
+A callback is told what happens while a run trains. Derive a class from `TrainCallback` and override what you need:
+
+```python
+from folo.callbacks import TrainCallback, WandbCallback
+
+class Notify(TrainCallback):
+    def on_epoch_end(self, run, epoch):
+        print(f"{epoch.epoch}/{run.epochs}", epoch.metrics.map50_95, "best:", run.best.epoch)
+
+    def on_train_end(self, run):
+        print(run.status, run.result or run.error)
+
+model.train("data.yaml", epochs=50, callbacks=[Notify(), WandbCallback("shapes")])
+```
+
+| Method | Called |
+|---|---|
+| `on_train_start(run)` | when the dataset and the model are ready |
+| `on_step_end(run, step)` | after steps of the optimizer, up to about ten times per second |
+| `on_val_end(run, metrics)` | after the validation of an epoch, with its `ValMetrics` |
+| `on_epoch_end(run, epoch)` | right after that, once the checkpoint is on disk: `train_loss`, `metrics`, `duration_s`, `lr` |
+| `on_train_end(run)` | when the run has `completed`, was `stopped` or has `failed` |
+
+`run` is the same object in every call. It has `epochs`, `history`, `best`, `last_step`, `settings`, `status`, and at the end
+`result` or `error`. An exception from a callback stops the run after its current batch, and `train` raises it.
+`on_train_end` is still called for every callback that had started. `epoch.scalars()` has all numbers under the names that
+YOLO tools use.
+
+Four loggers are ready to use. Each package is only imported when you make the object, and a missing one raises
+`FoloMissingToolError` with the `pip` command:
+
+| Callback | Needs |
+|---|---|
+| `WandbCallback(project)` | `wandb` and its login |
+| `MlflowCallback(experiment, tracking_uri=)` | `mlflow` |
+| `ClearmlCallback(project)` | `clearml` and its settings |
+| `CsvCallback(path)` | nothing. For a file anywhere: `csv=True` writes into the folder of the run |
+
+- **What is sent:** the name of the run, the architecture, losses, accuracy, learning rate, and those settings of `train` that
+  are numbers, switches or known choices such as `optimizer`. No path, dataset name, address or error message. Add your own
+  with `config=` (`params=` for MLflow). `upload_weights=True` also sends the best weights. W&B and ClearML record more on
+  their own, such as the machine and the program's output: see their settings.
+- **Failures:** a logger that cannot start stops the run, so that no long run goes unrecorded by mistake. After that a
+  failure is a warning, and the epochs that are missing are sent with the next one.
+- **A run of yours that is active** (`wandb.init`, `mlflow.start_run`, `Task.init`) is used and stays open.
+- When FOLO loads MLflow, it turns off its report to its makers with `MLFLOW_DISABLE_TELEMETRY=1`, unless you set the
+  variable or imported the package yourself.
 
 ### Deployment formats
 
@@ -522,6 +594,8 @@ PYTHONPATH=python python -m unittest discover -s python/tests -p "test_*.py" -v
 ```
 
 The tests of exported models skip without NumPy, Pillow, `onnxruntime` or `openvino`, and the others need none of them.
+Without a built library most of the suite still runs, and the tests that call native code skip. With `FOLO_LIB` set, a
+missing library is an error. [CI](CI.md) runs the suite on Linux and Windows, both with and without the library.
 
 If you also have a `target/release/` build alongside a newer `target/debug/` build, pass `FOLO_LIB` (and optionally
 `FOLO_CLI`) explicitly so discovery pins the intended binary. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing

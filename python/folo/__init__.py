@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Optional, Union
 
-from . import solutions
+from . import callbacks, solutions
 from ._ffi import EXPECTED_ABI_VERSION, get_lib
 from .benchmark import BenchmarkReport, BenchmarkRow
 from .detector import Detector, devices, export
@@ -44,7 +44,7 @@ def library_version(*, lib: Optional[Union[str, os.PathLike[str]]] = None) -> st
 __all__ = [
     "EXPECTED_ABI_VERSION", "__version__", "abi_version", "library_version",
     "Folo", "YOLO", "Results", "Boxes", "Probs", "ObbBoxes", "Masks", "Keypoints",
-    "ValMetrics", "ClassMetrics", "TrainResult", "BenchmarkReport", "BenchmarkRow", "solutions",
+    "ValMetrics", "ClassMetrics", "TrainResult", "BenchmarkReport", "BenchmarkRow", "callbacks", "solutions",
     "SUPPORTED_EXPORT_FORMATS", "ExportFormat", "ExportPlan", "ExportStep",
     "Detector", "Tracker", "devices", "export", "ImageInput", "DetectionBox",
     "Timing", "EffectiveInference", "PredictionResult", "TrackResult", "DeviceInfo",
