@@ -17,6 +17,7 @@ mod presets;
 mod tile_tta;
 mod track_advanced;
 mod track_scenes;
+mod track_tasks;
 mod track_thresholds;
 
 use common::{calibrate_v1, det_bits, fused_v1, fused_v2, rand_img_tensor};

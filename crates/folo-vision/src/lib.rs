@@ -129,8 +129,9 @@ pub use preset::{
 pub use tile::{TileConfig, TileMergeMetric, TileRect};
 pub use track::{
     AffineWarp, BotSortConfig, BotSortTracker, ByteTracker, CameraMotion, CoastingTrack, FrameContext,
-    GmcMethod, MultiObjectTracker, OcSortConfig, OcSortTracker, SequenceFrame, TrackConfig, TrackPriorBox,
-    TrackedDetection, TrackerConfig, TrackerKind,
+    GmcMethod, MultiObjectTracker, ObbTracker, OcSortConfig, OcSortTracker, PoseSmoother, SequenceFrame,
+    TrackConfig, TrackPriorBox, Trackable, Tracked, TrackedDetection, TrackedObb, TrackedPose,
+    TrackedSegment, TrackerConfig, TrackerKind,
 };
 pub use train::{
     AutoBatchPlan, AutoBatchRequest, BatchLimitFactor, LocalExchange, LocalSwarmTrainer, TrainConfig,

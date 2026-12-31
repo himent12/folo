@@ -35,7 +35,8 @@ tta/pyramid.rs     Four-view groups, scale-dependent scores and repeated localiz
 tta/pyramid/readout/  Optional learned score and edge corrections, offline fit and tests
 edges/                Optional single-pass RGB box localization, runtime `LoadedEdgeTable` JSON loader (`table.rs`), training exporter and tests
 track/             Multi-object tracking: mod.rs (ByteTracker, TrackConfig, TrackedDetection, Predictor::predict_sequence), botsort.rs, ocsort.rs,
-                   multi.rs (MultiObjectTracker over all three), gmc.rs (camera motion), reid.rs (appearance), frame.rs, store.rs, kalman.rs, assign.rs
+                   multi.rs (MultiObjectTracker over all three), tasks.rs (masks and keypoints), smooth.rs (PoseSmoother), obb.rs (ObbTracker), turned.rs, gaussian.rs,
+                   shape.rs, gmc.rs (camera motion), reid.rs (appearance), frame.rs, store.rs, kalman.rs, assign.rs
 classify/          image classification: model.rs (FoloClassifier), loss.rs, result.rs, eval.rs, train.rs
 obb/               oriented boxes: geometry.rs (exact rotated IoU), probiou.rs, nms.rs, head.rs, model.rs (FoloObbModel), assign.rs, loss.rs, eval.rs, train.rs
 tasks/             what classify/ and obb/ share: io.rs (`.folo` metadata), fit.rs (FitConfig and the training loop)
@@ -1021,6 +1022,51 @@ for frame in &frames {
 `Predictor::predict_sequence_with` runs detection and any tracker over a slice of frames, and
 `Predictor::predict_sequence` does it with ByteTrack.
 
+**Masks and keypoints** go through any of the three with `update_segments` and `update_poses`:
+
+```rust
+let people = pose_model.predict(&[frame], 640, &nms)?.remove(0);
+for person in tracker.update_poses(people, &FrameContext::new())? {
+    println!("{} at {:?}: {:?}", person.track.track_id, person.velocity, person.object.keypoints);
+}
+```
+
+- A `TrackedSegment` or `TrackedPose` is a `Tracked<T>`: the track with its ID and box, its velocity, and the object as
+  it was detected in this frame. `update_objects` does the same for any type that implements `Trackable`.
+- Objects are matched by their boxes, so the IDs are those that `update_with` gives for the boxes alone.
+- Objects are moved and never cloned, and those without an active track are dropped. Pass references to keep them.
+  A track that is hidden coasts with its box only, and has a mask or keypoints again once it is found.
+- `PoseSmoother` is a separate step against jitter, and nothing uses it by itself. It averages keypoints over time,
+  weighted by their scores, in coordinates of the track's box. So they do not lag behind a person who walks, but they
+  do lag behind limbs that move fast.
+
+**Rotated boxes** have a tracker of their own, `ObbTracker`, with the same three algorithms and settings:
+
+```rust
+let mut tracker = ObbTracker::new(TrackerKind::ByteTrack)?;
+let ships = tracker.update(&detections); // `ObbDetection`s in, `TrackedObb`s out
+```
+
+- Boxes are matched by ProbIoU, and all thresholds on the IoU apply to it. The upright boxes of ships in neighboring
+  diagonal lanes overlap, and ProbIoU still tells the ships apart. The trackers leave out the constant that keeps the
+  gradient of the loss finite. So equal boxes have exactly 1, and boxes of any size are matched alike.
+- The filter of each algorithm follows the center and the sides, and one more filter follows the angle and its rate of
+  turn. A rectangle has many descriptions: half a turn changes nothing, and a quarter turn swaps the sides. Each
+  detection is first described as its track is, so it does not matter which one the detector chose. A track keeps `w`
+  on the side it began on, the long one, and reports its angle in `[-π/2, π/2)`. The sides can only change places when a
+  box turns by over 45° more in a frame than its track expects, or when its lengths change a lot. The longer the box,
+  the more it takes.
+- Angles are `f32` radians, which hold no quarter turn exactly. Below 4096, the value nearest to a quarter turn counts
+  as exactly that. Larger values are too coarse for it and keep the direction they have. So bring a rotation that adds
+  up over time back to one turn before you make it an `f32`.
+- Camera motion turns the boxes too. The built-in appearance is a color histogram of four nested frames instead of four
+  bands, because a rotated box has no top.
+- **Known limit.** ProbIoU falls off slowly along a long box and fast across it. When two boxes of the same direction
+  lie on top of each other, an error of a pixel or two across them can outweigh their distance along them, and the
+  tracks trade IDs. BoT-SORT also takes a hidden box under another for a duplicate and drops its track
+  (`duplicate_iou`). Upright boxes do better there, as the table of rotated scenes below shows. A detector's NMS
+  usually leaves only one of two such boxes.
+
 **ByteTrack** (`ByteTracker`):
 - Each track runs a decoupled 8-state constant-velocity Kalman filter `[cx, cy, a, h, vx, vy, va, vh]` as four closed-form
   2×2 updates with coasting height-velocity damping.
@@ -1088,6 +1134,18 @@ not been measured on MOT17, MOT20 or DanceTrack yet. In OC-SORT, recovery brings
 speeds and gap lengths with 8 seeds each, ByteTrack had 6,959 switches and OC-SORT 5,643, or 7,255 without recovery,
 5,615 without re-update and 5,596 without momentum.
 
+The same for 360 ships in diagonal lanes, 12 scenes of 160 frames. `ObbTracker` gets the rotated boxes, and
+`MultiObjectTracker` the upright boxes around them:
+
+| Scene | Boxes | ByteTrack | BoT-SORT | OC-SORT |
+|---|---|---:|---:|---:|
+| The ships of a lane speed up and slow down together | rotated | **0 / 360** | **0 / 360** | **0 / 360** |
+| | upright | 71 / 380 | 117 / 426 | 38 / 368 |
+| Each ship drives through slower ones ahead (the known limit) | rotated | 386 / 360 | 515 / 540 | 404 / 360 |
+| | upright | **116 / 360** | **227 / 442** | **129 / 360** |
+
+These are synthetic too. `ObbTracker` has not been measured on a dataset of real videos.
+
 Time per frame from the same bench, p50 / p95, the median of three runs on a Core i7-1360P laptop that also ran other
 builds. Detection is not included. Expect twice these times when the processor runs at half its clock:
 
@@ -1097,6 +1155,9 @@ builds. Detection is not included. Expect twice these times when the processor r
 | 16 | 2.8 / 4.2 µs | 3.2 / 3.6 µs | 4.6 / 5.1 µs |
 | 96 | 33 / 35 µs | 42 / 65 µs | 51 / 56 µs |
 | 300 | 170 / 221 µs | 290 / 459 µs | 192 / 202 µs |
+
+`ObbTracker` takes 1.2 to 2 times as long as `MultiObjectTracker` for the same number of objects, compared in the same
+runs.
 
 Camera motion compensation adds 0.9 / 1.4 ms at 640×360 and 1280×720, 1.1 / 1.6 ms at 1920×1080 and 2.0 / 2.7 ms at
 3840×2160.
@@ -1525,5 +1586,5 @@ The integration tests in `crates/folo-vision/tests/` are grouped into four binar
 `onnx_tasks.rs`), `train/` (`main.rs`,
 `assign_loss.rs`, `distill.rs`, `distill_weights.rs`, `wave7.rs`, `auto_batch.rs`, `harden.rs`, `normuon_frontier.rs`), `detect/`
 (`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `plot_inputs.rs`, `plots.rs`, `presets/` (`mod.rs`, `profile.rs`),
-`tile_tta.rs`, `track_advanced.rs`, `track_scenes.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
+`tile_tta.rs`, `track_advanced.rs`, `track_scenes.rs`, `track_tasks.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
 `distill.rs`, `train_amp.rs`).
