@@ -59,15 +59,16 @@ fn main() -> std::process::ExitCode {
     };
     let out = Out { json: cli.json && !matches!(cli.command, Command::Mcp(_)) };
     init_caches();
-    let result = run(cli, out);
-    folo_gpu::save_pipeline_caches();
-    match result {
+    let code = match run(cli, out) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             out.error(&e);
             std::process::ExitCode::from(e.exit as u8)
         }
-    }
+    };
+    // Last, because it waits for the driver.
+    folo_gpu::save_pipeline_caches();
+    code
 }
 
 pub(crate) fn explicit_args(m: &clap::ArgMatches) -> Vec<String> {

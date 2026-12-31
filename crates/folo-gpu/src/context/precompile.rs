@@ -151,7 +151,7 @@ impl GpuContext {
                 own
             }
         };
-        let jobs: Vec<(KernelKey, &'static KernelDef, Arc<Slot>)> = {
+        let jobs: Vec<Job> = {
             let compiled = self.inner.kernels.read().expect("kernel lock");
             let mut slots = lock_unpoison(&p.slots);
             let mut jobs = Vec::new();
@@ -266,6 +266,13 @@ impl GpuContext {
         }
     }
 
+    /// Precompile threads of every context that nothing has waited for, finished ones included (tests).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn precompile_workers() -> usize {
+        lock_unpoison(&WORKERS).len()
+    }
+
     /// Number of first uses satisfied by a precompiled pipeline (tests).
     #[doc(hidden)]
     pub fn precompiled_taken(&self) -> u64 {
@@ -315,8 +322,45 @@ fn worker_count() -> usize {
         .max(1)
 }
 
+type Job = (KernelKey, &'static KernelDef, Arc<Slot>);
+
+/// A thread of [`spawn_workers`] and the kernels it shares with the others, which end with the last of them.
 #[cfg(not(target_arch = "wasm32"))]
-fn abort_slots(jobs: &[(KernelKey, &'static KernelDef, Arc<Slot>)]) {
+struct Worker {
+    jobs: Weak<Vec<Job>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// The workers of every context.
+#[cfg(not(target_arch = "wasm32"))]
+static WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
+
+/// Held while workers are stopped, so that another caller waits for them too.
+#[cfg(not(target_arch = "wasm32"))]
+static STOPPING: Mutex<()> = Mutex::new(());
+
+/// Gives up the kernels no worker has started and waits for those being compiled. Called before the process exits:
+/// the driver frees its state then, and a worker still compiling crashes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stop_workers() {
+    stop(&STOPPING, &WORKERS);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stop(stopping: &Mutex<()>, workers: &Mutex<Vec<Worker>>) {
+    let _stopping = lock_unpoison(stopping);
+    let workers = std::mem::take(&mut *lock_unpoison(workers));
+    for jobs in workers.iter().filter_map(|w| w.jobs.upgrade()) {
+        abort_slots(&jobs);
+    }
+    for w in workers {
+        // A worker catches the panics of its compilations.
+        let _ = w.thread.join();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn abort_slots(jobs: &[Job]) {
     for (_, _, s) in jobs {
         if s.start() {
             s.finish(None);
@@ -334,8 +378,10 @@ fn compile_cached(inner: &Inner, def: &'static KernelDef, spec: &crate::pipeline
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_workers(inner: Weak<Inner>, jobs: Arc<Vec<(KernelKey, &'static KernelDef, Arc<Slot>)>>) {
+fn spawn_workers(inner: Weak<Inner>, jobs: Arc<Vec<Job>>) {
     let threads = worker_count().min(jobs.len());
+    let mut workers = lock_unpoison(&WORKERS);
+    workers.retain(|w| !w.thread.is_finished());
     let next = Arc::new(AtomicUsize::new(0));
     for i in 0..threads {
         let (inner, jobs2, next) = (inner.clone(), jobs.clone(), next.clone());
@@ -355,10 +401,13 @@ fn spawn_workers(inner: Weak<Inner>, jobs: Arc<Vec<(KernelKey, &'static KernelDe
             }));
             slot.finish(built.ok().and_then(Result::ok).map(Arc::new));
         };
-        if std::thread::Builder::new().name(format!("folo-gpu-precompile-{i}")).spawn(work).is_err() && i == 0
-        {
-            abort_slots(&jobs);
-            return;
+        match std::thread::Builder::new().name(format!("folo-gpu-precompile-{i}")).spawn(work) {
+            Ok(thread) => workers.push(Worker { jobs: Arc::downgrade(&jobs), thread }),
+            Err(_) if i == 0 => {
+                abort_slots(&jobs);
+                return;
+            }
+            Err(_) => {}
         }
     }
 }
@@ -401,6 +450,36 @@ mod tests {
         parked(&slot, Slot::wait_settled, |s| assert!(!s.take().1, "claimed without waiting"));
         assert!(!slot.start(), "no worker compiles a claimed slot");
         assert!(matches!(slot.take(), (None, false)), "a claimed slot stays the claimer's");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stopping_waits_for_the_running_kernel_and_gives_up_the_rest() {
+        let spec = crate::pipeline::Spec::default();
+        let def = crate::kernels::find_def("gemm", &spec).expect("a kernel");
+        let job = || (KernelKey { name: def.name, spec: spec.clone() }, def, Arc::new(Slot::default()));
+        let jobs = Arc::new(vec![job(), job()]);
+        assert!(jobs[0].2.start(), "the worker compiles the first kernel");
+        let (compiling, compiled) = mpsc::channel::<()>();
+        let shared = jobs.clone();
+        let thread = std::thread::spawn(move || {
+            let _ = compiled.recv();
+            shared[0].2.finish(None);
+        });
+        let workers = Mutex::new(vec![Worker { jobs: Arc::downgrade(&jobs), thread }]);
+        let stopping = Mutex::new(());
+        std::thread::scope(|s| {
+            let stop_and_check = || {
+                stop(&stopping, &workers);
+                assert!(jobs[0].2.is_done(), "stopping waited for the running kernel");
+            };
+            s.spawn(stop_and_check);
+            jobs[1].2.wait_settled();
+            assert!(stopping.try_lock().is_err(), "another caller has to wait");
+            s.spawn(stop_and_check);
+            drop(compiling);
+        });
+        assert!(!jobs[1].2.start(), "no worker starts the other one");
     }
 
     #[test]

@@ -26,6 +26,7 @@ mod norm_residual;
 mod optim_fused;
 mod peak_suppress;
 mod pool_plan_vram;
+mod precompile_exit;
 mod qkv_rope;
 mod sparse_gather;
 mod sparse_geo_bias;
