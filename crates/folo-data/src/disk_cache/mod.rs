@@ -3,7 +3,7 @@
 //!
 //! [`DiskImageCache`] keeps one `.fimg` file per image in a folder of its own: the decoded RGB pixels, shrunk first if
 //! [`DiskCacheOptions::max_side`] says so. A hit is one read straight into the buffer of the returned
-//! [`Image`](crate::Image). [`CachedDataset`] puts the cache in front of any [`Dataset`](crate::Dataset), so a
+//! [`Image`]. [`CachedDataset`] puts the cache in front of any [`Dataset`](crate::Dataset), so a
 //! [`DataLoader`](crate::DataLoader) can use it.
 //!
 //! - **An entry is used only if it is whole and up to date.** It records the length and the modification time of the
@@ -85,14 +85,16 @@ impl DiskImageCache {
     /// Give each dataset and each `max_side` its own folder. An image has one entry, so two runs that share a folder but
     /// not `max_side` would replace each other's. The cache touches only files with the names it gives.
     ///
-    /// Fails if the process has a [read guard](crate::guard) that refuses `dir`.
+    /// Fails if the process has a [read guard](crate::guard) that refuses `dir`. In an allowed folder, an entry that the
+    /// guard refuses is not read, and its image is decoded each time. The guard is about reading only: `max_bytes` and
+    /// [`clear`](Self::clear) delete such an entry like any other.
     pub fn open(dir: impl Into<PathBuf>, options: DiskCacheOptions) -> Result<Self> {
         if options.max_side == Some(0) {
             bail_cfg!("the max_side of a disk cache must be at least 1");
         }
         let dir = dir.into();
         let io = |e| DataError::io(&dir, e);
-        std::fs::create_dir_all(&dir).map_err(io)?;
+        crate::guard::check(&dir).and_then(|()| std::fs::create_dir_all(&dir)).map_err(io)?;
         let mut index = Index::scan(&dir, SystemTime::now()).map_err(io)?;
         if let Some(max) = options.max_bytes {
             index.make_room(&dir, 0, max);

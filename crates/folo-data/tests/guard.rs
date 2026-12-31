@@ -99,7 +99,8 @@ fn refused_reads_are_reported_and_not_descended() {
     check_denied_disk_cache();
 }
 
-/// Neither the folder of a disk cache nor one of its entries is read, or deleted, where the guard refuses it.
+/// A disk cache is not opened in a refused folder, nor is the folder made. A refused entry in an allowed folder is not
+/// read, and looking for it leaves it there. (The size limit and `clear` do delete it: the guard is about reading.)
 fn check_denied_disk_cache() {
     use folo_data::disk_cache::{DiskCacheOptions, DiskImageCache};
 
@@ -110,6 +111,7 @@ fn check_denied_disk_cache() {
     std::fs::File::options().write(true).open(&image).unwrap().set_modified(hour_ago).unwrap();
     let err = DiskImageCache::open(root.join("forbidden"), DiskCacheOptions::default()).unwrap_err();
     assert!(err.to_string().contains(folo_data::guard::DENIED), "{err}");
+    assert!(!root.join("forbidden").exists());
 
     let cache = DiskImageCache::open(root.join("cache"), DiskCacheOptions::default()).unwrap();
     let first = cache.get_or_decode(&image).unwrap();
@@ -119,6 +121,8 @@ fn check_denied_disk_cache() {
     assert_eq!(cache.get_or_decode(&image).unwrap(), first);
     assert_eq!((cache.stats().hits, cache.stats().misses), (1, 2));
     assert!(entry.exists());
+    cache.clear().unwrap();
+    assert!(!entry.exists());
 }
 
 fn check_denied_world_frame() {
