@@ -18,7 +18,9 @@ pub use golsd::{GOLSD_MAX_TEMP, go_lsd_loss, go_lsd_loss_for_assignment};
 
 use folo_core::{DType, Result, Tensor};
 
-use super::{BatchAssignment, BoxLossKind, LossConfig, LossItems, LossOutput, check_inputs, invalid};
+use super::{
+    BatchAssignment, BoxLossKind, LossConfig, LossItems, LossOutput, RunTerms, check_inputs, invalid,
+};
 use crate::assign::{bbox2dist_clamped, dfl_bins, nwd_lambda};
 use crate::decode::Anchors;
 
@@ -71,19 +73,19 @@ pub fn loss_with_assignment(
     asg: &BatchAssignment,
     cfg: &LossConfig,
 ) -> Result<LossOutput> {
-    loss_impl_wiou(box_raw, cls_raw, anchors, asg, cfg, box_raw.device().is_cpu(), 1.0)
+    loss_with_assignment_in_run(box_raw, cls_raw, anchors, asg, cfg, RunTerms::default())
 }
 
-/// [`loss_with_assignment`] with an explicit WIoU v3 running-EMA denominator `wiou_iou_mean`.
-pub(super) fn loss_with_assignment_wiou(
+/// [`loss_with_assignment`] with the terms of a training run.
+pub(super) fn loss_with_assignment_in_run(
     box_raw: &Tensor,
     cls_raw: &Tensor,
     anchors: &Anchors,
     asg: &BatchAssignment,
     cfg: &LossConfig,
-    wiou_iou_mean: f32,
+    run: RunTerms<'_>,
 ) -> Result<LossOutput> {
-    loss_impl_wiou(box_raw, cls_raw, anchors, asg, cfg, box_raw.device().is_cpu(), wiou_iou_mean)
+    loss_impl_in_run(box_raw, cls_raw, anchors, asg, cfg, box_raw.device().is_cpu(), run)
 }
 
 /// [`loss_with_assignment`] with the kernel choice explicit: `fused` uses the CPU custom ops, otherwise the
@@ -97,17 +99,17 @@ pub(super) fn loss_impl(
     cfg: &LossConfig,
     fused: bool,
 ) -> Result<LossOutput> {
-    loss_impl_wiou(box_raw, cls_raw, anchors, asg, cfg, fused, 1.0)
+    loss_impl_in_run(box_raw, cls_raw, anchors, asg, cfg, fused, RunTerms::default())
 }
 
-fn loss_impl_wiou(
+pub(super) fn loss_impl_in_run(
     box_raw: &Tensor,
     cls_raw: &Tensor,
     anchors: &Anchors,
     asg: &BatchAssignment,
     cfg: &LossConfig,
     fused: bool,
-    wiou_iou_mean: f32,
+    run: RunTerms<'_>,
 ) -> Result<LossOutput> {
     let (b, nc, n_a) = check_inputs(box_raw, cls_raw, anchors, cfg)?;
     loss_error_if!(
@@ -189,7 +191,7 @@ fn loss_impl_wiou(
     };
     let on_dev = |t: Tensor| t.to_device(dev);
     let t = on_dev(Tensor::from_slice(&asg.score, [n])?)?;
-    let cls_sum = cls_loss_sum(cls_raw, idx_cls, &asg.score, ign_cls, cfg, fused)?;
+    let cls_sum = cls_loss_sum(cls_raw, idx_cls, &asg.score, ign_cls, cfg, run.class_weights, fused)?;
 
     let (wb, wd, mean_iou_loss) = if n == 0 {
         (Tensor::zeros_with([], DType::F32, dev)?, Tensor::zeros_with([], DType::F32, dev)?, None)
@@ -241,7 +243,7 @@ fn loss_impl_wiou(
                     tb.as_ref().expect("tb"),
                     cfg.wiou_alpha,
                     cfg.wiou_delta,
-                    wiou_iou_mean,
+                    run.wiou_iou_mean,
                 )?;
                 mean_iou_loss = bm;
                 blend_nwd(w_per)?

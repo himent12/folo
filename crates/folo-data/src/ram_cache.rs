@@ -355,14 +355,15 @@ impl RamCache {
         Self::new_inner(ds, CacheResize::FitRect(size), size)
     }
 
-    /// A cache for `ds` storing original decoded images without pre-resizing (used when `multi_scale > 0.0` so
-    /// every sampled resolution resizes directly from the decoded image, matching `CacheMode::None` bit for bit).
+    /// A cache for `ds` storing original decoded images without pre-resizing (used when `multi_scale > 0.0` or with
+    /// rectangular training batches, so every resolution resizes directly from the decoded image, matching
+    /// `CacheMode::None` bit for bit).
     /// Requires every dataset entry to report its dimensions via [`Dataset::image_size`] so the memory reservation
     /// is exact.
     pub fn new_raw(ds: &dyn Dataset, fallback_imgsz: u32) -> Result<Self> {
         if (0..ds.len()).any(|i| ds.image_size(i).is_none_or(|(w, h)| w == 0 || h == 0)) {
             return Err(DataError::Config(
-                "--cache ram with multi_scale > 0 requires known image dimensions for every image so RAM usage \
+                "--cache ram with multi_scale > 0 or rect requires known image dimensions for every image so RAM usage \
                  can be bounded safely; open the dataset with image verification enabled or disable --cache ram"
                     .into(),
             ));
@@ -375,7 +376,7 @@ impl RamCache {
         let size_note = match resize {
             CacheResize::LongSide(sz) => format!("at imgsz {sz}"),
             CacheResize::FitRect([ow, oh]) => format!("at size {ow}x{oh}"),
-            CacheResize::None => "at full decoded resolution (multi-scale)".to_string(),
+            CacheResize::None => "at full decoded resolution (multi-scale or rect)".to_string(),
         };
         let reserved = Reservation::take_shared(
             need,
@@ -407,11 +408,12 @@ impl RamCache {
         self.slots.is_empty()
     }
 
-    pub(crate) fn matches_square(&self, imgsz: u32, multi_scale: f32) -> bool {
-        if multi_scale > 0.0 {
+    /// Whether this cache holds what a square loader with `cfg` needs.
+    pub(crate) fn matches(&self, cfg: &crate::LoaderConfig) -> bool {
+        if cfg.multi_scale > 0.0 || cfg.rect {
             matches!(self.resize, CacheResize::None)
         } else {
-            matches!(self.resize, CacheResize::LongSide(sz) if sz == imgsz)
+            matches!(self.resize, CacheResize::LongSide(sz) if sz == cfg.imgsz)
         }
     }
 

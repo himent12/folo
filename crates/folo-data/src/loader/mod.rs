@@ -12,6 +12,7 @@ mod canvas;
 mod config;
 mod gate;
 mod pool;
+mod rect;
 mod rfs;
 #[cfg(test)]
 mod tests;
@@ -35,6 +36,7 @@ use crate::simd::PlanarDst;
 use crate::vfm::{VfmContext, VfmLoc, VfmSamples, check_vfm_output_size, collate_vfm};
 use crossbeam_channel::{Receiver, Sender};
 use pool::{BatchAlloc, BatchBufPool, Slot};
+use rect::Rect;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 #[cfg(test)]
@@ -50,6 +52,8 @@ pub(super) struct Shared {
     /// Maximum pixel count per batch image buffer (used for buffer reservation and staging budgets).
     estimated_batch_bytes: usize,
     canvases: Option<Canvases>,
+    /// With [`LoaderConfig::rect`].
+    rect: Option<Rect>,
     failures: Mutex<BTreeMap<usize, String>>,
     /// With [`CacheMode::Ram`].
     ram: Option<Arc<RamCache>>,
@@ -70,13 +74,19 @@ pub(super) struct Shared {
 pub(crate) const MAX_SUBSTITUTES: usize = 64;
 
 impl Shared {
-    fn batch_wh(&self, epoch: u32, batch_idx: usize, start: usize, len: usize) -> [u32; 2] {
+    /// The `[width, height]` of batch `batch_idx`, which has these `images`.
+    fn batch_wh(&self, epoch: u32, batch_idx: usize, images: &[usize]) -> [u32; 2] {
         if let Some(Canvases::ByIndex(sizes)) = &self.canvases {
-            let batch = &sizes[start..start + len];
-            if batch.iter().all(|s| *s == batch[0]) {
-                return batch[0];
+            let first = sizes[images[0]];
+            if images.iter().all(|&i| sizes[i] == first) {
+                return first;
             }
         }
+        let square = self.square_wh(epoch, batch_idx);
+        self.rect.as_ref().map_or(square, |rect| rect.batch_wh(images, square[0]))
+    }
+
+    fn square_wh(&self, epoch: u32, batch_idx: usize) -> [u32; 2] {
         if self.cfg.multi_scale > 0.0 {
             let s = multi_scale_imgsz_at(
                 self.output_size[0],
@@ -195,7 +205,7 @@ impl DataLoader {
         if !(0.0..1.0).contains(&ignore_below) {
             bail_cfg!("RFS ignore threshold must be finite and in [0, 1), got {ignore_below}");
         }
-        if ram.len() != ds.len() || !ram.matches_square(cfg.imgsz, cfg.multi_scale) {
+        if ram.len() != ds.len() || !ram.matches(&cfg) {
             bail_cfg!("shared RAM cache does not match dataset size or loader resolution");
         }
         let imgsz = cfg.imgsz;
@@ -321,7 +331,8 @@ impl DataLoader {
             .then(|| RepeatFactorSampler::new(&*ds, cfg.repeat_factor_t, rfs_ignore_below))
             .transpose()?;
         let raw_epoch_len = rfs.as_ref().map_or(ds.len(), RepeatFactorSampler::epoch_len);
-        let reserve_cap = if cfg.multi_scale > 0.0 {
+        let rect = rect::of(&*ds, &cfg, output_size)?;
+        let reserve_cap = if cfg.multi_scale > 0.0 || cfg.rect {
             cfg.batch_size.min(raw_epoch_len) * 3 * (max_w as usize) * (max_h as usize)
         } else {
             0
@@ -335,7 +346,7 @@ impl DataLoader {
             .saturating_mul(elem_bytes);
         let ram = match (shared_ram, cfg.cache) {
             (Some(shared), _) => Some(shared),
-            (None, CacheMode::Ram) if cfg.multi_scale > 0.0 => {
+            (None, CacheMode::Ram) if cfg.multi_scale > 0.0 || cfg.rect => {
                 Some(Arc::new(RamCache::new_raw(&*ds, max_w)?))
             }
             (None, CacheMode::Ram) if ow == oh => Some(Arc::new(RamCache::new(&*ds, cfg.imgsz)?)),
@@ -349,6 +360,7 @@ impl DataLoader {
                 output_size,
                 estimated_batch_bytes,
                 canvases,
+                rect,
                 failures: Mutex::new(BTreeMap::new()),
                 ram,
                 batch_pool: Arc::new(BatchBufPool::new(reserve_cap)),
@@ -419,6 +431,18 @@ impl DataLoader {
 
     /// The sample order of `epoch`.
     pub fn order(&self, epoch: u32) -> Vec<usize> {
+        self.group(self.shuffled(epoch), epoch)
+    }
+
+    fn group(&self, mut order: Vec<usize>, epoch: u32) -> Vec<usize> {
+        if let Some(rect) = &self.shared.rect {
+            rect.group(&mut order, &self.shared.cfg, epoch);
+        }
+        order
+    }
+
+    /// The order before [`LoaderConfig::rect`] groups it.
+    fn shuffled(&self, epoch: u32) -> Vec<usize> {
         let mut order: Vec<usize> = match &self.shared.rfs {
             Some(rfs) => rfs.sample_epoch_indices(self.shared.cfg.seed, epoch),
             None => (0..self.shared.ds.len()).collect(),
@@ -450,7 +474,7 @@ impl DataLoader {
     /// One contiguous slice of the same shuffled epoch, preserving global augmentation positions.
     /// The first `len % size` ranks get one extra image. No padding or repeated samples.
     pub fn epoch_shard(&self, epoch: u32, rank: usize, size: usize) -> Result<EpochIter> {
-        let mut order = self.order(epoch);
+        let mut order = self.shuffled(epoch);
         if rank >= size || size > order.len() || self.shared.cfg.drop_last {
             bail_cfg!("an epoch shard needs rank < size <= images and drop_last = false");
         }
@@ -459,7 +483,7 @@ impl DataLoader {
         let len = base + usize::from(rank < extra);
         order.copy_within(offset..offset + len, 0);
         order.truncate(len);
-        Ok(self.start(epoch, order, offset))
+        Ok(self.start(epoch, self.group(order, epoch), offset))
     }
 
     fn start(&self, epoch: u32, order: Vec<usize>, offset: usize) -> EpochIter {
@@ -735,7 +759,7 @@ impl Iterator for EpochIter {
                 let bs = shared.cfg.batch_size;
                 let (lo, hi) = (self.batches * bs, ((self.batches + 1) * bs).min(order.len()));
                 let n = hi - lo;
-                let size = shared.batch_wh(*epoch, self.batches, *offset + lo, n);
+                let size = shared.batch_wh(*epoch, self.batches, &order[lo..hi]);
                 let (w, h) = (size[0] as usize, size[1] as usize);
                 let plane = w * h;
                 let (mut images, mut images_u8) = if shared.cfg.u8_images {

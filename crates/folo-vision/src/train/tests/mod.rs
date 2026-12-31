@@ -1,10 +1,14 @@
 //! Unit tests of the trainer's internals on micro runs.
 
+mod class_weights;
 mod freeze_and_lr;
 mod local_swarm;
 mod optim_and_loss;
 mod recipe;
+mod rect;
 mod swarm;
+mod time_limit;
+mod view;
 
 use std::path::Path;
 

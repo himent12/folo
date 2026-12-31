@@ -25,6 +25,7 @@ use self::exchange::{GroupControl, PanicAbortGuard};
 use super::device::{can_place, format_device_list};
 use super::setup::{build_auto_batch_request, build_model_config, resolve_transfer_config};
 use super::swarm::{Exchange, Swarm};
+use super::view::{Source, view};
 use super::{AutoBatchPlan, ResumeOverrides, TrainConfig, TrainData, TrainOptions, TrainSummary, Trainer};
 use crate::error::{Error, Result};
 
@@ -230,6 +231,16 @@ pub struct LocalSwarmTrainer {
     stop: Arc<AtomicBool>,
 }
 
+/// One RAM cache for all workers, as each worker's loader would make it.
+fn shared_ram(cfg: &TrainConfig, data: &TrainData, cache: CacheMode) -> Result<Option<Arc<RamCache>>> {
+    let ds = data.train.as_ref();
+    Ok(match cache {
+        CacheMode::Ram if cfg.rect_train => Some(Arc::new(RamCache::new_raw(ds, cfg.imgsz)?)),
+        CacheMode::Ram => Some(RamCache::for_square_loader(ds, cfg.imgsz, cfg.multi_scale)?),
+        CacheMode::None => None,
+    })
+}
+
 impl LocalSwarmTrainer {
     /// Builds a fresh local multi-device swarm across `devices` (`devices.len() >= 2`).
     pub fn new(
@@ -243,12 +254,13 @@ impl LocalSwarmTrainer {
             opts.swarm.is_some(),
             "LocalSwarmTrainer manages Swarm membership itself; leave TrainOptions::swarm unset"
         );
-        if data.train.len() < devices.len() {
-            return Err(Error::Dataset("a swarm needs at least one training image per worker".into()));
-        }
         let mut check_cfg = cfg.clone();
         check_cfg.device = devices[0].to_string();
         check_cfg.validate()?;
+        let data = view(&cfg, data)?;
+        if data.train.len() < devices.len() {
+            return Err(Error::Dataset("a swarm needs at least one training image per worker".into()));
+        }
 
         let requested_auto_batch = cfg.auto_batch;
         let auto_batch_resolved = if cfg.auto_batch {
@@ -257,9 +269,7 @@ impl LocalSwarmTrainer {
             None
         };
         let total_workers = cfg.workers;
-        let shared_ram = (opts.cache == CacheMode::Ram)
-            .then(|| RamCache::for_square_loader(data.train.as_ref(), cfg.imgsz, cfg.multi_scale))
-            .transpose()?;
+        let shared_ram = shared_ram(&cfg, &data, opts.cache)?;
         let mut per_rank_base = cfg.clone();
         per_rank_base.auto_batch = false;
         per_rank_base.workers = partition_workers(total_workers, devices.len());
@@ -280,7 +290,7 @@ impl LocalSwarmTrainer {
                     r_cfg.device = dev.to_string();
                     let r_data = data.clone();
                     let r_ram = shared_ram.clone();
-                    move || Trainer::new_with_shared_ram(r_cfg, r_data, r_opts, r_ram)
+                    move || Trainer::new_from(r_cfg, Source::View(r_data, r_ram), r_opts)
                 })
                 .collect(),
         )?;
@@ -312,12 +322,11 @@ impl LocalSwarmTrainer {
         let stored: TrainConfig = serde_json::from_value(c.train.clone())
             .map_err(|e| Error::Config(format!("{shown}: folo.train is not a TrainConfig: {e}")))?;
         drop(file);
+        let data = view(&stored, data)?;
 
         let total_workers = overrides.workers.unwrap_or(stored.workers);
         let rank_workers = partition_workers(total_workers, devices.len());
-        let shared_ram = (opts.cache == CacheMode::Ram)
-            .then(|| RamCache::for_square_loader(data.train.as_ref(), stored.imgsz, stored.multi_scale))
-            .transpose()?;
+        let shared_ram = shared_ram(&stored, &data, opts.cache)?;
 
         let exchanges = LocalExchange::group(devices.len())?;
         let control = exchanges[0].control();
@@ -337,7 +346,7 @@ impl LocalSwarmTrainer {
                     r_ov.device = Some(dev.to_string());
                     r_ov.workers = Some(rank_workers);
                     let r_ram = shared_ram.clone();
-                    move || Trainer::resume_with_shared_ram(&r_ckpt, r_data, r_opts, r_ov, r_ram)
+                    move || Trainer::resume_from(&r_ckpt, Source::View(r_data, r_ram), r_opts, r_ov)
                 })
                 .collect(),
         )?;

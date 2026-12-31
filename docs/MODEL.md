@@ -865,6 +865,15 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
     (`loss.qfl_beta` `0` or `>= 1`, default `2.0`).
   Both run fused on GPU (`det_bce_fwd.wgsl` / `det_bce_bwd.wgsl` when `device_loss_supported` holds) and as fused CPU
   custom ops through `loss_with_assignment` (device-generic tensor composites on other fallback devices).
+- **Class weights (opt-in, `cls_weights` or `auto_cls_weights`).** A weight `w[c] >= 0` per class multiplies every term of
+  class `c` in `Σ_{i,a,c}` of `L_cls`, for objects and for background, with BCE, MAL, VFL and QFL. `tss`, the assigner and
+  the box terms do not change. All detection losses of a step take the weights: the one-to-many and one-to-one
+  branches, the auxiliary head and the refiner's intermediate layers. Distillation and denoising (CDN) do not.
+  `cls_weights` is used as given, one value per trained class. `auto_cls_weights = p` counts the training boxes `n[c]`
+  and uses `n[c]^−p`, scaled to a mean of 1 over the classes that have boxes. Classes without a box get 1. `p = 1` is the
+  inverse frequency; on a long-tailed dataset it makes the frequent classes count very little, and a smaller `p` is
+  milder. The first log lines name the lowest and the highest weight. On a GPU the kernels `det_bce_fwd_cw` and
+  `det_bce_bwd_cw` have the weights as one more buffer; without weights the kernels are the ones from before.
 - **OT-DFL (opt-in DFL tail barrier, `loss.dfl_ot_weight > 0`).** Standard DFL applies cross-entropy only to the two
   adjacent target bins `j` and `j + 1`, giving identical gradient to misplaced mass 1 bin away or 10 bins away. When
   `λ_ot = loss.dfl_ot_weight > 0` (recommended `0.25`) and `reg_max > 2`, each foreground side adds an exact $O(R)$
@@ -985,9 +994,16 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `lora_target` | `"backbone_and_neck"` | which layers get adapters: `"backbone_and_neck"`, `"attention_qkv_proj"`, `"all_linear"`, `"all_conv1x1"` or `{"custom_patterns": ["neck", "backbone.*.cv1.conv"]}` |
 | `lora_train_bn` | false | also train the BatchNorm layers of the backbone and neck in a LoRA run |
 | `lora_save_adapter` | true | write `weights/best.lora.folo` beside `best.folo` in a LoRA run |
+| `max_time_secs` | none | stop after this many seconds of training (§8.7) |
+| `classes` | none | train on these classes of the dataset only, by name or id (§8.6) |
+| `single_cls` | false | train with all (kept) classes as one, `object` (§8.6) |
+| `fraction` | 1.0 | share of the training images to use, in `(0, 1]` (§8.6) |
+| `rect_train` | false | rectangular training batches (§8.6) |
+| `cls_weights` | none | weight of each class in the classification loss, one value `>= 0` per trained class (§7.4) |
+| `auto_cls_weights` | 0.0 | weights from the number of training boxes to the power of minus this, in `0..=1` (§7.4); `0` is off |
 | `trackers` | all off | records for other tools: `{ "csv": false, "tensorboard": false, "jsonl": false, "webhook": null }` (VISION.md, "Experiment trackers") |
 
-The `lora_*` and `trackers` keys are left out of the serialized config at their defaults.
+The `lora_*` keys and those from `max_time_secs` to `trackers` are left out of the serialized config at their defaults.
 
 **Layer-wise learning rates.** For example, `--set backbone_lr_scale=0.5 --set backbone_layer_decay=0.8`
 trains the final backbone stage at half the base LR and the stem at `0.5 · 0.8⁴ = 0.2048` times that LR.
@@ -1425,6 +1441,31 @@ With `close_mosaic = 0`, the taper ends at the run boundary and the last trainin
 strength. Unknown run length disables decay. Each epoch uses the original checkpoint recipe, so resuming
 midway gives the same schedule. BatchNorm, learning rate and distillation still switch at the usual closure.
 
+**A part of the dataset.** `classes`, `single_cls` and `fraction` train on a view of the dataset. No file is copied or
+changed. The run gives the same weights as a run on a dataset that was cut by hand.
+- `classes` keeps the boxes of these classes in training and validation and numbers the classes from 0 in the order of
+  the dataset, not of the list. Images without such a box stay as background. An entry is a name in any case or an id;
+  `name:7` and `id:7` say which one is meant when both exist.
+- `single_cls` then makes all kept classes one class, `object`. A single class kept by `classes` keeps its name.
+- `fraction` keeps `max(1, round(fraction · N))` training images, chosen by `seed`. Validation keeps all its images.
+
+The model has the classes of the view. `folo val` compares it with a dataset that has the same classes, which
+`folo dataset filter --include-class` writes.
+
+**Rectangular batches.** With `rect_train`, images of a similar shape share a batch. The batch has the long side
+`imgsz` (or the size `multi_scale` picks) and is only as large as its images need, in multiples of 32. Images keep the
+size they have in a square, so only padding is saved: a 16:9 image at 640 needs 640 × 384 pixels, 60% of the square.
+Square images gain nothing. Augmentation runs on the batch's shape. Mosaic fills that shape, too, with four images,
+so it also trains on wide or tall inputs. Validation stays square. [DATA.md](DATA.md#dataloader-and-determinism)
+describes how the batches are made.
+
+On a GPU, the first run with `rect_train` starts slowly: FOLO compiles programs for each batch size it meets, and keeps
+them on disk for later runs. A run also needs more memory than with squares, because buffers of the last sizes stay
+allocated, up to half of the most that was in use at once.
+Measured on an RTX 4080 SUPER with 1920 COCO images, batch 16 and 640 pixels: a `folo-n` epoch takes 4.9 s in place of
+6.0 s (median of 12 each, runs alternated). The peak memory of the process is 8.5 GiB in place of 6.5 GiB, and about
+13 GiB in place of 9.7 GiB for `folo-s`. The first epoch of the very first run took 86 s in place of 21 s, on a busy machine.
+
 ### 8.7 Validation schedule and checkpoints
 - Validate after every epoch and always after the last, on a pre-folded eval clone (`FoloModel::fused_eval_clone()`,
   with GPU `ForwardPlans` enabled) of the EMA weights (or the live model if `ema = false`),
@@ -1454,6 +1495,13 @@ midway gives the same schedule. BatchNorm, learning rate and distillation still 
   validation-guided Greedy Model Soup (`folo weights soup --greedy-data`, Wortsman et al. ICML 2022) directly.
   Add `--top-k K` to `--greedy-data DIR` to average the K highest-scoring snapshots with equal weights.
   This ranks the supplied snapshots on the same split, independently of the training optimizer groups.
+- Time limit (`max_time_secs`, `folo train --max-hours`): the time from the start of training, checked before each
+  epoch and after each optimizer step. When it is over inside an epoch, or the next epoch would not fit (judged
+  by the time of the epochs before it), the run ends with the state after the last whole epoch: `last.folo` and `best.folo`
+  are those of that epoch. Its status is `stopped` with the reason `time_limit`. The first epoch always ends, so there is
+  always a checkpoint. A resume gets the whole time again. The learning rate follows `epochs`, not the time, so a run
+  that stops early never reached its low final rate: choose `epochs` so that they fit. A local swarm checks before each
+  epoch only, on the clock of its first worker.
 - v1 reports training losses only (API `Epoch.train_loss`). Validation loss is not computed.
 
 ### 8.8 Mixed precision (`amp`)

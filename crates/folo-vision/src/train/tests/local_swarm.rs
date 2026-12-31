@@ -651,6 +651,7 @@ fn out_of_memory_error() -> Error {
 fn root_error_is_the_first_aborting_rank_then_any_failing_rank() {
     let ok = || {
         Ok(Ok(TrainSummary {
+            time_limit: false,
             status: RunStatus::Completed,
             epochs_completed: 1,
             early_stopped: false,

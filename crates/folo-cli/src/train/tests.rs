@@ -904,3 +904,75 @@ fn discard_if_empty_preserves_step_and_last_snapshots_only() {
         assert_eq!(dir.exists(), kept, "{name}");
     }
 }
+
+#[test]
+fn max_hours_limits_a_local_run_and_a_resume() {
+    let of = |cmd: &str| {
+        let args = parse_train_cmd(cmd);
+        config_of(&args, "n".into(), "d".into(), "folo-n".into(), folo_vision::model::HeadMode::O2m)
+    };
+    assert_eq!(of("folo train --data d").unwrap().max_time_secs, None);
+    assert_eq!(of("folo train --data d --max-hours 1.5").unwrap().max_time_secs, Some(5400.0));
+    for bad in ["0", "-1", "NaN", "inf", "9000"] {
+        let e = of(&format!("folo train --data d --max-hours={bad}")).unwrap_err();
+        assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "invalid_config"), "{bad}");
+    }
+    let resumed = parse_train_cmd("folo train --resume r/weights/last.folo --max-hours 2");
+    check_resume_flags(&resumed, &TrainConfig { max_time_secs: Some(60.0), ..TrainConfig::default() })
+        .unwrap();
+    assert_eq!(super::config::max_time_secs(&resumed).unwrap(), Some(7200.0));
+    assert_eq!(apply(TrainConfig::default(), &["max_time_secs=30"]).unwrap().max_time_secs, Some(30.0));
+}
+
+#[test]
+fn dataset_views_reach_the_config_and_stay_fixed_on_resume() {
+    let of = |cmd: &str| {
+        let args = parse_train_cmd(cmd);
+        config_of(&args, "n".into(), "d".into(), "folo-n".into(), folo_vision::model::HeadMode::O2m).unwrap()
+    };
+    let plain = of("folo train --data d");
+    assert_eq!((plain.classes, plain.single_cls, plain.fraction), (None, false, 1.0));
+    let cfg = of("folo train --data d --classes person,2 --classes car --single-cls --fraction 0.1");
+    let classes = ["person", "2", "car"].map(String::from).to_vec();
+    assert_eq!((cfg.classes.clone(), cfg.single_cls, cfg.fraction), (Some(classes), true, 0.1));
+    let set = apply(TrainConfig::default(), &["classes=[\"a\"]", "single_cls=true", "fraction=0.5"]).unwrap();
+    assert_eq!((set.classes, set.single_cls, set.fraction), (Some(vec!["a".into()]), true, 0.5));
+
+    let resume = |flags: &str| {
+        check_resume_flags(
+            &parse_train_cmd(&format!("folo train --resume r/weights/last.folo {flags}")),
+            &cfg,
+        )
+    };
+    resume("--classes person,2,car --single-cls --fraction 0.1").unwrap();
+    for flags in ["--classes person", "--fraction 0.2"] {
+        assert_eq!(resume(flags).unwrap_err().code, "invalid_config", "{flags}");
+    }
+}
+
+#[test]
+fn rect_and_class_weights_reach_the_config_and_stay_fixed_on_resume() {
+    let of = |cmd: &str| {
+        let args = parse_train_cmd(cmd);
+        config_of(&args, "n".into(), "d".into(), "folo-n".into(), folo_vision::model::HeadMode::O2m).unwrap()
+    };
+    let settings = |c: &TrainConfig| (c.rect_train, c.cls_weights.clone(), c.auto_cls_weights);
+    assert_eq!(settings(&of("folo train --data d")), (false, None, 0.0));
+    let cfg = of("folo train --data d --rect --cls-weights 1,0.1,2");
+    assert_eq!(settings(&cfg), (true, Some(vec![1.0, 0.1, 2.0]), 0.0));
+    assert_eq!(of("folo train --data d --auto-cls-weights").auto_cls_weights, 1.0);
+    assert_eq!(of("folo train --data d --auto-cls-weights=0.5").auto_cls_weights, 0.5);
+    let set = ["rect_train=true", "cls_weights=[1,2]", "auto_cls_weights=0.25"];
+    assert_eq!(settings(&apply(TrainConfig::default(), &set).unwrap()), (true, Some(vec![1.0, 2.0]), 0.25));
+
+    let resume = |flags: &str| {
+        check_resume_flags(
+            &parse_train_cmd(&format!("folo train --resume r/weights/last.folo {flags}")),
+            &cfg,
+        )
+    };
+    resume("--rect --cls-weights 1,0.1,2").unwrap();
+    for flags in ["--cls-weights 1,0.1,3", "--auto-cls-weights"] {
+        assert_eq!(resume(flags).unwrap_err().code, "invalid_config", "{flags}");
+    }
+}

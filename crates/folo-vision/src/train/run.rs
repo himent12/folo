@@ -32,7 +32,7 @@ pub fn update_best(best: &mut BestState, e: u32, fitness: f64, patience: u32) ->
 }
 
 impl Trainer {
-    fn log_info(&mut self, msg: impl Into<String>) {
+    pub(super) fn log_info(&mut self, msg: impl Into<String>) {
         self.emitter.log(LogLevel::Info, msg);
     }
 
@@ -79,7 +79,7 @@ impl Trainer {
     pub(super) fn report_end(&mut self, r: Result<TrainSummary>) -> Result<TrainSummary> {
         match r {
             Ok(s) => {
-                self.emitter.status(s.status, None);
+                self.emitter.ended(s.status, s.time_limit.then_some("time_limit"));
                 Ok(s)
             }
             Err(e) => {
@@ -125,6 +125,9 @@ impl Trainer {
             self.resolved.kind.as_str(), self.resolved.lr0, self.resolved.momentum,
             self.nb, c.steps_per_epoch, c.warmup_iters,
         ));
+        if let Some(s) = super::view::summary(&self.cfg, &self.data) {
+            self.log_info(s);
+        }
         if self.cfg.repeat_factor_t > 0.0 {
             let (n_raw, n_epoch) = (self.data.train.len(), self.loader.epoch_len());
             let factor = n_epoch as f64 / n_raw.max(1) as f64;
@@ -167,6 +170,7 @@ impl Trainer {
                 .map_err(|e| Error::io(&p, e))?;
         }
         self.emit_startup_logs();
+        self.time.start();
         let (run_start, mut clock, epochs) = (Instant::now(), Clock::default(), self.cfg.epochs);
         let (mut stopped, mut early_stopped, mut epoch_logs) = (false, false, Vec::new());
         if self.epoch < epochs && early_stopped_at(u64::from(self.epoch), &self.best, self.cfg.patience) {
@@ -274,8 +278,9 @@ impl Trainer {
             epoch_logs.push(ep.clone());
             self.stage_epoch_for_trackers();
             self.write_epoch_files(files, RunEvent::Epoch(ep))?;
+            let no_time = !stop && self.no_time_for_next_epoch(&clock);
             if self.swarm.is_some() {
-                self.finish_swarm_epoch(stop)?;
+                self.finish_swarm_epoch(stop || no_time)?;
             }
             if let Some(mut hook) = self.after_epoch.take() {
                 let res = if hook.pauses(self.epoch) {
@@ -293,6 +298,10 @@ impl Trainer {
                     self.best.epoch + 1
                 ));
                 early_stopped = true;
+                break;
+            }
+            if no_time {
+                stopped = true;
                 break;
             }
         }
@@ -320,6 +329,7 @@ impl Trainer {
             status,
             epochs_completed: self.epoch,
             early_stopped,
+            time_limit: self.time.reached,
             best: self.best.fitness.map(|f| (self.best.epoch as u32 + 1, f)),
             best_metrics: self.best_metrics.clone(),
             epochs: epoch_logs,

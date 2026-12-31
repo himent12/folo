@@ -400,6 +400,21 @@ names, a COCO JSON's own folder and the one above it), with `DataError::Unfinish
 recover, delete the folder and run the command again. When only removing the file failed, the error says so: the
 dataset is complete and that one file is to be deleted.
 
+## Views of a dataset
+
+`DatasetView` (`src/dataset/view.rs`) is a `Dataset` that shows a part of another one. It keeps a list of image indices and
+the renumbered boxes. Images are read from the dataset behind it when they are needed, and nothing is written.
+
+```rust
+let map = ClassMap::new(&classes, Some(&["person".into(), "2".into()]), false)?; // or `true` for one class
+let view = DatasetView::new(train).with_fraction(0.1, seed)?.with_classes(&map)?;
+```
+
+`ClassMap` numbers the kept classes from 0 in the order of the dataset. An image that loses all its boxes stays, as
+background. Soft scores stay with their boxes. `with_fraction` keeps `max(1, round(fraction · N))` images in their order;
+the same seed always picks the same ones. `folo train --classes`, `--single-cls` and `--fraction` use it
+([MODEL.md](MODEL.md) §8.6). To write a filtered copy instead, use `folo dataset filter`.
+
 ## Packing
 `pack::pack(&loaded, &mut out)` writes an opened dataset, of any format and layout, as one tar stream into any
 `io::Write`, without temporary files: how FOLO sends a dataset to another FOLO server (`/api/uploads`, a cloud
@@ -632,13 +647,22 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   maps a prediction back to the original image. The RAM cache stores the fitted image before padding.
   Estimate its footprint with `ram_cache_bytes_rect`.
 - `LoaderConfig { batch_size, imgsz, workers, shuffle, drop_last, seed, augment, epochs, prefetch_batches,
-  u8_images, cache, multi_scale, multi_scale_interval, repeat_factor_t, vfm, vfm_p4, vfm_p3 }`. `workers` defaults to the logical CPU count, at most 16; `prefetch_batches` defaults to 3.
+  u8_images, cache, multi_scale, multi_scale_interval, rect, repeat_factor_t, vfm, vfm_p4, vfm_p3 }`. `workers` defaults to the logical CPU count, at most 16; `prefetch_batches` defaults to 3.
   When `multi_scale` is in `(0.0, 0.5]`, each block of `multi_scale_interval` consecutive batches (default `1`,
   must be `>= 1`) deterministically samples a square multiple-of-32 resolution in
   `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`), seeded by
   `(seed, epoch, batch_idx / multi_scale_interval)`, and the batch buffer pool pre-reserves up to the maximum scale
   so variable-resolution batches reuse buffers without reallocations (`multi_scale == 0.0` is bit-identical to fixed
   `imgsz`).
+- **Rectangular batches (`LoaderConfig::rect`, `src/loader/rect.rs`, default `false`).** The loader reads the size of every
+  image once. For each epoch it sorts the shuffled images by the shape they need, cuts the sorted list into batches and
+  shuffles the batches, so the images of a batch have a similar shape and still change every epoch. The images that do not fill
+  a batch are picked by the shuffle, too, and come last. A batch is the smallest canvas in multiples of 32, at least 64,
+  that holds each of its images at the size it has in the square. `epoch_shard` first takes its part of the epoch and then
+  groups it. The batches do not depend on workers or caching. The RAM cache keeps the decoded images, as with
+  `multi_scale`. Not for validation canvases, and `imgsz` must be a multiple of 32.
+  With the image sizes of COCO val2017, batches of 16 at 640 pixels have 26% fewer pixels than squares. This is computed
+  from the sizes alone. The time saved also depends on the model and on decoding.
 - **Repeat-Factor Sampling (`src/loader/rfs.rs`, opt-in `LoaderConfig::repeat_factor_t` in `[0.0, 1.0]`, default `0.0`):**
   class-balanced oversampling for long-tail detection datasets (Gupta et al. 2019). When `repeat_factor_t == 0.0`,
   `DataLoader` executes the exact unweighted permutation path with zero overhead. When `repeat_factor_t > 0.0`

@@ -13,6 +13,7 @@ pub mod seg;
 pub mod semseg;
 pub(crate) mod soft_scores;
 pub mod task;
+mod view;
 pub(crate) mod voc;
 pub(crate) mod yolo;
 
@@ -21,6 +22,7 @@ pub use coco::{
     CocoAnnotation, CocoGroundTruth, CocoImage, coco_annotation_files, open_coco_ground_truth,
     read_coco_ground_truth,
 };
+pub use view::{ClassMap, DatasetView, SINGLE_CLASS_NAME};
 pub use voc::{VocAnnotation, VocCoordMode, VocObject, VocOptions, open_voc_with, parse_voc_xml};
 pub use yolo::label_path_for;
 

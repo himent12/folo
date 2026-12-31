@@ -657,7 +657,8 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
 - `GET /api/runs/{id}/events` → SSE stream. Each SSE `event:` name is the payload type, `data:` is its JSON:
   - `status` `{ "status": "queued|running|stopping|stopped|completed|failed", "error": null | "...",
     "steps_per_epoch": 50, "epochs": 100 }` (the run's length, as in `Run`); a `failed` one, or a `stopped` one
-    interrupted by a server shutdown or restart, also has `"error_code"` (`Run.error_code`)
+    interrupted by a server shutdown or restart, also has `"error_code"` (`Run.error_code`). A run that ended at the time
+    limit of its trainer has `"stopped_reason": "time_limit"`, else the key is left out
   - `step` `Step` (at most ~10 per second; steps in between are skipped, `/metrics` has them all)
   - `epoch` `Epoch` (after each validation)
   - `log` `{ "t", "level": "debug|info|warn|error", "message" }`
