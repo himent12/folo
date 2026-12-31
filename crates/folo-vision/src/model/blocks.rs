@@ -46,6 +46,12 @@ impl<M: Fuse> Fuse for Option<M> {
     }
 }
 
+impl<M: Fuse> Fuse for Box<M> {
+    fn fuse_(&mut self) -> Result<()> {
+        self.as_mut().fuse_()
+    }
+}
+
 impl<M: Fuse> Fuse for ModuleList<M> {
     fn fuse_(&mut self) -> Result<()> {
         self.items_mut().iter_mut().try_for_each(Fuse::fuse_)

@@ -55,6 +55,7 @@ fn pyramid_v2(m: &FoloV2Model, x: &Tensor) -> Result<Vec<Tensor>> {
             (p2, p3, p4, p5, scene)
         }
         V2Backbone::Vit(vit) => vit.forward_pyramid(x)?,
+        V2Backbone::ConvNeXt(cnx) => cnx.forward_pyramid(x)?,
     };
 
     let td4 = n.td4.forward_cat(&[&p5.upsample_nearest2d(2)?, &p4])?;

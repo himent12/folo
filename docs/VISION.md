@@ -115,6 +115,11 @@ CPU int8 inference is also supported in `model::quant`):
   intermediate `F16` bias add), opt-in training-only per-block gradient checkpointing (`grad_checkpoint` via
   `folo_nn::checkpoint_module`, reflected in `auto_batch/footprint.rs` with zero `no_grad`/`ForwardPlans` overhead and
   omitted from inference `ModelConfig`), and Apache-2.0 DINOv2 transfer weights (`bench/distill/convert_dinov2_backbone.py`),
+  `sta_rich` (`model/v2/vit_backbone/rich_sta.rs`) refines the ViT detail stream with zero-init residual blocks at
+  strides 4, 8 and 16 and a gated stride-4 to stride-8 injection, all folded away by `fuse()`,
+  `convnext_backbone` (`"convnext_t"`, `"convnext_s"`, `"convnext_b"`, `model/v2/convnext_backbone/`) swaps `BackboneV2`
+  for a `ConvNeXtBackbone` with pretrained stages at the native strides 4 to 32 and one `1×1` lateral per level, with
+  `grad_checkpoint`, AMP, `ForwardPlans`, ONNX export and weights from `scripts/convert_backbone.py` (docs/MODEL.md §11.8),
   and `sparse_refine_k` (`16..=512`) + `sparse_refine_layers` (`0..=4`) + opt-in `sparse_refine_iter` attach `SparseQueryRefiner`
   (`head.sparse.*`, `model/v2/sparse_refine/`) for top-K multi-scale 9-point box-edge bilinear sampling, optional
   iterative per-layer box re-sampling (`iter_gamma0..iter_gamma{L-2}` zero-init LayerScale gates), and

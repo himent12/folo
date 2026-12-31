@@ -11,6 +11,8 @@ use crate::model::head::Detect;
 use crate::model::v2::{FoloV2Config, ScalingV2};
 use crate::model::{HeadMode, Scaling};
 
+mod backbones;
+
 const POOL_OVERHEAD_NUM: u64 = 5;
 const POOL_OVERHEAD_DEN: u64 = 4;
 pub(super) const FIXED_WORKSPACE_BYTES: u64 = 16 * 1024 * 1024;
@@ -457,68 +459,6 @@ impl ModelStats {
         self.linear_bias(c, 2 * c, toks);
         self.linear_bias(2 * c, c, toks);
     }
-    fn vit_sta_backbone(
-        &mut self,
-        spec: crate::model::v2::VitBackboneSpec,
-        in_ch: usize,
-        [c_p2, c_p3, c_p4, c_p5]: [usize; 4],
-        imgsz: usize,
-        grad_checkpoint: bool,
-    ) {
-        let (h2, h4, h8, h16, h32) = (imgsz / 2, imgsz / 4, imgsz / 8, imgsz / 16, imgsz / 32);
-        let g = imgsz / spec.patch_size;
-        let dim = spec.dim;
-        let toks = g.saturating_mul(g).saturating_add(spec.num_register_tokens);
-        self.conv2d_bias(in_ch, dim, spec.patch_size, g);
-        let pos_elems = mul3(spec.base_grid as u64, spec.base_grid as u64, dim as u64);
-        let reg_elems = mul(spec.num_register_tokens as u64, dim as u64);
-        self.add_params(0, add(add(pos_elems, reg_elems), mul(dim as u64, 2)), pos_elems.max(dim as u64), 0);
-        let hidden = dim * spec.mlp_ratio;
-        let f32_tok = mul3(toks as u64, dim as u64, 4);
-        let (wh, ww) = crate::model::v2::resolve_window_grid(g, g, spec.window_size);
-        let win_padded = !g.is_multiple_of(wh) || !g.is_multiple_of(ww);
-        let first_pad_blk = (0..spec.depth).find(|&i| !spec.is_global_layer(i));
-        let (pad_tr, pad_ev, pad_one) = if win_padded {
-            let nw = g.div_ceil(wh).saturating_mul(g.div_ceil(ww)) as u64;
-            let sw = wh.saturating_mul(ww).saturating_add(spec.num_register_tokens) as u64;
-            let attn_e = mul3(mul(nw, spec.heads as u64), sw, sw);
-            let pad_qkv = mul3(mul(nw, sw).saturating_sub(toks as u64), (3 * dim) as u64, self.elem());
-            let probs_b = mul(attn_e, if self.amp { 6 } else { 4 });
-            let one = mul(attn_e, 4).max(mul3(mul(nw, sw), (3 * dim) as u64, self.elem()));
-            (add(probs_b, mul(pad_qkv, 2)), mul(attn_e, 4), one)
-        } else {
-            (0, 0, 0)
-        };
-        for block_idx in 0..spec.depth {
-            let full = !grad_checkpoint || block_idx == 0;
-            self.add_params(0, mul(dim as u64, 6), dim as u64, 0);
-            // Per-block checkpointing retains only the block boundary input (plus upstream grad
-            // headroom) while one block rematerializes at a time; params and eval cost are unchanged.
-            self.add_act(mul(f32_tok, if full { 8 } else { 2 }), mul(f32_tok, 4), f32_tok);
-            if win_padded && !spec.is_global_layer(block_idx) {
-                let pad_full = !grad_checkpoint || first_pad_blk == Some(block_idx);
-                self.add_act(if pad_full { pad_tr } else { 0 }, pad_ev, pad_one);
-            }
-            self.linear_bias_inner(dim, 3 * dim, toks, full);
-            self.linear_bias_inner(dim, dim, toks, full);
-            self.linear_bias_inner(dim, hidden, toks, full);
-            self.linear_bias_inner(hidden, dim, toks, full);
-        }
-        let [cs4, cs8, cs16] = spec.sta_channels;
-        self.conv(in_ch, cs4, 3, 1, h2);
-        self.conv(cs4, cs4, 3, 1, h4);
-        self.conv(cs4, cs8, 3, 1, h8);
-        self.conv(cs8, cs16, 3, 1, h16);
-        self.pw(cs4, c_p2, h4);
-        // Upsampled ViT P3 tap and STA channel concatenations (significant on dim=768/1024 backbones).
-        self.add_cat(dim, h8);
-        self.add_cat(dim + cs8, h8);
-        self.pw(dim + cs8, c_p3, h8);
-        self.add_cat(dim + cs16, h16);
-        self.pw(dim + cs16, c_p4, h16);
-        self.conv(dim, dim, 3, dim, h32);
-        self.pw(dim, c_p5, h32);
-    }
     fn v2_box_branch(&mut self, cin: usize, c_box: usize, reg_max: usize, h: usize, iou_head: bool) {
         self.ws_qarep(cin, c_box, h);
         self.ws_qarep(c_box, c_box, h);
@@ -637,6 +577,13 @@ fn analyze_folo_v2_model(
         let spec = crate::model::v2::VitBackboneSpec::from_name(vit_name)
             .expect("validated FoloV2Config::vit_backbone");
         st.vit_sta_backbone(spec, cfg.in_channels, [c1, c4, c6, c9], imgsz, grad_checkpoint);
+        if cfg.sta_rich {
+            st.rich_sta(spec.sta_channels, imgsz);
+        }
+    } else if let Some(name) = &cfg.convnext_backbone {
+        let spec = crate::model::v2::ConvNeXtSpec::from_name(name)
+            .expect("validated FoloV2Config::convnext_backbone");
+        st.convnext_backbone(spec, cfg.in_channels, [c1, c4, c6, c9], imgsz, grad_checkpoint);
     } else {
         if cfg.spd_stem {
             st.pw(4 * cfg.in_channels, c0, h2)

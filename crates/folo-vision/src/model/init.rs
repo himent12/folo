@@ -55,6 +55,11 @@ pub(super) enum LayerInit<'a> {
 }
 
 impl LayerInit<'_> {
+    /// Whether the tensors come from a fused file, which holds folded scales inside its convolutions.
+    pub(super) fn is_fused_load(&self) -> bool {
+        matches!(self, Self::Load(m) if m.fused)
+    }
+
     pub(super) fn batch_norm(&self, c: usize) -> BatchNorm2d {
         let (eps, momentum) = match self {
             Self::Seeded(i) => (i.bn_eps, i.bn_momentum),
@@ -78,7 +83,7 @@ impl LayerInit<'_> {
             Self::Seeded(i) => ConvBnAct::with_config(cfg, act, i.bn_eps, i.bn_momentum, i.rng),
             Self::Load(_) | Self::Ema(_) => {
                 // A fused file already contains the bias. Folded parameters have gradients off.
-                let fused = matches!(self, Self::Load(m) if m.fused);
+                let fused = self.is_fused_load();
                 let conv = Self::zero_conv(cfg.bias(fused), !fused);
                 ConvBnAct { conv, bn: (!fused).then(|| self.batch_norm(c2)), act }
             }

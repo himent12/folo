@@ -87,17 +87,21 @@ pub(super) fn config_of(
     })
 }
 
-/// Under `--recipe vit`, preserves a transfer checkpoint's `vit_backbone` instead of clobbering it
-/// with the scale default (an explicit `--set v2_vit_backbone=...` applied afterward still wins).
-pub(super) fn apply_weights_vit_backbone(
+/// Under `--recipe vit` and `--recipe convnext`, keeps the backbone of that kind that the transfer checkpoint
+/// `weights` has instead of the scale default (an explicit `--set v2_vit_backbone=...` or
+/// `--set v2_convnext_backbone=...` applied afterward still wins).
+pub(super) fn apply_weights_backbone(
     cfg: &mut TrainConfig,
     recipe: crate::cli::RecipeArg,
-    weights_vit_backbone: Option<&str>,
+    weights: &folo_nn::io::ModelConfig,
 ) {
-    if recipe == crate::cli::RecipeArg::Vit
-        && let Some(vit) = weights_vit_backbone
-    {
-        cfg.v2_vit_backbone = Some(vit.to_string());
+    let (from, to) = match recipe {
+        crate::cli::RecipeArg::Vit => (&weights.vit_backbone, &mut cfg.v2_vit_backbone),
+        crate::cli::RecipeArg::ConvNeXt => (&weights.convnext_backbone, &mut cfg.v2_convnext_backbone),
+        crate::cli::RecipeArg::Standard | crate::cli::RecipeArg::Frontier => return,
+    };
+    if from.is_some() {
+        to.clone_from(from);
     }
 }
 
@@ -176,7 +180,8 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "v2_mhc_neck": null, "v2_wide_p5": null,
             "v2_spatial_pe": null, "v2_area_attn": null, "v2_aifi_layers": null, "v2_fdr_cls_ctx": null,
             "v2_fdr_edge_sample": null,
-            "v2_vit_backbone": null, "v2_sparse_refine_k": null, "v2_sparse_refine_layers": null,
+            "v2_vit_backbone": null, "v2_convnext_backbone": null, "v2_sta_rich": null,
+            "v2_sparse_refine_k": null, "v2_sparse_refine_layers": null,
             "v2_sparse_refine_iter": null,
             "sparse_aux_gain": 0.0, "sparse_cdn_gain": 0.0,
             "sparse_cdn_groups": folo_vision::model::v2::DEFAULT_SPARSE_CDN_GROUPS,
@@ -881,9 +886,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(xfer.v2_vit_backbone.as_deref(), Some("dinov2_s_reg4"));
-        apply_weights_vit_backbone(&mut xfer, crate::cli::RecipeArg::Vit, Some("vit_t"));
+        let mut src = folo_nn::io::ModelConfig::new_v2("l", 80).unwrap();
+        src.vit_backbone = Some("vit_t".into());
+        apply_weights_backbone(&mut xfer, crate::cli::RecipeArg::Vit, &src);
         assert_eq!(xfer.v2_vit_backbone.as_deref(), Some("vit_t"));
         let overridden = apply_sets(xfer, &["v2_vit_backbone=dinov2_s".into()]).unwrap();
         assert_eq!(overridden.v2_vit_backbone.as_deref(), Some("dinov2_s"));
+
+        // 9. `--recipe convnext` resolves its own backbone, keeps the one of ConvNeXt weights, and ignores ViT weights.
+        let mut cnx = build("folo train --data d --model folo2-l --recipe convnext").unwrap();
+        cnx.validate().unwrap();
+        assert_eq!(
+            (cnx.v2_convnext_backbone.as_deref(), cnx.v2_vit_backbone.as_deref(), cnx.grad_checkpoint),
+            (Some("convnext_s"), None, true)
+        );
+        assert_eq!(cnx.resolve_optimizer(20_000, 80).kind, folo_nn::optim::OptimKind::AdamW);
+        apply_weights_backbone(&mut cnx, crate::cli::RecipeArg::ConvNeXt, &src);
+        assert_eq!(cnx.v2_convnext_backbone.as_deref(), Some("convnext_s"));
+        (src.vit_backbone, src.convnext_backbone) = (None, Some("convnext_b".into()));
+        apply_weights_backbone(&mut cnx, crate::cli::RecipeArg::ConvNeXt, &src);
+        assert_eq!((cnx.v2_convnext_backbone.as_deref(), cnx.v2_vit_backbone), (Some("convnext_b"), None));
+
+        let rich = build("folo train --data d --model folo2-s --recipe vit --set v2_sta_rich=false").unwrap();
+        assert_eq!((vit_s.v2_sta_rich, rich.v2_sta_rich), (Some(true), Some(false)));
+        let both =
+            build("folo train --data d --model folo2-s --recipe vit --set v2_convnext_backbone=convnext_t")
+                .unwrap();
+        assert!(both.validate().is_err());
     }
 }

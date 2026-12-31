@@ -5,6 +5,7 @@ use std::fmt::Debug;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use folo_core::rng::Rng;
+use folo_core::testing::GradCheck;
 use folo_core::{DType, Device, Grads, Tensor, no_grad};
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{Dataset, Split};
@@ -57,6 +58,60 @@ pub(crate) fn assert_all_params_finite_nonzero(m: &dyn Module, grads: &Grads, mi
             vals.iter().all(|v| v.is_finite()) && vals.iter().any(|v| v.abs() > min_abs),
             "non-finite or zero grad on {name}"
         );
+    }
+}
+
+/// Compare the autograd gradient of every parameter of `m` with central finite differences of `f`, which must run `m`.
+///
+/// Like [`grad_check_with`](folo_core::testing::grad_check_with), this weights every output element at random, so `f`
+/// returns its outputs as they are: a mean would shrink the gradients below `atol`. A parameter whose largest gradient
+/// is not well above `atol` fails, because a wrong gradient could pass there. The largest gradient is always checked.
+pub(crate) fn assert_param_grads_match_finite_differences(
+    m: &dyn Module,
+    f: impl Fn() -> folo_core::Result<Tensor>,
+    opts: &GradCheck,
+) {
+    let mut rng = Rng::seed(opts.seed);
+    let y = f().unwrap();
+    let weights = Tensor::rand_uniform(y.shape().clone(), -1.0, 1.0, &mut rng);
+    let grads = y.mul(&weights).unwrap().sum_all().unwrap().backward().unwrap();
+    drop(y);
+    let weights = f32v(&weights);
+    let loss = || -> f64 {
+        let _g = no_grad();
+        f32v(&f().unwrap()).iter().zip(&weights).map(|(&y, &w)| f64::from(y) * f64::from(w)).sum()
+    };
+    for (name, p) in m.named_parameters() {
+        let base = f32v(&p);
+        let analytic = f32v(grads.get(&p).unwrap_or_else(|| panic!("missing grad for {name}")));
+        assert!(analytic.iter().all(|v| v.is_finite()), "the gradient of {name} is not finite");
+        let largest =
+            (0..base.len()).max_by(|&a, &b| analytic[a].abs().total_cmp(&analytic[b].abs())).unwrap();
+        let peak = f64::from(analytic[largest].abs());
+        assert!(peak > 5.0 * opts.atol, "the gradient of {name} is too small to check: {peak}");
+        let mut elems: Vec<usize> = (0..base.len()).collect();
+        if opts.max_checks > 0 && elems.len() > opts.max_checks {
+            rng.shuffle(&mut elems);
+            elems.truncate(opts.max_checks);
+            elems.push(largest);
+        }
+        let write = |v: Vec<f32>| init::copy_(&p, &Tensor::from_vec(v, p.shape()).unwrap()).unwrap();
+        for e in elems {
+            let probe = |delta: f64| {
+                let mut v = base.clone();
+                v[e] = (f64::from(v[e]) + delta) as f32;
+                write(v);
+                loss()
+            };
+            let (numeric, a) =
+                ((probe(opts.eps) - probe(-opts.eps)) / (2.0 * opts.eps), f64::from(analytic[e]));
+            assert!(
+                numeric.is_finite()
+                    && (a - numeric).abs() <= opts.atol + opts.rtol * a.abs().max(numeric.abs()),
+                "{name}[{e}]: analytic {a:.6} vs numeric {numeric:.6}"
+            );
+        }
+        write(base);
     }
 }
 
@@ -327,4 +382,39 @@ pub(crate) fn assert_serde_rt<T: Serialize + DeserializeOwned + PartialEq + Debu
 pub(crate) fn breadth_first_pool(threads: usize) -> rayon::ThreadPool {
     #[allow(deprecated)]
     rayon::ThreadPoolBuilder::new().num_threads(threads).breadth_first().build().unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    /// Whether the check accepts an identity whose backward multiplies the gradient of each element by `scale`.
+    fn accepts(scale: Vec<f32>, max_checks: usize) -> bool {
+        let m = Linear::new(8, 5, false, &mut Rng::seed(1));
+        let scale = Tensor::from_vec(scale, [5, 8]).unwrap();
+        let f = || {
+            let scale = scale.clone();
+            Tensor::custom_op("scaled", &[&m.weight], m.weight.detach(), move |g| {
+                Ok(vec![Some(g.mul(&scale)?)])
+            })
+        };
+        let opts = GradCheck { max_checks, ..GradCheck::default() };
+        catch_unwind(AssertUnwindSafe(|| assert_param_grads_match_finite_differences(&m, f, &opts))).is_ok()
+    }
+
+    #[test]
+    fn parameter_gradient_check_rejects_wrong_and_non_finite_gradients() {
+        assert!(accepts(vec![1.0; 40], 4) && accepts(vec![1.0; 40], 0));
+        for wrong in [0.5, 1.05, -1.0, 0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert!(!accepts(vec![wrong; 40], 4), "all gradients times {wrong}");
+        }
+        for e in [3, 17] {
+            let one = |v: f32| (0..40).map(|i| if i == e { v } else { 1.0 }).collect::<Vec<_>>();
+            assert!(!accepts(one(f32::INFINITY), 1) && !accepts(one(f32::NAN), 1), "element {e} not finite");
+            // `max_checks: 0` checks every element, as in `GradCheck`.
+            assert!(!accepts(one(-1.0), 0), "element {e} has the wrong sign");
+        }
+    }
 }

@@ -154,7 +154,7 @@ impl Graph {
         Ok(self.reshape(&format!("{p}.pe"), &pe_hwc, &[1, -1, channels as i64]))
     }
 
-    fn layer_norm_f32(&mut self, p: &str, norm: &LayerNorm, x_f32: &str) -> Result<String> {
+    pub(super) fn layer_norm_f32(&mut self, p: &str, norm: &LayerNorm, x_f32: &str) -> Result<String> {
         let mean = self.reduce_mean(&format!("{p}.mean"), x_f32, &[-1], true);
         let diff = self.sub(&format!("{p}.diff"), x_f32, &mean);
         let sq = self.mul(&format!("{p}.sq"), &diff, &diff);

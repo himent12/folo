@@ -49,6 +49,7 @@ fn the_pyramid_is_the_detectors() {
         v2().with_area_attn(true).with_aifi_layers(2).with_mhc_neck(true),
         v2().with_fullpad(false),
         v2().with_vit_backbone(Some("vit_t".into())),
+        v2().with_convnext_backbone(Some("convnext_t".into())),
     ];
     let variants = variants.map(|c| c.to_model_config().unwrap());
     let x = random_images([1, 3, 64, 96], 2);

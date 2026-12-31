@@ -13,7 +13,7 @@ from .errors import _invalid_config
 _SWITCHES = ("lora_train_bn", "lora_save_adapter", "csv", "tensorboard", "jsonl")
 # The only texts of settings that a callback may send. A test compares them with `folo describe train`.
 _CHOICES = {
-    "recipe": ("standard", "frontier", "vit"), "optimizer": ("auto", "sgd", "adamw", "musgd"), "head": ("o2m", "o2o", "end2end"),
+    "recipe": ("standard", "frontier", "vit", "convnext"), "optimizer": ("auto", "sgd", "adamw", "musgd"), "head": ("o2m", "o2o", "end2end"),
     "lr_schedule": ("linear", "cosine", "wsd", "one_cycle", "one-cycle", "cosine_restarts", "cosine-restarts"), "cache": ("none", "ram"),
     "batch": ("auto",),
     "lora_target": ("backbone_and_neck", "all_conv1x1", "all_linear", "attention_qkv_proj"),

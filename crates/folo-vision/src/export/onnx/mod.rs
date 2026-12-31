@@ -10,6 +10,7 @@ mod obb_classify;
 mod semseg;
 mod task;
 mod v2;
+mod v2_convnext;
 mod v2_frontier;
 
 use std::collections::BTreeMap;

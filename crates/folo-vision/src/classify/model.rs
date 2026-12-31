@@ -89,6 +89,7 @@ impl ClassifierBackbone {
                     b.aifi.items().iter().try_fold(y, |y, block| block.forward(&y))
                 }
                 V2Backbone::Vit(v) => Ok(v.forward_pyramid(x)?.3),
+                V2Backbone::ConvNeXt(c) => Ok(c.forward_pyramid(x)?.3),
             },
         }
     }
