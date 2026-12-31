@@ -462,17 +462,23 @@ jobs:
         run: |
           set -euo pipefail
           docker image ls folo:ci | tee -a "$GITHUB_STEP_SUMMARY"
-          docker run --rm folo:ci | grep -q 'Usage: folo'
-          docker run --rm folo:ci --version | grep -F "${GITHUB_SHA:0:7}"
+          # Into files: `| grep -q` stops reading at the first match, which fails the writer under pipefail.
+          docker run --rm folo:ci > help.txt
+          grep -q 'Usage: folo' help.txt
+          docker run --rm folo:ci --version | tee version.txt
+          grep -qF "${GITHUB_SHA:0:7}" version.txt
           docker run --rm folo:ci doctor --json > doctor.json
           grep -q '"web_source":"embedded"' doctor.json || { cat doctor.json; exit 1; }
           grep -q '"web_folo_wasm":true' doctor.json || { cat doctor.json; exit 1; }
           test "$(docker run --rm --entrypoint id folo:ci -un)" = folo
-          # The documented `serve`: a named volume the non-root user can write, the port on loopback only.
-          docker run -d --name folo-serve -p 127.0.0.1:7878:7878 -v folo-ci-data:/data folo:ci serve --host 0.0.0.0
+          # `serve` as documented: a named volume that the non-root user can write, the port on loopback only (any free
+          # one here).
+          docker run -d --name folo-serve -p 127.0.0.1:0:7878 -v folo-ci-data:/data folo:ci serve --host 0.0.0.0
           trap 'docker logs folo-serve; docker rm -f folo-serve; docker volume rm folo-ci-data' EXIT
-          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:7878/api/health
-          curl -fsS http://127.0.0.1:7878/ | grep -qi '<!doctype html>'
+          url="http://$(docker port folo-serve 7878/tcp)"
+          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors "$url/api/health"
+          curl -fsS -o index.html "$url/"
+          grep -qi '<!doctype html>' index.html
           # `docker stop` ends it cleanly instead of killing it after the grace period.
           docker stop --time 30 folo-serve
           test "$(docker inspect -f '{{.State.ExitCode}}' folo-serve)" = 0
