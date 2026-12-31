@@ -29,6 +29,7 @@ use workers::WorkerPool;
 
 use crate::augment::{FetchedSample, ProducedMeta, TrainTransform};
 use crate::dataset::{Dataset, Issue, IssueKind};
+use crate::disk_cache::{DiskCacheNeed, DiskImageCache, LoaderCache};
 use crate::error::{DataError, Result, bail_cfg};
 use crate::ram_cache::{CacheMode, RamCache};
 use crate::rng::Rng;
@@ -57,6 +58,8 @@ pub(super) struct Shared {
     failures: Mutex<BTreeMap<usize, String>>,
     /// With [`CacheMode::Ram`].
     ram: Option<Arc<RamCache>>,
+    /// With [`CacheMode::Disk`].
+    disk: Option<Arc<LoaderCache>>,
     /// Reusable batch pixel buffers shared across batches and epochs of this loader.
     batch_pool: Arc<BatchBufPool>,
     /// Persistent worker + collator thread pool reused across epochs (checked out by `EpochIter`).
@@ -102,15 +105,19 @@ impl Shared {
         }
     }
 
-    /// Loads sample `i`; if it cannot be read, records the failure and deterministically tries `i + 1`, `i + 2`, ...
-    fn fetch(&self, i: usize) -> Result<FetchedSample> {
+    /// Loads sample `i` for an output of `size`; if it cannot be read, records the failure and deterministically tries
+    /// `i + 1`, `i + 2`, ...
+    fn fetch(&self, i: usize, size: [u32; 2]) -> Result<FetchedSample> {
         let n = self.ds.len();
         let mut last = None;
         for k in 0..MAX_SUBSTITUTES.min(n) {
             let j = (i + k) % n;
-            let got = match &self.ram {
-                Some(c) => c.get(j, || self.ds.get(j)).map(|entry| FetchedSample::Shared { index: j, entry }),
-                None => FetchedSample::load(&*self.ds, j),
+            let got = match (&self.ram, &self.disk) {
+                (Some(c), _) => {
+                    c.get(j, || self.ds.get(j)).map(|entry| FetchedSample::Shared { index: j, entry })
+                }
+                (None, Some(c)) => c.fetch(&*self.ds, j, size),
+                (None, None) => FetchedSample::load(&*self.ds, j),
             };
             match got {
                 Ok(f) => return Ok(f),
@@ -146,7 +153,7 @@ impl Shared {
             want_p4: self.cfg.vfm_p4,
             want_p3: self.cfg.vfm_p3,
         });
-        let fetch = |i: usize| self.fetch(self.rect.as_ref().map_or(i, |rect| rect.partner(index, i)));
+        let fetch = |i: usize| self.fetch(self.rect.as_ref().map_or(i, |rect| rect.partner(index, i)), size);
         let run = || {
             transform.apply_into_planar(size, index, self.ds.len(), &fetch, &mut rng, dst, vfm_ctx.as_ref())
         };
@@ -344,8 +351,11 @@ impl DataLoader {
             }
             (None, CacheMode::Ram) if ow == oh => Some(Arc::new(RamCache::new(&*ds, cfg.imgsz)?)),
             (None, CacheMode::Ram) => Some(Arc::new(RamCache::new_rect(&*ds, output_size)?)),
-            (None, CacheMode::None) => None,
+            (None, CacheMode::None | CacheMode::Disk) => None,
         };
+        let disk = (ram.is_none() && cfg.cache == CacheMode::Disk)
+            .then(|| LoaderCache::open(&cfg, output_size, max_w.max(max_h), &*ds))
+            .transpose()?;
         Ok(DataLoader {
             shared: Arc::new(Shared {
                 ds,
@@ -356,6 +366,7 @@ impl DataLoader {
                 rect,
                 failures: Mutex::new(BTreeMap::new()),
                 ram,
+                disk,
                 batch_pool: Arc::new(BatchBufPool::new(reserve_cap)),
                 worker_pool: Mutex::new(None),
                 vfm_slots,
@@ -379,6 +390,26 @@ impl DataLoader {
     /// The dataset.
     pub fn dataset(&self) -> &Arc<dyn Dataset> {
         &self.shared.ds
+    }
+
+    /// The cache of [`CacheMode::Disk`], for what it holds and what it did. Loaders of one process with the same folder
+    /// and sizes share it, whatever their datasets are: it counts what all of them did, and keeps the images of each until
+    /// the last of them is gone.
+    pub fn disk_cache(&self) -> Option<&Arc<DiskImageCache>> {
+        self.shared.disk.as_deref().map(LoaderCache::cache)
+    }
+
+    /// How much of the dataset the cache of [`CacheMode::Disk`] holds, and what the rest needs.
+    pub fn disk_cache_need(&self) -> Option<DiskCacheNeed> {
+        self.shared.disk.as_ref().map(|disk| disk.need(&*self.shared.ds))
+    }
+
+    /// Waits until the cache of [`CacheMode::Disk`] has written the images that were loaded so far. Dropping the loader
+    /// does so too.
+    pub fn flush_disk_cache(&self) {
+        if let Some(disk) = &self.shared.disk {
+            disk.flush();
+        }
     }
 
     fn raw_epoch_len(&self) -> usize {

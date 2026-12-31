@@ -128,6 +128,7 @@ impl Trainer {
         if let Some(s) = super::view::summary(&self.cfg, &self.data) {
             self.log_info(s);
         }
+        self.log_disk_cache();
         if self.cfg.repeat_factor_t > 0.0 {
             let (n_raw, n_epoch) = (self.data.train.len(), self.loader.epoch_len());
             let factor = n_epoch as f64 / n_raw.max(1) as f64;
@@ -205,6 +206,7 @@ impl Trainer {
                 stopped = true;
                 break;
             };
+            self.check_disk_cache();
             if self.swarm.is_some() {
                 self.average_swarm(e, 0, Some(&mut train_loss))?;
                 if self.stopping() {
@@ -314,6 +316,7 @@ impl Trainer {
         if let Some(w) = plots.and_then(super::plots::RunPlots::finish) {
             self.log_warn(w);
         }
+        self.finish_disk_cache();
         // A stop inside an epoch comes before the averaged weights are brought up to date.
         if let Some(lora) = &self.lora {
             lora.sync_ema(self.ema.as_ref())?;

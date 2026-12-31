@@ -169,7 +169,7 @@ impl FetchedSample {
         }
     }
 
-    pub(super) fn into_fit_rect(self, [out_w, out_h]: [u32; 2]) -> Result<Self> {
+    pub(crate) fn into_fit_rect(self, [out_w, out_h]: [u32; 2]) -> Result<Self> {
         let (w, h) = (self.sample().image.width, self.sample().image.height);
         let (nw, nh) = fit_rect_dims(w, h, out_w, out_h);
         if (nw, nh) == (w, h) {

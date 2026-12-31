@@ -16,6 +16,7 @@ mod epoch;
 mod events;
 pub(crate) mod feed;
 pub mod gauge;
+mod image_cache;
 pub mod local_swarm;
 mod lora;
 mod optim;
@@ -128,8 +129,10 @@ pub struct TrainOptions {
     pub stop: Arc<AtomicBool>,
     /// Start from these weights (transfer learning; ignored by [`Trainer::resume`]).
     pub weights: Option<PathBuf>,
-    /// How the training loader keeps images between epochs.
+    /// How the training loader keeps images between epochs. It does not change what is trained.
     pub cache: folo_data::CacheMode,
+    /// The folder of [`folo_data::CacheMode::Disk`], which needs it. Runs and datasets can share it.
+    pub cache_dir: Option<PathBuf>,
     /// Test support: pauses the run at chosen epoch boundaries.
     #[doc(hidden)]
     pub after_epoch: Option<Box<dyn EpochHook>>,
@@ -154,6 +157,7 @@ impl Default for TrainOptions {
             stop: Arc::new(AtomicBool::new(false)),
             weights: None,
             cache: folo_data::CacheMode::None,
+            cache_dir: None,
             after_epoch: None,
         }
     }
@@ -227,6 +231,7 @@ pub struct Trainer {
     opts_dir: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     pending_logs: Vec<(LogLevel, String)>,
+    disk_cache_warned: image_cache::Warned,
     warnings: Vec<String>,
     at_boundary: bool,
     consecutive_bad: usize,

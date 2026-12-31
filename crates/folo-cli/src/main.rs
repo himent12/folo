@@ -272,16 +272,22 @@ fn run(cli: Cli, out: Out) -> Result<(), CliError> {
     }
 }
 
-fn init_caches() {
+/// `$FOLO_CACHE_DIR`, else `cache` in [`default_data_dir`]. `None` when `FOLO_NO_CACHE` is set.
+pub(crate) fn cache_dir() -> Option<PathBuf> {
     if std::env::var_os("FOLO_NO_CACHE").is_some_and(|v| !v.is_empty() && v != "0") {
-        return;
+        return None;
     }
-    let dir = match std::env::var_os("FOLO_CACHE_DIR") {
+    Some(match std::env::var_os("FOLO_CACHE_DIR") {
         Some(d) if !d.is_empty() => PathBuf::from(d),
         _ => folo_api::weights::home_dir().join("cache"),
-    };
-    folo_gpu::set_pipeline_cache_dir(Some(dir.join("gpu")));
-    folo_data::set_scan_cache_dir(Some(dir.join("scan")));
+    })
+}
+
+fn init_caches() {
+    if let Some(dir) = cache_dir() {
+        folo_gpu::set_pipeline_cache_dir(Some(dir.join("gpu")));
+        folo_data::set_scan_cache_dir(Some(dir.join("scan")));
+    }
 }
 
 /// `$FOLO_HOME`, else `~/.folo`, else `./.folo`.

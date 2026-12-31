@@ -2,6 +2,8 @@
 //! pretrained weights plumbing, quantization, stop/resume, and FOLO v2-Iso parity.
 
 mod common;
+#[path = "engine/disk_cache.rs"]
+mod disk_cache;
 #[path = "engine/infer.rs"]
 mod infer;
 #[path = "engine/predict_save.rs"]
