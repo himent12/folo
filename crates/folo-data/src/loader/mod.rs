@@ -393,7 +393,8 @@ impl DataLoader {
     }
 
     /// The cache of [`CacheMode::Disk`], for what it holds and what it did. Loaders of one process with the same folder
-    /// and sizes share it.
+    /// and sizes share it, whatever their datasets are: it counts what all of them did, and keeps the images of each until
+    /// the last of them is gone.
     pub fn disk_cache(&self) -> Option<&Arc<DiskImageCache>> {
         self.shared.disk.as_deref().map(LoaderCache::cache)
     }

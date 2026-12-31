@@ -112,14 +112,19 @@ impl DiskImageCache {
             bail_cfg!("the max_side of a disk cache must be at least 1");
         }
         let dir = dir.into();
-        let io = |e| DataError::io(&dir, e);
-        crate::guard::check(&dir).and_then(|()| std::fs::create_dir_all(&dir)).map_err(io)?;
-        let mut index =
-            Index::scan(&dir, SystemTime::now(), options.max_age_days.map(|days| DAY * days)).map_err(io)?;
+        Self::make_folder(&dir)?;
+        let mut index = Index::scan(&dir, SystemTime::now(), options.max_age_days.map(|days| DAY * days))
+            .map_err(|e| DataError::io(&dir, e))?;
         if let Some(max) = options.max_bytes {
             index.make_room(&dir, 0, max);
         }
         Ok(DiskImageCache { dir, options, index: Mutex::new(index), space: free_space })
+    }
+
+    fn make_folder(dir: &Path) -> Result<()> {
+        crate::guard::check(dir)
+            .and_then(|()| std::fs::create_dir_all(dir))
+            .map_err(|e| DataError::io(dir, e))
     }
 
     /// The folder that holds the entries.
@@ -213,11 +218,11 @@ impl DiskImageCache {
         index.reserve(&self.dir, tag.key, entry::file_len(&decoded.image), max)
     }
 
-    /// Whether an entry of `len` bytes would find room now.
-    fn has_room(&self, len: u64) -> bool {
+    /// Whether the entry of `tag`, of `len` bytes, is still to be made and would find room now.
+    fn wants(&self, tag: &Tag, len: u64) -> bool {
         let mut index = self.index();
         let max = self.limit(index.on_disk(), self.free());
-        index.has_room(len, max)
+        index.wants(tag.key, len, max)
     }
 
     /// Free bytes of the drive, if `min_free` needs them. Asked each time, because other programs write to the drive too.

@@ -204,8 +204,12 @@ impl Index {
         max.checked_sub(need).filter(|&rest| self.bytes - self.idle <= rest)
     }
 
-    /// Whether an entry of `need` bytes would find room within `max`. Counts it if not.
-    pub fn has_room(&mut self, need: u64, max: Option<u64>) -> bool {
+    /// Whether to make entry `key` of `need` bytes: it is not being written already, and would find room within `max`.
+    /// Counts it if there is no room.
+    pub fn wants(&mut self, key: u128, need: u64, max: Option<u64>) -> bool {
+        if self.slots.contains_key(&key) {
+            return false;
+        }
         let fits = max.is_none_or(|max| self.rest(need, max).is_some());
         self.no_room += u64::from(!fits);
         fits
@@ -358,7 +362,9 @@ mod tests {
         let mut index = Index::scan(&dir, SystemTime::now(), None).unwrap();
         index.claim(1);
         index.claim(7);
-        assert!(index.has_room(100, Some(200)) && !index.has_room(101, Some(200)));
+        assert!(index.wants(3, 100, Some(200)) && !index.wants(3, 101, Some(200)));
+        // An entry that is there, or on its way, is no question of room.
+        assert!(!index.wants(1, 101, Some(200)));
         store(&mut index, &dir, 3, 100);
         assert!(index.make_room(&dir, 0, 200) && !index.make_room(&dir, 1, 200));
         assert_eq!((counted(&index, &dir), index.evicted, index.no_room), ((2, 200), 1, 1));

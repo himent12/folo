@@ -110,7 +110,11 @@ impl LoaderCache {
         open.retain(|(_, cache)| cache.strong_count() > 0);
         let shared = open.iter().find(|(k, _)| *k == key).and_then(|(_, cache)| cache.upgrade());
         let cache = match shared {
-            Some(cache) => cache,
+            Some(cache) => {
+                // It may have been deleted or replaced since.
+                DiskImageCache::make_folder(dir)?;
+                cache
+            }
             None => {
                 let options = DiskCacheOptions {
                     max_side,
@@ -118,16 +122,15 @@ impl LoaderCache {
                     min_free: Some(SPARE),
                     max_age_days: Some(MAX_AGE_DAYS),
                 };
-                let images = DiskImageCache::open(dir, options)?;
-                // Otherwise every epoch would decode every image, and nothing would say why.
-                probe_writable(|| entry::temporary(dir, 0)).map_err(|e| {
-                    DataError::Config(format!("the disk cache cannot write to {}: {e}", dir.display()))
-                })?;
-                let cache = Arc::new(Self::new(images, largest)?);
+                let cache = Arc::new(Self::new(DiskImageCache::open(dir, options)?, largest)?);
                 open.push((key, Arc::downgrade(&cache)));
                 cache
             }
         };
+        // Otherwise every epoch would decode every image, and nothing would say why.
+        probe_writable(|| entry::temporary(dir, 0)).map_err(|e| {
+            DataError::Config(format!("the disk cache cannot write to {}: {e}", dir.display()))
+        })?;
         drop(open);
         cache.claim(ds);
         Ok(cache)
@@ -219,7 +222,7 @@ impl LoaderCache {
         let CachedImage { image, orig_size } = match self.cache.look(path)? {
             Found::Hit(found) => found,
             // Only an image that will be stored is worth decoding as a whole.
-            Found::Miss(Some(tag)) if self.queue_takes(len) && self.cache.has_room(len) => {
+            Found::Miss(Some(tag)) if self.queue_takes(len) && self.cache.wants(&tag, len) => {
                 let decoded = self.cache.decode(path)?;
                 self.store(tag, &decoded);
                 decoded
@@ -464,6 +467,7 @@ mod tests {
                 assert!(
                     *whole.image() == *FetchedSample::Owned(got).into_fit_rect([SIDE; 2]).unwrap().image()
                 );
+                cache.flush();
                 let other = pixels(cache.fetch(&*ds, i, [SIDE, 32]).unwrap());
                 let exact = stored == <[u32; 2]>::from(fit_rect_dims(w, h, SIDE, 32));
                 assert_eq!([other.width, other.height], if exact { stored } else { [w, h] });
@@ -559,7 +563,10 @@ mod tests {
         let options = room(LEN * 3 / 2);
         let cache = open(&dir, ds, options);
         let paused = cache.pause.lock().unwrap();
-        assert!(load(&cache, ds, 1) && !load(&cache, ds, 8));
+        // The second time, the image is on its way already, which says nothing about the space.
+        assert!(load(&cache, ds, 1) && !load(&cache, ds, 1));
+        assert_eq!(cache.cache.stats().no_room, 0);
+        assert!(!load(&cache, ds, 8));
         drop(paused);
         let done = stats(&cache);
         assert_eq!((done.stored, done.no_room, done.write_errors), (1, 1, 0));
@@ -653,6 +660,18 @@ mod tests {
         a.flush_disk_cache();
         let stats = a.disk_cache().unwrap().stats();
         assert_eq!((stats.stored, stats.entries, stats.write_errors), (9, 9, 0));
+
+        // The folder is checked again for each of them.
+        let (folder, moved) = (dir.join("cache"), dir.join("moved"));
+        let again = || DataLoader::new(ds.clone(), cfg(&folder));
+        std::fs::rename(&folder, &moved).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        assert!(again().err().expect("an error").to_string().contains("cache"));
+        std::fs::remove_file(&folder).unwrap();
+        assert!(Arc::ptr_eq(again().unwrap().disk_cache().unwrap(), a.disk_cache().unwrap()));
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::rename(&moved, &folder).unwrap();
+
         drop((a, b));
         assert_eq!(new(SIDE).disk_cache().unwrap().stats().stored, 0);
     }
