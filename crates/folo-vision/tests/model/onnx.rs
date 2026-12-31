@@ -25,7 +25,7 @@ const TOL_F32_DEC: (f64, f64) = (1e-3, 1e-5);
 const TOL_F16_RAW: (f64, f64) = (1e-1, 5e-3);
 const TOL_F16_DEC: (f64, f64) = (0.5, 5e-3);
 
-fn required() -> bool {
+pub(super) fn required() -> bool {
     std::env::var("FOLO_ONNX_REQUIRED").is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
@@ -251,7 +251,7 @@ fn projected_neck_splits_each_weight_once_and_keeps_the_public_graph_contract() 
 
 // ---- Real onnx.checker + onnxruntime numerical parity helpers ----
 
-fn randomize_and_copy(
+pub(super) fn randomize_and_copy(
     cal: &dyn Module,
     dst: &dyn Module,
     seed: u64,
@@ -313,7 +313,7 @@ fn calibrated_v2(cfg: FoloV2Config, seed: u64, fuse: bool) -> FoloV2Model {
     m
 }
 
-fn dump(dir: &Path, name: &str, t: &Tensor) -> Value {
+pub(super) fn dump(dir: &Path, name: &str, t: &Tensor) -> Value {
     std::fs::write(dir.join(name), f32s(t).iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
     json!({ "file": name, "shape": t.dims() })
 }

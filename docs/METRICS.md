@@ -204,6 +204,27 @@ To compare two such files on the same split, use the
 It reports candidate minus original in AP points and a 95% percentile interval
 by resampling whole images, including images where both models returned no detections.
 
+## Mask and keypoint AP
+
+Implementation: `crates/folo-vision/src/task_head/eval.rs`, behind `segment::SegEvaluator` and `pose::PoseEvaluator`.
+Both also report the box metrics of the `Evaluator` above. Matching and AP are steps 2 to 4 with another overlap in place
+of the box IoU:
+
+- **Masks**: the IoU of the two masks, counted pixel by pixel at the size of the image. At most 100 detections per image
+  and class count.
+- **Keypoints**: OKS, the mean over the labelled keypoints of `exp(-d² / (2 (2σ)² area))`. At most 20 detections per image
+  and class count. As in pycocotools, a truth without labelled keypoints is ignored and compared by the distance of each
+  predicted keypoint from its box grown to three times its size, and crowd regions are ignored and can match any number
+  of detections.
+- **σ**: COCO's 17 values for `kpt_shape` `[17, 3]`, else `1 / K` for every keypoint, as in Ultralytics.
+- **Area**: COCO uses the area of the outline. YOLO keypoint labels have none, so `PoseTruth::from_label` takes 0.53 times
+  the area of the box, as Ultralytics does. With another area in `PoseTruth::area`, the result is COCO's. OKS mAP from
+  YOLO labels is therefore close to, but not the same as, the number from COCO's annotation files.
+
+`recall` in these reports is COCO's AR at the detection limit. Area buckets are not computed. The tests compare 16 images
+of random poses and 16 of random masks, with ignored truths, crowds (poses only), score ties and too many detections, with
+pycocotools 2.0.11 to 1e-6. `python -I bench/parity/task_reference.py` regenerates them.
+
 ## Differences from Ultralytics' mAP
 
 Measured against **ultralytics 8.4.198**. `bench/parity/ultralytics_port.py` is a numpy port of its `box_iou`,

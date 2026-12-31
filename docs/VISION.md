@@ -33,7 +33,8 @@ tta/pyramid.rs     Four-view groups, scale-dependent scores and repeated localiz
 tta/pyramid/readout/  Optional learned score and edge corrections, offline fit and tests
 edges/                Optional single-pass RGB box localization, runtime `LoadedEdgeTable` JSON loader (`table.rs`), training exporter and tests
 track/             ByteTrack multi-object tracking (mod.rs: ByteTracker, TrackConfig, TrackedDetection, Predictor::predict_sequence; kalman.rs; assign.rs)
-export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs / v2_frontier.rs (FOLO v2-Iso), decode.rs, proto.rs
+segment/, pose/, task_head/   instance segmentation and pose models: heads, losses, metrics, files, trainer
+export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs / v2_frontier.rs (FOLO v2-Iso), task.rs (segmentation and pose heads), decode.rs, proto.rs
 precompile.rs      GPU pipeline precompile for a run's kernels
 ```
 
@@ -858,6 +859,56 @@ checkpoint-aware resolver (`resolve_inference`):
   Desktop uses `profile_predictor_while` to check for cancellation before each warmup and timed pass.
   Cancelling restores the predictor and discards partial measurements.
 
+## Instance segmentation and pose
+
+`segment::FoloSegmentModel` and `pose::FoloPoseModel` are a `Detector` (v1 or v2, any scale) with extra branches on its
+P3, P4 and P5 neck features. The design is that of YOLO-seg and YOLO-pose. The boxes and classes are the detector's own,
+so a trained detector can be the start: `from_detector(detector, ..)` adds fresh branches to it.
+
+| | `segment` | `pose` |
+|---|---|---|
+| per anchor (`AnchorBranch`: two 3x3 convolutions and a 1x1 per level) | 32 mask coefficients (`coef.*`) | `K * D` keypoint values (`kpt.*`) |
+| per image | 32 prototypes at a quarter of the input size (`proto.*`): convolution, 2x upsampling, convolution, 1x1 | none |
+| decoding | `sigmoid(coefficients * prototypes)`, cut to the box | `(2 raw + anchor - 0.5) * stride`, sigmoid of the visibility |
+| loss on assigned anchors | `mask_loss`: BCE (gain 7.5) and soft Dice (gain 1) inside the box | `keypoint_loss`: `1 - OKS` (gain 12) and visibility BCE (gain 1) |
+| result | `SegDetection { detection, mask, probs, polygons }` | `PoseDetection { detection, keypoints }` |
+| metric | `SegEvaluator`: box and mask mAP | `PoseEvaluator`: box and OKS mAP |
+
+- **Training.** `TaskTrainer` runs the same recipe for both: SGD or AdamW with warmup and linear decay, gradient
+  accumulation to `nbs` images, clipping, mirroring and an average of the weights. It trains in `f32` on one device. The
+  detection trainer's mosaic, mixed precision, distillation and resumable checkpoints are not part of it, and neither
+  `folo train` nor Studio offers these tasks yet.
+- **Objects of anchors.** The detection loss assigns anchors to objects. The extra losses use the same assignment. Two
+  objects with the same class and exactly the same box cannot be told apart, so the first one gets all their anchors.
+- **Tiny objects.** As in the detector, an object of one or two strides can end up without anchors, and then nothing is
+  learned from it. `LossConfig::tal.stal_min_px` turns on the assigner's rescue for them.
+- **Losses on a GPU.** Both losses compute values and analytic gradients on the CPU for tensors of any device, checked
+  against finite differences. For `mask_loss` that means one download of the prototypes and one upload of their gradient
+  per step.
+- **Masks.** `segment::postprocess` goes from the prototypes to the original image in one bilinear step and visits only
+  the pixels of each box. `mask_polygons` follows the pixel edges, so its outlines rasterise to the same mask.
+- **Prediction settings.** Thresholds, class filters, multi-label and plain or DIoU NMS work as in the detector. Box
+  fusion, score rules and soft NMS are refused, because a mask or keypoints belong to the box of one anchor. Detectors
+  with a one-to-one branch are refused too.
+- **Files.** `.folo` with `folo.task` `segment` or `pose` ([FORMAT.md](FORMAT.md#segmentation-and-pose-metadata)). ONNX
+  graphs come from `to_onnx`: the raw outputs plus `coef_raw` and `proto_out`, or `kpt_raw`. With `decode`, `det_out` is
+  `[B, A, 4 + classes + n]` with the box, the class scores, and the mask coefficients or the decoded keypoints of every
+  anchor. NMS is left to the caller.
+
+```rust
+let data = open_seg("dataset/data.yaml")?;
+let mut detector = Detector::from_model_config(&ModelConfig::new("n", data.classes.len())?, &mut rng)?;
+detector.set_classes(data.classes.clone())?;
+let model = FoloSegmentModel::from_detector(detector, NUM_PROTOS, &mut rng)?;
+let cfg = TaskTrainConfig { epochs: 50, ..Default::default() };
+let mut trainer = TaskTrainer::new(model, SegLossConfig::default(), cfg, data.train.len())?;
+trainer.fit(&data.train, Some(&data.val), |epoch, model, report| {
+    println!("{}: mask mAP {:.3}", epoch.epoch, report.map_or(0.0, |r| r.masks.map50_95));
+    model.save("last.folo")?;
+    Ok(true)
+})?;
+```
+
 ## ONNX export
 - `folo_vision::export::onnx`: `FoloModel::to_onnx` and `FoloV2Model::to_onnx` (`export_v2`, `v2.rs`) turn a fused v1
   or FOLO v2-Iso model into an opset-17 graph that mirrors `forward` op for op (raw head outputs — including `iou_raw`
@@ -955,7 +1006,7 @@ with `folo.condense` provenance. Unfused `f32` condensed outputs load directly i
 
 ## Tests
 The integration tests in `crates/folo-vision/tests/` are grouped into four binaries by topic: `model/` (`main.rs`,
-`v1.rs`, `v2.rs`, `v2_e2e.rs`, `v2_fdr_mhc.rs`, `v2_frontier.rs`, `o2o.rs`, `onnx.rs`), `train/` (`main.rs`,
+`v1.rs`, `v2.rs`, `v2_e2e.rs`, `v2_fdr_mhc.rs`, `v2_frontier.rs`, `o2o.rs`, `onnx.rs`, `task_onnx.rs`), `train/` (`main.rs`,
 `assign_loss.rs`, `distill.rs`, `distill_weights.rs`, `wave7.rs`, `auto_batch.rs`, `harden.rs`, `normuon_frontier.rs`), `detect/`
 (`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `presets/` (`mod.rs`, `profile.rs`),
 `tile_tta.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,

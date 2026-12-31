@@ -7,13 +7,16 @@
 //!   instances JSON (category ids remapped to `0..n`), and Pascal VOC XML (`Annotations/*.xml`, `JPEGImages/`,
 //!   optional `ImageSets/Main/*.txt`), auto-detected. Corrupt images and broken labels are recorded in a
 //!   [`LoadReport`] and skipped; JPEG EXIF orientation is applied. [`DatasetStats`] matches `docs/API.md`.
+//! - **Segmentation and pose** ([`dataset::seg`], [`dataset::pose`]): YOLO polygon and keypoint labels with exact mask
+//!   rasterisation, mirroring and batching ([`dataset::task`]).
 //! - **Geometry**: [`letterbox`] with exact box mapping both ways, a fixed-point, row-parallel bilinear
 //!   [`resize`](resize::resize) and [`warp_affine`](warp::warp_affine).
 //! - **Augmentation** ([`augment`]): mosaic, random affine, HSV, flips and mixup, all box-aware and driven by a
 //!   seeded [`Rng`]; [`TrainTransform`] chains them like YOLO training (with `close_mosaic`).
 //! - **Loading** ([`DataLoader`]): worker threads decode and augment ahead; batches are identical for a given seed
 //!   and epoch whatever the number of workers.
-//! - **Synthetic data** ([`synthetic`]): procedural shapes datasets for tests, demos and benchmarks.
+//! - **Synthetic data** ([`synthetic`]): procedural shapes datasets, with boxes or outlines, and stick figures with
+//!   keypoints, for tests, demos and benchmarks.
 //! - **World models** ([`world`]): `.fep` v1 binary episode shards, loose `frames` datasets, deterministic
 //!   multi-threaded [`world::SequenceLoader`], RAM caching, IEEE-exact synthetic environments (`arena`,
 //!   `breakout`, `drive`), scripted policies, and dataset validation/statistics.

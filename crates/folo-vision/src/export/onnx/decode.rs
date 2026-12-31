@@ -6,6 +6,11 @@ use super::{HeadNames, OnnxOptions};
 use crate::decode::Anchors;
 use crate::model::head::LEVELS;
 
+/// Anchor centres in cells, `[2, A]`, once [`Graph::decode`] added them.
+pub(super) const ANCHORS: &str = "decode.anchors";
+/// Anchor strides, `[1, A]`, once [`Graph::decode`] added them.
+pub(super) const STRIDES: &str = "decode.strides";
+
 impl Graph {
     fn anchors(
         &mut self,
@@ -17,8 +22,8 @@ impl Graph {
             let mut pts: Vec<f32> = an.points.iter().map(|p| p[0]).collect();
             pts.extend(an.points.iter().map(|p| p[1]));
             return (
-                self.f32_init("decode.anchors", &[2, an.len()], &pts),
-                self.f32_init("decode.strides", &[1, an.len()], &an.strides),
+                self.f32_init(ANCHORS, &[2, an.len()], &pts),
+                self.f32_init(STRIDES, &[1, an.len()], &an.strides),
             );
         }
         let (zero, one) = (self.i64_const(&[0], true), self.i64_const(&[1], true));
@@ -56,7 +61,7 @@ impl Graph {
             let n = self.op("Shape", &format!("{p}.count"), &[&gx]);
             strides_out.push(self.op("Expand", &format!("{p}.strides"), &[&sv, &n]));
         }
-        (self.concat("decode.anchors", &pts, 1), self.concat("decode.strides", &strides_out, 1))
+        (self.concat(ANCHORS, &pts, 1), self.concat(STRIDES, &strides_out, 1))
     }
 
     pub(super) fn decode(

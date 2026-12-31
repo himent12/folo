@@ -4,7 +4,10 @@ pub(crate) mod cache;
 mod coco;
 mod files;
 pub(crate) mod labels;
+pub mod pose;
+pub mod seg;
 pub(crate) mod soft_scores;
+pub mod task;
 pub(crate) mod voc;
 pub(crate) mod yolo;
 

@@ -2,9 +2,13 @@
 //!
 //! `raster.rs` holds the anti-aliased signed-distance rasteriser and procedural backgrounds, `math.rs` the IEEE
 //! basic-operation sine, cosine and powers of two so a seed gives the same bytes on every build and platform.
+//! [`polygons`] labels the shapes with their outlines for segmentation, and [`stick`] draws stick figures with
+//! keypoints for pose estimation.
 
 pub(crate) mod math;
+pub mod polygons;
 pub(crate) mod raster;
+pub mod stick;
 
 use crate::bbox::BBox;
 use crate::convert::{format_yolo_yaml, mkdir};

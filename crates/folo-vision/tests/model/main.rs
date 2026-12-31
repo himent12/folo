@@ -6,6 +6,7 @@ mod class_transfer;
 mod common;
 mod o2o;
 mod onnx;
+mod task_onnx;
 mod v1;
 mod v2;
 mod v2_e2e;
