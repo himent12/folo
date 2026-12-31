@@ -134,7 +134,7 @@ pub struct RunEnd<'a> {
 ///
 /// The calls come from the training thread, so a slow tracker should do its work elsewhere.
 pub trait TrainTracker: Send {
-    /// Name for log lines.
+    /// Name for log lines, asked for once when the tracker is added.
     fn name(&self) -> &str;
     /// The run starts or resumes. Records of epochs after `run.completed_epochs` are from an abandoned attempt.
     fn run_started(&mut self, _run: &RunInfo) -> Result<()> {
@@ -169,6 +169,8 @@ fn append(path: &Path, text: &str) -> Result<()> {
 }
 
 struct Entry {
+    /// Asked for once, because a tracker that has panicked may not be able to tell it.
+    name: String,
     tracker: Box<dyn TrainTracker>,
     failures: usize,
 }
@@ -211,33 +213,34 @@ impl TrackerSet {
     }
 
     fn add(&mut self, tracker: Box<dyn TrainTracker>) {
-        self.entries.push(Entry { tracker, failures: 0 });
+        self.entries.push(Entry { name: tracker.name().to_string(), tracker, failures: 0 });
     }
 
     /// Call `f` on every tracker. Returns the warnings to log. The `last` call reports every failure.
     fn each(&mut self, last: bool, mut f: impl FnMut(&mut dyn TrainTracker) -> Result<()>) -> Vec<String> {
         let mut warnings = Vec::new();
-        self.entries.retain_mut(|e| {
-            let result = catch_unwind(AssertUnwindSafe(|| f(e.tracker.as_mut())));
-            let Ok(result) = result else {
-                let name = e.tracker.name();
-                warnings.push(format!("the {name} tracker panicked; it is off for the rest of the run"));
-                return false;
+        for mut e in std::mem::take(&mut self.entries) {
+            let Ok(result) = catch_unwind(AssertUnwindSafe(|| f(e.tracker.as_mut()))) else {
+                warnings.push(format!("the {} tracker panicked; it is off for the rest of the run", e.name));
+                // Its state can be broken, so dropping it can panic as well.
+                let _ = catch_unwind(AssertUnwindSafe(move || drop(e)));
+                continue;
             };
-            let Err(err) = result else {
-                e.failures = 0;
-                return true;
-            };
-            e.failures += 1;
-            if e.failures <= MAX_WARNINGS || last {
-                let note = match e.failures {
-                    MAX_WARNINGS if !last => "; it is tried again every epoch, without more warnings",
-                    _ => "",
-                };
-                warnings.push(format!("the {} tracker failed: {}{note}", e.tracker.name(), err.summary()));
+            match result {
+                Ok(()) => e.failures = 0,
+                Err(err) => {
+                    e.failures += 1;
+                    if e.failures <= MAX_WARNINGS || last {
+                        let note = match e.failures {
+                            MAX_WARNINGS if !last => "; it is tried again every epoch, without more warnings",
+                            _ => "",
+                        };
+                        warnings.push(format!("the {} tracker failed: {}{note}", e.name, err.summary()));
+                    }
+                }
             }
-            true
-        });
+            self.entries.push(e);
+        }
         warnings
     }
 

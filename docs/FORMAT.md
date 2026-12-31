@@ -330,6 +330,7 @@ To apply it, add `alpha / rank · B·A` to `<layer>.weight` of the base model in
 
 - a file without factors, or with factors of another rank than `lora.rank` (the scale would be wrong),
 - tensors that are not floats, or with NaN or infinite values,
+- factors that give a weight of the base a NaN or infinite value,
 - a tensor for `<layer>.weight` beside the factors of that layer,
 - a base with other shapes.
 

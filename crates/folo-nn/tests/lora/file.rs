@@ -237,14 +237,59 @@ fn inconsistent_adapters_are_refused_before_anything_changes() {
 
 #[test]
 fn values_that_are_not_finite_are_refused() {
+    let dir = TestDir::new("lora-finite");
     for bad in [f32::NAN, f32::INFINITY] {
         let mut file = LoraFile::from_model(&tuned(), &cfg()).unwrap();
         file.trained.push(("bn.bias".into(), Tensor::from_vec(vec![0.0, 0.0, 0.0, bad, 0.0], [5]).unwrap()));
         let base = plain();
         let before = snap(&base);
         let e = file.apply(&base, LoraBaseCheck::Ignore).unwrap_err().to_string();
-        assert!(e.contains("`bn.bias` has a NaN"), "{e}");
+        assert!(e.contains("`bn.bias` a NaN or infinite"), "{e}");
         assert_eq!(snap(&base), before);
+        // A run that went wrong can write its file, but nobody can read it.
+        file.save(dir.join("a.folo")).unwrap();
+        let e = LoraFile::open(dir.join("a.folo")).err().unwrap().to_string();
+        assert!(e.contains("`bn.bias` a NaN or infinite"), "{e}");
+    }
+}
+
+/// The product of finite factors can be infinite, and so can a finite value in `F16`.
+#[test]
+fn an_overflow_is_found_before_the_first_weight_changes() {
+    let fc = || Linear::new(4, 3, true, &mut Rng::seed(8));
+    let lora = || LoraLinear::new(fc(), &cfg(), &mut Rng::seed(9)).unwrap();
+    let tuned = Sequential::new().push_named("a", lora()).push_named("z", lora());
+    freeze_base(&tuned);
+    randomize(&tuned.named_parameters(), &mut Rng::seed(3));
+    let file = |value: f32| {
+        let mut file = LoraFile::from_model(&tuned, &cfg()).unwrap();
+        file.factors = file.factors.snapshot().unwrap();
+        for t in [&file.factors.0[1].a, &file.factors.0[1].b] {
+            init::constant_(t, value).unwrap();
+        }
+        file
+    };
+    let plain = || Sequential::new().push_named("a", fc()).push_named("z", fc());
+    let layered = || Sequential::new().push_named("a", lora()).push_named("z", lora());
+    let half = |mut m: Sequential| {
+        m.to_dtype(DType::F16).unwrap();
+        m
+    };
+    for (what, model, value, fits) in [
+        ("plain", plain(), 1e30, false),
+        ("layered", layered(), 1e30, false),
+        ("plain F16", half(plain()), 200.0, false),
+        ("layered F16", half(layered()), 200.0, false),
+        ("plain, no overflow", plain(), 200.0, true),
+        ("plain F16, no overflow", half(plain()), 2.0, true),
+    ] {
+        let before = snap(&model);
+        let result = file(value).apply(&model, LoraBaseCheck::Ignore);
+        assert_eq!(snap(&model) == before, !fits, "{what}");
+        match result {
+            Ok(_) => assert!(fits, "{what}"),
+            Err(e) => assert!(!fits && e.to_string().contains("`z.weight` a NaN or infinite"), "{what}: {e}"),
+        }
     }
 }
 

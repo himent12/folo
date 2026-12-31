@@ -579,18 +579,26 @@ fn a_locked_csv_file_gets_every_row_in_the_end() {
 
 #[test]
 fn a_tracker_that_panics_is_dropped() {
-    struct Broken;
+    /// The panic poisons the lock, so everything that it does afterwards panics too.
+    struct Broken(Mutex<()>);
     impl TrainTracker for Broken {
         fn name(&self) -> &str {
+            let _state = self.0.lock().unwrap();
             "broken"
         }
         fn epoch_ended(&mut self, _: &EpochInfo<'_>) -> Result<()> {
+            let _state = self.0.lock().unwrap();
             panic!("a bug in the tracker");
+        }
+    }
+    impl Drop for Broken {
+        fn drop(&mut self) {
+            let _state = self.0.lock().unwrap();
         }
     }
     let calls: Arc<Mutex<Vec<String>>> = Arc::default();
     let mut set = TrackerSet::new();
-    set.add(Box::new(Broken));
+    set.add(Box::new(Broken(Mutex::new(()))));
     set.add(Box::new(Flaky { bad: Vec::new(), calls: calls.clone() }));
     let warnings = set.observe(&epoch_event(1));
     assert!(warnings.len() == 1 && warnings[0].contains("the broken tracker panicked"), "{warnings:?}");

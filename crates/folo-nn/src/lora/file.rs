@@ -229,6 +229,9 @@ impl LoraFile {
         let FileConfig { lora, base, model, .. } = config;
         let file = Self { config: lora, factors: LoraFactors(pairs), trained, base, model };
         file.validate()?;
+        for (name, t) in file.factors.named_parameters().iter().chain(&file.trained) {
+            check_finite(name, t)?;
+        }
         Ok(file)
     }
 
@@ -295,12 +298,6 @@ impl LoraFile {
                 problems.join("; ")
             )));
         }
-        for (name, t) in self.factors.named_parameters().iter().chain(&self.trained) {
-            let values = t.detach().to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-            if values.iter().any(|v| !v.is_finite()) {
-                return Err(Error::Load(format!("LoRA adapter: `{name}` has a NaN or infinite value")));
-            }
-        }
         if let (LoraBaseCheck::Require, Some(want)) = (check, &self.base) {
             let got = base_fingerprint(&frozen_tensors(model, &self.factors, &self.trained))?;
             if got != *want {
@@ -311,26 +308,38 @@ impl LoraFile {
             }
         }
 
+        // Work everything out before the first write: finite factors can still overflow in the product or in `F16`.
         let _g = no_grad();
-        let put = |dst: &Tensor, src: &Tensor| -> Result<()> {
-            Ok(dst.copy_from(&src.to_dtype(dst.dtype())?.to_device(dst.device())?)?)
+        let mut writes = Vec::new();
+        let mut put = |name: &str, dst: &Tensor, src: &Tensor| -> Result<()> {
+            let value = src.to_dtype(dst.dtype())?.to_device(dst.device())?;
+            check_finite(name, &value)?;
+            writes.push((dst.clone(), value));
+            Ok(())
         };
         let mut report = LoraLoadReport::default();
         for p in &self.factors.0 {
-            if let Some((_, a, b)) = layers.get(&p.layer) {
-                put(a, &p.a)?;
-                put(b, &p.b)?;
+            let (name, [a, b]) = (p.weight_name(), [LORA_A, LORA_B].map(|f| join(&p.layer, f)));
+            let weight = &tensors[&name];
+            let merged = Tensor::zeros_with(weight.shape(), weight.dtype(), weight.device())?;
+            merged.copy_from(weight)?;
+            add_delta(&merged, &p.a, &p.b, self.config.scale())?;
+            if let Some((_, to_a, to_b)) = layers.get(&p.layer) {
+                check_finite(&name, &merged)?;
+                put(&a, to_a, &p.a)?;
+                put(&b, to_b, &p.b)?;
                 report.loaded.push(p.layer.clone());
             } else {
-                let weight = &tensors[&p.weight_name()];
-                let [a, b] = [&p.a, &p.b].map(|t| t.to_device(weight.device()));
-                add_delta(weight, &a?, &b?, self.config.scale())?;
+                put(&name, weight, &merged)?;
                 report.merged.push(p.layer.clone());
             }
         }
         for (name, t) in &self.trained {
-            put(&tensors[name], t)?;
+            put(name, &tensors[name], t)?;
             report.replaced.push(name.clone());
+        }
+        for (dst, value) in &writes {
+            dst.copy_from(value)?;
         }
         Ok(report)
     }
@@ -365,6 +374,15 @@ impl LoraAdapters {
         }
         base_fingerprint(&frozen)
     }
+}
+
+/// Fail if `t`, which is or becomes the tensor `name`, has a NaN or infinite value.
+fn check_finite(name: &str, t: &Tensor) -> Result<()> {
+    let values = t.detach().to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+    if values.iter().all(|v| v.is_finite()) {
+        return Ok(());
+    }
+    Err(Error::Load(format!("LoRA adapter: it gives `{name}` a NaN or infinite value")))
 }
 
 fn trained_tensors(model: &dyn Module, adapted: &HashSet<TensorId>) -> Vec<(String, Tensor)> {
