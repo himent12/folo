@@ -43,12 +43,17 @@ impl GpuIdle {
         Device::Gpu(self.gpu.load(Ordering::SeqCst))
     }
 
-    /// Frees the memory kept for the next images when no request has needed it for the release time.
-    fn release_images(&self, images: &ImageDecoder) {
-        let since = self.now_ms().saturating_sub(self.last_ms.load(Ordering::SeqCst));
-        if self.active.load(Ordering::SeqCst) == 0 && since >= self.release_after_ms.load(Ordering::Relaxed) {
+    /// Frees the memory kept for the next images when no request has needed it for the release time. Returns whether it
+    /// did.
+    fn release_images(&self, images: &ImageDecoder) -> bool {
+        // `active` first: a request that ends writes the time before it leaves `active`.
+        let unused = self.active.load(Ordering::SeqCst) == 0
+            && self.now_ms().saturating_sub(self.last_ms.load(Ordering::SeqCst))
+                >= self.release_after_ms.load(Ordering::Relaxed);
+        if unused {
             images.clear();
         }
+        unused
     }
 
     pub(super) fn using(self: &Arc<Self>) -> GpuUse {
@@ -166,17 +171,17 @@ mod tests {
         let jpeg = folo_data::encode(&image, folo_data::ImageFormat::Jpeg(90)).unwrap();
         let images = ImageDecoder::new(super::super::IMAGE_MEMORY);
         drop(images.decode(&jpeg, 1).unwrap());
-        // Other CPUs decode with `image`, whose memory is not kept.
-        let kept = if cfg!(target_arch = "x86_64") { 700 * 600 * 3 } else { 0 };
+        // Nothing on CPUs without `folo-data`'s own JPEG decoder.
+        let kept = images.kept();
         let idle = Arc::new(GpuIdle::new());
-        idle.release_images(&images);
-        assert_eq!(images.kept(), kept, "freed before the release time");
+        assert!(!idle.release_images(&images), "before the release time");
+        assert_eq!(images.kept(), kept);
         idle.release_after_ms.store(0, Ordering::Relaxed);
         let request = idle.using();
-        idle.release_images(&images);
-        assert_eq!(images.kept(), kept, "freed while a request runs");
+        assert!(!idle.release_images(&images), "while a request runs");
+        assert_eq!(images.kept(), kept);
         drop(request);
-        idle.release_images(&images);
+        assert!(idle.release_images(&images));
         assert_eq!(images.kept(), 0);
     }
 }

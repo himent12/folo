@@ -66,6 +66,18 @@ impl Deferred {
     }
 }
 
+/// Whether this CPU runs the crate's own decoder. On others, every [`Frame`] is left to `image`.
+pub(crate) fn supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        scan::supported()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 impl Frame {
     /// Decodes the whole image as stored (before EXIF orientation), or `None` when `image` has to do it.
     pub(crate) fn decode(&self, bytes: &[u8]) -> Option<Image> {

@@ -21,7 +21,6 @@ const MIN_REUSED: usize = 1 << 20;
 const MIN_PARALLEL: usize = 2 << 20;
 
 /// Decodes images one after another, keeping the memory of the last ones for the next.
-#[derive(Debug)]
 pub struct ImageDecoder {
     /// Buffers for reuse, the longest unused first.
     free: Mutex<Vec<Vec<u8>>>,
@@ -31,14 +30,31 @@ pub struct ImageDecoder {
     running: AtomicUsize,
 }
 
+/// How much is kept, never what: the bytes are pixels of earlier images.
+impl std::fmt::Debug for ImageDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageDecoder").field("kept", &self.kept()).field("keep", &self.keep).finish()
+    }
+}
+
 impl ImageDecoder {
     /// A decoder that keeps at most `keep` bytes for reuse.
     pub const fn new(keep: usize) -> Self {
         ImageDecoder { free: Mutex::new(Vec::new()), keep, running: AtomicUsize::new(0) }
     }
 
-    /// Decodes an encoded image as [`decode`](crate::decode) does, on up to `threads` threads of rayon's pool.
+    /// Decodes an encoded image as [`decode`](crate::decode) does. The stream of a JPEG is decoded on up to `threads`
+    /// threads of rayon's pool. With 1, the calling thread does everything; otherwise turning a photo upright may use
+    /// the whole pool.
     pub fn decode(&self, bytes: &[u8], threads: usize) -> Result<Decoded<'_>> {
+        if threads <= 1 {
+            crate::par::serial(|| self.decode_on(bytes, 1))
+        } else {
+            self.decode_on(bytes, threads)
+        }
+    }
+
+    fn decode_on(&self, bytes: &[u8], threads: usize) -> Result<Decoded<'_>> {
         struct Running<'a>(&'a AtomicUsize);
         impl Drop for Running<'_> {
             fn drop(&mut self) {
@@ -50,7 +66,8 @@ impl ImageDecoder {
         let mut keeper = None;
         let image = decode_using(bytes, Path::new(""), |frame| {
             let len = frame.width as usize * frame.height as usize * 3;
-            if len < MIN_REUSED {
+            // Without the crate's own decoder, a buffer taken here would only lie around.
+            if len < MIN_REUSED || !crate::jpeg::supported() {
                 return frame.decode(bytes);
             }
             // Decodes that run at once share the pool's threads.
@@ -121,10 +138,15 @@ impl ImageDecoder {
 
 /// An image whose memory goes back to its [`ImageDecoder`] when it is dropped, if that can use it again. The memory of
 /// other images is freed, so that the allocator has it for the next one.
-#[derive(Debug)]
 pub struct Decoded<'a> {
     image: Image,
     keeper: Option<&'a ImageDecoder>,
+}
+
+impl std::fmt::Debug for Decoded<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.image, f)
+    }
 }
 
 impl From<Image> for Decoded<'_> {
@@ -153,6 +175,7 @@ impl Drop for Decoded<'_> {
 mod tests {
     use super::*;
     use crate::image::{ImageFormat, decode, encode};
+    use crate::jpeg::supported;
     use crate::rng::Rng;
 
     /// A photo-like image: soft colours with noise on top, different for every `seed`.
@@ -173,10 +196,11 @@ mod tests {
         encode(&photo(width, height, seed), ImageFormat::Jpeg(92)).unwrap()
     }
 
-    /// Whether this CPU runs the crate's own JPEG decoder, whose images are the ones kept.
-    fn keeps() -> bool {
-        let file = jpeg(64, 48, 1);
-        crate::jpeg::Frame::parse(&file).and_then(|frame| frame.decode(&file)).is_some()
+    /// `file` as a phone stores a photo taken upright: to be turned by 90 degrees.
+    fn turned(file: &[u8]) -> Vec<u8> {
+        let exif =
+            b"\xFF\xE1\0\x22Exif\0\0MM\0\x2A\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        [&file[..2], exif, &file[2..]].concat()
     }
 
     /// Checks that `decoder` answers as [`decode`] does, with the same pixels or the same error.
@@ -195,12 +219,7 @@ mod tests {
     fn a_reused_buffer_shows_nothing_of_the_last_image() {
         let decoder = ImageDecoder::new(64 << 20);
         let large = jpeg(1300, 1000, 1);
-        // Stored turned by 90 degrees, as phones do.
-        let turned = {
-            let exif =
-                b"\xFF\xE1\0\x22Exif\0\0MM\0\x2A\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
-            [&large[..2], exif, &large[2..]].concat()
-        };
+        let turned = turned(&large);
         assert_eq!(decode(&turned).unwrap().width, 1000);
         // The data stops in the middle, with and without an end marker: rows are missing.
         let cut = large[..large.len() / 2].to_vec();
@@ -222,7 +241,7 @@ mod tests {
             ("not an image", b"not an image".to_vec()),
         ] {
             check(&decoder, &large, "large");
-            assert!(!keeps() || decoder.kept() >= 1300 * 1000 * 3, "nothing to reuse for {what}");
+            assert!(!supported() || decoder.kept() >= 1300 * 1000 * 3, "nothing to reuse for {what}");
             check(&decoder, &bytes, what);
         }
     }
@@ -250,7 +269,8 @@ mod tests {
 
     #[test]
     fn kept_memory_is_limited_and_can_be_freed() {
-        if !keeps() {
+        if !supported() {
+            check(&ImageDecoder::new(64 << 20), &jpeg(800, 600, 1), "without the crate's own decoder");
             return;
         }
         let (one, two) = (jpeg(800, 600, 1), jpeg(900, 700, 2));
@@ -276,5 +296,46 @@ mod tests {
         assert_eq!(small.kept(), 0, "an image above the limit is not kept");
         check(&decoder, &jpeg(64, 48, 3), "small");
         assert_eq!(decoder.kept(), 0, "small images are not kept");
+    }
+
+    #[test]
+    fn printing_a_decoder_shows_no_pixels() {
+        let decoder = ImageDecoder::new(64 << 20);
+        let held = decoder.decode(&jpeg(700, 600, 1), 1).unwrap();
+        drop(decoder.decode(&jpeg(800, 600, 2), 1).unwrap());
+        let kept = if supported() { 800 * 600 * 3 } else { 0 };
+        assert_eq!(format!("{decoder:?}"), format!("ImageDecoder {{ kept: {kept}, keep: {} }}", 64 << 20));
+        assert_eq!(format!("{held:?}"), "Image(700x600)");
+    }
+
+    #[test]
+    fn one_thread_means_the_calling_one() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let decoder = ImageDecoder::new(64 << 20);
+        let file = turned(&jpeg(1300, 1000, 1));
+        let want = decode(&file).unwrap();
+        // Every thread of the pool is busy meanwhile. Work given to it would wait until they give up.
+        let (busy, done, late) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                rayon::broadcast(|_| {
+                    busy.fetch_add(1, Ordering::SeqCst);
+                    let start = Instant::now();
+                    while !done.load(Ordering::SeqCst) && !late.load(Ordering::SeqCst) {
+                        late.fetch_or(start.elapsed() > Duration::from_secs(20), Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            });
+            while busy.load(Ordering::SeqCst) < rayon::current_num_threads() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let got = decoder.decode(&file, 1);
+            done.store(true, Ordering::SeqCst);
+            assert!(*got.unwrap() == want);
+        });
+        assert!(!late.load(Ordering::SeqCst), "decoding on one thread waited for the pool");
     }
 }
