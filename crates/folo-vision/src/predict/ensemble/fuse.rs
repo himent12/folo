@@ -63,7 +63,7 @@ pub(super) fn fuse(
                 let weight = cfg.weight(model);
                 dets.iter().filter(usable).map(move |d| (d, weight))
             });
-            let scaled: Vec<Detection> = scaled
+            let mut scaled: Vec<Detection> = scaled
                 .map(|(d, weight)| {
                     let score = (f64::from(d.score) * (weight / top(d.class))) as f32;
                     Detection { score, ..*d }
@@ -81,6 +81,11 @@ pub(super) fn fuse(
                 nms_kind,
                 ..NmsConfig::default()
             };
+            if scaled.len() > nms.max_candidates {
+                // The best ones, as in `nms_detections`: of equal scores the first.
+                scaled.sort_by(|a, b| b.score.total_cmp(&a.score));
+                scaled.truncate(nms.max_candidates);
+            }
             match box_fusion {
                 BoxFusion::Vote | BoxFusion::Dfl => nms_with_voting(&scaled, cfg, nms_kind),
                 BoxFusion::None | BoxFusion::Sebf | BoxFusion::W2 => nms_detections(&scaled, &nms),

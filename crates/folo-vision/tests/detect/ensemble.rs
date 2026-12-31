@@ -9,8 +9,8 @@ use folo_vision::model::HeadMode;
 use folo_vision::model::v2::FoloV2Config;
 use folo_vision::predict::{ImageView, merge_ensemble_detections};
 use folo_vision::{
-    Detection, EnsembleConfig, EnsembleFusion, EnsemblePredictor, NmsKind, PredictConfig, Prediction,
-    Predictor,
+    Detection, EnsembleConfig, EnsembleFusion, EnsemblePredictor, NmsConfig, NmsKind, PredictConfig,
+    Prediction, Predictor,
 };
 use serde_json::Value;
 
@@ -190,6 +190,24 @@ fn boxes_of_the_result_do_not_move_onto_each_other() {
             &merge(&pair, &at(NmsKind::SoftLinear, boxes, 0.25)),
             &[det(8.5, 0., 108.5, 100., 0.8, 0)],
         );
+    }
+}
+
+#[test]
+fn every_box_fusion_has_the_same_limit_of_candidates() {
+    let limit = NmsConfig::default().max_candidates;
+    let weak = det(50., 0., 60., 10., 0.8, 1);
+    for (copies, found) in [(limit - 1, vec![0, 1]), (limit, vec![0])] {
+        let dets = [vec![det(0., 0., 10., 10., 0.9, 0); copies], vec![weak]];
+        // The order of the models does not decide which boxes are the best ones.
+        let swapped = [dets[1].clone(), dets[0].clone()];
+        for boxes in [BoxFusion::None, BoxFusion::Vote, BoxFusion::Dfl, BoxFusion::Sebf, BoxFusion::W2] {
+            let cfg = EnsembleConfig { max_det: 2, ..cfg(nms(NmsKind::Standard, boxes), None) };
+            for dets in [&dets, &swapped] {
+                let classes: Vec<u32> = merge(dets, &cfg).iter().map(|d| d.class).collect();
+                assert_eq!(classes, found, "{boxes:?} with {copies} copies");
+            }
+        }
     }
 }
 
