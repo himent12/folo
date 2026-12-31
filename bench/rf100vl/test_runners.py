@@ -336,6 +336,61 @@ class Runs(RunnerCase):
         self.assertEqual(code, 1)
         self.assertIn("pycocotools gives AP 1.000000", said)
 
+    def test_settings_that_differ_from_the_variant_are_an_error(self) -> None:
+        home = self.out / "s-fast" / "alpha"
+        self.run_main()
+        for reported, why in (
+            ({"imgsz": 960}, "imgsz 960, not 640"),
+            ({"preset": "balanced"}, "preset balanced, not fast"),
+            ({"rect": True}, "rect True, not False"),
+            ({"multi_label": False}, "multi_label False, not True"),
+            ({"max_det": 300}, "max_det 300, not 500"),
+            ({"conf": 0.25}, "conf 0.25, not 0.001"),
+            ({"rect": None, "preset": None}, "preset None, not fast; rect None, not False"),
+        ):
+            with self.subTest(reported):
+                fake_folo.FAKE["effective"] = reported
+                code, said = self.run_main(variants="s-fast")
+                self.assertEqual((code, self.calls("train"), len(self.calls("val"))), (1, [], 1), said)
+                self.assertIn(f"s-fast/alpha: FAILED: folo val reports {why}. ", said)
+                self.assertIn("--folo", said)
+                self.assertTrue((home / "val" / "val.jsonl").is_file(), "the report stays for a look")
+                self.assertFalse((home / "result.json").exists())
+        del fake_folo.FAKE["effective"]
+        code, said = self.run_main(variants="s-fast")
+        self.assertEqual((code, self.calls("train"), len(self.calls("val"))), (0, [], 1), said)
+
+    def test_a_wrong_split_is_not_blamed_on_the_build(self) -> None:
+        self.suite.datasets["alpha"] = replace(self.suite.datasets["alpha"], images=(3, 3, 4))
+        with mock.patch.object(runners.suites, "problems", lambda *_: []):
+            code, said = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("folo val reports images 3, not 4", said)
+        self.assertNotIn("--folo", said)
+
+    def test_test_options_of_a_variant_are_expected(self) -> None:
+        for args, preset, rect in (
+            ([], "balanced", False),
+            (["--preset", "balanced"], "balanced", False),
+            (["--preset", "accurate", "--tta-hflip"], "accurate", False),
+            (["--preset=fast", "--rect"], "fast", True),
+            (["--fit-area"], "balanced", True),
+            (["--paired-imgsz", "1280"], "balanced", False),
+        ):
+            with self.subTest(args):
+                write_json(self.root / "variants.json", {**VARIANTS, "variants": {**VARIANTS["variants"], "s-own": {"from": "s", "imgsz": 800, "max_det": 100, "val": args}}})
+                code, said = self.run_main("--redo", variants="s-own")
+                self.assertEqual(code, 0, said)
+                self.assertEqual(self.result("s-own")["test"]["effective"], {"imgsz": 800, "preset": preset, "rect": rect, "multi_label": True, "max_det": 100, "conf": 0.001})
+
+    def test_a_finished_result_with_fewer_settings_stays_valid(self) -> None:
+        self.run_main()
+        old = self.result()
+        old["test"]["effective"] = {"max_det": 500, "conf": 0.001}
+        write_json(self.out / "s" / "alpha" / "result.json", old)
+        self.assertEqual((self.run_main()[0], self.calls("train"), self.calls("val")), (0, [], []))
+        self.assertEqual((self.run_main("--rescore")[0], self.result()), (0, old))
+
     def test_a_changed_dataset_is_refused(self) -> None:
         (self.data / "alpha" / "test" / "1.jpg").unlink()
         code, said = self.run_main()

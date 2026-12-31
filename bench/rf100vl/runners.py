@@ -258,6 +258,14 @@ class Job:
         return [self.folo.exe, "val", "--model", str(best), "--data", str(self.dataset.folder(o.data)), "--split", "test", "--conf", str(CONF), "--max-det", str(v.max_det), "--imgsz", str(v.imgsz),
                 "--device", o.device, *(["--workers", str(o.workers)] if o.workers is not None else []), *v.val, "--coco", "--save-json", str(predictions), "--diagnostics", "--worst", "20", "--json"]
 
+    def test_settings(self) -> dict:
+        """What `folo val` must report for test_command(). An option that the variant leaves out has folo's default:
+        the balanced preset and a square canvas. `val` has no option to keep only the best class of an anchor."""
+        v = self.variant
+        words = [w for a in v.val for w in a.split("=", 1)]
+        return {"imgsz": v.imgsz, "preset": words[words.index("--preset") + 1] if "--preset" in words else "balanced", "rect": "--rect" in words or "--fit-area" in words,
+                "multi_label": True, "max_det": v.max_det, "conf": CONF}
+
     def test(self, training: dict) -> dict:
         """Run the held-out split once and score the saved boxes."""
         source = self.source.state()
@@ -273,11 +281,14 @@ class Job:
         # trained() compared the checkpoint with its recorded hash before the test. Another runner may have replaced it since.
         if sha256_file(best) != source["best_sha256"]:
             raise JobFailed(f"{best} changed while it was tested")
-        effective = report["effective"]
-        used = {"split": report["split"], "images": report["images"], "max_det": effective["max_det"], "conf": round(effective["conf"], 6), "missing images": report["coco"]["missing_images"]}
-        want = {"split": "test", "images": self.dataset.images[2], "max_det": self.variant.max_det, "conf": CONF, "missing images": 0}
-        if used != want:
-            raise JobFailed(f"folo val used {used}, not {want}")
+        effective, settings = report["effective"], self.test_settings()
+        used = {**effective, "conf": round(effective["conf"], 6), "split": report["split"], "images": report["images"], "missing images": report["coco"]["missing_images"]}
+        want = {**settings, "split": "test", "images": self.dataset.images[2], "missing images": 0}
+        if wrong := [k for k in want if used.get(k) != want[k]]:
+            why = f"folo val reports {'; '.join(f'{k} {used.get(k)}, not {want[k]}' for k in wrong)}. "
+            if settings.keys() & wrong:
+                why += "This build may have other defaults: use another one with --folo, or set the option in the variant's `val` list. The checkpoint is kept. "
+            raise JobFailed(f"{why}The report is in {work / 'val.jsonl'}")
         epochs = {r["epoch"]: r.get("duration_s", 0.0) for r in json_lines(self.source.home / "train.jsonl") if r.get("event") == "epoch"}
         with predictions.open("rb") as src, gzip.GzipFile(packed, "wb", 6, mtime=0) as dst:
             shutil.copyfileobj(src, dst, 1 << 20)

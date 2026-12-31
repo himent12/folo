@@ -68,6 +68,10 @@ whether a copy from elsewhere has the same test labels and the same number of im
 - 100 epochs at 640 px, batch 16 (8 for `l`), seed 0. A variant changes only what `variants.json` says.
 - Test with confidence 0.001 and at most 500 boxes per image. AP is pycocotools' mean over IoU 0.50 to 0.95. The final
   number is the plain mean over datasets.
+- `folo val` reports the settings it used. The runner compares image size, preset, `rect`, `multi_label`, box limit and
+  confidence with what the variant asks for, and fails the job if one differs, so another build's defaults cannot slip in.
+  Without options of its own, a variant is tested with the `balanced` preset on a square canvas, and an anchor can give
+  boxes of several classes. Results that are already finished are not checked again.
 - COCO's own limit is 100 boxes per class and image. The runner also computes that AP and stops if `folo val --coco`
   reports a different one.
 
