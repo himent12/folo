@@ -210,7 +210,8 @@ pub(super) fn filter_weights_snapshot_tensors(
 
 pub(crate) const DOWNLOAD_CHUNK: u64 = 128 << 20;
 
-/// Replace device tensors by host copies in batched chunks of at most [`DOWNLOAD_CHUNK`] bytes per dtype.
+/// Replace device tensors by host copies in batched chunks of at most [`DOWNLOAD_CHUNK`] bytes per dtype. A larger
+/// tensor is a chunk of its own.
 pub(crate) fn download_all(tensors: &mut [(String, folo_core::Tensor)]) -> folo_core::Result<()> {
     download_all_chunked(tensors, DOWNLOAD_CHUNK)
 }

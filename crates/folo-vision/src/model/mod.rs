@@ -393,8 +393,8 @@ impl FoloModel {
         }
         let (dev, dtype) = (self.device(), self.dtype());
         if self.fused || dev.is_cpu() {
-            clone.to_device(dev)?;
             clone.to_dtype(dtype)?;
+            clone.to_device(dev)?;
             copy_named_tensors(self, &clone, "fused_eval_clone", false)?;
             clone.fuse()?;
         } else {

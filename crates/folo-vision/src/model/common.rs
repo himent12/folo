@@ -31,7 +31,8 @@ fn tensor_pairs(src: &dyn Module, dst: &dyn Module, ctx: &str) -> Result<Vec<(Na
     Ok(src.into_iter().zip(dst).collect())
 }
 
-/// Copy tensors into `F32` tensors on the CPU, with one readback per dtype for every `chunk` bytes.
+/// Copy tensors into `F32` tensors on the CPU, with one readback per dtype for every `chunk` bytes. A larger tensor is
+/// read back on its own, in one piece.
 fn copy_to_cpu_f32(mut pairs: &[(NamedTensor, NamedTensor)], chunk: u64) -> Result<()> {
     while !pairs.is_empty() {
         let mut bytes = 0;
@@ -68,31 +69,38 @@ pub(crate) fn copy_named_tensors(
     Ok(())
 }
 
+fn parent(name: &str) -> &str {
+    name.rsplit_once('.').map_or("", |(p, _)| p)
+}
+
+/// Tells by name which tensors of `m` fusing rewrites: those of every layer with a BatchNorm, and the LayerScale
+/// `gamma` next to such a layer. Other parameters there, such as position embeddings, stay as they are.
+fn rewritten_by_fusing(m: &dyn Module) -> impl Fn(&str) -> bool + use<> {
+    let (mut layers, mut gammas) = (HashSet::new(), HashSet::new());
+    m.for_each_module(&mut |name, m| {
+        if (m as &dyn std::any::Any).is::<BatchNorm2d>() {
+            let layer = parent(name);
+            layers.insert(layer.to_string());
+            gammas.insert(format!("{}.gamma", parent(layer)));
+        }
+    });
+    move |name| {
+        gammas.contains(name)
+            || std::iter::successors(Some(parent(name)), |p| (!p.is_empty()).then(|| parent(p)))
+                .any(|p| layers.contains(p))
+    }
+}
+
 /// Copy `src`, an unfused model on a GPU, to `dst`, an unfused `F32` model on the CPU that is fused next.
 ///
 /// Fusing is computed on the CPU (docs/MODEL.md §9.1). The tensors it rewrites are read back together and stay there
 /// until the caller moves `dst`: read one by one, they cost five waits for the GPU per layer. All others move to the
 /// device of `src` and are copied on it. In a ViT or ConvNeXt backbone these are nearly all weights.
 pub(crate) fn copy_for_fusing(src: &dyn Module, dst: &dyn Module, ctx: &str) -> Result<()> {
-    fn parent(name: &str) -> &str {
-        name.rsplit_once('.').map_or("", |(p, _)| p)
-    }
     let _g = folo_core::no_grad();
-    // Layers with a BatchNorm, and the modules around them: a LayerScale there can be folded in too (`gamma`).
-    let (mut layers, mut around) = (HashSet::new(), HashSet::new());
-    src.for_each_module(&mut |name, m| {
-        if (m as &dyn std::any::Any).is::<BatchNorm2d>() {
-            layers.insert(parent(name).to_string());
-            around.insert(parent(parent(name)).to_string());
-        }
-    });
-    let folded = |name: &str| {
-        around.contains(parent(name))
-            || std::iter::successors(Some(parent(name)), |p| Some(parent(p)).filter(|p| !p.is_empty()))
-                .any(|p| layers.contains(p))
-    };
+    let rewritten = rewritten_by_fusing(src);
     let (host, kept): (Vec<_>, Vec<_>) =
-        tensor_pairs(src, dst, ctx)?.into_iter().partition(|(s, _)| folded(&s.name));
+        tensor_pairs(src, dst, ctx)?.into_iter().partition(|(s, _)| rewritten(&s.name));
     for (s, d) in &kept {
         d.tensor.to_dtype_(s.tensor.dtype())?;
         d.tensor.to_device_(s.tensor.device())?;
@@ -491,6 +499,12 @@ mod tests {
     use folo_nn::{Conv2d, Conv2dConfig, ModuleList};
 
     use super::*;
+    use crate::model::v2::{FoloV2Config, FoloV2Model};
+
+    fn bits(m: &dyn Module) -> Vec<(String, Vec<u8>)> {
+        let host = |t: &NamedTensor| t.tensor.to_cpu_storage().unwrap().as_bytes().to_vec();
+        m.named_tensors().iter().map(|t| (t.name.clone(), host(t))).collect()
+    }
 
     fn layers(channels: &[usize], seed: u64) -> ModuleList<Conv2d> {
         let mut rng = Rng::seed(seed);
@@ -499,9 +513,6 @@ mod tests {
 
     #[test]
     fn tensors_reach_the_cpu_in_chunks_and_must_line_up() {
-        let bits = |m: &dyn Module| -> Vec<Vec<u8>> {
-            m.named_tensors().iter().map(|t| t.tensor.to_cpu_storage().unwrap().as_bytes().to_vec()).collect()
-        };
         let _g = folo_core::no_grad();
         let mut src = layers(&[3, 5, 2], 1);
         let want = bits(&src);
@@ -523,6 +534,31 @@ mod tests {
                 let e = copy_named_tensors(&src, &other, "test", to_cpu_f32).unwrap_err();
                 assert_eq!(e.to_string(), message);
                 assert_eq!(bits(&other), before, "a mismatch copies nothing");
+            }
+        }
+    }
+
+    #[test]
+    fn exactly_the_tensors_that_fusing_rewrites_are_read_back() {
+        let _g = folo_core::no_grad();
+        let cfg = || FoloV2Config::new("n", 2).unwrap();
+        for (cfg, read, kept) in [
+            (cfg().with_area_attn(true), "backbone.area_attn.qkv.bn.weight", "backbone.area_attn.gamma1"),
+            (
+                cfg().with_vit_backbone(Some("vit_t".into())).with_sta_rich(true),
+                "backbone.sta_stem.bn.weight",
+                "backbone.pos_embed",
+            ),
+        ] {
+            let mut m = FoloV2Model::with_rng(cfg, &mut Rng::seed(1)).unwrap();
+            let rewritten = rewritten_by_fusing(&m);
+            assert!(rewritten(read) && !rewritten(kept));
+            let before = bits(&m);
+            assert!([read, kept].iter().all(|n| before.iter().any(|(name, _)| name == n)));
+            m.fuse().unwrap();
+            let after: std::collections::HashMap<_, _> = bits(&m).into_iter().collect();
+            for (name, was) in &before {
+                assert_eq!(rewritten(name), after.get(name) != Some(was), "{name}");
             }
         }
     }
