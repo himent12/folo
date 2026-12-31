@@ -242,7 +242,7 @@ class _Logger(TrainCallback):
 
     def on_train_start(self, run: TrainRun) -> None:
         """Opens the log. An exception stops the run."""
-        self._waiting: List[TrainEpoch] = []
+        self._logged = 0  # How many epochs of `run.history` are done.
         self._failures = 0
         self._own = False
         try:
@@ -255,22 +255,20 @@ class _Logger(TrainCallback):
 
     def on_epoch_end(self, run: TrainRun, epoch: TrainEpoch) -> None:
         """Logs the losses, the accuracy and the learning rate."""
-        self._waiting.append(epoch)
-        self._try(self._catch_up)
+        self._try(lambda: self._catch_up(run))
 
     def on_train_end(self, run: TrainRun) -> None:
-        """Logs what is still missing, and closes the log."""
+        """Logs what is still missing, also an epoch at which a callback before this one stopped the run, and closes the log."""
         self._failures = 0  # The last report counts, however many there were.
         try:
-            if self._waiting:
-                self._try(self._catch_up)
+            self._try(lambda: self._catch_up(run))
         finally:  # Also after Ctrl+C.
             self._try(lambda: self._close(run))
 
-    def _catch_up(self) -> None:
-        while self._waiting:
-            self._log(self._waiting[0])
-            del self._waiting[0]
+    def _catch_up(self, run: TrainRun) -> None:
+        while self._logged < len(run.history):
+            self._log(run.history[self._logged])
+            self._logged += 1
 
     def _try(self, action: Callable[[], None]) -> None:
         try:
@@ -371,16 +369,17 @@ class MlflowCallback(_Logger):
     An MLflow run that is active already is used and stays open. Otherwise the callback starts one, and ends it with the training.
 
     It sends the settings, losses and accuracy, but no path, dataset name or error message. The weights are only sent with
-    ``upload_weights=True``.
+    ``upload_weights=True``. MLflow itself also records the path of the program, its git repository and commit, and your
+    login name, unless ``tags`` has other values: ``MlflowCallback(tags={"mlflow.source.name": "train", "mlflow.user": "me"})``.
     """
 
     def __init__(
         self, experiment: Optional[str] = None, *, name: Optional[str] = None, tracking_uri: Optional[str] = None,
-        params: Optional[Mapping[str, Any]] = None, upload_weights: bool = False,
+        params: Optional[Mapping[str, Any]] = None, upload_weights: bool = False, **start: Any,
     ) -> None:
-        """``name`` is by default that of the training run. ``params`` adds to the settings."""
+        """``name`` is by default that of the training run. ``params`` adds to the settings. ``start`` goes to ``mlflow.start_run``."""
         self._mlflow = _package("mlflow", "start_run", self)
-        self._experiment, self._name, self._uri = experiment, name, tracking_uri
+        self._experiment, self._name, self._uri, self._start = experiment, name, tracking_uri, start
         self._params, self._upload = dict(params or {}), upload_weights
 
     def _open(self, run: TrainRun) -> None:
@@ -390,7 +389,7 @@ class MlflowCallback(_Logger):
                 self._mlflow.set_tracking_uri(self._uri)
             if self._experiment is not None:
                 self._mlflow.set_experiment(self._experiment)
-            self._mlflow.start_run(run_name=self._name or run.name)
+            self._mlflow.start_run(**{**self._start, "run_name": self._name or run.name})
             self._own = True
             self._mlflow.log_params(params)
         else:  # It may have a parameter of the same name, which MLflow does not change.

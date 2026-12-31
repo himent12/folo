@@ -273,8 +273,8 @@ class TestLoggers(unittest.TestCase):
         for status, want in (("completed", "FINISHED"), ("stopped", "KILLED")):
             feed([MlflowCallback("shapes", tracking_uri="file:x")], started(), step(1, epoch=4), epoch(4)).finish(outcome(status, Path("best.folo")))
             self.assertEqual(mlflow.end_run.call_args, mock.call(want))
-        feed([MlflowCallback(name="mine", upload_weights=True)], started()).fail(OSError())
-        self.assertEqual((mlflow.end_run.call_args, mlflow.start_run.call_args), (mock.call("FAILED"), mock.call(run_name="mine")))
+        feed([MlflowCallback(name="mine", upload_weights=True, tags={"mlflow.user": "me"})], started()).fail(OSError())
+        self.assertEqual((mlflow.end_run.call_args, mlflow.start_run.call_args), (mock.call("FAILED"), mock.call(run_name="mine", tags={"mlflow.user": "me"})))
         self.assertEqual((mlflow.set_experiment.call_args, mlflow.set_tracking_uri.call_args), (mock.call("shapes"), mock.call("file:x")))
         self.assertEqual(mlflow.log_params.call_args, mock.call({"model": "folo-n", "epochs": 3, "lr0": 0.01}))
         self.assertEqual(mlflow.log_metrics.call_args, mock.call({**SCALARS, "lr": 0.01}, step=4))
@@ -386,6 +386,13 @@ class TestCsv(unittest.TestCase):
         followers.finish(outcome())
         self.assertEqual((self.rows()[2][:3], len(self.rows())), (["2", "5.0", "nan"], 3))
         self.assertEqual([p.name for p in self.path.parent.iterdir()], ["run.csv"])
+
+    def test_the_epoch_that_another_callback_stops_at_is_not_missing(self) -> None:
+        stop, logger = Diary(fails="epoch"), CsvCallback(self.path)
+        followers = feed([stop, logger], started())
+        with self.assertRaises(KeyError) as caught: followers.handle(epoch(1))
+        followers.fail(caught.exception)
+        self.assertEqual([row[0] for row in self.rows()], ["epoch", "1"])
 
     def test_a_new_run_starts_over_and_a_resumed_one_goes_on(self) -> None:
         feed([CsvCallback(self.path)], started(), *(epoch(n) for n in (1, 2, 3)))
