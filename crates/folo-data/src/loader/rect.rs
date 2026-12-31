@@ -32,6 +32,14 @@ fn wide_first(a: [u32; 2], b: [u32; 2]) -> std::cmp::Ordering {
     (b[0] * a[1]).cmp(&(a[0] * b[1]))
 }
 
+/// Which of `len` partners of image `index` stands for image `drawn` of `n`.
+fn place(drawn: u32, index: u32, len: u32, n: u32) -> u32 {
+    // `u64`: the product is larger than a 32-bit `usize` for large datasets. Without `index`, some partners would stand
+    // for more images than others in every batch.
+    let at = u64::from(drawn) * u64::from(len) / u64::from(n) + u64::from(index);
+    (at % u64::from(len)) as u32
+}
+
 /// The smallest `[width, height]` in multiples of 32, at least 64, that holds an image of `[w, h]` pixels resized to a
 /// long side of `long`. An image of unknown size gets the square.
 ///
@@ -76,9 +84,8 @@ impl Rect {
         let shape = canvas(self.sizes[index], self.long);
         match self.partners.iter().find(|(s, _)| *s == shape) {
             Some((_, part)) if drawn != index => {
-                // Without `index`, some images would get more of the values of `drawn` than others in every batch.
-                let at = drawn * part.len() / self.sizes.len() + index;
-                self.by_shape[part.start + at % part.len()] as usize
+                let [drawn, index, len, n] = [drawn, index, part.len(), self.sizes.len()].map(|v| v as u32);
+                self.by_shape[part.start + place(drawn, index, len, n) as usize] as usize
             }
             _ => index,
         }
@@ -262,6 +269,16 @@ mod tests {
             assert!((MIN_PARTNERS - 1..=MIN_PARTNERS + 1).contains(&mixed.len()), "{mixed:?}");
             assert!((0..35).filter(|&i| canvas_of(i) == canvas_of(index)).all(|i| mixed.contains(&i)));
         }
+    }
+
+    #[test]
+    fn partners_of_large_datasets_do_not_overflow() {
+        assert_eq!(place(90_000, 0, 100_000, 100_000), 90_000);
+        assert_eq!(place(90_000, 20_000, 100_000, 100_000), 10_000);
+        let most = u32::MAX;
+        assert_eq!(place(most - 1, 0, most, most), most - 1);
+        assert_eq!(place(most - 1, most - 1, most, most), most - 2);
+        assert_eq!(place(most - 1, most - 1, 16, most), (15 + (most - 1) % 16) % 16);
     }
 
     #[test]
