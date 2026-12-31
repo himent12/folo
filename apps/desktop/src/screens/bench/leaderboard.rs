@@ -10,7 +10,7 @@ use super::format::{
 };
 use super::{axis_val, cmp_opt_f32, col, id_div};
 use crate::api::{Bench, BenchAxis, BenchEntry, BenchEntryStatus, Label};
-use crate::bench::{BenchForm, Contender, model_fits};
+use crate::bench::{BenchForm, Contender};
 use crate::screens::{loading_rows, th};
 use crate::theme::{Theme, radius, size as tsize, ty};
 
@@ -191,15 +191,7 @@ impl FoloApp {
             .as_ref()
             .and_then(|p| contenders.iter().position(|c| c == p))
             .unwrap_or(0);
-        let unfit: Vec<Contender> = self
-            .store
-            .models
-            .ready()
-            .into_iter()
-            .flatten()
-            .filter(|m| !model_fits(&m.classes, &b.classes))
-            .map(|m| Contender::Model(m.id.clone()))
-            .collect();
+        let unfit = self.bench_unfit(b);
         let finished_count =
             entries.ready().map_or(0, |l| l.iter().filter(|e| crate::bench::is_comparable(e)).count());
         let ext_open = self.bench.external.as_ref().is_some_and(|f| f.bench == b.id);

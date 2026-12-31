@@ -600,22 +600,20 @@ mod tests {
         assert!(cloud.connections().unwrap().is_empty());
     }
 
-    /// A thread that ends as soon as it is asked to must not be waited for in steps: this took 20 ms and more.
+    /// A thread that ends as soon as it is asked to must not be waited for in steps. Steps of 20 ms cannot be faster
+    /// than that, so one fast try is enough, however busy the machine is during the others.
     #[test]
     fn shutdown_returns_as_soon_as_the_threads_have_ended() {
-        let mut took: Vec<Duration> = (0..9)
-            .map(|_| {
-                let dir = folo_test_support::TestDir::new("cloud-shutdown");
-                let cloud = Cloud::with(&dir, vec![Arc::new(StubProvider)], Tuning::default());
-                cloud.track_thread(reaper::spawn(cloud.core.clone()).unwrap());
-                let t0 = Instant::now();
-                cloud.shutdown();
-                assert!(cloud.threads.lock().unwrap().is_empty() && Arc::strong_count(&cloud.core) == 1);
-                t0.elapsed()
-            })
-            .collect();
-        // The median, because one try can meet a busy machine. It is about 0.1 ms on an idle one.
-        took.sort();
-        assert!(took[4] < Duration::from_millis(15), "{took:?}");
+        let mut took = Vec::new();
+        while took.iter().all(|t| *t >= Duration::from_millis(15)) {
+            assert!(took.len() < 20, "{took:?}");
+            let dir = folo_test_support::TestDir::new("cloud-shutdown");
+            let cloud = Cloud::with(&dir, vec![Arc::new(StubProvider)], Tuning::default());
+            cloud.track_thread(reaper::spawn(cloud.core.clone()).unwrap());
+            let t0 = Instant::now();
+            cloud.shutdown();
+            took.push(t0.elapsed());
+            assert!(cloud.threads.lock().unwrap().is_empty() && Arc::strong_count(&cloud.core) == 1);
+        }
     }
 }

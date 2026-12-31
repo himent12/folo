@@ -67,6 +67,12 @@ fn models_of_other_tasks_are_listed_but_not_picked() {
         assert!(!teachers.is_empty() && teachers.iter().all(|m| m.task.is_none()));
         let models = entries.iter().filter(|c| matches!(c, Contender::Model(_))).count();
         assert!(models > 0 && !entries.contains(&Contender::Model(seg.id.clone())));
+        // Nor as an option that is off, whose reason would name its classes: they fit here, and do not below.
+        assert!(t.bench_non_teachers(&bench).iter().all(|m| m.task.is_none()));
+        bench.classes = vec!["no model knows this".into()];
+        let (others, unfit) = (t.bench_non_teachers(&bench), t.bench_unfit(&bench));
+        assert!(!others.is_empty() && others.iter().all(|m| m.task.is_none()));
+        assert!(!unfit.is_empty() && !unfit.contains(&Contender::Model(seg.id.clone())));
     });
 }
 
