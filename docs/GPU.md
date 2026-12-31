@@ -1160,7 +1160,7 @@ decide which tile wins:
   once there are enough groups. More threads per group do not help beyond that: `MEDIUM` beats 128×128 tiles with
   the same 8×8 outputs on nearly every shape.
 
-Which rule applies depends on the product. They are the same for F32 and F16:
+Which rule applies depends on the product. The rules are the same for F32 and F16:
 
 - **Plain GEMMs** (`pick_config`): the `COMPACT_16X32` tiles or `ROWS16` for `M ≤ 16`. Above that, `MEDIUM` from 64
   groups if it pads neither side by more than 25%, `SMALL_8X8` where 128 columns would, and `DEEP` where 64 would too.
@@ -1198,8 +1198,8 @@ rules. The builds alternated; each number is the lowest GPU time of 2 or 3 round
 | DiT-M world model inference, B=1 | 3.14 | **2.67** | 1.18× |
 
 The weight-gradient GEMMs of a training step gained most (1.18× in folo-n, 1.22× in folo-s), the input gradients 1.11×
-and the forward convolutions 1.08–1.09×. Smaller tiles also give more workgroups, so half as many layers need their `K` split
-and summed in a second pass. In F16 without tensor cores the detectors' inference is 1.04–1.11× faster, but a few single
+and the forward convolutions 1.08–1.09×. Smaller tiles also give more workgroups, so half as many layers need their `K`
+split and summed in a second pass. In F16 without tensor cores the detectors' inference is 1.04–1.11× faster, but a few single
 shapes got slower: the 1×1 input gradient of 64 → 64 channels at 80×80 (303 → 337 µs at batch 16) and the 3 → 32 stem's
 weight gradient (421 → 478 µs). Tensor cores have their own generator, whose shaders did not change.
 
@@ -1215,9 +1215,9 @@ tiles cover it with 28 workgroups of 128 threads, 32×32 tiles with
 once. Each thread still accumulates 4×4 outputs in increasing channel
 order. Loading 32 channels instead of 16 per tile halves the number of
 barriers for these projections. The selector conservatively requires
-16,896 bytes of workgroup storage. It budgets one extra column on both
-tiles. The generated pointwise shader pads only the first tile, so its two
-buffers use `2 × 32 × (33 + 32) × 4 = 16,640` bytes in total.
+18,432 bytes of workgroup storage. It budgets one extra `vec4` per row of
+both tiles. The generated pointwise shader pads only the first tile, so its
+two buffers use `2 × 32 × (36 + 32) × 4 = 17,408` bytes in total.
 Smaller tiles can load the same values more often. The [NVIDIA matrix multiplication guide](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html)
 discusses the balance between reuse and parallelism.
 
@@ -1241,11 +1241,11 @@ This narrower tile takes priority for a single image on NVIDIA Vulkan
 with gradients disabled, a row bias, and 128–400 sites divisible by
 four. Both channel counts must be multiples of 32, with 64–512 inputs
 and 64–256 outputs. The depth of 32 needs a workgroup storage budget of
-12,800 bytes. Within those guards, identity projections always select
+14,336 bytes. Within those guards, identity projections always select
 32×16×32; SiLU projections select 32×16×32 only when `K < 128`
 (measured against 64×64×16) or when `N % 32 == 16` (where 32×32×32 leaves
 a half-empty column tile, such as 12×20 = 240 and 20×20 = 400). Other
-`K ≥ 128` SiLU shapes keep 32×32×32 when its 16,896-byte budget fits,
+`K ≥ 128` SiLU shapes keep 32×32×32 when its 18,432-byte budget fits,
 avoiding extra weight reloads when no 32-column half-tile is eliminated.
 
 Run `FOLO_BENCH_P5=1 FOLO_GPU_PROFILE=1 cargo bench --profile fast -p folo-gpu --bench pointwise`
