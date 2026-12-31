@@ -113,20 +113,21 @@ fn masks_are_those_of_native_prediction() {
 fn a_coarser_mask_has_the_classes_at_the_centres_of_its_cells() {
     let model = semsegmenter(semseg_v1(), BackendChoice::Cpu);
     let picture = Picture::new(288, 144);
-    let full = predict(&picture, &model, r#"{"maskSize":288}"#);
-    assert_eq!(size(&full.mask), [288, 144]);
-    assert_eq!(full.mask, predict(&picture, &model, "{}").mask);
-    let coarse = predict(&picture, &model, r#"{"maskSize":96}"#);
-    assert_eq!(size(&coarse.mask), [96, 48]);
-    assert_eq!((coarse.image.width, coarse.image.height), (288, 144));
-    let centres = (0..48).flat_map(|y| (0..96).map(move |x| (3 * x + 1, 3 * y + 1)));
-    let centres = centres.map(|(x, y)| full.mask.get(x, y)).collect();
-    // A pixel on the border of two classes can fall to either.
-    assert!(difference(&coarse.mask, &ClassMask::from_raw(96, 48, centres).unwrap()) < 1e-3);
-    assert_summary(&coarse, "coarse");
-    for class in &full.classes {
-        let same = coarse.classes.iter().find(|c| c.class == class.class).map_or(0.0, |c| c.fraction);
-        assert!((same - class.fraction).abs() < 0.01, "{class:?}: {same}");
+    assert_eq!(predict(&picture, &model, r#"{"maskSize":288}"#).mask, predict(&picture, &model, "{}").mask);
+    for rect in [true, false] {
+        let run = |size: u32| predict(&picture, &model, &format!(r#"{{"rect":{rect},"maskSize":{size}}}"#));
+        let (full, coarse) = (run(288), run(96));
+        assert_eq!([size(&full.mask), size(&coarse.mask)], [[288, 144], [96, 48]]);
+        assert_eq!((coarse.image.width, coarse.image.height), (288, 144));
+        let centres = (0..48).flat_map(|y| (0..96).map(move |x| (3 * x + 1, 3 * y + 1)));
+        let centres = centres.map(|(x, y)| full.mask.get(x, y)).collect();
+        // A pixel on the border of two classes can fall to either.
+        assert!(difference(&coarse.mask, &ClassMask::from_raw(96, 48, centres).unwrap()) < 1e-3);
+        assert_summary(&coarse, "coarse");
+        for class in &full.classes {
+            let same = coarse.classes.iter().find(|c| c.class == class.class).map_or(0.0, |c| c.fraction);
+            assert!((same - class.fraction).abs() < 0.01, "{class:?}: {same}");
+        }
     }
 
     let strip = Picture::new(2100, 4);

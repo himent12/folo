@@ -9,8 +9,8 @@ use serde::de::DeserializeOwned;
 use wasm_bindgen::prelude::*;
 
 use super::{
-    byte_view, copy_detached_safe_bytes, extract_rgba_source, js_err, object_dim, parse_options, to_js,
-    zeroed,
+    byte_view, checked_rgba_len, copy_detached_safe_bytes, extract_rgba_source, js_err, object_dim,
+    parse_options, to_js, zeroed,
 };
 use crate::runtime::{PooledBytes, RgbaPool};
 
@@ -99,6 +99,8 @@ pub(crate) fn class_mask_of(mask: &JsValue, op: &str) -> Result<ClassMask, JsVal
     if u64::from(w) * u64::from(h) != len as u64 {
         return Err(js_err(len_err(len)));
     }
+    // Before copying a mask whose picture could not exist.
+    checked_rgba_len(w, h, op).map_err(|_| js_err(format!("{op}: mask is too large ({w}x{h})")))?;
     let data = copy_detached_safe_bytes(&data, len, op, zeroed, || len_err(0), len_err)?;
     ClassMask::from_raw(w as usize, h as usize, data).map_err(js_err)
 }

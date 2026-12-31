@@ -4,6 +4,7 @@ use folo_vision::semseg::ClassMask;
 use serde::Deserialize;
 
 use crate::detector::{ClassRef, resolve_classes};
+use crate::runtime::with_len;
 
 /// Default of [`PaintOptions::opacity`].
 const OPACITY: f32 = 0.5;
@@ -61,8 +62,7 @@ impl PaintOptions {
         let (colors, opacity) = self.resolve(names)?;
         let alpha = (opacity * 255.0).round() as u8;
         let table = colors.map(|c| c.map_or([0; 4], |[r, g, b]| [r, g, b, alpha]));
-        let len = mask.data().len().checked_mul(4).ok_or("the mask is too large")?;
-        let mut out = vec![0; len];
+        let mut out = rgba_of(mask.data().len())?;
         for (pixel, &class) in out.as_chunks_mut().0.iter_mut().zip(mask.data()) {
             *pixel = table[usize::from(class)];
         }
@@ -85,10 +85,13 @@ impl PaintOptions {
         let share = (opacity * 256.0).round() as u16;
         let table = colors
             .map(|c| c.map_or((256, [128; 3]), |rgb| (256 - share, rgb.map(|v| u16::from(v) * share + 128))));
-        let columns = nearest_cells(width, mask.width());
-        let rows = nearest_cells(rgba.len() / (4 * width), mask.height());
-        for (pixels, y) in rgba.chunks_exact_mut(4 * width).zip(rows) {
-            let classes = &mask.data()[y * mask.width()..][..mask.width()];
+        let mut columns = Vec::new();
+        columns.try_reserve_exact(width).map_err(|_| format!("cannot allocate {width} columns"))?;
+        columns.extend((0..width).map(|x| nearest_cell(x, width, mask.width())));
+        let height = rgba.len() / (4 * width);
+        for (y, pixels) in rgba.chunks_exact_mut(4 * width).enumerate() {
+            let row = nearest_cell(y, height, mask.height());
+            let classes = &mask.data()[row * mask.width()..][..mask.width()];
             for (pixel, &x) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
                 let (keep, add) = table[usize::from(classes[x])];
                 for (v, add) in pixel.iter_mut().zip(add) {
@@ -100,10 +103,16 @@ impl PaintOptions {
     }
 }
 
-/// The cell, of `cells` along an axis, that the centre of each of `pixels` lies in.
-fn nearest_cells(pixels: usize, cells: usize) -> Vec<usize> {
-    let cell = |i: usize| ((2 * i as u64 + 1) * cells as u64 / (2 * pixels as u64)) as usize;
-    (0..pixels).map(cell).collect()
+/// Transparent RGBA pixels. Too many are an `Err`, not a trap: a mask that fits into the 4 GiB of wasm32 can have a
+/// picture that does not.
+fn rgba_of(pixels: usize) -> Result<Vec<u8>, String> {
+    let len = pixels.checked_mul(4).ok_or_else(|| format!("cannot allocate {pixels} RGBA pixels"))?;
+    with_len(Vec::new(), len)
+}
+
+/// The cell, of `cells` along an axis, that the centre of pixel `i` of `pixels` lies in.
+fn nearest_cell(i: usize, pixels: usize, cells: usize) -> usize {
+    ((2 * i as u64 + 1) * cells as u64 / (2 * pixels as u64)) as usize
 }
 
 /// The default colour of a class. Those of the 256 classes that a mask can hold all differ.
@@ -191,11 +200,21 @@ mod tests {
 
     #[test]
     fn a_pixel_takes_the_cell_at_its_centre() {
-        assert_eq!(nearest_cells(6, 3), [0, 0, 1, 1, 2, 2]);
-        assert_eq!(nearest_cells(5, 2), [0, 0, 1, 1, 1]);
-        assert_eq!(nearest_cells(2, 6), [1, 4]);
-        assert_eq!(nearest_cells(1, 1), [0]);
+        let cells = |pixels, cells| (0..pixels).map(|i| nearest_cell(i, pixels, cells)).collect::<Vec<_>>();
+        assert_eq!(cells(6, 3), [0, 0, 1, 1, 2, 2]);
+        assert_eq!(cells(5, 2), [0, 0, 1, 1, 1]);
+        assert_eq!(cells(2, 6), [1, 4]);
+        assert_eq!(cells(1, 1), [0]);
         // Beyond 32 bits, which `usize` has on wasm.
-        assert_eq!(nearest_cells(100_000, 90_000).last(), Some(&89_999));
+        assert_eq!(nearest_cell(99_999, 100_000, 90_000), 89_999);
+    }
+
+    #[test]
+    fn a_picture_that_cannot_exist_is_an_error() {
+        assert_eq!(rgba_of(2), Ok(vec![0; 8]));
+        // One byte over the limit of an allocation, like the 32768 x 16384 pixels of a 512 MiB mask on wasm32.
+        let pixels = isize::MAX as usize / 4 + 1;
+        assert_eq!(rgba_of(pixels), Err(format!("cannot allocate {} bytes", pixels * 4)));
+        assert_eq!(rgba_of(usize::MAX), Err(format!("cannot allocate {} RGBA pixels", usize::MAX)));
     }
 }
