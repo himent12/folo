@@ -96,6 +96,8 @@ pub(super) fn train<T: HeadTask>(args: &TrainArgs, out: Out) -> Result<(), CliEr
     init_device(&args.device);
     let device = resolve_device(&args.device).map_err(eng)?;
     can_place(device).map_err(eng)?;
+    let weights = start.path().map(json::path);
+    let from_scratch = weights.is_none();
     let (mut model, mut log) = start.build(&args.model, &data, cfg.seed)?;
     model.to_device(device).map_err(|e| eng(e.into()))?;
 
@@ -104,7 +106,7 @@ pub(super) fn train<T: HeadTask>(args: &TrainArgs, out: Out) -> Result<(), CliEr
     train["loss"] = serde_json::to_value(&loss).expect("the settings serialize");
     let config = json!({
         "task": T::NAME, "arch": arch, "dataset": absolute(data_arg), "classes": data.classes,
-        "weights": start.path().map(json::path), "device": device.to_string(), "patience": args.patience,
+        "weights": weights, "device": device.to_string(), "patience": args.patience,
         "train": train,
     });
     log.push((
@@ -127,8 +129,7 @@ pub(super) fn train<T: HeadTask>(args: &TrainArgs, out: Out) -> Result<(), CliEr
         let message = "the dataset has no validation images; validating on the training split";
         log.push((LogLevel::Warn, message.into()));
     }
-    let short =
-        short_run_warnings(&cfg, args.patience, data.train.len(), start.path().is_none()).map_err(eng)?;
+    let short = short_run_warnings(&cfg, args.patience, data.train.len(), from_scratch).map_err(eng)?;
     log.extend(short.into_iter().map(|w| (LogLevel::Warn, w)));
     let name =
         format!("{}-{}", dataset_name(Path::new(data_arg)), arch.strip_prefix("folo-").unwrap_or(&arch));
@@ -299,16 +300,17 @@ impl<T: HeadTask> Start<T> {
         }
     }
 
-    /// The model for the classes and labels of `data`, on the CPU, with all weights of the file that fit.
+    /// The model for the classes and labels of `data`, on the CPU, with all weights of the file that fit. Takes `self`,
+    /// so that a source model does not stay in memory while the new one trains.
     fn build(
-        &self,
+        self,
         arch: &str,
         data: &LoadedTask<Label<T>>,
         seed: u64,
     ) -> Result<(T::Model, LogLines), CliError> {
         let eng = |e: folo_vision::Error| engine_error("train", e);
         let nn = |e: folo_nn::Error| eng(e.into());
-        let base = match self {
+        let base = match &self {
             Start::Scratch => scratch_config(arch).map_err(eng)?,
             Start::Detector(_, file) => file.metadata().config.clone(),
             Start::Task(_, source) => source.detector().metadata().map_err(nn)?.config,
@@ -318,12 +320,12 @@ impl<T: HeadTask> Start<T> {
         let rng = &mut Rng::seed(seed);
         let mut detector = Detector::from_model_config(&config, rng).map_err(nn)?;
         detector.set_classes(data.classes.clone()).map_err(nn)?;
-        let source = match self {
+        let source = match &self {
             Start::Task(_, source) => Some(&**source),
             _ => None,
         };
         let model = |detector, rng: &mut Rng| T::attach(detector, &data.layout, source, rng).map_err(eng);
-        let (model, loaded, total) = match self {
+        let (model, loaded, total) = match &self {
             Start::Scratch => return Ok((model(detector, rng)?, Vec::new())),
             Start::Detector(_, file) => {
                 let loaded = detector.transfer_from(file).map_err(nn)?.loaded.len();

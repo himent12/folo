@@ -314,6 +314,13 @@ fn flags_and_files_that_do_not_fit_are_refused() {
     // Boxes are no outlines, and polygons are no keypoints.
     t.err(1, "invalid_dataset", &format!("train --task pose --data @data {TINY}"));
     assert!(!t.join("runs").exists(), "a refused run leaves no folder");
+    // As for a detector, a run that fails before its first checkpoint removes its folder, after its records said why.
+    let (code, lines, _) = t.run(&train("--epochs 1 --imgsz 64 --set loss.detect.cls_gain=3e38"));
+    assert_eq!((code, vs(&lines.last().unwrap()["error"]["code"])), (1, "training_failed"));
+    let end = events_of(&lines, "status").pop().unwrap();
+    assert_match(end, json!({ "status": "failed", "error_code": "training_failed" }));
+    assert_eq!(std::fs::read_dir(t.join("runs")).unwrap().count(), 0);
+    std::fs::remove_dir(t.join("runs")).unwrap();
 
     let val = "val --model @segment.folo --data @data --split train";
     for flags in ["--tta-hflip", "--coco", "--conf 0.1", "--precision int8"] {
