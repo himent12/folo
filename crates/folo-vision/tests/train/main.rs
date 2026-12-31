@@ -9,6 +9,7 @@ mod distill;
 mod distill_weights;
 mod epoch_snapshots;
 mod harden;
+mod lora;
 mod normuon_frontier;
 mod rfs;
 mod soft_weights;

@@ -6,6 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use folo_api::{LogLevel, LogLine, RunEvent, RunStatus, StatusEvent};
 use serde_json::Value;
 
+use super::trackers::TrackerSet;
+
 /// Receives the trainer's events (steps rate-limited by `step_interval`).
 pub type EventSink = Box<dyn FnMut(&RunEvent) + Send>;
 
@@ -49,6 +51,8 @@ pub(crate) struct Emitter {
     last_step: Option<Instant>,
     length: (u32, u64),
     held: Option<Vec<Held>>,
+    /// Records for other tools (`TrainConfig::trackers`), if the run has any.
+    pub(crate) trackers: Option<TrackerSet>,
 }
 
 enum Held {
@@ -63,7 +67,7 @@ impl Emitter {
         step_interval: Duration,
         length: (u32, u64),
     ) -> Self {
-        Self { sink, file, step_interval, last_step: None, length, held: None }
+        Self { sink, file, step_interval, last_step: None, length, held: None, trackers: None }
     }
     pub(crate) fn hold(&mut self) {
         self.held.get_or_insert_with(Vec::new);
@@ -100,6 +104,10 @@ impl Emitter {
         }
         if let Some(s) = &mut self.sink {
             s(&e);
+        }
+        let warnings = self.trackers.as_mut().map_or_else(Vec::new, |t| t.observe(&e));
+        for w in warnings {
+            self.log(LogLevel::Warn, w);
         }
     }
     pub(crate) fn step(&mut self, e: RunEvent, force: bool) {

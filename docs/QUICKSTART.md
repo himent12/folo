@@ -55,6 +55,7 @@ is added (`--project` and `--name` override both parts). It contains:
 | `weights/best.folo` | the checkpoint with the best validation mAP50-95: EMA weights, optimizer and schedule |
 | `weights/last.folo` | the latest epoch's checkpoint, for `--resume` |
 | `metrics.jsonl` | every event of the run: each step's losses, each epoch's metrics, the logs |
+| `results.csv`, `events.out.tfevents.*` | one row per epoch and TensorBoard scalars, if you ask for them with `--set trackers.csv=true` and `--set trackers.tensorboard=true` |
 | `config.json`, `samples/` | the resolved settings, and validation predictions per epoch |
 | `folo-train.json`, `train.lock` | marks the folder as a `folo train` run, and is held by the training process (what `folo stop` checks) |
 

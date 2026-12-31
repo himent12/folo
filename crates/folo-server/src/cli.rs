@@ -473,7 +473,19 @@ pub fn with_recorded_v2_recipe(
         eq "sparse_aux_gain" => r.sparse_aux_gain, d.sparse_aux_gain;
         eq "sparse_cdn_gain" => r.sparse_cdn_gain, d.sparse_cdn_gain;
         eq "sparse_cdn_groups" => r.sparse_cdn_groups, d.sparse_cdn_groups;
+        eq "lora_rank" => r.lora_rank, d.lora_rank;
     );
+    if r.lora_rank > 0 {
+        pin!(
+            eq "lora_alpha" => r.lora_alpha, d.lora_alpha; eq "lora_train_bn" => r.lora_train_bn, d.lora_train_bn;
+            eq "lora_save_adapter" => r.lora_save_adapter, d.lora_save_adapter;
+        );
+        if r.lora_target != d.lora_target
+            && let Ok(target) = serde_json::to_string(&r.lora_target)
+        {
+            set("lora_target", target);
+        }
+    }
     cmd.cli = shell_join(&cmd.argv);
     cmd
 }
@@ -830,6 +842,34 @@ mod tests {
         );
         write_cfg(&dir, serde_json::to_value(folo_vision::TrainConfig::for_arch("folo-n")).unwrap());
         assert_eq!(with_recorded_v2_recipe(v1_base.clone(), &c, Some("folo-n"), &dir).cli, v1_base.cli);
+
+        // The other LoRA keys mean nothing without a rank.
+        for (rank, pins) in [
+            (0, &[][..]),
+            (
+                4,
+                &[
+                    "lora_rank=4",
+                    "lora_alpha=8",
+                    "lora_train_bn=true",
+                    "lora_save_adapter=false",
+                    r#"lora_target="all_conv1x1""#,
+                ],
+            ),
+        ] {
+            let run = folo_vision::TrainConfig {
+                lora_rank: rank,
+                lora_alpha: 8.0,
+                lora_train_bn: true,
+                lora_save_adapter: false,
+                lora_target: serde_json::from_value(json!("all_conv1x1")).unwrap(),
+                ..folo_vision::TrainConfig::for_arch("folo-n")
+            };
+            write_cfg(&dir, serde_json::to_value(run).unwrap());
+            let cmd = with_recorded_v2_recipe(v1_base.clone(), &c, Some("folo-n"), &dir);
+            let added = &cmd.argv[v1_base.argv.len()..];
+            assert_eq!(added, pins.iter().flat_map(|p| ["--set", *p]).collect::<Vec<_>>());
+        }
 
         let r5_v2 = with_auto_rule(base(), &c, Some(5));
         assert!(r5_v2.cli.ends_with("--set auto_rule=5"), "{}", r5_v2.cli);

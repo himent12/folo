@@ -15,6 +15,11 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   `train --model` selects a scratch architecture, even if weights are cached.
 
 ### Added
+- **LoRA fine-tuning**: `folo train --weights W --set lora_rank=8` trains low-rank adapters and the detection head and
+  keeps the rest of the pretrained model frozen. `best.folo` has merged weights, and `best.lora.folo` only what was trained
+  ([docs/MODEL.md](docs/MODEL.md) §8.10).
+- **Experiment trackers**: a YOLO-style `results.csv`, TensorBoard event files, JSON lines and an HTTP webhook for
+  training runs, all off by default ([docs/VISION.md](docs/VISION.md#experiment-trackers)).
 - **FOLO v2-Iso & frontier detector stack**: clean-sheet `folo2-n/s/m/l/x` detector family with `HyperContext`, `FullPadGate`, `LazyAlignHead` (`iou_head`), `LoopedFdrHead`, `BirkhoffNeckMix`, spatial-PE, P4 `AreaAttention`, P5 `AIFI`, wide-P5, cls-aware FDR, fused Looped-FDR and Birkhoff mHC inference paths, configurable `iou_alpha`, IoU-aware DFL-Rank, and pseudo-label tooling (#424, #560, #1211, #1217, #1234, #1251, #1255).
 - **FOLO-World**: action-conditioned Rectified Flow pixel and latent world models (`FlowWorldModel`, `DiTWorldModel`, `WorldVae`), `SpatialMemoryCell` / `DeltaMemoryCell`, `Split-MeanFlow`, `UniPc2`, single & batched GPU rollout engines, GPU MPC planners (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`), 2D/3D built-in environments, `folo world` CLI, `/api/world/*`, `folo-wasm` `FoloWorld`, 9 MCP world tools, and Studio/Desktop World Playgrounds (#933–#985, #1212, #1216).
 - **FOLO-Omni & RL**: unified Vision + World models (`folo-omni-tiny/n/s/m`, `LatentOmniModel`), bidirectional perception–dynamics bridges, `OmniRolloutEngine`, `TemporalDetectEngine` with strictly causal temporal confidence filtering, motion-guided adaptive high-resolution crops, opt-in stride-4 `P2` detection head, `dfl_margin` & sub-stride assignment controls, tiny-object diagnostics (`folo omni diagnose`), Object-Aware & Policy-Guided GPU MPC, native DreamerV3/TD-MPC2 imagination Actor-Critic RL (`folo omni rl-train` / `rl-fit`), agent-generated procedural RL environments (`folo rl`, `/api/rl`, Studio & Desktop RL workspaces), and browser `FoloOmni` (#990–#1015, #1115, #1213, #1218, #1237, #1240, #1245, #1250, #1256).

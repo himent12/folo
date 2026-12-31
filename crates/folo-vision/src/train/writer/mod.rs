@@ -25,6 +25,7 @@ pub(super) struct EpochFiles {
     last: PathBuf,
     best: Option<PathBuf>,
     snapshot: Option<EpochSnapshot>,
+    sidecar: Option<(PathBuf, super::lora::Sidecar)>,
     contents: FileContents,
     samples: (PathBuf, String),
     #[cfg(test)]
@@ -78,6 +79,9 @@ impl EpochFiles {
         if let Some(best) = &self.best {
             promote_best(&self.last, best)?;
         }
+        if let Some((path, sidecar)) = &self.sidecar {
+            sidecar.write(path, &self.contents)?;
+        }
         if let Some(snap) = self.snapshot {
             let tensors = super::checkpoint::filter_weights_snapshot_tensors(self.contents.1);
             folo_nn::io::safetensors::write_file(&snap.path, Some(&snap.meta), &tensors)?;
@@ -122,7 +126,10 @@ fn try_hardlink_temp(src: &Path, dst: &Path) -> std::io::Result<PathBuf> {
     ))
 }
 
-fn write_atomic(path: &Path, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<()> {
+pub(super) fn write_atomic(
+    path: &Path,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     let (tmp, mut f) = folo_nn::io::safetensors::create_temp_beside(path)?;
     #[cfg_attr(target_arch = "wasm32", allow(clippy::drop_non_drop))]
     let written = fill(&mut f).and_then(|_| f.sync_all()).and_then(|_| {
@@ -200,12 +207,21 @@ impl Trainer {
                 })
             })
             .transpose()?;
+        let wants_sidecar = improved && self.cfg.lora_save_adapter && self.lora.is_some();
+        let meta = wants_sidecar.then(|| self.epoch_weights_metadata(e, metrics)).transpose()?;
+        let sidecar = match (&mut self.lora, meta) {
+            (Some(lora), Some(meta)) => {
+                Some((weights.join("best.lora.folo"), lora.sidecar(&self.model, meta)?))
+            }
+            _ => None,
+        };
         #[cfg(test)]
         let (inline, gate) = tests::knobs(&last, e + 1);
         Ok(Some(EpochFiles {
             last,
             best: improved.then(|| weights.join("best.folo")),
             snapshot,
+            sidecar,
             contents: self.checkpoint_snapshot()?,
             samples,
             #[cfg(test)]

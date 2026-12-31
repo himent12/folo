@@ -78,6 +78,25 @@ non-finite batch). Buffers on a device are checked with one readback per device 
 `fuse_conv_bn(w, b, γ, β, mean, var, eps)` is the reusable fusion (`k = γ / sqrt(var + eps)`, `W' = W·k`,
 `b' = β + (b − mean)·k`), in `F32`.
 
+## Low-rank adapters (`folo_nn::lora`)
+An adapted layer computes `W + s · B·A` with a frozen `W` and `s = alpha / rank` (MODEL.md §8.10 has the shapes and
+the training rules). `B` starts at zero, so a new adapter changes no output bit.
+
+- **`LoraLinear` and `LoraConv2d`** wrap one layer and compute the low-rank path beside the frozen one. The base
+  tensors are buffers, so only the factors are parameters. `merge_weights` adds the product to the weight, and
+  `unmerge_weights` brings back the exact bits because the layer keeps a copy. A merged layer lists only plain
+  tensors, and its factors follow a move or conversion of the model when it is unmerged. The layer to wrap must be
+  `F32`. `LoraConfig::dropout` acts on the input of the low-rank path in training mode.
+- **`LoraAdapters`** adapts the `Linear` and `Conv2d` layers of an existing model without changing its types. The model's
+  weights hold the merged values all the time. `project_grads` turns the gradient of each into the gradients of its
+  factors, and `write_weights` puts the new product into the model after a step. Both ways train alike
+  (`tests/lora/adapters.rs`). It has no dropout.
+- **`LoraTarget`** selects layers by kind or by path patterns. Grouped convolutions are never adapted.
+- **`LoraFile`, `save_lora_adapters` and `load_lora_adapters`** store the factors and the fully trained tensors without
+  the base (FORMAT.md, "LoRA adapter files"). Loading compares a fingerprint of the frozen weights and changes nothing
+  if anything does not fit.
+- `ModelEma::set_fixed` names tensors that an average skips because they do not train.
+
 ## Init (`folo_nn::init`)
 `kaiming_uniform` / `kaiming_normal` (gain from the leaky-ReLU slope, fan-in or fan-out), `xavier_uniform` /
 `xavier_normal`, `orthogonal` (Saxe et al. 2014 / Mezzadri 2007 seeded orthogonal initialisation for rank `>= 2`

@@ -204,6 +204,16 @@ impl TrainConfig {
         if let Some(d) = &self.distill {
             d.validate().map_err(Error::Config)?;
         }
+        if let Some(lora) = self.lora_config() {
+            lora.validate()
+                .map_err(|e| Error::Config(format!("lora_rank / lora_alpha / lora_target: {e}")))?;
+            check!(self.lora_rank <= 1024, "lora_rank must be in 0..=1024, got {}", self.lora_rank);
+            check!(
+                !self.gauge_norm,
+                "gauge_norm rescales the pretrained weights, which a LoRA run (lora_rank > 0) must keep as they are"
+            );
+        }
+        self.trackers.validate().map_err(|e| Error::Config(format!("trackers: {e}")))?;
         super::super::resolve_devices(&self.device)?;
         Ok(())
     }

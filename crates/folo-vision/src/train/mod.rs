@@ -16,6 +16,7 @@ mod events;
 pub(crate) mod feed;
 pub mod gauge;
 pub mod local_swarm;
+mod lora;
 mod optim;
 mod run;
 mod setup;
@@ -23,6 +24,7 @@ pub mod swarm;
 mod teacher;
 #[cfg(test)]
 mod tests;
+pub mod trackers;
 mod transfer;
 mod writer;
 
@@ -50,6 +52,7 @@ pub use local_swarm::{LocalExchange, LocalSwarmTrainer, resume_local_swarm, trai
 pub use run::{early_stopped_at, update_best};
 pub use setup::{resumed_close_mosaic, schedule_warnings};
 pub use teacher::{resolve_teacher, resolve_teachers};
+pub use trackers::{TrackerConfig, TrainTracker};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -197,6 +200,7 @@ pub struct Trainer {
     teacher: Option<teacher::Teacher>,
     distill_adapters: Option<crate::loss::distill::DistillAdapters>,
     aux_head: Option<AuxBackboneHead>,
+    lora: Option<lora::LoraRun>,
     opt: Box<dyn Optimizer>,
     sched: LrSchedule,
     acc: GradAccumulator,
@@ -280,6 +284,10 @@ impl Trainer {
     /// Training-only auxiliary backbone supervision head (`aux_head.*`), if `aux_head_gain > 0`.
     pub fn aux_head(&self) -> Option<&AuxBackboneHead> {
         self.aux_head.as_ref()
+    }
+    /// The low-rank adapters (`lora.*`), if `lora_rank > 0`.
+    pub fn lora_adapters(&self) -> Option<&folo_nn::lora::LoraAdapters> {
+        self.lora.as_ref().map(lora::LoraRun::adapters)
     }
     /// Training batches per epoch, `nb`.
     pub fn batches_per_epoch(&self) -> usize {

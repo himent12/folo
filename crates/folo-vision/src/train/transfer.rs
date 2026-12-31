@@ -19,6 +19,9 @@ pub(super) fn load(
     let mut logs = Vec::new();
     let (report, class_report) =
         model.transfer_from_with_options(file, cfg.transfer_load_ema, cfg.transfer_match_classes)?;
+    if cfg.lora_rank > 0 {
+        super::lora::check_transfer(&report.missing)?;
+    }
     if cfg.gauge_norm {
         let gn = super::apply_floor_gauge_norm(model)?;
         let rep = if gn.rep_layers_visited > 0 {

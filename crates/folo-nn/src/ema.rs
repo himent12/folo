@@ -217,6 +217,7 @@ pub struct ModelEma<M: Module> {
     es_scratch: RefScratch<Tensor>,
     ms_scratch: RefScratch<Tensor>,
     none_scratch: Vec<Vec<&'static Tensor>>,
+    fixed: HashSet<String>,
     decay: f64,
     tau: f64,
     power: Option<EmaPowerConfig>,
@@ -265,6 +266,7 @@ impl<M: Module> ModelEma<M> {
             es_scratch: RefScratch::new(),
             ms_scratch: RefScratch::new(),
             none_scratch: Vec::new(),
+            fixed: HashSet::new(),
             decay,
             tau,
             power,
@@ -299,6 +301,14 @@ impl<M: Module> ModelEma<M> {
         self.es_scratch.reserve(self.cached.len());
         self.ms_scratch.reserve(self.cached.len());
         self.none_scratch.resize_with(self.cached.len(), Vec::new);
+    }
+
+    /// Leave the tensors named in `names` out of every later update, so they keep their exact values.
+    ///
+    /// Averaging a tensor that never changes costs time and can move it by a rounding error. This is for tensors that
+    /// are frozen for the whole run or that the caller sets itself.
+    pub fn set_fixed(&mut self, names: HashSet<String>) {
+        self.fixed = names;
     }
 
     /// Restart the average from `source` (`updates = 0`).
@@ -379,11 +389,15 @@ impl<M: Module> ModelEma<M> {
             es_scratch,
             ms_scratch,
             none_scratch,
+            fixed,
             updates,
             ..
         } = self;
         let guard = ClearVec(pair_scratch);
         collect_matching_source(source, cached, prefix, guard.0)?;
+        if !fixed.is_empty() {
+            guard.0.retain(|(idx, _)| !fixed.contains(&cached[*idx].name));
+        }
         let pairs: &[(usize, Tensor)] = guard.0;
 
         if pairs.iter().any(|&(idx, _)| !cached[idx].tensor.device().is_cpu()) {

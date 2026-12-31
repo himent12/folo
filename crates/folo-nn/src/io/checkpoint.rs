@@ -128,6 +128,10 @@ fn ema_model_names(file: &FoloFile) -> BTreeSet<&str> {
         .collect()
 }
 
+fn is_lora_factor(name: &str) -> bool {
+    name.ends_with(".lora_a") || name.ends_with(".lora_b")
+}
+
 pub(crate) fn validate_ema_coverage(file: &FoloFile) -> Result<()> {
     let model: BTreeSet<&str> = file.names(Namespace::Model).into_iter().collect();
     let ema_names = ema_model_names(file);
@@ -202,15 +206,16 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
     let model: BTreeSet<&str> = file.names(Namespace::Model).into_iter().collect();
     let adapters: BTreeSet<&str> = file.names(Namespace::DistillAdapter).into_iter().collect();
     let aux_head: BTreeSet<&str> = file.names(Namespace::AuxHead).into_iter().collect();
+    let lora: BTreeSet<&str> = file.names(Namespace::Lora).into_iter().collect();
     let (mut seen, mut muon_params) = (BTreeSet::new(), BTreeSet::new());
     for g in &optim.groups {
         let is_muon = crate::optim::is_muon_group(&g.name);
         for p in &g.params {
             ensure_err!(seen.insert(p.as_str()), Metadata, "folo.optim: `{p}` is in more than one group");
             ensure_err!(
-                model.contains(p.as_str()) || adapters.contains(p.as_str()) || aux_head.contains(p.as_str()),
+                [&model, &adapters, &aux_head, &lora].iter().any(|ns| ns.contains(p.as_str())),
                 Metadata,
-                "folo.optim: group `{}` lists `{p}`, which is not a model, distill_adapter, or aux_head tensor",
+                "folo.optim: group `{}` lists `{p}`, which is not a model, distill_adapter, aux_head, or lora tensor",
                 g.name
             );
             if is_muon {
@@ -233,6 +238,13 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
         ungrouped_aux.is_empty(),
         Metadata,
         "folo.optim: aux_head parameters not in any optimizer group: {ungrouped_aux:?}"
+    );
+    let ungrouped_lora: Vec<&str> =
+        lora.iter().copied().filter(|n| is_lora_factor(n) && !seen.contains(n)).collect();
+    ensure_err!(
+        ungrouped_lora.is_empty(),
+        Metadata,
+        "folo.optim: lora factors not in any optimizer group: {ungrouped_lora:?}"
     );
     optim.check_depthwise(
         |name| {
@@ -355,6 +367,21 @@ pub fn checkpoint_contents_any_with_extras(
     adapters: Option<&dyn Module>,
     aux_head: Option<&dyn Module>,
 ) -> Result<FileContents> {
+    checkpoint_contents_any_with_lora(meta, p, adapters, aux_head, None)
+}
+
+/// [`checkpoint_contents_any_with_extras`] of a low-rank fine-tuning run, with its state in `lora.*`.
+///
+/// Such a run trains only part of the model, so a model parameter may be in no optimizer group. It must then not
+/// require gradients, or be the weight that a pair of factors stands for (`<layer>.weight` for
+/// `lora.<layer>.lora_a`).
+pub fn checkpoint_contents_any_with_lora(
+    meta: &FileMetadata,
+    p: &CheckpointParts<'_>,
+    adapters: Option<&dyn Module>,
+    aux_head: Option<&dyn Module>,
+    lora: Option<&dyn Module>,
+) -> Result<FileContents> {
     meta.validate()?;
     ensure_err!(!meta.fused(), Invalid, "a checkpoint cannot be fused");
     let step = p.optimizer.step_count();
@@ -393,20 +420,33 @@ pub fn checkpoint_contents_any_with_extras(
     };
     let adapter_tensors = validate_extra(adapters, Namespace::DistillAdapter, "distill_adapter", true)?;
     let aux_tensors = validate_extra(aux_head, Namespace::AuxHead, "aux_head", false)?;
-    let params: BTreeSet<&str> = model
+    let lora_tensors = validate_extra(lora, Namespace::Lora, "lora", false)?;
+    let adapted: BTreeSet<String> = lora_tensors
         .iter()
-        .chain(&adapter_tensors)
-        .chain(&aux_tensors)
-        .filter(|t| t.kind == crate::TensorKind::Parameter)
-        .map(|t| t.name.as_str())
+        .filter_map(|t| t.name.strip_prefix("lora.")?.strip_suffix(".lora_a"))
+        .map(|layer| format!("{layer}.weight"))
         .collect();
     let grouped: BTreeSet<&str> =
         p.optimizer.groups().iter().flat_map(|g| &g.params).map(|(n, _)| n.as_str()).collect();
+    let trains = |t: &&crate::NamedTensor| {
+        lora.is_none()
+            || grouped.contains(t.name.as_str())
+            || (t.tensor.requires_grad() && !adapted.contains(&t.name))
+    };
+    let params: BTreeSet<&str> = model
+        .iter()
+        .filter(trains)
+        .chain(&adapter_tensors)
+        .chain(&aux_tensors)
+        .chain(&lora_tensors)
+        .filter(|t| t.kind == crate::TensorKind::Parameter)
+        .map(|t| t.name.as_str())
+        .collect();
     if params != grouped {
         let (missing, extra): (Vec<_>, Vec<_>) =
             (params.difference(&grouped).collect(), grouped.difference(&params).collect());
         return Err(Error::Invalid(format!(
-            "every model, distill_adapter, and aux_head parameter must be in exactly one optimizer group; ungrouped {missing:?}, not in the model {extra:?}"
+            "every trained model, distill_adapter, aux_head, and lora parameter must be in exactly one optimizer group; ungrouped {missing:?}, not in the model {extra:?}"
         )));
     }
 
@@ -426,6 +466,7 @@ pub fn checkpoint_contents_any_with_extras(
     let mut tensors: Vec<(String, Tensor)> = model.into_iter().map(|t| (t.name, t.tensor)).collect();
     tensors.extend(adapter_tensors.into_iter().map(|t| (t.name, t.tensor)));
     tensors.extend(aux_tensors.into_iter().map(|t| (t.name, t.tensor)));
+    tensors.extend(lora_tensors.into_iter().map(|t| (t.name, t.tensor)));
     if let Some(ema) = p.ema {
         map.insert("folo.ema".into(), to_json(&ema.contract()));
         tensors.extend(ema.ema_tensors().into_iter().map(|(n, t)| (format!("ema.{n}"), t)));
@@ -615,6 +656,17 @@ impl FoloFile {
         let state = self.decode_all(&wanted, "optim.")?;
         optimizer.load_state(c.optim.step, &state)?;
         self.finish_resume(c, ema, report)
+    }
+
+    /// Restore the `lora.*` state of a low-rank fine-tuning run into `lora`, whose tensors must match it exactly.
+    /// Call it beside [`Self::resume`], which restores the model, the optimizer state of the factors and the EMA.
+    pub fn restore_lora(&self, lora: &dyn Module) -> Result<()> {
+        self.require_checkpoint()?;
+        let live = lora.named_tensors();
+        let problems = self.extra_namespace_problems(Namespace::Lora, &live);
+        ensure_err!(problems.is_empty(), Load, "lora mismatch on resume: {}", problems.join("; "));
+        let _g = folo_core::no_grad();
+        live.iter().try_for_each(|t| self.copy_named_tensor(t))
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -74,7 +74,12 @@ fn validate_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptions, is_r
     // TrainConfig::validate can already initialize a GPU and test model placement.
     if let Some(swarm) = &opts.swarm {
         swarm.validate(cfg, data.train.len(), is_resume)?;
+        config_error_if!(cfg.lora_rank > 0, "lora_rank > 0 trains on one device, not in a swarm");
     }
+    config_error_if!(
+        cfg.lora_rank > 0 && !is_resume && opts.weights.is_none(),
+        "lora_rank > 0 adapts a pretrained model; start from weights"
+    );
     cfg.validate()
 }
 
@@ -221,6 +226,9 @@ impl Trainer {
             Some(t.data.classes.clone()),
             distill_override,
         )?;
+        if let Some(lora) = &mut t.lora {
+            lora.restore(&file)?;
+        }
         if c.optim.kind == OptimKind::AdamW
             && c.optim.param_steps.is_empty()
             && t.cfg.freeze_backbone_epochs > 0
@@ -513,7 +521,9 @@ impl Trainer {
         let (accumulate, nb) = (cfg.accumulate(), local.div_ceil(cfg.batch));
         debug_assert!(opts.swarm.is_some() || nb == loader.batches_per_epoch());
         let spe = largest.div_ceil(cfg.batch).div_ceil(accumulate) as u64;
-        let ema = cfg.ema.then(|| build_ema(&cfg, &mconf, &model, &data.classes, device, spe)).transpose()?;
+        let mut ema =
+            cfg.ema.then(|| build_ema(&cfg, &mconf, &model, &data.classes, device, spe)).transpose()?;
+        let lora = super::lora::LoraRun::new(&cfg, &model, ema.as_mut())?;
         let teacher = cfg
             .distill
             .as_ref()
@@ -572,13 +582,17 @@ impl Trainer {
             &model,
             distill_adapters.as_ref(),
             aux_head.as_ref(),
+            lora.as_ref(),
         )?;
         let sched = build_schedule(&cfg, resolved, spe)?;
         let mut acc_params = model.parameters();
-        for extra in
-            [distill_adapters.as_ref().map(|a| a as &dyn Module), aux_head.as_ref().map(|a| a as &dyn Module)]
-                .into_iter()
-                .flatten()
+        for extra in [
+            distill_adapters.as_ref().map(|a| a as &dyn Module),
+            aux_head.as_ref().map(|a| a as &dyn Module),
+            lora.as_ref().map(|l| l as &dyn Module),
+        ]
+        .into_iter()
+        .flatten()
         {
             acc_params.extend(extra.parameters());
         }
@@ -599,7 +613,10 @@ impl Trainer {
                 Ok::<_, Error>(std::io::BufWriter::new(f))
             })
             .transpose()?;
-        let emitter = Emitter::new(opts.events, file, opts.step_interval, (cfg.epochs, nb as u64));
+        let mut emitter = Emitter::new(opts.events, file, opts.step_interval, (cfg.epochs, nb as u64));
+        if opts.swarm.as_ref().is_none_or(|s| s.rank() == 0) {
+            emitter.trackers = super::trackers::TrackerSet::build(&cfg.trackers, opts.run_dir.as_deref())?;
+        }
         let scaler = cfg.amp.then(GradScaler::new);
         // Transfer used to follow build. Keep setup errors (including teacher, optimizer
         // and run directory failures) and their log entries ahead of the transfer result.
@@ -616,6 +633,7 @@ impl Trainer {
             teacher,
             distill_adapters,
             aux_head,
+            lora,
             opt,
             sched,
             acc,

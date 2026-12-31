@@ -34,6 +34,8 @@ pub enum Namespace {
     DistillAdapter,
     /// `aux_head.*`: training-only auxiliary backbone supervision head parameters and buffers (checkpoints only).
     AuxHead,
+    /// `lora.*`: factors and frozen base weights of a low-rank fine-tuning run (checkpoints only).
+    Lora,
     /// Top-level `__*`, reserved (ignored with a warning).
     Reserved,
 }
@@ -48,6 +50,7 @@ impl Namespace {
             "sched" => Self::Sched,
             "distill_adapter" => Self::DistillAdapter,
             "aux_head" => Self::AuxHead,
+            "lora" => Self::Lora,
             _ => Self::Model,
         }
     }
@@ -299,7 +302,7 @@ impl FoloFile {
                         non_model.push(t.name.as_str());
                     }
                 }
-                Namespace::Ema | Namespace::DistillAdapter | Namespace::AuxHead => {
+                Namespace::Ema | Namespace::DistillAdapter | Namespace::AuxHead | Namespace::Lora => {
                     ensure_err!(
                         t.name.contains('.') && valid_segments(&t.name),
                         Metadata,
@@ -315,7 +318,7 @@ impl FoloFile {
                             }
                         }
                     } else {
-                        let ns_label = if ns == Namespace::AuxHead { "aux_head" } else { "distill_adapter" };
+                        let ns_label = t.name.split('.').next().unwrap_or_default();
                         ensure_err!(
                             t.dtype.to_core() == Some(DType::F32),
                             Metadata,
@@ -734,6 +737,7 @@ mod tests {
             ("sched.__step", Namespace::Sched),
             ("distill_adapter.cwd.p3.weight", Namespace::DistillAdapter),
             ("aux_head.box.p3.conv0.conv.weight", Namespace::AuxHead),
+            ("lora.backbone.stem.conv.lora_a", Namespace::Lora),
             ("__future", Namespace::Reserved),
             ("emax.w", Namespace::Model),
         ] {

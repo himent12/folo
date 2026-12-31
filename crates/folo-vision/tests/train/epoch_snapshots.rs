@@ -53,6 +53,7 @@ fn assert_clean_weights_snapshot(path: &Path, want_ema: bool) -> FoloFile {
         Namespace::Sched,
         Namespace::AuxHead,
         Namespace::DistillAdapter,
+        Namespace::Lora,
         Namespace::Reserved,
     ] {
         assert!(ff.names(forbidden).is_empty(), "{path:?} must not contain {forbidden:?}");

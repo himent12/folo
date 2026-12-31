@@ -6,7 +6,7 @@ use std::path::Path;
 use folo_api::LogLevel;
 use folo_core::Device;
 use folo_core::rng::Rng;
-use folo_nn::io::{CheckpointParts, FileContents, FileKind, Metrics, Namespace, RngState};
+use folo_nn::io::{CheckpointParts, FileContents, FileKind, FileMetadata, Metrics, Namespace, RngState};
 use folo_nn::{EmaState, Module};
 
 use super::{
@@ -72,11 +72,12 @@ impl Trainer {
             best: self.best,
             train_config: &train,
         };
-        let (map, mut tensors) = folo_nn::io::checkpoint_contents_with_extras(
-            &meta,
+        let (map, mut tensors) = folo_nn::io::checkpoint_contents_any_with_lora(
+            &FileMetadata::Detect(meta),
             &parts,
-            self.distill_adapters.as_ref().map(|a| a as &dyn folo_nn::Module),
-            self.aux_head.as_ref().map(|a| a as &dyn folo_nn::Module),
+            self.distill_adapters.as_ref().map(|a| a as &dyn Module),
+            self.aux_head.as_ref().map(|a| a as &dyn Module),
+            self.lora.as_ref().map(|l| l as &dyn Module),
         )?;
         for (_, t) in tensors.iter_mut().filter(|(_, t)| t.device().is_cpu()) {
             *t = folo_core::Tensor::from_storage(
@@ -125,6 +126,9 @@ impl Trainer {
     /// containing live model weights, optional `ema.*` weights, and `folo.epoch` / `folo.step` metadata.
     pub(super) fn save_step_weights(&self, path: &Path, epoch: u32, step: u64) -> Result<()> {
         let _g = folo_core::no_grad();
+        if let Some(lora) = &self.lora {
+            lora.sync_ema(self.ema.as_ref())?;
+        }
         let mut meta = self.model.metadata()?;
         meta.kind = FileKind::Weights;
         meta.created = Some(rfc3339_now());
@@ -198,6 +202,7 @@ pub(super) fn filter_weights_snapshot_tensors(
             | Namespace::Sched
             | Namespace::DistillAdapter
             | Namespace::AuxHead
+            | Namespace::Lora
             | Namespace::Reserved => false,
         })
         .collect()

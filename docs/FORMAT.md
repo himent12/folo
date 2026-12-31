@@ -291,19 +291,54 @@ Every tensor name falls into exactly one namespace, decided by its first dotted 
 | namespace | contents |
 |---|---|
 | *(model)* | anything not starting with a reserved prefix: parameters and buffers from `Module::named_parameters()` / named buffers, e.g. `backbone.stage2.block0.cv1.conv.weight`, `...bn.running_mean`, `...bn.running_var`. BatchNorm `num_batches_tracked` is not stored |
-| `ema.` | `ema.<model name>` for **every** model parameter and floating buffer (complete coverage), plus the scalar `ema.__updates: I64` (never includes `distill_adapter.*` or `aux_head.*`) |
+| `ema.` | `ema.<model name>` for **every** model parameter and floating buffer (complete coverage), plus the scalar `ema.__updates: I64` (never includes `distill_adapter.*`, `aux_head.*` or `lora.*`) |
 | `distill_adapter.` | checkpoint-only training projection adapters for CWD neck feature distillation, CrossKD across mismatched head widths/families (`folo2-*` teacher with `folo-*` or `folo2-*` student), and VFM P5/P4/P3 cosine distillation (`distill_adapter.{cwd,cross_box,cross_cls}.{p3,p4,p5}.{weight,bias}`, `distill_adapter.{vfm_p5,vfm_p4,vfm_p3}.{weight,bias}`, `F32`; docs/MODEL.md §8.9); persisted for bit-exact resume, forbidden in `weights` files, and excluded from `ema.` and inference exports |
 | `aux_head.` | checkpoint-only training auxiliary backbone supervision head for FOLO v1 and v2 (`aux_head.{box,cls}.{p3,p4,p5}.{conv0.{conv.weight,bn.*},out.{weight,bias}}`, `F32`; docs/MODEL.md §11.6); persisted for bit-exact resume, forbidden in `weights` files, and excluded from `ema.` and inference exports |
-| `optim.` | `optim.<param name>.<state>` for every model, `distill_adapter.`, and `aux_head.` parameter (`momentum_buffer` for SGD; `exp_avg`, `exp_avg_sq` for AdamW; `momentum_buffer` and, on the 2-D/4-D weights of the `decay` groups, `muon_buffer` plus optional `normuon_v` when NorMuon is enabled for MuSGD), plus `optim.__step: I64` |
+| `lora.` | checkpoint-only state of a LoRA run (docs/MODEL.md §8.10), all `F32`. For each adapted layer: the factors `lora.<layer>.lora_a` and `lora.<layer>.lora_b`, the frozen pretrained weight `lora.<layer>.base` and, with EMA, the averaged factors `lora.<layer>.ema_a` and `lora.<layer>.ema_b`. The model namespace and `ema.` hold the merged weights as usual. Forbidden in `weights` files and left out of inference exports |
+| `optim.` | `optim.<param name>.<state>` for every trained model, `distill_adapter.`, `aux_head.` and `lora.` parameter (`momentum_buffer` for SGD; `exp_avg`, `exp_avg_sq` for AdamW; `momentum_buffer` and, on the 2-D/4-D weights of the `decay` groups, `muon_buffer` plus optional `normuon_v` when NorMuon is enabled for MuSGD), plus `optim.__step: I64` |
 | `sched.` | scheduler scalars, e.g. `sched.__step: I64` |
 | `__` (top level) | reserved for future use. Readers ignore unknown `__*` tensors with a warning |
 
-A `weights` file normally contains only the model namespace; an unfused, non-packed `weights` file (such as a mid-epoch `weights/step.folo` snapshot or a rolling `weights/epoch_NNN.folo` snapshot from `keep_last_epochs > 0`) may also include a complete `ema.` tensor set (matching every floating model tensor in shape and dtype, with no `ema.__*` counters). Fused weights files and LUT-packed weights files forbid `ema.`, and every `weights` file forbids `optim.`, `sched.`, `distill_adapter.`, and `aux_head.`. A `checkpoint` contains the model namespace (the live training weights), optional `distill_adapter.` / `aux_head.` tensors when training-only distillation adapters or auxiliary backbone supervision are active, a complete `ema.` set when EMA is enabled, and `optim.` / `sched.`.
+A `weights` file normally contains only the model namespace; an unfused, non-packed `weights` file (such as a mid-epoch `weights/step.folo` snapshot or a rolling `weights/epoch_NNN.folo` snapshot from `keep_last_epochs > 0`) may also include a complete `ema.` tensor set (matching every floating model tensor in shape and dtype, with no `ema.__*` counters). Fused weights files and LUT-packed weights files forbid `ema.`, and every `weights` file forbids `optim.`, `sched.`, `distill_adapter.`, `aux_head.` and `lora.`. A `checkpoint` contains the model namespace (the live training weights), optional `distill_adapter.` / `aux_head.` / `lora.` tensors when training-only distillation adapters, auxiliary backbone supervision or LoRA adapters are active, a complete `ema.` set when EMA is enabled, and `optim.` / `sched.`.
 
 ### EMA
 The EMA tracks parameters and the floating buffers (such as BatchNorm `running_mean` and `running_var`), as Ultralytics does; non-floating buffers (such as `U32` / `I64` index buffers on custom-task models) stay in the model namespace only.
 Coverage of the floating model tensors must be complete: a checkpoint with a partial `ema.` set is invalid. Inference and export use the EMA state when present (carrying any non-floating buffers from the model namespace). Resuming training restores the live model from the model namespace and the EMA from `ema.`
 separately.
+
+### LoRA adapter files (`folo.task = "lora"`)
+An adapter file has what a LoRA run trained and not the base model: `weights/best.lora.folo` of a training run, or the
+output of `folo_nn::lora::save_lora_adapters`. It is a `weights` file with `folo.task = "lora"`, and its
+`folo.config` is
+
+```jsonc
+{ "family": "lora", "spec": 1,
+  "lora": { "rank": 8, "alpha": 16.0, "dropout": 0.0, "target": "backbone_and_neck" },
+  "base": "fnv1a64:0123456789abcdef",  // fingerprint of the frozen weights; without it the base cannot be checked
+  "model": { "folo.arch": "folo-n", "...": "..." } }  // metadata of the merged model file; optional
+```
+
+| tensors | contents |
+|---|---|
+| `<layer>.lora_a`, `<layer>.lora_b` | the factors of a layer, always both: `[r, in]` and `[out, r]` for a linear layer, `[r, in, k, k]` and `[out, r, 1, 1]` for a convolution |
+| any other name | a tensor that was trained in full, such as the detection head. It replaces the base model's |
+
+If the model is a single layer, `<layer>.` is left out of the names.
+
+To apply it, add `alpha / rank · B·A` to `<layer>.weight` of the base model in `F32`, before fusing. The product is
+`B` times `A` with each flattened to a matrix. A reader must refuse:
+
+- a file without factors, or with factors of another rank than `lora.rank` (the scale would be wrong),
+- tensors that are not floats, or with NaN or infinite values,
+- factors that give a weight of the base a NaN or infinite value,
+- a tensor for `<layer>.weight` beside the factors of that layer,
+- a base with other shapes.
+
+`folo-nn` also refuses a base with another fingerprint, and a file without one, unless it is told not to check. A
+detector loader refuses an adapter file, because it is not a detection model.
+
+A build from before the `lora.` namespace cannot resume or open a LoRA run's checkpoints. Export the weights with
+`folo export` to use them there.
 
 ### Optimizer contract (`folo.optim`)
 ```jsonc
