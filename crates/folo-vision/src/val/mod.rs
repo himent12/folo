@@ -72,7 +72,9 @@ pub struct ValConfig {
     pub edge_table: Option<Arc<crate::edges::LoadedEdgeTable>>,
     /// Folder for the plots of the report: the precision-recall curve, the F1 curve and both confusion matrices
     /// ([`crate::plots::write_eval_plots`]). It is created, and tried with an empty file, before the first image is
-    /// read. Plots already there are replaced. `None`, the default, draws nothing.
+    /// read. Plots already there are replaced. When a plot cannot be written at the end, for example to a full disk,
+    /// validation returns that error and no result; draw the plots from the returned report to keep both. `None`, the
+    /// default, draws nothing.
     pub plots_dir: Option<PathBuf>,
 }
 
@@ -402,7 +404,6 @@ fn validate_views(
     cfg: &ValConfig,
     mut mode: Views<'_>,
 ) -> Result<(ValResult, usize, [usize; 3])> {
-    let t0 = Instant::now();
     let (views, edges, trim) = mode.settings();
     let effective = checked_config(&model, ds.class_names().len(), cfg, edges)?;
     let cfg = effective.as_ref();
@@ -413,6 +414,7 @@ fn validate_views(
         // A folder that cannot be used fails here and not after the whole evaluation.
         crate::plots::prepare_eval_dir(dir)?;
     }
+    let t0 = Instant::now();
     let hflip = cfg.tta_hflip;
     let final_nms = &cfg.nms;
     let view_cfg =

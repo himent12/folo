@@ -101,6 +101,9 @@ pub(super) fn fit(image: &Image, side: u32) -> Option<Image> {
 /// An image on a sheet, to draw its objects on.
 pub(super) struct Tile {
     pub canvas: Canvas,
+    /// Width and height of the image. Whether an object is on it is decided in its own pixels: scaled to the tile,
+    /// one just outside can be rounded back in.
+    pub size: [f32; 2],
     /// Pixels of the tile per pixel of the image.
     pub scale: [f32; 2],
 }
@@ -108,8 +111,9 @@ pub(super) struct Tile {
 impl Tile {
     pub fn new(image: &Image, side: u32) -> Option<Self> {
         let fitted = fit(image, side)?;
-        let scale = [fitted.width as f32 / image.width as f32, fitted.height as f32 / image.height as f32];
-        Some(Tile { canvas: Canvas::from_image(fitted), scale })
+        let size = [image.width as f32, image.height as f32];
+        let scale = [fitted.width as f32 / size[0], fitted.height as f32 / size[1]];
+        Some(Tile { canvas: Canvas::from_image(fitted), size, scale })
     }
 
     /// Draws a box, given in pixels of the image, and its tag. Boxes without a size or outside the image are left out.
@@ -121,12 +125,12 @@ impl Tile {
 
     /// Draws a box without its tag. Returns where the tag goes, unless the box has none.
     pub fn outline(&mut self, b: &BoxOverlay) -> Option<(i32, i32)> {
-        let ([sx, sy], canvas) = (self.scale, self.canvas.bounds());
+        let ([w, h], [sx, sy], canvas) = (self.size, self.scale, self.canvas.bounds());
         let edges = [b.bbox.x1 * sx, b.bbox.y1 * sy, b.bbox.x2 * sx, b.bbox.y2 * sy];
-        let overlaps = |lo: f32, hi: f32, size: i32| lo < hi && hi > 0.0 && lo < size as f32;
+        let overlaps = |lo: f32, hi: f32, size: f32| lo < hi && hi > 0.0 && lo < size;
         if edges.iter().any(|v| !v.is_finite())
-            || !overlaps(edges[0], edges[2], canvas.x1)
-            || !overlaps(edges[1], edges[3], canvas.y1)
+            || !overlaps(b.bbox.x1, b.bbox.x2, w)
+            || !overlaps(b.bbox.y1, b.bbox.y2, h)
         {
             return None;
         }

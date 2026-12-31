@@ -331,9 +331,11 @@ from `EpochRecord`s, which convert from the run's `epoch` events. `write_plot` s
 is written beside its destination and renamed over it, so a viewer never opens half an image.
 
 Validation writes the plots of its report when `ValConfig::plots_dir` names a folder. Before it reads the
-first image, it creates the folder and tries to write to it, so a folder that cannot be used fails at once. By default
-nothing is drawn, and the plots change neither the report nor `ValResult::seconds`. The trainer and the CLI do not set
-it yet, nor call the functions above.
+first image, it creates the folder and tries to write to it, so a folder that cannot be used fails at once. A plot that
+cannot be written at the end, for example to a full disk, is an error too, and the result is lost. To keep it in any
+case, leave `plots_dir` unset and call `write_eval_plots` with the report. By default nothing is drawn, and the plots
+change neither the report nor `ValResult::seconds`. The trainer and the CLI do not set it yet, nor call the functions
+above.
 
 ```rust
 let cfg = ValConfig::new(640, 16).with_plots_dir("runs/val".into());

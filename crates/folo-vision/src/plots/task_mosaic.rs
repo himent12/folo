@@ -251,12 +251,11 @@ pub fn draw_obb_mosaic<S: AsRef<str> + Sync>(
 /// Draws the outline of a box. Returns where its class name goes, unless the box is outside the image or too small.
 fn draw_rotated(tile: &mut Tile, o: &ObbOverlay) -> Option<(i32, i32)> {
     let (clip, [sx, sy]) = (tile.canvas.bounds(), tile.scale.map(f64::from));
-    let corners = o.bbox.corners_f64().map(|[x, y]| [x * sx, y * sy]);
-    let (w, h) = (f64::from(clip.x1), f64::from(clip.y1));
+    let (corners, [w, h]) = (o.bbox.corners_f64(), tile.size.map(f64::from));
     // Also false for a box with a value that is not finite.
     let shown = o.bbox.is_valid()
         && quad_intersection_area(&corners, &[[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]) > 0.0;
-    let outline = [0, 1, 2, 3, 0].map(|i: usize| (corners[i][0] as f32, corners[i][1] as f32));
+    let outline = [0, 1, 2, 3, 0].map(|i: usize| ((corners[i][0] * sx) as f32, (corners[i][1] * sy) as f32));
     if !shown || outline.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
         return None;
     }
@@ -566,6 +565,16 @@ mod tests {
             obb(0, 200.0, 200.0, 50.0, 50.0, f32::NAN),
         ] {
             assert!(draw_obb(o) == blank, "{o:?}");
+        }
+        // Just outside images that are scaled, and one pixel inside them.
+        for size in [100, 533, 552, 640] {
+            let image = [Image::new(size, size, GRAY)];
+            let draw = |o: ObbOverlay| draw_obb_mosaic(&image, &[vec![o]], &["a"], 1);
+            let (blank, s) = (draw_obb_mosaic(&image, &[], &["a"], 1), size as f32);
+            for (x, y) in [(s + 25.0, 50.0), (50.0, s + 25.0)] {
+                assert!(draw(obb(0, x, y, 50.0, 50.0, 0.0)) == blank, "{size}: {x}, {y}");
+                assert!(draw(obb(0, x - 1.0, y - 1.0, 50.0, 50.0, 0.0)) != blank, "{size}: {x}, {y}");
+            }
         }
         // Around the whole image: no side is visible, but the class name is.
         let around = draw_obb(obb(1, 240.0, 240.0, 1e6, 1e6, 10.0));

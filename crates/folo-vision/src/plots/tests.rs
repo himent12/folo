@@ -455,18 +455,21 @@ fn mosaics_place_boxes_on_their_image() {
 
 #[test]
 fn boxes_off_the_image_leave_no_trace() {
-    let images = [Image::new(480, 480, [90; 3])];
-    let draw = |b: [f32; 4]| plot_batch_mosaic(&images, &[vec![box_at(0, None, b)]], &["person"], 1);
-    let none = plot_batch_mosaic(&images, &[], &["person"], 1);
-    // Just past each side, where the box, its outline or its tag could still reach the image.
-    for (gone, seen) in [
-        ([-50.0, 80.0, 0.0, 230.0], [-50.0, 80.0, 1.0, 230.0]),
-        ([480.0, 80.0, 530.0, 230.0], [479.0, 80.0, 530.0, 230.0]),
-        ([80.0, -50.0, 230.0, -2.0], [80.0, -50.0, 230.0, 1.0]),
-        ([80.0, 480.0, 230.0, 530.0], [80.0, 479.0, 230.0, 530.0]),
-    ] {
-        assert!(draw(gone) == none, "{gone:?}");
-        assert!(draw(seen) != none, "{seen:?}");
+    // At the size of its tile, enlarged, and shrunk by factors that `f32` cannot hold.
+    for size in [480, 100, 533, 552, 640] {
+        let (images, s) = ([Image::new(size, size, [90; 3])], size as f32);
+        let draw = |b: [f32; 4]| plot_batch_mosaic(&images, &[vec![box_at(0, None, b)]], &["person"], 1);
+        let none = plot_batch_mosaic(&images, &[], &["person"], 1);
+        // Just past each side, where the box, its outline or its tag could still reach the image.
+        for (gone, seen) in [
+            ([-50.0, 20.0, 0.0, 80.0], [-50.0, 20.0, 1.0, 80.0]),
+            ([s, 20.0, s + 50.0, 80.0], [s - 1.0, 20.0, s + 50.0, 80.0]),
+            ([20.0, -50.0, 80.0, 0.0], [20.0, -50.0, 80.0, 1.0]),
+            ([20.0, s, 80.0, s + 50.0], [20.0, s - 1.0, 80.0, s + 50.0]),
+        ] {
+            assert!(draw(gone) == none, "{size}: {gone:?}");
+            assert!(draw(seen) != none, "{size}: {seen:?}");
+        }
     }
 }
 
