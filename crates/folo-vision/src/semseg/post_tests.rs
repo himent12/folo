@@ -118,5 +118,5 @@ fn a_mask_too_large_for_memory_is_an_error() {
         assert_eq!([mask.width(), mask.height()], orig.map(|v| v as usize));
     }
     // The places of the pixels take more memory than the mask of an image that is one pixel high.
-    assert!(spans(isize::MAX as usize / 32, 2, |v| v).is_none());
+    assert!(spans(usize::MAX, 2, |v| v).is_none());
 }
