@@ -9,6 +9,7 @@ from unittest import mock
 
 import _helpers
 import folo
+from folo._training import public_settings
 from folo.callbacks import (
     ClearmlCallback, CsvCallback, MlflowCallback, TrainCallback, TrainEpoch, TrainRun, WandbCallback, _Followers,
 )
@@ -123,6 +124,15 @@ class TestOrder(unittest.TestCase):
         self.assertEqual(log[-1], ("b.end", "completed"))
         with self.assertWarnsRegex(RuntimeWarning, "failed at the end of the run: KeyError"): feed(callbacks, started()).fail(OSError())
 
+    def test_an_interrupt_at_the_end_does_not_skip_the_others(self) -> None:
+        class Interrupted(TrainCallback):
+            def on_train_end(self, run: TrainRun) -> None: raise KeyboardInterrupt
+
+        diary = Diary()
+        with self.assertRaises(KeyboardInterrupt): feed([Interrupted(), diary], started()).finish(outcome())
+        with self.assertWarnsRegex(RuntimeWarning, "KeyboardInterrupt"): feed([Interrupted(), diary], started()).fail(OSError())
+        self.assertEqual([entry for entry in diary.log if entry[0] == "end"], [("end", "completed"), ("end", "failed")])
+
     def test_wrong_callbacks_are_refused(self) -> None:
         for wrong, why in ((Diary, r"make an object of it with \(\)"), (print, "derive its class")):
             with self.assertRaisesRegex(folo.FoloInvalidConfigError, why): _Followers([wrong], TrainRun())  # type: ignore[list-item]
@@ -153,7 +163,7 @@ class TestTraining(unittest.TestCase):
 
         self_model = self.model
         result = self.model.train(
-            "secret.yaml", epochs=1, name="exp", lora_rank=8, lora_target=["neck"], csv=True, webhook="http://10.0.0.1/key", optimizer="muon", patience=5,
+            "secret.yaml", epochs=1, name="exp", lora_rank=8, lora_target=["neck", "http://10.0.0.1/key"], csv=True, webhook="http://10.0.0.1/key", optimizer="muon", patience=5,
             token="t0ken", overrides={"momentum": 0.9, "distill": {"teacher": "a/b.folo"}, "note": "private"}, callbacks=iter([diary, Last()]),
             on_event=events.append, verbose=False,
         )
@@ -164,9 +174,16 @@ class TestTraining(unittest.TestCase):
         self.assertEqual((weights, result.lora_adapter), (self.tmp / "best.folo", None))  # It has switched to the new weights already.
         # No path, address, password or name of a dataset.
         self.assertEqual((run.model, run.name, run.resumed, run.settings), ("mine", "exp", False, {
-            "epochs": 1, "device": "cpu", "lora_rank": 8, "lora_target": ["neck"], "csv": True, "optimizer": "muon", "patience": 5,
+            "epochs": 1, "device": "cpu", "lora_rank": 8, "lora_target": "custom", "csv": True, "optimizer": "muon", "patience": 5,
             "momentum": 0.9,
         }))
+
+    def test_only_known_layers_of_lora_are_shown(self) -> None:
+        for target, want in (
+            ("all_linear", {"lora_target": "all_linear"}), ("a/b", {"lora_target": "custom"}), (["neck"], {"lora_target": "custom"}),
+            ({"custom_patterns": ["a/b"]}, {"lora_target": "custom"}), (None, {}),
+        ):
+            self.assertEqual(public_settings({"lora_target": target, "head": {"a": "b"}, "webhook": "http://10.0.0.1"}), want)
 
     def test_a_failed_run_ends_them_and_raises_its_error(self) -> None:
         diary = Diary(fails="end")
@@ -307,6 +324,25 @@ class TestLoggers(unittest.TestCase):
             for n in range(8, 13): followers.handle(epoch(n))
         with self.assertWarnsRegex(RuntimeWarning, "offline"): followers.finish(outcome())  # However many there were before.
         run.finish.assert_called_once()  # It is closed all the same.
+
+    def test_warnings_that_are_errors_change_nothing(self) -> None:
+        run = mock.Mock()
+        self.package("wandb", run=None, init=mock.Mock(return_value=run))
+        run.log.side_effect = [OSError("offline"), OSError("offline"), None, None]
+        with warnings.catch_warnings(), self.assertLogs("folo", "WARNING") as logs:
+            warnings.simplefilter("error")
+            feed([Diary(fails="end"), WandbCallback()], started(), epoch(1), epoch(2)).fail(OSError())
+        self.assertEqual([record.getMessage().split(":")[0] for record in logs.records], [
+            "WandbCallback failed, and training goes on", "WandbCallback failed, and training goes on", "a callback failed at the end of the run"])
+        run.finish.assert_called_once_with(exit_code=1)
+
+    def test_an_interrupt_in_the_last_report_still_closes_the_run(self) -> None:
+        run = mock.Mock()
+        self.package("wandb", run=None, init=mock.Mock(return_value=run))
+        run.log.side_effect = [OSError("offline"), KeyboardInterrupt]
+        with self.assertWarns(RuntimeWarning): followers = feed([WandbCallback()], started(), epoch(1))
+        with self.assertRaises(KeyboardInterrupt): followers.finish(outcome())
+        run.finish.assert_called_once_with(exit_code=0)
 
     def test_a_logger_that_cannot_start_stops_the_run(self) -> None:
         self.package("wandb", run=None, init=mock.Mock(side_effect=PermissionError("not logged in")))

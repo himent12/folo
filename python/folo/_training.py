@@ -8,8 +8,10 @@ from ._ffi import _require_bool
 from .errors import _invalid_config
 
 _SWITCHES = ("lora_train_bn", "lora_save_adapter", "csv", "tensorboard", "jsonl")
-# Settings whose text is a choice. The text of any other can be a path, an address or a password.
-_CHOICES = frozenset(("recipe", "optimizer", "lr_schedule", "head", "batch", "device", "cache", "amp", "lora_target"))
+# Settings whose text is a choice: `folo train` refuses any other text before a callback starts. The text of a setting that is
+# not here can be a path, an address or a password.
+_CHOICES = frozenset(("recipe", "optimizer", "lr_schedule", "head", "batch", "device", "cache", "amp"))
+_LORA_TARGETS = frozenset(("backbone_and_neck", "all_conv1x1", "all_linear", "attention_qkv_proj"))
 
 
 def training_keys(
@@ -39,9 +41,13 @@ def training_keys(
 def public_settings(settings: Mapping[str, Any]) -> Dict[str, Any]:
     """What a callback may send to a service: numbers, switches, and the text of known choices.
 
-    An unknown text stays here. It can be a path, the name of a dataset, an address or a password.
+    An unknown text stays here. It can be a path, the name of a dataset, an address or a password. The patterns of a
+    ``lora_target`` are such a text, because one that matches no layer is allowed next to others: they become ``custom``.
     """
-    return {
+    shown = {
         name: value for name, value in settings.items()
-        if isinstance(value, (bool, int, float)) or name in _CHOICES and value is not None
+        if isinstance(value, (bool, int, float)) or name in _CHOICES and isinstance(value, str)
     }
+    if (target := settings.get("lora_target")) is not None:
+        shown["lora_target"] = target if isinstance(target, str) and target in _LORA_TARGETS else "custom"
+    return shown

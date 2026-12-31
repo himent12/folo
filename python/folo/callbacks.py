@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import logging
 import math
 import os
 import warnings
@@ -203,16 +204,25 @@ class _Followers:
         """Ends every callback after an error, which the caller raises. So an exception of a callback is only a warning."""
         self.run.status, self.run.error = "stopped" if isinstance(error, KeyboardInterrupt) else "failed", error
         for problem in self._end():
-            warnings.warn(f"a callback failed at the end of the run: {problem!r}", RuntimeWarning, stacklevel=4)
+            _warn(f"a callback failed at the end of the run: {problem!r}", stacklevel=5)
 
-    def _end(self) -> List[Exception]:
-        started, self._started, errors = self._started, [], []
+    def _end(self) -> List[BaseException]:
+        started, self._started = self._started, []
+        errors: List[BaseException] = []
         for callback in started:
             try:
                 callback.on_train_end(self.run)
-            except Exception as exc:
+            except BaseException as exc:  # Also Ctrl+C: the others still have to close what they opened.
                 errors.append(exc)
         return errors
+
+
+def _warn(message: str, stacklevel: int) -> None:
+    """Warns, and never raises. A program can turn warnings into errors, but these come while something else is finished."""
+    try:
+        warnings.warn(message, RuntimeWarning, stacklevel=stacklevel)
+    except RuntimeWarning:
+        logging.getLogger("folo").warning("%s", message)
 
 
 # --- Loggers --------------------------------------------------------------------------------------------------------
@@ -247,9 +257,11 @@ class _Logger(TrainCallback):
     def on_train_end(self, run: TrainRun) -> None:
         """Logs what is still missing, and closes the log."""
         self._failures = 0  # The last report counts, however many there were.
-        if self._waiting:
-            self._try(self._catch_up)
-        self._try(lambda: self._close(run))
+        try:
+            if self._waiting:
+                self._try(self._catch_up)
+        finally:  # Also after Ctrl+C.
+            self._try(lambda: self._close(run))
 
     def _catch_up(self) -> None:
         while self._waiting:
@@ -264,7 +276,7 @@ class _Logger(TrainCallback):
             self._failures += 1
             if self._failures <= _MAX_WARNINGS:
                 more = "" if self._failures < _MAX_WARNINGS else " More failures in a row are not reported."
-                warnings.warn(f"{type(self).__name__} failed, and training goes on: {exc!r}.{more}", RuntimeWarning, stacklevel=2)
+                _warn(f"{type(self).__name__} failed, and training goes on: {exc!r}.{more}", stacklevel=3)
 
     def _open(self, run: TrainRun) -> None:
         raise NotImplementedError

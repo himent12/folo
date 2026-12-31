@@ -263,9 +263,10 @@ Four loggers are ready to use. Each package is only imported when you make the o
 | `CsvCallback(path)` | nothing. For a file anywhere: `csv=True` writes into the folder of the run |
 
 - **What is sent:** the name of the run, the architecture, losses, accuracy, learning rate, and those settings of `train` that
-  are numbers, switches or known choices such as `optimizer`. No path, dataset name, address or error message. Add your own
-  with `config=` (`params=` for MLflow). `upload_weights=True` also sends the best weights. W&B and ClearML record more on
-  their own, such as the machine and the program's output: see their settings.
+  are numbers, switches or known choices such as `optimizer`. No path, dataset name, address or error message, and
+  patterns in `lora_target` are only called `custom`. Add your own with `config=` (`params=` for MLflow).
+  `upload_weights=True` also sends the best weights. W&B and ClearML record more on their own, such as the machine and the
+  program's output: see their settings.
 - **Failures:** a logger that cannot start stops the run, so that no long run goes unrecorded by mistake. After that a
   failure is a warning, and the epochs that are missing are sent with the next one.
 - **A run of yours that is active** (`wandb.init`, `mlflow.start_run`, `Task.init`) is used and stays open.
