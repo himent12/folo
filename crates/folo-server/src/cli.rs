@@ -59,11 +59,8 @@ pub fn run_command(
 
 /// `config` with the recorded value of each setting that [`train_command`] gives as a flag. A run that continued a
 /// checkpoint trained with the checkpoint's settings, whatever its own `config` says. `device` stays, and so does the
-/// batch that auto-batch started from. A swarm cannot continue a checkpoint.
+/// batch that auto-batch started from.
 fn with_recorded_flags(config: &TrainConfig, run_dir: &std::path::Path) -> TrainConfig {
-    if config.compute.as_ref().is_some_and(|c| c.swarm_size > 1) {
-        return config.clone();
-    }
     let Some(run) = recorded_train(run_dir) else { return config.clone() };
     let mut flags = serde_json::to_value(config).expect("configs serialize");
     for key in [
@@ -279,7 +276,8 @@ pub fn check_optimizer(config: &TrainConfig) -> crate::error::Result<()> {
 /// Refuses (`invalid_config`) the command of a LoRA run without `--weights`: LoRA adapts a pretrained model, and the
 /// server does not know which one a continued checkpoint started from.
 fn check_lora(cmd: &CliCommand) -> crate::error::Result<()> {
-    if starts_from_weights(cmd) || !cmd.argv.iter().any(|a| a.starts_with("lora_rank=")) {
+    let lora = cmd.argv.windows(2).any(|w| w[0] == "--set" && w[1].starts_with("lora_rank="));
+    if !lora || starts_from_weights(cmd) {
         return Ok(());
     }
     Err(crate::error::Error::invalid_config(

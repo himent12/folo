@@ -302,18 +302,21 @@ fn recorded_settings_are_pinned_where_they_count() {
 #[test]
 fn settings_that_act_on_weights_need_them() {
     let dir = TestDir::new("cli-weights-settings");
-    let c = cfg();
-    let command = |weights, run: &folo_vision::TrainConfig| {
+    let mut c = cfg();
+    let command_of = |c: &TrainConfig, weights, run: &folo_vision::TrainConfig| {
         write_cfg(&dir, serde_json::to_value(run).unwrap());
-        run_command(&c, &dir, "data", DatasetFormat::Auto, weights, Some("folo-n"), None)
+        run_command(c, &dir, "data", DatasetFormat::Auto, weights, Some("folo-n"), None)
     };
+    let command = |weights, run: &folo_vision::TrainConfig| command_of(&cfg(), weights, run);
     let mut run = folo_vision::TrainConfig::for_arch("folo-n");
     (run.transfer_bias_lr_cap, run.transfer_match_classes) = (Some(0.05), true);
     assert_eq!(command(None, &run).unwrap().cli, "folo train --data data");
     let cmd = command(Some("folo-n"), &run).unwrap();
     assert!(cmd.cli.contains("transfer_bias_lr_cap=0.05") && cmd.cli.contains("transfer_match_classes=true"));
 
-    // The trainer refuses LoRA without weights.
+    // The trainer refuses LoRA without weights. A name is not a setting.
+    c.name = "lora_rank=4".into();
+    assert!(command_of(&c, None, &run).unwrap().cli.ends_with("--name lora_rank=4"));
     run.lora_rank = 4;
     let e = command(None, &run).unwrap_err().body;
     assert!(e.code == "invalid_config" && e.message.contains("LoRA"), "{e:?}");
@@ -345,10 +348,14 @@ fn recorded_flags_replace_the_api_config() {
     let cli = command(&c, &run, Some(on));
     assert!(cli.contains("--batch 24") && cli.ends_with("--set auto_batch=true"), "{cli}");
 
-    // Records of a swarm that differ would need a `--set` or a flag that the cloud command does not have.
-    c.compute = serde_json::from_value(json!({ "connection_id": "cc_1", "offer_id": "L4", "swarm_size": 2 }))
-        .unwrap();
-    assert_eq!(with_recorded_flags(&c, &dir), c);
+    // An optimizer of a newer FOLO is refused, also for a swarm.
+    let swarm = json!({ "connection_id": "cc_1", "offer_id": "L4", "swarm_size": 2 });
+    for compute in [None, serde_json::from_value(swarm).unwrap()] {
+        c.compute = compute;
+        write_cfg(&dir, json!({ "optimizer": "new-opt" }));
+        let cmd = run_command(&c, &dir, "data", DatasetFormat::Auto, None, None, None);
+        assert!(cmd.unwrap_err().body.message.contains("optimizer is unknown"));
+    }
 }
 
 #[test]
