@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import configparser
 import csv
 import email.parser
 import fnmatch
@@ -46,7 +47,14 @@ LICENSES = {
 NATIVE_SUFFIXES = {".dll", ".so", ".dylib", ".pyd", ".exe", ".lib", ".pdb"}
 # What a manylinux wheel may expect from the system: glibc, its loader and libgcc.
 SYSTEM_LIBS = re.compile(r"(lib(c|m|dl|rt|pthread|util|resolv|gcc_s)|ld-linux-(x86-64|aarch64))\.so\.\d+")
-# What Windows does not have until something installs the Visual C++ runtime. (The Universal CRT is part of Windows.)
+# What every Mac has. Homebrew's libraries are elsewhere, and @rpath would mean a library the wheel does not carry.
+MACOS_LIBS = re.compile(r"/(usr/lib|System/Library)/.+")
+# Parts of every Windows since 10; add another one when FOLO starts to use it. The Universal CRT (api-ms-win-crt-*) is
+# one of them, the Visual C++ runtime is not.
+WINDOWS_LIBS = re.compile(
+    r"((api|ext)-ms-win-[\w-]+|advapi32|bcrypt|bcryptprimitives|combase|crypt32|d3d11|d3d12|dbghelp|dwmapi|dxgi|gdi32|"
+    r"iphlpapi|kernel32|ncrypt|ntdll|ole32|oleaut32|opengl32|pdh|powrprof|propsys|psapi|rpcrt4|secur32|setupapi|shell32|"
+    r"shlwapi|user32|userenv|version|winmm|ws2_32)\.dll", re.IGNORECASE)
 VISUAL_CPP = re.compile(r"(vcruntime|msvcp|msvcr|concrt|vcomp)\d.*\.dll", re.IGNORECASE)
 
 # `folo` on PATH, unless python/pyproject.toml has its own [project.scripts] entry for it.
@@ -54,10 +62,29 @@ LAUNCHER = '''"""Runs the `folo` program of this wheel (written by scripts/build
 
 import os
 import signal
+import struct
 import subprocess
 import sys
 
 PROGRAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "folo.exe" if os.name == "nt" else "folo")
+
+
+def _end_with_launcher(process: subprocess.Popen) -> None:
+    """Has Windows end the program when this launcher is killed, by a job object that closes with the launcher."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    job = kernel32.CreateJobObjectW(None, None)
+    # A JOBOBJECT_EXTENDED_LIMIT_INFORMATION (9) with KILL_ON_JOB_CLOSE and SILENT_BREAKAWAY_OK: what the program starts
+    # itself, such as a browser, stays out of the job.
+    limits = struct.pack("<16xI124x", 0x2000 | 0x1000)
+    kernel32.SetInformationJobObject(job, 9, limits, len(limits))
+    kernel32.AssignProcessToJobObject(job, int(process._handle))
 
 
 def main() -> int:
@@ -66,13 +93,16 @@ def main() -> int:
         os.execv(PROGRAM, command)
     # Windows cannot replace a process. Ctrl+C reaches the program too, which shuts down on its own terms.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    return subprocess.call(command)
+    process = subprocess.Popen(command)
+    _end_with_launcher(process)
+    return process.wait()
 '''
 
+# Real paths, because the SDK resolves the library's: the temp dir may be a link (macOS) or a short name (RUNNER~1).
 SMOKE = """
 import json, os, folo, folo._ffi
-report, lib = folo.devices(), folo._ffi.get_lib().path
-print(json.dumps({"lib": lib, "package": os.path.dirname(os.path.abspath(folo.__file__)), "python": folo.__version__,
+report, lib = folo.devices(), os.path.realpath(folo._ffi.get_lib().path)
+print(json.dumps({"lib": lib, "package": os.path.dirname(os.path.realpath(folo.__file__)), "python": folo.__version__,
                   "library": folo.library_version(), "devices": [d.id for d in report.devices]}))
 """
 
@@ -114,8 +144,8 @@ def parse_platform(tag: str) -> Platform:
 class Binary(NamedTuple):
     system: str
     arch: str
-    floor: Optional[Tuple[int, int]]  # the glibc or macOS the binary needs, None when it needs none in particular
-    needed: List[str]  # ELF and PE: the shared libraries it links
+    floor: Optional[Tuple[int, ...]]  # the glibc or macOS the binary needs, None when it needs none in particular
+    needed: List[str]  # the shared libraries it links
 
 
 def _cstr(data: bytes, at: int) -> str:
@@ -139,15 +169,18 @@ def _read_elf(data: bytes) -> Binary:
             for tag, value in struct.iter_unpack("<qQ", data[offset:offset + length]):
                 if tag == 0: break
                 if tag == 1: needed.append(_cstr(data, sections[link][1] + value))
-        elif kind == 0x6FFFFFFE:
+        elif kind == 0x6FFFFFFE and length:
             strings, entry = sections[link][1], offset
             while True:
                 n_aux, _, aux, following = struct.unpack_from("<H3I", data, entry + 2)
                 aux += entry
                 for _ in range(n_aux):
                     name, step = struct.unpack_from("<2I", data, aux + 8)
-                    if m := re.match(r"GLIBC_(\d+)\.(\d+)", _cstr(data, strings + name)):
+                    version = _cstr(data, strings + name)
+                    if m := re.match(r"GLIBC_(\d+)\.(\d+)", version):
                         versions.add((int(m[1]), int(m[2])))
+                    elif version == "GLIBC_ABI_DT_RELR":  # the loader must know packed relocations
+                        versions.add((2, 36))
                     aux += step
                 if not following: break
                 entry += following
@@ -157,15 +190,23 @@ def _read_elf(data: bytes) -> Binary:
 def _read_macho(data: bytes) -> Binary:
     arch = {0x0100000C: "arm64", 0x01000007: "x86_64"}.get(struct.unpack_from("<I", data, 4)[0], "unknown")
     at, floor = 32, None
+    needed: List[str] = []
     for _ in range(struct.unpack_from("<I", data, 16)[0]):
         command, size = struct.unpack_from("<2I", data, at)
+        if size < 8:
+            raise WheelError("a damaged Mach-O file (a load command without a size)")
+        if command & 0x7FFFFFFF in (0x0C, 0x18, 0x1F, 0x20, 0x23):  # LC_LOAD_DYLIB; weak, re-exported, lazy, upward
+            needed.append(_cstr(data, at + struct.unpack_from("<I", data, at + 8)[0]))
+        if command == 0x32 and struct.unpack_from("<I", data, at + 8)[0] != 1:
+            raise WheelError("a Mach-O file for another Apple system than macOS")
         if command in (0x32, 0x24):  # LC_BUILD_VERSION, LC_VERSION_MIN_MACOSX
             version = struct.unpack_from("<I", data, at + (12 if command == 0x32 else 8))[0]
-            floor = (version >> 16, version >> 8 & 0xFF)
+            patch = version & 0xFF
+            floor = (version >> 16, version >> 8 & 0xFF, *([patch] if patch else []))
         at += size
     if floor is None:
         raise WheelError("a Mach-O file that does not say which macOS it was built for")
-    return Binary("macos", arch, floor, [])
+    return Binary("macos", arch, floor, needed)
 
 
 def _read_pe(data: bytes) -> Binary:
@@ -177,19 +218,21 @@ def _read_pe(data: bytes) -> Binary:
     arch = {0x8664: "x86_64", 0xAA64: "arm64"}.get(machine, "unknown")
     if struct.unpack_from("<H", data, pe + 24)[0] != 0x20B:
         raise WheelError("not a 64-bit Windows binary")
-    # (size, address, size in the file, offset in the file) of every section, to find addresses in the file.
-    table = [struct.unpack_from("<4I", data, pe + 24 + size + 40 * i + 8) for i in range(sections)]
+    # (address, size in the file, offset in the file) of every section, to find addresses in the file.
+    table = [struct.unpack_from("<3I", data, pe + 24 + size + 40 * i + 12) for i in range(sections)]
 
     def offset(address: int) -> int:
-        return next(raw + address - start for length, start, stored, raw in table
-                    if start <= address < start + max(length, stored))
+        return next(raw + address - start for start, stored, raw in table if start <= address < start + stored)
 
     needed: List[str] = []
-    if imports := struct.unpack_from("<I", data, pe + 24 + 120)[0]:
-        at = offset(imports)
-        while name := struct.unpack_from("<I", data, at + 12)[0]:
-            needed.append(_cstr(data, offset(name)))
-            at += 20
+    directories = struct.unpack_from("<I", data, pe + 24 + 108)[0]
+    # (data directory, size of an entry, where it has the library's name) of the imports and the delay-loaded imports.
+    for index, step, field in ((1, 20, 12), (13, 32, 4)):
+        if index < directories and (imports := struct.unpack_from("<I", data, pe + 24 + 112 + 8 * index)[0]):
+            at = offset(imports)
+            while name := struct.unpack_from("<I", data, at + field)[0]:
+                needed.append(_cstr(data, offset(name)))
+                at += step
     return Binary("windows", arch, None, needed)
 
 
@@ -220,11 +263,9 @@ def check_binary(name: str, data: bytes, platform: Platform) -> None:
         what = "glibc" if platform.system == "linux" else "macOS"
         raise WheelError(f"{name} needs {what} {'.'.join(map(str, binary.floor))}, newer than the "
                          f"{'.'.join(map(str, platform.floor))} that {platform.tag} promises")
-    if platform.system == "windows":
-        extra, hint = list(filter(VISUAL_CPP.fullmatch, binary.needed)), "; build with RUSTFLAGS=-Ctarget-feature=+crt-static"
-    else:
-        extra, hint = [lib for lib in binary.needed if not SYSTEM_LIBS.fullmatch(lib)], ""
-    if extra:
+    known = {"windows": WINDOWS_LIBS, "macos": MACOS_LIBS, "linux": SYSTEM_LIBS}[platform.system]
+    if extra := [lib for lib in binary.needed if not known.fullmatch(lib)]:
+        hint = "; build with RUSTFLAGS=-Ctarget-feature=+crt-static" if any(map(VISUAL_CPP.fullmatch, extra)) else ""
         raise WheelError(f"{name} links {', '.join(extra)}, which a clean machine may not have{hint}")
 
 
@@ -369,6 +410,28 @@ def build_wheel(platform: Platform, library: Path, program: Optional[Path], out_
 # Checking a wheel --------------------------------------------------------------------------------------------------
 
 
+def check_command(points: str, files: Dict[str, bytes], program: str) -> bool:
+    """Whether the wheel has a `folo` command. Fails when it would not start, or when the program has no command."""
+    parser = configparser.ConfigParser(delimiters="=", interpolation=None)
+    parser.optionxform = str  # names of commands are case-sensitive
+    try:
+        parser.read_string(points)
+    except configparser.Error as exc:
+        raise WheelError(f"entry_points.txt cannot be read: {exc}") from exc
+    command = parser.get("console_scripts", "folo", fallback=None)
+    if command is None:
+        if program in files:
+            raise WheelError("the wheel holds the folo program but no `folo` command")
+        return False
+    module = command.partition(":")[0].strip()
+    path = module.replace(".", "/")
+    if f"{path}.py" not in files and f"{path}/__init__.py" not in files:
+        raise WheelError(f"the `folo` command runs {module}, which the wheel does not have")
+    if path == BIN_DIR and program not in files:
+        raise WheelError(f"the `folo` command runs {program}, which the wheel does not have")
+    return True
+
+
 def check_archive(wheel: Path) -> Dict[str, Any]:
     """Checks a wheel's name, metadata, RECORD, layout and binaries without installing it."""
     m = re.fullmatch(r"(folo)-([0-9a-z.]+)-py3-none-(\w+)\.whl", wheel.name)
@@ -389,7 +452,10 @@ def check_archive(wheel: Path) -> Dict[str, Any]:
     library, program = f"{LIB_DIR}/{platform.library}", f"{BIN_DIR}/{platform.program}"
     if missing := [name for name in [*required, library] if name not in files]:
         raise WheelError(f"{wheel.name} has no {', '.join(missing)}")
-    record = {row[0]: row[1:] for row in csv.reader(io.StringIO(files[f"{info}/RECORD"].decode())) if row}
+    rows = [row for row in csv.reader(io.StringIO(files[f"{info}/RECORD"].decode())) if row]
+    record = {row[0]: row[1:] for row in rows}
+    if len(record) != len(rows):
+        raise WheelError("RECORD lists a file twice")
     if odd := set(record) ^ set(files):
         raise WheelError(f"RECORD and the archive disagree about {', '.join(sorted(odd))}")
     for name, data in files.items():
@@ -408,10 +474,9 @@ def check_archive(wheel: Path) -> Dict[str, Any]:
         check_binary(name, files[name], platform)
         if not modes[name] & 0o100:
             raise WheelError(f"{name} is not executable")
-    if program in files and b"folo = " not in files.get(f"{info}/entry_points.txt", b""):
-        raise WheelError("the wheel holds the folo program but no `folo` command")
+    command = check_command(files.get(f"{info}/entry_points.txt", b"").decode(), files, program)
     return {"wheel": wheel.name, "version": m[2], "platform": platform.tag, "bytes": wheel.stat().st_size,
-            "files": len(files), "program": program in files}
+            "files": len(files), "program": program in files, "command": command}
 
 
 def _run(command: List[str], cwd: str, env: Dict[str, str]) -> str:
@@ -443,10 +508,13 @@ def check_install(wheel: Path, report: Dict[str, Any]) -> Dict[str, Any]:
             if wheel_version(smoke[what]) != report["version"]:
                 raise WheelError(f"the wheel is {report['version']}, its {what} says {smoke[what]}")
         report["devices"] = smoke["devices"]
-        if report["program"]:
+        if report["command"]:
             report["folo"] = _run([os.path.join(scripts, "folo"), "--version"], tmp, env).strip()
             if smoke["library"] not in report["folo"].split():
                 raise WheelError(f"`folo --version` says {report['folo']!r}, the library is {smoke['library']}")
+        if report["program"]:
+            doctor = json.loads(_run([os.path.join(scripts, "folo"), "doctor", "--json"], tmp, env))
+            report["studio"] = doctor["web_source"] == "embedded"
     return report
 
 

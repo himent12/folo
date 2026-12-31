@@ -1,7 +1,7 @@
 # The build context of the Dockerfile: nothing but what it compiles, so weights, datasets, credentials and build
 # output never reach the builder. A new input of the build has to be added here.
 *
-!.cargo
+!.cargo/config.toml
 !Cargo.lock
 !Cargo.toml
 !LICENSE-APACHE
@@ -20,6 +20,9 @@ apps/studio/public/folo-wasm
 **/node_modules
 **/target
 **/*.folo
-**/.env
+**/*.local
 **/*.key
-**/.DS_Store
+# Local settings and credentials: .env, .env.production, .npmrc and the like. The build needs none of the hidden files.
+apps/studio/**/.*
+crates/**/.*
+design/**/.*

@@ -135,8 +135,10 @@ When a variable is unset the jobs run on GitHub-hosted runners: `ubuntu-22.04` f
 the Linux install test, `ubuntu-latest` for the other Linux jobs, `windows-latest` for Windows. The `plan` job
 writes the chosen `runs-on` into each CLI matrix entry, and its summary lists them.
 
-- **Linux on arm64 has no self-hosted runner** either: its wheel always builds on GitHub-hosted `ubuntu-24.04-arm`.
-- **macOS has no self-hosted runner**: the macOS build always runs on GitHub-hosted `macos-latest`. Set
+- **Linux on arm64 has no self-hosted runner**: its wheel always builds on GitHub-hosted `ubuntu-24.04-arm`, and the
+  release waits for it. When hosted runners are unavailable, skip it with
+  `gh variable set FOLO_RELEASE_LINUX_ARM64 --body false`. The release then has no arm64 Linux wheel.
+- **macOS has no self-hosted runner** either: the macOS build always runs on GitHub-hosted `macos-latest`. Set
   `FOLO_RELEASE_MACOS` to `false` (`gh variable set FOLO_RELEASE_MACOS --body false`) whenever hosted runners are
   unavailable, so tag builds and dispatches skip it instead of queueing a job GitHub refuses to start (for example
   when the account's billing blocks hosted runners). A release built that way ships without the macOS archive, so

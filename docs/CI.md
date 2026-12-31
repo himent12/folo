@@ -159,7 +159,8 @@ The same variables drive every workflow, `release.yml` included (its Linux and W
 build matrix that its `plan` job writes). Release builds are the exception to the persistent target dir: they always start
 from an empty one in `$RUNNER_TEMP` so no stale artifact reaches a shipped binary, and they need no tools
 preinstalled beyond the basics listed in docs/RELEASE.md, Runners. macOS release builds have no self-hosted runner
-and use GitHub-hosted `macos-latest`; `FOLO_RELEASE_MACOS=false` skips them.
+and use GitHub-hosted `macos-latest`; `FOLO_RELEASE_MACOS=false` skips them. The arm64 Linux wheel uses GitHub-hosted
+`ubuntu-24.04-arm`; `FOLO_RELEASE_LINUX_ARM64=false` skips it.
 
 ## Self-hosted runners
 - **Security.** A self-hosted runner executes the code of a pull request (tests, build scripts, npm lifecycle

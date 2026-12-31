@@ -50,18 +50,23 @@ def pe(machine=0x8664, needed=("KERNEL32.dll", "api-ms-win-crt-heap-l1-1-0.dll")
     start, names = 20 * (len(needed) + 1), [lib.encode() + b"\0" for lib in needed]
     table = b"".join(struct.pack("<5I", 0, 0, 0, 0x1000 + start + sum(map(len, names[:i])), 0)
                      for i in range(len(names))) + bytes(20)
-    body, optional = table + b"".join(names), struct.pack("<H118xI116x", 0x20B, 0x1000)
+    body, optional = table + b"".join(names), struct.pack("<H106xI8xI116x", 0x20B, 16, 0x1000)
     raw = 0x40 + 24 + len(optional) + 40
     return (b"MZ".ljust(0x3C, b"\0") + struct.pack("<I", 0x40) + b"PE\0\0"
             + struct.pack("<2H12x2H", machine, 1, len(optional), 0) + optional
             + struct.pack("<8s4I16x", b".rdata", len(body), 0x1000, len(body), raw) + body)
 
 
-def macho(minimum=(11, 0), cpu=0x0100000C, legacy=False):
-    version = minimum[0] << 16 | minimum[1] << 8
-    command = struct.pack("<4I", 0x24, 16, version, 0) if legacy else struct.pack("<6I", 0x32, 24, 1, version, 0, 0)
-    uuid = struct.pack("<2I", 0x1B, 24) + bytes(16)
-    return struct.pack("<8I", 0xFEEDFACF, cpu, 0, 6, 2, len(uuid + command), 0, 0) + uuid + command
+def macho(minimum=(11, 0, 0), cpu=0x0100000C, legacy=False, system=1,
+          needed=("/usr/lib/libSystem.B.dylib", "/System/Library/Frameworks/Metal.framework/Versions/A/Metal")):
+    """A Mach-O file with its own name, the libraries (the last one linked weakly) and the oldest system."""
+    version = minimum[0] << 16 | minimum[1] << 8 | minimum[2]
+    commands = [struct.pack("<4I", 0x24, 16, version, 0) if legacy else struct.pack("<6I", 0x32, 24, system, version, 0, 0)]
+    for i, lib in enumerate(("@rpath/libfolo_ffi.dylib", *needed)):
+        kind = 0x0D if i == 0 else 0x80000018 if i == len(needed) else 0x0C
+        name = lib.encode().ljust((len(lib) // 8 + 1) * 8, b"\0")
+        commands.append(struct.pack("<6I", kind, 24 + len(name), 24, 0, 0, 0) + name)
+    return struct.pack("<8I", 0xFEEDFACF, cpu, 0, 6, len(commands), sum(map(len, commands)), 0, 0) + b"".join(commands)
 
 
 NATIVE = {LINUX: elf(), "manylinux_2_28_aarch64": elf(machine=0xB7), WINDOWS: pe(), MACOS: macho()}
@@ -156,6 +161,7 @@ class BuildTest(WheelTest):
         root = self.tmp / "repo"
         toml = b'[project]\nname = "folo"\nversion = "1.2.0-rc.3"\n[project.scripts]\nfolo = "folo.x:main"\n'
         for name, data in {"python/pyproject.toml": toml, "python/folo/__init__.py": b"", "python/tests/__init__.py": b"",
+                           "python/folo/x.py": b"",
                            "python/folo/_templates/app.cpp": b"int main;", "python/folo/_libs/libfolo_ffi.so": b"stale",
                            "python/folo/old.dll": b"stale", "python/folo/__pycache__/a.pyc": b"", "LICENSE-MIT": b"",
                            "LICENSE-APACHE": b"", "crates/folo-bench/NOTICE.md": b""}.items():
@@ -164,7 +170,7 @@ class BuildTest(WheelTest):
         self.assertEqual(wheel.name, f"folo-1.2.0rc3-py3-none-{LINUX}.whl")
         with zipfile.ZipFile(wheel) as archive:
             self.assertEqual([n for n in archive.namelist() if n.startswith(("folo/", "tests"))],
-                             ["folo/__init__.py", "folo/_templates/app.cpp", "folo/_libs/libfolo_ffi.so"])
+                             ["folo/__init__.py", "folo/_templates/app.cpp", "folo/x.py", "folo/_libs/libfolo_ffi.so"])
             self.assertEqual(archive.read("folo/_libs/libfolo_ffi.so"), NATIVE[LINUX])
             # The project's own `folo` command wins over the launcher.
             self.assertIn(b"folo = folo.x:main", archive.read("folo-1.2.0rc3.dist-info/entry_points.txt"))
@@ -188,9 +194,16 @@ class PlatformTest(WheelTest):
         self.refused(LINUX, elf(("GLIBC_2.4", "GLIBC_2.35", "GLIBC_2.9")), r"needs glibc 2\.35, newer than the 2\.28")
         bw.check_binary("x", elf(("GLIBC_2.4", "GLIBC_2.35")), bw.parse_platform("manylinux_2_35_x86_64"))
         self.refused(LINUX, elf(needed=("libc.so.6", "libssl.so.3")), r"links libssl\.so\.3")
+        self.refused(LINUX, elf(("GLIBC_2.4", "GLIBC_2.17", "GLIBC_ABI_DT_RELR")), r"needs glibc 2\.36")
         self.refused(WINDOWS, pe(needed=("KERNEL32.dll", "VCRUNTIME140.dll")), r"links VCRUNTIME140\.dll.*crt-static")
-        self.refused(MACOS, macho((14, 2)), r"needs macOS 14\.2, newer than the 11\.0")
-        self.refused(MACOS, macho((12, 0), legacy=True), r"needs macOS 12\.0")
+        self.refused(WINDOWS, pe(needed=("libstdc++-6.dll", "ucrtbased.dll")), r"libstdc\+\+-6\.dll, ucrtbased\.dll.*have$")
+        self.refused(MACOS, macho((14, 2, 0)), r"needs macOS 14\.2, newer than the 11\.0")
+        self.refused(MACOS, macho((12, 0, 0), legacy=True), r"needs macOS 12\.0")
+        self.refused(MACOS, macho((11, 0, 1)), r"needs macOS 11\.0\.1, newer than the 11\.0")
+        self.refused(MACOS, macho(system=2), "another Apple system")
+        for lib in ("/opt/homebrew/lib/libzstd.1.dylib", "/usr/local/lib/libz.dylib", "@rpath/libx.dylib"):
+            for needed in ((lib, "/usr/lib/libSystem.B.dylib"), ("/usr/lib/libSystem.B.dylib", lib)):  # also linked weakly
+                self.refused(MACOS, macho(needed=needed), f"links {lib}, which a clean machine may not have")
         self.refused(LINUX, elf(machine=0xB7), "is a linux arm64 binary")
         self.refused(WINDOWS, pe(0xAA64), "is a windows arm64 binary")
         self.refused(WINDOWS, elf(), "is a linux x86_64 binary")
@@ -200,6 +213,17 @@ class PlatformTest(WheelTest):
             self.refused(LINUX, data, "not an ELF|damaged")
         for tag in ("linux_x86_64", "win32", "any", "manylinux_2_28_riscv64"):
             self.assertRaises(bw.WheelError, bw.parse_platform, tag)
+
+    def test_unusual_headers_are_read_as_what_they_say(self):
+        windows = pe(needed=("VCRUNTIME140.dll",))
+        few = windows[:0x40 + 24 + 108] + struct.pack("<I", 1) + windows[0x40 + 24 + 112:]
+        self.assertEqual(bw.read_binary(few).needed, [])  # one data directory, so no import table
+        # A section larger in memory than in the file: the rest is zeros, not whatever follows in the file.
+        size = 0x40 + 24 + 240 + 16
+        unbacked = windows[:size] + struct.pack("<I", 8) + windows[size + 4:]
+        self.refused(WINDOWS, unbacked, "damaged")
+        stuck = macho()[:32] + bytes(8) + macho()[40:]
+        self.refused(MACOS, stuck, "a load command without a size")
 
     def test_no_wheel_is_left_behind_when_a_binary_is_refused(self):
         with self.assertRaises(bw.WheelError):
@@ -217,25 +241,64 @@ class VerifyTest(WheelTest):
                                (lambda files: files.pop("folo/_libs/libfolo_ffi.so"), "has no folo/_libs/libfolo_ffi.so")):
             with self.subTest(reason), self.assertRaisesRegex(bw.WheelError, reason):
                 bw.check_archive(self.rewrite(self.build(), change))
+        with zipfile.ZipFile(self.build()) as archive:
+            info = next(n for n in archive.namelist() if n.endswith("/RECORD"))
+            record = archive.read(info)
+        with self.assertRaisesRegex(bw.WheelError, "RECORD lists a file twice"):
+            bw.check_archive(self.rewrite(self.build(), edit(info, record.splitlines(True)[0] + record)))
         renamed = self.build().rename(self.tmp / f"folo-9.9.9-py3-none-{LINUX}.whl")
         with self.assertRaisesRegex(bw.WheelError, "has no folo-9.9.9.dist-info/METADATA"):
             bw.check_archive(renamed)
+
+    def test_the_folo_command_must_have_what_it_runs(self):
+        launcher, program = "folo/_bin/__init__.py", "folo/_bin/folo"
+        ours = "[console_scripts]\nfolo = folo._bin:main\n"
+        for points, names, reason in ((ours, [launcher, program], None), ("", [], None),
+                                      ("[console_scripts]\nfolo = folo.cli:main\n", ["folo/cli.py"], None),
+                                      ("", [launcher, program], "no `folo` command"),
+                                      ("[other]\nfolo = folo._bin:main\n", [launcher, program], "no `folo` command"),
+                                      (ours, [program], "runs folo._bin, which"), (ours, [launcher], f"runs {program}, which"),
+                                      ("folo = folo._bin:main\n", [launcher, program], "cannot be read")):
+            with self.subTest(points=points, names=names):
+                files = dict.fromkeys(names, b"")
+                if reason:
+                    self.assertRaisesRegex(bw.WheelError, reason, bw.check_command, points, files, program)
+                else:
+                    bw.check_command(points, files, program)
+
+    def test_a_temp_dir_behind_a_link_does_not_hide_the_library(self):
+        # The SDK reports the library's real path; macOS's temp dir is a link, and CI's on Windows is a short name.
+        self.write("real/folo/__init__.py", b"from types import SimpleNamespace as N\n__version__ = '0.1.0'\n"
+                                            b"library_version = lambda: '0.1.0'\ndevices = lambda: N(devices=[])\n")
+        self.write("real/folo/_ffi.py", b"from pathlib import Path\nfrom types import SimpleNamespace as N\n"
+                                        b"get_lib = lambda: N(path=str(Path(__file__).resolve().parent / '_libs' / 'x'))\n")
+        self.write("real/folo/_libs/x", b"")
+        link = self.tmp / "link"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(self.tmp / "real"), str(link))
+        else:
+            link.symlink_to(self.tmp / "real", target_is_directory=True)
+        code = f"import sys; sys.path.insert(0, {str(link)!r})\n{bw.SMOKE}"
+        smoke = json.loads(subprocess.run([sys.executable, "-I", "-c", code], stdout=subprocess.PIPE, check=True).stdout)
+        self.assertIn(Path(smoke["package"]), Path(smoke["lib"]).parents)
 
     def test_the_installed_wheel_must_use_its_own_library(self):
         package = os.path.join(os.sep, "venv", "folo")
         good = {"lib": os.path.join(package, "_libs", "x"), "package": package, "python": "0.1.0", "library": "0.1.0",
                 "devices": ["cpu"]}
-        report = {"version": "0.1.0", "program": True}
+        report = {"version": "0.1.0", "program": True, "command": True}
         for change, folo, reason in (({}, "folo 0.1.0 (abc)", None), ({"lib": "/elsewhere/x"}, "", "not the library"),
                                      ({"devices": []}, "", "no CPU"), ({"library": "0.2.0"}, "", "library says 0.2.0"),
                                      ({}, "folo 0.2.0", "`folo --version` says")):
-            answers = ["", "", json.dumps({**good, **change}), folo]
+            answers = ["", "", json.dumps({**good, **change}), folo, '{"web_source": "embedded"}']
             with self.subTest(reason), mock.patch.object(bw, "_run", side_effect=answers) as run:
                 if reason:
                     self.assertRaisesRegex(bw.WheelError, reason, bw.check_install, Path("w.whl"), dict(report))
                 else:
                     with mock.patch.dict(os.environ, {"FOLO_LIB": "/elsewhere", "PYTHONPATH": "python"}):
-                        self.assertEqual(bw.check_install(Path("w.whl"), dict(report))["folo"], folo)
+                        checked = bw.check_install(Path("w.whl"), dict(report))
+                    self.assertEqual((checked["folo"], checked["studio"]), (folo, True))
                     env = run.call_args.args[2]
                     self.assertFalse({"FOLO_LIB", "PYTHONPATH", "CARGO_TARGET_DIR"} & set(env))
 
@@ -245,6 +308,15 @@ class VerifyTest(WheelTest):
                 "ns['PROGRAM'] = sys.executable; sys.argv = ['folo', '-c', 'import sys; sys.exit(int(sys.argv[1]))', '7'];"
                 "sys.exit(ns['main']())")
         self.assertEqual(subprocess.run([sys.executable, "-c", code], cwd=Path(bw.__file__).parent).returncode, 7)
+
+    def test_killing_the_folo_command_ends_the_program(self):
+        child = "import time; print('up', flush=True); time.sleep(60)"
+        code = (f"import sys; import build_wheel; ns = {{'__file__': 'x'}}; exec(build_wheel.LAUNCHER, ns);"
+                f"ns['PROGRAM'] = sys.executable; sys.argv = ['folo', '-c', {child!r}]; ns['main']()")
+        with subprocess.Popen([sys.executable, "-c", code], cwd=Path(bw.__file__).parent, stdout=subprocess.PIPE) as folo:
+            self.assertEqual(folo.stdout.readline().strip(), b"up")
+            folo.kill()
+            folo.communicate(timeout=20)  # the pipe closes when the program is gone too
 
 
 class CommandTest(WheelTest):

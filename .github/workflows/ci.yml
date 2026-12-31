@@ -17,6 +17,7 @@ on:
       - "!.github/workflows/wasm.yml"
       - "!.github/workflows/desktop.yml"
       - "!.github/workflows/release.yml"
+      - "!.github/workflows/wheels.yml"
       - apps/studio/package.json
       - apps/studio/package-lock.json
       - apps/studio/src/lib/trainCli.fixtures.json

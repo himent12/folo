@@ -94,6 +94,9 @@ jobs:
           DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
           # Tag builds and dispatches (unless `macos` is off) include macOS; PRs never do. The repository variable
           # FOLO_RELEASE_MACOS=false skips it everywhere, e.g. while GitHub-hosted runners are unavailable.
+          # The arm64 Linux wheel has only GitHub-hosted runners too, and the release waits for it while it is queued:
+          # FOLO_RELEASE_LINUX_ARM64=false skips it.
+          LINUX_ARM64: ${{ vars.FOLO_RELEASE_LINUX_ARM64 != 'false' }}
           MACOS: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.macos) && vars.FOLO_RELEASE_MACOS != 'false' }}
           # JSON runs-on values for the matrix (empty: GitHub-hosted, see the fallbacks below; always empty for a
           # pull request from a fork, as in ci.yml).
@@ -129,10 +132,13 @@ jobs:
             include=$(jq -c '. + [{target: "aarch64-apple-darwin", "runs-on": "\"macos-latest\"", exe: "", optional: true}]' <<<"$include")
           fi
           # The wheels: the same targets on the same runners, plus Linux on arm64 (hosted only, so optional too).
+          wheels=$include
+          if [ "$LINUX_ARM64" = true ]; then
+            wheels=$(jq -c '. + [{target: "aarch64-unknown-linux-gnu", "runs-on": "\"ubuntu-24.04-arm\"", optional: true}]' <<<"$wheels")
+          fi
           wheels=$(jq -c '{"x86_64-pc-windows-msvc": "win_amd64", "x86_64-unknown-linux-gnu": "manylinux_2_28_x86_64",
             "aarch64-unknown-linux-gnu": "manylinux_2_28_aarch64", "aarch64-apple-darwin": "macosx_11_0_arm64"} as $tags
-            | . + [{target: "aarch64-unknown-linux-gnu", "runs-on": "\"ubuntu-24.04-arm\"", optional: true}]
-            | map(del(.exe) + {platform: $tags[.target]})' <<<"$include")
+            | map(del(.exe) + {platform: $tags[.target]})' <<<"$wheels")
           {
             echo "version=$version"
             echo "prerelease=$prerelease"
@@ -422,12 +428,14 @@ jobs:
             "$MANYLINUX" bash -c '
               export PATH="/opt/rust/bin:$PATH"
               exec cargo build --release --locked -p folo-ffi -p folo-cli --features folo-cli/embed-web --target "$TARGET"'
-      # Installs the wheel into a fresh venv, imports folo, lists the devices and runs `folo --version`.
+      # Installs the wheel into a fresh venv, imports folo, lists the devices and runs `folo`, which must embed Studio.
       - name: wheel
         run: |
           set -euo pipefail
           python scripts/build_wheel.py --platform "$PLATFORM" --bin-dir "$CARGO_TARGET_DIR/$TARGET/release" --verify |
-            tee -a "$GITHUB_STEP_SUMMARY"
+            tee report.json
+          cat report.json >> "$GITHUB_STEP_SUMMARY"
+          grep -q '"studio": true' report.json || { echo "::error::the wheel's program has no Studio"; exit 1; }
           cd dist
           wheel=$(ls ./*.whl)
           wheel=${wheel#./}
@@ -441,11 +449,11 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -w /src "$MANYLINUX" bash -c '
             exec /opt/python/cp39-cp39/bin/python scripts/build_wheel.py --verify dist/*.whl'
       - uses: actions/setup-python@v5
-        if: runner.os == 'Windows'
+        if: runner.os != 'Linux'
         with:
           python-version: "3.9"
       - name: wheel on Python 3.9
-        if: runner.os == 'Windows'
+        if: runner.os != 'Linux'
         run: python scripts/build_wheel.py --verify dist/*.whl
       - uses: actions/upload-artifact@v4
         with:
@@ -457,34 +465,43 @@ jobs:
   docker:
     runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"') }}
     timeout-minutes: 90
+    env:
+      # The image, container and volume of this run alone: self-hosted runners may share one Docker daemon.
+      NAME: folo-ci-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
       - name: build
-        run: docker build --build-arg CARGO_JOBS="$(nproc)" --build-arg FOLO_GIT_SHA="$GITHUB_SHA" -t folo:ci .
+        run: docker build --build-arg CARGO_JOBS="$(nproc)" --build-arg FOLO_GIT_SHA="$GITHUB_SHA" -t "$NAME" .
       - name: smoke test
         run: |
           set -euo pipefail
-          docker image ls folo:ci | tee -a "$GITHUB_STEP_SUMMARY"
+          docker image ls "$NAME" | tee -a "$GITHUB_STEP_SUMMARY"
           # Into files: `| grep -q` stops reading at the first match, which fails the writer under pipefail.
-          docker run --rm folo:ci > help.txt
+          docker run --rm "$NAME" > help.txt
           grep -q 'Usage: folo' help.txt
-          docker run --rm folo:ci --version | tee version.txt
+          docker run --rm "$NAME" --version | tee version.txt
           grep -qF "${GITHUB_SHA:0:7}" version.txt
-          docker run --rm folo:ci doctor --json > doctor.json
+          docker run --rm "$NAME" doctor --json > doctor.json
           grep -q '"web_source":"embedded"' doctor.json || { cat doctor.json; exit 1; }
           grep -q '"web_folo_wasm":true' doctor.json || { cat doctor.json; exit 1; }
-          test "$(docker run --rm --entrypoint id folo:ci -un)" = folo
+          test "$(docker run --rm --entrypoint id "$NAME" -un)" = folo
           # `serve` as documented: a named volume that the non-root user can write, the port on loopback only (any free
           # one here).
-          docker run -d --name folo-serve -p 127.0.0.1:0:7878 -v folo-ci-data:/data folo:ci serve --host 0.0.0.0
-          trap 'docker logs folo-serve; docker rm -f folo-serve; docker volume rm folo-ci-data' EXIT
-          url="http://$(docker port folo-serve 7878/tcp)"
+          docker run -d --name "$NAME" -p 127.0.0.1:0:7878 -v "$NAME:/data" "$NAME" serve --host 0.0.0.0
+          url="http://$(docker port "$NAME" 7878/tcp)"
           curl -fsS --retry 30 --retry-delay 1 --retry-all-errors "$url/api/health"
           curl -fsS -o index.html "$url/"
           grep -qi '<!doctype html>' index.html
           # `docker stop` ends it cleanly instead of killing it after the grace period.
-          docker stop --time 30 folo-serve
-          test "$(docker inspect -f '{{.State.ExitCode}}' folo-serve)" = 0
+          docker stop --time 30 "$NAME"
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$NAME")" = 0
+      - name: logs and cleanup
+        if: always()
+        run: |
+          docker logs "$NAME" || true
+          docker rm -f "$NAME" || true
+          docker volume rm -f "$NAME" || true
+          docker rmi -f "$NAME" || true
 
   # A separate job: a desktop failure never blocks the CLI release (the release job only requires `cli`).
   desktop:
@@ -608,6 +625,8 @@ jobs:
           merge-multiple: true
       - name: checksums
         working-directory: dist
+        env:
+          WHEELS: ${{ needs.plan.outputs.wheels }}
         run: |
           set -euo pipefail
           sha256sum -c ./*.sha256
@@ -621,6 +640,11 @@ jobs:
             echo '```'
             echo "desktop job: ${{ needs.desktop.result }}, wheel jobs: ${{ needs.wheel.result }}"
           } >> "$GITHUB_STEP_SUMMARY"
+          # An optional wheel that failed does not show in the result above.
+          for platform in $(jq -r '.include[].platform' <<<"$WHEELS"); do
+            compgen -G "folo-*-$platform.whl" > /dev/null ||
+              echo "::warning::this release has no $platform wheel" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ needs.plan.outputs.version }}

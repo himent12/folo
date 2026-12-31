@@ -60,16 +60,17 @@ python scripts/build_wheel.py --verify dist/folo-0.1.0-py3-none-win_amd64.whl   
 | `--bin-dir DIR` | cargo's output folder; `--lib FILE` and `--cli FILE` name the binaries one by one |
 | `--no-cli` | leaves out the `folo` program and its command |
 | `--out DIR` | the output folder, `dist` by default |
-| `--verify [WHEEL]` | checks the wheel just built, or `WHEEL` (then Python 3.9 is enough): names, metadata, the hash of every file and the binaries. Then installs it offline into a fresh venv, imports `folo`, lists the devices and runs `folo --version` |
+| `--verify [WHEEL]` | checks the wheel just built, or `WHEEL` (then Python 3.9 is enough): names, metadata, the hash of every file and the binaries. Then installs it offline into a fresh venv, imports `folo`, lists the devices and runs `folo --version` and `folo doctor` |
 | `--no-install` | stops `--verify` before the venv, for a wheel of another system |
 
 It prints one JSON line about the wheel, and exits with 1 when something is wrong. In the wheel, the library is
 `folo/_libs/<library>`, where `python/folo/_ffi.py` looks first, and the program is `folo/_bin/folo`, started by a
-small launcher that pip installs as `folo`.
+small launcher that pip installs as `folo`. On Linux and macOS the launcher becomes the program; on Windows it waits for
+it, passes the exit code on, and takes the program with it when it is killed.
 
 **The tag is checked, not trusted.** A binary that needs a newer glibc or macOS than the tag says, another
-architecture, or a shared library that a clean system may lack is refused. On Windows that is the Visual C++ runtime
-(`VCRUNTIME140.dll`), which `+crt-static` links into the binaries. A build on a current Linux needs that
+architecture, or a shared library that is not on the packager's list of what every such system has is refused. On Windows
+the usual one is the Visual C++ runtime (`VCRUNTIME140.dll`), which `+crt-static` links into the binaries. A build on a current Linux needs that
 system's glibc, so there use the tag of the message (e.g. `manylinux_2_39_x86_64`) or build in a manylinux container
 as [`release.yml`](../.github/workflows/release.yml) does. Add `CARGO_PROFILE_RELEASE_STRIP=debuginfo` on Linux, or
 debug info makes up most of the wheel.
