@@ -302,24 +302,38 @@ class VerifyTest(WheelTest):
                     env = run.call_args.args[2]
                     self.assertFalse({"FOLO_LIB", "PYTHONPATH", "CARGO_TARGET_DIR"} & set(env))
 
+    def launch(self, program, setup=""):
+        """Starts the launcher, with Python code as its program: on Linux and macOS the program replaces the launcher."""
+        code = (f"import os, subprocess, sys, build_wheel\nns = {{'__file__': 'x'}}\nexec(build_wheel.LAUNCHER, ns)\n"
+                f"ns['PROGRAM'] = sys.executable\nsys.argv = ['folo', '-c', {program!r}, '7']\n{setup}\nsys.exit(ns['main']())")
+        return subprocess.Popen([sys.executable, "-c", code], cwd=Path(bw.__file__).parent, stdout=subprocess.PIPE)
+
     def test_the_folo_command_passes_arguments_and_the_exit_code(self):
-        # In a process of its own: on Linux and macOS the launcher replaces it.
-        code = ("import sys; import build_wheel; ns = {'__file__': 'x'}; exec(build_wheel.LAUNCHER, ns);"
-                "ns['PROGRAM'] = sys.executable; sys.argv = ['folo', '-c', 'import sys; sys.exit(int(sys.argv[1]))', '7'];"
-                "sys.exit(ns['main']())")
-        self.assertEqual(subprocess.run([sys.executable, "-c", code], cwd=Path(bw.__file__).parent).returncode, 7)
+        cases = [("import sys; sys.exit(int(sys.argv[1]))", 7)]
+        if os.name == "nt":
+            cases.append(("import ctypes; ctypes.windll.kernel32.ExitProcess(0xC0000005)", 0xC0000005))
+        for program, code in cases:
+            with self.subTest(code), self.launch(program) as folo:
+                self.assertEqual(folo.wait(timeout=20), code)
 
     def test_killing_the_folo_command_ends_the_program(self):
-        child = "import time; print('up', flush=True); time.sleep(60)"
-        # The launcher's import of ctypes takes 0.3 s, as on a slow machine: the program must not be up before its job is.
-        slow = "type('Slow', (), {'find_spec': staticmethod(lambda name, *_: time.sleep(0.3 * (name == 'ctypes')))})"
-        code = (f"import sys, time; import build_wheel; ns = {{'__file__': 'x'}}; exec(build_wheel.LAUNCHER, ns);"
-                f"sys.meta_path.insert(0, {slow}); ns['PROGRAM'] = sys.executable;"
-                f"sys.argv = ['folo', '-c', {child!r}]; ns['main']()")
-        with subprocess.Popen([sys.executable, "-c", code], cwd=Path(bw.__file__).parent, stdout=subprocess.PIPE) as folo:
+        with self.launch("import time; print('up', flush=True); time.sleep(30)") as folo:
             self.assertEqual(folo.stdout.readline().strip(), b"up")
             folo.kill()
             folo.communicate(timeout=20)  # the pipe closes when the program is gone too
+
+    @unittest.skipUnless(os.name == "nt", "the program replaces the launcher")
+    def test_a_kill_right_after_the_start_ends_the_program_too(self):
+        setup = ("start = subprocess.Popen\ndef start_and_die(command):\n    start(command)\n    os.kill(os.getpid(), 9)\n"
+                 "subprocess.Popen = start_and_die")
+        with self.launch("import time; time.sleep(30)", setup) as folo:
+            folo.communicate(timeout=20)
+            self.assertEqual(folo.returncode, 9)
+
+    def test_what_the_program_starts_outlives_the_folo_command(self):
+        late = "import time; time.sleep(0.3); print('late')"
+        with self.launch(f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {late!r}])") as folo:
+            self.assertEqual(folo.communicate(timeout=20)[0].strip(), b"late")
 
 
 class CommandTest(WheelTest):

@@ -70,8 +70,9 @@ PROGRAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "folo.exe" if
 
 
 def _job():
-    """Returns a function that has Windows end a process when this launcher is killed: a job object that closes with it.
+    """Has Windows end the program when this launcher is killed: both are in a job object that closes with the launcher.
 
+    Call the result once the program has started: what it starts itself, such as a browser, then stays out of the job.
     Best effort: where Windows refuses the job (a restricted parent job), the program runs all the same, without this.
     """
     import ctypes
@@ -79,15 +80,18 @@ def _job():
 
     kernel32 = ctypes.WinDLL("kernel32")
     kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.restype = kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
     kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     job = kernel32.CreateJobObjectW(None, None)
-    # A JOBOBJECT_EXTENDED_LIMIT_INFORMATION (9) with KILL_ON_JOB_CLOSE and SILENT_BREAKAWAY_OK: what the program starts
-    # itself, such as a browser, stays out of the job.
-    limits = struct.pack("<16xI124x", 0x2000 | 0x1000)
-    kernel32.SetInformationJobObject(job, 9, limits, len(limits))
-    return lambda process: kernel32.AssignProcessToJobObject(job, int(process._handle))
+
+    def limit(flags):
+        limits = struct.pack("<16xI124x", flags)  # a JOBOBJECT_EXTENDED_LIMIT_INFORMATION (9) with only the flags
+        kernel32.SetInformationJobObject(job, 9, limits, len(limits))
+
+    limit(0x2000)  # KILL_ON_JOB_CLOSE
+    kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
+    return lambda: limit(0x2000 | 0x1000)  # and SILENT_BREAKAWAY_OK
 
 
 def main() -> int:
@@ -96,10 +100,11 @@ def main() -> int:
         os.execv(PROGRAM, command)
     # Windows cannot replace a process. Ctrl+C reaches the program too, which shuts down on its own terms.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    end_with_launcher = _job()  # before the program starts, so a kill right after that finds it in the job
+    started = _job()
     process = subprocess.Popen(command)
-    end_with_launcher(process)
-    return process.wait()
+    started()
+    code = process.wait()
+    return code - 2**32 if code > 0x7FFFFFFF else code  # sys.exit loses the code of a crash (0xC0000005) otherwise
 '''
 
 # Real paths, because the SDK resolves the library's: the temp dir may be a link (macOS) or a short name (RUNNER~1).
