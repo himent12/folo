@@ -417,7 +417,7 @@ describe('Dataset toolbar controls, Insights/CLI, IssueList, StatsTab, RemoveDia
     const second = (await pager.at(1))!; await pager.at(2);
     env.open(Inspector, { pager, classes: dataset.classes, imageId: second.id, only: null, onnavigate: () => {}, onclose: () => {}, onmissing: () => {} });
     await until(() => made.filter((im) => im.getAttribute('src')).length >= 2, 'prefetches');
-    env.unmount(); expect(made.filter((im) => im.hasAttribute('src'))).toHaveLength(0);
+    env.unmount(); expect(made.map((im) => im.getAttribute('src'))).toEqual(made.map(() => ''));
 
     env.resetSubcase();
     const s3 = await setupInspector({ withStageImg: true }), box = (i: number) => q<HTMLElement>(`.stage .box[data-box="${i}"]`, env.target), lbls = qa<HTMLButtonElement>('.labels button', env.target);

@@ -1,4 +1,4 @@
-// Unit tests for apps/studio/scripts/: CLI helpers, builtCssCheck, load-faults reference, lint-spacing, perf wire accounting, themes, and PNG codec.
+// Unit tests for apps/studio/scripts/: CLI helpers, builtCssCheck, load-faults reference, leaks limit, lint-spacing, perf wire accounting, themes, and PNG codec.
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { missingTwins } from './builtCss.mjs';
 import { isMain, opt, spawnFolo } from './entries.mjs';
 import { lintCss, lintMedia, lintScriptMedia, lintSmallText } from './lint-spacing.mjs';
+import { leakProblem } from './leaks.mjs';
 import { referenceGaps } from './load-faults.mjs';
 import { decodePng, encodePng } from './parity.mjs';
 import { settleRequests, wireOf } from './perf.mjs';
@@ -58,7 +59,7 @@ describe('entries & zero-dependency scripts', () => {
   });
 });
 
-describe('builtCss, load-faults, and parity PNG codec', () => {
+describe('builtCss, load-faults, leaks, and parity PNG codec', () => {
   it('missingTwins flags missing unprefixed twins and catches lightningcss prefix drops', () => {
     const built = (code) => transform({ filename: 'a.css', code: Buffer.from(code), minify: true, targets: { chrome: 94 << 16, safari: 16 << 16 } }).code.toString();
     expect(missingTwins('.bar{-webkit-backdrop-filter:blur(12px)saturate(1.4)}')).toEqual(['.bar: -webkit-backdrop-filter']);
@@ -73,6 +74,13 @@ describe('builtCss, load-faults, and parity PNG codec', () => {
     const img = { width: 2, height: 2, data: new Uint8Array([255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 12, 34, 56, 78]) };
     const dec = decodePng(encodePng(img));
     expect([dec.width, dec.height, [...dec.data]]).toEqual([2, 2, [...img.data]]);
+  });
+
+  it('leakProblem finds a page kept on each visit, whatever one count says, and allows a few nodes, caches and a lone spike', () => {
+    const fine = { 'a few nodes': [1118, 1125, 1133, 1137, 1141, 1149, 1153], 'caches first': [900, 4000, 4000, 4000, 4000, 4000, 4000], 'last count high': [1000, 1000, 1000, 1000, 1000, 1000, 2000], 'one kept for good': [1000, 1000, 1000, 1000, 2100, 2100, 2100] };
+    for (const [name, nodes] of Object.entries(fine)) expect(leakProblem(name, nodes)).toBe('');
+    const leaks = { editor: [1191, 1958, 2732, 3499, 4270, 5037, 5804], 'warm-up count high': [1000, 5000, 1800, 2600, 3400, 4200, 5000], 'last count low': [1000, 1800, 2600, 3400, 4200, 5000, 1800], 'every other visit': [1000, 1000, 2600, 2600, 4200, 4200, 5800] };
+    for (const [name, nodes] of Object.entries(leaks)) expect(leakProblem(name, nodes)).toMatch(new RegExp(`^${name}: a visit leaves \\d+ DOM nodes behind`));
   });
 });
 

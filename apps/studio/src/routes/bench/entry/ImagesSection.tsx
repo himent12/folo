@@ -11,7 +11,7 @@ import type { Bench, BenchAccuracy, BenchDetection, BenchEntry, BenchEntryImage,
 import { containFit, edgeRoom, insetFit, placeBox } from '$lib/bench/frame';
 import { matchImage } from '$lib/bench/match';
 import { placeChips } from '$lib/detect/chips';
-import { cancelOnRemove } from '$lib/detect/DetectionView';
+import { cancelOnRemove } from '$lib/detect/cancelImage';
 import { conf, num } from '$lib/format';
 import Button from '$lib/ui/Button';
 import Dialog from '$lib/ui/Dialog';

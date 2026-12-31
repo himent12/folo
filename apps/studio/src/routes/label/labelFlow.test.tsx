@@ -103,7 +103,8 @@ describe('AgentPanel, LabelTile, ImagesArea, and Uploads', () => {
     expect(strip('../../lib/design/base.css')).not.toContain('@keyframes live-pulse');
   });
 
-  it('virtualizes ImagesArea tiles, updates images in place, and reuses nodes across shifts', async () => {
+  /** 300 images in an 800 px wide grid, of which 28 show; `scroll(y)` moves the grid's top to `y`. */
+  async function mountGrid() {
     const frame = () => new Promise((r) => requestAnimationFrame(() => r(undefined)));
     let gridTop = 0; gridView.density = 'm';
     const urls = vi.fn(async (_job: string, id: string) => `data:image/png;base64,${id}`);
@@ -119,13 +120,17 @@ describe('AgentPanel, LabelTile, ImagesArea, and Uploads', () => {
     const live = { mark: () => 0, act: async () => undefined, put: () => {} } as unknown as LiveLabelJob;
     env.mount(() => <ImagesArea jobId="lb_1" classes={['car']} images={images.get()} show="all" uploads={new Uploads(() => 'lb_1', live)} onshow={noop} onopen={noop} onbrowse={noop} onadd={noop} />);
     await frame(); flushSync();
+    return { images, urls, scroll: async (y: number) => { gridTop = y; window.dispatchEvent(new Event('scroll')); await frame(); flushSync(); } };
+  }
 
+  it('virtualizes ImagesArea tiles, updates images in place, and reuses nodes across shifts', async () => {
+    const { images, urls, scroll } = await mountGrid();
     const cells = () => env.target.querySelectorAll('.cell').length;
     expect(cells()).toBe(28);
     expect(urls.mock.calls.map((c) => c[1]).sort()).toEqual(Array.from({ length: 28 }, (_, i) => `im${i}`).sort());
     const made = urls.mock.calls.length, kept = env.target.querySelector('[data-i="8"] .tile');
 
-    gridTop = -3 * 154; window.dispatchEvent(new Event('scroll')); await frame(); flushSync();
+    await scroll(-3 * 154);
     expect([cells(), urls.mock.calls.length]).toEqual([36, made + 12]);
     expect(env.target.querySelector('[data-i="8"] .tile')).toBe(kept);
 
@@ -136,6 +141,18 @@ describe('AgentPanel, LabelTile, ImagesArea, and Uploads', () => {
     images.set(images.peek().filter((_, i) => i !== 1)); flushSync(); await Promise.resolve();
     expect([urls.mock.calls.length, env.target.querySelector('[data-i="4"] .mark.live')?.textContent, env.target.querySelectorAll('.tile').length]).toEqual([made + 13, 'Labeling', 36]);
     expect(env.target.querySelector('[data-i="7"] .tile')).toBe(kept);
+  });
+
+  it('cancels the images of tiles that scroll out or go with the page, never taking src off one outside it (Chrome would keep it)', async () => {
+    const strip = Element.prototype.removeAttribute, stripped: Element[] = [], shown = () => qa<HTMLImageElement>('.tile img', env.target);
+    vi.spyOn(Element.prototype, 'removeAttribute').mockImplementation(function (this: Element, name) { if (name === 'src' && !this.isConnected) stripped.push(this); strip.call(this, name); });
+    const { scroll } = await mountGrid(), first = await until(() => shown().length === 28 && shown(), 'the first images');
+    expect(first.every((im) => im.getAttribute('src'))).toBe(true);
+
+    await scroll(-20 * 154); await until(() => shown().length > 0 && !shown().includes(first[0]!), 'the images further down');
+    const later = shown(); expect(first.map((im) => im.getAttribute('src'))).toEqual(first.map(() => ''));
+    env.unmount(); expect(later.filter((im) => im.getAttribute('src'))).toEqual([]);
+    expect(stripped).toEqual([]);
   });
 
   it('reports partial UploadIncomplete additions alongside skipped reasons and handles initial failures', async () => {
