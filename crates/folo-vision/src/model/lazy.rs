@@ -415,29 +415,28 @@ fn filter_o2m(img: &mut Vec<Found>, nms: &NmsConfig) {
 
 /// Of one image's candidates `found[level]` (in anchor order), the ones that need a box, in anchor order: those
 /// [`finish_candidates`] can keep. `o2m`: every candidate of an allowed class (NMS drops the others first).
-/// `o2o`: of the `max_det` best by score, then anchor (§6.6, ties by anchor), those of an allowed class (the
-/// class filter runs after the selection). `offsets[level]` is the level's first anchor.
+/// `o2o`: of those of an allowed class, the `max_det` best by score, then anchor (§6.6), that pass the threshold of
+/// their class. `offsets[level]` is the level's first anchor.
 pub(super) fn needing_boxes(
     found: [Vec<Found>; 3],
     offsets: [usize; 3],
     mode: HeadMode,
     nms: &NmsConfig,
 ) -> [Vec<Found>; 3] {
-    let allowed = |f: &Found| class_allowed(nms, f.1);
     match mode {
         HeadMode::O2m => found.map(|mut v| {
             filter_o2m(&mut v, nms);
             v
         }),
         HeadMode::O2o => {
-            // MODEL.md §6.6: rank the top `max_det` raw anchors first (every anchor passing `min_conf`), then
-            // filter by per-class threshold and `class_allowed`, matching `topk_detections` bit for bit.
+            // MODEL.md §6.6: the class filter acts before the cut to `max_det` and the per-class thresholds after
+            // it, matching `topk_detections` bit for bit.
             let min_conf = nms.min_conf();
             let mut all: Vec<(f32, usize, usize, Found)> = Vec::new();
             for (l, v) in found.iter().enumerate() {
                 all.extend(
                     v.iter()
-                        .filter(|f| nms.score_passes(f.2, min_conf))
+                        .filter(|f| nms.score_passes(f.2, min_conf) && class_allowed(nms, f.1))
                         .map(|f| (f.2, offsets[l] + f.0 as usize, l, *f)),
                 );
             }
@@ -454,9 +453,7 @@ pub(super) fn needing_boxes(
             }
             all.sort_unstable_by_key(|x| x.1);
             let mut out: [Vec<Found>; 3] = Default::default();
-            for (_, _, l, f) in all
-                .into_iter()
-                .filter(|x| nms.score_passes(x.3.2, nms.conf_for_class(x.3.1)) && allowed(&x.3))
+            for (_, _, l, f) in all.into_iter().filter(|x| nms.score_passes(x.3.2, nms.conf_for_class(x.3.1)))
             {
                 out[l].push(f);
             }

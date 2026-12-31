@@ -116,7 +116,10 @@ pub use metrics::{EvalConfig, EvalReport, Evaluator, Truth};
 pub use model::v2::{FoloV2Config, FoloV2Model};
 pub use model::{Detector, DetectorOutput, FoloModel, HeadOutput, ModelConfig};
 pub use nms::{Detection, NmsConfig, NmsKind};
-pub use predict::{Precision, PredictConfig, Prediction, Predictor, PreparedBatch, Timing};
+pub use predict::{
+    EnsembleConfig, EnsembleFusion, EnsemblePredictor, Precision, PredictConfig, Prediction, Predictor,
+    PreparedBatch, Timing,
+};
 pub use preset::{
     CheckpointProfile, CheckpointTier, EffectiveInference, InferencePreset, InferenceProfileReport,
     InferenceProfileRequest, InferenceTask, MultiViewMode, PresetOverrides, PresetProfileEntry,

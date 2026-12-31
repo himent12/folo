@@ -890,6 +890,62 @@ for end-to-end and preprocessing times.
 - `PredictOptions` explicitly rejects combining `tta` and `tile` in one call (`Error::Config`) so callers choose
   one inference strategy without compounding double-merge distortion.
 
+### Model ensembles
+`EnsemblePredictor` runs several detectors on the same image and fuses their boxes. The models can differ in
+architecture, size, input size, precision and device.
+
+```rust
+let small = Predictor::open("folo-s.folo", PredictConfig { conf: 0.05, ..Default::default() })?;
+let large = Predictor::open("folo2-l.folo", PredictConfig { conf: 0.05, imgsz: 960, ..Default::default() })?;
+let cfg = EnsembleConfig { weights: Some(vec![1.0, 2.0]), ..Default::default() };
+let found = EnsemblePredictor::new(vec![small, large], cfg)?.predict(&image)?;
+```
+
+It has `predict`, `predict_view`, `predict_batch` and `predict_batch_views`. All models read the same borrowed pixels.
+They run one after another, so the time is the sum of theirs plus the fusion. `EnsembleConfig::fusion` picks the method:
+
+| `EnsembleFusion` | Box | Score |
+|---|---|---|
+| `Wbf` (default) | average of the boxes that overlap, each weighted by its score and the weight of its model | average of the scores, times the share of the model weight that found the object |
+| `Nms { nms_kind, box_fusion }` | the best-scoring box, refined from its neighbours if `box_fusion` says so | that box's score times the weight of its model over the largest weight for its class |
+
+- `Wbf` is Weighted Boxes Fusion (Solovyev et al. 2021). It gives the results of `weighted_boxes_fusion` with
+  `conf_type="box_and_model_avg"` in the Python package `ensemble-boxes` 1.0.9 (`tests/fixtures/fusion/wbf.json`). An
+  object that one of two equal models finds keeps half of its score.
+- `Nms` takes every `NmsKind`, so Soft-NMS and Matrix-NMS work across models too. `box_fusion` averages each box of the
+  result with the boxes it suppressed: those that overlap it by more than `iou` and are not in the result themselves.
+  `Sebf` and `W2` need plain or DIoU NMS, as in a `Predictor`.
+- `conf` applies to the fused score. A box enters the fusion when it passes the `conf` of its own model, so open the
+  models with a lower `conf` than the ensemble. A model that is unsure can then support what another one found. With
+  `Wbf` and two equal models, an object that only one of them finds needs a score above twice the `conf` of the
+  ensemble (above 0.5 by default).
+- `iou` (default 0.7) and `max_det` apply to the fusion. Each model still runs its own NMS with its own settings. The
+  fusion also joins two boxes of the same model, so keep its `iou` at or above that of the models. A lower one merges
+  separate objects.
+- `classes` and `agnostic` hold for the fusion and for every model. With `classes`, other classes do not use up the
+  `max_det` of a model.
+- The models must detect the same classes, in any order. Classes are matched by name as for `--weights` (letter case,
+  separators and known synonyms), and the ids are those of the first model. Anything else is an `Error::Config` that
+  names the model and the class.
+- A model opened with `PredictConfig::classes` keeps that filter. Its weight then counts only for those classes, so a
+  model that knows one class well does not lower the scores of the others. The exception is `Nms` with `agnostic`,
+  which compares boxes of all classes and so scales by the largest weight of all models.
+- With one model there is nothing to fuse. Its detections only pass the `conf`, `classes` and `max_det` of the ensemble.
+
+An ensemble costs the time of all its models and does not always pay. mAP@50:95 on 500 images of COCO val2017 (the
+1001st to 1500th by id), all models at 640 pixels with `conf` 0.001:
+
+| Models | Each alone | `Wbf` | `Wbf`, weights 1 and 2 | `Wbf`, `iou` 0.55 | `Nms` |
+|---|---|---|---|---|---|
+| two `folo2-l` from different runs | 53.9, 53.4 | 54.8 | 55.0 | 48.2 | 54.4 |
+| two `folo-n` from different runs | 33.8, 35.3 | 35.3 | 35.5 | 33.3 | 35.3 |
+| `folo-n` and `folo-s` | 35.3, 44.0 | 42.5 | 43.6 | 40.4 | 42.2 |
+
+Combine models that are about equally good. A clearly weaker one lowers the result, even with less weight. Fusing the
+boxes of two models took 0.1 to 0.4 ms per image.
+
+`merge_ensemble_detections` is the fusion alone, for detections that come from elsewhere.
+
 ### Multi-object tracking
 `folo_vision::track` has three deterministic trackers with no external dependencies. They share `TrackConfig`,
 `TrackedDetection` and the exact Hungarian assignment, and `MultiObjectTracker` puts all of them behind one interface:
