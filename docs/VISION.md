@@ -1148,7 +1148,7 @@ do not cover all tasks yet:
 | [Image classification](#image-classification-classify) | `classify` | no | no | yes | yes | `draw_classify_grid` |
 | [Oriented boxes](#oriented-boxes-obb) | `obb` | no | no | yes | yes | `draw_obb_mosaic` |
 | [Semantic segmentation](#semantic-segmentation) | `semseg` | no | no | no | yes | no |
-| [Monocular depth](#monocular-depth) | `depth` | no | no | no | no | no |
+| [Monocular depth](#monocular-depth) | `depth` | no | no | no | yes | no |
 
 - **`folo` commands and Python** also train, validate and export the tasks they run. C and the browser only run models,
   except that C also exports detectors.

@@ -359,9 +359,9 @@ It resolves to `{ model_id, image, mask, classes, timing, device, backend }`:
 - `classes`: `{ class, name, pixels, fraction }` for each class in the mask, the largest first. `pixels` counts pixels of
   the mask, and `fraction` is their part of it.
 
-**Time.** The CPU picks the class of each pixel on both backends, in time proportional to the pixels of the mask times the
-classes of the model. On one desktop, 1280×720 pixels take about 10 ms with 5 classes and 90 to 130 ms with 80, which can
-be more than the network takes on WebGPU. For video with many classes, set a smaller `maskSize`.
+**Time.** The CPU picks the class of each pixel on both backends. On one desktop, a mask of 1280×720 pixels takes about
+2 ms with 5 classes and 4 ms with 80. Places where many classes meet take longer than large regions. For large images on
+slow devices, set a smaller `maskSize`.
 
 Two methods paint a mask without a loop over its pixels in JS. Both return RGBA bytes for `new ImageData(bytes, width)`
 and also work in a worker or in Node:

@@ -404,8 +404,9 @@ or, without WebGPU, on the wasm CPU (single-threaded, about 0.5 s) ([WASM.md](WA
   const res = await det.detect(imageData, undefined, undefined, { conf: 0.25 });          // /api/predict's shape
   ```
 
-- **Other tasks**: `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier` and `FoloSemSeg` load the
-  models of [their tasks](VISION.md#vision-tasks). `inspectModelTask(bytes)` tells which class a file needs.
+- **Other tasks**: `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier`, `FoloSemSeg` and
+  `FoloDepth` load the models of [their tasks](VISION.md#vision-tasks). `inspectModelTask(bytes)` tells which class a
+  file needs.
 
 - **Check it against the native predictor.** The page should find the same boxes as `folo predict`:
 
