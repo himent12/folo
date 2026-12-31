@@ -583,7 +583,8 @@ impl FoloV2Model {
 
 /// The device uses one extraction floor for all classes. Preserve the public O2m
 /// candidate list and its parallel evidence columns before returning to callers.
-/// O2o deliberately applies class filters after top-k, without backfilling.
+/// O2o candidates stay unfiltered: `topk_candidates` applies `classes` before
+/// its cut and `per_class_conf` after it.
 fn filter_quality_classes(images: &mut [ImageCandidates], nms: &NmsConfig) {
     if nms.classes.is_none() && nms.per_class_conf.is_none() {
         return;

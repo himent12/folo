@@ -12,7 +12,7 @@ use folo_nn::io::{FoloFile, ModelConfig, Purpose};
 use folo_nn::{Module, RunningStats};
 use folo_test_support::TestDir;
 
-use super::eval::{taps, unletterbox};
+use super::eval::{map_fits, taps, unletterbox};
 use super::*;
 use crate::export::onnx::proto::Dim;
 use crate::export::onnx::{DynamicAxes, OnnxOptions};
@@ -465,6 +465,19 @@ fn the_output_of_the_network_becomes_a_map_per_letterbox() {
         let empty = depth_maps(&one, &[Letterbox { orig: [width, height], ..good }]).unwrap();
         assert_eq!(empty, [DepthMap { width, height, data: Vec::new() }]);
     }
+}
+
+#[test]
+fn the_size_of_a_map_is_checked_without_overflow() {
+    // The largest allocation of wasm32, where `usize` has 32 bits.
+    let limit = i32::MAX as u64;
+    for size in [[0, 0], [u32::MAX, 0], [0, u32::MAX], [1, 1], [16384, 32767], [u32::MAX / 8, 1]] {
+        assert!(map_fits(size, limit), "{size:?}");
+    }
+    for size in [[16384, 32768], [1 << 16, 1 << 16], [u32::MAX, 1], [1, u32::MAX], [u32::MAX, u32::MAX]] {
+        assert!(!map_fits(size, limit), "{size:?}");
+    }
+    assert!(map_fits([1 << 16, 1 << 16], i64::MAX as u64) && !map_fits([u32::MAX; 2], i64::MAX as u64));
 }
 
 #[test]
