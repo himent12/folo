@@ -122,6 +122,7 @@ impl Srgb {
     #[inline]
     pub(crate) fn enc_row(&self, src: &[u8], row: &mut [u8], mut lin: impl FnMut(u8) -> f32) {
         const N: usize = 64;
+        debug_assert_eq!(src.len(), row.len());
         let mut block = [0.0f32; N];
         for (out, src) in row.chunks_mut(N).zip(src.chunks(N)) {
             for (l, &v) in block.iter_mut().zip(src) {
