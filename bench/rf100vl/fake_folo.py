@@ -27,7 +27,7 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
 FAKE: dict = {}
 OPTIONS = {
-    "train": {"--amp": "boolean", "--optimizer": ("auto", "sgd", "adamw", "musgd"), "--recipe": ("standard", "frontier", "vit"), "--lr0": "number", "--lrf": "number", "--cos-lr": "boolean", "--mosaic": "number", "--close-mosaic": "integer", "--set": "string"},
+    "train": {"--amp": "boolean", "--optimizer": ("auto", "sgd", "adamw", "musgd"), "--recipe": ("standard", "frontier", "vit", "convnext"), "--lr0": "number", "--lrf": "number", "--cos-lr": "boolean", "--mosaic": "number", "--close-mosaic": "integer", "--set": "string"},
     "val": {"--preset": ("fast", "balanced", "accurate"), "--tta-hflip": "boolean"},
 }
 
