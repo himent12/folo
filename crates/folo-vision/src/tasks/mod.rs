@@ -1,5 +1,5 @@
 //! What the classification ([`crate::classify`]) and oriented-box ([`crate::obb`]) models share: their `.folo`
-//! metadata and the training loop.
+//! metadata and the setup of a training run.
 
 pub(crate) mod fit;
 pub(crate) mod io;

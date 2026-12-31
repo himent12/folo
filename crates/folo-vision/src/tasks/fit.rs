@@ -1,5 +1,5 @@
-//! The training settings and the epochs that the task models share. The optimizer steps are those of
-//! [`crate::task_head`].
+//! The training settings of the classification and oriented-box models, and the setup of a run. Their trainers have the
+//! loops over epochs and batches, and the optimizer steps are those of [`crate::task_head`].
 
 use std::fmt::Debug;
 

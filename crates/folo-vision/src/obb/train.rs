@@ -87,9 +87,9 @@ impl ObbTrainer {
     /// Learns from one batch and returns its loss terms. The weights change once enough batches have been seen
     /// ([`FitConfig::nominal_batch`]).
     ///
-    /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error, the
-    /// batches that wait for an update are dropped, and the model is what it was after the last update, with its running
-    /// statistics. A gradient that is not finite shows only at the update.
+    /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error
+    /// before the update itself, the batches that wait for it are dropped, and the model is what it was after the last
+    /// update, with its running statistics. A gradient that is not finite shows only at the update.
     pub fn train_step(&mut self, batch: &ObbBatch) -> Result<ObbLossItems> {
         let (done, epochs) = (self.fitter.epoch(), self.fitter.cfg.epochs);
         self.fitter.step(|model| {

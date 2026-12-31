@@ -84,9 +84,9 @@ impl ClassifyTrainer {
     /// Learns from one batch and returns its loss. The weights change once enough batches have been seen
     /// ([`FitConfig::nominal_batch`]).
     ///
-    /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error, the
-    /// batches that wait for an update are dropped, and the model is what it was after the last update, with its running
-    /// statistics. A gradient that is not finite shows only at the update.
+    /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error
+    /// before the update itself, the batches that wait for it are dropped, and the model is what it was after the last
+    /// update, with its running statistics. A gradient that is not finite shows only at the update.
     ///
     /// The random numbers of the dropout ([`FoloClassifier::set_dropout`]) do not go back. Later batches thus get other
     /// masks than in a run without the refused batch, while a run with the same batches still repeats exactly.
