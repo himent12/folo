@@ -61,7 +61,7 @@ depend on it. The box maths, decode, NMS, metrics and assigner work on plain sli
 | `tests/` | Four domain integration test binaries (`model/`, `train/`, `detect/`, `gpu/`), listed below; `common/` (shared test helpers), `golden/folo-n-names.txt`, `fixtures/` (`coco/`, `coco_full/`: from `bench/parity/coco_reference.py`; `coco_tasks/`: from `bench/parity/task_reference.py`; `fusion/`: from `bench/fusion/make_fixture.py`) |
 | `benches/` | Benchmarks share `benches/common/mod.rs` and use the same seeded boxes, labels and detection comparisons as the tests in `tests/common/detections.rs` |
 | `examples/candidate_dump.rs` | Saves pre-NMS candidates on a COCO split and optional planar input bytes (`--input` on CPU or GPU) |
-| `examples/candidate_replay/` | Replays one SEBF + DFL-Rank configuration on CPU, optionally with Box-Edges, and writes [COCO results for paired AP](../../docs/notes/rank-decoder.md#replay-one-forward-pass) |
+| `examples/candidate_replay/` | Replays one multi-label NMS configuration on CPU (SEBF and DFL-Rank are on by default and can be [turned off](../../docs/notes/rank-decoder.md#measure-each-step), Box-Edges is optional) and writes [COCO results for paired AP](../../docs/notes/rank-decoder.md#replay-one-forward-pass) |
 | `examples/matched_predict.rs` | Resident CPU or GPU predictor for the [matched detector benchmark](../../bench/baselines/README.md#matched-prediction-latency). Sends the same decoded pixels to the Python predictor. |
 | `examples/lut_calibration.rs` | Samples unlabeled input patches for the [LUT1 fitter](../../bench/lut/README.md) |
 | `examples/compact_box.rs` | Fits the [compact FOLO-n box head](../../docs/MODEL.md#compact-nano-box-head) from a frozen detector on training images |
