@@ -17,12 +17,13 @@ use folo_api::{
 use folo_client::{Client, encode};
 use folo_server::store::{
     AutoBatchOptions, CloudPreemptionStatus, DynamicAxes, FEATURE_CLOUD_SPOT_RESUME,
-    FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH, FEATURE_PREDICT_OPTIONS, FEATURE_THRESHOLD_CALIBRATION,
-    FEATURE_TRAIN_AUTO_BATCH, FEATURE_VAL_DIAGNOSTICS, ImageData, ImageQuery, InferenceSpec, IssueQuery,
-    LogsQuery, MetricsQuery, PredictInput, PredictPostproc, PredictSource, QueueMove, RunOptions, Store,
-    Subscription, ThresholdCalibration, ValDiagConfig, ValDiagnostics, ValExtended, check_arch_override,
-    check_auto_batch_options, check_export_axes, check_inference_spec, check_max_preempt_retries,
-    check_predict_postproc, check_profile_request, check_val_diag_config, check_val_inference_spec,
+    FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH, FEATURE_PREDICT_OPTIONS, FEATURE_TASK_PREDICT,
+    FEATURE_THRESHOLD_CALIBRATION, FEATURE_TRAIN_AUTO_BATCH, FEATURE_VAL_DIAGNOSTICS, ImageData, ImageQuery,
+    InferenceSpec, IssueQuery, LogsQuery, MetricsQuery, PredictInput, PredictPostproc, PredictSource,
+    QueueMove, RunOptions, Store, Subscription, ThresholdCalibration, ValDiagConfig, ValDiagnostics,
+    ValExtended, check_arch_override, check_auto_batch_options, check_export_axes, check_inference_spec,
+    check_max_preempt_retries, check_predict_postproc, check_profile_request, check_val_diag_config,
+    check_val_inference_spec,
 };
 use http::{HeaderMap, StatusCode};
 use serde::Serialize;
@@ -102,6 +103,7 @@ feats! {
     F_SPOT_RESUME = (FEATURE_CLOUD_SPOT_RESUME, F_SPOT.1, "update folo serve, or omit `max_preempt_retries` when resuming");
     F_PREDICT_OPTS = (FEATURE_PREDICT_OPTIONS, "SAHI tiling (`tile`) or TTA (`tta`)", "update folo serve, or run without `tile` / `tta`");
     F_THRESHOLDS = (FEATURE_THRESHOLD_CALIBRATION, "per-class threshold calibration (`per_class_conf` / `thresholds_path`)", "update folo serve, or run without `thresholds_path` / `per_class_conf`");
+    F_TASK_PREDICT = (FEATURE_TASK_PREDICT, "class selection and the options of segmentation and classification models (`classes`, `agnostic_nms`, `top_k`, `mask_format`, `mask_size`, `mask_threshold`)", "update folo serve; an older one runs detectors only, without these options");
     F_VAL_DIAG = (FEATURE_VAL_DIAGNOSTICS, "validation error diagnostics (`diagnostics` / `worst`)", "update folo serve, or run `val` without `diagnostics` / `worst`");
     F_INFERENCE_PRESETS = (FEATURE_INFERENCE_PRESETS, "inference presets and post-processing overrides (`preset`, `rect`, `refine_edges`, `fusion`, `score`, `nms_kind`, `iou_alpha`, or `val` `max_det`)", "update folo serve, or omit preset and post-processing override fields");
     F_INFERENCE_PROFILE = (FEATURE_INFERENCE_PROFILE, "model preset profiling (`profile_model`)", "update folo serve to a build that advertises `inference_profile`");
@@ -733,6 +735,9 @@ impl Store for HttpStore {
         if input.per_class_conf.is_some() || input.conf_inclusive {
             self.need(F_THRESHOLDS)?;
         }
+        if !input.output.is_default() {
+            self.need(F_TASK_PREDICT)?;
+        }
         if spec.needs_preset_feature() {
             self.need(F_INFERENCE_PRESETS)?;
         }
@@ -748,6 +753,17 @@ impl Store for HttpStore {
         }
         if input.conf_inclusive {
             extras.push(("conf_inclusive", json!(true)));
+        }
+        let out = &input.output;
+        for (name, value) in [
+            ("classes", out.classes.as_ref().map(|v| json!(v))),
+            ("agnostic_nms", out.agnostic_nms.map(|v| json!(v))),
+            ("top_k", out.top_k.map(|v| json!(v))),
+            ("mask_format", out.mask_format.map(|v| json!(v))),
+            ("mask_size", out.mask_size.map(|v| json!(v))),
+            ("mask_threshold", out.mask_threshold.map(|v| json!(v))),
+        ] {
+            extras.extend(value.map(|v| (name, v)));
         }
         match input.source {
             PredictSource::Dataset { dataset_id, image_id } => {

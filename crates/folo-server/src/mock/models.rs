@@ -584,9 +584,8 @@ impl MockStore {
     ) -> Result<PredictResponse> {
         prevalidate_predict(&input, &spec)?;
         let (model, arch_name) = self.model_with_arch(&input.model_id)?;
-        if let Some(map) = &input.per_class_conf {
-            st::check_per_class_conf(map, Some(model.classes.len()))?;
-        }
+        st::check_predict_model(&model, &input, &spec)?;
+        let only = input.output.class_ids(&model.classes)?;
         st::check_predict_workload(&input.options, model.imgsz, None)?;
         let cp = checkpoint_profile_for_model(&model, &arch_name);
         let ov = spec.to_preset_overrides(None, multi_view_mode(&input.options));
@@ -633,6 +632,7 @@ impl MockStore {
         let mut boxes: Vec<ScoredBox> =
             fake_detections(&truth, w, h, &model.classes, quality_of(&model), seed)
                 .into_iter()
+                .filter(|b| only.as_ref().is_none_or(|ids| ids.contains(&b.class)))
                 .filter(|b| {
                     let thr = input
                         .per_class_conf
@@ -671,8 +671,8 @@ impl MockStore {
                 total_ms: r2(pre + inf + post),
             },
             device: "gpu:0".into(),
-            cold: false,
             effective: Some(Box::new(effective)),
+            ..Default::default()
         })
     }
 

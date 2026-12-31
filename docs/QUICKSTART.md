@@ -352,8 +352,8 @@ folo serve                      # http://127.0.0.1:7878
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in
   a model you trained with the CLI, copy it there: `mkdir -p ~/.folo/models && cp runs/shapes-n/weights/best.folo
   ~/.folo/models/shapes-n.folo` (with `--data-dir D`, use `D/models/`).
-  Segmentation, pose and [other vision models](VISION.md#vision-tasks) are listed with their task, but the
-  server, Studio and Desktop cannot run them yet. Use `folo predict` for masks and keypoints.
+  Segmentation, pose and [other vision models](VISION.md#vision-tasks) are listed with their task, but Studio and
+  Desktop cannot run them yet. Use `folo predict` or the server's [API](API.md#inference) for masks and keypoints.
   On the Desktop model page, press **Tab** to focus the precision–recall chart. Use **←** and **→**
   to inspect precision at a recall value, hold **Shift** for larger steps and press **Esc** to clear the reading.
   If you replace a checkpoint in place and the model list reports changed metadata, Desktop reloads

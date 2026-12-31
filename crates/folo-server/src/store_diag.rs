@@ -9,6 +9,10 @@ use folo_api::{
 
 use crate::error::{Error, Result};
 
+pub use crate::tasks::{
+    DEFAULT_MASK_SIZE, DEFAULT_TOP_K, MAX_MASK_SIZE, MIN_MASK_SIZE, OutputOptions, check_predict_model,
+    parse_classes,
+};
 pub use folo_api::{FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE};
 pub use folo_vision::eval::{
     ClassThreshold, ImageDiagnostics, OperatingPoint, ThresholdCalibration, validate_per_class_conf,
@@ -41,6 +45,10 @@ pub const FEATURE_THRESHOLD_CALIBRATION: &str = "threshold_calibration";
 pub const FEATURE_CLOUD_SPOT_RESUME: &str = "cloud_spot_resume";
 /// Capability flag: `POST /api/runs` honours schedule/early-stopping overrides on `TrainConfig`.
 pub const FEATURE_TRAIN_SCHEDULE_OVERRIDES: &str = "train_schedule_overrides";
+
+/// Capability flag: `POST /api/predict` runs segmentation, pose, oriented-box and classification models, and honours
+/// every field of [`OutputOptions`].
+pub const FEATURE_TASK_PREDICT: &str = "task_predict";
 
 /// Default maximum automatic spot preemption recovery attempts per cloud run.
 pub const DEFAULT_MAX_PREEMPT_RETRIES: u32 = 3;
@@ -260,6 +268,7 @@ pub(crate) fn clamp_predict_max_det(options: &mut PredictOptions, resolved_max_d
 pub(crate) fn prevalidate_predict(input: &crate::store::PredictInput, spec: &InferenceSpec) -> Result<()> {
     check_predict_options(&input.options)?;
     check_inference_spec(spec, &input.options)?;
+    input.output.check()?;
     if let Some(map) = &input.per_class_conf {
         check_per_class_conf(map, None)?;
     }

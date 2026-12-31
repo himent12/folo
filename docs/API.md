@@ -115,8 +115,8 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   `POST /api/label/jobs/{id}/dataset` and `POST /api/label/jobs/{id}/dataset/preview`), `uploads` (`/api/uploads`),
   `run_cursors` (`after_step` / `after_epoch` on `/metrics`, `after` and `total` on `/logs`, `Range` on `/weights`),
   `run_checkpoint` (`checkpoint` on `POST /api/runs`; these three are what a cloud worker needs, docs/CLOUD.md),
-  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `colab_swarm` (paid Colab detector groups via `compute.swarm_size`), `cloud_spot_resume` (per-run `max_preempt_retries` on `POST /api/runs` and `cloud_preemption` status on `GET /api/runs/{id}`), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `train_schedule_overrides` (optional `cos_lr`, `patience`, `lrf`, and `warmup_epochs` fields on `POST /api/runs`), `inference_presets` (optional `preset`, `rect`, `refine_edges`, `fusion`, `fusion_iou`, `score`, `nms_kind`, `iou_alpha`, `max_det` on `POST /api/val`, and returned `effective` settings on `POST /api/predict` and `POST /api/val`), `inference_profile` (`POST /api/models/{id}/profile`), `world_models` (the `/api/world` endpoints, World models below), `world_rl` (Omni RL Lab), `world_wasm` (Studio includes the in-browser world model runtime), and `rl` (`FEATURE_RL`, the `/api/rl` endpoints, Reinforcement learning & agent-generated environments below). `folo mcp --server` refuses the
-  export switches without `export_onnx_switches` (and split dynamic axes without `export_dynamic_axes`, validation diagnostics without `val_diagnostics`, `tile`/`tta` without `predict_options`, calibrated thresholds without `threshold_calibration`, inference presets/post-processing overrides without `inference_presets`, model preset profiling without `inference_profile`, auto-batch training without `train_auto_batch`, `folo2-*` architectures without `folo2_arch`, `max_preempt_retries` without `cloud_spot_resume`, and generated benchmarks without `bench_generated_source`).) In real mode `gpus` comes from folo-gpu
+  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `colab_swarm` (paid Colab detector groups via `compute.swarm_size`), `cloud_spot_resume` (per-run `max_preempt_retries` on `POST /api/runs` and `cloud_preemption` status on `GET /api/runs/{id}`), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `train_schedule_overrides` (optional `cos_lr`, `patience`, `lrf`, and `warmup_epochs` fields on `POST /api/runs`), `inference_presets` (optional `preset`, `rect`, `refine_edges`, `fusion`, `fusion_iou`, `score`, `nms_kind`, `iou_alpha`, `max_det` on `POST /api/val`, and returned `effective` settings on `POST /api/predict` and `POST /api/val`), `inference_profile` (`POST /api/models/{id}/profile`), `task_predict` (`segment`, `pose`, `obb` and `classify` models and the `classes`, `agnostic_nms`, `top_k`, `mask_format`, `mask_size` and `mask_threshold` fields on `POST /api/predict`), `world_models` (the `/api/world` endpoints, World models below), `world_rl` (Omni RL Lab), `world_wasm` (Studio includes the in-browser world model runtime), and `rl` (`FEATURE_RL`, the `/api/rl` endpoints, Reinforcement learning & agent-generated environments below). `folo mcp --server` refuses the
+  export switches without `export_onnx_switches` (and split dynamic axes without `export_dynamic_axes`, validation diagnostics without `val_diagnostics`, `tile`/`tta` without `predict_options`, calibrated thresholds without `threshold_calibration`, inference presets/post-processing overrides without `inference_presets`, model preset profiling without `inference_profile`, class selection and mask options without `task_predict`, auto-batch training without `train_auto_batch`, `folo2-*` architectures without `folo2_arch`, `max_preempt_retries` without `cloud_spot_resume`, and generated benchmarks without `bench_generated_source`).) In real mode `gpus` comes from folo-gpu
   (wgpu): every physical adapter once, through its preferred backend (software adapters are left out), best first,
   so ordinal 0 is the adapter `gpu:0` and `device: auto` use. `memory_bytes` is the adapter's largest device-local
   memory heap on Vulkan (an RTX 4080 SUPER reports 15.7 GiB), and `0` through DX12 or Metal, where wgpu cannot say; wgpu
@@ -354,10 +354,11 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   `semseg` or `depth` lists like any other, with that `task`; detectors leave the field out. `classes` and `imgsz` come
   from its `folo.config`, `arch` is the size of the network (`folo-n` if the file names none), and `flops_g` counts
   only the detector the model is built on (`0` for one built on none, and for a classifier, which keeps only the
-  backbone). The server answers `GET /api/models/{id}` and hands out the stored file (`/weights` without `format`). It
-  cannot run such a model: `/api/predict`, `/api/val`, `/eval`, `/profile`, `/export`, `/weights?format=…`, starting a
-  run or an RL run from it, and benchmark entries answer `501 not_implemented`, naming the task. Studio and Desktop list
-  these models and offer only detectors where one is needed.
+  backbone). The server answers `GET /api/models/{id}`, hands out the stored file (`/weights` without `format`), and
+  predicts with `segment`, `pose`, `obb` and `classify` models (`POST /api/predict`, *Models of other tasks* there).
+  Everything else needs a detector: `/api/val`, `/eval`, `/profile`, `/export`, `/weights?format=…`, starting a run or
+  an RL run from the model, and benchmark entries answer `501 not_implemented`, naming the task, as does `/api/predict`
+  for `semseg` and `depth`. Studio and Desktop list these models and offer only detectors where one is needed.
   `v2` (additive, present only for `folo2-*` models; omitted for v1 models and older servers): structural FOLO v2 recipe
   extracted from `folo.config` (`{ "spec", "plus", "iou_head", "spd_stem", "fullpad", "mal_bias_prior"?, "fdr_loops"?, "mhc_neck"?, "wide_p5"?, "spatial_pe"?, "area_attn"?, "aifi_layers"?, "fdr_cls_ctx"?, "fdr_edge_sample"?, "sparse_refine_k"?, "sparse_refine_layers"?, "sparse_refine_iter"? }`; optional frontier fields are omitted when disabled / `0`).
 - `GET /api/models/{id}` → `Model` (plus `arch_name` in the JSON body and the matching `x-folo-arch` response header). The weights of a run in progress are not listed, but its `m_<run suffix>-last`
@@ -822,10 +823,12 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   `{"kind": "soft_gaussian", "sigma": 0.4}` / `{"kind": "matrix_gaussian", "sigma": 0.5}` to customize Gaussian
   `sigma > 0`), `iou_alpha` (0.5, for `folo2`
   `iou_head` models), `refine_edges` (`true` / `false`), `tile` / `tta` (JSON strings), `per_class_conf` (JSON object
-  mapping class id to threshold in `0..=1`), and `conf_inclusive` (`true` / `false`) (instead of `image`, the form may
+  mapping class id to threshold in `0..=1`), `conf_inclusive` (`true` / `false`), `classes`, `agnostic_nms`, and the
+  options of other tasks `top_k`, `mask_format`, `mask_size` and `mask_threshold` (instead of `image`, the form may
   name `dataset_id` + `image_id`); or JSON `{ "model_id", "dataset_id", "image_id", "preset"?, "conf"?, "iou"?,
   "max_det"?, "rect"?, "fusion"?, "fusion_iou"?, "score"?, "nms_kind"?, "iou_alpha"?, "refine_edges"?, "tile"?, "tta"?,
-  "per_class_conf"?, "conf_inclusive"? }` →
+  "per_class_conf"?, "conf_inclusive"?, "classes"?, "agnostic_nms"?, "top_k"?, "mask_format"?, "mask_size"?,
+  "mask_threshold"? }` →
   ```jsonc
   { "model_id": "m_31aa", "image": { "width": 1280, "height": 720 },
     "boxes": [ScoredBox],                       // highest score first
@@ -846,6 +849,41 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   clients passing `iou: 1.0`), raw legacy settings (`effective.preset` omitted) are preserved. Combining explicit
   `refine_edges: true` with `tile` or `tta` returns `400 invalid_body`; `preset: "accurate"` with `tile` or `tta`
   skips edge refinement cleanly and records a note in `effective.notes`. `effective` is omitted by older servers.
+  **Classes (`task_predict`):** `classes` keeps only the classes it names, by id or by name in any letter case. Others are
+  dropped before NMS and before `max_det` counts. In JSON it is an array such as `[0, "dog"]`; a form takes the same
+  array or a list with commas (`person,dog`), where a number that is no class name is an id. An empty array or a class
+  that the model does not have is `400 invalid_body`, with the model's classes in the hint. `agnostic_nms: true` lets
+  boxes of different classes suppress each other, also when tiles or TTA views are merged.
+  **Models of other tasks (`task_predict`):** the response of a `segment`, `pose`, `obb` or `classify` model names its
+  `task` and adds one field. A detector's response has none of them. `masks`, `keypoints` and `obb` have one entry per
+  entry of `boxes`, in the same order:
+  ```jsonc
+  { "task": "segment", "boxes": [ScoredBox],
+    "masks": [{ "area": 5120, "size": [720, 1280], "counts": [30211, 14, 706, 16] }] }  // counts shortened here
+  { "task": "pose", "boxes": [ScoredBox], "keypoints": [[[412.5, 88.1, 0.97], [420.0, 80.3, 0.91]]] }
+  { "task": "obb", "boxes": [ScoredBox],
+    "obb": [{ "cx": 300, "cy": 200, "w": 120, "h": 40, "angle": 0.5236,
+              "corners": [[342.0, 247.3], [362.0, 212.7], [258.0, 152.7], [238.0, 187.3]] }] }
+  { "task": "classify", "boxes": [], "probs": [{ "class": 3, "name": "rose", "score": 0.91 }] }
+  ```
+  - `masks`: `area` in image pixels, and by `mask_format` either `rle` (the default) or `polygons`. `rle` is COCO's
+    uncompressed run-length encoding: `counts` go down the columns of a grid of `size` `[height, width]`, as alternating
+    numbers of cells outside and inside the object, outside first. `polygons` are the outlines in image pixels, largest
+    first, each as `[x0, y0, x1, y1, …]`; a hole is an outline of its own, and filling all with the even-odd rule gives
+    the mask. The grid has the image's size unless its longest side is above `mask_size` (2048, in `32..=8192`), which
+    makes the masks of larger images coarser. A pixel is in the mask when its probability is above `mask_threshold`
+    (0.5). A request whose `max_det` masks could take more than 512 MiB is `400 invalid_body`.
+  - `keypoints`: `[x, y, confidence]` each, inside the image. The confidence is 1 for models that do not predict it.
+  - `obb`: centre, sides and `angle` (radians, clockwise from the x axis, in `[0, π/2)`), and the four `corners` in
+    order around the box, which can lie outside the image. Its entry in `boxes` is the upright rectangle around it, cut
+    at the edges of the image. `iou` defaults to 0.45 and compares the turned boxes.
+  - `probs`: the `top_k` (5) most likely classes of the image's central square, best first.
+
+  These models take `conf`, `iou`, `max_det`, `rect`, `per_class_conf`, `conf_inclusive`, `classes`, `agnostic_nms`
+  and, except for `obb`, `nms_kind: "diou"`; a `classify` model takes only `top_k`. An option that says nothing to the
+  model's task (`preset`, `tile` or `tta` for a pose model, `top_k` for a detector) is `400 invalid_body` rather than
+  ignored. The response has no `effective`. With `rect: false` the results are those of the model's own `predict` in the
+  library and of `folo predict`, which pad the image to a square.
   `cold` (absent when false) marks the model's first prediction since the server loaded it: its `timing` includes the
   warm-up (GPU kernels compiled, buffers allocated), so it is not what the next call takes. Such a call is never a
   throughput sample (`GET /api/system/throughput` measures warm calls only).

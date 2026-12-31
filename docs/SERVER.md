@@ -25,7 +25,9 @@ mock/              MockStore: deterministic data for `folo serve --mock` (`mock/
 runs/              the run registry, the FIFO queue and its worker thread, incremental metrics cache, streaming /logs,
                    history and resume
 swarm/             private Colab worker exchange protocol (`mod.rs`, `mailbox.rs`, `reduce.rs`)
-engine.rs          device selection, GPU info, engine error mapping, single-flight predictor LRU cache of /api/predict
+engine.rs          device selection, GPU info, engine error mapping, single-flight LRU cache of the models of /api/predict
+tasks/             /api/predict with segmentation, pose, oriented-box and classification models, and the options that
+                   choose classes and the form of masks (mod, options, masks, obb)
 index.rs           dataset indexes, single-pass split-sliced image paging, single-pass issue paging, and their Fingerprint
 models/            models: finished runs' weights, <data dir>/models, published weights, bounded LRU caches,
                    single-flight /eval, per-(model, variant) derived weights, preset profiling, exports
@@ -154,10 +156,11 @@ the optional services through `Store::labeler`, `Store::benches`, `Store::worlds
   `GET /api/models/{id}` and `GET /api/models/{id}/eval` support conditional weak-`ETag` (`304` / `412`) caching.
 - A `.folo` file of another vision task (`folo.task` = `segment`, `pose`, `classify`, `obb`, `semseg` or `depth`) is a
   model too: `models/meta.rs` reads its `task`, `arch`, `classes` and `imgsz` from `folo.config` through
-  `FileMetadata::from_map`, without the detector's own checks. The server lists such a model and hands out its file,
-  and `require_detector` refuses what needs a detector (inference, evaluation, export, conversion, fine-tuning, a
-  benchmark entry, an RL base) with `501 not_implemented`. A file whose `folo.config` has no `imgsz`, or whose task is
-  none of these, is skipped with a warning like any unreadable file.
+  `FileMetadata::from_map`, without the detector's own checks. The server lists such a model and hands out its file.
+  `tasks::TaskModel` predicts with the first four of them, and `require_detector` refuses what needs a detector
+  (evaluation, profiling, export, conversion, fine-tuning, a benchmark entry, an RL base) with `501 not_implemented`.
+  A file whose `folo.config` has no `imgsz`, or whose task is none of these, is skipped with a warning like any
+  unreadable file.
 - `POST /api/predict` and `POST /api/label/jobs/{id}/images` accept multipart requests up to 64 MiB.
   Both handlers consume each buffered `image` field as a `Vec<u8>`. This lets `Bytes` reuse the field's
   allocation when uniquely owned and copy when necessary. The buffer grows with the bytes that arrive: nothing is
@@ -172,6 +175,11 @@ the optional services through `Store::labeler`, `Store::benches`, `Store::worlds
   `MAX_PREDICT_TILE_BATCH = 32`, `MAX_PREDICT_CROP_BYTES = 256 MiB`, `MAX_PREDICT_TTA_VIEWS = 16`) before acquiring
   the predictor lock, and returns `effective` settings. `POST /api/models/{id}/profile` (`models/profile.rs`) guards
   hardware access with `Runs::probe_gate` (`409 run_active` while training or another probe is active).
+- A model of another task shares that cache, the device, the precision and the checks of the request, but not presets:
+  `tasks::TaskModel` runs the network and folo-vision's own post-processing on the host. `check_predict_model` refuses
+  options that say nothing to the model's task, so that none is silently ignored. Masks are drawn on a grid of at most
+  `mask_size` cells per side, one bit per cell, and `max_det` of them may take at most 512 MiB. These calls are no
+  throughput samples, because `GET /api/system/throughput` is about detectors.
 - Devices go through folo-vision's `resolve_device` / `can_place` (`auto` is the GPU when folo-gpu finds an adapter,
   else the CPU) and GPU info comes from folo-gpu.
 - The request and response types live in `folo-api`, a dependency-light crate (serde and serde_json; schemars behind

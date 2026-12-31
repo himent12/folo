@@ -431,6 +431,7 @@ impl Detector {
                 device: p.device().to_string(),
                 cold: false,
                 effective: Some(Box::new(effective)),
+                ..Default::default()
             },
             backend: self.backend,
         }

@@ -14,6 +14,7 @@ use folo_vision::train::{can_place, resolve_device};
 use folo_vision::{Detector, Precision, PredictConfig, Predictor};
 
 use crate::error::{Error, Result};
+use crate::tasks::{PredictTask, TaskModel};
 use crate::util::Flight;
 
 /// Loaded models kept by [`Predictors`] (LRU).
@@ -187,9 +188,14 @@ pub fn capabilities() -> Capabilities {
     }
 }
 
-/// Reads a `.folo` file into memory (avoiding mmap so Windows checkpoints can be replaced in place).
+/// Reads a detector's `.folo` file into memory.
 pub fn read_model_file(path: &Path) -> Result<ModelFile> {
-    let bytes = std::fs::read(path).map_err(|e| {
+    ModelFile::from_bytes(read_weights(path)?).map_err(nn_error)
+}
+
+/// The bytes of a weights file (read, not mapped, so that Windows checkpoints can be replaced in place).
+pub(crate) fn read_weights(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             Error::new(
                 StatusCode::NOT_FOUND,
@@ -199,8 +205,7 @@ pub fn read_model_file(path: &Path) -> Result<ModelFile> {
         } else {
             Error::internal(format!("reading {}: {e}", path.display()))
         }
-    })?;
-    ModelFile::from_bytes(bytes).map_err(nn_error)
+    })
 }
 
 /// Throughput-table [`crate::throughput::DeviceId`] for `device`.
@@ -280,12 +285,43 @@ impl FileKey {
     }
 }
 
-/// Cached predictor and whether it has completed its first warm-up inference.
+/// A cached model and whether it has completed its first warm-up inference.
 pub struct Loaded {
-    /// The predictor.
-    pub predictor: Predictor,
+    /// The model.
+    pub model: LoadedModel,
     /// True after at least one prediction.
     pub warm: bool,
+}
+
+/// A model that is ready to predict.
+pub enum LoadedModel {
+    /// A detector.
+    Detector(Box<Predictor>),
+    /// A model of another task.
+    Task(Box<TaskModel>),
+}
+
+impl LoadedModel {
+    /// The predictor of a detector.
+    pub fn detector(&mut self) -> Result<&mut Predictor> {
+        match self {
+            Self::Detector(p) => Ok(p),
+            Self::Task(_) => Err(replaced()),
+        }
+    }
+
+    /// The model of a task other than detection.
+    pub fn task(&self) -> Result<&TaskModel> {
+        match self {
+            Self::Task(m) => Ok(m),
+            Self::Detector(_) => Err(replaced()),
+        }
+    }
+}
+
+/// The file now holds a model of another task than when the request looked it up.
+fn replaced() -> Error {
+    Error::internal("the model's file was replaced during the request").hint("send the request again")
 }
 
 type PredictorKey = (FileKey, Device, Precision);
@@ -309,15 +345,30 @@ impl Predictors {
         self.cache.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Returns or loads the predictor for `(path, device, precision)`.
-    pub fn get(&self, path: &Path, device: Device, precision: Precision) -> Result<Arc<Mutex<Loaded>>> {
+    /// Returns or loads the model for `(path, device, precision)`, which is a detector when `task` is `None`.
+    pub(crate) fn get(
+        &self,
+        path: &Path,
+        task: Option<PredictTask>,
+        device: Device,
+        precision: Precision,
+    ) -> Result<Arc<Mutex<Loaded>>> {
         let key =
             FileKey::of(path).map_err(|e| Error::internal(format!("reading {}: {e}", path.display())))?;
         self.get_or_load(key, device, precision, || {
-            let model = open_model(path, device, precision)?;
-            let cfg = PredictConfig { imgsz: model.imgsz(), ..PredictConfig::default() };
-            let predictor = Predictor::from_detector(model, cfg).map_err(engine_error)?;
-            Ok(Arc::new(Mutex::new(Loaded { predictor, warm: false })))
+            let model = match task {
+                Some(task) => {
+                    can_place(device).map_err(engine_error)?;
+                    LoadedModel::Task(Box::new(TaskModel::open(path, task, device, precision)?))
+                }
+                None => {
+                    let model = open_model(path, device, precision)?;
+                    let cfg = PredictConfig { imgsz: model.imgsz(), ..PredictConfig::default() };
+                    let predictor = Predictor::from_detector(model, cfg).map_err(engine_error)?;
+                    LoadedModel::Detector(Box::new(predictor))
+                }
+            };
+            Ok(Arc::new(Mutex::new(Loaded { model, warm: false })))
         })
     }
 
@@ -390,7 +441,8 @@ mod tests {
         m.set_classes(vec!["cat".into()]).unwrap();
         m.set_imgsz(64);
         let predictor = Predictor::new(m, PredictConfig { imgsz: 64, ..Default::default() }).unwrap();
-        Arc::new(Mutex::new(Loaded { predictor, warm: false }))
+        let model = LoadedModel::Detector(Box::new(predictor));
+        Arc::new(Mutex::new(Loaded { model, warm: false }))
     }
 
     crate::util::delegate_methods! {

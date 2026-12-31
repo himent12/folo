@@ -1152,7 +1152,8 @@ do not cover all tasks yet:
 
 - **`folo` commands and Python** also train, validate and export detectors, segmentation and pose models. Python only runs
   the other two. C and the browser only run models, except that C also exports detectors.
-- **Server, Studio and Desktop** list the files of every task and run only detectors ([API.md](API.md)).
+- **Server, Studio and Desktop** list the files of every task. The server and [`folo mcp`](MCP.md) predict with all
+  but semantic segmentation and depth ([API.md](API.md#inference)). Studio and Desktop run only detectors.
 - **Contact sheets** are Rust functions that draw a batch with its labels or predictions. `draw_classify_grid` needs
   predictions and marks them right or wrong if it also gets the true classes ([Diagnostic plots](#diagnostic-plots-plots)).
   `depth::colorize` paints a depth map.

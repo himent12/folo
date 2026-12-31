@@ -471,6 +471,7 @@ fn run(
         device: format!("local:{name}"),
         cold: false,
         effective: Some(Box::new(effective)),
+        ..Default::default()
     })
 }
 

@@ -252,15 +252,20 @@ impl FileMeta {
 /// Refuses a model of another task than detection, for everything that runs or reads it as a detector.
 pub(crate) fn require_detector(m: &Model) -> Result<()> {
     let Some(task) = &m.task else { return Ok(()) };
-    Err(Error::new(
+    Err(other_task(m, task, "the server can only do this with detection models"))
+}
+
+/// The error for a model `m` of a `task` that the server cannot use. `can` says what it can.
+pub(crate) fn other_task(m: &Model, task: &str, can: &str) -> Error {
+    Error::new(
         StatusCode::NOT_IMPLEMENTED,
         "not_implemented",
-        format!("model '{}' is a {task} model; the server can only do this with detection models", m.id),
+        format!("model '{}' is a {task} model; {can}", m.id),
     )
     .hint(
         "pick a model without a `task`, or download this one (GET /api/models/{id}/weights) and run it with the \
          library (docs/VISION.md)",
-    ))
+    )
 }
 
 /// A resolved model record along with its weights path and originating dataset.
