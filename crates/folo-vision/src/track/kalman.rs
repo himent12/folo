@@ -1,9 +1,44 @@
-//! Decoupled 8-state constant-velocity Kalman box filter for ByteTrack (`[cx, cy, a, h, vx, vy, va, vh]`).
+//! Constant-velocity Kalman box filters: ByteTrack's `[cx, cy, a, h]`, BoT-SORT's `[cx, cy, w, h]` and
+//! OC-SORT's `[cx, cy, s, r]`.
+//!
+//! The noise of each filter is diagonal, so its axes stay independent and every step has a closed form. Only a
+//! camera warp couples `cx` with `cy`; the two filters that take one keep that pair as a 2x2 block ([`Kalman2D`]).
 
 use crate::boxes::Xyxy;
 
+use super::gmc::AffineWarp;
+
 const STD_WEIGHT_POS: f64 = 1.0 / 20.0;
 const STD_WEIGHT_VEL: f64 = 1.0 / 160.0;
+
+/// A box filter that a [`super::store::Track`] can carry.
+pub(crate) trait BoxFilter: Clone {
+    fn from_bbox(b: Xyxy) -> Self;
+
+    /// One frame ahead. A `coasting` track missed its last detection.
+    fn predict(&mut self, coasting: bool);
+
+    fn update(&mut self, b: Xyxy);
+
+    fn bbox(&self) -> Xyxy;
+
+    /// Current linear center velocity `(vx, vy)` in pixels per frame.
+    fn velocity(&self) -> (f32, f32);
+
+    /// Non-mutating `steps`-ahead constant-velocity forecast box.
+    fn forecast_bbox(&self, steps: u32, coasting: bool) -> Xyxy {
+        let mut copy = self.clone();
+        for _ in 0..steps {
+            copy.predict(coasting);
+        }
+        copy.bbox()
+    }
+}
+
+/// A filter whose state moves with the camera.
+pub(crate) trait Warp {
+    fn warp(&mut self, warp: &AffineWarp);
+}
 
 #[inline]
 fn bbox_to_xyah(b: Xyxy) -> [f64; 4] {
@@ -49,6 +84,12 @@ impl Kalman1D {
         self.p01 = omk0 * p01_prior;
         self.p11 = (self.p11 - k1 * p01_prior).max(1e-12);
     }
+
+    /// Changes the unit of the axis.
+    fn scale(&mut self, k: f64) {
+        (self.pos, self.vel) = (self.pos * k, self.vel * k);
+        (self.p00, self.p01, self.p11) = (self.p00 * k * k, self.p01 * k * k, self.p11 * k * k);
+    }
 }
 
 /// Decoupled 8-state constant-velocity Kalman box tracker over `(cx, cy, aspect_ratio, height)`.
@@ -58,15 +99,15 @@ pub(crate) struct KalmanBox {
     dims: [Kalman1D; 4],
 }
 
-impl KalmanBox {
-    pub(crate) fn from_bbox(b: Xyxy) -> Self {
+impl BoxFilter for KalmanBox {
+    fn from_bbox(b: Xyxy) -> Self {
         let xyah = bbox_to_xyah(b);
         let (sp, sv) = (2.0 * STD_WEIGHT_POS * xyah[3], 10.0 * STD_WEIGHT_VEL * xyah[3]);
         let stds = [(sp, sv), (sp, sv), (1e-2, 1e-5), (sp, sv)];
         Self { dims: std::array::from_fn(|i| Kalman1D::new(xyah[i], stds[i].0, stds[i].1)) }
     }
 
-    pub(crate) fn predict(&mut self, coasting: bool) {
+    fn predict(&mut self, coasting: bool) {
         if coasting || self.dims[3].pos + self.dims[3].vel <= 1e-3 {
             self.dims[3].vel = 0.0;
         }
@@ -78,7 +119,7 @@ impl KalmanBox {
         (self.dims[3].pos, self.dims[2].pos) = (self.dims[3].pos.max(1e-3), self.dims[2].pos.max(1e-3));
     }
 
-    pub(crate) fn update(&mut self, b: Xyxy) {
+    fn update(&mut self, b: Xyxy) {
         let xyah = bbox_to_xyah(b);
         let r = STD_WEIGHT_POS * self.dims[3].pos.max(1.0);
         for ((d, z), std) in self.dims.iter_mut().zip(xyah).zip([r, r, 1e-1, r]) {
@@ -87,7 +128,7 @@ impl KalmanBox {
         (self.dims[3].pos, self.dims[2].pos) = (self.dims[3].pos.max(1e-3), self.dims[2].pos.max(1e-3));
     }
 
-    pub(crate) fn bbox(&self) -> Xyxy {
+    fn bbox(&self) -> Xyxy {
         let h = self.dims[3].pos.max(1e-3);
         let w = (self.dims[2].pos.max(1e-3) * h).max(1e-3);
         let (cx, cy) = (self.dims[0].pos, self.dims[1].pos);
@@ -95,23 +136,15 @@ impl KalmanBox {
     }
 
     #[inline]
-    pub(crate) fn center(&self) -> (f64, f64) {
-        (self.dims[0].pos, self.dims[1].pos)
-    }
-
-    /// Current linear center velocity `(vx, vy)` in pixels per frame.
-    #[inline]
-    pub(crate) fn velocity(&self) -> (f32, f32) {
+    fn velocity(&self) -> (f32, f32) {
         (self.dims[0].vel as f32, self.dims[1].vel as f32)
     }
+}
 
-    /// Non-mutating `steps`-ahead constant-velocity forecast box.
-    pub(crate) fn forecast_bbox(&self, steps: u32, coasting: bool) -> Xyxy {
-        let mut copy = *self;
-        for _ in 0..steps {
-            copy.predict(coasting);
-        }
-        copy.bbox()
+impl KalmanBox {
+    #[inline]
+    pub(crate) fn center(&self) -> (f64, f64) {
+        (self.dims[0].pos, self.dims[1].pos)
     }
 
     /// Smoothly blend the post-predict state toward an external prior box by `trust` in `(0, 1]`.
@@ -142,6 +175,244 @@ impl KalmanBox {
             self.dims[0].vel = inv * self.dims[0].vel + alpha * ivx;
             self.dims[1].vel = inv * self.dims[1].vel + alpha * ivy;
         }
+    }
+}
+
+type M2 = [[f64; 2]; 2];
+
+fn mul(a: &M2, b: &M2) -> M2 {
+    std::array::from_fn(|i| std::array::from_fn(|j| a[i][0] * b[0][j] + a[i][1] * b[1][j]))
+}
+
+fn transpose(a: &M2) -> M2 {
+    [[a[0][0], a[1][0]], [a[0][1], a[1][1]]]
+}
+
+fn sub(a: &M2, b: &M2) -> M2 {
+    std::array::from_fn(|i| std::array::from_fn(|j| a[i][j] - b[i][j]))
+}
+
+fn apply(a: &M2, v: [f64; 2]) -> [f64; 2] {
+    [a[0][0] * v[0] + a[0][1] * v[1], a[1][0] * v[0] + a[1][1] * v[1]]
+}
+
+/// Averages the off-diagonal pair, which rounding pulls apart.
+fn symmetric(mut a: M2) -> M2 {
+    let m = 0.5 * (a[0][1] + a[1][0]);
+    (a[0][1], a[1][0]) = (m, m);
+    a
+}
+
+/// A constant-velocity filter over the box center, with the full covariance of `(x, y, vx, vy)` in 2x2 blocks.
+#[derive(Clone, Copy, Debug)]
+struct Kalman2D {
+    pos: [f64; 2],
+    vel: [f64; 2],
+    /// Covariance of position with position, position with velocity, and velocity with velocity.
+    pp: M2,
+    pv: M2,
+    vv: M2,
+}
+
+impl Kalman2D {
+    fn new(pos: [f64; 2], std_pos: [f64; 2], std_vel: [f64; 2]) -> Self {
+        let diag = |s: [f64; 2]| [[s[0] * s[0], 0.0], [0.0, s[1] * s[1]]];
+        Kalman2D { pos, vel: [0.0; 2], pp: diag(std_pos), pv: [[0.0; 2]; 2], vv: diag(std_vel) }
+    }
+
+    fn predict(&mut self, q_std_pos: [f64; 2], q_std_vel: [f64; 2]) {
+        for i in 0..2 {
+            self.pos[i] += self.vel[i];
+            for j in 0..2 {
+                self.pp[i][j] += self.pv[i][j] + self.pv[j][i] + self.vv[i][j];
+            }
+        }
+        for i in 0..2 {
+            for j in 0..2 {
+                self.pv[i][j] += self.vv[i][j];
+            }
+            self.pp[i][i] += q_std_pos[i] * q_std_pos[i];
+            self.vv[i][i] += q_std_vel[i] * q_std_vel[i];
+        }
+    }
+
+    fn update(&mut self, z: [f64; 2], r_std: [f64; 2]) {
+        let mut s = self.pp;
+        for i in 0..2 {
+            s[i][i] += r_std[i] * r_std[i];
+        }
+        let det = s[0][0] * s[1][1] - s[0][1] * s[1][0];
+        if det <= 0.0 || !det.is_finite() {
+            return;
+        }
+        let inv = [[s[1][1] / det, -s[0][1] / det], [-s[1][0] / det, s[0][0] / det]];
+        let (gain_pos, gain_vel) = (mul(&self.pp, &inv), mul(&transpose(&self.pv), &inv));
+        let innovation = [z[0] - self.pos[0], z[1] - self.pos[1]];
+        let (dp, dv) = (apply(&gain_pos, innovation), apply(&gain_vel, innovation));
+        for i in 0..2 {
+            self.pos[i] += dp[i];
+            self.vel[i] += dv[i];
+        }
+        self.vv = symmetric(sub(&self.vv, &mul(&gain_vel, &self.pv)));
+        self.pv = sub(&self.pv, &mul(&gain_pos, &self.pv));
+        self.pp = symmetric(sub(&self.pp, &mul(&gain_pos, &self.pp)));
+        for i in 0..2 {
+            self.pp[i][i] = self.pp[i][i].max(1e-12);
+            self.vv[i][i] = self.vv[i][i].max(1e-12);
+        }
+    }
+
+    fn warp(&mut self, w: &AffineWarp) {
+        let m = [[w.a, w.b], [w.c, w.d]];
+        let mt = transpose(&m);
+        let (x, y) = w.apply(self.pos[0], self.pos[1]);
+        self.pos = [x, y];
+        self.vel = apply(&m, self.vel);
+        for block in [&mut self.pp, &mut self.pv, &mut self.vv] {
+            *block = mul(&mul(&m, block), &mt);
+        }
+    }
+}
+
+fn center_size(b: Xyxy) -> ([f64; 2], [f64; 2]) {
+    let w = (b.x2 as f64 - b.x1 as f64).max(1e-3);
+    let h = (b.y2 as f64 - b.y1 as f64).max(1e-3);
+    ([b.x1 as f64 + 0.5 * w, b.y1 as f64 + 0.5 * h], [w, h])
+}
+
+fn from_center_size(c: [f64; 2], w: f64, h: f64) -> Xyxy {
+    Xyxy::new(
+        (c[0] - 0.5 * w) as f32,
+        (c[1] - 0.5 * h) as f32,
+        (c[0] + 0.5 * w) as f32,
+        (c[1] + 0.5 * h) as f32,
+    )
+}
+
+/// BoT-SORT's filter over `(cx, cy, w, h)`, with noise in proportion to the width and the height.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KalmanXywh {
+    center: Kalman2D,
+    size: [Kalman1D; 2],
+}
+
+impl KalmanXywh {
+    fn extent(&self) -> [f64; 2] {
+        [self.size[0].pos.max(1.0), self.size[1].pos.max(1.0)]
+    }
+
+    fn keep_positive(&mut self) {
+        for d in &mut self.size {
+            d.pos = d.pos.max(1e-3);
+        }
+    }
+}
+
+impl BoxFilter for KalmanXywh {
+    fn from_bbox(b: Xyxy) -> Self {
+        let (c, wh) = center_size(b);
+        let (sp, sv) = (wh.map(|s| 2.0 * STD_WEIGHT_POS * s), wh.map(|s| 10.0 * STD_WEIGHT_VEL * s));
+        KalmanXywh {
+            center: Kalman2D::new(c, sp, sv),
+            size: std::array::from_fn(|i| Kalman1D::new(wh[i], sp[i], sv[i])),
+        }
+    }
+
+    fn predict(&mut self, coasting: bool) {
+        for d in &mut self.size {
+            if coasting || d.pos + d.vel <= 1e-3 {
+                d.vel = 0.0;
+            }
+        }
+        let wh = self.extent();
+        let (qp, qv) = (wh.map(|s| STD_WEIGHT_POS * s), wh.map(|s| STD_WEIGHT_VEL * s));
+        self.center.predict(qp, qv);
+        for (i, d) in self.size.iter_mut().enumerate() {
+            d.predict(qp[i], qv[i]);
+        }
+        self.keep_positive();
+    }
+
+    fn update(&mut self, b: Xyxy) {
+        let ((c, wh), r) = (center_size(b), self.extent().map(|s| STD_WEIGHT_POS * s));
+        self.center.update(c, r);
+        for (i, d) in self.size.iter_mut().enumerate() {
+            d.update(wh[i], r[i]);
+        }
+        self.keep_positive();
+    }
+
+    fn bbox(&self) -> Xyxy {
+        from_center_size(self.center.pos, self.size[0].pos.max(1e-3), self.size[1].pos.max(1e-3))
+    }
+
+    fn velocity(&self) -> (f32, f32) {
+        (self.center.vel[0] as f32, self.center.vel[1] as f32)
+    }
+}
+
+impl Warp for KalmanXywh {
+    fn warp(&mut self, warp: &AffineWarp) {
+        self.center.warp(warp);
+        let (sx, sy) = warp.scale();
+        self.size[0].scale(sx);
+        self.size[1].scale(sy);
+    }
+}
+
+/// SORT's filter over `(cx, cy, s, r)`, area and aspect ratio, with fixed noise in pixels. The ratio has no velocity.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KalmanSort {
+    center: Kalman2D,
+    area: Kalman1D,
+    ratio: Kalman1D,
+}
+
+impl BoxFilter for KalmanSort {
+    fn from_bbox(b: Xyxy) -> Self {
+        let (c, [w, h]) = center_size(b);
+        let (p, v) = (10f64.sqrt(), 1e2);
+        KalmanSort {
+            center: Kalman2D::new(c, [p; 2], [v; 2]),
+            area: Kalman1D::new(w * h, p, v),
+            ratio: Kalman1D::new(w / h, p, 0.0),
+        }
+    }
+
+    fn predict(&mut self, _coasting: bool) {
+        if self.area.pos + self.area.vel <= 0.0 {
+            self.area.vel = 0.0;
+        }
+        self.center.predict([1.0; 2], [0.1; 2]);
+        self.area.predict(1.0, 1e-2);
+        self.ratio.predict(1.0, 0.0);
+    }
+
+    fn update(&mut self, b: Xyxy) {
+        let ((c, [w, h]), r) = (center_size(b), 10f64.sqrt());
+        self.center.update(c, [1.0; 2]);
+        self.area.update(w * h, r);
+        self.ratio.update(w / h, r);
+        self.area.pos = self.area.pos.max(1e-6);
+        self.ratio.pos = self.ratio.pos.max(1e-6);
+    }
+
+    fn bbox(&self) -> Xyxy {
+        let w = (self.area.pos.max(1e-6) * self.ratio.pos.max(1e-6)).sqrt();
+        from_center_size(self.center.pos, w, self.area.pos.max(1e-6) / w)
+    }
+
+    fn velocity(&self) -> (f32, f32) {
+        (self.center.vel[0] as f32, self.center.vel[1] as f32)
+    }
+}
+
+impl Warp for KalmanSort {
+    fn warp(&mut self, warp: &AffineWarp) {
+        self.center.warp(warp);
+        let (sx, sy) = warp.scale();
+        self.area.scale(sx * sy);
+        self.ratio.scale(sx / sy);
     }
 }
 
@@ -255,6 +526,131 @@ mod tests {
                 && (cx.vel - ref8.x[4]).abs() < 1e-10
                 && (cx.p11 - ref8.p[4][4]).abs() < 1e-10
         );
+    }
+
+    /// A textbook filter whose first `Z` states are measured. The next ones are the velocities of the first.
+    struct Dense<const N: usize, const Z: usize> {
+        x: [f64; N],
+        p: [[f64; N]; N],
+    }
+
+    impl<const N: usize, const Z: usize> Dense<N, Z> {
+        fn new(z: [f64; Z], std: [f64; N]) -> Self {
+            Dense {
+                x: std::array::from_fn(|i| if i < Z { z[i] } else { 0.0 }),
+                p: std::array::from_fn(|i| {
+                    std::array::from_fn(|j| if i == j { std[i] * std[i] } else { 0.0 })
+                }),
+            }
+        }
+
+        /// `x = M x`, `P = M P Mt`.
+        fn transform(&mut self, m: [[f64; N]; N]) {
+            let p = self.p;
+            self.x = m.map(|row| (0..N).map(|j| row[j] * self.x[j]).sum());
+            let mp: [[f64; N]; N] =
+                m.map(|row| std::array::from_fn(|j| (0..N).map(|k| row[k] * p[k][j]).sum()));
+            self.p = mp.map(|row| std::array::from_fn(|j| (0..N).map(|k| row[k] * m[j][k]).sum()));
+        }
+
+        fn predict(&mut self, std: [f64; N]) {
+            self.transform(std::array::from_fn(|i| {
+                std::array::from_fn(|j| if i == j || (i < Z && j == i + Z) { 1.0 } else { 0.0 })
+            }));
+            for i in 0..N {
+                self.p[i][i] += std[i] * std[i];
+            }
+        }
+
+        /// One measured state at a time, which equals the joint update when their noise is independent.
+        fn update(&mut self, z: [f64; Z], std: [f64; Z]) {
+            for m in 0..Z {
+                let s = self.p[m][m] + std[m] * std[m];
+                let gain: [f64; N] = std::array::from_fn(|i| self.p[i][m] / s);
+                let (innovation, row) = (z[m] - self.x[m], self.p[m]);
+                for i in 0..N {
+                    self.x[i] += gain[i] * innovation;
+                    for j in 0..N {
+                        self.p[i][j] -= gain[i] * row[j];
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn warped_filters_match_dense_references() {
+        let turn = AffineWarp { a: 1.03, b: -0.12, tx: -31.0, c: 0.1, d: 0.98, ty: 12.0 };
+        let (sx, sy) = turn.scale();
+        let boxes: Vec<Xyxy> = (0..12)
+            .map(|i| {
+                let (x, y) = (90.0 + 7.0 * i as f32, 60.0 + (i * i) as f32);
+                Xyxy::new(x, y, x + 40.0 + i as f32, y + 90.0 - i as f32)
+            })
+            .collect();
+        let ([cx, cy], [w, h]) = center_size(boxes[0]);
+        let mut bot = KalmanXywh::from_bbox(boxes[0]);
+        let mut sort = KalmanSort::from_bbox(boxes[0]);
+        let first = [w, h, w, h].map(|s| 0.1 * s);
+        let std: [f64; 8] = std::array::from_fn(|i| if i < 4 { first[i] } else { 0.625 * first[i - 4] });
+        let mut bot_ref = Dense::<8, 4>::new([cx, cy, w, h], std);
+        let ten = 10f64.sqrt();
+        let mut sort_ref = Dense::<7, 4>::new([cx, cy, w * h, w / h], [ten, ten, ten, ten, 1e2, 1e2, 1e2]);
+        for (i, &b) in boxes.iter().enumerate().skip(1) {
+            let e = [bot_ref.x[2], bot_ref.x[3], bot_ref.x[2], bot_ref.x[3]];
+            bot_ref.predict(std::array::from_fn(|k| if k < 4 { e[k] / 20.0 } else { e[k - 4] / 160.0 }));
+            sort_ref.predict([1.0, 1.0, 1.0, 1.0, 0.1, 0.1, 1e-2]);
+            bot.predict(false);
+            sort.predict(false);
+            if i % 3 == 1 {
+                // The center block turns. Sizes and their velocities only stretch.
+                let turned = |k: usize, j: usize, stretch: &[f64]| match (k, j) {
+                    (0, 0) => turn.a,
+                    (0, 1) => turn.b,
+                    (1, 0) => turn.c,
+                    (1, 1) => turn.d,
+                    _ if k == j => stretch[k],
+                    _ => 0.0,
+                };
+                let matrix = |n: usize, k: usize, j: usize, stretch: &[f64]| {
+                    if k / n == j / n { turned(k % n, j % n, stretch) } else { 0.0 }
+                };
+                let (wide, area) = ([0.0, 0.0, sx, sy], [0.0, 0.0, sx * sy, sx / sy]);
+                bot_ref.transform(std::array::from_fn(|k| std::array::from_fn(|j| matrix(4, k, j, &wide))));
+                sort_ref.transform(std::array::from_fn(|k| std::array::from_fn(|j| matrix(4, k, j, &area))));
+                for x in [&mut bot_ref.x[..2], &mut sort_ref.x[..2]] {
+                    (x[0], x[1]) = (x[0] + turn.tx, x[1] + turn.ty);
+                }
+                bot.warp(&turn);
+                sort.warp(&turn);
+            }
+            if i % 4 != 2 {
+                let ([cx, cy], [w, h]) = center_size(b);
+                let noise = [bot_ref.x[2], bot_ref.x[3]].map(|s| s / 20.0);
+                bot_ref.update([cx, cy, w, h], [noise[0], noise[1], noise[0], noise[1]]);
+                sort_ref.update([cx, cy, w * h, w / h], [1.0, 1.0, ten, ten]);
+                bot.update(b);
+                sort.update(b);
+            }
+            let close =
+                |a: f64, b: f64| assert!((a - b).abs() <= 1e-9 * (1.0 + b.abs()), "step {i}: {a} {b}");
+            for k in 0..2 {
+                close(bot.center.pos[k], bot_ref.x[k]);
+                close(bot.center.vel[k], bot_ref.x[k + 4]);
+                close(bot.size[k].pos, bot_ref.x[k + 2]);
+                close(bot.size[k].vel, bot_ref.x[k + 6]);
+                close(sort.center.pos[k], sort_ref.x[k]);
+                close(sort.center.vel[k], sort_ref.x[k + 4]);
+                for j in 0..2 {
+                    close(bot.center.pp[k][j], bot_ref.p[k][j]);
+                    close(bot.center.pv[k][j], bot_ref.p[k][j + 4]);
+                    close(bot.center.vv[k][j], bot_ref.p[k + 4][j + 4]);
+                }
+            }
+            close(sort.area.pos, sort_ref.x[2]);
+            close(sort.area.vel, sort_ref.x[6]);
+            close(sort.ratio.pos, sort_ref.x[3]);
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Inference, int8 quantization, candidate-first head, NMS/fusion/ELC post-processing, COCO metrics,
-//! SAHI tiling, TTA, ByteTrack tracking, and per-class threshold calibration integration tests.
+//! SAHI tiling, TTA, multi-object tracking, and per-class threshold calibration integration tests.
 
 mod borrowed;
 #[path = "../common/mod.rs"]
@@ -11,6 +11,8 @@ mod metrics_coco;
 mod nms_fusion;
 mod presets;
 mod tile_tta;
+mod track_advanced;
+mod track_scenes;
 mod track_thresholds;
 
 use common::{calibrate_v1, det_bits, fused_v1, fused_v2, rand_img_tensor};

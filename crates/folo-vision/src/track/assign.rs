@@ -1,9 +1,10 @@
 //! Sparse-pruned exact rectangular Hungarian (Kuhn-Munkres) linear assignment for IoU track association.
 
-use crate::boxes::{IouKind, iou as box_iou};
+use crate::boxes::{IouKind, Xyxy, iou as box_iou};
 use crate::nms::Detection;
 
-use super::Track;
+use super::kalman::BoxFilter;
+use super::store::{Memory, Track};
 
 const DISALLOWED_COST: f64 = 1e6;
 
@@ -141,41 +142,40 @@ impl Association {
     }
 }
 
-pub(super) fn associate(
-    tracks: &[Track],
-    dets: &[Detection],
-    min_iou: f32,
-    class_aware: bool,
-) -> Association {
-    let (nt, nd) = (tracks.len(), dets.len());
+/// The allowed pairs of an association, filled row by row.
+pub(super) struct Edges {
+    track: usize,
+    list: Vec<(usize, usize, f64)>,
+    rows: Vec<Minimum>,
+    cols: Vec<Minimum>,
+}
+
+impl Edges {
+    /// Allows the current track to take detection `di` at `cost`, which must be far below [`DISALLOWED_COST`].
+    #[inline]
+    pub(super) fn allow(&mut self, di: usize, cost: f64) {
+        debug_assert!(cost.abs() < 1e3);
+        self.list.push((self.track, di, cost));
+        self.rows[self.track].offer(cost, di);
+        self.cols[di].offer(cost, self.track);
+    }
+}
+
+/// Assigns `nt` tracks to `nd` detections at the lowest total cost. `row` allows the pairs of one track.
+pub(super) fn solve(nt: usize, nd: usize, mut row: impl FnMut(usize, &mut Edges)) -> Association {
     let mut result = Association { by_track: vec![None; nt], det_used: vec![false; nd] };
     if nt == 0 || nd == 0 {
         return result;
     }
 
-    let (mut rows, mut cols) = (vec![Minimum::EMPTY; nt], vec![Minimum::EMPTY; nd]);
-    let mut edges = Vec::new();
-    for (ti, track) in tracks.iter().enumerate() {
-        let tb = track.kalman.bbox();
-        for (di, det) in dets.iter().enumerate() {
-            if class_aware && track.class_id != det.class {
-                continue;
-            }
-            // Zero is a valid, inclusive threshold, even for touching or disjoint boxes.
-            let b = &det.bbox;
-            if min_iou > 0.0 && (tb.x2 <= b.x1 || tb.x1 >= b.x2 || tb.y2 <= b.y1 || tb.y1 >= b.y2) {
-                continue;
-            }
-            let iou = box_iou(&tb, b, IouKind::Iou);
-            if iou.is_finite() && iou >= min_iou {
-                let cost = (1.0 - iou as f64).clamp(0.0, 1.0);
-                edges.push((ti, di, cost));
-                rows[ti].offer(cost, di);
-                cols[di].offer(cost, ti);
-            }
-        }
+    let mut edges =
+        Edges { track: 0, list: Vec::new(), rows: vec![Minimum::EMPTY; nt], cols: vec![Minimum::EMPTY; nd] };
+    for ti in 0..nt {
+        edges.track = ti;
+        row(ti, &mut edges);
     }
-    if edges.is_empty() || result.independent(&rows, &cols) {
+    let Edges { list, rows, cols, .. } = edges;
+    if list.is_empty() || result.independent(&rows, &cols) {
         return result;
     }
 
@@ -184,7 +184,7 @@ pub(super) fn associate(
     let ((active_rows, row_to_c), (active_cols, col_to_c)) = (compact_active(&rows), compact_active(&cols));
     let (r_act, c_act) = (active_rows.len(), active_cols.len());
     let mut compact_costs = vec![DISALLOWED_COST; r_act * c_act];
-    for (ti, di, cost) in edges {
+    for (ti, di, cost) in list {
         compact_costs[row_to_c[ti] * c_act + col_to_c[di]] = cost;
     }
 
@@ -198,12 +198,43 @@ pub(super) fn associate(
     result
 }
 
+/// Whether the boxes share no area. Boxes that only touch do not overlap.
+#[inline]
+pub(super) fn disjoint(a: &Xyxy, b: &Xyxy) -> bool {
+    a.x2 <= b.x1 || a.x1 >= b.x2 || a.y2 <= b.y1 || a.y1 >= b.y2
+}
+
+/// Matches the predicted boxes of `tracks` to `dets` by IoU alone.
+pub(super) fn associate<F: BoxFilter, M: Memory>(
+    tracks: &[Track<F, M>],
+    dets: &[Detection],
+    min_iou: f32,
+    class_aware: bool,
+) -> Association {
+    solve(tracks.len(), dets.len(), |ti, edges| {
+        let track = &tracks[ti];
+        let tb = track.kalman.bbox();
+        for (di, det) in dets.iter().enumerate() {
+            if class_aware && track.class_id != det.class {
+                continue;
+            }
+            // Zero is a valid, inclusive threshold, even for touching or disjoint boxes.
+            if min_iou > 0.0 && disjoint(&tb, &det.bbox) {
+                continue;
+            }
+            let iou = box_iou(&tb, &det.bbox, IouKind::Iou);
+            if iou.is_finite() && iou >= min_iou {
+                edges.allow(di, (1.0 - iou as f64).clamp(0.0, 1.0));
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::boxes::Xyxy;
     use crate::track::kalman::KalmanBox;
-    use crate::track::{Track, TrackState};
+    use crate::track::store::TrackState;
 
     #[test]
     fn direct_assignments_equal_hungarian_pairs_in_both_orientations() {
@@ -260,7 +291,7 @@ mod tests {
         ];
         tracker.update(&boxes);
         for i in 0..300 {
-            let tracks = &tracker.tracked[..i % 8];
+            let tracks = &tracker.store.tracked[..i % 8];
             let mut dets = boxes;
             dets.rotate_left(i / 8 % 7);
             let dets = &dets[..(i * 5 + i / 8) % 8];
@@ -363,6 +394,7 @@ mod tests {
                 hits: 3,
                 time_since_update: 2,
                 state: TrackState::Lost,
+                memory: (),
             })
             .collect();
         tracks[17].kalman = KalmanBox::from_bbox(Xyxy::new(10.0, 500.0, 60.0, 550.0));

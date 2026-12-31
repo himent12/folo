@@ -1,8 +1,20 @@
-//! CPU-only ByteTracker replay. Run with cargo bench -p folo-vision --bench tracking.
+//! CPU-only replay of every tracker on precomputed detections, camera motion compensation by frame size, and the
+//! identity errors on scenes with known identities. Run with cargo bench -p folo-vision --bench tracking.
 use std::hint::black_box;
 use std::time::Instant;
 
-use folo_vision::{ByteTracker, Detection, TrackConfig, Xyxy};
+use folo_data::Image;
+use folo_vision::track::{
+    AffineWarp, BotSortConfig, CameraMotion, FrameContext, GmcMethod, MultiObjectTracker, OcSortConfig,
+    TrackerConfig, TrackerKind,
+};
+use folo_vision::{Detection, Xyxy};
+
+// The tests read more of it.
+#[allow(dead_code)]
+#[path = "../tests/detect/track_scenes.rs"]
+mod track_scenes;
+use track_scenes::{Errors, Ground, dancers, follow, moving_camera};
 
 const FRAMES: usize = 300;
 
@@ -65,8 +77,8 @@ fn frames(n: usize, scene: Scene) -> Vec<Vec<Detection>> {
         .collect()
 }
 
-fn replay(input: &[Vec<Detection>], cfg: &TrackConfig, times: &mut Vec<u128>) {
-    let mut tracker = ByteTracker::new(cfg.clone()).unwrap();
+fn replay(input: &[Vec<Detection>], cfg: &TrackerConfig, times: &mut Vec<u128>) {
+    let mut tracker = MultiObjectTracker::new(cfg.clone()).unwrap();
     for frame in input {
         let start = Instant::now();
         let active = tracker.update(black_box(frame));
@@ -75,7 +87,12 @@ fn replay(input: &[Vec<Detection>], cfg: &TrackConfig, times: &mut Vec<u128>) {
     }
 }
 
-fn main() {
+fn percentiles(times: &mut [u128]) -> (u128, u128) {
+    times.sort_unstable();
+    (times[times.len() / 2], times[times.len() * 95 / 100])
+}
+
+fn updates() {
     for (n, scene) in [
         (4, Scene::Moving),
         (16, Scene::Moving),
@@ -85,19 +102,102 @@ fn main() {
         (96, Scene::Miss),
     ] {
         let input = frames(n, scene);
-        let cfg =
-            TrackConfig { track_buffer: if scene == Scene::Miss { 300 } else { 30 }, ..Default::default() };
-        let mut times = Vec::with_capacity(10 * FRAMES);
-        replay(&input, &cfg, &mut times);
-        times.clear();
-        for _ in 0..10 {
+        for kind in TrackerKind::ALL {
+            let mut cfg = TrackerConfig::from(kind);
+            cfg.shared_mut().track_buffer = if scene == Scene::Miss { 300 } else { 30 };
+            let mut times = Vec::with_capacity(10 * FRAMES);
             replay(&input, &cfg, &mut times);
+            times.clear();
+            for _ in 0..10 {
+                replay(&input, &cfg, &mut times);
+            }
+            let (p50, p95) = percentiles(&mut times);
+            println!("{kind} {scene:?} {n}: p50 {p50} ns, p95 {p95} ns");
         }
-        times.sort_unstable();
+    }
+}
+
+/// Each pixel of `image` as a square of `k` by `k`.
+fn enlarge(image: &Image, k: usize) -> Image {
+    let mut data = Vec::with_capacity(image.data.len() * k * k);
+    for row in image.data.chunks_exact(image.stride()) {
+        let wide: Vec<u8> = row.as_chunks::<3>().0.iter().flat_map(|p| p.repeat(k)).collect();
+        (0..k).for_each(|_| data.extend_from_slice(&wide));
+    }
+    Image::from_raw(image.width * k as u32, image.height * k as u32, data).unwrap()
+}
+
+fn camera_motion() {
+    let ground = Ground::new(900, 5);
+    let small: Vec<Image> = (0..4)
+        .map(|i| {
+            let (x, y) = (430.0 + 9.0 * (i % 2) as f64, 440.0 + 6.0 * (i / 2) as f64);
+            ground.picture(640, 360, &track_scenes::view((640, 360), x, y, 1.0, 0.002 * i as f64))
+        })
+        .collect();
+    let dets = &frames(16, Scene::Moving)[0];
+    for k in [1, 2, 3, 6] {
+        let images: Vec<Image> = small.iter().map(|i| enlarge(i, k)).collect();
+        let reid = BotSortConfig { with_reid: true, ..Default::default() };
+        let mut tracker = MultiObjectTracker::new(TrackerConfig::BotSort(reid)).unwrap();
+        let (mut camera, mut alone, mut whole) = (CameraMotion::new(), Vec::new(), Vec::new());
+        for t in 0..200 {
+            let image = &images[t % images.len()];
+            let start = Instant::now();
+            let warp = camera.estimate(image.width, image.height, black_box(&image.data), &[]).unwrap();
+            alone.push(start.elapsed().as_nanos());
+            assert!(t == 0 || warp != AffineWarp::IDENTITY);
+            let start = Instant::now();
+            let context = FrameContext::new().with_image(image).unwrap();
+            black_box(tracker.update_with(dets, &context).unwrap());
+            whole.push(start.elapsed().as_nanos());
+        }
+        let ((a50, a95), (w50, w95)) = (percentiles(&mut alone), percentiles(&mut whole));
         println!(
-            "{scene:?} {n}: p50 {} ns, p95 {} ns",
-            times[times.len() / 2],
-            times[times.len() * 95 / 100]
+            "camera motion {}x{}: p50 {:.2} ms, p95 {:.2} ms; botsort with motion and color, {} objects: \
+             p50 {:.2} ms, p95 {:.2} ms",
+            images[0].width,
+            images[0].height,
+            a50 as f64 / 1e6,
+            a95 as f64 / 1e6,
+            dets.len(),
+            w50 as f64 / 1e6,
+            w95 as f64 / 1e6,
         );
     }
+}
+
+fn identities() {
+    let blind = BotSortConfig { gmc: GmcMethod::None, ..Default::default() };
+    let steady = OcSortConfig { gmc: GmcMethod::SparseBlockFlow, ..Default::default() };
+    let trackers: [(&str, TrackerConfig); 5] = [
+        ("bytetrack", TrackerKind::ByteTrack.into()),
+        ("botsort without camera motion", TrackerConfig::BotSort(blind)),
+        ("botsort", TrackerKind::BotSort.into()),
+        ("ocsort", TrackerKind::OcSort.into()),
+        ("ocsort with camera motion", TrackerConfig::OcSort(steady)),
+    ];
+    let table = |scene: &str, seeds: u64, make: &dyn Fn(u64) -> Vec<track_scenes::Frame>| {
+        let mut sums = [Errors::default(); 5];
+        for seed in 1..=seeds {
+            let frames = make(seed);
+            for ((_, cfg), sum) in trackers.iter().zip(&mut sums) {
+                *sum += follow(&mut MultiObjectTracker::new(cfg.clone()).unwrap(), &frames);
+            }
+        }
+        for ((name, _), e) in trackers.iter().zip(sums) {
+            println!(
+                "{scene}, {seeds} seeds, {name}: {} ID switches, {} IDs, {} of {} objects missed",
+                e.switches, e.ids, e.missed, e.objects
+            );
+        }
+    };
+    table("moving camera", 4, &|seed| moving_camera(seed, 70));
+    table("dancers", 12, &|seed| dancers(seed, 160));
+}
+
+fn main() {
+    updates();
+    camera_motion();
+    identities();
 }
