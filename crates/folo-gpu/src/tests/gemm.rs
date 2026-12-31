@@ -94,6 +94,7 @@ fn gemm_all_transposes_odd_sizes() {
         TC::SMALL_16K,
         TC::MEDIUM,
         TC::LARGE,
+        TC::TALL_16K,
         TC::SMALL_8X8,
         TC::ROWS32,
         TC::HALF,
@@ -118,6 +119,11 @@ fn gemm_vec4_aligned_with_ragged_tiles() {
     for (ta, tb) in TRANS {
         for (n, cfg, seed) in [(68, TC::LARGE, 7), (68, TC::SMALL, 8), (260, TC::MEDIUM, 9)] {
             run(&GemmDesc::new(132, n, 52, ta, tb, 1), Some(cfg), seed);
+        }
+        // Sides that are no powers of two.
+        for (bm, bn, bk, tm, tn) in [(24, 16, 12, 4, 4), (40, 32, 20, 8, 4), (28, 16, 28, 4, 4)] {
+            run(&GemmDesc::new(132, 68, 52, ta, tb, 1), Some(TC { bm, bn, bk, tm, tn }), 10);
+            run(&GemmDesc::new(67, 45, 33, ta, tb, 1), Some(TC { bm, bn, bk, tm, tn }), 11);
         }
     }
 }
@@ -445,6 +451,7 @@ fn compact_gemm_configs_valid_and_pick_bounds() {
         TC::COMPACT_16X32_BK32,
         TC::COMPACT_16X32,
         TC::WIDE_16K,
+        TC::TALL_16K,
     ] {
         assert!(cfg.valid(), "{cfg:?}");
         assert!(cfg.workgroup_bytes() <= 16_384, "{cfg:?} must fit 16 KiB WebGPU limit");

@@ -138,6 +138,8 @@ impl TileConfig {
     /// 64×128 tiles, depth 8, 8×8 per thread, 128 threads (12.5 KiB): `BN = 128` fallback for wide-`N`
     /// grids (`ceil(N / 64) > 65_535`) on 16/32 KiB workgroup-storage devices.
     pub(crate) const WIDE_16K: Self = Self { bm: 64, bn: 128, bk: 8, tm: 8, tn: 8 };
+    /// 128×64 tiles, depth 8, 8×8 per thread, 128 threads (12.5 KiB): in place of `LARGE` on 16 KiB devices.
+    pub(crate) const TALL_16K: Self = Self { bm: 128, bn: 64, bk: 8, tm: 8, tn: 8 };
     /// 32×128 tiles, depth 16, 4×8 per thread, 128 threads (21 KiB): `M <= 32`.
     pub const ROWS32: Self = Self { bm: 32, bn: 128, bk: 16, tm: 4, tn: 8 };
     /// 32×64 tiles, depth 16, 4×8 per thread, 64 threads (13 KiB): convolutions whose `M` leaves 64 rows partly empty.
@@ -285,10 +287,10 @@ pub(crate) fn covers(cfg: TileConfig, m: usize, n: usize) -> bool {
     m.div_ceil(cfg.bm as usize).max(n.div_ceil(cfg.bn as usize)) <= MAX_WG
 }
 
-/// [`TileConfig::LARGE`] for more rows than the 64-row tiles of one dispatch cover.
+/// A tile of 128 rows for more rows than the 64-row tiles of one dispatch cover.
 fn tall_tile(max_wg: u32, m: usize) -> Option<TileConfig> {
-    let tall = TileConfig::LARGE;
-    (m.div_ceil(64) > MAX_WG && tall.workgroup_bytes() <= max_wg).then_some(tall)
+    let large = TileConfig::LARGE.workgroup_bytes() <= max_wg;
+    (m.div_ceil(64) > MAX_WG).then_some(if large { TileConfig::LARGE } else { TileConfig::TALL_16K })
 }
 
 /// Whether the device has the memory for [`TileConfig::DEEP`] and can dispatch enough of these small tiles.
@@ -580,10 +582,6 @@ mod tests {
             for (max_wg, k) in
                 [16_384u32, 32_768, 49_152].into_iter().flat_map(|w| [4, 27, 32, 64].map(|k| (w, k)))
             {
-                // No tile with 128 rows fits in 16 KiB.
-                if max_wg == 16_384 && m > 4_194_240 {
-                    continue;
-                }
                 for dtype in [DType::F32, DType::F16] {
                     let d = GemmDesc { dtype, ..GemmDesc::new(m, n, k, false, false, 1) };
                     for (name, pick) in pickers {
@@ -632,8 +630,10 @@ mod tests {
 
     #[test]
     fn pick_config_respects_storage_limits_wide_n_and_batched_narrow_n() {
-        assert!(TileConfig::WIDE_16K.valid());
-        assert_eq!(TileConfig::WIDE_16K.workgroup_bytes(), 12_800);
+        for cfg in [TileConfig::WIDE_16K, TileConfig::TALL_16K] {
+            assert!(cfg.valid());
+            assert_eq!(cfg.workgroup_bytes(), 12_800);
+        }
         // Wide-N fallbacks must never exceed 65,535 workgroups on X across 16, 32, and 48 KiB adapters.
         for max_wg in [16_384u32, 32_768, 49_152] {
             for d in [

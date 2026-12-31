@@ -64,11 +64,12 @@ fn along_k(threads: u32, bk: u32, n4: u32, blocks: bool) -> Vec<Unit> {
         .collect()
 }
 
-/// The units of each thread where every thread keeps one `q`. `lanes` neighbouring threads share it and take
-/// neighbouring `k`.
+/// The units of each thread where every thread keeps one `q`. Up to `lanes` neighbouring threads share it and take
+/// neighbouring `k`: as many as divide the threads of one `q` evenly.
 fn across(threads: u32, bk: u32, n4: u32, lanes: u32) -> Vec<Unit> {
     let share = threads / n4;
-    let lanes = lanes.min(share);
+    let lanes =
+        (1..=lanes.min(share)).rev().find(|&l| share.is_multiple_of(l)).expect("a thread for every q");
     (0..bk * n4 / threads)
         .map(|u| Unit {
             k: Pos { terms: [(1, lanes, 1), (lanes * n4, share / lanes, lanes)], add: u * share },
@@ -348,31 +349,27 @@ mod tests {
         assert!(seen.iter().all(|&n| n == 1), "{threads} threads, {bk}×{n4}: {units:?}");
     }
 
+    /// Every tile side that [`TileConfig::valid`] allows, powers of two or not.
     #[test]
     fn threads_cover_each_tile_once() {
-        let mut blocks = 0;
-        for threads in [32, 64, 128, 256] {
-            for bk in [8, 16, 32, 64] {
-                for n4 in [4, 8, 16, 32, 64] {
-                    if (bk * n4) % threads != 0 {
-                        continue;
+        let (mut uneven, mut blocks) = (0, 0);
+        for threads in 1..=256u32 {
+            let divides = |d: &u32| threads.is_multiple_of(*d);
+            for bk in (4..=256).step_by(4).filter(divides) {
+                for n4 in (1..=64).filter(divides).filter(|n4| (bk * n4).is_multiple_of(threads)) {
+                    check(&along_k(threads, bk, n4, false), threads, bk, n4);
+                    if (bk / 4 * n4).is_multiple_of(threads) {
+                        check(&along_k(threads, bk, n4, true), threads, bk, n4);
+                        blocks += 1;
                     }
-                    if threads % bk == 0 {
-                        check(&along_k(threads, bk, n4, false), threads, bk, n4);
-                        if (bk / 4 * n4) % threads == 0 {
-                            check(&along_k(threads, bk, n4, true), threads, bk, n4);
-                            blocks += 1;
-                        }
-                    }
-                    if threads % n4 == 0 {
-                        for lanes in [1, 2, 4, 8] {
-                            check(&across(threads, bk, n4, lanes), threads, bk, n4);
-                        }
+                    for lanes in [1, 2, 4, 8] {
+                        check(&across(threads, bk, n4, lanes), threads, bk, n4);
+                        uneven += u32::from(!(threads / n4).is_multiple_of(lanes.min(threads / n4)));
                     }
                 }
             }
         }
-        assert!(blocks > 4);
+        assert!(uneven > 100 && blocks > 100, "{uneven} {blocks}");
     }
 
     /// WGSL lets a write to one component of a `vec4` touch all four, so two threads must never share one.
@@ -385,6 +382,7 @@ mod tests {
             TileConfig::SMALL_8X8,
             TileConfig::SMALL_16K,
             TileConfig::WIDE_16K,
+            TileConfig::TALL_16K,
             TileConfig::ROWS32,
             TileConfig::HALF,
             TileConfig::ROWS16,

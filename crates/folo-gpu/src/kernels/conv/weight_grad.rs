@@ -278,7 +278,7 @@ const SQUARE32: TileConfig = TileConfig { bm: 32, bn: 32, bk: 32, tm: 4, tn: 4 }
 fn fit_tile(cfg: TileConfig, limit: u32, m: usize, n: usize) -> TileConfig {
     type T = TileConfig;
     let shallower = [cfg.bk, cfg.bk / 2, 16].map(|bk| T { bk: bk.max(16), ..cfg });
-    let others = [T::SMALL, T::SMALL_16K, T::MEDIUM, T::WIDE_16K, T::LARGE];
+    let others = [T::SMALL, T::SMALL_16K, T::MEDIUM, T::WIDE_16K, T::LARGE, T::TALL_16K];
     let fits = |c: &T| gemm::covers(*c, m, n) && c.workgroup_bytes() <= limit;
     shallower.into_iter().chain(others).find(fits).unwrap_or(T::SMALL_16K)
 }
@@ -642,12 +642,7 @@ mod tests {
                             cfg.valid() && cfg.workgroup_bytes() <= limit,
                             "{limit}: {name} {m}x{n} {cfg:?}"
                         );
-                        // No tile with 128 rows fits in 16 KiB.
-                        let covered = m.div_ceil(cfg.bm as usize).max(n.div_ceil(cfg.bn as usize)) <= 65_535;
-                        assert!(
-                            covered || limit == 16384 && m > 4_194_240,
-                            "{limit}: {name} {m}x{n} {cfg:?}"
-                        );
+                        assert!(gemm::covers(cfg, m, n), "{limit}: {name} {m}x{n} {cfg:?}");
                     }
                 }
             }

@@ -226,6 +226,7 @@ fn conv_both_tile_configs() {
         TileConfig::SMALL,
         TileConfig::MEDIUM,
         TileConfig::LARGE,
+        TileConfig::TALL_16K,
         TileConfig::SMALL_8X8,
         TileConfig::ROWS32,
         TileConfig::HALF,
@@ -234,6 +235,27 @@ fn conv_both_tile_configs() {
     ];
     for cfg in cfgs {
         cases.iter().for_each(|(d, bias, seed)| run(d, *bias, Some(cfg), *seed));
+    }
+}
+
+/// Tiles whose sides are no powers of two, so that three, five, seven or nine threads share the columns of a `vec4`.
+#[test]
+fn conv_uneven_tile_configs() {
+    let tiles =
+        [(24, 16, 12, 4, 4), (40, 16, 20, 4, 8), (28, 16, 28, 4, 4), (72, 16, 36, 8, 4), (60, 48, 20, 12, 4)];
+    let cases = [
+        dc((1, 3, 5, 5, 24, 1, sq(2, 1, 0))),
+        conv_desc((2, 16, 12, 12, 20, 1, sq(3, 1, 1)), UnaryOp::Relu, DType::F32),
+        dc((2, 3, 18, 18, 75, 1, sq(3, 2, 1))),
+        dc((1, 5, 12, 10, 8, 1, sq(7, 2, 3))),
+        dc((2, 12, 6, 6, 9, 1, sq(1, 1, 0))),
+    ];
+    for (bm, bn, bk, tm, tn) in tiles {
+        let cfg = TileConfig { bm, bn, bk, tm, tn };
+        for (d, seed) in cases.iter().zip(90..) {
+            run(d, true, Some(cfg), seed);
+            run(&Conv2dDesc { dtype: DType::F16, ..*d }, false, Some(cfg), seed);
+        }
     }
 }
 
@@ -425,10 +447,7 @@ fn conv_gradients_on_every_weight_gradient_tile() {
 #[test]
 fn conv_and_gradients_with_millions_of_channels() {
     let (ctx, mut rng) = (private_gpu!(), Rng::new(830));
-    for (channels, storage) in [(2_100_000, 0), (4_194_304, 32768)] {
-        if ctx.caps().max_workgroup_storage < storage {
-            continue;
-        }
+    for channels in [2_100_000, 4_194_304] {
         for &dtype in super::f16_dtypes(&ctx) {
             let (many, one) = (draw(&mut rng, channels, 1.0, dtype), draw(&mut rng, 1, 1.0, dtype));
             let want: Vec<f32> = many.iter().map(|v| v * one[0]).collect();

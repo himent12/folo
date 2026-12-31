@@ -1139,6 +1139,7 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
 | `LARGE` | 128×128×8 | 8×8 | 256 |
 | `MEDIUM`, `WIDE_16K` | 64×128×16, ×8 | 8×8 | 128 |
 | `SMALL`, `SMALL_16K` | 64×64×16, ×8 | 8×4 | 128 |
+| `TALL_16K` | 128×64×8 | 8×8 | 128 |
 | `SMALL_8X8` | 64×64×16 | 8×8 | 64 |
 | `ROWS32` | 32×128×16 | 4×8 | 128 |
 | `HALF`, `COMPACT_32X64` | 32×64×16 | 4×8, 4×4 | 64, 128 |
@@ -1172,12 +1173,14 @@ Which rule applies depends on the product. The rules are the same for F32 and F1
   smaller ones, `HALF` when `M ≤ 32` or 64-row tiles would pad by over 25%, and `ROWS16` for `M ≤ 16`. Smaller grids take
   `SMALL`, or `COMPACT_32X64` below 8 groups. The halo kernels reuse the split of `K` that this choice implies.
 - **1×1 convolutions, their input gradients, and each phase of a strided input gradient** (`pick_config_sparse_for`):
-  `POINTWISE` below 64 groups, `SMALL_8X8` from 1,024 pixels, and the k×k rule on smaller planes.
+  `POINTWISE` below 64 groups if `K ≥ 32`. Otherwise `SMALL_8X8` from 1,024 pixels, for `M > 32` that 64-row tiles pad by
+  at most 25%, and the k×k rule for the rest.
 - **Weight gradients** (`conv/weight_grad.rs`): by the shape of the weight. k×k ones take `SMALL`, or `MEDIUM` from 256
   rows and more than 1,024 columns, and narrower tiles for `M ≤ 32` or `N ≤ 32`. 1×1 ones take `SMALL_8X8` on planes
   below 4,096 pixels and `DEEP` on larger ones, or 32×32 tiles for up to 64 channels and where 64 columns would pad.
 
-`LARGE` only remains for outputs with more rows than 65,535 tiles of 64 cover.
+`LARGE` only remains for outputs with more rows than 65,535 tiles of 64 cover. Devices with 16 KiB of workgroup memory
+use `TALL_16K` for them.
 
 Measured on that GPU (Vulkan, driver 621.01) in F32 against the previous generator, whose tiles were scalar, and its
 rules. The builds alternated; each number is the lowest GPU time of 2 or 3 rounds in ms. The inference rows include the
