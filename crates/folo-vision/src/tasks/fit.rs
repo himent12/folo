@@ -88,7 +88,8 @@ pub(crate) struct Fitter<M: Module> {
     acc: GradAccumulator,
     sched: LrSchedule,
     accumulate: usize,
-    batch: usize,
+    /// Images of the mean losses since the last update.
+    images: usize,
     epoch: u32,
 }
 
@@ -127,15 +128,10 @@ impl<M: Module> Fitter<M> {
         };
         let acc = GradAccumulator::new(&model.parameters());
         model.train();
-        Ok(Fitter { model, cfg, ema, opt, acc, sched, accumulate, batch, epoch: 0 })
+        Ok(Fitter { model, cfg, ema, opt, acc, sched, accumulate, images: 0, epoch: 0 })
     }
 
-    /// Images whose gradients one full update sums.
-    pub(crate) fn images_per_update(&self) -> usize {
-        self.batch * self.accumulate
-    }
-
-    /// Adds the gradients of `loss`, and updates the weights when enough batches have been summed. `value` is the
+    /// Adds the gradients of `loss`, a sum over images, and updates the weights when enough batches have been summed. `value` is the
     /// loss's value; one that is not finite stops the run before it reaches the weights.
     pub(crate) fn backward(&mut self, loss: Tensor, value: f32) -> Result<()> {
         if !value.is_finite() {
@@ -145,9 +141,17 @@ impl<M: Module> Fitter<M> {
         if self.acc.passes() >= self.accumulate { self.update() } else { Ok(()) }
     }
 
+    /// [`Fitter::backward`] for the mean loss of `images` images. The update is the mean gradient of all its images,
+    /// however many batches they come in, and also when an epoch ends before the update is full.
+    pub(crate) fn backward_mean(&mut self, loss: Tensor, value: f32, images: usize) -> Result<()> {
+        self.images += images;
+        self.backward(loss.mul_scalar(images as f32)?, value)
+    }
+
     fn update(&mut self) -> Result<()> {
         // Unlike `clip_grad_norm`, this also sees a gradient that is not finite on a GPU.
-        if !self.acc.unscale_clip(1.0, self.cfg.clip_grad_norm)? {
+        let share = 1.0 / std::mem::take(&mut self.images).max(1) as f32;
+        if !self.acc.unscale_clip(share, self.cfg.clip_grad_norm)? {
             return Err(Error::Failed("a gradient is not finite; try a lower learning rate".into()));
         }
         self.sched.apply(&mut *self.opt);

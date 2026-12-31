@@ -211,25 +211,30 @@ fn random_output(mode: HeadMode, seed: u64) -> (ObbOutput, Vec<ObbBox>, Vec<f32>
 
 #[test]
 fn one_to_one_detections_follow_the_detectors_rule() {
-    let (out, boxes, scores) = random_output(HeadMode::O2o, 8);
     // The detectors' own selection, on boxes that only carry their anchor's number.
     let numbered: Vec<_> = (0..84).map(|a| crate::Xyxy::new(a as f32, 0.0, a as f32 + 1.0, 1.0)).collect();
-    for (multi_label, max_det, conf) in [
-        (false, 10, 0.0),
-        (true, 10, 0.0),
-        (true, 300, 0.0),
-        (true, 84, 0.6),
-        (false, 84, 0.6),
-        (true, 1, 0.0),
-    ] {
-        let rule = crate::NmsConfig { conf, max_det, multi_label, ..crate::NmsConfig::default() };
-        let want: Vec<ObbDetection> = crate::nms::topk_detections(&numbered, &scores, 3, &rule)
-            .iter()
-            .map(|d| ObbDetection { bbox: boxes[d.bbox.x1 as usize], score: d.score, class: d.class })
-            .collect();
-        let cfg = ObbNmsConfig { conf, max_det, multi_label, ..ObbNmsConfig::default() };
-        assert_eq!(out.detections(&cfg).unwrap()[0], want, "{cfg:?}");
-        assert!(!want.is_empty());
+    // From spread scores to logits so high that most scores round to 1.
+    for logits in [[-3.0, 3.0], [14.0, 24.0]] {
+        let mut out = random_output(HeadMode::O2o, 8).0;
+        out.main.cls_raw = Tensor::rand_uniform([1, 3, 84], logits[0], logits[1], &mut Rng::seed(3));
+        let (boxes, scores) = out.decode_images().unwrap().remove(0);
+        for (multi_label, max_det, conf) in [
+            (false, 10, 0.0),
+            (true, 10, 0.0),
+            (true, 300, 0.0),
+            (true, 84, 0.6),
+            (false, 84, 0.6),
+            (true, 1, 0.0),
+        ] {
+            let rule = crate::NmsConfig { conf, max_det, multi_label, ..crate::NmsConfig::default() };
+            let want: Vec<ObbDetection> = crate::nms::topk_detections(&numbered, &scores, 3, &rule)
+                .iter()
+                .map(|d| ObbDetection { bbox: boxes[d.bbox.x1 as usize], score: d.score, class: d.class })
+                .collect();
+            let cfg = ObbNmsConfig { conf, max_det, multi_label, ..ObbNmsConfig::default() };
+            assert_eq!(out.detections(&cfg).unwrap()[0], want, "{cfg:?}");
+            assert!(!want.is_empty());
+        }
     }
 }
 
@@ -272,6 +277,9 @@ fn outputs_that_do_not_fit_together_are_errors() {
     assert!(fails(|o| o.anchors.strides[3] = 0.0));
     assert!(fails(|o| o.anchors.strides[3] = f32::NAN));
     assert!(fails(|o| o.anchors.points.truncate(5)));
+    assert!(fails(|o| o.anchors.points[0][0] = f32::NAN));
+    assert!(fails(|o| o.anchors.points[2][1] = f32::MAX));
+    assert!(fails(|o| o.reg_max = usize::MAX));
     assert!(fails(|o| {
         o.reg_max = 1;
         o.main.box_raw = Tensor::zeros([1, 4, 84]);

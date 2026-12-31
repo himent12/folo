@@ -1,7 +1,7 @@
 //! Training: a small model learns synthetic shapes.
 
-use folo_core::Device;
 use folo_core::rng::Rng;
+use folo_core::{Device, Tensor};
 use folo_data::Split;
 use folo_data::dataset::classify::{
     ClassifyLoader, ClassifyLoaderConfig, SyntheticClassify, SyntheticClassifyConfig,
@@ -119,20 +119,29 @@ fn gpu_training_follows_the_cpu() {
 }
 
 #[test]
-fn an_update_does_not_depend_on_how_its_images_are_batched() {
+fn an_update_is_the_mean_gradient_of_its_images_in_any_batches() {
     let source = loader(&["circle", "triangle"]).source().clone();
-    let update = |batch: usize| {
+    let bias_after_an_epoch = |batch: usize| {
         let data = ClassifyLoader::new(source.clone(), ClassifyLoaderConfig::val(batch, 64)).unwrap();
         let mut cfg = config(1);
-        (cfg.fit.optimizer, cfg.fit.warmup_epochs, cfg.fit.clip_grad_norm) = (OptimKind::Sgd, 0.0, 0.0);
+        (cfg.fit.optimizer, cfg.fit.lr0, cfg.fit.momentum) = (OptimKind::Sgd, 0.1, 0.0);
+        (cfg.fit.warmup_epochs, cfg.fit.clip_grad_norm) = (0.0, 0.0);
+        // Without weights the scores are the bias, whatever BatchNorm makes of the batches.
         let m = model();
-        let before = f32v(&m.head.linear.weight);
+        let (weight, bias) = (&m.head.linear.weight, m.head.linear.bias.as_ref().unwrap());
+        folo_core::with_no_grad(|| {
+            weight.copy_from(&Tensor::zeros(weight.dims())).unwrap();
+            bias.copy_from(&Tensor::from_vec(vec![1.0, -1.0], [2]).unwrap()).unwrap();
+        });
         let mut t = ClassifyTrainer::new(m, cfg, &data).unwrap();
         t.train_epoch(&data).unwrap();
-        let after = f32v(&t.model().head.linear.weight);
-        after.iter().zip(&before).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt()
+        f32v(t.model().head.linear.bias.as_ref().unwrap())
     };
-    // Six images in one batch, or in three. BatchNorm sees different batches, so the steps are only similar.
-    let ratio = update(2) / update(6);
-    assert!((0.4..2.2).contains(&ratio), "{ratio}");
+    // One update of three images of each class: the gradient is softmax(1, -1) less (1/2, 1/2).
+    let step = 0.1 * (1.0 / (1.0 + (-2.0f32).exp()) - 0.5);
+    for batch in [6, 4, 3, 2, 1] {
+        let bias = bias_after_an_epoch(batch);
+        let off = (bias[0] - (1.0 - step)).abs().max((bias[1] - (step - 1.0)).abs());
+        assert!(off < 1e-6, "batches of {batch}: {bias:?}, step {step}");
+    }
 }

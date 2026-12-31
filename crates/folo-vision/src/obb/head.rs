@@ -158,10 +158,11 @@ struct Hit {
 pub(super) fn check_anchors(anchors: &Anchors, n_a: usize) -> Result<()> {
     let usable = anchors.points.len() == n_a
         && anchors.strides.len() == n_a
-        && anchors.strides.iter().all(|s| s.is_finite() && *s > 0.0);
+        && anchors.strides.iter().all(|s| s.is_finite() && *s > 0.0)
+        && anchors.points.iter().zip(&anchors.strides).all(|(p, s)| p.iter().all(|v| (v * s).is_finite()));
     if !usable {
         return Err(folo_nn::Error::Invalid(format!(
-            "an OBB output of {n_a} anchors needs as many points and positive strides, got {} and {}",
+            "an OBB output of {n_a} anchors needs as many finite points and positive strides, got {} and {}",
             anchors.points.len(),
             anchors.strides.len()
         )));
@@ -178,10 +179,8 @@ fn logit_floor(conf: f32) -> f32 {
 
 impl HostBranch {
     pub(super) fn read(branch: &ObbBranch, reg_max: usize) -> Result<Self> {
-        if reg_max < 2 {
-            return Err(folo_nn::Error::Invalid(format!(
-                "an OBB output needs 2 or more DFL bins, got {reg_max}"
-            )));
+        if !(2..=usize::MAX / 4).contains(&reg_max) {
+            return Err(folo_nn::Error::Invalid(format!("an OBB output cannot have {reg_max} DFL bins")));
         }
         let (batch, nc, n_a) = branch.cls_raw.dims3()?;
         for (name, t, want) in
@@ -226,7 +225,12 @@ impl HostBranch {
         (0u32..)
             .zip(best)
             .filter(|(_, (x, _))| *x >= floor)
-            .map(|(anchor, (x, class))| Hit { anchor, class, score: sigmoid(x) })
+            .map(|(anchor, (x, top))| {
+                let score = sigmoid(x);
+                // Different logits can round to one score. The first class wins then, as in the detectors.
+                let same = |&c: &u32| sigmoid(self.class_row(b, c as usize)[anchor as usize]) >= score;
+                Hit { anchor, class: (0..top).find(same).unwrap_or(top), score }
+            })
             .filter(|h| h.score >= conf)
             .collect()
     }

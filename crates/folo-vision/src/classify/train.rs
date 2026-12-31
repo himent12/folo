@@ -87,9 +87,7 @@ impl ClassifyTrainer {
         let x = Tensor::from_slice(&batch.images, batch.shape)?.to_device(self.device)?;
         let loss = classification_loss(&self.fitter.model.forward(&x)?, &batch.labels, self.label_smoothing)?;
         let value = host_f32(&loss)?[0];
-        // The update is the mean gradient over all its images, however many batches they come in.
-        let share = batch.labels.len() as f32 / self.fitter.images_per_update() as f32;
-        self.fitter.backward(loss.mul_scalar(share)?, value)?;
+        self.fitter.backward_mean(loss, value, batch.labels.len())?;
         Ok(value)
     }
 
