@@ -2,26 +2,19 @@
 
 use std::collections::BTreeMap;
 
-use folo_core::{DType, Tensor, no_grad};
+use folo_core::Tensor;
 use folo_data::Image;
 use folo_data::dataset::task::{
     TaskBatch, TaskDataset, TaskLabel, TaskLoaderConfig, Unreadable, epoch_batches,
 };
-use folo_nn::optim::{
-    AdamW, GradAccumulator, OptimKind, Optimizer, Sgd, StandardGroups, accumulate_steps,
-    effective_weight_decay,
-};
-use folo_nn::{DecayKind, LrSchedule, ModelEma, Module, ema_for_run};
+use folo_nn::Module;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::loss::LossItems;
 use crate::model::{Detector, HeadMode};
-use crate::task_head::{DetectLoss, host_f32};
-
-/// Part of the run that the weight average spans, as in the detection trainer.
-const EMA_FRACTION: f64 = 0.25;
+use crate::task_head::{Combine, DetectLoss, Stepper, host_f32};
 
 /// Loss terms after their gains, not multiplied by the batch size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -152,7 +145,8 @@ impl Default for TaskTrainConfig {
 }
 
 impl TaskTrainConfig {
-    fn check(&self, stride: u32) -> Result<()> {
+    /// Checks the settings for a model with this largest stride.
+    pub(crate) fn check(&self, stride: u32) -> Result<()> {
         config_error_if!(
             self.epochs == 0 || self.batch == 0 || self.nbs == 0,
             "epochs, batch and nbs must be positive"
@@ -186,14 +180,9 @@ pub struct EpochLoss {
 ///
 /// Extras of the detection trainer, such as mosaic, distillation or mixed precision, are not part of it.
 pub struct TaskTrainer<M: TaskModel> {
-    model: M,
+    stepper: Stepper<M>,
     loss: M::LossConfig,
     cfg: TaskTrainConfig,
-    ema: Option<ModelEma<M>>,
-    opt: Box<dyn Optimizer>,
-    sched: LrSchedule,
-    acc: GradAccumulator,
-    accumulate: usize,
     num_images: usize,
     unreadable: BTreeMap<usize, String>,
 }
@@ -203,61 +192,26 @@ impl<M: TaskModel> TaskTrainer<M> {
     pub fn new(mut model: M, loss: M::LossConfig, cfg: TaskTrainConfig, num_images: usize) -> Result<Self> {
         check_detector(model.detector())?;
         cfg.check(*model.detector().strides().iter().max().expect("three strides"))?;
-        config_error_if!(num_images == 0, "the training split has no images");
         config_error_if!(model.detector().is_fused(), "a fused model cannot be trained");
-        config_error_if!(
-            model.parameters().iter().any(|p| p.dtype() != DType::F32),
-            "training needs an F32 model: convert it with to_dtype first"
-        );
         model.detector_mut().set_imgsz(cfg.imgsz);
-        let accumulate = accumulate_steps(cfg.nbs, cfg.batch);
-        let steps = num_images.div_ceil(cfg.batch).div_ceil(accumulate) as u64;
-        let wd = effective_weight_decay(cfg.weight_decay, cfg.batch, accumulate, cfg.nbs);
-        let groups = StandardGroups::from_module(&model).into_groups(cfg.lr0, cfg.momentum, wd);
-        let opt: Box<dyn Optimizer> =
-            if cfg.adamw { Box::new(AdamW::new(groups)?) } else { Box::new(Sgd::new(groups)?) };
-        debug_assert!(matches!(opt.kind(), OptimKind::Sgd | OptimKind::AdamW));
-        let sched = LrSchedule::new(
-            DecayKind::Linear,
-            cfg.epochs as u64,
-            steps,
-            cfg.lrf,
-            cfg.warmup_epochs,
-            cfg.warmup_bias_lr,
-            cfg.warmup_momentum,
-        )?;
-        let ema = if cfg.ema {
-            let (decay, tau) = ema_for_run(cfg.epochs as u64 * steps, EMA_FRACTION);
-            Some(ModelEma::with_params(model.same_shape()?, &model, decay, tau)?)
-        } else {
-            None
-        };
-        let acc = GradAccumulator::new(&model.parameters());
-        let unreadable = BTreeMap::new();
-        Ok(TaskTrainer { model, loss, cfg, ema, opt, sched, acc, accumulate, num_images, unreadable })
+        let stepper = Stepper::new(model, M::same_shape, &cfg, num_images, Combine::Sum)?;
+        Ok(TaskTrainer { stepper, loss, cfg, num_images, unreadable: BTreeMap::new() })
     }
 
     /// The weights to use: the average when `ema` is on, else the model being trained. Both are in evaluation mode
     /// during and after [`TaskTrainer::fit`]; the model being trained is in training mode after a [`TaskTrainer::step`].
     pub fn model(&self) -> &M {
-        self.ema.as_ref().map_or(&self.model, ModelEma::module)
+        self.stepper.best()
     }
 
     /// Ends the training and returns the weights of [`TaskTrainer::model`], in evaluation mode.
     pub fn into_model(self) -> Result<M> {
-        if let Some(ema) = &self.ema {
-            let _g = no_grad();
-            for (to, from) in self.model.named_tensors().iter().zip(ema.module().named_tensors()) {
-                to.tensor.copy_from(&from.tensor)?;
-            }
-        }
-        self.model.eval();
-        Ok(self.model)
+        self.stepper.into_model()
     }
 
     /// Optimizer steps so far.
     pub fn steps(&self) -> u64 {
-        self.opt.step_count()
+        self.stepper.steps()
     }
 
     /// Training images that could not be read so far, by index, with the reason. Others took their places.
@@ -269,41 +223,23 @@ impl<M: TaskModel> TaskTrainer<M> {
     /// gradient is not finite, without changing the weights and dropping the gradients summed so far.
     pub fn step(&mut self, batch: TaskBatch<M::Label>) -> Result<TaskLoss> {
         self.unreadable.extend(batch.unreadable.into_iter().map(|u| (u.index, u.reason)));
-        self.model.train();
-        let device = self.model.detector().device();
+        let model = &self.stepper.model;
+        model.train();
+        let device = model.detector().device();
         let images = Tensor::from_vec(batch.images, batch.shape)?.to_device(device)?;
-        let loss = self.model.loss(&images, &batch.labels, &self.loss)?;
+        let loss = model.loss(&images, &batch.labels, &self.loss)?;
         if !loss.total_value.is_finite() {
-            return Err(self.diverged(&format!("the loss is not finite ({:?})", loss.items)));
+            return Err(self.stepper.diverged(&format!("the loss is not finite ({:?})", loss.items)));
         }
-        self.acc.add_owned(loss.total.backward()?)?;
-        if self.acc.passes() >= self.accumulate {
+        if self.stepper.backward(&loss.total)? {
             self.update()?;
         }
         Ok(TaskLoss { total: loss.total.detach(), ..loss })
     }
 
-    fn diverged(&mut self, what: &str) -> Error {
-        self.acc.zero();
-        Error::Failed(format!("{what} after {} optimizer steps: lower lr0", self.steps()))
-    }
-
     /// Steps the optimizer with the gradients summed so far, if any. Fails like [`TaskTrainer::step`].
     pub fn update(&mut self) -> Result<()> {
-        if self.acc.passes() == 0 {
-            return Ok(());
-        }
-        if !self.acc.unscale_clip(1.0, self.cfg.clip_grad_norm)? {
-            return Err(self.diverged("a gradient is not finite"));
-        }
-        self.sched.apply(self.opt.as_mut());
-        self.opt.step(&self.acc)?;
-        self.acc.zero();
-        self.sched.advance();
-        if let Some(ema) = &mut self.ema {
-            ema.update(&self.model)?;
-        }
-        Ok(())
+        self.stepper.update(1.0)
     }
 
     /// Trains for all epochs, and gives the model the class names of the training split. That split must have the
@@ -318,7 +254,7 @@ impl<M: TaskModel> TaskTrainer<M> {
         mut on_epoch: impl FnMut(&EpochLoss, &M, Option<&M::Report>) -> Result<bool>,
     ) -> Result<()> {
         for data in [Some(train), val].into_iter().flatten() {
-            check_dataset(&self.model, data)?;
+            check_dataset(&self.stepper.model, data)?;
         }
         if train.len() != self.num_images {
             let (have, want) = (train.len(), self.num_images);
@@ -330,10 +266,7 @@ impl<M: TaskModel> TaskTrainer<M> {
                 "the training and validation splits have different class names".into(),
             ));
         }
-        self.model.detector_mut().set_classes(classes.to_vec())?;
-        if let Some(ema) = &mut self.ema {
-            ema.with_module_mut(|m| m.detector_mut().set_classes(classes.to_vec()))?;
-        }
+        self.stepper.configure(|m| Ok(m.detector_mut().set_classes(classes.to_vec())?))?;
         let loader = TaskLoaderConfig {
             batch_size: self.cfg.batch,
             imgsz: self.cfg.imgsz,
@@ -350,10 +283,10 @@ impl<M: TaskModel> TaskTrainer<M> {
             }
             self.update()?;
             // The next step switches back.
-            self.model.eval();
+            self.stepper.model.eval();
             let report =
                 val.map(|val| self.model().validate(val, self.cfg.imgsz, self.cfg.batch)).transpose()?;
-            let lr = self.opt.groups()[0].lr;
+            let lr = self.stepper.lr();
             if !on_epoch(&EpochLoss { epoch, items, lr }, self.model(), report.as_ref())? {
                 break;
             }
@@ -375,34 +308,45 @@ pub(crate) fn check_dataset<M: TaskModel>(model: &M, data: &dyn TaskDataset<M::L
     Ok(())
 }
 
-/// Decodes a dataset batch by batch, in order. Leaves out images that cannot be read and returns them, but fails when
-/// that is all of them.
+/// Decodes `len` samples batch by batch, in order. Leaves out those that cannot be read and returns them, but fails
+/// when that is all of them.
+pub(crate) fn read_batches<S: Send>(
+    len: usize,
+    get: impl Fn(usize) -> folo_data::Result<S> + Sync,
+    batch: usize,
+    mut f: impl FnMut(Vec<S>) -> Result<()>,
+) -> Result<Vec<Unreadable>> {
+    let batch = batch.max(1);
+    let mut unreadable = Vec::new();
+    for start in (0..len).step_by(batch) {
+        let range = start..(start + batch).min(len);
+        let read: Vec<_> = range.into_par_iter().map(|i| (i, get(i))).collect();
+        let mut samples = Vec::with_capacity(read.len());
+        for (index, sample) in read {
+            match sample {
+                Ok(s) => samples.push(s),
+                Err(e) if unreadable.len() + 1 == len => return Err(e.into()),
+                Err(e) => unreadable.push(Unreadable { index, reason: e.to_string() }),
+            }
+        }
+        if !samples.is_empty() {
+            f(samples)?;
+        }
+    }
+    Ok(unreadable)
+}
+
+/// [`read_batches`] of a dataset, with the images and the labels apart.
 pub(crate) fn for_each_batch<L: TaskLabel>(
     data: &dyn TaskDataset<L>,
     batch: usize,
     mut f: impl FnMut(&[Image], &[Vec<L>]) -> Result<()>,
 ) -> Result<Vec<Unreadable>> {
-    let batch = batch.max(1);
-    let mut unreadable = Vec::new();
-    for start in (0..data.len()).step_by(batch) {
-        let range = start..(start + batch).min(data.len());
-        let samples: Vec<_> = range.into_par_iter().map(|i| (i, data.get(i))).collect();
-        let (mut images, mut labels) = (Vec::with_capacity(batch), Vec::with_capacity(batch));
-        for (index, sample) in samples {
-            match sample {
-                Ok(s) => {
-                    images.push(s.image);
-                    labels.push(s.labels);
-                }
-                Err(e) if unreadable.len() + 1 == data.len() => return Err(e.into()),
-                Err(e) => unreadable.push(Unreadable { index, reason: e.to_string() }),
-            }
-        }
-        if !images.is_empty() {
-            f(&images, &labels)?;
-        }
-    }
-    Ok(unreadable)
+    let get = |i| data.get(i);
+    read_batches(data.len(), get, batch, |samples| {
+        let (images, labels): (Vec<_>, Vec<_>) = samples.into_iter().map(|s| (s.image, s.labels)).unzip();
+        f(&images, &labels)
+    })
 }
 
 /// The sizes `[B, H, W]` of a training batch with labels for each image.

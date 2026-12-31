@@ -1,12 +1,14 @@
 //! What instance segmentation ([`crate::segment`]) and pose estimation ([`crate::pose`]) share: a head branch with
 //! numbers per anchor, the link from assigned anchors to objects, NMS that keeps anchors, COCO AP over any overlap
-//! measure, weight files and the training loop.
+//! measure, weight files and the training loop. Semantic segmentation ([`crate::semseg`]) uses the files and the optimizer
+//! steps.
 
 mod branch;
 mod eval;
 mod io;
 mod positives;
 mod select;
+mod step;
 #[cfg(test)]
 pub(crate) mod tests;
 mod train;
@@ -19,5 +21,6 @@ pub(crate) use positives::{
     DetectLoss, detection_loss_with_positives, gather_anchors, host_f32, image_targets, pixel_box,
 };
 pub(crate) use select::{Selected, network_input, select, to_image};
+pub(crate) use step::{Combine, Stepper};
 pub use train::{EpochLoss, TaskLoss, TaskLossItems, TaskModel, TaskTrainConfig, TaskTrainer};
-pub(crate) use train::{batch_size, check_dataset, check_detector, for_each_batch, join_loss};
+pub(crate) use train::{batch_size, check_dataset, check_detector, for_each_batch, join_loss, read_batches};

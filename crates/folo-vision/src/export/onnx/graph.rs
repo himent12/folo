@@ -79,6 +79,8 @@ pub(super) struct Graph {
     names: HashSet<String>,
     pub(super) used: HashSet<String>,
     consts: BTreeMap<Vec<i64>, String>,
+    /// The stride-4 backbone features of the v2 body, once it is in the graph.
+    pub(super) p2: Option<String>,
 }
 
 macro_rules! graph_bin_ops {
@@ -104,6 +106,7 @@ impl Graph {
             names: HashSet::from([INPUT.to_string()]),
             used: HashSet::new(),
             consts: BTreeMap::new(),
+            p2: None,
         }
     }
 

@@ -6,6 +6,7 @@ mod blocks;
 mod decode;
 mod graph;
 mod obb_classify;
+mod semseg;
 mod task;
 mod v2;
 mod v2_frontier;
@@ -311,6 +312,37 @@ pub fn export_with_axes(model: &FoloModel, opts: &OnnxOptions, axes: DynamicAxes
     build_export(ExportModel::V1(model), opts, axes, false, None)
 }
 
+/// Describes a graph and its classes in the metadata of its file.
+fn add_graph_metadata(
+    m: &mut BTreeMap<String, String>,
+    opts: &OnnxOptions,
+    axes: DynamicAxes,
+    kind: &str,
+    strides: &[u32],
+    classes: &[String],
+    outputs: &[OnnxValue],
+) {
+    let names: serde_json::Map<String, serde_json::Value> =
+        classes.iter().enumerate().map(|(i, c)| (i.to_string(), c.clone().into())).collect();
+    for (k, v) in [
+        ("names", serde_json::Value::Object(names).to_string()),
+        ("folo.onnx.outputs", kind.to_string()),
+        (
+            "folo.onnx.output_names",
+            serde_json::Value::from(outputs.iter().map(|o| o.name.clone()).collect::<Vec<_>>()).to_string(),
+        ),
+        ("folo.onnx.imgsz", serde_json::json!([opts.height, opts.width]).to_string()),
+        ("folo.onnx.batch", if axes.batch { "dynamic".into() } else { opts.batch.to_string() }),
+        ("folo.onnx.dynamic", axes.is_any().to_string()),
+        ("folo.onnx.dynamic_batch", axes.batch.to_string()),
+        ("folo.onnx.dynamic_hw", axes.hw.to_string()),
+        ("folo.onnx.opset", OPSET.to_string()),
+        ("folo.onnx.strides", serde_json::json!(strides).to_string()),
+    ] {
+        m.insert(k.into(), v);
+    }
+}
+
 fn build_export(
     model: ExportModel<'_>,
     opts: &OnnxOptions,
@@ -429,9 +461,6 @@ fn build_export(
         }
         None => m.extend(meta.to_map()),
     }
-    let names: serde_json::Map<String, serde_json::Value> =
-        meta.classes.iter().enumerate().map(|(i, c)| (i.to_string(), c.clone().into())).collect();
-    m.insert("names".into(), serde_json::Value::Object(names).to_string());
     let kind = match (opts.decode, e2e) {
         (false, _) => "raw",
         (true, false) => "decoded",
@@ -445,24 +474,9 @@ fn build_export(
     if project_neck {
         m.insert("folo.onnx.project_neck".into(), "true".into());
     }
-    for (k, v) in [
-        ("folo.onnx.outputs", kind.to_string()),
-        ("folo.onnx.head", head_mode.as_str().into()),
-        (
-            "folo.onnx.output_names",
-            serde_json::Value::from(outputs.iter().map(|o| o.name.clone()).collect::<Vec<_>>()).to_string(),
-        ),
-        ("folo.onnx.imgsz", serde_json::json!([opts.height, opts.width]).to_string()),
-        ("folo.onnx.batch", if axes.batch { "dynamic".into() } else { opts.batch.to_string() }),
-        ("folo.onnx.dynamic", axes.is_any().to_string()),
-        ("folo.onnx.dynamic_batch", axes.batch.to_string()),
-        ("folo.onnx.dynamic_hw", axes.hw.to_string()),
-        ("folo.onnx.opset", OPSET.to_string()),
-        ("folo.onnx.strides", serde_json::json!(strides).to_string()),
-        ("folo.onnx.reg_max", reg_max.to_string()),
-    ] {
-        m.insert(k.into(), v);
-    }
+    add_graph_metadata(&mut m, opts, axes, kind, strides, &meta.classes, &outputs);
+    m.insert("folo.onnx.head".into(), head_mode.as_str().into());
+    m.insert("folo.onnx.reg_max".into(), reg_max.to_string());
     if opts.decode && e2e {
         m.insert("folo.onnx.max_det".into(), opts.max_det.to_string());
     }

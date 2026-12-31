@@ -39,7 +39,8 @@ classify/          image classification: model.rs (FoloClassifier), loss.rs, res
 obb/               oriented boxes: geometry.rs (exact rotated IoU), probiou.rs, nms.rs, head.rs, model.rs (FoloObbModel), assign.rs, loss.rs, eval.rs, train.rs
 tasks/             what classify/ and obb/ share: io.rs (`.folo` metadata), fit.rs (FitConfig and the training loop)
 segment/, pose/, task_head/   instance segmentation and pose models: heads, losses, metrics, files, trainer
-export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs / v2_frontier.rs (FOLO v2-Iso), task.rs (segmentation and pose heads), obb_classify.rs, decode.rs, proto.rs
+semseg/            semantic segmentation: decoder on a detector's backbone and neck, loss, mean IoU, files, trainer
+export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs / v2_frontier.rs (FOLO v2-Iso), task.rs (segmentation and pose heads), semseg.rs, obb_classify.rs, decode.rs, proto.rs
 precompile.rs      GPU pipeline precompile for a run's kernels
 ```
 
@@ -1165,6 +1166,57 @@ They run on the CPU or a GPU in `F32`. The assigner and the box part of the orie
 
 `folo` commands, the server and Studio do not use these two tasks yet. They are Rust APIs, together with
 [their datasets](DATA.md#yolo-obb-rotated-boxes) and [files](FORMAT.md#classification-and-oriented-box-metadata-folotask--classify-obb).
+
+## Semantic segmentation
+
+`semseg::FoloSemSegModel` gives every pixel of an image a class. It runs the backbone and neck of a `Detector` (v1 or
+v2, any scale) without its head, and a `SemSegDecoder` on their feature maps:
+
+```text
+P5 -> 1x1 --2x--+
+P4 -> 1x1 ------+--2x--+
+P3 -> 1x1 -------------+--2x--+           (v2 only from here)
+P2 -> 1x1 --------------------+-> 3x3 -> 1x1 -> logits [B, classes, H/s, W/s]
+```
+
+- **Decoder.** Every level is projected to one width and added to the next finer one after bilinear 2x upsampling. The
+  neck has already mixed the levels in both directions, so one 3x3 convolution on the sum is enough. v2 backbones also
+  give their stride-4 features, so `s` is 4 for them and 8 for v1. The width is that of the neck's P3 for v1, and half
+  of it, but at least 64, for v2, which has four times the pixels.
+- **Start.** `FoloSemSegModel::new` has fresh weights. `from_detector` puts a fresh decoder on a detector, for example
+  one filled from pretrained weights with `Detector::transfer_from`. The detection head stays in memory, but is not run,
+  trained, saved or exported.
+- **Loss.** `semseg_loss` upsamples the logits to the size of the masks and adds two terms: the mean cross-entropy of
+  all pixels with a class, and `1 - Dice` averaged over the classes in the batch, which keeps rare classes from being
+  ignored. Both gains are 1 (`SemSegLossConfig`). Values and analytic gradients are computed on the CPU, row by row, and
+  checked against finite differences. On a GPU that means one download of the logits and one upload of their gradient
+  per step.
+- **Training.** `SemSegTrainer` takes the `TaskTrainConfig` of the other tasks and behaves like `TaskTrainer`, except
+  that a step follows the mean gradient of its images instead of the sum, so neither the learning rate nor the weight
+  decay depends on the batch size. Training sees letterboxed images; their
+  padding has no class and does not count. Crops, scaling and color changes are not available yet, and neither
+  `folo train` nor Studio offers this task.
+- **Prediction.** `predict` returns one `ClassMask` per image, at the image's own size. It goes from the logits to the
+  image in one bilinear step and takes the class with the largest logit.
+- **Metric.** `validate` and `SemSegEvaluator` give mean, frequency-weighted and per-class IoU and pixel accuracy
+  ([METRICS.md](METRICS.md#mean-iou)).
+- **Files.** `.folo` with `folo.task` `semseg` ([FORMAT.md](FORMAT.md#semantic-segmentation-metadata)). ONNX graphs come
+  from `to_onnx`: `logits` as above or, with `decode`, `scores` `[B, classes, H, W]`, the probability of each class for
+  every input pixel.
+
+```rust
+let data = open_semseg("dataset/data.yaml")?;
+let mut detector = Detector::from_model_config(&ModelConfig::new("n", data.classes.len())?, &mut rng)?;
+detector.transfer_from(&ModelFile::open("folo-n.folo")?)?;
+let model = FoloSemSegModel::from_detector(detector, data.ignore_index, &mut rng)?;
+let cfg = TaskTrainConfig { epochs: 50, ..Default::default() };
+let mut trainer = SemSegTrainer::new(model, SemSegLossConfig::default(), cfg, data.train.len())?;
+trainer.fit(&data.train, Some(&data.val), |epoch, model, report| {
+    println!("{}: mIoU {:.3}", epoch.epoch, report.map_or(0.0, |r| r.miou));
+    model.save("last.folo")?;
+    Ok(true)
+})?;
+```
 
 ## ONNX export
 - `folo_vision::export::onnx`: `FoloModel::to_onnx` and `FoloV2Model::to_onnx` (`export_v2`, `v2.rs`) turn a fused v1

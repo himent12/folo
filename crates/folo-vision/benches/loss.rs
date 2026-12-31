@@ -2,7 +2,8 @@
 //! or paired GPU STAL (`stal_min_px = 16.0`) vs host fallback (`detection_loss_host`) on `[B=32, nc=80, A=8400]`
 //! when `FOLO_BENCH_GPU_STAL=1`. Set `FOLO_BENCH_GPU_IGNORE=1` for varying pseudo-label density.
 //! `FOLO_BENCH_MASK=1` times the mask loss of a segmentation batch, on the CPU and the GPU, next to a whole training
-//! step of folo-n-segment at 640x640.
+//! step of folo-n-segment at 640x640. `FOLO_BENCH_SEMSEG=1` does the same for semantic segmentation, with v1 and v2
+//! backbones, and times its prediction.
 //! Run with `cargo bench -p folo-vision --bench loss`.
 
 mod common;
@@ -16,10 +17,11 @@ use common::{
 };
 use folo_core::backend::synchronize;
 use folo_core::{Device, Tensor};
-use folo_data::Split;
 use folo_data::dataset::seg::{BitMask, SyntheticSegDataset, rasterize_polygon};
+use folo_data::dataset::semseg::{SemSegDataset, SyntheticSemSeg, collate};
 use folo_data::dataset::task::{TaskDataset, TaskLoaderConfig, epoch_batches};
 use folo_data::synthetic::SyntheticConfig;
+use folo_data::{Image, Split};
 use folo_nn::Module;
 use folo_vision::ModelConfig;
 use folo_vision::assign::TalConfig;
@@ -28,9 +30,11 @@ use folo_vision::decode::make_anchors;
 use folo_vision::loss::{
     ImageTargets, LossConfig, assign_batch, detection_loss, detection_loss_host, device_loss_supported,
 };
+use folo_vision::model::v2::FoloV2Config;
 use folo_vision::segment::{
     FoloSegmentModel, MaskLossConfig, MaskTarget, SegLossConfig, TaskModel, mask_loss,
 };
+use folo_vision::semseg::{FoloSemSegModel, SemSegLossConfig, semseg_loss};
 
 fn bench_gpu_stal() {
     let Some((dev, ctx)) = gpu_init("benchmark GPU STAL detection loss") else { return };
@@ -247,7 +251,70 @@ fn bench_mask() {
     println!("whole step of folo-n-segment (640 px, {assigned} masks): median {:.1} ms", step.median);
 }
 
+fn bench_semseg() {
+    let b: usize = env("FOLO_BENCH_BATCH", 16);
+    let data = SyntheticConfig { images: b, val_fraction: 0.0, ..Default::default() };
+    let data = SyntheticSemSeg::new(data, Split::Train).unwrap();
+    let batch = collate((0..b).map(|i| data.get(i).unwrap()).collect(), 640, 255).unwrap();
+    let images = Tensor::from_vec(batch.images, batch.shape).unwrap();
+    let gpu = gpu_init("benchmark semantic segmentation").map(|(dev, _)| dev);
+    let devices = || [Some(Device::Cpu), gpu].into_iter().flatten();
+    let cfg = SemSegLossConfig::default();
+    let mut rng = Rng::new(0x5E65);
+    for (nc, side) in [(19, 80), (19, 160), (150, 80), (150, 160)] {
+        let logits: Vec<f32> = (0..b * nc * side * side).map(|_| rng.range(-3.0, 3.0)).collect();
+        let logits = Tensor::from_vec(logits, [b, nc, side, side]).unwrap();
+        for dev in devices() {
+            let logits = logits.to_device(dev).unwrap();
+            let stats = common::time_ms(2, 10, || {
+                let logits = logits.detach().requires_grad_();
+                let grads = semseg_loss(&logits, &batch.masks, 255, &cfg).unwrap().0.backward().unwrap();
+                synchronize(dev).unwrap();
+                grads
+            });
+            println!(
+                "loss of [{b}, {nc}, {side}, {side}] against 640x640 masks on {dev:?}: forward + backward median \
+                 {:.1} ms (min {:.1})",
+                stats.median, stats.min
+            );
+        }
+    }
+
+    let nc = data.class_names().len();
+    let v2 = FoloV2Config::new("n", nc).unwrap().to_model_config().unwrap();
+    for config in [ModelConfig::new("n", nc).unwrap(), v2] {
+        let mut model = FoloSemSegModel::new(&config, &mut folo_core::rng::Rng::seed(0)).unwrap();
+        let name = model.metadata().unwrap().arch;
+        if let Some(dev) = gpu {
+            model.to_device(dev).unwrap();
+            model.train();
+            let images = images.to_device(dev).unwrap();
+            let step = common::time_ms(3, 10, || {
+                let logits = model.forward(&images).unwrap();
+                let grads = semseg_loss(&logits, &batch.masks, 255, &cfg).unwrap().0.backward().unwrap();
+                synchronize(dev).unwrap();
+                grads
+            });
+            println!(
+                "whole step of {name} ({nc} classes, {b} images of 640 px): median {:.1} ms",
+                step.median
+            );
+        }
+        model.fuse().unwrap();
+        let photo = [Image::new(640, 480, [90; 3])];
+        for dev in devices() {
+            model.to_device(dev).unwrap();
+            let predict = common::time_ms(3, 15, || model.predict(&photo, 640).unwrap());
+            println!("prediction of {name} on {dev:?}, a 640x480 image: median {:.1} ms", predict.median);
+        }
+    }
+}
+
 fn main() {
+    if env_flag("FOLO_BENCH_SEMSEG") {
+        bench_semseg();
+        return;
+    }
     if env_flag("FOLO_BENCH_MASK") {
         bench_mask();
         return;

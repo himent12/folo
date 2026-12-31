@@ -1,4 +1,5 @@
-//! ONNX export of segmentation and pose models: graph structure, and parity with FOLO in onnxruntime.
+//! ONNX export of segmentation, pose and semantic segmentation models: graph structure, and parity with FOLO in
+//! onnxruntime.
 
 use folo_data::dataset::pose::KeypointLayout;
 use folo_test_support::TestDir;
@@ -7,6 +8,7 @@ use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use folo_vision::model::DetectorOutput;
 use folo_vision::pose::{FoloPoseModel, decode_point};
 use folo_vision::segment::FoloSegmentModel;
+use folo_vision::semseg::FoloSemSegModel;
 use serde_json::{Value, json};
 
 use crate::onnx::{dump, push_case, randomize_and_copy, required, run_onnx_check};
@@ -51,6 +53,17 @@ fn pose(cfg: &ModelConfig, layout: &KeypointLayout, seed: u64) -> FoloPoseModel 
         cfg,
         seed,
         |c| FoloPoseModel::new(c, layout.clone(), &mut CoreRng::seed(0)).unwrap(),
+        |m, x| drop(m.forward(x).unwrap()),
+    );
+    m.fuse().unwrap();
+    m
+}
+
+fn semseg(cfg: &ModelConfig, seed: u64) -> FoloSemSegModel {
+    let mut m = calibrated(
+        cfg,
+        seed,
+        |c| FoloSemSegModel::new(c, &mut CoreRng::seed(0)).unwrap(),
         |m, x| drop(m.forward(x).unwrap()),
     );
     m.fuse().unwrap();
@@ -113,6 +126,35 @@ fn task_graphs_declare_their_outputs_and_metadata() {
     assert!(unfused.to_onnx(&opts).is_err());
 }
 
+#[test]
+fn semantic_graphs_declare_their_output_and_metadata() {
+    let (v, p) = (Dim::Value, |s: &str| Dim::Param(s.into()));
+    let mut opts = OnnxOptions { height: 64, width: 96, ..OnnxOptions::new(64) };
+    opts.metadata.insert("folo.classes".into(), "stale".into());
+    opts.metadata.insert("note".into(), "kept".into());
+    let decoded = OnnxOptions { decode: true, ..opts.clone() };
+    for (cfg, stride) in configs().iter().zip([8, 4]) {
+        let model = semseg(cfg, 1);
+        let raw = model.to_onnx(&opts).unwrap();
+        assert_eq!(outputs(&raw), [("logits", vec![v(1), v(CLASSES), v(64 / stride), v(96 / stride)])]);
+        assert_eq!((raw.metadata["folo.task"].as_str(), raw.metadata["note"].as_str()), ("semseg", "kept"));
+        // `names` and `folo.config` have the classes, so a value of the caller could only contradict them.
+        assert!(!raw.metadata.contains_key("folo.classes"));
+        let names: Value = serde_json::from_str(&raw.metadata["names"]).unwrap();
+        assert_eq!(names["2"], json!(model.detector.classes()[2]));
+        assert!(raw.metadata["folo.config"].contains(r#""ignore_index":255"#), "{:?}", raw.metadata);
+        let any = model.to_onnx_with_axes(&opts, DynamicAxes::ALL).unwrap();
+        let sides = [p("logits_height"), p("logits_width")];
+        assert_eq!(outputs(&any)[0].1, [&[p("batch"), v(CLASSES)], &sides[..]].concat());
+        let full = model.to_onnx(&decoded).unwrap();
+        assert_eq!(outputs(&full), [("scores", vec![v(1), v(CLASSES), v(64), v(96)])]);
+        // Nothing of the detection head is in the file.
+        assert!(!raw.bytes.windows(5).any(|name| name == b"head."));
+    }
+    let unfused = FoloSemSegModel::new(&configs()[0], &mut CoreRng::seed(0)).unwrap();
+    assert!(unfused.to_onnx(&opts).err().unwrap().to_string().contains("fused"));
+}
+
 /// The raw outputs of the detection head.
 fn raw_head(out: &DetectorOutput, dir: &std::path::Path, tag: &str) -> Value {
     let mut map = json!({
@@ -123,6 +165,28 @@ fn raw_head(out: &DetectorOutput, dir: &std::path::Path, tag: &str) -> Value {
         map["iou_raw"] = dump(dir, &format!("{tag}-iou.f32"), iou);
     }
     map
+}
+
+/// `scores`: logits upsampled by `factor` with half-pixel centers, then the softmax over the classes.
+fn semantic_scores(logits: &Tensor, factor: usize) -> Tensor {
+    let ([b, nc, h, w], z) = (<[usize; 4]>::try_from(logits.dims()).unwrap(), f32s(logits));
+    let place = |i: usize, n: usize| {
+        let at = ((i as f32 + 0.5) / factor as f32 - 0.5).clamp(0.0, n as f32 - 1.0);
+        (at as usize, (at as usize + 1).min(n - 1), at.fract())
+    };
+    let (height, width) = (h * factor, w * factor);
+    let mut out = vec![0.0; b * nc * height * width];
+    for (i, y, x) in (0..b * height * width).map(|i| (i / (height * width), i / width % height, i % width)) {
+        let ((y0, y1, t), (x0, x1, s)) = (place(y, h), place(x, w));
+        let logit = |c: usize| {
+            let at = |y: usize, x: usize| z[((i * nc + c) * h + y) * w + x];
+            (at(y0, x0) * (1.0 - s) + at(y0, x1) * s) * (1.0 - t)
+                + (at(y1, x0) * (1.0 - s) + at(y1, x1) * s) * t
+        };
+        let sum: f32 = (0..nc).map(|c| logit(c).exp()).sum();
+        (0..nc).for_each(|c| out[((i * nc + c) * height + y) * width + x] = logit(c).exp() / sum);
+    }
+    Tensor::from_vec(out, [b, nc, height, width]).unwrap()
 }
 
 /// `det_out`: boxes, scores and the columns that `extra(image, anchor)` gives.
@@ -179,6 +243,19 @@ fn task_graphs_match_folo_in_onnxruntime() {
                 };
                 map["proto_out"] = dump(&dir, &format!("{tag}-proto.f32"), &out.protos);
                 map
+            });
+        }
+        let model = semseg(cfg, 27 + version as u64);
+        for (kind, opts, axes, xs) in runs {
+            let name = format!("semseg-v{}-{kind}", version + 1);
+            let exp = model.to_onnx_with_axes(opts, axes).unwrap();
+            push_case(&mut cases, &dir, &name, &exp, opts, xs, |i, x| {
+                let (out, tag) = (model.forward(x).unwrap(), format!("{name}-{i}"));
+                if !opts.decode {
+                    return json!({ "logits": dump(&dir, &format!("{tag}-logits.f32"), &out) });
+                }
+                let scores = semantic_scores(&out, x.dims()[3] / out.dims()[3]);
+                json!({ "scores": dump(&dir, &format!("{tag}-scores.f32"), &scores) })
             });
         }
         let layout = &layouts()[version];

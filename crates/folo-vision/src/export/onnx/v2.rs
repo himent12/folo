@@ -269,6 +269,7 @@ impl Graph {
                 cur
             }
         };
+        self.p2 = Some(p2.clone());
         let y = self.conv("backbone.down3", &b.down3, &p2)?;
         let p3 = self.folo_block("backbone.stage3", &b.stage3, &[&y])?;
         let y = self.conv("backbone.down4", &b.down4, &p3)?;

@@ -78,7 +78,8 @@ impl Letterbox {
         self.checked_window()
     }
 
-    fn checked_window(&self) -> (usize, usize, usize, usize) {
+    /// `(left, top, width, height)` of the resized image. Panics when the public fields place it outside the output.
+    pub(crate) fn checked_window(&self) -> (usize, usize, usize, usize) {
         let ([ow, oh], [rw, rh]) = (self.out.map(|v| v as usize), self.resized.map(|v| v as usize));
         assert!(
             self.pad[0].is_finite() && self.pad[1].is_finite() && self.pad[0] >= 0.0 && self.pad[1] >= 0.0,

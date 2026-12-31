@@ -194,6 +194,33 @@ class per image.
 Both loaders build a batch from the seed, the epoch and the batch number alone, so the number of threads does not change
 it.
 
+### Semantic segmentation masks
+
+`dataset::semseg::open_semseg` reads one class mask per image, for the models of
+[VISION.md](VISION.md#semantic-segmentation):
+
+```text
+data.yaml                  or classes.txt with one name per line
+images/{train,val}/a.jpg
+masks/{train,val}/a.png    the same path and name, always a PNG
+```
+
+- A mask is a PNG with one channel, as large as its image. Its values are class IDs, and 255 stands for pixels without a
+  class. Palette and gray PNGs of 1, 2, 4 and 8 bits work, and their stored values are the classes, whatever the colors.
+  Masks with color channels, an alpha channel or 16 bits are refused, because their values are not class IDs.
+- `data.yaml` has the keys of a YOLO dataset (`path`, `train`, `val`, `test`, `names`) and three optional ones:
+  - `masks_dir`: the folder in the place of `images`, by default `masks`;
+  - `label_mapping`: from the values in the files to class IDs or to `ignore_label`, as in Ultralytics'
+    `cityscapes8.yaml`. Values without an entry stay as they are;
+  - `ignore_index`: the value of pixels without a class, by default 255. It cannot be one of the classes.
+- An image without a mask, or with one that is broken or of another size, is left out and listed in
+  `LoadedSemSeg::report`. The values are checked when a mask is read: one that is neither a class nor the ignore index
+  is an error with the file's name.
+- `ClassMask` holds one byte per pixel. Mirroring and letterboxing move the values and never mix them: every pixel of a
+  resized mask has the class of the nearest original pixel. The padding gets the ignore index.
+- `epoch_batches` and `collate` give the trainer images and masks of the input size. Order, mirroring and unreadable
+  images work as for the labels above.
+
 ### Scan cache
 On a cache miss, `verify_images` checks each image even when COCO declares its dimensions. For common JPEGs,
 `probe_size` reads one buffered block (currently 8 KiB), walks the marker lengths for EXIF and passes the header
@@ -745,6 +772,8 @@ The same images come with outlines or keypoints:
   shape inside the frame, including what another object covers. A ring is one polygon with a bridge between its circles.
 - `dataset::pose::SyntheticPoseDataset` and `write_pose_yolo` draw stick figures with 13 keypoints (head, shoulders,
   elbows, wrists, hips, knees and ankles) in random poses. Some stand behind a board, which hides keypoints (`v = 1`).
+- `dataset::semseg::SyntheticSemSeg` and `write_semseg` give a class mask. Class 0 is the background, class `i + 1` the
+  shape `i`, and an object covers those drawn before it.
 
 ## World episode datasets (`folo_data::world`)
 
