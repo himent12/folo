@@ -56,7 +56,7 @@ All values are strings; structured values are JSON encoded into a string.
 | key | required | value |
 |---|---|---|
 | `folo.format` | yes | `"1"`. Readers refuse any other major version with a clear message |
-| `folo.task` | non-detect | Lowercase task identifier matching `[a-z][a-z0-9_-]*` (e.g. `"segment"`, `"pose"`, `"semseg"`, `"classify"`, `"obb"`, `"world"`, `"world-vae"`, `"world-value"`, `"omni"`, `"omni-rl"`). Detection files (`folo`, `folo2`) omit `folo.task` on write so v1 detection files stay byte-for-byte identical; readers accept absent or `"detect"` as detection (`TaskKind::Detect`). Non-detection files require `folo.task` (never `"detect"`) and are opened with `FoloFile` (`ModelFile::open` rejects non-detection tasks with `Error::Metadata`) |
+| `folo.task` | non-detect | Lowercase task identifier matching `[a-z][a-z0-9_-]*` (e.g. `"segment"`, `"pose"`, `"semseg"`, `"classify"`, `"obb"`, `"depth"`, `"world"`, `"world-vae"`, `"world-value"`, `"omni"`, `"omni-rl"`). Detection files (`folo`, `folo2`) omit `folo.task` on write so v1 detection files stay byte-for-byte identical; readers accept absent or `"detect"` as detection (`TaskKind::Detect`). Non-detection files require `folo.task` (never `"detect"`) and are opened with `FoloFile` (`ModelFile::open` rejects non-detection tasks with `Error::Metadata`) |
 | `folo.kind` | yes | `"weights"` (inference / transfer) or `"checkpoint"` (resumable training state) |
 | `folo.arch` | yes | family and scale, e.g. `"folo-n"`, `"folo2-n"`, or a custom task architecture such as `"folo-world-n"` or `"folo-omni-n"`. Informational; `folo.config` is authoritative |
 | `folo.config` | yes | JSON: for detection (`folo.task` absent or `"detect"`), the full model config as specified in docs/MODEL.md (`family` `"folo"` with `spec: 1` or `"folo2"` with `spec: 3` — legacy pre-compaction `"folo2"` files with `spec: 2` remain supported for loading and resuming — `scale`, multipliers, `num_classes`, `reg_max`, head type `"o2m"` or `"o2o"` — the latter adds the `head.o2o.*` tensors of the NMS-free branch, MODEL.md §6.6; every earlier file is `"o2m"` and loads unchanged — plus optional `folo2`-only flags `iou_head`, `spd_stem`, `plus`, `fullpad`, `mal_bias_prior`, `fdr_loops`, `mhc_neck`, `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_cls_ctx`, `fdr_edge_sample`, `vit_backbone`, `sparse_refine_k`, `sparse_refine_layers`, `sparse_refine_iter` omitted on `folo` files so v1 JSON stays byte-identical). Readers validate it against the schema of that version, and `num_classes` must equal `len(folo.classes)`. For non-detection tasks (`folo.task != "detect"`), a JSON object with a non-empty `"family"` without surrounding whitespace (never `"folo"` or `"folo2"`) and an integer `"spec"` in `1..=u32::MAX`, plus any task-specific configuration fields |
@@ -154,6 +154,24 @@ The other keys of `folo.config` are:
 The tensors keep the detector's names, so detection weights transfer to both tasks. A classifier has `backbone.*`,
 `head.conv.*` and `head.linear.*`. An oriented-box model has every tensor of the detector and `angle.p3|p4|p5.*`; a
 v1 model with `head = "o2o"` also has `o2o_angle.*`.
+
+### Depth metadata
+
+[Depth models](VISION.md#monocular-depth) have the backbone and the neck of a detector and their own decoder:
+
+- `folo.task`: `"depth"`.
+- `folo.arch`: the detector's with the task, for example `"folo-n-depth"`.
+- `folo.config`: a JSON object with
+  - `"family": "folo-depth"` and `"spec": 1`;
+  - `"arch"`: the detector's architecture (`"folo-n"`), and `"imgsz"`;
+  - `"detector"`: the detector's own config, as `folo.config` of a detection file. Its classes have no meaning here;
+  - `"min_depth"` and `"max_depth"`: the smallest and the largest depth that the model predicts, in the unit of its
+    training data.
+- Tensors: the detector's `backbone.*` and `neck.*` under their usual names, then `depth.entry.*`,
+  `depth.stage{i}.{lateral,fuse}.*` (from P4 to P3, and to P2 for `folo2` detectors), `depth.refine.*` and
+  `depth.out.{weight,bias}`. There is no `head.*`.
+
+`FoloDepthModel::open` reads these files; the detector commands refuse them.
 
 ### Unified Vision-World metadata (`folo.task = "omni"`)
 

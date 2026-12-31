@@ -40,7 +40,8 @@ obb/               oriented boxes: geometry.rs (exact rotated IoU), probiou.rs, 
 tasks/             what classify/ and obb/ share: io.rs (`.folo` metadata), fit.rs (FitConfig and the training loop)
 segment/, pose/, task_head/   instance segmentation and pose models: heads, losses, metrics, files, trainer
 semseg/            semantic segmentation: decoder on a detector's backbone and neck, loss, mean IoU, files, trainer
-export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs / v2_frontier.rs (FOLO v2-Iso), task.rs (segmentation and pose heads), semseg.rs, obb_classify.rs, decode.rs, proto.rs
+depth/             monocular depth models: model.rs (decoder), loss.rs, eval.rs, train.rs, io.rs, colormap.rs
+export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs / v2_frontier.rs (FOLO v2-Iso), task.rs (segmentation and pose heads), semseg.rs, obb_classify.rs, depth.rs (depth models), decode.rs, proto.rs
 precompile.rs      GPU pipeline precompile for a run's kernels
 ```
 
@@ -1213,6 +1214,57 @@ let cfg = TaskTrainConfig { epochs: 50, ..Default::default() };
 let mut trainer = SemSegTrainer::new(model, SemSegLossConfig::default(), cfg, data.train.len())?;
 trainer.fit(&data.train, Some(&data.val), |epoch, model, report| {
     println!("{}: mIoU {:.3}", epoch.epoch, report.map_or(0.0, |r| r.miou));
+    model.save("last.folo")?;
+    Ok(true)
+})?;
+```
+
+## Monocular depth
+
+`depth::FoloDepthModel` predicts how far away each pixel of a single image is. It keeps the backbone and the neck of a
+`Detector` (v1 or v2, any scale) and puts a decoder on top, a light version of DPT's (Ranftl et al. 2021). A trained
+detector can be the start: `from_detector(detector, range, ..)` keeps its weights. The detection head is not part of the
+model. It does not run, does not learn and is not saved.
+
+| Part | What it does |
+|---|---|
+| levels | P5, P4 and P3 after the neck. On v2 also P2 of the backbone, at a quarter of the input size |
+| `depth.entry` | 1x1 convolution of P5 to the decoder's width, `max(C_P3 / 2, 32)` |
+| `depth.stage{i}` | per finer level: 2x upsampling, plus a 1x1 convolution of the level (`lateral`), plus a 3x3 convolution of that sum (`fuse`) |
+| `depth.refine`, `depth.out` | 3x3 and 1x1 convolution at a quarter of the input size, after one more upsampling on v1 |
+| output | `min_depth + (max_depth - min_depth) * sigmoid(z)`, `[B, 1, H / 4, W / 4]`, always `f32` |
+
+- **Range.** `DepthRange` is part of the model and of its file. The default, 0.1 to 10, suits indoor data in metres. Use
+  0.001 to 80 for KITTI. Measured depths outside the range are ignored in training and evaluation.
+- **Loss.** `depth_loss` adds two terms over the measured pixels, with `d = ln(prediction) - ln(truth)`. The
+  scale-invariant log loss `sqrt(mean(d²) - 0.85 mean(d)²)` (Eigen et al. 2014) forgives most of a wrong overall scale.
+  Gradient matching (MegaDepth, MiDaS) compares the differences between neighbours at 4 scales with gain 0.5, for sharp
+  edges and smooth surfaces. Each image counts the same, however many depths it has. Everything runs on the device of the
+  prediction, and the gradients are checked against finite differences.
+- **Training.** `DepthTrainer` runs AdamW (or SGD) with warmup and linear decay, gradient accumulation to `nbs` images,
+  clipping, mirroring and an average of the weights, in `f32` on one device. It stops with an error, and keeps the
+  weights, when the loss or a gradient is not finite. An image that cannot be read is replaced by the next one. Mixed
+  precision, colour augmentation and resumable checkpoints are not part of it, and neither `folo train` nor Studio offers
+  this task yet.
+- **Short runs.** The running statistics of BatchNorm follow the weights slowly (`bn_momentum` 0.03), and the average of
+  the weights adds to the delay. After a few hundred steps or less, validation is therefore much worse than the training
+  loss suggests. Raise `bn_momentum` in the `ModelConfig`, for example to 0.3, for such a run.
+- **Prediction.** `predict` letterboxes each image and returns a `DepthMap` at its original size, interpolated between
+  the predicted cells. Padding never leaks into it. `colorize` paints a map with `Colormap::Turbo` or `Inferno`, near
+  pixels in the last colour.
+- **Metrics.** `DepthEvaluator` ([METRICS.md](METRICS.md#depth-metrics)) compares at the resolution of the measured maps.
+- **Files.** `.folo` with `folo.task` `depth` ([FORMAT.md](FORMAT.md#depth-metadata)). `to_onnx` writes a graph with one
+  output, `depth`, which is what `forward` returns.
+
+```rust
+let data = open_depth("dataset", &DepthUnits::default())?;
+let detector = Detector::open("folo-n.folo")?; // not fused
+let range = DepthRange { min_depth: 0.1, max_depth: 10.0 };
+let model = FoloDepthModel::from_detector(detector, range, &mut rng)?;
+let cfg = DepthTrainConfig { epochs: 50, ..Default::default() };
+let mut trainer = DepthTrainer::new(model, DepthLossConfig::default(), cfg, data.train.len())?;
+trainer.fit(&data.train, Some(&data.val), |epoch, model, report| {
+    println!("{}: AbsRel {:.3}", epoch.epoch, report.map_or(0.0, |r| r.metrics.abs_rel));
     model.save("last.folo")?;
     Ok(true)
 })?;

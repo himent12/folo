@@ -1,0 +1,201 @@
+//! Depth metrics: absolute and squared relative error, RMSE, log errors and the δ accuracies (Eigen et al. 2014).
+
+use folo_data::Letterbox;
+use folo_data::dataset::depth::DepthMap;
+use folo_data::dataset::task::Unreadable;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use super::DepthRange;
+use crate::error::Result;
+
+/// How [`DepthEvaluator`] compares depths.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DepthEvalConfig {
+    /// Measured depths outside this range do not count, and predictions are clipped to it.
+    #[serde(flatten)]
+    pub range: DepthRange,
+    /// Multiplies each prediction by the median of the measured depths over the median of the predicted ones, before
+    /// clipping. For models that predict depth up to an unknown scale.
+    pub median_scaling: bool,
+}
+
+/// The usual depth metrics. Lower is better for all but the three accuracies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DepthMetrics {
+    /// Mean of `|p - t| / t`.
+    pub abs_rel: f64,
+    /// Mean of `(p - t)^2 / t`.
+    pub sq_rel: f64,
+    /// Root of the mean of `(p - t)^2`.
+    pub rmse: f64,
+    /// Root of the mean of `d^2`, where `d = ln(p) - ln(t)`.
+    pub rmse_log: f64,
+    /// `100 * sqrt(mean(d^2) - mean(d)^2)`, as on the KITTI benchmark. A wrong overall scale does not change it.
+    pub silog: f64,
+    /// Fraction of the pixels where `max(p / t, t / p) < 1.25`.
+    pub delta1: f64,
+    /// The same with `1.25^2`.
+    pub delta2: f64,
+    /// The same with `1.25^3`.
+    pub delta3: f64,
+}
+
+impl DepthMetrics {
+    fn from_array(v: [f64; 8]) -> Self {
+        let [abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3] = v;
+        DepthMetrics { abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3 }
+    }
+
+    fn to_array(self) -> [f64; 8] {
+        let DepthMetrics { abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3 } = self;
+        [abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3]
+    }
+}
+
+/// What [`DepthEvaluator::compute`] returns.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct DepthReport {
+    /// Each metric, averaged over the images. All 0 when there are none.
+    pub metrics: DepthMetrics,
+    /// Images that count.
+    pub images: usize,
+    /// Images without a usable measured depth.
+    pub skipped: usize,
+    /// Images that could not be read.
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// Collects depth metrics image by image. Every image has the same weight, however many depths were measured in it.
+#[derive(Clone, Debug)]
+pub struct DepthEvaluator {
+    cfg: DepthEvalConfig,
+    sums: [f64; 8],
+    images: usize,
+    skipped: usize,
+}
+
+/// The median, or the mean of the middle two of an even number of values.
+fn median(values: &mut [f32]) -> f64 {
+    let (half, odd) = (values.len() / 2, values.len() % 2 == 1);
+    let (below, &mut upper, _) = values.select_nth_unstable_by(half, f32::total_cmp);
+    if odd {
+        return f64::from(upper);
+    }
+    let lower = below.iter().copied().max_by(f32::total_cmp).expect("two or more values");
+    (f64::from(lower) + f64::from(upper)) / 2.0
+}
+
+impl DepthEvaluator {
+    /// An evaluator without images.
+    pub fn new(cfg: DepthEvalConfig) -> Result<Self> {
+        cfg.range.check()?;
+        Ok(DepthEvaluator { cfg, sums: [0.0; 8], images: 0, skipped: 0 })
+    }
+
+    /// Adds an image and returns its metrics, or `None` when none of its measured depths is usable. Both maps must have
+    /// the same size.
+    ///
+    /// Metrics are NaN when a prediction that counts is NaN.
+    pub fn add_image(&mut self, pred: &DepthMap, truth: &DepthMap) -> Result<Option<DepthMetrics>> {
+        config_error_if!(
+            (pred.width, pred.height) != (truth.width, truth.height) || pred.data.len() != truth.data.len(),
+            "the predicted depth map is {}x{}, but the measured one {}x{}",
+            pred.width,
+            pred.height,
+            truth.width,
+            truth.height
+        );
+        let pairs = pred.data.iter().zip(&truth.data).filter(|&(_, &t)| self.cfg.range.contains(t));
+        let (pred, truth): (Vec<f32>, Vec<f32>) = pairs.map(|(&p, &t)| (p, t)).unzip();
+        if truth.is_empty() {
+            self.skipped += 1;
+            return Ok(None);
+        }
+        // The medians reorder their values, so they get copies.
+        let scale = if self.cfg.median_scaling {
+            median(&mut truth.clone()) / median(&mut pred.clone())
+        } else {
+            1.0
+        };
+        let metrics = self.metrics(&pred, &truth, scale);
+        self.sums.iter_mut().zip(metrics.to_array()).for_each(|(s, v)| *s += v);
+        self.images += 1;
+        Ok(Some(metrics))
+    }
+
+    /// The metrics of one or more usable pixels.
+    fn metrics(&self, pred: &[f32], truth: &[f32], scale: f64) -> DepthMetrics {
+        let [min, max] = [self.cfg.range.min_depth, self.cfg.range.max_depth].map(f64::from);
+        let mut sums = [0.0; 8];
+        for (&p, &t) in pred.iter().zip(truth) {
+            let (p, t) = ((f64::from(p) * scale).clamp(min, max), f64::from(t));
+            if p.is_nan() {
+                return DepthMetrics::from_array([f64::NAN; 8]);
+            }
+            let (off, log, ratio) = (p - t, (p / t).ln(), (p / t).max(t / p));
+            let within = |power: i32| f64::from(u8::from(ratio < 1.25f64.powi(power)));
+            let terms =
+                [off.abs() / t, off * off / t, off * off, log * log, log, within(1), within(2), within(3)];
+            sums.iter_mut().zip(terms).for_each(|(s, v)| *s += v);
+        }
+        let [abs_rel, sq_rel, square, log_square, log, delta1, delta2, delta3] =
+            sums.map(|s| s / truth.len() as f64);
+        // Rounding can make the variance of equal errors slightly negative.
+        let silog = 100.0 * (log_square - log * log).max(0.0).sqrt();
+        let (rmse, rmse_log) = (square.sqrt(), log_square.sqrt());
+        DepthMetrics { abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3 }
+    }
+
+    /// The means over the images so far.
+    pub fn compute(&self) -> DepthReport {
+        let n = self.images.max(1) as f64;
+        DepthReport {
+            metrics: DepthMetrics::from_array(self.sums.map(|s| s / n)),
+            images: self.images,
+            skipped: self.skipped,
+            unreadable: Vec::new(),
+        }
+    }
+}
+
+/// Where one output row or column reads from: the first cell, the second one and its weight.
+type Tap = (usize, usize, f32);
+
+/// The taps of `size` output pixels over the cells that the picture covers on one axis of a letterboxed prediction.
+fn taps(lb: &Letterbox, axis: usize, cells: usize, size: u32) -> Vec<Tap> {
+    let stride = lb.out[axis] as f32 / cells as f32;
+    let (start, len) = (lb.pad[axis] / stride, lb.resized[axis] as f32 / stride);
+    // Cells whose centres are on the picture. A very thin picture can lie between two centres.
+    let (first, end) = ((start - 0.5).ceil().max(0.0), (start + len - 0.5).ceil().min(cells as f32));
+    let (first, last) = if first < end {
+        (first, end - 1.0)
+    } else {
+        let only = (start + len / 2.0).floor().clamp(0.0, cells as f32 - 1.0);
+        (only, only)
+    };
+    let tap = |i: u32| {
+        let at = (start + (i as f32 + 0.5) * len / size as f32 - 0.5).clamp(first, last);
+        let low = at.floor();
+        (low as usize, (low + 1.0).min(last) as usize, at - low)
+    };
+    (0..size).map(tap).collect()
+}
+
+/// Maps a letterboxed prediction of `cells = [columns, rows]` depths back to a picture of `size = [width, height]`
+/// pixels, interpolating between cells. Padding is never read.
+pub(crate) fn unletterbox(pred: &[f32], cells: [usize; 2], lb: &Letterbox, size: [u32; 2]) -> DepthMap {
+    let [cols, rows] = [0, 1].map(|axis| taps(lb, axis, cells[axis], size[axis]));
+    let mut data = vec![0.0; cols.len() * rows.len()];
+    data.par_chunks_mut(cols.len().max(1)).zip(&rows).for_each(|(out, &(y0, y1, fy))| {
+        let line = |y: usize| &pred[y * cells[0]..(y + 1) * cells[0]];
+        let (upper, lower) = (line(y0), line(y1));
+        for (o, &(x0, x1, fx)) in out.iter_mut().zip(&cols) {
+            let mix = |l: &[f32]| l[x0] + (l[x1] - l[x0]) * fx;
+            let (a, b) = (mix(upper), mix(lower));
+            *o = a + (b - a) * fy;
+        }
+    });
+    DepthMap { width: size[0], height: size[1], data }
+}

@@ -39,6 +39,7 @@
 //! - [`segment`] and [`pose`]: detectors that also outline objects or place keypoints on them, with their losses,
 //!   metrics, trainer and files.
 //! - [`semseg`]: semantic segmentation, a class for every pixel, on the backbone and neck of a detector.
+//! - [`depth`]: monocular depth estimation on a detector's backbone and neck, with its loss, metrics, trainer and files.
 //! - [`condense`]: zero-teacher structural model condensation ([`CondenseOptions`], [`CondenseReport`],
 //!   [`condense_file`], [`condense_bytes`]) for slimming trained `.folo` detectors.
 //! - [`classify`]: image classification on the same backbones: [`classify::FoloClassifier`], its loss, metrics,
@@ -65,6 +66,7 @@ pub mod classify;
 pub mod cocoeval;
 pub mod condense;
 pub mod decode;
+pub mod depth;
 pub mod edges;
 mod error;
 pub mod eval;

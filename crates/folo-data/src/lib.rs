@@ -11,6 +11,7 @@
 //!   rasterisation, mirroring and batching ([`dataset::task`]).
 //! - **Semantic segmentation** ([`dataset::semseg`]): images with one PNG of class IDs each, in the layout and with the
 //!   `data.yaml` keys of Ultralytics' semantic datasets.
+//! - **Depth** ([`dataset::depth`]): images with a 16-bit or 8-bit depth PNG each, and rendered rooms with exact depth.
 //! - **Geometry**: [`letterbox`] with exact box mapping both ways, a fixed-point, row-parallel bilinear
 //!   [`resize`](resize::resize) and [`warp_affine`](warp::warp_affine).
 //! - **Augmentation** ([`augment`]): mosaic, random affine, HSV, flips and mixup, all box-aware and driven by a

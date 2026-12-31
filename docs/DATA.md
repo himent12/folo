@@ -221,6 +221,30 @@ masks/{train,val}/a.png    the same path and name, always a PNG
 - `epoch_batches` and `collate` give the trainer images and masks of the input size. Order, mirroring and unreadable
   images work as for the labels above.
 
+### Depth maps
+
+`dataset::depth::open_depth(folder, &units)` reads images that have a depth map each, for the models of
+[VISION.md](VISION.md#monocular-depth):
+
+```text
+dataset/
+  images/train/0001.jpg    images/val/...      any image format of the other readers, also in subfolders
+  depths/train/0001.png    depths/val/...      the same path and name, always .png
+```
+
+- A depth map is a grayscale PNG. With 16 bits per pixel, a value is `depth_scale` steps per metre: 1000 by default
+  (millimetres, as in NYU and ScanNet), 256 for KITTI, 5000 for TUM RGB-D. With 8 bits, 255 stands for `normalized_max`,
+  1 by default. Colour PNGs are an error.
+- 0 means that nothing was measured. `DepthMap::is_valid` is false for everything that is not finite and above 0, and the
+  loss and the metrics skip such pixels.
+- A map can have another resolution than its image, but must have the same aspect ratio up to one pixel. JPEG rotation
+  (EXIF) applies to the image only, so rotate such images before use.
+- `open_depth` reads the header of every file. Images without a usable map are left out and listed in the report.
+- `epoch_batches` mirrors and letterboxes both, and gives one depth per `stride` (4) input pixels. A cell takes the depth
+  at its centre, or else the measured one closest to it, so sparse LiDAR maps keep their points. Depths are never
+  averaged: the mean of a person and the wall behind is a distance where nothing is. Padding is 0.
+- `encode_depth` writes 16-bit maps.
+
 ### Scan cache
 On a cache miss, `verify_images` checks each image even when COCO declares its dimensions. For common JPEGs,
 `probe_size` reads one buffered block (currently 8 KiB), walks the marker lengths for EXIF and passes the header
@@ -802,6 +826,10 @@ The same images come with outlines or keypoints:
   elbows, wrists, hips, knees and ankles) in random poses. Some stand behind a board, which hides keypoints (`v = 1`).
 - `dataset::semseg::SyntheticSemSeg` and `write_semseg` give a class mask. Class 0 is the background, class `i + 1` the
   shape `i`, and an object covers those drawn before it.
+
+`dataset::depth::SyntheticDepth` and `write_depth` render rooms for depth estimation: a floor, a slanted wall and up to
+four spheres in front of a pinhole camera, 1 to 12 metres away. The depth of every pixel is exact, except for the 2%
+(`dropout`) that are left unmeasured as from a real sensor. Tiles and haze give cues of distance.
 
 ## World episode datasets (`folo_data::world`)
 
