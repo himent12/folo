@@ -347,16 +347,17 @@ class Runs(RunnerCase):
             ({"max_det": 300}, "max_det 300, not 500"),
             ({"conf": 0.25}, "conf 0.25, not 0.001"),
             ({"rect": None, "preset": None}, "preset None, not fast; rect None, not False"),
+            ({"conf": None}, "conf None, not 0.001"),
+            ({"conf": 0.0010004}, "conf 0.0010004, not 0.001"),
         ):
             with self.subTest(reported):
                 fake_folo.FAKE["effective"] = reported
                 code, said = self.run_main(variants="s-fast")
                 self.assertEqual((code, self.calls("train"), len(self.calls("val"))), (1, [], 1), said)
-                self.assertIn(f"s-fast/alpha: FAILED: folo val reports {why}. ", said)
-                self.assertIn("--folo", said)
+                self.assertIn(f"s-fast/alpha: FAILED: folo val reports {why}. This build does not test as the variant asks: use another one with --folo. ", said)
                 self.assertTrue((home / "val" / "val.jsonl").is_file(), "the report stays for a look")
                 self.assertFalse((home / "result.json").exists())
-        del fake_folo.FAKE["effective"]
+        fake_folo.FAKE["effective"] = {"conf": 0.0010000000474974513}  # 0.001 as a 32-bit number
         code, said = self.run_main(variants="s-fast")
         self.assertEqual((code, self.calls("train"), len(self.calls("val"))), (0, [], 1), said)
 
@@ -376,6 +377,8 @@ class Runs(RunnerCase):
             (["--preset=fast", "--rect"], "fast", True),
             (["--fit-area"], "balanced", True),
             (["--paired-imgsz", "1280"], "balanced", False),
+            (["--edge-table", "table=--rect"], "balanced", False),
+            (["--edge-table", "table=--preset", "--preset", "fast"], "fast", False),
         ):
             with self.subTest(args):
                 write_json(self.root / "variants.json", {**VARIANTS, "variants": {**VARIANTS["variants"], "s-own": {"from": "s", "imgsz": 800, "max_det": 100, "val": args}}})
