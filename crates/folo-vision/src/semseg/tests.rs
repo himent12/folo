@@ -11,6 +11,7 @@ use super::loss::tests::sample;
 use super::*;
 use crate::model::v2::FoloV2Config;
 use crate::model::{Detector, HeadMode};
+use crate::task_head::encoder;
 use crate::task_head::tests::{assert_same, configs, random_images, randomize};
 use crate::test_util::{f32v, test_gpu, test_gpu_context};
 

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::model::blocks::{Fuse, Init, impl_fuse, impl_module_children};
-use crate::model::v2::{FoloV2Model, FullPadGate, V2Backbone, space_to_depth_2x2};
-use crate::model::{Detector, FoloModel, check_model_input};
+use crate::model::{Detector, check_model_input};
+use crate::task_head::encoder;
 
 /// Input pixels per predicted depth, along each side.
 pub const DEPTH_STRIDE: u32 = 4;
@@ -171,12 +171,8 @@ impl FoloDepthModel {
     pub fn from_detector(detector: Detector, range: DepthRange, rng: &mut Rng) -> Result<Self> {
         range.check()?;
         config_error_if!(detector.is_fused(), "a depth decoder needs a detector that is not fused");
-        let [p3, p4, p5] = detector.neck_channels();
-        let mut channels = vec![p5, p4, p3];
-        if let Some(v2) = detector.as_v2() {
-            // The neck reads P2 as 2x2 patches.
-            channels.push(v2.neck.p2_proj.conv.config().in_channels / 4);
-        }
+        let channels: Vec<_> = encoder::levels(&detector).into_iter().rev().map(|(c, _)| c).collect();
+        let [p3, ..] = detector.neck_channels();
         let mut decoder = DepthDecoder::new(&channels, (p3 / 2).max(MIN_WIDTH), &mut Init::new(rng));
         decoder.to_dtype(detector.dtype())?;
         decoder.to_device(detector.device())?;
@@ -251,65 +247,8 @@ impl FoloDepthModel {
 
     /// The levels of an image, coarsest first.
     pub(crate) fn levels(&self, x: &Tensor) -> folo_nn::Result<Vec<Tensor>> {
-        match &self.detector {
-            Detector::V1(m) => levels_v1(m, x),
-            Detector::V2(m) => levels_v2(m, x),
-        }
+        let mut levels = encoder::pyramid(&self.detector, x)?;
+        levels.reverse();
+        Ok(levels)
     }
-}
-
-/// P5, P4 and P3 after the neck, as the detection head gets them.
-fn levels_v1(m: &FoloModel, x: &Tensor) -> folo_nn::Result<Vec<Tensor>> {
-    let (b, n) = (&m.backbone, &m.neck);
-    let y = b.stage2.forward(&b.down2.forward(&b.stem.forward(x)?)?)?;
-    let c3 = b.stage3.forward(&b.down3.forward(&y)?)?;
-    let c4 = b.stage4.forward(&b.down4.forward(&c3)?)?;
-    let y = b.stage5.forward(&b.down5.forward(&c4)?)?;
-    let c5 = b.psa.forward(&b.sppf.forward(&y)?)?;
-    let td4 = n.td4.forward_cat(&[&c5.upsample_nearest2d(2)?, &c4])?;
-    let p3 = n.out3.forward_cat(&[&td4.upsample_nearest2d(2)?, &c3])?;
-    let p4 = n.out4.forward_cat(&[&n.down3.forward(&p3)?, &td4])?;
-    let p5 = n.out5.forward_cat(&[&n.down4.forward(&p4)?, &c5])?;
-    Ok(vec![p5, p4, p3])
-}
-
-/// P5, P4 and P3 after the neck, as the detection head gets them, and P2 of the backbone.
-/// [`FoloV2Model::forward_features`] computes the same but does not return P2.
-fn levels_v2(m: &FoloV2Model, x: &Tensor) -> folo_nn::Result<Vec<Tensor>> {
-    let n = &m.neck;
-    let (c2, c3, c4, c5, scene) = match &m.backbone {
-        V2Backbone::Cnn(b) => {
-            let c2 = b.stage2.forward(&b.down2.forward(&b.stem.forward(x)?)?)?;
-            let c3 = b.stage3.forward(&b.down3.forward(&c2)?)?;
-            let mut c4 = b.stage4.forward(&b.down4.forward(&c3)?)?;
-            if let Some(a) = &b.area_attn {
-                c4 = a.forward(&c4)?;
-            }
-            let y = b.stage5.forward(&b.down5.forward(&c4)?)?;
-            let (mut c5, scene) = b.hyper.forward_with_scene(&b.sppf.forward(&y)?)?;
-            for block in b.aifi.items() {
-                c5 = block.forward(&c5)?;
-            }
-            (c2, c3, c4, c5, scene)
-        }
-        V2Backbone::Vit(vit) => vit.forward_pyramid(x)?,
-        V2Backbone::ConvNeXt(cnx) => cnx.forward_pyramid(x)?,
-    };
-    let td4 = n.td4.forward_cat(&[&c5.upsample_nearest2d(2)?, &c4])?;
-    let patches = n.p2_proj.forward(&space_to_depth_2x2(&c2)?)?;
-    let p3 = n.out3.forward_cat(&[&td4.upsample_nearest2d(2)?, &c3, &patches])?;
-    let p4 = n.out4.forward_cat(&[&n.down3.forward(&p3)?, &td4])?;
-    let p5 = n.out5.forward_cat(&[&n.down4.forward(&p4)?, &c5])?;
-    let pads = [n.pad_p3.as_ref(), n.pad_p4.as_ref()];
-    let [p3, p4, p5] = match &n.mhc_mix {
-        Some(mix) => mix.forward_with_fullpad([p3, p4, p5], pads, &scene)?,
-        None => {
-            let gate = |g: Option<&FullPadGate>, x: Tensor| match g {
-                Some(g) => g.forward(&x, &scene),
-                None => Ok(x),
-            };
-            [gate(pads[0], p3)?, gate(pads[1], p4)?, p5]
-        }
-    };
-    Ok(vec![p5, p4, p3, c2])
 }
