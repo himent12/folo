@@ -90,6 +90,16 @@ fn transferred(lines: &[Value]) -> (usize, usize) {
     (numbers.next().unwrap(), numbers.next().unwrap())
 }
 
+/// The losses of the first epoch.
+fn losses(lines: &[Value]) -> Value {
+    events_of(lines, "epoch")[0]["train_loss"].clone()
+}
+
+/// [`TINY`], without its seed if `flags` set one.
+fn tiny(flags: &str) -> String {
+    if flags.contains("seed=") { TINY.replace("--seed 3 ", "") } else { TINY.to_string() }
+}
+
 /// Trains for two epochs on `@data` and checks what a run of any task leaves. Returns the last record.
 fn trained(t: &Cli, task: &str, terms: &[&str], fitness: &str) -> Value {
     let lines = t.lines(&format!("train --task {task} --data @data --epochs 2 {TINY}"));
@@ -321,16 +331,20 @@ fn a_classifier_starts_from_any_model_with_a_backbone() {
         "--weights @obb.folo --name obb",
         "--weights @v2.folo --name v2",
         "--model @classify.folo --name same --set dropout=0.5",
+        "--weights @detector.folo --name seeded --set seed=3",
     ];
-    let [detector, obb, v2, same] = side_by_side(runs, |weights| {
-        let lines = t.lines(&format!("train --task classify --data @shapes --epochs 1 {TINY} {weights}"));
+    let [detector, obb, v2, same, seeded] = side_by_side(runs, |weights| {
+        let lines =
+            t.lines(&format!("train --task classify --data @shapes --epochs 1 {} {weights}", tiny(weights)));
         // Only a run from scratch is too short to learn from.
         let warned = warnings(&lines);
         assert!(warned.len() == 1 && warned[0].contains("validating on the training split"), "{warned:?}");
-        transferred(&lines)
+        let (loaded, total) = transferred(&lines);
+        (loaded, total, losses(&lines))
     });
+    assert_eq!(seeded, detector, "--set seed is --seed, also for the fresh weights");
     assert!(detector.0 > 0 && detector.0 < detector.1, "{detector:?}: the head stays fresh");
-    assert_eq!(obb, detector, "any backbone will do");
+    assert_eq!((obb.0, obb.1), (detector.0, detector.1), "any backbone will do");
     assert!(v2.0 > 0 && v2.0 < v2.1, "{v2:?}");
     assert_eq!(t.ok("describe @runs/v2/weights/last.folo")["arch"], "folo2-n-classify");
     // A classifier also gives the settings of its head, and --set changes its dropout.
@@ -352,10 +366,15 @@ fn an_obb_model_starts_from_a_detector_or_an_obb_model() {
         "--weights @detector.folo --name turned",
         "--weights @obb.folo --name o2o",
         "--weights @obb.folo --name o2m --head o2m",
+        "--weights @detector.folo --name seeded --set seed=3",
     ];
-    let [detector, o2o, o2m] = side_by_side(runs, |weights| {
-        transferred(&t.lines(&format!("train --task obb --data @turned --epochs 1 {TINY} {weights}")))
+    let [detector, o2o, o2m, seeded] = side_by_side(runs, |weights| {
+        let lines =
+            t.lines(&format!("train --task obb --data @turned --epochs 1 {} {weights}", tiny(weights)));
+        let (loaded, total) = transferred(&lines);
+        (loaded, total, losses(&lines))
     });
+    assert_eq!(seeded, detector, "--set seed is --seed, also for the fresh weights");
     assert!(detector.0 > 0 && detector.0 < detector.1, "{detector:?}: the angles stay fresh");
     // The head is that of the weights unless a flag names one.
     assert_eq!(o2o.0, o2o.1);

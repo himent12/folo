@@ -147,7 +147,7 @@ fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
         data.report.issues.retain(|issue| issue.path != data.root);
     }
     let head = ClassifyHeadConfig { dropout: settings.task.dropout, ..head };
-    let (mut model, log) = build(source.as_ref(), args, head, &data.classes)?;
+    let (mut model, log) = build(source.as_ref(), args, settings.seed, head, &data.classes)?;
     let device = setup::device(args)?;
     model.to_device(device).map_err(|e| eng(e.into()))?;
 
@@ -218,6 +218,7 @@ fn head_of(source: &Source) -> ClassifyHeadConfig {
 fn build(
     source: Option<&Source>,
     args: &TrainArgs,
+    seed: u64,
     head: ClassifyHeadConfig,
     classes: &[String],
 ) -> Result<(FoloClassifier, LogLines), CliError> {
@@ -228,9 +229,9 @@ fn build(
         Some(source) => backbone_config(source)?,
     };
     let config = ModelConfig { num_classes: classes.len(), ..base };
-    let mut model = FoloClassifier::with_rng(&config, head, &mut Rng::seed(args.seed)).map_err(nn)?;
+    let mut model = FoloClassifier::with_rng(&config, head, &mut Rng::seed(seed)).map_err(nn)?;
     model.set_classes(classes.to_vec()).map_err(nn)?;
-    model.seed_dropout(args.seed);
+    model.seed_dropout(seed);
     let Some(source) = source else { return Ok((model, Vec::new())) };
     let loaded = model.transfer_from(&source.file).map_err(|e| weights_error("train", &source.path, e))?;
     let log = setup::transferred(loaded.loaded.len(), &model, &source.path);

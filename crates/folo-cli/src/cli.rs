@@ -57,9 +57,9 @@ define_subcommands! {
     #[allow(clippy::large_enum_variant)]
     pub enum Command {
         Serve(ServeArgs) => "Run the HTTP API (docs/API.md) and serve FOLO Studio.",
-        Describe(DescribeArgs) => "Print the CLI surface, one command, or a detection, segmentation or pose .folo file summary as JSON.",
+        Describe(DescribeArgs) => "Print the CLI surface, one command, or a detection, segmentation, pose, classification or oriented-box .folo file summary as JSON.",
         Doctor(DoctorArgs) => "Check the environment: version, OS, CPU, memory, GPU adapters and the one FOLO picks, web app build.",
-        #[command(allow_negative_numbers = true)] Train(TrainArgs) => "Train a detector, or a segmentation or pose model with --task.",
+        #[command(allow_negative_numbers = true)] Train(TrainArgs) => "Train a detector, or a segmentation, pose, classification or oriented-box model with --task.",
         Stop(StopArgs) => "Ask a running `folo train` to stop after its current batch (it keeps the last epoch's checkpoint; a request\nthat comes after its last batch ends `completed`).\n\nA run is the CLI's to stop while a `folo train` process holds its folder, also a FOLO server's run resumed in\nplace with `folo train --resume`; a server's run folder (`run.json`) that no `folo train` holds is stopped in\nStudio or with POST /api/runs/{id}/stop. A run of an older FOLO can be stopped once it is resumed with this\nversion (it then gets its folo-train.json); a finished one needs no stop.",
         Val(ValArgs) => "Evaluate weights on a dataset split (mAP, precision, recall).",
         Predict(PredictArgs) => "Run inference on images, folders, video files, or live streams (stdin RGB24 / HTTP MJPEG / RTSP).",
@@ -97,7 +97,7 @@ define_args! {
     }
     /// `folo describe`.
     pub struct DescribeArgs {
-        @pos(command: Vec<String>, "Describe one command, e.g. `train` or `dataset check`, or inspect a detection, segmentation or pose MODEL.folo file."),
+        @pos(command: Vec<String>, "Describe one command, e.g. `train` or `dataset check`, or inspect a detection, segmentation, pose, classification or oriented-box MODEL.folo file."),
         @flag(no_mcp_tools, "Leave out `mcp_tools` (the `folo mcp` tool schemas), which most of the full output is."),
     }
     /// `folo stop`.

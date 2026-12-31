@@ -211,13 +211,14 @@ impl HostBranch {
         &self.classes[(b * self.nc + c) * self.n_a..][..self.n_a]
     }
 
-    /// The best class of each anchor of image `b` whose score reaches `conf`, in anchor order.
-    fn best_class(&self, b: usize, conf: f32) -> Vec<Hit> {
+    /// The best class of each anchor of image `b` among those that `allowed` accepts, where its score reaches `conf`, in
+    /// anchor order.
+    fn best_class(&self, b: usize, conf: f32, allowed: impl Fn(u32) -> bool) -> Vec<Hit> {
         let mut best = vec![(f32::NEG_INFINITY, 0u32); self.n_a];
-        for c in 0..self.nc {
-            for (top, &x) in best.iter_mut().zip(self.class_row(b, c)) {
+        for c in (0..self.nc as u32).filter(|&c| allowed(c)) {
+            for (top, &x) in best.iter_mut().zip(self.class_row(b, c as usize)) {
                 if x > top.0 {
-                    *top = (x, c as u32);
+                    *top = (x, c);
                 }
             }
         }
@@ -229,17 +230,19 @@ impl HostBranch {
                 let score = sigmoid(x);
                 // Different logits can round to one score. The first class wins then, as in the detectors.
                 let same = |&c: &u32| sigmoid(self.class_row(b, c as usize)[anchor as usize]) >= score;
-                Hit { anchor, class: (0..top).find(same).unwrap_or(top), score }
+                let first = (0..top).filter(|&c| allowed(c)).find(same);
+                Hit { anchor, class: first.unwrap_or(top), score }
             })
-            .filter(|h| h.score >= conf)
+            .filter(|h| h.score >= conf && allowed(h.class))
             .collect()
     }
 
-    /// Every class of every anchor of image `b` whose score reaches `conf`, by anchor and then by class.
-    fn every_class(&self, b: usize, conf: f32) -> Vec<Hit> {
+    /// Every class that `allowed` accepts of every anchor of image `b`, where its score reaches `conf`, by anchor and then
+    /// by class.
+    fn every_class(&self, b: usize, conf: f32, allowed: impl Fn(u32) -> bool) -> Vec<Hit> {
         let floor = logit_floor(conf);
         let mut hits = Vec::new();
-        for class in 0..self.nc as u32 {
+        for class in (0..self.nc as u32).filter(|&c| allowed(c)) {
             let row = (0u32..).zip(self.class_row(b, class as usize)).filter(|(_, x)| **x >= floor);
             hits.extend(row.map(|(anchor, &x)| Hit { anchor, class, score: sigmoid(x) }));
         }
@@ -298,15 +301,34 @@ impl ObbOutput {
     /// best (anchor, class) pairs of those anchors, as the detectors do for mAP (docs/MODEL.md §6.6) and as the ONNX
     /// graph does.
     pub fn detections(&self, cfg: &ObbNmsConfig) -> crate::Result<Vec<Vec<ObbDetection>>> {
+        self.detections_of(None, cfg)
+    }
+
+    /// [`ObbOutput::detections`] of some `classes` alone, or of all with `None`. Boxes of other classes go before NMS and
+    /// before every limit of `cfg`, so they neither suppress a wanted box nor take its place.
+    ///
+    /// An anchor names its best class of all, and gives no box when that is not a wanted one. With
+    /// [`ObbNmsConfig::multi_label`] it names the wanted classes. The detectors do the same (docs/MODEL.md §6.6).
+    pub fn detections_of(
+        &self,
+        classes: Option<&[u32]>,
+        cfg: &ObbNmsConfig,
+    ) -> crate::Result<Vec<Vec<ObbDetection>>> {
         cfg.validate()?;
+        let wanted = |class: u32| classes.is_none_or(|some| some.contains(&class));
         let h = HostBranch::read(&self.main, self.reg_max)?;
         check_anchors(&self.anchors, h.n_a)?;
         let mut scratch = vec![0.0; 4 * self.reg_max];
         Ok((0..h.batch)
             .map(|b| {
+                let best_class = || {
+                    let mut hits = h.best_class(b, cfg.conf, |c| !cfg.multi_label || wanted(c));
+                    hits.retain(|h| wanted(h.class));
+                    hits
+                };
                 let hits = match self.mode {
-                    HeadMode::O2m if cfg.multi_label => h.every_class(b, cfg.conf),
-                    HeadMode::O2m => h.best_class(b, cfg.conf),
+                    HeadMode::O2m if cfg.multi_label => h.every_class(b, cfg.conf, wanted),
+                    HeadMode::O2m => best_class(),
                     HeadMode::O2o => {
                         // Never more rows than anchors, with several classes per anchor too.
                         let k = cfg.max_det.min(h.n_a);
@@ -314,12 +336,13 @@ impl ObbOutput {
                             hits.sort_by(|x, y| y.score.total_cmp(&x.score));
                             hits.truncate(k);
                         };
-                        let mut hits = h.best_class(b, cfg.conf);
+                        let mut hits = best_class();
                         best_first(&mut hits);
                         if cfg.multi_label {
                             let pairs = hits.iter().flat_map(|top| {
                                 let score = |c: u32| sigmoid(h.class_row(b, c as usize)[top.anchor as usize]);
-                                (0..h.nc as u32).map(move |c| Hit { class: c, score: score(c), ..*top })
+                                let classes = (0..h.nc as u32).filter(|&c| wanted(c));
+                                classes.map(move |c| Hit { class: c, score: score(c), ..*top })
                             });
                             hits = pairs.filter(|p| p.score >= cfg.conf).collect();
                             best_first(&mut hits);

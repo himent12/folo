@@ -22,6 +22,7 @@ mod pose;
 mod run;
 mod segment;
 mod setup;
+mod visible;
 
 use std::path::{Path, PathBuf};
 

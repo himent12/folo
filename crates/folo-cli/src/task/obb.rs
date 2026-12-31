@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use clap::ValueEnum;
 use folo_api::json;
-use folo_core::Tensor;
 use folo_core::rng::Rng;
+use folo_core::{Tensor, no_grad};
 use folo_data::dataset::obb::{
     LoadedObbDataset, ObbBatch, ObbLabel, ObbLoader, ObbLoaderConfig, ObbSource, format_obb_labels, open_obb,
     unletterbox,
@@ -15,10 +15,9 @@ use folo_data::{AugmentConfig, Image, Letterbox, LetterboxOptions};
 use folo_nn::io::{FoloFile, ModelConfig, Purpose, is_class_output};
 use folo_vision::NmsConfig;
 use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
-use folo_vision::model::HeadMode;
 use folo_vision::obb::{
     FoloObbModel, ObbDetection, ObbLossConfig, ObbNmsConfig, ObbReport, ObbTrainConfig, ObbTrainer,
-    evaluate_obb, obb_nms,
+    evaluate_obb,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,6 +25,7 @@ use serde_json::{Value, json};
 use super::fit::{self, Settings};
 use super::run::{Epoch, Epochs, LogLines, save_weights};
 use super::setup::{self, Start, scratch_config};
+use super::visible::visible;
 use super::{Evaluation, Labels, Measured, Task, check_flags, draw, run};
 use crate::cli::TrainArgs;
 use crate::draw::class_color;
@@ -122,8 +122,7 @@ impl Task for Obb {
     }
 }
 
-/// The objects in a batch of prepared images. As for a detector, boxes of other classes than `nms.classes` go first, so
-/// that they neither suppress a box nor count as one of `max_det`.
+/// The objects of `nms.classes` in a batch of prepared images.
 fn detect(model: &FoloObbModel, x: &Tensor, nms: &NmsConfig) -> folo_vision::Result<Vec<Vec<ObbDetection>>> {
     let cfg = ObbNmsConfig {
         conf: nms.conf,
@@ -133,30 +132,20 @@ fn detect(model: &FoloObbModel, x: &Tensor, nms: &NmsConfig) -> folo_vision::Res
         multi_label: nms.multi_label,
         ..Default::default()
     };
-    let Some(classes) = &nms.classes else { return model.detect(x, &cfg) };
-    // Within a class, the other classes make no difference. Across classes, nothing is suppressed or cut yet.
-    let iou = if cfg.agnostic { 1.0 } else { cfg.iou };
-    let every = ObbNmsConfig { iou, max_det: usize::MAX, agnostic: false, ..cfg };
-    let mut found = model.detect(x, &every)?;
-    for found in &mut found {
-        found.retain(|d| classes.contains(&d.class));
-        match model.head_mode() {
-            HeadMode::O2m => *found = obb_nms(found, &cfg),
-            // This head has one box per object already, best first.
-            HeadMode::O2o => found.truncate(cfg.max_det),
-        }
-    }
-    Ok(found)
+    let _guard = no_grad();
+    model.forward(x)?.detections_of(nms.classes.as_deref(), &cfg)
 }
 
 /// A YOLO-OBB label file: `class x1 y1 x2 y2 x3 y3 x4 y4 [score]` for each object, in fractions of the image size.
-/// Corners outside the image move to its edge, because label readers refuse them there.
+/// Label readers refuse corners outside the image, so a box over its edge becomes the largest one inside at that angle.
 fn labels(found: &[ObbDetection], (width, height): (u32, u32), with_score: bool) -> String {
     let mut text = String::new();
     for d in found {
-        let mut label = ObbLabel::from_box(d.class, &d.bbox, width, height);
-        label.corners.iter_mut().flatten().for_each(|v| *v = v.clamp(0.0, 1.0));
-        // Nothing is left of a box outside the image.
+        let (w, h) = (f64::from(width), f64::from(height));
+        let Some(corners) = visible(d.bbox.corners_f64(), w, h) else { continue };
+        let corners = corners.map(|[x, y]| [(x / w) as f32, (y / h) as f32]);
+        let label = ObbLabel { class: d.class, corners };
+        // Too thin to be read back as a box.
         if label.to_box(width, height).is_none() {
             continue;
         }
@@ -189,7 +178,7 @@ fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
     }
     let weights = start.path().map(json::path);
     let from_scratch = weights.is_none();
-    let (mut model, log) = build(start, args, &data.classes)?;
+    let (mut model, log) = build(start, args, settings.seed, &data.classes)?;
     let device = setup::device(args)?;
     model.to_device(device).map_err(|e| eng(e.into()))?;
 
@@ -252,6 +241,7 @@ fn settings(args: &TrainArgs) -> Result<Settings<Own>, CliError> {
 fn build(
     start: Start<FoloObbModel>,
     args: &TrainArgs,
+    seed: u64,
     classes: &[String],
 ) -> Result<(FoloObbModel, LogLines), CliError> {
     let eng = |e: folo_vision::Error| engine_error("train", e);
@@ -263,7 +253,7 @@ fn build(
     };
     let head = args.head.and_then(|head| head.to_possible_value()).map(|value| value.get_name().to_string());
     let config = ModelConfig { num_classes: classes.len(), head: head.unwrap_or(base.head), ..base };
-    let mut model = FoloObbModel::with_rng(&config, &mut Rng::seed(args.seed)).map_err(nn)?;
+    let mut model = FoloObbModel::with_rng(&config, &mut Rng::seed(seed)).map_err(nn)?;
     model.set_classes(classes.to_vec()).map_err(nn)?;
     let (loaded, path) = match &start {
         Start::Scratch => return Ok((model, Vec::new())),
@@ -338,6 +328,8 @@ fn measured(report: &ObbReport) -> Measured {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::FRAC_PI_4;
+
     use folo_core::with_no_grad;
     use folo_data::dataset::obb::{ObbBox, parse_obb_labels};
     use folo_nn::Module;
@@ -352,9 +344,10 @@ mod tests {
     fn label_files_read_back_as_the_same_boxes() {
         let boxes = [
             found(2, [30.0, 20.0, 24.0, 8.0, 0.6]),
-            // Its left half is outside, and the last one is all outside.
+            // Its left half is outside, and the last two are all outside. One passes by a corner of the image.
             found(0, [0.0, 20.0, 40.0, 10.0, 0.0]),
             found(1, [-50.0, 20.0, 10.0, 10.0, 0.3]),
+            found(1, [-2.0, -2.0, 2.0, 16.0, FRAC_PI_4]),
         ];
         let text = labels(&boxes, (80, 40), false);
         let (lines, warnings) = parse_obb_labels(&text, Some(3)).unwrap();
@@ -364,9 +357,14 @@ mod tests {
             assert!((got - want).abs() < 1e-3, "{text}");
         }
         assert_eq!((lines[1].class, read(1).cx, read(1).w.max(read(1).h)), (0, 10.0, 20.0));
+        // A long box over two edges keeps its angle.
+        let text = labels(&[found(0, [20.0, 15.0, 50.0, 8.0, FRAC_PI_4])], (40, 30), false);
+        let long = parse_obb_labels(&text, None).unwrap().0[0].to_box(40, 30).unwrap();
+        assert!((long.angle - FRAC_PI_4).abs() < 1e-3 && long.w.min(long.h) > 4.0, "{long:?}");
         let scored = labels(&boxes, (80, 40), true);
         assert!(scored.lines().all(|l| l.split(' ').count() == 10 && l.ends_with(" 0.500000")), "{scored}");
     }
+
     #[test]
     fn other_classes_take_no_place_from_a_wanted_box() {
         let x = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(2));

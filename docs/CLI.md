@@ -672,13 +672,14 @@ changes for `classify` are weaker than a detector's unless `--hsv` is given.
 
 - `classify` looks at the central square of an image. A `prediction` record lists the best classes in `top`, each
   `{"class","name","score"}`, best first. `--max-det` says how many, 5 by default. `--save` writes them on the image.
-- `obb` also takes `--conf`, `--iou` (0.45 by default), `--agnostic-nms`, `--multi-label` and `--classes`. Each of the
-  `boxes` has `cx`, `cy`, `w`, `h`, `angle` and `corners` in pixels of the image, and `class`, `name` and `score`. The
-  angle is in radians, from the x axis to the `w` side, clockwise on the screen, in `[0, π/2)`. `--save` draws the
-  rotated boxes.
+- `obb` also takes `--conf`, `--iou` (0.45 by default), `--agnostic-nms`, `--multi-label` and `--classes`. With
+  `--classes`, boxes of other classes neither suppress one nor count towards `--max-det`. Each of the `boxes` has `cx`,
+  `cy`, `w`, `h`, `angle` and `corners` in pixels of the image, and `class`, `name` and `score`. The angle is in
+  radians, from the x axis to the `w` side, clockwise on the screen, in `[0, π/2)`. `--save` draws the rotated boxes.
 - `--save-txt` (`obb`, with `--save`) writes a label file per image with the lines of a YOLO-OBB dataset:
-  `class x1 y1 x2 y2 x3 y3 x4 y4`, in fractions of the image size, and the score after them with `--save-conf`. Corners
-  outside the image move to its edge. The record has the file in `labels`.
+  `class x1 y1 x2 y2 x3 y3 x4 y4`, in fractions of the image size, and the score after them with `--save-conf`. Of a box
+  that goes over the edge, it is the largest box at the same angle that fits inside both that one and the image. The
+  record has the file in `labels`.
 
 A record of `obb`, with line breaks added and numbers shortened:
 

@@ -1265,7 +1265,8 @@ in pixels and radians ([DATA.md](DATA.md#yolo-obb-rotated-boxes) defines the ang
   (shoelace formula), in `f64`. Boxes whose circumscribed upright rectangles do not meet skip the clipping.
 - **NMS.** `obb_nms` uses that exact IoU, so results do not depend on an approximation. An upright-rectangle test
   removes most pairs first. By default a box is dropped above an IoU of 0.45 with a better one. For mAP
-  (`ObbNmsConfig::eval`) the limit is 0.7, as in the detectors' validation.
+  (`ObbNmsConfig::eval`) the limit is 0.7, as in the detectors' validation. `ObbOutput::detections_of` looks for some
+  classes alone: the others go before NMS and before every limit.
 - **Loss.** `obb_loss` adds a class term, ProbIoU, DFL and an angle term. ProbIoU treats each box as a Gaussian and has
   a gradient even when boxes do not touch, but it cannot see the angle of a square. The angle term
   `4 sin²(Δ)` covers those, and its weight falls as a box gets longer. Positives come from the task-aligned assigner
