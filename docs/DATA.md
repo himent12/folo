@@ -468,6 +468,49 @@ at the requested dimensions before running the fused HSV, flips and planar pass;
 identical, pinned by `tests/golden.rs`). With `augment: None` (validation) it only letterboxes straight into the
 planar slot and records the geometry.
 
+### RandAugment
+`augment::randaugment` applies a few operations picked at random, all with one strength, as in RandAugment (Cubuk et al.
+2019). It suits classification, and `apply_sample` also moves the boxes of an image. It is a function to call on an
+image: `TrainTransform`, the training recipes and `ClassifyLoader` do not use it.
+
+```rust
+let augment = RandAugment::new(RandAugmentConfig { num_ops: 2, magnitude: 9, ..Default::default() })?;
+augment.apply(&mut image, &mut Rng::derive(&[seed, epoch, index]));
+```
+
+| setting | default | meaning |
+|---|---|---|
+| `num_ops` | 2 | operations per image, at most 16. The same one can come twice |
+| `magnitude` | 9 | strength of every operation, 0 to 30 |
+| `fill` | `[114, 114, 114]` | colour of uncovered pixels and of `cutout` |
+| `ops` | all 15 | the operations to draw from, each with equal probability |
+
+With `m = magnitude / 30`:
+
+| operation | what it does |
+|---|---|
+| `identity` | nothing |
+| `auto_contrast`, `equalize` | stretch each channel to the full range, or equalise its histogram. They have no strength, so they also act at magnitude 0 |
+| `rotate` | turn about the centre by `± 30 m` degrees |
+| `shear_x`, `shear_y` | shear by `± 0.3 m` from the top or left edge |
+| `translate_x`, `translate_y` | move by `± 150/331 m` of the width or height, in whole pixels |
+| `brightness`, `contrast`, `color`, `sharpness` | multiply that property by `1 ± 0.9 m` |
+| `solarize` | invert the values from `255 (1 - m)` up |
+| `posterize` | keep the upper `8 - round(4 m)` bits |
+| `cutout` | fill a square of `0.2 m` times the shorter side at a random place |
+
+The strengths are those of torchvision's `RandAugment`. The operations that only change colours give the bytes of
+Pillow. There are three differences from torchvision:
+
+- `cutout` is in the list. Leave it out of `ops` for torchvision's 14 operations.
+- Rotation and shear interpolate between pixels. torchvision takes the nearest pixel by default.
+- `solarize` at magnitude 0 does nothing. torchvision's inverts pure white.
+
+Each operation takes four numbers from the `Rng`, whichever it is, so the operations that follow do not depend on the
+image size. With `apply_sample`, boxes follow the affine step's rules (`BoxFilter`), and a box is dropped when `cutout`
+leaves less than 20 % of it visible. The default two operations take about 0.1 ms for a 224 px image and 0.9 ms for a
+640 px one on one thread of an i7-14700KF (`cargo bench -p folo-data --bench randaugment`).
+
 ## DataLoader and determinism
 
 `DataLoader::epoch_shard(epoch, rank, size)` divides the same seeded permutation into contiguous pieces for
@@ -624,6 +667,56 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   shear, mixup — with runtime-dispatched AVX2 blending on x86-64 CPUs with AVX2 — and up-down flips, letterbox +
   affine, validation), from memory and from JPEG and PNG files (EXIF reorientation is pinned separately in `image.rs`
   and `tests/formats.rs`): a change that alters a batch's bytes fails there.
+
+### Disk cache of decoded images
+`disk_cache::DiskImageCache` keeps decoded images in a folder, for a dataset that does not fit in memory. YOLO trainers
+call this `cache=disk`. There is no CLI flag for it yet: it is for Rust code.
+
+```rust
+let options = DiskCacheOptions { max_side: Some(640), max_bytes: Some(200 << 30) };
+let cache = DiskImageCache::open("D:/cache/coco", options)?;
+let cached = cache.get_or_decode(path)?; // cached.image and cached.orig_size
+```
+
+- `get_or_decode` returns the stored pixels, or decodes the image and stores it. `max_side` shrinks larger images first,
+  with the resize of the loader. Smaller ones are stored as they are.
+- An entry is used only if the length and the modification time of the image file, `max_side` and a checksum over the
+  header and the pixels all match. Otherwise the image is decoded again and the entry replaced. An image file that
+  changed less than two seconds ago is not stored, because it could change again without a new time.
+- Entries are written to a temporary file and renamed, so threads and processes can share a folder. The next `open`
+  removes temporary files that are more than an hour old.
+- `max_bytes` limits the size of the folder. A new entry replaces entries that were not used since the cache was opened,
+  the oldest first. Entries in use stay, and images that do not fit are decoded every time. The limit covers what was in
+  the folder at the start and what this process adds, not what other processes add later.
+- If an entry cannot be written, for example because the disk is full, the image is still returned.
+- `stats()` gives hits, misses, writes, evictions, failed writes, entries and bytes. `clear()` deletes the entries and
+  no other file. Use one folder per dataset.
+
+`CachedDataset::new(dataset, cache)` puts the cache in front of a `Dataset`, for use with `DataLoader`. Batches are the
+same as without it. It needs a cache without `max_side`, because a `Dataset` cannot report the size an image had before it
+was shrunk.
+
+**When it helps.** Pixels take much more space than a JPEG, and FOLO decodes JPEGs quickly. These are times per image on
+an i7-14700KF with other work running, with all files in the operating system's memory
+(`cargo bench -p folo-data --bench disk_cache`):
+
+| images | stored | 1 thread: JPEG, cache | 8 threads: JPEG, cache | size of the JPEG, entry |
+|---|---|---|---|---|
+| COCO val2017 | in full | 1.43 ms, 0.33 ms | 0.22 ms, 0.06 ms | 162 KB, 823 KB |
+| 1280 x 720 | in full | 2.92 ms, 1.59 ms | 0.53 ms, 0.31 ms | 163 KB, 2765 KB |
+| 1280 x 720 | 640 px | 2.67 ms, 0.25 ms | 0.49 ms, 0.09 ms | 163 KB, 691 KB |
+| 1920 x 1080 | in full | 5.60 ms, 3.09 ms | 1.08 ms, 0.67 ms | 365 KB, 6221 KB |
+| 1920 x 1080 | 640 px | 5.99 ms, 0.23 ms | 1.03 ms, 0.11 ms | 365 KB, 691 KB |
+
+- Large images stored at the training size gain the most: 5 to 27 times.
+- Through `DataLoader` with 8 workers the gain was 0 to 11 %, because images are stored in full there and the loader
+  decodes only the pixels of a JPEG that a sample shows.
+- When the files do not fit in memory, the drive decides. For the 8 threads of the COCO row it would have to deliver
+  4.3 GB/s for the cache to be as fast as decoding, and 0.35 GB/s for 1920 x 1080 images stored at 640 px.
+- If the decoded images fit in memory, use `CacheMode::Ram`, which needs no reads at all.
+
+An entry (`<hash of the path>.fimg`) is a header of 80 bytes followed by the pixels, `R G B`, rows top to bottom.
+`src/disk_cache/entry.rs` lists the fields.
 
 ## Synthetic shapes
 `synthetic::write_yolo(&cfg, dir, ImageFormat::Jpeg(90) | Png)` writes `images/{train,val}`, `labels/{train,val}`

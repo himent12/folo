@@ -286,7 +286,7 @@ fn the_loader_gives_the_same_batches_from_the_cache() {
     write_yolo_encoded(&dir.join("set"), "path: .\ntrain: images/train\nnames: [thing]\n", &items);
     jpegs.iter().for_each(|(name, _)| age(&dir.join("set/images/train").join(name), 24));
 
-    let plain: Arc<dyn Dataset> = Arc::new(open(&dir.join("set")).unwrap().split(Split::Train).clone());
+    let plain: Arc<dyn Dataset> = Arc::new(open(dir.join("set")).unwrap().split(Split::Train).clone());
     let disk = Arc::new(cache(&dir, None, None));
     let cached = Arc::new(CachedDataset::new(plain.clone(), disk.clone()).unwrap());
     assert_eq!((cached.len(), cached.stats(), cached.image_path(2)), (6, plain.stats(), plain.image_path(2)));

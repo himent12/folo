@@ -1,6 +1,7 @@
 //! The operations that change colours but move nothing, in place. They give the bytes of Pillow's `ImageOps` and
 //! `ImageEnhance`, rounding included.
 
+use crate::buffers::scratch_u8;
 use crate::image::Image;
 use crate::par::for_bands;
 use crate::synthetic::raster::with_avx2;
@@ -80,11 +81,27 @@ pub(super) fn posterize(image: &mut Image, bits: u32) {
     map(image, &[table(|v| v & (0xff << bits)); 3]);
 }
 
-/// `v` moved away from `from` (or towards it) so that the distance is `factor` times what it was.
+/// `v` moved away from `from` (or towards it) so that the distance is `factor` times what it was, cut off to a whole
+/// number from 0 to 255. A `factor` outside 0 to 2 counts as 1.
 #[inline(always)]
 fn blend(from: u8, v: u8, factor: f32) -> u8 {
-    // `as` cuts off the fraction and keeps the result within 0 and 255.
-    (f32::from(from) + factor * (i32::from(v) - i32::from(from)) as f32) as u8
+    let factor = if (0.0..=2.0).contains(&factor) { factor } else { 1.0 };
+    let moved = f32::from(from) + factor * (i32::from(v) - i32::from(from)) as f32;
+    // SAFETY: with such a factor, `moved` is a number from -510 to 765. The checks of `as` would keep the loops from
+    // being vectorised.
+    unsafe { moved.to_int_unchecked::<i32>() }.clamp(0, 255) as u8
+}
+
+with_avx2! {
+    /// [`blend`]s each of `values` with the one in `from`.
+    fn blend_all(from: &[u8], values: &mut [u8], factor: f32) = blend_all_body;
+}
+
+#[inline(always)]
+fn blend_all_body(from: &[u8], values: &mut [u8], factor: f32) {
+    for (v, &from) in values.iter_mut().zip(from) {
+        *v = blend(from, *v, factor);
+    }
 }
 
 pub(super) fn brightness(image: &mut Image, factor: f64) {
@@ -105,36 +122,43 @@ pub(super) fn contrast(image: &mut Image, factor: f64) {
 }
 
 with_avx2! {
-    fn color_rows(pixels: &mut [u8], factor: f32) = color_rows_body;
+    /// The brightness of each pixel of `row`, three times.
+    fn grey_row(row: &[u8], grey: &mut [u8]) = grey_row_body;
 }
 
 #[inline(always)]
-fn color_rows_body(pixels: &mut [u8], factor: f32) {
-    for px in pixels.as_chunks_mut::<3>().0 {
-        let grey = luma(*px);
-        *px = px.map(|v| blend(grey, v, factor));
+fn grey_row_body(row: &[u8], grey: &mut [u8]) {
+    for (grey, &px) in grey.as_chunks_mut::<3>().0.iter_mut().zip(row.as_chunks::<3>().0) {
+        *grey = [luma(px); 3];
     }
 }
 
 pub(super) fn color(image: &mut Image, factor: f64) {
     let (pixels, stride) = pixels(image);
-    for_bands(pixels, stride, |_, band| color_rows(band, factor as f32));
+    for_bands(pixels, stride, |_, band| {
+        let mut grey = scratch_u8(stride);
+        for row in band.chunks_exact_mut(stride) {
+            grey_row(row, &mut grey);
+            blend_all(&grey, row, factor as f32);
+        }
+    });
 }
 
 with_avx2! {
-    /// Writes the row between `above` and `below`, all but its first and last pixel.
-    fn sharpness_row(above: &[u8], row: &[u8], below: &[u8], factor: f32, out: &mut [u8]) = sharpness_row_body;
+    /// Pillow's `SMOOTH` filter for the pixels of the middle row, all but the first and the last: weight 5 for the
+    /// pixel and 1 for each neighbour, rounded.
+    fn smooth_row(rows: [&[u8]; 3], out: &mut [u8]) = smooth_row_body;
 }
 
 #[inline(always)]
-fn sharpness_row_body(above: &[u8], row: &[u8], below: &[u8], factor: f32, out: &mut [u8]) {
-    let n = out.len() - 6;
-    let around = |row: &[u8], i: usize| u16::from(row[i]) + u16::from(row[i + 3]) + u16::from(row[i + 6]);
-    let (above, row, below, out) = (&above[..n + 6], &row[..n + 6], &below[..n + 6], &mut out[3..n + 3]);
-    for (i, out) in out.iter_mut().enumerate() {
-        // The smoothed copy: weight 5 for the pixel and 1 for its neighbours, rounded.
-        let sum = around(above, i) + around(row, i) + around(below, i) + 4 * u16::from(row[i + 3]);
-        *out = blend(((2 * sum + 13) / 26) as u8, row[i + 3], factor);
+fn smooth_row_body(rows: [&[u8]; 3], out: &mut [u8]) {
+    let n = out.len();
+    // What lies left of, at and right of each pixel. Slices of one length need no checks in the loop.
+    let [[a, b, c], [d, e, f], [g, h, i]] = rows.map(|row| [&row[..n], &row[3..n + 3], &row[6..n + 6]]);
+    for (k, out) in out.iter_mut().enumerate() {
+        let at = |column: &[u8]| u16::from(column[k]);
+        let sum = at(a) + at(b) + at(c) + at(d) + 5 * at(e) + at(f) + at(g) + at(h) + at(i);
+        *out = ((2 * sum + 13) / 26) as u8;
     }
 }
 
@@ -146,10 +170,14 @@ pub(super) fn sharpness(image: &mut Image, factor: f64) {
     }
     let mut out = crate::buffers::scratch(stride * h);
     let row = |y: usize| &image.data[y * stride..][..stride];
-    crate::par::for_rows(&mut out, stride, |y, out| {
-        out.copy_from_slice(row(y));
-        if y > 0 && y + 1 < h {
-            sharpness_row(row(y - 1), row(y), row(y + 1), factor as f32, out);
+    for_bands(&mut out, stride, |y0, band| {
+        let mut smooth = scratch_u8(stride - 6);
+        for (y, out) in (y0..).zip(band.chunks_exact_mut(stride)) {
+            out.copy_from_slice(row(y));
+            if y > 0 && y + 1 < h {
+                smooth_row([row(y - 1), row(y), row(y + 1)], &mut smooth);
+                blend_all(&smooth, &mut out[3..stride - 3], factor as f32);
+            }
         }
     });
     crate::buffers::recycle(std::mem::replace(&mut image.data, out));
