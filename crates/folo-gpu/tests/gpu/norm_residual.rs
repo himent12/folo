@@ -78,6 +78,7 @@ fn norm_residual_and_gated_add_poison_guard_and_no_f16_fallback() {
             ([2, 5, 64], "vec4 warp"),
             ([1, 2, 768], "256t cached"),
             ([1, 1, 4128], "256t streaming"),
+            ([1, 513, 768], "wide vec4 warp, odd rows"),
         ] {
             let [b, _, d] = shape;
             let x_c = Tensor::randn(shape, 0.0, 1.0, &mut rng);
@@ -201,6 +202,7 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
         ("256t cached d=768", [2, 4, 768]),
         ("256t streaming d=4128", [1, 3, 4128]),
         ("split-K DINOv2-S 640p", [1, 1604, 384]),
+        ("many wide rows, vec4 warp d=768", [2, 260, 768]),
     ];
     let mut modes = vec![("F32", DType::F32, DType::F32, DType::F32, DType::F32)];
     if has_f16 {

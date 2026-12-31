@@ -90,7 +90,7 @@ fn main() {
         ("DiT-S B=16 [16,256,384] +bias write_x", 16, 256, 384, true, true, 48),
         ("DiT-M B=1 [1,256,512] +bias write_x", 1, 256, 512, true, true, 96),
         ("DiT-M B=16 [16,256,512] +bias write_x", 16, 256, 512, true, true, 32),
-        ("Wide D=768 B=4 [4,256,768] 256t-cached", 4, 256, 768, true, true, 48),
+        ("Wide D=768 B=4 [4,256,768] +bias write_x", 4, 256, 768, true, true, 48),
     ];
     for &(label, b, s, d, has_db, write_x, repeats) in adaln_cases {
         let srcs = [

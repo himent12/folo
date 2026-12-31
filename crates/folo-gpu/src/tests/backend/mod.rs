@@ -19,6 +19,7 @@ mod matmul;
 mod norm;
 mod norm_one_pass;
 mod norm_residual;
+mod norm_warp;
 mod pooling;
 mod reduce;
 mod transfer;

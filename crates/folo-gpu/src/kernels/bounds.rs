@@ -19,6 +19,18 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         |k: &str, lo: u32, hi: u32| matches!(spec.get(k), Some(SpecVal::U32(v)) if (lo..=hi).contains(&v));
     let opt_u32_in = |k: &str, lo: u32, hi: u32| spec.get(k).is_none() || u32_in(k, lo, hi);
     let f16_match = |ks: &[&str]| opt_bools(ks) && spec.is_f16() == ks.iter().any(|k| spec.get_bool(k));
+    let warp_rows = |f16_row: bool| {
+        let warp = spec.get_bool("WARP_ROW");
+        opt_bools(&["WARP_ROW", "F16_ROW"])
+            && if warp {
+                spec.is_subgroups()
+                    && spec.get_bool("CACHE")
+                    && u32_in("COLS", 1, super::layer_norm::WARP_MAX_COLS as u32)
+            } else {
+                spec.get("COLS").is_none()
+            }
+            && (!spec.get_bool("F16_ROW") || (warp && f16_row))
+    };
     let rk_ok = |r_min: u32| u32_in("R", r_min, MAX_REG_MAX as u32) && u32_in("K", 1, MAX_TOPK as u32);
     let fdr_r_ok = || matches!(spec.get("R"), Some(SpecVal::U32(r)) if r == 0 || (2..=MAX_REG_MAX).contains(&(r as usize)));
     let rank = u("RANK", 0) <= super::elementwise::MAX_RANK;
@@ -188,15 +200,11 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         | "unscale_check_and_norm_many"
         | "norm_scaled_part"
         | "norm_scaled_clip" => super::optim::precompilable(name, spec),
-        "norm_fwd" | "norm_adaln_fwd" => {
-            opt_bools(&["WARP_ROW"])
-                && !(spec.get_bool("WARP_ROW") && (!spec.is_subgroups() || !spec.get_bool("CACHE")))
-        }
+        "norm_fwd" | "norm_adaln_fwd" => warp_rows(spec.is_f16()),
         "norm_res_fwd" | "norm_res_train_fwd" => {
             req_bools(&["ADALN", "WRITE_X", "HAS_DB", "HAS_GATE", "HAS_SC", "HAS_SH", "VEC4", "CACHE"])
                 && (name == "norm_res_fwd" || spec.get_bool("WRITE_X"))
-                && opt_bools(&["WARP_ROW"])
-                && !(spec.get_bool("WARP_ROW") && (!spec.is_subgroups() || !spec.get_bool("CACHE")))
+                && warp_rows(spec.get_bool("X_F16"))
                 && f16_match(&["X_F16", "D_F16", "DB_F16", "G_F16", "SC_F16", "SH_F16", "Y_F16"])
         }
         "gated_res_add" => {
