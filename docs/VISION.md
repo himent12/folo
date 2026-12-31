@@ -842,16 +842,16 @@ AP is COCO AP at `conf` 0.001. F1 counts boxes with a score of at least 0.25 tha
 | one view, `imgsz` 1280 | 19.3 | 3.4 | 42.0 | 36.4 | 35.7 | 29.3 | 38.0 | 56.0 |
 | one view, `imgsz` 1920 | 27.0 | 7.1 | 49.2 | 45.2 | | | | |
 | tiled, all boxes merged at once | 28.9 | 15.9 | 39.7 | 53.2 | 29.3 | 24.3 | 33.2 | 51.2 |
-| **tiled, default** | 31.5 | 16.3 | 43.4 | 54.9 | 38.5 | 25.1 | 50.2 | 56.4 |
-| tiled, `TileMergeMetric::Iou` | 32.9 | 17.0 | 44.6 | 55.5 | 40.4 | 26.8 | 52.1 | 57.0 |
+| **tiled, default** | 31.7 | 16.3 | 44.1 | 55.1 | 38.4 | 25.1 | 50.4 | 55.8 |
+| tiled, `TileMergeMetric::Iou` | 32.9 | 17.0 | 45.1 | 55.6 | 40.3 | 26.8 | 52.0 | 56.5 |
 
 | folo-s | frames AP | AP small | AP large | F1 | photos AP | AP small | AP large | F1 |
 |---|---|---|---|---|---|---|---|---|
 | one view, `imgsz` 640 | 12.2 | 0.5 | 30.3 | 26.2 | 45.7 | 26.5 | 64.2 | 63.4 |
 | one view, `imgsz` 1920 | 35.7 | 11.4 | 60.6 | 54.3 | | | | |
 | tiled, all boxes merged at once | 33.9 | 23.3 | 44.2 | 58.2 | 32.9 | 27.9 | 37.5 | 55.3 |
-| **tiled, default** | 38.1 | 23.8 | 50.6 | 60.3 | 42.5 | 28.8 | 55.5 | 60.3 |
-| tiled, `TileMergeMetric::Iou` | 39.8 | 24.9 | 52.0 | 61.7 | 44.8 | 31.5 | 57.6 | 61.2 |
+| **tiled, default** | 38.3 | 23.7 | 51.8 | 60.6 | 42.5 | 28.8 | 55.4 | 59.9 |
+| tiled, `TileMergeMetric::Iou` | 40.0 | 24.8 | 52.9 | 61.7 | 44.7 | 31.5 | 57.5 | 60.9 |
 
 `Iou` finds more objects that partly cover each other, and more false ones.
 
@@ -861,12 +861,12 @@ box of their class at `conf` 0.25 and an IoU of at least 0.1, so also with the b
 
 | | AP: all at once | cut ones dropped | **cut ones last** | found: all at once | cut ones dropped | **cut ones last** |
 |---|---|---|---|---|---|---|
-| photos | 29.3 | 39.4 | 38.5 | 77.3% | 75.9% | 76.4% |
-| frames of 3840×2560 | 28.9 | 31.5 | 31.5 | 66.9% | 63.2% | 65.6% |
-| frames of 8080×5520 | 25.7 | 28.5 | 28.9 | 67.4% | 60.1% | 66.2% |
-| the same, overlap 0 | 23.1 | 22.6 | 23.9 | 64.9% | 51.5% | 63.6% |
+| photos | 29.3 | 39.4 | 38.4 | 77.3% | 75.9% | 76.7% |
+| frames of 3840×2560 | 28.9 | 31.5 | 31.7 | 66.9% | 63.2% | 66.2% |
+| frames of 8080×5520 | 25.7 | 28.5 | 29.2 | 67.4% | 60.1% | 66.9% |
+| the same, overlap 0 | 23.1 | 22.6 | 24.1 | 64.9% | 51.5% | 64.8% |
 
-The two limits of a quarter were chosen on 720 photos, on frames made of them, and on ten large frames of other photos.
+The limits of the rule were chosen on 720 photos, on frames made of them, and on ten large frames of other photos.
 Joining the boxes of a cut object into their outline (non-maximum merging) was tried too: it also joins neighbors, and
 AP fell to 3.8 on the frames and 4.5 on the photos with folo-n.
 
