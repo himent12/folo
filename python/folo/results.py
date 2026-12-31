@@ -8,7 +8,7 @@ import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, NoReturn, Optional, Sequence, Tuple, Union, overload
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, NoReturn, Optional, Sequence, Tuple, Union, overload
 
 from ._ffi import PathLike
 from .errors import FoloMissingToolError
@@ -554,14 +554,15 @@ class Results:
         The labels fit the model's task. For a segmentation model the outline of the object's largest part takes the place
         of the box, ``class x1 y1 x2 y2 x3 y3 ...``. For a pose model ``x y v`` follows for every keypoint, or ``x y``
         without visibility scores. ``v`` is 2, or 0 when the probability is under 0.5. For an oriented-box model it is
-        ``class x1 y1 x2 y2 x3 y3 x4 y4``, the four corners. A box that goes over the edge is shortened to what shows of it,
-        at the same angle, and corners that are still outside are moved to the edge.
+        ``class x1 y1 x2 y2 x3 y3 x4 y4``, the four corners. Of a box that goes over the edge it is the largest box at
+        the same angle that fits inside both that one and the image.
 
         Labels cannot say what a whole image shows, so a classification model gets one line ``probability name`` for each
-        class in ``prediction.top``.
+        class in ``prediction.top``. Line breaks in a name become spaces.
         """
         if self._top is not None:
-            return _write_lines(path, [f"{one.conf:.6f} {one.class_name}" for one in self._top])
+            # A line break in a name would make two lines of one.
+            return _write_lines(path, [f"{one.conf:.6f} {' '.join(one.class_name.splitlines())}" for one in self._top])
         height, width = self.orig_shape
         outlines = self.masks.xyn if self.masks is not None and len(self.boxes) else None  # Without boxes none are missing.
         keypoints = self.keypoints.data if self.keypoints is not None else None
@@ -641,33 +642,60 @@ def _is_known(corners: Sequence[Point]) -> bool:
 
 
 def _visible(corners: Sequence[Point], width: float, height: float) -> Sequence[Point]:
-    """The corners of a rotated box around the part of this one that is in the image, or none if nothing is.
+    """The largest box at the same angle that is inside both this one and the image, or nothing if they do not meet.
 
-    Moving the corners of the box itself to the edge would turn it, and find boxes that only pass by a corner of the image.
+    Moving corners to the edge of the image would turn the box, and find boxes that only pass by a corner of the image.
     """
-    shape: Sequence[Point] = corners
-    for axis, edge, side in ((0, 0.0, 1), (0, width, -1), (1, 0.0, 1), (1, height, -1)):
-        kept: List[Point] = []
-        for a, b in zip(shape, (*shape[1:], *shape[:1])):
-            here, there = (a[axis] - edge) * side, (b[axis] - edge) * side
-            if here >= 0:
-                kept.append(a)
-            if (here < 0) != (there < 0):
-                part = here / (here - there)
-                kept.append((a[0] + part * (b[0] - a[0]), a[1] + part * (b[1] - a[1])))
-        shape = kept
-    if abs(sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(shape, (*shape[1:], *shape[:1])))) < 1e-6:
-        return ()
+    if all(0.0 <= x <= width and 0.0 <= y <= height for x, y in corners):
+        return corners
+    # The points of the box are its first corner plus shares `s` and `t` of the two sides that follow it.
     (x, y), (x1, y1), (x2, y2), _ = corners
-    # Every point is the first corner plus shares of the two sides that follow it.
     (ax, ay), (bx, by) = (x1 - x, y1 - y), (x2 - x1, y2 - y1)
-    along = [((px - x) * ax + (py - y) * ay) / (ax * ax + ay * ay) for px, py in shape]
-    across = [((px - x) * bx + (py - y) * by) / (bx * bx + by * by) for px, py in shape]
-    (s0, s1), (t0, t1) = (min(along), max(along)), (min(across), max(across))
+    lows: List[Tuple[float, float, float]] = []
+    highs: List[Tuple[float, float, float]] = []
+    # Each edge of the image limits the corner that is furthest that way: `s * along + t * across <= room`. So it bounds one
+    # end of the shares `s` by `limit - by_t0 * t0 - by_t1 * t1`. A side along an edge is all inside or all outside of it.
+    for along, across, near, far in ((ax, bx, x, width - x), (ay, by, y, height - y)):
+        along = along if abs(along) > 1e-9 else 1e-9
+        for side, turn, room in ((-along, -across, near), (along, across, far)):
+            bound = room / side, 0.0 if turn > 0 else turn / side, turn / side if turn > 0 else 0.0
+            (lows if side < 0 else highs).append(bound)
+    (a, a0, a1), (b, b0, b1) = lows
+    (c, c0, c1), (d, d0, d1) = highs
+
+    def reach(t0: float, t1: float) -> Tuple[float, float]:
+        return max(0.0, a - a0 * t0 - a1 * t1, b - b0 * t0 - b1 * t1), min(1.0, c - c0 * t0 - c1 * t1, d - d0 * t0 - d1 * t1)
+
+    def size(t0: float, t1: float) -> float:
+        s0, s1 = reach(t0, t1)
+        return (s1 - s0) * (t1 - t0 if s1 > s0 else 1.0)  # Below 0 it tells how far from fitting it is.
+
+    share, t0 = _peak(lambda t: _peak(lambda other: size(t, other), t, 1.0)[0], 0.0, 1.0)
+    if share * abs(ax * by - ay * bx) < 1e-6:
+        return ()
+    t1 = _peak(lambda other: size(t0, other), t0, 1.0)[1]
+    s0, s1 = reach(t0, t1)
     return [
-        (min(max(x + s * ax + t * bx, 0.0), width), min(max(y + s * ay + t * by, 0.0), height))
+        (min(max(x + s * ax + t * bx, 0.0), width), min(max(y + s * ay + t * by, 0.0), height))  # But for rounding, inside.
         for s, t in ((s0, t0), (s1, t0), (s1, t1), (s0, t1))
     ]
+
+
+def _peak(value: Callable[[float], float], low: float, high: float) -> Tuple[float, float]:
+    """The highest value of a function that rises to one peak and falls, and where that is, by golden section search."""
+    golden, ends = (math.sqrt(5) - 1) / 2, (low, high)
+    a, b = high - golden * (high - low), low + golden * (high - low)
+    at_a, at_b = value(a), value(b)
+    for _ in range(32):  # To less than a millionth of the range.
+        if at_a < at_b:
+            low, a, at_a = a, b, at_b
+            b = low + golden * (high - low)
+            at_b = value(b)
+        else:
+            high, b, at_b = b, a, at_a
+            a = high - golden * (high - low)
+            at_a = value(a)
+    return max((at_a, a), (at_b, b), *((value(end), end) for end in ends))
 
 
 def _write_lines(path: PathLike, lines: Sequence[str]) -> str:

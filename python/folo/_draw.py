@@ -117,7 +117,8 @@ def draw_boxes(
         else:
             # One side twice, so that the line also turns smoothly where it began.
             draw.line([*rotated, *rotated[:2]], fill=colors[0], width=line, joint="curve")
-            y1, x1 = max((0.0, rotated[0][0]), min((y, x) for x, y in rotated))
+            highest, x1 = min((y, x) for x, y in rotated)
+            y1 = max(0.0, highest)
         if labels:
             # Above the box, or inside it at the top edge of the image, and never past the right edge.
             _write(draw, font, _label(box, conf), colors, line, lambda w, h: (max(0.0, min(x1, width - w)), y1 - h if y1 >= h else y1))

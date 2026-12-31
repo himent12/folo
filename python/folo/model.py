@@ -23,7 +23,7 @@ from .detector import Detector
 from .errors import FoloError, FoloStatus, _invalid_config, _status_error
 from .export_formats import ExportPlan, export_model, get_format
 from .results import Results
-from .tasks import Classifier, ObbDetector, PoseEstimator, Segmenter, _TaskModel, inspect_task
+from .tasks import Classifier, ObbDetector, PoseEstimator, Segmenter, _TaskModel, _wanted_classes, inspect_task
 from .tracker import Tracker, tracker_kind
 from .types import ClassifyResult, DetectorInfo, ExportResult, PredictionResult, ProfileReport, TrainResult, ValMetrics
 
@@ -171,6 +171,14 @@ class Folo:
             raise _invalid_config(f"{method}() is for detection models, and {weights} is a `{task}` model")
         return weights
 
+    def _current_task(self) -> str:
+        """What the model does, without loading it. The file is only asked before that: it may be gone or replaced since."""
+        if self._exported is not None:
+            return "detect"
+        with self._lock:
+            detector = self._detector
+        return _task_of(self._require_weights()) if detector is None else detector.info.task or "detect"
+
     def _program_task(self, method: str) -> str:
         """The task of the weights, if the ``folo`` program has ``method`` for it."""
         weights = self._require_native(method)
@@ -260,13 +268,14 @@ class Folo:
         looks at the pixels of every frame. Those of image files are read with Pillow. A video file or stream is tracked by
         the ``folo`` program, which has ByteTrack only.
 
-        Only boxes that score over ``conf`` reach the tracker. Without it every box down to the tracker's low threshold
-        does, because trackers use weak boxes to keep a track through an occlusion. A track has the mask, the keypoints or the
-        rotated box of the box that it was matched to. Rotated boxes are followed by the upright ones around them.
+        Only boxes that score over ``conf`` reach the tracker, or from ``conf`` on for oriented boxes, as in :meth:`predict`.
+        Without it every box down to the tracker's low threshold does, because trackers use weak boxes to keep a track
+        through an occlusion. A track has the mask, the keypoints or the rotated box of the box that it was matched to.
+        Rotated boxes are followed by the upright ones around them.
         """
         _require_bool(persist, name="persist")
         self._require_open()
-        task = _task_of(self._require_weights()) if self._exported is None else "detect"
+        task = self._current_task()
         if task == "classify":
             raise _invalid_config(f"track() follows boxes, and {self._weights} is a `classify` model")
         if is_video(source):
@@ -640,6 +649,8 @@ def _options_for(detector: AnyDetector, options: Dict[str, Any]) -> Dict[str, An
     options = {name: value for name, value in options.items() if value is not None and (name, value) != ("preset", "balanced")}
     if unknown := sorted(set(options) - _TASK_OPTIONS[type(detector)]):
         raise _invalid_config(f"`{'`, `'.join(unknown)}` is not an option of `{detector.info.task}` models")
+    if "classes" in options:
+        options["classes"] = _wanted_classes(options["classes"])  # An iterator would be used up by the first image.
     return {"polygons": True, **options} if isinstance(detector, Segmenter) else options
 
 

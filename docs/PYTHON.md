@@ -249,8 +249,8 @@ sees the square in the middle of the image, as in validation. To classify an obj
 rotated shapes and a score of exactly `conf` counts. `classes=` are the ids or names of the only classes to look for, and
 `agnostic_nms=True` lets boxes of different classes drop each other. `result.boxes` has the upright box around each rotated
 one, in the same order, so [`track`](#track), `save_crop` and [`folo.solutions`](#video-analytics-folosolutions) work with
-those. A label file cannot have corners outside the image: `save_txt` shortens such a box to the part that shows, at the same
-angle.
+those. A label file cannot have corners outside the image: for a box over the edge, `save_txt` writes the largest box at the
+same angle that fits inside both that one and the image.
 
 Like the models above, these take one image at a time, have no presets and do not read videos. The `folo` program does not
 train, validate or export them, so neither does `Folo`. Train them with the [Rust API](VISION.md#image-classification-classify).
@@ -267,10 +267,11 @@ while (frame := camera.read()) is not None:      # your own loop: one frame per 
 
 `track` takes what `predict` takes and gives every box an `id`. `persist=True` continues the tracks of the previous call,
 and `reset_tracker()` ends them. Leave `conf` out unless you want weak boxes gone: a tracker uses them to keep a track
-through an occlusion. With `conf`, only boxes that score over it are tracked. A tracked frame without boxes has an empty
-`id` list, not `None`. Masks, keypoints and rotated boxes belong to the tracked boxes, one for each. When detections of one
-class have exactly the same score, it is not known which of them a track has. For that frame, such a track gets an empty
-mask, a rotated box of NaN, or keypoints with probability 0. From a model without probabilities it gets no keypoints.
+through an occlusion. With `conf`, only boxes that score over it are tracked, or at least that much for
+[oriented boxes](#classification-and-oriented-boxes). A tracked frame without boxes has an empty `id` list, not `None`.
+Masks, keypoints and rotated boxes belong to the tracked boxes, one for each. When detections of one class have exactly the
+same score, it is not known which of them a track has. For that frame, such a track gets an empty mask, a rotated box of NaN,
+or keypoints with probability 0. From a model without probabilities it gets no keypoints.
 
 `tracker=` is the name of a [tracker](#multi-object-tracking), or a dict with its options and, unless it is ByteTrack, its
 `kind`:

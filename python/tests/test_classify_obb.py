@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy, ctypes, json, math, pickle, sys, unittest
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 from unittest import mock
 
@@ -201,6 +202,9 @@ class TestResults(NearlyEqual):
         def lines(result: Any, **options: Any) -> List[str]:
             with open(folo.Results(result, NAMES, **options.pop("results", {})).save_txt(tmp / "new" / "a.txt", **options), encoding="utf-8") as file: return file.read().splitlines()
         self.assertEqual(lines(classified()), ["0.625000 plane", f"0.250000 {CLASSES[1]}"])
+        broken = copy.copy(classified())
+        broken.__dict__["top"] = tuple(folo.ClassScore(i, 0.5, name) for i, name in enumerate(("cat\ndog", "a\r\nb \u2028c", "two  spaces")))
+        self.assertEqual(lines(broken), ["0.500000 cat dog", "0.500000 a b  c", "0.500000 two  spaces"])
         rows = lines(oriented(), save_conf=True)
         self.assertEqual(rows[0], "0 0.625000 0.833333 0.775000 0.566667 0.375000 0.166667 0.225000 0.433333 0.875000")
         self.assertEqual(lines(oriented(), results={"tracks": tracked((2, 0.5, 7), (0, 0.75, 8))}),
@@ -215,15 +219,31 @@ class TestResults(NearlyEqual):
             with open(folo.Results(result, NAMES).save_txt(tmp / "a.txt"), encoding="utf-8") as file: values = file.read().split()[1:]
             return [(float(x) * 40, float(y) * 30) for x, y in zip(values[::2], values[1::2])]
 
-        # A long box that enters from the left: it ends where it leaves the image, and points where it did.
-        self.assertNear(label(0.0, 15.0, 20.0, 2.0, TURNED), [(7.4, 21.8), (8.6, 20.2), (0.0, 13.75), (0.0, 15.35)])
-        # Along the other axis, and over the lower right corner.
+        # A long box that enters from the left ends where it leaves the image. Half of a square on its corner has a quarter in it.
+        self.assertNear(label(0.0, 15.0, 20.0, 2.0, TURNED), [(7.4, 21.8), (8.6, 20.2), (1.2, 14.65), (0.0, 16.25)])
+        r = math.sqrt(50)
+        self.assertNear(label(0.0, 15.0, 20.0, 20.0, math.pi / 4), [(r, 15 + r), (2 * r, 15.0), (r, 15 - r), (0.0, 15.0)], 1e-3)
+        # Upright ones, at one edge, at two, and at all of them.
         self.assertNear(label(20.0, 30.0, 4.0, 20.0, 0.0), [(22.0, 30.0), (22.0, 20.0), (18.0, 20.0), (18.0, 30.0)])
         self.assertNear(label(40.0, 30.0, 20.0, 10.0, 0.0), [(40.0, 30.0), (40.0, 25.0), (30.0, 25.0), (30.0, 30.0)])
         self.assertNear(label(20.0, 15.0, 400.0, 300.0, 0.0), [(40.0, 30.0), (40.0, 0.0), (0.0, 0.0), (0.0, 30.0)])
         # Boxes that pass by a corner of the image, and one far away: the upright box around the first two reaches into it.
         for outside in ((-2.0, -2.0, 2.0, 16.0, math.pi / 4), (42.0, 32.0, 2.0, 16.0, math.pi / 4), (90.0, 15.0, 4.0, 4.0, 0.0)):
             with self.subTest(outside): self.assertEqual(label(*outside), [])
+        # Cut at both ends and at any angle: still that angle, inside the image and the box, and no smaller than a search finds.
+        for cx, cy, w, h, angle in ((20.0, 15.0, 50.0, 8.0, math.pi / 4), (20.0, 15.0, 60.0, 25.0, 0.3), (36.0, 4.0, 30.0, 12.0, 1.2), (3.0, 27.0, 18.0, 18.0, 0.7), (20.0, 15.0, 90.0, 90.0, 0.6)):
+            with self.subTest(cx=cx, cy=cy, w=w, h=h, angle=angle):
+                (p, q, r_, s), (cos, sin) = label(cx, cy, w, h, angle), (math.cos(angle), math.sin(angle))
+                own = [((x - cx) * cos + (y - cy) * sin, (y - cy) * cos - (x - cx) * sin) for x, y in (p, q, r_, s)]
+                (right, below), (_, above), (left, _), _ = own
+                self.assertNear(own, [(right, below), (right, above), (left, above), (left, below)])  # The same angle and order.
+                self.assertTrue(-w / 2 - 1e-4 <= left < right <= w / 2 + 1e-4 and -h / 2 - 1e-4 <= above < below <= h / 2 + 1e-4)
+                fits = lambda u, v: 0 <= cx + u * cos - v * sin <= 40 and 0 <= cy + u * sin + v * cos <= 30
+                steps = [i / 24 - 0.5 for i in range(25)]
+                inside = [[fits(u * w, v * h) for v in steps] for u in steps]
+                best = max(((i - k) * (j - m) for i in range(25) for k in range(i) for j in range(25) for m in range(j)
+                            if inside[i][j] and inside[i][m] and inside[k][j] and inside[k][m]), default=0) * w * h / 576
+                self.assertGreaterEqual((right - left) * (below - above), best - 1e-3)
 
     def test_plot(self) -> None:
         if (Image := _helpers.optional_import("PIL.Image")) is None: self.skipTest("Pillow not installed")
@@ -239,12 +259,16 @@ class TestResults(NearlyEqual):
         self.assertEqual({drawn.getpixel(at) for at in ((9, 5), (30, 5), (9, 24), (30, 24), (20, 15))}, {gray})
         self.assertNotEqual(result.plot(line_width=1).tobytes(), drawn.tobytes())
         self.assertEqual(result.plot(boxes=False).tobytes(), image.tobytes())
-        # Without a known angle a track is drawn as the upright box that it is. A corner above the image leaves the label in it.
+        # Without a known angle a track is drawn as the upright box that it is.
         upright = folo.Results(oriented(1), NAMES, orig_img=image, tracks=tracked((0, 0.75, 20))).plot(labels=False, line_width=1)
         self.assertEqual((upright.getpixel((9, 5)), upright.getpixel((30, 5))), (red, red))
-        high = copy.copy(oriented(1))
-        high.__dict__["boxes"] = (folo.OrientedBox(5.0, -60.0, 15.0, 20.0, 0.5, 0, "ship", cx=10.0, cy=-20.0, w=10.0, h=80.0),)
-        self.assertEqual(folo.Results(high, NAMES, orig_img=image).plot(line_width=1).getpixel((6, 0)), red)
+        # The label starts at the highest corner, and at the edge of the image when that one is above it.
+        wide = Image.new("RGB", (400, 60), gray)
+        for top in (-60.0, 0.0):
+            high = copy.copy(oriented(1))
+            high.__dict__["boxes"] = (folo.OrientedBox(100.0, top, 300.0, 50.0, 0.5, 0, "ship", cx=200.0, cy=(top + 50.0) / 2, w=200.0, h=50.0 - top),)
+            row = [x for x in range(400) if folo.Results(high, NAMES, orig_img=wide).plot(line_width=1).getpixel((x, 1)) == red]
+            self.assertTrue(row[0] == 100 and row[20] < 140, (top, row[:21]))  # Its letters are not red.
 
         listed = folo.Results(classified(), NAMES, orig_img=image, task="classify")
         self.assertEqual(listed.plot().getpixel((0, 0)), (255, 112, 31))
@@ -292,7 +316,13 @@ class TestFoloOnTaskModels(unittest.TestCase):
             with self.subTest(name), self.assertRaisesRegex(FoloInvalidConfigError, f"`{name}` is not an option of `classify` models"): model(self.FRAME, **options)
         model, predict = self.scripted(folo.ObbDetector, "obb", oriented())
         self.assertEqual(model(self.FRAME, conf=0.5, classes=["ship"], agnostic_nms=True).obb.cls, (0, 2, 0))  # type: ignore[union-attr]
-        self.assertEqual(predict.call_args.kwargs, {"bgr": False, "conf": 0.5, "classes": ["ship"], "agnostic_nms": True})
+        self.assertEqual(predict.call_args.kwargs, {"bgr": False, "conf": 0.5, "classes": ("ship",), "agnostic_nms": True})
+        # An iterator holds for every image, not only for the first.
+        for call in (lambda: model([self.FRAME] * 3, batch=2, classes=iter(["ship", 2])), lambda: list(model([self.FRAME] * 3, stream=True, classes=(i for i in ("ship", 2)))),
+                     lambda: model([self.FRAME] * 3, classes={"ship": 1, 2: 1}.keys())):
+            predict.reset_mock(); call()
+            self.assertEqual([one.kwargs["classes"] for one in predict.call_args_list], [("ship", 2)] * 3)
+        with self.assertRaisesRegex(FoloInvalidConfigError, "ids or names of classes"): model(self.FRAME, classes=1.5)
         with self.assertRaisesRegex(FoloInvalidConfigError, "`conf_inclusive` is not an option of `obb` models"): model(self.FRAME, conf_inclusive=True)
 
     def test_tracking_asks_for_weak_boxes_and_keeps_the_exact_conf(self) -> None:
@@ -307,6 +337,13 @@ class TestFoloOnTaskModels(unittest.TestCase):
             model.track(self.FRAME, conf=0.5)
             self.assertEqual([box.conf for box in tracker.return_value.update.call_args.args[0]], [0.875, 0.5])
             self.assertEqual(predict.call_args.kwargs, {"bgr": False, "conf": 0.5})
+            predict.reset_mock(); model.track([self.FRAME] * 3, classes=iter([0]))
+            self.assertEqual([one.kwargs["classes"] for one in predict.call_args_list], [(0,)] * 3)
+            # A loaded model does not need its file any more, and is still what it was when another one takes its place.
+            path = Path(str(model.weights))
+            for change in (lambda: _helpers.write_folo_header(path, task="classify"), path.unlink):
+                change(); predict.reset_mock(); model.track(self.FRAME, conf=0.5)
+                self.assertEqual(predict.call_args.kwargs, {"bgr": False, "conf": 0.5})
         with self.assertRaisesRegex(FoloInvalidConfigError, r"track\(\) follows boxes.*`classify` model"): self.model("classify").track(self.FRAME, stream=True)
 
     def test_what_these_models_cannot_do(self) -> None:
