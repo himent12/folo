@@ -293,6 +293,35 @@ fn an_overflow_is_found_before_the_first_weight_changes() {
     }
 }
 
+/// `255.94² ≈ 65505` still fits in `F16`. As `F16` the factors are 256 each, and `256²` does not.
+#[test]
+fn an_overflow_from_rounding_the_factors_is_found() {
+    let cfg = LoraConfig::new(1);
+    let layer =
+        || LoraLinear::new(Linear::new(1, 1, false, &mut Rng::seed(4)), &cfg, &mut Rng::seed(5)).unwrap();
+    for (value, fits) in [(255.94, false), (255.0, true)] {
+        let tuned = layer();
+        for t in [tuned.factors().0, tuned.factors().1] {
+            init::constant_(t, value).unwrap();
+        }
+        let file = LoraFile::from_model(&tuned, &cfg).unwrap();
+        let mut half = layer();
+        half.to_dtype(DType::F16).unwrap();
+        let before = snap(&half);
+        let result = file.apply(&half, LoraBaseCheck::Ignore);
+        assert_eq!(result.is_ok(), fits, "{value}");
+        assert_eq!(snap(&half) == before, !fits, "{value}");
+        // What was accepted can be merged.
+        half.merge_weights().unwrap();
+        assert!(f32s(&half.base().weight)[0].is_finite(), "{value}");
+        // The merged weight itself is not rounded twice, so a plain layer takes both.
+        let mut plain = Linear::new(1, 1, false, &mut Rng::seed(4));
+        plain.to_dtype(DType::F16).unwrap();
+        file.apply(&plain, LoraBaseCheck::Ignore).unwrap();
+        assert!(f32s(&plain.weight)[0].is_finite(), "{value}");
+    }
+}
+
 #[test]
 fn an_adapter_without_a_fingerprint_cannot_be_checked() {
     let dir = TestDir::new("lora-no-base");

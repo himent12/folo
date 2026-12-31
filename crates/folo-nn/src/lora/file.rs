@@ -311,8 +311,10 @@ impl LoraFile {
         // Work everything out before the first write: finite factors can still overflow in the product or in `F16`.
         let _g = no_grad();
         let mut writes = Vec::new();
-        let mut put = |name: &str, dst: &Tensor, src: &Tensor| -> Result<()> {
-            let value = src.to_dtype(dst.dtype())?.to_device(dst.device())?;
+        let like = |dst: &Tensor, src: &Tensor| -> Result<Tensor> {
+            Ok(src.to_dtype(dst.dtype())?.to_device(dst.device())?)
+        };
+        let mut put = |name: &str, dst: &Tensor, value: Tensor| -> Result<()> {
             check_finite(name, &value)?;
             writes.push((dst.clone(), value));
             Ok(())
@@ -323,19 +325,22 @@ impl LoraFile {
             let weight = &tensors[&name];
             let merged = Tensor::zeros_with(weight.shape(), weight.dtype(), weight.device())?;
             merged.copy_from(weight)?;
-            add_delta(&merged, &p.a, &p.b, self.config.scale())?;
             if let Some((_, to_a, to_b)) = layers.get(&p.layer) {
+                // The layer merges the factors as it stores them, and rounding to `F16` can make them larger.
+                let (value_a, value_b) = (like(to_a, &p.a)?, like(to_b, &p.b)?);
+                add_delta(&merged, &value_a, &value_b, self.config.scale())?;
                 check_finite(&name, &merged)?;
-                put(&a, to_a, &p.a)?;
-                put(&b, to_b, &p.b)?;
+                put(&a, to_a, value_a)?;
+                put(&b, to_b, value_b)?;
                 report.loaded.push(p.layer.clone());
             } else {
-                put(&name, weight, &merged)?;
+                add_delta(&merged, &p.a, &p.b, self.config.scale())?;
+                put(&name, weight, merged)?;
                 report.merged.push(p.layer.clone());
             }
         }
         for (name, t) in &self.trained {
-            put(name, &tensors[name], t)?;
+            put(name, &tensors[name], like(&tensors[name], t)?)?;
             report.replaced.push(name.clone());
         }
         for (dst, value) in &writes {
