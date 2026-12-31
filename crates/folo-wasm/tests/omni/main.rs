@@ -315,6 +315,11 @@ fn omni_detect_step_snapshots_and_temporal_parity() {
                 && (g.y2 - w.bbox.y2).abs() < 1e-5
         );
     }
+    let class = out.boxes[0].class;
+    let one = format!(r#"{{"conf":0.01,"iou":0.7,"classes":[{class}],"agnosticNms":true}}"#);
+    let one = detect_rt(&rt, &rgba, 32, 32, from_json(&one)).boxes;
+    assert!(one[0] == out.boxes[0] && one.iter().all(|b| b.class == class));
+    assert!(block_on(rt.detect_rgba(&rgba, 32, 32, from_json(r#"{"classes":["nothing"]}"#))).is_err());
     assert_boxes_valid_in_bounds(
         &detect_rt(&rt, &pattern_rgba(64, 48, 17), 64, 48, from_json(r#"{"conf":0.01}"#)).boxes,
         64,

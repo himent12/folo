@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 
 use folo_api::{InferencePreset, InferenceProfileReport, InferenceTask};
-use folo_vision::eval::validate_per_class_conf;
 use folo_vision::model::HeadMode;
 use folo_vision::nms::NmsConfig;
+pub(crate) use folo_vision::preset::bindings::CamelCase;
 pub use folo_vision::preset::bindings::MAX_MATRIX_NMS_CANDIDATES;
+pub(super) use folo_vision::preset::bindings::deserialize_name;
 pub(crate) use folo_vision::preset::bindings::parse_class_id_key;
-pub(super) use folo_vision::preset::bindings::{CamelCase, deserialize_name};
 use folo_vision::preset::{
     CheckpointProfile, DEFAULT_MAX_DET, FAST_IOU, MultiViewMode, PREDICT_CONF, PresetOverrides,
     ResolvedInference, resolve_inference,
@@ -16,6 +16,7 @@ use folo_vision::preset::{
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::err;
+use super::filter::{checked_per_class_conf, resolve_classes};
 use crate::runtime::impl_enum_str;
 
 /// Numeric precision for browser inference (`FoloLoadOptions.precision` and `FoloDetectorInfo.precision`).
@@ -67,18 +68,11 @@ fn nms_from_resolved(
     per_class_conf: Option<BTreeMap<u32, f32>>,
     conf_inclusive: bool,
 ) -> Result<NmsConfig, String> {
-    let per_class_conf = match per_class_conf {
-        Some(map) => {
-            validate_per_class_conf(&map).map_err(err)?;
-            (!map.is_empty()).then_some(map)
-        }
-        None => None,
-    };
     let mut nms = resolved.nms_config();
     if nms.nms_kind.is_matrix() {
         nms.max_candidates = nms.max_candidates.min(MAX_MATRIX_NMS_CANDIDATES);
     }
-    nms.per_class_conf = per_class_conf;
+    nms.per_class_conf = checked_per_class_conf(per_class_conf)?;
     nms.conf_inclusive = conf_inclusive;
     Ok(nms)
 }
@@ -157,6 +151,11 @@ macro_rules! define_detect_options {
             /// Use inclusive (`score >= conf`) thresholding matching `folo val`'s calibrated F1 operating points
             /// (default `false`: strict `score > conf`).
             pub conf_inclusive: bool,
+            /// Keep only these classes, by id or name (`None` keeps every class, an empty list none).
+            pub classes: Option<Vec<$crate::detector::ClassRef>>,
+            /// Let boxes of different classes suppress each other, also where tiles or views are merged (default
+            /// `false`). An `o2o` head runs no NMS on a single view.
+            pub agnostic_nms: bool,
             /// Inference preset (`fast`, `balanced`, or `accurate`).
             pub preset: Option<::folo_api::InferencePreset>,
             /// Rectangular stride-32 letterboxing (`Some(false)` forces square; default `true`).
@@ -198,6 +197,8 @@ macro_rules! define_detect_options {
             #[serde(default, deserialize_with = "crate::detector::options::CamelCase::per_class_conf")]
             per_class_conf: Option<::std::collections::BTreeMap<u32, f32>>,
             conf_inclusive: bool,
+            classes: Option<Vec<$crate::detector::ClassRef>>,
+            agnostic_nms: bool,
             #[serde(default, deserialize_with = "crate::detector::options::deserialize_name")]
             preset: Option<::folo_api::InferencePreset>,
             rect: Option<bool>,
@@ -226,6 +227,8 @@ macro_rules! define_detect_options {
                     max_det: None,
                     per_class_conf: None,
                     conf_inclusive: false,
+                    classes: None,
+                    agnostic_nms: false,
                     preset: None,
                     rect: None,
                     head: None,
@@ -265,6 +268,8 @@ macro_rules! define_detect_options {
                     max_det_explicit: raw.max_det.is_some(),
                     per_class_conf: raw.per_class_conf,
                     conf_inclusive: raw.conf_inclusive,
+                    classes: raw.classes,
+                    agnostic_nms: raw.agnostic_nms,
                     preset: raw.preset,
                     rect: raw.rect,
                     head: raw.head,
@@ -335,13 +340,13 @@ macro_rules! impl_into_call {
             pub(super) fn into_call(self) -> DetectOptions {
                 let Self {
                     conf, iou, max_det, conf_explicit, iou_explicit, max_det_explicit, per_class_conf,
-                    conf_inclusive, preset, rect, head, fusion, fusion_iou, score, nms_kind, iou_alpha,
-                    iou_rank_blend, refine_edges, ..
+                    conf_inclusive, classes, agnostic_nms, preset, rect, head, fusion, fusion_iou, score,
+                    nms_kind, iou_alpha, iou_rank_blend, refine_edges, ..
                 } = self;
                 DetectOptions {
                     conf, iou, max_det, conf_explicit, iou_explicit, max_det_explicit, per_class_conf,
-                    conf_inclusive, preset, rect, head, fusion, fusion_iou, score, nms_kind, iou_alpha,
-                    iou_rank_blend, refine_edges, fit_mode: Default::default(),
+                    conf_inclusive, classes, agnostic_nms, preset, rect, head, fusion, fusion_iou, score,
+                    nms_kind, iou_alpha, iou_rank_blend, refine_edges, fit_mode: Default::default(),
                 }
             }
         }
@@ -395,11 +400,20 @@ impl DetectOptions {
         detector: &super::Detector,
         mode: MultiViewMode,
     ) -> Result<(ResolvedInference, NmsConfig), String> {
-        let resolved = self
+        let predictor = detector.predictor.borrow();
+        let mut resolved = self
             .resolve(&detector.checkpoint_profile(), detector.base_cfg.imgsz, mode)?
-            .with_model_tables(detector.predictor.borrow().detector())
+            .with_model_tables(predictor.detector())
             .map_err(err)?;
-        let nms = nms_from_resolved(&resolved, self.per_class_conf, self.conf_inclusive)?;
+        let mut nms = nms_from_resolved(&resolved, self.per_class_conf, self.conf_inclusive)?;
+        nms.classes = resolve_classes(self.classes.as_deref(), predictor.classes())?;
+        nms.agnostic = self.agnostic_nms;
+        if nms.agnostic && resolved.head == HeadMode::O2o {
+            resolved.notes.push(
+                "the o2o head runs no NMS, so agnosticNms only applies where tiles or views are merged"
+                    .into(),
+            );
+        }
         Ok((resolved, nms))
     }
 }
@@ -505,7 +519,7 @@ mod tests {
             "{}",
             r#"{"conf":null,"iou":null,"maxDet":null,"fitMode":null}"#,
             r#"{"conf":0.25,"iou":0.7,"maxDet":300,"perClassConf":{"2":0.6},"confInclusive":true,
-                "preset":"accurate","head":"end2end","rect":false,"fusion":"vote","fusionIou":0.4,
+                "classes":[2,"circle"],"agnosticNms":true,"preset":"accurate","head":"end2end","rect":false,"fusion":"vote","fusionIou":0.4,
                 "score":"dfl-loop","nmsKind":{"kind":"soft_gaussian","sigma":0.4},
                 "iouAlpha":0.0,"iouRankBlend":0.3,"refineEdges":false}"#,
         ] {

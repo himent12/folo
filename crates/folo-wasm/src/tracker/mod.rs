@@ -1,15 +1,21 @@
-//! Stateful ByteTrack multi-object tracker behind `FoloTracker`, free of `wasm-bindgen` types so native tests
-//! exercise every code path directly.
+//! The multi-object trackers behind `FoloTracker` (ByteTrack, BoT-SORT and OC-SORT), free of `wasm-bindgen` types so
+//! native tests exercise every code path directly.
 //!
-//! Wraps [`folo_vision::ByteTracker`] over browser/JSON box shapes ([`TrackInputBox`] matches `FoloBox` /
+//! Wraps [`folo_vision::track::MultiObjectTracker`] over browser/JSON box shapes ([`TrackInputBox`] matches `FoloBox` /
 //! `folo_api::ScoredBox`, and [`TrackedBox`] extends `FoloBox` with `track_id`, `age`, `hits`, and `state`).
 
 use std::collections::HashMap;
 
+use folo_vision::TrackConfig;
 use folo_vision::boxes::Xyxy;
 use folo_vision::nms::Detection;
-use folo_vision::{ByteTracker, TrackConfig};
-use serde::{Deserialize, Serialize};
+use folo_vision::track::{
+    BotSortConfig, FrameContext, GmcMethod, MultiObjectTracker, OcSortConfig, TrackedDetection,
+    TrackerConfig as VisionConfig, TrackerKind,
+};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::detector::{err, rgb_image, validate_rgba};
 
 /// Lifecycle state reported on emitted [`TrackedBox`]es.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,10 +25,21 @@ pub enum TrackStateLabel {
     Tracked,
 }
 
+/// Reads a [`TrackerKind`] by any of its spellings (`"botsort"`, `"BoT-SORT"`), and `null` as the default.
+fn deserialize_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<TrackerKind, D::Error> {
+    let name = Option::<String>::deserialize(deserializer)?;
+    name.map_or(Ok(TrackerKind::default()), |n| n.parse().map_err(serde::de::Error::custom))
+}
+
 /// Options accepted by [`Tracker::new`] (JS: `FoloTrackOptions`; camelCase, unknown fields ignored).
+///
+/// The settings of one algorithm only are `None` unless given, and an error with another [`TrackerOptions::kind`].
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TrackerOptions {
+    /// The algorithm: `bytetrack` (default), `botsort` or `ocsort`.
+    #[serde(deserialize_with = "deserialize_kind")]
+    pub kind: TrackerKind,
     /// Minimum score for stage-1 high-confidence association (default `0.5`, in `[0, 1]`).
     pub high_thresh: f32,
     /// Minimum score for stage-2 low-confidence occlusion recovery (`<= high_thresh`, in `[0, 1]`).
@@ -46,12 +63,34 @@ pub struct TrackerOptions {
     pub class_aware: bool,
     /// Optional class name table (indexed by `class`), used to populate [`TrackedBox::name`].
     pub classes: Vec<String>,
+    /// BoT-SORT and OC-SORT: how to find the camera's motion in the frames that come with the boxes. Default
+    /// `sparse_block_flow` for BoT-SORT and `none` for OC-SORT.
+    pub gmc: Option<GmcMethod>,
+    /// BoT-SORT: multiply the IoU by the detection's score (default `true`).
+    pub fuse_score: Option<bool>,
+    /// BoT-SORT: match by appearance too, with a color descriptor of each box (default `false`).
+    pub with_reid: Option<bool>,
+    /// BoT-SORT: minimum IoU for appearance to count (default `0.5`, in `[0, 1]`).
+    pub proximity_iou: Option<f32>,
+    /// BoT-SORT: maximum appearance distance for appearance to count (default `0.25`, in `[0, 1]`).
+    pub appearance_dist: Option<f32>,
+    /// BoT-SORT: share of a track's average appearance that a new one leaves (default `0.9`, in `[0, 1]`).
+    pub appearance_momentum: Option<f32>,
+    /// BoT-SORT: IoU above which an active and a lost track are one object (default `0.85`, in `[0, 1]`).
+    pub duplicate_iou: Option<f32>,
+    /// OC-SORT: frames over which the direction of motion is measured (default `3`, in `1..=1000`).
+    pub delta_t: Option<u32>,
+    /// OC-SORT: weight of the direction in the matching cost (default `0.2`, in `[0, 1]`).
+    pub inertia: Option<f32>,
+    /// OC-SORT: match the tracks that are left to low-confidence boxes too (default `false`).
+    pub use_low_scores: Option<bool>,
 }
 
 impl Default for TrackerOptions {
     fn default() -> Self {
         let def = TrackConfig::default();
         TrackerOptions {
+            kind: TrackerKind::default(),
             high_thresh: def.high_thresh,
             low_thresh: None,
             new_track_thresh: None,
@@ -62,12 +101,72 @@ impl Default for TrackerOptions {
             min_hits: def.min_hits,
             class_aware: def.class_aware,
             classes: Vec::new(),
+            gmc: None,
+            fuse_score: None,
+            with_reid: None,
+            proximity_iou: None,
+            appearance_dist: None,
+            appearance_momentum: None,
+            duplicate_iou: None,
+            delta_t: None,
+            inertia: None,
+            use_low_scores: None,
         }
     }
 }
 
 impl TrackerOptions {
-    /// Validate and resolve into [`TrackConfig`].
+    /// Validate and resolve into the tracker's own configuration.
+    pub fn to_tracker_config(&self) -> Result<VisionConfig, String> {
+        let track = self.to_track_config()?;
+        let (bot_sort, oc_sort) = (self.kind == TrackerKind::BotSort, self.kind == TrackerKind::OcSort);
+        for (name, given, known) in [
+            ("gmc", self.gmc.is_some(), bot_sort || oc_sort),
+            ("fuseScore", self.fuse_score.is_some(), bot_sort),
+            ("withReid", self.with_reid.is_some(), bot_sort),
+            ("proximityIou", self.proximity_iou.is_some(), bot_sort),
+            ("appearanceDist", self.appearance_dist.is_some(), bot_sort),
+            ("appearanceMomentum", self.appearance_momentum.is_some(), bot_sort),
+            ("duplicateIou", self.duplicate_iou.is_some(), bot_sort),
+            ("deltaT", self.delta_t.is_some(), oc_sort),
+            ("inertia", self.inertia.is_some(), oc_sort),
+            ("useLowScores", self.use_low_scores.is_some(), oc_sort),
+        ] {
+            if given && !known {
+                return Err(format!("{name} is not an option of the {} tracker", self.kind));
+            }
+        }
+        let cfg = match self.kind {
+            TrackerKind::ByteTrack => VisionConfig::ByteTrack(track),
+            TrackerKind::BotSort => {
+                let def = BotSortConfig::default();
+                VisionConfig::BotSort(BotSortConfig {
+                    track,
+                    fuse_score: self.fuse_score.unwrap_or(def.fuse_score),
+                    gmc: self.gmc.unwrap_or(def.gmc),
+                    with_reid: self.with_reid.unwrap_or(def.with_reid),
+                    proximity_iou: self.proximity_iou.unwrap_or(def.proximity_iou),
+                    appearance_dist: self.appearance_dist.unwrap_or(def.appearance_dist),
+                    appearance_momentum: self.appearance_momentum.unwrap_or(def.appearance_momentum),
+                    duplicate_iou: self.duplicate_iou.unwrap_or(def.duplicate_iou),
+                })
+            }
+            TrackerKind::OcSort => {
+                let def = OcSortConfig::default();
+                VisionConfig::OcSort(OcSortConfig {
+                    track,
+                    delta_t: self.delta_t.unwrap_or(def.delta_t),
+                    inertia: self.inertia.unwrap_or(def.inertia),
+                    use_low_scores: self.use_low_scores.unwrap_or(def.use_low_scores),
+                    gmc: self.gmc.unwrap_or(def.gmc),
+                })
+            }
+        };
+        cfg.validate().map_err(err)?;
+        Ok(cfg)
+    }
+
+    /// Validate the thresholds that every tracker has and resolve them into [`TrackConfig`].
     pub fn to_track_config(&self) -> Result<TrackConfig, String> {
         let def = TrackConfig::default();
         if !self.high_thresh.is_finite() || !(0.0..=1.0).contains(&self.high_thresh) {
@@ -91,10 +190,13 @@ impl TrackerOptions {
     }
 }
 
-/// Resolved tracker configuration returned by [`Tracker::config`] (JS: `FoloTrackConfig`).
+/// Resolved tracker configuration returned by [`Tracker::config`] (JS: `FoloTrackConfig`). The settings of the other
+/// algorithms are absent.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackerConfig {
+    /// The algorithm: `bytetrack`, `botsort` or `ocsort`.
+    pub kind: TrackerKind,
     /// Stage-1 high-confidence threshold.
     pub high_thresh: f32,
     /// Stage-2 low-confidence occlusion recovery threshold.
@@ -113,11 +215,67 @@ pub struct TrackerConfig {
     pub min_hits: u32,
     /// Whether association requires matching class IDs.
     pub class_aware: bool,
+    /// BoT-SORT's settings.
+    #[serde(flatten)]
+    pub bot_sort: Option<BotSortSettings>,
+    /// OC-SORT's settings.
+    #[serde(flatten)]
+    pub oc_sort: Option<OcSortSettings>,
 }
 
-impl From<&TrackConfig> for TrackerConfig {
-    fn from(c: &TrackConfig) -> Self {
+/// What only BoT-SORT has in a [`TrackerConfig`]. See the options of the same names in [`TrackerOptions`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(missing_docs)]
+pub struct BotSortSettings {
+    pub gmc: GmcMethod,
+    pub fuse_score: bool,
+    pub with_reid: bool,
+    pub proximity_iou: f32,
+    pub appearance_dist: f32,
+    pub appearance_momentum: f32,
+    pub duplicate_iou: f32,
+}
+
+/// What only OC-SORT has in a [`TrackerConfig`]. See the options of the same names in [`TrackerOptions`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(missing_docs)]
+pub struct OcSortSettings {
+    pub gmc: GmcMethod,
+    pub delta_t: u32,
+    pub inertia: f32,
+    pub use_low_scores: bool,
+}
+
+impl From<&VisionConfig> for TrackerConfig {
+    fn from(cfg: &VisionConfig) -> Self {
+        let c = cfg.shared();
+        let (mut bot_sort, mut oc_sort) = (None, None);
+        match cfg {
+            VisionConfig::ByteTrack(_) => {}
+            VisionConfig::BotSort(b) => {
+                bot_sort = Some(BotSortSettings {
+                    gmc: b.gmc,
+                    fuse_score: b.fuse_score,
+                    with_reid: b.with_reid,
+                    proximity_iou: b.proximity_iou,
+                    appearance_dist: b.appearance_dist,
+                    appearance_momentum: b.appearance_momentum,
+                    duplicate_iou: b.duplicate_iou,
+                });
+            }
+            VisionConfig::OcSort(o) => {
+                oc_sort = Some(OcSortSettings {
+                    gmc: o.gmc,
+                    delta_t: o.delta_t,
+                    inertia: o.inertia,
+                    use_low_scores: o.use_low_scores,
+                });
+            }
+        }
         TrackerConfig {
+            kind: cfg.kind(),
             high_thresh: c.high_thresh,
             low_thresh: c.low_thresh,
             new_track_thresh: c.new_track_thresh,
@@ -127,6 +285,8 @@ impl From<&TrackConfig> for TrackerConfig {
             track_buffer: c.track_buffer,
             min_hits: c.min_hits,
             class_aware: c.class_aware,
+            bot_sort,
+            oc_sort,
         }
     }
 }
@@ -141,6 +301,8 @@ pub struct TrackerInfo {
     pub active_tracks: usize,
     /// Number of currently coasting lost tracks in the recovery buffer.
     pub lost_tracks: usize,
+    /// Whether the tracker reads the frames given to [`Tracker::update_with_frame`].
+    pub uses_frames: bool,
     /// Effective validated tracker configuration.
     pub config: TrackerConfig,
 }
@@ -185,8 +347,9 @@ impl From<&folo_api::ScoredBox> for TrackInputBox {
 
 /// One active tracked detection emitted by [`Tracker::update`] (JS: `FoloTrackedBox`).
 ///
-/// Extends `FoloBox` (`class`, `name`, `score`, `x1`, `y1`, `x2`, `y2`) with ByteTrack identity and lifecycle
-/// fields (`track_id`, `age`, `hits`, `state`) so existing box renderers can draw tracked boxes directly.
+/// Extends `FoloBox` (`class`, `name`, `score`, `x1`, `y1`, `x2`, `y2`) with identity and lifecycle
+/// fields (`track_id`, `age`, `hits`, `state`) so existing box renderers can draw tracked boxes directly. The box is the
+/// Kalman filter's with ByteTrack and BoT-SORT, and the detection's own with OC-SORT.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackedBox {
     /// Persistent monotonically increasing track ID (starts at `1`).
@@ -203,22 +366,27 @@ pub struct TrackedBox {
     pub name: String,
     /// Latest matched detection confidence score.
     pub score: f32,
-    /// Kalman-filtered left coordinate in image pixels.
+    /// Left coordinate in image pixels.
     pub x1: f32,
-    /// Kalman-filtered top coordinate in image pixels.
+    /// Top coordinate in image pixels.
     pub y1: f32,
-    /// Kalman-filtered right coordinate in image pixels.
+    /// Right coordinate in image pixels.
     pub x2: f32,
-    /// Kalman-filtered bottom coordinate in image pixels.
+    /// Bottom coordinate in image pixels.
     pub y2: f32,
 }
 
-/// Stateful ByteTrack multi-object tracker.
+/// Stateful multi-object tracker: ByteTrack, BoT-SORT or OC-SORT.
 #[derive(Clone, Debug)]
 pub struct Tracker {
-    inner: ByteTracker,
+    inner: MultiObjectTracker,
+    config: TrackerConfig,
+    /// Boxes with a lower score are left out by the tracker.
+    min_score: f32,
     configured_classes: Vec<String>,
     seen_names: HashMap<u32, String>,
+    /// The last frame's RGB buffer, for the next one.
+    rgb: Vec<u8>,
 }
 
 impl Default for Tracker {
@@ -230,24 +398,65 @@ impl Default for Tracker {
 impl Tracker {
     /// Create a new tracker from validated [`TrackerOptions`].
     pub fn new(opts: TrackerOptions) -> Result<Self, String> {
-        let cfg = opts.to_track_config()?;
-        let inner = ByteTracker::new(cfg).map_err(|e| e.to_string())?;
-        Ok(Tracker { inner, configured_classes: opts.classes, seen_names: HashMap::new() })
+        let cfg = opts.to_tracker_config()?;
+        let min_score = match &cfg {
+            VisionConfig::OcSort(c) if !c.use_low_scores => c.track.high_thresh,
+            c => c.shared().low_thresh,
+        };
+        Ok(Tracker {
+            config: TrackerConfig::from(&cfg),
+            min_score,
+            inner: MultiObjectTracker::new(cfg).map_err(err)?,
+            configured_classes: opts.classes,
+            seen_names: HashMap::new(),
+            rgb: Vec::new(),
+        })
     }
 
     /// Process one frame's detection boxes and return all active confirmed [`TrackedBox`]es sorted by ascending
     /// `track_id`.
     ///
     /// Input box order does not affect output (including learned class labels when multiple eligible boxes of the
-    /// same class appear in one frame); non-finite scores, sub-`low_thresh` boxes, and non-finite/degenerate boxes
-    /// are ignored cleanly by both name learning and the underlying [`ByteTracker`].
+    /// same class appear in one frame); non-finite scores, boxes with a score below the tracker's lowest threshold,
+    /// and non-finite/degenerate boxes are ignored cleanly by both name learning and the tracker.
     pub fn update(&mut self, boxes: &[TrackInputBox]) -> Vec<TrackedBox> {
-        let low_thresh = self.inner.config().low_thresh;
-        let mut dets = Vec::with_capacity(boxes.len());
+        let tracks = self.inner.update(&detections(boxes));
+        self.name_tracks(boxes, tracks)
+    }
+
+    /// [`Tracker::update`] with the frame the boxes were found in (`width * height * 4` RGBA bytes, alpha ignored), for
+    /// camera motion compensation and matching by appearance. A tracker that does neither ([`Tracker::uses_frames`])
+    /// only checks the size. On an error the tracker is unchanged.
+    pub fn update_with_frame(
+        &mut self,
+        boxes: &[TrackInputBox],
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<TrackedBox>, String> {
+        validate_rgba(rgba, width, height)?;
+        if !self.uses_frames() {
+            return Ok(self.update(boxes));
+        }
+        let image = rgb_image(rgba, width, height, std::mem::take(&mut self.rgb));
+        let tracks = FrameContext::new()
+            .with_image(&image)
+            .and_then(|frame| self.inner.update_with(&detections(boxes), &frame));
+        self.rgb = image.data;
+        Ok(self.name_tracks(boxes, tracks.map_err(err)?))
+    }
+
+    /// Whether frames change the result: with camera motion compensation or matching by appearance.
+    pub fn uses_frames(&self) -> bool {
+        self.inner.uses_pixels()
+    }
+
+    /// Learns class names from the boxes that the tracker used, and names the tracks.
+    fn name_tracks(&mut self, boxes: &[TrackInputBox], tracks: Vec<TrackedDetection>) -> Vec<TrackedBox> {
         let mut best_name: HashMap<u32, (f32, f32, f32, f32, f32, &str)> = HashMap::new();
         for b in boxes {
             let eligible = [b.score, b.x1, b.y1, b.x2, b.y2].into_iter().all(f32::is_finite)
-                && b.score >= low_thresh
+                && b.score >= self.min_score
                 && b.x2 > b.x1
                 && b.y2 > b.y1;
             if eligible && let Some(name) = b.name.as_deref().filter(|s| !s.is_empty()) {
@@ -266,12 +475,10 @@ impl Tracker {
                     best_name.insert(b.class, cand);
                 }
             }
-            dets.push(Detection { bbox: Xyxy::new(b.x1, b.y1, b.x2, b.y2), score: b.score, class: b.class });
         }
         for (class_id, (_, _, _, _, _, name)) in best_name {
             self.seen_names.insert(class_id, name.to_string());
         }
-        let tracks = self.inner.update(&dets);
         tracks
             .into_iter()
             .map(|t| TrackedBox {
@@ -301,7 +508,7 @@ impl Tracker {
 
     /// Return the resolved tracker configuration.
     pub fn config(&self) -> TrackerConfig {
-        TrackerConfig::from(self.inner.config())
+        self.config.clone()
     }
 
     /// Return current frame/track counters alongside the resolved configuration.
@@ -310,6 +517,7 @@ impl Tracker {
             frame_id: self.inner.frame_id(),
             active_tracks: self.inner.active_count(),
             lost_tracks: self.inner.lost_count(),
+            uses_frames: self.uses_frames(),
             config: self.config(),
         }
     }
@@ -337,6 +545,13 @@ impl Tracker {
             .cloned()
             .unwrap_or_else(|| format!("class{class_id}"))
     }
+}
+
+fn detections(boxes: &[TrackInputBox]) -> Vec<Detection> {
+    boxes
+        .iter()
+        .map(|b| Detection { bbox: Xyxy::new(b.x1, b.y1, b.x2, b.y2), score: b.score, class: b.class })
+        .collect()
 }
 
 #[cfg(test)]

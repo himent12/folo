@@ -1,7 +1,8 @@
 //! Detection boxes from JS into [`TrackInputBox`]es.
 //!
 //! A plain `{ class, name, score, x1, y1, x2, y2 }` object (what `detect(...)` returns) is read straight into its
-//! struct; every other element goes through the general JSON conversion. The choice is made per element, and the
+//! struct; every other element goes through the general JSON conversion, without the masks and keypoints of
+//! segmentation and pose results, which can be long and which no tracker reads. The choice is made per element, and the
 //! `toJSON`, keys and properties of an element are read once each, in the order of that conversion, so getters,
 //! aliases, wrappers and error messages behave as if the whole array had been converted.
 
@@ -65,6 +66,9 @@ pub(crate) fn parse_track_boxes(v: &JsValue) -> Result<Vec<TrackInputBox>, JsVal
     finish_track_boxes(boxes).map_err(js_err)
 }
 
+/// Properties of segmentation and pose results that are left out.
+const UNUSED: [&str; 3] = ["polygons", "rle", "keypoints"];
+
 /// Reads the elements of one array.
 struct BoxReader {
     /// `Object.prototype`.
@@ -113,6 +117,9 @@ impl BoxReader {
             next = k as u32 + 1;
         }
         for_each_prop(item, &keys, next, |name, prop| {
+            if UNUSED.contains(&name.as_str()) {
+                return Ok(());
+            }
             insert_json_prop(&mut map, name, &prop, &path, 1, reject_omitted_js_field)
         })?;
         Ok(ParsedBox::Json(Value::Object(map)))

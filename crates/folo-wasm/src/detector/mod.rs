@@ -22,6 +22,7 @@
 //! - [`Detector::profile`] ([`profile`]) benchmarks `fast`, `balanced`, and `accurate` presets directly on the
 //!   loaded WebGPU or CPU backend and recommends the best preset for a latency budget.
 
+mod filter;
 mod gpu;
 mod options;
 mod profile;
@@ -53,13 +54,16 @@ use folo_vision::{
 
 use crate::runtime::{available_threads, gpu_adapter_name};
 use crate::simd::{RgbaScratch, letterbox_rgba_planar_f32_with_scratch, rgba_to_rgb};
+use crate::tasks::check_task;
 
+pub use filter::ClassRef;
+pub(crate) use filter::PlainNms;
 use gpu::{BatchError, CachedAnchors};
 pub use options::{
     Backend, BackendChoice, DetectOptions, DetectResult, DetectorInfo, FrameFitMode, LoadOptions, Precision,
     ProfileOptions, ProfileResult,
 };
-pub(crate) use options::{deserialize_fit_mode, parse_class_id_key};
+pub(crate) use options::{CamelCase, deserialize_fit_mode, parse_class_id_key};
 pub use tiled::{MAX_BROWSER_TILES, TileDetectOptions};
 pub use tta::TtaDetectOptions;
 
@@ -139,7 +143,7 @@ fn cpu_model(file: &ModelFile) -> Result<VisionDetector, String> {
     Ok(model)
 }
 
-pub(super) fn validate_imgsz(imgsz: u32) -> Result<(), String> {
+pub(crate) fn validate_imgsz(imgsz: u32) -> Result<(), String> {
     if imgsz == 0 || !imgsz.is_multiple_of(32) || imgsz > 8192 {
         return Err(format!("imgsz must be a multiple of 32 in 32..=8192, got {imgsz}"));
     }
@@ -202,6 +206,7 @@ impl Detector {
     /// Parse `bytes` (a `.folo` weights file, export or checkpoint; EMA weights when present; including quantized
     /// `folo.quant` int8 checkpoints) and place the model on the chosen backend.
     pub async fn load(bytes: Vec<u8>, opts: LoadOptions) -> Result<Self, String> {
+        check_task(&bytes, "detect")?;
         let file = ModelFile::from_bytes(bytes).map_err(err)?;
         let imgsz = opts.imgsz.unwrap_or(file.metadata().imgsz);
         validate_imgsz(imgsz)?;
@@ -445,24 +450,8 @@ impl Detector {
         t0: Instant,
     ) -> Result<(Vec<Detection>, Timing), String> {
         let ResolvedInference { imgsz, rect, head, iou_alpha, refine_edges, .. } = *resolved;
-        let opts = LetterboxOptions { stride: rect.then_some(32), ..LetterboxOptions::default() };
-        let lb = Letterbox::compute(width, height, imgsz, imgsz, &opts);
+        let (input, lb) = network_input(rgba, [width, height], imgsz, rect, &mut self.scratch.borrow_mut())?;
         let [ow, oh] = lb.out.map(|v| v as usize);
-        let mut buf = folo_core::cpu::take_buffer(3 * ow * oh);
-        {
-            let mut scratch = self.scratch.borrow_mut();
-            letterbox_rgba_planar_f32_with_scratch(
-                rgba,
-                width,
-                height,
-                &lb,
-                PAD_VALUE,
-                INV_255,
-                &mut buf,
-                &mut scratch,
-            );
-        }
-        let input = Tensor::from_vec(buf, [1, 3, oh, ow]).map_err(err)?;
         let pre = ms(t0);
 
         let p = self.predictor.borrow();
@@ -529,6 +518,23 @@ impl Detector {
     }
 }
 
+/// The `[1, 3, H, W]` network input of a checked RGBA image, letterboxed to at most `imgsz` pixels per side: to the
+/// smallest multiples of the stride with `rect`, else to a square.
+pub(crate) fn network_input(
+    rgba: &[u8],
+    [width, height]: [u32; 2],
+    imgsz: u32,
+    rect: bool,
+    scratch: &mut RgbaScratch,
+) -> Result<(Tensor, Letterbox), String> {
+    let opts = LetterboxOptions { stride: rect.then_some(32), ..LetterboxOptions::default() };
+    let lb = Letterbox::compute(width, height, imgsz, imgsz, &opts);
+    let [ow, oh] = lb.out.map(|v| v as usize);
+    let mut buf = folo_core::cpu::take_buffer(3 * ow * oh);
+    letterbox_rgba_planar_f32_with_scratch(rgba, width, height, &lb, PAD_VALUE, INV_255, &mut buf, scratch);
+    Ok((Tensor::from_vec(buf, [1, 3, oh, ow]).map_err(err)?, lb))
+}
+
 /// Validates RGBA image dimensions and byte length, returning the pixel count `width * height`.
 pub(crate) fn validate_rgba(rgba: &[u8], width: u32, height: u32) -> Result<usize, String> {
     if width == 0 || height == 0 {
@@ -556,7 +562,7 @@ pub fn rgba_to_image(rgba: &[u8], width: u32, height: u32) -> Result<Image, Stri
 }
 
 /// Strip alpha from an already validated RGBA input, reusing the RGB allocation when available.
-fn rgb_image(rgba: &[u8], width: u32, height: u32, mut data: Vec<u8>) -> Image {
+pub(crate) fn rgb_image(rgba: &[u8], width: u32, height: u32, mut data: Vec<u8>) -> Image {
     data.resize(rgba.len() / 4 * 3, 0);
     rgba_to_rgb(rgba, &mut data);
     Image { width, height, data }

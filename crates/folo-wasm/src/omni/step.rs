@@ -5,14 +5,13 @@ use folo_api::ScoredBox;
 use folo_core::{Tensor, no_grad};
 use folo_data::world::Action;
 use folo_omni::{FoloOmniModel, FuturePyramid};
-use folo_vision::eval::validate_per_class_conf;
 use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, HeadOutputV2, fuse_cls_iou_scores};
 use folo_vision::model::{HeadMode, HeadOutput};
 use folo_vision::nms::{Detection, NmsConfig, postprocess};
 
 use super::OmniRuntime;
 use super::options::{OmniDetectOutput, OmniStepOptions, OmniStepOutput};
-use crate::detector::{DetectOptions, Instant, err, ms, validate_detect_params};
+use crate::detector::{DetectOptions, Instant, PlainNms, err, ms};
 use crate::runtime::{
     RgbaFrame, TensorDownloadBatch, TxnGuard, decode_done_host, decode_omni_reward_host, ensure_iou_f32,
     frame_tensor_to_rgba, is_finite_scored_box, prepare_step_triplet, validate_step_action,
@@ -118,7 +117,7 @@ impl OmniRuntime {
         opts: DetectOptions,
     ) -> Result<OmniDetectOutput, String> {
         let t0 = Instant::now();
-        let nms = nms_from_detect_options(&opts)?;
+        let nms = nms_from_detect_options(&opts, &self.inner.borrow().engine.omni_config().class_names)?;
         let frame = RgbaFrame::new(rgba, width, height)?;
 
         let (frame_fit, class_names, device_str, cpu_dets, gpu_head) = {
@@ -266,22 +265,17 @@ impl OmniRuntime {
     }
 }
 
-fn nms_from_detect_options(opts: &DetectOptions) -> Result<NmsConfig, String> {
-    validate_detect_params(opts.conf, opts.iou, opts.max_det)?;
-    let per_class_conf = opts
-        .per_class_conf
-        .as_ref()
-        .map(|m| validate_per_class_conf(m).map_err(err).map(|()| (!m.is_empty()).then(|| m.clone())))
-        .transpose()?
-        .flatten();
-    Ok(NmsConfig {
+fn nms_from_detect_options(opts: &DetectOptions, class_names: &[String]) -> Result<NmsConfig, String> {
+    let plain = PlainNms {
         conf: opts.conf,
         iou: opts.iou,
         max_det: opts.max_det,
-        per_class_conf,
+        per_class_conf: opts.per_class_conf.as_ref(),
         conf_inclusive: opts.conf_inclusive,
-        ..NmsConfig::default()
-    })
+        classes: opts.classes.as_deref(),
+        agnostic: opts.agnostic_nms,
+    };
+    plain.config(class_names)
 }
 
 pub(super) fn detections_to_scored_boxes(dets: &[Detection], class_names: &[String]) -> Vec<ScoredBox> {

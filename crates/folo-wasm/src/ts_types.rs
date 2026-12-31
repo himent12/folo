@@ -63,6 +63,10 @@ export interface FoloDetectOptions {
   refineEdges?: boolean;
   perClassConf?: Record<number, number>;
   confInclusive?: boolean;
+  /** Keep only these classes, by id or name. */
+  classes?: (number | string)[];
+  /** Let boxes of different classes suppress each other, also where tiles or views are merged. */
+  agnosticNms?: boolean;
 }
 
 /** Options of `FoloOmni.detect`. */
@@ -72,6 +76,10 @@ export interface FoloOmniDetectOptions {
   maxDet?: number;
   perClassConf?: Record<number, number>;
   confInclusive?: boolean;
+  /** Keep only these classes, by id or name. */
+  classes?: (number | string)[];
+  /** Let boxes of different classes suppress each other. */
+  agnosticNms?: boolean;
   /** Frame fitting mode: `"stretch"` (default) or `"letterbox"` (aspect-preserving). */
   fitMode?: FoloFrameFitMode;
 }
@@ -234,8 +242,15 @@ export type FoloImageData = ImageData | { data: Uint8Array | Uint8ClampedArray; 
 export type FoloRawRgba = Uint8Array | Uint8ClampedArray;
 export type FoloImage = FoloImageData | FoloRawRgba;
 
-/** Options of `new FoloTracker(options?)` (ByteTrack multi-object tracking). */
+/** Tracking algorithm: ByteTrack (default), BoT-SORT or OC-SORT. */
+export type FoloTrackerKind = "bytetrack" | "botsort" | "ocsort";
+
+/** Camera motion compensation: none, or the optical flow of a sparse grid of blocks between frames. */
+export type FoloGmcMethod = "none" | "sparse_block_flow";
+
+/** Options of `new FoloTracker(options?)`. An option of another algorithm than `kind` is an error. */
 export interface FoloTrackOptions {
+  kind?: FoloTrackerKind;
   highThresh?: number;
   lowThresh?: number;
   newTrackThresh?: number;
@@ -245,10 +260,33 @@ export interface FoloTrackOptions {
   trackBuffer?: number;
   minHits?: number;
   classAware?: boolean;
+  /** Class names by id, for the `name` of tracked boxes. */
   classes?: string[];
+  /** BoT-SORT (default `"sparse_block_flow"`) and OC-SORT (default `"none"`). Needs the image in `update`. */
+  gmc?: FoloGmcMethod;
+  /** BoT-SORT: multiply the IoU by the score (default `true`). */
+  fuseScore?: boolean;
+  /** BoT-SORT: match by a color descriptor of each box too (default `false`). Needs the image in `update`. */
+  withReid?: boolean;
+  /** BoT-SORT with `withReid`: minimum IoU for appearance to count (default 0.5). */
+  proximityIou?: number;
+  /** BoT-SORT with `withReid`: maximum appearance distance for it to count (default 0.25). */
+  appearanceDist?: number;
+  /** BoT-SORT with `withReid`: share of a track's average appearance that a new one leaves (default 0.9). */
+  appearanceMomentum?: number;
+  /** BoT-SORT: IoU above which an active and a lost track are one object (default 0.85). */
+  duplicateIou?: number;
+  /** OC-SORT: frames over which the direction of motion is measured, 1..=1000 (default 3). */
+  deltaT?: number;
+  /** OC-SORT: weight of the direction in the matching cost (default 0.2). */
+  inertia?: number;
+  /** OC-SORT: match the tracks that are left to low-confidence boxes too (default `false`). */
+  useLowScores?: boolean;
 }
 
+/** Resolved tracker settings. Those of other algorithms than `kind` are absent. */
 export interface FoloTrackConfig {
+  kind: FoloTrackerKind;
   highThresh: number;
   lowThresh: number;
   newTrackThresh: number;
@@ -258,6 +296,16 @@ export interface FoloTrackConfig {
   trackBuffer: number;
   minHits: number;
   classAware: boolean;
+  gmc?: FoloGmcMethod;
+  fuseScore?: boolean;
+  withReid?: boolean;
+  proximityIou?: number;
+  appearanceDist?: number;
+  appearanceMomentum?: number;
+  duplicateIou?: number;
+  deltaT?: number;
+  inertia?: number;
+  useLowScores?: boolean;
 }
 
 export interface FoloTrackInputBox {
@@ -283,6 +331,8 @@ export interface FoloTrackerInfo {
   frameId: number;
   activeTracks: number;
   lostTracks: number;
+  /** Whether `update` reads the frame's image. */
+  usesFrames: boolean;
   config: FoloTrackConfig;
 }
 

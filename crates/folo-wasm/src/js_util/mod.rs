@@ -1,6 +1,8 @@
 //! JS values in and out of the bindings: safe reflection and JSON conversion of options (`validate.rs` checks them),
-//! detection boxes (`track.rs`), frame and byte-buffer copies, actions, and packing results into JS objects.
+//! detection boxes (`track.rs`), image calls (`call.rs`), frame and byte-buffer copies, actions, and packing results
+//! into JS objects.
 
+mod call;
 mod track;
 mod validate;
 
@@ -14,9 +16,11 @@ use serde_json::{Map, Value};
 use wasm_bindgen::prelude::*;
 
 use crate::runtime::{PooledBytes, RgbaPool, with_len};
+use crate::tasks::header_len;
 use crate::tracker::TrackerOptions;
 use crate::world::{WorldLoadOptions, WorldPlanOptions, WorldStepOptions};
 
+pub(crate) use call::ImageCall;
 pub(crate) use track::parse_track_boxes;
 pub(crate) use validate::*;
 
@@ -486,6 +490,14 @@ pub(crate) fn byte_view(v: &JsValue, what: &str) -> Result<(Option<Uint8Array>, 
     Ok((Some(view), len as usize))
 }
 
+/// The start of a `.folo` file up to the end of its header, without copying the weights into wasm memory.
+pub(crate) fn header_bytes_of(v: &JsValue, what: &str) -> Result<Vec<u8>, JsValue> {
+    let (view, len) = byte_view(v, what)?;
+    let start = |n: usize| view.as_ref().map_or_else(Vec::new, |v| v.subarray(0, n as u32).to_vec());
+    let header = header_len(&start(8), len).map_err(|e| js_err(format!("{what}: {e}")))?;
+    Ok(start(header))
+}
+
 pub(crate) fn bytes_of(v: &JsValue, what: &str) -> Result<Vec<u8>, JsValue> {
     let (view, _) = byte_view(v, what)?;
     Ok(view.map_or_else(Vec::new, |v| v.to_vec()))
@@ -643,11 +655,16 @@ mod tests {
                 r#"{"perClassConf":{"0":0.0,"2":0.65,"4294967295":1.0}}"#,
                 r#"{"perClassConf":{}}"#,
                 r#"{"perClassConf":null}"#,
+                r#"{"classes":[0,4294967295,"person","3"],"agnosticNms":true}"#,
+                r#"{"classes":[]}"#,
+                r#"{"classes":null}"#,
             ],
             &[
                 r#"{"scales":[1e-50]}"#,
                 r#"{"perClassConf":[]}"#,
                 r#"{"perClassConf":0.5}"#,
+                r#"{"classes":"person"}"#,
+                r#"{"classes":{"0":1}}"#,
                 r#"{"nmsKind":{"kind":"soft_gaussian","sigma":0}}"#,
                 r#"{"nmsKind":{"kind":"soft_gaussian","sigma":1e-300}}"#,
                 r#"{"nmsKind":{"kind":"matrix_gaussian","sigma":1e300}}"#,
@@ -662,6 +679,8 @@ mod tests {
                 ("mergeIou", "1.00000001"),
                 ("overlap", "0.99999999"),
                 ("iouRankBlend", "1.00000001 -1e-12"),
+                ("maskThreshold", "1.00000001 -1e-12"),
+                ("classes", "[-1] [1.5] [4294967296] [null] [[0]] [0,true]"),
             ],
         );
         for bad_k in "-1 +0 00 01 1.5 abc 4294967296".split_whitespace() {
@@ -685,7 +704,14 @@ mod tests {
                     r#"{"highThresh":0.5,"lowThresh":0.50000001}"#,
                     r#"{"highThresh":0.5,"newTrackThresh":0.49999999}"#,
                 ][..],
-                &[][..],
+                &[
+                    ("proximityIou", "1.00000001"),
+                    ("appearanceDist", "-1e-12"),
+                    ("appearanceMomentum", "1.00000001"),
+                    ("duplicateIou", "-1e-12"),
+                    ("inertia", "1.00000001"),
+                    ("deltaT", "0 1.5 1001"),
+                ][..],
             ),
             (
                 validate_world_load_option_ranges,
@@ -745,6 +771,8 @@ mod tests {
             (reject_omitted_js_field as RejectFn, "", "perClassConf", true, true),
             (reject_omitted_js_field, "", "perClassConf", false, false),
             (reject_omitted_js_field, "perClassConf", "0", true, false),
+            (reject_omitted_js_field, "", "classes", true, true),
+            (reject_omitted_js_field, "", "classes", false, false),
             (reject_omitted_js_field, "", "onTrack", false, true),
             (reject_omitted_world_plan_field, "", "onPlan", false, true),
             (reject_omitted_world_plan_field, "", "horizon", true, true),

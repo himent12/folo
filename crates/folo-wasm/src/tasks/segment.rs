@@ -1,0 +1,243 @@
+//! [`Segmenter`]: objects and their masks, as outlines or run lengths.
+
+use folo_core::Tensor;
+use folo_data::Letterbox;
+use folo_data::dataset::seg::BitMask;
+use folo_nn::io::{FoloFile, Purpose};
+use folo_vision::segment::{
+    FoloSegmentModel, SegDetection, SegOutput, SegPredictConfig, TASK, mask_polygons, postprocess,
+};
+use folo_vision::{DetectorOutput, Prediction, Timing};
+use serde::{Deserialize, Serialize};
+
+use super::runtime::{Outputs, TaskNet, TaskRuntime};
+use super::{TaskInfo, TaskOptions, TaskResult};
+use crate::detector::{Instant, LoadOptions, err, ms};
+
+/// Default of [`SegmentOptions::mask_size`].
+const MASK_SIZE: u32 = 2048;
+/// Largest [`SegmentOptions::mask_size`].
+const MAX_MASK_SIZE: u32 = 8192;
+/// Memory that the masks of one call may take, if it finds as many objects as it may keep.
+const MAX_MASK_BYTES: u64 = 512 << 20;
+
+/// How a mask is returned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MaskFormat {
+    /// Outlines ([`SegmentBox::polygons`]).
+    #[default]
+    Polygons,
+    /// Run lengths ([`SegmentBox::rle`]).
+    Rle,
+}
+
+/// Options of [`Segmenter::predict`]. `None` stands for the default. (JS: `FoloSegmentOptions`; camelCase, unknown
+/// fields ignored.)
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SegmentOptions {
+    /// Thresholds, classes, NMS and padding.
+    #[serde(flatten)]
+    pub common: TaskOptions,
+    /// How masks are returned (default [`MaskFormat::Polygons`]).
+    pub masks: Option<MaskFormat>,
+    /// A pixel belongs to the object when its probability is above this, in `0..=1` (default 0.5).
+    pub mask_threshold: Option<f32>,
+    /// Longest side of the grid that masks are drawn on, in `32..=8192` (default 2048). Images up to that size get masks
+    /// with one cell per pixel. Larger ones get coarser masks, which bounds the memory they take.
+    pub mask_size: Option<u32>,
+}
+
+/// A mask as COCO's uncompressed run lengths: the cells column by column, as alternating counts of cells outside and
+/// inside the object, outside first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MaskRle {
+    /// `[height, width]` of the grid.
+    pub size: [usize; 2],
+    /// The run lengths. Their sum is `height * width`.
+    pub counts: Vec<u32>,
+}
+
+/// A detected object with its mask. (JS: `FoloSegmentBox`.)
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SegmentBox {
+    /// Class, score and box.
+    #[serde(flatten)]
+    pub detection: folo_api::ScoredBox,
+    /// Area of the mask in image pixels.
+    pub area: f64,
+    /// The mask's outlines in image pixels, largest first, each as `[x0, y0, x1, y1, ..]`. A hole is an outline of its
+    /// own: filling all with the even-odd rule gives the mask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub polygons: Option<Vec<Vec<f32>>>,
+    /// The mask's run lengths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rle: Option<MaskRle>,
+}
+
+/// What [`Segmenter::predict`] returns.
+pub type SegmentResult = TaskResult<SegmentBox>;
+
+/// A loaded segmentation model.
+pub struct Segmenter(TaskRuntime<FoloSegmentModel>);
+
+impl TaskNet for FoloSegmentModel {
+    const TASK: &'static str = TASK;
+
+    fn read(file: &FoloFile) -> folo_vision::Result<Self> {
+        let mut model = Self::from_file(file, Purpose::Inference)?;
+        if !model.is_fused() {
+            model.fuse()?;
+        }
+        Ok(model)
+    }
+
+    fn run(&self, input: &Tensor) -> folo_vision::Result<(DetectorOutput, Vec<Tensor>)> {
+        let SegOutput { detect, coef_raw, protos } = self.forward(input)?;
+        Ok((detect, vec![coef_raw, protos]))
+    }
+
+    fn describe(&self, info: &mut TaskInfo) {
+        info.num_protos = Some(self.num_protos());
+    }
+}
+
+impl Segmenter {
+    /// Reads a `.folo` file with a segmentation model and places it on the chosen backend. The precision is `f32` or
+    /// `f16`.
+    pub async fn load(bytes: Vec<u8>, opts: LoadOptions) -> Result<Self, String> {
+        TaskRuntime::load(bytes, opts).await.map(Self)
+    }
+
+    /// Backend, model and class details.
+    pub fn info(&self) -> &TaskInfo {
+        &self.0.info
+    }
+
+    /// Finds and outlines objects in an RGBA image (`width * height * 4` bytes, alpha ignored).
+    pub async fn predict(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        opts: SegmentOptions,
+    ) -> Result<SegmentResult, String> {
+        let def = SegPredictConfig::default();
+        let cfg = SegPredictConfig {
+            nms: opts.common.nms(&self.info().classes)?,
+            mask_threshold: opts.mask_threshold.unwrap_or(def.mask_threshold),
+            ..def
+        };
+        if !(0.0..=1.0).contains(&cfg.mask_threshold) {
+            return Err(format!("mask_threshold must be in 0..=1, got {}", cfg.mask_threshold));
+        }
+        let grid = mask_grid([width, height], opts.mask_size.unwrap_or(MASK_SIZE), cfg.nms.max_det)?;
+        let Outputs { detect, extra, letterbox, preprocess_ms, inference_ms } =
+            self.0.run(rgba, width, height, opts.common.rect()).await?;
+        let start = Instant::now();
+        let [coef_raw, protos] =
+            <[Tensor; 2]>::try_from(extra).map_err(|_| "a segmentation model has two extra outputs")?;
+        let out = SegOutput { detect, coef_raw, protos };
+        let on_grid = resized(&letterbox, grid);
+        let scale = [0, 1].map(|i| letterbox.orig[i] as f32 / grid[i] as f32);
+        let format = opts.masks.unwrap_or_default();
+        // Each mask is freed as soon as it is converted.
+        let (detections, masks) = postprocess(&out, &[on_grid], &cfg)
+            .map_err(err)?
+            .into_iter()
+            .flatten()
+            .map(|SegDetection { mut detection, mask, .. }| {
+                let b = &mut detection.bbox;
+                for (v, scale) in [
+                    (&mut b.x1, scale[0]),
+                    (&mut b.y1, scale[1]),
+                    (&mut b.x2, scale[0]),
+                    (&mut b.y2, scale[1]),
+                ] {
+                    *v *= scale;
+                }
+                (detection, convert(&mask, format, scale))
+            })
+            .unzip();
+        let timing = Timing::new(preprocess_ms, inference_ms, ms(start));
+        let found = Prediction { width, height, detections, timing };
+        Ok(TaskResult::new(self.info(), found, masks, |detection, (area, polygons, rle)| SegmentBox {
+            detection,
+            area,
+            polygons,
+            rle,
+        }))
+    }
+}
+
+/// The size of the grid for the masks of an image: the image's own, unless its longest side is above `limit`. Rejects
+/// sizes at which `max_det` masks take too much memory.
+fn mask_grid(image: [u32; 2], limit: u32, max_det: usize) -> Result<[u32; 2], String> {
+    if !(32..=MAX_MASK_SIZE).contains(&limit) {
+        return Err(format!("mask_size must be in 32..={MAX_MASK_SIZE}, got {limit}"));
+    }
+    let longest = image[0].max(image[1]);
+    let scale = (f64::from(limit) / f64::from(longest)).min(1.0);
+    let grid @ [w, h] = image.map(|v| ((f64::from(v) * scale).round() as u32).max(1));
+    let bytes = u64::from(w.div_ceil(64)) * 8 * u64::from(h);
+    if bytes.saturating_mul(max_det as u64) > MAX_MASK_BYTES {
+        return Err(format!(
+            "{max_det} masks of {w}x{h} can take more than {} MiB; lower max_det or mask_size",
+            MAX_MASK_BYTES >> 20
+        ));
+    }
+    Ok(grid)
+}
+
+/// `lb` for the same image resized to `size`.
+fn resized(lb: &Letterbox, size: [u32; 2]) -> Letterbox {
+    let ratio = [0, 1]
+        .map(|i| if size[i] == lb.orig[i] { lb.ratio[i] } else { lb.resized[i] as f32 / size[i] as f32 });
+    Letterbox { orig: size, ratio, ..*lb }
+}
+
+/// Area, outlines and run lengths of a mask whose cells are `scale` image pixels large.
+fn convert(
+    mask: &BitMask,
+    format: MaskFormat,
+    scale: [f32; 2],
+) -> (f64, Option<Vec<Vec<f32>>>, Option<MaskRle>) {
+    let area = mask.count() as f64 * f64::from(scale[0]) * f64::from(scale[1]);
+    match format {
+        MaskFormat::Polygons => {
+            let flat = |p: Vec<[f32; 2]>| p.iter().flat_map(|[x, y]| [x * scale[0], y * scale[1]]).collect();
+            (area, Some(mask_polygons(mask).into_iter().map(flat).collect()), None)
+        }
+        MaskFormat::Rle => (area, None, Some(run_lengths(mask))),
+    }
+}
+
+fn run_lengths(mask: &BitMask) -> MaskRle {
+    let (w, h) = (mask.width(), mask.height());
+    let (mut counts, mut inside, mut run) = (Vec::new(), false, 0);
+    let mut add = |value: bool, cells: usize| {
+        if cells == 0 {
+            return;
+        }
+        if value != inside {
+            counts.push(run);
+            (inside, run) = (value, 0);
+        }
+        run += cells as u32;
+    };
+    match mask.bounds() {
+        Some([left, top, right, bottom]) => {
+            add(false, left * h);
+            for x in left..right {
+                add(false, top);
+                (top..bottom).for_each(|y| add(mask.get(x, y), 1));
+                add(false, h - bottom);
+            }
+            add(false, (w - right) * h);
+        }
+        None => add(false, w * h),
+    }
+    counts.push(run);
+    MaskRle { size: [h, w], counts }
+}

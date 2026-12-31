@@ -34,7 +34,7 @@ define_detect_options! {
         pub merge_iou: Option<f32> = defaults.merge_iou,
         /// Cross-view box fusion rule: `"vote"` (default), `"none"`, `"dfl"`, or `"sebf"`.
         pub merge_fusion: BoxFusion = defaults.merge_fusion,
-        /// Merge overlapping detections across different classes (default `false`).
+        /// Merge overlapping detections across different classes (default `false`; `agnosticNms` does this too).
         pub class_agnostic: bool = defaults.class_agnostic,
     }
 }
@@ -47,7 +47,7 @@ impl TtaDetectOptions {
             scales: self.scales.clone(),
             merge_iou: self.merge_iou,
             merge_fusion: self.merge_fusion,
-            class_agnostic: self.class_agnostic,
+            class_agnostic: self.class_agnostic || self.agnostic_nms,
             max_det: Some(self.max_det),
         };
         tta_cfg.validate().map_err(err)?;
