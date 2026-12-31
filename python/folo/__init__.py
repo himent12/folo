@@ -1,4 +1,4 @@
-"""Native Python SDK for FOLO real-time object detection, profiling, tracking, and export."""
+"""Native Python SDK for FOLO real-time object detection: prediction, tracking, training, profiling, and export."""
 
 from __future__ import annotations
 
@@ -8,17 +8,23 @@ from typing import Optional, Union
 from ._ffi import EXPECTED_ABI_VERSION, get_lib
 from .detector import Detector, devices, export
 from .errors import (
-    FoloAbiMismatchError, FoloDeviceNotFoundError, FoloError, FoloGpuOomError,
+    FoloAbiMismatchError, FoloCliError, FoloCliNotFoundError, FoloDeviceNotFoundError, FoloError, FoloGpuOomError,
     FoloInternalError, FoloInvalidConfigError, FoloInvalidHandleError, FoloInvalidImageError,
-    FoloInvalidUtf8Error, FoloInvalidWeightsError, FoloIoError, FoloLibraryNotFoundError,
+    FoloInvalidUtf8Error, FoloInvalidWeightsError, FoloIoError, FoloLibraryNotFoundError, FoloMissingToolError,
     FoloNotSupportedError, FoloNullPointerError, FoloPanicError, FoloStatus,
 )
+from .export_formats import SUPPORTED_EXPORT_FORMATS, ExportFormat, ExportPlan, ExportStep
+from .model import Folo
+from .results import Boxes, Keypoints, Masks, ObbBoxes, Probs, Results
 from .tracker import Tracker
 from .types import (
-    DetectionBox, DetectorInfo, DeviceInfo, DevicesReport, EffectiveInference,
+    ClassMetrics, DetectionBox, DetectorInfo, DeviceInfo, DevicesReport, EffectiveInference,
     ExportResult, ImageInput, PredictionResult, PresetProfileEntry, ProfileReport,
-    Timing, TrackResult,
+    Timing, TrackResult, TrainResult, ValMetrics,
 )
+
+#: :class:`Folo` under the name that code written for other YOLO packages uses.
+YOLO = Folo
 
 __version__ = "0.1.0"
 
@@ -35,6 +41,9 @@ def library_version(*, lib: Optional[Union[str, os.PathLike[str]]] = None) -> st
 
 __all__ = [
     "EXPECTED_ABI_VERSION", "__version__", "abi_version", "library_version",
+    "Folo", "YOLO", "Results", "Boxes", "Probs", "ObbBoxes", "Masks", "Keypoints",
+    "ValMetrics", "ClassMetrics", "TrainResult",
+    "SUPPORTED_EXPORT_FORMATS", "ExportFormat", "ExportPlan", "ExportStep",
     "Detector", "Tracker", "devices", "export", "ImageInput", "DetectionBox",
     "Timing", "EffectiveInference", "PredictionResult", "TrackResult", "DeviceInfo",
     "DevicesReport", "DetectorInfo", "PresetProfileEntry", "ProfileReport", "ExportResult",
@@ -42,5 +51,5 @@ __all__ = [
     "FoloNullPointerError", "FoloInvalidUtf8Error", "FoloInvalidConfigError",
     "FoloInvalidHandleError", "FoloInvalidImageError", "FoloInvalidWeightsError",
     "FoloIoError", "FoloDeviceNotFoundError", "FoloGpuOomError", "FoloNotSupportedError",
-    "FoloInternalError", "FoloPanicError",
+    "FoloInternalError", "FoloPanicError", "FoloCliError", "FoloCliNotFoundError", "FoloMissingToolError",
 ]

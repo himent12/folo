@@ -1,0 +1,145 @@
+"""Turns the ``source`` of :meth:`folo.Folo.predict` into single images: folders, lists, arrays and iterators."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path, PurePath
+from typing import Any, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple
+
+from ._images import _is_pil_image
+from .errors import FoloInvalidImageError, FoloStatus
+from .types import ImageInput
+
+# The same files as `folo predict FOLDER` (folo_data::IMAGE_EXTENSIONS).
+IMAGE_SUFFIXES = frozenset((".jpg", ".jpeg", ".png", ".bmp", ".webp"))
+VIDEO_SUFFIXES = frozenset((".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"))
+
+
+class Item(NamedTuple):
+    """One image to run: what to hand to the detector, its path if it has one, and the name of its saved copy."""
+
+    source: Any
+    path: Optional[str] = None
+    relative: Optional[PurePath] = None
+
+
+class Sources(NamedTuple):
+    """The images of one call. ``single``: the caller passed one image, so one result is returned, not a list."""
+
+    items: Iterable[Item]
+    single: bool
+    #: The items come from the caller's iterator, which may reuse one image for every frame.
+    lazy: bool = False
+
+
+def _bad(message: str) -> FoloInvalidImageError:
+    return FoloInvalidImageError(message, status=FoloStatus.INVALID_IMAGE, code="invalid_image")
+
+
+def _is_buffer_tuple(source: Any) -> bool:
+    """Whether a tuple is one raw image, ``(buffer, width, height[, channels[, stride]])``, not a tuple of images."""
+    return (
+        isinstance(source, tuple) and 3 <= len(source) <= 5
+        and isinstance(source[0], (bytes, bytearray, memoryview)) and all(isinstance(n, int) for n in source[1:])
+    )
+
+
+def _walk(root: Path, folder: Path, ancestors: Set[str]) -> Iterator[Item]:
+    """Every image below ``folder`` in name order, as ``folo predict`` visits them. Links back to a parent are skipped."""
+    for name in sorted(os.listdir(folder)):
+        path = folder / name
+        if path.is_dir():
+            real = os.path.realpath(path)
+            if real not in ancestors:
+                yield from _walk(root, path, ancestors | {real})
+        elif path.suffix.lower() in IMAGE_SUFFIXES:
+            yield Item(str(path), str(path), path.relative_to(root))
+
+
+def _from_path(source: Any) -> List[Item]:
+    text = os.fsdecode(source)
+    path = Path(text)
+    if "://" in text or (path.suffix.lower() in VIDEO_SUFFIXES and not path.is_dir()):
+        # The text is left out: a stream URL may hold a password.
+        raise _bad("a video or stream cannot be mixed with images: pass it as the only source")
+    if not path.is_dir():
+        return [Item(text, text, PurePath(path.name))]
+    if not (found := list(_walk(path, path, {os.path.realpath(path)}))):
+        raise _bad(f"no images found in {text} (supported: {', '.join(sorted(IMAGE_SUFFIXES))})")
+    return found
+
+
+def _expand(source: Any) -> Iterator[Item]:
+    if isinstance(source, (str, os.PathLike)):
+        yield from _from_path(source)
+    else:
+        yield Item(source)
+
+
+def _frame_count(source: Any) -> Optional[int]:
+    """The number of images in an ``(N, H, W, C)`` array, or ``None`` for anything else."""
+    shape = getattr(source, "shape", None) if hasattr(source, "__array_interface__") else None
+    return int(shape[0]) if isinstance(shape, tuple) and len(shape) == 4 else None
+
+
+def expand_sources(source: Any) -> Sources:
+    """Splits ``source`` into images. Paths are looked up now, so a missing folder fails before anything runs."""
+    if isinstance(source, (str, os.PathLike)):
+        is_folder = Path(os.fsdecode(source)).is_dir()
+        return Sources(_from_path(source), single=not is_folder)
+    if (count := _frame_count(source)) is not None:
+        return Sources([Item(source[i]) for i in range(count)], single=False)
+    if (
+        isinstance(source, (ImageInput, bytes, bytearray, memoryview)) or _is_buffer_tuple(source)
+        or _is_pil_image(source) or hasattr(source, "__array_interface__")
+    ):
+        return Sources([Item(source)], single=True)
+    if isinstance(source, (list, tuple)):
+        return Sources([item for one in source for item in _expand(one)], single=False)
+    if hasattr(source, "__iter__") and not isinstance(source, (dict, set, frozenset)):
+        return Sources((item for one in source for item in _expand(one)), single=False, lazy=True)
+    return Sources([Item(source)], single=True)  # The detector says what it accepts.
+
+
+class SaveNames:
+    """Picks the file each annotated image is saved to, so that no two images share one and no input is replaced."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self._taken: Set[str] = set()
+        self._frames = 0
+
+    def next(self, item: Item, inputs: Set[str], suffix: Optional[str] = None) -> Path:
+        if item.relative is not None:
+            # PNG stays PNG; everything else becomes JPEG, like `folo predict --save`.
+            name = item.relative.with_suffix(suffix or (".png" if item.relative.suffix.lower() == ".png" else ".jpg"))
+        else:
+            name, self._frames = PurePath(f"image_{self._frames:06d}.jpg"), self._frames + 1
+        target, copy = self.folder / name, 1
+        while (key := os.path.normcase(os.path.realpath(target)).lower()) in self._taken:
+            copy += 1
+            target = self.folder / name.with_name(f"{name.stem}_{copy}{name.suffix}")
+        if key in inputs:
+            raise ValueError(f"saving would replace the input {target}: pass another save_dir")
+        self._taken.add(key)
+        return target
+
+
+def input_keys(items: Iterable[Item]) -> Set[str]:
+    """The files that :class:`SaveNames` must not write to."""
+    return {os.path.normcase(os.path.realpath(item.path)).lower() for item in items if item.path is not None}
+
+
+def fresh_dir(parent: Path, name: str) -> Path:
+    """``parent/name``, or ``name-2``, ``name-3``... when taken: creates and returns a folder that did not exist."""
+    number = 1
+    while True:
+        folder = parent / (name if number == 1 else f"{name}-{number}")
+        try:
+            folder.mkdir(parents=True)
+            return folder
+        except FileExistsError:
+            number += 1
+
+
+__all__: Tuple[str, ...] = ("Item", "Sources", "SaveNames", "expand_sources", "fresh_dir", "input_keys")

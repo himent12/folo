@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os, subprocess, unittest
+import os, unittest
 from functools import partial
 from pathlib import Path
 from typing import Optional
@@ -34,15 +34,9 @@ class TestSyntheticEndToEnd(unittest.TestCase):
         if (env_model := os.environ.get("FOLO_TEST_MODEL", "").strip()) and Path(env_model).is_file():
             cls._model_path = Path(env_model).resolve()
             return
-        if cls._cli_path is not None:
-            ds_dir, cli = cls._tmp_dir / "shapes", str(cls._cli_path)
-            run = partial(subprocess.run, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            run([cli, "dataset", "synth", str(ds_dir), "--images", "4", "--imgsz", "64"])
-            run([cli, "train", "--data", str(ds_dir), "--model", "folo-n", "--imgsz", "64",
-                 "--epochs", "1", "--batch", "2", "--device", "cpu", "--project", str(cls._tmp_dir / "runs"), "--name", "synth"])
-            if (best := cls._tmp_dir / "runs" / "synth" / "weights" / "best.folo").is_file():
-                cls._model_path = best
-                return
+        if (run := _helpers.synthetic_run()) is not None:
+            cls._model_path = run.model
+            return
         if (real_dir := _helpers.real_checkpoints_dir()) is not None:
             cls._model_path = real_dir / "folo-n.folo"
 

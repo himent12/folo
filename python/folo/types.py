@@ -366,7 +366,11 @@ class ProfileReport:
 
 @dataclass(frozen=True)
 class ExportResult:
-    """Summary returned by :func:`folo.export`."""
+    """Summary returned by :func:`folo.export` and :meth:`folo.Folo.export`.
+
+    ``files`` lists what a deployment format wrote; for the native formats it is empty and ``path`` is the file.
+    ``validated`` is ``False`` for formats that FOLO's own tests do not run and compare.
+    """
 
     path: str
     bytes: int
@@ -381,6 +385,8 @@ class ExportResult:
     opset: Optional[int] = None
     imgsz: Optional[int] = None
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
+    files: Tuple[str, ...] = ()
+    validated: bool = True
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> ExportResult:
@@ -389,3 +395,71 @@ class ExportResult:
             "fused": (bool, False), "source": (str, ""), "arch": (str, ""), "classes": (_str_tuple, ()),
             "coco_fit": (bool, False), "seconds": (float, 0.0), "opset": (None, None), "imgsz": (None, None),
         }, raw_json=data)
+
+
+@dataclass(frozen=True)
+class ClassMetrics:
+    """Validation metrics of one class."""
+
+    class_id: int
+    name: str
+    map50: float
+    map50_95: float
+    precision: float
+    recall: float
+
+
+@dataclass(frozen=True)
+class ValMetrics:
+    """Accuracy on a dataset, returned by :meth:`folo.Folo.val`. ``raw`` is the whole ``folo val --json`` record."""
+
+    map50: float
+    map50_95: float
+    precision: float
+    recall: float
+    per_class: Tuple[ClassMetrics, ...] = ()
+    #: The confidence that ``precision`` and ``recall`` are taken at, when known.
+    best_f1_conf: Optional[float] = None
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any], names: Tuple[str, ...] = ()) -> ValMetrics:
+        rows = []
+        for row in data.get("per_class") or ():
+            index = int(row["class"])
+            name = row.get("name") or (names[index] if index < len(names) else str(index))
+            rows.append(ClassMetrics(index, str(name), *(float(row[k]) for k in ("map50", "map50_95", "precision", "recall"))))
+        return cls(
+            *(float(data[k]) for k in ("map50", "map50_95", "precision", "recall")),
+            per_class=tuple(rows), best_f1_conf=_opt_float(data.get("best_f1_conf")), raw=data,
+        )
+
+
+@dataclass(frozen=True)
+class TrainResult:
+    """A finished training run, returned by :meth:`folo.Folo.train`. ``raw`` is the last ``folo train --json`` record."""
+
+    run_dir: str
+    best_weights: Optional[str]
+    last_weights: Optional[str]
+    #: Validation metrics of the best epoch.
+    metrics: Optional[ValMetrics]
+    #: ``"completed"``, or ``"stopped"`` when it was asked to end early.
+    status: str
+    epochs: int
+    epochs_completed: int
+    early_stopped: bool = False
+    best_epoch: Optional[int] = None
+    #: The ``epoch`` record of every epoch, with ``train_loss``, ``val`` and ``duration_s``.
+    history: Tuple[Dict[str, Any], ...] = field(default=(), repr=False)
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any], history: Tuple[Dict[str, Any], ...] = (), names: Tuple[str, ...] = ()) -> TrainResult:
+        weights, best, metrics = data.get("weights") or {}, data.get("best") or {}, data.get("best_metrics")
+        return cls(
+            run_dir=str(data["run_dir"]), best_weights=weights.get("best"), last_weights=weights.get("last"),
+            metrics=ValMetrics.from_dict(metrics, names) if metrics else None, status=str(data.get("status", "")),
+            epochs=int(data.get("epochs", 0)), epochs_completed=int(data.get("epochs_completed", 0)),
+            early_stopped=bool(data.get("early_stopped", False)), best_epoch=best.get("epoch"), history=history, raw=data,
+        )

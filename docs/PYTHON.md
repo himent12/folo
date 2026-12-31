@@ -4,6 +4,13 @@ The native FOLO Python SDK (`python/folo/`) gives Python 3.9–3.13 applications
 object detection, hardware preset profiling, ByteTrack multi-object tracking, and `.folo`/ONNX export engine over
 [`folo-ffi`](FFI.md) (`ctypes`).
 
+There are two ways to use it:
+
+- [`folo.Folo`](#one-object-for-everything-folofolo) (also `folo.YOLO`): one object that predicts, tracks, validates,
+  trains, profiles and exports. Start here.
+- [`folo.Detector`](#the-detector-directly) and [`folo.Tracker`](#bytetrack-multi-object-tracking): the native handles
+  that `Folo` is built on, with nothing in between.
+
 - **Zero required dependencies**: installs and runs on Python 3.9–3.13 stdlib alone — no PyTorch, ONNX Runtime,
   CUDA, or CPython C-extension build toolchain (`python3-dev` / `maturin`).
 - **Optional NumPy & Pillow interop**: pass C-contiguous or row-strided HWC `uint8` RGB or RGBA `numpy.ndarray`
@@ -18,7 +25,10 @@ object detection, hardware preset profiling, ByteTrack multi-object tracking, an
 # 1. Build the native C-ABI shared library
 cargo build --release -p folo-ffi
 
-# 2. Install the Python package (editable), or set PYTHONPATH=python
+# 2. For training, validation, videos, downloads and int8 weights, build the folo program too
+cargo build --release -p folo-cli
+
+# 3. Install the Python package (editable), or set PYTHONPATH=python
 pip install -e python
 ```
 
@@ -26,9 +36,12 @@ Optional runtime extras:
 
 ```sh
 pip install -e "python[numpy]"   # optional NumPy interop
-pip install -e "python[pillow]"  # optional Pillow interop
-pip install -e "python[all]"     # both
+pip install -e "python[pillow]"  # optional Pillow interop, and drawing
+pip install -e "python[pandas]"  # optional Results.to_df()
+pip install -e "python[all]"     # all three
 ```
+
+The extras `openvino`, `ncnn` and `mnn` install the converters of those [export formats](#deployment-formats).
 
 ### Native library discovery order
 
@@ -41,7 +54,142 @@ this order and verifies `folo_abi_version() == 1` on load:
 4. `CARGO_TARGET_DIR/{release,fast,debug}/` and repository `target/{release,fast,debug}/`.
 5. Platform system library search path.
 
-## Quick start
+The `folo` program is looked up in a similar order: the `cli=` argument of `Folo`, `FOLO_CLI`, the package (`folo/_bin/`),
+the same `target` folders, then `PATH`.
+
+## One object for everything: `folo.Folo`
+
+```python
+import folo
+
+model = folo.Folo("folo-n", auto_download=True)  # or a file: folo.Folo("runs/train/weights/best.folo", device="gpu:0")
+
+result = model("photo.jpg", conf=0.3)            # the same as model.predict(...)
+print(result.verbose())                          # 2 person, 1 dog, 14.2 ms
+for box in result.boxes:
+    print(box.class_name, box.conf, box.xyxy)
+result.save("photo-boxes.jpg")                   # needs Pillow
+
+metrics = model.val("data.yaml")
+print(metrics.map50_95, metrics.per_class[0].name)
+
+run = model.train("data.yaml", epochs=50, on_event=print)
+print(run.best_weights, run.metrics.map50_95)    # and `model` now uses the best weights
+
+model.export("onnx", dynamic=True)
+model.close()                                    # or: with folo.Folo("folo-n") as model:
+```
+
+`weights` is a `.folo` file or a published name (`folo weights list`). A name that is not in the weight cache is only
+downloaded with `auto_download=True`, which runs `folo weights pull`. `pretrained=False` takes an architecture such as
+`folo2-n` instead and trains it from scratch. The network is loaded the first time this process needs it, so an object
+that only trains, validates or exports takes no memory for it.
+
+### Predict
+
+`model.predict(source, conf=, iou=, preset=, batch=1, stream=False, save=False, save_dir=)` takes every
+[image source](#accepted-image-sources-source) and every option of `Detector.predict`, and also:
+
+| `source` | Returns |
+|---|---|
+| one image | one `Results` |
+| a folder (searched recursively, in name order), a list, or an `(N, H, W, C)` array | a list |
+| an iterator of frames | a list, or with `stream=True` a generator that holds one batch in memory at a time |
+| a video file, or an `http(s)://` or `rtsp(s)://` stream | the same, one `Results` per frame |
+
+Videos run through the `folo` program and ffmpeg. They also take the options of `folo predict`, such as `vid_stride=2` or
+`max_frames=100`. Their results hold no pixels, so `plot()` does not work on them, but `save=True` writes one annotated
+MP4. A camera stream has no end, so it needs `stream=True` or `max_frames`. Leaving the loop stops the program.
+
+`save=True` writes annotated copies to a new `runs/predict` folder, `save_dir=` to a folder of your choice. No input image
+is ever replaced. With `batch` over 1, images of different shapes share a square canvas, which can move scores slightly.
+
+### Results
+
+| | |
+|---|---|
+| `result.boxes` | A sequence of `DetectionBox` with one list per column: `.xyxy`, `.xywh` (centre and size), `.xyxyn`, `.xywhn` (fractions of the image), `.conf`, `.cls`, `.id` (`None` unless tracked), `.data`, and `.numpy()`. |
+| `result.names`, `.orig_shape`, `.speed`, `.path` | Class names by id, `(height, width)`, milliseconds per stage, and the source file. |
+| `result.summary()`, `.to_json()`, `.to_df()` | One entry per box. `normalize=True` gives fractions. `to_df()` needs pandas. |
+| `result.plot()`, `.save(path)` | The image with its boxes, as a `PIL.Image` or a file. Needs Pillow. |
+| `result.save_txt(path, save_conf=False)` | YOLO labels: `class cx cy w h [conf] [track id]`. Replaces an existing file. |
+| `result.save_crop(folder)` | Each box as an image, in one folder per class. Needs Pillow. |
+| `result.prediction`, `.tracks` | The native `PredictionResult` and, when tracked, `TrackResult`. |
+| `result.probs`, `.obb`, `.masks`, `.keypoints` | Typed containers for other tasks. `None` for a detection model. |
+
+The columns are plain Python lists. One image gives one `Results`, not a list, and it is true even when nothing was
+found. It keeps the image you passed, not a copy, so draw before you change it.
+
+### Track
+
+```python
+for result in model.track("clip.mp4", stream=True):
+    print(result.boxes.id, result.boxes.xyxy)
+
+while (frame := camera.read()) is not None:      # your own loop: one frame per call
+    result = model.track(frame, persist=True, bgr=True)
+```
+
+`track` takes what `predict` takes and gives every box an `id` (ByteTrack). `persist=True` continues the tracks of the
+previous call, and `reset_tracker()` ends them. `tracker={"track_buffer": 60}` passes options of `folo.Tracker`. Leave
+`conf` out unless you want weak boxes gone: ByteTrack uses them to keep a track through an occlusion.
+
+### Validate and train
+
+`val` and `train` run `folo val` and `folo train`. Their named arguments cover the common settings, and every other flag
+of the command works as a keyword with underscores: `patience=20` is `--patience 20`, `cos_lr=True` is `--cos-lr`.
+
+- `val(data, split=, imgsz=, batch=, conf=, iou=, preset=)` returns `ValMetrics`: `map50`, `map50_95`, `precision`,
+  `recall`, `per_class`, and the whole record in `raw`.
+- `train(data, epochs=, imgsz=, batch=, recipe=, project=, name=, resume=, overrides=)` starts from the object's weights
+  and returns `TrainResult`: `best_weights`, `last_weights`, `metrics`, `run_dir`, `history`. `overrides` sets any other
+  training key (`--set KEY=VALUE`). `on_event` gets every progress record while it runs (`step`, `epoch`, `log`, `done`).
+  An exception from it, or Ctrl+C, stops the run after its current batch.
+- `lora_rank` is passed on as `--lora-rank`. A `folo` program without that flag refuses it.
+
+A failed command raises `FoloCliError` with the program's message, `.code`, `.hint` and `.exit_code`.
+
+### Deployment formats
+
+`model.export(format, output=None, half=False, int8=False, dynamic=False, imgsz=None, batch=None, ...)` writes any format
+in `folo.SUPPORTED_EXPORT_FORMATS`:
+
+| Format | Output | Needs | `int8` | Validated |
+|---|---|---|---|---|
+| `folo` | fused `.folo` weights | `folo` program for `int8` | with `data=` | yes |
+| `onnx` | ONNX opset 17 | | | yes |
+| `triton` | model repository with `config.pbtxt` and `labels.txt` | | | no |
+| `deepstream` | `nvinfer` config, labels, box parser source and `Makefile` | | | no |
+| `tensorrt` (`engine`) | `.engine` for this GPU | `trtexec` or `tensorrt` | | no |
+| `openvino` | IR folder | `openvino` | | no |
+| `coreml` (`mlpackage`) | `.mlpackage` | `coremltools onnx2torch "torch==2.7.*"` | | no |
+| `tflite` (`litert`) | `.tflite`, NHWC input | `onnx2tf` | | no |
+| `ncnn` | `.param` and `.bin` folder | `pnnx` or `onnx2ncnn` | | no |
+| `mnn` | `.mnn` | `MNN` | weights only | no |
+| `rknn` | `.rknn` for `target="rk3588"` | `rknn-toolkit2` | with `data=` | no |
+
+Everything but `folo` starts from FOLO's own ONNX export. **Validated** means that FOLO's tests run the exported file and
+compare its boxes. The other formats follow the documentation of their tools, so compare a converted model with `model(...)`
+on a few images before you rely on it. `ExportResult.validated` says the same in code.
+
+```python
+print(model.export("tensorrt", half=True, dry_run=True))  # the plan: every command, and what is not installed
+model.export("triton", "repo", name="shapes", max_batch_size=8)
+model.export("deepstream", "ds", batch=4, conf=0.3)       # then run `make` in ds/ on the DeepStream machine
+```
+
+- `dry_run=True` returns the `ExportPlan` and writes nothing. A missing converter raises `FoloMissingToolError` with the
+  install command, also before anything is written.
+- The graph decodes its boxes by default, unlike `folo.export`: one `detections` output with corners in input pixels and a
+  score per class, before NMS. A one-to-one head gives final `x1 y1 x2 y2 score class` rows. `decode=False` keeps the raw
+  outputs. ncnn always gets the raw outputs, because `pnnx` converts the decode step wrongly.
+- Images go in as RGB in 0..1, centred on a gray (114) canvas. DeepStream pads with black instead, which can move scores
+  near the edges slightly.
+- Triton options: `name`, `version`, `backend` (`onnxruntime` or `tensorrt`), `max_batch_size` (0 turns batching off),
+  `preferred_batch_sizes`, `max_queue_delay_us`, `instances`, `gpus`, `cpu`, and `tensorrt=True` to run the ONNX file
+  through TensorRT. DeepStream options: `conf`, `iou`, `gpu_id`, `interval`, `gie_unique_id`.
+
+## The detector directly
 
 ```python
 import folo
@@ -127,7 +275,9 @@ with folo.Detector("folo-n.folo") as det, folo.Tracker(track_buffer=30, min_hits
 `Tracker.update` also accepts lists of `DetectionBox`, 6-tuples `(x1, y1, x2, y2, score, class_id)`, or dicts with
 `x1/y1/x2/y2/score|conf/class_id|class`.
 
-## Model export (`folo.coco_fit` preserved)
+## Native export (`folo.coco_fit` preserved)
+
+`folo.export` is the native export that `Folo.export` builds on. It writes raw head outputs unless you pass `decode=True`.
 
 ```python
 import folo
@@ -153,13 +303,15 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
 - **Typed results** (`folo/py.typed`): `DetectionBox` (`.xyxy`, `.xywh`, `.tlwh`, `.area`, `.conf`/`.score`,
   `.class_id`, `.class_name`, `.track_id`, `.age`, `.hits`), `Timing`, `EffectiveInference`, `PredictionResult`,
   `TrackResult`, `DeviceInfo`, `DevicesReport`, `DetectorInfo`, `PresetProfileEntry`, `ProfileReport`,
-  `ExportResult`. `.raw_json` of a prediction or track result is parsed the first time you read it, so a loop that
+  `ExportResult`, and from `Folo` also `Results`, `Boxes`, `ValMetrics`, `ClassMetrics`, `TrainResult` and
+  `ExportPlan`. `.raw_json` of a prediction or track result is parsed the first time you read it, so a loop that
   only uses the typed fields does not pay for it.
 - **Exception hierarchy**: every native error raises a typed subclass of `folo.FoloError` carrying `.status`
   (`FoloStatus`) and `.code` (snake_case): `FoloLibraryNotFoundError`, `FoloAbiMismatchError`,
   `FoloNullPointerError`, `FoloInvalidUtf8Error`, `FoloInvalidConfigError`, `FoloInvalidHandleError`,
   `FoloInvalidImageError`, `FoloInvalidWeightsError`, `FoloIoError`, `FoloDeviceNotFoundError`,
-  `FoloGpuOomError`, `FoloNotSupportedError`, `FoloInternalError`, and `FoloPanicError`.
+  `FoloGpuOomError`, `FoloNotSupportedError`, `FoloInternalError`, and `FoloPanicError`. The `folo` program adds
+  `FoloCliError` and `FoloCliNotFoundError`. `FoloMissingToolError` is also an `ImportError`.
 
 ## Testing
 

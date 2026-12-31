@@ -78,6 +78,31 @@ class FoloPanicError(FoloError):
     """Raised when a Rust panic was caught at the FFI boundary (``FOLO_ERR_PANIC``)."""
 
 
+class FoloCliError(FoloError):
+    """Raised when a ``folo`` command that the SDK runs (``val``, ``train``, ``quantize``, ``weights pull``) fails.
+
+    ``code`` is the CLI's stable error code and ``status`` the matching :class:`FoloStatus`, when there is one.
+    """
+
+    def __init__(self, message: str, *, code: Optional[str] = None, hint: Optional[str] = None, exit_code: Optional[int] = None) -> None:
+        self.hint, self.exit_code = hint, exit_code
+        super().__init__(f"{message} (hint: {hint})" if hint else message, status=_CLI_STATUS.get(code or ""), code=code)
+
+class FoloCliNotFoundError(FoloError):
+    """Raised when a method needs the ``folo`` command-line program and none can be found."""
+
+class FoloMissingToolError(FoloError, ImportError):
+    """Raised when an optional package or converter is not installed. The message says how to install it."""
+
+
+# CLI error codes (``folo_api::codes``) that mean the same as a native status.
+_CLI_STATUS: Dict[str, FoloStatus] = {
+    "usage": FoloStatus.INVALID_CONFIG, "invalid_config": FoloStatus.INVALID_CONFIG,
+    "invalid_weights": FoloStatus.INVALID_WEIGHTS, "invalid_image": FoloStatus.INVALID_IMAGE,
+    "io_error": FoloStatus.IO, "device_not_found": FoloStatus.DEVICE_NOT_FOUND,
+    "gpu_out_of_memory": FoloStatus.GPU_OOM, "not_supported": FoloStatus.NOT_SUPPORTED,
+}
+
 _STATUS_MAP: Dict[FoloStatus, Type[FoloError]] = {
     FoloStatus.NULL_POINTER: FoloNullPointerError, FoloStatus.INVALID_UTF8: FoloInvalidUtf8Error,
     FoloStatus.INVALID_CONFIG: FoloInvalidConfigError, FoloStatus.INVALID_HANDLE: FoloInvalidHandleError,
