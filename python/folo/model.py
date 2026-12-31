@@ -5,19 +5,22 @@ from __future__ import annotations
 import math
 import os
 import threading
+from dataclasses import replace
 from inspect import signature
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from ._cli import EventHook, Record, build_flags, find_cli, run_cli
 from ._ffi import PathLike, _is_strict_int, _require_bool
 from ._sources import Item, SaveNames, Sources, expand_sources, fresh_dir, input_keys, own_frame
+from ._training import public_settings, read_overrides, training_keys
 from ._video import is_live, is_video, predict_flags, score_floor, track_flags, video_command, video_results, video_target
-from ._weights import class_names, exported_format, is_architecture, resolve_weights
+from ._weights import class_names, exported_format, is_architecture, read_metadata, resolve_weights
 from .benchmark import BenchmarkReport, run_benchmark
+from .callbacks import TrainCallback, TrainRun, _Followers
 from .detector import Detector
-from .errors import FoloStatus, _invalid_config, _status_error
+from .errors import FoloError, FoloStatus, _invalid_config, _status_error
 from .export_formats import ExportPlan, export_model, get_format
 from .results import Results
 from .tracker import Tracker
@@ -407,31 +410,57 @@ class Folo:
     def train(
         self, data: Optional[PathLike] = None, *, epochs: Optional[int] = None, imgsz: Optional[int] = None,
         batch: Optional[Union[int, str]] = None, recipe: Optional[str] = None, lora_rank: Optional[int] = None,
+        lora_alpha: Optional[float] = None, lora_target: Optional[Union[str, Sequence[str]]] = None,
+        lora_train_bn: Optional[bool] = None, lora_save_adapter: Optional[bool] = None, csv: Optional[bool] = None,
+        tensorboard: Optional[bool] = None, jsonl: Optional[bool] = None, webhook: Optional[str] = None,
         device: Optional[str] = None, project: Optional[PathLike] = None, name: Optional[str] = None,
         resume: Optional[PathLike] = None, overrides: Optional[Mapping[str, Any]] = None,
-        on_event: Optional[EventHook] = None, verbose: bool = True, **options: Any,
+        callbacks: Iterable[TrainCallback] = (), on_event: Optional[EventHook] = None, verbose: bool = True, **options: Any,
     ) -> TrainResult:
         """Trains with ``folo train``, starting from this model's weights, then switches this object to the best ones.
 
-        ``on_event`` gets every progress record as it happens: ``step``, ``epoch`` with its validation metrics, ``log``
-        and ``done``. An exception from it, or Ctrl+C, stops the run after its current batch, or by force when that takes
-        over a minute. ``overrides`` sets any other training key (``--set``), ``resume`` continues a checkpoint, and
-        ``options`` are the command's other flags with underscores, such as ``patience=20`` or ``cos_lr=True``.
-        ``lora_rank`` needs a ``folo`` program that has it.
+        ``resume`` continues a checkpoint. ``overrides`` sets any other training key (``--set``), and ``options`` are the
+        command's other flags with underscores, such as ``patience=20`` or ``cos_lr=True``.
+
+        ``lora_rank`` above 0 trains low-rank adapters and the detection head, and keeps the rest of the weights.
+        ``lora_target`` says which layers get one: ``backbone_and_neck`` (the default), ``all_conv1x1``, ``all_linear``,
+        ``attention_qkv_proj``, or a list of patterns such as ``["neck", "backbone.*.cv1"]``. The update is scaled by
+        ``lora_alpha / lora_rank``. The best weights have the adapters merged in, and ``lora_adapter`` of the result is
+        the file that only has what was trained.
+
+        ``csv``, ``tensorboard`` and ``jsonl`` write ``results.csv``, a TensorBoard event file and ``tracker.jsonl`` in the
+        folder of the run. ``webhook`` is an ``http://`` address that gets the same records.
+
+        ``callbacks`` are objects of :class:`folo.callbacks.TrainCallback`, for example for W&B, MLflow or ClearML.
+        ``on_event`` gets every progress record as it is: ``status``, ``step``, ``epoch``, ``log`` and ``done``. An
+        exception from either, or Ctrl+C, stops the run after its current batch, or by force when that takes over a minute.
         """
         self._require_open()
         if self._exported is not None:
             self._require_native("train")
         if (data is None) == (resume is None):
             raise _invalid_config("train() needs data=, or resume= with a checkpoint, and not both")
+        lora = {
+            "lora_rank": lora_rank, "lora_alpha": lora_alpha, "lora_target": lora_target, "lora_train_bn": lora_train_bn,
+            "lora_save_adapter": lora_save_adapter,
+        }
+        trackers = {"csv": csv, "tensorboard": tensorboard, "jsonl": jsonl, "webhook": webhook}
+        overrides = read_overrides(overrides)
+        keys = training_keys(lora, trackers, overrides, resumed=resume is not None)
+        if device is None and resume is None:  # A resumed run goes on where it was.
+            device = self.device
+        shown = public_settings({
+            "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe, "device": device, **lora, **trackers, **options, **overrides,
+        })
+        run = TrainRun(model=self._training_name(resume), name=name, settings=shown, resumed=resume is not None)
+        followers = _Followers(callbacks, run)
         cli = find_cli(self._cli)
         start: Dict[str, Any] = {}
         if resume is None:
             start = {"model": self._architecture} if self._weights is None else {"weights": self._weights}
         flags = {
             **start, "resume": resume, "data": data, "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe,
-            "lora_rank": lora_rank, "device": device if device is not None or resume is not None else self.device,
-            "project": project, "name": name, "set": dict(overrides) if overrides else None,
+            "device": device, "project": project, "name": name, "set": keys or None,
         }
         args = ["train", *_merge_flags("train", flags, options, cli)]
         self._unload()  # Training wants the GPU memory, and the weights change afterwards anyway.
@@ -442,18 +471,38 @@ class Folo:
                 history.append(record)
             if on_event is not None:
                 on_event(record)
+            followers.handle(record)
 
-        # A long run writes a record per step: keep only the last one.
-        records = run_cli(args, cli=cli, on_event=watch, verbose=verbose, keep=lambda r: r.get("event") == "done")
-        if not records:
-            raise _status_error(FoloStatus.INTERNAL, "`folo train` ended without a summary")
-        weights = records[-1].get("weights") or {}
-        trained = weights.get("best") or weights.get("last")
-        if trained:
-            with self._lock:
-                self._weights = Path(os.path.abspath(trained))
-            self._unload()
-        return TrainResult.from_dict(records[-1], tuple(history), class_names(self._weights) if trained and self._weights else ())
+        try:
+            # A long run writes a record per step: keep only the last one.
+            records = run_cli(args, cli=cli, on_event=watch, verbose=verbose, keep=lambda r: r.get("event") == "done")
+            if not records:
+                raise _status_error(FoloStatus.INTERNAL, "`folo train` ended without a summary")
+            weights = records[-1].get("weights") or {}
+            trained = weights.get("best") or weights.get("last")
+            if trained:
+                with self._lock:
+                    self._weights = Path(os.path.abspath(trained))
+                self._unload()
+            names, adapter = (class_names(self._weights), self._weights.with_name("best.lora.folo")) if trained and self._weights else ((), None)
+            result = TrainResult.from_dict(records[-1], tuple(history), names)
+            if adapter is not None and adapter.is_file():
+                result = replace(result, lora_adapter=str(adapter))
+        except BaseException as exc:
+            followers.fail(exc)
+            raise
+        followers.finish(result)
+        return result
+
+    def _training_name(self, resume: Optional[PathLike]) -> str:
+        """The architecture that a run trains, for its callbacks, or nothing if its file does not say. The name of the file can be private."""
+        path = self._weights if resume is None else Path(os.fsdecode(resume))
+        if path is None:
+            return self._architecture or ""
+        try:
+            return read_metadata(path).get("folo.arch", "")
+        except FoloError:  # For the program to refuse.
+            return ""
 
     def profile(self, source: Optional[Any] = None, *, budget_ms: Optional[float] = None, **options: Any) -> ProfileReport:
         """Times the inference presets on this machine and recommends one. See :meth:`folo.Detector.profile`."""

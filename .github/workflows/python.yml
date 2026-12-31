@@ -1,0 +1,56 @@
+name: python
+# The Python SDK without its native library, in under a minute and without a Rust build: the oldest Python that it supports, and
+# Windows with its paths, file locks and batch files. The tests that call native code skip themselves here. ci.yml runs
+# all of them, on Linux and on Windows, with the library and the program that it builds.
+on:
+  pull_request:
+    paths:
+      - python/**
+      - tools/test-tmp.sh
+      - .github/workflows/python.yml
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: python-${{ github.ref }}
+  cancel-in-progress: true
+# Runners: see ci.yml.
+env:
+  PYTHONPATH: python
+jobs:
+  sdk:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            python: "3.9" # requires-python in python/pyproject.toml
+            pins: numpy==2.0.2 pillow==11.3.0 # the last for Python 3.9
+            # Always this image: setup-python has no Python 3.9 for newer versions of Ubuntu.
+            runs-on: '"ubuntu-24.04"'
+          - os: windows
+            python: "3.12"
+            pins: numpy==2.5.4 pillow==13.0.0
+            runs-on: ${{ (!github.event.pull_request.head.repo.fork && vars.RUNS_ON_WINDOWS) || '"windows-latest"' }}
+    name: sdk (${{ matrix.os }}, ${{ matrix.python }})
+    runs-on: ${{ fromJSON(matrix.runs-on) }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # The package has no required dependency, so the tests run without any first, and then again with the optional ones.
+      - name: test
+        shell: bash
+        run: bash tools/test-tmp.sh python -m unittest discover -s python/tests -p "test_*.py" -v
+      - name: test with NumPy and Pillow
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/sdk-venv"
+          python="$RUNNER_TEMP/sdk-venv/bin/python"
+          [ -e "$python" ] || python="$RUNNER_TEMP/sdk-venv/Scripts/python.exe"
+          "$python" -m pip install --disable-pip-version-check ${{ matrix.pins }}
+          "$python" -c "import numpy, PIL"
+          bash tools/test-tmp.sh "$python" -m unittest discover -s python/tests -p "test_*.py" -v

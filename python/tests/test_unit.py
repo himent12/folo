@@ -76,9 +76,11 @@ def _pixels(norm: MemoryImageSource) -> bytes: return ctypes.string_at(norm.ptr,
 
 
 class TestAbiAndDevices(unittest.TestCase):
+    @_helpers.needs_library
     def test_abi_and_library_version(self) -> None:
         self.assertEqual((folo.abi_version(), folo.library_version()), (folo.EXPECTED_ABI_VERSION, folo.__version__))
 
+    @_helpers.needs_library
     def test_devices_report(self) -> None:
         rep = folo.devices()
         self.assertIn(rep.default_device, {d.id for d in rep.devices})
@@ -499,6 +501,7 @@ class TestImageNormalization(unittest.TestCase):
 
 
 class TestTrackerAndLoadErrors(unittest.TestCase):
+    @_helpers.needs_library
     def test_tracker_lifecycle_update_coasting_and_reset(self) -> None:
         with folo.Tracker(high_thresh=0.5, low_thresh=0.1, new_track_thresh=0.6, track_buffer=5, min_hits=1) as trk:
             self.assertFalse(trk.closed)
@@ -531,6 +534,7 @@ class TestTrackerAndLoadErrors(unittest.TestCase):
         trk.close()
         _helpers.assert_raises_all(self, FoloInvalidHandleError, (lambda: trk.update([]), trk.reset))
 
+    @_helpers.needs_library
     def test_tracker_validation_and_edge_cases(self) -> None:
         with self.assertRaises(FoloInvalidConfigError): folo.Tracker(min_hits=0)
         with folo.Tracker(high_thresh=0.05, min_hits=2, class_aware=False) as trk:
@@ -546,6 +550,7 @@ class TestTrackerAndLoadErrors(unittest.TestCase):
                 lambda: trk.update([(0.0, 0.0, 10.0, 10.0, 0.9, 0)], class_names="person"),
             ))
 
+    @_helpers.needs_library
     def test_profile_report_schema_and_strict_bool_options(self) -> None:
         raw = {
             "arch": "folo-n", "device": "cpu", "precision": "f32", "task": "predict",
@@ -578,6 +583,7 @@ class TestTrackerAndLoadErrors(unittest.TestCase):
             lambda: folo.Detector("a.folo", device="cpu", tensor_cores="yes"),  # type: ignore[arg-type]
         ))
 
+    @_helpers.needs_library
     def test_detector_load_error_mapping(self) -> None:
         missing = "/nonexistent/does_not_exist.folo"
         for args, kwargs, exc_cls, status in (

@@ -18,6 +18,7 @@ on:
       - "!.github/workflows/desktop.yml"
       - "!.github/workflows/release.yml"
       - "!.github/workflows/wheels.yml"
+      - "!.github/workflows/python.yml"
       - apps/studio/package.json
       - apps/studio/package-lock.json
       - apps/studio/src/lib/trainCli.fixtures.json
@@ -176,3 +177,20 @@ jobs:
           FOLO_CLI="$target_dir/debug/folo" \
           PYTHONPATH=python:python/tests bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest -v \
             test_unit.TestImageNormalization test_runtimes test_solutions
+      # On Windows `test apps` has built both already, so this needs no second build: the program is in the target folder, and
+      # the library in one of the folders below it.
+      - uses: actions/setup-python@v5
+        if: matrix.os == 'windows' && matrix.shard == 'apps'
+        with:
+          python-version: "3.12"
+      - name: test Python SDK (Windows)
+        if: matrix.os == 'windows' && matrix.shard == 'apps'
+        shell: bash
+        run: |
+          debug="${CARGO_TARGET_DIR:-target}/debug"
+          FOLO_LIB="$(find "$debug" -name folo_ffi.dll -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2-)"
+          FOLO_CLI="$debug/folo.exe"
+          # Without them the tests of native code would skip.
+          ls -l "$FOLO_LIB" "$FOLO_CLI"
+          export FOLO_LIB FOLO_CLI PYTHONPATH=python
+          bash tools/test-tmp.sh python -m unittest discover -s python/tests -p "test_*.py" -v

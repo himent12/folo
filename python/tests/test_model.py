@@ -164,6 +164,7 @@ class TestFolo(unittest.TestCase):
         self.model([path, FRAME], bgr=True, batch=2)
         self.assertEqual([call["bgr"] for call in self.native.calls], [False, True])
 
+    @_helpers.needs_library
     def test_saving_keeps_names_and_inputs(self) -> None:
         if _helpers.optional_import("PIL.Image") is None: self.skipTest("Pillow not installed")
         folder, out = self.images("a.png", "sub/a.png"), self.tmp / "out"
@@ -184,6 +185,7 @@ class TestFolo(unittest.TestCase):
             "runs/predict/image_000000.jpg", "runs/predict/image_000001.jpg", "runs/predict-2/image_000000.jpg", "runs/track/image_000000.jpg",
         ])
 
+    @_helpers.needs_library
     def test_frames_never_replace_a_file(self) -> None:
         if _helpers.optional_import("PIL.Image") is None: self.skipTest("Pillow not installed")
         out = self.images("image_000001.jpg", "a.jpg", "a.bmp")
@@ -196,6 +198,7 @@ class TestFolo(unittest.TestCase):
         self.assertEqual({name: (out / name).read_bytes() for name in photos}, photos)
         self.assertEqual(len(list(out.iterdir())), 3 + 2 + 4)
 
+    @_helpers.needs_library
     def test_tracking_gives_every_box_an_id(self) -> None:
         results = self.model.track([FRAME] * 3, imgsz=64)
         self.assertEqual([r.boxes.id for r in results], [[1]] * 3)
@@ -208,6 +211,7 @@ class TestFolo(unittest.TestCase):
         self.model.track(FRAME, conf=0.4)
         self.assertEqual((len(self.native.calls), round(self.native.calls[-1]["conf"], 4)), (7, 0.1295))
 
+    @_helpers.needs_library
     def test_tracked_boxes_score_over_conf(self) -> None:
         # dfl-loop moves scores after the detector's own cut, so the tracker's input is cut again: over `conf`, not at it.
         with mock.patch.object(_Detector, "score", 0.75):
@@ -232,6 +236,7 @@ class TestFolo(unittest.TestCase):
             self.model.track(FRAME, imgsz=96, tracker={"low_thresh": 0.2})
         self.assertEqual([call["conf"] for call in self.native.calls[-2:]], [0.2, 0.2])
 
+    @_helpers.needs_library
     def test_persist_continues_tracks_between_calls(self) -> None:
         self.assertEqual([self.model.track(FRAME, persist=True).tracks.frame_id for _ in range(3)], [1, 2, 3])
         self.assertEqual(self.model.track(FRAME).tracks.frame_id, 1)  # A call of its own leaves them alone.

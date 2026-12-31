@@ -60,7 +60,7 @@ elif args[0] == "train":
     if mode == "silent": sys.exit(0)
     stopped = []
     if mode == "long": signal.signal(signal.SIGINT, lambda *_: stopped.append(1))
-    say(event="step", epoch=1, step=1, group=os.getpgrp())
+    say(event="step", epoch=1, step=1, group=getattr(os, "getpgrp", int)())
     if mode == "long":
         while not stopped: time.sleep(0.005)
         # More than a pipe holds: a parent that stops reading would leave this waiting.
@@ -76,7 +76,10 @@ elif args[0] == "train":
 '''
 
 
-@unittest.skipIf(sys.platform == "win32", "the stub program needs a shebang line")
+# The stub is a batch file there, and those ask whether to end instead of passing the signal on.
+needs_signals = unittest.skipIf(sys.platform == "win32", "a batch file does not pass signals on")
+
+
 class TestCliBridge(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = _helpers.make_temp_dir("cli")
@@ -101,7 +104,7 @@ class TestCliBridge(unittest.TestCase):
 
     def test_train_reports_events_and_switches_to_the_best_weights(self) -> None:
         events: List[Dict[str, Any]] = []
-        result = self.model.train("data.yaml", epochs=1, batch="auto", recipe="finetune", lora_rank=8, cos_lr=True, on_event=events.append,
+        result = self.model.train("data.yaml", epochs=1, batch="auto", recipe="finetune", cos_lr=True, on_event=events.append,
                                   overrides={"mosaic": 0.5, "note": "a b", "freeze": True, "scales": [1, 2]}, verbose=False)
         self.assertEqual([e["event"] for e in events], ["step", "epoch", "done"])
         self.assertEqual((result.status, result.epochs_completed, result.best_epoch, len(result.history)), ("completed", 1, 1, 1))
@@ -111,9 +114,43 @@ class TestCliBridge(unittest.TestCase):
         self.assertEqual((result.metrics.map50, result.metrics.per_class[0].name), (0.5, "cat"))
         self.assertEqual(self.model.weights, self.tmp / "run" / "best.folo")
         self.assertEqual(self.calls(), [[
-            "train", f"--weights={self.weights}", "--data=data.yaml", "--epochs=1", "--batch=auto", "--recipe=finetune", "--lora-rank=8",
+            "train", f"--weights={self.weights}", "--data=data.yaml", "--epochs=1", "--batch=auto", "--recipe=finetune",
             "--device=cpu", "--set=mosaic=0.5", "--set=note=a b", "--set=freeze=true", "--set=scales=[1, 2]", "--cos-lr", "--json",
         ]])
+
+    def test_lora_and_trackers_are_training_keys(self) -> None:
+        train = lambda **options: self.model.train("data.yaml", verbose=False, **options)
+        (self.tmp / "run").mkdir()
+        (self.tmp / "run" / "best.lora.folo").touch()
+        result = train(lora_rank=8, lora_alpha=4, lora_target=["neck", "backbone.*.cv1"], lora_train_bn=True, lora_save_adapter=False,
+                       csv=True, tensorboard=False, jsonl=True, webhook="http://127.0.0.1:9000/folo", overrides={"momentum": 0.9})
+        self.assertEqual(result.lora_adapter, str(self.tmp / "run" / "best.lora.folo"))
+        train(lora_target="all_conv1x1", overrides={"lora_rank": 4})
+        train(lora_rank=0)
+        self.assertEqual([[a[6:] for a in call if a.startswith("--set=")] for call in self.calls()], [
+            ["lora_rank=8", "lora_alpha=4", 'lora_target={"custom_patterns": ["neck", "backbone.*.cv1"]}', "lora_train_bn=true",
+             "lora_save_adapter=false", "trackers.csv=true", "trackers.tensorboard=false", "trackers.jsonl=true",
+             "trackers.webhook=http://127.0.0.1:9000/folo", "momentum=0.9"],
+            ["lora_target=all_conv1x1", "lora_rank=4"], ["lora_rank=0"],
+        ])
+        for options, why in (
+            ({"lora_alpha": 4, "lora_target": "all_linear"}, "`lora_alpha`, `lora_target` only applies with a lora_rank"),
+            ({"lora_alpha": 4, "lora_rank": 0}, "`lora_alpha` only applies"), ({"csv": 1}, "csv must be a bool"),
+            ({"lora_train_bn": "yes", "lora_rank": 8}, "lora_train_bn must be a bool"),
+            ({"lora_rank": 8, "csv": True, "overrides": {"trackers.csv": False, "lora_rank": 4}}, "`lora_rank`, `trackers.csv` is set twice"),
+            ({"csv": True, "overrides": {"trackers": {"csv": False, "jsonl": True}}}, "^`trackers.csv` is set twice"),
+            ({"webhook": "http://127.0.0.1:9", "lora_rank": 8, "overrides": {" trackers": {"webhook": ""}, "lora_rank ": 0}}, "^`lora_rank`, `trackers.webhook` is set twice"),
+            ({"lora_rank": 8, "lora_target": ["neck"], "overrides": {"lora_target": {"custom_patterns": ["a"]}}}, "^`lora_target` is set twice"),
+            ({"csv": True, "overrides": {"trackers": '{"csv": false}'}}, "^`trackers.csv` is set twice"),
+            ({"csv": True, "overrides": {"trackers": None}}, "^`trackers.csv` is set twice"),
+            ({"overrides": {"optimizer": "a/b", " optimizer ": "auto"}}, "^`optimizer` is set twice in overrides"),
+            ({"overrides": {"trackers.csv": True, "trackers": {"csv": False}}}, "^`trackers.csv` is set twice in overrides"),
+            ({"overrides": {"trackers.webhook=http://a/?b": "c"}}, "cannot contain `=`"),
+        ):
+            with self.subTest(why), self.assertRaisesRegex(folo.FoloInvalidConfigError, why): train(**options)
+        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "a resumed run keeps its settings: leave `lora_rank`, `csv` out"):
+            self.model.train(resume="run/last.folo", lora_rank=8, csv=True)
+        self.assertEqual(len(self.calls()), 3)
 
     def test_train_from_scratch_and_resume_pick_their_start(self) -> None:
         scratch = folo.Folo("folo2-n", device="cpu", pretrained=False, cli=self.cli)
@@ -130,6 +167,7 @@ class TestCliBridge(unittest.TestCase):
             with self.assertRaisesRegex(folo.FoloInvalidConfigError, "data=, or resume="): self.model.train(**wrong)
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "architecture such as"): folo.Folo("best.folo", pretrained=False)
 
+    @needs_signals
     def test_an_exception_from_the_hook_stops_the_run_cleanly(self) -> None:
         for kind in (KeyError, KeyboardInterrupt):
             def stop(record: Dict[str, Any]) -> None:
@@ -143,6 +181,7 @@ class TestCliBridge(unittest.TestCase):
                 self.assertEqual(self.model.weights, self.weights)
                 (self.tmp / "stopped").unlink()
 
+    @needs_signals
     def test_a_second_interrupt_does_not_wait_for_the_run(self) -> None:
         with mock.patch.object(subprocess.Popen, "wait", side_effect=KeyboardInterrupt), mock.patch.object(subprocess.Popen, "kill", autospec=True) as kill:
             with self.assertRaises(KeyboardInterrupt): self.model.train("data.yaml", name="long", on_event=mock.Mock(side_effect=KeyError), verbose=False)
@@ -215,6 +254,7 @@ class TestCliBridge(unittest.TestCase):
         # Thresholds end at 1, so no track may ever be shown.
         self.assertTrue({"--track-low-thresh=1.0", "--track-min-hits=4294967295"} <= set(self.calls()[-1]))
 
+    @needs_signals
     def test_leaving_a_video_early_stops_the_program(self) -> None:
         frames = self.model.track("endless.mp4", stream=True)
         self.assertFalse((self.tmp / "calls.jsonl").exists(), "nothing runs before the first frame is asked for")
@@ -270,9 +310,12 @@ class TestCliBridge(unittest.TestCase):
     def test_finding_the_program(self) -> None:
         with self.assertRaises(folo.FoloCliNotFoundError): _cli.find_cli(self.tmp / "none")
         with mock.patch.dict(os.environ, {"FOLO_CLI": str(self.cli)}): self.assertEqual(_cli.find_cli(), str(self.cli.resolve()))
-        with mock.patch.dict(os.environ, {"FOLO_CLI": "", "PATH": str(self.tmp)}), mock.patch.object(_cli, "_candidate_paths", lambda name: []):
+        with mock.patch.dict(os.environ, {"FOLO_CLI": "", "PATH": str(self.tmp)}), mock.patch.object(_cli, "_candidate_paths", lambda name: []), \
+                mock.patch.object(_cli, "_exe_name", lambda: self.cli.name):
             self.assertEqual(_cli.find_cli(), str(self.cli.resolve()))
-            os.environ["PATH"] = os.path.relpath(self.tmp)  # A relative entry would run what the current folder holds.
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(self.tmp.parent)
+            os.environ["PATH"] = self.tmp.name  # A relative entry would run what the current folder holds.
             with self.assertRaisesRegex(folo.FoloCliNotFoundError, "FOLO_CLI"): _cli.find_cli()
 
 
@@ -299,6 +342,7 @@ class TestStopping(unittest.TestCase):
 
 
 class TestTrackerOptions(unittest.TestCase):
+    @_helpers.needs_library
     def test_a_video_refuses_what_the_tracker_refuses(self) -> None:
         thresholds = [dict(zip(("low_thresh", "high_thresh", "new_track_thresh"), v)) for v in product((0.0, 0.5, 0.500000001, 0.7, 1, 1.5, -0.1), repeat=3)]
         others = [{name: value} for name in ("high_thresh", "match_iou", "track_buffer", "min_hits", "class_aware")
