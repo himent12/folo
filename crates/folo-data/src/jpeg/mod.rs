@@ -17,6 +17,8 @@ mod huffman;
 #[cfg(target_arch = "x86_64")]
 mod kernels;
 #[cfg(target_arch = "x86_64")]
+mod parallel;
+#[cfg(target_arch = "x86_64")]
 mod scan;
 #[cfg(test)]
 mod tests;
@@ -68,6 +70,21 @@ impl Frame {
     /// Decodes the whole image as stored (before EXIF orientation), or `None` when `image` has to do it.
     pub(crate) fn decode(&self, bytes: &[u8]) -> Option<Image> {
         self.decode_region(bytes, [0, 0, self.width, self.height])
+    }
+
+    /// Decodes the whole image as stored into `data`, its `width * height * 3` RGB bytes, on up to `threads` threads of
+    /// rayon's pool. Every byte is written, whatever was in it. `None` when `image` has to decode this file; `data`
+    /// then holds anything.
+    pub(crate) fn decode_into(&self, bytes: &[u8], threads: usize, data: &mut [u8]) -> Option<()> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            scan::decode_into(self, bytes, [0, 0, self.width, self.height], threads, data)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (bytes, threads, data);
+            None
+        }
     }
 
     /// Decodes the pixels `[x0, y0, x1, y1)` of the image as stored into an image of the full size. **The other pixels

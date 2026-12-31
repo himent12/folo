@@ -31,6 +31,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use folo_api::{DatasetFormat, Splits};
+use folo_data::ImageDecoder;
 use serde::{Deserialize, Serialize};
 
 use crate::bench::Benches;
@@ -56,7 +57,9 @@ pub const RECHECK_EVERY: Duration = Duration::from_secs(5);
 pub const MAX_SYNTHETIC_IMAGES: u64 = 100_000;
 /// Maximum wait for the active run during [`Store::shutdown`](crate::store::Store::shutdown).
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(60);
-/// Idle time before releasing GPU buffer pool memory after inference.
+/// Memory of uploaded images kept for the next ones, enough for two 4K photos.
+const IMAGE_MEMORY: usize = 64 << 20;
+/// Idle time before releasing that memory and the GPU buffer pool's after inference.
 pub const GPU_IDLE_RELEASE: Duration = Duration::from_secs(30);
 /// Idle time before dropping cached predictors.
 pub const PREDICTOR_IDLE: Duration = Duration::from_secs(300);
@@ -177,6 +180,7 @@ pub struct RealStore {
     runs: Arc<Runs>,
     models: Models,
     predictors: Arc<Predictors>,
+    images: Arc<ImageDecoder>,
     idle: Arc<GpuIdle>,
     device: String,
     precision: folo_vision::Precision,
@@ -275,6 +279,7 @@ impl RealStore {
         let throughput = Arc::new(Throughput::open(data_dir.join(crate::throughput::FILE)));
         let runs = Runs::open(data_dir.join("runs"), throughput.clone());
         let predictors = Arc::new(Predictors::default());
+        let images = Arc::new(ImageDecoder::new(IMAGE_MEMORY));
         let idle = Arc::new(GpuIdle::new());
         let benches = open_benches.then(|| {
             let idle = idle.clone();
@@ -285,7 +290,12 @@ impl RealStore {
             });
             Benches::open(&data_dir, Some(guard))
         });
-        spawn_idle_sweeper(Arc::downgrade(&idle), Arc::downgrade(&predictors), Arc::downgrade(&runs));
+        spawn_idle_sweeper(
+            Arc::downgrade(&idle),
+            Arc::downgrade(&predictors),
+            Arc::downgrade(&images),
+            Arc::downgrade(&runs),
+        );
         let uploads = Uploads::open(&data_dir);
         let cloud = Arc::new(Cloud::with(&data_dir, providers, tuning));
         cloud.recover_and_reap(&runs);
@@ -303,6 +313,7 @@ impl RealStore {
             recheck_every: RECHECK_EVERY,
             runs,
             predictors,
+            images,
             idle,
             device: "auto".into(),
             precision: folo_vision::Precision::F32,

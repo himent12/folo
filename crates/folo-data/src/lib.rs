@@ -76,6 +76,7 @@ pub mod check;
 pub mod convert;
 pub mod curate;
 pub mod dataset;
+mod decoder;
 pub mod disk_cache;
 mod error;
 pub mod guard;
@@ -126,6 +127,7 @@ pub use dataset::{
     detect_format, label_path_for, open, open_coco_ground_truth, open_splits, open_voc_with, open_with,
     parse_voc_xml, read_coco_ground_truth,
 };
+pub use decoder::{Decoded, ImageDecoder};
 pub use error::{DataError, Result};
 pub use image::{
     IMAGE_EXTENSIONS, Image, ImageFormat, Sample, decode, encode, is_image_path, jpeg_exif_orientation,

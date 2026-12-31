@@ -356,7 +356,8 @@ The data pipeline ([DATA.md](DATA.md): formats, augmentation parameters, determi
   box-size distribution, empty images, broken labels) for Studio and `folo dataset stats`; a line-level checker
   (`check`) for `folo dataset check` and YOLO / COCO conversion (`convert`).
 - Image IO through `image` / `zune-jpeg`, and for baseline JPEGs a bit-exact AVX2 decoder of only the visible pixels
-  (`src/jpeg/`), decoded straight to `u8` RGB, and an AVX2 encoder that writes the bytes `image` does
+  (`src/jpeg/`), decoded straight to `u8` RGB, on several threads for the large images of requests
+  (`src/decoder.rs`), and an AVX2 encoder that writes the bytes `image` does
   (`src/jpeg_enc/`). Bit-exact AVX2/FMA SIMD resize, warp, HSV and planar conversion kernels (`src/simd/`). Letterbox
   resize with exact box remapping, `.folo-unfinished` write markers, and an optional process-wide read guard
   (`guard.rs`, used by `folo mcp --confine`).

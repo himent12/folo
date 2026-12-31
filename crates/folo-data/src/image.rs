@@ -187,8 +187,18 @@ pub fn decode(bytes: &[u8]) -> Result<Image> {
 }
 
 pub(crate) fn decode_with_path(bytes: &[u8], path: &Path) -> Result<Image> {
+    decode_using(bytes, path, |frame| frame.decode(bytes))
+}
+
+/// [`decode_with_path`] with `jpeg` for the JPEGs that the crate's own decoder takes; `image` decodes the file when it
+/// returns `None`.
+pub(crate) fn decode_using(
+    bytes: &[u8],
+    path: &Path,
+    jpeg: impl FnOnce(&crate::jpeg::Frame) -> Option<Image>,
+) -> Result<Image> {
     let err = |e: image::ImageError| DataError::image(path, e.to_string().trim());
-    let img = match decode_jpeg(bytes).or_else(|| decode_png(bytes)) {
+    let img = match decode_jpeg(bytes, jpeg).or_else(|| decode_png(bytes)) {
         Some(img) => img.map_err(err)?,
         None => {
             let rgb = image::load_from_memory(bytes).map_err(err)?.into_rgb8();
@@ -259,11 +269,14 @@ fn decode_pooled(dec: impl image::ImageDecoder, zeroed: bool, fast_rgba: bool) -
     }
 }
 
-fn decode_jpeg(bytes: &[u8]) -> Option<image::ImageResult<Image>> {
+fn decode_jpeg(
+    bytes: &[u8],
+    own: impl FnOnce(&crate::jpeg::Frame) -> Option<Image>,
+) -> Option<image::ImageResult<Image>> {
     if image::guess_format(bytes).ok()? != image::ImageFormat::Jpeg {
         return None;
     }
-    if let Some(img) = crate::jpeg::Frame::parse(bytes).and_then(|frame| frame.decode(bytes)) {
+    if let Some(img) = crate::jpeg::Frame::parse(bytes).and_then(|frame| own(&frame)) {
         return Some(Ok(img));
     }
     let dec = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes)).and_then(|mut d| {
@@ -799,10 +812,14 @@ mod tests {
         );
         for f in jpegs {
             for bytes in [&f[..], &f[..f.len() * 2 / 3], &f[..f.len() / 4], &f[..3]] {
-                assert_matches_generic(decode_jpeg(bytes).unwrap(), bytes, f.len());
+                assert_matches_generic(
+                    decode_jpeg(bytes, |frame| frame.decode(bytes)).unwrap(),
+                    bytes,
+                    f.len(),
+                );
             }
         }
-        assert!(decode_jpeg(&encode(&img, ImageFormat::Png).unwrap()).is_none());
+        assert!(decode_jpeg(&encode(&img, ImageFormat::Png).unwrap(), |_| None).is_none());
 
         let (pw, ph) = (73u32, 41u32);
         let pn = (pw * ph) as usize;
@@ -848,7 +865,11 @@ mod tests {
                 for bytes in [&f[..], &f[..f.len() * 2 / 3], &trunc_eoi[..]] {
                     dirty_seed(n * 3);
                     dirty_seed(n);
-                    assert_matches_generic(decode_jpeg(bytes).unwrap(), bytes, f.len());
+                    assert_matches_generic(
+                        decode_jpeg(bytes, |frame| frame.decode(bytes)).unwrap(),
+                        bytes,
+                        f.len(),
+                    );
                 }
             }
             for f in &pngs {

@@ -325,7 +325,7 @@ labeling job read through the `Store` and graded by folo-bench. `Benches` is the
 | `folo-world-runs` | `WorldRuns::ensure_worker` (`world/runs/queue.rs`) | Spawned lazily on the first world training run; trains queued world runs one at a time in FIFO order. |
 | `folo-rl-runs` | `RlRuns::ensure_worker` (`rl/runs.rs`) | Spawned lazily on the first RL training run; trains queued multi-environment Dyna RL runs one at a time in FIFO order. |
 | `folo-rl-lab` | `Lab::start` (`world/rl/mod.rs`) | One CPU experiment per real store. The worker fits a 32×32 Omni world on four synthetic episodes, freezes it, then trains and evaluates an actor. It checks for cancellation between training steps and simulator transitions. Shutdown closes admission and requests cancellation. No weights or episodes are written to disk. |
-| `folo-gpu-idle` | `RealStore::open_with_cloud` (`real/gpu_idle.rs`) | Holds `Weak` refs; clears cached predictors after 300 s (`PREDICTOR_IDLE`) and releases GPU pool buffers after 30 s (`GPU_IDLE_RELEASE`) when idle. Exits when `RealStore` drops. |
+| `folo-gpu-idle` | `RealStore::open_with_cloud` (`real/gpu_idle.rs`) | Holds `Weak` refs; clears cached predictors after 300 s (`PREDICTOR_IDLE`), and releases GPU pool buffers and the memory kept for uploaded images (`IMAGE_MEMORY`) after 30 s (`GPU_IDLE_RELEASE`), when idle. Exits when `RealStore` drops. |
 | `folo-uploads`, `folo-<upload_id>` | `Uploads::open` / `Unpacker::start` (`uploads/`) | Condvar-gated sweeper expires idle upload sessions (`UPLOAD_IDLE` = 1 h; zero idle wakeups, exits immediately on shutdown; holds `Weak` ref). Each dataset tar upload spawns one streaming unpacker thread `folo-<id>` joined on session close/drop. |
 | `folo-cloud-reaper`, `folo-cloud-<run_id>`, `folo-cloud-copy-<run_id>`, `folo-cloud-world-<run_id>` | `Cloud::recover_and_reap` / `executor::spawn` / `Exec::start_copy` / `cloud::world::spawn` (`cloud/`) | Reaper sweeps every 30 s (`reaper_every`) for unfollowed/terminating/unseen instances; one executor thread per active cloud detector run (`folo-cloud-<run_id>`) or cloud world-model run (`folo-cloud-world-<run_id>`); optional background checkpoint-download thread (`Exec::start_copy`) during `training`. |
 | `folo-label-<job_id>` | `Labeler::start` (`label/labeling.rs`) | One thread per active labeling job, driving `parallel` worker calls in a thread scope and child CLI processes. |
@@ -427,6 +427,30 @@ Long histories and busy servers, medians of four alternated pairs (same PC, agai
 | `/health` while 4 clients read a 10,000-image labeling job and one edits it | 4.2 ms | 0.3 ms |
 | dataset upload, 8,001 files in 411.7 MB, all parts (one of the four pairs was slower) | 3.8 s | 3.1 s |
 
+`POST /api/predict` with an uploaded JPEG and a warm `folo-n` (`-- predict`), median / p95. Medians of alternated rounds
+on the same PC, which was compiling other things too, 3 to 12 rounds for each image. With the model on the CPU, single
+rounds with four clients differ a lot:
+
+| Model on | Image | Clients | Before | After |
+|---|---|---:|---:|---:|
+| RTX 4080 SUPER | 640x480, 73 KB | 1 | 2.9 / 3.7 ms | 3.0 / 3.9 ms |
+| | | 4 | 5.4 / 7.7 ms | 5.4 / 8.0 ms |
+| | 1080p, 583 KB | 1 | 8.9 / 11.2 ms | 5.2 / 6.7 ms |
+| | | 4 | 10.3 / 13.6 ms | 8.6 / 12.6 ms |
+| | 4K, 2.5 MB | 1 | 33.3 / 60.2 ms | 14.1 / 16.6 ms |
+| | | 4 | 41.5 / 48.4 ms | 23.4 / 34.8 ms |
+| CPU (i7-14700KF) | 640x480 | 1 | 12.0 / 13.9 ms | 11.7 / 13.3 ms |
+| | | 4 | 41.5 / 53.5 ms | 40.5 / 45.2 ms |
+| | 1080p | 1 | 17.7 / 20.8 ms | 13.4 / 18.6 ms |
+| | | 4 | 38.8 / 46.6 ms | 38.8 / 46.5 ms |
+| | 4K | 1 | 41.0 / 50.4 ms | 20.7 / 23.3 ms |
+| | | 4 | 49.6 / 60.6 ms | 46.5 / 61.0 ms |
+
+- **Large JPEGs** took longer to decode than to run through a model on the GPU. They are now decoded on several threads,
+  into memory that earlier uploads gave back, with the same pixels (`folo-data`'s `ImageDecoder`). Images below 2 MiB of
+  RGB, such as 640x480, are decoded on one thread as before. One thread decodes while a training run is active, and
+  while a model on the CPU, which uses every core, may run for another request. At most 64 MiB is kept (`IMAGE_MEMORY`),
+  until 30 s after the last request.
 - **Logs** are read through an index of line positions (`runs/logs.rs`). The first request for a run still reads the
   whole file.
 - **Busy servers**: handlers make their JSON on the blocking pool, and answers of 64 KiB or more are compressed there too
@@ -448,7 +472,7 @@ Long histories and busy servers, medians of four alternated pairs (same PC, agai
 ## Tests
 `crates/folo-server/tests/` holds the integration tests, grouped into seven multi-file binaries plus four focused single-file binaries:
 - `api/` (`http.rs`, `ops.rs`, `runs.rs`, `datasets_models.rs`, `presets.rs`): HTTP/API endpoints across mock and real stores through `tower::ServiceExt::oneshot` (including real-store dataset, validation, preset/profile and prediction checks in `datasets_models.rs` and `presets.rs`, and real-store `folo2` training, validation, prediction and export in `runs.rs`), plus SSE, cloud mock offers, auth tokens, TLS, static files, CORS and compression, and the probes, metrics and request ids of `ops.rs` (labeling and benchmark endpoint suites live in `label/` and `bench/`);
-- `real/` (`runs.rs`, `datasets.rs`, `queue_hw.rs`, `tasks.rs`, `uploads.rs`, `weights_worker.rs`): the real store's runs, datasets, models (`tasks.rs`: those of other tasks than detection), uploads, weights, worker transfers and inference end to end on tiny synthetic datasets;
+- `real/` (`runs.rs`, `datasets.rs`, `queue_hw.rs`, `tasks.rs`, `predict_tasks.rs`, `predict_images.rs`, `uploads.rs`, `weights_worker.rs`): the real store's runs, datasets, models (`tasks.rs`: those of other tasks than detection; `predict_tasks.rs`: their predictions; `predict_images.rs`: no uploaded image shows in another one's answer), uploads, weights, worker transfers and inference end to end on tiny synthetic datasets;
 - `cloud/` (`lifecycle.rs`, `recovery.rs`, `swarm.rs`, `harness.rs`): the cloud control plane against in-process workers, including preemption recovery and Colab swarm lifecycles;
 - `label/` (`jobs.rs`, `runs.rs`, `video_splits.rs`, `video_holdout_guards.rs`) and `bench/` (`benchmarks.rs`, `external_loops.rs`, `agents_restarts.rs`): agent labeling (including video provenance and leakage-safe temporal splits) and vision benchmarks over HTTP, with scripted agents;
 - `world/` (`main.rs`, `regressions.rs`, `cloud_and_knobs.rs`, `cloud_sse_fallback.rs`, `latent_and_augment.rs`): world models end to end (`/api/world/*`) across mock and real stores, including cloud world training, SSE-to-REST fallback, latent VAE/augmentation knobs, and concurrency, budget, cache, PNG/JSON validation, and deletion regressions;

@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use super::common::{Http, build_model, multipart, post_req};
 
 const NAMES: [&str; 3] = ["person", "Dog", "cat"];
+const FLOWERS: [&str; 7] = ["aster", "daisy", "iris", "lily", "rose", "tulip", "violet"];
 const IMGSZ: u32 = 96;
 /// The fields that only models of other tasks than detection return.
 const TASK_FIELDS: [&str; 5] = ["task", "masks", "keypoints", "obb", "probs"];
@@ -51,6 +52,47 @@ fn randomize(m: &dyn Module, seed: u64, strong: &str) {
         };
         t.tensor.copy_from(&Tensor::rand_uniform(t.tensor.dims(), range[0], range[1], &mut rng)).unwrap();
     }
+}
+
+pub fn save_segmenter(path: &Path) {
+    let mut m = FoloSegmentModel::new(&config(), &mut Rng::seed(5)).unwrap();
+    m.detector.set_classes(names()).unwrap();
+    m.detector.set_imgsz(IMGSZ);
+    randomize(&m, 5, "");
+    m.save(path).unwrap();
+}
+
+pub fn save_pose_model(path: &Path) {
+    let layout = KeypointLayout::new([5, 3], None).unwrap();
+    let mut m = FoloPoseModel::new(&config(), layout, &mut Rng::seed(7)).unwrap();
+    m.detector.set_classes(names()).unwrap();
+    m.detector.set_imgsz(IMGSZ);
+    randomize(&m, 7, "");
+    m.save(path).unwrap();
+}
+
+pub fn save_obb_model(path: &Path) {
+    let mut m = FoloObbModel::with_rng(&config(), &mut Rng::seed(9)).unwrap();
+    m.set_classes(names()).unwrap();
+    m.set_imgsz(IMGSZ);
+    randomize(&m, 9, "angle.");
+    m.save(path).unwrap();
+}
+
+pub fn save_classifier(path: &Path) {
+    let config = ModelConfig::new("n", FLOWERS.len()).unwrap();
+    let head = ClassifyHeadConfig { embed: 64, dropout: 0.0 };
+    let mut m = FoloClassifier::with_rng(&config, head, &mut Rng::seed(12)).unwrap();
+    m.set_classes(FLOWERS.map(String::from).to_vec()).unwrap();
+    m.set_imgsz(IMGSZ);
+    randomize(&m, 12, "head.linear");
+    m.save(path).unwrap();
+}
+
+pub fn save_detector(path: &Path) {
+    let m = build_model("n", &["circle", "square"], 64, 3);
+    randomize(&m, 3, "");
+    m.save(path).unwrap();
 }
 
 /// A server with a model file that `save` writes, and the file read back for inference.
@@ -118,13 +160,7 @@ fn mask_of(m: &Mask) -> BitMask {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_segmentation_model_returns_masks() {
     let t = TestDir::new("predict-segment");
-    let (c, file) = serve(&t, |path| {
-        let mut m = FoloSegmentModel::new(&config(), &mut Rng::seed(5)).unwrap();
-        m.detector.set_classes(names()).unwrap();
-        m.detector.set_imgsz(IMGSZ);
-        randomize(&m, 5, "");
-        m.save(path).unwrap();
-    });
+    let (c, file) = serve(&t, save_segmenter);
     let mut model = FoloSegmentModel::from_file(&file, Purpose::Inference).unwrap();
     model.fuse().unwrap();
     let nms = NmsConfig { conf: 0.4, iou: 0.6, max_det: 20, ..Default::default() };
@@ -166,14 +202,7 @@ async fn a_segmentation_model_returns_masks() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pose_model_returns_keypoints() {
     let t = TestDir::new("predict-pose");
-    let (c, file) = serve(&t, |path| {
-        let layout = KeypointLayout::new([5, 3], None).unwrap();
-        let mut m = FoloPoseModel::new(&config(), layout, &mut Rng::seed(7)).unwrap();
-        m.detector.set_classes(names()).unwrap();
-        m.detector.set_imgsz(IMGSZ);
-        randomize(&m, 7, "");
-        m.save(path).unwrap();
-    });
+    let (c, file) = serve(&t, save_pose_model);
     let mut model = FoloPoseModel::from_file(&file, Purpose::Inference).unwrap();
     model.fuse().unwrap();
     let nms = NmsConfig { conf: 0.4, iou: 0.6, max_det: 20, ..Default::default() };
@@ -214,13 +243,7 @@ async fn a_pose_model_returns_keypoints() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_oriented_box_model_returns_turned_boxes() {
     let t = TestDir::new("predict-obb");
-    let (c, file) = serve(&t, |path| {
-        let mut m = FoloObbModel::with_rng(&config(), &mut Rng::seed(9)).unwrap();
-        m.set_classes(names()).unwrap();
-        m.set_imgsz(IMGSZ);
-        randomize(&m, 9, "angle.");
-        m.save(path).unwrap();
-    });
+    let (c, file) = serve(&t, save_obb_model);
     let mut model = FoloObbModel::from_file(&file, Purpose::Inference).unwrap();
     model.fuse().unwrap();
     let close =
@@ -256,17 +279,8 @@ async fn an_oriented_box_model_returns_turned_boxes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_classification_model_returns_the_most_likely_classes() {
-    const FLOWERS: [&str; 7] = ["aster", "daisy", "iris", "lily", "rose", "tulip", "violet"];
     let t = TestDir::new("predict-classify");
-    let (c, file) = serve(&t, |path| {
-        let config = ModelConfig::new("n", FLOWERS.len()).unwrap();
-        let head = ClassifyHeadConfig { embed: 64, dropout: 0.0 };
-        let mut m = FoloClassifier::with_rng(&config, head, &mut Rng::seed(12)).unwrap();
-        m.set_classes(FLOWERS.map(String::from).to_vec()).unwrap();
-        m.set_imgsz(IMGSZ);
-        randomize(&m, 12, "head.linear");
-        m.save(path).unwrap();
-    });
+    let (c, file) = serve(&t, save_classifier);
     let mut model = FoloClassifier::from_file(&file, Purpose::Inference).unwrap();
     model.fuse().unwrap();
     let want = model.predict(&picture()).unwrap();
@@ -293,11 +307,7 @@ async fn a_classification_model_returns_the_most_likely_classes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_detector_keeps_the_classes_asked_for_and_its_old_response() {
     let t = TestDir::new("predict-classes");
-    let (c, _) = serve(&t, |path| {
-        let m = build_model("n", &["circle", "square"], 64, 3);
-        randomize(&m, 3, "");
-        m.save(path).unwrap();
-    });
+    let (c, _) = serve(&t, save_detector);
     let raw: Value = c.ok(upload(&c, &[("conf", "0.1")]).await).await;
     let keys: Vec<_> = raw.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(keys, ["model_id", "image", "boxes", "timing", "device", "cold", "effective"]);
