@@ -176,9 +176,11 @@ def read_folo(path: Path) -> Tuple[Dict[str, str], Dict[str, Any], bytes]:
 
 
 def write_task_model(detector: Path, path: Path, task: str, kpt_shape: Sequence[int] = (13, 3), seed: int = 0) -> Path:
-    """Adds the head of a ``segment`` or ``pose`` model, with random weights, to an unfused detector's file.
+    """Adds the head of a ``segment``, ``pose``, ``obb`` or ``classify`` model, with random weights, to an unfused detector's file.
 
-    Such a model finds what the detector finds. Its masks and keypoints mean nothing, but differ from object to object.
+    A ``segment`` or ``pose`` model finds what the detector finds. Its masks and keypoints mean nothing, but differ from
+    object to object. The detector has learned so little that its deep layers hardly see the picture, so the layers of the
+    other two are amplified: their boxes, angles and class probabilities mean nothing either, but depend on the picture.
     """
     meta, table, data = read_folo(detector)
     config = json.loads(meta["folo.config"])
@@ -192,8 +194,8 @@ def write_task_model(detector: Path, path: Path, task: str, kpt_shape: Sequence[
         size = math.prod(shape)
         tensors[name] = list(shape), array.array("f", [value] * size if value is not None else (rng.gauss(0.0, spread) for _ in range(size))).tobytes()
 
-    def conv(name: str, inputs: int, outputs: int, gain: float = 1.0) -> None:
-        add(f"{name}.conv.weight", (outputs, inputs, 3, 3), spread=(9 * inputs) ** -0.5)
+    def conv(name: str, inputs: int, outputs: int, gain: float = 1.0, size: int = 3) -> None:
+        add(f"{name}.conv.weight", (outputs, inputs, size, size), spread=(size * size * inputs) ** -0.5)
         for part, value in (("weight", gain), ("bias", 0.0), ("running_mean", 0.0), ("running_var", 1.0)):
             add(f"{name}.bn.{part}", (outputs,), value)
 
@@ -201,23 +203,39 @@ def write_task_model(detector: Path, path: Path, task: str, kpt_shape: Sequence[
         add(f"{name}.weight", (outputs, inputs, 1, 1), spread=2 * inputs**-0.5)
         add(f"{name}.bias", (outputs,))
 
-    channels = [tensors[f"head.box.{level}.conv0.conv.weight"][0][1] for level in ("p3", "p4", "p5")]
-    if task == "segment":
-        extra, branch, outputs = {"num_protos": 32}, "coef", 32
-        # The first convolution only answers to edges, so that the masks have a shape and are not all or nothing.
-        conv("proto.cv1", channels[0], channels[0], 50.0); conv("proto.cv2", channels[0], channels[0]); last("proto.out", channels[0], 32)
-        shape, raw = tensors["proto.cv1.conv.weight"]
+    def edges_only(name: str) -> None:
+        """Lets a convolution answer to edges only, so that what follows it is not the same everywhere."""
+        shape, raw = tensors[name]
         kernels = array.array("f", raw)
         for at in range(0, len(kernels), 9):
             mean = sum(kernels[at : at + 9]) / 9
             for i in range(at, at + 9): kernels[i] -= mean
-        tensors["proto.cv1.conv.weight"] = shape, kernels.tobytes()
+        tensors[name] = shape, kernels.tobytes()
+
+    channels = [tensors[f"head.box.{level}.conv0.conv.weight"][0][1] for level in ("p3", "p4", "p5")]
+    if task in ("classify", "obb"):
+        for name, (shape, raw) in tensors.items():
+            if name.endswith(".bn.weight"):
+                tensors[name] = shape, array.array("f", [v * (2.0 if task == "classify" else 2.6) for v in array.array("f", raw)]).tobytes()
+    extra: Dict[str, Any] = {}
+    branch, outputs = {"segment": ("coef", 32), "pose": ("kpt", math.prod(kpt_shape)), "obb": ("angle", 1), "classify": ("", 0)}[task]
+    if task == "segment":
+        extra = {"num_protos": 32}
+        # So that the masks have a shape and are not all or nothing.
+        conv("proto.cv1", channels[0], channels[0], 50.0); conv("proto.cv2", channels[0], channels[0]); last("proto.out", channels[0], 32)
+        edges_only("proto.cv1.conv.weight")
         add("proto.out.bias", (32,), 0.0)
-    else:
-        extra, branch, outputs = {"kpt_shape": list(kpt_shape), "flip_idx": list(range(kpt_shape[0]))}, "kpt", math.prod(kpt_shape)
+    elif task == "pose":
+        extra = {"kpt_shape": list(kpt_shape), "flip_idx": list(range(kpt_shape[0]))}
+    elif task == "classify":
+        extra = {"embed": 24, "dropout": 0.0}
+        tensors = {name: tensor for name, tensor in tensors.items() if name.startswith("backbone.")}
+        conv("head.conv", tensors["backbone.psa.cv2.conv.weight"][0][0], 24, 20.0, size=1)
+        add("head.linear.weight", (config["num_classes"], 24)); add("head.linear.bias", (config["num_classes"],), 0.0)
     hidden = max(channels[0] // 4, outputs)
-    for level, width in zip(("p3", "p4", "p5"), channels):
-        conv(f"{branch}.{level}.conv0", width, hidden); conv(f"{branch}.{level}.conv1", hidden, hidden); last(f"{branch}.{level}.out", hidden, outputs)
+    for level, width in zip(("p3", "p4", "p5"), channels) if branch else ():
+        conv(f"{branch}.{level}.conv0", width, hidden, 400.0 if task == "obb" else 1.0); conv(f"{branch}.{level}.conv1", hidden, hidden); last(f"{branch}.{level}.out", hidden, outputs)
+        if task == "obb": edges_only(f"{branch}.{level}.conv0.conv.weight")
 
     config = {
         "family": f"folo-{task}", "spec": 1, "arch": meta["folo.arch"], "classes": json.loads(meta["folo.classes"]),
@@ -240,7 +258,7 @@ def write_task_model(detector: Path, path: Path, task: str, kpt_shape: Sequence[
 
 @lru_cache(maxsize=None)
 def task_models() -> Optional[Dict[str, Path]]:
-    """The model of :func:`synthetic_run` as a ``segment``, a ``pose`` and a ``pose2`` model without visibility, or ``None``."""
+    """The model of :func:`synthetic_run` as one of every other task, and a ``pose2`` model without visibility, or ``None``."""
     if (run := synthetic_run()) is None: return None
     folder = make_temp_dir("task-models")
     atexit.register(remove_temp_dir, folder)
@@ -248,7 +266,30 @@ def task_models() -> Optional[Dict[str, Path]]:
         "segment": write_task_model(run.model, folder / "segment.folo", "segment"),
         "pose": write_task_model(run.model, folder / "pose.folo", "pose"),
         "pose2": write_task_model(run.model, folder / "pose2.folo", "pose", (5, 2)),
+        "classify": write_task_model(run.model, folder / "classify.folo", "classify"),
+        "obb": write_task_model(run.model, folder / "obb.folo", "obb"),
     }
+
+
+def same_picture(folder: Path, rgb: bytes, width: int, height: int) -> List[Tuple[str, Any, bool]]:
+    """A picture in every form that ``predict`` takes: what it is, the source, and its ``bgr``. The file goes to ``folder``."""
+    import folo
+
+    write_rgb_png(folder / "a.png", rgb, width, height)
+    bgr = bytearray(rgb); bgr[0::3], bgr[2::3] = rgb[2::3], rgb[0::3]
+    row = width * 3
+    padded = pad_rows(bytes(bgr), row, height, row + 5)
+    found: List[Tuple[str, Any, bool]] = [
+        ("file", folder / "a.png", False), ("rgb", (rgb, width, height), False), ("bgr", (bytes(bgr), width, height), True),
+        ("padded bgr", folo.ImageInput(padded, width, height, stride_bytes=row + 5, bgr=True), False),
+    ]
+    if (np := optional_import("numpy")) is not None:
+        array_ = np.frombuffer(rgb, np.uint8).reshape(height, width, 3)
+        wide = np.zeros((height, width + 3, 3), np.uint8); wide[:, 1:-2] = array_[..., ::-1]
+        found += [("array", array_, False), ("bgr crop", wide[:, 1:-2], True)]
+    if (Image := optional_import("PIL.Image")) is not None:
+        found.append(("pillow", Image.frombytes("RGB", (width, height), rgb), False))
+    return found
 
 
 def write_folo_header(path: Path, classes: Sequence[str] = ("cat", "dog"), imgsz: int = 64, task: Optional[str] = None) -> Path:

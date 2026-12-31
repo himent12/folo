@@ -75,7 +75,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | path | what it is | read more |
 |---|---|---|
 | `crates/` | the cargo workspace of the engine and services: the 17 crates below | [The crates](#the-crates) |
-| `python/` | native Python 3.9–3.13 SDK (`folo`) over `folo-ffi` (`ctypes`, zero required deps, optional zero-copy NumPy & Pillow interop) with detection, segmentation, pose and tracking, which also runs exported models and has video analytics | [python/README.md](../python/README.md), [PYTHON.md](PYTHON.md) |
+| `python/` | native Python 3.9–3.13 SDK (`folo`) over `folo-ffi` (`ctypes`, zero required deps, optional zero-copy NumPy & Pillow interop) with detection, segmentation, pose, classification, oriented boxes and tracking, which also runs exported models and has video analytics | [python/README.md](../python/README.md), [PYTHON.md](PYTHON.md) |
 | `apps/studio/` | FOLO Studio: TypeScript + Vite on fw, FOLO's own UI framework (`apps/studio/framework/`) | [apps/studio/README.md](../apps/studio/README.md) |
 | `apps/desktop/` | FOLO Desktop, its own cargo workspace: the app and `ui/` (folo-ui, its UI framework) | [apps/desktop/README.md](../apps/desktop/README.md) |
 | `design/` | the design system both apps share: `tokens.json` (with the built-in colour themes under `themes`), fonts, the logo, `UNIFIED.md` (screen by screen), `THEMES.md` (themes and the custom theme format, with examples in `themes/` and the shared cases in `theme-cases.json`), `contrast.mjs` (the colour checks) | [design/README.md](../design/README.md) |

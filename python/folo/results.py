@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, NoReturn, 
 
 from ._ffi import PathLike
 from .errors import FoloMissingToolError
-from .types import DetectionBox, InstanceMask, Outline, PoseResult, PredictionResult, SegmentResult, TrackResult
+from .types import ClassifyResult, DetectionBox, InstanceMask, ObbResult, Outline, PoseResult, PredictionResult, SegmentResult, TrackResult
 
 Point = Tuple[float, float]
 Row = Tuple[float, ...]
@@ -143,18 +143,35 @@ class Probs:
         """The probabilities of :attr:`top5`."""
         return [self.data[i] for i in self._top(5)]
 
+    def numpy(self) -> Any:
+        """:attr:`data` as a ``float32`` array with one value per class. Needs NumPy."""
+        return _numpy("Probs.numpy()").asarray(self.data, dtype="float32")
+
 
 @dataclass(frozen=True)
 class ObbBoxes:
-    """Rotated boxes ``(cx, cy, width, height, radians)`` in image pixels, for oriented detection models."""
+    """Rotated boxes ``(cx, cy, width, height, radians)`` in image pixels, for oriented detection models.
+
+    The width lies along the angle, which turns clockwise on the screen.
+    """
 
     xywhr: Tuple[Tuple[float, float, float, float, float], ...]
     conf: Tuple[float, ...]
     cls: Tuple[int, ...]
+    #: Track ids, or ``None`` when the boxes were not tracked.
     id: Optional[Tuple[int, ...]] = None
+    #: The image's ``(height, width)``, when it is known.
+    orig_shape: Optional[Tuple[int, int]] = None
 
     def __post_init__(self) -> None:
         _same_length("ObbBoxes", len(self.xywhr), conf=self.conf, cls=self.cls, id=self.id)
+
+    @classmethod
+    def _of(cls, result: ObbResult, rows: Sequence[Optional[int]], boxes: Boxes) -> ObbBoxes:
+        """The rotated boxes of the detections ``rows``, with the scores and ids of ``boxes``. NaN where none is known."""
+        found = tuple(result.boxes[row].xywhr if row is not None else (math.nan,) * 5 for row in rows)
+        ids = boxes.id
+        return cls(found, tuple(boxes.conf), tuple(boxes.cls), None if ids is None else tuple(ids), (result.height, result.width))
 
     def __len__(self) -> int:
         return len(self.xywhr)
@@ -173,12 +190,31 @@ class ObbBoxes:
         return corners
 
     @property
+    def xyxyxyxyn(self) -> List[Tuple[Point, ...]]:
+        """The corners as fractions of the image's width and height."""
+        if self.orig_shape is None:
+            raise ValueError("these boxes have no orig_shape, so there is nothing to divide by")
+        height, width = self.orig_shape
+        return [tuple((x / width, y / height) for x, y in corners) for corners in self.xyxyxyxy]
+
+    @property
     def xyxy(self) -> List[Tuple[float, float, float, float]]:
         """The upright box around each rotated one."""
         return [
             (min(x for x, _ in c), min(y for _, y in c), max(x for x, _ in c), max(y for _, y in c))
             for c in self.xyxyxyxy
         ]
+
+    @property
+    def data(self) -> List[Row]:
+        """Rows ``(cx, cy, w, h, radians, conf, cls)``, or ``(cx, cy, w, h, radians, id, conf, cls)`` for tracked boxes."""
+        if self.id is None:
+            return [(*box, conf, float(cls)) for box, conf, cls in zip(self.xywhr, self.conf, self.cls)]
+        return [(*box, float(i), conf, float(cls)) for box, i, conf, cls in zip(self.xywhr, self.id, self.conf, self.cls)]
+
+    def numpy(self) -> Any:
+        """:attr:`data` as an ``(N, 7)`` or ``(N, 8)`` ``float32`` array. Needs NumPy."""
+        return _numpy("ObbBoxes.numpy()").asarray(self.data, dtype="float32").reshape(len(self), 7 if self.id is None else 8)
 
 
 @dataclass(frozen=True, repr=False, eq=False)
@@ -335,13 +371,16 @@ class Results:
     """Everything found in one image.
 
     ``orig_img`` is what the caller passed, not a copy: :meth:`plot` draws on what it holds at that moment.
+
+    ``boxes`` is empty for a classification model, which has ``probs``. For an oriented-box model it has the upright box
+    around each rotated one.
     """
 
     #: Where :meth:`save` last wrote the drawing.
     save_path: Optional[str]
 
     def __init__(
-        self, prediction: PredictionResult, names: Mapping[int, str], *, orig_img: Any = None, path: Optional[str] = None,
+        self, prediction: Union[PredictionResult, ClassifyResult], names: Mapping[int, str], *, orig_img: Any = None, path: Optional[str] = None,
         bgr: bool = False, tracks: Optional[TrackResult] = None, task: str = "detect", probs: Optional[Probs] = None,
         obb: Optional[ObbBoxes] = None, masks: Optional[Masks] = None, keypoints: Optional[Keypoints] = None,
     ) -> None:
@@ -349,13 +388,21 @@ class Results:
         self.orig_img, self.path, self.save_path, self._bgr = orig_img, path, None, bgr
         boxes = prediction.boxes if tracks is None else tracks.tracks
         self.boxes = Boxes(boxes, self.orig_shape, names, is_track=tracks is not None)
-        if isinstance(prediction, (SegmentResult, PoseResult)):
+        if isinstance(prediction, (SegmentResult, PoseResult, ObbResult)):
             rows = _detections_of(tracks, prediction.boxes) if tracks is not None else range(len(boxes))
             if masks is None and isinstance(prediction, SegmentResult):
                 masks = Masks._of(prediction, rows)
             elif keypoints is None and isinstance(prediction, PoseResult):
                 keypoints = Keypoints._of(prediction, rows)
-        self.probs, self.obb = probs, obb
+            elif obb is None and isinstance(prediction, ObbResult):
+                obb = ObbBoxes._of(prediction, rows, self.boxes)
+        if probs is None and isinstance(prediction, ClassifyResult):
+            probs = Probs(prediction.probs)
+        #: The probability of every class, or ``None`` when the model does not classify the whole image.
+        self.probs = probs
+        #: The rotated box of each of :attr:`boxes`, in the same order, or ``None`` when the model has none.
+        self.obb = obb
+        self._top = prediction.top if isinstance(prediction, ClassifyResult) else None
         #: The mask of each of :attr:`boxes`, in the same order, or ``None`` when the model has no masks.
         self.masks = masks
         #: The keypoints of each of :attr:`boxes`, in the same order, or ``None`` when the model has none.
@@ -398,7 +445,9 @@ class Results:
         return f"Results({self.verbose()!r}, path={self.path!r}, orig_shape={self.orig_shape})"
 
     def verbose(self) -> str:
-        """One line for a log, such as ``2 person, 1 dog, 14.2 ms``."""
+        """One line for a log, such as ``2 person, 1 dog, 14.2 ms``, or ``cat 0.91, dog 0.05, 3.1 ms`` for a classification."""
+        if self._top is not None:
+            return ", ".join([*(f"{one.class_name} {one.conf:.2f}" for one in self._top), f"{self.prediction.timing.total_ms:.1f} ms"])
         counts: Dict[str, int] = {}
         for box in self.boxes:
             label = box.class_name or str(box.class_id)
@@ -411,7 +460,13 @@ class Results:
 
         With masks there are also ``polygons``, all outlines of the object as lists of ``[x, y]``, unless they were not asked
         for. With keypoints there are ``keypoints``, a list of ``[x, y, conf]``, or ``[x, y]`` without visibility scores.
+
+        For rotated boxes there are ``corners``, four of ``[x, y]``, and ``obb`` with ``cx``, ``cy``, ``w``, ``h`` and
+        ``angle``. ``normalize=True`` leaves ``obb`` out: its sides are not along those of the image. A classification has one
+        dictionary per class in ``prediction.top``, without a box.
         """
+        if self._top is not None:
+            return [{"name": one.class_name, "class": one.class_id, "confidence": round(one.conf, decimals)} for one in self._top]
         height, width = self.orig_shape if normalize else (1, 1)
 
         def point(x: float, y: float, *conf: float) -> List[float]:
@@ -419,6 +474,7 @@ class Results:
 
         polygons = self.masks.polygons if self.masks is not None and self._has_outlines() else ()
         keypoints = self.keypoints.data if self.keypoints is not None else ()
+        corners = self.obb.xyxyxyxy if self.obb is not None else ()
         rows = []
         for i, (box, xyxy) in enumerate(zip(self.boxes, self.boxes.xyxyn if normalize else self.boxes.xyxy)):
             row: Dict[str, Any] = {
@@ -431,6 +487,10 @@ class Results:
                 row["polygons"] = [[point(x, y) for x, y in outline] for outline in polygons[i]]
             if keypoints:
                 row["keypoints"] = [point(*values) for values in keypoints[i]]
+            if self.obb is not None and _is_known(corners[i]):
+                row["corners"] = [point(x, y) for x, y in corners[i]]
+                if not normalize:
+                    row["obb"] = {key: round(value, decimals) for key, value in zip(_XYWHR, self.obb.xywhr[i])}
             rows.append(row)
         return rows
 
@@ -443,23 +503,27 @@ class Results:
 
     def plot(
         self, *, line_width: Optional[int] = None, labels: bool = True, conf: bool = True, boxes: bool = True,
-        masks: bool = True, keypoints: bool = True,
+        masks: bool = True, keypoints: bool = True, probs: bool = True,
     ) -> Any:
         """The image with everything that was found in it, as a new ``PIL.Image``. Needs Pillow.
 
         That is the boxes with their class names, scores and track ids, the masks as a tint with an outline, and the keypoints
-        with a probability of at least 0.5. The 17 keypoints of a COCO person are joined to a skeleton. ``boxes``, ``masks``
-        and ``keypoints`` can each be switched off.
+        with a probability of at least 0.5. The 17 keypoints of a COCO person are joined to a skeleton. Rotated boxes are
+        drawn as they are. The classes of a classification are listed in the corner. ``boxes``, ``masks``, ``keypoints`` and
+        ``probs`` can each be switched off.
         """
-        from ._draw import draw_boxes, draw_keypoints, draw_masks, open_rgb
+        from ._draw import draw_boxes, draw_classes, draw_keypoints, draw_masks, open_rgb
 
         image = open_rgb(self._image(), bgr=self._bgr)
         if masks and self.masks is not None:
             draw_masks(image, self.boxes, self.masks.data)
         if boxes:
-            draw_boxes(image, self.boxes, line_width=line_width, labels=labels, conf=conf)
+            corners = [c if _is_known(c) else None for c in self.obb.xyxyxyxy] if self.obb is not None else None
+            draw_boxes(image, self.boxes, line_width=line_width, labels=labels, conf=conf, corners=corners)
         if keypoints and self.keypoints is not None:
             draw_keypoints(image, self.keypoints.data, line_width=line_width)
+        if probs and labels and self._top:
+            draw_classes(image, self._top, line_width=line_width, conf=conf)
         return image
 
     def _image(self) -> Any:
@@ -489,11 +553,19 @@ class Results:
 
         The labels fit the model's task. For a segmentation model the outline of the object's largest part takes the place
         of the box, ``class x1 y1 x2 y2 x3 y3 ...``. For a pose model ``x y v`` follows for every keypoint, or ``x y``
-        without visibility scores. ``v`` is 2, or 0 when the probability is under 0.5.
+        without visibility scores. ``v`` is 2, or 0 when the probability is under 0.5. For an oriented-box model it is
+        ``class x1 y1 x2 y2 x3 y3 x4 y4``, the four corners. A box that goes over the edge is shortened to what shows of it,
+        at the same angle, and corners that are still outside are moved to the edge.
+
+        Labels cannot say what a whole image shows, so a classification model gets one line ``probability name`` for each
+        class in ``prediction.top``.
         """
+        if self._top is not None:
+            return _write_lines(path, [f"{one.conf:.6f} {one.class_name}" for one in self._top])
         height, width = self.orig_shape
         outlines = self.masks.xyn if self.masks is not None and len(self.boxes) else None  # Without boxes none are missing.
         keypoints = self.keypoints.data if self.keypoints is not None else None
+        rotated = self.obb.xyxyxyxy if self.obb is not None else None
         lines = []
         for i, box in enumerate(self.boxes):
             x1, x2 = (min(max(x / width, 0.0), 1.0) for x in (box.x1, box.x2))
@@ -505,6 +577,11 @@ class Results:
                 values = [v for point in outlines[i] for v in point]
                 if not values:
                     continue  # No pixel is over the threshold, and a line without an outline is broken.
+            if rotated is not None:
+                visible = _visible(rotated[i], width, height) if _is_known(rotated[i]) else ()
+                if not visible:
+                    continue  # Nothing of it is in the image, or its angle is not known.
+                values = [v for x, y in visible for v in (x / width, y / height)]
             if keypoints is not None and not keypoints[i]:
                 continue  # A pose line without keypoints is broken too.
             line = f"{box.class_id} " + " ".join(f"{v:.6f}" for v in values)
@@ -513,13 +590,13 @@ class Results:
                 line += (f" {x:.6f} {y:.6f}" + (" 2" if seen else "")) if not seen or seen[0] >= 0.5 else " 0 0 0"
             line += f" {box.conf:.6f}" if save_conf else ""
             lines.append(line + (f" {box.track_id}" if box.track_id is not None else ""))
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
-        return str(target)
+        return _write_lines(path, lines)
 
     def save_crop(self, save_dir: PathLike) -> List[str]:
-        """Writes each box as an image to ``save_dir/<class>/<image name>_<n>.jpg`` and returns the paths. Needs Pillow."""
+        """Writes each box as an image to ``save_dir/<class>/<image name>_<n>.jpg`` and returns the paths. Needs Pillow.
+
+        Of a rotated box that is the upright one around it.
+        """
         from ._draw import open_rgb
 
         image, stem, paths = open_rgb(self._image(), bgr=self._bgr), Path(self.path).stem if self.path else "image", []
@@ -538,14 +615,66 @@ class Results:
         return paths
 
     def to_df(self, *, normalize: bool = False, decimals: int = 5) -> Any:
-        """One row per box as a ``pandas.DataFrame``: ``name, class, confidence, x1, y1, x2, y2`` and ``track_id``."""
+        """One row per box as a ``pandas.DataFrame``: ``name, class, confidence, x1, y1, x2, y2`` and ``track_id``.
+
+        Rotated boxes also have ``cx, cy, w, h, angle``, unless ``normalize`` is on. The rows of a classification are its
+        most likely classes and have the first three columns only.
+        """
         try:
             import pandas
         except ImportError as exc:
             raise FoloMissingToolError("Results.to_df() needs pandas: pip install pandas") from exc
-        columns = ["name", "class", "confidence", "x1", "y1", "x2", "y2", *(("track_id",) if self.tracks is not None else ())]
-        rows = [{**row.pop("box"), **row} for row in self.summary(normalize=normalize, decimals=decimals)]
+        columns = ["name", "class", "confidence"]
+        if self._top is None:
+            columns += ["x1", "y1", "x2", "y2", *(_XYWHR if self.obb is not None and not normalize else ())]
+        columns += ["track_id"] if self.tracks is not None else []
+        rows = [{**row.pop("box", {}), **row.pop("obb", {}), **row} for row in self.summary(normalize=normalize, decimals=decimals)]
         return pandas.DataFrame(rows, columns=columns)
+
+
+_XYWHR = ("cx", "cy", "w", "h", "angle")
+
+
+def _is_known(corners: Sequence[Point]) -> bool:
+    """Whether a rotated box is there: that of a track is NaN when its detection is not known."""
+    return corners[0][0] == corners[0][0]
+
+
+def _visible(corners: Sequence[Point], width: float, height: float) -> Sequence[Point]:
+    """The corners of a rotated box around the part of this one that is in the image, or none if nothing is.
+
+    Moving the corners of the box itself to the edge would turn it, and find boxes that only pass by a corner of the image.
+    """
+    shape: Sequence[Point] = corners
+    for axis, edge, side in ((0, 0.0, 1), (0, width, -1), (1, 0.0, 1), (1, height, -1)):
+        kept: List[Point] = []
+        for a, b in zip(shape, (*shape[1:], *shape[:1])):
+            here, there = (a[axis] - edge) * side, (b[axis] - edge) * side
+            if here >= 0:
+                kept.append(a)
+            if (here < 0) != (there < 0):
+                part = here / (here - there)
+                kept.append((a[0] + part * (b[0] - a[0]), a[1] + part * (b[1] - a[1])))
+        shape = kept
+    if abs(sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(shape, (*shape[1:], *shape[:1])))) < 1e-6:
+        return ()
+    (x, y), (x1, y1), (x2, y2), _ = corners
+    # Every point is the first corner plus shares of the two sides that follow it.
+    (ax, ay), (bx, by) = (x1 - x, y1 - y), (x2 - x1, y2 - y1)
+    along = [((px - x) * ax + (py - y) * ay) / (ax * ax + ay * ay) for px, py in shape]
+    across = [((px - x) * bx + (py - y) * by) / (bx * bx + by * by) for px, py in shape]
+    (s0, s1), (t0, t1) = (min(along), max(along)), (min(across), max(across))
+    return [
+        (min(max(x + s * ax + t * bx, 0.0), width), min(max(y + s * ay + t * by, 0.0), height))
+        for s, t in ((s0, t0), (s1, t0), (s1, t1), (s0, t1))
+    ]
+
+
+def _write_lines(path: PathLike, lines: Sequence[str]) -> str:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+    return str(target)
 
 
 def _folder_name(box: DetectionBox) -> str:

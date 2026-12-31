@@ -8,8 +8,8 @@ from unittest import mock
 import _helpers  # noqa: F401 - ensures python/ is on sys.path
 import folo
 from folo._ffi import (
-    CFoloBatchPrediction, CFoloDetection, CFoloImageView, CFoloMask, CFoloPoseResult, CFoloPrediction, CFoloSegmentResult,
-    CFoloTiming, CFoloTrackedDetection, CFoloTrackList, FoloLib, _NativeHandle, _candidate_paths, encode_cstr,
+    CFoloBatchPrediction, CFoloClassifyResult, CFoloClassScore, CFoloDetection, CFoloImageView, CFoloMask, CFoloObbDetection,
+    CFoloObbResult, CFoloPoseResult, CFoloPrediction, CFoloSegmentResult, CFoloTiming, CFoloTrackedDetection, CFoloTrackList, FoloLib, _NativeHandle, _candidate_paths, encode_cstr,
 )
 from folo._images import FileImageSource, MemoryImageSource, normalize_source, runs_no_user_code
 from folo._pillow import _ArrowArray, _ArrowSchema, borrow_pixels
@@ -108,11 +108,12 @@ class TestAbiAndDevices(unittest.TestCase):
         if not (header := _helpers.REPO_ROOT / "crates/folo-ffi/include/folo.h").is_file(): self.skipTest("no checkout")
         text = re.sub(r"/\*.*?\*/", "", header.read_text("utf-8"), flags=re.S)
         for struct in (CFoloDetection, CFoloTiming, CFoloPrediction, CFoloBatchPrediction, CFoloImageView, CFoloMask, CFoloSegmentResult,
-                       CFoloPoseResult, CFoloTrackedDetection, CFoloTrackList):
+                       CFoloPoseResult, CFoloClassScore, CFoloClassifyResult, CFoloObbDetection, CFoloObbResult, CFoloTrackedDetection, CFoloTrackList):
             name = struct.__name__[1:]
             body = re.search(r"typedef struct %s \{(.*?)\} %s;" % (name, name), text, re.S)
             assert body is not None, name
-            self.assertEqual(re.findall(r"(\w+);", body.group(1)), [field[0] for field in struct._fields_], name)
+            fields = [(field, int(length or 0)) for field, length in re.findall(r"(\w+)(?:\[(\d+)\])?;", body.group(1))]
+            self.assertEqual(fields, [(field[0], getattr(field[1], "_length_", 0)) for field in struct._fields_], name)
 
         class Library:  # Answers every name, and remembers it.
             def __init__(self) -> None: self.names: list[str] = []

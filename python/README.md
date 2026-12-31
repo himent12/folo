@@ -38,6 +38,7 @@ for frame in model.track("clip.mp4", stream=True):
 
 masks = folo.Folo("shapes-seg.folo")("photo.jpg").masks    # a pose model gives .keypoints
 print(masks.xy[0], masks.data[0].area)
+print(folo.Folo("harbor-obb.folo")("aerial.jpg").obb.xywhr)    # rotated boxes. A classification model gives .probs
 
 model.train("data.yaml", epochs=50)
 print(model.val("data.yaml").map50_95)

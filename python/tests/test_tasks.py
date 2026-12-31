@@ -277,7 +277,8 @@ class TestFoloOnTaskModels(unittest.TestCase):
         return model
 
     def test_the_file_decides_which_model_is_opened(self) -> None:
-        for task, name in (("detect", "Detector"), ("segment", "Segmenter"), ("pose", "PoseEstimator"), ("classify", "Detector")):
+        for task, name in (("detect", "Detector"), ("segment", "Segmenter"), ("pose", "PoseEstimator"), ("classify", "Classifier"),
+                           ("obb", "ObbDetector"), ("depth", "Detector")):
             with self.subTest(task), mock.patch("folo.model.inspect_task", return_value=task) as inspect, mock.patch.dict("folo.model._TASK_MODELS"), \
                     mock.patch(f"folo.model.{name}") as kind:
                 if name != "Detector": folo.model._TASK_MODELS[task] = kind  # type: ignore[attr-defined]
@@ -353,23 +354,11 @@ class TestRealTaskModels(unittest.TestCase):
     def sources(self) -> List[Tuple[str, Any, bool]]:
         """The same picture in every form."""
         tmp = _helpers.make_temp_dir("task-image"); self.addCleanup(_helpers.remove_temp_dir, tmp)
-        _helpers.write_rgb_png(tmp / "a.png", self.rgb, self.WIDTH, self.HEIGHT)
-        bgr = bytearray(self.rgb); bgr[0::3], bgr[2::3] = self.rgb[2::3], self.rgb[0::3]
-        row = self.WIDTH * 3
-        padded = _helpers.pad_rows(bytes(bgr), row, self.HEIGHT, row + 5)
-        found: List[Tuple[str, Any, bool]] = [("file", tmp / "a.png", False), ("bgr", (bytes(bgr), self.WIDTH, self.HEIGHT), True),
-                                             ("padded bgr", folo.ImageInput(padded, self.WIDTH, self.HEIGHT, stride_bytes=row + 5, bgr=True), False)]
-        if (np := _helpers.optional_import("numpy")) is not None:
-            array = np.frombuffer(self.rgb, np.uint8).reshape(self.HEIGHT, self.WIDTH, 3)
-            wide = np.zeros((self.HEIGHT, self.WIDTH + 3, 3), np.uint8); wide[:, 1:-2] = array[..., ::-1]
-            found += [("array", array, False), ("bgr crop", wide[:, 1:-2], True)]
-        if (Image := _helpers.optional_import("PIL.Image")) is not None:
-            found.append(("pillow", Image.frombytes("RGB", (self.WIDTH, self.HEIGHT), self.rgb), False))
-        return found
+        return _helpers.same_picture(tmp, self.rgb, self.WIDTH, self.HEIGHT)
 
     def test_inspect_task(self) -> None:
         self.assertEqual({name: folo.inspect_task(path) for name, path in {**self.models, "detect": self.detector}.items()},
-                         {"segment": "segment", "pose": "pose", "pose2": "pose", "detect": "detect"})
+                         {"segment": "segment", "pose": "pose", "pose2": "pose", "classify": "classify", "obb": "obb", "detect": "detect"})
         with self.assertRaises(FoloIoError): folo.inspect_task("missing.folo")
         with self.assertRaises(FoloInvalidWeightsError): folo.Segmenter(self.models["pose"], device="cpu")
         with self.assertRaises(FoloInvalidWeightsError): folo.PoseEstimator(self.detector, device="cpu")

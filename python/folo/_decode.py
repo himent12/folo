@@ -8,7 +8,10 @@ import struct
 from functools import lru_cache
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Type, TypeVar, Union
 
-from .types import DetectionBox, EffectiveInference, InstanceMask, PoseResult, PredictionResult, SegmentResult, Timing, TrackResult
+from .types import (
+    ClassifyResult, ClassScore, DetectionBox, EffectiveInference, InstanceMask, ObbResult, OrientedBox, PoseResult, PredictionResult,
+    SegmentResult, Timing, TrackResult,
+)
 
 # Layouts of the structs in ``crates/folo-ffi/include/folo.h`` (``_ffi.py`` declares the same ones for ``ctypes``).
 PREDICTION = struct.Struct("@IIPN4dP")
@@ -17,6 +20,10 @@ TRACK = struct.Struct("@QIII5f")
 SEGMENT_RESULT = struct.Struct("@IIPPNPNI4dP")
 MASK = struct.Struct("@4INQP")
 POSE_RESULT = struct.Struct("@IIPNPII4dP")
+CLASSIFY_RESULT = struct.Struct("@IIPNPN4dP")
+CLASS_SCORE = struct.Struct("@IfP")
+OBB_RESULT = PREDICTION
+OBB = struct.Struct("@14fI")
 
 _P = TypeVar("_P", bound=PredictionResult)
 _new = object.__new__
@@ -134,6 +141,38 @@ def decode_poses(result: Tuple[Any, ...], classes: Tuple[str, ...], kpt_shape: T
     keypoints = tuple(tuple(points[i * per_object : (i + 1) * per_object]) for i in range(count))
     found = decode_prediction((width, height, detections, count, *timing, text), classes)
     return _with_more(found, PoseResult, keypoints=keypoints, kpt_shape=kpt_shape)
+
+
+def decode_classes(result: Tuple[Any, ...], classes: Tuple[str, ...]) -> ClassifyResult:
+    """Copies a ``FoloClassifyResult``, unpacked with :data:`CLASSIFY_RESULT`, out of native memory."""
+    width, height, table, named, scores, count, *timing, text = result
+    raw = ctypes.string_at(text) if text else b"{}"
+    meta = prediction_metadata(raw)
+    top = [
+        ClassScore(class_id, score, classes[class_id])
+        for class_id, score, _ in CLASS_SCORE.iter_unpack(ctypes.string_at(table, named * CLASS_SCORE.size) if named else b"")
+    ]
+    probs = struct.unpack(f"@{count}f", ctypes.string_at(scores, count * 4)) if count else ()
+    return ClassifyResult._with_json(
+        raw, width=width, height=height, top=tuple(top), probs=probs,
+        timing=Timing(*timing), device=meta.device, precision=meta.precision, effective=meta.effective, class_names=classes,
+    )
+
+
+def decode_obb(result: Tuple[Any, ...], classes: Tuple[str, ...]) -> ObbResult:
+    """Copies a ``FoloObbResult``, unpacked with :data:`OBB_RESULT`, out of native memory."""
+    width, height, detections, count, *timing, text = result
+    boxes: List[OrientedBox] = []
+    native = ctypes.string_at(detections, count * OBB.size) if count else b""
+    for cx, cy, w, h, angle, x0, y0, x1, y1, x2, y2, x3, y3, score, class_id in OBB.iter_unpack(native):
+        box = _new(OrientedBox)
+        box.__dict__.update(
+            x1=min(x0, x1, x2, x3), y1=min(y0, y1, y2, y3), x2=max(x0, x1, x2, x3), y2=max(y0, y1, y2, y3), conf=score,
+            class_id=class_id, class_name=classes[class_id], track_id=None, age=None, hits=None,
+            cx=cx, cy=cy, w=w, h=h, angle=angle, corners=((x0, y0), (x1, y1), (x2, y2), (x3, y3)),
+        )
+        boxes.append(box)
+    return _with_more(decode_prediction((width, height, None, 0, *timing, text), classes), ObbResult, boxes=tuple(boxes))
 
 
 def _track_counts(raw: bytes, active: int) -> Tuple[int, int]:

@@ -1,16 +1,23 @@
-"""Instance segmentation and pose models over ``folo-ffi``, and which of the native models a ``.folo`` file needs."""
+"""The models over ``folo-ffi`` that are not plain detectors, and which of the native models a ``.folo`` file needs."""
 
 from __future__ import annotations
 
 import ctypes
 import struct
-from typing import Any, Callable, ClassVar, Mapping, Optional, Type, TypeVar, Union
+from functools import lru_cache
+from typing import Any, Callable, ClassVar, Iterable, Mapping, Optional, Tuple, Type, TypeVar, Union
 
-from ._decode import POSE_RESULT, SEGMENT_RESULT, decode_poses, decode_segments
-from ._ffi import CFoloPoseResult, CFoloSegmentResult, PathLike, _require_bool, encode_cstr, get_lib
+from ._decode import (
+    CLASSIFY_RESULT, OBB_RESULT, POSE_RESULT, SEGMENT_RESULT, decode_classes, decode_obb, decode_poses, decode_segments,
+)
+from ._ffi import (
+    CFoloClassifyResult, CFoloObbResult, CFoloPoseResult, CFoloSegmentResult, PathLike, _is_strict_int, _options, _require_bool,
+    encode_cstr, encode_options_json, get_lib,
+)
 from ._images import FileImageSource, normalize_source
-from .detector import LoadedModel, _build_predict_options, _fspath_str
-from .types import PoseResult, SegmentResult
+from .detector import LoadedModel, _build_predict_options, _enabled_flags, _fspath_str
+from .errors import _invalid_config
+from .types import ClassifyResult, ObbResult, PoseResult, SegmentResult
 
 _R = TypeVar("_R")
 
@@ -18,16 +25,30 @@ _R = TypeVar("_R")
 def inspect_task(weights: PathLike, *, lib: Optional[PathLike] = None) -> str:
     """What the model in a ``.folo`` file does, without loading its weights.
 
-    :class:`folo.Detector` runs ``"detect"``, :class:`folo.Segmenter` ``"segment"`` and :class:`folo.PoseEstimator`
-    ``"pose"``. A file can hold other tasks, such as ``"classify"`` and ``"obb"``.
+    :class:`folo.Detector` runs ``"detect"``, :class:`folo.Segmenter` ``"segment"``, :class:`folo.PoseEstimator` ``"pose"``,
+    :class:`folo.Classifier` ``"classify"`` and :class:`folo.ObbDetector` ``"obb"``. A file can hold other tasks, such as
+    ``"semseg"`` and ``"depth"``.
     """
     native, out = get_lib(lib), ctypes.c_void_p()
     native.check(native.folo_model_inspect_task(encode_cstr(_fspath_str(weights, name="weights"), name="weights"), ctypes.byref(out)))
     return native.take_text(out)
 
 
+@lru_cache(maxsize=64, typed=True)
+def _encode_task_options(*, detailed_timing: bool, agnostic_nms: bool = False, **options: Any) -> Optional[bytes]:
+    """The options JSON of a call. A loop repeats its settings on every frame, so they are encoded once."""
+    flags = _enabled_flags(detailed_timing=detailed_timing, agnostic_nms=agnostic_nms)
+    return encode_options_json({**_options(**options), **flags})
+
+
+def _task_options(**options: Any) -> Optional[bytes]:
+    try: return _encode_task_options(**options)
+    except TypeError:  # An unhashable value: encoding it raises the SDK's own error, or the library does.
+        return _encode_task_options.__wrapped__(**options)
+
+
 class _TaskModel(LoadedModel):
-    """A detector with one more head. It takes one image at a time, in a square of ``imgsz`` pixels."""
+    """A model with a head of its own. It takes one image at a time, in a square of ``imgsz`` pixels."""
 
     _struct: ClassVar[Type[ctypes.Structure]]
     _layout: ClassVar[struct.Struct]
@@ -104,4 +125,70 @@ class PoseEstimator(_TaskModel):
         return self._run(source, options, bgr, lambda found: decode_poses(found, classes, shape))
 
 
-__all__ = ("PoseEstimator", "Segmenter", "inspect_task")
+class Classifier(_TaskModel):
+    """Loaded image classification model: it says what a picture shows as a whole."""
+
+    _symbols, _struct, _layout = "classify", CFoloClassifyResult, CLASSIFY_RESULT
+
+    def __call__(self, source: Any, **options: Any) -> ClassifyResult:
+        """Shorthand for :meth:`predict`."""
+        return self.predict(source, **options)
+
+    def predict(
+        self, source: Any, *, top_k: Optional[int] = None, imgsz: Optional[int] = None, detailed_timing: bool = False,
+        bgr: bool = False,
+    ) -> ClassifyResult:
+        """The ``top_k`` most likely classes of one image, by default 5, and the probability of every class.
+
+        ``source`` is what :meth:`folo.Detector.predict` takes. The model sees the square in the middle of the image, as in
+        validation. To classify an object in it, pass that part, such as ``frame[y1:y2, x1:x2]``, which is not copied.
+        """
+        options, classes = _task_options(top_k=top_k, imgsz=imgsz, detailed_timing=detailed_timing), self._info.classes
+        return self._run(source, options, bgr, lambda found: decode_classes(found, classes))
+
+
+class ObbDetector(_TaskModel):
+    """Loaded oriented-box model: a detector whose boxes turn with the objects, such as ships seen from above."""
+
+    _symbols, _struct, _layout = "obb", CFoloObbResult, OBB_RESULT
+
+    def __call__(self, source: Any, **options: Any) -> ObbResult:
+        """Shorthand for :meth:`predict`."""
+        return self.predict(source, **options)
+
+    def predict(
+        self, source: Any, *, conf: Optional[float] = None, iou: Optional[float] = None, imgsz: Optional[int] = None,
+        max_det: Optional[int] = None, classes: Optional[Union[int, str, Iterable[Union[int, str]]]] = None,
+        agnostic_nms: bool = False, detailed_timing: bool = False, bgr: bool = False,
+    ) -> ObbResult:
+        """Finds the objects in one image and their rotated boxes. ``source`` is what :meth:`folo.Detector.predict` takes.
+
+        A box counts from a score of ``conf`` on, by default 0.25. Of two that overlap by more than ``iou``, by default 0.45
+        and measured on the rotated shapes, the better one stays. With ``agnostic_nms=True`` that also holds for boxes of
+        different classes. A model whose ``info.head_mode`` is ``"o2o"`` needs neither.
+
+        ``classes`` are the ids or names of the only classes to look for. The others then do not count for ``max_det``.
+        """
+        options = _task_options(
+            conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, classes=_wanted_classes(classes), agnostic_nms=agnostic_nms,
+            detailed_timing=detailed_timing,
+        )
+        known = self._info.classes
+        return self._run(source, options, bgr, lambda found: decode_obb(found, known))
+
+
+def _wanted_classes(classes: Any) -> Optional[Tuple[Union[int, str], ...]]:
+    """Class ids and names as a tuple. A single one stands for itself: a name is not a list of letters."""
+    if classes is None:
+        return None
+    try:
+        wanted = (classes,) if isinstance(classes, (int, str)) else tuple(classes)
+    except TypeError:
+        raise _invalid_config(f"classes must be ids or names of classes, got {type(classes).__name__}") from None
+    for item in wanted:
+        if not (_is_strict_int(item) or isinstance(item, str)):
+            raise _invalid_config(f"classes must be ids or names of classes, got {type(item).__name__}")
+    return wanted
+
+
+__all__ = ("Classifier", "ObbDetector", "PoseEstimator", "Segmenter", "inspect_task")

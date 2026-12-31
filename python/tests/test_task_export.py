@@ -182,7 +182,7 @@ class TestRealTaskExports(unittest.TestCase):
 
     def setUp(self) -> None:
         if (models := _helpers.task_models()) is None: self.skipTest("no built folo program")
-        self.models = {name: folo.Folo(path, device="cpu", imgsz=self.SIDE) for name, path in models.items()}
+        self.models = {name: folo.Folo(models[name], device="cpu", imgsz=self.SIDE) for name in ("segment", "pose", "pose2")}
         for model in self.models.values(): self.addCleanup(model.close)
         self.tmp = _helpers.make_temp_dir("real-task-export")
         self.addCleanup(_helpers.remove_temp_dir, self.tmp)

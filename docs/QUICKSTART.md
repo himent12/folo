@@ -433,9 +433,9 @@ with folo.Detector("runs/shapes-n/weights/best.folo", device="auto") as det:
     print(det.profile(budget_ms=15.0).recommended)
 ```
 
-`folo.Segmenter` and `folo.PoseEstimator` find [masks and keypoints](PYTHON.md#segmentation-and-pose-directly).
-The C ABI runs those models too, and adds [image classification](FFI.md#image-classification) and
-[oriented boxes](FFI.md#oriented-boxes).
+`folo.Segmenter`, `folo.PoseEstimator`, `folo.Classifier` and `folo.ObbDetector` run
+[models of other tasks](PYTHON.md#models-of-the-other-tasks-directly): masks, keypoints, image classification and oriented
+boxes. The [C ABI](FFI.md) runs them too.
 
 ## 10. From an agent
 
