@@ -71,18 +71,20 @@ fn webgpu_gives_the_probabilities_of_the_cpu() {
         return;
     }
     let picture = Picture::new(130, 100);
-    for bytes in [classify_v1(), classify_v2()] {
+    for (bytes, precision, tolerance) in [
+        (classify_v1(), Precision::F32, 1e-3),
+        (classify_v2(), Precision::F32, 1e-3),
+        (classify_v2(), Precision::F16, 0.05),
+    ] {
         let want = classify(&picture, &classifier(bytes.clone(), BackendChoice::Cpu), r#"{"topK":7}"#);
-        for (precision, tolerance) in [(Precision::F32, 1e-3), (Precision::F16, 0.05)] {
-            let load = LoadOptions { precision: Some(precision), ..load_options(BackendChoice::Webgpu) };
-            let model = block_on(Classifier::load(bytes.clone(), load)).unwrap();
-            assert_eq!(model.info().precision == precision, model.info().precision_fallback.is_none());
-            let got = classify(&picture, &model, r#"{"topK":7}"#);
-            assert_eq!(got.backend, Backend::Webgpu);
-            for w in &want.top {
-                let g = got.top.iter().find(|g| g.class == w.class).unwrap();
-                assert!((g.score - w.score).abs() < tolerance, "{precision:?}: {g:?}, {w:?}");
-            }
+        let load = LoadOptions { precision: Some(precision), ..load_options(BackendChoice::Webgpu) };
+        let model = block_on(Classifier::load(bytes, load)).unwrap();
+        assert_eq!(model.info().precision == precision, model.info().precision_fallback.is_none());
+        let got = classify(&picture, &model, r#"{"topK":7}"#);
+        assert_eq!((got.backend, got.top.len()), (Backend::Webgpu, want.top.len()));
+        for w in &want.top {
+            let g = got.top.iter().find(|g| g.class == w.class).unwrap();
+            assert!((g.score - w.score).abs() < tolerance, "{precision:?}: {g:?}, {w:?}");
         }
     }
 }

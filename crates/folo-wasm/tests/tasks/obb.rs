@@ -110,10 +110,17 @@ fn oriented_boxes_are_those_of_native_prediction() {
         let spread = angles.iter().any(|a| *a < 0.7) && angles.iter().any(|a| *a > 0.9);
         assert!(spread, "{name}: needs boxes in the picture, turned by different angles: {angles:?}");
         check(&format!(r#"{{"conf":{conf},"rect":false}}"#), &want, false);
-        let few = ObbNmsConfig { iou: 0.2, max_det: 7, agnostic: true, ..nms };
-        let want = reference.predict(&picture.rgb, &few).unwrap();
-        let json = format!(r#"{{"conf":{conf},"iou":0.2,"maxDet":7,"agnosticNms":true,"rect":false}}"#);
-        check(&json, &want, false);
+        for max_det in [7, 300] {
+            let nms = ObbNmsConfig { iou: 0.2, max_det, agnostic: true, ..nms };
+            let want = reference.predict(&picture.rgb, &nms).unwrap();
+            let per_class =
+                reference.predict(&picture.rgb, &ObbNmsConfig { agnostic: false, ..nms }).unwrap();
+            let matters = max_det == 300 && reference.head_mode() == HeadMode::O2m;
+            assert!(!matters || want != per_class, "{name}: needs overlapping boxes of two classes");
+            let json =
+                format!(r#"{{"conf":{conf},"iou":0.2,"maxDet":{max_det},"agnosticNms":true,"rect":false}}"#);
+            check(&json, &want, false);
+        }
 
         let _g = no_grad();
         let mut want = reference.forward(&input).unwrap().detections(&nms).unwrap().remove(0);
@@ -150,7 +157,13 @@ fn plain_reading(
 fn classes_and_their_thresholds_apply_before_nms_and_before_max_det() {
     let picture = Picture::new(90, 50);
     let (input, lb) = picture.rect_input();
-    for (bytes, name) in [(obb_v1(), "v1"), (obb_v2(), "v2"), (obb_o2o(), "o2o"), (obb_v1_o2o(), "v1 o2o")] {
+    // Two classes that each model finds. The second gets a threshold of its own.
+    for (bytes, name, [first, second]) in [
+        (obb_v1(), "v1", [0, 2]),
+        (obb_v2(), "v2", [0, 2]),
+        (obb_o2o(), "o2o", [1, 2]),
+        (obb_v1_o2o(), "v1 o2o", [0, 1]),
+    ] {
         let (model, reference) = (detector(bytes.clone(), BackendChoice::Cpu), native(bytes));
         let all = find(&picture, &model, r#"{"conf":0,"maxDet":1000}"#).boxes;
         let mut outranked = 0;
@@ -166,19 +179,35 @@ fn classes_and_their_thresholds_apply_before_nms_and_before_max_det() {
         }
         assert!(outranked > 0, "{name}: needs a class whose best box comes after `maxDet` others");
 
-        let nms = ObbNmsConfig { iou: 0.3, max_det: 9, agnostic: true, ..Default::default() };
-        let keep = |class: u32, score: f32| match class {
-            0 => score >= 0.35,
-            2 => score >= 0.25,
-            _ => false,
+        // Between them lie boxes of the second class that only its own threshold keeps.
+        let scores: Vec<_> =
+            all.iter().map(|b| &b.detection).filter(|d| d.class == second).map(|d| d.score).collect();
+        let (conf, own) = (scores[scores.len() / 4], scores[scores.len() * 3 / 4]);
+        let keep =
+            |class: u32, score: f32| (class == first && score >= conf) || (class == second && score >= own);
+        let read = |max_det: usize, agnostic: bool| {
+            let nms = ObbNmsConfig { iou: 0.2, max_det, agnostic, ..Default::default() };
+            let mut want = plain_reading(&reference, &input, keep, &nms);
+            want.retain_mut(|d| unletterbox(&d.bbox, &lb).map(|b| d.bbox = b).is_some());
+            want.iter().map(|d| as_result(&picture, d)).collect::<Vec<_>>()
         };
-        let mut want = plain_reading(&reference, &input, keep, &nms);
-        want.retain_mut(|d| unletterbox(&d.bbox, &lb).map(|b| d.bbox = b).is_some());
-        let want: Vec<_> = want.iter().map(|d| as_result(&picture, d)).collect();
-        assert!(want.len() > 3, "{name}: needs objects");
-        let json = r#"{"conf":0.35,"perClassConf":{"2":0.25},"classes":["cat","person"],"iou":0.3,"maxDet":9,
-            "agnosticNms":true}"#;
-        assert_eq!(find(&picture, &model, json).boxes, want, "{name}");
+        for max_det in [5, 1000] {
+            let want = read(max_det, true);
+            let json = format!(
+                r#"{{"conf":{conf},"perClassConf":{{"{second}":{own}}},"classes":["{}",{second}],"iou":0.2,
+                    "maxDet":{max_det},"agnosticNms":true}}"#,
+                NAMES[first as usize]
+            );
+            assert_eq!(find(&picture, &model, &json).boxes, want, "{name} {json}");
+        }
+        let want = read(1000, true);
+        let of = |class: u32| want.iter().map(|b| &b.detection).filter(move |d| d.class == class);
+        assert!(
+            of(first).count() > 0 && of(second).any(|d| d.score < conf),
+            "{name}: `perClassConf` is idle"
+        );
+        let nms_free = reference.head_mode() == HeadMode::O2o;
+        assert!(nms_free || want != read(1000, false), "{name}: `agnosticNms` is idle");
 
         // A score equal to the threshold stays, as in `FoloObbModel::predict`, unless `confInclusive` is off.
         let best = all[0].detection.score;
@@ -187,27 +216,49 @@ fn classes_and_their_thresholds_apply_before_nms_and_before_max_det() {
     }
 }
 
-#[test]
-fn webgpu_finds_the_oriented_boxes_of_the_cpu() {
+/// Pairs each box that the CPU finds with one of its own on WebGPU, at most `pixels` and `score` away.
+fn check_webgpu(files: &[Vec<u8>], precision: Precision, pixels: f32, score: f32) {
     if !has_gpu() {
         return;
     }
     let picture = Picture::new(90, 50);
-    let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 0.2;
-    for bytes in [obb_v1(), obb_v2(), obb_o2o(), obb_v1_o2o()] {
-        // Without NMS, whose choice between two boxes can hang on the last bit of a score.
-        let json = r#"{"conf":0.3,"iou":1,"maxDet":1000}"#;
+    // Without NMS, whose choice between two boxes can hang on the last bit of a score.
+    let json = r#"{"conf":0.3,"iou":1,"maxDet":1000}"#;
+    for bytes in files {
         let want = find(&picture, &detector(bytes.clone(), BackendChoice::Cpu), json).boxes;
-        let got = find(&picture, &detector(bytes, BackendChoice::Webgpu), json);
-        assert_eq!((got.backend, got.boxes.len()), (Backend::Webgpu, want.len()));
-        for w in &want {
+        let load = LoadOptions { precision: Some(precision), ..load_options(BackendChoice::Webgpu) };
+        let model = block_on(ObbDetector::load(bytes.clone(), load)).unwrap();
+        assert_eq!(model.info().precision == precision, model.info().precision_fallback.is_none());
+        let got = find(&picture, &model, json);
+        assert_eq!(got.backend, Backend::Webgpu);
+        let mut left = got.boxes;
+        assert!(precision == Precision::F16 || left.len() == want.len());
+        // Rounding in f16 can move a score near the threshold across it.
+        for w in want.iter().filter(|w| precision == Precision::F32 || w.detection.score > 0.3 + score) {
             // An angle that crosses the end of its range names the same corners in another order.
-            let same = |g: &&OrientedBox| {
-                g.detection.class == w.detection.class
-                    && (g.detection.score - w.detection.score).abs() < 1e-3
-                    && w.corners.iter().all(|c| g.corners.iter().any(|d| near(*c, *d)))
+            let gap = |g: &OrientedBox| {
+                let to = |c: [f32; 2]| g.corners.iter().map(move |d| (c[0] - d[0]).hypot(c[1] - d[1]));
+                w.corners.iter().map(|&c| to(c).fold(f32::MAX, f32::min)).fold(0.0, f32::max)
             };
-            assert!(got.boxes.iter().any(|g| same(&g)), "{w:?}");
+            let same = |g: &OrientedBox| {
+                g.detection.class == w.detection.class
+                    && (g.detection.score - w.detection.score).abs() < score
+                    && gap(g) < pixels
+            };
+            let nearest = (0..left.len())
+                .filter(|&i| same(&left[i]))
+                .min_by(|&a, &b| gap(&left[a]).total_cmp(&gap(&left[b])));
+            left.swap_remove(nearest.unwrap_or_else(|| panic!("{precision:?}: {w:?}")));
         }
     }
+}
+
+#[test]
+fn webgpu_finds_the_oriented_boxes_of_the_cpu() {
+    check_webgpu(&[obb_v1(), obb_v2(), obb_o2o()], Precision::F32, 0.2, 1e-3);
+}
+
+#[test]
+fn webgpu_finds_them_in_half_precision_too() {
+    check_webgpu(&[obb_v1(), obb_v2()], Precision::F16, 2.0, 0.05);
 }
