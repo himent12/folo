@@ -749,6 +749,8 @@ pub trait Store: Send + Sync + 'static {
         fn dataset_image_path(&self, _id: &str, _image_id: &str) -> Result<PathBuf> => Err(Error::not_implemented("reading dataset files"));
         /// Effective root folder of dataset `id` when local.
         fn dataset_root(&self, _id: &str) -> Result<Option<PathBuf>> => Ok(None);
+        /// Checks that the data behind this store can be read now (`GET /readyz`).
+        fn ready(&self) -> Result<()> => Ok(());
         /// Graceful server shutdown hook.
         fn shutdown(&self) => {};
     }

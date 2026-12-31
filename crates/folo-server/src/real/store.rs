@@ -21,6 +21,7 @@ use crate::engine::{self, engine_error};
 use crate::error::{Error, Result};
 use crate::index::{data_error, decode_image, read_image_with, requested_path, write_atomic};
 use crate::label::Labeler;
+use crate::models::require_detector;
 use crate::runs::{CheckpointSnapshot, run_model_id};
 use crate::store::{
     AutoBatchOptions, CloudPreemptionStatus, DynamicAxes, ImageData, ImageQuery, InferenceSpec, IssueQuery,
@@ -64,8 +65,8 @@ impl Store for RealStore {
         fn get_model(&self, id: &str) -> Result<Model> => Ok(self.model(id)?.model);
         fn model_arch(&self, id: &str) -> Result<String> => Ok(self.model(id)?.arch_name);
         fn get_model_with_arch(&self, id: &str) -> Result<(Model, String)> => { let m = self.model(id)?; Ok((m.model, m.arch_name)) };
-        fn export_model(&self, id: &str, spec: ExportSpec) -> Result<ExportResult> => { check_export(&spec)?; self.models.export(&self.model(id)?, spec) };
-        fn export_model_with_axes(&self, id: &str, spec: ExportSpec, axes: DynamicAxes) -> Result<ExportResult> => { check_export_axes(&spec, axes)?; self.models.export_with_axes(&self.model(id)?, spec, axes) };
+        fn export_model(&self, id: &str, spec: ExportSpec) -> Result<ExportResult> => { check_export(&spec)?; self.models.export(&self.detector(id)?, spec) };
+        fn export_model_with_axes(&self, id: &str, spec: ExportSpec, axes: DynamicAxes) -> Result<ExportResult> => { check_export_axes(&spec, axes)?; self.models.export_with_axes(&self.detector(id)?, spec, axes) };
         fn list_runs(&self) -> Result<Vec<Run>> => Ok(self.runs.list());
         fn create_run(&self, config: TrainConfig) -> Result<Run> => self.start_run_with_options(config, None, RunOptions::default());
         fn create_run_with_auto_batch(&self, config: TrainConfig, auto_batch: AutoBatchOptions) -> Result<Run> => self.start_run_with_options(config, None, RunOptions { auto_batch, ..Default::default() });
@@ -330,7 +331,7 @@ impl Store for RealStore {
 
     fn model_eval(&self, id: &str) -> Result<ModelEval> {
         let _gpu = self.idle.using();
-        let m = self.model(id)?;
+        let m = self.detector(id)?;
         let (ds, key) = self.eval_dataset(&m)?;
         let device = engine::resolve(&self.device)?;
         _gpu.on(device);
@@ -343,6 +344,7 @@ impl Store for RealStore {
         match format {
             WeightsFormat::Stored => Weights::open(&m.path, id, name),
             WeightsFormat::F16 | WeightsFormat::Onnx(_) => {
+                require_detector(&m.model)?;
                 let (path, file) = self.models.derived_weights(&m, format)?;
                 Weights::from_file(file, &path, id, name)
             }
@@ -363,7 +365,7 @@ impl Store for RealStore {
                 "checkpoint and weights cannot be combined: the checkpoint holds the weights",
             ));
         }
-        let m = self.model(checkpoint)?;
+        let m = self.detector(checkpoint)?;
         let staged = stage_checkpoint(&self.data_dir, &m.path)?;
         let file = engine::read_model_file(&staged.0)?;
         let ckpt = crate::runs::validate_checkpoint(&file, checkpoint, &m.model.name, None)?;
@@ -434,7 +436,7 @@ impl Store for RealStore {
             }
             PredictSource::Upload(_) => None,
         };
-        let m = self.model(&input.model_id)?;
+        let m = self.detector(&input.model_id)?;
         if let Some(map) = &input.per_class_conf {
             check_per_class_conf(map, Some(m.model.classes.len()))?;
         }
@@ -532,7 +534,7 @@ impl Store for RealStore {
     fn profile_model(&self, id: &str, req: InferenceProfileRequest) -> Result<InferenceProfileReport> {
         check_profile_request(&req)?;
         let _gpu = self.idle.using();
-        let m = self.model(id)?;
+        let m = self.detector(id)?;
         let device = engine::resolve(&self.device)?;
         check_profile_workload(m.model.imgsz, !device.is_cpu(), &req)?;
         let probe_path = match (&req.dataset_id, &req.image_id) {
@@ -570,13 +572,19 @@ impl Store for RealStore {
             check_val_diag_config(d)?;
         }
         let _gpu = self.idle.using();
-        let m = self.model(&req.model_id)?;
+        let m = self.detector(&req.model_id)?;
         let e = self.entry(&req.dataset_id)?;
         self.fresh_index(&e)?;
         let device = engine::resolve(&self.device)?;
         _gpu.on(device);
         let (ds, p) = (self.dataset_ref(&e), self.precision);
         crate::models::val_with_spec(&m, &ds, req.split, req.imgsz, spec, device, p, diag)
+    }
+
+    fn ready(&self) -> Result<()> {
+        self.registry_loaded()?;
+        std::fs::read_dir(&self.data_dir).map_err(|e| Error::io_at("reading", &self.data_dir, e))?;
+        RealStore::check_layout(&self.data_dir).map_err(Error::io)
     }
 
     fn benches(&self) -> Result<&Benches> {

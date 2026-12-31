@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use axum::http::StatusCode;
 use folo_api::{Arch, Head, Model, ModelMetrics, ModelPrecision, ModelSource, ModelV2Config, TrainedWith};
 use folo_nn::io::safetensors::Container;
-use folo_nn::io::{Metadata, Namespace};
+use folo_nn::io::{CustomMetadata, FileMetadata, Metadata, ModelConfig, Namespace};
 use serde::Deserialize;
 
 use crate::engine::nn_error;
@@ -13,11 +13,18 @@ use crate::error::{Error, Result};
 use crate::runs::DatasetRef;
 use crate::util::{fnv1a, rfc3339};
 
+/// The vision tasks besides detection whose files are listed as models. World, Omni and RL files have their own lists.
+const TASKS: [&str; 6] = ["segment", "pose", "classify", "obb", "semseg", "depth"];
+
 /// Metadata extracted from a `.folo` file header.
 #[derive(Clone, Debug)]
 pub struct FileMeta {
+    /// `folo.task`, one of [`TASKS`] (`None` for detectors).
+    pub task: Option<String>,
     pub arch: Arch,
     pub arch_name: String,
+    /// The architecture of the detector: the model itself, or what a task's head sits on (`None` without one).
+    pub detector: Option<String>,
     pub spec: u32,
     /// FOLO-n weights with the smaller localization tower.
     pub compact_box: bool,
@@ -48,6 +55,19 @@ crate::util::delegate_methods! {
     fn is_buffer(name: &str) -> bool => name.ends_with("running_mean") || name.ends_with("running_var") || name.ends_with("num_batches_tracked");
     /// Stable 8-hex-digit id (`m_xxxxxxxx`) for a `.folo` file under `<data dir>/models`.
     pub fn file_model_id(path: &Path) -> String => { let h = fnv1a(path.to_string_lossy().as_bytes()); format!("m_{:08x}", (h >> 32) as u32 ^ h as u32) };
+}
+
+/// The keys of a task file's `folo.config` that every task shares (docs/FORMAT.md).
+#[derive(Deserialize)]
+struct TaskConfig {
+    imgsz: std::num::NonZeroU32,
+    #[serde(default)]
+    classes: Vec<String>,
+    /// The size, such as `folo-n`.
+    #[serde(default)]
+    arch: String,
+    /// The detector that the task's head sits on.
+    detector: Option<ModelConfig>,
 }
 
 #[derive(Deserialize)]
@@ -97,7 +117,9 @@ fn read_meta_from_file(file: std::fs::File, path: &Path) -> Result<FileMeta> {
     if fused.is_none() {
         map.remove("folo.fused");
     }
-    let m = &Metadata::from_map(&map).map_err(nn_error)?;
+    let known_task = map.get("folo.task").is_some_and(|t| TASKS.contains(&t.as_str()));
+    let m = if known_task { FileMetadata::from_map(&map) } else { Metadata::from_map(&map).map(Into::into) };
+    let m = m.map_err(nn_error)?;
     // The raw safetensors header counts encoded bytes for LUT1 matrices.
     // Leave ordinary files on the header-only path.
     let packed;
@@ -117,38 +139,38 @@ fn read_meta_from_file(file: std::fs::File, path: &Path) -> Result<FileMeta> {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0.0, |d| d.as_secs_f64());
-    let prefix = if m.config.is_v2() { "folo2" } else { "folo" };
-    let v2 = m.config.is_v2().then(|| ModelV2Config {
-        spec: m.config.spec,
-        plus: m.config.plus.unwrap_or(false),
-        iou_head: m.config.iou_head.unwrap_or(false),
-        spd_stem: m.config.spd_stem.unwrap_or(true),
-        fullpad: m.config.fullpad.unwrap_or(true),
-        mal_bias_prior: m.config.mal_bias_prior.unwrap_or(false),
-        fdr_loops: m.config.fdr_loops.unwrap_or(0),
-        mhc_neck: m.config.mhc_neck.unwrap_or(false),
-        wide_p5: m.config.wide_p5.unwrap_or(false),
-        spatial_pe: m.config.spatial_pe.unwrap_or(false),
-        area_attn: m.config.area_attn.unwrap_or(false),
-        aifi_layers: m.config.aifi_layers.unwrap_or(0),
-        fdr_cls_ctx: m.config.fdr_cls_ctx.unwrap_or(false),
-        fdr_edge_sample: m.config.fdr_edge_sample.unwrap_or(false),
-        sparse_refine_k: m.config.sparse_refine_k.unwrap_or(0),
-        sparse_refine_layers: m.config.sparse_refine_layers.unwrap_or(0),
-        sparse_refine_iter: m.config.sparse_refine_iter.unwrap_or(false),
-    });
-    Ok(FileMeta {
-        arch: Arch::parse(&format!("folo-{}", m.config.scale)).unwrap_or_default(),
-        arch_name: format!("{prefix}-{}", m.config.scale),
-        spec: m.config.spec,
-        compact_box: m.config.compact_box,
-        plus: m.config.plus.unwrap_or(false),
-        v2,
-        imgsz: m.imgsz,
-        classes: m.classes.clone(),
+    let file = FileMeta {
+        task: None,
+        arch: Arch::default(),
+        arch_name: m.arch().to_string(),
+        detector: None,
+        spec: 1,
+        compact_box: false,
+        plus: false,
+        v2: None,
+        imgsz: 0,
+        classes: Vec::new(),
         params,
         bytes: fs.len(),
-        created: m.created.clone().unwrap_or_else(|| rfc3339(mtime)),
+        created: rfc3339(mtime),
+        metrics: None,
+        head: Head::default(),
+        trained_with: trained_with(m.extra().get("folo.train")),
+        precision,
+        fused,
+    };
+    match m {
+        FileMetadata::Detect(m) => Ok(detector_meta(file, m)),
+        FileMetadata::Custom(m) => task_meta(file, m).map_err(nn_error),
+    }
+}
+
+/// Completes `file` for a detector.
+fn detector_meta(file: FileMeta, m: Metadata) -> FileMeta {
+    let file = file.with_detector(&m.config);
+    FileMeta {
+        arch_name: file.detector.clone().unwrap_or_default(),
+        imgsz: m.imgsz,
         metrics: m.metrics.map(|x| ModelMetrics {
             map50: x.map50 as f32,
             map50_95: x.map50_95 as f32,
@@ -156,11 +178,80 @@ fn read_meta_from_file(file: std::fs::File, path: &Path) -> Result<FileMeta> {
             recall: x.recall as f32,
             best_f1_conf: x.best_f1_conf.map(|c| c as f32),
         }),
-        head: if m.config.has_o2o() { Head::O2o } else { Head::O2m },
-        trained_with: trained_with(m.extra.get("folo.train")),
-        precision,
-        fused,
+        created: m.created.unwrap_or(file.created),
+        classes: m.classes,
+        ..file
+    }
+}
+
+/// Completes `file` for a model of one of the [`TASKS`].
+fn task_meta(file: FileMeta, m: CustomMetadata) -> folo_nn::Result<FileMeta> {
+    let config: TaskConfig = m.parse_config()?;
+    let file = match &config.detector {
+        Some(detector) => {
+            detector.validate()?;
+            file.with_detector(detector)
+        }
+        None => FileMeta { arch: Arch::parse(&config.arch).unwrap_or_default(), ..file },
+    };
+    Ok(FileMeta {
+        task: Some(m.task.as_str().to_string()),
+        imgsz: config.imgsz.get(),
+        classes: config.classes,
+        // Only metrics with the detectors' names fit the API. The file keeps the others.
+        metrics: m.metrics.and_then(|x| serde_json::from_value(x).ok()),
+        created: m.created.unwrap_or(file.created),
+        ..file
     })
+}
+
+impl FileMeta {
+    /// Takes over what the config of the detector says about the network.
+    fn with_detector(self, c: &ModelConfig) -> FileMeta {
+        let v2 = c.is_v2().then(|| ModelV2Config {
+            spec: c.spec,
+            plus: c.plus.unwrap_or(false),
+            iou_head: c.iou_head.unwrap_or(false),
+            spd_stem: c.spd_stem.unwrap_or(true),
+            fullpad: c.fullpad.unwrap_or(true),
+            mal_bias_prior: c.mal_bias_prior.unwrap_or(false),
+            fdr_loops: c.fdr_loops.unwrap_or(0),
+            mhc_neck: c.mhc_neck.unwrap_or(false),
+            wide_p5: c.wide_p5.unwrap_or(false),
+            spatial_pe: c.spatial_pe.unwrap_or(false),
+            area_attn: c.area_attn.unwrap_or(false),
+            aifi_layers: c.aifi_layers.unwrap_or(0),
+            fdr_cls_ctx: c.fdr_cls_ctx.unwrap_or(false),
+            fdr_edge_sample: c.fdr_edge_sample.unwrap_or(false),
+            sparse_refine_k: c.sparse_refine_k.unwrap_or(0),
+            sparse_refine_layers: c.sparse_refine_layers.unwrap_or(0),
+            sparse_refine_iter: c.sparse_refine_iter.unwrap_or(false),
+        });
+        FileMeta {
+            arch: Arch::parse(&format!("folo-{}", c.scale)).unwrap_or_default(),
+            detector: Some(format!("{}-{}", if c.is_v2() { "folo2" } else { "folo" }, c.scale)),
+            spec: c.spec,
+            compact_box: c.compact_box,
+            plus: c.plus.unwrap_or(false),
+            v2,
+            head: if c.has_o2o() { Head::O2o } else { Head::O2m },
+            ..self
+        }
+    }
+}
+
+/// Refuses a model of another task than detection, for everything that runs or reads it as a detector.
+pub(crate) fn require_detector(m: &Model) -> Result<()> {
+    let Some(task) = &m.task else { return Ok(()) };
+    Err(Error::new(
+        StatusCode::NOT_IMPLEMENTED,
+        "not_implemented",
+        format!("model '{}' is a {task} model; the server can only do this with detection models", m.id),
+    )
+    .hint(
+        "pick a model without a `task`, or download this one (GET /api/models/{id}/weights) and run it with the \
+         library (docs/VISION.md)",
+    ))
 }
 
 /// A resolved model record along with its weights path and originating dataset.
@@ -198,6 +289,7 @@ pub fn model_of(
     Model {
         source: Some(if run_id.is_some() { ModelSource::Run } else { ModelSource::File }),
         about: None,
+        task: meta.task.clone(),
         path: None,
         id,
         name,
@@ -205,14 +297,15 @@ pub fn model_of(
         imgsz: meta.imgsz,
         classes: meta.classes.clone(),
         params: meta.params,
-        flops_g: if meta.compact_box {
-            scaled_flops(5.4877312, meta.imgsz)
-        } else if meta.plus && meta.spec == folo_nn::io::FOLO2_SPEC && meta.arch_name == "folo2-s" {
+        flops_g: match &meta.detector {
+            None => 0.0,
+            Some(_) if meta.compact_box => scaled_flops(5.4877312, meta.imgsz),
             // COCO O2M export at 640, including the extra WS-QARep layers.
             // 10,221,977,600 convolution MACs and 7,348,224 matrix MACs.
-            scaled_flops(20.458651648, meta.imgsz)
-        } else {
-            flops_g_for(&meta.arch_name, meta.spec, meta.arch, meta.imgsz)
+            Some(arch) if meta.plus && meta.spec == folo_nn::io::FOLO2_SPEC && arch == "folo2-s" => {
+                scaled_flops(20.458651648, meta.imgsz)
+            }
+            Some(arch) => flops_g_for(arch, meta.spec, meta.arch, meta.imgsz),
         },
         bytes: meta.bytes,
         created: meta.created.clone(),

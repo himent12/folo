@@ -21,6 +21,7 @@ use folo_api::{CloudOffer, CloudPhase, LogLevel, RunStatus, TransferProgress};
 use folo_client::transfer::{self, TransferError};
 use folo_cloud::InstanceState;
 
+use super::background::Background;
 use super::files::{self, RunLock};
 use super::state::{Outcome, Private};
 use super::{Connected, Core};
@@ -51,8 +52,8 @@ pub(crate) enum Mode {
     Recover,
 }
 
-pub(crate) fn spawn(core: Arc<Core>, job: Job, lock: RunLock, mode: Mode) -> std::io::Result<JoinHandle<()>> {
-    std::thread::Builder::new().name(format!("folo-cloud-{}", job.entry.id())).spawn(move || {
+pub(crate) fn spawn(core: Arc<Core>, job: Job, lock: RunLock, mode: Mode) -> std::io::Result<Background> {
+    Background::spawn(format!("folo-cloud-{}", job.entry.id()), move || {
         let entry = job.entry.clone();
         entry.execute(|| {
             let watched = entry.clone();

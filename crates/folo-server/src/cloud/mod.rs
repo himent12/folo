@@ -1,7 +1,8 @@
 //! Cloud control plane (docs/CLOUD.md): manages connections, instance ledger, reaper, and per-run executors.
 //!
-//! Modules: `connections`, `ledger`, `reaper`, `executor`, `worker`, `state`, `files`.
+//! Modules: `connections`, `ledger`, `reaper`, `executor`, `worker`, `world`, `state`, `files`, `background`.
 
+mod background;
 mod connections;
 mod executor;
 mod files;
@@ -14,7 +15,6 @@ mod world;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -26,6 +26,7 @@ use folo_cloud::{Provider, Values};
 
 use crate::error::{Error, Result};
 use crate::util::{read_json, rfc3339, unix_now};
+use background::Background;
 use connections::{Connections, Stored};
 use ledger::Ledger;
 
@@ -231,7 +232,7 @@ fn active_runs(runs_dir: &Path, id: &str) -> Vec<String> {
 /// The cloud control plane for one data dir.
 pub struct Cloud {
     core: Arc<Core>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
+    threads: Mutex<Vec<Background>>,
 }
 
 impl Cloud {
@@ -267,10 +268,10 @@ impl Cloud {
         fn api(&self, c: &Stored) -> CloudConnection => c.api(self.core.provider(&c.provider).ok().map(|p| p.info()).as_ref());
     }
 
-    fn track_thread(&self, handle: JoinHandle<()>) {
+    fn track_thread(&self, thread: Background) {
         let mut threads = self.threads.lock().unwrap();
         threads.retain(|t| !t.is_finished());
-        threads.push(handle);
+        threads.push(thread);
     }
 
     pub fn connect(&self, req: ConnectCloud) -> Result<CloudConnection> {
@@ -376,14 +377,10 @@ impl Cloud {
     pub fn shutdown(&self) {
         self.core.halt.set();
         let threads = std::mem::take(&mut *self.threads.lock().unwrap());
-        let t0 = Instant::now();
-        for t in threads {
-            while !t.is_finished() && t0.elapsed() < SHUTDOWN_WAIT {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if t.is_finished() {
-                let _ = t.join();
-            }
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        let left = threads.into_iter().map(|t| t.join_by(deadline)).filter(|ended| !ended).count();
+        if left > 0 {
+            tracing::warn!("{left} cloud threads did not stop within {} s", SHUTDOWN_WAIT.as_secs());
         }
     }
 }
@@ -601,5 +598,24 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(2)).expect("disconnect deadlocked").unwrap();
         h.join().unwrap();
         assert!(cloud.connections().unwrap().is_empty());
+    }
+
+    /// A thread that ends as soon as it is asked to must not be waited for in steps: this took 20 ms and more.
+    #[test]
+    fn shutdown_returns_as_soon_as_the_threads_have_ended() {
+        let mut took: Vec<Duration> = (0..9)
+            .map(|_| {
+                let dir = folo_test_support::TestDir::new("cloud-shutdown");
+                let cloud = Cloud::with(&dir, vec![Arc::new(StubProvider)], Tuning::default());
+                cloud.track_thread(reaper::spawn(cloud.core.clone()).unwrap());
+                let t0 = Instant::now();
+                cloud.shutdown();
+                assert!(cloud.threads.lock().unwrap().is_empty() && Arc::strong_count(&cloud.core) == 1);
+                t0.elapsed()
+            })
+            .collect();
+        // The median, because one try can meet a busy machine.
+        took.sort();
+        assert!(took[4] < Duration::from_millis(5), "{took:?}");
     }
 }

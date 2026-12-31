@@ -518,7 +518,8 @@ and `crates/folo-server/tests/api/runs.rs`), and its mock offers into `MockStore
 
 ## Securing a server (`--token` and native TLS)
 `folo serve --token <secret>` (or `FOLO_TOKEN`) requires `Authorization: Bearer <secret>` on every `/api` request
-except `GET /api/health`; anything else is `401 unauthorized`. Use it whenever the server listens beyond loopback.
+except `GET /api/health`, and on `GET /metrics`; anything else is `401 unauthorized`. The probes `/healthz` and
+`/readyz` stay open and say nothing about the machine. Use it whenever the server listens beyond loopback.
 To encrypt traffic natively without an external proxy, pass `--tls-cert <cert.pem>` (`FOLO_TLS_CERT`) and
 `--tls-key <key.pem>` (`FOLO_TLS_KEY`): `folo serve` validates the PEM certificate chain and matching private key
 upfront (never falling back to plaintext HTTP) and serves HTTPS + SSE directly via `rustls` (`aws-lc-rs`).

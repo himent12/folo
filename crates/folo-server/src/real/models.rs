@@ -3,7 +3,7 @@
 use axum::http::StatusCode;
 
 use crate::error::{Error, Result};
-use crate::models::{ModelRef, Models, model_of};
+use crate::models::{ModelRef, Models, model_of, require_detector};
 use crate::runs::{DatasetRef, RunEntry, run_model_id};
 
 use super::{RealStore, read_rw};
@@ -47,6 +47,13 @@ impl RealStore {
             return self.models.published_model(id).ok_or_else(|| self.published_not_found(p));
         }
         self.models.file_model(id).ok_or_else(|| Error::not_found("model", id))
+    }
+
+    /// Like [`RealStore::model`], for operations that only detection models have.
+    pub(super) fn detector(&self, id: &str) -> Result<ModelRef> {
+        let m = self.model(id)?;
+        require_detector(&m.model)?;
+        Ok(m)
     }
 
     fn published_not_found(&self, p: &folo_api::weights::Published) -> Error {

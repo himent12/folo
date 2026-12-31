@@ -538,8 +538,12 @@ async fn api_requests_need_the_token_and_it_is_never_logged() {
         StatusCode::CREATED
     );
 
+    app.send(get_h("/api/health", header::HeaderName::from_static("x-request-id"), "trace-42")).await;
+
     let text = String::from_utf8(log.1.lock().unwrap().clone()).unwrap();
     assert!(text.contains("/api/datasets") && !text.contains(SECRET), "{text}");
+    let line = text.lines().rfind(|l| l.contains("folo_server: request")).unwrap();
+    assert!(line.contains("trace-42") && line.contains("/api/health"), "{line}");
 }
 
 #[test]

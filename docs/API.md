@@ -1,7 +1,8 @@
 # FOLO Studio HTTP API (v1)
 
 Served by `folo serve` (default `http://127.0.0.1:7878`). JSON over HTTP, live updates over Server-Sent Events.
-All paths are under `/api`. Times are RFC 3339 strings; durations are seconds (`*_s`) or milliseconds (`*_ms`).
+All paths are under `/api`, except the probes and metrics for operators (`/healthz`, `/readyz`, `/metrics`; see
+[System](#system)). Times are RFC 3339 strings; durations are seconds (`*_s`) or milliseconds (`*_ms`).
 Boxes in responses are **pixel `xyxy`** in the original image unless a field says otherwise. Ids (`ds_…`, `m_…`,
 `run_…`, image ids) are opaque strings.
 
@@ -41,19 +42,25 @@ same lowercase name used in JSON. For example, `BenchEntryStatus::Stopping.as_st
   no `Host`: protect it with `--token`.
 - Token: a server started with `folo serve --token <secret>` (or `FOLO_TOKEN`) answers `401 unauthorized` to every
   `/api` request without `Authorization: Bearer <secret>`, except `GET /api/health` (so a client can tell a server
-  that is up from one it may not use). The comparison is constant-time and the token is never logged. Without
-  `--token` no header is needed (the default: the server listens on loopback). docs/CLOUD.md, *Securing a server*.
-- Outside `/api`, the server serves the built web app (`apps/studio/dist`, `--web-dir`, or the copy embedded in `embed-web`
-  builds) with an SPA fallback to `index.html`; without a build it answers 404 with a hint. Embedded files carry an
-  ETag. Vite's content-hashed `assets/` (except `.map` source maps) are `Cache-Control: public, max-age=31536000,
-  immutable`: all of them in the embedded copy, and from `--web-dir` a plain path with Vite's hashed name while the
-  folder's `index.html` is a Vite page. Every other served file and the SPA fallback are `no-cache`.
+  that is up from one it may not use), and to `GET /metrics`; `/healthz` and `/readyz` never need it. The comparison
+  is constant-time and the token is never logged. Without `--token` no header is needed (the default: the server
+  listens on loopback). docs/CLOUD.md, *Securing a server*.
+- Request id: every response, whatever its status, carries `X-Request-Id`. The server keeps the id a request brings
+  when it is 1 to 128 visible ASCII characters (no spaces), and otherwise makes one of 32 hex digits. The server's log
+  lines about the request have the same `request_id`, so quote it when you report a failure. Ids are not checked for
+  uniqueness.
+- Outside `/api`, next to the probes and metrics, the server serves the built web app (`apps/studio/dist`,
+  `--web-dir`, or the copy embedded in `embed-web` builds) with an SPA fallback to `index.html`; without a build it
+  answers 404 with a hint. Embedded files carry an ETag. Vite's content-hashed `assets/` (except `.map` source maps)
+  are `Cache-Control: public, max-age=31536000, immutable`: all of them in the embedded copy, and from `--web-dir` a
+  plain path with Vite's hashed name while the folder's `index.html` is a Vite page. Every other served file and the
+  SPA fallback are `no-cache`.
 
 ## Errors
 Non-2xx responses return `{ "error": { "code": "dataset_not_found", "message": "...", "hint": "..." | null } }`,
 except RFC 9110 conditional and range responses that carry no body (`304 Not Modified` and `412 Precondition Failed`
 on `/models`, `/models/{id}`, `/models/{id}/eval`, `/weights`, and image endpoints; `416 Range Not Satisfiable` on
-`/weights`).
+`/weights`), and `503` from `/readyz`, which lists its checks (see [System](#system)).
 `hint` is always present (`null` when there is nothing useful to add). Codes are stable, and they are one
 vocabulary with the CLI and MCP (`folo_api::codes`, with `Code::find`, lists every code with its status and the
 CLI's exit code; a test keeps the sources in line with it). Messages that wrap a driver report are cut to 500 characters:
@@ -72,7 +79,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
 | 415 | `unsupported_media_type` | JSON endpoint called without `Content-Type: application/json` |
 | 422 | `invalid_body`, `image_decode_failed`, `invalid_weights`, `invalid_upload`, `cloud_auth_failed` | well-formed JSON with wrong types / missing required fields; an upload that is not an image; a `.folo` file that cannot be read; an uploaded archive that is not a readable tar or holds something unsafe; credentials a cloud provider rejects |
 | 500 | `internal`, `io_error`, `data_error` | a bug or unexpected failure (`internal`), a file read/write failure (`io_error`), a dataset read failure while validating (`data_error`). A run that fails while it trains records the code in `Run.error_code` (`training_failed`, `data_error`, ...); that does not set the HTTP status of the request that created or resumed the run |
-| 501 | `not_implemented`, `not_supported` | the feature exists in the API but not yet in the engine (streaming inference; in mock mode, resuming runs); `not_supported`: valid, but this machine cannot run it (`POST /api/runs` with `"amp": true` where `capabilities.amp.available` is false: refused before anything is queued, with the same reason and a hint) |
+| 501 | `not_implemented`, `not_supported` | the feature exists in the API but not yet in the engine (streaming inference; an operation that needs a detector on a model of another `task`, see [Models](#models); in mock mode, resuming runs); `not_supported`: valid, but this machine cannot run it (`POST /api/runs` with `"amp": true` where `capabilities.amp.available` is false: refused before anything is queued, with the same reason and a hint) |
 | 502 | `cloud_unavailable`, `server_unreachable`, `bad_gateway`, `agent_failed` | a cloud provider's API does not answer or fails; a worker (another FOLO server) does not answer, or answers with something that is not this API; a coding agent's call fails or its answer is not usable (designing a benchmark plan or generating RL environments). As `Run.error_code` of a cloud run also `cloud_boot_failed`, `cloud_sync_failed` and `cloud_instance_lost` (docs/CLOUD.md) |
 | 503 | `shutting_down` | the server is shutting down (new or resumed runs refused). As `Run.error_code` of a `stopped` run also `interrupted` (the server stopped or restarted while the run trained or waited) |
 | 507 | `gpu_out_of_memory` | the GPU ran out of memory, or one tensor is larger than the GPU allows a buffer to be (inference; a training run fails with this message in `Run.error`); the hint says to lower `batch` or `imgsz` or use a smaller `arch` |
@@ -145,6 +152,35 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   5 minutes of that. So an idle server holds no pooled GPU memory (`cached_bytes` 0, `live_bytes` 0 once the
   predictors are gone), and other processes on the GPU get it back. Absent in mock mode, on a CPU-only server and
   from servers older than the field.
+
+For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-store` (docs/SERVER.md, *Monitoring*):
+- `GET /healthz` → `200 { "status": "ok" }` as long as the process serves requests, whatever state its data is in.
+- `GET /readyz` → `200` when the server can take work, else `503`, both with
+  ```json
+  { "status": "ready|unavailable",
+    "checks": [{ "name": "server", "ok": true },
+               { "name": "store", "ok": false, "message": "the store cannot be read; the server's log says why" }] }
+  ```
+  `server` fails once the server is shutting down. `store` fails when the data folder cannot be read or written as the
+  server needs it, or does not answer within 5 s. `message` is there only for a check that failed, and names no paths
+  because the probe needs no token. More checks may follow, so go by `status`.
+- `GET /metrics` → the Prometheus text format, version 0.0.4 (`text/plain; version=0.0.4; charset=utf-8`):
+
+  | metric | type | labels | what it is |
+  |---|---|---|---|
+  | `folo_build_info` | gauge | `version` | always 1 |
+  | `folo_uptime_seconds` | gauge | | time since the server started |
+  | `folo_http_requests_in_flight` | gauge | | requests whose answer has not started, the scrape itself included |
+  | `folo_http_requests_total` | counter | `method`, `route`, `status` | answered requests |
+  | `folo_http_request_duration_seconds_sum`, `_count` | summary | `method`, `route` | time from a request to the start of its answer |
+  | `folo_inference_requests_total` | counter | `endpoint`: `predict`, `profile`, `val`; `outcome`: `ok`, `error` | answered `POST`s to `/api/predict`, `/api/models/{id}/profile` and `/api/val`; `error` is a status of 400 or more |
+  | `folo_active_runs` | gauge | `kind`: `training`, `labeling`, `benchmark`, `benchmark_loop`, `world`, `rl`; `state`: `queued`, `running` | unfinished runs; `running` includes those that are stopping |
+
+  `route` is the template (`/api/models/{id}`), never the path of one request. Paths without a route count as `/api/*`,
+  and the web app's files and unknown pages as `/*`. `status` is `499` for a caller that left before its answer started, a
+  status the server never sends. An event stream counts as answered when it opens, so it is not in flight and its
+  duration is the time to open it. `folo_active_runs` leaves out kinds the server does not have (the mock server has
+  no labeling and no benchmarks). Counters start at 0 with the server. Metrics and labels may be added.
 
 ## Datasets
 - `GET /api/datasets` → `{ "datasets": [Dataset] }` (oldest first, without `stats`). When `datasets.json` could not be
@@ -312,6 +348,13 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   separators, what `folo train --weights`, `val --model` and `export --model` take there (left out by the mock).
   `arch_name` (additive): exact architecture string from the weights header (`"folo-n"`..`"folo-x"` or
   `"folo2-n"`..`"folo2-x"`), preserving the v2-Iso family alongside the legacy scale enum `arch`.
+  **Models of other tasks** (`task`, additive): a `.folo` file whose `folo.task` is `segment`, `pose`, `classify`, `obb`,
+  `semseg` or `depth` lists like any other, with that `task`; detectors leave the field out. `classes` and `imgsz` come
+  from its `folo.config`, `arch` is the size of the network, and `flops_g` counts only the detector the model is built
+  on (`0` for one built on none). The server answers `GET /api/models/{id}` and hands out the stored file (`/weights`
+  without `format`). It cannot run such a model: `/api/predict`, `/api/val`, `/eval`, `/profile`, `/export`,
+  `/weights?format=…`, starting a run or an RL run from it, and benchmark entries answer `501 not_implemented`, naming
+  the task.
   `v2` (additive, present only for `folo2-*` models; omitted for v1 models and older servers): structural FOLO v2 recipe
   extracted from `folo.config` (`{ "spec", "plus", "iou_head", "spd_stem", "fullpad", "mal_bias_prior"?, "fdr_loops"?, "mhc_neck"?, "wide_p5"?, "spatial_pe"?, "area_attn"?, "aifi_layers"?, "fdr_cls_ctx"?, "fdr_edge_sample"?, "sparse_refine_k"?, "sparse_refine_layers"?, "sparse_refine_iter"? }`; optional frontier fields are omitted when disabled / `0`).
 - `GET /api/models/{id}` → `Model` (plus `arch_name` in the JSON body and the matching `x-folo-arch` response header). The weights of a run in progress are not listed, but its `m_<run suffix>-last`
@@ -460,8 +503,8 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
     <etag>` on any request answers `412 Precondition Failed` (no body) when the file's ETag differs, so a download
     in parts never mixes two versions of a file that is replaced meanwhile (a run's `last.folo`): start over with
     the new ETag. A cloud control plane copies checkpoints this way (docs/CLOUD.md).
-  - CORS exposes `ETag` and `Content-Disposition` to page scripts, so Studio (also from the Vite dev server) can
-    cache weights by ETag.
+  - CORS exposes `ETag`, `Content-Disposition` and `X-Request-Id` to page scripts, so Studio (also from the Vite dev
+    server) can cache weights by ETag.
 
 ```jsonc
 // Model (`GET /api/models/{id}` also sets the `X-Folo-Arch` response header to `arch_name`)
@@ -477,6 +520,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   "fused"?: false,                                          // additive: missing (older servers) = unknown
   "source"?: "run|file|published",                          // additive: omitted by older servers
   "about"?: "COCO-pretrained Nano detector",                // published weights summary; omitted otherwise
+  "task"?: "segment|pose|classify|obb|semseg|depth",        // additive: what a model other than a detector does; omitted for detectors
   "path"?: "/home/me/.folo/runs/run_7d1e/weights/best.folo", // file path on server (`/` separators); omitted in mock
   "v2"?: { "spec": 3, "plus": false, "iou_head": false,     // additive: FOLO v2 structural recipe (present on folo2-*;
            "spd_stem": true, "fullpad": true,               // optional frontier fields fdr_loops, mhc_neck, wide_p5,

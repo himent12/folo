@@ -10,6 +10,7 @@
 //! - `bench_label`: `/label/*` and `/bench/*` with live SSE;
 //! - `world`: `/world/*` (envs, datasets, runs + SSE, models, sessions);
 //! - `rl`: `/rl/*` (agents, base models, procedural envs + agent generation + preview, RL runs + SSE, policies);
+//! - `ops`: `/healthz`, `/readyz` and `/metrics`, which live outside `/api`;
 //! - `large`: serializing and compressing large JSON answers off the async workers;
 //! - `mod.rs`: `/uploads*`, `/cloud/*`, shared response/ETag/SSE helpers, and `404`/`405` fallbacks.
 
@@ -91,6 +92,7 @@ mod assets;
 mod bench_label;
 mod infer;
 mod large;
+pub(crate) mod ops;
 mod rl;
 mod runs;
 pub(crate) mod system;
@@ -208,8 +210,9 @@ pub(crate) async fn blocking<T: Send + 'static>(
     st: &AppState,
     f: impl FnOnce(&dyn Store) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let store = st.store.clone();
-    tokio::task::spawn_blocking(move || f(&*store))
+    let (store, span) = (st.store.clone(), tracing::Span::current());
+    // In the request's span, so that what the store logs names the request.
+    tokio::task::spawn_blocking(move || span.in_scope(|| f(&*store)))
         .await
         .map_err(|e| Error::internal(format!("task failed: {e}")))?
 }

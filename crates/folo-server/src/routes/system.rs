@@ -166,14 +166,7 @@ mod tests {
     const WAIT_LIMIT: Duration = Duration::from_secs(60);
 
     fn state() -> AppState {
-        AppState {
-            store: Arc::new(crate::MockStore::new()),
-            probe: Arc::new(crate::system::SystemProbe::default()),
-            system_ready: Arc::default(),
-            shutdown: Arc::new(watch::channel(false).0),
-            web_wasm: false,
-            swarm_worker: false,
-        }
+        AppState::new(Arc::new(crate::MockStore::new()))
     }
 
     async fn wait_until(counter: &AtomicUsize, n: usize, label: &str) {

@@ -124,7 +124,7 @@ impl RealStore {
     ) -> Result<(Option<ModelRef>, RunTarget)> {
         let weights = match &config.weights {
             Some(w) => {
-                let m = self.model(w)?;
+                let m = self.detector(w)?;
                 config.arch = m.model.arch;
                 *arch_override = m.arch_name.starts_with("folo2-").then(|| m.arch_name.clone());
                 Some(m)

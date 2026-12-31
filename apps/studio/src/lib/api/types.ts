@@ -50,7 +50,7 @@ export interface Model {
   id: string; name: string; arch: Arch; imgsz: number; classes: string[]; params: number; flops_g: number; bytes: number;
   created: Time; run_id: string | null; metrics: ModelMetrics | null; head?: 'o2m' | 'o2o';
   trained_with?: TrainedWith | null; precision?: 'f32' | 'f16'; fused?: boolean; path?: string; source?: 'run' | 'file' | 'published'; about?: string;
-  v2?: ModelV2Config;
+  v2?: ModelV2Config; task?: string;
 }
 export type ExportFormat = 'folo-f16' | 'onnx';
 export interface OnnxSwitches { decode?: boolean; dynamic?: boolean; dynamic_batch?: boolean; dynamic_hw?: boolean; half?: boolean; }

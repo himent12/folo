@@ -382,7 +382,7 @@ dto_structs! {
         id: String, name: String, arch: Arch, arch_name: String, imgsz: u32, num_classes: usize,
         classes: Vec<String>, metrics: Option<ModelMetrics>, head: Head, trained_with: Option<TrainedWith>,
         @opt precision: Option<ModelPrecision>, @opt fused: Option<bool>, @opt source: Option<ModelSource>,
-        @opt about: Option<String>, @opt v2: Option<ModelV2Config>,
+        @opt about: Option<String>, @opt task: Option<String>, @opt v2: Option<ModelV2Config>,
     }
     /// CPU SIMD capabilities and active INT8 Q8 kernel tier.
     CpuSimdInfo { avx2: bool, avx_vnni: bool, avx512_vnni: bool, neon: bool, int8_fast: bool, int8_kernel: String }

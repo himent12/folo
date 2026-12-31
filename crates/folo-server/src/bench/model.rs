@@ -69,6 +69,7 @@ pub struct Resolved {
 
 /// Matches model `m`'s classes to `classes` case-insensitively (`400 bench_class_mismatch` if none matches).
 pub fn resolve(m: &Model, classes: &[String]) -> Result<Resolved> {
+    crate::models::require_detector(m)?;
     let key = |s: &str| s.trim().to_lowercase();
     let map: Vec<Option<u32>> =
         m.classes.iter().map(|c| classes.iter().position(|b| key(b) == key(c)).map(|i| i as u32)).collect();
