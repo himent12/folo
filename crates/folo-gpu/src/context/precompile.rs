@@ -151,7 +151,7 @@ impl GpuContext {
                 own
             }
         };
-        let jobs: Vec<(KernelKey, &'static KernelDef, Arc<Slot>)> = {
+        let jobs: Vec<Job> = {
             let compiled = self.inner.kernels.read().expect("kernel lock");
             let mut slots = lock_unpoison(&p.slots);
             let mut jobs = Vec::new();
@@ -315,8 +315,40 @@ fn worker_count() -> usize {
         .max(1)
 }
 
+type Job = (KernelKey, &'static KernelDef, Arc<Slot>);
+
+/// A thread of [`spawn_workers`] and the kernels it shares with the others, which end with the last of them.
 #[cfg(not(target_arch = "wasm32"))]
-fn abort_slots(jobs: &[(KernelKey, &'static KernelDef, Arc<Slot>)]) {
+struct Worker {
+    jobs: Weak<Vec<Job>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// The workers of every context.
+#[cfg(not(target_arch = "wasm32"))]
+static WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
+
+/// Gives up the kernels no worker has started and waits for those being compiled. Called before the process exits:
+/// the driver frees its state then, and a worker still compiling crashes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stop_workers() {
+    let workers = std::mem::take(&mut *lock_unpoison(&WORKERS));
+    stop(workers);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stop(workers: Vec<Worker>) {
+    for jobs in workers.iter().filter_map(|w| w.jobs.upgrade()) {
+        abort_slots(&jobs);
+    }
+    for w in workers {
+        // A worker catches the panics of its compilations.
+        let _ = w.thread.join();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn abort_slots(jobs: &[Job]) {
     for (_, _, s) in jobs {
         if s.start() {
             s.finish(None);
@@ -334,8 +366,10 @@ fn compile_cached(inner: &Inner, def: &'static KernelDef, spec: &crate::pipeline
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_workers(inner: Weak<Inner>, jobs: Arc<Vec<(KernelKey, &'static KernelDef, Arc<Slot>)>>) {
+fn spawn_workers(inner: Weak<Inner>, jobs: Arc<Vec<Job>>) {
     let threads = worker_count().min(jobs.len());
+    let mut workers = lock_unpoison(&WORKERS);
+    workers.retain(|w| !w.thread.is_finished());
     let next = Arc::new(AtomicUsize::new(0));
     for i in 0..threads {
         let (inner, jobs2, next) = (inner.clone(), jobs.clone(), next.clone());
@@ -355,10 +389,13 @@ fn spawn_workers(inner: Weak<Inner>, jobs: Arc<Vec<(KernelKey, &'static KernelDe
             }));
             slot.finish(built.ok().and_then(Result::ok).map(Arc::new));
         };
-        if std::thread::Builder::new().name(format!("folo-gpu-precompile-{i}")).spawn(work).is_err() && i == 0
-        {
-            abort_slots(&jobs);
-            return;
+        match std::thread::Builder::new().name(format!("folo-gpu-precompile-{i}")).spawn(work) {
+            Ok(thread) => workers.push(Worker { jobs: Arc::downgrade(&jobs), thread }),
+            Err(_) if i == 0 => {
+                abort_slots(&jobs);
+                return;
+            }
+            Err(_) => {}
         }
     }
 }
@@ -401,6 +438,24 @@ mod tests {
         parked(&slot, Slot::wait_settled, |s| assert!(!s.take().1, "claimed without waiting"));
         assert!(!slot.start(), "no worker compiles a claimed slot");
         assert!(matches!(slot.take(), (None, false)), "a claimed slot stays the claimer's");
+    }
+
+    #[test]
+    fn stopping_waits_for_the_running_kernel_and_gives_up_the_rest() {
+        let spec = crate::pipeline::Spec::default();
+        let def = crate::kernels::find_def("gemm", &spec).expect("a kernel");
+        let job = || (KernelKey { name: def.name, spec: spec.clone() }, def, Arc::new(Slot::default()));
+        let jobs = Arc::new(vec![job(), job()]);
+        assert!(jobs[0].2.start(), "the worker compiles the first kernel");
+        let shared = jobs.clone();
+        let thread = std::thread::spawn(move || {
+            shared[1].2.wait_settled();
+            std::thread::sleep(Duration::from_millis(50));
+            shared[0].2.finish(None);
+        });
+        stop(vec![Worker { jobs: Arc::downgrade(&jobs), thread }]);
+        assert!(jobs[0].2.is_done(), "stopping waited for the running kernel");
+        assert!(!jobs[1].2.start(), "no worker starts the other one");
     }
 
     #[test]

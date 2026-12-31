@@ -485,8 +485,9 @@ in the same folder, the kernels a context uses from then on (name and spec, in o
 same kind and shape compiles that list on worker threads (half the cores, at most 12; `FOLO_GPU_PRECOMPILE_THREADS=n`
 sets the count: more workers contend in the driver, see docs/notes/hill/r2-trainer.md) while the caller goes on. A thread that
 needs a kernel takes it ready, waits for the worker compiling it, or compiles it itself when no worker has started
-it, so a list is only ever a hint. `folo train` (and the server's runs) pass `train <arch> <f32|amp> head <head>
-<optimizer> nc <classes>` and `imgsz <n> batch <n>` (tile sizes and bounds checks follow the shapes); `folo
+it, so a list is only ever a hint. `save_pipeline_caches()` gives up the kernels no worker has started and waits for
+the others: a worker still inside the driver when the process exits can crash it. `folo train` (and the server's
+runs) pass `train <arch> <f32|amp> head <head> <optimizer> nc <classes>` and `imgsz <n> batch <n>` (tile sizes and bounds checks follow the shapes); `folo
 predict` and `folo val` pass `<command> <arch> <precision> nc <classes>` and the options that change their kernels
 (image size, batch, head). `folo serve` passes `serve <arch> <precision> nc <classes>` and an empty shape: one list
 per model kind serves every image size, batch and head its requests use, and grows with them. With no list for its

@@ -6,6 +6,8 @@ mod device;
 mod memory;
 mod plan;
 mod precompile;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use precompile::stop_workers as stop_precompile_workers;
 mod readback;
 #[cfg(not(target_arch = "wasm32"))]
 mod submit;

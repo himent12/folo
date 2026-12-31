@@ -30,8 +30,12 @@ pub fn pipeline_cache_dir() -> Option<PathBuf> {
     lock_unpoison(&DIR).clone()
 }
 
-/// Saves all open pipeline caches and kernel lists with unsaved compilations now.
+/// Saves all open pipeline caches and kernel lists with unsaved compilations now. Call it before the process exits:
+/// it first ends background compilation ([`GpuContext::precompile`](crate::GpuContext::precompile)), which can crash
+/// the driver while the process shuts down. Kernels it had not reached compile on first use.
 pub fn save_pipeline_caches() {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::context::stop_precompile_workers();
     #[cfg(not(target_arch = "wasm32"))]
     crate::pipeline::trace::report();
     #[cfg(not(target_arch = "wasm32"))]
