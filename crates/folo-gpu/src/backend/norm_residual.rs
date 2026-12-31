@@ -480,7 +480,7 @@ fn try_norm_residual_impl(
     }
     if total > 0
         && crate::kernels::use_subgroups(&ctx)
-        && units <= crate::kernels::layer_norm::NORM_WARP_CACHE_MAX
+        && units <= 32 * crate::kernels::layer_norm::WARP_MAX_COLS
     {
         let Ok(g) = ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64) else { return Ok(None) };
         if (g[0] as u64).saturating_mul(g[1] as u64).saturating_mul(2) > u32::MAX as u64 {

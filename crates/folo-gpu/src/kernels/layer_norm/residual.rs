@@ -8,7 +8,7 @@
 //!   normalizes `x_out` with LayerNorm + AdaLN (`(1 + scale) * x_hat + shift`, `ADALN = true`) or affine
 //!   LayerNorm (`weight * x_hat + bias`, `ADALN = false`) in a single dispatch with zero `stats` buffer
 //!   allocation or writes. Uses 2-row 64-thread warp-per-row execution (zero barriers, zero shared memory)
-//!   when 32-wide subgroups are available and `units <= NORM_WARP_CACHE_MAX`, falling back cleanly to
+//!   when 32-wide subgroups are available and the row is narrow enough (`WarpRows`), falling back cleanly to
 //!   256-thread register-cached / streaming execution and portable non-subgroup trees.
 //! - `gated_res_add` (5 storage buffers, 100% WebGPU portable): computes
 //!   `y = x + gate * (delta + delta_bias)` in `F32` over `[B, S, D]` token tensors (`NCHW = false`) or
@@ -16,7 +16,7 @@
 //!   mixed `F32`/`F16` inputs and outputs with a single IEEE-754-safe output conversion.
 
 use super::shader::{LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG};
-use super::{AdalnBuf, NORM_ROW_CACHE_MAX, NORM_WARP_CACHE_MAX, check_eps};
+use super::{AdalnBuf, NORM_ROW_CACHE_MAX, WARP_MAX_COLS_SHORT, WarpRows, check_eps};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -191,7 +191,7 @@ fn gen_norm_res_fwd(s: &Spec, write_stats: bool) -> String {
         );
         format!(
             "{vec_const}{io_pre}const RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}{warp_hooks}{}{}",
-            include_str!("../../shaders/layer_norm_warp_fwd.wgsl"),
+            super::shader::warp_fwd_body(s),
             wg_entry(64, "norm_warp_fwd_run", true),
         )
     } else {
@@ -375,14 +375,8 @@ fn norm_residual_forward_impl(
         check_u32_span(stats_len, op)?;
     }
     let sg = use_subgroups(ctx);
-    let warp_row = sg && units <= NORM_WARP_CACHE_MAX;
-    let grid = if warp_row {
-        let g = ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64)?;
-        check_warp_row_grid(g, op)?;
-        g
-    } else {
-        ctx.grid_1d(outer as u64 * 256, 256)?
-    };
+    let warp = WarpRows::plan(ctx, (outer, units), cfg.x_dtype, cfg.eps, WARP_MAX_COLS_SHORT);
+    let grid = WarpRows::grid(warp, ctx, outer, op)?;
     let f16_flags = [
         ("X_F16", cfg.x_dtype == DType::F16),
         ("D_F16", cfg.delta_dtype == DType::F16),
@@ -404,7 +398,7 @@ fn norm_residual_forward_impl(
         .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
         .f16(any_f16)
         .subgroups(sg);
-    spec = spec_opt_flags(spec, &[("WARP_ROW", warp_row)]);
+    spec = WarpRows::spec(warp, spec);
     spec = spec_opt_flags(spec, &f16_flags);
     let def = if stats.is_some() { &NORM_RES_TRAIN_FWD } else { &NORM_RES_FWD };
     let k = ctx.kernel(def, spec)?;

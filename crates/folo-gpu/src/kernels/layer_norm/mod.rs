@@ -2,9 +2,11 @@
 //! last dimension (`[outer, d]` / `[B, S, d]`).
 //!
 //! Forward (`norm_fwd` / `norm_adaln_fwd` / `norm_res_fwd`): 2-row 64-thread warp-per-row execution
-//! (zero barriers, zero shared memory) when 32-wide subgroups are available and `units <= 128` (`d <= 512`
-//! with `VEC4`), falling back to one 256-thread workgroup per row (`units <= 1024` register-cached or
-//! streaming for wider rows, with 1-barrier subgroup or 8-barrier portable shared-memory reductions).
+//! (zero barriers, zero shared memory) when 32-wide subgroups are available and `units <= 128` (`d <= 512` with
+//! `VEC4`), or from 512 rows on `units <= 256` (192 for F32 RMSNorm and residual rows, see [`WarpRows`]), falling
+//! back to one 256-thread workgroup per row (`units <= 1024` register-cached or streaming for wider rows, with
+//! 1-barrier subgroup or 8-barrier portable shared-memory reductions). Rows of F16 values skip the
+//! scale-normalized fallback below.
 //! Native `F32` or `F16` activations and params (`F32` stats/accumulation), `vec4` loads/stores when
 //! `d % 4 == 0`, scale-normalized variance/RMS fallback for extreme finite magnitudes (`1e20`, `1e-23`,
 //! `eps = 0`), and zero-copy `(offset, row_stride)` AdaLN `scale`/`shift`/`gate` views (directly binding
@@ -57,8 +59,17 @@ use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Max per-row units (`d / 4` when `VEC4`, else `d`) cached in per-thread registers (4 units × 256 threads).
 pub(super) const NORM_ROW_CACHE_MAX: usize = 1024;
-/// Max per-row units handled by one 32-lane subgroup (4 units × 32 lanes = 128 units; `d <= 512` with `VEC4`).
+/// Max per-row units handled by one 32-lane subgroup in the bias-softmax and residual backward kernels,
+/// and in the norm forwards for any number of rows (4 units × 32 lanes = 128 units; `d <= 512` with `VEC4`).
 pub(crate) const NORM_WARP_CACHE_MAX: usize = 128;
+/// Most units a lane holds in the one-row-per-subgroup forwards: 8 × 32 = 256 units, `d <= 1024` with `VEC4`.
+pub(crate) const WARP_MAX_COLS: usize = 8;
+/// The same for F32 rows of RMSNorm and of the fused residual norm. A wider row keeps most of a 256-thread workgroup
+/// busy, and these have too few barriers to save (one reduction) or too much memory traffic for the change to pay.
+pub(crate) const WARP_MAX_COLS_SHORT: usize = 6;
+/// Fewest rows for which more than [`NORM_WARP_CACHE_MAX`] units go to one subgroup. Below it that was slower in nearly
+/// every case measured: the 256-thread workgroups probably all fit on the GPU at once, so idle threads cost nothing.
+const WARP_WIDE_MIN_ROWS: usize = 512;
 /// Minimum `outer` rows before splitting `dweight` / `dbias` / AdaLN column reduction.
 pub(crate) const DWB_SPLIT_MIN_OUTER: usize = 256;
 /// Minimum rows per split chunk for `dweight` / `dbias` / AdaLN column reduction.
@@ -86,6 +97,56 @@ pub(super) static DEFS: &[super::KernelGroup] = &[
     one_pass_bwd::ONE_PASS_DEFS,
 ];
 
+/// How a forward runs one row per 32-lane subgroup, two rows per workgroup (`WARP_ROW`).
+#[derive(Clone, Copy)]
+pub(super) struct WarpRows {
+    /// Units of a row that each lane holds.
+    cols: u32,
+    /// Every value of a row is F16, so its F32 sums stay in range and need no rescaling
+    /// (`layer_norm_warp_f16_fwd.wgsl`).
+    f16_row: bool,
+}
+
+impl WarpRows {
+    /// `None` keeps one 256-thread workgroup per row: without 32-wide subgroups, for rows of more than `max_cols`
+    /// units per lane ([`WARP_MAX_COLS`] when the normalized values are F16), or for a few wide rows.
+    pub(super) fn plan(
+        ctx: &GpuContext,
+        (outer, units): (usize, usize),
+        row_dtype: DType,
+        eps: f32,
+        max_cols: usize,
+    ) -> Option<Self> {
+        let half = row_dtype == DType::F16;
+        let cols = units.div_ceil(32);
+        let fits = cols <= if half { WARP_MAX_COLS } else { max_cols }
+            && (units <= NORM_WARP_CACHE_MAX || outer >= WARP_WIDE_MIN_ROWS);
+        // Below this `eps` the full kernel also rescales tiny variances.
+        let f16_row = half && eps >= 1e-30;
+        (use_subgroups(ctx) && fits).then_some(Self { cols: cols as u32, f16_row })
+    }
+
+    /// The dispatch grid for `outer` rows, with or without a plan.
+    pub(super) fn grid(
+        plan: Option<Self>,
+        ctx: &GpuContext,
+        outer: usize,
+        op: &'static str,
+    ) -> Result<[u32; 3]> {
+        if plan.is_none() {
+            return ctx.grid_1d(outer as u64 * 256, 256);
+        }
+        let grid = ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64)?;
+        residual::check_warp_row_grid(grid, op)?;
+        Ok(grid)
+    }
+
+    pub(super) fn spec(plan: Option<Self>, spec: Spec) -> Spec {
+        let Some(Self { cols, f16_row }) = plan else { return spec };
+        spec_opt_flags(spec.bool("WARP_ROW", true).u32("COLS", cols), &[("F16_ROW", f16_row)])
+    }
+}
+
 pub(super) fn check_eps(eps: f32, op: &'static str) -> Result<()> {
     if !eps.is_finite() || eps < 0.0 {
         return Err(GpuError::Shape(format!("{op}: eps must be finite and >= 0 (got {eps})")));
@@ -101,7 +162,7 @@ pub(super) fn row_norm_spec(
     vec4: bool,
     units: usize,
     dtype: DType,
-    allow_warp: bool,
+    warp: Option<WarpRows>,
     has_flags: &[(&'static str, bool)],
     f16_flags: &[(&'static str, bool)],
 ) -> Spec {
@@ -113,7 +174,6 @@ pub(super) fn row_norm_spec(
         sp = sp.bool(k, v);
     }
     let sg = use_subgroups(ctx);
-    let warp_row = allow_warp && sg && units <= NORM_WARP_CACHE_MAX;
     let sp = spec_opt_flags(
         sp.bool("VEC4", vec4)
             .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
@@ -121,7 +181,7 @@ pub(super) fn row_norm_spec(
             .subgroups(sg),
         f16_flags,
     );
-    spec_opt_flags(sp, &[("WARP_ROW", warp_row)])
+    WarpRows::spec(warp, sp)
 }
 
 pub(super) fn check_param_buf(
@@ -173,21 +233,21 @@ fn norm_forward_impl(
     let vec4 = d.is_multiple_of(4);
     let units = if vec4 { d / 4 } else { d };
     check_u32_span(prod(&[outer, units])?, op)?;
-    let warp_row = use_subgroups(ctx) && units <= NORM_WARP_CACHE_MAX;
-    let grid = if warp_row {
-        let g = ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64)?;
-        residual::check_warp_row_grid(g, op)?;
-        g
-    } else {
-        ctx.grid_1d(outer as u64 * 256, 256)?
-    };
+    let warp = WarpRows::plan(
+        ctx,
+        (outer, units),
+        dtype,
+        eps,
+        if rms { WARP_MAX_COLS_SHORT } else { WARP_MAX_COLS },
+    );
+    let grid = WarpRows::grid(warp, ctx, outer, op)?;
     let spec = row_norm_spec(
         ctx,
         Some(rms),
         vec4,
         units,
         dtype,
-        true,
+        warp,
         &[("HAS_W", weight.is_some()), ("HAS_B", bias.is_some())],
         &[
             ("W_F16", weight.is_some_and(|(_, dt)| dt == DType::F16)),
@@ -302,7 +362,7 @@ fn norm_backward_impl(
         vec4,
         units,
         dtype,
-        false,
+        None,
         &[("HAS_W", weight.is_some())],
         &[("W_F16", weight.is_some_and(|(_, dt)| dt == DType::F16))],
     );
@@ -370,6 +430,34 @@ def_norm_bwd!(rms_norm_backward_typed, rms_norm_backward_dtype, rms_norm_backwar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every width of the one-row-per-subgroup forwards, F16 rows and others, without a GPU.
+    #[test]
+    fn warp_row_shaders_are_valid() {
+        for cols in 1..=WARP_MAX_COLS as u32 {
+            for (vec4, rms, half, f16_row) in [
+                (true, false, true, true),
+                (false, false, true, true),
+                (true, true, true, true),
+                (true, false, true, false),
+                (false, true, false, false),
+                (true, false, false, false),
+            ] {
+                let warp = Some(WarpRows { cols, f16_row });
+                let base = || Spec::new().bool("VEC4", vec4).bool("CACHE", true).f16(half).subgroups(true);
+                let affine = base().bool("RMS", rms).bool("HAS_W", true).bool("HAS_B", !rms);
+                let adaln = base().flags(&["HAS_W", "HAS_B"], false).flags(&["HAS_SC", "HAS_SH"], true);
+                for (def, spec) in [(&NORM_FWD, affine), (adaln::ADALN_DEFS[0], adaln)] {
+                    let spec = WarpRows::spec(warp, spec);
+                    let wgsl = crate::pipeline::render(def, &spec);
+                    crate::pipeline::check_browser(def.name, &spec, &wgsl)
+                        .unwrap_or_else(|e| panic!("{} ({}): {e}", def.name, spec.describe()));
+                    assert_eq!(wgsl.matches("norm_load_in(base").count(), cols as usize);
+                    assert_eq!(wgsl.contains("need_scale = gn_need_scale"), !f16_row);
+                }
+            }
+        }
+    }
 
     #[test]
     fn norm_portable_emits_no_subgroup_tokens() {

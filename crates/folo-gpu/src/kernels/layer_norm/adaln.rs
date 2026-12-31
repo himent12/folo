@@ -2,11 +2,11 @@
 
 use super::super::{
     check_storage_buf, check_storage_slots, check_strided_param_buf, check_u32_span, prod, push_uz,
-    spec_opt_flags, split_k_plan, strided, use_subgroups,
+    spec_opt_flags, split_k_plan, strided,
 };
 use super::shader;
 use super::{
-    DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER, NORM_WARP_CACHE_MAX, check_eps, check_param_buf, row_norm_spec,
+    DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER, WARP_MAX_COLS, WarpRows, check_eps, check_param_buf, row_norm_spec,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -133,21 +133,15 @@ pub fn layer_norm_adaln_forward(
     let div = if vec4 { 4 } else { 1 };
     check_u32_span(prod(&[outer, units])?, op)?;
     check_u32_span(stats_len, op)?;
-    let warp_row = use_subgroups(ctx) && units <= NORM_WARP_CACHE_MAX;
-    let grid = if warp_row {
-        let g = ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64)?;
-        super::residual::check_warp_row_grid(g, op)?;
-        g
-    } else {
-        ctx.grid_1d(outer as u64 * 256, 256)?
-    };
+    let warp = WarpRows::plan(ctx, (outer, units), dtype, eps, WARP_MAX_COLS);
+    let grid = WarpRows::grid(warp, ctx, outer, op)?;
     let spec = row_norm_spec(
         ctx,
         None,
         vec4,
         units,
         dtype,
-        true,
+        warp,
         &[
             ("HAS_W", weight.is_some()),
             ("HAS_B", bias.is_some()),
@@ -264,7 +258,7 @@ pub fn layer_norm_adaln_backward(
             vec4,
             units,
             dtype,
-            false,
+            None,
             &[("HAS_W", weight.is_some()), ("HAS_SC", scale.is_some())],
             &[
                 ("W_F16", weight.is_some_and(|(_, dt)| dt == DType::F16)),

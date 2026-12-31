@@ -165,6 +165,25 @@ pub(in crate::kernels) fn row_norm_common(
     )
 }
 
+/// `norm_warp_fwd_run` for `spec`: `layer_norm_warp_fwd.wgsl`, or its F16 version when `F16_ROW`, with every line that
+/// contains a `#` repeated for each of the `COLS` units that a lane holds.
+pub(super) fn warp_fwd_body(spec: &Spec) -> String {
+    let src = if spec.get_bool("F16_ROW") {
+        include_str!("../../shaders/layer_norm_warp_f16_fwd.wgsl")
+    } else {
+        include_str!("../../shaders/layer_norm_warp_fwd.wgsl")
+    };
+    let cols = spec.get_u32("COLS", 1);
+    let mut out = String::with_capacity(src.len() * 2);
+    for line in src.lines().filter(|l| !l.trim_start().starts_with("//")) {
+        for c in 0..if line.contains('#') { cols } else { 1 } {
+            out.push_str(&line.replace('#', &c.to_string()));
+            out.push('\n');
+        }
+    }
+    out
+}
+
 pub(super) fn gen_row_norm_fwd(s: &Spec, adaln: bool) -> String {
     let pre = param_read_preludes(s, s.get_bool("VEC4"), &ADALN_PARAMS[..if adaln { 4 } else { 2 }]);
     let (binds, row_init, wr_st, adaln_out) = if adaln {
@@ -208,7 +227,7 @@ pub(super) fn gen_row_norm_fwd(s: &Spec, adaln: bool) -> String {
         format!(
             "{}{pre}{rms_const}{WGSL_LANE_SUM}{LANE_HELPERS}{hooks}{}{}",
             vec_prelude_for(s),
-            include_str!("../../shaders/layer_norm_warp_fwd.wgsl"),
+            warp_fwd_body(s),
             wg_entry(64, "norm_warp_fwd_run", true),
         )
     } else {

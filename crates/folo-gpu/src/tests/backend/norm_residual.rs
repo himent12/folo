@@ -87,7 +87,7 @@ fn norm_residual_and_gated_add_match_cpu_all_paths() {
     }
     let _ng = no_grad();
 
-    // 1. Warp-per-row (d <= 512 vec4 / d <= 128 scalar), 256-thread cached (d=768, 2048),
+    // 1. Warp-per-row (d <= 512 vec4 / d <= 128 scalar), 256-thread cached (d=768, 1024, 2048),
     //    256-thread streaming (d=1029 scalar, d=4128 vec4), odd rows, and portable non-subgroup.
     let token_cases: &[(&[usize], &str)] = &[
         (&[1, 1, 1], "d=1 odd warp"),
@@ -98,6 +98,7 @@ fn norm_residual_and_gated_add_match_cpu_all_paths() {
         (&[1, 9, 384], "d=384 dit-s warp"),
         (&[2, 4, 512], "d=512 max-warp"),
         (&[2, 3, 768], "d=768 cached-256"),
+        (&[2, 3, 1024], "d=1024 cached-256"),
         (&[1, 2, 2048], "d=2048 cached-256"),
         (&[1, 2, 1029], "d=1029 scalar streaming"),
         (&[1, 2, 4128], "d=4128 vec4 streaming"),
@@ -841,7 +842,7 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
         try_gated_residual_add_nchw(&nx, &nx, None, Some(&ng), DType::F32).unwrap().unwrap()
     });
 
-    // Verify `WARP_ROW` is active on `norm_fwd` (LayerNorm + RMSNorm) and `norm_adaln_fwd` when `d <= 512`.
+    // Verify `WARP_ROW` is active on `norm_fwd` (LayerNorm + RMSNorm) and `norm_adaln_fwd`.
     if has_sg {
         for (name, run) in [
             ("norm_fwd", Box::new(|| x_tr.layer_norm(None, None, 1e-5).unwrap()) as Box<dyn Fn() -> Tensor>),
