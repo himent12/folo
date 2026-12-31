@@ -25,6 +25,10 @@ pub(super) const BOX_LOSS: Rgb = [0xad, 0x6c, 0x00];
 pub(super) const DFL_LOSS: Rgb = [0x0b, 0x8a, 0x7b];
 /// The cls loss (`chart.series[4]`).
 pub(super) const CLS_LOSS: Rgb = [0x7c, 0x5c, 0xe6];
+/// A right answer (`success.solid`). Always beside a word that says so.
+pub(super) const SUCCESS: Rgb = [0x0f, 0x9b, 0x6b];
+/// A wrong answer (`danger.solid`). Always beside a word that says so.
+pub(super) const DANGER: Rgb = [0xe0, 0x38, 0x3e];
 /// Text on a class colour (`classes.chip_text`).
 pub(super) const CHIP_TEXT: Rgb = [0x0a, 0x0b, 0x0d];
 

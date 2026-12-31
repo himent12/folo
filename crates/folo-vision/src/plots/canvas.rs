@@ -4,6 +4,7 @@
 //! coordinates are continuous: pixel `(x, y)` covers `x..x + 1` by `y..y + 1`.
 
 use folo_data::Image;
+use folo_data::dataset::seg::BitMask;
 
 use super::font::Font;
 use super::palette::{Rgb, over};
@@ -239,6 +240,34 @@ impl Canvas {
         let mut mask = Mask::new(around([&center], half), self.bounds());
         mask.segment(center, center, half);
         self.composite(&mask, color, (radius / half).powi(2));
+    }
+
+    /// Lays `color` with `alpha` in `0..=1` over the set pixels of `mask` and draws the outermost of them in the full
+    /// colour. The mask is stretched over the whole canvas.
+    pub fn tint(&mut self, mask: &BitMask, color: Rgb, alpha: f32) {
+        let Some([left, top, right, bottom]) = mask.bounds() else { return };
+        let (w, h) = (self.img.width as usize, self.img.height as usize);
+        let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        // The mask's row or column under the middle of each pixel of the canvas.
+        let under = |side: usize, size: usize| -> Vec<usize> {
+            (0..side).map(|i| (2 * i + 1) * size / (2 * side)).collect()
+        };
+        let (columns, rows) = (under(w, mask.width()), under(h, mask.height()));
+        let within = |at: &[usize], lo, hi| at.partition_point(|&i| i < lo)..at.partition_point(|&i| i < hi);
+        for y in within(&rows, top, bottom) {
+            for x in within(&columns, left, right) {
+                if !mask.get(columns[x], rows[y]) {
+                    continue;
+                }
+                let inside = (1..w - 1).contains(&x)
+                    && (1..h - 1).contains(&y)
+                    && mask.get(columns[x - 1], rows[y])
+                    && mask.get(columns[x + 1], rows[y])
+                    && mask.get(columns[x], rows[y - 1])
+                    && mask.get(columns[x], rows[y + 1]);
+                self.blend(x as i32, y as i32, color, if inside { alpha } else { 255 });
+            }
+        }
     }
 
     /// Draws `text` with the top of its capitals at `y`. Returns its width.

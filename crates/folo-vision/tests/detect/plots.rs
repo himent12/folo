@@ -1,11 +1,17 @@
 //! The plots of real evaluations and runs: what lands in the folder, that each file decodes and shows something, and
 //! that drawing is deterministic. The `plots` bench measures how long it takes.
 
+use std::sync::Arc;
+
 use folo_api::{Epoch, Loss, ValMetrics};
-use folo_data::Image;
+use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
+use folo_data::{Dataset, Image, Split};
+use folo_nn::Module;
 use folo_test_support::TestDir;
+use folo_vision::model::{Detector, FoloModel, ModelConfig};
 use folo_vision::plots::{self, EpochRecord};
 use folo_vision::preset::COCO_CLASSES;
+use folo_vision::val::{ValConfig, ValResult, validate, validate_rect_detector};
 use folo_vision::{Detection, Evaluator, Truth, Xyxy};
 
 use super::plot_inputs::{Large, evaluate};
@@ -97,4 +103,65 @@ fn a_large_run_draws_the_same_twice() {
         assert!((0.001..=1.0).contains(&drawn(&img)), "{name} is blank");
         assert_eq!(img, draw(), "{name}");
     }
+}
+
+/// Images of circles and squares, 64 by 64 pixels.
+fn shapes(images: usize) -> Arc<dyn Dataset> {
+    let cfg = SyntheticConfig {
+        images,
+        imgsz: 64,
+        classes: vec!["circle".into(), "square".into()],
+        val_fraction: 0.0,
+        ..SyntheticConfig::default()
+    };
+    Arc::new(SyntheticDataset::new(cfg, Split::Train).unwrap())
+}
+
+#[test]
+fn validation_draws_its_report_on_request() {
+    let model = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap();
+    model.eval();
+    let (dir, ds) = (TestDir::new("plots-val"), shapes(3));
+    let files = |out: &std::path::Path| {
+        let mut files: Vec<_> = std::fs::read_dir(out).unwrap().map(|f| f.unwrap().path()).collect();
+        files.sort();
+        files
+    };
+    let cfg = ValConfig { workers: 0, keep_detections: true, ..ValConfig::new(64, 2) };
+    assert_eq!(cfg.plots_dir, None);
+    let plain = validate(&model, ds.clone(), &cfg).unwrap();
+    assert!(files(dir.path()).is_empty(), "nothing is written without a folder");
+
+    // The same evaluation, and the plots of its report, in a folder that did not exist.
+    let out = dir.path().join("runs/val");
+    let cfg = cfg.with_plots_dir(out.clone());
+    let same = |a: &ValResult, b: &ValResult| {
+        (&a.report, &a.samples, &a.detections) == (&b.report, &b.samples, &b.detections)
+    };
+    let drawn_too = validate(&model, ds.clone(), &cfg).unwrap();
+    assert!(same(&plain, &drawn_too));
+    let mut expected: Vec<_> = EVAL_FILES.map(|f| out.join(f)).to_vec();
+    expected.sort();
+    assert_eq!(files(&out), expected);
+    let read = |name: &str| folo_data::read_image(&out.join(name)).unwrap();
+    assert_eq!(read(plots::PR_CURVE_FILE), plots::plot_pr_curve(&plain.report, ds.class_names()));
+    assert_eq!(read(plots::F1_CURVE_FILE), plots::plot_f1_curve(&plain.report, ds.class_names()));
+    for (name, normalized) in [(plots::CONFUSION_FILE, false), (plots::CONFUSION_NORMALIZED_FILE, true)] {
+        let plot = plots::plot_confusion_matrix(&plain.report, ds.class_names(), normalized);
+        assert!(read(name) == plot && drawn(&plot) > 0.001, "{name}");
+    }
+
+    // The other ways to validate end in the same place, and so does an empty split.
+    let (rect, empty) = (dir.path().join("rect"), dir.path().join("empty"));
+    let detector = Detector::from(model);
+    let to = |out: &std::path::Path| ValConfig { plots_dir: Some(out.into()), ..cfg.clone() };
+    validate_rect_detector(&detector, ds.clone(), &to(&rect), false).unwrap();
+    validate_rect_detector(&detector, shapes(0), &to(&empty), false).unwrap();
+    assert_eq!([files(&rect).len(), files(&empty).len()], [4, 4]);
+
+    // A file in the place of the folder.
+    let taken = out.join(plots::PR_CURVE_FILE);
+    let refused = validate_rect_detector(&detector, ds, &to(&taken), false).unwrap_err();
+    assert_eq!(refused.code(), "io_error");
+    assert_eq!(files(&out), expected, "the files in the way are left alone");
 }

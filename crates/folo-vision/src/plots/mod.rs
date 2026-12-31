@@ -8,6 +8,10 @@
 //! | [`plot_confusion_matrix`] | [`CONFUSION_FILE`], [`CONFUSION_NORMALIZED_FILE`] | predicted against true classes |
 //! | [`plot_label_correlogram`] | [`LABELS_FILE`] | classes, box shapes, positions and sizes of a dataset |
 //! | [`plot_batch_mosaic`] | `train_batch0.jpg`, `val_batch0_pred.jpg` | images with their boxes |
+//! | [`draw_segment_mosaic`] | any | images with masks and boxes |
+//! | [`draw_pose_mosaic`] | any | images with skeletons and boxes |
+//! | [`draw_obb_mosaic`] | any | images with rotated boxes |
+//! | [`draw_classify_grid`] | any | images with their most likely classes, right or wrong |
 //!
 //! Every function returns an [`Image`]; [`write_plot`] saves one as PNG or JPEG. [`write_eval_plots`] writes the
 //! plots of an [`EvalReport`] into a folder and [`write_run_plots`] adds the training results. Nothing here fails on
@@ -42,6 +46,7 @@ mod font;
 mod labels;
 mod mosaic;
 mod palette;
+mod task_mosaic;
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +57,10 @@ pub use font::Font;
 pub use labels::plot_label_correlogram;
 pub use mosaic::{BoxOverlay, plot_batch_mosaic};
 pub use palette::{Rgb, class_color};
+pub use task_mosaic::{
+    KeypointOverlay, ObbOverlay, PoseOverlay, SegmentOverlay, draw_classify_grid, draw_obb_mosaic,
+    draw_pose_mosaic, draw_segment_mosaic, skeleton_limbs,
+};
 
 /// File name of [`plot_training_results`].
 pub const RESULTS_FILE: &str = "results.png";
