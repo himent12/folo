@@ -20,7 +20,7 @@ pub(super) fn coop_ctx() -> Option<(GpuContext, MutexGuard<'static, ()>)> {
                 eprintln!("skipping tensor-core tests on {}: {reason}", base.summary());
                 return None;
             }
-            let opts = GpuOptions { tensor_cores: true, ..GpuOptions::from_env() };
+            let opts = GpuOptions { tensor_cores: Some(true), ..GpuOptions::from_env() };
             let ctx = GpuContext::with_options(&opts).expect("a context on a qualifying adapter");
             assert!(ctx.tensor_cores(), "{}: {}", base.summary().name, ctx.tensor_cores_status());
             Some(ctx)
@@ -103,6 +103,56 @@ fn run_gemm(ctx: &GpuContext, d: &GemmDesc, out: DType, cfg: Option<CC>, route: 
 
 fn fd(m: usize, n: usize, k: usize, ta: bool, tb: bool, batch: usize) -> GemmDesc {
     GemmDesc { dtype: DType::F16, ..GemmDesc::new(m, n, k, ta, tb, batch) }
+}
+
+#[test]
+fn tensor_cores_run_unasked_only_on_tested_drivers() {
+    use wgpu::Backend::{Dx12, Vulkan};
+    let info = |backend, vendor, driver: &str, version: &str| wgpu::AdapterInfo {
+        vendor,
+        driver: driver.into(),
+        driver_info: version.into(),
+        ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, backend)
+    };
+    for version in ["621.01", "580.82.07", "1000.1"] {
+        assert!(coop_k::tested_on(&info(Vulkan, 0x10de, "NVIDIA", version)), "{version}");
+    }
+    for (backend, vendor, driver, version) in [
+        (Vulkan, 0x10de, "NVIDIA", "579.99"),
+        (Vulkan, 0x10de, "NVIDIA", ""),
+        (Vulkan, 0x10de, "NVK", "Mesa 26.1.0"),
+        (Vulkan, 0x10de, "NVK", "621.01"),
+        (Vulkan, 0x1002, "radv", "Mesa 26.1.0"),
+        (Vulkan, 0x1002, "NVIDIA", "621.01"),
+        (Dx12, 0x10de, "NVIDIA", "621.01"),
+    ] {
+        assert!(
+            !coop_k::tested_on(&info(backend, vendor, driver, version)),
+            "{backend:?} {driver} {version}"
+        );
+    }
+}
+
+#[test]
+fn each_tensor_core_choice_reports_what_it_did() {
+    let Some(shared) = super::ctx() else { return };
+    let with = |tensor_cores| {
+        let opts = GpuOptions { tensor_cores, ..GpuOptions::from_env() };
+        GpuContext::with_options(&opts).unwrap()
+    };
+    let off = with(Some(false));
+    assert_eq!(off.tensor_cores_status(), crate::context::TENSOR_CORES_TURNED_OFF);
+    assert!(off.device().is_some() && !off.tensor_cores() && !off.set_tensor_cores(true));
+    let f16 = GpuOptions::from_env().enable_f16;
+    let missing = coop_k::adapter_unavailable_reason(shared.adapter()).is_some() || !f16;
+    let (auto, status) = (with(None), |c: &GpuContext| c.tensor_cores_status());
+    if missing {
+        assert!(status(&auto).starts_with("off: ") && auto.device().is_some(), "{}", status(&auto));
+    } else if coop_k::tested_on(&shared.adapter().get_info()) {
+        assert!(status(&auto) == "on" && auto.tensor_cores(), "{}", status(&auto));
+    } else {
+        assert_eq!(status(&auto), crate::context::TENSOR_CORES_NOT_REQUESTED);
+    }
 }
 
 #[test]

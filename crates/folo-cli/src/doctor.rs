@@ -192,7 +192,13 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
         None => format!("mixed-precision training (amp) available on {}", capabilities.device),
         Some(_)
             if tc.available
-                && tc.reason.as_deref() == Some(folo_gpu::context::TENSOR_CORES_NOT_REQUESTED) =>
+                && matches!(
+                    tc.reason.as_deref(),
+                    Some(
+                        folo_gpu::context::TENSOR_CORES_NOT_REQUESTED
+                            | folo_gpu::context::TENSOR_CORES_TURNED_OFF
+                    )
+                ) =>
         {
             format!(
                 "available on {}: `folo train --amp` asks for tensor cores itself; `folo serve` and `folo mcp` need \

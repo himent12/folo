@@ -197,25 +197,20 @@ fn wide_pointwise(d: &Conv2dDesc) -> bool {
         && matches!((d.h, d.w, d.c_in, d.c_out), (20, 20, 960 | 1600 | 1920, 960) | (40, 40, 1280, 640))
 }
 
+/// Base tile of a weight gradient. `K` runs along the image planes of both operands, so the depth sets how many
+/// neighbouring pixels a tile reads before it jumps to the next channel: small tiles are 64 deep.
 fn pick_config_weight_grad(m: usize, n: usize) -> CoopConfig {
-    if m.div_ceil(64) > MAX_WG {
-        CoopConfig::C128X128
-    } else if m <= 16 && n <= 32 {
-        CoopConfig::C16X32
-    } else if m <= 16 && n.div_ceil(64) <= MAX_WG {
-        CoopConfig::C16X64
-    } else if m <= 16 {
-        CoopConfig::C16X256
-    } else if (n <= 32 || (m <= 32 && n <= 64)) && m.div_ceil(32) <= MAX_WG && n.div_ceil(32) <= MAX_WG {
-        CoopConfig::C32X32
-    } else if m <= 32 && n <= 192 && n.div_ceil(64) <= MAX_WG {
-        CoopConfig::C32X64
-    } else if m <= 32 {
-        CoopConfig::C32X128
-    } else if n >= 128 || n.div_ceil(64) > MAX_WG {
-        CoopConfig::C64X128
-    } else {
-        CoopConfig::C64X64
+    let fits = |bm: usize, bn: usize| m.div_ceil(bm) <= MAX_WG && n.div_ceil(bn) <= MAX_WG;
+    match (m, n) {
+        _ if m.div_ceil(64) > MAX_WG => CoopConfig::C128X128,
+        (0..=16, 0..=32) => CoopConfig::C16X32.with_bk(64),
+        (0..=16, _) if fits(16, 64) => CoopConfig::C16X64.with_bk(64),
+        (0..=16, _) => CoopConfig::C16X256,
+        (_, 0..=32) if fits(32, 32) => CoopConfig::C32X32.with_bk(64),
+        (0..=32, _) if fits(32, 64) => CoopConfig::C32X64.with_bk(64),
+        (0..=32, _) => CoopConfig::C32X128,
+        _ if n >= 128 || !fits(64, 64) => CoopConfig::C64X128,
+        _ => CoopConfig::C64X64,
     }
 }
 
@@ -231,6 +226,10 @@ pub(crate) fn encode_conv_backward_weight(
 ) -> Result<bool> {
     let (oh, ow) = d.output()?;
     let pick = || {
+        let deep = CoopConfig::C64X64.with_bk(64);
+        if g.m > 32 && g.n > 32 && conv::can_pointwise_wgrad(d, deep.bk as usize, g.m * g.n * d.groups) {
+            return deep;
+        }
         let large = !d.is_pointwise() || crowded(g.m, g.n, d.n * d.groups);
         conv_tile(pick_config_weight_grad(g.m, g.n), (g.m, g.n), true, large.then_some(10))
     };
@@ -251,13 +250,9 @@ pub(crate) fn encode_conv_backward_weight(
         launch.vec_abc.1 = true;
     }
     let out_dt = if launch.total_slabs > 1 { DType::F32 } else { out };
-    let mut spec = launch
+    let spec = launch
         .spec(base_spec(&launch.gp, out_dt, cfg, double_buf), d, (cfg.bm, cfg.bn, cfg.bk), (oh, ow))
         .bool("B_COL", b_col);
-    if !pw {
-        let wg_run = if b_col && matches!(cfg, CoopConfig::C16X32 | CoopConfig::C32X64) { 16 } else { 8 };
-        spec = spec.u32("WG_RUN", wg_run);
-    }
     let Some(kernel) = build(ctx, spec) else { return Ok(false) };
     wgrad_dispatch_and_finish(ctx, &kernel, (grad, x, gw), &launch, out, (true, (cfg.bm, cfg.bn)))?;
     Ok(true)
@@ -270,13 +265,16 @@ mod tests {
     #[test]
     fn weight_grad_tile_pick_respects_grid_limit() {
         for ((m, n), want) in [
-            ((16, 27), CoopConfig::C16X32),
-            ((16, 72), CoopConfig::C16X64),
-            ((32, 27), CoopConfig::C32X32),
-            ((32, 144), CoopConfig::C32X64),
-            ((32, 288), CoopConfig::C32X128),
-            ((16, 32), CoopConfig::C16X32),
-            ((32, 32), CoopConfig::C32X32),
+            ((16, 27), CoopConfig::C16X32.with_bk(64)),
+            ((16, 72), CoopConfig::C16X64.with_bk(64)),
+            ((16, 4_194_241), CoopConfig::C16X256),
+            ((32, 27), CoopConfig::C32X32.with_bk(64)),
+            ((128, 27), CoopConfig::C32X32.with_bk(64)),
+            ((32, 144), CoopConfig::C32X64.with_bk(64)),
+            ((32, 1152), CoopConfig::C32X64.with_bk(64)),
+            ((32, 4_194_241), CoopConfig::C32X128),
+            ((64, 64), CoopConfig::C64X64),
+            ((64, 576), CoopConfig::C64X128),
             ((2_097_121, 9), CoopConfig::C64X64),
             ((2_097_121, 16), CoopConfig::C64X64),
             ((4_194_241, 9), CoopConfig::C128X128),

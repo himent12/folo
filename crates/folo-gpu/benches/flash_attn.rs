@@ -162,7 +162,7 @@ fn time_bwd_once(ctx: &GpuContext, repeats: usize, inputs: &Attention, tc: bool)
 
 fn main() {
     let mut opts = GpuOptions::from_env();
-    opts.tensor_cores = true;
+    opts.tensor_cores = Some(true);
     opts.profile = true;
     let Ok(ctx) = GpuContext::with_options(&opts) else {
         eprintln!("skipping flash_attn bench: no GPU adapter");

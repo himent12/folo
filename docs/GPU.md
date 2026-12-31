@@ -31,8 +31,9 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   - `FOLO_GPU_BACKEND=vulkan,dx12,metal,webgpu` restricts the backends.
   - [`FOLO_GPU_LOW_MEMORY=1`](#lower-gpu-memory-use) asks wgpu to favor lower memory use.
   - `FOLO_GPU_NO_F16=1` turns the f16 kernels off even when the adapter supports them.
-  - `FOLO_GPU_TENSOR_CORES=1` (or `GpuOptions::tensor_cores`, `folo_gpu::request_tensor_cores()`, the CLI's
-    `--tensor-cores`) runs the f16 GEMMs and convolutions on tensor cores; see [Tensor cores](#tensor-cores-cooperative-matrices).
+  - `FOLO_GPU_TENSOR_CORES=0` keeps the f16 GEMMs and convolutions off the GPU's tensor cores, and `1` (or
+    `folo_gpu::request_tensor_cores()`, the CLI's `--tensor-cores`) asks for them where they are not on by default;
+    see [Tensor cores](#tensor-cores-cooperative-matrices).
 - **Features and limits.** `shader-f16` is requested when the adapter has it, and native adapters also request
   `SUBGROUP` (plus `SUBGROUP_BARRIER` for tensor cores) when supported. When `kernels::use_subgroups(ctx)` is true
   (native adapters with `SUBGROUP` and reported subgroup width `(32, 32)`; always `false` on `wasm32` / browser
@@ -999,11 +1000,9 @@ Run `FOLO_GPU_BACKEND=vulkan FOLO_GPU_TENSOR_CORES=1 cargo bench -p folo-gpu --b
 `kernels/gemm/` (`mod.rs`, `config.rs`, `shader.rs`, `thin.rs`, `split.rs`) holds the tiled GEMM generator plus the
 thin-`M` warp-per-column and plain-GEMM Split-K paths.
 
-- A workgroup of 32, 64, 128, or 256 threads computes a `BM × BN` tile of C (`256` on `LARGE`/`MEDIUM`/`SMALL`/`ROWS32`,
-  `128` on `SMALL_16K`/`WIDE_16K`/`ROWS16`/`COMPACT_32X64`, `64` on `COMPACT_32X32`/`POINTWISE`, `32` on
-  `COMPACT_32X16`/`COMPACT_16X32[_BK32]`). Each thread owns a `TM × TN` block of `vec4<f32>`
-  accumulators held in individual registers, arranged as interleaved vec4 groups so that workgroup reads have no
-  bank conflicts.
+- A workgroup of 32, 64, 128, or 256 threads computes a `BM × BN` tile of C. Each thread owns a `TM × TN` block of
+  `vec4<f32>` accumulators held in individual registers, arranged as interleaved vec4 groups so that workgroup reads
+  have no bank conflicts.
 - K is walked in steps of `BK`. The next A and B tiles are prefetched from global memory into registers while
   the current ones are consumed from double-buffered workgroup memory, with one barrier per step. The main loop
   handles two K tiles per iteration, so every buffer index into workgroup memory is a constant.
@@ -1012,23 +1011,8 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   scalar. Bounds checks are compiled out when M, N and K are tile multiples.
 - Transposes only change how a tile is fetched. Aᵀ and B load vec4s along the contiguous direction; A and Bᵀ
   load along k and scatter four scalars down the k-major tile.
-- Tile configs: `LARGE` 128×128×8 with 8×8 per thread, `MEDIUM` 64×128×16 with 4×8, `SMALL` 64×64×16 with 4×4, plus
-  compact 16 KiB-safe low-occupancy tiles (`COMPACT_16X32[_BK32]` 16×32, `COMPACT_32X16` 32×16, `COMPACT_32X32` 32×32,
-  `COMPACT_32X64` 32×64, and `WIDE_16K` 64×128×8 at 12,416 B when `ceil(N / 64) > 65,535` on 16/32 KiB devices), as
-  well as `POINTWISE` 32×32×32 (16,896 B, gated by `max_workgroup_storage`, falling back to `COMPACT_32X32` on 16 KiB
-  devices) for aligned `K ≥ 64`. `pick_config` keeps `M ≤ 16` GEMMs with `N ≤ 64` or `ceil(N / 32)·batch ≤ 256` on
-  `COMPACT_16X32[_BK32]` (falling back to `ROWS16` only when `N > 64` and storage permits), takes the largest
-  `LARGE`/`MEDIUM` config that yields at least 64 workgroups and wastes no more than 25% of its rows, keeps `M ≤ 32`
-  narrow/low-occupancy GEMMs on `COMPACT_32X32` (`N ≤ 32` or `ceil(N / 32)·batch < 128`) or `COMPACT_32X64` (`N ≤ 64`
-  or `ceil(N / 64)·batch < 256`) before `ROWS32`, drops to `COMPACT_32X16` (`N ≤ 64`) or `32×32` (`POINTWISE` when
-  `K ≥ 64 && K % 32 == 0` and storage permits) when `64×64` tiling would yield fewer than 80 workgroups, and uses
-  `WIDE_16K` when `ceil(N / 64) > 65,535` instead of overflowing `SMALL`/`SMALL_16K`'s grid limit. The forward convs
-  pick through `pick_config_conv`, which first
-  tries `ROWS32` 32×128×32 (4×4, 256 threads) for `M ≤ 32` and `ROWS16` 16×128×32 (4×4, 128 threads) for `M ≤ 16` on
-  wide planes, then compact `32×16` (`N ≤ 16`) / `32×32` (`N ≤ 32`) tiles for small spatial planes (such as 64×64 P4/P5
-  feature maps) while keeping `SMALL` for regular mid-size conv grids where `spatial_tile` and `halo` expect it.
-  Single-image 1×1 projections also check the [compact tile](#smaller-workgroups-for-single-image-projections) described
-  below.
+- [Tile configs](#choosing-a-tile) range from 16×32 to 128×128. Every choice has a fallback that fits the 16 KiB of
+  workgroup memory WebGPU guarantees.
 - **Thin-`M` warp-per-column GEMM/GEMV** (`kernels::gemm::thin`, `gemm_thin`): for `!trans_a && trans_b` linear
   projections with `K ≥ 64` and `M ≤ 8` on F32/F16-noTC (or `M ≤ 4` on F16 Tensor Cores), such as `DiTWorldModel`
   AdaLN / `CondEmbed` / FiLM conditioning projections, 64-thread workgroups (`WARPS = 2` warps, 32 lanes per output
@@ -1102,8 +1086,8 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   unpadded non-depthwise convs with `H·W ≥ BK`, `N·groups ≤ 65535` and `N·weight_elements ≤ 16,777,216`,
   each image's spatial plane is contiguous, so `dW = ∑_n dY_n · X_nᵀ`
   runs as a division-free batched per-image split-K `A·Bᵀ` GEMM over `K = H·W` with `vec4` loads on both `dY` and
-  `X` when `H·W % 4 == 0` (using narrow `PW32`/`PW32X64`/`PW64X32` tiles on the regular generator and
-  `C16X32` / `C16X64` / `C32X32` / `C32X64` / `C64X64` / `C128X64_S4` on tensor cores). When `splits > 1`,
+  `X` when `H·W % 4 == 0` (on [deep tiles](#choosing-a-tile); tensor cores use the 64-deep `C16X32` / `C16X64` /
+  `C32X32` / `C32X64` / `C64X64`). When `splits > 1`,
   `conv2d_wgrad_reduce` sums the f32 partial slabs into `gw` using a zero-barrier 4×-unrolled flat 1-D
   `@workgroup_size(64)` `vec4` path for wide weights (`(wn/4 ≥ 4096 && splits ≤ 256) || (wn/4 ≥ 2048 && splits ≤ 64)`)
   and an 8-column coalesced 256-thread reducer for smaller weights (1-barrier 32-wide `subgroupShuffleDown` in
@@ -1119,8 +1103,8 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   true`, both generators), `b1` indexes the image and `K = OH·OW`, eliminating `/ OHOW` and `% OHOW` from both `A`
   and `B` loads while hoisting column `(ci, kh, kw)` decoding (`wgrad_b_setup`) before the K loop when a thread
   owns at most 8 columns; otherwise `K = N·OH·OW` folds the batch into the reduction. The `B` tile is loaded in
-  runs of pixels: neighbouring invocations take `min(bk, 16)` (8 on the regular `LARGE` tile; 16 on `C16X32` and
-  `C32X64` with `B_COL`, 8 on wider tensor-core tiles) neighbouring `k` of one `(c_in, kh, kw)` column, then the next
+  runs of pixels: neighbouring invocations take `min(bk, 16)` (8 on tensor cores) neighbouring `k` of one
+  `(c_in, kh, kw)` column, then the next
   columns (`conv::wgrad_b_units`), so a warp's gather reads a few contiguous pieces of image rows instead of one
   element per image plane (neighbouring columns are a whole plane apart: each invocation owned one column before,
   and a 1×1 layer's weight gradient ran at about 3 TFLOPS). The k-major workgroup tile is padded so these stores
@@ -1131,8 +1115,8 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   along `k` made the f16 stores conflict 4-way and the tensor-core weight gradients 3× slower. The stem shape (per
   group: `C_out/groups ≤ 16` and `N = C_in/groups·KH·KW ≤ 32` columns, e.g. 3→16 with `N = 27`) runs on tensor
   cores with the 64-thread `C16X32` tile when tensor cores are enabled, and takes the 16×32 regular `STEM` tile
-  (32 invocations, split-K up to 1024 chunks) when they are off; wider narrow weights such as `folo-s`'s 3→32 stem
-  (`N = 27`) take `C32X32` on tensor cores.
+  (32 invocations, split-K up to 1024 chunks) when they are off; wider weights with `N ≤ 32`, such as `folo-s`'s 3→32
+  stem, take 32×32 tiles (`C32X32` or `SQUARE32`).
   `SPLIT = true` splits `K` into chunks, one per extra workgroup layer, each writing a
   partial weight slab that `conv2d_wgrad_reduce` sums: early layers have only a few output tiles but hundreds of
   thousands of `K` steps. The spatial sizes (`IH`, `IW`, `OH`, `OW`) are specialisation constants here (in both
@@ -1141,10 +1125,73 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   step about 5 ms faster (the AMP step 366 → 449 img/s); the f32 kernels are bound elsewhere and did not change.
   A training run compiles one weight-gradient pipeline per layer shape (a few dozen).
 
+#### Choosing a tile
+
+| Tile | `BM × BN × BK` | Outputs per thread | Threads |
+|---|---|---|---|
+| `LARGE_BK16`, `LARGE` | 128×128×16, ×8 | 8×8 | 256 |
+| `MEDIUM`, `WIDE_16K` | 64×128×16, ×8 | 8×8 | 128 |
+| `SMALL`, `SMALL_16K` | 64×64×16, ×8 | 8×4 | 128 |
+| `ROWS32` | 32×128×16 | 4×8 | 128 |
+| `COMPACT_32X64` | 32×64×16 | 4×4 | 128 |
+| `DEEP` | 32×64×32 | 8×4 | 64 |
+| `ROWS16` | 16×64×32 | 4×4 | 64 |
+| `POINTWISE`, `COMPACT_32X32` | 32×32×32, ×16 | 4×4 | 64 |
+| `COMPACT_32X16` | 32×16×16 | 4×4 | 32 |
+| `COMPACT_16X32_BK32`, `COMPACT_16X32` | 16×32×32, ×16 | 4×4 | 32 |
+
+The rules come from timing sweeps on an RTX 4080 SUPER (80 cores), the only GPU they were measured on. Three things
+decide which tile wins:
+
+- **Occupancy.** A small grid leaves cores idle on wide tiles, so it runs faster on more, smaller groups. The rules
+  count the groups of 64×128 over all batches.
+- **Memory order.** A tile reads `BK` neighbouring values from every row it covers, then jumps ahead in memory. Where
+  `K` runs along the stored rows of an operand (`A`, `Bᵀ`, and both operands of a weight gradient), a deeper tile reads
+  memory in longer runs. With `Aᵀ · B` it runs across the rows of both, and wide tiles win.
+- **Work per thread.** A thread that owns 8×8 outputs reuses each loaded value more than one with 4×4. That pays off
+  once there are enough groups. F16 operands are half the size, so F16 gains less from it.
+
+Which rule applies depends on the product:
+
+- **Plain GEMMs** (`pick_config`): the `COMPACT_16X32` tiles or `ROWS16` for `M ≤ 16`. Above that, the 128×128 tile
+  from 64 groups and `MEDIUM` from 128 (64 for `Aᵀ · B`), if the tile pads the rows by at most 25%; `DEEP` replaces
+  both when they would pad `N` by more (in F16, when `N ≤ 64`). Smaller grids take `DEEP`, and those below 24 groups of
+  64×128 `POINTWISE`, or `COMPACT_32X16` for `N ≤ 64`. `M ≤ 32` chooses among the 32-row tiles in the same way. `K < 32`
+  keeps `SMALL`, or `WIDE_16K` when `ceil(N / 64) > 65,535`.
+- **k×k convolutions and their input gradients** (`pick_config_conv`): `COMPACT_32X16` and `COMPACT_32X32` for planes
+  of at most 16 and 32 pixels. From 24 groups of 64×128 the 128-wide tiles: `MEDIUM`, the 128×128 one from 64 of its
+  own groups, `ROWS32` when `M ≤ 32` or 64-row tiles would pad by over 25%, and `ROWS16` for `M ≤ 16`. Smaller grids take
+  `SMALL`, or `COMPACT_32X64` below 8 groups. The halo kernels reuse the split of `K` that this choice implies.
+- **1×1 convolutions** (`pointwise_config`): `POINTWISE` below 33 groups, then `DEEP` (up to 64 groups on planes from
+  4,096 pixels, 256 on smaller ones, 128 in F16), then the k×k rule. Their input gradients (`pointwise_dx_config`) use
+  `POINTWISE` below 64 groups, and each phase of a strided one (`phase_dx_config`) `POINTWISE` below 24 and `DEEP`
+  below 128.
+- **Weight gradients** (`conv/weight_grad.rs`): by the shape of the weight. 1×1 ones take 64-deep 32×32 tiles for up to
+  64 channels and `DEEP` up to 512 (256 in F16), where the wide tiles take over. `MEDIUM` and `SMALL` keep 4 rows per
+  thread (256 threads) here.
+
+Measured on that GPU (Vulkan, driver 621.01) against the rules before these, alternating the two builds for 3 to 5
+rounds; medians in ms. AMP ran on tensor cores in both builds, so its gain is the deeper
+[weight-gradient tiles](#tensor-cores-cooperative-matrices) there.
+
+| Workload | F32 before → after | | AMP before → after | |
+|---|---|---|---|---|
+| folo-n training step, B=16, 640 px | 44.1 → **37.1** | 1.19× | 18.0 → 17.7 | 1.02× |
+| folo-s training step, B=16, 640 px | 98.6 → **88.1** | 1.12× | 39.4 → 37.0 | 1.07× |
+| folo2-n forward + backward, B=8, 640 px | 18.6 → **15.5** | 1.20× | 6.82 → 6.62 | 1.03× |
+| folo2-s forward + backward, B=8, 640 px | 40.0 → **35.1** | 1.14× | 14.5 → 13.8 | 1.05× |
+| folo2-l forward + backward, B=8, 640 px | 123.4 → **117.3** | 1.05× | 43.8 → 42.4 | 1.03× |
+| UNet-n world model step, B=16, 64 px | 16.4 → **14.3** | 1.15× | | |
+| DiT-S world model step, B=16, 64 px | 26.9 → 26.7 | 1.01× | | |
+
+A few single kernels got slower, by 4 to 8 µs per call: the 1×1 weight gradient of 384 → 512 channels at 20×20 and
+batch 2 (36 → 43 µs in F32) and two 1×1 input gradients at 40×40 (57 → 64 and 38 → 42 µs). In F16 without tensor cores
+UNet training is 1.13× faster and the DiTs are unchanged, except DiT-M inference on one frame (3.0 → 3.1 ms).
+
 #### Smaller workgroups for single-image projections
 
-A 20×20 map projected to 256 channels gives a 256×400 product. The usual
-64×64 tile schedules 28 workgroups of 256 threads. A 32×32 tile schedules
+A 20×20 map projected to 256 channels gives a 256×400 product. 64×64
+tiles cover it with 28 workgroups of 128 threads, 32×32 tiles with
 104 groups of 64 threads. This lets more parts of a small image run at
 once. Each thread still accumulates 4×4 outputs in increasing channel
 order. Loading 32 channels instead of 16 per tile halves the number of
@@ -1176,8 +1223,8 @@ with gradients disabled, a row bias, and 128–400 sites divisible by
 four. Both channel counts must be multiples of 32, with 64–512 inputs
 and 64–256 outputs. The depth of 32 needs a workgroup storage budget of
 12,800 bytes. Within those guards, identity projections always select
-32×16×32; SiLU projections select 32×16×32 only when `K < 128` (where
-the fallback is 64×64×16) or when `N % 32 == 16` (where 32×32×32 leaves
+32×16×32; SiLU projections select 32×16×32 only when `K < 128`
+(measured against 64×64×16) or when `N % 32 == 16` (where 32×32×32 leaves
 a half-empty column tile, such as 12×20 = 240 and 20×20 = 400). Other
 `K ≥ 128` SiLU shapes keep 32×32×32 when its 16,896-byte budget fits,
 avoiding extra weight reloads when no 32-column half-tile is eliminated.
@@ -1801,11 +1848,19 @@ matrices (`EXPERIMENTAL_COOPERATIVE_MATRIX`; WGSL `coop_mat16x16<f16, A>`, `coop
 `coopStoreT`; `SPV_KHR_cooperative_matrix` on Vulkan). f16 inputs, f32 accumulation, f16 or f32 output, and the
 regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
 
-- **Opt-in, then capability.** A context uses them only when asked (`FOLO_GPU_TENSOR_CORES=1`,
-  `GpuOptions::tensor_cores`, `folo_gpu::request_tensor_cores()` before the shared context exists, or
-  `--tensor-cores` on `folo predict` / `val` / `serve`, `folo train --amp`) **and** the adapter reports a 16×16×16 f16 × f16 → f32
-  configuration (`adapter.cooperative_matrix_properties()`), `shader-f16`, subgroups and 32-wide subgroups. The
-  RTX 4080 SUPER on Vulkan has them (driver 621.01); DX12, Metal and the browser do not in wgpu 30.
+- **On where they were tested.** The adapter must report a 16×16×16 f16 × f16 → f32 configuration
+  (`adapter.cooperative_matrix_properties()`), `shader-f16`, subgroups and 32-wide subgroups. The RTX 4080 SUPER on
+  Vulkan does (driver 621.01); DX12, Metal and the browser do not in wgpu 30. With NVIDIA's own Vulkan driver from
+  version 580 on, that is enough (`coop::tested_on`). On other drivers, such as Mesa's NVK, a context uses them only when
+  asked: `FOLO_GPU_TENSOR_CORES=1`, `GpuOptions::tensor_cores = Some(true)`, `folo_gpu::request_tensor_cores()` before
+  the shared context exists, `--tensor-cores` on `folo predict` / `val` / `serve`, or `folo train --amp`. A wrong result
+  would only fail the self-test, but a driver bug in an experimental feature can end the process.
+  `FOLO_GPU_TENSOR_CORES=0` or `Some(false)` keeps them off; `request_tensor_cores()` and the flags win over the variable.
+- **What the default changes.** Only f16 work: `--half` inference and mixed-precision training. The fused folo-s forward
+  in f16 takes 0.97 ms instead of 2.11 ms at batch 1 and 6.8 ms instead of 18.7 ms at batch 16 (640 px, RTX 4080 SUPER).
+  f32 is the default precision, and its kernels run at the same speed on such a device. Creating a context takes about 30 ms longer (the
+  self-test), or about 4 s once when the driver's shader cache is cold (on a busy machine). `ctx.device()` is `None` on such a context (below),
+  so a program that shares FOLO's `wgpu::Device` must pass `Some(false)`.
 - **Self-test, then routing.** The device is created with the experimental feature, then a probe fragment and a
   ragged GEMM (70×90×75, row bias + SiLU, f16 and f32 output) run against the CPU before `caps().coop_f16` is set.
   After that, `gemm::gemm` sends eligible f16 problems to the tensor-core kernel — except thin-`M` (`M ≤ 4`,
@@ -1821,12 +1876,13 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   cooperative encoding declines); other input gradients use
   `CONV_MODE = 2` (tap-masked for stride-1 and stride-phase windows up to 32 taps). For weight gradients, 1×1
   stride-1 unpadded convs that fit the per-image plan run as the division-free `vec4` per-image split-K `A·Bᵀ` GEMM
-  (`CONV_MODE = 0`, `TRANS_B` with `C16X32` / `C16X64` / `C32X32` / `C32X64` / `C64X64` / `C128X64_S4` tiles, falling
-  back to `C128X128` only when
-  64-row tiles exceed the 65,535 grid limit), and other convs run `CONV_MODE = 3` (with `PER_IMG` per-image
-  split-K + hoisted column decoding up to 8 columns when `want ≥ N`, `C16X32` for `M ≤ 16, N ≤ 32` stems, `C16X64` /
-  `C32X32` / `C32X64` for other narrow weights, `C128X64_S4` for wide ones, and `B_COL` column-major
-  tiles), reducing f32 partial slabs through
+  (`CONV_MODE = 0`, `TRANS_B`, falling back to `C128X128` only when 64-row tiles exceed the 65,535 grid limit), and
+  other convs run `CONV_MODE = 3` (with `PER_IMG` per-image
+  split-K + hoisted column decoding up to 8 columns when `want ≥ N`, and `B_COL` column-major
+  tiles). `K` runs along the image planes of both operands, so weight gradients use 64-deep tiles, which read twice as
+  many neighbouring pixels before jumping to the next channel: `C16X32` for `M ≤ 16, N ≤ 32` stems, `C16X64` /
+  `C32X32` / `C32X64` for other narrow weights and `C64X64` for every wider 1×1 one with at least 64 pixels. Wide k×k
+  ones keep the 32-deep `C128X64_S4`. They reduce f32 partial slabs through
   `conv2d_wgrad_reduce`. The loop bounds derive from `workgroup_id` and uniforms, so they stay uniform. The weight
   gradient is written as f32 (straight to the f32 master weight, no f16 rounding or overflow) or f16.
   `src/tests/coop_conv/` checks both against an f64 CPU reference with the bound below, on every conv shape
@@ -1840,7 +1896,7 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   `ctx.tensor_cores_status()` says which; `ctx.set_tensor_cores(bool)` switches them at run time (A/B tests and
   benchmarks).
 - **The one `unsafe`.** `ExperimentalFeatures::enabled()` is called in exactly one place,
-  `coop::experimental_opt_in`, whose doc comment states the safety conditions: the opt-in and capability checks
+  `coop::experimental_opt_in`, whose doc comment states the safety conditions: the driver and capability checks
   above; cooperative loads and stores (in `kernels/coop/` and `kernels/flash_attn/{fwd_coop,bwd_coop}.rs`) touch only
   workgroup arrays of compile-time size, at offsets the generator proves in bounds (asserted for every fragment; the
   subgroup index is clamped to 0..8, or 0..4 / 0..2 / 0 for narrower configs), never a storage buffer, so
@@ -1897,7 +1953,7 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   below were measured on an RTX 4080 SUPER (80 cores). Tiles, where 128 columns (or rows) must pad at most 10%
   more than 64 (`fits_128`):
   - Plain GEMMs, 1×1 convs and stride-2 sub-pixel input gradients take `C64X128_S4` from 512 of its groups
-    (`CROWDED`); 1×1 weight gradients take `C128X64_S4` under the same rule on their rows.
+    (`CROWDED`); 1×1 weight gradients that fold the batch into `K` take `C128X64_S4` under the same rule on their rows.
   - Windowed forward convs and weight gradients gather `B` one tap at a time, so a tall `C128X64_S4` tile shares
     each gather between more rows. Input gradients read the weight that way and take the wide `C64X128_S4`, which
     may pad up to 15% at stride 1. Forward convs and stride-1 input gradients switch from 240 groups of the
@@ -1906,7 +1962,8 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   - A small output with `K ≥ 1536` keeps 64×64 tiles with split-K instead of 32×32 (`pick_gemm`), which more than
     halves a ViT-S `proj` weight gradient. Below that depth the reduction costs more than the tiles save.
 
-  Buffering: every tile uses one buffer when `K ≤ BK`, and 128-thread tiles above 64×64 always do. For 64×64:
+  Buffering: every tile uses one buffer when `K ≤ BK`, and 128-thread tiles above 64×64 or 64 deep always do. For
+  64×64×32:
   - GEMMs, 1×1 convs and weight gradients use two buffers below 512 groups and one from there (`double_buffered`).
   - Windowed forward convs and input gradients use one buffer at any group count, except unsplit launches of
     481–640 groups (401–640 for input gradients), which use two (`conv_double_buffered`). One buffer was up to 20%
@@ -2116,6 +2173,9 @@ about 5 s on the RTX 4080 SUPER, most of it compiling pipelines.
 - To cross-check another backend locally, run with `FOLO_GPU_BACKEND=dx12` or `FOLO_GPU_ADAPTER=<name>`. On DX12
   the STAL tests fail (see [known limitations](#known-limitations--follow-ups)), and because the tests of one process
   share a device, their errors can surface in other tests: run those one process per test.
+- wgpu's own switches work too. Builds with debug assertions, such as tests, name every Vulkan object and load the
+  validation layer when it is installed. `WGPU_DEBUG=0` turns the names off and `WGPU_VALIDATION=0` the layer. A crash
+  of a debug build in the naming call (`set_debug_utils_object_name`) was reported on Linux; try the first one there.
 - `src/wgsl_strict.rs` holds every shader that a library test renders or compiles to the
   [browser's WGSL rules](#in-the-browser). The portable shader sweeps and the specs of `kernels/bounds/tests.rs` need
   no adapter, so CI runs them.
@@ -2400,9 +2460,9 @@ differently; gradients do not depend on it.
 
 ## Known limitations / follow-ups
 
-- **Tensor cores are opt-in.** Without `FOLO_GPU_TENSOR_CORES` / `--tensor-cores` / `folo train --amp` the f16
+- **Mixed-precision training needs tensor cores.** Without them the f16
   GEMM and convs keep f32 tiles and f32 FMAs (f16 saves memory traffic, not arithmetic: on Ada, non-tensor f16
-  math is no faster than f32), which is why mixed-precision training refuses to run without them. Transposed-operand
+  math is no faster than f32), so it refuses to run. Transposed-operand
   and `CONV_MODE = 3` weight-gradient tensor-core GEMMs use column-major workgroup tiles (`coopLoad`) whenever they
   fit workgroup storage, avoiding scalar shared-memory scatters.
 - Timings are wall-clock; GPU timestamp queries would make small-kernel numbers more precise.

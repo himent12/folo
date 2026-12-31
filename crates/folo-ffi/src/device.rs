@@ -238,7 +238,9 @@ fn ensure_gpu_registered(index: usize, tensor_cores: bool) -> FfiResult<Device> 
     // For index >= 1, keep tensor_cores local to this adapter's GpuOptions without mutating global state.
     let mut opts = GpuOptions::from_env();
     opts.adapter = Some(summary.index.to_string());
-    opts.tensor_cores |= tensor_cores;
+    if tensor_cores {
+        opts.tensor_cores = Some(true);
+    }
     let ctx = GpuContext::with_options(&opts).map_err(|e| {
         FfiError::device_not_found(format!("cannot initialize gpu:{index} ({}): {e}", summary.name))
     })?;

@@ -89,7 +89,8 @@ fn run(d: &GemmDesc, cfg: Option<TC>, seed: u64) {
 
 #[test]
 fn gemm_all_transposes_odd_sizes() {
-    let cfgs = [TC::SMALL, TC::SMALL_16K, TC::MEDIUM, TC::LARGE, TC::LARGE_BK16, TC::ROWS32, TC::ROWS16];
+    let cfgs =
+        [TC::SMALL, TC::SMALL_16K, TC::MEDIUM, TC::LARGE, TC::LARGE_BK16, TC::ROWS32, TC::ROWS16, TC::DEEP];
     let shapes = [(1, 1, 1), (3, 5, 7), (67, 45, 33), (130, 129, 17), (64, 64, 64), (128, 256, 48)];
     for (seed, (m, n, k)) in shapes.into_iter().enumerate() {
         for (ta, tb) in TRANS {

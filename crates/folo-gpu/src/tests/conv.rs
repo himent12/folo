@@ -2,8 +2,8 @@
 
 use super::coop_conv::cpu_conv_grads;
 use super::{
-    ConvSpec, Rng, close, conv_desc, draw, empty, gpu, private_gpu, sq, tensor, traced_splits, upload_tensor,
-    win, zeros,
+    ConvSpec, Rng, close, conv_desc, draw, empty, f16_round, gpu, private_gpu, sq, tensor, traced_splits,
+    upload_tensor, win, zeros,
 };
 use crate::kernels::conv::{self, Conv2dDesc, ConvPlan, split};
 use crate::kernels::gemm::{self, TileConfig};
@@ -156,7 +156,7 @@ fn spatial_tiles_use_32_rows_and_match_the_ordinary_kernel() {
             close(&actual, &want, atol, rtol);
             assert!(actual.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits()));
             // Exercise both tails on adapters that keep the ordinary plan.
-            let half = TileConfig { bm: 32, ..TileConfig::SMALL };
+            let half = TileConfig::COMPACT_32X64;
             if !narrow && ctx.caps().max_workgroup_storage >= half.workgroup_bytes() {
                 let (explicit, values) = run(ConvPlan { tiles: Some(half), splits: None });
                 assert_eq!(explicit, (half.bm, half.bn, half.bk));
@@ -222,8 +222,14 @@ fn conv_both_tile_configs() {
         (dc((2, 3, 18, 18, 16, 1, sq(3, 2, 1))), true, 10),
         (dc((2, 16, 14, 14, 32, 1, sq(3, 2, 1))), true, 11),
     ];
-    let cfgs =
-        [TileConfig::SMALL, TileConfig::MEDIUM, TileConfig::LARGE, TileConfig::ROWS32, TileConfig::ROWS16];
+    let cfgs = [
+        TileConfig::SMALL,
+        TileConfig::MEDIUM,
+        TileConfig::LARGE,
+        TileConfig::ROWS32,
+        TileConfig::ROWS16,
+        TileConfig::DEEP,
+    ];
     for cfg in cfgs {
         cases.iter().for_each(|(d, bias, seed)| run(d, *bias, Some(cfg), *seed));
     }
@@ -353,12 +359,73 @@ fn conv_rejects_bad_configs() {
     assert!(conv::conv2d(&ctx, &d2, b.raw(), b.raw(), None, b.raw()).is_err());
 }
 
+/// Checks both gradients of `d` against the CPU reference and returns the weight gradient's tile.
+fn check_grads(ctx: &Ctx, d: &Conv2dDesc, seed: u64) -> (u32, u32) {
+    let ((oh, ow), (kh, kw), mut rng) = (d.output().unwrap(), d.win.kernel, Rng::new(seed));
+    let f16 = d.dtype == DType::F16;
+    let mut values = |n: usize| {
+        let v = rng.vec(n, -1.0, 1.0);
+        if f16 { f16_round(&v) } else { v }
+    };
+    let x = values(d.n * d.c_in * d.h * d.w);
+    let w = values(d.c_out * (d.c_in / d.groups) * kh * kw);
+    let g = values(d.n * d.c_out * oh * ow);
+    let (want_x, want_w, _, _) = cpu_conv_grads(d, &x, &w, &g);
+    let up = |v: &[f32]| upload_tensor(ctx, v, d.dtype);
+    let (gx, gw, gg) = (up(&x), up(&w), up(&g));
+    let (dx, dw) = (empty(ctx, x.len(), d.dtype), empty(ctx, w.len(), DType::F32));
+    conv::conv2d_backward_input(ctx, d, gg.raw(), gw.raw(), dx.raw()).unwrap();
+    conv::LAST_ROUTE.set(None);
+    conv::conv2d_backward_weight_as(ctx, d, gx.raw(), gg.raw(), dw.raw(), DType::F32).unwrap();
+    let rtol_x = if f16 { 1e-3 } else { 1e-5 };
+    close(&dx.to_vec().unwrap(), &want_x, 2e-5 * ((d.c_out / d.groups * kh * kw) as f32).sqrt(), rtol_x);
+    close(&dw.to_vec().unwrap(), &want_w, 2e-5 * ((d.n * oh * ow) as f32).sqrt(), 1e-5);
+    conv::LAST_ROUTE.take().map_or((0, 0), |(_, tile, _)| tile)
+}
+
+/// One shape for every weight-gradient tile of the regular kernels, most with planes that leave tiles partly empty.
+#[test]
+fn conv_gradients_on_every_weight_gradient_tile() {
+    let ctx = private_gpu!();
+    ctx.set_tensor_cores(false);
+    let (s1, s2, p1) = (sq(3, 1, 1), sq(3, 2, 1), sq(1, 1, 0));
+    let same = |t: (u32, u32)| [t, t];
+    // (shape, tile in F32 and F16)
+    let cases = [
+        ((2, 3, 21, 19, 16, 1, s2), same((16, 32))),
+        ((2, 3, 21, 19, 40, 1, s2), same((32, 32))),
+        ((2, 8, 11, 13, 16, 1, s1), same((16, 64))),
+        ((2, 16, 11, 13, 24, 1, s1), same((32, 128))),
+        ((2, 8, 11, 13, 40, 1, s1), same((64, 64))),
+        ((2, 16, 11, 13, 40, 1, s1), same((64, 128))),
+        ((2, 16, 11, 13, 120, 1, s1), same((128, 128))),
+        ((2, 48, 11, 13, 30, 1, p1), same((32, 32))),
+        ((2, 130, 11, 13, 70, 1, p1), same((32, 64))),
+        ((2, 130, 5, 5, 70, 1, p1), same((32, 64))),
+        ((1, 260, 9, 9, 272, 1, p1), [(32, 64), (64, 128)]),
+        ((1, 520, 9, 9, 530, 1, p1), same((128, 128))),
+        // Input gradients on `SMALL` (F16) and, one phase at a time, on `DEEP`.
+        ((8, 128, 20, 20, 64, 1, p1), same((32, 64))),
+        ((4, 128, 40, 40, 64, 1, s2), same((64, 128))),
+    ];
+    for (i, (c, tiles)) in cases.into_iter().enumerate() {
+        for (dtype, want) in [DType::F32, DType::F16].into_iter().zip(tiles) {
+            if dtype == DType::F16 && !ctx.caps().shader_f16 {
+                continue;
+            }
+            let tile = check_grads(&ctx, &Conv2dDesc { dtype, ..dc(c) }, 800 + i as u64);
+            if ctx.caps().max_workgroup_storage >= 32768 {
+                assert_eq!(tile, want, "{c:?} {dtype:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn conv_f32_backward_formulas() {
     let ctx = gpu!();
     let s2 = |ph, pw| win((3, 3), (2, 2), (ph, pw), (1, 1));
     let (s1, p1, k4x8) = (sq(3, 1, 1), sq(1, 1, 0), win((4, 8), (1, 1), (1, 3), (1, 1)));
-    let up = |v: &[f32]| upload_tensor(&ctx, v, DType::F32);
     let cases = [
         (2, 16, 20, 20, 32, 1, s2(1, 1)),
         (2, 16, 15, 16, 32, 1, s2(1, 1)),
@@ -378,18 +445,7 @@ fn conv_f32_backward_formulas() {
         (3, 5, 11, 13, 7, 1, p1),
     ];
     for (i, &c) in cases.iter().enumerate() {
-        let (d, mut rng) = (dc(c), Rng::new(700 + i as u64));
-        let ((oh, ow), (kh, kw)) = (d.output().unwrap(), d.win.kernel);
-        let x = rng.vec(d.n * d.c_in * d.h * d.w, -1.0, 1.0);
-        let w = rng.vec(d.c_out * (d.c_in / d.groups) * kh * kw, -1.0, 1.0);
-        let g = rng.vec(d.n * d.c_out * oh * ow, -1.0, 1.0);
-        let (want_x, want_w, _, _) = cpu_conv_grads(&d, &x, &w, &g);
-        let (gx, gw, gg) = (up(&x), up(&w), up(&g));
-        let (dx, dw) = (empty(&ctx, x.len(), DType::F32), empty(&ctx, w.len(), DType::F32));
-        conv::conv2d_backward_input(&ctx, &d, gg.raw(), gw.raw(), dx.raw()).unwrap();
-        conv::conv2d_backward_weight(&ctx, &d, gx.raw(), gg.raw(), dw.raw()).unwrap();
-        close(&dx.to_vec().unwrap(), &want_x, 2e-5 * ((d.c_out / d.groups * kh * kw) as f32).sqrt(), 1e-5);
-        close(&dw.to_vec().unwrap(), &want_w, 2e-5 * ((d.n * oh * ow) as f32).sqrt(), 1e-5);
+        check_grads(&ctx, &dc(c), 700 + i as u64);
     }
     assert!(ctx.kernels_without_registry().is_empty());
 }

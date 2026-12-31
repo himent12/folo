@@ -19,7 +19,7 @@ pub use self::matmul::gemm;
 pub(crate) use self::matmul::{encode_gemm, encode_gemm_cat, encode_gemm_res};
 pub use self::support::adapter_unavailable_reason;
 pub(crate) use self::support::{
-    FEATURES, adapter_supports, experimental_opt_in, self_test, unavailable_reason,
+    FEATURES, adapter_supports, experimental_opt_in, self_test, tested_on, unavailable_reason,
 };
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
@@ -88,9 +88,9 @@ impl CoopConfig {
     pub const fn threads(&self) -> u32 {
         self.subgroups() * 32
     }
-    /// [`Self::threads`] scaled to the tile area, for planning how many groups fill the GPU.
+    /// [`Self::threads`] scaled to the tile's size, for planning how many groups fill the GPU.
     fn weight(&self) -> u32 {
-        self.threads().max(self.bm * self.bn / 32).min(256)
+        self.threads().max(self.bm * self.bn / 32 * self.bk.max(32) / 32).min(256)
     }
     /// Workgroups covering `batch` outputs of `m × n`.
     fn groups(&self, m: usize, n: usize, batch: usize) -> usize {
@@ -150,9 +150,13 @@ const CROWDED: usize = 512;
 
 /// Whether tiles are staged in two buffers, loading one while multiplying the other. From 64×64 up, `groups`
 /// that crowd the GPU use one: a second resident workgroup hides the staging stall better than the prefetch.
+/// So do 64-deep tiles, which stall half as often.
 pub(crate) fn double_buffered(cfg: CoopConfig, k: usize, groups: usize) -> bool {
     let area = cfg.bm * cfg.bn;
-    let single = cfg.threads() <= 128 && (area > 64 * 64 || (area == 64 * 64 && groups >= CROWDED));
+    let single = cfg.threads() <= 128
+        && (area > 64 * 64
+            || (area == 64 * 64 && groups >= CROWDED)
+            || (cfg.threads() == 128 && cfg.bk > 32));
     k > cfg.bk as usize && !single
 }
 

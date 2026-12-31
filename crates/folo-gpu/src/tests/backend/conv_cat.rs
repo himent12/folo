@@ -203,7 +203,7 @@ fn conv_reads_a_channel_slice_in_place() {
 fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
     use crate::UnaryOp as Act;
     use crate::kernels::conv::{Conv2dDesc, ConvInput, conv2d, conv2d_input_add, conv2d_with_config};
-    use crate::kernels::gemm::{pick_config_conv, pointwise_config};
+    use crate::kernels::gemm::pointwise_config;
     use crate::kernels::pooling::Window2d;
     use crate::tests::{draw, empty, private_gpu, traced_gemm_tile, upload_tensor};
 
@@ -222,7 +222,6 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
     {
         let n = h * w_dim;
         let d = GemmDesc { dtype, act, bias: GemmBias::Row, ..GemmDesc::new(m, n, k, false, false, 1) };
-        assert_eq!(pointwise_config(&ctx, &d), pick_config_conv(&ctx, &d));
         let _ng = no_grad();
         let cfg = pointwise_config(&ctx, &d);
         let tile = TileConfig { bm: 32, bn, bk: 32, tm: 4, tn: 4 };

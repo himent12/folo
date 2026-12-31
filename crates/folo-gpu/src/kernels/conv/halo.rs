@@ -172,6 +172,8 @@ fn detector(d: &Conv2dDesc, g: &GemmDesc, tile: TileConfig) -> Option<(u32, usiz
                 (d.c_in, d.c_out, g.n),
                 (32, 32, 6400..=98304) | (64, 64, 6400..=25600) | (128, 32 | 64, 6400..=25600)
             )
+            // One image of `128->32` runs faster on `ROWS32`.
+            && (d.n > 1 || (d.c_in, d.c_out) != (128, 32))
         {
             WIDE
         } else if matches!(

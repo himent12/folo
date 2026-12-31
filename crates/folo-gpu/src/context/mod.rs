@@ -52,10 +52,13 @@ pub const ENV_ADAPTER: &str = "FOLO_GPU_ADAPTER";
 pub const ENV_BACKEND: &str = "FOLO_GPU_BACKEND";
 /// Environment variable disabling f16 kernels (`FOLO_GPU_NO_F16=1`).
 pub const ENV_NO_F16: &str = "FOLO_GPU_NO_F16";
-/// Environment variable opting into tensor-core f16 kernels (`FOLO_GPU_TENSOR_CORES=1`).
+/// Environment variable for the tensor-core f16 kernels ([`GpuOptions::tensor_cores`]): `1` asks for them, `0` turns
+/// them off.
 pub const ENV_TENSOR_CORES: &str = "FOLO_GPU_TENSOR_CORES";
-/// [`GpuContext::tensor_cores_status`] when tensor cores were not requested.
+/// [`GpuContext::tensor_cores_status`] when the GPU has tensor cores that FOLO only uses on request.
 pub const TENSOR_CORES_NOT_REQUESTED: &str = "off (not requested: FOLO_GPU_TENSOR_CORES=1 or --tensor-cores)";
+/// [`GpuContext::tensor_cores_status`] when [`GpuOptions::tensor_cores`] is `Some(false)`.
+pub const TENSOR_CORES_TURNED_OFF: &str = "off (not requested: FOLO_GPU_TENSOR_CORES=0)";
 /// Environment variable disabling the bind-group cache (`FOLO_GPU_NO_BIND_CACHE=1`).
 pub const ENV_NO_BIND_CACHE: &str = "FOLO_GPU_NO_BIND_CACHE";
 /// Environment variable disabling forward plans (`FOLO_GPU_NO_PLAN=1`).
@@ -87,7 +90,8 @@ const UNIFORM_CHUNK: u64 = 64 * 1024;
 static TENSOR_CORES_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHARED_INIT: Mutex<()> = Mutex::new(());
 
-/// Opts future [`GpuOptions::from_env`] contexts (including [`GpuContext::shared`]) into tensor cores.
+/// Asks for tensor cores in future [`GpuOptions::from_env`] contexts (including [`GpuContext::shared`]), also on a GPU
+/// or driver where they are off by default and when [`ENV_TENSOR_CORES`] is `0`.
 /// Returns `false` if the shared context already exists without them.
 pub fn request_tensor_cores() -> bool {
     let _creating = lock_unpoison(&SHARED_INIT);
@@ -110,8 +114,10 @@ pub struct GpuOptions {
     pub power_preference: wgpu::PowerPreference,
     /// Request `shader-f16` when supported.
     pub enable_f16: bool,
-    /// Opt into experimental cooperative-matrix tensor-core f16 kernels.
-    pub tensor_cores: bool,
+    /// The cooperative-matrix f16 kernels, which wgpu calls experimental. `None` uses them on the GPUs and drivers FOLO
+    /// was tested on, `Some(true)` on every adapter that has what they need, `Some(false)` never. In each case they
+    /// must pass a self-test first.
+    pub tensor_cores: Option<bool>,
     /// Enable per-kernel timestamp profiling ([`crate::profile`]).
     pub profile: bool,
     /// Persistent pipeline cache folder (`None` disables it).
@@ -125,7 +131,7 @@ impl Default for GpuOptions {
             backends: None,
             power_preference: wgpu::PowerPreference::HighPerformance,
             enable_f16: true,
-            tensor_cores: false,
+            tensor_cores: None,
             profile: false,
             pipeline_cache_dir: crate::pipeline_cache::pipeline_cache_dir(),
         }
@@ -147,10 +153,20 @@ impl GpuOptions {
         if env_flag(ENV_NO_F16) {
             o.enable_f16 = false;
         }
-        o.tensor_cores = TENSOR_CORES_REQUESTED.load(Ordering::Relaxed) || env_flag(ENV_TENSOR_CORES);
+        o.tensor_cores = if TENSOR_CORES_REQUESTED.load(Ordering::Relaxed) {
+            Some(true)
+        } else {
+            std::env::var(ENV_TENSOR_CORES).ok().and_then(|v| parse_switch(&v))
+        };
         o.profile = env_flag(crate::profile::ENV_PROFILE);
         o
     }
+}
+
+/// `None` when empty, else whether the value means on. The words are the ones the CLI takes for a boolean variable.
+pub(crate) fn parse_switch(s: &str) -> Option<bool> {
+    let s = s.trim().to_ascii_lowercase();
+    (!s.is_empty()).then_some(!matches!(s.as_str(), "0" | "n" | "no" | "f" | "false" | "off"))
 }
 
 /// Parses `vulkan,dx12,...` into [`wgpu::Backends`]; `None` if empty or unrecognised.
@@ -532,7 +548,8 @@ impl GpuContext {
         &self.inner.adapter
     }
 
-    /// The wgpu device, or `None` when experimental cooperative matrices are enabled (use [`Self::device_unchecked`]).
+    /// The wgpu device, or `None` when experimental cooperative matrices are enabled, as they are by default on some
+    /// GPUs: create the context with [`GpuOptions::tensor_cores`] `Some(false)`, or use [`Self::device_unchecked`].
     pub fn device(&self) -> Option<&wgpu::Device> {
         (!self.inner.experimental).then_some(&self.inner.device)
     }

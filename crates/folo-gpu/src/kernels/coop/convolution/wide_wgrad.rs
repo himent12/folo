@@ -132,7 +132,8 @@ fn small_cross_image_split_and_channel_tail() {
     {
         return;
     }
-    let ctx = GpuContext::with_options(&GpuOptions { tensor_cores: true, ..GpuOptions::from_env() }).unwrap();
+    let ctx =
+        GpuContext::with_options(&GpuOptions { tensor_cores: Some(true), ..GpuOptions::from_env() }).unwrap();
     // 16 < BK skips the per-image route. Two images per K tile, one
     // half-tile at the end and a 32-column tail. Integers sum exactly.
     let d = desc(35, 4, 160, 64);

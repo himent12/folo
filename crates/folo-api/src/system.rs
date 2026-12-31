@@ -54,7 +54,7 @@ api_structs! {
     /// [`Capabilities::tensor_cores`].
     #[serde(default)] [Default] TensorCoreSupport {
         pub available: bool => "The adapter reports the 16×16×16 f16 → f32 cooperative matrices the tensor-core kernels need.",
-        pub enabled: bool => "The kernels are on for this server (`folo serve --tensor-cores` / `FOLO_GPU_TENSOR_CORES=1`, and the start-up self-test passed).",
+        pub enabled: bool => "The kernels are on for this server: by default on GPUs and drivers FOLO was tested on, elsewhere with `folo serve --tensor-cores` / `FOLO_GPU_TENSOR_CORES=1`, once the start-up self-test passed.",
         pub reason: Option<String> => "Why they are off, as `folo doctor` phrases it (`off (not requested: ...)`, `off: ...`); `null` when `enabled`.",
     }
     /// [`Capabilities::amp`].

@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::pool::{pool1k, take_give};
 use super::vision::{check_lb_plain, lb_desc, make_taps};
 use super::{ADD_N, Rng, gpu, private_gpu, raw_buf, tensor, try_private_gpu, zeros};
-use crate::context::parse_backends;
+use crate::context::{parse_backends, parse_switch};
 use crate::pipeline::{KernelDef, Params, Source, Spec};
 use crate::pool::{BufferPool, NEED_WINDOW};
 use crate::{DType, GpuBuffer, GpuContext, GpuError, GpuOptions, GpuTensor, UnaryOp};
@@ -23,6 +23,9 @@ fn backend_parsing() {
     assert_eq!(parse_backends("vulkan"), Some(wgpu::Backends::VULKAN));
     assert_eq!(parse_backends(" DX12 , metal"), Some(wgpu::Backends::DX12 | wgpu::Backends::METAL));
     assert_eq!((parse_backends("nonsense"), parse_backends("")), (None, None));
+    assert_eq!((parse_switch(""), parse_switch(" ")), (None, None));
+    assert!(["1", "true", "ON", " yes "].iter().all(|s| parse_switch(s) == Some(true)));
+    assert!(["0", "false", "Off", " no"].iter().all(|s| parse_switch(s) == Some(false)));
 }
 
 #[test]

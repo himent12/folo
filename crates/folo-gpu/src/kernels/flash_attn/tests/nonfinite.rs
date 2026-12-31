@@ -91,7 +91,7 @@ fn run(ctx: &GpuContext, job: &Job, dtype: DType) -> [Vec<f32>; 5] {
 /// A private context with tensor cores where the adapter has them; [`check`] switches them per target.
 fn context() -> Option<GpuContext> {
     let _shared = crate::tests::ctx()?;
-    GpuContext::with_options(&GpuOptions { tensor_cores: true, ..GpuOptions::from_env() })
+    GpuContext::with_options(&GpuOptions { tensor_cores: Some(true), ..GpuOptions::from_env() })
         .map_err(|e| eprintln!("note: skipping, no second context: {e}"))
         .ok()
 }

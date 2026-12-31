@@ -64,7 +64,7 @@ api_structs! {
         @def pub optimizer: Optimizer => "Optimizer.", @def("default_lr0") pub lr0: f32 => "Initial learning rate.",
         @def pub weights: Option<String> => "Model id to start from (fine-tune), or `null` for random init.",
         @def pub augment: Augment => "Augmentation.", @def pub seed: u64 => "RNG seed.",
-        @def pub amp: bool => "Mixed-precision training (f16 on GPU tensor cores, docs/MODEL.md §8.8). Needs a GPU whose context has tensor cores (`folo serve --tensor-cores`); otherwise the run fails with `not_supported`.",
+        @def pub amp: bool => "Mixed-precision training (f16 on GPU tensor cores, docs/MODEL.md §8.8). Needs a GPU whose tensor cores are on (`capabilities.tensor_cores`; `folo serve --tensor-cores` asks for them); otherwise the run fails with `not_supported`.",
         @def pub head: Head => "Detection head (docs/MODEL.md §6.6): `o2m` (one-to-many, NMS at inference) or `o2o` (adds the NMS-free one-to-one branch, trained with dual assignment; the model predicts end to end without NMS).",
         @opt pub compute: Option<Compute> => "Train on a cloud connection instead of this machine (docs/CLOUD.md); `null` or missing trains here, on `device`.",
         @opt pub cos_lr: Option<bool> => "Cosine (`true`) or linear (`false`) LR decay; `null` or missing uses the trainer default (`false`).",
