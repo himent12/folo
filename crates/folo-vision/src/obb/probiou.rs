@@ -19,6 +19,43 @@ fn covariance([_, _, w, h, t]: [f64; 5]) -> [f64; 3] {
     [a * c * c + b * s * s, a * s * s + b * c * c, (a - b) * c * s]
 }
 
+/// A rotated box `[cx, cy, w, h, angle]` with the covariance of its Gaussian, for many comparisons.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Gaussian {
+    pub(crate) at: [f64; 5],
+    cov: [f64; 3],
+}
+
+impl Gaussian {
+    #[inline]
+    pub(crate) fn new(at: [f64; 5]) -> Self {
+        Gaussian { at, cov: covariance(at) }
+    }
+
+    /// The limit for [`Gaussian::probiou_within`] that no pair with a ProbIoU of `least` exceeds.
+    pub(crate) fn reach(least: f64) -> f64 {
+        if least <= 0.0 {
+            return f64::INFINITY;
+        }
+        // From `probiou >= least` to the distance, of which the centers' share is a quarter of this limit. The other
+        // part, half a logarithm, is 0 for equal shapes and else positive. The margin covers rounding and `EPS` for
+        // sides from half a pixel.
+        -4.0 * (1.0 + EPS - (1.0 - least).powi(2)).ln() + 1e-3
+    }
+
+    /// ProbIoU, or none if the squared distance of the centers, in units of the summed covariance, is over `reach`.
+    #[inline]
+    pub(crate) fn probiou_within(&self, o: &Self, reach: f64) -> Option<f64> {
+        let [a, b, c] = [self.cov[0] + o.cov[0], self.cov[1] + o.cov[1], self.cov[2] + o.cov[2]];
+        let (dx, dy) = (self.at[0] - o.at[0], self.at[1] - o.at[1]);
+        let quad = a * dy * dy + b * dx * dx - 2.0 * c * dx * dy;
+        if quad > reach * ((a * b - c * c).max(0.0) + EPS) {
+            return None;
+        }
+        Some(1.0 - Terms::new(self, o).hellinger)
+    }
+}
+
 /// The parts of the Bhattacharyya distance that the value and the gradient share.
 struct Terms {
     /// Covariance of the first box.
@@ -41,8 +78,7 @@ struct Terms {
 
 impl Terms {
     #[inline]
-    fn new(p: [f64; 5], q: [f64; 5]) -> Self {
-        let (own, other) = (covariance(p), covariance(q));
+    fn new(Gaussian { at: p, cov: own }: &Gaussian, Gaussian { at: q, cov: other }: &Gaussian) -> Self {
         let sum @ [a, b, c] = [own[0] + other[0], own[1] + other[1], own[2] + other[2]];
         let delta @ [dx, dy] = [p[0] - q[0], p[1] - q[1]];
         let det = (a * b - c * c).max(0.0);
@@ -54,19 +90,19 @@ impl Terms {
         // `eps` makes the distance of two equal, very small boxes slightly negative; without the limit the square root
         // below would be NaN for them.
         let bc = (-distance).exp().min(1.0);
-        Terms { own, sum, delta, det, quad, norm, ratio, bc, hellinger: (1.0 - bc + EPS).sqrt() }
+        Terms { own: *own, sum, delta, det, quad, norm, ratio, bc, hellinger: (1.0 - bc + EPS).sqrt() }
     }
 }
 
 /// ProbIoU of two boxes `[cx, cy, w, h, angle]`.
 #[inline]
 pub(crate) fn probiou_f64(p: [f64; 5], q: [f64; 5]) -> f64 {
-    1.0 - Terms::new(p, q).hellinger
+    1.0 - Terms::new(&Gaussian::new(p), &Gaussian::new(q)).hellinger
 }
 
 /// ProbIoU and its derivative with respect to the five numbers of `p`.
 pub(crate) fn probiou_grad(p: [f64; 5], q: [f64; 5]) -> (f64, [f64; 5]) {
-    let t = Terms::new(p, q);
+    let t = Terms::new(&Gaussian::new(p), &Gaussian::new(q));
     let value = 1.0 - t.hellinger;
     if t.bc >= 1.0 {
         return (value, [0.0; 5]);

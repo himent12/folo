@@ -1,5 +1,8 @@
 //! Multi-object tracking: [`ByteTracker`], [`BotSortTracker`] and [`OcSortTracker`], each on its own or behind
 //! [`MultiObjectTracker`], wired into [`Predictor::predict_sequence`] and [`Predictor::predict_sequence_with`].
+//!
+//! For the other tasks, [`MultiObjectTracker::update_segments`] and [`MultiObjectTracker::update_poses`] keep each
+//! object's mask or keypoints with its track, and [`ObbTracker`] follows rotated boxes by ProbIoU.
 
 mod assign;
 mod botsort;
@@ -7,9 +10,14 @@ mod frame;
 mod gmc;
 mod kalman;
 mod multi;
+mod obb;
 mod ocsort;
 mod reid;
+mod shape;
+mod smooth;
 mod store;
+mod tasks;
+mod turned;
 
 use folo_data::Image;
 use serde::{Deserialize, Serialize};
@@ -26,14 +34,18 @@ use crate::tta::run_views_with_oom_fallback;
 
 use self::assign::{Association, associate};
 use self::kalman::BoxFilter;
-use self::store::{Stage, Track, TrackStore, TwoStagePolicy, usable};
+use self::shape::{Candidate, canonical};
+use self::store::{Stage, Track, TrackStore, TwoStagePolicy};
 
 pub use self::botsort::{BotSortConfig, BotSortTracker};
 pub use self::frame::FrameContext;
 pub use self::gmc::{AffineWarp, CameraMotion, GmcMethod};
 pub use self::multi::{MultiObjectTracker, TrackerConfig, TrackerKind};
+pub use self::obb::{ObbTracker, TrackedObb};
 pub use self::ocsort::{OcSortConfig, OcSortTracker};
 pub use self::reid::{APPEARANCE_DIM, describe};
+pub use self::smooth::PoseSmoother;
+pub use self::tasks::{Trackable, Tracked, TrackedPose, TrackedSegment};
 
 const SEQUENCE_BATCH: usize = 8;
 const CALIBRATED_LOGIT_HEADROOM: f64 = 1.5;
@@ -108,9 +120,10 @@ impl TrackConfig {
     }
 }
 
-/// One active tracked detection emitted by [`ByteTracker::update`] or [`Predictor::predict_sequence`].
+/// One active tracked detection emitted by [`ByteTracker::update`] or [`Predictor::predict_sequence`]. The box `B` is
+/// upright, except from an [`ObbTracker`] ([`TrackedObb`]).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TrackedDetection {
+pub struct TrackedDetection<B = Xyxy> {
     /// Persistent monotonically increasing track ID (starts at `1`).
     pub track_id: u64,
     /// Total frames elapsed since this track was created (`1` on creation frame).
@@ -122,15 +135,15 @@ pub struct TrackedDetection {
     /// Latest matched detection confidence score.
     pub score: f32,
     /// Current Kalman-filtered bounding box in image pixel coordinates.
-    pub bbox: Xyxy,
+    pub bbox: B,
 }
 
 /// A currently coasting (temporarily unmatched/occluded) confirmed track held in [`ByteTracker`]'s
 /// recovery buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CoastingTrack {
+pub struct CoastingTrack<B = Xyxy> {
     /// Latest Kalman-predicted track state.
-    pub track: TrackedDetection,
+    pub track: TrackedDetection<B>,
     /// Consecutive missed frames since the last matched detection (`>= 1`).
     pub time_since_update: u32,
 }
@@ -161,43 +174,48 @@ pub struct SequenceFrame {
     pub timing: Timing,
 }
 
-/// The read-only methods of a tracker with a `store`.
+/// The read-only methods of a tracker whose [`TrackStore`] is at the given field.
 macro_rules! tracker_accessors {
-    () => {
+    ($($store:ident).+) => {
         /// Number of frames processed since creation or the last `reset`.
         pub fn frame_id(&self) -> u64 {
-            self.store.frame_id
+            self.$($store).+.frame_id
         }
 
         /// Number of currently active confirmed tracks.
         pub fn active_count(&self) -> usize {
-            self.store.tracked.len()
+            self.$($store).+.tracked.len()
         }
 
         /// Number of currently coasting lost tracks in the recovery buffer.
         pub fn lost_count(&self) -> usize {
-            self.store.lost.len()
+            self.$($store).+.lost.len()
         }
 
         /// Snapshot of currently active confirmed tracks sorted by ascending `track_id`.
         pub fn active_tracks(&self) -> Vec<TrackedDetection> {
-            self.store.active_tracks()
+            self.$($store).+.active_tracks()
+        }
+
+        /// For each of [`Self::active_tracks`], the index of its detection in the last frame's input.
+        pub fn active_sources(&self) -> Vec<usize> {
+            self.$($store).+.active_sources()
         }
 
         /// Snapshot of currently coasting (occluded/unmatched) confirmed tracks sorted by ascending `track_id`.
         pub fn coasting_tracks(&self) -> Vec<CoastingTrack> {
-            self.store.coasting_tracks()
+            self.$($store).+.coasting_tracks()
         }
 
         /// Current Kalman center velocity `(vx, vy)` in pixels per frame for an active or coasting track.
         pub fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> {
-            self.store.track_velocity(track_id)
+            self.$($store).+.track_velocity(track_id)
         }
 
         /// Non-mutating `steps`-ahead constant-velocity forecast for all active tracks (and optionally
         /// coasting lost tracks), sorted by ascending `track_id`.
         pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> {
-            self.store.forecast(steps, include_lost)
+            self.$($store).+.forecast(steps, include_lost)
         }
     };
 }
@@ -216,7 +234,7 @@ impl<F: BoxFilter> TwoStagePolicy<F, ()> for TrackConfig {
         &self,
         stage: Stage,
         tracks: &[Track<F>],
-        dets: &[Detection],
+        dets: &[Candidate<F::Shape>],
         _id_of: impl Fn(usize) -> usize,
     ) -> Association {
         let min_iou = match stage {
@@ -250,7 +268,7 @@ impl ByteTracker {
         &self.cfg
     }
 
-    tracker_accessors!();
+    tracker_accessors!(store);
 
     /// Clear all active, tentative, and lost tracks and reset frame and track ID counters.
     pub fn reset(&mut self) {
@@ -274,10 +292,8 @@ impl ByteTracker {
     ) -> Vec<TrackedDetection> {
         self.store.frame_id += 1;
 
-        let mut valid: Vec<Detection> =
-            detections.iter().copied().filter(|d| usable(d, self.cfg.low_thresh)).collect();
-        valid.sort_unstable_by(Detection::cmp_desc);
-
+        let found = detections.iter().enumerate().map(Candidate::<Xyxy>::new);
+        let valid = canonical(found, self.cfg.low_thresh);
         for t in self.store.iter_mut() {
             let prev_center = (!priors.is_empty()).then(|| t.kalman.center());
             t.age += 1;

@@ -7,26 +7,29 @@
 use crate::boxes::Xyxy;
 
 use super::gmc::AffineWarp;
+use super::shape::Shape;
 
-const STD_WEIGHT_POS: f64 = 1.0 / 20.0;
-const STD_WEIGHT_VEL: f64 = 1.0 / 160.0;
+pub(super) const STD_WEIGHT_POS: f64 = 1.0 / 20.0;
+pub(super) const STD_WEIGHT_VEL: f64 = 1.0 / 160.0;
 
 /// A box filter that a [`super::store::Track`] can carry.
 pub(crate) trait BoxFilter: Clone {
-    fn from_bbox(b: Xyxy) -> Self;
+    type Shape: Shape;
+
+    fn from_bbox(b: Self::Shape) -> Self;
 
     /// One frame ahead. A `coasting` track missed its last detection.
     fn predict(&mut self, coasting: bool);
 
-    fn update(&mut self, b: Xyxy);
+    fn update(&mut self, b: Self::Shape);
 
-    fn bbox(&self) -> Xyxy;
+    fn bbox(&self) -> Self::Shape;
 
     /// Current linear center velocity `(vx, vy)` in pixels per frame.
     fn velocity(&self) -> (f32, f32);
 
     /// Non-mutating `steps`-ahead constant-velocity forecast box.
-    fn forecast_bbox(&self, steps: u32, coasting: bool) -> Xyxy {
+    fn forecast_bbox(&self, steps: u32, coasting: bool) -> Self::Shape {
         let mut copy = self.clone();
         for _ in 0..steps {
             copy.predict(coasting);
@@ -37,7 +40,8 @@ pub(crate) trait BoxFilter: Clone {
 
 /// A filter whose state moves with the camera.
 pub(crate) trait Warp {
-    fn warp(&mut self, warp: &AffineWarp);
+    /// `along` is the direction of the box's sides, 0 for an upright box.
+    fn warp(&mut self, warp: &AffineWarp, along: f64);
 }
 
 #[inline]
@@ -48,9 +52,9 @@ fn bbox_to_xyah(b: Xyxy) -> [f64; 4] {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Kalman1D {
-    pos: f64,
-    vel: f64,
+pub(super) struct Kalman1D {
+    pub(super) pos: f64,
+    pub(super) vel: f64,
     p00: f64,
     p01: f64,
     p11: f64,
@@ -58,12 +62,12 @@ struct Kalman1D {
 
 impl Kalman1D {
     #[inline]
-    fn new(pos: f64, std_pos: f64, std_vel: f64) -> Self {
+    pub(super) fn new(pos: f64, std_pos: f64, std_vel: f64) -> Self {
         Kalman1D { pos, vel: 0.0, p00: std_pos * std_pos, p01: 0.0, p11: std_vel * std_vel }
     }
 
     #[inline]
-    fn predict(&mut self, q_std_pos: f64, q_std_vel: f64) {
+    pub(super) fn predict(&mut self, q_std_pos: f64, q_std_vel: f64) {
         self.pos += self.vel;
         self.p00 = self.p00 + 2.0 * self.p01 + self.p11 + q_std_pos * q_std_pos;
         self.p01 += self.p11;
@@ -71,7 +75,7 @@ impl Kalman1D {
     }
 
     #[inline]
-    fn update(&mut self, z: f64, r_std: f64) {
+    pub(super) fn update(&mut self, z: f64, r_std: f64) {
         let s = self.p00 + r_std * r_std;
         if s <= 0.0 || !s.is_finite() {
             return;
@@ -100,6 +104,8 @@ pub(crate) struct KalmanBox {
 }
 
 impl BoxFilter for KalmanBox {
+    type Shape = Xyxy;
+
     fn from_bbox(b: Xyxy) -> Self {
         let xyah = bbox_to_xyah(b);
         let (sp, sv) = (2.0 * STD_WEIGHT_POS * xyah[3], 10.0 * STD_WEIGHT_VEL * xyah[3]);
@@ -274,13 +280,13 @@ impl Kalman2D {
     }
 }
 
-fn center_size(b: Xyxy) -> ([f64; 2], [f64; 2]) {
+pub(super) fn center_size(b: Xyxy) -> ([f64; 2], [f64; 2]) {
     let w = (b.x2 as f64 - b.x1 as f64).max(1e-3);
     let h = (b.y2 as f64 - b.y1 as f64).max(1e-3);
     ([b.x1 as f64 + 0.5 * w, b.y1 as f64 + 0.5 * h], [w, h])
 }
 
-fn from_center_size(c: [f64; 2], w: f64, h: f64) -> Xyxy {
+pub(super) fn from_center_size(c: [f64; 2], w: f64, h: f64) -> Xyxy {
     Xyxy::new(
         (c[0] - 0.5 * w) as f32,
         (c[1] - 0.5 * h) as f32,
@@ -309,6 +315,8 @@ impl KalmanXywh {
 }
 
 impl BoxFilter for KalmanXywh {
+    type Shape = Xyxy;
+
     fn from_bbox(b: Xyxy) -> Self {
         let (c, wh) = center_size(b);
         let (sp, sv) = (wh.map(|s| 2.0 * STD_WEIGHT_POS * s), wh.map(|s| 10.0 * STD_WEIGHT_VEL * s));
@@ -352,9 +360,9 @@ impl BoxFilter for KalmanXywh {
 }
 
 impl Warp for KalmanXywh {
-    fn warp(&mut self, warp: &AffineWarp) {
+    fn warp(&mut self, warp: &AffineWarp, along: f64) {
         self.center.warp(warp);
-        let (sx, sy) = warp.scale();
+        let (sx, sy) = warp.scale_along(along);
         self.size[0].scale(sx);
         self.size[1].scale(sy);
     }
@@ -369,6 +377,8 @@ pub(crate) struct KalmanSort {
 }
 
 impl BoxFilter for KalmanSort {
+    type Shape = Xyxy;
+
     fn from_bbox(b: Xyxy) -> Self {
         let (c, [w, h]) = center_size(b);
         let (p, v) = (10f64.sqrt(), 1e2);
@@ -410,9 +420,9 @@ impl BoxFilter for KalmanSort {
 }
 
 impl Warp for KalmanSort {
-    fn warp(&mut self, warp: &AffineWarp) {
+    fn warp(&mut self, warp: &AffineWarp, along: f64) {
         self.center.warp(warp);
-        let (sx, sy) = warp.scale();
+        let (sx, sy) = warp.scale_along(along);
         self.area.scale(sx * sy);
         self.ratio.scale(sx / sy);
     }
@@ -623,8 +633,8 @@ mod tests {
                 for x in [&mut bot_ref.x[..2], &mut sort_ref.x[..2]] {
                     (x[0], x[1]) = (x[0] + turn.tx, x[1] + turn.ty);
                 }
-                bot.warp(&turn);
-                sort.warp(&turn);
+                bot.warp(&turn, 0.0);
+                sort.warp(&turn, 0.0);
             }
             if i % 4 != 2 {
                 let ([cx, cy], [w, h]) = center_size(b);

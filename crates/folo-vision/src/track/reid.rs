@@ -4,7 +4,7 @@
 use crate::boxes::Xyxy;
 
 use super::frame::Pixels;
-use super::gmc::AffineWarp;
+use super::kalman::BoxFilter;
 use super::store::Memory;
 
 /// Horizontal bands of a crop, top to bottom, so a red shirt over blue jeans differs from the reverse.
@@ -56,6 +56,46 @@ pub(super) fn describe_into(frame: Pixels<'_>, bbox: &Xyxy, out: &mut [f32]) -> 
         let share = 1.0 / (BANDS * ROWS_PER_BAND * COLUMNS) as f32;
         for v in bins {
             *v = (*v * share).sqrt();
+        }
+    }
+    true
+}
+
+/// [`describe_into`] for a rotated box `[cx, cy, w, h, angle]`. Its bands are nested frames of equal area, from the
+/// middle to the edge, because a rotated box has no top: turned by a half or a quarter, it is the same box. None if
+/// less than half of the box is in the picture.
+pub(super) fn describe_turned_into(
+    frame: Pixels<'_>,
+    [cx, cy, w, h, angle]: [f64; 5],
+    out: &mut [f32],
+) -> bool {
+    /// Samples along each side.
+    const SIDE: usize = 24;
+    if w < 4.0 || h < 4.0 {
+        return false;
+    }
+    let (s, c) = angle.sin_cos();
+    // From -1 to 1 between the edges, of which the outer tenth is mostly background.
+    let at = |i: usize| 0.9 * ((2 * i + 1) as f64 / SIDE as f64 - 1.0);
+    let mut seen = [0usize; BANDS];
+    for (u, v) in (0..SIDE * SIDE).map(|i| (at(i % SIDE), at(i / SIDE))) {
+        let (along, across) = (0.5 * w * u, 0.5 * h * v);
+        let (x, y) = (cx + along * c - across * s, cy + along * s + across * c);
+        if x >= 0.0 && y >= 0.0 && x < frame.width as f64 && y < frame.height as f64 {
+            let edge = u.abs().max(v.abs()) / 0.9;
+            let band = ((edge * edge * BANDS as f64) as usize).min(BANDS - 1);
+            let i = (y as usize * frame.width + x as usize) * 3;
+            add_pixel(&mut out[band * BINS..][..BINS], [frame.data[i], frame.data[i + 1], frame.data[i + 2]]);
+            seen[band] += 1;
+        }
+    }
+    if 2 * seen.iter().sum::<usize>() < SIDE * SIDE {
+        return false;
+    }
+    let bands = seen.iter().filter(|&&n| n > 0).count();
+    for (bins, n) in out.as_chunks_mut::<BINS>().0.iter_mut().zip(seen) {
+        for v in bins {
+            *v = (*v / (bands * n.max(1)) as f32).sqrt();
         }
     }
     true
@@ -155,9 +195,7 @@ pub(crate) struct Appearance {
     pub(super) mean: Vec<f32>,
 }
 
-impl Memory for Appearance {
-    fn warp(&mut self, _warp: &AffineWarp) {}
-}
+impl<F: BoxFilter> Memory<F> for Appearance {}
 
 impl Appearance {
     /// Mixes in the unit vector `new`, keeping `momentum` of the average. One of another length replaces it.
@@ -175,5 +213,56 @@ impl Appearance {
                 *o = (mix(*o, n) / norm) as f32;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::FRAC_PI_2;
+
+    use super::*;
+
+    #[test]
+    fn a_rotated_box_looks_the_same_in_every_description() {
+        // Red in the middle, blue around it, and a different color outside.
+        let (at, (width, height)) = ([70.0, 60.0, 60.0, 30.0, 0.6], (140usize, 120usize));
+        let [cx, cy, w, h, angle] = at;
+        let (s, c) = f64::sin_cos(angle);
+        let paint = |middle: [u8; 3], edge: [u8; 3]| -> Vec<u8> {
+            let color = |i: usize| {
+                let (x, y) = ((i % width) as f64 + 0.5 - cx, (i / width) as f64 + 0.5 - cy);
+                let side = ((x * c + y * s).abs() / (0.5 * w)).max((y * c - x * s).abs() / (0.5 * h));
+                if side > 1.0 {
+                    [40, 200, 40]
+                } else if side > 0.7 {
+                    edge
+                } else {
+                    middle
+                }
+            };
+            (0..width * height).flat_map(color).collect()
+        };
+        let look = |data: &[u8], at: [f64; 5]| {
+            let mut out = vec![0.0; APPEARANCE_DIM];
+            describe_turned_into(Pixels { data, width, height }, at, &mut out).then_some(out)
+        };
+        let (red, blue) = ([210, 30, 30], [30, 50, 210]);
+        let (picture, reverse) = (paint(red, blue), paint(blue, red));
+        let first = look(&picture, at).unwrap();
+        assert!((first.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-5);
+        for quarters in [-2, -1, 1, 2, 3] {
+            let (w, h) = if quarters % 2 == 0 { (w, h) } else { (h, w) };
+            let other = look(&picture, [cx, cy, w, h, angle + quarters as f64 * FRAC_PI_2]).unwrap();
+            assert!(cosine_distance(&first, &other).unwrap() < 0.02);
+        }
+        assert!(cosine_distance(&first, &look(&reverse, at).unwrap()).unwrap() > 0.5);
+
+        // Partly outside, mostly outside, and too small.
+        let part = look(&picture, [cx, 112.0, w, h, 0.0]).unwrap();
+        assert!((part.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!(
+            look(&picture, [cx, 125.0, w, h, 0.0]).is_none()
+                && look(&picture, [cx, cy, w, 3.0, 0.0]).is_none()
+        );
     }
 }
