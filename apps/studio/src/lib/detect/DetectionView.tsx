@@ -1,6 +1,7 @@
 // Image viewer with screen-pixel detection boxes, dashed ground truth, motion trails, smart label chips, and async decode.
 import { computed, css, defaults, effect, Index, onCleanup, signal } from 'fw';
 import { classColor } from '$lib/design/tokens';
+import { cancelOnRemove } from './cancelImage';
 import { CHIP_H, memoPlaceChips, type Placement } from './chips';
 
 export interface ViewBox { class: number; x1: number; y1: number; x2: number; y2: number; score?: number; track_id?: number }
@@ -187,5 +188,3 @@ css`
   .small .score, .score { font-size: var(--type-micro-size); /* small: image chip */ }
   .score { font-variant-numeric: tabular-nums; }
 `;
-
-export function cancelOnRemove(el: HTMLImageElement): void { onCleanup(() => el.removeAttribute('src')); }

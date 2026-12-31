@@ -1,4 +1,4 @@
-// Unit tests for apps/studio/scripts/: CLI helpers, builtCssCheck, load-faults reference, lint-spacing, perf wire accounting, themes, and PNG codec.
+// Unit tests for apps/studio/scripts/: CLI helpers, builtCssCheck, load-faults reference, leaks limit, lint-spacing, perf wire accounting, themes, and PNG codec.
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { missingTwins } from './builtCss.mjs';
 import { isMain, opt, spawnFolo } from './entries.mjs';
 import { lintCss, lintMedia, lintScriptMedia, lintSmallText } from './lint-spacing.mjs';
+import { leakProblem } from './leaks.mjs';
 import { referenceGaps } from './load-faults.mjs';
 import { decodePng, encodePng } from './parity.mjs';
 import { settleRequests, wireOf } from './perf.mjs';
@@ -58,7 +59,7 @@ describe('entries & zero-dependency scripts', () => {
   });
 });
 
-describe('builtCss, load-faults, and parity PNG codec', () => {
+describe('builtCss, load-faults, leaks, and parity PNG codec', () => {
   it('missingTwins flags missing unprefixed twins and catches lightningcss prefix drops', () => {
     const built = (code) => transform({ filename: 'a.css', code: Buffer.from(code), minify: true, targets: { chrome: 94 << 16, safari: 16 << 16 } }).code.toString();
     expect(missingTwins('.bar{-webkit-backdrop-filter:blur(12px)saturate(1.4)}')).toEqual(['.bar: -webkit-backdrop-filter']);
@@ -73,6 +74,11 @@ describe('builtCss, load-faults, and parity PNG codec', () => {
     const img = { width: 2, height: 2, data: new Uint8Array([255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 12, 34, 56, 78]) };
     const dec = decodePng(encodePng(img));
     expect([dec.width, dec.height, [...dec.data]]).toEqual([2, 2, [...img.data]]);
+  });
+
+  it('leakProblem allows caches that fill on the first visits and a few nodes per visit, not a page kept each time', () => {
+    expect([leakProblem('grid', [1118, 1125, 1133, 1137, 1141, 1149, 1153]), leakProblem('grid', [900, 4000, 4000, 4000, 3000, 4000, 4000])]).toEqual(['', '']);
+    expect(leakProblem('editor', [1191, 1958, 2732, 3499, 4270, 5037, 5804])).toContain('editor: 5 visits left 3846 DOM nodes behind');
   });
 });
 

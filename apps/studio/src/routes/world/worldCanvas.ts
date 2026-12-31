@@ -1,6 +1,7 @@
 // Canvas frame drawing, RGBA-to-dataURL conversion, action labels, keyboard mappings, and shared World helpers.
 import { effect, untrack, type Signal } from 'fw';
 import type { WorldAction, WorldActionSpace, WorldCheckpointKind, WorldOdeSolver, WorldRun } from '$lib/api/types';
+import { cancelImage } from '$lib/detect/cancelImage';
 import { toast } from '$lib/ui/toast';
 import { onRowSelectKey } from '../routeUi';
 
@@ -81,7 +82,7 @@ export function drawUrlToCanvas(canvas: HTMLCanvasElement, src: string, width: n
   return new Promise((resolve) => {
     if (signal.aborted) return resolve(false);
     const img = new Image();
-    const cancel = () => { img.onload = img.onerror = null; img.removeAttribute('src'); resolve(false); };
+    const cancel = () => { img.onload = img.onerror = null; cancelImage(img); resolve(false); };
     signal.addEventListener('abort', cancel, { once: true });
     img.onload = () => {
       signal.removeEventListener('abort', cancel);

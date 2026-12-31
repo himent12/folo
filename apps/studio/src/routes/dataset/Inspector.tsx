@@ -12,6 +12,7 @@ import { hub } from '$lib/api/index';
 import type { Box, DatasetImage as ImageInfo } from '$lib/api/types';
 import { createRectCache } from '$lib/charts/rectCache';
 import { classColor } from '$lib/design/tokens';
+import { cancelImage } from '$lib/detect/cancelImage';
 import DatasetImage from '$lib/detect/DatasetImage';
 import { count, num } from '$lib/format';
 import Button from '$lib/ui/Button';
@@ -201,7 +202,7 @@ export default function Inspector(props: {
       const n = untrack(() => props.pager.get(j));
       if (n) void hub.api.imageUrl(ds, n.id).then((u) => { if (!live) return; const im = new Image(); im.src = u; pre.push(im); }, () => {});
     }
-    return () => { live = false; for (const im of pre) if (!im.complete) im.removeAttribute('src'); };
+    return () => { live = false; for (const im of pre) if (!im.complete) cancelImage(im); };
   });
   onCleanup(() => { clearPendingStep(); const r = restore; restore = null; if (dialog?.open) dialog.close(); r?.(); });
   effect(() => { void id.get(); void props.pager; void props.pager.revision; clearPendingStep(); });
