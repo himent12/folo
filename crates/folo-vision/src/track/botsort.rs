@@ -12,7 +12,7 @@ use super::assign::{Association, associate, disjoint, solve};
 use super::frame::FrameContext;
 use super::gmc::{CameraMotion, GmcMethod, warp_tracks};
 use super::kalman::{BoxFilter, KalmanXywh};
-use super::reid::{Appearance, cosine_distance, describe_crop, normalized};
+use super::reid::{APPEARANCE_DIM, Appearance, Embeddings, cosine_distance, describe_into, normalize_into};
 use super::store::{Stage, Track, TrackStore, TwoStagePolicy, canonical};
 use super::{CoastingTrack, TrackConfig, TrackedDetection};
 
@@ -73,6 +73,7 @@ pub struct BotSortTracker {
     cfg: BotSortConfig,
     store: TrackStore<KalmanXywh, Appearance>,
     camera: CameraMotion,
+    embeddings: Embeddings,
 }
 
 impl Default for BotSortTracker {
@@ -81,16 +82,10 @@ impl Default for BotSortTracker {
     }
 }
 
-/// One frame's embeddings by canonical detection index, at unit length.
+/// The settings and one frame's embeddings by canonical detection index.
 struct Matcher<'a> {
     cfg: &'a BotSortConfig,
-    embeddings: Vec<Option<Vec<f32>>>,
-}
-
-impl Matcher<'_> {
-    fn embedding(&self, id: usize) -> Option<&[f32]> {
-        self.embeddings.get(id)?.as_deref()
-    }
+    embeddings: &'a Embeddings,
 }
 
 impl TwoStagePolicy<KalmanXywh, Appearance> for Matcher<'_> {
@@ -111,7 +106,7 @@ impl TwoStagePolicy<KalmanXywh, Appearance> for Matcher<'_> {
         let must_overlap = least > 0.0 && (!by_look || *proximity_iou > 0.0);
         solve(tracks.len(), dets.len(), |ti, edges| {
             let track = &tracks[ti];
-            let (tb, look) = (track.kalman.bbox(), track.memory.mean.as_deref());
+            let tb = track.kalman.bbox();
             for (di, det) in dets.iter().enumerate() {
                 if cfg.class_aware && track.class_id != det.class || must_overlap && disjoint(&tb, &det.bbox)
                 {
@@ -121,8 +116,8 @@ impl TwoStagePolicy<KalmanXywh, Appearance> for Matcher<'_> {
                 let mut similarity = if self.cfg.fuse_score { iou * det.score } else { iou };
                 if by_look
                     && iou >= *proximity_iou
-                    && let (Some(a), Some(b)) = (look, self.embedding(id_of(di)))
-                    && let Some(distance) = cosine_distance(a, b).map(|d| 0.5 * d)
+                    && let Some(look) = self.embeddings.get(id_of(di))
+                    && let Some(distance) = cosine_distance(&track.memory.mean, look).map(|d| 0.5 * d)
                     && distance <= self.cfg.appearance_dist
                 {
                     similarity = similarity.max(1.0 - distance);
@@ -135,13 +130,13 @@ impl TwoStagePolicy<KalmanXywh, Appearance> for Matcher<'_> {
     }
 
     fn remember(&self, memory: &mut Appearance, id: usize) {
-        if let Some(e) = self.embedding(id) {
+        if let Some(e) = self.embeddings.get(id) {
             memory.add(e, self.cfg.appearance_momentum);
         }
     }
 
     fn start(&self, id: usize) -> Appearance {
-        Appearance { mean: self.embedding(id).map(<[f32]>::to_vec) }
+        Appearance { mean: self.embeddings.get(id).map(<[f32]>::to_vec).unwrap_or_default() }
     }
 }
 
@@ -149,7 +144,12 @@ impl BotSortTracker {
     /// Create a new tracker with validated [`BotSortConfig`].
     pub fn new(cfg: BotSortConfig) -> Result<Self> {
         cfg.validate()?;
-        Ok(BotSortTracker { cfg, store: TrackStore::new(), camera: CameraMotion::new() })
+        Ok(BotSortTracker {
+            cfg,
+            store: TrackStore::new(),
+            camera: CameraMotion::new(),
+            embeddings: Embeddings::default(),
+        })
     }
 
     /// The tracker's configuration.
@@ -202,16 +202,21 @@ impl BotSortTracker {
 
         // Only high-confidence detections have an appearance. An occluded object looks like what hides it.
         let high = valid.partition_point(|d| d.score >= cfg.high_thresh);
-        let embeddings = match (self.cfg.with_reid, frame.embeddings, frame.pixels) {
+        self.embeddings.clear(frame.embeddings.map_or(APPEARANCE_DIM, |(_, dim)| dim));
+        match (self.cfg.with_reid, frame.embeddings, frame.pixels) {
             (true, Some((data, dim)), _) => {
-                source[..high].iter().map(|&i| normalized(&data[i * dim..][..dim])).collect()
+                for &i in &source[..high] {
+                    self.embeddings.push(|out| normalize_into(&data[i * dim..][..dim], out));
+                }
             }
             (true, None, Some(pixels)) => {
-                valid[..high].iter().map(|d| describe_crop(pixels, &d.bbox)).collect()
+                for d in &valid[..high] {
+                    self.embeddings.push(|out| describe_into(pixels, &d.bbox, out));
+                }
             }
-            _ => Vec::new(),
-        };
-        let matcher = Matcher { cfg: &self.cfg, embeddings };
+            _ => {}
+        }
+        let matcher = Matcher { cfg: &self.cfg, embeddings: &self.embeddings };
         self.store.two_stage(cfg, valid, &matcher);
         self.drop_duplicates();
         self.store.active_tracks()

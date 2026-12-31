@@ -1,5 +1,5 @@
-//! Appearance of tracked objects: the built-in color descriptor ([`describe`]) and the average a track keeps of its
-//! embeddings ([`Appearance`]).
+//! Appearance of tracked objects: the built-in color descriptor ([`describe`]), the embeddings of a frame's detections
+//! ([`Embeddings`]), and the average a track keeps of its own ([`Appearance`]).
 
 use crate::boxes::Xyxy;
 
@@ -26,21 +26,23 @@ const ROWS_PER_BAND: usize = 8;
 /// objects of different colors, not two people in the same uniform.
 pub fn describe(width: u32, height: u32, rgb: &[u8], bbox: &Xyxy) -> crate::Result<Option<Vec<f32>>> {
     let frame = super::FrameContext::new().with_rgb(width, height, rgb)?;
-    Ok(frame.pixels.and_then(|p| describe_crop(p, bbox)))
+    let mut out = vec![0.0; APPEARANCE_DIM];
+    let seen = frame.pixels.is_some_and(|p| describe_into(p, bbox, &mut out));
+    Ok(seen.then_some(out))
 }
 
-pub(super) fn describe_crop(frame: Pixels<'_>, bbox: &Xyxy) -> Option<Vec<f32>> {
+/// [`describe`] into `out`, which holds [`APPEARANCE_DIM`] zeros. False if there is no descriptor.
+pub(super) fn describe_into(frame: Pixels<'_>, bbox: &Xyxy, out: &mut [f32]) -> bool {
     if !bbox.is_finite() {
-        return None;
+        return false;
     }
     let b = bbox.clip(frame.width as f32, frame.height as f32);
     if b.width() < 4.0 || b.height() < 4.0 {
-        return None;
+        return false;
     }
     // The outer tenth on the left and right is mostly background.
     let (left, across) = (b.x1 + 0.1 * b.width(), 0.8 * b.width() / COLUMNS as f32);
     let down = b.height() / (BANDS * ROWS_PER_BAND) as f32;
-    let mut out = vec![0.0f32; APPEARANCE_DIM];
     for (band, bins) in out.as_chunks_mut::<BINS>().0.iter_mut().enumerate() {
         for row in 0..ROWS_PER_BAND {
             let y = b.y1 + ((band * ROWS_PER_BAND + row) as f32 + 0.5) * down;
@@ -56,7 +58,7 @@ pub(super) fn describe_crop(frame: Pixels<'_>, bbox: &Xyxy) -> Option<Vec<f32>> 
             *v = (*v * share).sqrt();
         }
     }
-    Some(out)
+    true
 }
 
 /// Adds a total weight of one, split between neighboring bins so a small change of color moves little of it.
@@ -85,10 +87,16 @@ fn add_pixel(bins: &mut [f32], rgb: [u8; 3]) {
     bins[HUES + low + 1] += (1.0 - colorful) * part;
 }
 
-/// `v` at unit length, or none for zeros and non-finite values.
-pub(super) fn normalized(v: &[f32]) -> Option<Vec<f32>> {
+/// Writes `v` at unit length to `out`. False for zeros and non-finite values.
+pub(super) fn normalize_into(v: &[f32], out: &mut [f32]) -> bool {
     let norm = v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
-    (norm > 0.0 && norm.is_finite()).then(|| v.iter().map(|&x| (x as f64 / norm) as f32).collect())
+    let usable = norm > 0.0 && norm.is_finite();
+    if usable {
+        for (o, &x) in out.iter_mut().zip(v) {
+            *o = (x as f64 / norm) as f32;
+        }
+    }
+    usable
 }
 
 /// `1 - cosine` of two unit vectors, from 0 to 2. None if their lengths differ.
@@ -108,10 +116,43 @@ pub(super) fn cosine_distance(a: &[f32], b: &[f32]) -> Option<f32> {
     Some((1.0 - sums.iter().sum::<f32>() - rest).clamp(0.0, 2.0))
 }
 
+/// One frame's embeddings at unit length, by detection. The buffers are kept from frame to frame.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Embeddings {
+    dim: usize,
+    values: Vec<f32>,
+    known: Vec<bool>,
+}
+
+impl Embeddings {
+    /// Forgets the last frame. The next embeddings have `dim` values each.
+    pub(super) fn clear(&mut self, dim: usize) {
+        self.dim = dim;
+        self.values.clear();
+        self.known.clear();
+    }
+
+    /// Adds the next detection. `fill` gets zeros to write to, and returns whether there is an embedding.
+    pub(super) fn push(&mut self, fill: impl FnOnce(&mut [f32]) -> bool) {
+        let from = self.values.len();
+        self.values.resize(from + self.dim, 0.0);
+        self.known.push(fill(&mut self.values[from..]));
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.known.is_empty()
+    }
+
+    pub(super) fn get(&self, detection: usize) -> Option<&[f32]> {
+        let known = *self.known.get(detection)?;
+        known.then(|| &self.values[detection * self.dim..][..self.dim])
+    }
+}
+
 /// The moving average of a track's embeddings, at unit length. Empty until the first one.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Appearance {
-    pub(super) mean: Option<Vec<f32>>,
+    pub(super) mean: Vec<f32>,
 }
 
 impl Memory for Appearance {
@@ -119,15 +160,20 @@ impl Memory for Appearance {
 }
 
 impl Appearance {
-    /// Mixes in the unit vector `new`, keeping `momentum` of the average.
+    /// Mixes in the unit vector `new`, keeping `momentum` of the average. One of another length replaces it.
     pub(super) fn add(&mut self, new: &[f32], momentum: f32) {
-        self.mean = match self.mean.take() {
-            Some(old) if old.len() == new.len() => {
-                let mixed: Vec<f32> =
-                    old.iter().zip(new).map(|(&o, &n)| momentum * o + (1.0 - momentum) * n).collect();
-                normalized(&mixed).or(Some(old))
+        if self.mean.len() != new.len() {
+            self.mean.clear();
+            self.mean.extend_from_slice(new);
+            return;
+        }
+        let mix = |old: f32, new: f32| (momentum * old + (1.0 - momentum) * new) as f64;
+        let norm = self.mean.iter().zip(new).map(|(&o, &n)| mix(o, n).powi(2)).sum::<f64>().sqrt();
+        // Opposite vectors can cancel out. Then the average stays.
+        if norm > 0.0 && norm.is_finite() {
+            for (o, &n) in self.mean.iter_mut().zip(new) {
+                *o = (mix(*o, n) / norm) as f32;
             }
-            _ => Some(new.to_vec()),
-        };
+        }
     }
 }
