@@ -58,8 +58,13 @@ fn levels_are_those_of_the_detection_head() {
     let full =
         FoloV2Config::new("n", 2).unwrap().with_mhc_neck(true).with_area_attn(true).with_aifi_layers(1);
     let full = full.to_model_config().unwrap();
-    let vit = FoloV2Config::new("n", 2).unwrap().with_vit_backbone(Some("vit_t".into()));
-    for cfg in configs(2).into_iter().chain([full, vit.to_model_config().unwrap()]) {
+    let v2 = || FoloV2Config::new("n", 2).unwrap();
+    let pretrained = [
+        v2().with_vit_backbone(Some("vit_t".into())),
+        v2().with_convnext_backbone(Some("convnext_t".into())),
+    ];
+    let pretrained = pretrained.map(|c| c.to_model_config().unwrap());
+    for cfg in configs(2).into_iter().chain([full]).chain(pretrained) {
         for training in [true, false] {
             let m = model(&cfg, 3);
             m.set_training(training);

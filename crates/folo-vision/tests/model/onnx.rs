@@ -638,7 +638,7 @@ fn small_convnext(widths: [usize; 4], seed: u64) -> V2Backbone {
 }
 
 /// `folo2-n` with a small ConvNeXt backbone, not fused.
-fn small_convnext_v2(seed: u64) -> FoloV2Model {
+pub(super) fn small_convnext_v2(seed: u64) -> FoloV2Model {
     let cfg = v2_cfg("n", 5).with_convnext_backbone(Some("convnext_t".into()));
     let mut m = v2_model(cfg, Some(seed));
     m.backbone = small_convnext(m.backbone.as_convnext().unwrap().out_channels, seed + 1);
