@@ -120,9 +120,9 @@ def encode_options_json(options: Optional[Dict[str, Any]]) -> Optional[bytes]:
     return encode_cstr(text, name="options_json")
 
 
-def _candidate_paths() -> List[Path]:
-    """Returns ordered candidate filesystem paths for the ``folo_ffi`` shared library."""
-    lib_name, pkg_dir = _platform_lib_name(), Path(__file__).resolve().parent
+def _candidate_paths(file_name: Optional[str] = None) -> List[Path]:
+    """Returns ordered candidate filesystem paths for a built file, by default the ``folo_ffi`` shared library."""
+    lib_name, pkg_dir = file_name or _platform_lib_name(), Path(__file__).resolve().parent
     candidates = [pkg_dir / "_libs" / lib_name, pkg_dir / lib_name]
     if cargo_target := os.environ.get("CARGO_TARGET_DIR", "").strip():
         candidates.extend(Path(cargo_target) / p / lib_name for p in ("release", "fast", "debug"))

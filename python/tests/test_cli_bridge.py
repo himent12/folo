@@ -1,0 +1,320 @@
+"""``val``, ``train``, downloads and int8 export through a stub ``folo`` program that speaks the ``--json`` protocol."""
+
+from __future__ import annotations
+
+import json, os, subprocess, sys, unittest
+from itertools import product
+from typing import Any, Dict, List
+from unittest import mock
+
+import _helpers
+import folo
+from folo import _cli
+from folo._video import track_flags
+from folo._weights import resolve_weights
+from folo.model import _tracker_settings
+
+# Logs its arguments, then answers like the real program. `--name` picks what a training run does.
+_STUB = r'''
+import json, os, pathlib, signal, sys, time
+here, args = pathlib.Path(__file__).resolve().parent, sys.argv[1:]
+with open(here / "calls.jsonl", "a") as log: log.write(json.dumps(args) + "\n")
+say = lambda **record: print(json.dumps(record), flush=True)
+flags = dict(a[2:].split("=", 1) for a in args if a.startswith("--") and "=" in a)
+METRICS = dict(map50=0.5, map50_95=0.25, precision=0.75, recall=0.5)
+if args[0] == "describe":
+    say(args=[dict(name="cos_lr", long="--cos-lr", type="boolean"), dict(name="mosaic_p", long="--mosaic", type="number"),
+              dict(name="square", long="--square", type="boolean")])
+elif args[0] == "val":
+    print("not a record")
+    print("reading labels", file=sys.stderr)
+    say(**METRICS, best_f1_conf=0.4, per_class=[{"class": 1, "name": "dog", **METRICS}], images=4)
+elif args[:2] == ["weights", "pull"]:
+    if args[2] != "folo-n":
+        say(error=dict(code="weights_not_found", message="no such weights", hint="see the list"))
+        sys.exit(3)
+    path = pathlib.Path(os.environ["FOLO_WEIGHTS_DIR"]) / "folo-n.folo"
+    path.write_bytes((here / "model.folo").read_bytes())
+    say(event="progress", bytes=1)
+    say(event="done", path=str(path))
+elif args[0] == "quantize":
+    pathlib.Path(flags["output"]).write_bytes(b"int8")
+    say(source=flags["model"], arch="folo-n")
+elif args[0] == "predict":
+    stopped, endless, frame = [], args[1].endswith("endless.mp4"), 0
+    if endless: signal.signal(signal.SIGINT, lambda *_: stopped.append(1))
+    box = dict(x1=1, y1=2, x2=11, y2=22, score=0.5, name="dog", **{"class": 1})
+    while not stopped and (endless or frame < 2):
+        say(event="prediction", frame=frame, source_frame=frame * 2, source=args[1], width=40, height=30, device="cpu", dtype="f32",
+            timing=dict(total_ms=2.0), boxes=[dict(box, track_id=7, age=frame, hits=1)] if "--track" in args else [box],
+            **(dict(frame_index=frame) if "--track" in args else {}))
+        frame += 1
+        if not endless: say(event="error", source=args[1], source_frame=frame, error=dict(code="image_decode_failed", message="bad frame"))
+    if stopped: (here / "stopped").touch()
+    say(event="done", frames=frame)
+elif args[0] == "train":
+    mode, run = flags.get("name"), here / "run"
+    if mode == "crash":
+        print("out of memory", file=sys.stderr)
+        sys.exit(1)
+    if mode == "silent": sys.exit(0)
+    stopped = []
+    if mode == "long": signal.signal(signal.SIGINT, lambda *_: stopped.append(1))
+    say(event="step", epoch=1, step=1, group=os.getpgrp())
+    if mode == "long":
+        while not stopped: time.sleep(0.005)
+        # More than a pipe holds: a parent that stops reading would leave this waiting.
+        for step in range(3000): say(event="step", epoch=1, step=step, padding="x" * 60)
+        (here / "stopped").write_text(str(len(stopped)))
+        sys.exit(0)
+    run.mkdir(exist_ok=True)
+    for name in ("best.folo", "last.folo"): (run / name).write_bytes((here / "model.folo").read_bytes())
+    say(event="epoch", epoch=1, val=METRICS)
+    say(event="done", status="completed", run_dir=str(run), epochs=1, epochs_completed=1, early_stopped=False,
+        best=dict(epoch=1, map50_95=0.25), best_metrics={**METRICS, "per_class": [{"class": 0, **METRICS}]},
+        weights=dict(best=str(run / "best.folo"), last=str(run / "last.folo")))
+'''
+
+
+@unittest.skipIf(sys.platform == "win32", "the stub program needs a shebang line")
+class TestCliBridge(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = _helpers.make_temp_dir("cli")
+        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.addCleanup(_cli._switches.cache_clear)
+        self.weights = _helpers.write_folo_header(self.tmp / "model.folo")
+        self.cli = _helpers.write_program(self.tmp / "folo", _STUB)
+        self.model = folo.Folo(self.weights, device="cpu", cli=self.cli)
+
+    def calls(self) -> List[List[str]]:
+        return [json.loads(line) for line in (self.tmp / "calls.jsonl").read_text().splitlines()]
+
+    def test_val_passes_the_model_settings_and_reads_the_metrics(self) -> None:
+        metrics = self.model.val("data.yaml", imgsz=320, conf=0.01, coco=True, split=None)
+        self.assertIsInstance(metrics, folo.ValMetrics)
+        self.assertEqual((metrics.map50, metrics.map50_95, metrics.precision, metrics.recall), (0.5, 0.25, 0.75, 0.5))
+        self.assertEqual((metrics.per_class[0].class_id, metrics.per_class[0].name, metrics.raw["images"]), (1, "dog", 4))
+        self.assertEqual(self.calls(), [[
+            "val", f"--model={self.weights}", "--data=data.yaml", "--device=cpu", "--precision=f32", "--imgsz=320", "--conf=0.01",
+            "--coco", "--json",
+        ]])
+
+    def test_train_reports_events_and_switches_to_the_best_weights(self) -> None:
+        events: List[Dict[str, Any]] = []
+        result = self.model.train("data.yaml", epochs=1, batch="auto", recipe="finetune", lora_rank=8, cos_lr=True, on_event=events.append,
+                                  overrides={"mosaic": 0.5, "note": "a b", "freeze": True, "scales": [1, 2]}, verbose=False)
+        self.assertEqual([e["event"] for e in events], ["step", "epoch", "done"])
+        self.assertEqual((result.status, result.epochs_completed, result.best_epoch, len(result.history)), ("completed", 1, 1, 1))
+        self.assertEqual((result.run_dir, result.best_weights), (str(self.tmp / "run"), str(self.tmp / "run" / "best.folo")))
+        # The run names no classes in its metrics, so they come from the weights.
+        assert result.metrics is not None
+        self.assertEqual((result.metrics.map50, result.metrics.per_class[0].name), (0.5, "cat"))
+        self.assertEqual(self.model.weights, self.tmp / "run" / "best.folo")
+        self.assertEqual(self.calls(), [[
+            "train", f"--weights={self.weights}", "--data=data.yaml", "--epochs=1", "--batch=auto", "--recipe=finetune", "--lora-rank=8",
+            "--device=cpu", "--set=mosaic=0.5", "--set=note=a b", "--set=freeze=true", "--set=scales=[1, 2]", "--cos-lr", "--json",
+        ]])
+
+    def test_train_from_scratch_and_resume_pick_their_start(self) -> None:
+        scratch = folo.Folo("folo2-n", device="cpu", pretrained=False, cli=self.cli)
+        self.assertIsNone(scratch.weights)
+        for use in (lambda: scratch.val("data.yaml"), lambda: scratch.export("onnx"), lambda: scratch.info):
+            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "call train\\(\\) first"): use()
+        scratch.train("data.yaml", verbose=False)
+        self.model.train(resume="run/last.folo", verbose=False)
+        self.assertEqual(self.calls(), [
+            ["train", "--model=folo2-n", "--data=data.yaml", "--device=cpu", "--json"], ["train", "--resume=run/last.folo", "--json"],
+        ])
+        self.assertIsNotNone(scratch.weights)
+        for wrong in ({}, {"data": "data.yaml", "resume": "run"}):
+            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "data=, or resume="): self.model.train(**wrong)
+        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "architecture such as"): folo.Folo("best.folo", pretrained=False)
+
+    def test_an_exception_from_the_hook_stops_the_run_cleanly(self) -> None:
+        for kind in (KeyError, KeyboardInterrupt):
+            def stop(record: Dict[str, Any]) -> None:
+                # Ctrl+C in a terminal reaches this program's group: the run must only get the interrupt that is sent to it.
+                self.assertNotEqual(record["group"], os.getpgrp())
+                raise kind("enough")
+
+            with self.subTest(kind.__name__):
+                with self.assertRaisesRegex(kind, "enough"): self.model.train("data.yaml", name="long", on_event=stop, verbose=False)
+                self.assertEqual((self.tmp / "stopped").read_text(), "1", "the run could not finish its batch, or was asked twice")
+                self.assertEqual(self.model.weights, self.weights)
+                (self.tmp / "stopped").unlink()
+
+    def test_a_second_interrupt_does_not_wait_for_the_run(self) -> None:
+        with mock.patch.object(subprocess.Popen, "wait", side_effect=KeyboardInterrupt), mock.patch.object(subprocess.Popen, "kill", autospec=True) as kill:
+            with self.assertRaises(KeyboardInterrupt): self.model.train("data.yaml", name="long", on_event=mock.Mock(side_effect=KeyError), verbose=False)
+        kill.assert_called_once()
+        process = kill.call_args.args[0]
+        self.assertEqual(process.wait(10), 0)
+
+    def test_failures_carry_the_code_hint_and_output(self) -> None:
+        with self.assertRaisesRegex(folo.FoloCliError, "exit code 1:\nout of memory") as crash:
+            self.model.train("data.yaml", name="crash", verbose=False)
+        self.assertEqual(crash.exception.exit_code, 1)
+        with self.assertRaisesRegex(folo.FoloError, "without a summary"): self.model.train("data.yaml", name="silent", verbose=False)
+        with self.assertRaisesRegex(folo.FoloCliError, "no such weights") as missing: _cli.run_cli(["weights", "pull", "other"], cli=self.cli)
+        self.assertEqual((missing.exception.code, missing.exception.hint, missing.exception.exit_code), ("weights_not_found", "see the list", 3))
+
+    def test_false_is_only_for_switches(self) -> None:
+        self.assertEqual(_cli.build_flags("train", {"cos_lr": False, "names": ["a", "b"], "gone": None}, cli=str(self.cli)), ["--names=a,b"])
+        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "takes a value"): _cli.build_flags("train", {"mosaic": False}, cli=str(self.cli))
+        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "is not an option"): _cli.build_flags("train", {"typo": False}, cli=str(self.cli))
+        self.assertEqual(self.calls(), [["describe", "train", "--json"]])  # Asked once.
+        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "`model` is set by the model"): self.model.val("data.yaml", model="x.folo")
+
+    def test_names_download_only_when_asked(self) -> None:
+        cache = self.tmp / "cache"
+        cache.mkdir()
+        with mock.patch.dict(os.environ, {"FOLO_WEIGHTS_DIR": str(cache)}):
+            with self.assertRaisesRegex(folo.FoloIoError, "auto_download=True"): folo.Folo("folo-n", cli=self.cli)
+            self.assertFalse((self.tmp / "calls.jsonl").exists())
+            self.assertEqual(folo.Folo("folo-n", auto_download=True, cli=self.cli).weights, cache / "folo-n.folo")
+            # Cached now, with or without the suffix.
+            self.assertEqual([resolve_weights(name) for name in ("folo-n", "folo-n.folo")], [cache / "folo-n.folo"] * 2)
+            with self.assertRaisesRegex(folo.FoloCliError, "no pretrained weights") as unpublished:
+                folo.Folo("folo2-s", auto_download=True, cli=self.cli)
+            self.assertIn("pretrained=False", str(unpublished.exception.hint))
+            for bad in ("runs/none.folo", "--help", str(self.tmp)):
+                with self.assertRaises(folo.FoloIoError): folo.Folo(bad, auto_download=True, cli=self.cli)
+        self.assertEqual(self.calls(), [["weights", "pull", name, "--json"] for name in ("folo-n", "folo2-s")])
+
+    def test_a_video_is_tracked_by_the_program(self) -> None:
+        with self.assertWarnsRegex(RuntimeWarning, "skipped frame 1 of clip.mp4: bad frame"):
+            frames = self.model.track("clip.mp4", tracker={"track_buffer": 9, "class_aware": False}, vid_stride=2, rect=True)
+        assert isinstance(frames, list)
+        self.assertEqual([(f.boxes.id, f.boxes.xyxy, f.orig_shape, f.path) for f in frames], [([7], [(1.0, 2.0, 11.0, 22.0)], (30, 40), "clip.mp4")] * 2)
+        self.assertEqual((frames[1].tracks.frame_id, frames[1].prediction.raw_json["source_frame"], frames[1].names), (2, 2, {0: "cat", 1: "dog"}))
+        with self.assertRaisesRegex(ValueError, "save=True for an annotated video"): frames[0].plot()
+        self.assertEqual(self.calls()[-1], [
+            "predict", "clip.mp4", f"--model={self.weights}", "--device=cpu", "--precision=f32", "--batch=1", "--vid-stride=2",
+            "--preset=balanced", "--track", "--track-buffer=9", "--track-low-thresh=0.1", "--track-new-thresh=0.6",
+            "--track-class-agnostic", "--json",
+        ])
+
+    def test_video_options_mean_the_same_as_for_frames(self) -> None:
+        with self.assertWarns(RuntimeWarning):
+            self.model.track("rtsp://camera/1", conf=0.7, max_frames=2, save_dir=self.tmp / "out", preset=None)
+            found = self.model.predict(self.tmp / "clip.MKV", conf=0.4, refine_edges=False, rect=False, save_dir=self.tmp / "out")
+        assert isinstance(found, list)
+        # A box under `conf` must not reach the tracker, so the thresholds move up with it.
+        self.assertEqual({a for a in self.calls()[0] if "thresh" in a or "conf" in a or "save" in a}, {
+            # The next 32-bit number: a box has to score over `conf`.
+            "--conf=0.7", *(f"--track-{name}-thresh=0.7000000476837158" for name in ("low", "high", "new")),
+            f"--save-video={self.tmp / 'out' / 'stream.mp4'}",
+        })
+        self.assertEqual((found[0].boxes.id, found[0].save_path), (None, str(self.tmp / "out" / "clip.mp4")))
+        self.assertTrue({"--conf=0.4", "--no-refine-edges", "--square", "--preset=balanced"} <= set(self.calls()[-1]))
+
+    def test_a_video_does_not_need_the_native_library(self) -> None:
+        with mock.patch("folo._ffi.FoloLib", side_effect=AssertionError("loaded")), self.assertWarns(RuntimeWarning):
+            self.assertEqual(len(folo.Folo(self.weights, cli=self.cli, lib=self.tmp / "none").track("clip.mp4", conf=1.0)), 2)
+        # Thresholds end at 1, so no track may ever be shown.
+        self.assertTrue({"--track-low-thresh=1.0", "--track-min-hits=4294967295"} <= set(self.calls()[-1]))
+
+    def test_leaving_a_video_early_stops_the_program(self) -> None:
+        frames = self.model.track("endless.mp4", stream=True)
+        self.assertFalse((self.tmp / "calls.jsonl").exists(), "nothing runs before the first frame is asked for")
+        self.assertEqual([next(frames).tracks.frame_id, next(frames).tracks.frame_id], [1, 2])  # type: ignore[arg-type,union-attr]
+        frames.close()  # type: ignore[union-attr]
+        self.assertTrue((self.tmp / "stopped").exists())
+
+    def test_video_calls_that_cannot_work_are_refused(self) -> None:
+        for call, why in (
+            (lambda: self.model.track("rtsp://camera/1"), "has no end"), (lambda: self.model.track("a.mp4", persist=True), "in one call"),
+            (lambda: self.model.predict("http://camera/live?file=a.mp4"), "has no end"),
+            (lambda: self.model.track("RTSP://camera/stream.mp4"), "has no end"), (lambda: self.model.predict("rtsps://camera/a.mkv"), "has no end"),
+            (lambda: self.model.predict("https://camera/mjpeg"), "has no end"),
+            # What the tracker refuses for frames, also when `conf` would lift both thresholds.
+            (lambda: self.model.track("a.mp4", conf=0.7, tracker={"low_thresh": 0.3, "high_thresh": 0.2}), "low_thresh .* must not exceed"),
+            (lambda: self.model.track("a.mp4", conf=1.5), "conf must be"),
+            (lambda: self.model.predict("a.mp4", nms_kind="soft"), "`nms_kind` is not available"),
+            # Whatever the value is, also one that means "off" for a switch.
+            *((lambda name=name, value=value: self.model.track("a.mp4", tracker={name: value}), f"`{name}` is not available")
+              for name in ("second_match_iou", "tentative_match_iou") for value in (0.3, 0, False, "x")),
+            *((lambda name=name, value=value: self.model.predict("a.mp4", **{name: value}), f"`{name}` is not available")
+              for name in ("nms_kind", "nms_sigma", "iou_alpha", "per_class_conf") for value in (0, False)),
+            *((lambda name=name, value=value: self.model.predict("a.mp4", **{name: value}), f"`{name}` is not available")
+              for name in ("conf_inclusive", "detailed_timing") for value in (True, 0, "false")),
+            *((lambda source=source, value=value: self.model.track(source, tracker={"typo": value}), "unknown tracker option `typo`")
+              for source in ("a.mp4", (bytes(3), 1, 1)) for value in (1, False, None)),
+            (lambda: self.model.predict("a.mp4", rect="false"), "rect must be a bool"),
+            (lambda: self.model.predict("a.mp4", device_id=1, save_video="x.mp4"), "`save_video` is set by"),
+            (lambda: self.model.predict("a.mp4", batch=0), "batch must be"),
+        ):
+            with self.subTest(why), self.assertRaisesRegex(folo.FoloInvalidConfigError, why): call()
+        with self.assertRaisesRegex(ValueError, "replace the input"): self.model.predict(self.tmp / "a.mp4", save_dir=self.tmp)
+        with self.assertRaisesRegex(folo.FoloInvalidImageError, "as the only source") as mixed: self.model.predict(["rtsp://me:secret@camera/1"])
+        self.assertNotIn("secret", str(mixed.exception))
+        self.assertFalse((self.tmp / "calls.jsonl").exists())
+
+    def test_int8_weights_are_calibrated_by_the_program(self) -> None:
+        plan = self.model.export("folo", int8=True, data="data.yaml", images=16, split="val", dry_run=True)
+        result = self.model.export("folo", int8=True, data="data.yaml", images=16, split="val")
+        self.assertEqual((result.path, result.dtype, result.format, result.bytes), (str(self.tmp / "model-int8.folo"), "int8", "folo", 4))
+        self.assertEqual(self.calls(), [[
+            "quantize", f"--model={self.weights}", "--data=data.yaml", "--images=16", "--split=val", "--imgsz=64", f"--output={result.path}",
+            "--json",
+        ]])
+        self.assertEqual(([*plan.steps[0].command[1:], "--json"], plan.ready), (self.calls()[0], True))
+        wide = folo.Folo(self.weights, imgsz=1280, cli=self.cli)
+        self.assertIn("--imgsz=1280", wide.export("folo", int8=True, data="data.yaml", dry_run=True).steps[0].command)
+        wide._cli = self.tmp / "none"
+        plan = wide.export("folo", int8=True, data="data.yaml", dry_run=True)
+        self.assertEqual((plan.ready, plan.missing), (False, ("the folo program",)))
+        with self.assertRaises(folo.FoloCliNotFoundError): wide.export("folo", int8=True, data="data.yaml")
+
+    def test_finding_the_program(self) -> None:
+        with self.assertRaises(folo.FoloCliNotFoundError): _cli.find_cli(self.tmp / "none")
+        with mock.patch.dict(os.environ, {"FOLO_CLI": str(self.cli)}): self.assertEqual(_cli.find_cli(), str(self.cli.resolve()))
+        with mock.patch.dict(os.environ, {"FOLO_CLI": "", "PATH": str(self.tmp)}), mock.patch.object(_cli, "_candidate_paths", lambda name: []):
+            self.assertEqual(_cli.find_cli(), str(self.cli.resolve()))
+            os.environ["PATH"] = os.path.relpath(self.tmp)  # A relative entry would run what the current folder holds.
+            with self.assertRaisesRegex(folo.FoloCliNotFoundError, "FOLO_CLI"): _cli.find_cli()
+
+
+class TestStopping(unittest.TestCase):
+    """The same on every system, as a plain Python script needs no shebang line."""
+
+    def test_a_command_is_asked_once_and_may_finish(self) -> None:
+        tmp = _helpers.make_temp_dir("stop")
+        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        script = tmp / "program.py"
+        script.write_text(
+            "import json, pathlib, signal, time\n"
+            "asked, end = [], time.monotonic() + 30\n"
+            "for name in ('SIGINT', 'SIGBREAK'):\n"
+            "    if hasattr(signal, name): signal.signal(getattr(signal, name), lambda number, frame: asked.append(signal.Signals(number).name))\n"
+            "print(json.dumps(dict(event='step')), flush=True)\n"
+            "while not asked and time.monotonic() < end: time.sleep(0.005)\n"
+            "time.sleep(0.05)\n"
+            "pathlib.Path(__file__).with_name('asked').write_text(' '.join(asked))\n", encoding="utf-8")
+        records = _cli.stream_cli([], cli=sys.executable, prefix=(str(script),))
+        self.assertEqual(next(records), {"event": "step"})
+        records.close()  # type: ignore[attr-defined]
+        self.assertEqual((tmp / "asked").read_text(), "SIGBREAK" if sys.platform == "win32" else "SIGINT")
+
+
+class TestTrackerOptions(unittest.TestCase):
+    def test_a_video_refuses_what_the_tracker_refuses(self) -> None:
+        thresholds = [dict(zip(("low_thresh", "high_thresh", "new_track_thresh"), v)) for v in product((0.0, 0.5, 0.500000001, 0.7, 1, 1.5, -0.1), repeat=3)]
+        others = [{name: value} for name in ("high_thresh", "match_iou", "track_buffer", "min_hits", "class_aware")
+                  for value in (0, 1, 7, 2**32 - 1, 2**32, -1, 0.5, 2.0, True, False, "x", float("nan"), [1])]
+        accepted = 0
+        for options in thresholds + others:
+            outcomes = []
+            for check in (lambda s: folo.Tracker(**s).close(), lambda s: track_flags(s, None)):
+                try:
+                    check(_tracker_settings(options))
+                    outcomes.append(True)
+                except folo.FoloInvalidConfigError:
+                    outcomes.append(False)
+            with self.subTest(options): self.assertEqual(outcomes[0], outcomes[1])
+            accepted += all(outcomes)
+        self.assertTrue(20 < accepted < len(thresholds + others) - 20)
+
+
+if __name__ == "__main__":
+    unittest.main()

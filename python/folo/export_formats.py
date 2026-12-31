@@ -1,0 +1,464 @@
+"""Every format :meth:`folo.Folo.export` can write, and the plan of steps that gets there.
+
+``folo`` and ``onnx`` come from the native library. The others start from its ONNX export: Triton and DeepStream folders
+are written here with the standard library, and the rest run a converter that has to be installed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import time
+from dataclasses import dataclass, field, replace
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+from . import _converters as drivers
+from ._cli import build_flags, find_cli, run_cli
+from ._converters import ExportStep, Job, Tool
+from ._ffi import PathLike, _is_strict_int, _require_bool
+from ._serving import TensorSpec, tensor_specs
+from ._weights import class_names, read_metadata, weights_dir
+from .detector import export as export_native
+from .errors import FoloCliNotFoundError, FoloError, FoloMissingToolError, _invalid_config
+from .types import ExportResult
+
+_ONNX_OPTIONS = frozenset(("dynamic_hw", "project_neck", "decode", "max_det", "head"))
+_STRIDES = (8, 16, 32)
+
+
+@dataclass(frozen=True)
+class ExportFormat:
+    """What one export format is, what it accepts and what it needs."""
+
+    name: str
+    title: str
+    #: Added to the name of the weights. A folder when it does not start with a dot.
+    suffix: str
+    aliases: Tuple[str, ...] = ()
+    half: bool = True
+    #: ``""``: not available, ``"weights"``: no data needed, ``"data"``: calibrated on ``data=``.
+    int8: str = ""
+    #: The sizes that may stay open: ``""``, ``"batch"`` or ``"all"``.
+    dynamic: str = ""
+    #: Any one of these is enough. None means nothing has to be installed.
+    tools: Tuple[Tool, ...] = ()
+    install: str = ""
+    options: Tuple[str, ...] = ()
+    driver: Optional[Callable[[Job], List[ExportStep]]] = field(default=None, repr=False)
+    #: Whether FOLO's own tests run the exported file and compare its boxes. The other formats are written as their tools
+    #: document it, so check a converted model on a few images before relying on it.
+    validated: bool = False
+
+    @property
+    def is_folder(self) -> bool:
+        """Whether the export is a folder of files. A Core ML package counts as one file, though it is stored as a folder."""
+        return not self.suffix.startswith(".")
+
+    @property
+    def available(self) -> bool:
+        """Whether this machine has what the format needs."""
+        return not self.tools or any(tool.available for tool in self.tools)
+
+
+_TENSORRT_TOOLS = (Tool(commands=("trtexec",)), Tool(modules=("tensorrt",)))
+_TENSORRT_INSTALL = "install TensorRT and put `trtexec` on PATH, or `pip install tensorrt` (NVIDIA GPU only)"
+
+_FORMATS = (
+    ExportFormat("folo", "FOLO weights", ".folo", int8="data", options=("data", "split", "images"), validated=True),
+    ExportFormat("onnx", "ONNX opset 17", ".onnx", dynamic="all", validated=True),
+    ExportFormat(
+        "tensorrt", "NVIDIA TensorRT engine", ".engine", ("engine",), dynamic="batch", tools=_TENSORRT_TOOLS,
+        install=_TENSORRT_INSTALL, driver=drivers.tensorrt,
+    ),
+    ExportFormat(
+        "openvino", "Intel OpenVINO IR", "_openvino", dynamic="all", tools=(Tool(modules=("openvino",)),),
+        install="pip install openvino", driver=drivers.openvino,
+    ),
+    ExportFormat(
+        "coreml", "Apple Core ML package", ".mlpackage", ("mlpackage",),
+        tools=(Tool(modules=("coremltools", "torch", "onnx2torch")),), install=drivers.COREML_INSTALL,
+        driver=drivers.coreml,
+    ),
+    ExportFormat(
+        "tflite", "TensorFlow Lite / LiteRT", ".tflite", ("litert",), tools=(Tool(commands=("onnx2tf",)),),
+        install="pip install onnx2tf and the packages its README lists", driver=drivers.tflite,
+    ),
+    ExportFormat(
+        "ncnn", "Tencent ncnn", "_ncnn", tools=(Tool(commands=("pnnx",)), Tool(commands=("onnx2ncnn",))),
+        install="pip install pnnx", driver=drivers.ncnn,
+    ),
+    ExportFormat(
+        "mnn", "Alibaba MNN", ".mnn", int8="weights", tools=(Tool(commands=("MNNConvert", "mnnconvert")),),
+        install="pip install MNN", driver=drivers.mnn,
+    ),
+    ExportFormat(
+        "rknn", "Rockchip RKNN", ".rknn", half=False, int8="data", tools=(Tool(modules=("rknn",)),),
+        install="pip install rknn-toolkit2 (Linux)", options=("target", "data"), driver=drivers.rknn,
+    ),
+    ExportFormat(
+        "triton", "NVIDIA Triton model repository", "_triton", dynamic="batch", driver=drivers.triton,
+        options=(
+            "name", "version", "backend", "max_batch_size", "preferred_batch_sizes", "max_queue_delay_us", "instances",
+            "gpus", "cpu", "tensorrt",
+        ),
+    ),
+    ExportFormat(
+        "deepstream", "NVIDIA DeepStream nvinfer folder", "_deepstream", driver=drivers.deepstream,
+        options=("conf", "iou", "gpu_id", "interval", "gie_unique_id"),
+    ),
+)
+
+#: Every format by its name. ``get_format`` also knows the aliases.
+SUPPORTED_EXPORT_FORMATS: Dict[str, ExportFormat] = {f.name: f for f in _FORMATS}
+_BY_ALIAS = {alias: f for f in _FORMATS for alias in (f.name, *f.aliases)}
+
+
+def get_format(name: str) -> ExportFormat:
+    """The format called ``name``, which may be an alias such as ``engine`` or ``litert``."""
+    if isinstance(name, str) and (found := _BY_ALIAS.get(name.strip().lower())) is not None:
+        return found
+    raise _invalid_config(f"unknown export format {name!r}; supported: {', '.join(sorted(_BY_ALIAS))}")
+
+
+@dataclass(frozen=True)
+class ExportPlan:
+    """What an export would do. ``<work>`` in a step stands for the temporary folder it uses."""
+
+    format: str
+    weights: str
+    output: str
+    #: The options of the ONNX export the conversion starts from. Empty for ``folo``.
+    onnx: Dict[str, Any]
+    steps: Tuple[ExportStep, ...]
+    #: Tools that are not installed, with ``install`` saying how to get them.
+    missing: Tuple[str, ...] = ()
+    install: str = ""
+    #: See :attr:`ExportFormat.validated`.
+    validated: bool = False
+
+    @property
+    def ready(self) -> bool:
+        """Whether everything the plan needs is installed."""
+        return not self.missing
+
+    def __str__(self) -> str:
+        lines = [f"{self.format}: {self.weights} -> {self.output}"]
+        lines += [f"  {i}. {step.description}: {step}" for i, step in enumerate(self.steps, 1)]
+        if self.missing:
+            lines.append(f"  missing: {' or '.join(self.missing)} ({self.install})")
+        if not self.validated:
+            lines.append("  not validated: FOLO's tests do not run this format, so compare its boxes before relying on it")
+        return "\n".join(lines)
+
+
+class _Request:
+    """The checked options of one export call."""
+
+    def __init__(
+        self, weights: Path, format: str, output: Optional[PathLike], *, half: bool, int8: bool, dynamic: bool,
+        dynamic_batch: bool, imgsz: Optional[int], batch: Optional[int], options: Mapping[str, Any],
+    ) -> None:
+        self.format, self.weights = get_format(format), weights
+        spec = self.format
+        for name, value in (("half", half), ("int8", int8), ("dynamic", dynamic), ("dynamic_batch", dynamic_batch)):
+            _require_bool(value, name=name)
+        given = {name: value for name, value in options.items() if value is not None}
+        self.onnx = {name: given.pop(name) for name in tuple(given) if name in _ONNX_OPTIONS}
+        if unknown := sorted(set(given) - set(spec.options)):
+            accepted = ", ".join(spec.options) or "no options of its own"
+            raise _invalid_config(f"`{'`, `'.join(unknown)}` does not apply to {spec.name}, which takes {accepted}")
+        self.options: Dict[str, Any] = given
+        self._check_precision(half, int8)
+        self.half, self.int8 = half, int8
+        for name, count in (("batch", batch), ("images", given.get("images"))):
+            if count is not None and (not _is_strict_int(count) or count < 1):
+                raise _invalid_config(f"{name} must be an integer of at least 1, got {count!r}")
+        if not isinstance(given.get("split", ""), str):
+            raise _invalid_config(f"split must be the name of a dataset split, got {given['split']!r}")
+
+        metadata = read_metadata(weights)
+        self.classes = class_names(weights)
+        self.imgsz = imgsz if imgsz is not None else int(metadata.get("folo.imgsz", "640"))
+        if not _is_strict_int(self.imgsz) or not 32 <= self.imgsz <= 8192 or self.imgsz % 32:
+            raise _invalid_config(f"imgsz must be a multiple of 32 in 32..=8192, got {self.imgsz!r}")
+        if spec.name == "folo":
+            used = [n for n, v in (("dynamic", dynamic), ("dynamic_batch", dynamic_batch), ("batch", batch)) if v]
+            if used := sorted({*used, *self.onnx, *(("imgsz",) if imgsz is not None and not int8 else ())}):
+                raise _invalid_config(f"`{'`, `'.join(used)}` does not apply to folo: only exported graphs have fixed sizes")
+        self.batch = batch
+        self._set_axes(dynamic, dynamic_batch, batch)
+        self.output = self._output(output)
+
+    def _check_precision(self, half: bool, int8: bool) -> None:
+        spec = self.format
+        if half and int8:
+            raise _invalid_config("half and int8 are different precisions: pass one of them")
+        if half and not spec.half:
+            raise _invalid_config(f"{spec.name} picks its own float precision: leave half out")
+        if int8 and not spec.int8:
+            able = ", ".join(f.name for f in _FORMATS if f.int8)
+            raise _invalid_config(f"int8 is not available for {spec.name} (formats that have it: {able})")
+        if int8 and spec.int8 == "data" and self.options.get("data") is None:
+            raise _invalid_config(f"int8 for {spec.name} is calibrated on images: pass data=")
+        if not int8:
+            if unused := sorted({"data", "split", "images"} & set(self.options)):
+                raise _invalid_config(f"`{'`, `'.join(unused)}` only applies with int8=True")
+
+    def _set_axes(self, dynamic: bool, dynamic_batch: bool, batch: Optional[int]) -> None:
+        spec, hw = self.format, _require_bool(self.onnx.pop("dynamic_hw", False), name="dynamic_hw")
+        if hw and spec.dynamic != "all" or (dynamic or dynamic_batch) and not spec.dynamic:
+            what = "a fixed height and width" if spec.dynamic == "batch" else "fixed sizes"
+            raise _invalid_config(f"{spec.name} is exported with {what}: leave the dynamic options out")
+        if spec.name == "triton":
+            size = self.options.setdefault("max_batch_size", batch if batch is not None else 8)
+            if batch is not None and size != batch:
+                raise _invalid_config(f"batch={batch} and max_batch_size={size} mean the same for triton: pass one of them")
+            # Triton only batches a graph that leaves the batch size open.
+            dynamic_batch, self.batch = size != 0, size or 1
+        elif spec.name == "deepstream":
+            dynamic_batch = True  # The last batch of a stream group may be smaller.
+        axes = {"dynamic_batch": dynamic or dynamic_batch, "dynamic_hw": hw or (dynamic and spec.dynamic == "all")}
+        self.onnx.update((name, True) for name, on in axes.items() if on)
+        if spec.name != "folo":
+            self.onnx["imgsz"] = self.imgsz
+            if not axes["dynamic_batch"]:
+                self.onnx["batch"] = self.batch if self.batch is not None else 1
+            elif spec.name in ("onnx", "openvino") and batch is not None:
+                raise _invalid_config("batch fixes the size that dynamic leaves open: pass one of them")
+        if spec.name == "deepstream" and self.onnx.get("decode") is False:
+            raise _invalid_config("DeepStream's box parser reads decoded boxes: leave decode out")
+        if spec.name == "ncnn" and self.onnx.get("decode"):
+            raise _invalid_config("pnnx converts the decode step wrongly: ncnn models have the raw outputs, so leave decode out")
+        if spec.name == "ncnn" and self.batch not in (None, 1):
+            raise _invalid_config("ncnn runs one image at a time: leave batch out")
+        if spec.name != "folo":
+            # Boxes in pixels and scores in 0..1 cannot share one int8 scale, so rknn int8 keeps the raw outputs apart.
+            self.onnx.setdefault("decode", not (spec.name == "ncnn" or self.int8 and spec.name == "rknn"))
+        if self.half and spec.name in ("onnx", "triton") and not (
+            self.options.get("tensorrt") or self.options.get("backend") == "tensorrt"
+        ):
+            self.onnx["half"] = True  # The others get an f32 graph and lower the precision themselves.
+
+    def _output(self, output: Optional[PathLike]) -> Path:
+        spec, stem = self.format, self.weights.stem
+        if spec.name == "triton":
+            self.options.setdefault("name", stem)
+        if output is not None:
+            path = Path(output)
+        else:
+            # A published model sits in the weight cache, which is no place for exports.
+            cached = self.weights.resolve().parent == weights_dir().resolve()
+            tag = "-int8" if self.int8 else "-f16" if self.half else "-fused" if spec.name == "folo" else ""
+            target = f"-{self.options.get('target', 'rk3588')}" if spec.name == "rknn" else ""
+            path = (Path() if cached else self.weights.parent) / f"{stem}{tag}{target}{spec.suffix}"
+        if path.exists():
+            if path.is_dir() != (spec.is_folder or spec.name == "coreml"):
+                raise _invalid_config(f"{path} is a {'folder' if path.is_dir() else 'file'}, but {spec.name} writes the other kind")
+            if path.samefile(self.weights):
+                raise _invalid_config(f"exporting to {path} would replace the weights")
+            if spec.name == "coreml":
+                _require_package(path)
+        return path
+
+    def expected_specs(self) -> Tuple[Tuple[TensorSpec, ...], Tuple[TensorSpec, ...]]:
+        """The tensors of the ONNX export, as far as a plan needs them before it exists."""
+        batch = "batch" if self.onnx.get("dynamic_batch") else self.onnx.get("batch", 1)
+        size: Tuple[Union[int, str], ...] = ("height", "width") if self.onnx.get("dynamic_hw") else (self.imgsz, self.imgsz)
+        dtype, anchors = "float16" if self.onnx.get("half") else "float", sum((self.imgsz // s) ** 2 for s in _STRIDES)
+        count: Union[int, str] = "anchors" if self.onnx.get("dynamic_hw") else anchors
+        inputs = (TensorSpec("images", dtype, (batch, 3, *size)),)
+        if self.onnx["decode"]:
+            return inputs, (TensorSpec("detections", dtype, (batch, count, 4 + len(self.classes))),)
+        channels = (("box_raw", 64), ("cls_raw", len(self.classes)))
+        return inputs, tuple(TensorSpec(name, dtype, (batch, n, count)) for name, n in channels)
+
+    @property
+    def tools(self) -> Tuple[Tool, ...]:
+        """The tools that can do this export. Any one of them is enough."""
+        if self.options.get("backend") == "tensorrt":
+            return _TENSORRT_TOOLS
+        # onnx2ncnn cannot lower the precision.
+        return self.format.tools[:1] if self.format.name == "ncnn" and self.half else self.format.tools
+
+    def tool(self) -> Tool:
+        """The installed tool to use, or the first choice when there is none."""
+        return next((t for t in self.tools if t.available), self.tools[0] if self.tools else Tool())
+
+    def job(self, work: Path, out: Path, specs: Tuple[Tuple[TensorSpec, ...], Tuple[TensorSpec, ...]], end_to_end: bool) -> Job:
+        batch = self.batch if self.batch is not None else 8 if self.format.name == "tensorrt" and self.onnx.get("dynamic_batch") else 1
+        options = {**self.options, **{k: self.onnx[k] for k in ("max_det",) if k in self.onnx}}
+        return Job(
+            work / "model.onnx", out, *specs, self.classes, self.half, self.int8, batch, end_to_end, options, self.tool(),
+        )
+
+    def native_step(self, target: Path) -> ExportStep:
+        kind = self.native_format
+        options = "".join(f", {k}={v!r}" for k, v in sorted(self.onnx.items()))
+        return ExportStep(f"export {kind} with FOLO", code=f"folo.export({str(self.weights)!r}, {kind!r}, {str(target)!r}{options})")
+
+    @property
+    def native_format(self) -> str:
+        return "onnx" if self.format.name != "folo" else "folo-f16" if self.half else "folo"
+
+    def quantize_flags(self) -> List[str]:
+        flags = {"model": self.weights, **self.options, "imgsz": self.imgsz, "output": self.output}
+        return ["quantize", *build_flags("quantize", flags, cli="folo")]  # Only `False` would ask the program.
+
+
+def export_model(
+    weights: PathLike, format: str = "onnx", output: Optional[PathLike] = None, *, half: bool = False, int8: bool = False,
+    dynamic: bool = False, dynamic_batch: bool = False, imgsz: Optional[int] = None, batch: Optional[int] = None,
+    dry_run: bool = False, verbose: bool = False, lib: Optional[PathLike] = None, cli: Optional[PathLike] = None, **options: Any,
+) -> Union[ExportResult, ExportPlan]:
+    """Exports a ``.folo`` file to any of :data:`SUPPORTED_EXPORT_FORMATS`. See :meth:`folo.Folo.export`."""
+    request = _Request(
+        Path(weights), format, output, half=half, int8=int8, dynamic=dynamic, dynamic_batch=dynamic_batch, imgsz=imgsz,
+        batch=batch, options=options,
+    )
+    # Planned first, so that a bad option or a missing tool fails before anything is written.
+    plan = _plan(request, cli)
+    if dry_run:
+        return plan
+    if request.format.name == "folo" and int8:
+        return _quantize(request, verbose, cli)
+    if not plan.ready:
+        raise FoloMissingToolError(
+            f"exporting to {plan.format} needs {' or '.join(plan.missing)}, which is not installed here: {plan.install}",
+            code="missing_tool",
+        )
+    if request.format.driver is None:
+        request.output.parent.mkdir(parents=True, exist_ok=True)
+        return export_native(weights, request.native_format, request.output, lib=lib, **request.onnx)
+    return _convert(request, request.format.driver, verbose, lib)
+
+
+def _plan(request: _Request, cli: Optional[PathLike]) -> ExportPlan:
+    spec, work = request.format, Path("<work>")
+    if spec.name == "folo" and request.int8:
+        command = ("folo", *request.quantize_flags())
+        steps: Tuple[ExportStep, ...] = (ExportStep("calibrate int8 with the folo program", command=command),)
+    elif spec.driver is None:
+        steps = (request.native_step(request.output),)
+    else:
+        job = request.job(work, request.output, request.expected_specs(), end_to_end=False)
+        steps = (request.native_step(job.onnx), *spec.driver(job))
+    tools, install = request.tools, _TENSORRT_INSTALL if request.tools is _TENSORRT_TOOLS else spec.install
+    missing = () if not tools or any(t.available for t in tools) else tuple(map(str, tools))
+    if spec.name == "folo" and request.int8:
+        try:
+            find_cli(cli)
+        except FoloCliNotFoundError as exc:
+            missing, install = ("the folo program",), str(exc)
+    return ExportPlan(spec.name, str(request.weights), str(request.output), dict(request.onnx), steps, missing, install if missing else "", spec.validated)
+
+
+def _quantize(request: _Request, verbose: bool, cli: Optional[PathLike]) -> ExportResult:
+    program, start = find_cli(cli), time.perf_counter()
+    request.output.parent.mkdir(parents=True, exist_ok=True)
+    record = run_cli(request.quantize_flags(), cli=program, verbose=verbose)[-1]
+    return _result(request, {**record, "fused": True}, (request.output,), start)
+
+
+def _convert(request: _Request, driver: Callable[[Job], List[ExportStep]], verbose: bool, lib: Optional[PathLike]) -> ExportResult:
+    spec, output, start = request.format, request.output, time.perf_counter()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Next to the output, so that finished files move into place in one step and a failure leaves nothing behind.
+    with tempfile.TemporaryDirectory(prefix=".folo-export-", dir=output.parent) as folder:
+        work = Path(folder).absolute()  # Relative before Python 3.12, and a converter may run in another folder.
+        exported = export_native(request.weights, "onnx", work / "model.onnx", lib=lib, **request.onnx)
+        out = work / "out" / output.name
+        (out if spec.is_folder else out.parent).mkdir(parents=True)
+        specs = tensor_specs(exported.raw_json)
+        end_to_end = request.onnx["decode"] and specs[1][0].shape[-1] == 6 and exported.raw_json.get("head") == "o2o"
+        for step in driver(request.job(work, out, specs, end_to_end)):
+            assert step.run is not None
+            try:
+                step.run(verbose)
+            except (FoloError, OSError):
+                raise
+            except Exception as exc:  # Whatever a converter raises, callers catch one kind of error.
+                raise FoloError(f"could not {step.description}: {type(exc).__name__}: {exc}", code="export_failed") from exc
+        files = _install(out, output, folder=spec.is_folder)
+    return _result(request, exported.raw_json, files, start)
+
+
+def _require_package(path: Path) -> None:
+    """Refuses to replace a folder unless it is empty or a Core ML package with nothing else in it."""
+    names = {p.name for p in path.iterdir()} - {".DS_Store"}
+    if names and not (names == {"Manifest.json", "Data"} and _is_package(path)):
+        raise _invalid_config(f"{path} is a folder with other files in it, not a Core ML package")
+
+
+def _is_package(path: Path) -> bool:
+    """Whether the manifest names a model that ``Data`` holds, and ``Data`` holds nothing that the manifest does not list."""
+    data = path / "Data"
+    try:
+        manifest = json.loads((path / "Manifest.json").read_text(encoding="utf-8"))
+        listed = {key: PurePosixPath(entry["path"]) for key, entry in manifest["itemInfoEntries"].items()}
+        root = listed[manifest["rootModelIdentifier"]]
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        return False
+    if any(not path.parts or path.is_absolute() or ".." in path.parts for path in listed.values()):
+        return False  # An entry for all of `Data`, or for something outside, says nothing about the files.
+    found = (p for p in data.rglob("*") if (p.is_symlink() or not p.is_dir()) and p.name != ".DS_Store")
+    files = [PurePosixPath(p.relative_to(data).as_posix()) for p in found]
+    return root in files and (data / root).is_file() and all({file, *file.parents} & set(listed.values()) for file in files)
+
+
+def _install(made: Path, output: Path, *, folder: bool) -> Tuple[Path, ...]:
+    """Moves what a driver wrote to its place. In an existing folder it replaces only the files it brings."""
+    names = [p.relative_to(made) for p in sorted(made.rglob("*")) if p.is_file()] if folder else []
+    if made.is_file() or not os.path.lexists(output):
+        os.replace(made, output)
+    elif not folder:  # A Core ML package is a folder that belongs together.
+        _require_package(output)
+        _replace_all([(made, output)], output)
+    else:
+        for name in names:
+            blocked = [output / p for p in name.parents if (output / p).exists() and not (output / p).is_dir()]
+            if blocked or (output / name).is_dir():
+                raise _invalid_config(f"{(blocked or [output / name])[0]} is in the way of the exported {name.as_posix()}")
+        _replace_all([(made / name, output / name) for name in names], output)
+    return tuple(output / name for name in names) or (output,)
+
+
+def _replace_all(moves: Sequence[Tuple[Path, Path]], output: Path) -> None:
+    """Moves every new file or folder to its place, or none: what it replaces waits next to ``output`` until all are."""
+    kept = Path(tempfile.mkdtemp(prefix=".folo-replaced-", dir=output.parent)).absolute()
+    try:
+        for number, (source, target) in enumerate(moves):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if os.path.lexists(target):
+                os.replace(target, kept / str(number))
+            os.replace(source, target)
+    except BaseException as exc:
+        try:
+            for number, (source, target) in enumerate(moves):
+                was_moved, old = not os.path.lexists(source), kept / str(number)
+                if was_moved:
+                    os.replace(target, source)
+                if os.path.lexists(old):
+                    os.replace(old, target)
+        except OSError as undo:
+            raise FoloError(
+                f"could not replace {output} ({exc}) nor undo it ({undo}): the previous files are in {kept}", code="export_failed",
+            ) from exc
+        shutil.rmtree(kept, ignore_errors=True)
+        raise
+    shutil.rmtree(kept, ignore_errors=True)
+
+
+def _size(path: Path) -> int:
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) if path.is_dir() else path.stat().st_size
+
+
+def _result(request: _Request, record: Mapping[str, Any], files: Tuple[Path, ...], start: float) -> ExportResult:
+    data = {
+        **record, "path": str(request.output), "bytes": sum(map(_size, files)), "format": request.format.name,
+        "dtype": "int8" if request.int8 else "f16" if request.half else "f32", "seconds": time.perf_counter() - start,
+        "classes": list(request.classes), "files": [str(f) for f in files], "validated": request.format.validated,
+    }
+    return replace(ExportResult.from_dict(data), files=tuple(data["files"]), validated=request.format.validated)

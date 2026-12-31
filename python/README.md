@@ -12,7 +12,10 @@ Full documentation: [docs/PYTHON.md](../docs/PYTHON.md).
 # 1. Build the native shared library once
 cargo build --release -p folo-ffi
 
-# 2. Install the pure-Python package in editable mode (or set PYTHONPATH=python)
+# 2. For training, validation, videos, downloads and int8 weights, build the folo program too
+cargo build --release -p folo-cli
+
+# 3. Install the pure-Python package in editable mode (or set PYTHONPATH=python)
 pip install -e python
 ```
 
@@ -22,6 +25,23 @@ passed to Rust with zero extra buffer copy. For OpenCV frames, `det.predict(fram
 separate buffer.
 
 ## Quick example
+
+```python
+import folo
+
+model = folo.Folo("folo-n", auto_download=True)    # folo.YOLO is the same class
+result = model("photo.jpg")
+print(result.verbose(), result.boxes.xyxy)
+
+for frame in model.track("clip.mp4", stream=True):
+    print(frame.boxes.id)
+
+model.train("data.yaml", epochs=50)
+print(model.val("data.yaml").map50_95)
+model.export("triton", "repo", name="shapes")
+```
+
+Or use the native handles directly:
 
 ```python
 import folo
@@ -46,6 +66,8 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 4. `CARGO_TARGET_DIR/{release,fast,debug}/` and repo checkout `target/{release,fast,debug}/`.
 5. System library search path.
 
+`Folo` finds the `folo` program in a similar order: `cli=`, `FOLO_CLI`, `folo/_bin/`, the same `target` folders, `PATH`.
+
 ## Running the test suite
 
 ```sh
@@ -57,6 +79,13 @@ Pass `FOLO_LIB` (and optionally `FOLO_CLI`) if you want to pin a specific `debug
 
 ## Layout and benchmark
 
+- `folo/model.py`: `Folo`, one object for everything. `folo/results.py`, `folo/_draw.py`: its results and drawing.
+- `folo/_sources.py`: folders, lists and iterators to single images. `folo/_video.py`: videos and streams, through the
+  `folo` program. `folo/_weights.py`: published names and `.folo` metadata.
+- `folo/_cli.py`: runs `folo ... --json` and yields its records. It turns keyword options into flags, so new flags need no
+  change here.
+- `folo/export_formats.py`: the format table, option checks and plans. `folo/_converters.py`: one driver per format, which
+  returns its steps without running them. `folo/_serving.py`, `folo/_templates/`: Triton and DeepStream files.
 - `folo/detector.py`, `folo/tracker.py`: the public handles. `folo/_ffi.py`: the C ABI over `ctypes`.
 - `folo/_images.py`, `folo/_pillow.py`: image sources to borrowed or packed pixels.
 - `folo/_decode.py`: native results to the dataclasses of `folo/types.py`, reading JSON only where a field needs it.

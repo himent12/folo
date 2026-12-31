@@ -1,0 +1,464 @@
+"""One object for everything a FOLO model does: predict, track, validate, train, profile and export."""
+
+from __future__ import annotations
+
+import math
+import os
+import threading
+from inspect import signature
+from itertools import islice
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Set, Tuple, Union
+
+from ._cli import EventHook, Record, build_flags, find_cli, run_cli
+from ._ffi import PathLike, _is_strict_int, _require_bool
+from ._sources import Item, SaveNames, Sources, expand_sources, fresh_dir, input_keys, own_frame
+from ._video import is_live, is_video, predict_flags, score_floor, track_flags, video_command, video_results, video_target
+from ._weights import class_names, is_architecture, resolve_weights
+from .detector import Detector
+from .errors import FoloStatus, _invalid_config, _status_error
+from .export_formats import ExportPlan, export_model, get_format
+from .results import Results
+from .tracker import Tracker
+from .types import DetectorInfo, ExportResult, PredictionResult, ProfileReport, TrainResult, ValMetrics
+
+# Score rules that leave the network's scores as they are. The others move them, so a tracker that wants every box down
+# to its low threshold has to ask the detector for lower ones (`folo predict --track` does the same).
+_PLAIN_SCORES = ("", "none", "consensus")
+_SCORE_MARGIN = 1.5  # In log-odds.
+_TRACKER_OPTIONS = frozenset(signature(Tracker).parameters) - {"lib"}
+
+ResultsOrList = Union[Results, List[Results], Iterator[Results]]
+
+
+class Folo:
+    """A FOLO model by file or published name.
+
+    >>> model = Folo("folo-n", auto_download=True)      # doctest: +SKIP
+    >>> model("photo.jpg", save=True).boxes.xyxy        # doctest: +SKIP
+
+    The network is loaded the first time something needs it in this process, so a model that is only trained, validated
+    or exported takes no memory here. Methods may be called from several threads.
+    """
+
+    def __init__(
+        self, weights: PathLike, device: str = "auto", precision: str = "f32", *, imgsz: Optional[int] = None,
+        tensor_cores: bool = False, pretrained: bool = True, auto_download: bool = False,
+        lib: Optional[PathLike] = None, cli: Optional[PathLike] = None,
+    ) -> None:
+        """``weights`` is a ``.folo`` file or a published name. ``auto_download`` fetches a name that is not cached.
+
+        With ``pretrained=False`` it is an architecture such as ``folo2-n``, which :meth:`train` starts from scratch.
+        """
+        for name, value in (("pretrained", pretrained), ("auto_download", auto_download), ("tensor_cores", tensor_cores)):
+            _require_bool(value, name=name)
+        self.device, self.precision = device, precision
+        self._imgsz, self._tensor_cores, self._lib, self._cli = imgsz, tensor_cores, lib, cli
+        self._lock = threading.RLock()
+        self._detector: Optional[Detector] = None
+        self._tracker: Optional[Tracker] = None
+        self._tracker_options: Dict[str, Any] = {}
+        self._track_floors: Dict[Any, float] = {}
+        self._savers: Dict[Any, SaveNames] = {}
+        self._closed = False
+        self._weights: Optional[Path] = None
+        self._architecture: Optional[str] = None
+        if pretrained:
+            self._weights = resolve_weights(weights, auto_download=auto_download, cli=cli)
+        elif is_architecture(str(weights)):
+            self._architecture = str(weights)
+        else:
+            raise _invalid_config(f"pretrained=False needs an architecture such as folo2-n, got {str(weights)!r}")
+
+    # --- State ------------------------------------------------------------------------------------------------------
+
+    @property
+    def weights(self) -> Optional[Path]:
+        """The ``.folo`` file in use, or ``None`` for an architecture that is not trained yet."""
+        return self._weights
+
+    @property
+    def detector(self) -> Detector:
+        """The native detector, loaded on first use."""
+        with self._lock:
+            self._require_open()
+            if self._detector is None:
+                self._detector = Detector(
+                    self._require_weights(), self.device, self.precision, imgsz=self._imgsz,
+                    tensor_cores=self._tensor_cores, lib=self._lib,
+                )
+            return self._detector
+
+    @property
+    def info(self) -> DetectorInfo:
+        """Metadata of the loaded model."""
+        return self.detector.info
+
+    @property
+    def names(self) -> Dict[int, str]:
+        """Class names by class id."""
+        return dict(enumerate(self.detector.classes))
+
+    @property
+    def task(self) -> str:
+        """What the model does, such as ``detect``."""
+        return self.info.task or "detect"
+
+    @property
+    def closed(self) -> bool:
+        """Whether :meth:`close` was called."""
+        return self._closed
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise _status_error(FoloStatus.INVALID_HANDLE, "Folo model has been closed")
+
+    def _require_weights(self) -> Path:
+        if self._weights is None:
+            raise _invalid_config(f"{self._architecture} has no weights yet: call train() first")
+        return self._weights
+
+    def _unload(self) -> None:
+        with self._lock:
+            detector, self._detector = self._detector, None
+            tracker, self._tracker = self._tracker, None
+            self._track_floors.clear()
+        for handle in (detector, tracker):
+            if handle is not None:
+                handle.close()
+
+    def close(self) -> None:
+        """Frees the native model and tracker. Safe to call twice."""
+        self._closed = True
+        self._unload()
+
+    def __enter__(self) -> Folo:
+        self._require_open()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def __repr__(self) -> str:
+        return f"Folo({str(self._weights or self._architecture)!r}, device={self.device!r}, precision={self.precision!r})"
+
+    # --- Prediction -------------------------------------------------------------------------------------------------
+
+    def __call__(self, source: Any, **options: Any) -> ResultsOrList:
+        """Shorthand for :meth:`predict`."""
+        return self.predict(source, **options)
+
+    def predict(
+        self, source: Any, *, conf: Optional[float] = None, iou: Optional[float] = None, preset: Optional[str] = "balanced",
+        batch: int = 1, stream: bool = False, save: bool = False, save_dir: Optional[PathLike] = None, bgr: bool = False,
+        **options: Any,
+    ) -> ResultsOrList:
+        """Finds objects in an image, or in every image of a folder, list, ``(N, H, W, C)`` array or iterator.
+
+        One image gives one :class:`Results`, anything else a list, or a generator with ``stream=True`` that keeps one
+        batch in memory at a time. ``save`` writes annotated copies to ``save_dir``, by default a new ``runs/predict``
+        folder, and ``save_dir`` alone is enough to ask for them. ``options`` are those of :meth:`folo.Detector.predict`.
+        In batches of more than one, images of different shapes share a square canvas, which can move scores slightly.
+
+        Images in memory are borrowed, not copied: do not change one until the call returns. Frames of an iterator are
+        only copied when they are kept, for a list or a batch. With ``stream=True`` and ``batch=1`` a result holds the
+        iterator's own frame, so copy it yourself if you keep results and the iterator reuses one buffer.
+
+        A video file or an ``http(s)://`` or ``rtsp(s)://`` stream runs through the ``folo`` program and ffmpeg instead,
+        and gives one result per frame. It also takes the command's own options, such as ``vid_stride`` and
+        ``max_frames``, and ``save`` writes one annotated MP4. Its results hold no pixels, so they cannot be drawn. The
+        program runs until the generator is used up or closed: see ``contextlib.closing`` for leaving it early.
+        """
+        if is_video(source):
+            flags = {**predict_flags({**options, "iou": iou, "preset": preset}), "conf": conf}
+            return self._video(source, flags, batch, stream, save, save_dir, "predict")
+        sources = self._sources(source, batch, stream, save)
+        results = self._run(sources, batch, bgr, {**options, "conf": conf, "iou": iou, "preset": preset})
+        return self._deliver(results, sources, stream, self._saver(save, save_dir, "predict"))
+
+    def track(
+        self, source: Any, *, persist: bool = False, tracker: Optional[Mapping[str, Any]] = None, conf: Optional[float] = None,
+        iou: Optional[float] = None, preset: Optional[str] = "balanced", batch: int = 1, stream: bool = False,
+        save: bool = False, save_dir: Optional[PathLike] = None, bgr: bool = False, **options: Any,
+    ) -> ResultsOrList:
+        """Follows objects through frames in order with ByteTrack. Every box of the results has an ``id``.
+
+        ``source`` is what :meth:`predict` takes. To pass one frame at a time, use ``persist=True``, which continues the
+        tracks of the previous call. ``tracker`` holds options of :class:`folo.Tracker`, such as ``track_buffer``.
+        Only boxes that score over ``conf`` reach the tracker. Without it every box down to the tracker's low threshold
+        does, because ByteTrack uses weak boxes to keep a track through an occlusion.
+        """
+        _require_bool(persist, name="persist")
+        if is_video(source):
+            if persist:
+                raise _invalid_config("persist=True continues tracks between frames: a video is tracked in one call")
+            flags = {
+                **predict_flags({**options, "iou": iou, "preset": preset}), "conf": conf,
+                **track_flags(_tracker_settings(tracker or {}), conf),
+            }
+            return self._video(source, flags, batch, stream, save, save_dir, "track")
+        sources = self._sources(source, batch, stream, save)
+        settings = _tracker_settings(tracker or {})
+        # A preset may move scores after the detector's own cut, so that one is set lower and `over` decides.
+        inclusive = _require_bool(options.get("conf_inclusive", False), name="conf_inclusive")
+        over = None if conf is None else score_floor(conf, inclusive)
+        predict = {**options, "iou": iou, "preset": preset, "conf_inclusive": True}
+        active, owned = self._tracker_for(settings, persist)
+        low = settings["low_thresh"] if conf is None else conf
+        results = self._run(sources, batch, bgr, predict, tracker=active, owned=owned, low_thresh=low, over=over)
+        return self._deliver(results, sources, stream, self._saver(save, save_dir, "track"))
+
+    def reset_tracker(self) -> None:
+        """Forgets the tracks that ``track(..., persist=True)`` continues."""
+        with self._lock:
+            tracker, self._tracker = self._tracker, None
+        if tracker is not None:
+            tracker.close()
+
+    def _tracker_for(self, settings: Dict[str, Any], persist: bool) -> Tuple[Tracker, bool]:
+        """The tracker to use, and whether it belongs to this call alone."""
+        with self._lock:
+            self._require_open()
+            if not persist:
+                return Tracker(**settings, lib=self._lib), True
+            if self._tracker is None:
+                self._tracker, self._tracker_options = Tracker(**settings, lib=self._lib), settings
+            elif settings != self._tracker_options:
+                raise _invalid_config("persist=True continues tracks made with other tracker options: call reset_tracker() first")
+            return self._tracker, False
+
+    def _video(
+        self, source: Any, flags: Dict[str, Any], batch: int, stream: bool, save: bool, save_dir: Optional[PathLike], kind: str,
+    ) -> ResultsOrList:
+        self._check_call(batch, stream, save)
+        if is_live(source) and not stream and flags.get("max_frames") is None:
+            raise _invalid_config("a live stream has no end: pass stream=True, or max_frames= to stop after so many frames")
+        imgsz = flags.pop("imgsz", None)
+        cli, weights = find_cli(self._cli), self._require_weights()
+        saver = self._saver(save, save_dir, kind)
+        saved = video_target(source, saver) if saver is not None else None
+        own = {
+            "model": weights, "device": self.device, "precision": self.precision, "tensor_cores": self._tensor_cores or None,
+            "batch": batch, "imgsz": imgsz if imgsz is not None else self._imgsz, "save_video": saved,
+        }
+        args = video_command(source, _merge_flags("predict", own, flags, cli))
+        results = video_results(args, dict(enumerate(class_names(weights))), cli=cli, saved=saved)
+        return results if stream else list(results)
+
+    def _check_call(self, batch: int, stream: bool, save: bool) -> None:
+        self._require_open()
+        for name, value in (("stream", stream), ("save", save)):
+            _require_bool(value, name=name)
+        if not _is_strict_int(batch) or batch < 1:
+            raise _invalid_config(f"batch must be an integer of at least 1, got {batch!r}")
+
+    def _sources(self, source: Any, batch: int, stream: bool, save: bool) -> Sources:
+        self._check_call(batch, stream, save)
+        sources = expand_sources(source)
+        if sources.lazy and (batch > 1 or not stream):
+            sources = sources._replace(items=map(own_frame, sources.items))
+        return sources
+
+    def _run(
+        self, sources: Sources, batch: int, bgr: bool, options: Dict[str, Any], *, tracker: Optional[Tracker] = None,
+        owned: bool = False, low_thresh: Optional[float] = None, over: Optional[float] = None,
+    ) -> Iterator[Tuple[Item, Results]]:
+        try:
+            detector = self.detector
+            names, task = self.names, self.task
+            for items, predictions in self._batches(detector, sources, batch, bgr, options, low_thresh):
+                for item, prediction in zip(items, predictions):
+                    tracks = None
+                    if tracker is not None:
+                        boxes = prediction if over is None else [box for box in prediction.boxes if box.conf >= over]
+                        tracks = tracker.update(boxes, class_names=detector.classes)
+                    yield item, Results(
+                        prediction, names, orig_img=item.source, path=item.path, bgr=bgr and item.path is None,
+                        tracks=tracks, task=task,
+                    )
+        finally:
+            if owned and tracker is not None:
+                tracker.close()
+
+    def _batches(
+        self, detector: Detector, sources: Sources, batch: int, bgr: bool, options: Dict[str, Any], low_thresh: Optional[float],
+    ) -> Iterator[Tuple[List[Item], List[PredictionResult]]]:
+        remaining = iter(sources.items)
+        while items := list(islice(remaining, batch)):
+            if low_thresh is not None:
+                options = {**options, "conf": self._track_floor(detector, items[0], bgr, options, low_thresh)}
+                low_thresh = None
+            if batch == 1 or (bgr and any(item.path is not None for item in items)):
+                # Files are always RGB, so a mix of files and BGR frames cannot share one call.
+                yield items, [detector.predict(item.source, bgr=bgr and item.path is None, **options) for item in items]
+            else:
+                yield items, detector.predict_batch([item.source for item in items], bgr=bgr, **options)
+
+    def _track_floor(self, detector: Detector, item: Item, bgr: bool, options: Dict[str, Any], low: float) -> float:
+        """The detector confidence that lets every box down to the tracker's ``low`` threshold through.
+
+        Which score rule a preset uses depends on the checkpoint, so the first frame is asked once and then remembered.
+        """
+        key = (low, repr(sorted(options.items(), key=lambda kv: kv[0])))
+        with self._lock:
+            floor = self._track_floors.get(key)
+        if floor is None:
+            effective = detector.predict(item.source, bgr=bgr and item.path is None, **{**options, "conf": low}).effective
+            floor = low
+            if effective.score not in _PLAIN_SCORES and effective.head != "o2o" and low > 0.0:
+                odds = min(low, 1.0 - 1e-6)
+                floor = 1.0 / (1.0 + math.exp(_SCORE_MARGIN - math.log(odds / (1.0 - odds))))
+            with self._lock:
+                if self._detector is detector:  # Not closed or retrained meanwhile.
+                    self._track_floors[key] = floor
+        return floor
+
+    def _saver(self, save: bool, save_dir: Optional[PathLike], kind: str) -> Optional[SaveNames]:
+        if not save and save_dir is None:
+            return None
+        # Kept between calls, so that frames saved one call at a time end up together and are numbered on. A relative
+        # folder is another one after the working directory changed.
+        key = kind if save_dir is None else (os.getcwd(), os.fspath(save_dir))
+        with self._lock:
+            if (names := self._savers.get(key)) is None:
+                names = self._savers[key] = SaveNames(fresh_dir(Path("runs"), kind) if save_dir is None else Path(save_dir))
+            return names
+
+    def _deliver(
+        self, results: Iterator[Tuple[Item, Results]], sources: Sources, stream: bool, saver: Optional[SaveNames],
+    ) -> ResultsOrList:
+        finished = _finish(results, sources, saver)
+        if stream:
+            return finished
+        done = list(finished)
+        return done[0] if sources.single else done
+
+    # --- Validation, training, profiling, export --------------------------------------------------------------------
+
+    def val(
+        self, data: PathLike, *, split: Optional[str] = None, imgsz: Optional[int] = None, batch: Optional[int] = None,
+        conf: Optional[float] = None, iou: Optional[float] = None, preset: Optional[str] = None, device: Optional[str] = None,
+        verbose: bool = False, **options: Any,
+    ) -> ValMetrics:
+        """Measures accuracy on a dataset with ``folo val``.
+
+        ``options`` are the command's other flags with underscores, such as ``coco=True`` or ``save_json="boxes.json"``.
+        ``verbose`` shows its output while it runs.
+        """
+        self._require_open()
+        cli = find_cli(self._cli)
+        flags = {
+            "model": self._require_weights(), "data": data, "device": device if device is not None else self.device,
+            "precision": self.precision, "tensor_cores": self._tensor_cores or None, "split": split,
+            "imgsz": imgsz if imgsz is not None else self._imgsz, "batch": batch, "conf": conf, "iou": iou, "preset": preset,
+        }
+        return ValMetrics.from_dict(run_cli(["val", *_merge_flags("val", flags, options, cli)], cli=cli, verbose=verbose)[-1])
+
+    def train(
+        self, data: Optional[PathLike] = None, *, epochs: Optional[int] = None, imgsz: Optional[int] = None,
+        batch: Optional[Union[int, str]] = None, recipe: Optional[str] = None, lora_rank: Optional[int] = None,
+        device: Optional[str] = None, project: Optional[PathLike] = None, name: Optional[str] = None,
+        resume: Optional[PathLike] = None, overrides: Optional[Mapping[str, Any]] = None,
+        on_event: Optional[EventHook] = None, verbose: bool = True, **options: Any,
+    ) -> TrainResult:
+        """Trains with ``folo train``, starting from this model's weights, then switches this object to the best ones.
+
+        ``on_event`` gets every progress record as it happens: ``step``, ``epoch`` with its validation metrics, ``log``
+        and ``done``. An exception from it, or Ctrl+C, stops the run after its current batch, or by force when that takes
+        over a minute. ``overrides`` sets any other training key (``--set``), ``resume`` continues a checkpoint, and
+        ``options`` are the command's other flags with underscores, such as ``patience=20`` or ``cos_lr=True``.
+        ``lora_rank`` needs a ``folo`` program that has it.
+        """
+        self._require_open()
+        if (data is None) == (resume is None):
+            raise _invalid_config("train() needs data=, or resume= with a checkpoint, and not both")
+        cli = find_cli(self._cli)
+        start: Dict[str, Any] = {}
+        if resume is None:
+            start = {"model": self._architecture} if self._weights is None else {"weights": self._weights}
+        flags = {
+            **start, "resume": resume, "data": data, "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe,
+            "lora_rank": lora_rank, "device": device if device is not None or resume is not None else self.device,
+            "project": project, "name": name, "set": dict(overrides) if overrides else None,
+        }
+        args = ["train", *_merge_flags("train", flags, options, cli)]
+        self._unload()  # Training wants the GPU memory, and the weights change afterwards anyway.
+        history: List[Record] = []
+
+        def watch(record: Record) -> None:
+            if record.get("event") == "epoch":
+                history.append(record)
+            if on_event is not None:
+                on_event(record)
+
+        # A long run writes a record per step: keep only the last one.
+        records = run_cli(args, cli=cli, on_event=watch, verbose=verbose, keep=lambda r: r.get("event") == "done")
+        if not records:
+            raise _status_error(FoloStatus.INTERNAL, "`folo train` ended without a summary")
+        weights = records[-1].get("weights") or {}
+        trained = weights.get("best") or weights.get("last")
+        if trained:
+            with self._lock:
+                self._weights = Path(os.path.abspath(trained))
+            self._unload()
+        return TrainResult.from_dict(records[-1], tuple(history), class_names(self._weights) if trained and self._weights else ())
+
+    def profile(self, source: Optional[Any] = None, *, budget_ms: Optional[float] = None, **options: Any) -> ProfileReport:
+        """Times the inference presets on this machine and recommends one. See :meth:`folo.Detector.profile`."""
+        return self.detector.profile(source, budget_ms=budget_ms, **options)
+
+    def export(
+        self, format: str = "onnx", output: Optional[PathLike] = None, *, half: bool = False, int8: bool = False,
+        dynamic: bool = False, imgsz: Optional[int] = None, batch: Optional[int] = None, dry_run: bool = False,
+        verbose: bool = False, **options: Any,
+    ) -> Union[ExportResult, ExportPlan]:
+        """Writes the model for another runtime. ``folo.SUPPORTED_EXPORT_FORMATS`` lists the formats and their options.
+
+        ``output`` defaults to a name next to the weights, or in the current folder for a published model. ``dry_run``
+        returns the :class:`ExportPlan`, with every command and what is not installed, and writes nothing.
+
+        The graph decodes its boxes by default, unlike :func:`folo.export`: one ``detections`` output with corners in
+        input pixels and a score per class. ``decode=False`` gives the raw head outputs, which ncnn always gets.
+        """
+        self._require_open()
+        if imgsz is None and (int8 or get_format(format).name != "folo"):  # Weights have no fixed size.
+            imgsz = self._imgsz
+        return export_model(
+            self._require_weights(), format, output, half=half, int8=int8, dynamic=dynamic, imgsz=imgsz, batch=batch,
+            dry_run=dry_run, verbose=verbose, lib=self._lib, cli=self._cli, **options,
+        )
+
+
+def _merge_flags(command: str, flags: Dict[str, Any], options: Mapping[str, Any], cli: str) -> List[str]:
+    if clash := sorted(set(flags) & set(options)):
+        raise _invalid_config(f"`{'`, `'.join(clash)}` is set by the model itself in {command}()")
+    return build_flags(command, {**flags, **options}, cli=cli)
+
+
+def _tracker_settings(options: Mapping[str, Any]) -> Dict[str, Any]:
+    """Tracker options with thresholds that fit together when only one is given, as ``folo predict --track`` does it."""
+    if "lib" in options:
+        raise _invalid_config("the tracker uses the model's own library: pass lib= to Folo")
+    if unknown := sorted(set(map(str, options)) - _TRACKER_OPTIONS):
+        raise _invalid_config(f"unknown tracker option `{'`, `'.join(unknown)}`")
+    settings = {name: value for name, value in options.items() if value is not None}
+    high = settings.get("high_thresh", 0.5)
+    try:
+        settings.setdefault("low_thresh", min(0.1, high))
+        settings.setdefault("new_track_thresh", max(0.6, high))
+    except TypeError as exc:
+        raise _invalid_config(f"high_thresh must be a number, got {high!r}") from exc
+    return settings
+
+
+def _finish(results: Iterator[Tuple[Item, Results]], sources: Sources, saver: Optional[SaveNames]) -> Iterator[Results]:
+    """Saves the annotated images as they come. A folder or list is known in full, so none of its files is replaced."""
+    inputs: Set[str] = input_keys(sources.items) if saver is not None and not sources.lazy else set()
+    for item, result in results:
+        if saver is not None:
+            inputs |= input_keys((item,))
+            result.save(saver.next(item, inputs, fresh=sources.lazy))
+        yield result
+
+
+__all__ = ("Folo",)

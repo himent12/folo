@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import importlib, json, os, shutil, struct, subprocess, sys, tempfile, unittest, zlib
+import atexit, importlib, json, os, shutil, struct, subprocess, sys, tempfile, unittest, zlib
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Type, Union
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Type, Union
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_DIR = REPO_ROOT / "python"
@@ -120,3 +121,48 @@ def real_checkpoints_dir() -> Optional[Path]:
     raw = os.environ.get("FOLO_REAL_CHECKPOINTS_DIR", "").strip()
     d = Path(raw) if raw else None
     return d if d and all((d / f).is_file() for f in ("folo-n.folo", "folo-s.folo", "coco_139_rgb.png")) else None
+
+
+class SyntheticRun(NamedTuple):
+    """The tiny model that the end-to-end tests share, its dataset, and what training it reported."""
+
+    model: Path
+    dataset: Path
+    result: Any
+    events: List[Dict[str, Any]]
+
+
+@lru_cache(maxsize=None)
+def synthetic_run() -> Optional[SyntheticRun]:
+    """Trains one tiny model with ``Folo.train`` the first time a test asks, or returns ``None`` without a built CLI."""
+    if (cli := find_folo_cli()) is None: return None
+    import folo
+
+    tmp = make_temp_dir("synthetic")
+    atexit.register(remove_temp_dir, tmp)
+    dataset, events = tmp / "shapes", []
+    subprocess.run([str(cli), "dataset", "synth", str(dataset), "--images", "4", "--imgsz", "64"],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    model = folo.Folo("folo-n", device="cpu", pretrained=False, cli=cli)
+    result = model.train(dataset, epochs=1, batch=2, imgsz=64, project=tmp / "runs", name="synth", on_event=events.append, verbose=False)
+    assert model.weights is not None
+    return SyntheticRun(model.weights, dataset, result, events)
+
+
+def write_folo_header(path: Path, classes: Sequence[str] = ("cat", "dog"), imgsz: int = 64) -> Path:
+    """Writes a ``.folo`` file with metadata and no tensors: enough for whatever only plans or passes the file on."""
+    header = json.dumps({"__metadata__": {"folo.format": "1", "folo.classes": json.dumps(list(classes)), "folo.imgsz": str(imgsz)}}).encode()
+    path.write_bytes(struct.pack("<Q", len(header)) + header)
+    return path
+
+
+def write_program(path: Path, body: str) -> Path:
+    """Writes an executable Python script that stands in for an external program."""
+    if sys.platform == "win32":  # It has no shebang lines, but finds and runs `name.cmd` when asked for `name`.
+        path.with_name(f"{path.name}.stub").write_text(body, encoding="utf-8")
+        path = path.with_name(f"{path.name}.cmd")
+        path.write_text(f'@"{sys.executable}" "%~dp0%~n0.stub" %*\n', encoding="utf-8")
+        return path
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
