@@ -305,8 +305,8 @@ The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both repla
 - Image classification, oriented boxes, semantic segmentation and depth train through the Rust API only.
   [One table](VISION.md#vision-tasks) shows which tasks run from the CLI, Python, C and the browser.
 - Validating a detector from Rust can save precision–recall and F1 curves and confusion matrices as images. Contact
-  sheets show masks, poses, rotated boxes and classes ([plots](VISION.md#diagnostic-plots-plots)). `folo val` does not
-  draw them yet.
+  sheets show masks, poses, rotated boxes and classes ([plots](VISION.md#diagnostic-plots-plots)).
+  `folo train --set plots=true` draws the plots of a detector's training run. `folo val` does not draw any yet.
 - The [COCO comparison](#accuracy) uses different training budgets. An equal-budget full-COCO comparison remains open.
 - [Export a leaderboard chart](BENCH.md#export-a-leaderboard-chart) for your own images in Studio or from
   `folo bench show --json`.

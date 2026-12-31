@@ -56,6 +56,7 @@ is added (`--project` and `--name` override both parts). It contains:
 | `weights/last.folo` | the latest epoch's checkpoint, for `--resume` |
 | `metrics.jsonl` | every event of the run: each step's losses, each epoch's metrics, the logs |
 | `results.csv`, `events.out.tfevents.*` | one row per epoch and TensorBoard scalars, if you ask for them with `--set trackers.csv=true` and `--set trackers.tensorboard=true` |
+| `results.png`, `PR_curve.png`, `confusion_matrix.png`, `labels.png`, `train_batch0.jpg`, ... | plots of the training, the best validation and the data, if you ask for them with `--set plots=true` |
 | `config.json`, `samples/` | the resolved settings, and validation predictions per epoch |
 | `folo-train.json`, `train.lock` | marks the folder as a `folo train` run, and is held by the training process (what `folo stop` checks) |
 

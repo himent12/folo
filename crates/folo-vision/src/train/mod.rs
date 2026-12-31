@@ -19,6 +19,7 @@ pub mod gauge;
 pub mod local_swarm;
 mod lora;
 mod optim;
+mod plots;
 mod run;
 mod setup;
 pub mod swarm;
@@ -117,7 +118,7 @@ pub struct TrainData {
 pub struct TrainOptions {
     /// Data-parallel local SGD on an explicitly configured group of workers.
     pub swarm: Option<swarm::Swarm>,
-    /// Write `config.json`, `metrics.jsonl`, checkpoints and samples here.
+    /// Write `config.json`, `metrics.jsonl`, checkpoints, samples and the plots of [`TrainConfig::plots`] here.
     pub run_dir: Option<PathBuf>,
     /// Event consumer.
     pub events: Option<EventSink>,
