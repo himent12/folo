@@ -798,8 +798,9 @@ only eight bytes per image on a four-class head, so prediction keeps the dense p
 - An optional full-image pass (`full_image`, on by default) preserves large objects spanning tile boundaries.
 - A box within 2 pixels of an edge between tiles may show only a part of its object, but can have a higher score than
   the box of the whole object. So `TiledBoxes` merges the other boxes first and looks at these cut ones last. A cut box
-  is dropped if a box of its class covers more than a quarter of it (of the smaller of the two) and has at least a
-  quarter of its score. Otherwise it stays and replaces the weaker boxes it covers.
+  is dropped if a box of its class covers more than 40% of it and has at least a quarter of its score. Otherwise it
+  stays, and removes boxes with less than a quarter of its score that overlap it by more than a quarter of the smaller
+  box. `merge_metric` and `merge_threshold` do not apply to cut boxes, and `max_det` counts the boxes that remain.
 - `merge_tiled_detections` maps and clips boxes to original-image coordinates, sorts deterministically independent of
   tile order, clusters duplicates via `TileMergeMetric::Ios` (default, suppressing truncated tile-edge fragments) or
   `TileMergeMetric::Iou`, and refines agreeing boxes with `BoxFusion::Vote` (default), `BoxFusion::Sebf`, or

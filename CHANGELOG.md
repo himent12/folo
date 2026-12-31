@@ -10,7 +10,8 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   at the edge of a tile instead of the box of the whole object. On COCO photos with `folo-n`, tiled AP rises from
   29.3 to 38.5 ([docs/VISION.md](docs/VISION.md#tiled-inference-sahi)).
 - `detect_image_tiled` and `AdaptiveCropRunner` in folo-omni could return more boxes per tile than `max_det` when a tile
-  with padding was in the same batch. A one-to-one head now applies `per_class_conf` after `max_det`, like folo-vision.
+  with padding was in the same batch. Boxes on the padding of a tile no longer affect its other
+  boxes. A one-to-one head now applies `per_class_conf` after `max_det`, like folo-vision.
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
 - The command that Studio and the server show to repeat a run (`GET /api/runs/{id}/cli`) left out many recorded

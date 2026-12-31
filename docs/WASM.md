@@ -161,8 +161,8 @@ Options extend `FoloDetectOptions` (including `preset`, `conf`, `iou`, `maxDet`,
 | `overlapX`, `overlapY` | `overlap` (or `0.2`) | horizontal / vertical overlap ratios in `[0, 1)` |
 | `fullImage` | `true` | also run one full-image pass alongside the tiles (also accepts `fullImagePass`) |
 | `tileBatch` | `8` | maximum cropped tiles predicted per WebGPU batch (`>= 1`; additionally bounded by 32 MiB host RGB crop and 64 MiB letterboxed input tensor budgets per batch; pre-merge detections are capped at 200,000) |
-| `mergeMetric` | `"ios"` | `"ios"` (Intersection-over-Smaller, suppresses truncated tile-seam fragments) or `"iou"`. Boxes cut off at an edge between tiles are [merged last](VISION.md#tiled-inference-sahi) |
-| `mergeThreshold` | `0.5` | cross-tile merge overlap threshold in `[0, 1]` (also accepts `mergeIou`) |
+| `mergeMetric` | `"ios"` | `"ios"` (Intersection-over-Smaller, suppresses truncated tile-seam fragments) or `"iou"`. Boxes cut off at an edge between tiles are merged last, by [a rule of their own](VISION.md#tiled-inference-sahi) |
+| `mergeThreshold` | `0.5` | cross-tile merge overlap threshold in `[0, 1]` (also accepts `mergeIou`); not used for boxes cut off at an edge between tiles |
 | `mergeFusion` | `"vote"` | cross-tile box refinement: `"vote"`, `"none"`, `"dfl"`, or `"sebf"` |
 | `classAgnostic` | `false` | merge overlapping detections across different classes |
 
