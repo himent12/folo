@@ -11,6 +11,7 @@ use folo_vision::pose::PoseDetection;
 use folo_vision::{Detection, Prediction, Timing, TrackedDetection};
 
 use crate::error::{FfiError, FfiResult};
+use crate::task::Depths;
 
 macro_rules! c_structs {
     ($($(#[$m:meta])* $([$($d:ident),*])? $name:ident { $($vis:vis $f:ident: $t:ty $(=> $doc:literal)?),* $(,)? })*) => {$(
@@ -34,6 +35,10 @@ c_structs! {
     FoloClassifyModel { _private: [u8; 0] }
     /// Opaque handle to a loaded oriented-box detector (`folo.task` is `"obb"`).
     FoloObbModel { _private: [u8; 0] }
+    /// Opaque handle to a loaded semantic segmentation model (`folo.task` is `"semseg"`).
+    FoloSemsegModel { _private: [u8; 0] }
+    /// Opaque handle to a loaded depth model (`folo.task` is `"depth"`).
+    FoloDepthModel { _private: [u8; 0] }
 }
 
 macro_rules! c_enums {
@@ -260,6 +265,33 @@ c_structs! {
         pub width: u32 => "Original image width in pixels.", pub height: u32 => "Original image height in pixels.",
         pub detections: *mut FoloObbDetection => "Owned array of `num_detections` detections, best first (NULL when there are none).",
         pub num_detections: usize => "Number of entries in `detections`.",
+        pub timing: FoloTiming => "Per-stage timing breakdown.",
+        pub json: *const c_char => "Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).",
+    }
+    /// How much of an image one class covers.
+    [Clone, Copy, Debug] FoloClassShare {
+        pub class_id: u32 => "Zero-based class index.",
+        pub pixels: u64 => "Number of pixels of the class.",
+        pub fraction: f64 => "Their part of the image in `(0, 1]`: `pixels / (width * height)`.",
+        pub name: *const c_char => "Class name (owned by the result; do not pass to `folo_string_free`).",
+    }
+    /// The class of every pixel of one image (free at most once with `folo_semseg_result_free`).
+    FoloSemsegResult {
+        pub width: u32 => "Image width in pixels.", pub height: u32 => "Image height in pixels.",
+        pub class_map: *mut u8 => "Owned array with the class index of every pixel, `class_map[y * width + x]`.",
+        pub class_map_len: usize => "Number of entries in `class_map`: `width * height`.",
+        pub shares: *mut FoloClassShare => "Owned array of the `num_shares` classes that have pixels, the largest first, equal ones by index.",
+        pub num_shares: usize => "Number of entries in `shares`.",
+        pub timing: FoloTiming => "Per-stage timing breakdown.",
+        pub json: *const c_char => "Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).",
+    }
+    /// The depth of every pixel of one image (free at most once with `folo_depth_result_free`).
+    FoloDepthResult {
+        pub width: u32 => "Image width in pixels.", pub height: u32 => "Image height in pixels.",
+        pub depth: *mut f32 => "Owned array with the depth of every pixel, `depth[y * width + x]`, in the unit of the training data.",
+        pub depth_len: usize => "Number of entries in `depth`: `width * height`.",
+        pub min_depth: f32 => "The smallest value in `depth`.", pub max_depth: f32 => "The largest value in `depth`.",
+        pub mean_depth: f32 => "The mean of all values in `depth`.",
         pub timing: FoloTiming => "Per-stage timing breakdown.",
         pub json: *const c_char => "Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).",
     }
@@ -638,6 +670,94 @@ pub(crate) unsafe fn free_obb_result(ptr: *mut FoloObbResult) {
         let boxed = unsafe { Box::from_raw(ptr) };
         unsafe {
             free_boxed_slice(boxed.detections, boxed.num_detections);
+            free_struct_cstring(boxed.json);
+        }
+    }
+}
+
+/// A class with pixels: its id, their number, their part of the image, and its name.
+pub(crate) type NamedShare = (u32, u64, f64, CString);
+
+/// Box a [`FoloSemsegResult`].
+pub(crate) fn alloc_semseg_result(
+    [width, height]: [u32; 2],
+    class_map: Vec<u8>,
+    shares: Vec<NamedShare>,
+    timing: Timing,
+    json: CString,
+) -> *mut FoloSemsegResult {
+    let named = |(class_id, pixels, fraction, name): NamedShare| FoloClassShare {
+        class_id,
+        pixels,
+        fraction,
+        name: name.into_raw(),
+    };
+    let (class_map, class_map_len) = boxed_slice_into_raw(class_map.into_boxed_slice());
+    let (shares, num_shares) = boxed_slice_into_raw(shares.into_iter().map(named).collect());
+    Box::into_raw(Box::new(FoloSemsegResult {
+        width,
+        height,
+        class_map,
+        class_map_len,
+        shares,
+        num_shares,
+        timing: timing.into(),
+        json: json.into_raw().cast_const(),
+    }))
+}
+
+/// Frees a [`FoloSemsegResult`]. Safe on NULL; free at most once.
+///
+/// # Safety
+/// `ptr` must be NULL or a live pointer previously returned by [`alloc_semseg_result`].
+pub(crate) unsafe fn free_semseg_result(ptr: *mut FoloSemsegResult) {
+    if !ptr.is_null() {
+        // SAFETY: Caller guarantees `ptr` was returned by `alloc_semseg_result` and has not been freed.
+        let boxed = unsafe { Box::from_raw(ptr) };
+        unsafe {
+            if !boxed.shares.is_null() {
+                for i in 0..boxed.num_shares {
+                    free_struct_cstring((*boxed.shares.add(i)).name);
+                }
+            }
+            free_boxed_slice(boxed.shares, boxed.num_shares);
+            free_boxed_slice(boxed.class_map, boxed.class_map_len);
+            free_struct_cstring(boxed.json);
+        }
+    }
+}
+
+/// Box a [`FoloDepthResult`].
+pub(crate) fn alloc_depth_result(
+    [width, height]: [u32; 2],
+    depths: Depths,
+    timing: Timing,
+    json: CString,
+) -> *mut FoloDepthResult {
+    let (depth, depth_len) = boxed_slice_into_raw(depths.map.into_boxed_slice());
+    Box::into_raw(Box::new(FoloDepthResult {
+        width,
+        height,
+        depth,
+        depth_len,
+        min_depth: depths.min,
+        max_depth: depths.max,
+        mean_depth: depths.mean,
+        timing: timing.into(),
+        json: json.into_raw().cast_const(),
+    }))
+}
+
+/// Frees a [`FoloDepthResult`]. Safe on NULL; free at most once.
+///
+/// # Safety
+/// `ptr` must be NULL or a live pointer previously returned by [`alloc_depth_result`].
+pub(crate) unsafe fn free_depth_result(ptr: *mut FoloDepthResult) {
+    if !ptr.is_null() {
+        // SAFETY: Caller guarantees `ptr` was returned by `alloc_depth_result` and has not been freed.
+        let boxed = unsafe { Box::from_raw(ptr) };
+        unsafe {
+            free_boxed_slice(boxed.depth, boxed.depth_len);
             free_struct_cstring(boxed.json);
         }
     }

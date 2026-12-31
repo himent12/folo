@@ -48,6 +48,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - **C API for image classification and oriented boxes**: `folo_classify_*` with the best classes by name and every
   probability, and `folo_obb_*` with rotated boxes, their corners and a class filter that applies before NMS. All
   existing symbols and structs are unchanged ([docs/FFI.md](docs/FFI.md)).
+- **C API for semantic segmentation and depth**: `folo_semseg_*` with the class of every pixel and how much of the image
+  each class covers, and `folo_depth_*` with the depth of every pixel. The C API now runs models of all seven vision
+  tasks. All existing symbols and structs are unchanged ([docs/FFI.md](docs/FFI.md)).
 - **Instance segmentation and pose** (`folo train --task segment|pose` and the Rust API): `FoloSegmentModel` and `FoloPoseModel` add YOLO-seg masks or YOLO-pose keypoints to any FOLO detector, with YOLO label readers, synthetic data, `TaskTrainer`, mask and OKS mAP, `.folo` files and ONNX export. `folo val`, `predict` and `export` find the task in the file ([docs/CLI.md](docs/CLI.md#segmentation-and-pose), [docs/VISION.md](docs/VISION.md#instance-segmentation-and-pose)).
 - **Segmentation, pose and more trackers in Python**: `folo.Folo`, `folo.Segmenter` and `folo.PoseEstimator` give masks and
   keypoints, `track` takes `botsort` and `ocsort`, and OpenCV frames are read without a copy. `Folo.export` writes

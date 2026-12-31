@@ -4,6 +4,7 @@ mod classify_obb;
 mod header;
 mod predict;
 mod real_models;
+mod semseg_depth;
 mod soundness;
 mod tasks;
 mod tracker_export;

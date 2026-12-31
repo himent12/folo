@@ -66,7 +66,7 @@ Read [ARCHITECTURE](ARCHITECTURE.md) first: it is the map the others hang from.
 | [FORMAT](FORMAT.md) | What is in a `.folo` weights or checkpoint file? |
 | [SERVER](SERVER.md) | How is folo-server built: the router, the Store and the services behind the API? |
 | [WASM](WASM.md) | How does folo-wasm run detection, segmentation, pose, oriented boxes, classification and depth in the browser: the build, the JS API, performance? |
-| [FFI](FFI.md) | How do I detect, segment, find poses and oriented boxes, and classify from C, C++, or foreign language bindings over the native `folo-ffi` shared library? |
+| [FFI](FFI.md) | How do I run all seven vision tasks (detection, instance and semantic segmentation, pose, oriented boxes, classification and depth) from C, C++, or foreign language bindings over the native `folo-ffi` shared library? |
 
 ## Measure and compare
 

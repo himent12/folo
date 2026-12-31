@@ -152,6 +152,8 @@ opt_structs! {
         conf: Option<f32>, iou: Option<f32>, imgsz: Option<u32>, max_det: Option<usize>,
         classes: Option<Vec<ClassRef>>, @bool agnostic_nms, @bool detailed_timing,
     }
+    /// Per-call options accepted by `folo_semseg_predict_*` and `folo_depth_predict_*`.
+    MapOptions { imgsz: Option<u32>, @bool detailed_timing }
     /// Options accepted by `folo_tracker_new` and `folo_tracker_new_kind`: those of every tracker, then of BoT-SORT,
     /// then of OC-SORT.
     TrackerOptions {
@@ -288,7 +290,17 @@ macro_rules! impl_call_options {
         }
     )*};
 }
-impl_call_options!(TaskOptions, ClassifyOptions, ObbOptions);
+impl_call_options!(TaskOptions, ClassifyOptions, ObbOptions, MapOptions);
+
+impl MapOptions {
+    pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {
+        let opts: Self = parse_options(raw, "predict")?;
+        if let Some(imgsz) = opts.imgsz {
+            validate_imgsz(imgsz, "imgsz")?;
+        }
+        Ok(opts)
+    }
+}
 
 impl ClassifyOptions {
     /// How many classes to name, for a model with `num_classes` of them.

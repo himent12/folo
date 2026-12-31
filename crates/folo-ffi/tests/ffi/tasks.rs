@@ -13,11 +13,11 @@ use folo_data::{Image, ImageFormat, write_image};
 use folo_ffi::{
     FoloDetection, FoloImageView, FoloMaskFormat, FoloPixelFormat, FoloPoseModel, FoloPoseResult,
     FoloSegmentModel, FoloSegmentResult, FoloStatus, FoloTracker, folo_classify_free, folo_classify_load,
-    folo_detector_free, folo_detector_load, folo_model_inspect_task, folo_obb_free, folo_obb_load,
-    folo_pose_free, folo_pose_info_json, folo_pose_load, folo_pose_predict_file, folo_pose_predict_image,
-    folo_pose_result_free, folo_segment_free, folo_segment_info_json, folo_segment_load,
-    folo_segment_predict_file, folo_segment_predict_image, folo_segment_result_free, folo_string_free,
-    folo_tracker_reset,
+    folo_depth_free, folo_depth_load, folo_detector_free, folo_detector_load, folo_model_inspect_task,
+    folo_obb_free, folo_obb_load, folo_pose_free, folo_pose_info_json, folo_pose_load,
+    folo_pose_predict_file, folo_pose_predict_image, folo_pose_result_free, folo_segment_free,
+    folo_segment_info_json, folo_segment_load, folo_segment_predict_file, folo_segment_predict_image,
+    folo_segment_result_free, folo_semseg_free, folo_semseg_load, folo_string_free, folo_tracker_reset,
 };
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, TaskKind, save_weights_any};
 use folo_test_support::TestDir;
@@ -28,6 +28,7 @@ use folo_vision::segment::{self, SegDetection, SegPredictConfig};
 use folo_vision::{Detection, ModelConfig};
 
 use crate::classify_obb::{save_classify, save_obb, warm_up_on_images};
+use crate::semseg_depth::{save_depth, save_semseg};
 use crate::{
     OwnedPtr, WARM_UP_MOMENTUM, assert_fields, borrow_json, caller_frame, cstr, frame_kinds, last_err,
     output, path_cstr, save_tiny_v1, synthetic_rgb_image, take_json,
@@ -329,8 +330,9 @@ pub(crate) fn inspect(path: &Path) -> String {
     text
 }
 
-/// What each loader says about a file: detectors, segmentation, pose, classification, oriented boxes.
-fn load_status(path: &Path) -> [i32; 5] {
+/// What each loader says about a file: detectors, segmentation, pose, classification, oriented boxes, semantic
+/// segmentation, depth.
+fn load_status(path: &Path) -> [i32; 7] {
     let path = path_cstr(path);
     macro_rules! status {
         ($($load:ident, $free:ident;)*) => {[$({
@@ -350,6 +352,8 @@ fn load_status(path: &Path) -> [i32; 5] {
         folo_pose_load, folo_pose_free;
         folo_classify_load, folo_classify_free;
         folo_obb_load, folo_obb_free;
+        folo_semseg_load, folo_semseg_free;
+        folo_depth_load, folo_depth_free;
     }
 }
 
@@ -363,21 +367,21 @@ fn other_task(task: &str) -> FileMetadata {
 #[test]
 fn the_task_of_a_file_is_known_before_it_is_opened() {
     let dir = TestDir::new("ffi-inspect");
-    let tasks = ["detect", "segment", "pose", "classify", "obb", "semseg", "depth"];
+    let tasks = ["detect", "segment", "pose", "classify", "obb", "semseg", "depth", "caption"];
     let paths = tasks.map(|task| dir.join(task));
     save_tiny_v1(&paths[0], vec!["a".into()], IMGSZ, false);
     save_segment(&paths[1], false);
     save_pose(&paths[2], false, KeypointLayout::new([3, 3], None).unwrap());
     save_classify(&paths[3], false);
     save_obb(&paths[4], false, HeadMode::O2m);
+    save_semseg(&paths[5], false);
+    save_depth(&paths[6], false);
     let layer = folo_nn::Conv2d::new(folo_nn::Conv2dConfig::new(1, 1, 1), &mut Rng::seed(0));
-    for i in 5..7 {
-        save_weights_any(&paths[i], &other_task(tasks[i]), &layer).unwrap();
-    }
+    save_weights_any(&paths[7], &other_task(tasks[7]), &layer).unwrap();
     // Each kind of model refuses the files of the others.
     for (i, path) in paths.iter().enumerate() {
         assert_eq!(inspect(path), tasks[i]);
-        let mut want = [FoloStatus::InvalidWeights.code(); 5];
+        let mut want = [FoloStatus::InvalidWeights.code(); 7];
         if let Some(fits) = want.get_mut(i) {
             *fits = 0;
         }
@@ -396,7 +400,7 @@ fn the_task_of_a_file_is_known_before_it_is_opened() {
         let c = path_cstr(path);
         assert_eq!(unsafe { folo_model_inspect_task(c.as_ptr(), &mut out) }, want.code(), "{path:?}");
         assert!(out.is_null());
-        assert_eq!(load_status(path), [want.code(); 5], "{path:?}");
+        assert_eq!(load_status(path), [want.code(); 7], "{path:?}");
     }
     assert_eq!(unsafe { folo_model_inspect_task(ptr::null(), &mut out) }, FoloStatus::NullPointer.code());
     assert_eq!(
@@ -413,7 +417,7 @@ fn the_task_of_a_file_is_read_without_its_weights() {
     let path = dir.join("huge.folo");
     let bytes = 1_u64 << 36;
     let mut header = serde_json::to_vec(&serde_json::json!({
-        "__metadata__": other_task("depth").to_map(),
+        "__metadata__": other_task("caption").to_map(),
         "w": { "dtype": "F32", "shape": [bytes / 4], "data_offsets": [0, bytes] },
     }))
     .unwrap();
@@ -422,7 +426,7 @@ fn the_task_of_a_file_is_read_without_its_weights() {
     file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
     file.write_all(&header).unwrap();
     file.set_len(8 + header.len() as u64 + bytes).unwrap();
-    assert_eq!(inspect(&path), "depth");
+    assert_eq!(inspect(&path), "caption");
 }
 
 #[test]
