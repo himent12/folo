@@ -500,11 +500,12 @@ With `m = magnitude / 30`:
 | `cutout` | fill a square of `0.2 m` times the shorter side at a random place |
 
 The strengths are those of torchvision's `RandAugment`. The operations that only change colours give the bytes of
-Pillow. There are three differences from torchvision:
+Pillow. There are four differences from torchvision:
 
 - `cutout` is in the list. Leave it out of `ops` for torchvision's 14 operations.
 - Rotation and shear interpolate between pixels. torchvision takes the nearest pixel by default.
 - `solarize` at magnitude 0 does nothing. torchvision's inverts pure white.
+- torchvision rounds strengths to `f32`. At some magnitudes this changes a few colour values by 1.
 
 Each operation takes four numbers from the `Rng`, whichever it is, so the operations that follow do not depend on the
 image size. With `apply_sample`, boxes follow the affine step's rules (`BoxFilter`), and a box is dropped when `cutout`
@@ -690,7 +691,11 @@ let cached = cache.get_or_decode(path)?; // cached.image and cached.orig_size
   the folder at the start and what this process adds, not what other processes add later.
 - If an entry cannot be written, for example because the disk is full, the image is still returned.
 - `stats()` gives hits, misses, writes, evictions, failed writes, entries and bytes. `clear()` deletes the entries and
-  no other file. Use one folder per dataset.
+  no other file.
+- Use one folder per dataset and `max_side`. An image has one entry, so two runs that share a folder but not `max_side`
+  replace each other's entries and gain nothing.
+- An image is known by its absolute path. If a symbolic link in the path is changed to lead to another image, the cache
+  notices only when the length or the modification time differs.
 
 `CachedDataset::new(dataset, cache)` puts the cache in front of a `Dataset`, for use with `DataLoader`. Batches are the
 same as without it. It needs a cache without `max_side`, because a `Dataset` cannot report the size an image had before it

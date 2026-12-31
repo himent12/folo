@@ -234,6 +234,18 @@ fn boxes_stay_on_their_objects() {
         assert_eq!(covered, 18 * 18);
         assert_eq!((s.image.pixel(51, 36), s.image.pixel(68, 53)), (FILL, FILL));
     }
+    // A box without area is not kept because nothing of it is hidden.
+    let mut s = object([20, 20, 100, 70]);
+    s.boxes[0].w = 0.0;
+    step(Cutout, 30, false).apply_sample(&mut s, FILL, &BoxFilter::default());
+    assert_eq!((s.boxes.len(), s.weights.unwrap().len()), (1, 1));
+    // There is nothing to do in an image without pixels, whatever the operation.
+    for op in RandAugmentOp::ALL {
+        let mut s = object([50, 36, 74, 52]);
+        s.image = Image { width: 0, height: 0, data: Vec::new() };
+        step(op, 30, false).apply_sample(&mut s, FILL, &BoxFilter::default());
+        assert_eq!(s.boxes.len(), 2, "{op:?}");
+    }
     // Other operations leave the boxes alone.
     let (mut s, before) = (object([50, 36, 74, 52]), object([50, 36, 74, 52]));
     step(Solarize, 30, false).apply_sample(&mut s, FILL, &BoxFilter::default());

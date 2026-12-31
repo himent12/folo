@@ -87,7 +87,7 @@ pub(super) fn posterize(image: &mut Image, bits: u32) {
 fn blend(from: u8, v: u8, factor: f32) -> u8 {
     let factor = if (0.0..=2.0).contains(&factor) { factor } else { 1.0 };
     let moved = f32::from(from) + factor * (i32::from(v) - i32::from(from)) as f32;
-    // SAFETY: with such a factor, `moved` is a number from -510 to 765. The checks of `as` would keep the loops from
+    // SAFETY: with such a factor, `moved` is a number from -255 to 510. The checks of `as` would keep the loops from
     // being vectorised.
     unsafe { moved.to_int_unchecked::<i32>() }.clamp(0, 255) as u8
 }

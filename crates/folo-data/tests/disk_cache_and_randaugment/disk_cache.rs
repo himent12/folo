@@ -67,7 +67,7 @@ fn an_image_is_decoded_once_and_read_back_by_later_runs() {
     let first = cache(&dir, None, None);
     assert!(!is_hit(&first, &paths[0]) && is_hit(&first, &paths[0]));
     // Another spelling of the same path is the same image, and another image is not.
-    assert!(is_hit(&first, &dir.join("cache").join("..").join("0.png")));
+    assert!(is_hit(&first, &dir.join(".").join("0.png")));
     assert!(!is_hit(&first, &paths[1]));
     let stats = first.stats();
     assert_eq!((stats.hits, stats.misses, stats.stored, stats.entries), (2, 2, 2, 2));
@@ -77,6 +77,28 @@ fn an_image_is_decoded_once_and_read_back_by_later_runs() {
     let later = cache(&dir, None, None);
     assert_eq!((later.stats().entries, later.stats().bytes), (2, stats.bytes));
     assert!(is_hit(&later, &paths[0]) && is_hit(&later, &paths[1]));
+}
+
+/// On Unix `link/../a.png` is next to the folder that `link` leads to, not next to `link`.
+#[cfg(unix)]
+#[test]
+fn a_path_through_a_symlink_is_the_file_it_opens() {
+    let dir = TempDir::new("disk-cache-symlink");
+    fs::create_dir_all(dir.join("other/folder")).unwrap();
+    std::os::unix::fs::symlink(dir.join("other/folder"), dir.join("link")).unwrap();
+    let time = SystemTime::now() - Duration::from_secs(3600);
+    // The same length and time, so that only the path tells them apart.
+    for (seed, name) in ["a.png", "other/a.png"].into_iter().enumerate() {
+        let mut png = encode(&noise(12, 12, seed as u64), ImageFormat::Png).unwrap();
+        png.resize(2000, 0);
+        fs::write(dir.join(name), png).unwrap();
+        File::options().write(true).open(dir.join(name)).unwrap().set_modified(time).unwrap();
+    }
+    let cache = cache(&dir, None, None);
+    let [near, far] = ["a.png", "link/../a.png"].map(|name| dir.join(name));
+    assert_ne!(read_image(&near).unwrap(), read_image(&far).unwrap());
+    assert!(!is_hit(&cache, &near) && !is_hit(&cache, &far));
+    assert!(is_hit(&cache, &near) && is_hit(&cache, &far));
 }
 
 #[test]
@@ -246,6 +268,43 @@ fn threads_and_caches_share_a_folder() {
     }
 }
 
+/// Eviction, `clear` and rewrites while other threads read must not leave the count apart from the folder: an entry
+/// that is counted but gone would take room for as long as the cache is open.
+#[test]
+fn the_count_matches_the_folder_after_threads_evict_and_clear() {
+    let dir = TempDir::new("disk-cache-count");
+    let paths = sources(&dir, 8, (64, 48));
+    let entry = HEADER + 64 * 48 * 3;
+    let fill = cache(&dir, None, None);
+    for round in 0..12 {
+        paths[..4].iter().for_each(|p| drop(fill.get_or_decode(p).unwrap()));
+        // Room for the four entries that are there, so that each new one evicts one that others may be reading.
+        let cache = cache(&dir, None, Some(4 * entry));
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (cache, paths) = (&cache, &paths);
+                s.spawn(move || {
+                    for i in 0..12 {
+                        cache.get_or_decode(&paths[(i * 3 + t) % paths.len()]).unwrap();
+                        if round % 2 == 1 && t == 0 && i % 4 == 3 {
+                            cache.clear().unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let on_disk: Vec<u64> = files(cache.dir()).iter().map(|f| f.metadata().unwrap().len()).collect();
+        let stats = cache.stats();
+        assert_eq!(
+            (stats.entries, stats.bytes),
+            (on_disk.len() as u64, on_disk.iter().sum()),
+            "round {round}"
+        );
+        assert!(stats.bytes <= 4 * entry && stats.write_errors == 0, "round {round}: {stats:?}");
+        fill.clear().unwrap();
+    }
+}
+
 #[test]
 fn clearing_removes_only_files_of_the_cache() {
     let dir = TempDir::new("disk-cache-clear");
@@ -255,16 +314,21 @@ fn clearing_removes_only_files_of_the_cache() {
     let entry = files(first.dir())[0].file_name().unwrap().to_str().unwrap().to_string();
     let [stopped, writing] = ["1-0", "2-0"].map(|id| first.dir().join(format!(".{entry}.{id}.tmp")));
     let notes = first.dir().join("notes.txt");
-    [&stopped, &writing, &notes].iter().for_each(|f| fs::write(f, "x").unwrap());
-    age(&stopped, 2);
-    age(&notes, 2);
+    // Names that look like the cache's, but that it never gives.
+    let similar = ["backup", "1-", "1-0-0", "01-0"].map(|id| first.dir().join(format!(".{entry}.{id}.tmp")));
+    let mut foreign = [&similar[..], &[notes]].concat();
+    foreign.sort();
+    for file in foreign.iter().chain([&stopped, &writing]) {
+        fs::write(file, "x").unwrap();
+        age(file, if *file == writing { 0 } else { 2 });
+    }
 
     // Opening removes what a stopped run left, but not what another run may be writing.
     let cache = cache(&dir, None, None);
-    assert!(!stopped.exists() && writing.exists());
+    assert!(!stopped.exists() && writing.exists() && foreign.iter().all(|f| f.exists()));
     assert!(is_hit(&cache, &paths[0]));
     cache.clear().unwrap();
-    assert_eq!(files(cache.dir()), [notes]);
+    assert_eq!(files(cache.dir()), foreign);
     let stats = cache.stats();
     assert_eq!((stats.entries, stats.bytes, stats.hits), (0, 0, 1));
     assert!(!is_hit(&cache, &paths[0]) && is_hit(&cache, &paths[0]));

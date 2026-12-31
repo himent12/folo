@@ -196,6 +196,9 @@ impl RandAugmentStep {
         let Sample { image, boxes, weights } = sample;
         self.apply(image, fill);
         let (w, h) = (image.width, image.height);
+        if w == 0 || h == 0 {
+            return;
+        }
         if let Some(matrix) = self.motion(w, h) {
             transform_boxes_in_place(boxes, weights.as_mut(), None, w, h, &matrix.into(), w, h, filter);
         } else if let Some(hole) = self.cutout(w, h) {
@@ -204,7 +207,7 @@ impl RandAugmentStep {
                 let [x0, y0, x1, y1] = b.pixel_xyxy(w, h);
                 let hidden = (x1.min(hx1) - x0.max(hx0)).max(0.0) * (y1.min(hy1) - y0.max(hy0)).max(0.0);
                 let area = (x1 - x0) * (y1 - y0);
-                (area - hidden >= MIN_VISIBLE_AREA_RATIO * area).then_some(b)
+                (area > 0.0 && area - hidden >= MIN_VISIBLE_AREA_RATIO * area).then_some(b)
             });
         }
     }

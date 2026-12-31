@@ -82,7 +82,10 @@ impl DiskImageCache {
     /// Opens the cache in `dir`, creating the folder if needed. Entries from earlier runs are kept, except that the
     /// oldest go if they take more than `max_bytes`.
     ///
-    /// Give each dataset its own folder. The cache touches only files with the names it gives.
+    /// Give each dataset and each `max_side` its own folder. An image has one entry, so two runs that share a folder but
+    /// not `max_side` would replace each other's. The cache touches only files with the names it gives.
+    ///
+    /// Fails if the process has a [read guard](crate::guard) that refuses `dir`.
     pub fn open(dir: impl Into<PathBuf>, options: DiskCacheOptions) -> Result<Self> {
         if options.max_side == Some(0) {
             bail_cfg!("the max_side of a disk cache must be at least 1");
@@ -120,15 +123,19 @@ impl DiskImageCache {
         // Taken before the pixels are read: if the file changes in between, the entry is out of date from the start.
         let meta = crate::guard::check(path).and_then(|()| std::fs::metadata(path)).map_err(io)?;
         let stamp = Stamp::of(&meta);
-        let tag = stamp.map(|stamp| Tag::new(path, stamp, self.options.max_side));
+        let tag = stamp
+            .map(|stamp| Tag::new(path, stamp, self.options.max_side))
+            .filter(|tag| crate::guard::allowed(&entry::path(&self.dir, tag.key)));
         if let Some(tag) = &tag {
+            let seen = self.index().look(tag.key);
             if let Some(found) = entry::read(&self.dir, tag) {
-                self.index().hit(tag.key, entry::file_len(&found.image));
+                self.index().hit(&self.dir, tag.key, seen, entry::file_len(&found.image));
                 return Ok(found);
             }
-            self.index().forget(&self.dir, tag.key);
+            self.index().forget(&self.dir, tag.key, seen);
+        } else {
+            self.index().misses += 1;
         }
-        self.index().misses += 1;
         let decoded = self.decode(path)?;
         if let Some(tag) = tag.filter(|_| stamp.is_some_and(|s| s.settled(SystemTime::now()))) {
             self.store(&tag, &decoded);
@@ -153,10 +160,11 @@ impl DiskImageCache {
 
     fn store(&self, tag: &Tag, decoded: &CachedImage) {
         let len = entry::file_len(&decoded.image);
-        if self.index().reserve(&self.dir, tag.key, len, self.options.max_bytes) {
+        let reserved = self.index().reserve(&self.dir, tag.key, len, self.options.max_bytes);
+        if let Some(reserved) = reserved {
             // Not under the lock: other threads go on reading and writing.
             let written = entry::write(&self.dir, tag, decoded).is_ok();
-            self.index().finish(tag.key, written);
+            self.index().finish(&self.dir, tag.key, reserved, written);
         }
     }
 
