@@ -35,6 +35,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   flat keypoints, `folo_model_inspect_task`, BGR and BGRA frames read without a converted copy, and
   `folo_tracker_new_kind` / `folo_tracker_update_pixels` for BoT-SORT and OC-SORT with camera motion compensation. All
   existing symbols and structs are unchanged ([docs/FFI.md](docs/FFI.md)).
+- **C API for image classification and oriented boxes**: `folo_classify_*` with the best classes by name and every
+  probability, and `folo_obb_*` with rotated boxes, their corners and a class filter that applies before NMS. All
+  existing symbols and structs are unchanged ([docs/FFI.md](docs/FFI.md)).
 - **Instance segmentation and pose** (`folo train --task segment|pose` and the Rust API): `FoloSegmentModel` and `FoloPoseModel` add YOLO-seg masks or YOLO-pose keypoints to any FOLO detector, with YOLO label readers, synthetic data, `TaskTrainer`, mask and OKS mAP, `.folo` files and ONNX export. `folo val`, `predict` and `export` find the task in the file ([docs/CLI.md](docs/CLI.md#segmentation-and-pose), [docs/VISION.md](docs/VISION.md#instance-segmentation-and-pose)).
 - **Semantic segmentation** (Rust API): `FoloSemSegModel` gives every pixel a class, with the backbone and neck of any FOLO detector and a light feature pyramid decoder. With PNG masks and synthetic data, a cross-entropy and Dice loss, `SemSegTrainer`, mean IoU, `.folo` files and ONNX export ([docs/VISION.md](docs/VISION.md#semantic-segmentation)).
 - **Server monitoring**: `folo serve` answers `/healthz`, `/readyz` and Prometheus `/metrics`, gives every response an `X-Request-Id` that its log lines share, and shuts down as soon as its cloud threads end ([docs/SERVER.md](docs/SERVER.md#monitoring)).

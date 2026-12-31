@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use folo_vision::obb::ObbDetection;
 use folo_vision::pose::PoseDetection;
 use folo_vision::{Detection, Prediction, Timing, TrackedDetection};
 
@@ -29,6 +30,10 @@ c_structs! {
     FoloSegmentModel { _private: [u8; 0] }
     /// Opaque handle to a loaded pose model (`folo.task` is `"pose"`).
     FoloPoseModel { _private: [u8; 0] }
+    /// Opaque handle to a loaded image classifier (`folo.task` is `"classify"`).
+    FoloClassifyModel { _private: [u8; 0] }
+    /// Opaque handle to a loaded oriented-box detector (`folo.task` is `"obb"`).
+    FoloObbModel { _private: [u8; 0] }
 }
 
 macro_rules! c_enums {
@@ -226,11 +231,51 @@ c_structs! {
         pub timing: FoloTiming => "Per-stage timing breakdown.",
         pub json: *const c_char => "Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).",
     }
+    /// One class of a classified image.
+    [Clone, Copy, Debug] FoloClassScore {
+        pub class_id: u32 => "Zero-based class index.",
+        pub score: f32 => "Probability of the class in `[0, 1]`.",
+        pub name: *const c_char => "Class name (owned by the result; do not pass to `folo_string_free`).",
+    }
+    /// Class probabilities of one image (free at most once with `folo_classify_result_free`).
+    FoloClassifyResult {
+        pub width: u32 => "Original image width in pixels.", pub height: u32 => "Original image height in pixels.",
+        pub top: *mut FoloClassScore => "Owned array of the `num_top` most likely classes, best first.",
+        pub num_top: usize => "Number of entries in `top`: `top_k`, or all classes if there are fewer.",
+        pub scores: *mut f32 => "Owned array with the probability of every class, by class index. They add up to 1.",
+        pub num_classes: usize => "Number of entries in `scores`.",
+        pub timing: FoloTiming => "Per-stage timing breakdown.",
+        pub json: *const c_char => "Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).",
+    }
+    /// One detected oriented box in original-image pixels.
+    [Clone, Copy, Debug, PartialEq] FoloObbDetection {
+        pub cx: f32 => "Centre x in pixels.", pub cy: f32 => "Centre y in pixels.",
+        pub w: f32 => "Side along the direction of `angle`, in pixels.", pub h: f32 => "The other side in pixels.",
+        pub angle: f32 => "Rotation in radians in `[0, pi/2)`, clockwise on screen.",
+        pub corners: [f32; 8] => "The corners `x0, y0, x1, y1, x2, y2, x3, y3` in drawing order. They can lie outside the image.",
+        pub score: f32 => "Confidence score in `[0, 1]`.", pub class_id: u32 => "Zero-based class index.",
+    }
+    /// Oriented boxes of one image (free at most once with `folo_obb_result_free`).
+    FoloObbResult {
+        pub width: u32 => "Original image width in pixels.", pub height: u32 => "Original image height in pixels.",
+        pub detections: *mut FoloObbDetection => "Owned array of `num_detections` detections, best first (NULL when there are none).",
+        pub num_detections: usize => "Number of entries in `detections`.",
+        pub timing: FoloTiming => "Per-stage timing breakdown.",
+        pub json: *const c_char => "Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).",
+    }
 }
 
 impl From<&Detection> for FoloDetection {
     fn from(d: &Detection) -> Self {
         Self { x1: d.bbox.x1, y1: d.bbox.y1, x2: d.bbox.x2, y2: d.bbox.y2, score: d.score, class_id: d.class }
+    }
+}
+
+impl From<&ObbDetection> for FoloObbDetection {
+    fn from(d: &ObbDetection) -> Self {
+        let ([cx, cy, w, h, angle], [a, b, c, e]) = (d.bbox.to_array(), d.bbox.corners());
+        let corners = [a[0], a[1], b[0], b[1], c[0], c[1], e[0], e[1]];
+        Self { cx, cy, w, h, angle, corners, score: d.score, class_id: d.class }
     }
 }
 
@@ -511,6 +556,88 @@ pub(crate) unsafe fn free_pose_result(ptr: *mut FoloPoseResult) {
         unsafe {
             free_boxed_slice(boxed.detections, boxed.num_detections);
             free_boxed_slice(boxed.keypoints, values);
+            free_struct_cstring(boxed.json);
+        }
+    }
+}
+
+/// One of the most likely classes of an image: id, probability and name.
+pub(crate) type NamedClass = (u32, f32, CString);
+
+/// Box a [`FoloClassifyResult`].
+pub(crate) fn alloc_classify_result(
+    [width, height]: [u32; 2],
+    top: Vec<NamedClass>,
+    scores: Vec<f32>,
+    timing: Timing,
+    json: CString,
+) -> *mut FoloClassifyResult {
+    let named =
+        |(class_id, score, name): NamedClass| FoloClassScore { class_id, score, name: name.into_raw() };
+    let (top, num_top) = boxed_slice_into_raw(top.into_iter().map(named).collect());
+    let (scores, num_classes) = boxed_slice_into_raw(scores.into_boxed_slice());
+    Box::into_raw(Box::new(FoloClassifyResult {
+        width,
+        height,
+        top,
+        num_top,
+        scores,
+        num_classes,
+        timing: timing.into(),
+        json: json.into_raw().cast_const(),
+    }))
+}
+
+/// Frees a [`FoloClassifyResult`]. Safe on NULL; free at most once.
+///
+/// # Safety
+/// `ptr` must be NULL or a live pointer previously returned by [`alloc_classify_result`].
+pub(crate) unsafe fn free_classify_result(ptr: *mut FoloClassifyResult) {
+    if !ptr.is_null() {
+        // SAFETY: Caller guarantees `ptr` was returned by `alloc_classify_result` and has not been freed.
+        let boxed = unsafe { Box::from_raw(ptr) };
+        unsafe {
+            if !boxed.top.is_null() {
+                for i in 0..boxed.num_top {
+                    free_struct_cstring((*boxed.top.add(i)).name);
+                }
+            }
+            free_boxed_slice(boxed.top, boxed.num_top);
+            free_boxed_slice(boxed.scores, boxed.num_classes);
+            free_struct_cstring(boxed.json);
+        }
+    }
+}
+
+/// Box a [`FoloObbResult`].
+pub(crate) fn alloc_obb_result(
+    [width, height]: [u32; 2],
+    found: &[ObbDetection],
+    timing: Timing,
+    json: CString,
+) -> *mut FoloObbResult {
+    let (detections, num_detections) =
+        boxed_slice_into_raw(found.iter().map(FoloObbDetection::from).collect());
+    Box::into_raw(Box::new(FoloObbResult {
+        width,
+        height,
+        detections,
+        num_detections,
+        timing: timing.into(),
+        json: json.into_raw().cast_const(),
+    }))
+}
+
+/// Frees a [`FoloObbResult`]. Safe on NULL; free at most once.
+///
+/// # Safety
+/// `ptr` must be NULL or a live pointer previously returned by [`alloc_obb_result`].
+pub(crate) unsafe fn free_obb_result(ptr: *mut FoloObbResult) {
+    if !ptr.is_null() {
+        // SAFETY: Caller guarantees `ptr` was returned by `alloc_obb_result` and has not been freed.
+        let boxed = unsafe { Box::from_raw(ptr) };
+        unsafe {
+            free_boxed_slice(boxed.detections, boxed.num_detections);
             free_struct_cstring(boxed.json);
         }
     }

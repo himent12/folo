@@ -27,7 +27,7 @@ fn the_header_declares_exactly_the_exported_functions() {
         HEADER.lines().flat_map(|l| types.iter().filter_map(|t| l.strip_prefix(t))).collect();
     let declared = functions(&declared.into_iter().map(|l| format!("\n{l}")).collect::<String>(), "\n");
     assert_eq!(declared, exported);
-    assert!(declared.len() > 35, "{declared:?}");
+    assert!(declared.len() > 47, "{declared:?}");
 }
 
 /// Compile-time checks of everything whose value both sides have to agree on.
@@ -56,6 +56,10 @@ fn assertions() -> String {
             width, height, detections, masks, num_detections, mask_data, mask_data_len, mask_format, timing, json
         }
         FoloPoseResult { width, height, detections, num_detections, keypoints, kpt_count, kpt_stride, timing, json }
+        FoloClassScore { class_id, score, name }
+        FoloClassifyResult { width, height, top, num_top, scores, num_classes, timing, json }
+        FoloObbDetection { cx, cy, w, h, angle, corners, score, class_id }
+        FoloObbResult { width, height, detections, num_detections, timing, json }
     }
     check!(
         format!("FOLO_ABI_VERSION == {FOLO_ABI_VERSION}"),

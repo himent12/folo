@@ -34,26 +34,30 @@ use crate::error::{
     to_json,
 };
 use crate::export::export_model;
-use crate::ingest::borrow_image;
+use crate::ingest::{borrow_frame, borrow_image};
 use crate::options::{
-    ExportOptions, LoadOptions, PredictOptions, ProfileOptions, TaskOptions, TrackerOptions,
+    ClassifyOptions, ExportOptions, LoadOptions, ObbOptions, PredictOptions, ProfileOptions, TaskOptions,
+    TrackerOptions,
 };
 use crate::task::{
-    POSE_MODELS, SEGMENT_MODELS, Source, inspect_task, pose_info_json, predict_pose, predict_segment,
-    segment_info_json,
+    CLASSIFY_MODELS, OBB_MODELS, POSE_MODELS, SEGMENT_MODELS, Source, TaskHandle, TaskNet,
+    classify_info_json, inspect_task, obb_info_json, pose_info_json, predict_classify, predict_obb,
+    predict_pose, predict_segment, segment_info_json,
 };
 use crate::tracker::{
     TRACKERS, create_tracker, reset_tracker, tracker_kind, update_tracker_handle, update_tracker_pixels,
 };
 use crate::types::{
-    free_batch_prediction, free_pose_result, free_prediction, free_segment_result, free_track_list,
+    HandleTable, free_batch_prediction, free_classify_result, free_obb_result, free_pose_result,
+    free_prediction, free_segment_result, free_track_list,
 };
 
 pub use crate::error::FoloStatus;
 pub use crate::types::{
-    FoloBatchPrediction, FoloDetection, FoloDetector, FoloImageView, FoloMask, FoloMaskFormat,
-    FoloPixelFormat, FoloPoseModel, FoloPoseResult, FoloPrediction, FoloSegmentModel, FoloSegmentResult,
-    FoloTiming, FoloTrackList, FoloTrackedDetection, FoloTracker, FoloTrackerKind,
+    FoloBatchPrediction, FoloClassScore, FoloClassifyModel, FoloClassifyResult, FoloDetection, FoloDetector,
+    FoloImageView, FoloMask, FoloMaskFormat, FoloObbDetection, FoloObbModel, FoloObbResult, FoloPixelFormat,
+    FoloPoseModel, FoloPoseResult, FoloPrediction, FoloSegmentModel, FoloSegmentResult, FoloTiming,
+    FoloTrackList, FoloTrackedDetection, FoloTracker, FoloTrackerKind,
 };
 
 /// Current C ABI version (`FOLO_ABI_VERSION` in `include/folo.h`).
@@ -123,26 +127,38 @@ unsafe fn predict_context(
     Ok((handle, opts))
 }
 
-unsafe fn predict_task<H, R>(
+unsafe fn load_task<M: TaskNet, C>(
+    table: &HandleTable<TaskHandle<M>, C>,
+    model_path: *const c_char,
+    options_json: *const c_char,
+) -> FfiResult<*mut C> {
+    // SAFETY: Caller guarantees readable NUL-terminated strings when non-null.
+    let path = unsafe { read_cstr(model_path, "model_path")? };
+    let opts = LoadOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?;
+    task::load(table, Path::new(path), &opts)
+}
+
+unsafe fn predict_task<H, O, R>(
     handle: &H,
     source: FfiResult<Source<'_>>,
     options_json: *const c_char,
-    predict: impl FnOnce(&H, Source<'_>, &TaskOptions) -> FfiResult<*mut R>,
+    parse: impl FnOnce(Option<&str>) -> FfiResult<O>,
+    predict: impl FnOnce(&H, Source<'_>, &O) -> FfiResult<*mut R>,
 ) -> FfiResult<*mut R> {
     let source = source?;
     // SAFETY: Caller guarantees readable NUL-terminated string when non-null.
-    let opts = TaskOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?;
+    let opts = parse(unsafe { read_opt_cstr(options_json, "options_json")? })?;
     predict(handle, source, &opts)
 }
 
 /// # Safety
-/// As [`borrow_image`], for a non-null `image`.
+/// As [`borrow_frame`], for a non-null `image`.
 unsafe fn pixels<'a>(image: *const FoloImageView) -> FfiResult<Source<'a>> {
     if image.is_null() {
         return Err(FfiError::null_ptr("image"));
     }
     // SAFETY: Not null, and the caller guarantees the rest.
-    Ok(Source::Pixels(unsafe { borrow_image(&*image)? }))
+    Ok(Source::Pixels(unsafe { borrow_frame(&*image)? }))
 }
 
 /// # Safety
@@ -283,6 +299,26 @@ ffi_free! {
     /// # Safety
     /// `result` must be NULL or a live pointer returned by a `folo_pose_predict_*` function.
     fn folo_pose_result_free(result: *mut FoloPoseResult) => unsafe { free_pose_result(result) };
+    /// Frees a [`FoloClassifyModel`] handle. Safe on NULL and double-free safe (monotonic handle registry).
+    ///
+    /// # Safety
+    /// `model` must be NULL or an opaque handle returned by [`folo_classify_load`].
+    fn folo_classify_free(model: *mut FoloClassifyModel) => CLASSIFY_MODELS.remove(model);
+    /// Frees a [`FoloClassifyResult`] with its arrays and class names. Safe on NULL; non-null pointers must be freed at most once.
+    ///
+    /// # Safety
+    /// `result` must be NULL or a live pointer returned by a `folo_classify_predict_*` function.
+    fn folo_classify_result_free(result: *mut FoloClassifyResult) => unsafe { free_classify_result(result) };
+    /// Frees a [`FoloObbModel`] handle. Safe on NULL and double-free safe (monotonic handle registry).
+    ///
+    /// # Safety
+    /// `model` must be NULL or an opaque handle returned by [`folo_obb_load`].
+    fn folo_obb_free(model: *mut FoloObbModel) => OBB_MODELS.remove(model);
+    /// Frees a [`FoloObbResult`] with its boxes. Safe on NULL; non-null pointers must be freed at most once.
+    ///
+    /// # Safety
+    /// `result` must be NULL or a live pointer returned by a `folo_obb_predict_*` function.
+    fn folo_obb_result_free(result: *mut FoloObbResult) => unsafe { free_obb_result(result) };
 }
 
 ffi_out_fns! {
@@ -415,9 +451,7 @@ ffi_out_fns! {
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_model` must be a valid, aligned, writable pointer to `*mut FoloSegmentModel`.
     fn folo_segment_load(model_path: *const c_char, options_json: *const c_char) -> (out_model: *mut *mut FoloSegmentModel) => {
-        let path = read_cstr(model_path, "model_path")?;
-        let opts = LoadOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
-        SEGMENT_MODELS.insert(task::open(Path::new(path), &opts)?)
+        load_task(&SEGMENT_MODELS, model_path, options_json)
     };
     /// Returns segmentation model metadata as JSON. Free `*out_json` at most once with [`folo_string_free`].
     ///
@@ -434,7 +468,7 @@ ffi_out_fns! {
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloSegmentResult`.
     fn folo_segment_predict_image(model: *const FoloSegmentModel, image: *const FoloImageView, options_json: *const c_char) -> (out_result: *mut *mut FoloSegmentResult) => {
-        predict_task(&*SEGMENT_MODELS.lookup(model)?, pixels(image), options_json, predict_segment)
+        predict_task(&*SEGMENT_MODELS.lookup(model)?, pixels(image), options_json, TaskOptions::parse, predict_segment)
     };
     /// Finds and outlines the objects in an image file on disk.
     /// Free `*out_result` at most once with [`folo_segment_result_free`].
@@ -444,7 +478,7 @@ ffi_out_fns! {
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloSegmentResult`.
     fn folo_segment_predict_file(model: *const FoloSegmentModel, image_path: *const c_char, options_json: *const c_char) -> (out_result: *mut *mut FoloSegmentResult) => {
-        predict_task(&*SEGMENT_MODELS.lookup(model)?, image_file(image_path), options_json, predict_segment)
+        predict_task(&*SEGMENT_MODELS.lookup(model)?, image_file(image_path), options_json, TaskOptions::parse, predict_segment)
     };
     /// Loads a `.folo` pose model for inference. Free with [`folo_pose_free`].
     ///
@@ -453,9 +487,7 @@ ffi_out_fns! {
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_model` must be a valid, aligned, writable pointer to `*mut FoloPoseModel`.
     fn folo_pose_load(model_path: *const c_char, options_json: *const c_char) -> (out_model: *mut *mut FoloPoseModel) => {
-        let path = read_cstr(model_path, "model_path")?;
-        let opts = LoadOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
-        POSE_MODELS.insert(task::open(Path::new(path), &opts)?)
+        load_task(&POSE_MODELS, model_path, options_json)
     };
     /// Returns pose model metadata as JSON. Free `*out_json` at most once with [`folo_string_free`].
     ///
@@ -472,7 +504,7 @@ ffi_out_fns! {
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloPoseResult`.
     fn folo_pose_predict_image(model: *const FoloPoseModel, image: *const FoloImageView, options_json: *const c_char) -> (out_result: *mut *mut FoloPoseResult) => {
-        predict_task(&*POSE_MODELS.lookup(model)?, pixels(image), options_json, predict_pose)
+        predict_task(&*POSE_MODELS.lookup(model)?, pixels(image), options_json, TaskOptions::parse, predict_pose)
     };
     /// Finds the objects in an image file on disk and their keypoints.
     /// Free `*out_result` at most once with [`folo_pose_result_free`].
@@ -482,7 +514,79 @@ ffi_out_fns! {
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloPoseResult`.
     fn folo_pose_predict_file(model: *const FoloPoseModel, image_path: *const c_char, options_json: *const c_char) -> (out_result: *mut *mut FoloPoseResult) => {
-        predict_task(&*POSE_MODELS.lookup(model)?, image_file(image_path), options_json, predict_pose)
+        predict_task(&*POSE_MODELS.lookup(model)?, image_file(image_path), options_json, TaskOptions::parse, predict_pose)
+    };
+    /// Loads a `.folo` image classifier for inference. Free with [`folo_classify_free`].
+    ///
+    /// # Safety
+    /// - `model_path` must be a valid NUL-terminated UTF-8 C string.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_model` must be a valid, aligned, writable pointer to `*mut FoloClassifyModel`.
+    fn folo_classify_load(model_path: *const c_char, options_json: *const c_char) -> (out_model: *mut *mut FoloClassifyModel) => {
+        load_task(&CLASSIFY_MODELS, model_path, options_json)
+    };
+    /// Returns classifier metadata as JSON. Free `*out_json` at most once with [`folo_string_free`].
+    ///
+    /// # Safety
+    /// `out_json` must be a valid, aligned, writable pointer to `*mut c_char`.
+    fn folo_classify_info_json(model: *const FoloClassifyModel) -> (out_json: *mut *mut c_char) => {
+        alloc_owned_cstring(classify_info_json(&*CLASSIFY_MODELS.lookup(model)?)?)
+    };
+    /// Classifies the central square of a borrowed [`FoloImageView`].
+    /// Free `*out_result` at most once with [`folo_classify_result_free`].
+    ///
+    /// # Safety
+    /// - `image` must be as for [`folo_detector_predict_image`].
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloClassifyResult`.
+    fn folo_classify_predict_image(model: *const FoloClassifyModel, image: *const FoloImageView, options_json: *const c_char) -> (out_result: *mut *mut FoloClassifyResult) => {
+        predict_task(&*CLASSIFY_MODELS.lookup(model)?, pixels(image), options_json, ClassifyOptions::parse, predict_classify)
+    };
+    /// Classifies the central square of an image file on disk.
+    /// Free `*out_result` at most once with [`folo_classify_result_free`].
+    ///
+    /// # Safety
+    /// - `image_path` must be a valid NUL-terminated UTF-8 C string.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloClassifyResult`.
+    fn folo_classify_predict_file(model: *const FoloClassifyModel, image_path: *const c_char, options_json: *const c_char) -> (out_result: *mut *mut FoloClassifyResult) => {
+        predict_task(&*CLASSIFY_MODELS.lookup(model)?, image_file(image_path), options_json, ClassifyOptions::parse, predict_classify)
+    };
+    /// Loads a `.folo` oriented-box detector for inference. Free with [`folo_obb_free`].
+    ///
+    /// # Safety
+    /// - `model_path` must be a valid NUL-terminated UTF-8 C string.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_model` must be a valid, aligned, writable pointer to `*mut FoloObbModel`.
+    fn folo_obb_load(model_path: *const c_char, options_json: *const c_char) -> (out_model: *mut *mut FoloObbModel) => {
+        load_task(&OBB_MODELS, model_path, options_json)
+    };
+    /// Returns oriented-box detector metadata as JSON. Free `*out_json` at most once with [`folo_string_free`].
+    ///
+    /// # Safety
+    /// `out_json` must be a valid, aligned, writable pointer to `*mut c_char`.
+    fn folo_obb_info_json(model: *const FoloObbModel) -> (out_json: *mut *mut c_char) => {
+        alloc_owned_cstring(obb_info_json(&*OBB_MODELS.lookup(model)?)?)
+    };
+    /// Finds the oriented boxes of the objects in a borrowed [`FoloImageView`].
+    /// Free `*out_result` at most once with [`folo_obb_result_free`].
+    ///
+    /// # Safety
+    /// - `image` must be as for [`folo_detector_predict_image`].
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloObbResult`.
+    fn folo_obb_predict_image(model: *const FoloObbModel, image: *const FoloImageView, options_json: *const c_char) -> (out_result: *mut *mut FoloObbResult) => {
+        predict_task(&*OBB_MODELS.lookup(model)?, pixels(image), options_json, ObbOptions::parse, predict_obb)
+    };
+    /// Finds the oriented boxes of the objects in an image file on disk.
+    /// Free `*out_result` at most once with [`folo_obb_result_free`].
+    ///
+    /// # Safety
+    /// - `image_path` must be a valid NUL-terminated UTF-8 C string.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloObbResult`.
+    fn folo_obb_predict_file(model: *const FoloObbModel, image_path: *const c_char, options_json: *const c_char) -> (out_result: *mut *mut FoloObbResult) => {
+        predict_task(&*OBB_MODELS.lookup(model)?, image_file(image_path), options_json, ObbOptions::parse, predict_obb)
     };
     /// Creates a ByteTrack multi-object tracker handle. Free with [`folo_tracker_free`].
     ///

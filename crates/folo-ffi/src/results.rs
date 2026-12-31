@@ -82,14 +82,19 @@ impl MetadataJson {
     }
 }
 
+/// Opens an object with a class, its name and its score.
+pub(crate) fn write_class(out: &mut Json, class: u32, score: f32, classes: &[String]) -> FfiResult<()> {
+    out.field("{\"class\":", &class)?;
+    match classes.get(class as usize) {
+        Some(name) => out.field(",\"name\":", name)?,
+        None => out.field(",\"name\":", &format_args!("class{class}"))?,
+    }
+    out.field(",\"score\":", &score)
+}
+
 /// Appends the fields of a box, up to but without the closing brace.
 pub(crate) fn write_box(out: &mut Json, d: &Detection, classes: &[String]) -> FfiResult<()> {
-    out.field("{\"class\":", &d.class)?;
-    match classes.get(d.class as usize) {
-        Some(name) => out.field(",\"name\":", name)?,
-        None => out.field(",\"name\":", &format_args!("class{}", d.class))?,
-    }
-    out.field(",\"score\":", &d.score)?;
+    write_class(out, d.class, d.score, classes)?;
     out.field(",\"x1\":", &d.bbox.x1)?;
     out.field(",\"y1\":", &d.bbox.y1)?;
     out.field(",\"x2\":", &d.bbox.x2)?;

@@ -1,6 +1,8 @@
 //! Segmentation, pose and `folo_model_inspect_task`, compared with the engine's own models.
 
 use std::ffi::{CStr, c_char};
+#[cfg(unix)]
+use std::io::Write as _;
 use std::path::Path;
 use std::{ptr, slice};
 
@@ -9,29 +11,32 @@ use folo_data::dataset::pose::KeypointLayout;
 use folo_data::dataset::seg::BitMask;
 use folo_data::{Image, ImageFormat, write_image};
 use folo_ffi::{
-    FoloDetection, FoloDetector, FoloImageView, FoloMaskFormat, FoloPixelFormat, FoloPoseModel,
-    FoloPoseResult, FoloSegmentModel, FoloSegmentResult, FoloStatus, FoloTracker, folo_detector_load,
-    folo_model_inspect_task, folo_pose_free, folo_pose_info_json, folo_pose_load, folo_pose_predict_file,
-    folo_pose_predict_image, folo_pose_result_free, folo_segment_free, folo_segment_info_json,
-    folo_segment_load, folo_segment_predict_file, folo_segment_predict_image, folo_segment_result_free,
-    folo_string_free, folo_tracker_reset,
+    FoloDetection, FoloImageView, FoloMaskFormat, FoloPixelFormat, FoloPoseModel, FoloPoseResult,
+    FoloSegmentModel, FoloSegmentResult, FoloStatus, FoloTracker, folo_classify_free, folo_classify_load,
+    folo_detector_free, folo_detector_load, folo_model_inspect_task, folo_obb_free, folo_obb_load,
+    folo_pose_free, folo_pose_info_json, folo_pose_load, folo_pose_predict_file, folo_pose_predict_image,
+    folo_pose_result_free, folo_segment_free, folo_segment_info_json, folo_segment_load,
+    folo_segment_predict_file, folo_segment_predict_image, folo_segment_result_free, folo_string_free,
+    folo_tracker_reset,
 };
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, TaskKind, save_weights_any};
 use folo_test_support::TestDir;
+use folo_vision::model::HeadMode;
 use folo_vision::nms::NmsConfig;
 use folo_vision::pose::{self, PoseDetection, TaskModel};
 use folo_vision::segment::{self, SegDetection, SegPredictConfig};
 use folo_vision::{Detection, ModelConfig};
 
+use crate::classify_obb::{save_classify, save_obb, warm_up_on_images};
 use crate::{
     OwnedPtr, WARM_UP_MOMENTUM, assert_fields, borrow_json, caller_frame, cstr, frame_kinds, last_err,
-    output, path_cstr, save_tiny_v1, synthetic_rgb_image, take_json, warm_up,
+    output, path_cstr, save_tiny_v1, synthetic_rgb_image, take_json,
 };
 
-const CPU: &CStr = cr#"{"device":"cpu"}"#;
-const IMGSZ: u32 = 64;
+pub(crate) const CPU: &CStr = cr#"{"device":"cpu"}"#;
+pub(crate) const IMGSZ: u32 = 64;
 
-fn config(is_v2: bool) -> ModelConfig {
+pub(crate) fn config(is_v2: bool) -> ModelConfig {
     let cfg = if is_v2 { ModelConfig::new_v2("n", 2) } else { ModelConfig::new("n", 2) };
     ModelConfig { bn_momentum: WARM_UP_MOMENTUM, ..cfg.unwrap() }
 }
@@ -43,16 +48,16 @@ fn finish(model: &mut impl TaskModel) {
     model.eval();
 }
 
-fn save_segment(path: &Path, is_v2: bool) {
+pub(crate) fn save_segment(path: &Path, is_v2: bool) {
     let mut model = segment::FoloSegmentModel::new(&config(is_v2), &mut Rng::seed(41)).unwrap();
-    warm_up(|x| model.forward(x));
+    warm_up_on_images(|x| model.forward(x));
     finish(&mut model);
     model.save(path).unwrap();
 }
 
-fn save_pose(path: &Path, is_v2: bool, layout: KeypointLayout) {
+pub(crate) fn save_pose(path: &Path, is_v2: bool, layout: KeypointLayout) {
     let mut model = pose::FoloPoseModel::new(&config(is_v2), layout, &mut Rng::seed(43)).unwrap();
-    warm_up(|x| model.forward(x));
+    warm_up_on_images(|x| model.forward(x));
     finish(&mut model);
     model.save(path).unwrap();
 }
@@ -97,7 +102,7 @@ fn pose_pixels(
 /// # Safety
 /// `ptr` must be NULL or point to `len` values that live through `'a`.
 #[track_caller]
-unsafe fn array<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
+pub(crate) unsafe fn array<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
     assert_eq!(ptr.is_null(), len == 0);
     if len == 0 { &[] } else { unsafe { slice::from_raw_parts(ptr, len) } }
 }
@@ -105,7 +110,7 @@ unsafe fn array<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
 /// Part of a result's JSON. It holds the shortest text of each `f32`, so floats are compared as `f32`, not as
 /// the `f64` values of `serde_json::json!`.
 #[track_caller]
-fn read<T: serde::de::DeserializeOwned>(json: &serde_json::Value) -> T {
+pub(crate) fn read<T: serde::de::DeserializeOwned>(json: &serde_json::Value) -> T {
     serde_json::from_value(json.clone()).unwrap()
 }
 
@@ -171,14 +176,14 @@ fn assert_segments(
 
 /// `img` with red and blue exchanged. It has to give other results, or the comparisons would not notice a format that
 /// is read in the wrong order.
-fn swapped(img: &Image) -> Image {
+pub(crate) fn swapped(img: &Image) -> Image {
     let mut img = img.clone();
     img.data.as_chunks_mut::<3>().0.iter_mut().for_each(|px| px.swap(0, 2));
     img
 }
 
 /// Large and small images, an enlargement, and sizes that need a prefilter.
-fn images() -> Vec<Image> {
+pub(crate) fn images() -> Vec<Image> {
     [(200, 130), (64, 64), (401, 303), (20, 50)].map(|(w, h)| synthetic_rgb_image(w, h)).to_vec()
 }
 
@@ -195,9 +200,9 @@ fn segments_match_the_engine_in_every_pixel_and_mask_format() {
         assert_fields!(info; "task" => "segment", "family" => "folo-segment", "device" => "cpu", "precision" => "f32", "imgsz" => IMGSZ, "num_classes" => 2, "num_protos" => 32);
         assert_eq!(info["arch"], rust.metadata().unwrap().arch);
 
-        let nms = NmsConfig { conf: 0.01, iou: 0.6, max_det: 9, ..Default::default() };
+        let nms = NmsConfig { conf: 0.001, iou: 0.6, max_det: 9, ..Default::default() };
         let cfg = SegPredictConfig { nms, mask_threshold: 0.45, polygons: true, probs: false };
-        let common = r#""conf":0.01,"iou":0.6,"max_det":9,"mask_threshold":0.45"#;
+        let common = r#""conf":0.001,"iou":0.6,"max_det":9,"mask_threshold":0.45"#;
         let bits = cstr(&format!(r#"{{{common},"polygons":true}}"#));
         let bytes = cstr(&format!(r#"{{{common},"mask_format":"bytes","detailed_timing":true}}"#));
         let (mut masks, mut swapped_masks) = (Vec::new(), Vec::new());
@@ -324,41 +329,59 @@ pub(crate) fn inspect(path: &Path) -> String {
     text
 }
 
+/// What each loader says about a file: detectors, segmentation, pose, classification, oriented boxes.
+fn load_status(path: &Path) -> [i32; 5] {
+    let path = path_cstr(path);
+    macro_rules! status {
+        ($($load:ident, $free:ident;)*) => {[$({
+            let mut model = ptr::dangling_mut();
+            // SAFETY: The strings and the slot live through the call. A failure stores NULL, which is safe to free.
+            unsafe {
+                let status = $load(path.as_ptr(), CPU.as_ptr(), &mut model);
+                assert_eq!(status == 0, !model.is_null());
+                $free(model);
+                status
+            }
+        }),*]};
+    }
+    status! {
+        folo_detector_load, folo_detector_free;
+        folo_segment_load, folo_segment_free;
+        folo_pose_load, folo_pose_free;
+        folo_classify_load, folo_classify_free;
+        folo_obb_load, folo_obb_free;
+    }
+}
+
+/// Metadata of a file for a task that has no loader here.
+fn other_task(task: &str) -> FileMetadata {
+    let config = serde_json::json!({ "family": format!("folo-{task}"), "spec": 1 });
+    let task = TaskKind::Other(task.into());
+    FileMetadata::Custom(CustomMetadata::new(task, FileKind::Weights, "folo-n", config).unwrap())
+}
+
 #[test]
 fn the_task_of_a_file_is_known_before_it_is_opened() {
     let dir = TestDir::new("ffi-inspect");
-    let [detect, seg, pose, obb] = ["detect", "segment", "pose", "obb"].map(|n| dir.join(n));
-    save_tiny_v1(&detect, vec!["a".into()], IMGSZ, false);
-    save_segment(&seg, false);
-    save_pose(&pose, false, KeypointLayout::new([3, 3], None).unwrap());
-    let config = serde_json::json!({ "family": "folo-obb", "spec": 1 });
-    let meta = CustomMetadata::new(TaskKind::Other("obb".into()), FileKind::Weights, "folo-n-obb", config);
+    let tasks = ["detect", "segment", "pose", "classify", "obb", "semseg", "depth"];
+    let paths = tasks.map(|task| dir.join(task));
+    save_tiny_v1(&paths[0], vec!["a".into()], IMGSZ, false);
+    save_segment(&paths[1], false);
+    save_pose(&paths[2], false, KeypointLayout::new([3, 3], None).unwrap());
+    save_classify(&paths[3], false);
+    save_obb(&paths[4], false, HeadMode::O2m);
     let layer = folo_nn::Conv2d::new(folo_nn::Conv2dConfig::new(1, 1, 1), &mut Rng::seed(0));
-    save_weights_any(&obb, &FileMetadata::Custom(meta.unwrap()), &layer).unwrap();
-    for (path, task) in [(&detect, "detect"), (&seg, "segment"), (&pose, "pose"), (&obb, "obb")] {
-        assert_eq!(inspect(path), task);
+    for i in 5..7 {
+        save_weights_any(&paths[i], &other_task(tasks[i]), &layer).unwrap();
     }
-
     // Each kind of model refuses the files of the others.
-    let (mut s, mut p, mut d) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut::<FoloDetector>());
-    for path in [&detect, &seg, &pose, &obb] {
-        let c = path_cstr(path);
-        let (c, opts) = (c.as_ptr(), CPU.as_ptr());
-        let status = [
-            unsafe { folo_detector_load(c, opts, &mut d) },
-            unsafe { folo_segment_load(c, opts, &mut s) },
-            unsafe { folo_pose_load(c, opts, &mut p) },
-        ];
-        let fits = [&detect, &seg, &pose].map(|fit| fit == path);
-        assert_eq!([!d.is_null(), !s.is_null(), !p.is_null()], fits);
-        for (status, fits) in status.into_iter().zip(fits) {
-            assert_eq!(status, if fits { 0 } else { FoloStatus::InvalidWeights.code() }, "{path:?}");
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(inspect(path), tasks[i]);
+        let mut want = [FoloStatus::InvalidWeights.code(); 5];
+        if let Some(fits) = want.get_mut(i) {
+            *fits = 0;
         }
-        unsafe {
-            folo_ffi::folo_detector_free(d);
-            folo_segment_free(s);
-            folo_pose_free(p);
-        }
+        assert_eq!(load_status(path), want, "{path:?}");
     }
 
     // Files that are not models.
@@ -373,14 +396,33 @@ fn the_task_of_a_file_is_known_before_it_is_opened() {
         let c = path_cstr(path);
         assert_eq!(unsafe { folo_model_inspect_task(c.as_ptr(), &mut out) }, want.code(), "{path:?}");
         assert!(out.is_null());
-        assert_eq!(unsafe { folo_segment_load(c.as_ptr(), CPU.as_ptr(), &mut s) }, want.code(), "{path:?}");
-        assert_eq!(unsafe { folo_pose_load(c.as_ptr(), CPU.as_ptr(), &mut p) }, want.code(), "{path:?}");
+        assert_eq!(load_status(path), [want.code(); 5], "{path:?}");
     }
     assert_eq!(unsafe { folo_model_inspect_task(ptr::null(), &mut out) }, FoloStatus::NullPointer.code());
     assert_eq!(
         unsafe { folo_model_inspect_task(c"x".as_ptr(), ptr::null_mut()) },
         FoloStatus::NullPointer.code()
     );
+}
+
+/// A file with more weights than memory. They are a hole in the file, so it needs no space on a Unix disk.
+#[cfg(unix)]
+#[test]
+fn the_task_of_a_file_is_read_without_its_weights() {
+    let dir = TestDir::new("ffi-inspect-huge");
+    let path = dir.join("huge.folo");
+    let bytes = 1_u64 << 36;
+    let mut header = serde_json::to_vec(&serde_json::json!({
+        "__metadata__": other_task("depth").to_map(),
+        "w": { "dtype": "F32", "shape": [bytes / 4], "data_offsets": [0, bytes] },
+    }))
+    .unwrap();
+    header.resize(header.len().next_multiple_of(8), b' ');
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(&header).unwrap();
+    file.set_len(8 + header.len() as u64 + bytes).unwrap();
+    assert_eq!(inspect(&path), "depth");
 }
 
 #[test]
