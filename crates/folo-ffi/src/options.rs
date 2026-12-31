@@ -116,7 +116,7 @@ macro_rules! opt_structs {
 }
 
 opt_structs! {
-    /// Options accepted by `folo_detector_load`, `folo_segment_open` and `folo_pose_open`.
+    /// Options accepted by `folo_detector_load`, `folo_segment_load` and `folo_pose_load`.
     LoadOptions { device: Option<String>, precision: Option<String>, imgsz: Option<u32>, @bool tensor_cores }
     /// Per-call prediction options accepted by `folo_detector_predict_*`.
     PredictOptions {

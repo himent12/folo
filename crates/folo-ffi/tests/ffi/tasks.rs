@@ -11,9 +11,9 @@ use folo_data::{Image, ImageFormat, write_image};
 use folo_ffi::{
     FoloDetection, FoloDetector, FoloImageView, FoloMaskFormat, FoloPixelFormat, FoloPoseModel,
     FoloPoseResult, FoloSegmentModel, FoloSegmentResult, FoloStatus, FoloTracker, folo_detector_load,
-    folo_model_inspect_task, folo_pose_free, folo_pose_info_json, folo_pose_open, folo_pose_predict_file,
-    folo_pose_predict_pixels, folo_pose_result_free, folo_segment_free, folo_segment_info_json,
-    folo_segment_open, folo_segment_predict_file, folo_segment_predict_pixels, folo_segment_result_free,
+    folo_model_inspect_task, folo_pose_free, folo_pose_info_json, folo_pose_load, folo_pose_predict_file,
+    folo_pose_predict_image, folo_pose_result_free, folo_segment_free, folo_segment_info_json,
+    folo_segment_load, folo_segment_predict_file, folo_segment_predict_image, folo_segment_result_free,
     folo_string_free, folo_tracker_reset,
 };
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, TaskKind, save_weights_any};
@@ -60,14 +60,14 @@ fn save_pose(path: &Path, is_v2: bool, layout: KeypointLayout) {
 fn open_segment(path: &Path) -> OwnedPtr<FoloSegmentModel> {
     let path = path_cstr(path);
     OwnedPtr::new(
-        output(|out| unsafe { folo_segment_open(path.as_ptr(), CPU.as_ptr(), out) }),
+        output(|out| unsafe { folo_segment_load(path.as_ptr(), CPU.as_ptr(), out) }),
         folo_segment_free,
     )
 }
 
 fn open_pose(path: &Path) -> OwnedPtr<FoloPoseModel> {
     let path = path_cstr(path);
-    OwnedPtr::new(output(|out| unsafe { folo_pose_open(path.as_ptr(), CPU.as_ptr(), out) }), folo_pose_free)
+    OwnedPtr::new(output(|out| unsafe { folo_pose_load(path.as_ptr(), CPU.as_ptr(), out) }), folo_pose_free)
 }
 
 fn segment_pixels(
@@ -76,7 +76,7 @@ fn segment_pixels(
     opts: &CStr,
 ) -> OwnedPtr<FoloSegmentResult> {
     OwnedPtr::new(
-        output(|out| unsafe { folo_segment_predict_pixels(model.as_ptr(), view, opts.as_ptr(), out) }),
+        output(|out| unsafe { folo_segment_predict_image(model.as_ptr(), view, opts.as_ptr(), out) }),
         folo_segment_result_free,
     )
 }
@@ -87,7 +87,7 @@ fn pose_pixels(
     opts: &CStr,
 ) -> OwnedPtr<FoloPoseResult> {
     OwnedPtr::new(
-        output(|out| unsafe { folo_pose_predict_pixels(model.as_ptr(), view, opts.as_ptr(), out) }),
+        output(|out| unsafe { folo_pose_predict_image(model.as_ptr(), view, opts.as_ptr(), out) }),
         folo_pose_result_free,
     )
 }
@@ -315,7 +315,7 @@ fn poses_match_the_engine_in_every_pixel_format() {
     }
 }
 
-fn inspect(path: &Path) -> String {
+pub(crate) fn inspect(path: &Path) -> String {
     let path = path_cstr(path);
     let task = output(|out| unsafe { folo_model_inspect_task(path.as_ptr(), out) });
     // SAFETY: The call succeeded, so `task` is one string, freed once.
@@ -346,8 +346,8 @@ fn the_task_of_a_file_is_known_before_it_is_opened() {
         let (c, opts) = (c.as_ptr(), CPU.as_ptr());
         let status = [
             unsafe { folo_detector_load(c, opts, &mut d) },
-            unsafe { folo_segment_open(c, opts, &mut s) },
-            unsafe { folo_pose_open(c, opts, &mut p) },
+            unsafe { folo_segment_load(c, opts, &mut s) },
+            unsafe { folo_pose_load(c, opts, &mut p) },
         ];
         let fits = [&detect, &seg, &pose].map(|fit| fit == path);
         assert_eq!([!d.is_null(), !s.is_null(), !p.is_null()], fits);
@@ -373,8 +373,8 @@ fn the_task_of_a_file_is_known_before_it_is_opened() {
         let c = path_cstr(path);
         assert_eq!(unsafe { folo_model_inspect_task(c.as_ptr(), &mut out) }, want.code(), "{path:?}");
         assert!(out.is_null());
-        assert_eq!(unsafe { folo_segment_open(c.as_ptr(), CPU.as_ptr(), &mut s) }, want.code(), "{path:?}");
-        assert_eq!(unsafe { folo_pose_open(c.as_ptr(), CPU.as_ptr(), &mut p) }, want.code(), "{path:?}");
+        assert_eq!(unsafe { folo_segment_load(c.as_ptr(), CPU.as_ptr(), &mut s) }, want.code(), "{path:?}");
+        assert_eq!(unsafe { folo_pose_load(c.as_ptr(), CPU.as_ptr(), &mut p) }, want.code(), "{path:?}");
     }
     assert_eq!(unsafe { folo_model_inspect_task(ptr::null(), &mut out) }, FoloStatus::NullPointer.code());
     assert_eq!(
@@ -398,8 +398,8 @@ fn task_models_check_handles_pointers_images_and_options() {
     let call = |view: *const FoloImageView, opts: &CStr, want: FoloStatus| {
         let (mut s, mut p) = (ptr::dangling_mut(), ptr::dangling_mut());
         let status =
-            [unsafe { folo_segment_predict_pixels(seg.as_ptr(), view, opts.as_ptr(), &mut s) }, unsafe {
-                folo_pose_predict_pixels(pose.as_ptr(), view, opts.as_ptr(), &mut p)
+            [unsafe { folo_segment_predict_image(seg.as_ptr(), view, opts.as_ptr(), &mut s) }, unsafe {
+                folo_pose_predict_image(pose.as_ptr(), view, opts.as_ptr(), &mut p)
             }];
         assert_eq!(status, [want.code(); 2], "{opts:?}: {:?}", last_err());
         assert!(s.is_null() && p.is_null());
@@ -427,7 +427,7 @@ fn task_models_check_handles_pointers_images_and_options() {
     }
     let null_path = unsafe { folo_segment_predict_file(seg.as_ptr(), ptr::null(), ptr::null(), &mut s) };
     assert_eq!(null_path, FoloStatus::NullPointer.code());
-    let null_out = unsafe { folo_pose_predict_pixels(pose.as_ptr(), &good, ptr::null(), ptr::null_mut()) };
+    let null_out = unsafe { folo_pose_predict_image(pose.as_ptr(), &good, ptr::null(), ptr::null_mut()) };
     assert_eq!(null_out, FoloStatus::NullPointer.code());
 
     // Handles of another kind, freed handles and NULL.
@@ -451,6 +451,6 @@ fn task_models_check_handles_pointers_images_and_options() {
     // int8 is for detectors.
     let (c, opts) = (path_cstr(&seg_path), cr#"{"precision":"int8"}"#);
     let mut model = ptr::null_mut();
-    let status = unsafe { folo_segment_open(c.as_ptr(), opts.as_ptr(), &mut model) };
+    let status = unsafe { folo_segment_load(c.as_ptr(), opts.as_ptr(), &mut model) };
     assert_eq!((status, model.is_null()), (FoloStatus::NotSupported.code(), true));
 }

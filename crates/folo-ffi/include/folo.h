@@ -20,7 +20,10 @@
  * - Heap-allocated result pointers (`char*`, `FoloPrediction*`,
  *   `FoloBatchPrediction*`, `FoloSegmentResult*`, `FoloPoseResult*`,
  *   `FoloTrackList*`) are NULL-safe and must be freed at most once with their
- *   matching `*_free` function.
+ *   matching `*_free` function. Pass the pointer that the call returned.
+ * - Do not change the pointers, sizes, counts and strides in a result struct:
+ *   its `*_free` function needs them to release the memory. To drop objects,
+ *   copy the ones to keep. Boxes, keypoints and mask pixels may be changed.
  * - The `json` member of a result struct is a `const char*` owned by that
  *   struct; do NOT pass it to folo_string_free().
  * - Symbols, enum values and structs are only ever added within one
@@ -67,16 +70,16 @@ typedef enum FoloStatus {
  * segmentation and pose read all of them in place, without a converted copy of
  * the frame.
  */
-typedef enum folo_pixel_format {
+typedef enum FoloPixelFormat {
     FOLO_PIXEL_RGB24 = 3,
     FOLO_PIXEL_RGBA32 = 4,
     /** `B G R`, as OpenCV stores images. */
     FOLO_PIXEL_BGR24 = 0x103,
     FOLO_PIXEL_BGRA32 = 0x104
-} folo_pixel_format;
+} FoloPixelFormat;
 
 /** How FoloMask.data stores a mask (`mask_format` option of folo_segment_predict_*). */
-typedef enum folo_mask_format {
+typedef enum FoloMaskFormat {
     /**
      * One bit per pixel, rows padded to whole bytes, the leftmost pixel in the
      * highest bit: `data[y * stride_bytes + x / 8] >> (7 - x % 8) & 1`.
@@ -84,17 +87,17 @@ typedef enum folo_mask_format {
     FOLO_MASK_BITS = 0,
     /** One byte per pixel, 0 or 255: `data[y * stride_bytes + x]`. */
     FOLO_MASK_BYTES = 1
-} folo_mask_format;
+} FoloMaskFormat;
 
 /** Tracking algorithms for folo_tracker_new_kind(). */
-typedef enum folo_tracker_kind {
+typedef enum FoloTrackerKind {
     /** IoU in two stages. The fastest, for a camera that stands still. */
     FOLO_TRACKER_BYTETRACK = 0,
     /** Follows a moving camera, and can match by appearance. */
     FOLO_TRACKER_BOTSORT = 1,
     /** For objects that turn, cross and disappear for a while. */
     FOLO_TRACKER_OCSORT = 2
-} folo_tracker_kind;
+} FoloTrackerKind;
 
 /** Opaque handle to a loaded FOLO detector (v1 folo-* or v2 folo2-*). */
 typedef struct FoloDetector FoloDetector;
@@ -146,14 +149,17 @@ typedef struct FoloBatchPrediction {
     const char* json;
 } FoloBatchPrediction;
 
-/** Borrowed HWC u8 image buffer view (any folo_pixel_format, optional row stride). */
+/** Borrowed HWC u8 image buffer view (any FoloPixelFormat, optional row stride). */
 typedef struct FoloImageView {
     const uint8_t* data;
-    /** Bytes at `data`: all initialized, row padding included, and not modified during a call. */
+    /**
+     * Bytes at `data`: all initialized, row padding included, and not modified during a call.
+     * With a stride, the last row may end with its pixels.
+     */
     size_t data_len;
     uint32_t width;
     uint32_t height;
-    /** A folo_pixel_format value. The channel counts 3 (RGB) and 4 (RGBA) are two of them. */
+    /** A FoloPixelFormat value. The channel counts 3 (RGB) and 4 (RGBA) are two of them. */
     uint32_t channels;
     /** Row stride in bytes; 0 means tightly packed (`width` times the bytes per pixel). */
     size_t stride_bytes;
@@ -191,7 +197,7 @@ typedef struct FoloSegmentResult {
     /** The pixels of all masks, one after the other (owned by this result; NULL when empty). */
     uint8_t* mask_data;
     size_t mask_data_len;
-    /** The folo_mask_format of all masks. */
+    /** The FoloMaskFormat of all masks. */
     uint32_t mask_format;
     FoloTiming timing;
     /** Full JSON response (owned by this FoloSegmentResult; do not free separately). */
@@ -295,7 +301,7 @@ int32_t folo_devices_json(char** out_json);
 
 /**
  * Reads the task of a `.folo` file without loading its weights, to choose
- * between folo_detector_load(), folo_segment_open() and folo_pose_open():
+ * between folo_detector_load(), folo_segment_load() and folo_pose_load():
  * "detect", "segment", "pose", "classify", "obb" or another name.
  * Free `*out_task` with folo_string_free().
  */
@@ -459,7 +465,7 @@ int32_t folo_detector_profile_rgb(
  * Loads a `.folo` segmentation model for inference. `options_json` is as for
  * folo_detector_load(), without precision "int8".
  */
-int32_t folo_segment_open(
+int32_t folo_segment_load(
     const char* model_path,
     const char* options_json,
     FoloSegmentModel** out_model
@@ -489,14 +495,14 @@ void folo_segment_free(FoloSegmentModel* model);
  * - `mask_format`: `"bits"` (default) or `"bytes"`
  * - `polygons`: also write each mask's outlines to the JSON (default false)
  */
-int32_t folo_segment_predict_pixels(
+int32_t folo_segment_predict_image(
     const FoloSegmentModel* model,
     const FoloImageView* image,
     const char* options_json,
     FoloSegmentResult** out_result
 );
 
-/** folo_segment_predict_pixels() for an image file on disk. */
+/** folo_segment_predict_image() for an image file on disk. */
 int32_t folo_segment_predict_file(
     const FoloSegmentModel* model,
     const char* image_path,
@@ -515,7 +521,7 @@ void folo_segment_result_free(FoloSegmentResult* result);
  * Loads a `.folo` pose model for inference. `options_json` is as for
  * folo_detector_load(), without precision "int8".
  */
-int32_t folo_pose_open(
+int32_t folo_pose_load(
     const char* model_path,
     const char* options_json,
     FoloPoseModel** out_model
@@ -537,17 +543,17 @@ void folo_pose_free(FoloPoseModel* model);
 /**
  * Finds the objects in a borrowed FoloImageView and their keypoints.
  *
- * `options_json` is as for folo_segment_predict_pixels(), without
+ * `options_json` is as for folo_segment_predict_image(), without
  * `mask_threshold`, `mask_format` and `polygons`.
  */
-int32_t folo_pose_predict_pixels(
+int32_t folo_pose_predict_image(
     const FoloPoseModel* model,
     const FoloImageView* image,
     const char* options_json,
     FoloPoseResult** out_result
 );
 
-/** folo_pose_predict_pixels() for an image file on disk. */
+/** folo_pose_predict_image() for an image file on disk. */
 int32_t folo_pose_predict_file(
     const FoloPoseModel* model,
     const char* image_path,
@@ -576,10 +582,12 @@ int32_t folo_tracker_new(
 );
 
 /**
- * Creates a tracker of a folo_tracker_kind.
+ * Creates a tracker of a FoloTrackerKind.
  *
- * `options_json` may be NULL or empty for defaults. Every kind supports the
- * fields of folo_tracker_new(). In addition:
+ * `options_json` may be NULL or empty for defaults. Every kind accepts the
+ * fields of folo_tracker_new(). OC-SORT uses `low_thresh` and
+ * `second_match_iou` only with `use_low_scores`, and `tentative_match_iou`
+ * never. In addition:
  * - FOLO_TRACKER_BOTSORT: `gmc` (`"sparse_block_flow"` by default, or
  *   `"none"`), `fuse_score`, `with_reid`, `proximity_iou`, `appearance_dist`,
  *   `appearance_momentum`, `duplicate_iou`

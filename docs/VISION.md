@@ -24,7 +24,7 @@ train/             Trainer: config/, setup (new / resume), auto_batch (GPU VRAM-
                    gauge (Floor Conv+BN Gauge Normalization), bn_recal (EMA BatchNorm recalibration),
                    swarm (synchronous local SGD), local_swarm (in-process multi-GPU LocalExchange & LocalSwarmTrainer), checkpoint, events, writer/
 val/               mod.rs (`validate`, `validate_v2`, `validate_detector`, `ValConfig::eval`), rect.rs (trim whole strides before staging), paired.rs (paired validation), tests.rs
-predict/           mod.rs (`Predictor` for `folo-*` and `folo2-*`), letterbox.rs (host/device letterbox batching), view/ (borrowed RGB / RGBA frames), paired.rs (paired prediction)
+predict/           mod.rs (`Predictor` for `folo-*` and `folo2-*`), letterbox.rs (host/device letterbox batching), view/ (borrowed RGB / RGBA / BGR / BGRA frames), paired.rs (paired prediction)
 preset/            coco.rs (canonical 80-class COCO check), resolve.rs (centralized fast/balanced/accurate preset resolution), profile.rs (automatic device & model latency-budget profiler)
 tile.rs            SAHI tiled inference (TileConfig, compute_tiles, crop_tile, merge_tiled_detections)
 tta.rs             Test-Time Augmentation (TtaConfig, PredictOptions, unflip_xyxy_h, merge_tta_detections)
@@ -579,7 +579,8 @@ refinement, flip augmentation, int8) and the same errors. No full-size copy of t
   one output row covers more source bytes, 68 KiB for a 4K frame at `imgsz` 640). Bilinear resizes sample the frame
   directly, with the taps of `folo_data::resize::resize_plan`. One with a scale of 2 or more first averages whole
   blocks of the frame into a smaller image, as for an owned `Image`.
-- **GPU:** the frame is written once, into the mapped staging buffer of its upload. RGBA is packed to RGB on the way.
+- **GPU:** the frame is written once, into the mapped staging buffer of its upload. RGBA, BGR and BGRA are packed to RGB
+  on the way.
 - `tta_hflip` on a GPU still copies the frame, because both views sample one upload made from an `Image`. Edge
   refinement on a GPU letterboxes a borrowed frame again on the host, at the size of the network input.
 

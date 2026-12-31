@@ -266,7 +266,7 @@ ffi_free! {
     /// Frees a [`FoloSegmentModel`] handle. Safe on NULL and double-free safe (monotonic handle registry).
     ///
     /// # Safety
-    /// `model` must be NULL or an opaque handle returned by [`folo_segment_open`].
+    /// `model` must be NULL or an opaque handle returned by [`folo_segment_load`].
     fn folo_segment_free(model: *mut FoloSegmentModel) => SEGMENT_MODELS.remove(model);
     /// Frees a [`FoloSegmentResult`] with its masks. Safe on NULL; non-null pointers must be freed at most once.
     ///
@@ -276,7 +276,7 @@ ffi_free! {
     /// Frees a [`FoloPoseModel`] handle. Safe on NULL and double-free safe (monotonic handle registry).
     ///
     /// # Safety
-    /// `model` must be NULL or an opaque handle returned by [`folo_pose_open`].
+    /// `model` must be NULL or an opaque handle returned by [`folo_pose_load`].
     fn folo_pose_free(model: *mut FoloPoseModel) => POSE_MODELS.remove(model);
     /// Frees a [`FoloPoseResult`] with its keypoints. Safe on NULL; non-null pointers must be freed at most once.
     ///
@@ -414,7 +414,7 @@ ffi_out_fns! {
     /// - `model_path` must be a valid NUL-terminated UTF-8 C string.
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_model` must be a valid, aligned, writable pointer to `*mut FoloSegmentModel`.
-    fn folo_segment_open(model_path: *const c_char, options_json: *const c_char) -> (out_model: *mut *mut FoloSegmentModel) => {
+    fn folo_segment_load(model_path: *const c_char, options_json: *const c_char) -> (out_model: *mut *mut FoloSegmentModel) => {
         let path = read_cstr(model_path, "model_path")?;
         let opts = LoadOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
         SEGMENT_MODELS.insert(task::open(Path::new(path), &opts)?)
@@ -433,7 +433,7 @@ ffi_out_fns! {
     /// - `image` must be as for [`folo_detector_predict_image`].
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloSegmentResult`.
-    fn folo_segment_predict_pixels(model: *const FoloSegmentModel, image: *const FoloImageView, options_json: *const c_char) -> (out_result: *mut *mut FoloSegmentResult) => {
+    fn folo_segment_predict_image(model: *const FoloSegmentModel, image: *const FoloImageView, options_json: *const c_char) -> (out_result: *mut *mut FoloSegmentResult) => {
         predict_task(&*SEGMENT_MODELS.lookup(model)?, pixels(image), options_json, predict_segment)
     };
     /// Finds and outlines the objects in an image file on disk.
@@ -452,7 +452,7 @@ ffi_out_fns! {
     /// - `model_path` must be a valid NUL-terminated UTF-8 C string.
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_model` must be a valid, aligned, writable pointer to `*mut FoloPoseModel`.
-    fn folo_pose_open(model_path: *const c_char, options_json: *const c_char) -> (out_model: *mut *mut FoloPoseModel) => {
+    fn folo_pose_load(model_path: *const c_char, options_json: *const c_char) -> (out_model: *mut *mut FoloPoseModel) => {
         let path = read_cstr(model_path, "model_path")?;
         let opts = LoadOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
         POSE_MODELS.insert(task::open(Path::new(path), &opts)?)
@@ -471,7 +471,7 @@ ffi_out_fns! {
     /// - `image` must be as for [`folo_detector_predict_image`].
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloPoseResult`.
-    fn folo_pose_predict_pixels(model: *const FoloPoseModel, image: *const FoloImageView, options_json: *const c_char) -> (out_result: *mut *mut FoloPoseResult) => {
+    fn folo_pose_predict_image(model: *const FoloPoseModel, image: *const FoloImageView, options_json: *const c_char) -> (out_result: *mut *mut FoloPoseResult) => {
         predict_task(&*POSE_MODELS.lookup(model)?, pixels(image), options_json, predict_pose)
     };
     /// Finds the objects in an image file on disk and their keypoints.

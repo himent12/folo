@@ -15,7 +15,8 @@ use std::time::Instant;
 use folo_core::{Tensor, no_grad};
 use folo_data::{Image, Letterbox, LetterboxOptions};
 use folo_nn::Module;
-use folo_nn::io::FoloFile;
+use folo_nn::io::safetensors::Container;
+use folo_nn::io::{FileMetadata, FoloFile};
 use folo_vision::nms::{NmsConfig, NmsKind};
 use folo_vision::predict::ImageView;
 use folo_vision::{Detector, Timing};
@@ -227,9 +228,10 @@ impl Report {
     }
 }
 
-/// `folo.task` of a `.folo` file. Only the file's header is read.
+/// `folo.task` of a `.folo` file. Only the file's header is read, and nothing is mapped, as in [`open`].
 pub(crate) fn inspect_task(path: &Path) -> FfiResult<*mut c_char> {
     check_non_empty_path(path, "model_path")?;
-    let file = FoloFile::open(path).map_err(FfiError::from_nn)?;
-    alloc_owned_cstring(file.task().as_str().to_owned())
+    let header = Container::read_header(path).map_err(FfiError::from_nn)?;
+    let meta = FileMetadata::from_map(&header.metadata.unwrap_or_default()).map_err(FfiError::from_nn)?;
+    alloc_owned_cstring(meta.task().as_str().to_owned())
 }
