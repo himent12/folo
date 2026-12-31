@@ -110,7 +110,8 @@ mod avx2 {
                 let source = _mm256_sub_pd(_mm256_mul_pd(p, r), _mm256_set1_pd(0.5));
                 _mm256_cvtpd_epi32(_mm256_mul_pd(source, _mm256_set1_pd(65536.0)))
             };
-            let seen = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(w, _mm256_setzero_pd())) == 0b1111;
+            let seen = _mm256_cmp_pd::<_CMP_GE_OQ>(w, _mm256_set1_pd(f64::MIN_POSITIVE));
+            let seen = _mm256_movemask_pd(seen) == 0b1111;
             ([position(u), position(v)], seen)
         };
         let mut x = 0;

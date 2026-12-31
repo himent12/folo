@@ -1,8 +1,8 @@
 //! Exhaustive bit-for-bit AVX2 vs scalar parity tests across odd/ragged/large/edge sizes and transforms.
 
 use super::bilinear::{
-    Columns, Scale, WONE, blend_scalar, blend_to_planar_f32, blend_to_planar_u8, blend_to_rgb,
-    blend_to_rgb0_u32,
+    Columns, Curve, Scale, WONE, Window, blend_scalar, blend_to_planar_f32, blend_to_planar_u8, blend_to_rgb,
+    blend_to_rgb0_u32, sample_curve,
 };
 use super::box_filter::{box_hreduce_u32_to_u8, box_hreduce_u32_to_u8_scalar, sum_rows_u8_to_u32};
 use super::hsv::{HsvTables, hsv_row_inplace, hsv_row_inplace_scalar, rgb_row_to_planar_fused};
@@ -23,6 +23,21 @@ use crate::test_util::{
     assert_f32_bits_eq, assert_panics, assert_planes_f32, noisy_bytes, noisy_image, planar_from_rgb, planes,
 };
 use crate::warp::{Affine, Plane, PlaneTiles, Tile, warp_plane, warp_plane_fused};
+
+#[test]
+fn a_row_too_close_to_the_horizon_is_left_to_the_scalar_path() {
+    // Every column shows the source point (10, 10). With a subnormal W its position is still finite, but not seen.
+    let img = noisy_image(3, 32, 32);
+    let window = Window { img: &img, at: [0, 0], lo: [0, 0], hi: [31, 29] };
+    let mut planes = [[0u8; 8]; 3];
+    for (w, seen) in [(1.0, true), (f64::MIN_POSITIVE, true), (0.5 * f64::MIN_POSITIVE, false), (0.0, false)]
+    {
+        let curve = Curve { start: [10.0 * w, 10.0 * w, w], step: [0.0; 3] };
+        assert_eq!(curve.at(0.0).is_some(), seen, "{w:e}");
+        let done = sample_curve(&window, &curve, 0.0, 1.0, planes.each_mut().map(|p| &mut p[..]));
+        assert_eq!(done, if seen && super::has_avx2() { 8 } else { 0 }, "{w:e}");
+    }
+}
 
 #[test]
 fn planar_conversions_and_flip_match_scalar_bit_exact() {

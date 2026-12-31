@@ -10,11 +10,6 @@ fn reference(rgb: &[u8], width: u32, height: u32, quality: u8) -> Vec<u8> {
     out
 }
 
-/// Whether this CPU has the fast path at all.
-fn supported() -> bool {
-    encode(&[0; 3], 1, 1, 50).is_some()
-}
-
 fn check(rgb: &[u8], width: u32, height: u32, quality: u8, what: &str) {
     if supported() {
         let got = encode(rgb, width, height, quality).unwrap();

@@ -58,45 +58,67 @@ impl Format {
         let mut quantizers = [Quantizer::default(), Quantizer::default()];
         let (mut dc, mut ac) = ([[0; 256]; 2], [[0; 256]; 2]);
         let (mut at, mut size_at) = (2, None);
+        // Any other layout than the one this encoder writes is left to `image`: every table once, in a segment of its
+        // own, one sample of each component per pixel, and the first tables for luma, the second for chroma.
+        let mut tables_read = Vec::new();
         loop {
             let &[0xFF, marker, hi, lo] = header.get(at..at + 4)? else { return None };
             let end = at + 2 + usize::from(u16::from_be_bytes([hi, lo]));
             let body = header.get(at + 4..end)?;
             match marker {
-                0xC0 => size_at = Some(at + 5),
+                0xC0 => {
+                    let &[8, _, _, _, _, 3, _, 0x11, 0, _, 0x11, 1, _, 0x11, 1] = body else { return None };
+                    size_at = Some(at + 5);
+                }
                 0xDB => {
-                    let steps = body.get(1..65)?.try_into().ok()?;
-                    *quantizers.get_mut(usize::from(*body.first()?))? = Quantizer::new(steps);
+                    let (&table, steps) = body.split_first()?;
+                    *quantizers.get_mut(usize::from(table))? = Quantizer::new(steps.try_into().ok()?);
+                    tables_read.push((marker, table));
                 }
                 0xC4 => {
-                    let class = *body.first()?;
-                    let tables = if class >> 4 == 0 { &mut dc } else { &mut ac };
-                    read_codes(body.get(1..)?, tables.get_mut(usize::from(class & 15))?)?;
+                    let (&table, codes) = body.split_first()?;
+                    let tables = match table >> 4 {
+                        0 => &mut dc,
+                        1 => &mut ac,
+                        _ => return None,
+                    };
+                    read_codes(codes, tables.get_mut(usize::from(table & 15))?)?;
+                    tables_read.push((marker, table));
                 }
-                _ => {}
+                0xDA => {
+                    let &[3, _, 0, _, 0x11, _, 0x11, 0, 63, 0] = body else { return None };
+                    tables_read.sort_unstable();
+                    let all = [(0xC4, 0), (0xC4, 1), (0xC4, 0x10), (0xC4, 0x11), (0xDB, 0), (0xDB, 1)];
+                    if tables_read != all {
+                        return None;
+                    }
+                    header.truncate(end);
+                    return Some(Format { header, size_at: size_at?, quantizers, dc, ac });
+                }
+                // Application data and comments.
+                0xE0..=0xEF | 0xFE => {}
+                _ => return None,
             }
             at = end;
-            if marker == 0xDA {
-                header.truncate(at);
-                return Some(Format { header, size_at: size_at?, quantizers, dc, ac });
-            }
         }
     }
 }
 
-/// Reads a Huffman table: how many codes there are of each length, then their symbols in order.
+/// Reads a Huffman table: how many codes there are of each length, then their symbols in order. `None` if it does not
+/// have as many symbols as codes.
 fn read_codes(table: &[u8], codes: &mut Codes) -> Option<()> {
     let (counts, symbols) = table.split_at_checked(16)?;
     let (mut symbols, mut code) = (symbols.iter(), 0u32);
     for (&count, length) in counts.iter().zip(1u32..) {
-        for &symbol in symbols.by_ref().take(usize::from(count)) {
+        for _ in 0..count {
+            let symbol = *symbols.next()?;
             let size = u32::from(symbol & 15);
             codes[usize::from(symbol)] = code << (size + 5) | (length + size);
             code += 1;
         }
         code <<= 1;
     }
-    Some(())
+    symbols.next().is_none().then_some(())
 }
 
 /// Packed RGB rows, `stride` bytes each.
@@ -293,18 +315,22 @@ impl Scan {
     }
 }
 
-/// A baseline 4:4:4 JPEG of packed `rgb` rows, or `None` when `image` has to write it, or to say what is wrong.
-pub(crate) fn encode(rgb: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {
+/// Whether this CPU has the instructions [`encode`] needs.
+fn supported() -> bool {
     static CPU: OnceLock<bool> = OnceLock::new();
-    let fast = *CPU.get_or_init(|| {
+    *CPU.get_or_init(|| {
         std::is_x86_feature_detected!("avx2")
             && std::is_x86_feature_detected!("bmi1")
             && std::is_x86_feature_detected!("bmi2")
             && std::is_x86_feature_detected!("lzcnt")
-    });
+    })
+}
+
+/// A baseline 4:4:4 JPEG of packed `rgb` rows, or `None` when `image` has to write it, or to say what is wrong.
+pub(crate) fn encode(rgb: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {
     let size = [u16::try_from(height).ok()?, u16::try_from(width).ok()?];
     let (width, height) = (width as usize, height as usize);
-    if !fast || width == 0 || height == 0 || rgb.len() != 3 * width * height {
+    if !supported() || width == 0 || height == 0 || rgb.len() != 3 * width * height {
         return None;
     }
     let format = Format::get(quality)?;

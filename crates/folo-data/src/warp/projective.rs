@@ -79,7 +79,7 @@ impl Projective {
     #[inline]
     pub fn apply(&self, x: f64, y: f64) -> Option<(f64, f64)> {
         let [u, v, w] = self.homogeneous(x, y);
-        (w > 0.0).then(|| (u / w, v / w))
+        (w > 0.0).then_some((u / w, v / w))
     }
 
     /// Whether this is (numerically) the identity.

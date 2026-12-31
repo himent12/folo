@@ -42,8 +42,10 @@ pub(super) const SLOT: [u8; 64] = {
 };
 
 /// Quantized coefficients of two blocks: eight of the first, eight of the second, and so on. See [`SLOT`].
+///
+/// `repr(C)` keeps the fields in order, so that both arrays of 256 bytes are aligned like the whole.
 #[derive(Clone, Copy)]
-#[repr(align(32))]
+#[repr(C, align(32))]
 pub(super) struct Coefficients {
     pub magnitude: [u16; 128],
     /// The value, less one if it is negative: its low bits are those a JPEG stores.
@@ -67,8 +69,10 @@ impl Coefficients {
 ///
 /// `image` divides the magnitude, at most 1024, in `f32`. `(magnitude + half) * scale * reciprocal >> 21` is the same
 /// quotient for every step from 1 to 255.
+///
+/// `repr(C)` keeps the fields in order, so that all three arrays of 256 bytes are aligned like the whole.
 #[derive(Clone, Copy)]
-#[repr(align(32))]
+#[repr(C, align(32))]
 pub(super) struct Quantizer {
     /// Steps as [`Coefficients`] is laid out.
     half: [u16; 128],
