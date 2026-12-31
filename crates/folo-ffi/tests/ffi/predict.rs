@@ -1,12 +1,13 @@
-//! Synthetic v1/v2 parity, RGB/RGBA/strided/batch inference, preset overrides, and profiling tests.
+//! Synthetic v1/v2 parity, inference in every pixel format, stride and batch, preset overrides, and profiling tests.
 
 use std::ptr;
 
 use crate::{
-    PRESETS, WARM_UP_MOMENTUM, assert_fields, assert_pred_matches_rust, borrow_json, cstr, export, info_json,
-    load, path_cstr, predict_batch_files, predict_batch_rgb, predict_file, predict_image, predict_rgb,
-    predict_rgba, profile_file_json, profile_rgb_json, rgb_view, rust_predictor, rust_ref_pred, save_tiny,
-    save_tiny_v1, save_tiny_v2_o2o_iou, synthetic_rgb_image, warm_up,
+    FORMATS, PRESETS, WARM_UP_MOMENTUM, assert_fields, assert_pred_matches_rust, borrow_json, caller_frame,
+    cstr, export, frame_kinds, info_json, load, path_cstr, predict_batch_files, predict_batch_rgb,
+    predict_file, predict_image, predict_rgb, predict_rgba, profile_file_json, profile_rgb_json, rgb_view,
+    rust_predictor, rust_ref_pred, save_tiny, save_tiny_v1, save_tiny_v2_o2o_iou, synthetic_rgb_image,
+    warm_up,
 };
 use folo_data::{Image, ImageFormat, write_image};
 use folo_ffi::{
@@ -131,26 +132,6 @@ fn check_filename_batch_order() {
     assert_eq!(predict_batch_files(det.as_ptr(), &[], opts).get().count, 0);
 }
 
-/// The pixels of `img` with `channels` per pixel and `pad` bytes after each row, and their view.
-fn caller_frame(img: &Image, channels: usize, pad: usize) -> (Vec<u8>, FoloImageView) {
-    let stride = img.width as usize * channels + pad;
-    let mut data: Vec<u8> = (0..stride * img.height as usize).map(|i| (i * 37 + 11) as u8).collect();
-    for (row, src) in data.chunks_mut(stride).zip(img.data.chunks(img.width as usize * 3)) {
-        for (px, rgb) in row.chunks_mut(channels).zip(src.as_chunks::<3>().0) {
-            px[..3].copy_from_slice(rgb);
-        }
-    }
-    let view = FoloImageView {
-        data: data.as_ptr(),
-        data_len: data.len(),
-        width: img.width,
-        height: img.height,
-        channels: channels as u32,
-        stride_bytes: if pad == 0 { 0 } else { stride },
-    };
-    (data, view)
-}
-
 #[test]
 fn borrowed_frames_match_owned_images_across_layouts_threads_and_rejected_batches() {
     let dir = TestDir::new("ffi-borrowed-frames");
@@ -181,15 +162,15 @@ fn borrowed_frames_match_owned_images_across_layouts_threads_and_rejected_batche
                 };
                 let rust = rust_predictor(weights, preset, &ov, false);
                 let (mut owned, mut frames) = (Vec::new(), Vec::new());
-                for img in imgs {
+                for (i, img) in imgs.iter().enumerate() {
                     let expected = rust.predict(img).unwrap();
                     let negative = img.data.iter().map(|v| !v).collect();
                     let negative = Image::from_raw(img.width, img.height, negative).unwrap();
                     // Otherwise the comparisons below would pass on any pixels.
                     assert_ne!(expected.detections, rust.predict(&negative).unwrap().detections);
                     let mut packed = None;
-                    for (channels, pad) in [(3, 0), (3, 7), (4, 0), (4, 9)] {
-                        let frame = caller_frame(img, channels, pad);
+                    for (format, pad) in frame_kinds(i) {
+                        let frame = caller_frame(img, format, pad);
                         let mut json =
                             assert_pred_matches_rust(predict_image(det, &frame.1, &opts).get(), &expected);
                         json["timing"].take();
@@ -307,8 +288,10 @@ fn int8_quantized_checkpoint_loads_and_matches_rust_open_int8() {
 
     let pred_opts = cstr(r#"{"preset":"fast","conf":0.01,"max_det":10}"#);
     assert_pred_matches_rust(predict_rgb(det.as_ptr(), &img, Some(&pred_opts)).get(), &ref_pred);
-    let (_rgba, view) = caller_frame(&img, 4, 5);
-    assert_pred_matches_rust(predict_image(det.as_ptr(), &view, &pred_opts).get(), &ref_pred);
+    for format in FORMATS {
+        let (_pixels, view) = caller_frame(&img, format, 5);
+        assert_pred_matches_rust(predict_image(det.as_ptr(), &view, &pred_opts).get(), &ref_pred);
+    }
 
     // Exporting an int8-calibrated checkpoint to folo-f16 strips stale folo.quant metadata.
     let f16_dst = dir.join("quant-n-f16.folo");

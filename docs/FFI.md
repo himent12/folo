@@ -7,11 +7,14 @@ dependencies.
 It exposes:
 - Device discovery (`cpu` + physical `wgpu` GPUs: Vulkan, DX12, Metal) and precision selection (`f32`, `f16`, `int8`).
 - Loading both v1 (`folo-*`) and v2 (`folo2-*`) `.folo` checkpoints, including quantized CPU `int8` checkpoints.
-- Single-image and batched inference from disk files, tightly packed HWC RGB/RGBA `uint8_t` buffers, or strided
-  `FoloImageView` buffers with full `fast` / `balanced` / `accurate` inference presets and overrides.
+- Single-image and batched inference from disk files or borrowed HWC `uint8_t` buffers (RGB, RGBA, BGR and BGRA,
+  tightly packed or strided) with full `fast` / `balanced` / `accurate` inference presets and overrides.
+- Instance segmentation (`folo_segment_*`) and pose estimation (`folo_pose_*`) from the same kinds of input, and
+  `folo_model_inspect_task` to see which kind of model a `.folo` file holds.
 - Automatic hardware latency-budget preset profiling (`folo_detector_profile_file` / `folo_detector_profile_rgb`),
   matching `folo profile`.
-- Stateful ByteTrack multi-object tracking (`folo_tracker_*`).
+- Stateful multi-object tracking (`folo_tracker_*`) with ByteTrack, BoT-SORT or OC-SORT, optionally with the frame's
+  pixels for camera motion compensation and matching by appearance.
 - Atomic model export to `folo`, `folo-f16`, `weights`, and `onnx`, preserving `folo.coco_fit` metadata.
 
 The complete C header is [`crates/folo-ffi/include/folo.h`](../crates/folo-ffi/include/folo.h).
@@ -29,6 +32,7 @@ flags.
 ## ABI, soundness, and ownership rules
 
 - **Versioned ABI**: call `folo_abi_version()` and compare against `FOLO_ABI_VERSION` (`1`) before using structs.
+  Within one version, symbols, enum values and structs are only added.
   `folo_version()` returns the static crate version string (borrowed; do not free).
 - **No unwinding across FFI**: every `extern "C"` entrypoint wraps execution in `std::panic::catch_unwind`. If a
   panic ever occurs, it returns `FOLO_ERR_PANIC` (`12`) and records the message in thread-local storage.
@@ -38,28 +42,32 @@ flags.
   `device_not_found`, `gpu_out_of_memory`, `null_pointer`, `invalid_utf8`, `invalid_handle`, `invalid_image`,
   `io_error`, `not_supported`, `internal`, `panic`). Both are valid until the next FOLO call on the same thread;
   `*_free` functions do not overwrite them.
-- **Deterministic out-pointers**: every output pointer (`out_detector`, `out_prediction`, `out_batch`, `out_tracks`,
-  `out_tracker`, `out_json`) is cleared to `NULL` before any fallible work runs.
-- **Opaque handle safety**: `FoloDetector*` and `FoloTracker*` are opaque handles backed by thread-safe registries
-  using non-reused monotonic tokens. Null, forged, cross-type, or already-freed handles return
-  `FOLO_ERR_INVALID_HANDLE` instead of dereferencing invalid memory, and `folo_detector_free()` /
-  `folo_tracker_free()` are safe on `NULL` and double-free.
-- **Caller pixels are only borrowed for the call**: `folo_detector_predict_rgb`, `_rgba`, `_image` and `_batch_rgb`
-  check every view first, then read the pixels where they are, without converting the frame to packed RGB first. A
-  detector keeps no copy of a frame between calls. On the CPU, reductions by a whole number go through a small buffer
-  per thread, which can hold all of a tiny frame. On a GPU the frame is written once, into its upload buffer. All
-  `data_len` bytes, row padding included, must be initialized, and no thread may write to them until the call returns:
-  edge refinement on a GPU reads them again after the network has run. After that you may reuse or free the source.
-  `folo_detector_profile_rgb` copies its probe once, because it predicts it many times.
-- **Channel order is RGB or RGBA**: there is no BGR layout. Swap red and blue before the call, as the Python SDK does
-  for `bgr=True`. Alpha is ignored.
+- **Deterministic out-pointers**: every output pointer (`out_*`) is cleared to `NULL` before any fallible work runs.
+- **Opaque handle safety**: `FoloDetector*`, `FoloSegmentModel*`, `FoloPoseModel*` and `FoloTracker*` are opaque
+  handles backed by thread-safe registries using non-reused monotonic tokens. Null, forged, cross-type, or
+  already-freed handles return `FOLO_ERR_INVALID_HANDLE` instead of dereferencing invalid memory, and
+  `folo_detector_free()`, `folo_segment_free()`, `folo_pose_free()` and `folo_tracker_free()` are safe on `NULL` and
+  double-free. Any thread may use a handle. Calls on the same handle take turns.
+- **Caller pixels are only borrowed for the call**: `folo_detector_predict_rgb`, `_rgba`, `_image` and `_batch_rgb`,
+  `folo_segment_predict_pixels` and `folo_pose_predict_pixels` check every view first, then read the pixels where they
+  are, without converting the frame to packed RGB first. A model keeps no copy of a frame between calls. On the CPU,
+  reductions by a whole number go through a small buffer per thread, which can hold all of a tiny frame. On a GPU, a
+  detector writes the frame once, into its upload buffer. Segmentation and pose make the network input on the CPU and
+  upload only that. All `data_len` bytes, row padding included, must be initialized, and no thread may write to them
+  until the call returns: edge refinement on a GPU reads them again after the network has run. After that you may reuse
+  or free the source. `folo_detector_profile_rgb` copies its probe once, because it predicts it many times.
+- **Pixel formats**: `FoloImageView.channels` takes a `folo_pixel_format`: `FOLO_PIXEL_RGB24` (3), `FOLO_PIXEL_RGBA32`
+  (4), `FOLO_PIXEL_BGR24` or `FOLO_PIXEL_BGRA32`. The plain channel counts 3 and 4 still mean RGB and RGBA. Pass
+  OpenCV and Windows bitmap frames as BGR or BGRA instead of converting them: red and blue trade places while the
+  network input is made, and the results are bit for bit those of the converted frame. Alpha is ignored.
 - **Heap result ownership**:
-  - Free `out_json` strings with `folo_string_free()`, predictions with `folo_prediction_free()`, batch predictions
-    with `folo_batch_prediction_free()`, and track lists with `folo_track_list_free()`.
+  - Free `out_json` and `out_task` strings with `folo_string_free()`, predictions with `folo_prediction_free()`, batch
+    predictions with `folo_batch_prediction_free()`, segmentation results with `folo_segment_result_free()`, pose
+    results with `folo_pose_result_free()`, and track lists with `folo_track_list_free()`.
   - All `*_free` functions safely accept `NULL` and leave `folo_last_error()` untouched. Each non-`NULL` heap result
-    pointer (`char*`, `FoloPrediction*`, `FoloBatchPrediction*`, `FoloTrackList*`) must be freed **at most once**.
-  - Embedded `const char* json` fields inside `FoloPrediction`, `FoloBatchPrediction`, and `FoloTrackList` are owned
-    by their enclosing struct; do **not** pass them to `folo_string_free()`.
+    pointer must be freed **at most once**.
+  - Arrays and `const char* json` fields inside a result struct are owned by it; do **not** free them separately or
+    pass them to `folo_string_free()`.
 
 ## Status codes (`FoloStatus`)
 
@@ -70,8 +78,8 @@ flags.
 | 2 | `FOLO_ERR_INVALID_UTF8` | `invalid_utf8` | C string was not valid UTF-8 |
 | 3 | `FOLO_ERR_INVALID_CONFIG` | `invalid_config` | Malformed JSON, unknown field, invalid enum, or out-of-range option |
 | 4 | `FOLO_ERR_INVALID_HANDLE` | `invalid_handle` | `NULL`, unknown, freed, or wrong-type opaque handle |
-| 5 | `FOLO_ERR_INVALID_IMAGE` | `invalid_image` | Zero/overflowing dimensions, bad channels/stride/length, or unreadable image |
-| 6 | `FOLO_ERR_INVALID_WEIGHTS` | `invalid_weights` | Invalid `.folo` file, metadata, or missing `folo.quant` calibration for `int8` |
+| 5 | `FOLO_ERR_INVALID_IMAGE` | `invalid_image` | Zero/overflowing dimensions, bad pixel format/stride/length, or unreadable image |
+| 6 | `FOLO_ERR_INVALID_WEIGHTS` | `invalid_weights` | Invalid `.folo` file or metadata, a model for another task, or missing `folo.quant` calibration for `int8` |
 | 7 | `FOLO_ERR_IO` | `io_error` | Filesystem read/write error |
 | 8 | `FOLO_ERR_DEVICE_NOT_FOUND` | `device_not_found` | Requested `gpu:<n>` adapter is unavailable |
 | 9 | `FOLO_ERR_GPU_OOM` | `gpu_out_of_memory` | GPU out of memory or buffer exceeded device limit |
@@ -86,6 +94,9 @@ flags.
 - `folo_devices_json(char** out_json)` — returns `{"default_device": "...", "devices": [...]}` listing `cpu` (with
   active SIMD/int8 kernel info) and ranked physical `gpu:<n>` adapters (`vulkan` / `dx12` / `metal`, VRAM,
   `shader_f16`, `tensor_cores`).
+- `folo_model_inspect_task(model_path, char** out_task)` — reads `folo.task` without loading the weights: `"detect"`,
+  `"segment"`, `"pose"`, `"classify"`, `"obb"`, or any other name a file may carry. Open the first three with
+  `folo_detector_load`, `folo_segment_open` and `folo_pose_open`. Each of those refuses the files of the others.
 - `folo_detector_load(model_path, options_json, FoloDetector** out_detector)` — `options_json` (optional; unknown
   keys rejected) supports:
   - `device`: `"auto"` (default), `"cpu"`, `"gpu"`, `"gpu:<n>"`, `"cuda"`, `"cuda:<n>"`.
@@ -104,10 +115,11 @@ flags.
 - `folo_detector_predict_file(detector, image_path, options_json, out_prediction)`
 - `folo_detector_predict_rgb(detector, rgb_data, rgb_len, width, height, options_json, out_prediction)`
 - `folo_detector_predict_rgba(detector, rgba_data, rgba_len, width, height, options_json, out_prediction)`
-- `folo_detector_predict_image(detector, FoloImageView* image, options_json, out_prediction)` — supports 3-channel
-  RGB or 4-channel RGBA with optional row `stride_bytes` (`0` = tightly packed).
+- `folo_detector_predict_image(detector, FoloImageView* image, options_json, out_prediction)` — any
+  `folo_pixel_format`, with optional row `stride_bytes` (`0` = tightly packed).
 - `folo_detector_predict_batch_files(detector, image_paths, count, options_json, out_batch)`
-- `folo_detector_predict_batch_rgb(detector, FoloImageView* images, count, options_json, out_batch)`
+- `folo_detector_predict_batch_rgb(detector, FoloImageView* images, count, options_json, out_batch)` — formats, strides
+  and sizes can differ within a batch, BGR and BGRA included.
 
 Every single-image prediction returns both compact C structs (`FoloPrediction.detections[0..num_detections]` and
 `FoloPrediction.timing`) and full JSON in `FoloPrediction.json` (`image`, `boxes` with `class`, `name`, `score`,
@@ -150,13 +162,77 @@ optional booleans accept JSON `null` as `false`):
 Supported `options_json` fields for profiling: `budget_ms`, `override_preset`, `task` (`"predict"` | `"val"`), `imgsz`,
 `rect`, `conf`, `max_det`, `head`, `warmup`, `repeats`. The returned JSON matches [`InferenceProfileReport`](API.md).
 
-### ByteTrack tracking & model export
+### Instance segmentation
 
-- `folo_tracker_new(options_json, out_tracker)` — options: `high_thresh`, `low_thresh`, `new_track_thresh`,
-  `match_iou`, `second_match_iou`, `tentative_match_iou`, `track_buffer`, `min_hits`, `class_aware`.
+- `folo_segment_open(model_path, options_json, FoloSegmentModel** out_model)` — options as for `folo_detector_load`,
+  without `int8`.
+- `folo_segment_info_json(model, out_json)` — `arch`, `family`, `task`, `device`, `adapter`, `precision`,
+  `precision_fallback`, `tensor_cores`, `imgsz`, `model_imgsz`, `in_channels`, `num_classes`, `classes`, `num_protos`.
+- `folo_segment_predict_pixels(model, FoloImageView* image, options_json, out_result)`
+- `folo_segment_predict_file(model, image_path, options_json, out_result)`
+- `folo_segment_result_free(result)` / `folo_segment_free(model)`
+
+`options_json` fields: `conf` (0.25), `iou` (0.7), `imgsz`, `max_det` (300), `nms_kind` (`"standard"` or `"diou"`),
+`multi_label`, `per_class_conf`, `conf_inclusive`, `detailed_timing`, `mask_threshold` (0.5), `mask_format` (`"bits"` or
+`"bytes"`) and `polygons` (`false`). Presets, box fusion and score rules are for detection only. The input is always an
+`imgsz` square.
+
+`FoloSegmentResult` holds `num_detections` boxes in `detections` and as many masks in `masks`. A `FoloMask` covers only
+the window of the image that has the object's pixels: `x`, `y`, `width` and `height` place it, `area` counts its pixels,
+and `data` points to `height` rows of `stride_bytes`. An empty mask has no window and a `NULL` `data`. All masks lie one
+after the other in `mask_data`, so one copy of `mask_data_len` bytes takes them all.
+
+| `mask_format` | Pixel `(column, row)` of the window | Size |
+|---|---|---|
+| `"bits"` (`FOLO_MASK_BITS`) | `data[row * stride_bytes + column / 8] >> (7 - column % 8) & 1`, as `numpy.unpackbits` reads it | 1 bit per pixel, rows padded to whole bytes |
+| `"bytes"` (`FOLO_MASK_BYTES`) | `data[row * stride_bytes + column]`, 0 or 255 | 1 byte per pixel |
+
+While a call runs, each object also takes one bit per pixel of the whole image. Lower `max_det` for very large images.
+
+`FoloSegmentResult.json` has `image`, `boxes`, `timing`, `device`, `precision` and `effective`. A box has the fields of
+a detection and `mask` (`x`, `y`, `width`, `height`, `area`). With `polygons`, it also has the mask's outlines as lists
+of `[x, y]` in image pixels, largest first.
+
+### Pose estimation
+
+- `folo_pose_open(model_path, options_json, FoloPoseModel** out_model)` — options as for `folo_detector_load`, without
+  `int8`.
+- `folo_pose_info_json(model, out_json)` — as for segmentation, with `kpt_shape` and `flip_idx` in place of
+  `num_protos`.
+- `folo_pose_predict_pixels(model, FoloImageView* image, options_json, out_result)`
+- `folo_pose_predict_file(model, image_path, options_json, out_result)`
+- `folo_pose_result_free(result)` / `folo_pose_free(model)`
+
+`options_json` fields are those of segmentation without `mask_threshold`, `mask_format` and `polygons`.
+
+`FoloPoseResult` holds `num_detections` boxes in `detections` and all keypoints in one flat `float` array. Keypoint `k`
+of detection `i` is `x, y, conf` at `keypoints[(i * kpt_count + k) * kpt_stride]`, in image pixels. `conf` is the
+probability that the keypoint is there, and 1 for models that do not predict it. In `FoloPoseResult.json`, each box has
+its `keypoints` as a list of `[x, y, conf]`.
+
+On a GPU without `detailed_timing`, `inference_ms` of both tasks only covers handing the work to the device, and
+`postprocess_ms` includes waiting for it.
+
+### Tracking & model export
+
+- `folo_tracker_new(options_json, out_tracker)` — a ByteTrack tracker. Options: `high_thresh`, `low_thresh`,
+  `new_track_thresh`, `match_iou`, `second_match_iou`, `tentative_match_iou`, `track_buffer`, `min_hits`, `class_aware`.
+- `folo_tracker_new_kind(kind, options_json, out_tracker)` — a tracker of any kind. All take the options above. An
+  option of another kind is an error:
+
+  | `kind` | For | More options |
+  |---|---|---|
+  | `FOLO_TRACKER_BYTETRACK` (0) | a camera that stands still | |
+  | `FOLO_TRACKER_BOTSORT` (1) | a moving camera, or objects that look different | `gmc` (`"sparse_block_flow"`, or `"none"`), `fuse_score`, `with_reid`, `proximity_iou`, `appearance_dist`, `appearance_momentum`, `duplicate_iou` |
+  | `FOLO_TRACKER_OCSORT` (2) | objects that turn, cross and disappear for a while | `gmc` (`"none"`, or `"sparse_block_flow"`), `delta_t`, `inertia`, `use_low_scores` |
 - `folo_tracker_update(tracker, detections, num_detections, out_tracks)` — returns `FoloTrackList` with C structs
   (`track_id`, `age`, `hits`, `class_id`, `score`, `x1`, `y1`, `x2`, `y2`), `frame_id`, and `FoloTrackList.json`
   (`frame_id`, `active_count`, `lost_count`, and `tracks`).
+- `folo_tracker_update_pixels(tracker, detections, num_detections, FoloImageView* frame, out_tracks)` — the same with
+  the frame that the detections are from. `gmc` finds the camera's motion in it, and `with_reid` compares the objects'
+  colors. Without pixels (`folo_tracker_update`, or a `NULL` frame), BoT-SORT and OC-SORT still work, but by position
+  alone. Tightly packed RGB is read in place, and so is tightly packed BGR unless `with_reid` is on. Other layouts are
+  copied to packed RGB once. A tracker that has no use for pixels only checks that the view is valid.
 - `folo_tracker_reset(tracker)` / `folo_tracker_free(tracker)` / `folo_track_list_free(list)`.
 - `folo_export(model_path, format, output_path, options_json, out_json)` — `format` is `"folo"`, `"folo-f16"`,
   `"weights"`, or `"onnx"`. Writes atomically via a sibling temporary file and overwrites `output_path` if it already
@@ -202,3 +278,31 @@ int main(void) {
     return 0;
 }
 ```
+
+## Masks and tracks of an OpenCV frame
+
+```c
+/* `bgr` is `rows` rows of `cols` BGR pixels, `step` bytes apart (cv::Mat's data, rows, cols and step). */
+int32_t outline_and_track(const FoloSegmentModel* model, FoloTracker* tracker,
+                          const uint8_t* bgr, uint32_t cols, uint32_t rows, size_t step) {
+    FoloImageView frame = {bgr, step * rows, cols, rows, FOLO_PIXEL_BGR24, step};
+
+    FoloSegmentResult* found = NULL;
+    int32_t status = folo_segment_predict_pixels(model, &frame, "{\"mask_format\":\"bytes\"}", &found);
+    if (status != FOLO_OK) return status;
+    for (size_t i = 0; i < found->num_detections; ++i) {
+        const FoloMask* m = &found->masks[i];
+        printf("class=%u: %llu pixels at (%u, %u)\n", found->detections[i].class_id,
+               (unsigned long long)m->area, m->x, m->y);
+    }
+
+    FoloTrackList* tracks = NULL;
+    status = folo_tracker_update_pixels(tracker, found->detections, found->num_detections, &frame, &tracks);
+    if (status == FOLO_OK) printf("%zu tracks\n", tracks->count);
+    folo_track_list_free(tracks);
+    folo_segment_result_free(found);
+    return status;
+}
+```
+
+Create the tracker once with `folo_tracker_new_kind(FOLO_TRACKER_BOTSORT, NULL, &tracker)`.

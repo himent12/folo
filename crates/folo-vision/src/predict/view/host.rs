@@ -12,8 +12,8 @@ use folo_data::{Image, Letterbox, PAD_VALUE, par};
 use rayon::prelude::*;
 
 use super::super::letterbox::INV_255;
-use super::Raw;
 use super::kernel::{self, Sums, Tap};
+use super::{Layout, Raw};
 
 const PAD: u32 = u32::from_le_bytes([PAD_VALUE, PAD_VALUE, PAD_VALUE, 0]);
 /// RGB bytes copied at a time for a box reduction, but at least the rows of one output row.
@@ -117,6 +117,8 @@ enum Source<'a> {
 /// Blocks of `fx x fy` source pixels averaged into words, from folo-core's buffer cache.
 struct Reduced {
     words: Vec<u32>,
+    /// Of `words`, that is `Rgba` or `Bgra`.
+    layout: Layout,
     width: usize,
     height: usize,
 }
@@ -154,7 +156,7 @@ fn serial(pixels: usize) -> bool {
 }
 
 /// Averages the blocks of a source rectangle into the first `width` columns of `out`, rows of `stride` words. Both
-/// sides of the rectangle must be whole multiples of the output's.
+/// sides of the rectangle must be whole multiples of the output's. The channels keep the order of `src`.
 fn reduce(
     src: Raw<'_>,
     rows: Range<usize>,
@@ -166,7 +168,7 @@ fn reduce(
     let (w, h, n) = (cols.len(), rows.len(), out.len() / stride);
     let mut data = std::mem::take(band);
     data.resize(w * h * 3, 0);
-    src.copy_rgb(rows, cols, &mut data);
+    src.copy_opaque(rows, cols, &mut data);
     let img = Image { width: w as u32, height: h as u32, data };
     let lb = Letterbox {
         orig: [img.width, img.height],
@@ -217,15 +219,16 @@ impl Reduced {
             // `raw` reads the words as bytes.
             words.iter_mut().for_each(|w| *w = w.to_le());
         }
-        Reduced { words, width, height }
+        let layout = if src.layout.is_bgr() { Layout::Bgra } else { Layout::Rgba };
+        Reduced { words, layout, width, height }
     }
 
     fn raw(&self) -> Raw<'_> {
         let words = &self.words[..self.width * self.height];
-        // SAFETY: a word is four initialized bytes, and bytes need no alignment. `new` left them as `R G B 0` in
-        // memory.
+        // SAFETY: a word is four initialized bytes, and bytes need no alignment. `new` left them in the memory order
+        // of `layout`, with 0 for alpha.
         let data = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) };
-        Raw { data, width: self.width, height: self.height, channels: 4, stride: self.width * 4 }
+        Raw { data, width: self.width, height: self.height, layout: self.layout, stride: self.width * 4 }
     }
 }
 
@@ -243,7 +246,7 @@ impl<'a> Rows<'a> {
         let (src, channels) = if fx > 1 || fy > 1 {
             (Source::Reduced(Reduced::new(src, fx, fy)), 4)
         } else {
-            (Source::Frame(src), src.channels)
+            (Source::Frame(src), src.layout.channels())
         };
         let rows = plan.y0.iter().zip(&plan.y1).zip(&plan.wy).map(|((&y0, &y1), &wy)| [y0, y1, wy]).collect();
         Rows::Bilinear(Bilinear { src, columns: kernel::taps(&plan.x0, &plan.wx, channels), rows })
@@ -296,13 +299,18 @@ impl<'a> Rows<'a> {
     ) {
         if let Rows::Box { src, fy } = self {
             let rows = y * fy..(y + out.len() / ow) * fy;
-            return reduce(*src, rows, 0..src.width, [left, rw, ow], band, out);
+            reduce(*src, rows, 0..src.width, [left, rw, ow], band, out);
+            if src.layout.is_bgr() {
+                // The padding is grey, so it may trade places too.
+                kernel::swap_red_blue(out);
+            }
+            return;
         }
         out[..left].fill(PAD);
         out[left + rw..].fill(PAD);
         let out = &mut out[left..left + rw];
         match self {
-            Rows::Copy(src) => kernel::unpack(src.row(y), src.channels, out),
+            Rows::Copy(src) => kernel::unpack(src.row(y), src.layout, out),
             Rows::Bilinear(b) => b.row(y, out, sums, kept),
             Rows::Box { .. } => unreachable!("handled above"),
         }
@@ -325,7 +333,7 @@ impl Bilinear<'_> {
         for (slot, y) in [(0, y0), (1, y1)] {
             if kept[slot] != y && (slot == 0 || y1 != y0) {
                 sums[slot].resize(out.len(), Sums::default());
-                kernel::resample(src.row(y as usize), src.channels, &self.columns, &mut sums[slot]);
+                kernel::resample(src.row(y as usize), src.layout, &self.columns, &mut sums[slot]);
                 kept[slot] = y;
             }
         }

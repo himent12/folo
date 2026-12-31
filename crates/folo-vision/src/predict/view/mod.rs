@@ -20,10 +20,12 @@ use super::{Prediction, Predictor, PreparedBatch};
 use crate::error::{Error, Result};
 use crate::tile::check_image;
 
-/// Borrowed 8-bit RGB or RGBA pixels, rows top to bottom, that a [`Predictor`] reads without copying the frame.
+/// Borrowed 8-bit RGB, RGBA, BGR or BGRA pixels, rows top to bottom, that a [`Predictor`] reads without copying the
+/// frame.
 ///
-/// Detections are bit for bit those of the same pixels in an [`Image`]. Alpha is ignored. A view is small and
-/// [`Copy`], so pass it by value.
+/// Detections are bit for bit those of the same pixels in an [`Image`]. Red and blue trade places while the network
+/// input is made, so a BGR frame needs no swapped copy. Alpha is ignored. A view is small and [`Copy`], so pass it by
+/// value.
 ///
 /// ```
 /// use folo_vision::predict::ImageView;
@@ -49,13 +51,36 @@ enum Pixels<'a> {
     Raw(Raw<'a>),
 }
 
-/// Checked raw pixels: `height` rows of `width * channels` bytes, `stride` bytes apart.
+/// The bytes of a borrowed pixel, in memory order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Rgb,
+    Rgba,
+    Bgr,
+    Bgra,
+}
+
+impl Layout {
+    const fn channels(self) -> usize {
+        match self {
+            Layout::Rgb | Layout::Bgr => 3,
+            Layout::Rgba | Layout::Bgra => 4,
+        }
+    }
+
+    /// Blue comes first.
+    const fn is_bgr(self) -> bool {
+        matches!(self, Layout::Bgr | Layout::Bgra)
+    }
+}
+
+/// Checked raw pixels: `height` rows of `width` pixels, `stride` bytes apart.
 #[derive(Clone, Copy)]
 struct Raw<'a> {
     data: &'a [u8],
     width: usize,
     height: usize,
-    channels: usize,
+    layout: Layout,
     stride: usize,
 }
 
@@ -74,28 +99,57 @@ impl<'a> From<&'a Image> for ImageView<'a> {
 impl<'a> ImageView<'a> {
     /// `width * height * 3` bytes, `R G B` per pixel. An error if the size is zero or the length does not match.
     pub fn rgb(width: u32, height: u32, data: &'a [u8]) -> Result<Self> {
-        Self::new(width, height, data, 3, None)
+        Self::new(width, height, data, Layout::Rgb, None)
     }
 
     /// `width * height * 4` bytes, `R G B A` per pixel. An error if the size is zero or the length does not match.
     pub fn rgba(width: u32, height: u32, data: &'a [u8]) -> Result<Self> {
-        Self::new(width, height, data, 4, None)
+        Self::new(width, height, data, Layout::Rgba, None)
+    }
+
+    /// `width * height * 3` bytes, `B G R` per pixel, as OpenCV and many cameras deliver them. An error if the size is
+    /// zero or the length does not match.
+    ///
+    /// ```
+    /// use folo_vision::predict::ImageView;
+    ///
+    /// let red = ImageView::bgr(1, 1, &[0, 0, 255])?;
+    /// assert_eq!(red.to_image().data, [255, 0, 0]);
+    /// # Ok::<(), folo_vision::Error>(())
+    /// ```
+    pub fn bgr(width: u32, height: u32, data: &'a [u8]) -> Result<Self> {
+        Self::new(width, height, data, Layout::Bgr, None)
+    }
+
+    /// `width * height * 4` bytes, `B G R A` per pixel. An error if the size is zero or the length does not match.
+    pub fn bgra(width: u32, height: u32, data: &'a [u8]) -> Result<Self> {
+        Self::new(width, height, data, Layout::Bgra, None)
     }
 
     /// [`Self::rgb`] for rows that start `stride` bytes apart. Bytes after a row's pixels are ignored, and the last
     /// row may end with its pixels.
     pub fn rgb_with_stride(width: u32, height: u32, data: &'a [u8], stride: usize) -> Result<Self> {
-        Self::new(width, height, data, 3, Some(stride))
+        Self::new(width, height, data, Layout::Rgb, Some(stride))
     }
 
     /// [`Self::rgba`] for rows that start `stride` bytes apart, as in [`Self::rgb_with_stride`].
     pub fn rgba_with_stride(width: u32, height: u32, data: &'a [u8], stride: usize) -> Result<Self> {
-        Self::new(width, height, data, 4, Some(stride))
+        Self::new(width, height, data, Layout::Rgba, Some(stride))
     }
 
-    fn new(width: u32, height: u32, data: &'a [u8], channels: usize, stride: Option<usize>) -> Result<Self> {
+    /// [`Self::bgr`] for rows that start `stride` bytes apart, as in [`Self::rgb_with_stride`].
+    pub fn bgr_with_stride(width: u32, height: u32, data: &'a [u8], stride: usize) -> Result<Self> {
+        Self::new(width, height, data, Layout::Bgr, Some(stride))
+    }
+
+    /// [`Self::bgra`] for rows that start `stride` bytes apart, as in [`Self::rgb_with_stride`].
+    pub fn bgra_with_stride(width: u32, height: u32, data: &'a [u8], stride: usize) -> Result<Self> {
+        Self::new(width, height, data, Layout::Bgra, Some(stride))
+    }
+
+    fn new(width: u32, height: u32, data: &'a [u8], layout: Layout, stride: Option<usize>) -> Result<Self> {
         config_error_if!(width == 0 || height == 0, "cannot predict an empty image ({width}x{height})");
-        let (w, h, len) = (width as usize, height as usize, data.len());
+        let (w, h, len, channels) = (width as usize, height as usize, data.len(), layout.channels());
         let overflow = || Error::Config("image dimensions overflow".into());
         let row = w.checked_mul(channels).ok_or_else(overflow)?;
         let step = stride.unwrap_or(row);
@@ -113,7 +167,7 @@ impl<'a> ImageView<'a> {
             "image buffer has {len} bytes, expected at least {expected} for {width}x{height}x{channels} with a \
              stride of {step}"
         );
-        let raw = Raw { data, width: w, height: h, channels, stride: step };
+        let raw = Raw { data, width: w, height: h, layout, stride: step };
         Ok(ImageView { width, height, pixels: Pixels::Raw(raw) })
     }
 
@@ -156,8 +210,15 @@ impl<'a> ImageView<'a> {
         self.as_image().map_or(Ok(()), check_image)
     }
 
-    /// The `[3, H, W]` network input (`0..1`) under `lb`.
-    pub(super) fn letterbox_planar(&self, lb: &Letterbox, dst: &mut [f32]) {
+    /// Writes the `[3, H, W]` network input under `lb` to `dst`: red, green and blue planes in `0..=1`, with grey
+    /// padding. The values are those of [`Letterbox::apply_planar_f32`] for [`Self::to_image`], without its copy.
+    ///
+    /// # Panics
+    /// If `lb` is for an image of another size, or `dst` does not hold `3 * H * W` values.
+    pub fn letterbox_planar(&self, lb: &Letterbox, dst: &mut [f32]) {
+        assert_eq!(lb.orig, self.size(), "letterbox for an image of another size");
+        let [w, h] = lb.out.map(|v| v as usize);
+        assert_eq!(dst.len(), 3 * w * h, "network input of another size");
         match self.pixels {
             Pixels::Image(img) => lb.apply_planar_f32(img, PAD_VALUE, INV_255, dst),
             Pixels::Raw(raw) => host::letterbox(raw, lb, host::Canvas::planes(dst)),
@@ -192,15 +253,16 @@ impl<'a> ImageView<'a> {
 impl<'a> Raw<'a> {
     #[inline]
     fn row(&self, y: usize) -> &'a [u8] {
-        &self.data[y * self.stride..][..self.width * self.channels]
+        &self.data[y * self.stride..][..self.width * self.layout.channels()]
     }
 
-    /// Copies a rectangle into packed RGB.
-    fn copy_rgb(&self, rows: Range<usize>, cols: Range<usize>, out: &mut [u8]) {
-        let bytes = cols.start * self.channels..cols.end * self.channels;
+    /// Copies a rectangle into packed 3-byte pixels, whose channels keep the order they have here.
+    fn copy_opaque(&self, rows: Range<usize>, cols: Range<usize>, out: &mut [u8]) {
+        let channels = self.layout.channels();
+        let bytes = cols.start * channels..cols.end * channels;
         for (y, out) in rows.zip(out.chunks_exact_mut(cols.len() * 3)) {
             let src = &self.row(y)[bytes.clone()];
-            if self.channels == 3 { out.copy_from_slice(src) } else { folo_data::rgba_to_rgb(src, out) }
+            if channels == 3 { out.copy_from_slice(src) } else { folo_data::rgba_to_rgb(src, out) }
         }
     }
 
@@ -209,33 +271,35 @@ impl<'a> Raw<'a> {
         let rows = self.height.min(16);
         let mut data = vec![0; self.width * self.height * 3];
         data.par_chunks_mut(rows * self.width * 3).enumerate().for_each(|(i, out)| {
-            let y = i * rows;
-            self.copy_rgb(y..(y + rows).min(self.height), 0..self.width, out);
+            for (y, out) in (i * rows..).zip(out.chunks_exact_mut(self.width * 3)) {
+                kernel::pack_rgb(self.row(y), self.layout, out);
+            }
         });
         Image { width: self.width as u32, height: self.height as u32, data }
     }
 
     fn upload(&self, start: usize, mut dst: folo_gpu::WriteOnly<'_, [u8]>) {
         let (row, len) = (self.width * 3, dst.len());
-        if self.channels == 3 && self.stride == row {
+        if self.layout == Layout::Rgb && self.stride == row {
             return dst.copy_from_slice(&self.data[start..start + len]);
         }
-        // Mapped memory cannot be read back, so RGBA is packed in a buffer that stays in the L1 cache.
+        // Mapped memory cannot be read back, so other layouts are packed in a buffer that stays in the L1 cache.
         const PIXELS: usize = 1024;
-        let mut packed = [0u8; 3 * PIXELS];
+        let (mut packed, channels) = ([0u8; 3 * PIXELS], self.layout.channels());
         let mut done = 0;
         while done < len {
             let (y, x) = ((start + done) / row, (start + done) % row);
             let mut n = (row - x).min(len - done);
             let src = self.row(y);
-            if self.channels == 3 {
+            if self.layout == Layout::Rgb {
                 dst.slice(done..done + n).copy_from_slice(&src[x..x + n]);
             } else {
                 // A part can start and end inside a pixel.
                 let (first, skip) = (x / 3, x % 3);
                 let pixels = (skip + n).div_ceil(3).min(PIXELS);
                 n = n.min(pixels * 3 - skip);
-                folo_data::rgba_to_rgb(&src[first * 4..][..pixels * 4], &mut packed[..pixels * 3]);
+                let src = &src[first * channels..][..pixels * channels];
+                kernel::pack_rgb(src, self.layout, &mut packed[..pixels * 3]);
                 dst.slice(done..done + n).copy_from_slice(&packed[skip..skip + n]);
             }
             done += n;

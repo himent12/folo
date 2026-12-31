@@ -9,11 +9,14 @@ fn byte(i: usize) -> u8 {
 /// The same pixels as an image and as every kind of borrowed buffer. Alpha and row padding are noise.
 fn with_views(w: u32, h: u32, mut check: impl FnMut(&str, &Image, ImageView<'_>)) {
     let img = Image::from_raw(w, h, (0..w as usize * h as usize * 3).map(byte).collect()).unwrap();
-    let rows = |channels: usize, stride: usize| {
+    let rows = |channels: usize, stride: usize, bgr: bool| {
         let mut out: Vec<u8> = (0..stride * h as usize).map(|i| byte(i + 7)).collect();
         for (row, src) in out.chunks_exact_mut(stride).zip(img.data.chunks_exact(w as usize * 3)) {
             for (o, p) in row.chunks_exact_mut(channels).zip(src.as_chunks::<3>().0) {
                 o[..3].copy_from_slice(p);
+                if bgr {
+                    o.swap(0, 2);
+                }
             }
         }
         out.truncate(stride * (h as usize - 1) + w as usize * channels);
@@ -22,9 +25,14 @@ fn with_views(w: u32, h: u32, mut check: impl FnMut(&str, &Image, ImageView<'_>)
     let (rgb, rgba) = (w as usize * 3, w as usize * 4);
     check("image", &img, (&img).into());
     check("rgb", &img, ImageView::rgb(w, h, &img.data).unwrap());
-    check("rgba", &img, ImageView::rgba(w, h, &rows(4, rgba)).unwrap());
-    check("rgb stride", &img, ImageView::rgb_with_stride(w, h, &rows(3, rgb + 5), rgb + 5).unwrap());
-    check("rgba stride", &img, ImageView::rgba_with_stride(w, h, &rows(4, rgba + 12), rgba + 12).unwrap());
+    check("rgba", &img, ImageView::rgba(w, h, &rows(4, rgba, false)).unwrap());
+    check("bgr", &img, ImageView::bgr(w, h, &rows(3, rgb, true)).unwrap());
+    check("bgra", &img, ImageView::bgra(w, h, &rows(4, rgba, true)).unwrap());
+    let (a, b) = (rgb + 5, rgba + 12);
+    check("rgb stride", &img, ImageView::rgb_with_stride(w, h, &rows(3, a, false), a).unwrap());
+    check("rgba stride", &img, ImageView::rgba_with_stride(w, h, &rows(4, b, false), b).unwrap());
+    check("bgr stride", &img, ImageView::bgr_with_stride(w, h, &rows(3, a, true), a).unwrap());
+    check("bgra stride", &img, ImageView::bgra_with_stride(w, h, &rows(4, b, true), b).unwrap());
 }
 
 /// Every case compares all pixels, padding included, with folo-data's letterbox of an owned image.
@@ -122,6 +130,10 @@ fn views_check_their_size_length_and_stride() {
         // The last row needs no padding, and more bytes may follow it.
         ImageView::rgb_with_stride(2, 4, &data[..42], 12),
         ImageView::rgba_with_stride(2, 2, &data, 16),
+        ImageView::bgr(4, 4, &data),
+        ImageView::bgra(4, 3, &data),
+        ImageView::bgr_with_stride(2, 4, &data[..42], 12),
+        ImageView::bgra_with_stride(2, 2, &data, 16),
     ];
     assert!(ok.iter().all(Result::is_ok));
     for (view, message) in [
@@ -129,7 +141,10 @@ fn views_check_their_size_length_and_stride() {
         (ImageView::rgba(4, 0, &[]), "empty image (4x0)"),
         (ImageView::rgb(4, 3, &data), "48 bytes, expected 4x3x3 (36)"),
         (ImageView::rgba(4, 4, &data), "48 bytes, expected 4x4x4 (64)"),
+        (ImageView::bgr(4, 3, &data), "48 bytes, expected 4x3x3 (36)"),
+        (ImageView::bgra(4, 4, &data), "48 bytes, expected 4x4x4 (64)"),
         (ImageView::rgb_with_stride(4, 4, &data, 11), "stride of 11 bytes is shorter"),
+        (ImageView::bgra_with_stride(4, 4, &data, 15), "stride of 15 bytes is shorter"),
         (ImageView::rgb_with_stride(2, 4, &data[..41], 12), "41 bytes, expected at least 42"),
         (ImageView::rgb_with_stride(4, 4, &data, usize::MAX), "overflow"),
     ] {

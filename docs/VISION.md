@@ -561,8 +561,8 @@ batch size alongside AP. The ordinary square run remains the fixed-size baseline
 
 ### Borrowed frames
 
-A caller that holds raw pixels does not need to build an `Image`. `ImageView::rgb` / `rgba` wrap a byte slice after
-checking its length, `rgb_with_stride` / `rgba_with_stride` take padded rows, and `ImageView::from(&image)` wraps an
+A caller that holds raw pixels does not need to build an `Image`. `ImageView::rgb` / `rgba` / `bgr` / `bgra` wrap a byte
+slice after checking its length, their `_with_stride` forms take padded rows, and `ImageView::from(&image)` wraps an
 owned image. `Predictor::predict_view`, `predict_batch_views` and `prepare_views` take views.
 `predict_rgb_bytes(width, height, data)` and `predict_rgba_bytes` are the short forms for one frame.
 

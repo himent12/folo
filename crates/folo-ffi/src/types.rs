@@ -6,7 +6,8 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use folo_vision::{Detection, Prediction, TrackedDetection};
+use folo_vision::pose::PoseDetection;
+use folo_vision::{Detection, Prediction, Timing, TrackedDetection};
 
 use crate::error::{FfiError, FfiResult};
 
@@ -22,8 +23,68 @@ macro_rules! c_structs {
 c_structs! {
     /// Opaque handle to a loaded FOLO detector (`folo-*` or `folo2-*`).
     FoloDetector { _private: [u8; 0] }
-    /// Opaque handle to a ByteTrack multi-object tracker.
+    /// Opaque handle to a multi-object tracker: ByteTrack, BoT-SORT or OC-SORT.
     FoloTracker { _private: [u8; 0] }
+    /// Opaque handle to a loaded instance segmentation model (`folo.task` is `"segment"`).
+    FoloSegmentModel { _private: [u8; 0] }
+    /// Opaque handle to a loaded pose model (`folo.task` is `"pose"`).
+    FoloPoseModel { _private: [u8; 0] }
+}
+
+macro_rules! c_enums {
+    ($($(#[$m:meta])* $name:ident: $repr:ident { $($(#[$vm:meta])* $v:ident = $n:literal,)* })*) => {$(
+        $(#[$m])*
+        #[repr($repr)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name { $($(#[$vm])* $v = $n,)* }
+
+        impl $name {
+            /// The value C callers pass.
+            pub const fn code(self) -> $repr { self as $repr }
+
+            /// The variant with this value.
+            pub const fn from_code(code: $repr) -> Option<Self> {
+                match code { $($n => Some(Self::$v),)* _ => None }
+            }
+        }
+    )*};
+}
+
+c_enums! {
+    /// Byte order of a pixel, for [`FoloImageView::channels`]. The low byte is the number of bytes per pixel, so the
+    /// channel counts 3 and 4 mean RGB and RGBA.
+    FoloPixelFormat: u32 {
+        /// `R G B`.
+        Rgb24 = 3,
+        /// `R G B A`. Alpha is ignored.
+        Rgba32 = 4,
+        /// `B G R`, as OpenCV stores images.
+        Bgr24 = 0x103,
+        /// `B G R A`. Alpha is ignored.
+        Bgra32 = 0x104,
+    }
+    /// How [`FoloMask::data`] stores a mask.
+    FoloMaskFormat: u32 {
+        /// One bit per pixel. The leftmost pixel of each byte is its highest bit, and rows start at whole bytes.
+        Bits = 0,
+        /// One byte per pixel, 0 or 255.
+        Bytes = 1,
+    }
+    /// Tracking algorithm of `folo_tracker_new_kind`.
+    FoloTrackerKind: i32 {
+        /// ByteTrack: IoU in two stages, for a camera that stands still.
+        ByteTrack = 0,
+        /// BoT-SORT: follows a moving camera, and can match by appearance.
+        BotSort = 1,
+        /// OC-SORT: for objects that turn, cross and disappear for a while.
+        OcSort = 2,
+    }
+}
+
+impl FoloPixelFormat {
+    pub(crate) const fn bytes_per_pixel(self) -> usize {
+        (self.code() & 0xff) as usize
+    }
 }
 
 const MAX_HANDLE_ID: usize = usize::MAX >> 3;
@@ -111,15 +172,15 @@ c_structs! {
         pub count: usize => "Number of entries in `items`.",
         pub json: *const c_char => "Full batch JSON response (owned by this struct; do not pass to `folo_string_free`).",
     }
-    /// Borrowed HWC `u8` image buffer view (`channels` = 3 RGB or 4 RGBA, optional row stride).
+    /// Borrowed HWC `u8` image buffer view (RGB, RGBA, BGR or BGRA, optional row stride).
     [Clone, Copy, Debug] FoloImageView {
-        pub data: *const u8 => "Pointer to pixel bytes (`H x stride_bytes` or `H x W x channels`).",
+        pub data: *const u8 => "Pointer to pixel bytes (`H x stride_bytes`, or `H x W` whole pixels).",
         pub data_len: usize => "Total readable byte length starting at `data`.",
         pub width: u32 => "Image width in pixels (`> 0`).", pub height: u32 => "Image height in pixels (`> 0`).",
-        pub channels: u32 => "Channel count: `3` (RGB) or `4` (RGBA).",
-        pub stride_bytes: usize => "Row stride in bytes (`0` means tightly packed `width * channels`).",
+        pub channels: u32 => "A [`FoloPixelFormat`] value. The channel counts `3` (RGB) and `4` (RGBA) are two of them.",
+        pub stride_bytes: usize => "Row stride in bytes (`0` means tightly packed rows).",
     }
-    /// One active tracked object emitted by ByteTrack.
+    /// One active tracked object.
     [Clone, Copy, Debug, PartialEq] FoloTrackedDetection {
         pub track_id: u64 => "Persistent monotonically increasing track ID (starts at `1`).",
         pub age: u32 => "Total frames elapsed since this track was created.",
@@ -135,6 +196,36 @@ c_structs! {
         pub frame_id: u64 => "Tracker frame counter after this update.",
         pub json: *const c_char => "Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).",
     }
+    /// The mask of one object: a window of the image around all of its pixels.
+    [Clone, Copy, Debug] FoloMask {
+        pub x: u32 => "Image column of the window's left edge.", pub y: u32 => "Image row of the window's top edge.",
+        pub width: u32 => "Window width in pixels (0 for an empty mask).", pub height: u32 => "Window height in pixels (0 for an empty mask).",
+        pub stride_bytes: usize => "Bytes from one row of `data` to the next.",
+        pub area: u64 => "Number of pixels in the mask.",
+        pub data: *const u8 => "`height * stride_bytes` bytes inside `FoloSegmentResult.mask_data` (NULL for an empty mask).",
+    }
+    /// Objects and masks of one image (free at most once with `folo_segment_result_free`).
+    FoloSegmentResult {
+        pub width: u32 => "Original image width in pixels.", pub height: u32 => "Original image height in pixels.",
+        pub detections: *mut FoloDetection => "Owned array of `num_detections` detections, best first (NULL when there are none).",
+        pub masks: *mut FoloMask => "Owned array of `num_detections` masks: `masks[i]` belongs to `detections[i]` (NULL when there are none).",
+        pub num_detections: usize => "Number of entries in `detections` and in `masks`.",
+        pub mask_data: *mut u8 => "Owned buffer with the pixels of all masks, one after the other (NULL when it is empty).",
+        pub mask_data_len: usize => "Bytes in `mask_data`.",
+        pub mask_format: u32 => "The [`FoloMaskFormat`] of all masks.",
+        pub timing: FoloTiming => "Per-stage timing breakdown.",
+        pub json: *const c_char => "Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).",
+    }
+    /// Objects and keypoints of one image (free at most once with `folo_pose_result_free`).
+    FoloPoseResult {
+        pub width: u32 => "Original image width in pixels.", pub height: u32 => "Original image height in pixels.",
+        pub detections: *mut FoloDetection => "Owned array of `num_detections` detections, best first (NULL when there are none).",
+        pub num_detections: usize => "Number of entries in `detections`.",
+        pub keypoints: *mut f32 => "Owned array of `num_detections * kpt_count * kpt_stride` values: `x, y, conf` in image pixels for each keypoint of each detection (NULL when there are none).",
+        pub kpt_count: u32 => "Keypoints per detection.", pub kpt_stride: u32 => "Values from one keypoint to the next (3).",
+        pub timing: FoloTiming => "Per-stage timing breakdown.",
+        pub json: *const c_char => "Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).",
+    }
 }
 
 impl From<&Detection> for FoloDetection {
@@ -143,8 +234,8 @@ impl From<&Detection> for FoloDetection {
     }
 }
 
-impl From<folo_vision::Timing> for FoloTiming {
-    fn from(t: folo_vision::Timing) -> Self {
+impl From<Timing> for FoloTiming {
+    fn from(t: Timing) -> Self {
         Self {
             preprocess_ms: t.preprocess_ms,
             inference_ms: t.inference_ms,
@@ -155,8 +246,14 @@ impl From<folo_vision::Timing> for FoloTiming {
 }
 
 impl FoloImageView {
-    pub(crate) fn packed(data: *const u8, data_len: usize, width: u32, height: u32, channels: u32) -> Self {
-        Self { data, data_len, width, height, channels, stride_bytes: 0 }
+    pub(crate) fn packed(
+        data: *const u8,
+        data_len: usize,
+        width: u32,
+        height: u32,
+        format: FoloPixelFormat,
+    ) -> Self {
+        Self { data, data_len, width, height, channels: format.code(), stride_bytes: 0 }
     }
 }
 
@@ -307,6 +404,113 @@ pub(crate) unsafe fn free_track_list(ptr: *mut FoloTrackList) {
         let boxed = unsafe { Box::from_raw(ptr) };
         unsafe {
             free_boxed_slice(boxed.tracks, boxed.count);
+            free_struct_cstring(boxed.json);
+        }
+    }
+}
+
+/// The masks of one image, packed into one buffer. Each mask's `data` is still NULL, and `offsets` tells where in
+/// `data` it goes.
+pub(crate) struct StagedMasks {
+    pub(crate) format: FoloMaskFormat,
+    pub(crate) masks: Vec<FoloMask>,
+    pub(crate) offsets: Vec<usize>,
+    pub(crate) data: Vec<u8>,
+}
+
+/// Box a [`FoloSegmentResult`]. `staged` has one mask per detection.
+pub(crate) fn alloc_segment_result(
+    [width, height]: [u32; 2],
+    detections: Vec<FoloDetection>,
+    staged: StagedMasks,
+    timing: Timing,
+    json: CString,
+) -> *mut FoloSegmentResult {
+    assert_eq!(detections.len(), staged.masks.len(), "one mask per detection");
+    let (mask_data, mask_data_len) = boxed_slice_into_raw(staged.data.into_boxed_slice());
+    let mut masks = staged.masks;
+    for (mask, offset) in masks.iter_mut().zip(staged.offsets) {
+        let bytes = mask.height as usize * mask.stride_bytes;
+        assert!(offset + bytes <= mask_data_len, "mask outside its buffer");
+        if bytes > 0 {
+            // SAFETY: The offset is inside the allocation, as just checked.
+            mask.data = unsafe { mask_data.add(offset) };
+        }
+    }
+    let (detections, num_detections) = boxed_slice_into_raw(detections.into_boxed_slice());
+    let (masks, _) = boxed_slice_into_raw(masks.into_boxed_slice());
+    Box::into_raw(Box::new(FoloSegmentResult {
+        width,
+        height,
+        detections,
+        masks,
+        num_detections,
+        mask_data,
+        mask_data_len,
+        mask_format: staged.format.code(),
+        timing: timing.into(),
+        json: json.into_raw().cast_const(),
+    }))
+}
+
+/// Frees a [`FoloSegmentResult`]. Safe on NULL; free at most once.
+///
+/// # Safety
+/// `ptr` must be NULL or a live pointer previously returned by [`alloc_segment_result`].
+pub(crate) unsafe fn free_segment_result(ptr: *mut FoloSegmentResult) {
+    if !ptr.is_null() {
+        // SAFETY: Caller guarantees `ptr` was returned by `alloc_segment_result` and has not been freed.
+        let boxed = unsafe { Box::from_raw(ptr) };
+        unsafe {
+            free_boxed_slice(boxed.detections, boxed.num_detections);
+            free_boxed_slice(boxed.masks, boxed.num_detections);
+            free_boxed_slice(boxed.mask_data, boxed.mask_data_len);
+            free_struct_cstring(boxed.json);
+        }
+    }
+}
+
+/// Values per keypoint in [`FoloPoseResult::keypoints`]: `x`, `y` and `conf`.
+const KEYPOINT_VALUES: usize = 3;
+
+/// Box a [`FoloPoseResult`]. Every object has `kpt_count` keypoints.
+pub(crate) fn alloc_pose_result(
+    [width, height]: [u32; 2],
+    found: &[PoseDetection],
+    kpt_count: usize,
+    timing: Timing,
+    json: CString,
+) -> *mut FoloPoseResult {
+    let flat: Vec<f32> = found.iter().flat_map(|d| &d.keypoints).flat_map(|k| [k.x, k.y, k.score]).collect();
+    assert_eq!(flat.len(), found.len() * kpt_count * KEYPOINT_VALUES, "{kpt_count} keypoints per object");
+    let (keypoints, _) = boxed_slice_into_raw(flat.into_boxed_slice());
+    let (detections, num_detections) =
+        boxed_slice_into_raw(found.iter().map(|d| FoloDetection::from(&d.detection)).collect());
+    Box::into_raw(Box::new(FoloPoseResult {
+        width,
+        height,
+        detections,
+        num_detections,
+        keypoints,
+        kpt_count: kpt_count as u32,
+        kpt_stride: KEYPOINT_VALUES as u32,
+        timing: timing.into(),
+        json: json.into_raw().cast_const(),
+    }))
+}
+
+/// Frees a [`FoloPoseResult`]. Safe on NULL; free at most once.
+///
+/// # Safety
+/// `ptr` must be NULL or a live pointer previously returned by [`alloc_pose_result`].
+pub(crate) unsafe fn free_pose_result(ptr: *mut FoloPoseResult) {
+    if !ptr.is_null() {
+        // SAFETY: Caller guarantees `ptr` was returned by `alloc_pose_result` and has not been freed.
+        let boxed = unsafe { Box::from_raw(ptr) };
+        let values = boxed.num_detections * boxed.kpt_count as usize * boxed.kpt_stride as usize;
+        unsafe {
+            free_boxed_slice(boxed.detections, boxed.num_detections);
+            free_boxed_slice(boxed.keypoints, values);
             free_struct_cstring(boxed.json);
         }
     }

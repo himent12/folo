@@ -26,8 +26,8 @@ use std::ptr;
 use std::time::Instant;
 
 use folo_ffi::{
-    FoloDetection, FoloDetector, FoloImageView, folo_batch_prediction_free, folo_detector_free,
-    folo_detector_info_json, folo_detector_load, folo_detector_predict_batch_files,
+    FoloDetection, FoloDetector, FoloImageView, FoloPixelFormat, folo_batch_prediction_free,
+    folo_detector_free, folo_detector_info_json, folo_detector_load, folo_detector_predict_batch_files,
     folo_detector_predict_batch_rgb, folo_detector_predict_image, folo_last_error, folo_prediction_free,
     folo_string_free, folo_track_list_free, folo_tracker_free, folo_tracker_new, folo_tracker_update,
 };
@@ -57,22 +57,24 @@ struct Frame {
     label: &'static str,
     data: Vec<u8>,
     size: [u32; 2],
-    channels: u32,
+    format: FoloPixelFormat,
     stride: usize,
 }
 
 impl Frame {
-    fn new(label: &'static str, size: [u32; 2], channels: u32, pad: usize) -> Self {
+    fn new(label: &'static str, size: [u32; 2], format: FoloPixelFormat, pad: usize) -> Self {
         let img = folo_vision::preset::synthetic_probe_image(size[0], size[1]);
-        let row = size[0] as usize * channels as usize;
+        let channels = (format.code() & 0xff) as usize;
+        let bgr = matches!(format, FoloPixelFormat::Bgr24 | FoloPixelFormat::Bgra32);
+        let row = size[0] as usize * channels;
         let stride = row + pad;
         let mut data = vec![255u8; stride * size[1] as usize];
         for (dst, src) in data.chunks_exact_mut(stride).zip(img.data.chunks_exact(size[0] as usize * 3)) {
-            for (d, s) in dst[..row].chunks_exact_mut(channels as usize).zip(src.as_chunks::<3>().0) {
-                d[..3].copy_from_slice(s);
+            for (d, &[r, g, b]) in dst[..row].chunks_exact_mut(channels).zip(src.as_chunks::<3>().0) {
+                d[..3].copy_from_slice(&if bgr { [b, g, r] } else { [r, g, b] });
             }
         }
-        Self { label, data, size, channels, stride: if pad == 0 { 0 } else { stride } }
+        Self { label, data, size, format, stride: if pad == 0 { 0 } else { stride } }
     }
 
     /// The view of `data`, a copy of this frame's pixels.
@@ -82,7 +84,7 @@ impl Frame {
             data_len: data.len(),
             width: self.size[0],
             height: self.size[1],
-            channels: self.channels,
+            channels: self.format.code(),
             stride_bytes: self.stride,
         }
     }
@@ -148,7 +150,7 @@ fn resolved(det: *const FoloDetector) -> String {
 
 /// Options and result marshalling around a small forward pass, from no detections to the default 300.
 fn results(det: *const FoloDetector, iters: usize) {
-    let frame = Frame::new("160x160 rgb", [160, 160], 3, 0);
+    let frame = Frame::new("160x160 rgb", [160, 160], FoloPixelFormat::Rgb24, 0);
     let views = vec![frame.view(&frame.data); 16];
     for max_det in [0, 30, 300] {
         // No suppression and no threshold, so the random model fills `max_det`.
@@ -273,15 +275,23 @@ fn frame_cases() -> (CString, Vec<Frame>) {
     let conf: f32 = env("FOLO_BENCH_CONF", "0.25").parse().expect("FOLO_BENCH_CONF");
     let preset = env("FOLO_BENCH_PRESET", "balanced");
     let opts = CString::new(format!(r#"{{"preset":"{preset}","conf":{conf}}}"#)).unwrap();
+    use FoloPixelFormat::{Bgr24, Bgra32, Rgb24, Rgba32};
     let mut frames = vec![
-        Frame::new("640x640 rgb", [640, 640], 3, 0),
-        Frame::new("1280x720 rgb", [1280, 720], 3, 0),
-        Frame::new("1280x720 rgb strided", [1280, 720], 3, 64),
-        Frame::new("1280x720 rgba", [1280, 720], 4, 0),
-        Frame::new("1920x1080 rgb", [1920, 1080], 3, 0),
-        Frame::new("1920x1080 rgba", [1920, 1080], 4, 0),
-        Frame::new("3840x2160 rgb", [3840, 2160], 3, 0),
-        Frame::new("3840x2160 rgba", [3840, 2160], 4, 0),
+        Frame::new("640x640 rgb", [640, 640], Rgb24, 0),
+        Frame::new("640x640 bgr", [640, 640], Bgr24, 0),
+        Frame::new("1280x720 rgb", [1280, 720], Rgb24, 0),
+        Frame::new("1280x720 rgb strided", [1280, 720], Rgb24, 64),
+        Frame::new("1280x720 rgba", [1280, 720], Rgba32, 0),
+        Frame::new("1280x720 bgr", [1280, 720], Bgr24, 0),
+        Frame::new("1280x720 bgra", [1280, 720], Bgra32, 0),
+        Frame::new("1920x1080 rgb", [1920, 1080], Rgb24, 0),
+        Frame::new("1920x1080 rgba", [1920, 1080], Rgba32, 0),
+        Frame::new("1920x1080 bgr", [1920, 1080], Bgr24, 0),
+        Frame::new("1920x1080 bgra", [1920, 1080], Bgra32, 0),
+        Frame::new("3840x2160 rgb", [3840, 2160], Rgb24, 0),
+        Frame::new("3840x2160 rgba", [3840, 2160], Rgba32, 0),
+        Frame::new("3840x2160 bgr", [3840, 2160], Bgr24, 0),
+        Frame::new("3840x2160 bgra", [3840, 2160], Bgra32, 0),
     ];
     let sizes = env("FOLO_BENCH_SIZES", "");
     frames.retain(|f| {
