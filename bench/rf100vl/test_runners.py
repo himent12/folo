@@ -349,6 +349,8 @@ class Runs(RunnerCase):
             ({"rect": None, "preset": None}, "preset None, not fast; rect None, not False"),
             ({"conf": None}, "conf None, not 0.001"),
             ({"conf": 0.0010004}, "conf 0.0010004, not 0.001"),
+            ({"conf": 0.0010000009}, "conf 0.0010000009, not 0.001"),
+            ({"conf": 1e300}, "conf 1e+300, not 0.001"),
         ):
             with self.subTest(reported):
                 fake_folo.FAKE["effective"] = reported

@@ -8,7 +8,7 @@ after an interruption: finished jobs are skipped and a half-trained one continue
 
 from __future__ import annotations
 
-import contextlib, functools, gzip, hashlib, json, math, os, shutil, signal, subprocess, sys, time
+import contextlib, ctypes, functools, gzip, hashlib, json, os, shutil, signal, subprocess, sys, time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -285,8 +285,9 @@ class Job:
             raise JobFailed(f"{best} changed while it was tested")
         effective, settings = report["effective"], self.test_settings()
         used = {**effective, "split": report["split"], "images": report["images"], "missing images": report["coco"]["missing_images"]}
-        if isinstance(conf := used.get("conf"), float) and math.isclose(conf, CONF, rel_tol=1e-6):
-            used["conf"] = CONF  # folo keeps it as a 32-bit number
+        # folo keeps the confidence as a 32-bit number and may print it with more digits.
+        if isinstance(conf := used.get("conf"), float) and ctypes.c_float(conf).value == ctypes.c_float(CONF).value:
+            used["conf"] = CONF
         want = {**settings, "split": "test", "images": self.dataset.images[2], "missing images": 0}
         if wrong := [k for k in want if used.get(k) != want[k]]:
             why = f"folo val reports {'; '.join(f'{k} {used.get(k)}, not {want[k]}' for k in wrong)}. "
