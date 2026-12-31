@@ -104,7 +104,8 @@ Pass `FOLO_LIB` (and optionally `FOLO_CLI`) if you want to pin a specific `debug
   `folo/_dataset.py`: labels through `folo dataset export`. `folo/benchmark.py`: `Folo.benchmark`.
 - `folo/callbacks.py`: training callbacks, and the loggers for W&B, MLflow, ClearML and CSV. `folo/_training.py`: the LoRA and
   tracker arguments of `Folo.train` as `--set` keys, and which settings a logger may send.
-- `folo/solutions/`: counting, zones, speed, heat maps and anonymization. `_common.py` has what they share.
+- `folo/solutions/`: counting, zones, queues, speed, distances, repetitions, heat maps and anonymization. `_common.py` has what
+  they share.
 - `folo/detector.py`, `folo/tasks.py` (segmentation and pose), `folo/tracker.py`: the public handles. `folo/_ffi.py`: the
   C ABI over `ctypes`.
 - `folo/_images.py`, `folo/_pillow.py`: image sources to borrowed or packed pixels.

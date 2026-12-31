@@ -149,6 +149,10 @@ def _track(box: DetectionBox) -> int:
 
 # --- Regions --------------------------------------------------------------------------------------------------------
 
+#: Polygons by name, or a list of them.
+Regions = Union[Mapping[str, Iterable[Point]], Iterable[Iterable[Point]]]
+
+
 class Visit(NamedTuple):
     """One stay of an object in a region. Times are seconds on the clock of the counter."""
 
@@ -187,17 +191,33 @@ class RegionStatus:
 class _Region:
     """The polygon and running totals of one region. ``present`` has ``[entered, last seen inside, class, missed]`` per track.
 
-    ``missed`` says whether there was a frame without the track since then.
+    ``missed`` says whether there was a frame without the track since then. Visits of less than ``least`` seconds do not count.
     """
 
-    def __init__(self, name: str, corners: Tuple[Point, ...]) -> None:
-        self.name, self.corners = name, corners
+    def __init__(self, name: str, corners: Tuple[Point, ...], least: float) -> None:
+        self.name, self.corners, self._least = name, corners, least
         self.reset()
 
     def reset(self) -> None:
         self.present: Dict[int, List[Any]] = {}
         self.count = self.peak = self.visits = 0
         self.total = self.longest = 0.0
+
+    @property
+    def mean(self) -> float:
+        """How long the visits that ended took on average."""
+        return self.total / self.visits if self.visits else 0.0
+
+    def stay(self, box: DetectionBox, now: float) -> float:
+        """Notes that a track is inside, and returns the seconds since it came in."""
+        entry = self.present.setdefault(_track(box), [now, now, label(box), False])
+        entry[1:] = now, label(box), False
+        entered: float = entry[0]
+        return now - entered
+
+    def stays(self) -> Dict[int, float]:
+        """How long each track was seen inside so far, from the first that came in. Without those that do not count yet."""
+        return {key: last - start for key, (start, last, _, _) in self.present.items() if last - start >= self._least - SPARE}
 
     def leave(self, now: float, patience: float, inside: AbstractSet[Optional[int]]) -> List[Visit]:
         """Ends the visits of tracks that were gone for longer than ``patience``. ``inside`` are those in this frame."""
@@ -210,16 +230,40 @@ class _Region:
 
     def finish(self, tracks: Iterable[int]) -> List[Visit]:
         """Ends the visits of these tracks when they were last seen inside."""
-        ended = [Visit(self.name, key, name, start, last) for key in tracks for start, last, name, _ in (self.present[key],)]
+        ended = [Visit(self.name, key, name, start, last) for key in tracks for start, last, name, _ in (self.present.pop(key),)]
+        ended = [visit for visit in ended if visit.seconds >= self._least - SPARE]
         for visit in ended:
-            del self.present[visit.track_id]
             self.visits += 1
             self.total += visit.seconds
             self.longest = max(self.longest, visit.seconds)
         return ended
 
 
-class RegionCounter(Solution):
+class Zones(Solution):
+    """Several regions with the visits to them, and a clock."""
+
+    def __init__(
+        self, regions: Regions, fps: Optional[float], classes: Optional[Classes], anchor: str, patience: float, least: float = 0.0,
+    ) -> None:
+        super().__init__(classes, anchor)
+        named = regions.items() if isinstance(regions, Mapping) else ((str(i), region) for i, region in enumerate(regions, 1))
+        self._regions = [_Region(str(name), points(corners, f"region {name}", least=3), least) for name, corners in named]
+        if not self._regions:
+            raise _invalid_config(f"{type(self).__name__} needs at least one polygon, got none")
+        self._clock, self._patience = Clock(fps), number(patience, "patience", least=0)
+
+    def reset(self) -> None:
+        """Forgets every object and visit, and starts the clock again."""
+        self._clock.reset()
+        for region in self._regions:
+            region.reset()
+
+    def finish(self) -> List[Visit]:
+        """Ends the visits that are still going on, for the end of a video, and returns them."""
+        return [visit for region in self._regions for visit in region.finish(tuple(region.present))]
+
+
+class RegionCounter(Zones):
     """Counts the objects in each of several regions, and measures how long each one stays.
 
     >>> from folo import DetectionBox
@@ -234,8 +278,8 @@ class RegionCounter(Solution):
     """
 
     def __init__(
-        self, regions: Union[Mapping[str, Iterable[Point]], Iterable[Iterable[Point]]], *, fps: Optional[float] = None,
-        classes: Optional[Classes] = None, anchor: str = "center", patience: float = 1.0,
+        self, regions: Regions, *, fps: Optional[float] = None, classes: Optional[Classes] = None, anchor: str = "center",
+        patience: float = 1.0,
     ) -> None:
         """``regions`` maps names to three or more ``(x, y)`` points in image pixels. A list gets the names ``1``, ``2``, ...
 
@@ -243,18 +287,7 @@ class RegionCounter(Solution):
         skipped. Detections flicker, so an object that is missing for up to ``patience`` seconds is still on the same visit.
         With 0, the first frame without it ends the visit. ``classes`` and ``anchor`` are those of :class:`ObjectCounter`.
         """
-        super().__init__(classes, anchor)
-        named = regions.items() if isinstance(regions, Mapping) else ((str(i), region) for i, region in enumerate(regions, 1))
-        self._regions = [_Region(str(name), points(corners, f"region {name}", least=3)) for name, corners in named]
-        if not self._regions:
-            raise _invalid_config("regions is empty: pass at least one polygon")
-        self._clock, self._patience = Clock(fps), number(patience, "patience", least=0)
-
-    def reset(self) -> None:
-        """Forgets every object and visit, and starts the clock again."""
-        self._clock.reset()
-        for region in self._regions:
-            region.reset()
+        super().__init__(regions, fps, classes, anchor, patience)
 
     def update(self, result: Source, *, timestamp: Optional[float] = None) -> Dict[str, RegionStatus]:
         """Takes the objects of the next frame, and returns the state of every region by name.
@@ -277,18 +310,11 @@ class RegionCounter(Solution):
         for box in boxes:
             per_class[label(box)] = per_class.get(label(box), 0) + 1
             if box.track_id is not None and now is not None:
-                entry = region.present.setdefault(box.track_id, [now, now, label(box), False])
-                entry[1:] = now, label(box), False
-                dwell[box.track_id] = now - entry[0]
+                dwell[box.track_id] = region.stay(box, now)
         region.count, region.peak = len(boxes), max(region.peak, len(boxes))
         return RegionStatus(
-            region.name, len(boxes), per_class, region.peak, dwell, tuple(finished), region.visits,
-            region.total / region.visits if region.visits else 0.0, region.longest,
+            region.name, len(boxes), per_class, region.peak, dwell, tuple(finished), region.visits, region.mean, region.longest,
         )
-
-    def finish(self) -> List[Visit]:
-        """Ends the visits that are still going on, for the end of a video, and returns them."""
-        return [visit for region in self._regions for visit in region.finish(tuple(region.present))]
 
     def draw(self, image: Any, *, bgr: bool = False) -> Any:
         """A copy of ``image`` with every region, its name and its count, as a ``PIL.Image``. Needs Pillow."""
