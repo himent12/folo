@@ -175,7 +175,7 @@ pub(super) fn warp_fwd_body(spec: &Spec) -> String {
     };
     let cols = spec.get_u32("COLS", 1);
     let mut out = String::with_capacity(src.len() * 2);
-    for line in src.lines().filter(|l| !l.starts_with("//")) {
+    for line in src.lines().filter(|l| !l.trim_start().starts_with("//")) {
         for c in 0..if line.contains('#') { cols } else { 1 } {
             out.push_str(&line.replace('#', &c.to_string()));
             out.push('\n');

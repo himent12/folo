@@ -62,6 +62,9 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, sg),
             sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 3, sg),
             sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 8, f16, sg),
+            sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 8, sg),
+            sp!(RMS = true, HAS_W = true, HAS_B = false, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 6, sg),
+            sp!(RMS = true, HAS_W = true, HAS_B = false, VEC4 = false, CACHE = true, WARP_ROW = true, COLS = 8, f16, sg),
             sp!(RMS = true, HAS_W = true, HAS_B = false, VEC4 = false, CACHE = true, WARP_ROW = true, COLS = 8, F16_ROW = true, f16, sg),
             sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, W_F16 = true, B_F16 = true, WARP_ROW = true, COLS = 3, F16_ROW = true, f16, sg),
         ],
@@ -74,7 +77,8 @@ fn call_site_constants_fit_and_others_do_not() {
         ],
         ["norm_res_fwd"] => [
             sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 3, sg),
-            sp!(ADALN = true, WRITE_X = false, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 6, F16_ROW = true, X_F16 = true, Y_F16 = true, f16, sg),
+            sp!(ADALN = true, WRITE_X = false, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 8, F16_ROW = true, X_F16 = true, Y_F16 = true, f16, sg),
+            sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 6, sg),
             sp!(ADALN = false, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, D_F16 = true, Y_F16 = true, f16, nosg),
         ],
         ["norm_res_train_fwd"] => [
@@ -578,6 +582,7 @@ fn call_site_constants_fit_and_others_do_not() {
         ["tal_targets"] => [sp!(K = 0), sp!(K = 10, K2 = 65536), sp!(K = 10, HAS_WEIGHTS = 1), sp!(K = 10, HAS_STAL = 1), sp!(K = 10, K2 = 0, HAS_STAL = true, HAS_WEIGHTS = true)],
         ["tal_stal_rescue"] => [sp!(K = 0), sp!(K = 65), sp!(K = 10, HAS_WEIGHTS = 1)],
         ["det_box"] => [sp!(R = 33), sp!(R = 1, K = 10), sp!(R = 16, K = 0), sp!(R = 16, K = 65), sp!(R = 16, K = 10, MODE = 2), sp!(R = 16, K = 10, BOX_KIND = 3), sp!(R = 16, K = 10, HAS_OT = 1), sp!(R = 2, K = 10, HAS_OT = true), sp!(R = 16, K = 10, BOX_F16 = true)],
+        ["norm_fwd"] => [sp!(RMS = true, WARP_ROW = true, COLS = 7, CACHE = true, sg)],
         ["norm_fwd", "norm_adaln_fwd"] => [
             sp!(WARP_ROW = true, COLS = 3, CACHE = true, nosg),
             sp!(WARP_ROW = true, COLS = 3, CACHE = false, sg),
@@ -586,6 +591,7 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(COLS = 3, CACHE = true, sg), sp!(F16_ROW = true, CACHE = true, f16, sg), sp!(WARP_ROW = true, COLS = 3, F16_ROW = true, CACHE = true, sg),
         ],
         ["norm_res_fwd"] => [
+            sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 7, sg),
             sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, COLS = 3, F16_ROW = true, Y_F16 = true, f16, sg),
             sp!(),
             sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true),
