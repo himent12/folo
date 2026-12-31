@@ -181,6 +181,44 @@ fn synthetic_scenes_are_the_same_everywhere() {
 }
 
 #[test]
+fn padding_never_gets_a_depth() {
+    // 24 of 41 pixels become 37 of 64, after 13 of padding. The centre of cell 12, at 50, is where the padding goes on,
+    // but 37 * (24 / 37) is below 24 in `f32`.
+    for (w, h) in [(24, 41), (41, 24)] {
+        let lb = Letterbox::compute(w, h, 64, 64, &LetterboxOptions::default());
+        assert_eq!((lb.resized[usize::from(w > h)], lb.pad[usize::from(w > h)]), (37, 13.0));
+        let cells = map(w, h, |_, _| 2.0).letterboxed(&lb, 4);
+        for (i, &d) in cells.data.iter().enumerate() {
+            let across = if w < h { i % 16 } else { i / 16 };
+            assert_eq!(d, if (3..12).contains(&across) { 2.0 } else { 0.0 }, "{w}x{h}: cell {i}");
+        }
+    }
+}
+
+#[test]
+fn pngs_with_fewer_than_8_bits_are_refused() {
+    // 2x1 pixels with 1 bit each: black, white.
+    let header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x01\x01\0\0\0\0\xdcYB'";
+    let pixels = b"\0\0\0\nIDATx\xdacp\0\0\0B\0A\x84\xbf\x8eb\0\0\0\0IEND\xaeB`\x82";
+    let e =
+        decode_depth(&[&header[..], &pixels[..]].concat(), &DepthUnits::default()).unwrap_err().to_string();
+    assert!(e.contains("8 or 16 bits per pixel, this one has 1"), "{e}");
+}
+
+#[test]
+fn depth_maps_lie_next_to_the_images() {
+    for (image, depth) in [
+        ("ds/images/train/a.jpg", "ds/depths/train/a.png"),
+        ("images/ds/images/a.b.webp", "images/ds/depths/a.b.png"),
+        // Only folders count.
+        ("ds/images/val/images", "ds/depths/val/images.png"),
+        ("elsewhere/images", "elsewhere/images.png"),
+    ] {
+        assert_eq!(depth_path_for(Path::new(image)), Path::new(depth), "{image}");
+    }
+}
+
+#[test]
 fn written_datasets_read_back() {
     let dir = TestDir::new("depth-roundtrip");
     let cfg = small(5);

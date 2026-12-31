@@ -234,7 +234,7 @@ dataset/
 
 - A depth map is a grayscale PNG. With 16 bits per pixel, a value is `depth_scale` steps per metre: 1000 by default
   (millimetres, as in NYU and ScanNet), 256 for KITTI, 5000 for TUM RGB-D. With 8 bits, 255 stands for `normalized_max`,
-  1 by default. Colour PNGs are an error.
+  1 by default. Colour PNGs and those with fewer than 8 bits are an error.
 - 0 means that nothing was measured. `DepthMap::is_valid` is false for everything that is not finite and above 0, and the
   loss and the metrics skip such pixels.
 - A map can have another resolution than its image, but must have the same aspect ratio up to one pixel. JPEG rotation

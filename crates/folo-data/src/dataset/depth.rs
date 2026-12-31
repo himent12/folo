@@ -172,11 +172,13 @@ impl Span {
     /// centre is on the padding.
     fn of(i: u32, stride: u32, pad: f32, resized: u32, size: u32) -> Option<Span> {
         let scale = size as f32 / resized as f32;
-        let at = |cell: f32| (cell * stride as f32 - pad) * scale;
-        let centre = at(i as f32 + 0.5);
-        if !(centre >= 0.0 && centre < size as f32) {
+        let on_picture = |cell: f32| cell * stride as f32 - pad;
+        // Before scaling, which can round a centre on the border of the padding into the picture.
+        if !(0.0..resized as f32).contains(&on_picture(i as f32 + 0.5)) {
             return None;
         }
+        let at = |cell: f32| on_picture(cell) * scale;
+        let centre = at(i as f32 + 0.5);
         let edge = |v: f32| (v - 0.5).ceil().clamp(0.0, size as f32) as usize;
         let nearest = (centre as usize).min(size as usize - 1);
         Some(Span { nearest, centre, start: edge(at(i as f32)), end: edge(at(i as f32 + 1.0)) })
@@ -188,16 +190,21 @@ fn png_error(path: &Path, e: impl ToString) -> DataError {
 }
 
 /// A decoder of a PNG with one channel of 8 or 16 bits.
-fn depth_decoder<R: BufRead + Seek>(src: R, path: &Path) -> Result<png::PngDecoder<R>> {
+fn depth_decoder<R: BufRead + Seek>(mut src: R, path: &Path) -> Result<png::PngDecoder<R>> {
+    // The decoder widens 1, 2 and 4 bits to 8 and does not tell. A PNG starts with its header, which has the bits per
+    // channel in byte 24. A file that is too short for it is the decoder's to report.
+    let mut head = [0; 25];
+    let bits = if src.read_exact(&mut head).is_ok() { head[24] } else { 0 };
+    src.rewind().map_err(|e| DataError::io(path, e))?;
     let limits = image::Limits::default();
     let dec = png::PngDecoder::with_limits(src, limits).map_err(|e| png_error(path, e))?;
-    let color = dec.color_type();
-    if !matches!(color, ColorType::L8 | ColorType::L16) {
-        let m =
-            format!("a depth map must be a grayscale PNG with 8 or 16 bits per pixel, this one is {color:?}");
-        return Err(png_error(path, m));
-    }
-    Ok(dec)
+    let found = match dec.color_type() {
+        ColorType::L8 | ColorType::L16 if bits >= 8 => return Ok(dec),
+        ColorType::L8 => format!("has {bits}"),
+        color => format!("is {color:?}"),
+    };
+    let m = format!("a depth map must be a grayscale PNG with 8 or 16 bits per pixel, this one {found}");
+    Err(png_error(path, m))
 }
 
 /// Decodes a grayscale PNG with 8 or 16 bits per pixel. The value 0 stays 0, not measured.
@@ -350,7 +357,8 @@ pub struct LoadedDepth {
 /// (`ds/images/train/a.jpg` → `ds/depths/train/a.png`).
 pub fn depth_path_for(image: &Path) -> PathBuf {
     let parts: Vec<_> = image.components().collect();
-    let folder = parts.iter().rposition(|c| c.as_os_str() == OsStr::new("images"));
+    let folders = &parts[..parts.len().saturating_sub(1)];
+    let folder = folders.iter().rposition(|c| c.as_os_str() == OsStr::new("images"));
     let mut out: PathBuf = parts
         .iter()
         .enumerate()

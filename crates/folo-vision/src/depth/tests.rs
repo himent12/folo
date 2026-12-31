@@ -280,6 +280,24 @@ fn the_loss_checks_its_input() {
     let broken = pred.mul_scalar(f32::NAN).unwrap();
     assert!(!depth_loss(&broken, &truth, &RANGE, &ok).unwrap().items.total().is_finite());
 
+    // What the model says where nothing was measured does not matter, even when it has no logarithm.
+    let usable: Vec<bool> = f32v(&truth).iter().map(|&t| RANGE.contains(t)).collect();
+    let mut odd = f32v(&pred);
+    let bad = [0.0, -2.0, f32::NAN, f32::INFINITY];
+    odd.iter_mut().zip(&usable).filter(|(_, u)| !**u).zip(bad.iter().cycle()).for_each(|((p, _), &b)| *p = b);
+    assert!(usable.iter().filter(|u| !**u).count() >= 2, "{usable:?}");
+    let run = |values: Vec<f32>, device: Device| {
+        let p = Tensor::from_vec(values, [1, 1, 4, 4]).unwrap().to_device(device).unwrap().requires_grad_();
+        let loss = depth_loss(&p, &truth, &RANGE, &ok).unwrap();
+        let grads = loss.total.backward().unwrap();
+        (loss.items, f32v(grads.get(&p).unwrap()))
+    };
+    for device in [Some(Device::Cpu), test_gpu_context().map(|(device, _)| device)].into_iter().flatten() {
+        let (got, want) = (run(odd.clone(), device), run(f32v(&pred), device));
+        assert_eq!(got, want, "{device:?}");
+        assert!(got.1.iter().zip(&usable).all(|(g, u)| g.is_finite() && (*g != 0.0) == *u), "{:?}", got.1);
+    }
+
     let small = truth.narrow(2, 0, 2).unwrap();
     assert!(error(depth_loss(&pred, &small, &RANGE, &ok)).contains("measured ones"));
     let flat = pred.reshape([1, 4, 4]).unwrap();
@@ -353,6 +371,12 @@ fn median_scaling_removes_an_unknown_scale() {
     // The median of an even number of values is the mean of the middle two: 3 over 2, and 4 over 2.
     assert!((run(true, &[1.0, 3.0], &[2.0, 4.0]).abs_rel - (0.25 + 0.125) / 2.0).abs() < 1e-6);
     assert!((run(true, &[1.0, 2.0, 9.0], &[4.0, 4.0, 4.0]).abs_rel - (0.5 + 0.0 + 3.5) / 3.0).abs() < 1e-6);
+    // A median that is not above 0 gives no scale: negative depths would turn into perfect ones, and 0 into NaN.
+    for pred in [[-1.0, -2.0, -3.0], [0.0, 0.0, 1.0], [1.0, f32::INFINITY, f32::INFINITY]] {
+        let truth = [2.0, 4.0, 6.0];
+        assert_eq!(run(true, &pred, &truth), run(false, &pred, &truth));
+        assert!(run(true, &pred, &truth).abs_rel > 0.1);
+    }
 }
 
 #[test]
@@ -532,13 +556,15 @@ fn every_image_has_the_same_weight_in_a_step() {
         b.depths[(n - blank) * 256..].fill(0.0);
         b
     };
-    let step = |split: &[DepthBatch]| {
+    let step = |split: &[DepthBatch], nbs: usize| {
         let batch = split[0].shape[0];
         let cfg = DepthTrainConfig {
             batch,
-            nbs: batch * split.len(),
+            nbs,
             adamw: false,
             lr0: 0.1,
+            // Large enough to notice when it depends on the batch.
+            weight_decay: 0.5,
             clip_grad_norm: 0.0,
             ..overfit_config()
         };
@@ -549,17 +575,23 @@ fn every_image_has_the_same_weight_in_a_step() {
         let after = f32v(&t.model().decoder().out.weight);
         after.iter().zip(&before).map(|(a, b)| a - b).collect::<Vec<_>>()
     };
-    let want = step(&[copies(1, 0)]);
+    let want = step(&[copies(1, 0)], 1);
     let size = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     assert!(size > 1e-4, "{size}");
-    for split in
-        [vec![copies(3, 0)], vec![copies(1, 0); 3], vec![copies(3, 2)], vec![copies(1, 0), copies(1, 1)]]
-    {
-        let got = step(&split);
+    for (split, nbs) in [
+        (vec![copies(3, 0)], 3),
+        // More images than `nbs`, and a last batch that is not full.
+        (vec![copies(3, 0)], 1),
+        (vec![copies(3, 0)], 4),
+        (vec![copies(1, 0); 3], 3),
+        (vec![copies(3, 2)], 3),
+        (vec![copies(1, 0), copies(1, 1)], 2),
+    ] {
+        let got = step(&split, nbs);
         let off = got.iter().zip(&want).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
         assert!(
             off < 1e-2 * size,
-            "{} batches of {}: off by {off} of {size}",
+            "{} batches of {} for {nbs}: off by {off} of {size}",
             split.len(),
             split[0].shape[0]
         );
@@ -593,6 +625,8 @@ fn the_trainer_reports_problems() {
         (DepthTrainConfig { batch: 0, ..ok.clone() }, 3, "positive"),
         (DepthTrainConfig { imgsz: 60, ..ok.clone() }, 3, "multiple of 32"),
         (DepthTrainConfig { clip_grad_norm: f64::NAN, ..ok.clone() }, 3, "clip_grad_norm"),
+        (DepthTrainConfig { clip_grad_norm: f64::INFINITY, ..ok.clone() }, 3, "clip_grad_norm"),
+        (DepthTrainConfig { flip_lr: 1.5, ..ok.clone() }, 3, "flip_lr"),
         (ok.clone(), 0, "no images"),
     ] {
         assert!(error(new(cfg, n)).contains(part), "{part}");
@@ -616,6 +650,12 @@ fn the_trainer_reports_problems() {
     assert_eq!(t.unreadable().keys().copied().collect::<Vec<_>>(), [1]);
     assert_eq!((t.steps(), t.model().imgsz()), (1, 64));
 
+    // Depths in another unit than the range are an error, not perfect metrics.
+    let far =
+        DepthEvalConfig { range: DepthRange { min_depth: 500.0, max_depth: 9e3 }, median_scaling: false };
+    let e = error(t.model().validate(&rooms(2), 64, 2, &far));
+    assert!(e.contains("no validation image has a measured depth between 500 and 9000"), "{e}");
+
     // Nothing to learn from is an error of the data, not a step of weight decay.
     let mut batch = batches(&rooms(3), 3, 64).remove(0);
     batch.depths.fill(0.0);
@@ -625,6 +665,41 @@ fn the_trainer_reports_problems() {
     batch.images.fill(f32::NAN);
     assert!(error(t.step(batch)).contains("not finite"));
     assert_eq!(t.steps(), 1);
+}
+
+#[test]
+fn a_step_that_fails_leaves_no_trace() {
+    let good = batches(&rooms(2), 2, 64).remove(0);
+    let mut bad = good.clone();
+    bad.images[100] = f32::NAN;
+    // Fails in the loss, after the forward pass has changed the running statistics.
+    let odd = DepthBatch { depth_shape: [2, 1, 8, 32], ..good.clone() };
+    let state = |m: &FoloDepthModel| -> Vec<_> {
+        m.named_tensors().iter().map(|n| (n.name.clone(), f32v(&n.tensor))).collect()
+    };
+    let cfg = DepthTrainConfig { batch: 2, nbs: 4, ema: false, ..overfit_config() };
+    let new = |cfg| DepthTrainer::new(model(&configs(1)[0], 51), Default::default(), cfg, 4).unwrap();
+    let mut t = new(cfg.clone());
+    let before = state(t.model());
+    for (batch, part) in [(&bad, "not finite"), (&odd, "measured ones")] {
+        // Both batches of a step are dropped when the second one is bad.
+        t.step(good.clone()).unwrap();
+        assert_ne!(state(t.model()), before, "the forward pass moves the running statistics");
+        assert!(error(t.step(batch.clone())).contains(part));
+        assert_eq!(state(t.model()), before, "{part}");
+    }
+    // Training can go on, and nothing of the bad batch gets into the weights or their average.
+    for ema in [false, true] {
+        let mut t = new(DepthTrainConfig { ema, ..cfg.clone() });
+        for batch in [&good, &bad, &good, &good] {
+            assert_eq!(t.step(batch.clone()).is_err(), batch.images[100].is_nan());
+        }
+        assert_eq!(t.steps(), 1);
+        let m = t.into_model().unwrap();
+        assert!(state(&m).iter().all(|(_, v)| v.iter().all(|x| x.is_finite())), "ema {ema}");
+        let map = m.predict(&[Image::new(64, 48, [90; 3])], 64).unwrap().remove(0);
+        assert!(map.data.iter().all(|&d| RANGE.contains(d)), "ema {ema}");
+    }
 }
 
 #[test]

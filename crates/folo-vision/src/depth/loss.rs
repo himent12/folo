@@ -78,7 +78,8 @@ pub struct DepthLoss {
     pub pixels: usize,
 }
 
-/// Compares predicted depths `[B, 1, H, W]`, all above 0, with measured ones of the same shape.
+/// Compares predicted depths `[B, 1, H, W]` with measured ones of the same shape. A prediction must be above 0 where a
+/// depth counts.
 ///
 /// Per image, with `d = ln(prediction) - ln(truth)` over its `n` usable pixels:
 ///
@@ -115,7 +116,9 @@ pub fn depth_loss(
     let device = pred.device();
     let mask = Tensor::from_vec(truth.mask.clone(), pred.shape())?.to_device(device)?;
     let log_truth = Tensor::from_vec(truth.log.clone(), pred.shape())?.to_device(device)?;
-    let diff = pred.to_dtype(DType::F32)?.log()?.sub(&log_truth)?.mul(&mask)?;
+    // `ln(1) = 0` where nothing counts: multiplying by the mask afterwards would keep the NaN of `ln(0) * 0`.
+    let pred = pred.to_dtype(DType::F32)?;
+    let diff = mask.where_cond(&pred, &pred.ones_like()?)?.log()?.sub(&log_truth)?;
 
     // The variance form of the loss: subtracting two large means would lose digits.
     let weight = truth.weights(1, device)?;

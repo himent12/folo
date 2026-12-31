@@ -17,7 +17,8 @@ pub struct DepthEvalConfig {
     #[serde(flatten)]
     pub range: DepthRange,
     /// Multiplies each prediction by the median of the measured depths over the median of the predicted ones, before
-    /// clipping. For models that predict depth up to an unknown scale.
+    /// clipping. For models that predict depth up to an unknown scale. A prediction whose median is not finite and above
+    /// 0 has no such scale and stays as it is.
     pub median_scaling: bool,
 }
 
@@ -114,8 +115,9 @@ impl DepthEvaluator {
             return Ok(None);
         }
         // The medians reorder their values, so they get copies.
-        let scale = if self.cfg.median_scaling {
-            median(&mut truth.clone()) / median(&mut pred.clone())
+        let predicted = if self.cfg.median_scaling { median(&mut pred.clone()) } else { 0.0 };
+        let scale = if predicted > 0.0 && predicted.is_finite() {
+            median(&mut truth.clone()) / predicted
         } else {
             1.0
         };

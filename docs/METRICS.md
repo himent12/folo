@@ -257,11 +257,13 @@ depth `p`, measured depth `t` and `d = ln(p) - ln(t)` (Eigen et al. 2014):
 - A pixel is usable when its depth was measured (above 0 and finite) and lies in `[min_depth, max_depth]`. Predictions are
   clipped to that range.
 - The metrics are computed per image and then averaged over the images, as in the usual evaluation code for NYU and
-  KITTI. Images without a usable pixel are counted in `skipped`.
+  KITTI. Images without a usable pixel are counted in `skipped`. `FoloDepthModel::validate` fails when that is all of
+  them, for example because of a wrong `depth_scale`.
 - `FoloDepthModel::validate` interpolates the prediction to the size of the measured map, so the metrics do not depend on
   the input size. No border crop (Eigen, Garg) is applied.
 - With `median_scaling`, each prediction is first multiplied by `median(t) / median(p)`, for models that know depth only
-  up to a scale. Numbers with and without it cannot be compared.
+  up to a scale. Numbers with and without it cannot be compared. A prediction whose median is not finite and above 0 is
+  not scaled.
 
 ## Differences from Ultralytics' mAP
 

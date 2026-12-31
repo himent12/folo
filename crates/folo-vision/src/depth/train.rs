@@ -4,10 +4,8 @@ use std::collections::BTreeMap;
 
 use folo_core::{DType, Tensor, no_grad};
 use folo_data::dataset::depth::{DepthBatch, DepthDataset, DepthLoaderConfig, epoch_batches};
-use folo_nn::optim::{
-    AdamW, GradAccumulator, Optimizer, Sgd, StandardGroups, accumulate_steps, effective_weight_decay,
-};
-use folo_nn::{DecayKind, LrSchedule, ModelEma, Module, ema_for_run};
+use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, Sgd, StandardGroups, accumulate_steps};
+use folo_nn::{DecayKind, LrSchedule, ModelEma, Module, RunningStats, ema_for_run};
 use serde::{Deserialize, Serialize};
 
 use super::eval::{DepthEvalConfig, DepthReport};
@@ -38,7 +36,8 @@ pub struct DepthTrainConfig {
     pub lrf: f64,
     /// SGD momentum, or AdamW's β1.
     pub momentum: f64,
-    /// Weight decay of the weights that are not norms or biases.
+    /// Weight decay of the weights that are not norms or biases. It does not depend on `batch` or `nbs`, because a step
+    /// uses the mean gradient of its images.
     pub weight_decay: f64,
     /// Length of the warmup in epochs.
     pub warmup_epochs: f64,
@@ -94,9 +93,14 @@ impl DepthTrainConfig {
             self.imgsz
         );
         config_error_if!(
-            self.clip_grad_norm.is_nan() || self.clip_grad_norm < 0.0,
-            "clip_grad_norm must be 0 or more, got {}",
+            !(self.clip_grad_norm.is_finite() && self.clip_grad_norm >= 0.0),
+            "clip_grad_norm must be finite and 0 or more, got {}",
             self.clip_grad_norm
+        );
+        config_error_if!(
+            !(0.0..=1.0).contains(&self.flip_lr),
+            "flip_lr must be in [0, 1], got {}",
+            self.flip_lr
         );
         Ok(())
     }
@@ -129,6 +133,8 @@ pub struct DepthTrainer {
     accumulate: usize,
     /// Images with measured depth in the gradients summed so far.
     summed: usize,
+    /// The running statistics of the model from before the gradients summed so far.
+    stats: RunningStats,
     num_images: usize,
     unreadable: BTreeMap<usize, String>,
 }
@@ -152,8 +158,7 @@ impl DepthTrainer {
         model.set_imgsz(cfg.imgsz);
         let accumulate = accumulate_steps(cfg.nbs, cfg.batch);
         let steps = num_images.div_ceil(cfg.batch).div_ceil(accumulate) as u64;
-        let wd = effective_weight_decay(cfg.weight_decay, cfg.batch, accumulate, cfg.nbs);
-        let groups = StandardGroups::from_module(&model).into_groups(cfg.lr0, cfg.momentum, wd);
+        let groups = StandardGroups::from_module(&model).into_groups(cfg.lr0, cfg.momentum, cfg.weight_decay);
         let opt: Box<dyn Optimizer> =
             if cfg.adamw { Box::new(AdamW::new(groups)?) } else { Box::new(Sgd::new(groups)?) };
         let sched = LrSchedule::new(
@@ -172,6 +177,7 @@ impl DepthTrainer {
             None
         };
         let acc = GradAccumulator::new(&model.parameters());
+        let stats = RunningStats::capture(&model)?;
         let unreadable = BTreeMap::new();
         Ok(DepthTrainer {
             model,
@@ -183,6 +189,7 @@ impl DepthTrainer {
             acc,
             accumulate,
             summed: 0,
+            stats,
             num_images,
             unreadable,
         })
@@ -217,10 +224,27 @@ impl DepthTrainer {
         &self.unreadable
     }
 
-    /// One forward and backward pass. The optimizer steps once enough batches are summed. Fails when the loss or a
-    /// gradient is not finite, without changing the weights and dropping the gradients summed so far.
+    /// One forward and backward pass. The optimizer steps once enough batches are summed.
+    ///
+    /// Fails when the loss or a gradient is not finite. After that, or any other error before the optimizer runs, the
+    /// gradients summed so far are dropped, and the model is as it was before the first of their batches, with its running
+    /// statistics.
     pub fn step(&mut self, batch: DepthBatch) -> Result<DepthLoss> {
         self.unreadable.extend(batch.unreadable.into_iter().map(|u| (u.index, u.reason)));
+        if self.acc.passes() == 0 {
+            // A forward pass in training mode changes the running statistics before the loss is known.
+            self.stats.recapture()?;
+        }
+        let batch = DepthBatch { unreadable: Vec::new(), ..batch };
+        let loss = self.add(batch).or_else(|e| self.roll_back(e))?;
+        if self.acc.passes() >= self.accumulate {
+            self.update()?;
+        }
+        Ok(loss)
+    }
+
+    /// Adds the gradients of a batch.
+    fn add(&mut self, batch: DepthBatch) -> Result<DepthLoss> {
         self.model.train();
         let images = Tensor::from_vec(batch.images, batch.shape)?.to_device(self.model.device())?;
         let truth = Tensor::from_vec(batch.depths, batch.depth_shape)?;
@@ -231,9 +255,6 @@ impl DepthTrainer {
         }
         self.acc.add_owned(loss.total.mul_scalar(loss.images as f32)?.backward()?)?;
         self.summed += loss.images;
-        if self.acc.passes() >= self.accumulate {
-            self.update()?;
-        }
         Ok(DepthLoss { total: loss.total.detach(), ..loss })
     }
 
@@ -242,8 +263,14 @@ impl DepthTrainer {
         self.summed = 0;
     }
 
-    fn diverged(&mut self, what: &str) -> Error {
+    /// Forgets the batches since the last update and passes on the error.
+    fn roll_back<T>(&mut self, e: Error) -> Result<T> {
         self.drop_gradients();
+        self.stats.restore()?;
+        Err(e)
+    }
+
+    fn diverged(&self, what: &str) -> Error {
         Error::Failed(format!("{what} after {} optimizer steps: lower lr0", self.steps()))
     }
 
@@ -254,8 +281,10 @@ impl DepthTrainer {
             return Ok(());
         }
         if self.summed > 0 {
-            if !self.acc.unscale_clip(1.0 / self.summed as f32, self.cfg.clip_grad_norm)? {
-                return Err(self.diverged("a gradient is not finite"));
+            match self.acc.unscale_clip(1.0 / self.summed as f32, self.cfg.clip_grad_norm) {
+                Ok(true) => {}
+                Ok(false) => return self.roll_back(self.diverged("a gradient is not finite")),
+                Err(e) => return self.roll_back(e.into()),
             }
             self.sched.apply(self.opt.as_mut());
             self.opt.step(&self.acc)?;
@@ -273,6 +302,8 @@ impl DepthTrainer {
     ///
     /// After each epoch, `on_epoch` gets the mean losses, the current weights, and the validation result when `val` is
     /// given. The model it gets is in evaluation mode. It can save the weights, and stops the run by returning `false`.
+    ///
+    /// Gradients that wait for an update, from [`DepthTrainer::step`] or from a run that failed, are dropped first.
     pub fn fit(
         &mut self,
         train: &dyn DepthDataset,
@@ -295,6 +326,7 @@ impl DepthTrainer {
             flip_lr: self.cfg.flip_lr,
         };
         let eval = DepthEvalConfig { range: self.model.range(), median_scaling: self.cfg.median_scaling };
+        self.drop_gradients();
         for epoch in 0..self.cfg.epochs {
             let (mut sums, mut images) = ([0.0; 2], 0);
             for batch in epoch_batches(train, &loader, epoch)? {
@@ -304,10 +336,7 @@ impl DepthTrainer {
                 sums.iter_mut().zip(terms).for_each(|(s, v)| *s += v * loss.images as f32);
             }
             if images == 0 {
-                let super::DepthRange { min_depth, max_depth } = self.model.range();
-                return Err(Error::Dataset(format!(
-                    "no training image has a measured depth between {min_depth} and {max_depth}"
-                )));
+                return Err(super::no_depth("training", self.model.range()));
             }
             self.update()?;
             // The next step switches back.

@@ -1242,10 +1242,10 @@ model. It does not run, does not learn and is not saved.
   edges and smooth surfaces. Each image counts the same, however many depths it has. Everything runs on the device of the
   prediction, and the gradients are checked against finite differences.
 - **Training.** `DepthTrainer` runs AdamW (or SGD) with warmup and linear decay, gradient accumulation to `nbs` images,
-  clipping, mirroring and an average of the weights, in `f32` on one device. It stops with an error, and keeps the
-  weights, when the loss or a gradient is not finite. An image that cannot be read is replaced by the next one. Mixed
-  precision, colour augmentation and resumable checkpoints are not part of it, and neither `folo train` nor Studio offers
-  this task yet.
+  clipping, mirroring and an average of the weights, in `f32` on one device. When the loss or a gradient is not finite,
+  it stops with an error and leaves the model as it was after the last update. An image that cannot be read is replaced by
+  the next one. Mixed precision, colour augmentation and resumable checkpoints are not part of it, and neither
+  `folo train` nor Studio offers this task yet.
 - **Short runs.** The running statistics of BatchNorm follow the weights slowly (`bn_momentum` 0.03), and the average of
   the weights adds to the delay. After a few hundred steps or less, validation is therefore much worse than the training
   loss suggests. Raise `bn_momentum` in the `ModelConfig`, for example to 0.3, for such a run.

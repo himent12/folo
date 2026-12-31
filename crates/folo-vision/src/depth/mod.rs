@@ -53,7 +53,7 @@ use folo_data::dataset::depth::{DepthDataset, DepthMap};
 use folo_data::dataset::task::Unreadable;
 use rayon::prelude::*;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::task_head::{host_f32, network_input};
 
 pub use colormap::{Colormap, colorize};
@@ -63,6 +63,12 @@ pub use io::TASK;
 pub use loss::{DepthLoss, DepthLossConfig, DepthLossItems, depth_loss};
 pub use model::{DEPTH_STRIDE, DepthDecoder, DepthRange, FoloDepthModel, FusionStage};
 pub use train::{DepthEpoch, DepthTrainConfig, DepthTrainer};
+
+/// The error of a split where no depth can be used, for example because of a wrong `depth_scale`.
+fn no_depth(split: &str, range: DepthRange) -> Error {
+    let DepthRange { min_depth, max_depth } = range;
+    Error::Dataset(format!("no {split} image has a measured depth between {min_depth} and {max_depth}"))
+}
 
 impl FoloDepthModel {
     /// The depth of every pixel of `images`, letterboxed to `imgsz` for the network. The model must be in evaluation
@@ -86,7 +92,8 @@ impl FoloDepthModel {
     }
 
     /// Measures the model on a dataset, at the resolution of its depth maps. The model must be in evaluation mode.
-    /// Images that cannot be read are left out and listed in the report, but it fails when that is all of them.
+    /// Images that cannot be read are left out and listed in the report, but it fails when that is all of them, or when
+    /// none of the images has a measured depth in the range.
     pub fn validate(
         &self,
         data: &dyn DepthDataset,
@@ -95,7 +102,7 @@ impl FoloDepthModel {
         cfg: &DepthEvalConfig,
     ) -> Result<DepthReport> {
         if data.is_empty() {
-            return Err(crate::Error::Dataset("the dataset has no images".into()));
+            return Err(Error::Dataset("the dataset has no images".into()));
         }
         let mut eval = DepthEvaluator::new(*cfg)?;
         let batch = batch.max(1);
@@ -119,6 +126,10 @@ impl FoloDepthModel {
                 eval.add_image(pred, truth)?;
             }
         }
-        Ok(DepthReport { unreadable, ..eval.compute() })
+        let report = eval.compute();
+        if report.images == 0 {
+            return Err(no_depth("validation", cfg.range));
+        }
+        Ok(DepthReport { unreadable, ..report })
     }
 }
