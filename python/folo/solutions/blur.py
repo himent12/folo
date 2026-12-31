@@ -23,10 +23,13 @@ class ObjectBlurrer(Solution):
     ...     for i, result in enumerate(model.track(frames, stream=True)):
     ...         blurrer.apply(result).save(f"out/{i:06}.jpg")
 
-    It covers what the model finds, so a missed face stays visible. Use a low ``conf``, and ``hold`` for a detection that
-    drops out for some frames. A tracker follows only objects that score well once, so with the results of
-    :meth:`folo.Folo.track` every other detection is covered too. The results of a video file do not have those. ``fill`` leaves nothing of the pixels. ``blur`` and ``pixelate`` look better, but somebody who
-    has other pictures of the same object may still match them.
+    It covers what the model finds, so a missed face stays visible. Use a low ``conf``, and ``hold`` for a tracked object
+    that drops out for some frames. A tracker follows only objects that score well once. With the results of
+    :meth:`folo.Folo.track` every other detection is covered too, but only in its own frame: ``hold`` needs a track. The
+    results of a video file do not have those detections.
+
+    ``fill`` leaves nothing of the pixels. ``blur`` and ``pixelate`` look better, but somebody who has other pictures of the
+    same object may still match them.
     """
 
     def __init__(
@@ -59,7 +62,7 @@ class ObjectBlurrer(Solution):
         """
         from .._draw import open_rgb
 
-        boxes, others = self._select(result, tracked=self._hold > 0), self._not_followed(result)
+        boxes = self._select(result, tracked=self._hold > 0)
         size: Optional[Tuple[int, int]] = None
         if isinstance(result, Results):
             size = result.orig_shape[1], result.orig_shape[0]
@@ -75,7 +78,8 @@ class ObjectBlurrer(Solution):
                 f"the image is {covered.width}x{covered.height}, but the boxes are for {size[0]}x{size[1]}: they would cover "
                 "the wrong places"
             )
-        for box in (*self._remember(boxes), *others):  # After the checks, so that a call that fails uses up no frame of `hold`.
+        # After the checks, so that a call that fails uses up neither a frame of `hold` nor the one warning.
+        for box in (*self._remember(boxes), *self._not_followed(result)):
             if area := self._area(box, covered.size):
                 covered.paste(self._cover(covered.crop(area)), area)
         return covered

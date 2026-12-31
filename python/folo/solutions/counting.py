@@ -204,7 +204,7 @@ class _Region:
         gone = []
         for key, entry in self.present.items():
             entry[3] |= key not in inside
-            if entry[3] and now - entry[1] > patience + SPARE:
+            if entry[3] and (not patience or now - entry[1] > patience + SPARE):  # Two frames can have the same time.
                 gone.append(key)
         return self.finish(gone)
 

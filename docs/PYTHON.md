@@ -372,7 +372,9 @@ instead, and `decay=0.999` lets old visits fade. `draw(image, opacity=0.6)` pain
 **Anonymization.** `mode` is `blur`, `pixelate` or `fill`. It covers what the model finds, so use a low `conf`, and with
 tracked results `hold=10` to keep covering a place for 10 frames after its object was lost. A tracker starts to follow an
 object when it scores 0.6 (`new_track_thresh`). `apply` also covers every detection below that, down to your `conf`, or to
-0.1 without one. Check the output before you publish it. Only `fill` surely leaves nothing of the pixels.
+0.1 without one, but `hold` does not work for those: a weak face that is missed in one frame is visible in that frame. To
+follow weaker objects too, lower both thresholds, as in `tracker={"high_thresh": 0.3, "new_track_thresh": 0.3}`. Check the
+output before you publish it. Only `fill` surely leaves nothing of the pixels.
 
 ```python
 blurrer = solutions.ObjectBlurrer(["face", "license_plate"], hold=10)

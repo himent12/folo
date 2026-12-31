@@ -204,6 +204,10 @@ class TestRegionCounter(unittest.TestCase):
             missed = 0
             while not (status := zones.update([])["1"]).visits: missed += 1
             self.assertEqual((missed, status.finished[0].seconds), (round(patience * 10), 1.0))  # Up to and with the patience.
+        for patience, ended in ((0, 1), (0.1, 0)):  # Two frames with the same time: only without patience is the visit over.
+            zones = RegionCounter([SQUARE], patience=patience)
+            for now in (0, 1): zones.update([box(50, 50, 1)], timestamp=now)
+            self.assertEqual(zones.update([], timestamp=1)["1"].visits, ended, patience)
         zones = RegionCounter([SQUARE], patience=1)
         for now in (0, 10): status = zones.update([box(50, 50)], timestamp=now)["1"]  # The camera was away, not the object.
         self.assertEqual((status.dwell, status.visits), ({1: 10}, 0))
@@ -456,6 +460,22 @@ class TestObjectBlurrer(unittest.TestCase):
             warnings.simplefilter("always")
             for _ in range(3): blurrer.apply(frame)
         self.assertEqual(len(caught), 1)
+        blurrer = ObjectBlurrer(mode="fill")
+        with warnings.catch_warnings():  # A call that fails does not use up the warning.
+            warnings.simplefilter("error")
+            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "wrong places"): blurrer.apply(frame, self.image.resize((50, 50)))
+        with self.assertWarns(RuntimeWarning): blurrer.apply(frame)
+
+    @unittest.skipIf(_helpers.find_folo_cli() is None, "no built folo library")
+    def test_hold_covers_a_weak_face_only_with_lower_tracker_thresholds(self) -> None:
+        for options, covered in (({}, False), ({"high_thresh": 0.3, "new_track_thresh": 0.3}, True)):
+            blurrer = ObjectBlurrer(["face"], mode="fill", color="red", hold=5)
+            with folo.Tracker(**options) as tracker:
+                for i in range(8):
+                    found = () if i == 6 else (DetectionBox(42, 42, 58, 58, 0.4, 2, "face"),)
+                    prediction = dataclasses.replace(result(found).prediction, class_names=tuple(NAMES.values()))
+                    out = blurrer.apply(Results(prediction, NAMES, orig_img=self.image, tracks=tracker.update(prediction)))
+                    self.assertEqual(out.getpixel((50, 50)) == (255, 0, 0), covered or i != 6, (options, i))
 
     @unittest.skipIf(_helpers.find_folo_cli() is None, "no built folo library")
     def test_a_face_that_never_scores_well_with_the_real_tracker(self) -> None:
