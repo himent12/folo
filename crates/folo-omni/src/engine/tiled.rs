@@ -810,7 +810,7 @@ mod tests {
                 let (boxes, scores) = head.decode_images(0.5).unwrap().remove(0);
                 // The boxes found when only those that `keep` accepts exist.
                 let found = |keep: &dyn Fn(&Xyxy) -> bool| {
-                    let rows = boxes.iter().zip(scores.chunks_exact(2)).filter(|(b, _)| keep(b));
+                    let rows = boxes.iter().zip(scores.as_chunks::<2>().0).filter(|(b, _)| keep(b));
                     let (boxes, scores): (Vec<_>, Vec<_>) = rows.map(|(b, s)| (*b, s.to_vec())).unzip();
                     let dets = postprocess(&boxes, &scores.concat(), 2, &nms, head.mode);
                     unmap_tile_detections(&dets, &view.letterbox, view.crop, [160, 96]).unwrap()
