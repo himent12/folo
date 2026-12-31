@@ -1,7 +1,8 @@
 # folo-vision: the detector, its training and its inference
 
 `crates/folo-vision` is the FOLO detector family and everything around it: the model code, the loss on the CPU and
-the GPU, box ops, NMS and metrics, the `Trainer`, the `Predictor` and ONNX export. This file is the implementation
+the GPU, box ops, NMS and metrics, the `Trainer`, the `Predictor` and ONNX export. It also has models for
+[six more vision tasks](#vision-tasks), such as segmentation and pose. This file is the implementation
 tour. [MODEL.md](MODEL.md) is the normative spec of the detector (blocks, layer tables, parameter names, head, loss,
 training recipe), [METRICS.md](METRICS.md) defines how mAP is computed, and neither is repeated here; the building
 blocks below the model are in [CORE.md](CORE.md), [NN.md](NN.md), [DATA.md](DATA.md) and [GPU.md](GPU.md). The
@@ -1133,6 +1134,27 @@ checkpoint-aware resolver (`resolve_inference`):
   Desktop uses `profile_predictor_while` to check for cancellation before each warmup and timed pass.
   Cancelling restores the predictor and discards partial measurements.
 
+## Vision tasks
+
+A `.folo` file names its task in `folo.task`. Every task has a Rust API that trains, validates, predicts and exports to
+ONNX. The other ways to run a model do not cover all tasks yet:
+
+| Task | `folo.task` | `folo` commands | [Python](PYTHON.md) | [C and C++](FFI.md) | [Browser](WASM.md) | Contact sheet |
+|---|---|---|---|---|---|---|
+| Detection | `detect` | yes | yes | yes | yes | `plot_batch_mosaic` |
+| [Instance segmentation](#instance-segmentation-and-pose) | `segment` | yes | yes | yes | yes | `draw_segment_mosaic` |
+| [Pose](#instance-segmentation-and-pose) | `pose` | yes | yes | yes | yes | `draw_pose_mosaic` |
+| [Image classification](#image-classification-classify) | `classify` | no | no | yes | yes | `draw_classify_grid` |
+| [Oriented boxes](#oriented-boxes-obb) | `obb` | no | no | yes | yes | `draw_obb_mosaic` |
+| [Semantic segmentation](#semantic-segmentation) | `semseg` | no | no | no | yes | no |
+| [Monocular depth](#monocular-depth) | `depth` | no | no | no | no | no |
+
+- **`folo` commands and Python** also train, validate and export the tasks they run. C and the browser only run models,
+  except that C also exports detectors.
+- **Server, Studio and Desktop** list the files of every task and run only detectors ([API.md](API.md)).
+- **Contact sheets** are Rust functions that draw a batch with its labels or predictions
+  ([Diagnostic plots](#diagnostic-plots-plots)). `depth::colorize` paints a depth map.
+
 ## Instance segmentation and pose
 
 `segment::FoloSegmentModel` and `pose::FoloPoseModel` are a `Detector` (v1 or v2, any scale) with extra branches on its
@@ -1253,8 +1275,10 @@ in pixels and radians ([DATA.md](DATA.md#yolo-obb-rotated-boxes) defines the ang
 gradient accumulation to a nominal batch of 64, clipping and weight averaging, with the detection trainer's defaults.
 They run on the CPU or a GPU in `F32`. The assigner and the box part of the oriented loss run on the host.
 
-`folo` commands, the server and Studio do not use these two tasks yet. They are Rust APIs, together with
-[their datasets](DATA.md#yolo-obb-rotated-boxes) and [files](FORMAT.md#classification-and-oriented-box-metadata-folotask--classify-obb).
+Trained models of both tasks also run from [C and C++](FFI.md#image-classification) and in the
+[browser](WASM.md#foloobbdetector-oriented-boxes). Training needs the Rust API: `folo` commands, Python and Studio do not
+offer these two tasks yet. See also their datasets ([rotated boxes](DATA.md#yolo-obb-rotated-boxes),
+[image folders](DATA.md#image-folders-classification)) and [files](FORMAT.md#classification-and-oriented-box-metadata-folotask--classify-obb).
 
 ## Semantic segmentation
 
@@ -1286,7 +1310,8 @@ P2 -> 1x1 --------------------+-> 3x3 -> 1x1 -> logits [B, classes, H/s, W/s]
   padding has no class and does not count. Crops, scaling and color changes are not available yet, and neither
   `folo train` nor Studio offers this task.
 - **Prediction.** `predict` returns one `ClassMask` per image, at the image's own size. It goes from the logits to the
-  image in one bilinear step and takes the class with the largest logit.
+  image in one bilinear step and takes the class with the largest logit. [`FoloSemSeg`](WASM.md#folosemseg-semantic-segmentation)
+  runs these models in the browser.
 - **Metric.** `validate` and `SemSegEvaluator` give mean, frequency-weighted and per-class IoU and pixel accuracy
   ([METRICS.md](METRICS.md#mean-iou)).
 - **Files.** `.folo` with `folo.task` `semseg` ([FORMAT.md](FORMAT.md#semantic-segmentation-metadata)). ONNX graphs come
