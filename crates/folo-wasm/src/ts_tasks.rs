@@ -1,18 +1,19 @@
-//! Hand-written TypeScript declarations of `FoloSegmenter`, `FoloPoseEstimator` and `inspectModelTask`, emitted into
-//! `folo_wasm.d.ts` after those of `ts_types.rs`.
+//! Hand-written TypeScript declarations of `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier`
+//! and `inspectModelTask`, emitted into `folo_wasm.d.ts` after those of `ts_types.rs`.
 
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_TASKS: &'static str = r#"
-/** What `inspectModelTask` returns. Other names, such as `"classify"`, are of files that no class here loads alone. */
-export type FoloModelTask = "detect" | "segment" | "pose" | "world" | "omni" | (string & {});
+/** What `inspectModelTask` returns. Other names, such as `"world-vae"`, are of files that no class here loads alone. */
+export type FoloModelTask =
+  "detect" | "segment" | "pose" | "obb" | "classify" | "world" | "omni" | (string & {});
 
-/** Options of `FoloSegmenter.load` and `FoloPoseEstimator.load`. */
+/** Options of `load` of `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector` and `FoloClassifier`. */
 export interface FoloTaskLoadOptions {
   backend?: "auto" | "webgpu" | "cpu";
   modelId?: string;
-  /** Longest side of the network's input, a multiple of 32. Default: the file's. */
+  /** Longest side of the network's input (for `FoloClassifier` every side), a multiple of 32. Default: the file's. */
   imgsz?: number;
   /** `"f16"` needs WebGPU with `shader-f16` and falls back to `"f32"`. */
   precision?: "f32" | "f16";
@@ -46,6 +47,20 @@ export interface FoloSegmentOptions extends FoloPoseOptions {
   maskSize?: number;
 }
 
+/** Options of `FoloObbDetector.predict`. */
+export interface FoloObbOptions extends FoloPoseOptions {
+  /** NMS threshold on the exact overlap of the oriented boxes (default 0.45). */
+  iou?: number;
+  /** Keep a score equal to its threshold too (default `true`). */
+  confInclusive?: boolean;
+}
+
+/** Options of `FoloClassifier.predict`. */
+export interface FoloClassifyOptions {
+  /** Classes returned (default 5). A model with fewer classes returns them all. */
+  topK?: number;
+}
+
 /** COCO's uncompressed run lengths: column by column, counts of cells outside and inside in turn, outside first. */
 export interface FoloMaskRle {
   /** `[height, width]` of the mask: the image's, or less if that exceeds `maskSize`. */
@@ -68,13 +83,38 @@ export interface FoloPoseBox extends FoloBox {
   keypoints: FoloKeypoint[];
 }
 
+/** `x1` to `y2` are the upright rectangle around the oriented box, cut at the edges of the image. */
+export interface FoloObbBox extends FoloBox {
+  /** Centre in image pixels. */
+  cx: number;
+  cy: number;
+  /** Side along the angle's direction. */
+  w: number;
+  /** The other side. */
+  h: number;
+  /** Clockwise turn in radians, in `[0, π/2)`. */
+  angle: number;
+  /** `[x, y]` of the corners in order around the box. They can lie outside the image. */
+  corners: [[number, number], [number, number], [number, number], [number, number]];
+}
+
+export interface FoloClassScore {
+  class: number;
+  name: string;
+  /** Probability of the class. Those of all classes add up to 1. */
+  score: number;
+}
+
 /** docs/API.md's /api/predict response with task-specific boxes, plus the backend that ran it. */
 export type FoloSegmentResult = Omit<FoloDetectResult, "boxes" | "effective"> & { boxes: FoloSegmentBox[] };
 export type FoloPoseResult = Omit<FoloDetectResult, "boxes" | "effective"> & { boxes: FoloPoseBox[] };
+export type FoloObbResult = Omit<FoloDetectResult, "boxes" | "effective"> & { boxes: FoloObbBox[] };
+/** `top`: the most likely classes, best first. */
+export type FoloClassifyResult = Omit<FoloDetectResult, "boxes" | "effective"> & { top: FoloClassScore[] };
 
-/** What `FoloSegmenter.info()` and `FoloPoseEstimator.info()` share. */
+/** What `info()` of the four task classes shares. */
 export interface FoloTaskInfo {
-  task: "segment" | "pose";
+  task: "segment" | "pose" | "obb" | "classify";
   backend: "webgpu" | "cpu";
   device: string;
   adapter: string | null;
@@ -101,6 +141,14 @@ export interface FoloPoseEstimatorInfo extends FoloTaskInfo {
   kptShape: [number, number];
 }
 
+export interface FoloObbDetectorInfo extends FoloTaskInfo {
+  task: "obb";
+}
+
+export interface FoloClassifierInfo extends FoloTaskInfo {
+  task: "classify";
+}
+
 export interface FoloSegmenter {
   predict(image: FoloImage, width?: number, height?: number, options?: FoloSegmentOptions): Promise<FoloSegmentResult>;
 }
@@ -113,5 +161,19 @@ export interface FoloPoseEstimator {
 }
 export declare namespace FoloPoseEstimator {
   function load(bytes: Uint8Array | ArrayBuffer, options?: FoloTaskLoadOptions): Promise<FoloPoseEstimator>;
+}
+
+export interface FoloObbDetector {
+  predict(image: FoloImage, width?: number, height?: number, options?: FoloObbOptions): Promise<FoloObbResult>;
+}
+export declare namespace FoloObbDetector {
+  function load(bytes: Uint8Array | ArrayBuffer, options?: FoloTaskLoadOptions): Promise<FoloObbDetector>;
+}
+
+export interface FoloClassifier {
+  predict(image: FoloImage, width?: number, height?: number, options?: FoloClassifyOptions): Promise<FoloClassifyResult>;
+}
+export declare namespace FoloClassifier {
+  function load(bytes: Uint8Array | ArrayBuffer, options?: FoloTaskLoadOptions): Promise<FoloClassifier>;
 }
 "#;

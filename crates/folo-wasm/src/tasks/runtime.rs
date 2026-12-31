@@ -1,13 +1,13 @@
-//! Loading and running a detector with an extra head on either backend.
+//! Loading and running a task model on either backend.
 
 use std::cell::RefCell;
 
-use folo_core::{DType, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::Letterbox;
 use folo_gpu::GpuContext;
+use folo_nn::Module;
 use folo_nn::io::FoloFile;
-use folo_vision::segment::TaskModel;
-use folo_vision::{DetectorOutput, HeadOutput};
+use folo_vision::DetectorOutput;
 
 use super::{TaskInfo, check_task};
 use crate::detector::{
@@ -17,25 +17,59 @@ use crate::detector::{
 use crate::runtime::{TensorDownloadBatch, available_threads, ensure_f32, gpu_adapter_name};
 use crate::simd::RgbaScratch;
 
-/// A detector with an extra head, as [`TaskRuntime`] loads and runs it.
-pub(super) trait TaskNet: TaskModel {
+/// A model of `folo-vision`, as [`TaskRuntime`] loads and runs it.
+pub(super) trait TaskNet: Module + Sized {
     /// `folo.task` of its files.
     const TASK: &'static str;
+
+    /// What the network says about a batch.
+    type Output;
 
     /// Reads the model for inference and fuses it.
     fn read(file: &FoloFile) -> folo_vision::Result<Self>;
 
-    /// The network's outputs for `[1, 3, H, W]`: the detector's, and `N` tensors of the extra head.
-    fn run(&self, input: &Tensor) -> folo_vision::Result<(DetectorOutput, Vec<Tensor>)>;
+    /// What [`TaskInfo`] says about the model itself.
+    fn describe(&self) -> NetInfo;
 
-    /// Adds what is particular to the task.
-    fn describe(&self, info: &mut TaskInfo);
+    /// The network's input for a checked RGBA image, at most `imgsz` pixels per side, and where the image lies in it.
+    fn input(
+        rgba: &[u8],
+        size: [u32; 2],
+        imgsz: u32,
+        rect: bool,
+        scratch: &mut RgbaScratch,
+    ) -> Result<(Tensor, Letterbox), String> {
+        network_input(rgba, size, imgsz, rect, scratch)
+    }
+
+    /// Runs the network on `[1, 3, H, W]`.
+    fn run(&self, input: &Tensor) -> folo_vision::Result<Self::Output>;
+
+    /// The tensors of an output that its post-processing reads.
+    fn tensors(out: &mut Self::Output) -> Vec<&mut Tensor>;
+}
+
+/// The part of [`TaskInfo`] that comes from the model.
+#[derive(Default)]
+pub(super) struct NetInfo {
+    /// Architecture, with or without the task at its end.
+    pub(super) arch: String,
+    pub(super) classes: Vec<String>,
+    pub(super) imgsz: u32,
+    pub(super) num_protos: Option<usize>,
+    pub(super) kpt_shape: Option<[usize; 2]>,
+}
+
+/// The tensors of a detector's prediction. Drops those that only training reads.
+pub(super) fn detector_tensors(out: &mut DetectorOutput) -> impl Iterator<Item = &mut Tensor> {
+    out.head.o2o = None;
+    out.aux_box_raw.clear();
+    [&mut out.head.box_raw, &mut out.head.cls_raw].into_iter().chain(&mut out.iou_raw)
 }
 
 /// What the network said about one image, on the host in `f32`.
-pub(super) struct Outputs {
-    pub(super) detect: DetectorOutput,
-    pub(super) extra: Vec<Tensor>,
+pub(super) struct Outputs<O> {
+    pub(super) net: O,
     pub(super) letterbox: Letterbox,
     pub(super) preprocess_ms: f64,
     pub(super) inference_ms: f64,
@@ -46,6 +80,8 @@ pub(super) struct TaskRuntime<M> {
     pub(super) model: M,
     pub(super) info: TaskInfo,
     gpu: Option<GpuContext>,
+    device: Device,
+    dtype: DType,
     scratch: RefCell<RgbaScratch>,
 }
 
@@ -65,23 +101,24 @@ impl<M: TaskNet> TaskRuntime<M> {
         let model = M::read(&file).map_err(err)?;
         let reason = (opts.precision == Some(Precision::F16))
             .then_some("f16 needs WebGPU with shader-f16; running in f32 on the CPU");
-        Self::new(model, None, &opts, fallback, reason)
+        Self::new(model, None, (Device::Cpu, DType::F32), &opts, fallback, reason)
     }
 
     async fn load_gpu(file: &FoloFile, opts: &LoadOptions) -> Result<Self, String> {
         let device = folo_gpu::init_async().await.map_err(err)?;
         let ctx = GpuContext::shared().map_err(err)?;
         let mut model = M::read(file).map_err(err)?;
-        let mut reason = None;
+        let (mut dtype, mut reason) = (DType::F32, None);
         if opts.precision == Some(Precision::F16) {
             if ctx.caps().shader_f16 {
-                model.to_dtype(DType::F16).map_err(err)?;
+                dtype = DType::F16;
+                model.to_dtype(dtype).map_err(err)?;
             } else {
                 reason = Some("the WebGPU adapter lacks shader-f16; running in f32");
             }
         }
         model.to_device(device).map_err(err)?;
-        let loaded = Self::new(model, Some(ctx), opts, None, reason)?;
+        let loaded = Self::new(model, Some(ctx), (device, dtype), opts, None, reason)?;
         // Compiles the kernels that a call needs, and shows shader and device errors while `auto` can still fall back.
         let gray = [114u8; 64 * 64 * 4];
         loaded.run(&gray, 64, 64, true).await.map_err(|e| format!("test pass failed: {e}"))?;
@@ -91,37 +128,39 @@ impl<M: TaskNet> TaskRuntime<M> {
     fn new(
         model: M,
         gpu: Option<GpuContext>,
+        (device, dtype): (Device, DType),
         opts: &LoadOptions,
         fallback: Option<String>,
         precision_fallback: Option<&str>,
     ) -> Result<Self, String> {
-        let det = model.detector();
-        let imgsz = opts.imgsz.unwrap_or(det.imgsz());
+        let net = model.describe();
+        let imgsz = opts.imgsz.unwrap_or(net.imgsz);
         validate_imgsz(imgsz)?;
         let precision_fallback = match opts.precision {
             Some(Precision::Int8) => Some("int8 is for detection models; running in f32"),
             _ => precision_fallback,
         };
-        let mut info = TaskInfo {
+        let of_task = format!("-{}", M::TASK);
+        let arch = net.arch.strip_suffix(&of_task).unwrap_or(&net.arch).to_string();
+        let info = TaskInfo {
             task: M::TASK.into(),
             backend: if gpu.is_some() { Backend::Webgpu } else { Backend::Cpu },
-            device: det.device().to_string(),
+            device: device.to_string(),
             adapter: gpu_adapter_name(gpu.as_ref()),
             fallback,
-            precision: if det.dtype() == DType::F16 { Precision::F16 } else { Precision::F32 },
+            precision: if dtype == DType::F16 { Precision::F16 } else { Precision::F32 },
             precision_fallback: precision_fallback.map(Into::into),
             simd128: folo_core::cpu::gemm::uses_simd128(),
             threads: available_threads(),
-            family: if det.is_v2() { "folo2" } else { "folo" }.into(),
-            arch: det.arch(),
+            family: arch.split('-').next().unwrap_or_default().into(),
+            arch,
             imgsz,
-            classes: det.classes().to_vec(),
+            classes: net.classes,
             model_id: opts.model_id.clone().unwrap_or_default(),
-            num_protos: None,
-            kpt_shape: None,
+            num_protos: net.num_protos,
+            kpt_shape: net.kpt_shape,
         };
-        model.describe(&mut info);
-        Ok(TaskRuntime { model, info, gpu, scratch: RefCell::default() })
+        Ok(TaskRuntime { model, info, gpu, device, dtype, scratch: RefCell::default() })
     }
 
     /// Runs the network on an RGBA image. Holds no borrow across the wait for the GPU, so calls may overlap.
@@ -131,44 +170,38 @@ impl<M: TaskNet> TaskRuntime<M> {
         width: u32,
         height: u32,
         rect: bool,
-    ) -> Result<Outputs, String> {
+    ) -> Result<Outputs<M::Output>, String> {
         let start = Instant::now();
         validate_rgba(rgba, width, height)?;
         let (input, letterbox) =
-            network_input(rgba, [width, height], self.info.imgsz, rect, &mut self.scratch.borrow_mut())?;
+            M::input(rgba, [width, height], self.info.imgsz, rect, &mut self.scratch.borrow_mut())?;
         let preprocess_ms = ms(start);
         let start = Instant::now();
-        let (detect, extra) = {
+        let mut net = {
             let _g = no_grad();
-            let det = self.model.detector();
-            let input = input.to_device(det.device()).and_then(|t| t.to_dtype(det.dtype())).map_err(err)?;
+            let input = input.to_device(self.device).and_then(|t| t.to_dtype(self.dtype)).map_err(err)?;
             self.model.run(&input).map_err(err)?
         };
-        let (detect, extra) = match &self.gpu {
-            Some(ctx) => download(ctx, detect, extra).await?,
-            None => (detect, extra),
-        };
-        Ok(Outputs { detect, extra, letterbox, preprocess_ms, inference_ms: ms(start) })
+        if let Some(ctx) = &self.gpu {
+            download(ctx, M::tensors(&mut net)).await?;
+        }
+        Ok(Outputs { net, letterbox, preprocess_ms, inference_ms: ms(start) })
     }
 }
 
-/// Brings the network's outputs to the host in one readback that does not block, which the browser forbids.
-async fn download(
-    ctx: &GpuContext,
-    detect: DetectorOutput,
-    extra: Vec<Tensor>,
-) -> Result<(DetectorOutput, Vec<Tensor>), String> {
-    let DetectorOutput { head, iou_raw, .. } = detect;
-    let on_device = [&head.box_raw, &head.cls_raw].into_iter().chain(&iou_raw).chain(&extra);
-    let on_device = on_device.map(ensure_f32).collect::<Result<Vec<_>, _>>()?;
+/// Brings tensors to the host in one readback that does not block, which the browser forbids.
+async fn download(ctx: &GpuContext, tensors: Vec<&mut Tensor>) -> Result<(), String> {
+    let on_device = tensors.iter().map(|t| ensure_f32(t)).collect::<Result<Vec<_>, _>>()?;
     let mut batch = TensorDownloadBatch::with_capacity(on_device.len());
     for t in &on_device {
         batch.push(t);
     }
-    let mut host = batch.download(ctx).await?.into_iter();
-    let mut next = || host.next().ok_or("a network output is missing");
-    let (box_raw, cls_raw) = (next()?, next()?);
-    let iou_raw = iou_raw.map(|_| next()).transpose()?;
-    let head = HeadOutput { box_raw, cls_raw, o2o: None, ..head };
-    Ok((DetectorOutput { head, iou_raw, aux_box_raw: Vec::new() }, host.collect()))
+    let host = batch.download(ctx).await?;
+    if host.len() != tensors.len() {
+        return Err("a network output is missing".into());
+    }
+    for (t, host) in tensors.into_iter().zip(host) {
+        *t = host;
+    }
+    Ok(())
 }

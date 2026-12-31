@@ -1,7 +1,9 @@
 // Type-checks the documented JS API against the generated declarations (docs/WASM.md):
 //   sh scripts/build-wasm.sh && apps/studio/node_modules/.bin/tsc -p crates/folo-wasm/demo/tsconfig.json
 import init, {
+  FoloClassifier,
   FoloDetector,
+  FoloObbDetector,
   FoloOmni,
   FoloPoseEstimator,
   FoloSegmenter,
@@ -11,6 +13,10 @@ import init, {
   inspectModelTask,
   version,
   type FoloBackend,
+  type FoloClassScore,
+  type FoloClassifierInfo,
+  type FoloClassifyOptions,
+  type FoloClassifyResult,
   type FoloDetectResult,
   type FoloDetectorInfo,
   type FoloEffectiveInference,
@@ -42,6 +48,10 @@ import init, {
   type FoloKeypoint,
   type FoloMaskRle,
   type FoloModelTask,
+  type FoloObbBox,
+  type FoloObbDetectorInfo,
+  type FoloObbOptions,
+  type FoloObbResult,
   type FoloPoseEstimatorInfo,
   type FoloPoseOptions,
   type FoloPoseResult,
@@ -206,11 +216,28 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   const poseOpts: FoloPoseOptions = { iou: 0.6, maxDet: 20, perClassConf: { 0: 0.5 }, agnosticNms: true, rect: false };
   const people: FoloPoseResult = await pose.predict(img, undefined, undefined, poseOpts);
   const keypoint: FoloKeypoint | undefined = people.boxes[0]?.keypoints[0];
+  const obb: FoloObbDetector = await FoloObbDetector.load(bytes, taskOpts);
+  const obbInfo: FoloObbDetectorInfo = obb.info();
+  const obbOpts: FoloObbOptions = { conf: 0.3, iou: 0.45, maxDet: 50, classes: ["ship"], agnosticNms: true, rect: true };
+  const turned: FoloObbResult = await obb.predict(rgba, 64, 48, obbOpts);
+  const ship: FoloObbBox | undefined = turned.boxes[0];
+  const corner: [number, number] | undefined = ship?.corners[3];
+  // @ts-expect-error masks are for segmentation
+  const _badMasks = obb.predict(img, undefined, undefined, { masks: "rle" });
+  const classifier: FoloClassifier = await FoloClassifier.load(buffer, { backend: "cpu", imgsz: 224 });
+  const classifierInfo: FoloClassifierInfo = classifier.info();
+  const classifyOpts: FoloClassifyOptions = { topK: 3 };
+  const whole: FoloClassifyResult = await classifier.predict(img, undefined, undefined, classifyOpts);
+  const winner: FoloClassScore | undefined = whole.top[0];
+  // @ts-expect-error a classifier returns no boxes
+  void whole.boxes;
+  void [_badMasks, obbInfo.task, ship?.angle, corner?.[0], classifierInfo.classes, winner?.name, winner?.score];
+  ocSort.update(turned.boxes);
   ocSort.update(seg1.boxes);
   botSort.update(people.boxes, img);
   void [task, _badKind, _badPrecision, _badPreset, segInfo.numProtos, poseInfo.kptShape[0], outline, rle?.size[1]];
   void [keypoint?.[2], seg1.backend, people.timing.total_ms, seg.backend];
-  for (const model of [seg, pose, botSort, ocSort]) model.free();
+  for (const model of [seg, pose, obb, classifier, botSort, ocSort]) model.free();
 
   const worldOpts: WorldLoadOptions = {
     backend: "auto",

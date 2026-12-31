@@ -63,8 +63,8 @@ pub(crate) fn parse_track_boxes(v: &JsValue) -> Result<Vec<TrackInputBox>, JsVal
     finish_track_boxes(boxes).map_err(js_err)
 }
 
-/// Properties of segmentation and pose results that are left out.
-const UNUSED: [&str; 3] = ["polygons", "rle", "keypoints"];
+/// Properties of segmentation, pose and oriented-box results that are left out.
+const UNUSED: [&str; 4] = ["polygons", "rle", "keypoints", "corners"];
 
 /// Reads the elements of one array.
 struct BoxReader {

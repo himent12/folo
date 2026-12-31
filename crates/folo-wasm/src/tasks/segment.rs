@@ -7,10 +7,10 @@ use folo_nn::io::{FoloFile, Purpose};
 use folo_vision::segment::{
     FoloSegmentModel, SegDetection, SegOutput, SegPredictConfig, TASK, mask_polygons, postprocess,
 };
-use folo_vision::{DetectorOutput, Prediction, Timing};
+use folo_vision::{Prediction, Timing};
 use serde::{Deserialize, Serialize};
 
-use super::runtime::{Outputs, TaskNet, TaskRuntime};
+use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime, detector_tensors};
 use super::{TaskInfo, TaskOptions, TaskResult};
 use crate::detector::{Instant, LoadOptions, err, ms};
 
@@ -84,6 +84,7 @@ pub struct Segmenter(TaskRuntime<FoloSegmentModel>);
 
 impl TaskNet for FoloSegmentModel {
     const TASK: &'static str = TASK;
+    type Output = SegOutput;
 
     fn read(file: &FoloFile) -> folo_vision::Result<Self> {
         let mut model = Self::from_file(file, Purpose::Inference)?;
@@ -93,13 +94,22 @@ impl TaskNet for FoloSegmentModel {
         Ok(model)
     }
 
-    fn run(&self, input: &Tensor) -> folo_vision::Result<(DetectorOutput, Vec<Tensor>)> {
-        let SegOutput { detect, coef_raw, protos } = self.forward(input)?;
-        Ok((detect, vec![coef_raw, protos]))
+    fn describe(&self) -> NetInfo {
+        NetInfo {
+            arch: self.detector.arch(),
+            classes: self.detector.classes().to_vec(),
+            imgsz: self.detector.imgsz(),
+            num_protos: Some(self.num_protos()),
+            ..Default::default()
+        }
     }
 
-    fn describe(&self, info: &mut TaskInfo) {
-        info.num_protos = Some(self.num_protos());
+    fn run(&self, input: &Tensor) -> folo_vision::Result<SegOutput> {
+        self.forward(input)
+    }
+
+    fn tensors(out: &mut SegOutput) -> Vec<&mut Tensor> {
+        detector_tensors(&mut out.detect).chain([&mut out.coef_raw, &mut out.protos]).collect()
     }
 }
 
@@ -125,7 +135,7 @@ impl Segmenter {
     ) -> Result<SegmentResult, String> {
         let def = SegPredictConfig::default();
         let cfg = SegPredictConfig {
-            nms: opts.common.nms(&self.info().classes)?,
+            nms: opts.common.nms(&self.info().classes, &def.nms)?,
             mask_threshold: opts.mask_threshold.unwrap_or(def.mask_threshold),
             ..def
         };
@@ -133,17 +143,14 @@ impl Segmenter {
             return Err(format!("mask_threshold must be in 0..=1, got {}", cfg.mask_threshold));
         }
         let grid = mask_grid([width, height], opts.mask_size.unwrap_or(MASK_SIZE), cfg.nms.max_det)?;
-        let Outputs { detect, extra, letterbox, preprocess_ms, inference_ms } =
+        let Outputs { net, letterbox, preprocess_ms, inference_ms } =
             self.0.run(rgba, width, height, opts.common.rect()).await?;
         let start = Instant::now();
-        let [coef_raw, protos] =
-            <[Tensor; 2]>::try_from(extra).map_err(|_| "a segmentation model has two extra outputs")?;
-        let out = SegOutput { detect, coef_raw, protos };
         let on_grid = resized(&letterbox, grid);
         let on_image = ToImage::new(letterbox.orig, grid);
         let format = opts.masks.unwrap_or_default();
         // Each mask is freed as soon as it is converted.
-        let (detections, masks) = postprocess(&out, &[on_grid], &cfg)
+        let (detections, masks) = postprocess(&net, &[on_grid], &cfg)
             .map_err(err)?
             .into_iter()
             .flatten()

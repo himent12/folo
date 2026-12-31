@@ -1,8 +1,12 @@
-//! Native tests of segmentation, pose estimation and task inspection: parity with `folo_vision`'s own prediction on the
-//! CPU and WebGPU, mask formats and their memory bound, options, and files of the wrong task.
+//! Native tests of segmentation, pose estimation, oriented boxes, classification and task inspection: parity with
+//! `folo_vision`'s own prediction on the CPU and WebGPU, mask formats and their memory bound, options, and files of the
+//! wrong task.
 
 #[macro_use]
+#[path = "../common/mod.rs"]
 mod common;
+mod classify;
+mod obb;
 
 use folo_api::ScoredBox;
 use folo_core::{Tensor, no_grad, rng::Rng};
@@ -16,8 +20,9 @@ use folo_vision::segment::{self, FoloSegmentModel, SegDetection, SegPredictConfi
 use folo_vision::{FoloV2Config, ModelConfig};
 use folo_wasm::detector::rgba_to_image;
 use folo_wasm::{
-    Backend, BackendChoice, Detector, LoadOptions, MaskRle, PoseEstimator, PoseResult, Precision,
-    SegmentOptions, SegmentResult, Segmenter, TaskOptions, TrackInputBox, Tracker, inspect_model_task,
+    Backend, BackendChoice, Classifier, Detector, LoadOptions, MaskRle, ObbDetector, PoseEstimator,
+    PoseResult, Precision, SegmentOptions, SegmentResult, Segmenter, TaskOptions, TrackInputBox, Tracker,
+    inspect_model_task,
 };
 
 use common::{
@@ -316,6 +321,18 @@ fn json_of_options_and_results() {
     let of_box = ["class", "keypoints", "name", "score", "x1", "x2", "y1", "y2"];
     assert_eq!(sorted_json_keys(&poses.boxes[0]), of_box);
 
+    let turned = obb::detector(obb::obb_v1(), BackendChoice::Cpu);
+    let found =
+        block_on(turned.predict(&picture.rgba, 40, 30, from_json(r#"{"conf":0.1,"maxDet":1}"#))).unwrap();
+    assert_eq!(sorted_json_keys(&found), keys);
+    let of_box = ["angle", "class", "corners", "cx", "cy", "h", "name", "score", "w", "x1", "x2", "y1", "y2"];
+    assert_eq!(sorted_json_keys(&found.boxes[0]), of_box);
+    let whole = classify::classifier(classify::classify_v1(), BackendChoice::Cpu);
+    let found = block_on(whole.predict(&picture.rgba, 40, 30, from_json(r#"{"topK":null}"#))).unwrap();
+    assert_eq!(sorted_json_keys(&found), ["backend", "device", "image", "model_id", "timing", "top"]);
+    assert_eq!((found.top.len(), found.model_id.as_str(), found.image.width), (5, "m_1", 40));
+    assert_eq!(sorted_json_keys(&found.top[0]), ["class", "name", "score"]);
+
     let common = [
         "adapter",
         "arch",
@@ -338,7 +355,13 @@ fn json_of_options_and_results() {
         assert_eq!(sorted_json_keys(info), want);
         assert_eq!((info.imgsz, info.classes.clone(), info.family.as_str()), (IMGSZ, names(), "folo"));
     }
-    assert_eq!((seg.info().task.as_str(), pose.info().task.as_str()), ("segment", "pose"));
+    for (info, task) in
+        [(seg.info(), "segment"), (pose.info(), "pose"), (turned.info(), "obb"), (whole.info(), "classify")]
+    {
+        assert_eq!((info.task.as_str(), info.arch.as_str(), info.imgsz), (task, "folo-n", IMGSZ));
+    }
+    assert_eq!(sorted_json_keys(turned.info()), common);
+    assert_eq!((turned.info().classes.len(), whole.info().classes.len()), (3, 7));
     assert_eq!(seg.info().num_protos, Some(segment::NUM_PROTOS));
 
     assert_json_err_all::<SegmentOptions>(&[
@@ -393,15 +416,28 @@ fn loading_checks_the_task_and_explains_the_precision() {
     assert_eq!(pose(segment_v1()), message("segment", "pose", "FoloSegmenter"));
     assert_eq!(detect(segment_v1()), message("segment", "detect", "FoloSegmenter"));
     assert_eq!(detect(pose_v2()), message("pose", "detect", "FoloPoseEstimator"));
+    let turned = |bytes| block_on(ObbDetector::load(bytes, cpu())).err();
+    let whole = |bytes| block_on(Classifier::load(bytes, cpu())).err();
+    assert_eq!(turned(classify::classify_v1()), message("classify", "obb", "FoloClassifier"));
+    assert_eq!(whole(obb::obb_v1()), message("obb", "classify", "FoloObbDetector"));
     let cut = |bytes: Vec<u8>| bytes[..bytes.len() - 4].to_vec();
     for bad in [Vec::new(), vec![7; 64], cut(segment_v1())] {
-        assert!(segment(bad.clone()).is_some() && pose(bad.clone()).is_some() && detect(bad).is_some());
+        assert!(
+            segment(bad.clone()).is_some() && pose(bad.clone()).is_some() && detect(bad.clone()).is_some()
+        );
+        assert!(turned(bad.clone()).is_some() && whole(bad).is_some());
     }
 }
 
 #[test]
 fn the_header_alone_tells_the_task() {
-    for (bytes, task) in [(detector_only_bytes(), "detect"), (segment_v2(), "segment"), (pose_v2(), "pose")] {
+    for (bytes, task) in [
+        (detector_only_bytes(), "detect"),
+        (segment_v2(), "segment"),
+        (pose_v2(), "pose"),
+        (obb::obb_v1(), "obb"),
+        (classify::classify_v1(), "classify"),
+    ] {
         let end = 8 + u64::from_le_bytes(*bytes.first_chunk().unwrap()) as usize;
         assert_eq!(inspect_model_task(&bytes).as_deref(), Ok(task));
         assert_eq!(inspect_model_task(&bytes[..end]).as_deref(), Ok(task), "without the weights");

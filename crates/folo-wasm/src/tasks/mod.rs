@@ -1,13 +1,16 @@
-//! Instance segmentation ([`Segmenter`]) and pose estimation ([`PoseEstimator`]) behind `FoloSegmenter` and
-//! `FoloPoseEstimator`, and [`inspect_model_task`], which tells what a `.folo` file holds. Free of `wasm-bindgen`
+//! Instance segmentation ([`Segmenter`]), pose estimation ([`PoseEstimator`]), oriented boxes ([`ObbDetector`]) and
+//! image classification ([`Classifier`]) behind the JS classes `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`
+//! and `FoloClassifier`, and [`inspect_model_task`], which tells what a `.folo` file holds. Free of `wasm-bindgen`
 //! types, so native tests run the same code.
 //!
-//! Both load like a [`crate::detector::Detector`]: on WebGPU or the CPU, where `auto` checks WebGPU with one test pass
-//! and falls back to the CPU. A call letterboxes the RGBA pixels straight into the network's input, runs the network,
-//! awaits its outputs and leaves the rest to `folo-vision`'s own post-processing on the host. With `rect: false` the
-//! result is that of `FoloSegmentModel::predict` or `FoloPoseModel::predict` on the same image.
+//! All load like a [`crate::detector::Detector`]: on WebGPU or the CPU, where `auto` checks WebGPU with one test pass
+//! and falls back to the CPU. A call fits the RGBA pixels straight into the network's input, runs the network, awaits
+//! its outputs and leaves the rest to `folo-vision`'s own post-processing on the host. The result is that of the
+//! model's own `predict` on the same image, for detections with `rect: false`.
 
+mod classify;
 mod inspect;
+mod obb;
 mod pose;
 mod runtime;
 mod segment;
@@ -20,26 +23,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::detector::{Backend, CamelCase, ClassRef, PlainNms, Precision};
 
+pub use classify::{ClassScore, Classifier, ClassifyOptions, ClassifyResult};
 pub(crate) use inspect::{check_task, header_len};
 pub use inspect::{inspect_model_task, loader_of};
+pub use obb::{ObbDetector, ObbResult, OrientedBox};
 pub use pose::{PoseBox, PoseEstimator, PoseResult};
 pub use segment::{MaskFormat, MaskRle, SegmentBox, SegmentOptions, SegmentResult, Segmenter};
 
-/// Options of a call that segmentation and pose estimation share: all that [`PoseEstimator::predict`] takes. `None`
-/// stands for the default. (JS: `FoloPoseOptions`; camelCase, unknown fields ignored.)
+/// Options of a call that finds objects: all that [`PoseEstimator::predict`] and [`ObbDetector::predict`] take. `None`
+/// stands for the default. (JS: `FoloPoseOptions`, `FoloObbOptions`; camelCase, unknown fields ignored.)
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TaskOptions {
     /// Score threshold in `0..=1` (default 0.25), for classes that `per_class_conf` does not list.
     pub conf: Option<f32>,
-    /// NMS IoU threshold in `0..=1` (default 0.7).
+    /// NMS IoU threshold in `0..=1` (default 0.7, for oriented boxes 0.45).
     pub iou: Option<f32>,
     /// Objects kept, at least 1 (default 300).
     pub max_det: Option<usize>,
     /// Score thresholds of single classes, by id.
     #[serde(deserialize_with = "CamelCase::per_class_conf")]
     pub per_class_conf: Option<BTreeMap<u32, f32>>,
-    /// Keep a score equal to its threshold too (default `false`).
+    /// Keep a score equal to its threshold too (default `false`, for oriented boxes `true`).
     pub conf_inclusive: Option<bool>,
     /// Keep only these classes, by id or name (`None` keeps every class, an empty list none).
     pub classes: Option<Vec<ClassRef>>,
@@ -50,8 +55,8 @@ pub struct TaskOptions {
 }
 
 impl TaskOptions {
-    fn nms(&self, names: &[String]) -> Result<NmsConfig, String> {
-        let def = NmsConfig::default();
+    /// The settings for a model with the classes `names`, where `def` gives the task's defaults.
+    fn nms(&self, names: &[String], def: &NmsConfig) -> Result<NmsConfig, String> {
         PlainNms {
             conf: self.conf.unwrap_or(def.conf),
             iou: self.iou.unwrap_or(def.iou),
@@ -111,11 +116,11 @@ impl<B> TaskResult<B> {
     }
 }
 
-/// A loaded segmentation or pose model. (JS: `FoloSegmenterInfo`, `FoloPoseEstimatorInfo`.)
+/// A loaded task model. (JS: `FoloTaskInfo`, and `FoloSegmenterInfo` or `FoloPoseEstimatorInfo` with its own field.)
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskInfo {
-    /// `folo.task` of the file: `segment` or `pose`.
+    /// `folo.task` of the file: `segment`, `pose`, `obb` or `classify`.
     pub task: String,
     /// The backend in use.
     pub backend: Backend,
@@ -133,9 +138,9 @@ pub struct TaskInfo {
     pub simd128: bool,
     /// Threads of the CPU backend.
     pub threads: usize,
-    /// Generation of the detector inside: `folo` or `folo2`.
+    /// Generation of the detector that the model is built on: `folo` or `folo2`.
     pub family: String,
-    /// Architecture of the detector inside.
+    /// Architecture of that detector.
     pub arch: String,
     /// Longest side of the network's input.
     pub imgsz: u32,
