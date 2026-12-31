@@ -6,6 +6,7 @@
 // nvinfer scales the boxes back to the frame. FOLO_END_TO_END, set by the Makefile, picks the layout.
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <vector>
@@ -48,7 +49,8 @@ extern "C" bool NvDsInferParseFolo(std::vector<NvDsInferLayerInfo> const &output
         unsigned int best = 0;
         float score = row[4];
         if (FOLO_END_TO_END) {
-            if (!(row[5] >= 0.0f)) continue;
+            // Also false for NaN. A float past the class count may not fit an integer.
+            if (!(row[5] >= 0.0f && row[5] < static_cast<float>(detectionParams.numClassesConfigured))) continue;
             best = static_cast<unsigned int>(row[5] + 0.5f);
         } else {
             for (unsigned int c = 1; c < columns - 4; ++c) {
@@ -61,6 +63,7 @@ extern "C" bool NvDsInferParseFolo(std::vector<NvDsInferLayerInfo> const &output
         if (best >= detectionParams.numClassesConfigured || best >= thresholds.size()) continue;
         if (!(score >= thresholds[best])) continue;
 
+        if (!std::isfinite(row[0]) || !std::isfinite(row[1]) || !std::isfinite(row[2]) || !std::isfinite(row[3])) continue;
         const float x1 = std::min(std::max(row[0], 0.0f), width), y1 = std::min(std::max(row[1], 0.0f), height);
         const float x2 = std::min(std::max(row[2], 0.0f), width), y2 = std::min(std::max(row[3], 0.0f), height);
         if (x2 - x1 < 1.0f || y2 - y1 < 1.0f) continue;

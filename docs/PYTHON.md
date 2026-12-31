@@ -99,10 +99,27 @@ that only trains, validates or exports takes no memory for it.
 
 Videos run through the `folo` program and ffmpeg. They also take the options of `folo predict`, such as `vid_stride=2` or
 `max_frames=100`. Their results hold no pixels, so `plot()` does not work on them, but `save=True` writes one annotated
-MP4. A camera stream has no end, so it needs `stream=True` or `max_frames`. Leaving the loop stops the program.
+MP4. A camera stream has no end, so a URL that does not name a video file needs `stream=True` or `max_frames`.
 
-`save=True` writes annotated copies to a new `runs/predict` folder, `save_dir=` to a folder of your choice. No input image
-is ever replaced. With `batch` over 1, images of different shapes share a square canvas, which can move scores slightly.
+The program runs until the last frame, or until the generator is closed. That happens by itself when you leave a loop
+written as `for result in model.track(..., stream=True)`. If you keep the generator in a variable, close it:
+
+```python
+from contextlib import closing
+
+with closing(model.track("clip.mp4", stream=True)) as results:
+    for result in results:
+        if 7 in result.boxes.id:
+            break                                # the program finishes its frame and stops here
+```
+
+`save=True` writes annotated copies to a new `runs/predict` or `runs/track` folder, `save_dir=` to a folder of your
+choice. No input image is ever replaced. Frames without a name become `image_000000.jpg` and so on, always with a number that is
+still free, also when you pass one frame per call. With `batch` over 1, images of different shapes share a square canvas,
+which can move scores slightly.
+
+Images in memory are [borrowed](#accepted-image-sources-source). Frames of an iterator are copied when a list or a batch
+has to keep them. With `stream=True` and `batch=1` each result holds the iterator's own frame.
 
 ### Results
 
@@ -132,7 +149,8 @@ while (frame := camera.read()) is not None:      # your own loop: one frame per 
 
 `track` takes what `predict` takes and gives every box an `id` (ByteTrack). `persist=True` continues the tracks of the
 previous call, and `reset_tracker()` ends them. `tracker={"track_buffer": 60}` passes options of `folo.Tracker`. Leave
-`conf` out unless you want weak boxes gone: ByteTrack uses them to keep a track through an occlusion.
+`conf` out unless you want weak boxes gone: ByteTrack uses them to keep a track through an occlusion. With `conf`, only
+boxes that score over it are tracked. A tracked frame without boxes has an empty `id` list, not `None`.
 
 ### Validate and train
 
@@ -144,7 +162,8 @@ of the command works as a keyword with underscores: `patience=20` is `--patience
 - `train(data, epochs=, imgsz=, batch=, recipe=, project=, name=, resume=, overrides=)` starts from the object's weights
   and returns `TrainResult`: `best_weights`, `last_weights`, `metrics`, `run_dir`, `history`. `overrides` sets any other
   training key (`--set KEY=VALUE`). `on_event` gets every progress record while it runs (`step`, `epoch`, `log`, `done`).
-  An exception from it, or Ctrl+C, stops the run after its current batch.
+  An exception from it, or Ctrl+C, stops the run after its current batch. The call returns when the run has ended. A run
+  that needs over a minute for that is ended by force, and so is any run when you press Ctrl+C again.
 - `lora_rank` is passed on as `--lora-rank`. A `folo` program without that flag refuses it.
 
 A failed command raises `FoloCliError` with the program's message, `.code`, `.hint` and `.exit_code`.
@@ -164,7 +183,7 @@ in `folo.SUPPORTED_EXPORT_FORMATS`:
 | `openvino` | IR folder | `openvino` | | no |
 | `coreml` (`mlpackage`) | `.mlpackage` | `coremltools onnx2torch "torch==2.7.*"` | | no |
 | `tflite` (`litert`) | `.tflite`, NHWC input | `onnx2tf` | | no |
-| `ncnn` | `.param` and `.bin` folder | `pnnx` or `onnx2ncnn` | | no |
+| `ncnn` | `.param` and `.bin` folder | `pnnx`, or `onnx2ncnn` without `half` | | no |
 | `mnn` | `.mnn` | `MNN` | weights only | no |
 | `rknn` | `.rknn` for `target="rk3588"` | `rknn-toolkit2` | with `data=` | no |
 
@@ -182,7 +201,11 @@ model.export("deepstream", "ds", batch=4, conf=0.3)       # then run `make` in d
   install command, also before anything is written.
 - The graph decodes its boxes by default, unlike `folo.export`: one `detections` output with corners in input pixels and a
   score per class, before NMS. A one-to-one head gives final `x1 y1 x2 y2 score class` rows. `decode=False` keeps the raw
-  outputs. ncnn always gets the raw outputs, because `pnnx` converts the decode step wrongly.
+  outputs. ncnn always gets the raw outputs, because `pnnx` converts the decode step wrongly. rknn gets them by default
+  with `int8=True`, because boxes and scores cannot share one int8 scale.
+- `data=` is a dataset for `folo`, as in `val`. For rknn it is a folder of images, or a text file with one image per line.
+- An existing file is replaced, and a folder keeps its other files. When a file cannot be replaced, the export fails and
+  all old ones stay. A Core ML package is replaced as a whole, so only over an empty folder or another package.
 - Images go in as RGB in 0..1, centred on a gray (114) canvas. DeepStream pads with black instead, which can move scores
   near the edges slightly.
 - Triton options: `name`, `version`, `backend` (`onnxruntime` or `tensorrt`), `max_batch_size` (0 turns batching off),

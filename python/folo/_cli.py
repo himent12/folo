@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 from collections import deque
+from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Generator, Iterator, List, Mapping, NoReturn, Optional, Sequence, Tuple, cast
@@ -19,9 +20,15 @@ from .errors import FoloCliError, FoloCliNotFoundError, _invalid_config
 Record = Dict[str, Any]
 EventHook = Callable[[Record], Any]
 
-# How long a command that is asked to stop may take to finish its batch and write its files.
-_STOP_GRACE_S = 15.0
+# How long a command that is asked to stop may take to finish its batch and write its files, and then to die.
+_STOP_GRACE_S, _KILL_GRACE_S = 60.0, 5.0
 _STDERR_LINES = 40
+# Ctrl+C in a terminal goes to every program of its group. In a group of its own the command only gets the interrupt that
+# `_stop` sends, which may not come twice: the second one makes `folo` abort. Windows has no other way to send one at all.
+_OWN_GROUP: Dict[str, Any] = (
+    {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)} if sys.platform == "win32" else {"start_new_session": True}
+)
+_INTERRUPT: int = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGINT)
 
 
 def _exe_name() -> str:
@@ -106,21 +113,23 @@ def _drain(stream: Any, tail: Deque[str], echo: bool) -> None:
                 sys.stderr.flush()
 
 
-def _stop(process: "subprocess.Popen[str]", *, interrupted: bool) -> None:
+def _stop(process: "subprocess.Popen[str]") -> None:
     """Ends a command early. It gets the chance to finish its batch, so a training run keeps its checkpoints."""
     # It still writes records while it finishes, and must neither wait for a reader nor find the pipe closed.
     threading.Thread(target=_drain, args=(process.stdout, deque(maxlen=1), False), daemon=True).start()
-    # Ctrl+C in a terminal already reached the command too, and a second interrupt would make it abort.
-    if process.poll() is None and not interrupted and sys.platform != "win32":
-        process.send_signal(signal.SIGINT)
-    for end in (None, process.terminate, process.kill):
-        if end is not None:
-            end()
-        try:
-            process.wait(_STOP_GRACE_S)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+    try:
+        for end, grace in (
+            (lambda: process.send_signal(_INTERRUPT), _STOP_GRACE_S), (process.terminate, _KILL_GRACE_S), (process.kill, _KILL_GRACE_S),
+        ):
+            try:
+                end()
+                process.wait(grace)
+                return
+            except (OSError, subprocess.TimeoutExpired):  # OSError: a Windows program without a console.
+                continue
+    except BaseException:  # Ctrl+C again: the caller does not want to wait.
+        process.kill()
+        raise
 
 
 def stream_cli(
@@ -133,7 +142,7 @@ def stream_cli(
     try:
         process = subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            encoding="utf-8", errors="replace",
+            encoding="utf-8", errors="replace", **_OWN_GROUP,
         )
     except OSError as exc:
         raise FoloCliNotFoundError(f"cannot run {command[0]}: {exc}") from exc
@@ -154,8 +163,8 @@ def stream_cli(
             yield record
         process.stdout.close()
         code = process.wait()
-    except BaseException as exc:
-        _stop(process, interrupted=isinstance(exc, KeyboardInterrupt))
+    except BaseException:
+        _stop(process)
         raise
     finally:
         reader.join(1.0)  # The reader closes stderr. It can only outlive the command through a process that one left behind.
@@ -172,16 +181,12 @@ def run_cli(
     An exception from ``on_event``, or Ctrl+C, stops the command and then propagates.
     """
     records: List[Record] = []
-    stream = cast(Generator[Record, None, None], stream_cli(args, cli=cli, verbose=verbose, prefix=prefix))
-    try:
+    with closing(cast(Generator[Record, None, None], stream_cli(args, cli=cli, verbose=verbose, prefix=prefix))) as stream:
         for record in stream:
             if keep(record):
                 records.append(record)
             if on_event is not None:
                 on_event(record)
-    except BaseException as exc:
-        stream.throw(exc)  # Raises it again, after the command has stopped the way this kind of exception asks for.
-        raise
     return records
 
 

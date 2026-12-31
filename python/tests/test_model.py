@@ -17,6 +17,7 @@ class _Detector:
 
     classes = ("cat", "dog")
     score_rule = "dfl-loop"
+    score = 0.9
 
     def __init__(self, *args: Any, **options: Any) -> None:
         self.calls: List[Dict[str, Any]] = []
@@ -28,7 +29,7 @@ class _Detector:
         self.calls.append({"source": source, **options})
         x = float(len(self.calls))
         effective = EffectiveInference.from_dict({"score": self.score_rule, "head": "o2m"})
-        return folo.PredictionResult(8, 6, (folo.DetectionBox(x, 1.0, x + 4, 5.0, 0.9, 1, "dog"),), Timing(0, 0, 0, 1), "cpu", "f32", effective)
+        return folo.PredictionResult(8, 6, (folo.DetectionBox(x, 1.0, x + 4, 5.0, self.score, 1, "dog"),), Timing(0, 0, 0, 1), "cpu", "f32", effective)
 
     def predict_batch(self, sources: List[Any], **options: Any) -> List[folo.PredictionResult]:
         self.batches.append(len(sources))
@@ -73,7 +74,8 @@ class TestFolo(unittest.TestCase):
     def test_folders_lists_and_missing_files(self) -> None:
         folder = self.images("b.png", "a.png", "sub/c.PNG")
         (folder / "notes.txt").touch()
-        os.symlink(folder, folder / "sub" / "loop")
+        try: os.symlink(folder, folder / "sub" / "loop")
+        except OSError: pass  # Windows only allows it with a privilege. The rest holds without the loop.
         results = self.model(folder)
         self.assertEqual([os.path.relpath(r.path, folder) for r in results], ["a.png", "b.png", os.path.join("sub", "c.PNG")])
         self.assertEqual(len(self.model([folder / "a.png", FRAME])), 2)
@@ -111,6 +113,26 @@ class TestFolo(unittest.TestCase):
             with self.subTest(batch=batch):
                 self.assertEqual([r.orig_img.getpixel((0, 0)) for r in self.model(frames(), batch=batch)], [(255, 0, 0), (0, 255, 0), (0, 0, 255)])
 
+    def test_a_reused_buffer_of_an_iterator_is_read_before_it_changes(self) -> None:
+        def raw() -> Iterator[Any]:
+            buffer = bytearray(FRAME[0])
+            for value in (15, 72, 213):
+                buffer[:] = bytes([value]) * len(buffer)
+                yield wrap(buffer)
+
+        first = lambda source: (source.data if isinstance(source, folo.ImageInput) else source[0])[0]
+        kinds = {"tuple": lambda b: (b, 8, 6), "view": lambda b: (memoryview(b), 8, 6), "ImageInput": lambda b: folo.ImageInput(b, 8, 6)}
+        if np := _helpers.optional_import("numpy"):
+            kinds["array"] = lambda b: np.frombuffer(b, dtype="uint8").reshape(6, 8, 3)
+        for kind, wrap in kinds.items():
+            for options in ({"batch": 1}, {"batch": 2}, {"batch": 3, "stream": True}):
+                with self.subTest(kind, **options):
+                    self.native.calls.clear()
+                    results = list(self.model(raw(), **options))
+                    values = [15, 72, 213]
+                    if kind == "array": self.assertEqual([int(r.orig_img[0, 0, 0]) for r in results], values)
+                    else: self.assertEqual(([first(c["source"]) for c in self.native.calls], [first(r.orig_img) for r in results]), (values, values))
+
     def test_bgr_applies_to_frames_and_never_to_files(self) -> None:
         path = self.images("a.png") / "a.png"
         self.model([path, FRAME], bgr=True, batch=2)
@@ -122,7 +144,7 @@ class TestFolo(unittest.TestCase):
         saved = [Path(r.save_path) for r in self.model(folder, save_dir=out)]
         self.assertEqual([p.relative_to(out).as_posix() for p in saved], ["a.png", "sub/a.png"])
         self.assertEqual([Path(r.save_path).name for r in self.model([FRAME, FRAME, folder / "a.png", folder / "sub/a.png"], save_dir=out)],
-                         ["image_000000.jpg", "image_000001.jpg", "a.png", "a_2.png"])
+                         ["image_000000.jpg", "image_000001.jpg", "a_2.png", "a_3.png"])
         with self.assertRaisesRegex(ValueError, "replace the input"): self.model(folder, save_dir=folder)
         before = os.getcwd()
         os.chdir(self.tmp)
@@ -131,10 +153,22 @@ class TestFolo(unittest.TestCase):
         names = [self.model(FRAME, save=True).save_path for _ in range(2)]
         other = folo.Folo(self.tmp / "m.folo", device="cpu")
         self.addCleanup(other.close)
-        names.append(other(FRAME, save=True).save_path)
+        names += [other(FRAME, save=True).save_path, self.model.track(FRAME, save=True, persist=True).save_path]
         self.assertEqual([Path(n).as_posix() for n in names], [
-            "runs/predict/image_000000.jpg", "runs/predict/image_000001.jpg", "runs/predict-2/image_000000.jpg",
+            "runs/predict/image_000000.jpg", "runs/predict/image_000001.jpg", "runs/predict-2/image_000000.jpg", "runs/track/image_000000.jpg",
         ])
+
+    def test_frames_never_replace_a_file(self) -> None:
+        if _helpers.optional_import("PIL.Image") is None: self.skipTest("Pillow not installed")
+        out = self.images("image_000001.jpg", "a.jpg", "a.bmp")
+        photos = {p.name: p.read_bytes() for p in out.iterdir()}
+        calls = [self.model.track(FRAME, persist=True, save_dir=out).save_path for _ in range(2)]
+        self.assertEqual([Path(p).name for p in calls], ["image_000000.jpg", "image_000002.jpg"])
+        # The iterator hands out a photo only after the drawing that would have taken its name.
+        for source in ([out / "a.bmp", out / "a.jpg"], [FRAME, out / "image_000001.jpg"]):
+            self.model(iter(source), save_dir=out)
+        self.assertEqual({name: (out / name).read_bytes() for name in photos}, photos)
+        self.assertEqual(len(list(out.iterdir())), 3 + 2 + 4)
 
     def test_tracking_gives_every_box_an_id(self) -> None:
         results = self.model.track([FRAME] * 3, imgsz=64)
@@ -146,7 +180,17 @@ class TestFolo(unittest.TestCase):
         self.model.track(FRAME, imgsz=64)
         self.assertEqual(len(self.native.calls), 5)
         self.model.track(FRAME, conf=0.4)
-        self.assertEqual((len(self.native.calls), self.native.calls[-1]["conf"]), (6, 0.4))
+        self.assertEqual((len(self.native.calls), round(self.native.calls[-1]["conf"], 4)), (7, 0.1295))
+
+    def test_tracked_boxes_score_over_conf(self) -> None:
+        # dfl-loop moves scores after the detector's own cut, so the tracker's input is cut again: over `conf`, not at it.
+        with mock.patch.object(_Detector, "score", 0.75):
+            self.assertEqual([len(self.model.track(FRAME, conf=conf).boxes) for conf in (0.74, 0.75, 0.76, 1.0)], [1, 0, 0, 0])
+            self.assertEqual(len(self.model.track(FRAME, conf=0.75, conf_inclusive=True).boxes), 1)
+        self.model.track(FRAME, persist=True, conf=0.5)
+        self.assertEqual(self.model.track(FRAME, persist=True, conf=0.6).tracks.frame_id, 2)
+        for bad in (-0.1, 1.5, True, "x"):
+            with self.subTest(bad), self.assertRaisesRegex(folo.FoloInvalidConfigError, "conf must be"): self.model.track(FRAME, conf=bad)
         with mock.patch.object(_Detector, "score_rule", "none"):
             self.model.track(FRAME, imgsz=96, tracker={"low_thresh": 0.2})
         self.assertEqual([call["conf"] for call in self.native.calls[-2:]], [0.2, 0.2])
@@ -196,7 +240,7 @@ class TestFoloOnARealModel(unittest.TestCase):
 
     def test_training_reported_its_run(self) -> None:
         result, events = self.run_.result, self.run_.events
-        self.assertEqual((result.status, result.epochs_completed, result.best_weights), ("completed", 1, str(self.run_.model)))
+        self.assertEqual((result.status, result.epochs_completed, Path(result.best_weights)), ("completed", 1, self.run_.model))
         self.assertTrue({"step", "epoch", "done"} <= {e["event"] for e in events})
         self.assertEqual((len(result.history), len(result.metrics.per_class)), (1, len(self.model.names)))
 
@@ -220,15 +264,20 @@ class TestFoloOnARealModel(unittest.TestCase):
         # Lossless RGB, so that both sides see the same pixels.
         subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x48", "-r", "5", "-i", "-",
                         "-c:v", "ffv1", "-pix_fmt", "bgr0", str(tmp / "clip.mkv")], input=b"".join(f[0] for f in frames), check=True)
-        settings: Dict[str, Any] = {"tracker": {"high_thresh": 0.002, "low_thresh": 0.001, "new_track_thresh": 0.002}, "preset": "fast"}
-        want, got = self.model.track(frames, **settings), self.model.track(tmp / "clip.mkv", **settings)
-        self.assertEqual((len(got), got[0].orig_shape), (3, (48, 64)))
-        self.assertGreater(len(want[0].boxes), 0)
-        for frame, (a, b) in enumerate(zip(got, want)):
-            with self.subTest(frame=frame):
-                self.assertEqual((a.boxes.id, a.boxes.cls), (b.boxes.id, b.boxes.cls))
-                for one, other in zip(a.boxes.xyxy, b.boxes.xyxy):
-                    for x, y in zip(one, other): self.assertAlmostEqual(x, y, places=3)
+        tracker = {"high_thresh": 0.0002, "low_thresh": 0.0001, "new_track_thresh": 0.0002}
+        scores = sorted(self.model(frames[0], conf=0.0001, preset="fast").boxes.conf)
+        # Also with a box that scores exactly `conf`, and with a preset that moves scores after the detector's own cut.
+        for preset, conf in (("fast", scores[len(scores) // 2]), ("accurate", None)):
+            settings: Dict[str, Any] = {"tracker": tracker, "preset": preset, "conf": conf}
+            want, got = self.model.track(frames, **settings), self.model.track(tmp / "clip.mkv", **settings)
+            self.assertEqual((len(got), got[0].orig_shape), (3, (48, 64)))
+            self.assertGreater(len(want[0].boxes), 0)
+            self.assertTrue(conf is None or min(want[0].boxes.conf) > conf)
+            for frame, (a, b) in enumerate(zip(got, want)):
+                with self.subTest(preset, frame=frame):
+                    self.assertEqual((a.boxes.id, a.boxes.cls), (b.boxes.id, b.boxes.cls))
+                    for one, other in zip(a.boxes.xyxy, b.boxes.xyxy):
+                        for x, y in zip(one, other): self.assertAlmostEqual(x, y, places=3)
 
 
 if __name__ == "__main__":

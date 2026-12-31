@@ -11,9 +11,8 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Set, Tuple, Uni
 
 from ._cli import EventHook, Record, build_flags, find_cli, run_cli
 from ._ffi import PathLike, _is_strict_int, _require_bool
-from ._images import _is_pil_image
-from ._sources import Item, SaveNames, Sources, expand_sources, fresh_dir, input_keys
-from ._video import is_live, is_video, predict_flags, track_flags, video_command, video_results, video_target
+from ._sources import Item, SaveNames, Sources, expand_sources, fresh_dir, input_keys, own_frame
+from ._video import is_live, is_video, just_over, predict_flags, track_flags, video_command, video_results, video_target
 from ._weights import class_names, is_architecture, resolve_weights
 from .detector import Detector
 from .errors import FoloStatus, _invalid_config, _status_error
@@ -58,7 +57,7 @@ class Folo:
         self._tracker: Optional[Tracker] = None
         self._tracker_options: Dict[str, Any] = {}
         self._track_floors: Dict[Any, float] = {}
-        self._save_names: Optional[SaveNames] = None
+        self._savers: Dict[Any, SaveNames] = {}
         self._closed = False
         self._weights: Optional[Path] = None
         self._architecture: Optional[str] = None
@@ -159,9 +158,14 @@ class Folo:
         folder, and ``save_dir`` alone is enough to ask for them. ``options`` are those of :meth:`folo.Detector.predict`.
         In batches of more than one, images of different shapes share a square canvas, which can move scores slightly.
 
+        Images in memory are borrowed, not copied: do not change one until the call returns. Frames of an iterator are
+        only copied when they are kept, for a list or a batch. With ``stream=True`` and ``batch=1`` a result holds the
+        iterator's own frame, so copy it yourself if you keep results and the iterator reuses one buffer.
+
         A video file or an ``http(s)://`` or ``rtsp(s)://`` stream runs through the ``folo`` program and ffmpeg instead,
         and gives one result per frame. It also takes the command's own options, such as ``vid_stride`` and
-        ``max_frames``, and ``save`` writes one annotated MP4. Its results hold no pixels, so they cannot be drawn.
+        ``max_frames``, and ``save`` writes one annotated MP4. Its results hold no pixels, so they cannot be drawn. The
+        program runs until the generator is used up or closed: see ``contextlib.closing`` for leaving it early.
         """
         if is_video(source):
             flags = {**predict_flags({**options, "iou": iou, "preset": preset}), "conf": conf}
@@ -179,8 +183,8 @@ class Folo:
 
         ``source`` is what :meth:`predict` takes. To pass one frame at a time, use ``persist=True``, which continues the
         tracks of the previous call. ``tracker`` holds options of :class:`folo.Tracker`, such as ``track_buffer``.
-        Boxes under ``conf`` never reach the tracker. It defaults to the tracker's low threshold, because ByteTrack uses
-        weak boxes to keep a track through an occlusion.
+        Only boxes that score over ``conf`` reach the tracker. Without it every box down to the tracker's low threshold
+        does, because ByteTrack uses weak boxes to keep a track through an occlusion.
         """
         _require_bool(persist, name="persist")
         if is_video(source):
@@ -188,19 +192,17 @@ class Folo:
                 raise _invalid_config("persist=True continues tracks between frames: a video is tracked in one call")
             flags = {
                 **predict_flags({**options, "iou": iou, "preset": preset}), "conf": conf,
-                **track_flags(_tracker_settings(tracker or {}), conf),
+                **track_flags(_tracker_settings(tracker or {}), conf, self._lib),
             }
             return self._video(source, flags, batch, stream, save, save_dir, "track")
         sources = self._sources(source, batch, stream, save)
         settings = _tracker_settings(tracker or {})
-        predict = {**options, "iou": iou, "preset": preset}
-        if conf is None:
-            predict.setdefault("conf_inclusive", True)
-        else:
-            predict["conf"] = conf
+        # A preset may move scores after the detector's own cut, so that one is set lower and `over` decides.
+        over = None if conf is None else conf if options.get("conf_inclusive") else just_over(conf)
+        predict = {**options, "iou": iou, "preset": preset, "conf_inclusive": True}
         active, owned = self._tracker_for(settings, persist)
-        low = settings["low_thresh"] if conf is None else None
-        results = self._run(sources, batch, bgr, predict, tracker=active, owned=owned, low_thresh=low)
+        low = settings["low_thresh"] if conf is None else conf
+        results = self._run(sources, batch, bgr, predict, tracker=active, owned=owned, low_thresh=low, over=over)
         return self._deliver(results, sources, stream, self._saver(save, save_dir, "track"))
 
     def reset_tracker(self) -> None:
@@ -228,12 +230,13 @@ class Folo:
         self._check_call(batch, stream, save)
         if is_live(source) and not stream and flags.get("max_frames") is None:
             raise _invalid_config("a live stream has no end: pass stream=True, or max_frames= to stop after so many frames")
+        imgsz = flags.pop("imgsz", None)
         cli, weights = find_cli(self._cli), self._require_weights()
         saver = self._saver(save, save_dir, kind)
         saved = video_target(source, saver) if saver is not None else None
         own = {
             "model": weights, "device": self.device, "precision": self.precision, "tensor_cores": self._tensor_cores or None,
-            "batch": batch, "imgsz": flags.pop("imgsz", None) or self._imgsz, "save_video": saved,
+            "batch": batch, "imgsz": imgsz if imgsz is not None else self._imgsz, "save_video": saved,
         }
         args = video_command(source, _merge_flags("predict", own, flags, cli))
         results = video_results(args, dict(enumerate(class_names(weights))), cli=cli, saved=saved)
@@ -248,18 +251,24 @@ class Folo:
 
     def _sources(self, source: Any, batch: int, stream: bool, save: bool) -> Sources:
         self._check_call(batch, stream, save)
-        return expand_sources(source)
+        sources = expand_sources(source)
+        if sources.lazy and (batch > 1 or not stream):
+            sources = sources._replace(items=map(own_frame, sources.items))
+        return sources
 
     def _run(
         self, sources: Sources, batch: int, bgr: bool, options: Dict[str, Any], *, tracker: Optional[Tracker] = None,
-        owned: bool = False, low_thresh: Optional[float] = None,
+        owned: bool = False, low_thresh: Optional[float] = None, over: Optional[float] = None,
     ) -> Iterator[Tuple[Item, Results]]:
         try:
             detector = self.detector
             names, task = self.names, self.task
             for items, predictions in self._batches(detector, sources, batch, bgr, options, low_thresh):
                 for item, prediction in zip(items, predictions):
-                    tracks = None if tracker is None else tracker.update(prediction, class_names=detector.classes)
+                    tracks = None
+                    if tracker is not None:
+                        boxes = prediction if over is None else [box for box in prediction.boxes if box.conf >= over]
+                        tracks = tracker.update(boxes, class_names=detector.classes)
                     yield item, Results(
                         prediction, names, orig_img=item.source, path=item.path, bgr=bgr and item.path is None,
                         tracks=tracks, task=task,
@@ -272,7 +281,7 @@ class Folo:
         self, detector: Detector, sources: Sources, batch: int, bgr: bool, options: Dict[str, Any], low_thresh: Optional[float],
     ) -> Iterator[Tuple[List[Item], List[PredictionResult]]]:
         remaining = iter(sources.items)
-        while items := [_own_frame(item) if sources.lazy and batch > 1 else item for item in islice(remaining, batch)]:
+        while items := list(islice(remaining, batch)):
             if low_thresh is not None:
                 options = {**options, "conf": self._track_floor(detector, items[0], bgr, options, low_thresh)}
                 low_thresh = None
@@ -288,29 +297,33 @@ class Folo:
         Which score rule a preset uses depends on the checkpoint, so the first frame is asked once and then remembered.
         """
         key = (low, repr(sorted(options.items(), key=lambda kv: kv[0])))
-        if (floor := self._track_floors.get(key)) is None:
+        with self._lock:
+            floor = self._track_floors.get(key)
+        if floor is None:
             effective = detector.predict(item.source, bgr=bgr and item.path is None, **{**options, "conf": low}).effective
             floor = low
             if effective.score not in _PLAIN_SCORES and effective.head != "o2o" and 0.0 < low < 1.0:
                 floor = 1.0 / (1.0 + math.exp(_SCORE_MARGIN - math.log(low / (1.0 - low))))
-            self._track_floors[key] = floor
+            with self._lock:
+                if self._detector is detector:  # Not closed or retrained meanwhile.
+                    self._track_floors[key] = floor
         return floor
 
     def _saver(self, save: bool, save_dir: Optional[PathLike], kind: str) -> Optional[SaveNames]:
         if not save and save_dir is None:
             return None
-        if save_dir is not None:
-            return SaveNames(Path(save_dir))
+        # Kept between calls, so that frames saved one call at a time end up together and are numbered on. A relative
+        # folder is another one after the working directory changed.
+        key = kind if save_dir is None else (os.getcwd(), os.fspath(save_dir))
         with self._lock:
-            # One folder per model object, so that frames saved one call at a time end up together.
-            if self._save_names is None:
-                self._save_names = SaveNames(fresh_dir(Path("runs"), kind))
-            return self._save_names
+            if (names := self._savers.get(key)) is None:
+                names = self._savers[key] = SaveNames(fresh_dir(Path("runs"), kind) if save_dir is None else Path(save_dir))
+            return names
 
     def _deliver(
         self, results: Iterator[Tuple[Item, Results]], sources: Sources, stream: bool, saver: Optional[SaveNames],
     ) -> ResultsOrList:
-        finished = _finish(results, sources, saver, keep_images=sources.lazy and not stream)
+        finished = _finish(results, sources, saver)
         if stream:
             return finished
         done = list(finished)
@@ -347,9 +360,10 @@ class Folo:
         """Trains with ``folo train``, starting from this model's weights, then switches this object to the best ones.
 
         ``on_event`` gets every progress record as it happens: ``step``, ``epoch`` with its validation metrics, ``log``
-        and ``done``. An exception from it, or Ctrl+C, stops the run after its current batch. ``overrides`` sets any other
-        training key (``--set``), ``resume`` continues a checkpoint, and ``options`` are the command's other flags with
-        underscores, such as ``patience=20`` or ``cos_lr=True``. ``lora_rank`` needs a ``folo`` program that has it.
+        and ``done``. An exception from it, or Ctrl+C, stops the run after its current batch, or by force when that takes
+        over a minute. ``overrides`` sets any other training key (``--set``), ``resume`` continues a checkpoint, and
+        ``options`` are the command's other flags with underscores, such as ``patience=20`` or ``cos_lr=True``.
+        ``lora_rank`` needs a ``folo`` program that has it.
         """
         self._require_open()
         if (data is None) == (resume is None):
@@ -403,7 +417,7 @@ class Folo:
         input pixels and a score per class. ``decode=False`` gives the raw head outputs, which ncnn always gets.
         """
         self._require_open()
-        if imgsz is None and get_format(format).name != "folo":  # Weights have no fixed size.
+        if imgsz is None and (int8 or get_format(format).name != "folo"):  # Weights have no fixed size.
             imgsz = self._imgsz
         return export_model(
             self._require_weights(), format, output, half=half, int8=int8, dynamic=dynamic, imgsz=imgsz, batch=batch,
@@ -431,22 +445,13 @@ def _tracker_settings(options: Mapping[str, Any]) -> Dict[str, Any]:
     return settings
 
 
-def _own_frame(item: Item) -> Item:
-    """Copies a Pillow frame of an iterator that is kept past the next one: ``PIL.ImageSequence`` reuses one image."""
-    return item._replace(source=item.source.copy()) if _is_pil_image(item.source) else item
-
-
-def _finish(
-    results: Iterator[Tuple[Item, Results]], sources: Sources, saver: Optional[SaveNames], *, keep_images: bool,
-) -> Iterator[Results]:
+def _finish(results: Iterator[Tuple[Item, Results]], sources: Sources, saver: Optional[SaveNames]) -> Iterator[Results]:
     """Saves the annotated images as they come. A folder or list is known in full, so none of its files is replaced."""
     inputs: Set[str] = input_keys(sources.items) if saver is not None and not sources.lazy else set()
     for item, result in results:
         if saver is not None:
             inputs |= input_keys((item,))
-            result.save(saver.next(item, inputs))
-        if keep_images:
-            result.orig_img = _own_frame(item).source
+            result.save(saver.next(item, inputs, fresh=sources.lazy))
         yield result
 
 

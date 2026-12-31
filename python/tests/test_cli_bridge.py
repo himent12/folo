@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json, os, sys, unittest
+import json, os, subprocess, sys, unittest
 from typing import Any, Dict, List
 from unittest import mock
 
@@ -57,12 +57,12 @@ elif args[0] == "train":
     if mode == "silent": sys.exit(0)
     stopped = []
     if mode == "long": signal.signal(signal.SIGINT, lambda *_: stopped.append(1))
-    say(event="step", epoch=1, step=1)
+    say(event="step", epoch=1, step=1, group=os.getpgrp())
     if mode == "long":
         while not stopped: time.sleep(0.005)
         # More than a pipe holds: a parent that stops reading would leave this waiting.
         for step in range(3000): say(event="step", epoch=1, step=step, padding="x" * 60)
-        (here / "stopped").touch()
+        (here / "stopped").write_text(str(len(stopped)))
         sys.exit(0)
     run.mkdir(exist_ok=True)
     for name in ("best.folo", "last.folo"): (run / name).write_bytes((here / "model.folo").read_bytes())
@@ -128,11 +128,24 @@ class TestCliBridge(unittest.TestCase):
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "architecture such as"): folo.Folo("best.folo", pretrained=False)
 
     def test_an_exception_from_the_hook_stops_the_run_cleanly(self) -> None:
-        def stop(record: Dict[str, Any]) -> None: raise KeyError("enough")
+        for kind in (KeyError, KeyboardInterrupt):
+            def stop(record: Dict[str, Any]) -> None:
+                # Ctrl+C in a terminal reaches this program's group: the run must only get the interrupt that is sent to it.
+                self.assertNotEqual(record["group"], os.getpgrp())
+                raise kind("enough")
 
-        with self.assertRaisesRegex(KeyError, "enough"): self.model.train("data.yaml", name="long", on_event=stop, verbose=False)
-        self.assertTrue((self.tmp / "stopped").exists(), "the run could not finish its batch")
-        self.assertEqual(self.model.weights, self.weights)
+            with self.subTest(kind.__name__):
+                with self.assertRaisesRegex(kind, "enough"): self.model.train("data.yaml", name="long", on_event=stop, verbose=False)
+                self.assertEqual((self.tmp / "stopped").read_text(), "1", "the run could not finish its batch, or was asked twice")
+                self.assertEqual(self.model.weights, self.weights)
+                (self.tmp / "stopped").unlink()
+
+    def test_a_second_interrupt_does_not_wait_for_the_run(self) -> None:
+        with mock.patch.object(subprocess.Popen, "wait", side_effect=KeyboardInterrupt), mock.patch.object(subprocess.Popen, "kill", autospec=True) as kill:
+            with self.assertRaises(KeyboardInterrupt): self.model.train("data.yaml", name="long", on_event=mock.Mock(side_effect=KeyError), verbose=False)
+        kill.assert_called_once()
+        process = kill.call_args.args[0]
+        self.assertEqual(process.wait(10), 0)
 
     def test_failures_carry_the_code_hint_and_output(self) -> None:
         with self.assertRaisesRegex(folo.FoloCliError, "exit code 1:\nout of memory") as crash:
@@ -185,7 +198,8 @@ class TestCliBridge(unittest.TestCase):
         assert isinstance(found, list)
         # A box under `conf` must not reach the tracker, so the thresholds move up with it.
         self.assertEqual({a for a in self.calls()[0] if "thresh" in a or "conf" in a or "save" in a}, {
-            "--conf=0.7", "--track-low-thresh=0.7", "--track-high-thresh=0.7", "--track-new-thresh=0.7",
+            # The next 32-bit number: a box has to score over `conf`.
+            "--conf=0.7", *(f"--track-{name}-thresh=0.7000000476837158" for name in ("low", "high", "new")),
             f"--save-video={self.tmp / 'out' / 'stream.mp4'}",
         })
         self.assertEqual((found[0].boxes.id, found[0].save_path), (None, str(self.tmp / "out" / "clip.mp4")))
@@ -201,6 +215,10 @@ class TestCliBridge(unittest.TestCase):
     def test_video_calls_that_cannot_work_are_refused(self) -> None:
         for call, why in (
             (lambda: self.model.track("rtsp://camera/1"), "has no end"), (lambda: self.model.track("a.mp4", persist=True), "in one call"),
+            (lambda: self.model.predict("http://camera/live?file=a.mp4"), "has no end"),
+            # What the tracker refuses for frames, also when `conf` would lift both thresholds.
+            (lambda: self.model.track("a.mp4", conf=0.7, tracker={"low_thresh": 0.3, "high_thresh": 0.2}), "low_thresh .* must not exceed"),
+            (lambda: self.model.track("a.mp4", conf=1.5), "conf must be"),
             (lambda: self.model.predict("a.mp4", nms_kind="soft"), "`nms_kind` is not available"),
             (lambda: self.model.track("a.mp4", tracker={"second_match_iou": 0.3}), "`second_match_iou` is not"),
             (lambda: self.model.track("a.mp4", tracker={"typo": 1}), "unknown tracker option `typo`"),
@@ -214,11 +232,20 @@ class TestCliBridge(unittest.TestCase):
         self.assertFalse((self.tmp / "calls.jsonl").exists())
 
     def test_int8_weights_are_calibrated_by_the_program(self) -> None:
-        result = self.model.export("folo", int8=True, data="data.yaml", images=16)
+        plan = self.model.export("folo", int8=True, data="data.yaml", images=16, split="val", dry_run=True)
+        result = self.model.export("folo", int8=True, data="data.yaml", images=16, split="val")
         self.assertEqual((result.path, result.dtype, result.format, result.bytes), (str(self.tmp / "model-int8.folo"), "int8", "folo", 4))
         self.assertEqual(self.calls(), [[
-            "quantize", f"--model={self.weights}", "--data=data.yaml", "--images=16", "--imgsz=64", f"--output={result.path}", "--json",
+            "quantize", f"--model={self.weights}", "--data=data.yaml", "--images=16", "--split=val", "--imgsz=64", f"--output={result.path}",
+            "--json",
         ]])
+        self.assertEqual(([*plan.steps[0].command[1:], "--json"], plan.ready), (self.calls()[0], True))
+        wide = folo.Folo(self.weights, imgsz=1280, cli=self.cli)
+        self.assertIn("--imgsz=1280", wide.export("folo", int8=True, data="data.yaml", dry_run=True).steps[0].command)
+        wide._cli = self.tmp / "none"
+        plan = wide.export("folo", int8=True, data="data.yaml", dry_run=True)
+        self.assertEqual((plan.ready, plan.missing), (False, ("the folo program",)))
+        with self.assertRaises(folo.FoloCliNotFoundError): wide.export("folo", int8=True, data="data.yaml")
 
     def test_finding_the_program(self) -> None:
         with self.assertRaises(folo.FoloCliNotFoundError): _cli.find_cli(self.tmp / "none")

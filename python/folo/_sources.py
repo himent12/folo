@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import threading
+from dataclasses import replace
+from itertools import count
 from pathlib import Path, PurePath
 from typing import Any, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple
 
@@ -101,6 +104,23 @@ def expand_sources(source: Any) -> Sources:
     return Sources([Item(source)], single=True)  # The detector says what it accepts.
 
 
+def _own_bytes(data: Any) -> Any:
+    # A stepped view stays borrowed: its stride goes with the view, not with the bytes.
+    return bytes(data) if isinstance(data, bytearray) or (isinstance(data, memoryview) and data.c_contiguous) else data
+
+
+def own_frame(item: Item) -> Item:
+    """Copies the pixels of a frame that is kept past the next one, because an iterator may reuse one buffer for all."""
+    source = item.source
+    if _is_pil_image(source) or (hasattr(source, "__array_interface__") and callable(getattr(source, "copy", None))):
+        return item._replace(source=source.copy())
+    if isinstance(source, ImageInput):
+        return item._replace(source=replace(source, data=_own_bytes(source.data)))
+    if _is_buffer_tuple(source):
+        return item._replace(source=(_own_bytes(source[0]), *source[1:]))
+    return item
+
+
 class SaveNames:
     """Picks the file each annotated image is saved to, so that no two images share one and no input is replaced."""
 
@@ -108,26 +128,45 @@ class SaveNames:
         self.folder = folder
         self._taken: Set[str] = set()
         self._frames = 0
+        self._lock = threading.Lock()
 
-    def next(self, item: Item, inputs: Set[str], suffix: Optional[str] = None) -> Path:
-        if item.relative is not None:
-            # PNG stays PNG; everything else becomes JPEG, like `folo predict --save`.
-            name = item.relative.with_suffix(suffix or (".png" if item.relative.suffix.lower() == ".png" else ".jpg"))
-        else:
-            name, self._frames = PurePath(f"image_{self._frames:06d}.jpg"), self._frames + 1
-        target, copy = self.folder / name, 1
-        while (key := os.path.normcase(os.path.realpath(target)).lower()) in self._taken:
-            copy += 1
-            target = self.folder / name.with_name(f"{name.stem}_{copy}{name.suffix}")
-        if key in inputs:
-            raise ValueError(f"saving would replace the input {target}: pass another save_dir")
-        self._taken.add(key)
-        return target
+    def _names(self, item: Item, suffix: Optional[str]) -> Iterator[PurePath]:
+        if item.relative is None:
+            while True:
+                self._frames += 1
+                yield PurePath(f"image_{self._frames - 1:06d}.jpg")
+        # PNG stays PNG; everything else becomes JPEG, like `folo predict --save`.
+        name = item.relative.with_suffix(suffix or (".png" if item.relative.suffix.lower() == ".png" else ".jpg"))
+        yield name
+        for copy in count(2):
+            yield name.with_name(f"{name.stem}_{copy}{name.suffix}")
+
+    def next(self, item: Item, inputs: Set[str], suffix: Optional[str] = None, *, fresh: bool = False) -> Path:
+        """The file for ``item``. A frame, or any item with ``fresh``, never gets the name of a file that exists.
+
+        That is for iterators, which may still hand out that very file, and for recordings that cannot be made again.
+        """
+        fresh = fresh or item.relative is None
+        with self._lock:
+            for name in self._names(item, suffix):
+                target = self.folder / name
+                key = _file_key(target)
+                if key in self._taken or fresh and (key in inputs or os.path.lexists(target)):
+                    continue
+                if key in inputs:
+                    raise ValueError(f"saving would replace the input {target}: pass another save_dir")
+                self._taken.add(key)
+                return target
+        raise AssertionError("names never run out")
+
+
+def _file_key(path: Any) -> str:
+    return os.path.normcase(os.path.realpath(path)).lower()
 
 
 def input_keys(items: Iterable[Item]) -> Set[str]:
     """The files that :class:`SaveNames` must not write to."""
-    return {os.path.normcase(os.path.realpath(item.path)).lower() for item in items if item.path is not None}
+    return {_file_key(item.path) for item in items if item.path is not None}
 
 
 def fresh_dir(parent: Path, name: str) -> Path:
@@ -142,4 +181,4 @@ def fresh_dir(parent: Path, name: str) -> Path:
             number += 1
 
 
-__all__: Tuple[str, ...] = ("Item", "Sources", "SaveNames", "expand_sources", "fresh_dir", "input_keys")
+__all__: Tuple[str, ...] = ("Item", "Sources", "SaveNames", "expand_sources", "fresh_dir", "input_keys", "own_frame")

@@ -131,7 +131,9 @@ def deepstream_config(
         "gpu-id": _positive("gpu_id", gpu_id, zero=True),
         # FOLO reads RGB in [0, 1]: 1 / 255, no mean.
         "net-scale-factor": "0.0039215697906911373", "model-color-format": 0,
-        "onnx-file": onnx_file, "model-engine-file": f"{onnx_file}.engine", "labelfile-path": "labels.txt",
+        # The name nvinfer saves the engine it builds under, so that the next start finds it.
+        "onnx-file": onnx_file, "model-engine-file": f"{onnx_file}_b{batch}_gpu{gpu_id}_{'fp16' if half else 'fp32'}.engine",
+        "labelfile-path": "labels.txt",
         "batch-size": _positive("batch", batch), "infer-dims": f"{channels};{height};{width}",
         "network-mode": 2 if half else 0, "num-detected-classes": _positive("num_classes", num_classes),
         "interval": _positive("interval", interval, zero=True), "gie-unique-id": _positive("gie_unique_id", gie_unique_id),

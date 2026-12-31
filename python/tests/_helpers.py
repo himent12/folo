@@ -158,6 +158,11 @@ def write_folo_header(path: Path, classes: Sequence[str] = ("cat", "dog"), imgsz
 
 def write_program(path: Path, body: str) -> Path:
     """Writes an executable Python script that stands in for an external program."""
+    if sys.platform == "win32":  # It has no shebang lines, but finds and runs `name.cmd` when asked for `name`.
+        path.with_name(f"{path.name}.stub").write_text(body, encoding="utf-8")
+        path = path.with_name(f"{path.name}.cmd")
+        path.write_text(f'@"{sys.executable}" "%~dp0%~n0.stub" %*\n', encoding="utf-8")
+        return path
     path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
     path.chmod(0o755)
     return path

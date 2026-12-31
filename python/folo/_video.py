@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import os
+import struct
 import warnings
 from contextlib import closing
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Dict, Generator, Iterator, List, Mapping, Optional, cast
+from urllib.parse import urlsplit
 
 from ._cli import Record, stream_cli
+from ._ffi import PathLike
 from ._sources import VIDEO_SUFFIXES, Item, SaveNames, input_keys
 from .errors import _invalid_config
 from .results import Results
+from .tracker import Tracker
 from .types import DetectionBox, EffectiveInference, PredictionResult, Timing, TrackResult
 
 # Options of `Detector.predict` and `Tracker` that the command does not have.
@@ -34,8 +38,9 @@ def is_video(source: Any) -> bool:
 
 
 def is_live(source: Any) -> bool:
-    """Whether the source is a camera stream, which has no end of its own."""
-    return os.fsdecode(source).lower().startswith(("rtsp://", "rtsps://"))
+    """Whether the source may be a camera stream, which has no end of its own: any URL that does not name a video file."""
+    text = os.fsdecode(source)
+    return "://" in text and PurePosixPath(urlsplit(text).path).suffix.lower() not in VIDEO_SUFFIXES
 
 
 def predict_flags(options: Mapping[str, Any]) -> Dict[str, Any]:
@@ -52,20 +57,28 @@ def predict_flags(options: Mapping[str, Any]) -> Dict[str, Any]:
     return flags
 
 
-def track_flags(settings: Mapping[str, Any], conf: Optional[float]) -> Dict[str, Any]:
+def just_over(conf: float) -> float:
+    """The lowest score over ``conf``, which a box must exceed. Scores are 32-bit, so the next one is a whole step away."""
+    if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0.0 <= conf <= 1.0:
+        raise _invalid_config(f"conf must be a number in 0..=1, got {conf!r}")
+    (bits,) = struct.unpack("<I", struct.pack("<f", conf))
+    return min(1.0, struct.unpack("<f", struct.pack("<I", bits + 1))[0])
+
+
+def track_flags(settings: Mapping[str, Any], conf: Optional[float], lib: Optional[PathLike] = None) -> Dict[str, Any]:
     """Options of :class:`folo.Tracker` as options of ``folo predict --track``."""
-    settings = dict(settings)
+    flags = predict_flags({name: value for name, value in settings.items() if name != "class_aware"})
+    if unknown := sorted(set(flags) - set(_TRACKER_FLAGS)):
+        raise _invalid_config(f"unknown tracker option `{'`, `'.join(unknown)}`")
+    Tracker(**settings, lib=lib).close()  # Refuses what it refuses for frames, before `conf` hides it.
     if conf is not None:
         # The command lowers its detector to the tracker's low threshold whatever --conf is. Raising the thresholds keeps
-        # boxes under `conf` away from the tracks, as they are for frames.
-        settings["low_thresh"] = max(settings["low_thresh"], conf)
-        settings["high_thresh"] = max(settings.get("high_thresh", 0.5), conf)
-        settings["new_track_thresh"] = max(settings["new_track_thresh"], settings["high_thresh"])
-    class_aware = settings.pop("class_aware", True)
-    flags = predict_flags({_TRACKER_FLAGS.get(name, name): value for name, value in settings.items()})
-    if unknown := sorted(set(flags) - set(_TRACKER_FLAGS.values())):
-        raise _invalid_config(f"unknown tracker option `{'`, `'.join(unknown)}`")
-    return {"track": True, **flags, "track_class_agnostic": None if class_aware else True}
+        # boxes up to `conf` away from the tracks, as they are for frames.
+        flags["low_thresh"] = max(flags["low_thresh"], just_over(conf))
+        flags["high_thresh"] = max(flags.get("high_thresh", 0.5), flags["low_thresh"])
+        flags["new_track_thresh"] = max(flags["new_track_thresh"], flags["high_thresh"])
+    agnostic = None if settings.get("class_aware", True) else True
+    return {"track": True, **{_TRACKER_FLAGS[name]: value for name, value in flags.items()}, "track_class_agnostic": agnostic}
 
 
 def video_target(source: Any, saver: SaveNames) -> Path:
@@ -74,7 +87,7 @@ def video_target(source: Any, saver: SaveNames) -> Path:
     is_url = "://" in text
     name = PurePath("stream.mp4") if is_url else PurePath(Path(text).stem + ".mp4")
     item = Item(source, None if is_url else text, name)
-    target = saver.next(item, input_keys((item,)), suffix=".mp4")
+    target = saver.next(item, input_keys((item,)), suffix=".mp4", fresh=is_url)
     target.parent.mkdir(parents=True, exist_ok=True)
     return target
 
@@ -85,7 +98,7 @@ def video_command(source: Any, flags: List[str]) -> List[str]:
 
 
 def video_results(args: List[str], names: Mapping[int, str], *, cli: str, saved: Optional[Path]) -> Iterator[Results]:
-    """Yields one result per frame while the command runs. Leaving the loop early stops it."""
+    """Yields one result per frame while the command runs. Closing the generator early stops it."""
     with closing(cast(Generator[Record, None, None], stream_cli(args, cli=cli))) as records:
         for record in records:
             if record.get("event") == "prediction":

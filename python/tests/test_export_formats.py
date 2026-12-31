@@ -28,6 +28,11 @@ def fake_onnx(weights: Any, format: str, output: Path, *, lib: Any = None, **opt
     return folo.ExportResult.from_dict(data)
 
 
+def posix(text: str) -> str:
+    """A command, a path or its ``repr`` with the slashes that the expected texts have, also on Windows."""
+    return text.replace("\\\\", "/").replace("\\", "/")
+
+
 class _Case(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = _helpers.make_temp_dir("export")
@@ -67,9 +72,9 @@ class TestPlans(_Case):
         self.assertEqual([self.plan(a).format for a in ("engine", "LiteRT", "mlpackage")], ["tensorrt", "tflite", "coreml"])
 
     def test_converter_commands(self) -> None:
-        def command(format: str, **options: Any) -> str: return str(self.plan(format, **options).steps[1])
+        def command(format: str, **options: Any) -> str: return posix(str(self.plan(format, **options).steps[1]))
 
-        out = self.tmp
+        out = self.tmp.as_posix()
         self.assertEqual(command("tensorrt", half=True), f"trtexec --onnx=<work>/model.onnx --saveEngine={out}/m-f16.engine --fp16")
         self.assertEqual(command("tensorrt", dynamic=True, batch=4), f"trtexec --onnx=<work>/model.onnx --saveEngine={out}/m.engine "
                          "--minShapes=images:1x3x64x64 --optShapes=images:4x3x64x64 --maxShapes=images:4x3x64x64")
@@ -80,7 +85,7 @@ class TestPlans(_Case):
         self.assertEqual(command("mnn", int8=True), f"MNNConvert -f ONNX --modelFile <work>/model.onnx --MNNModel {out}/m-int8.mnn --bizCode folo --weightQuantBits 8")
         self.assertIn("for rk3576", command("rknn", target="rk3576"))
         self.assertEqual(self.plan("rknn", int8=True, data="images").onnx["decode"], False)
-        self.assertEqual(self.plan("rknn", target="rk3576").output, f"{out}/m-rk3576.rknn")
+        self.assertEqual(posix(self.plan("rknn", target="rk3576").output), f"{out}/m-rk3576.rknn")
         self.assertIn("folo quantize", str(self.plan("folo", int8=True, data="d.yaml").steps[0]))
 
     def test_onnx_options(self) -> None:
@@ -89,7 +94,8 @@ class TestPlans(_Case):
                          {"imgsz": 64, "dynamic_batch": True, "dynamic_hw": True, "decode": False, "half": True})
         # A converter lowers the precision itself, from a full precision graph.
         self.assertNotIn("half", self.plan("openvino", half=True).onnx)
-        self.assertEqual(self.plan("folo", half=True).steps[0].code, f"folo.export('{self.tmp}/m.folo', 'folo-f16', '{self.tmp}/m-f16.folo')")
+        tmp = self.tmp.as_posix()
+        self.assertEqual(posix(self.plan("folo", half=True).steps[0].code), f"folo.export('{tmp}/m.folo', 'folo-f16', '{tmp}/m-f16.folo')")
         self.assertEqual(folo.Folo(self.tmp / "m.folo", imgsz=96).export("folo", dry_run=True).onnx, {})
 
     def test_options_that_do_not_fit_are_refused(self) -> None:
@@ -109,6 +115,17 @@ class TestPlans(_Case):
         self.refused("one image at a time", "ncnn", batch=2)
         self.refused("mean the same for triton", "triton", batch=4, max_batch_size=8)
         self.refused("half must be", "onnx", half=1)
+        for value in (0, -1, True, 2.0): self.refused("batch must be", "onnx", batch=value)
+        for value in (0, 100, 16, 8224, True): self.refused("imgsz must be", "onnx", imgsz=value)
+        self.refused("images must be", "folo", int8=True, data="d.yaml", images=False)
+        self.refused("split must be", "folo", int8=True, data="d.yaml", split=False)
+        self.refused("a version of at least 1", "triton", version=True)
+        # A package is replaced as a whole, so a folder must be nothing but one.
+        for name, files in (("mine", ["notes.txt"]), ("app", ["Manifest.json", "notes.txt"]), ("web", ["Manifest.json", "Data/a.js"])):
+            for file in files:
+                (self.tmp / name / file).parent.mkdir(parents=True, exist_ok=True)
+                (self.tmp / name / file).write_text("{}")
+            self.refused("not a Core ML package", "coreml", output=self.tmp / name)
         self.refused("would replace the weights", "folo", output=self.tmp / "m.folo")
         self.refused("is a folder, but onnx", "onnx", output=self.tmp)
         self.refused("is a file, but triton", "triton", output=self.tmp / "m.folo")
@@ -137,12 +154,20 @@ class TestConverters(_Case):
         self.addCleanup(patch.stop)
 
     def tearDown(self) -> None:
-        self.assertEqual(list(self.tmp.glob(".folo-export-*")), [], "a temporary folder was left behind")
+        self.assertEqual(list(self.tmp.glob("**/.folo-*")), [], "a temporary folder was left behind")
 
     def modules(self, **modules: Any) -> None:
         patch = mock.patch.dict(sys.modules, {name.replace("__", "."): module for name, module in modules.items()})
         patch.start()
         self.addCleanup(patch.stop)
+
+    def no_room_for(self, target: Path) -> Any:
+        """Moving a new file or folder to ``target`` fails. Everything else moves."""
+        def move(source: Any, to: Any, real: Any = os.replace) -> None:
+            if Path(to) == target and "out" in Path(source).parts: raise OSError("no room")
+            real(source, to)
+
+        return mock.patch.object(export_formats.os, "replace", move)
 
     def program(self, name: str, body: str) -> None:
         _helpers.write_program(self.bin / name, f"import json, pathlib, sys\nargs = sys.argv[1:]\n{body}\n")
@@ -162,6 +187,19 @@ class TestConverters(_Case):
         self.assertEqual(card, {"names": {"0": "cat", "1": "dog"}, "input": "in0", "shape": [1, 3, 64, 64], "end_to_end": False,
                                 "outputs": [{"name": "out0", "tensor": "box_raw"}, {"name": "out1", "tensor": "cls_raw"}]})
 
+    def test_a_relative_output_reaches_a_program_that_runs_elsewhere(self) -> None:
+        self.program("pnnx", "for a in args[2:4]: pathlib.Path(a.split('=')[1]).write_bytes(pathlib.Path(args[0]).read_bytes())")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.tmp)
+        result = self.model.export("ncnn", "here/shapes")
+        self.assertEqual([posix(f) for f in result.files], [f"here/shapes/{f}" for f in ("metadata.json", "model.ncnn.bin", "model.ncnn.param")])
+        self.assertEqual((self.tmp / "here" / "shapes" / "model.ncnn.bin").read_bytes(), b"onnx")
+
+    def test_onnx2ncnn_only_keeps_the_full_precision(self) -> None:
+        self.program("onnx2ncnn", "[pathlib.Path(a).touch() for a in args[1:]]")
+        self.assertEqual(self.model.export("ncnn").dtype, "f32")
+        with self.assertRaisesRegex(folo.FoloMissingToolError, "needs pnnx,"): self.model.export("ncnn", half=True)
+
     def test_a_failing_program_reports_its_output_and_leaves_the_old_file(self) -> None:
         (self.tmp / "m.mnn").write_text("old")
         self.program("MNNConvert", "print('unsupported operator')\nsys.exit(3)")
@@ -179,13 +217,14 @@ class TestConverters(_Case):
 
     def test_coreml(self) -> None:
         def save(path: str) -> None:
-            Path(path).mkdir()
-            Path(path, "Manifest.json").write_text("new")
+            Path(path, "Data").mkdir(parents=True)
+            Path(path, "Manifest.json").write_text(json.dumps({"rootModelIdentifier": "x", "run": ct.convert.call_count}))
 
         ct, torch = mock.MagicMock(), mock.MagicMock()
         ct.convert.return_value = SimpleNamespace(user_defined_metadata={}, save=save)
         self.modules(coremltools=ct, torch=torch, onnx2torch=mock.MagicMock())
-        for _ in range(2): self.assertEqual(self.model.export("coreml", half=True).files, (f"{self.tmp}/m-f16.mlpackage",))
+        package = self.tmp / "m-f16.mlpackage"
+        for _ in range(2): self.assertEqual(self.model.export("coreml", half=True).files, (str(self.tmp / "m-f16.mlpackage"),))
         image = ct.ImageType.call_args.kwargs
         self.assertEqual((image["name"], image["shape"], image["scale"]), ("images", (1, 3, 64, 64), 1 / 255))
         self.assertIs(ct.convert.call_args.kwargs["compute_precision"], ct.precision.FLOAT16)
@@ -194,17 +233,17 @@ class TestConverters(_Case):
         torch.__version__ = "9.0"
         with self.assertRaisesRegex(folo.FoloError, 'torch 9.0 can no longer trace: pip install .*"torch==2.7'): self.model.export("coreml")
         torch.jit.trace = mock.Mock()
-        (self.tmp / "mine").mkdir()
-        (self.tmp / "mine" / "notes.txt").touch()
-        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "not a Core ML package"): self.model.export("coreml", self.tmp / "mine")
-        self.assertTrue((self.tmp / "mine" / "notes.txt").exists())
+        self.assertEqual(json.loads((package / "Manifest.json").read_text())["run"], 2)
+        # The old package stays when the new one cannot be moved into its place.
+        with self.no_room_for(package), self.assertRaisesRegex(OSError, "no room"): self.model.export("coreml", half=True)
+        self.assertEqual(json.loads((package / "Manifest.json").read_text())["run"], 2)
 
     def test_rknn(self) -> None:
         converter, listed = mock.MagicMock(), []
 
         def build(do_quantization: bool, dataset: Optional[str] = None) -> int:
             self.assertEqual(do_quantization, dataset is not None)
-            if dataset is not None: listed.extend(Path(dataset).read_text().split())
+            if dataset is not None: listed.extend(Path(dataset).read_text(encoding="utf-8").splitlines())
             return 0
 
         def write(path: str) -> int:
@@ -220,10 +259,12 @@ class TestConverters(_Case):
         for i in range(300): (self.tmp / "images" / f"{i:03}.jpg").touch()
         self.model.export("rknn", int8=True, data=self.tmp / "images")
         self.assertEqual((len(listed), listed[1]), (150, str(self.tmp / "images" / "002.jpg")))
-        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "folder of images"): self.model.export("rknn", int8=True, data=self.tmp / "bin")
+        (self.tmp / "data.yaml").write_text("train: images")
+        for data in (self.tmp / "bin", self.tmp / "data.yaml"):
+            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "folder of images"): self.model.export("rknn", int8=True, data=data)
         converter.load_onnx.return_value = -1
         with self.assertRaisesRegex(folo.FoloError, "could not read the ONNX model"): self.model.export("rknn")
-        self.assertEqual(converter.release.call_count, 4)
+        self.assertEqual(converter.release.call_count, 5)
 
     def test_tensorrt_in_python(self) -> None:
         trt = mock.MagicMock()
@@ -252,7 +293,18 @@ class TestConverters(_Case):
     def test_a_folder_keeps_the_files_it_does_not_replace(self) -> None:
         self.model.export("triton", self.tmp / "repo", name="a")
         self.model.export("triton", self.tmp / "repo", name="a", version=2)
-        self.assertEqual(sorted(p.name for p in (self.tmp / "repo" / "a").iterdir()), ["1", "2", "config.pbtxt", "labels.txt"])
+        repo = self.tmp / "repo" / "a"
+        self.assertEqual(sorted(p.name for p in repo.iterdir()), ["1", "2", "config.pbtxt", "labels.txt"])
+        # All files are replaced or none, whether the obstacle is seen before the first move or met on the last.
+        (repo / "labels.txt").write_text("old")
+        tree = lambda: {p.relative_to(repo).as_posix(): p.read_text() for p in repo.rglob("*") if p.is_file()}
+        (repo / "3" / "model.onnx").mkdir(parents=True)
+        (repo / "4").write_text("a file")
+        before = tree()
+        for version in (3, 4):
+            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "in the way"): self.model.export("triton", self.tmp / "repo", name="a", version=version)
+        with self.no_room_for(repo / "labels.txt"), self.assertRaisesRegex(OSError, "no room"): self.model.export("triton", self.tmp / "repo", name="a", version=5)
+        self.assertEqual(tree(), before)
 
     def test_a_one_to_one_head_needs_no_nms_in_deepstream(self) -> None:
         folder = Path(self.model.export("deepstream", head="o2o").path)
@@ -316,7 +368,7 @@ gpu-id=0
 net-scale-factor=0.0039215697906911373
 model-color-format=0
 onnx-file=model.onnx
-model-engine-file=model.onnx.engine
+model-engine-file=model.onnx_b4_gpu0_fp16.engine
 labelfile-path=labels.txt
 batch-size=4
 infer-dims=3;64;64
@@ -366,10 +418,11 @@ typedef bool (*Parse)(std::vector<NvDsInferLayerInfo> const &, NvDsInferNetworkI
         (tmp / "main.cpp").write_text(f'#include "{_serving.PARSER_FILE}"\n' + '''
 #include <cstdio>
 int main() {
-    float raw[] = {1, 2, 11, 22, 0.1f, 0.9f,  -5, 0, 70, 64, 0.8f, 0.2f,  1, 1, 9, 9, 0.1f, 0.2f,  5, 5, 5, 9, 0.9f, 0.1f};
-    float final_[] = {1, 2, 11, 22, 0.9f, 1,  1, 2, 11, 22, 0.9f, 7,  1, 2, 11, 22, 0.9f, -1,  1, 2, 11, 22, 0.1f, 0};
+    const float nan = std::nanf(""), inf = INFINITY;
+    float raw[] = {nan, 2, 11, 22, 0.1f, 0.9f,  1, 2, inf, 22, 0.1f, 0.9f,  1, 2, 11, 22, 0.1f, 0.9f,  -5, 0, 70, 64, 0.8f, 0.2f,  1, 1, 9, 9, 0.1f, 0.2f,  5, 5, 5, 9, 0.9f, 0.1f};
+    float final_[] = {1, nan, 11, 22, 0.9f, 1,  1, 2, 11, 22, 0.9f, inf,  1, 2, 11, 22, 0.9f, 1,  1, 2, 11, 22, 0.9f, 7,  1, 2, 11, 22, 0.9f, -1,  1, 2, 11, 22, 0.1f, 0};
     NvDsInferLayerInfo layer{};
-    layer.layerName = "detections"; layer.buffer = FOLO_END_TO_END ? final_ : raw; layer.inferDims = {2, {4, 6}, 24};
+    layer.layerName = "detections"; layer.buffer = FOLO_END_TO_END ? final_ : raw; layer.inferDims = {2, {6, 6}, 36};
     std::vector<NvDsInferObjectDetectionInfo> found;
     if (!NvDsInferParseFolo({layer}, {64, 64, 3}, {2, {0.25f, 0.25f}, {}}, found)) return 1;
     for (auto &o : found) std::printf("%u %g %g %g %g %g\\n", o.classId, o.left, o.top, o.width, o.height, o.detectionConfidence);

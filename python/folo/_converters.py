@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Seq
 from ._serving import (
     PARSER_FILE, TensorSpec, class_labels, deepstream_config, deepstream_makefile, deepstream_parser, triton_config,
 )
+from ._ffi import _is_strict_int
 from ._sources import IMAGE_SUFFIXES
 from .errors import FoloError, _invalid_config
 
@@ -115,7 +116,8 @@ def _write(folder: Path, name: str, text: str) -> ExportStep:
     def run() -> None:
         path = folder / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8", newline="\n")
+        with open(path, "w", encoding="utf-8", newline="\n") as file:  # `write_text` takes no newline before Python 3.10.
+            file.write(text)
 
     return _call(f"write {name}", f"write {folder / name}", run)
 
@@ -253,7 +255,7 @@ def rknn(job: Job) -> List[ExportStep]:
 
 def _calibration_list(data: Path, work: Path) -> Path:
     """RKNN's list of calibration images: ``data`` itself when it is a text file, else the images in that folder."""
-    if data.is_file():
+    if data.is_file() and data.suffix.lower() not in (".yaml", ".yml"):  # A dataset file lists folders, not images.
         return data
     images = sorted(p for p in data.rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES) if data.is_dir() else []
     if not images:
@@ -295,7 +297,7 @@ def ncnn(job: Job) -> List[ExportStep]:
 
 
 def mnn(job: Job) -> List[ExportStep]:
-    program = os.path.basename(job.tool.program or job.tool.commands[0])
+    program = next((name for name in job.tool.commands if shutil.which(name)), job.tool.commands[0])
     command = [program, "-f", "ONNX", "--modelFile", str(job.onnx), "--MNNModel", str(job.out), "--bizCode", "folo"]
     if job.half:
         command.append("--fp16")
@@ -312,7 +314,7 @@ def _pick(options: Mapping[str, Any], *names: str) -> Dict[str, Any]:
 
 def triton(job: Job) -> List[ExportStep]:
     name, version = str(job.options["name"]), job.options.get("version", 1)
-    if name in ("", ".", "..") or any(c in name for c in "/\\") or not isinstance(version, int) or version < 1:
+    if name in ("", ".", "..") or any(c in name for c in "/\\") or not _is_strict_int(version) or version < 1:
         raise _invalid_config(f"Triton needs a folder name and a version of at least 1, got name={name!r} version={version!r}")
     backend = job.options.get("backend", "onnxruntime")
     config = triton_config(

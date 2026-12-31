@@ -28,10 +28,15 @@ def _numpy(what: str) -> Any:
 class Boxes(Sequence[DetectionBox]):
     """The boxes of one image. Each property holds one entry per box, in the same order, as plain Python values."""
 
-    __slots__ = ("_items", "_shape", "names")
+    __slots__ = ("_items", "_shape", "names", "is_track")
 
-    def __init__(self, items: Sequence[DetectionBox], orig_shape: Tuple[int, int], names: Mapping[int, str]) -> None:
+    def __init__(
+        self, items: Sequence[DetectionBox], orig_shape: Tuple[int, int], names: Mapping[int, str], *,
+        is_track: Optional[bool] = None,
+    ) -> None:
         self._items, self._shape, self.names = tuple(items), orig_shape, names
+        #: Whether the boxes were tracked, which also holds for a tracked frame without any.
+        self.is_track = is_track if is_track is not None else bool(items) and all(box.track_id is not None for box in items)
 
     def __len__(self) -> int:
         return len(self._items)
@@ -45,7 +50,7 @@ class Boxes(Sequence[DetectionBox]):
     def __getitem__(self, index: slice) -> Boxes: ...
     def __getitem__(self, index: Union[int, slice]) -> Union[DetectionBox, Boxes]:
         if isinstance(index, slice):
-            return Boxes(self._items[index], self._shape, self.names)
+            return Boxes(self._items[index], self._shape, self.names, is_track=self.is_track)
         return self._items[index]
 
     def __repr__(self) -> str:
@@ -87,15 +92,10 @@ class Boxes(Sequence[DetectionBox]):
 
     @property
     def id(self) -> Optional[List[int]]:
-        """Track ids, or ``None`` when the boxes were not tracked."""
+        """Track ids, empty without boxes, or ``None`` when the boxes were not tracked."""
         if not self.is_track:
             return None
         return [box.track_id for box in self._items if box.track_id is not None]
-
-    @property
-    def is_track(self) -> bool:
-        """Whether every box has a track id."""
-        return bool(self._items) and all(box.track_id is not None for box in self._items)
 
     @property
     def data(self) -> List[Row]:
@@ -240,7 +240,8 @@ class Results:
     ) -> None:
         self.prediction, self.tracks, self.names, self.task = prediction, tracks, names, task
         self.orig_img, self.path, self.save_path, self._bgr = orig_img, path, None, bgr
-        self.boxes = Boxes(prediction.boxes if tracks is None else tracks.tracks, self.orig_shape, names)
+        boxes = prediction.boxes if tracks is None else tracks.tracks
+        self.boxes = Boxes(boxes, self.orig_shape, names, is_track=tracks is not None)
         self.probs, self.obb, self.masks, self.keypoints = probs, obb, masks, keypoints
 
     @property

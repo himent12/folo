@@ -37,6 +37,11 @@ class TestResults(unittest.TestCase):
         result = folo.Results(prediction(CAT, DOG), NAMES, tracks=folo.TrackResult(1, 1, 0, (moved,)))
         self.assertEqual((result.boxes.id, result.boxes.xyxy, result.summary()[0]["track_id"]), ([7], [moved.xyxy], 7))
         self.assertEqual(result.boxes.data[0][4:], (7.0, 0.9, 0.0))
+        # A frame that lost every track is still a tracked one, so a loop over the ids works on every frame.
+        empty = folo.Results(prediction(CAT), NAMES, tracks=folo.TrackResult(2, 0, 1, ()))
+        self.assertEqual((empty.boxes.is_track, empty.boxes.id, empty.boxes[:1].id), (True, [], []))
+        self.assertEqual(folo.Boxes((moved,), (50, 100), NAMES).id, [7])
+        if _helpers.optional_import("numpy"): self.assertEqual((empty.boxes.numpy().shape, result.boxes.numpy().shape), ((0, 7), (1, 7)))
 
     def test_summary_json_speed_and_one_line_text(self) -> None:
         result = folo.Results(prediction(CAT, CAT, DOG), NAMES, path="a.jpg")
