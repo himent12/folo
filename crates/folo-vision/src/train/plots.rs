@@ -57,46 +57,50 @@ impl RunPlots {
         self.epochs.push(epoch.into());
         self.best = best.map(Arc::new).or(self.best.take());
         self.behind = true;
-        self.start();
-        warning.map(|w| w + "; every epoch tries again, without more warnings")
+        let no_thread = self.start();
+        warning.or(no_thread).map(|w| w + "; every epoch tries again, without more warnings")
     }
 
     /// Waits until all epochs are drawn, or cannot be. Returns a warning to log.
     pub(super) fn finish(mut self) -> Option<String> {
-        let warning = self.settle(true);
-        self.start();
-        let last = self.settle(true);
-        warning.or(last).filter(|_| self.failing)
+        let warnings = [self.settle(true), self.start(), self.settle(true)];
+        warnings.into_iter().flatten().next().filter(|_| self.failing)
     }
 
-    fn start(&mut self) {
+    /// Starts a thread if there is something to draw and none is busy. Returns a warning if the system refuses one.
+    fn start(&mut self) -> Option<String> {
         if !self.behind || self.drawing.is_some() {
-            return;
+            return None;
         }
         let (dir, classes, epochs) = (self.dir.clone(), self.classes.clone(), self.epochs.clone());
         let (best, report) = (self.best.clone(), self.best.clone());
-        let draw =
-            move || attempt(|| plots::write_run_plots(&dir, &epochs, report.as_deref(), &classes).map(drop));
-        // Without a thread, the next epoch tries again.
-        if let Ok(thread) = std::thread::Builder::new().name("folo-plots".into()).spawn(draw) {
-            self.behind = false;
-            self.drawing = Some(Drawing { thread, best });
+        let draw = move || draw_all(&dir, &epochs, report.as_deref(), &classes);
+        match std::thread::Builder::new().name("folo-plots".into()).spawn(draw) {
+            Ok(thread) => {
+                self.behind = false;
+                self.drawing = Some(Drawing { thread, best });
+                None
+            }
+            Err(e) => self.failed(&format!("no thread to draw them: {e}")),
         }
     }
 
-    /// Takes the result of the thread once it is done, or waits for it. A failure is reported once in a row, and what
-    /// is missing stays to be drawn again.
-    fn settle(&mut self, wait: bool) -> Option<String> {
+    /// Takes the result of the thread once it is done, or waits for it. Returns a warning if it failed.
+    pub(super) fn settle(&mut self, wait: bool) -> Option<String> {
         let d = self.drawing.take_if(|d| wait || d.thread.is_finished())?;
-        let failed = d.thread.join().unwrap_or_else(|_| Some("the thread panicked".into()));
-        let reported = std::mem::replace(&mut self.failing, failed.is_some());
-        let Some(e) = failed else {
-            // A better epoch can have come since.
-            self.best =
-                self.best.take().filter(|b| d.best.as_ref().is_none_or(|drawn| !Arc::ptr_eq(b, drawn)));
-            return None;
-        };
+        if let Some(e) = d.thread.join().unwrap_or_else(|_| Some("the thread panicked".into())) {
+            return self.failed(&e);
+        }
+        self.failing = false;
+        // A better epoch can have come since.
+        self.best = self.best.take().filter(|b| d.best.as_ref().is_none_or(|drawn| !Arc::ptr_eq(b, drawn)));
+        None
+    }
+
+    /// Keeps what is missing to be drawn again. Returns a warning for the first failure in a row.
+    fn failed(&mut self, e: &str) -> Option<String> {
         self.behind = true;
+        let reported = std::mem::replace(&mut self.failing, true);
         (!reported).then(|| format!("the plots of the run could not be drawn: {e}"))
     }
 }
@@ -106,6 +110,32 @@ impl Drop for RunPlots {
     fn drop(&mut self) {
         self.settle(true);
     }
+}
+
+/// Draws `results.png`, and the plots of the evaluation if there is one. Each is written even if another fails. Returns
+/// what went wrong.
+///
+/// One after another, unlike [`plots::write_run_plots`]: that one needs a free Rayon worker, and the training that waits
+/// for this can be running on the last one.
+fn draw_all(
+    dir: &Path,
+    epochs: &[EpochRecord],
+    best: Option<&EvalReport>,
+    classes: &[String],
+) -> Option<String> {
+    let mut failed = Vec::new();
+    let mut write = |file: &str, draw: &dyn Fn() -> Image| {
+        let e = attempt(|| plots::write_plot(&dir.join(file), &draw()));
+        failed.extend(e.map(|e| format!("{file} ({e})")));
+    };
+    write(plots::RESULTS_FILE, &|| plots::plot_training_results(epochs));
+    if let Some(report) = best {
+        write(plots::PR_CURVE_FILE, &|| plots::plot_pr_curve(report, classes));
+        write(plots::F1_CURVE_FILE, &|| plots::plot_f1_curve(report, classes));
+        write(plots::CONFUSION_FILE, &|| plots::plot_confusion_matrix(report, classes, false));
+        write(plots::CONFUSION_NORMALIZED_FILE, &|| plots::plot_confusion_matrix(report, classes, true));
+    }
+    (!failed.is_empty()).then(|| failed.join(", "))
 }
 
 /// Runs `draw` and returns what went wrong. A mistake in a plot must not cost the run, so a panic is a failure too.

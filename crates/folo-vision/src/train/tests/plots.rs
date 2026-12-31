@@ -106,16 +106,6 @@ fn a_run_draws_its_plots_and_a_resumed_run_continues_them() {
 
 #[test]
 fn plots_that_cannot_be_written_do_not_stop_a_run() {
-    /// Makes room for `results.png` after epoch 2.
-    struct Unblock(PathBuf);
-    impl EpochHook for Unblock {
-        fn pauses(&mut self, epoch: u32) -> bool {
-            epoch == 2
-        }
-        fn pause(&mut self, _: u32, _: &AtomicBool) {
-            std::fs::remove_dir(&self.0).unwrap();
-        }
-    }
     let dir = TestDir::new("train-plots-blocked");
     // On every system, a folder in the place of a file is in the way.
     let blocked = [plots::LABELS_FILE, TRAIN_BATCH_FILE, plots::RESULTS_FILE].map(|f| dir.join(f));
@@ -130,33 +120,28 @@ fn plots_that_cannot_be_written_do_not_stop_a_run() {
             log.lock().unwrap().push(l.message.clone());
         }
     });
-    let unblock = Some(Box::new(Unblock(blocked[2].clone())) as Box<dyn EpochHook>);
-    let mut t =
-        Trainer::new(cfg(), data(), TrainOptions { events: Some(sink), after_epoch: unblock, ..opts(&dir) })
-            .unwrap();
+    let mut t = Trainer::new(cfg(), data(), TrainOptions { events: Some(sink), ..opts(&dir) }).unwrap();
     let summary = t.run().unwrap();
     assert!(summary.epochs.len() == 3 && summary.best_weights.is_some());
     let warnings = warnings.lock().unwrap();
     let starts = ["labels.png", "train_batch0.jpg", "the plots of the run"];
     assert_eq!(warnings.len(), 3, "{warnings:?}");
     assert!(warnings.iter().zip(starts).all(|(w, start)| w.starts_with(start)), "{warnings:?}");
-    // The last epoch draws what the others could not.
-    assert!(read_image(&blocked[2]).unwrap() == results(&summary.epochs));
-    assert!(EVAL_FILES.iter().all(|f| dir.join(f).is_file()));
+    // The blocked `results.png` does not cost the other plots.
+    assert!(blocked.iter().all(|f| f.is_dir()) && EVAL_FILES.iter().all(|f| dir.join(f).is_file()));
     assert_eq!(files(&dir).len(), 11, "{:?}", files(&dir));
 }
 
-#[test]
-fn the_plots_show_the_best_epoch_and_keep_it_until_it_is_written() {
-    let dir = TestDir::new("train-plots-best");
-    let (out, classes) = (dir.join("run"), ["a".to_string(), "b".to_string()]);
-    let report = |score: f32| {
-        let mut ev = Evaluator::new(2);
-        let bbox = crate::boxes::Xyxy::new(0.0, 0.0, 10.0, 10.0);
-        let truth = Truth { bbox, class: 1 };
-        ev.add_image(&[Detection { bbox, class: 1, score }], &[truth, Truth { class: 0, ..truth }]);
-        ev.compute()
-    };
+/// An evaluation with one detection, which is right.
+fn report(score: f32) -> crate::metrics::EvalReport {
+    let mut ev = Evaluator::new(2);
+    let bbox = crate::boxes::Xyxy::new(0.0, 0.0, 10.0, 10.0);
+    let truth = Truth { bbox, class: 1 };
+    ev.add_image(&[Detection { bbox, class: 1, score }], &[truth, Truth { class: 0, ..truth }]);
+    ev.compute()
+}
+
+fn epoch(n: u32) -> folo_api::Epoch {
     let val = folo_api::ValMetrics {
         map50: 0.5,
         map50_95: 0.25,
@@ -166,7 +151,13 @@ fn the_plots_show_the_best_epoch_and_keep_it_until_it_is_written() {
         best_f1_conf: None,
     };
     let train_loss = folo_api::Loss { box_: 1.0, cls: 2.0, dfl: 3.0, total: 6.0 };
-    let epoch = |n| folo_api::Epoch { epoch: n, train_loss, val: val.clone(), duration_s: 1.0 };
+    folo_api::Epoch { epoch: n, train_loss, val, duration_s: 1.0 }
+}
+
+#[test]
+fn the_plots_show_the_best_epoch_and_keep_it_until_it_is_written() {
+    let dir = TestDir::new("train-plots-best");
+    let (out, classes) = (dir.join("run"), ["a".to_string(), "b".to_string()]);
     let shows = |score: f32| {
         read_image(&out.join(plots::F1_CURVE_FILE)).unwrap() == plots::plot_f1_curve(&report(score), &classes)
     };
@@ -181,13 +172,11 @@ fn the_plots_show_the_best_epoch_and_keep_it_until_it_is_written() {
 
     // The same again, with the folder back before the end.
     let mut p = RunPlots::new(out.clone(), &classes, Vec::new());
-    p.add(&epoch(1), Some(report(0.3)));
-    let warned = (0..10_000).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        p.add(&epoch(2), None).is_some()
-    });
-    assert!(warned);
+    assert_eq!(p.add(&epoch(1), Some(report(0.3))), None);
+    assert!(p.settle(true).is_some());
+    assert_eq!((p.add(&epoch(2), None), p.settle(true)), (None, None), "reported once");
     std::fs::remove_file(&out).unwrap();
+    std::fs::create_dir(&out).unwrap();
     assert_eq!(p.finish(), None);
     assert!(shows(0.3));
 
@@ -199,6 +188,33 @@ fn the_plots_show_the_best_epoch_and_keep_it_until_it_is_written() {
     assert_eq!(p.finish(), None);
     assert!(shows(0.9));
     assert!(read_image(&out.join(plots::RESULTS_FILE)).unwrap() == results(&[1, 2, 3].map(epoch)));
+}
+
+/// In a process with one Rayon worker, because the size of the pool is fixed once it is used.
+#[test]
+fn a_run_on_the_only_rayon_worker_can_wait_for_its_plots() {
+    const CHILD: &str = "FOLO_TEST_ONE_RAYON_WORKER";
+    if std::env::var_os(CHILD).is_none() {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::a_run_on_the_only_rayon_worker_can_wait_for_its_plots")])
+            .envs([(CHILD, "1"), ("RAYON_NUM_THREADS", "1")])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        return;
+    }
+    let dir = TestDir::new("train-plots-one-worker");
+    let mut p = RunPlots::new(dir.to_path_buf(), &["a".into(), "b".into()], Vec::new());
+    let (send, ended) = std::sync::mpsc::channel();
+    rayon::spawn(move || {
+        assert_eq!(rayon::current_num_threads(), 1);
+        p.add(&epoch(1), Some(report(0.5)));
+        send.send(p.finish()).unwrap();
+    });
+    assert_eq!(ended.recv_timeout(std::time::Duration::from_secs(60)), Ok(None));
+    assert_eq!(files(&dir).len(), 5);
 }
 
 #[test]
