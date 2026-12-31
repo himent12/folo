@@ -2392,8 +2392,9 @@ none of the numbered items and adds the list after them; hill-climb 5's findings
 the last list):
 1. **f32 weight gradients and the training forward's concatenations** (row 9 f32: 380 img/s, the lane's target was
    390). folo-n's weight gradients take 10.6–10.8 GPU-ms plus 1.0–1.2 ms of split-K reductions per step, where the
-   forward convs do the same FLOPs in about 7 ms: the regular tiles (4×4 / 4×8 per invocation) and the column
-   reduction of the partial slabs are next. The training-mode `ConvBnAct::forward_cat` still copies its parts (1.4 /
+   forward convs do the same FLOPs in about 7 ms. Tiles of whole vectors, tap masks and new tile rules have since made
+   the weight-gradient GEMMs about 1.2× faster ([GPU.md](GPU.md#choosing-a-tile)); the column reduction of the partial
+   slabs is next. The training-mode `ConvBnAct::forward_cat` still copies its parts (1.4 /
    0.6 GPU-ms f32 / AMP, plus the backward's strided copies); a recorded conv over the parts built on #185's
    `gemm_cat` would remove them ([notes/hill/r2-gpu-train.md](notes/hill/r2-gpu-train.md)). Under AMP the backward
    GEMMs are the step too (hill-climb 5, `FOLO_GPU_PROFILE=1` on `main`): of about 33.9 GPU-ms per folo-n AMP step the
@@ -2404,10 +2405,10 @@ the last list):
    cores: the stride-2 input gradient as one sub-pixel conv (about 0.7 ms per AMP step, although it missed its named
    gate on one shape, 594 against 450 µs) and a batched-chunk 1×1 weight gradient (about 0.4 ms before the reduction
    it needs) ([notes/hill/r5-gputrain.md](notes/hill/r5-gputrain.md)).
-2. **The f32 GEMM kernel** (rows 1, 3 and the f32 forward of row 9): the 128×128×8 f32 tile reaches 21–23 TFLOPS on
-   the 80 px convs (26 on a plain GEMM of the same size, 31 on a 4096³ GEMM) and the f32 forward is still about 80%
-   GEMM; register blocking or 128×64 / 64×128 f32 tiles with `BK` 16, tuned on conv shapes
-   ([notes/hill/r2-gpu-gemm.md](notes/hill/r2-gpu-gemm.md)).
+2. **The f32 GEMM kernel** (rows 1, 3 and the f32 forward of row 9): with tiles of whole vectors, 64×128×16 reaches
+   about 30 TFLOPS on the 80 px convs (it was 21–26), against 46–52 for the multiply-adds alone. The next candidates are
+   the large strided layers, which wait on global memory
+   ([GPU.md](GPU.md#choosing-a-tile), [notes/hill/r2-gpu-gemm.md](notes/hill/r2-gpu-gemm.md)).
 3. **Accuracy at full scale**: `models-v2` (#1221) pushed the published COCO detectors to **40.36 AP** (`folo-n` with
    `--refine-edges`, #1196) and **45.73 AP** (`folo-s` with `--refine-edges`; see
    [notes/coco-superkd-campaign.md](notes/coco-superkd-campaign.md)). Genuine open work: an equal-budget COCO

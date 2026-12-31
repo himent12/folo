@@ -74,7 +74,7 @@ On a GPU, add `--half` to ask for FP16. On supported NVIDIA cards with NVIDIA's 
 
 - **Python.** The [SDK](docs/PYTHON.md) predicts, tracks and trains without PyTorch, and exports to ONNX and [other formats](docs/PYTHON.md#deployment-formats). [`folo.solutions`](docs/PYTHON.md#video-analytics-folosolutions) counts objects that cross a line, times visits to a zone and estimates speed.
 - **C and C++.** A [shared library with one C99 header](docs/FFI.md) runs models on image files or camera frames in memory.
-- **Browser.** [WebGPU or Wasm](docs/WASM.md) runs detection, instance and semantic segmentation, pose, oriented boxes and classification in the page.
+- **Browser.** [WebGPU or Wasm](docs/WASM.md) runs detection, instance and semantic segmentation, pose, oriented boxes, classification and monocular depth in the page.
 - **Rust.** [Fuse the boxes of several detectors](docs/VISION.md#model-ensembles), or save [precision–recall curves and confusion matrices](docs/VISION.md#diagnostic-plots-plots) as images.
 - **Server.** `folo serve` has an [HTTP API](docs/API.md), with [health checks for Kubernetes and metrics for Prometheus](docs/SERVER.md#monitoring).
 

@@ -26,31 +26,14 @@ pub(crate) fn forward_column(inner: &str, sites: bool) -> String {
     pixel + "  let cih0 = i32(coh * SH) - PH; let ciw0 = i32(cow * SW) - PW;\n"
 }
 
-/// Shared tap-mask setup emitter for forward, stride-1 dX, and stride-phase dX windows (`<= 32` taps).
-#[allow(clippy::too_many_arguments)]
+/// Emits `vm`, the mask of the taps of one window (`<= 32`) that lie inside the image, and `base_var`, the window's
+/// top-left element. `taps` is `(rows, columns, row dilation, column dilation)`; `base_prefix` is empty for `CAT > 1`,
+/// where `cat_b` adds per-part offsets.
 pub(crate) fn tap_mask_setup(
-    kh_n: u32,
-    kw_n: u32,
-    dh_n: u32,
-    dw_n: u32,
-    coords: (&str, &str, &str, &str, &str),
-    base_var: &str,
-    extra_consts: &str,
-) -> String {
-    tap_mask_setup_with(kh_n, kw_n, dh_n, dw_n, coords, base_var, "offB + ", extra_consts)
-}
-
-/// [`tap_mask_setup`] with a configurable `base_prefix` (empty for `CAT > 1` where `cat_b` adds per-part offsets).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn tap_mask_setup_with(
-    kh_n: u32,
-    kw_n: u32,
-    dh_n: u32,
-    dw_n: u32,
+    (kh_n, kw_n, dh_n, dw_n): (u32, u32, u32, u32),
     (h_var, w_var, sign, h_lim, w_lim): (&str, &str, &str, &str, &str),
     base_var: &str,
     base_prefix: &str,
-    extra_consts: &str,
 ) -> String {
     let mut s = String::from("  var vm = 0u;\n  if (cjok) {\n");
     for kh in 0..kh_n {
@@ -64,14 +47,12 @@ pub(crate) fn tap_mask_setup_with(
             );
         }
     }
-    let _ = writeln!(
-        s,
-        "  }}\n  let {base_var} = {base_prefix}bitcast<u32>({h_var} * i32({w_lim}) + {w_var});\n  {extra_consts}"
-    );
+    let _ =
+        writeln!(s, "  }}\n  let {base_var} = {base_prefix}bitcast<u32>({h_var} * i32({w_lim}) + {w_var});");
     s
 }
 
-/// Shared tap-masked B-tile load emitter for forward, stride-1 dX, and stride-phase dX.
+/// Loads tap `k0 + {o}` of one output column (`vm`, `base`) through its tap mask.
 pub(crate) fn tap_mask_load(
     (buf, base, dst, cast, zero, o): (&str, &str, &str, &str, &str, &str),
     (taps_expr, addr_expr): (&str, &str),

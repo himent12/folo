@@ -305,8 +305,8 @@ The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both repla
 - Semantic segmentation and depth train through the Rust API only.
   [One table](VISION.md#vision-tasks) shows which tasks run from the CLI, Python, C and the browser.
 - Validating a detector from Rust can save precision–recall and F1 curves and confusion matrices as images. Contact
-  sheets show masks, poses, rotated boxes and classes ([plots](VISION.md#diagnostic-plots-plots)). `folo val` does not
-  draw them yet.
+  sheets show masks, poses, rotated boxes and classes ([plots](VISION.md#diagnostic-plots-plots)).
+  `folo train --set plots=true` draws the plots of a detector's training run. `folo val` does not draw any yet.
 - The [COCO comparison](#accuracy) uses different training budgets. An equal-budget full-COCO comparison remains open.
 - [Export a leaderboard chart](BENCH.md#export-a-leaderboard-chart) for your own images in Studio or from
   `folo bench show --json`.
@@ -340,7 +340,7 @@ The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both repla
 | [DATA](DATA.md) | Dataset formats, augmentation, curation, and the data loader |
 | [WASM](WASM.md) | FOLO in the browser: detection, segmentation, pose, oriented boxes, classification, depth, JS API, WebGPU & SIMD128 performance |
 | [FFI](FFI.md) | Native C99/C++ ABI shared library (`folo-ffi`): detection, instance and semantic segmentation, pose, classification, oriented boxes, depth, profiling, tracking, export |
-| [PYTHON](PYTHON.md) | Native Python SDK (`python/folo`) for detection, segmentation, pose, classification, oriented boxes and tracking: zero-dep `ctypes` binding over `folo-ffi`, optional NumPy/Pillow interop |
+| [PYTHON](PYTHON.md) | Native Python SDK (`python/folo`) for detection, instance and semantic segmentation, pose, classification, oriented boxes, depth and tracking: zero-dep `ctypes` binding over `folo-ffi`, optional NumPy/Pillow interop |
 | [DOCKER](DOCKER.md) | The container image: Studio and the API, training, NVIDIA, AMD and Intel GPUs |
 | [CORE](CORE.md) | `folo-core` in depth: tensors, CPU/SIMD/INT8 kernels, autograd |
 | [GPU](GPU.md) | The `wgpu` backend, buffer pool, WGSL kernels, and tensor cores |

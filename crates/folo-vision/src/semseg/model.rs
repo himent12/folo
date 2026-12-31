@@ -9,11 +9,10 @@ use folo_nn::io::{CustomMetadata, FoloFile, ModelConfig, Purpose};
 use folo_nn::{Conv2d, Conv2dConfig, ConvBnAct, Forward, Mode, Module, ModuleList};
 use serde::{Deserialize, Serialize};
 
-use super::encoder;
 use crate::error::Result;
 use crate::model::blocks::{Fuse, Init, impl_fuse, impl_module_children};
 use crate::model::{Detector, check_model_hw};
-use crate::task_head;
+use crate::task_head::{self, encoder};
 
 /// `folo.task` of semantic segmentation files.
 pub const TASK: &str = "semseg";

@@ -12,7 +12,7 @@ use folo_nn::io::{FoloFile, ModelConfig, Purpose};
 use folo_nn::{Module, RunningStats};
 use folo_test_support::TestDir;
 
-use super::eval::{taps, unletterbox};
+use super::eval::{map_fits, taps, unletterbox};
 use super::*;
 use crate::export::onnx::proto::Dim;
 use crate::export::onnx::{DynamicAxes, OnnxOptions};
@@ -468,6 +468,19 @@ fn the_output_of_the_network_becomes_a_map_per_letterbox() {
 }
 
 #[test]
+fn the_size_of_a_map_is_checked_without_overflow() {
+    // The largest allocation of wasm32, where `usize` has 32 bits.
+    let limit = i32::MAX as u64;
+    for size in [[0, 0], [u32::MAX, 0], [0, u32::MAX], [1, 1], [16384, 32767], [u32::MAX / 8, 1]] {
+        assert!(map_fits(size, limit), "{size:?}");
+    }
+    for size in [[16384, 32768], [1 << 16, 1 << 16], [u32::MAX, 1], [1, u32::MAX], [u32::MAX, u32::MAX]] {
+        assert!(!map_fits(size, limit), "{size:?}");
+    }
+    assert!(map_fits([1 << 16, 1 << 16], i64::MAX as u64) && !map_fits([u32::MAX; 2], i64::MAX as u64));
+}
+
+#[test]
 fn interpolation_stays_in_the_prediction_when_f32_rounds_the_cells() {
     let lb = Letterbox { pad: [1.0, 0.0], ..Letterbox::identity(1, 1) };
     for cells in [(1 << 24) + 4, (1 << 25) + 3, (1 << 26) - 1] {
@@ -623,7 +636,8 @@ fn check_step(cfg: &ModelConfig) {
     }
     let cfg = DepthTrainConfig { batch: 2, nbs: 2, epochs: 1, ..overfit_config() };
     let mut trainer = DepthTrainer::new(m, Default::default(), cfg, 2).unwrap();
-    trainer.step(batch.clone()).unwrap();
+    let loss = trainer.step(batch.clone()).unwrap();
+    assert!((f32v(&loss.total)[0] - loss.items.total()).abs() < 1e-5 * loss.items.total(), "{loss:?}");
     assert_eq!((trainer.steps(), trainer.model().device()), (1, device));
     let mut blank = without_depth(&batch);
     blank.images[100] = f32::NAN;

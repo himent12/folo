@@ -217,6 +217,68 @@ fn inference_preset_and_profile_wire_compatibility() {
     test_util::assert_omits_keys(&old_val, &["effective"]);
 }
 
+#[test]
+fn predictions_of_other_tasks_only_add_fields() {
+    const NEW: [&str; 5] = ["task", "masks", "keypoints", "obb", "probs"];
+    let detector = json!({
+        "model_id": "m_1", "image": { "width": 640, "height": 480 },
+        "boxes": [{ "class": 0, "name": "x", "score": 0.5, "x1": 1.0, "y1": 2.0, "x2": 3.0, "y2": 4.0 }],
+        "timing": { "preprocess_ms": 0.5, "inference_ms": 2.0, "postprocess_ms": 0.2, "total_ms": 2.7 }, "device": "cpu"
+    });
+    let old: PredictResponse = serde_json::from_value(detector.clone()).unwrap();
+    assert_eq!(old.task, None);
+    assert!(old.masks.is_empty() && old.keypoints.is_empty() && old.obb.is_empty() && old.probs.is_empty());
+    assert_eq!(test_util::assert_omits_keys(&old, &NEW), detector, "a detector's response is what it was");
+    test_util::assert_omits_keys(&PredictResponse::default(), &NEW);
+
+    let rle = json!({ "area": 5.0, "size": [3, 4], "counts": [4, 3, 3, 2] });
+    let outline = json!({ "area": 4.0, "polygons": [[0.0, 0.0, 2.0, 0.0, 2.0, 2.0, 0.0, 2.0], []] });
+    let turned = json!({
+        "cx": 5.0, "cy": 6.0, "w": 4.0, "h": 2.0, "angle": 0.5,
+        "corners": [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]
+    });
+    for (task, field, value) in [
+        ("segment", "masks", json!([rle, outline])),
+        ("pose", "keypoints", json!([[[1.0, 2.0, 0.5], [3.0, 4.0, 1.0]], []])),
+        ("obb", "obb", json!([turned])),
+        ("classify", "probs", json!([{ "class": 7, "name": "cat", "score": 0.75 }])),
+    ] {
+        let mut v = detector.clone();
+        (v["task"], v[field]) = (json!(task), value);
+        let r: PredictResponse = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(r.task.as_deref(), Some(task));
+        assert_eq!(serde_json::to_value(test_util::assert_roundtrip(&r)).unwrap(), v, "{task}");
+        let others: Vec<_> = NEW.into_iter().filter(|f| *f != "task" && *f != field).collect();
+        test_util::assert_omits_keys(&r, &others);
+    }
+
+    let r: PredictResponse = serde_json::from_value(json!({
+        "model_id": "", "image": { "width": 1, "height": 1 }, "boxes": [], "device": "",
+        "timing": { "preprocess_ms": 0.0, "inference_ms": 0.0, "postprocess_ms": 0.0, "total_ms": 0.0 },
+        "masks": [rle, outline]
+    }))
+    .unwrap();
+    assert_eq!((r.masks[0].size, r.masks[0].counts.as_deref()), (Some([3, 4]), Some(&[4, 3, 3, 2][..])));
+    test_util::assert_omits_keys(&r.masks[0], &["polygons"]);
+    test_util::assert_omits_keys(&r.masks[1], &["size", "counts"]);
+}
+
+#[test]
+fn class_references_and_mask_formats_are_plain_json() {
+    let refs: Vec<ClassRef> = serde_json::from_value(json!([2, "car", "3"])).unwrap();
+    assert_eq!(refs, [ClassRef::Id(2), ClassRef::Name("car".into()), ClassRef::Name("3".into())]);
+    assert_eq!(serde_json::to_value(&refs).unwrap(), json!([2, "car", "3"]));
+    for bad in [json!(-1), json!(1.5), json!(true), json!(null)] {
+        assert!(serde_json::from_value::<ClassRef>(bad).is_err());
+    }
+    assert_eq!(MaskFormat::default(), MaskFormat::Rle);
+    for (format, name) in MaskFormat::ALL.into_iter().zip(["rle", "polygons"]) {
+        assert_eq!((format.as_str(), MaskFormat::parse(name)), (name, Some(format)));
+        assert_eq!(serde_json::to_value(format).unwrap(), json!(name));
+    }
+    assert!(serde_json::from_value::<MaskFormat>(json!("png")).is_err());
+}
+
 #[cfg(feature = "schema")]
 #[test]
 fn schema_leaves_unknown_out() {

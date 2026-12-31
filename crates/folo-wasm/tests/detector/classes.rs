@@ -103,6 +103,30 @@ fn check_o2o(gpu: bool) {
         }
     }
     assert!(outranked > 0, "needs a class whose best box comes after `maxDet` others");
+
+    // The thresholds of single classes act after the cut, as in native prediction: boxes of class 0 take places among
+    // the best 20, and no others move up when they are dropped.
+    let best = all.iter().filter(|b| b.class < 2).take(20);
+    let want: Vec<_> = best.filter(|b| b.class == 1).cloned().collect();
+    let more = all.iter().filter(|b| b.class == 1).count();
+    assert!(
+        (1..20.min(more)).contains(&want.len()),
+        "needs both classes among the best: {} of {more}",
+        want.len()
+    );
+    assert_eq!(single(r#""classes":[0,1],"perClassConf":{"0":1},"maxDet":20"#), want);
+    let cfg = PredictConfig {
+        imgsz: 128,
+        conf: 0.0,
+        rect: true,
+        head: Some(HeadMode::O2o),
+        classes: Some(vec![0, 1]),
+        max_det: 20,
+        ..Default::default()
+    };
+    let mut p = Predictor::from_detector(load_vision_det(varied_o2o_bytes(), gpu, false), cfg).unwrap();
+    p.set_per_class_conf(Some([(0, 1.0)].into())).unwrap();
+    assert_eq!(pred_boxes(&p, &f.rgb), want);
 }
 
 #[test]

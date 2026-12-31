@@ -14,6 +14,7 @@ FOLO: sizes, backbones, recipes, LoRA, box limits and presets.
 | `scoring.py` | pycocotools AP with 500 and 100 boxes, for one dataset |
 | `errors.py` | how much AP50 each kind of error costs |
 | `report.py` | Markdown, JSON and CSV comparison, and the regression check |
+| `box_fit.py` | how tightly boxes fit, and how much of the error two variants share |
 | `cloud_run.py` | split a sweep over rented GPUs and merge the results |
 | `test_*.py`, `fake_folo.py` | tests with a stand-in for `folo`: `python -m unittest discover -s bench/rf100vl` |
 
@@ -143,6 +144,57 @@ missing, or if results do not belong together: made from different data, or from
 since. A variant that only tests also needs the result of the one that trains. The option needs `--variants` and
 `--datasets`, because a run that left no result can only be missed by name.
 `--fail-on-domain-regression 2` also checks each domain.
+
+## How tightly boxes fit
+
+`errors.py` explains AP50. `box_fit.py` explains the rest, from the saved boxes of finished runs and without a GPU:
+
+```sh
+python bench/rf100vl/box_fit.py --data datasets/rf100-vl --variants n,s --datasets probe12
+```
+
+It splits what is missing to 100 AP into three losses that add up:
+
+| loss | the object |
+|---|---|
+| `missed` | has no matching box of its class at IoU 0.5 |
+| `confidence` | is found, but false alarms have a higher score |
+| `fit` | is found at IoU 0.5, but not at the stricter thresholds |
+
+- **`centre` and `size`** share out `fit` between boxes in the wrong place and boxes of the wrong size. The two depend on
+  each other, so each gets the mean of the AP from repairing it first and from repairing it last. About equal values are
+  what four edges give that are off independently of each other, so they do not point to a problem with either.
+- **`opposite edges`** is near 0 for edges that err independently and to both sides alike, positive if whole boxes are too
+  large or too small, and negative if they are shifted.
+- **`order`** is a diagnostic that uses the labels, so no model can count on this gain. Within each class it hands out the
+  existing scores of the IoU 0.5 matches again, from the tightest box to the loosest, and gives the change in AP. If all
+  scores are equal, nothing changes. With mixed scores, two boxes that were tied can get different scores, and that is part
+  of the number.
+
+A variant that finds more objects also has more to lose to `fit`. To compare variants, look at `fit` divided by AP50 too.
+
+With two variants or more it also compares each pair on the objects that both found at IoU 0.5. An object that only one
+of them found is left out, so a variant that is far off on some objects does not show that here.
+
+- **`shared`** is the cosine of their edge errors, as shares of the object's sides: near 1 if both are wrong at the same
+  edges in the same direction, near 0 if their errors are unrelated. A few very loose boxes can dominate it. `same
+  direction` is the share of edges that err to the same side and does not have that weakness. It is about 0.5 for unrelated
+  errors that go to both sides alike.
+- **`ratio`** is how large the errors of the second variant are against the first. `shared` does not see that: a variant
+  with half the error in the same places also gets 1. A few very loose boxes can dominate this number too.
+- **`shuffled`** is `shared` with every object paired with another one, in one random order. A value near `shared` over
+  many objects points to an offset that all objects have in common. With few objects it can be high by chance.
+- **`boxes`, `confidence` and `both`** are the AP from averaging these between the two variants, as the mean of both
+  directions. This shows roughly what their differences are worth. One direction alone would also reward the better
+  partner; the mean removes most of that, but not always all, and it can be negative if one variant is much worse. A box
+  without a partner keeps half its score. It is not a way to run FOLO.
+
+A high `shared` with a `ratio` near 1 means that these two variants have most of their box error in common. It does not
+say why: inexact labels and a flaw that both have look the same. Nor does it say that no other model or training would
+do better.
+
+These numbers come from the test images. Use them to understand a result, and test an idea that comes from them on other
+datasets.
 
 ## Results on disk
 

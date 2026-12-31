@@ -265,7 +265,9 @@ To fine-tune only small adapters and the detection head, start from `--weights` 
 also writes `weights/best.lora.folo`, unless `--set lora_save_adapter=false` is given. [MODEL.md](MODEL.md) §8.10 explains
 `lora_alpha`, `lora_target` and `lora_train_bn`. `--set trackers.csv=true`, `trackers.tensorboard=true`,
 `trackers.jsonl=true` and `trackers.webhook=http://localhost:8080/hook` record the run for other tools
-([VISION.md](VISION.md#experiment-trackers)).
+([VISION.md](VISION.md#experiment-trackers)). `--set plots=true` draws the training curves, the labels, the first batch,
+and the precision-recall curve, F1 curve and confusion matrices of the best epoch into the run folder
+([VISION.md](VISION.md#diagnostic-plots-plots)).
 
 For pretrained detectors, `--set backbone_lr_scale=0.5 --set backbone_layer_decay=0.8` uses half the
 base LR in the last backbone stage and multiplies it by 0.8 for each stage toward the input.

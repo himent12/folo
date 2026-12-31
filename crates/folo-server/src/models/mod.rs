@@ -27,7 +27,7 @@ pub use eval::{EVAL_BATCH, check_val_params, val_with_spec};
 pub(crate) use eval::{check_val_fields, summarize_diagnostics};
 pub use export::onnx_export;
 pub use meta::{FileMeta, ModelRef, file_model_id, model_of};
-pub(crate) use meta::{gflops_640, read_meta, require_detector};
+pub(crate) use meta::{gflops_640, other_task, read_meta, require_detector};
 pub use profile::{checkpoint_profile_for_model, profile_predictor_for_api};
 pub(crate) use profile::{copy_canonical_samples, empty_profile_samples, profile_overrides};
 

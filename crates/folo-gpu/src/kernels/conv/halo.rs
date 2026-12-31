@@ -96,6 +96,9 @@ fn packet_count(d: &Conv2dDesc, g: &GemmDesc, tile: TileConfig) -> Option<usize>
         || !(3840..=262144).contains(&g.n)
         || !matches!(d.c_in, 32 | 64 | 96 | 128 | 192 | 256)
         || !matches!(d.c_out, 32 | 64 | 96 | 128)
+        // With F32 storage the GEMM's widest tile is faster. It cannot use that tile on small
+        // planes, nor where `c_out` would leave it partly empty.
+        || (d.dtype == DType::F32 && tile == TileConfig::MEDIUM)
         || !(24..=1024).contains(&d.h)
         || !(64..=1024).contains(&d.w)
         || !d.h.is_multiple_of(2)
@@ -143,49 +146,32 @@ fn detector(d: &Conv2dDesc, g: &GemmDesc, tile: TileConfig) -> Option<(u32, usiz
         return None;
     }
     let (oh, ow) = (d.h / s, d.w / s);
-    let mode = if s == 2 && d.c_in == 3 && d.c_out == 16 && (16384..=393216).contains(&g.n) {
-        RGB
-    } else if s == 2 && d.c_in.is_multiple_of(4) && d.c_out.is_multiple_of(32) {
-        // `16->32` wins across all batch sizes; wider stride-2 downsamplers win at `B=1` while
-        // batched `8x8` register-tiled implicit GEMM stays faster at `B>1`.
-        let down_ok = matches!((d.c_in, d.c_out, g.n), (16, 32, 4096..=98304))
-            || (d.n == 1
-                && matches!(
-                    (d.c_in, d.c_out, g.n),
-                    (32, 64, 4096..=98304) | (64, 64, 5184..=16384) | (64, 128, 1600..=25600)
-                ));
-        if down_ok { DOWN } else { return None }
-    } else if s == 1 && matches!((d.c_in, d.c_out, g.n), (8, 16, 4096..=98304) | (16, 8, 4096..=98304)) {
-        THIN
-    } else if s == 1 && d.c_in.is_multiple_of(4) && d.c_out.is_multiple_of(16) {
-        // 20-wide P5 strip (`4x20x32`, 7,296 B SMEM): `32->32` wins at all batches;
-        // wider `64->64` / `192->192` fill the GPU at `B>1` (`1.5-2.0x` vs implicit GEMM).
-        if oh == 20
-            && ow == 20
-            && (matches!((d.c_in, d.c_out), (32, 32))
-                || (d.n > 1 && matches!((d.c_in, d.c_out), (64, 64) | (192, 192))))
-        {
-            COMPACT20
-        } else if d.c_out.is_multiple_of(32)
-            && ow.is_multiple_of(16)
-            && matches!(
-                (d.c_in, d.c_out, g.n),
-                (32, 32, 6400..=98304) | (64, 64, 6400..=25600) | (128, 32 | 64, 6400..=25600)
-            )
-            // One image of `128->32` runs faster on `ROWS32`.
-            && (d.n > 1 || (d.c_in, d.c_out) != (128, 32))
-        {
-            WIDE
-        } else if matches!(
-            (d.c_in, d.c_out, g.n),
-            (16, 32, 960..=24576) | (32, 16 | 32 | 64, 960..=24576) | (64, 32 | 64, 1536..=12288)
-        ) {
-            SMALL
-        } else {
-            return None;
+    let io = (d.c_in, d.c_out, g.n);
+    let p5 = (oh, ow) == (20, 20);
+    // The GEMM gains from more workgroups until the GPU is full, so it overtakes most strips from
+    // some size on. In F16 that takes twice the pixels: count the bytes of one output channel.
+    let plane = d.n.saturating_mul(g.n).saturating_mul(d.dtype.size());
+    let up_to = |kib: usize| plane <= kib << 10;
+    let mode = if s == 2 {
+        match io {
+            (3, 16, 16384..=393216) => RGB,
+            (16, 32, 4096..=98304) if up_to(64) => DOWN,
+            (32, 64, 4096..=98304) if d.n == 1 && up_to(32) => DOWN,
+            _ => return None,
         }
     } else {
-        return None;
+        match io {
+            (8, 16, 4096..=98304) | (16, 8, 4096..=98304) => THIN,
+            // Each thread walks all of `K` here, which only pays off with enough images.
+            (32, 32, _) | (64, 64, _) if p5 && d.n >= 16 => COMPACT20,
+            (192, 192, _) if p5 && d.n >= 8 => COMPACT20,
+            (32, 32, 6400..=98304) if ow.is_multiple_of(16) => WIDE,
+            (128, 32, 6400..=25600) if d.n > 1 && ow.is_multiple_of(16) => WIDE,
+            (32, 16, 960..=24576) => SMALL,
+            (16 | 32, 32, 960..=24576) | (64, 32, 1536..=12288) if up_to(64) => SMALL,
+            (32, 64, 960..=24576) if up_to(32) => SMALL,
+            _ => return None,
+        }
     };
     let shape = silu_strip(mode);
     let min_h = if mode == COMPACT20 { 20 } else { 24 };
@@ -376,7 +362,12 @@ pub(super) mod tests {
 
     #[test]
     fn only_complete_strips_and_complete_split_packets() {
-        let d = conv_desc((1, 64, 96, 320, 64, 1, sq(3, 1, 1)), UnaryOp::Identity, DType::F32);
+        let d = conv_desc((1, 64, 96, 320, 64, 1, sq(3, 1, 1)), UnaryOp::Identity, DType::F16);
+        let f32 = |tile| {
+            let d = Conv2dDesc { dtype: DType::F32, ..d.clone() };
+            packet_count(&d, &d.gemm_view(d.h, d.w, true), tile)
+        };
+        assert_eq!((f32(TileConfig::MEDIUM), f32(TileConfig::HALF)), (None, Some(16)));
         let plan = |d: &Conv2dDesc, offset| {
             let mut g = d.gemm_view(d.h, d.w, true);
             g.b.offset = offset;
@@ -449,12 +440,12 @@ pub(super) mod tests {
         let ctx = private_gpu!();
         ctx.set_tensor_cores(false);
         let mut rng = Rng::new(91477);
-        const SIDE: usize = 64;
-        const N: usize = SIDE * SIDE;
+        const H: usize = 40;
+        const W: usize = 96;
         for &dtype in f16_dtypes(&ctx) {
             let tol = if dtype == DType::F16 { 5e-4 } else { 2e-6 };
             for batch in [1usize, 4] {
-                let d = conv_desc((batch, 64, SIDE, SIDE, 64, 1, sq(3, 1, 1)), UnaryOp::Identity, dtype);
+                let d = conv_desc((batch, 64, H, W, 64, 1, sq(3, 1, 1)), UnaryOp::Identity, dtype);
                 for residual in [false, true] {
                     if (residual && ctx.caps().max_storage_buffers < 5)
                         || FLOW.smem_bytes() > ctx.caps().max_workgroup_storage
@@ -466,11 +457,11 @@ pub(super) mod tests {
                         &ctx,
                         &mut rng,
                         &d,
-                        (SIDE, SIDE, 1),
+                        (H, W, 1),
                         (residual, HaloAct::Identity, 0.1, want, batch == 1),
                         (
                             &[0, 7, 8, 31, 32, 63],
-                            &[(0, 0), (0, 63), (1, 3), (2, 31), (3, 32), (62, 60), (63, 0), (63, 63)],
+                            &[(0, 0), (0, 95), (1, 3), (2, 31), (3, 32), (38, 60), (39, 0), (39, 95)],
                             tol,
                         ),
                     );
@@ -493,7 +484,10 @@ pub(super) mod tests {
                         assert!(names.iter().any(|n| n.starts_with("conv_split_finish")));
                         let result = aliased.to_vec().unwrap();
                         assert!(
-                            result[..64 * N].iter().zip(&baseline).all(|(a, b)| a.to_bits() == b.to_bits())
+                            result[..64 * H * W]
+                                .iter()
+                                .zip(&baseline)
+                                .all(|(a, b)| a.to_bits() == b.to_bits())
                         );
                     }
                 }

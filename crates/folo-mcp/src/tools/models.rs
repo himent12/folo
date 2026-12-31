@@ -5,14 +5,17 @@ use std::path::Path;
 use std::time::Instant;
 
 use base64::Engine as _;
-use folo_api::{ExportSpec, InferencePreset, InferenceProfileRequest, Model, OnnxSwitches, ValRequest};
+use folo_api::{
+    ExportSpec, InferencePreset, InferenceProfileRequest, MaskFormat, Model, OnnxSwitches, PredictResponse,
+    ValRequest,
+};
 use folo_server::store::{
     DEFAULT_TTA_SCALES, DEFAULT_VAL_DIAG_BG_IOU, DEFAULT_VAL_DIAG_CONF, DEFAULT_VAL_DIAG_TP_IOU,
-    DEFAULT_VAL_DIAG_WORST, DynamicAxes, InferenceSpec, MAX_VAL_DIAG_WORST, PredictInput, PredictOptions,
-    PredictSource, ThresholdCalibration, TileConfig, TtaConfig, ValDiagConfig, ValDiagnostics,
-    check_export_axes, check_inference_spec, check_per_class_conf, check_predict_options,
-    check_predict_workload, check_profile_request, check_val_diag_config, check_val_inference_spec,
-    parse_nms_kind_str,
+    DEFAULT_VAL_DIAG_WORST, DynamicAxes, InferenceSpec, MAX_VAL_DIAG_WORST, OutputOptions, PredictInput,
+    PredictOptions, PredictSource, ThresholdCalibration, TileConfig, TtaConfig, ValDiagConfig,
+    ValDiagnostics, check_export_axes, check_inference_spec, check_per_class_conf, check_predict_model,
+    check_predict_options, check_predict_workload, check_profile_request, check_val_diag_config,
+    check_val_inference_spec, parse_nms_kind_str,
 };
 use rmcp::model::{ContentBlock, Resource};
 use serde_json::json;
@@ -67,8 +70,55 @@ const MAX_THRESHOLDS_BYTES: u64 = 4 * 1024 * 1024;
 /// At most this many `predict_batch` failures are listed inline.
 const MAX_FAILURES: usize = 50;
 
+/// Default `mask_size` of `predict` and `predict_batch`: about the resolution at which a network predicts masks. The
+/// server's own default gives results too long for a tool.
+const MASK_SIZE: u32 = 160;
+
+/// Everything that `predict` and `predict_batch` send with an image.
+#[derive(Clone)]
+struct PredictSettings {
+    options: PredictOptions,
+    spec: InferenceSpec,
+    per_class_conf: Option<BTreeMap<u32, f32>>,
+    conf_inclusive: bool,
+    output: OutputOptions,
+}
+
+impl PredictSettings {
+    fn input(&self, model_id: String, source: PredictSource, max_det: u32) -> PredictInput {
+        PredictInput {
+            model_id,
+            source,
+            conf: self.spec.conf.unwrap_or_else(folo_api::default_conf),
+            iou: self.spec.iou.unwrap_or_else(folo_api::default_iou),
+            max_det,
+            options: self.options.clone(),
+            per_class_conf: self.per_class_conf.clone(),
+            conf_inclusive: self.conf_inclusive,
+            output: self.output.clone(),
+        }
+    }
+
+    /// Fills in the defaults of these tools for `model`, and checks that the settings apply to it.
+    fn fit(&mut self, model: &Model) -> Result<(), Error> {
+        if model.task.as_deref() == Some("segment") {
+            self.output.mask_format.get_or_insert(MaskFormat::Polygons);
+            self.output.mask_size.get_or_insert(MASK_SIZE);
+        }
+        let any_image = self.input(model.id.clone(), PredictSource::Upload(Vec::new()), 1);
+        check_predict_model(model, &any_image, &self.spec).map_err(|e| match e.body.code.as_str() {
+            "invalid_body" => e.body.hint.into_iter().fold(invalid_arguments(e.body.message), Error::hint),
+            _ => e,
+        })
+    }
+}
+
 macro_rules! prepare_predict_args {
     ($self:expr, $a:ident, $max_det:expr, $max_det_ov:expr) => {{
+        let output = crate::map_fields!($a => OutputOptions {
+            classes, agnostic_nms, top_k, mask_format, mask_size, mask_threshold,
+        });
+        output.check().map_err(to_invalid_args)?;
         let spec = build_spec!($a, $max_det_ov, None);
         let options = build_predict_options(
             $a.tile,
@@ -79,28 +129,57 @@ macro_rules! prepare_predict_args {
             $a.tta_hflip,
             $max_det,
         )?;
-        $self.finalize_predict(spec, options, $a.conf, $a.thresholds_path, $a.per_class_conf).await?
+        let (spec, per_class_conf, conf_inclusive) =
+            $self.finalize_predict(spec, &options, $a.thresholds_path, $a.per_class_conf).await?;
+        PredictSettings { options, spec, per_class_conf, conf_inclusive, output }
     }};
 }
 
-fn make_predict_input(
-    model_id: String,
-    source: PredictSource,
-    spec: &InferenceSpec,
-    max_det: u32,
-    options: PredictOptions,
-    per_class_conf: Option<BTreeMap<u32, f32>>,
-    conf_inclusive: bool,
-) -> PredictInput {
-    PredictInput {
-        model_id,
-        source,
-        conf: spec.conf.unwrap_or_else(folo_api::default_conf),
-        iou: spec.iou.unwrap_or_else(folo_api::default_iou),
-        max_det,
-        options,
-        per_class_conf,
-        conf_inclusive,
+/// Shortens the answer to a prediction until it fits a tool result, and returns what to tell about it. Masks go first,
+/// those of the lowest-scoring objects before others. Then whole objects or classes go, also from the end.
+fn shorten(r: &mut PredictResponse) -> String {
+    let mut size = json_len(r);
+    let (masks, found) = (r.masks.len(), r.boxes.len().max(r.probs.len()));
+    while size > MAX_RESULT_BYTES
+        && let Some(mask) = r.masks.pop()
+    {
+        size -= json_len(&mask);
+    }
+    let dropped = trim_to_budget(r, MAX_RESULT_BYTES, |r| {
+        r.keypoints.pop();
+        r.obb.pop();
+        r.boxes.pop().is_some() || r.probs.pop().is_some()
+    });
+    let mut note = String::new();
+    if r.masks.len() < masks {
+        let left = masks - r.masks.len();
+        note = format!(
+            "; masks of the {left} lowest-scoring objects left out to stay under 32 KB (lower mask_size)"
+        );
+    }
+    if dropped > 0 {
+        let what = if r.task.as_deref() == Some("classify") {
+            "least likely classes"
+        } else {
+            "lowest-scoring boxes"
+        };
+        note.push_str(&format!("; {dropped} of {found} left out to stay under 32 KB, the {what}"));
+    }
+    note
+}
+
+/// What a model found, in a few words.
+fn found(r: &PredictResponse) -> String {
+    let n = r.boxes.len();
+    match r.task.as_deref() {
+        Some("segment") => format!("{n} objects and their masks"),
+        Some("pose") => format!("{n} objects and their keypoints"),
+        Some("obb") => format!("{n} oriented boxes"),
+        Some("classify") => match r.probs.first() {
+            Some(top) => format!("{} ({:.1} %)", short(&top.name, MAX_NAME_CHARS), top.score * 100.0),
+            None => "no class".into(),
+        },
+        _ => format!("{n} boxes"),
     }
 }
 
@@ -251,24 +330,22 @@ impl Inner {
     async fn finalize_predict(
         &self,
         mut spec: InferenceSpec,
-        options: PredictOptions,
-        conf: Option<f32>,
+        options: &PredictOptions,
         thresholds_path: Option<String>,
         per_class_conf: Option<BTreeMap<u32, f32>>,
-    ) -> Result<(PredictOptions, InferenceSpec, Option<BTreeMap<u32, f32>>, bool), Error> {
-        let (eff_conf_ov, per_class_conf, conf_inclusive) =
-            self.resolve_predict_thresholds(conf, thresholds_path, per_class_conf).await?;
-        spec.conf = eff_conf_ov;
-        check_inference_spec(&spec, &options).map_err(to_invalid_args)?;
-        Ok((options, spec, per_class_conf, conf_inclusive))
+    ) -> Result<(InferenceSpec, Option<BTreeMap<u32, f32>>, bool), Error> {
+        let (conf, per_class_conf, conf_inclusive) =
+            self.resolve_predict_thresholds(spec.conf, thresholds_path, per_class_conf).await?;
+        spec.conf = conf;
+        check_inference_spec(&spec, options).map_err(to_invalid_args)?;
+        Ok((spec, per_class_conf, conf_inclusive))
     }
 
     pub(super) async fn predict(&self, a: PredictArgs) -> Result<Output, Error> {
         ensure(!a.model_id.trim().is_empty(), "model_id must not be empty")?;
         let max_det = a.max_det.unwrap_or_else(folo_api::default_max_det);
         check_range("max_det", max_det, 1, 300)?;
-        let (options, spec, per_class_conf, conf_inclusive) =
-            prepare_predict_args!(self, a, max_det as usize, a.max_det);
+        let mut settings = prepare_predict_args!(self, a, max_det as usize, a.max_det);
         // The file an `image_path` names, for a decode error (the server only sees the uploaded bytes).
         let mut file = None;
         let source = match (a.image_path, a.image_base64, a.dataset_id, a.image_id) {
@@ -296,8 +373,9 @@ impl Inner {
                 ));
             }
         };
-        let input =
-            make_predict_input(a.model_id, source, &spec, max_det, options, per_class_conf, conf_inclusive);
+        let model_id = a.model_id.clone();
+        settings.fit(&self.blocking(move |s| s.get_model(&model_id)).await?)?;
+        let (input, spec) = (settings.input(a.model_id, source, max_det), settings.spec);
         let mut r = self.blocking(move |s| s.predict_with_spec(input, spec)).await.map_err(|mut e| {
             if let Some(f) = &file
                 && e.body.code == "image_decode_failed"
@@ -306,21 +384,23 @@ impl Inner {
             }
             e
         })?;
-        r.boxes.truncate(max_det as usize);
-        let dropped = trim_to_budget(&mut r, MAX_RESULT_BYTES, |r| r.boxes.pop().is_some());
+        // A server that ignores `max_det` must not break the pairs of boxes and what belongs to them.
+        let most = max_det as usize;
+        r.boxes.truncate(most);
+        r.masks.truncate(most);
+        r.keypoints.truncate(most);
+        r.obb.truncate(most);
+        let note = shorten(&mut r);
         let preset_tag =
             r.effective.as_ref().and_then(|e| e.preset).map_or(String::new(), |p| format!(", {p}"));
-        let mut summary = format!(
-            "{} boxes on a {}x{} image in {:.1} ms ({}{preset_tag})",
-            r.boxes.len(),
+        let summary = format!(
+            "{} on a {}x{} image in {:.1} ms ({}{preset_tag}){note}",
+            found(&r),
             r.image.width,
             r.image.height,
             r.timing.total_ms,
             r.device
         );
-        if dropped > 0 {
-            summary.push_str(&format!("; {dropped} lowest-scoring boxes left out to stay under 32 KB"));
-        }
         out(&r, summary)
     }
 
@@ -329,8 +409,7 @@ impl Inner {
         a: PredictBatchArgs,
         progress: &mut Progress,
     ) -> Result<Output, Error> {
-        let (options, spec, per_class_conf, conf_inclusive) =
-            prepare_predict_args!(self, a, folo_api::default_max_det() as usize, None);
+        let mut settings = prepare_predict_args!(self, a, folo_api::default_max_det() as usize, None);
         // Validate input source shape and bounds before hitting the store or proxy server.
         let batch_input = match (a.paths, a.glob) {
             (Some(paths), None) => {
@@ -347,10 +426,8 @@ impl Inner {
         };
         let model_id = a.model_id.clone();
         let model = self.blocking(move |s| s.get_model(&model_id)).await?;
-        if let Some(map) = &per_class_conf {
-            check_per_class_conf(map, Some(model.classes.len()))?;
-        }
-        check_predict_workload(&options, model.imgsz, None)
+        settings.fit(&model)?;
+        check_predict_workload(&settings.options, model.imgsz, None)
             .map_err(|e| e.body.hint.into_iter().fold(invalid_arguments(e.body.message), Error::hint))?;
         let paths: Vec<(String, BatchPath)> = match batch_input {
             Ok(paths) => {
@@ -375,7 +452,15 @@ impl Inner {
         let started = Instant::now();
         let total = paths.len() as f64;
         progress.report(0.0, Some(total), false).await;
-        let mut images = Vec::with_capacity(paths.len());
+        let mut images = self.batches.lock().unwrap_or_else(|e| e.into_inner()).images();
+        let too_large = |image: usize| {
+            let less = if model.task.as_deref() == Some("segment") { ", lower `mask_size`" } else { "" };
+            payload_too_large(format!(
+                "predict_batch result exceeds the {} MiB prediction cache budget at image {image} of {total}",
+                MAX_BATCH_BYTES / (1024 * 1024)
+            ))
+            .hint(format!("split the batch into fewer images{less} or raise `conf` to return fewer boxes"))
+        };
         let mut failed = Vec::new();
         let mut per_class: BTreeMap<String, u64> = BTreeMap::new();
         let (mut boxes_total, mut model_ms) = (0u64, 0f64);
@@ -383,20 +468,11 @@ impl Inner {
         for (i, (shown, entry)) in paths.into_iter().enumerate() {
             let res = match entry {
                 BatchPath::Ready(path) => {
-                    let model_id = a.model_id.clone();
-                    let options = options.clone();
-                    let per_class_conf = per_class_conf.clone();
+                    let (model_id, settings) = (a.model_id.clone(), settings.clone());
                     self.blocking(move |s| {
-                        let input = make_predict_input(
-                            model_id,
-                            PredictSource::Upload(read_image(&path)?),
-                            &spec,
-                            folo_api::default_max_det(),
-                            options,
-                            per_class_conf,
-                            conf_inclusive,
-                        );
-                        s.predict_with_spec(input, spec)
+                        let source = PredictSource::Upload(read_image(&path)?);
+                        let input = settings.input(model_id, source, folo_api::default_max_det());
+                        s.predict_with_spec(input, settings.spec)
                     })
                     .await
                 }
@@ -409,12 +485,23 @@ impl Inner {
                     }
                     boxes_total += r.boxes.len() as u64;
                     model_ms += r.timing.total_ms;
-                    for b in &r.boxes {
-                        *per_class.entry(b.name.clone()).or_default() += 1;
+                    for name in r.boxes.iter().map(|b| &b.name).chain(r.probs.first().map(|c| &c.name)) {
+                        *per_class.entry(name.clone()).or_default() += 1;
                     }
-                    images.push(
-                        json!({ "path": shown, "image": r.image, "boxes": r.boxes, "timing": r.timing }),
-                    );
+                    let mut image =
+                        json!({ "path": shown, "image": r.image, "boxes": r.boxes, "timing": r.timing });
+                    let of_task = [
+                        ("masks", json!(r.masks)),
+                        ("keypoints", json!(r.keypoints)),
+                        ("obb", json!(r.obb)),
+                        ("probs", json!(r.probs)),
+                    ];
+                    for (name, value) in of_task.into_iter().filter(|(_, v)| *v != json!([])) {
+                        image[name] = value;
+                    }
+                    if !images.push(image) {
+                        return Err(too_large(i + 1));
+                    }
                 }
                 // `not_implemented` (older server without `predict_options`, `threshold_calibration`, or
                 // `inference_presets`) applies to the whole batch; per-image `invalid_config` (e.g. an
@@ -424,26 +511,22 @@ impl Inner {
                     return Err(e);
                 }
                 Err(e) => {
-                    images.push(json!({ "path": shown, "error": e.body }));
+                    if !images.push(json!({ "path": shown, "error": e.body })) {
+                        return Err(too_large(i + 1));
+                    }
                     failed.push(BatchFailure { path: shown, code: e.body.code, message: e.body.message });
                 }
             }
             progress.report((i + 1) as f64, Some(total), i + 1 == total as usize).await;
         }
         let processed = (images.len() - failed.len()) as u64;
-        let model_id = model.id;
-        let Some(batch_id) = self
-            .batches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .try_insert_next(|id| json!({ "batch_id": id, "model_id": model_id, "images": images }))
-        else {
-            return Err(payload_too_large(format!(
-                "predict_batch result exceeds the {} MiB prediction cache budget",
-                MAX_BATCH_BYTES / (1024 * 1024)
-            ))
-            .hint("split the batch into fewer images or raise `conf` to return fewer boxes"));
-        };
+        let stored = self.batches.lock().unwrap_or_else(|e| e.into_inner()).try_insert_next(|id| {
+            let mut batch = json!({ "batch_id": id, "model_id": model.id });
+            // `json!` would copy the images.
+            batch["images"] = images.into_json();
+            batch
+        });
+        let Some(batch_id) = stored else { return Err(too_large(total as usize)) };
         let details_uri = format!("folo://predictions/{batch_id}");
         let failed_total = failed.len() as u64;
         failed.truncate(MAX_FAILURES);
@@ -452,6 +535,7 @@ impl Inner {
             processed,
             failed,
             failed_total,
+            task: model.task.clone(),
             boxes_total,
             per_class_counts: per_class,
             timing: BatchTiming {
@@ -466,13 +550,15 @@ impl Inner {
             effective,
         };
         trim_to_budget(&mut result, MAX_RESULT_BYTES, |r| r.failed.pop().is_some());
-        let summary = format!(
-            "{processed} images, {boxes_total} boxes, {failed_total} failed; per-image boxes at {details_uri}"
-        );
+        let done = match model.task.as_deref() {
+            Some("classify") => format!("{processed} images classified"),
+            _ => format!("{processed} images, {boxes_total} boxes"),
+        };
+        let summary = format!("{done}, {failed_total} failed; per-image results at {details_uri}");
         let mut o = out(&result, summary)?;
         o.links.push(ContentBlock::resource_link(
             Resource::new(details_uri, format!("predictions {batch_id}"))
-                .with_description(format!("per-image boxes of predict_batch with {}", model.name))
+                .with_description(format!("per-image results of predict_batch with {}", model.name))
                 .with_mime_type("application/json"),
         ));
         Ok(o)
