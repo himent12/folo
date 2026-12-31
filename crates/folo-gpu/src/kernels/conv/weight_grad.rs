@@ -272,41 +272,31 @@ fn plan_wgrad_per_img(
 
 const STEM: TileConfig = TileConfig { bm: 16, bn: 32, bk: 32, tm: 4, tn: 4 };
 const SQUARE32: TileConfig = TileConfig { bm: 32, bn: 32, bk: 32, tm: 4, tn: 4 };
-// Weight gradients still prefer 256 threads on these two.
-const MEDIUM: TileConfig = TileConfig { tm: 4, ..TileConfig::MEDIUM };
-const SMALL: TileConfig = TileConfig { tm: 4, ..TileConfig::SMALL };
 
-/// `cfg`, replaced by a larger tile where it doesn't cover `m × n` within the dispatch limit, and made shallower or
-/// replaced by a small one where the device has less workgroup memory.
-fn fit_tile(mut cfg: TileConfig, limit: u32, m: usize, n: usize) -> TileConfig {
-    if !gemm::covers(cfg, m, n) {
-        let larger = [SMALL, TileConfig::SMALL_16K, TileConfig::ROWS32, TileConfig::LARGE];
-        let fits = |c: &TileConfig| gemm::covers(*c, m, n) && c.workgroup_bytes() <= limit;
-        cfg = larger.into_iter().find(fits).unwrap_or(cfg);
-    }
-    while cfg.workgroup_bytes() > limit && cfg.bk > 16 {
-        cfg.bk /= 2;
-    }
-    if cfg.workgroup_bytes() <= limit {
-        cfg
-    } else if SMALL.workgroup_bytes() <= limit {
-        SMALL
-    } else {
-        TileConfig::SMALL_16K
-    }
+/// `cfg`, made shallower where the device has less workgroup memory, or replaced by a tile that covers `m × n` within
+/// the dispatch limit.
+fn fit_tile(cfg: TileConfig, limit: u32, m: usize, n: usize) -> TileConfig {
+    type T = TileConfig;
+    let shallower = [cfg.bk, cfg.bk / 2, 16].map(|bk| T { bk: bk.max(16), ..cfg });
+    let others = [T::SMALL, T::SMALL_16K, T::MEDIUM, T::WIDE_16K, T::LARGE, T::TALL_16K];
+    let fits = |c: &T| gemm::covers(*c, m, n) && c.workgroup_bytes() <= limit;
+    shallower.into_iter().chain(others).find(fits).unwrap_or(T::SMALL_16K)
 }
 
 /// Tile of a per-image 1×1 weight gradient. Both operands are stored along `K` here, one plane per channel, so
-/// a tile reads `bk` neighbouring pixels and then jumps to the next plane: deep tiles read memory in longer runs.
-/// That outweighs the wide tiles' sharing until both channel counts are large.
-fn pick_config_pointwise_wgrad(limit: u32, (m, n): (usize, usize), plane: usize, dt: DType) -> TileConfig {
-    let wide = if dt == DType::F16 { 256 } else { 512 };
-    let cfg = if m.min(n) >= wide {
-        return pick_config_weight_grad(limit, m, n);
+/// a tile reads `bk` neighbouring pixels and then jumps to the next plane. On large planes deep tiles win, because
+/// they read memory in longer runs. On small ones there are more channels to share a tile's pixels between.
+fn pick_config_pointwise_wgrad(limit: u32, (m, n): (usize, usize), plane: usize) -> TileConfig {
+    let cfg = if plane < 4096 && m.min(n) > 32 {
+        TileConfig::SMALL_8X8
     } else if m.max(n) <= 64 && plane >= 64 {
         TileConfig { bk: 64, ..SQUARE32 }
+    } else if plane < 32 {
+        TileConfig { bk: 16, ..TileConfig::DEEP }
+    } else if m.min(n) > 64 && gemm::wasteful(n, 64) {
+        SQUARE32
     } else {
-        TileConfig { bk: if plane >= 32 { 32 } else { 16 }, ..TileConfig::DEEP }
+        TileConfig::DEEP
     };
     fit_tile(cfg, limit, m, n)
 }
@@ -316,16 +306,11 @@ pub(crate) fn pick_config_weight_grad(limit: u32, m: usize, n: usize) -> TileCon
         (0..=16, 0..=32) => STEM,
         (_, 0..=32) => SQUARE32,
         (0..=16, _) => TileConfig::ROWS16,
-        (0..=32, _) => TileConfig::ROWS32,
-        (_, 0..=127) => SMALL,
-        _ if m.div_ceil(128) * 128 * 4 <= m * 5 => TileConfig::LARGE,
-        _ => MEDIUM,
+        (0..=32, _) => TileConfig::HALF,
+        (256.., 1025..) => TileConfig::MEDIUM,
+        _ => TileConfig::SMALL,
     };
     fit_tile(cfg, limit, m, n)
-}
-
-pub(crate) fn wgrad_pad(cfg: TileConfig, limit: u32) -> bool {
-    cfg.workgroup_bytes() + 2 * cfg.bk * 12 <= limit
 }
 
 #[cfg(test)]
@@ -354,6 +339,11 @@ pub(crate) struct WgradUnit {
 pub(crate) struct WgradPlan {
     pub run: u32,
     pub units: Vec<WgradUnit>,
+    /// Kernel rows and columns where one mask per pixel tells which taps (at most 32) lie inside the image. Otherwise
+    /// every value checks its own bounds, which tensor cores prefer.
+    pub mask: Option<(u32, u32)>,
+    /// Most columns whose offsets a thread keeps in registers.
+    pub hoist: usize,
 }
 
 pub(crate) fn wgrad_b_units(threads: u32, bk: u32, bn: u32, run: u32) -> WgradPlan {
@@ -374,7 +364,7 @@ pub(crate) fn wgrad_b_units(threads: u32, bk: u32, bn: u32, run: u32) -> WgradPl
             }
         })
         .collect();
-    WgradPlan { run, units }
+    WgradPlan { run, units, mask: None, hoist: 8 }
 }
 
 fn wgrad_cols(plan: &WgradPlan) -> Vec<&str> {
@@ -387,23 +377,48 @@ fn wgrad_cols(plan: &WgradPlan) -> Vec<&str> {
     cols
 }
 
+/// Declares what each column `(c_in, kh, kw)` of a plan with few columns adds to every pixel. With a tap mask that is
+/// its offset `wat` and its bit `wbit` in the mask.
 pub(crate) fn wgrad_b_setup(plan: &WgradPlan, per_img: bool) -> String {
     let cols = wgrad_cols(plan);
-    if cols.len() > 8 {
+    if cols.len() > plan.hoist {
         return String::new();
     }
     let prefix = if per_img { "offB + " } else { "" };
     let mut s = String::new();
     for (c, jj) in cols.iter().enumerate() {
-        let _ = writeln!(
-            s,
-            "  let wj{c} = n0 + {jj}; let wjok{c} = wj{c} < N;\n\
-             \x20 let wci{c} = wj{c} / (KH * KW); let wtap{c} = wj{c} - wci{c} * (KH * KW);\n\
-             \x20 let wdh{c} = i32((wtap{c} / KW) * DH); let wdw{c} = i32((wtap{c} % KW) * DW);\n\
-             \x20 let wcb{c} = {prefix}wci{c} * (IH * IW);"
-        );
+        let tap = format!("let wci{c} = wj{c} / (KH * KW); let wtap{c} = wj{c} - wci{c} * (KH * KW);");
+        let _ = if plan.mask.is_some() {
+            writeln!(
+                s,
+                "  let wj{c} = n0 + {jj}; {tap}\n\
+                 \x20 let wat{c} = {prefix}(wci{c} * IH + wtap{c} / KW * DH) * IW + wtap{c} % KW * DW;\n\
+                 \x20 let wbit{c} = select(0u, 1u << wtap{c}, wj{c} < N);"
+            )
+        } else {
+            writeln!(
+                s,
+                "  let wj{c} = n0 + {jj}; let wjok{c} = wj{c} < N;\n  {tap}\n\
+                 \x20 let wdh{c} = i32((wtap{c} / KW) * DH); let wdw{c} = i32((wtap{c} % KW) * DW);\n\
+                 \x20 let wcb{c} = {prefix}wci{c} * (IH * IW);"
+            )
+        };
     }
     s
+}
+
+/// `wm{q}`: the taps of the window at (`wih{q}`, `wiw{q}`) that lie inside the image.
+fn wgrad_tap_mask(q: usize, (kh, kw): (u32, u32), check_k: bool) -> String {
+    let bits = |n: u32, step: u32, count: u32| (0..count).fold(0u32, |m, i| m | 1 << (n + i * step));
+    let any = |axis: &str, dil: &str, lim: &str, n: u32, mask: &dyn Fn(u32) -> u32| {
+        let test = |i: u32| format!("select(0u, {}u, u32(wi{axis}{q} + {i} * {dil}) < {lim})", mask(i));
+        (0..n).map(test).collect::<Vec<_>>().join(" | ")
+    };
+    let rows = any("h", "i32(DH)", "IH", kh, &|i| bits(i * kw, 1, kw));
+    let cols = any("w", "i32(DW)", "IW", kw, &|i| bits(i, kw, kh));
+    let mask = format!("({rows}) & ({cols})");
+    let mask = if check_k { format!("select(0u, {mask}, wk{q} < K)") } else { mask };
+    format!("    let wm{q} = {mask};\n    let wo{q} = bitcast<u32>(wih{q} * i32(IW) + wiw{q});\n")
 }
 
 pub(crate) fn wgrad_b_load(
@@ -416,7 +431,7 @@ pub(crate) fn wgrad_b_load(
     (check_k, check_n): (bool, bool),
 ) -> String {
     let (mut s, mut runs, cols) = (String::new(), Vec::new(), wgrad_cols(plan));
-    let (hoisted, run) = (cols.len() <= 8, plan.run);
+    let (hoisted, run) = (cols.len() <= plan.hoist, plan.run);
     for (u, w) in plan.units.iter().enumerate() {
         let q = match runs.iter().position(|k| *k == w.kq.as_str()) {
             Some(q) => q,
@@ -424,7 +439,11 @@ pub(crate) fn wgrad_b_load(
                 runs.push(w.kq.as_str());
                 let q = runs.len() - 1;
                 let (kok, r_var, mid) = (
-                    if check_k { format!(" let wkok{q} = wk{q} < K;") } else { String::new() },
+                    if check_k && plan.mask.is_none() {
+                        format!(" let wkok{q} = wk{q} < K;")
+                    } else {
+                        String::new()
+                    },
                     if per_img { format!("wk{q}") } else { format!("wr{q}") },
                     if per_img {
                         String::new()
@@ -439,32 +458,46 @@ pub(crate) fn wgrad_b_load(
                     "    let wk{q} = k0 + {} * {run}u + wl;{kok}{mid}\n    let wih{q} = i32(({r_var} / OW) * SH) - PH; let wiw{q} = i32(({r_var} % OW) * SW) - PW;",
                     w.kq
                 );
+                if let Some(window) = plan.mask {
+                    s.push_str(&wgrad_tap_mask(q, window, check_k));
+                }
                 q
             }
         };
-        let (k_cond, dst) = (if check_k { format!("wkok{q} && ") } else { String::new() }, reg(u));
-        let (prep, j_cond, addr) = if hoisted {
-            let c = cols.iter().position(|jj| *jj == w.jj).unwrap();
-            let wb = if per_img { String::new() } else { format!("wb{q} + ") };
-            (
-                format!("let ih = wih{q} + wdh{c}; let iw = wiw{q} + wdw{c};"),
-                if check_n { format!("wjok{c} && ") } else { String::new() },
-                format!("{wb}wcb{c} + u32(ih) * IW + u32(iw)"),
-            )
-        } else {
-            let wb = if per_img { "offB".into() } else { format!("wb{q}") };
-            (
-                format!(
-                    "let j = n0 + {}; let ci = j / (KH * KW); let r = j - ci * (KH * KW); let ih = wih{q} + i32((r / KW) * DH); let iw = wiw{q} + i32((r % KW) * DW);",
-                    w.jj
-                ),
-                if check_n { "j < N && ".into() } else { String::new() },
-                format!("{wb} + (ci * IH + u32(ih)) * IW + u32(iw)"),
-            )
+        let base = match (hoisted, per_img) {
+            (true, true) => String::new(),
+            (false, true) => "offB + ".into(),
+            (_, false) => format!("wb{q} + "),
         };
+        let column = cols.iter().position(|jj| *jj == w.jj).unwrap();
+        let j = format!("let j = n0 + {}; let ci = j / (KH * KW); let r = j - ci * (KH * KW);", w.jj);
+        let n_ok = |ok: String| if check_n { ok + " && " } else { String::new() };
+        let k_ok = if check_k { format!("wkok{q} && ") } else { String::new() };
+        let inside = "u32(ih) < IH && u32(iw) < IW";
+        let (prep, ok, addr) = match (plan.mask.is_some(), hoisted) {
+            (true, true) => {
+                (String::new(), format!("(wm{q} & wbit{column}) != 0u"), format!("{base}wat{column} + wo{q}"))
+            }
+            (true, false) => (
+                j,
+                format!("{}((wm{q} >> r) & 1u) != 0u", n_ok("j < N".into())),
+                format!("{base}(ci * IH + r / KW * DH) * IW + r % KW * DW + wo{q}"),
+            ),
+            (false, true) => (
+                format!("let ih = wih{q} + wdh{column}; let iw = wiw{q} + wdw{column};"),
+                format!("{k_ok}{}{inside}", n_ok(format!("wjok{column}"))),
+                format!("{base}wcb{column} + u32(ih) * IW + u32(iw)"),
+            ),
+            (false, false) => (
+                format!("{j} let ih = wih{q} + i32((r / KW) * DH); let iw = wiw{q} + i32((r % KW) * DW);"),
+                format!("{k_ok}{}{inside}", n_ok("j < N".into())),
+                format!("{base}(ci * IH + u32(ih)) * IW + u32(iw)"),
+            ),
+        };
+        let dst = reg(u);
         let _ = writeln!(
             s,
-            "    {{ {prep}\n      if ({k_cond}{j_cond}u32(ih) < IH && u32(iw) < IW) {{ {dst} = {cast}({buf}[{addr}]); }} else {{ {dst} = {zero}; }} }}"
+            "    {{ {prep}\n      if ({ok}) {{ {dst} = {cast}({buf}[{addr}]); }} else {{ {dst} = {zero}; }} }}"
         );
     }
     s
@@ -561,18 +594,15 @@ pub fn conv2d_backward_weight_as(
         return Ok(());
     }
     let limit = ctx.caps().max_workgroup_storage;
-    let pw_cfg = pick_config_pointwise_wgrad(limit, (cout_g, cin_g), ohow, dt);
+    let pw_cfg = pick_config_pointwise_wgrad(limit, (cout_g, cin_g), ohow);
     let pw = can_pointwise_wgrad(d, pw_cfg.bk as usize, wn);
     let cfg = if pw { pw_cfg } else { pick_config_weight_grad(limit, cout_g, ncols) };
     gemm::check_config(ctx, cfg)?;
     let launch =
         plan_wgrad_launch(d, &g, (oh, ow), (cfg.bm, cfg.bn, cfg.bk, cfg.threads()), u32::MAX as usize, pw)?;
-    let mut spec = launch
+    let spec = launch
         .spec(base_spec(&launch.gp, cfg), d, (cfg.bm, cfg.bn, cfg.bk), (oh, ow))
         .bool("OUT_F32", (launch.total_slabs > 1 || out == DType::F32) && dt == DType::F16);
-    if !pw {
-        spec = spec.bool("WG_PAD", wgrad_pad(cfg, limit));
-    }
     let kernel = ctx.kernel(&GEMM, spec)?;
     wgrad_dispatch_and_finish(ctx, &kernel, (grad, x, gw), &launch, out, (false, (cfg.bm, cfg.bn)))
 }
@@ -580,53 +610,6 @@ pub fn conv2d_backward_weight_as(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::gemm::gen_gemm;
-
-    fn declared_workgroup_bytes(wgsl: &str) -> u32 {
-        wgsl.lines()
-            .filter_map(|l| l.strip_prefix("var<workgroup> "))
-            .map(|l| {
-                let (eb, dims) = l
-                    .split_once("vec4<f32>, ")
-                    .map_or_else(|| (4u32, l.split_once("f32, ").expect("f32 tile").1), |(_, d)| (16u32, d));
-                let (inner, rest) = dims.split_once(">, ").expect("inner");
-                let outer = rest.split_once('>').expect("outer").0;
-                eb * inner.parse::<u32>().unwrap() * outer.parse::<u32>().unwrap()
-            })
-            .sum()
-    }
-
-    #[test]
-    fn weight_grad_pad_fits_the_validated_limit() {
-        let tiles = [
-            TileConfig::LARGE_BK16,
-            TileConfig::LARGE,
-            TileConfig::MEDIUM,
-            TileConfig::SMALL,
-            TileConfig::SMALL_16K,
-            TileConfig::ROWS32,
-            TileConfig::ROWS16,
-            TileConfig::DEEP,
-            MEDIUM,
-            SMALL,
-            STEM,
-            SQUARE32,
-            TileConfig { bk: 64, ..SQUARE32 },
-        ];
-        for limit in [16384, 32768, 49152] {
-            for cfg in tiles.into_iter().filter(|c| c.workgroup_bytes() <= limit) {
-                let pad = wgrad_pad(cfg, limit);
-                let g = GemmDesc::new(cfg.bm as usize, cfg.bn as usize, 4096, false, false, 1);
-                let sp = base_spec(&g, cfg).u32("CONV_MODE", 3).bool("SPLIT", true).bool("WG_PAD", pad);
-                let bytes = declared_workgroup_bytes(&gen_gemm(&sp));
-                assert_eq!(bytes, cfg.workgroup_bytes() + u32::from(pad) * 2 * cfg.bk * 12, "{cfg:?}");
-                assert!(bytes <= limit, "{cfg:?}: {bytes} B > {limit}");
-            }
-        }
-        assert_eq!(TileConfig::SMALL.workgroup_bytes(), 16640);
-        assert!(TileConfig::SMALL_16K.workgroup_bytes() <= 16384);
-        assert!(wgrad_pad(TileConfig::SMALL_16K, 16384) && wgrad_pad(TileConfig::SMALL, 32768));
-    }
 
     #[test]
     fn weight_grad_tiles_fit_every_device() {
@@ -634,10 +617,8 @@ mod tests {
             for m in [3, 16, 24, 32, 48, 64, 96, 128, 192, 512, 1024] {
                 for n in [9, 27, 32, 64, 128, 144, 288, 576, 2304] {
                     let mut tiles = vec![pick_config_weight_grad(limit, m, n)];
-                    for (plane, dt) in
-                        [(25, DType::F32), (49, DType::F16), (400, DType::F32), (6400, DType::F16)]
-                    {
-                        let cfg = pick_config_pointwise_wgrad(limit, (m, n), plane, dt);
+                    for plane in [25, 49, 400, 6400] {
+                        let cfg = pick_config_pointwise_wgrad(limit, (m, n), plane);
                         assert!(cfg.bk as usize <= plane.max(16), "{m}x{n} over {plane}: {cfg:?}");
                         tiles.push(cfg);
                     }
@@ -650,55 +631,24 @@ mod tests {
         // More rows or columns than 65,535 of the preferred tiles cover.
         for (m, n) in [(2_097_121, 9), (4_194_240, 100), (4_194_241, 1), (4_194_241, 200)] {
             for limit in [16384, 32768, 49152] {
-                for dt in [DType::F32, DType::F16] {
+                for plane in [400, 6400] {
                     for (name, cfg, (m, n)) in [
                         ("tall", pick_config_weight_grad(limit, m, n), (m, n)),
-                        ("tall 1x1", pick_config_pointwise_wgrad(limit, (m, n), 400, dt), (m, n)),
+                        ("tall 1x1", pick_config_pointwise_wgrad(limit, (m, n), plane), (m, n)),
                         ("wide", pick_config_weight_grad(limit, n, m), (n, m)),
-                        ("wide 1x1", pick_config_pointwise_wgrad(limit, (n, m), 400, dt), (n, m)),
+                        ("wide 1x1", pick_config_pointwise_wgrad(limit, (n, m), plane), (n, m)),
                     ] {
                         assert!(
                             cfg.valid() && cfg.workgroup_bytes() <= limit,
                             "{limit}: {name} {m}x{n} {cfg:?}"
                         );
-                        // No tile with 128 rows or columns that weight gradients use fits in 16 KiB.
-                        let covered = m.div_ceil(cfg.bm as usize).max(n.div_ceil(cfg.bn as usize)) <= 65_535;
-                        assert!(
-                            covered || limit == 16384 && m.max(n) > 4_194_240,
-                            "{limit}: {name} {m}x{n} {cfg:?}"
-                        );
+                        assert!(gemm::covers(cfg, m, n), "{limit}: {name} {m}x{n} {cfg:?}");
                     }
                 }
             }
         }
         // Planes a deep tile would not fit in stay on the per-image path.
-        assert_eq!(pick_config_pointwise_wgrad(49152, (256, 256), 25, DType::F32).bk, 16);
-    }
-
-    #[test]
-    fn gemm_workgroup_tiles_avoid_vec4_lane_writes() {
-        let g = GemmDesc::new(64, 64, 64, false, false, 1);
-        for (mode, ta, tb, va, vb, subpixel, phase) in [
-            (0, false, false, true, true, false, false),
-            (0, false, true, true, true, false, false),
-            (0, true, false, true, true, false, false),
-            (0, false, false, false, false, false, false),
-            (1, false, false, true, false, false, false),
-            (1, false, false, true, false, true, false),
-            (2, false, false, true, false, false, false),
-            (2, false, false, true, false, false, true),
-            (3, false, false, true, false, false, false),
-        ] {
-            let spec = base_spec(&g, TileConfig::SMALL)
-                .u32("CONV_MODE", mode)
-                .bool("TRANS_A", ta)
-                .bool("TRANS_B", tb)
-                .bool("VEC_A", va)
-                .bool("VEC_B", vb)
-                .bool("SUBPIXEL", subpixel)
-                .bool("PHASE", phase);
-            assert!(!gen_gemm(&spec).contains("& 3u] ="), "mode={mode} ta={ta} tb={tb}");
-        }
+        assert_eq!(pick_config_pointwise_wgrad(49152, (256, 256), 25).bk, 16);
     }
 
     #[test]

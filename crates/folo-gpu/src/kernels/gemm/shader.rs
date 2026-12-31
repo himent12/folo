@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 
+use super::tile::{plan_a, plan_b};
 use crate::kernels::{UNARY_FN, conv, gemm_cat};
 use crate::pipeline::Spec;
 
@@ -154,89 +155,87 @@ pub(crate) fn emit_header_offsets(s: &mut String, c: &CommonSpec) {
     }
 }
 
-pub(crate) fn emit_conv_setup(
-    s: &mut String,
-    c: &CommonSpec,
-    spec: &Spec,
-    b_inner: &str,
-    base_var: &str,
-    wb: Option<&conv::WgradPlan>,
-) {
+/// What a conv gather needs before the `K` loop: `dims` and `consts` once, `column` for each output column.
+pub(crate) struct ConvSetup {
+    pub dims: String,
+    pub column: String,
+    pub consts: &'static str,
+}
+
+/// Set-up of `CONV_MODE` 1 and 2 for output column `n0 + {b_inner}`.
+pub(crate) fn conv_setup(c: &CommonSpec, spec: &Spec, b_inner: &str, base_var: &str) -> ConvSetup {
     let (kh, kw, dh, dw) =
         (spec.get_u32("KH", 1), spec.get_u32("KW", 1), spec.get_u32("DH", 1), spec.get_u32("DW", 1));
-    match c.mode {
-        1 => {
-            s.push_str("  let IH = pu(24u); let IW = pu(25u); let OW = pu(27u);\n");
-            if c.up2x {
-                let _ = writeln!(
-                    s,
-                    "  let cj = n0 + {b_inner}; let cjok = cj < N;\n\
-                     \x20 let coh = cj / OW; let cow = cj % OW;\n\
-                     \x20 let cih0 = i32(coh) - i32(1u - (b2 >> 1u)); let ciw0 = i32(cow) - i32(1u - (b2 & 1u));"
-                );
-            } else {
-                s.push_str(&conv::forward_column(b_inner, c.sites));
-            }
-            if c.tap_mask {
-                let pfx = if c.cat > 1 { "" } else { "offB + " };
-                s.push_str(&conv::tap_mask_setup_with(
-                    kh,
-                    kw,
-                    dh,
-                    dw,
-                    ("cih0", "ciw0", "+", "IH", "IW"),
-                    base_var,
-                    pfx,
-                    "let IHW = IH * IW; let DHIW = DH * IW;",
-                ));
-            }
-        }
-        2 if c.phase => {
-            let _ = writeln!(
-                s,
-                "  let OH = pu(26u); let OW = pu(27u); let WR = pu(33u); let cj = n0 + {b_inner}; let cjok = cj < N;\n  let ca = pi(30u) + i32(cj / WR); let cb = pi(31u) + i32(cj % WR);"
-            );
-            if c.phase_tap_mask {
-                let (pth, ptw) = (spec.get_u32("PTH", 1), spec.get_u32("PTW", 1));
-                s.push_str(&conv::tap_mask_setup(
-                    pth,
-                    ptw,
-                    1,
-                    1,
-                    ("ca", "cb", "-", "OH", "OW"),
-                    "pbase",
-                    "let OHW = OH * OW;",
-                ));
-            }
-        }
-        2 => {
-            let _ = writeln!(
-                s,
-                "  let IW = pu(25u); let OH = pu(26u); let OW = pu(27u); let cj = n0 + {b_inner}; let cjok = cj < N;\n  let cih = i32(cj / IW) + PH; let ciw = i32(cj % IW) + PW;"
-            );
-            if c.dx_tap_mask {
-                s.push_str(&conv::tap_mask_setup(
-                    kh,
-                    kw,
-                    dh,
-                    dw,
-                    ("cih", "ciw", "-", "OH", "OW"),
-                    base_var,
-                    "let OHW = OH * OW; let DHOW = DH * OW;",
-                ));
-            }
-        }
-        3 => {
-            s.push_str(&conv::weight_grad_dims(spec));
-            if !c.per_img {
-                s.push_str("  let SAN = pu(32u); let SBN = pu(33u);\n");
-            }
-            if let Some(wb) = wb {
-                let _ = writeln!(s, "  let wl = tid % {0}u; let wq = tid / {0}u;", wb.run);
-                s.push_str(&conv::wgrad_b_setup(wb, c.per_img));
-            }
-        }
-        _ => {}
+    let (dims, mut column, mut consts) = match c.mode {
+        1 if c.up2x => (
+            "  let IH = pu(24u); let IW = pu(25u); let OW = pu(27u);\n",
+            format!(
+                "  let cj = n0 + {b_inner}; let cjok = cj < N;\n\
+                 \x20 let coh = cj / OW; let cow = cj % OW;\n\
+                 \x20 let cih0 = i32(coh) - i32(1u - (b2 >> 1u)); let ciw0 = i32(cow) - i32(1u - (b2 & 1u));\n"
+            ),
+            "",
+        ),
+        1 => (
+            "  let IH = pu(24u); let IW = pu(25u); let OW = pu(27u);\n",
+            conv::forward_column(b_inner, c.sites),
+            "",
+        ),
+        2 if c.phase => (
+            "  let OH = pu(26u); let OW = pu(27u); let WR = pu(33u);",
+            format!(
+                " let cj = n0 + {b_inner}; let cjok = cj < N;\n  let ca = pi(30u) + i32(cj / WR); let cb = pi(31u) + i32(cj % WR);\n"
+            ),
+            "",
+        ),
+        2 => (
+            "  let IW = pu(25u); let OH = pu(26u); let OW = pu(27u);",
+            format!(
+                " let cj = n0 + {b_inner}; let cjok = cj < N;\n  let cih = i32(cj / IW) + PH; let ciw = i32(cj % IW) + PW;\n"
+            ),
+            "",
+        ),
+        _ => ("", String::new(), ""),
+    };
+    if c.tap_mask {
+        let pfx = if c.cat > 1 { "" } else { "offB + " };
+        column.push_str(&conv::tap_mask_setup(
+            (kh, kw, dh, dw),
+            ("cih0", "ciw0", "+", "IH", "IW"),
+            base_var,
+            pfx,
+        ));
+        consts = "let IHW = IH * IW; let DHIW = DH * IW;";
+    } else if c.phase_tap_mask {
+        let (pth, ptw) = (spec.get_u32("PTH", 1), spec.get_u32("PTW", 1));
+        column.push_str(&conv::tap_mask_setup(
+            (pth, ptw, 1, 1),
+            ("ca", "cb", "-", "OH", "OW"),
+            "pbase",
+            "offB + ",
+        ));
+        consts = "let OHW = OH * OW;";
+    } else if c.dx_tap_mask {
+        column.push_str(&conv::tap_mask_setup(
+            (kh, kw, dh, dw),
+            ("cih", "ciw", "-", "OH", "OW"),
+            base_var,
+            "offB + ",
+        ));
+        consts = "let OHW = OH * OW; let DHOW = DH * OW;";
+    }
+    ConvSetup { dims: dims.into(), column, consts }
+}
+
+/// Set-up of `CONV_MODE` 3.
+pub(crate) fn emit_wgrad_setup(s: &mut String, c: &CommonSpec, spec: &Spec, wb: Option<&conv::WgradPlan>) {
+    s.push_str(&conv::weight_grad_dims(spec));
+    if !c.per_img {
+        s.push_str("  let SAN = pu(32u); let SBN = pu(33u);\n");
+    }
+    if let Some(wb) = wb {
+        let _ = writeln!(s, "  let wl = tid % {0}u; let wq = tid / {0}u;", wb.run);
+        s.push_str(&conv::wgrad_b_setup(wb, c.per_img));
     }
 }
 
@@ -426,54 +425,12 @@ pub(crate) fn emit_c_store(
     }
 }
 
-struct Plan {
-    vec: bool,
-    inner: u32,
-    count: u32,
-    step: u32,
-}
-fn plan(vec: bool, trans: bool, rows: u32, cols: u32, threads: u32) -> Plan {
-    let (inner, total) = load_dims(vec, trans, rows, cols);
-    Plan { vec, inner, count: total / threads, step: threads / inner }
-}
-
-fn emit_wg_store(
-    st: &mut String,
-    p: &Plan,
-    (arr, reg, i_var, o_var): (&str, &str, &str, &str),
-    k0s: u32,
-    (row_is_inner, tile_vec): (bool, bool),
-) {
-    for u in 0..p.count {
-        let o = format!("({o_var} + {}u)", u * p.step);
-        if p.vec && !row_is_inner && tile_vec {
-            let _ = writeln!(st, "    {arr}[{k0s}u + {o}][{i_var}] = {reg}[{u}];");
-        } else if p.vec {
-            for k in 0..4 {
-                let (r, c) = if row_is_inner {
-                    (format!("{i_var} * 4u + {k}u"), o.clone())
-                } else {
-                    (o.clone(), format!("{i_var} * 4u + {k}u"))
-                };
-                let _ = writeln!(st, "    {arr}[{k0s}u + {r}][{c}] = {reg}[{u}][{k}];");
-            }
-        } else {
-            let (r, c) = if row_is_inner { (i_var, o.as_str()) } else { (o.as_str(), i_var) };
-            let _ = writeln!(st, "    {arr}[{k0s}u + {r}][{c}] = {reg}[{}][{}];", u / 4, u % 4);
-        }
-    }
-}
-
 pub(crate) fn gen_gemm(spec: &Spec) -> String {
     let c = CommonSpec::decode(spec, 16);
     let (tm, tn, f16) = (spec.get_u32("TM", 8), spec.get_u32("TN", 8), spec.is_f16());
-    let (c_f16, wgx, wgy, conv_mode) = (f16 && !spec.get_bool("OUT_F32"), c.bn / tn, c.bm / tm, c.mode != 0);
+    let (c_f16, wgx, wgy, vb) = (f16 && !spec.get_bool("OUT_F32"), c.bn / tn, c.bm / tm, c.vb && c.mode == 0);
     let threads = wgx * wgy;
-    let (pa, pb) = (plan(c.va, c.ta, c.bm, c.bk, threads), plan(c.vb, c.tb, c.bk, c.bn, threads));
-    let (as_vec, bs_vec) = (pa.vec && c.ta, !conv_mode && pb.vec && !c.tb);
-    let b_pad = if c.mode == 3 && spec.get_bool("WG_PAD") { 4 } else { u32::from(c.tb || c.mode == 3) };
-    let (at, aw) = if as_vec { ("vec4<f32>", c.bm / 4) } else { ("f32", c.bm + 1) };
-    let (bt, bw) = if bs_vec { ("vec4<f32>", c.bn / 4) } else { ("f32", c.bn + b_pad) };
+    let (pa, pb) = (plan_a(&c, threads), plan_b(&c, spec, threads));
 
     let mut s = String::with_capacity(32 * 1024);
     emit_bindings(
@@ -481,8 +438,8 @@ pub(crate) fn gen_gemm(spec: &Spec) -> String {
         &c,
         "",
         ["A", "B", "BIAS", "C"],
-        [wgsl_ty(f16, c.va), wgsl_ty(f16, c.vb && !conv_mode), "T", wgsl_ty(c_f16, c.vc)],
-        wgsl_ty(f16, c.vb && !conv_mode),
+        [wgsl_ty(f16, c.va), wgsl_ty(f16, vb), "T", wgsl_ty(c_f16, c.vc)],
+        wgsl_ty(f16, vb),
         "RES",
     );
     let tx_ty = if wgx == 16 && wgy == 4 {
@@ -494,38 +451,27 @@ pub(crate) fn gen_gemm(spec: &Spec) -> String {
     };
     let _ = writeln!(
         s,
-        "var<workgroup> As: array<array<{at}, {aw}>, {}>;\nvar<workgroup> Bs: array<array<{bt}, {bw}>, {}>;\n\
+        "var<workgroup> As: array<array<vec4<f32>, {}>, {depth}>;\nvar<workgroup> Bs: array<array<vec4<f32>, {}>, {depth}>;\n\
          @compute @workgroup_size({wgx}, {wgy}, 1)\n\
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid3: vec3<u32>) {{\n\
          \x20 let tid = lid3.y * {wgx}u + lid3.x;\n{tx_ty}",
-        2 * c.bk,
-        2 * c.bk
+        pa.width,
+        pb.width,
+        depth = 2 * c.bk
     );
     emit_header_offsets(&mut s, &c);
-    let _ = writeln!(
-        s,
-        "  let ai = tid % {}u; let ao = tid / {}u; let bi = tid % {}u; let bo = tid / {}u;",
-        pa.inner, pa.inner, pb.inner, pb.inner
-    );
-    let wb =
-        (c.mode == 3).then(|| conv::wgrad_b_units(threads, c.bk, c.bn, spec.get_u32("WG_RUN", c.bk.min(16))));
-    emit_conv_setup(&mut s, &c, spec, "bi", "cbase", wb.as_ref());
+    s.push_str(&pa.setup);
+    s.push_str(&pb.setup);
     let _ = writeln!(
         s,
         "  var ra: array<vec4<f32>, {}>; var rb: array<vec4<f32>, {}>;",
-        pa.count.div_ceil(if pa.vec { 1 } else { 4 }).max(1),
-        pb.count.div_ceil(if pb.vec { 1 } else { 4 }).max(1)
+        pa.registers(),
+        pb.registers()
     );
     for i in 0..tm {
         for j in 0..tn / 4 {
             let _ = writeln!(s, "  var acc_{i}_{j} = vec4<f32>(0.0);");
         }
-    }
-    for i in (0..tm / 4).filter(|_| !as_vec) {
-        let _ = writeln!(s, "  let ac{i} = (ty + {}u) * 4u;", i * wgy);
-    }
-    for j in (0..tn / 4).filter(|_| !bs_vec) {
-        let _ = writeln!(s, "  let bc{j} = (tx + {}u) * 4u;", j * wgx);
     }
     let _ = writeln!(
         s,
@@ -533,76 +479,18 @@ pub(crate) fn gen_gemm(spec: &Spec) -> String {
         if c.sites { "kbeg < K && n0 < live" } else { "kbeg < K" }
     );
 
-    let mut load = String::new();
-    let reg_slot = |vec: bool, u: u32, r: &str| {
-        if vec { format!("{r}[{u}]") } else { format!("{r}[{}][{}]", u / 4, u % 4) }
-    };
-    let cast_zero = |vec: bool| if vec { ("vec4<f32>", "vec4<f32>(0.0)") } else { ("f32", "0.0") };
-    let ((ac, az), (bc, bz)) = (cast_zero(pa.vec), cast_zero(pb.vec && !conv_mode));
-    for u in 0..pa.count {
-        load.push_str(&a_load_stmt(
-            &c,
-            (&format!("(ao + {}u)", u * pa.step), "ai"),
-            ("A", &reg_slot(pa.vec, u, "ra"), ac, az),
-        ));
-    }
-    if let Some(wb) = &wb {
-        load.push_str(&conv::wgrad_b_load(
-            wb,
-            "B",
-            |u| format!("rb[{}][{}]", u / 4, u % 4),
-            "f32",
-            "0.0",
-            c.per_img,
-            (c.check_k, c.check_n),
-        ));
-    }
-    for u in (0..pb.count).filter(|_| c.mode != 3) {
-        load.push_str(&b_load_stmt(
-            &c,
-            (&format!("(bo + {}u)", u * pb.step), "bi"),
-            ("B", "cbase", &reg_slot(pb.vec, u, "rb"), bc, bz),
-        ));
-    }
-
-    let store = |sb: u32| -> String {
-        let (mut st, k0s) = (String::new(), sb * c.bk);
-        emit_wg_store(&mut st, &pa, ("As", "ra", "ai", "ao"), k0s, (!c.ta, as_vec));
-        for (u, (run, w)) in wb.iter().flat_map(|wb| wb.units.iter().map(move |w| (wb.run, w))).enumerate() {
-            let _ =
-                writeln!(st, "    Bs[{k0s}u + {} * {run}u + wl][{}] = rb[{}][{}];", w.kq, w.jj, u / 4, u % 4);
-        }
-        if c.mode != 3 {
-            emit_wg_store(&mut st, &pb, ("Bs", "rb", "bi", "bo"), k0s, (c.tb, bs_vec));
-        }
-        st
-    };
+    let load = format!("{}{}", pa.load, pb.load);
+    let store = |sb: u32| pa.store(sb * c.bk) + &pb.store(sb * c.bk);
 
     let compute = |sb: u32| -> String {
         let mut out = String::new();
-        let read4 = |a: &str, r: u32, col: &str| {
-            format!(
-                "vec4<f32>({a}[{r}u][{col}], {a}[{r}u][{col} + 1u], {a}[{r}u][{col} + 2u], {a}[{r}u][{col} + 3u])"
-            )
-        };
-        for kk in 0..c.bk {
-            let r = sb * c.bk + kk;
+        for r in sb * c.bk..(sb + 1) * c.bk {
             out.push_str("    {\n");
             for i in 0..tm / 4 {
-                let v = if as_vec {
-                    format!("As[{r}u][ty + {}u]", i * wgy)
-                } else {
-                    read4("As", r, &format!("ac{i}"))
-                };
-                let _ = writeln!(out, "      let a{i} = {v};");
+                let _ = writeln!(out, "      let a{i} = As[{r}u][ty + {}u];", i * wgy);
             }
             for j in 0..tn / 4 {
-                let v = if bs_vec {
-                    format!("Bs[{r}u][tx + {}u]", j * wgx)
-                } else {
-                    read4("Bs", r, &format!("bc{j}"))
-                };
-                let _ = writeln!(out, "      let b{j} = {v};");
+                let _ = writeln!(out, "      let b{j} = Bs[{r}u][tx + {}u];", j * wgx);
             }
             for i in 0..tm / 4 {
                 for q in 0..4 {

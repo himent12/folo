@@ -21,15 +21,13 @@ pub(crate) use input_grad::{
     PHASE_PIXEL, Phase, subpixel_epilogue_coop, subpixel_epilogue_gemm, subpixel_spec_params,
 };
 pub use sites::conv2d_sites;
-pub(crate) use sites::{
-    SITES_BINDING, SITES_LIVE, forward_column, tap_mask_load, tap_mask_setup, tap_mask_setup_with,
-};
+pub(crate) use sites::{SITES_BINDING, SITES_LIVE, forward_column, tap_mask_load, tap_mask_setup};
 pub use up2x::{Up2xDesc, conv2d_up2x, conv2d_up2x_backward_input, conv2d_up2x_backward_weight_as};
 #[cfg(test)]
 pub(crate) use weight_grad::{LAST_ROUTE, WgradRoute, finish_wgrad};
 pub(crate) use weight_grad::{
-    WgradPlan, can_pointwise_wgrad, plan_wgrad_launch, weight_grad_dims, wgrad_b_load, wgrad_b_setup,
-    wgrad_b_units, wgrad_dispatch_and_finish,
+    WgradPlan, WgradUnit, can_pointwise_wgrad, plan_wgrad_launch, weight_grad_dims, wgrad_b_load,
+    wgrad_b_setup, wgrad_b_units, wgrad_dispatch_and_finish,
 };
 pub use weight_grad::{conv2d_backward_weight, conv2d_backward_weight_as};
 
