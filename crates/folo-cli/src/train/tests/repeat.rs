@@ -169,6 +169,18 @@ fn server_cli_commands_repeat_every_recorded_setting() {
     assert!(lost.is_empty(), "the repeat command loses {} settings: {lost:?}", lost.len());
 }
 
+/// Class names can hold anything that a dataset names a class.
+#[test]
+fn server_cli_commands_repeat_unusual_class_names() {
+    let dir = TestDir::new("cli-repeat-classes");
+    for names in [["-1", "car"], ["traffic light", "O'Brien"], ["car", "a,b"], ["12\" wheel", "id:3"]] {
+        let classes = Some(names.map(String::from).to_vec());
+        let want = TrainConfig { classes, ..TrainConfig::for_arch("folo-n") };
+        let (cmd, got) = repeat(&dir, &want, &other_api_config(), None);
+        assert_eq!(got.classes, want.classes, "{}", cmd.cli);
+    }
+}
+
 /// The two recipes of docs/DATA.md. A run continued from a checkpoint can have them without a trace in its API config.
 #[test]
 fn server_cli_commands_repeat_the_documented_recipes() {
