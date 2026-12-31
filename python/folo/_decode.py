@@ -8,9 +8,10 @@ import struct
 from functools import lru_cache
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Type, TypeVar, Union
 
+from .maps import ClassMap, DepthMap
 from .types import (
-    ClassifyResult, ClassScore, DetectionBox, EffectiveInference, InstanceMask, ObbResult, OrientedBox, PoseResult, PredictionResult,
-    SegmentResult, Timing, TrackResult,
+    ClassifyResult, ClassScore, ClassShare, DepthResult, DetectionBox, EffectiveInference, InstanceMask, ObbResult, OrientedBox,
+    PoseResult, PredictionResult, SegmentResult, SemsegResult, Timing, TrackResult,
 )
 
 # Layouts of the structs in ``crates/folo-ffi/include/folo.h`` (``_ffi.py`` declares the same ones for ``ctypes``).
@@ -24,6 +25,9 @@ CLASSIFY_RESULT = struct.Struct("@IIPNPN4dP")
 CLASS_SCORE = struct.Struct("@IfP")
 OBB_RESULT = PREDICTION
 OBB = struct.Struct("@14fI")
+SEMSEG_RESULT = struct.Struct("@IIPNPN4dP")
+CLASS_SHARE = struct.Struct("@IQdP")
+DEPTH_RESULT = struct.Struct("@IIPN3f4dP")
 
 _P = TypeVar("_P", bound=PredictionResult)
 _new = object.__new__
@@ -173,6 +177,32 @@ def decode_obb(result: Tuple[Any, ...], classes: Tuple[str, ...]) -> ObbResult:
         )
         boxes.append(box)
     return _with_more(decode_prediction((width, height, None, 0, *timing, text), classes), ObbResult, boxes=tuple(boxes))
+
+
+def decode_class_map(result: Tuple[Any, ...], classes: Tuple[str, ...]) -> SemsegResult:
+    """Copies a ``FoloSemsegResult``, unpacked with :data:`SEMSEG_RESULT`, out of native memory."""
+    width, height, pixels, size, table, count, *timing, text = result
+    raw = ctypes.string_at(text) if text else b"{}"
+    meta = prediction_metadata(raw)
+    shares = [
+        ClassShare(class_id, covered, fraction, classes[class_id])
+        for class_id, covered, fraction, _ in CLASS_SHARE.iter_unpack(ctypes.string_at(table, count * CLASS_SHARE.size) if count else b"")
+    ]
+    return SemsegResult._with_json(
+        raw, width=width, height=height, class_map=ClassMap(width, height, ctypes.string_at(pixels, size)), shares=tuple(shares),
+        timing=Timing(*timing), device=meta.device, precision=meta.precision, effective=meta.effective, class_names=classes,
+    )
+
+
+def decode_depth(result: Tuple[Any, ...]) -> DepthResult:
+    """Copies a ``FoloDepthResult``, unpacked with :data:`DEPTH_RESULT`, out of native memory."""
+    width, height, depths, count, nearest, farthest, mean, *timing, text = result
+    raw = ctypes.string_at(text) if text else b"{}"
+    meta = prediction_metadata(raw)
+    return DepthResult._with_json(
+        raw, width=width, height=height, depth=DepthMap(width, height, ctypes.string_at(depths, count * 4), min=nearest, max=farthest, mean=mean),
+        timing=Timing(*timing), device=meta.device, precision=meta.precision, effective=meta.effective,
+    )
 
 
 def _track_counts(raw: bytes, active: int) -> Tuple[int, int]:

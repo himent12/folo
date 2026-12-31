@@ -435,10 +435,9 @@ with folo.Detector("runs/shapes-n/weights/best.folo", device="auto") as det:
     print(det.profile(budget_ms=15.0).recommended)
 ```
 
-`folo.Segmenter`, `folo.PoseEstimator`, `folo.Classifier` and `folo.ObbDetector` run
-[models of other tasks](PYTHON.md#models-of-the-other-tasks-directly): masks, keypoints, image classification and oriented
-boxes. The [C ABI](FFI.md) runs them too, and adds [semantic segmentation](FFI.md#semantic-segmentation) and
-[depth](FFI.md#depth).
+`folo.Folo` also opens [models of other tasks](PYTHON.md#models-of-the-other-tasks-directly): masks, keypoints, image
+classification, oriented boxes, and a [class or a distance for every pixel](PYTHON.md#semantic-segmentation-and-depth). The
+[C ABI](FFI.md) runs all of them too.
 
 ## 10. From an agent
 

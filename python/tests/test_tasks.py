@@ -278,7 +278,7 @@ class TestFoloOnTaskModels(unittest.TestCase):
 
     def test_the_file_decides_which_model_is_opened(self) -> None:
         for task, name in (("detect", "Detector"), ("segment", "Segmenter"), ("pose", "PoseEstimator"), ("classify", "Classifier"),
-                           ("obb", "ObbDetector"), ("depth", "Detector")):
+                           ("obb", "ObbDetector"), ("semseg", "SemanticSegmenter"), ("depth", "DepthEstimator"), ("omni", "Detector")):
             with self.subTest(task), mock.patch("folo.model.inspect_task", return_value=task) as inspect, mock.patch.dict("folo.model._TASK_MODELS"), \
                     mock.patch(f"folo.model.{name}") as kind:
                 if name != "Detector": folo.model._TASK_MODELS[task] = kind  # type: ignore[attr-defined]
@@ -358,7 +358,7 @@ class TestRealTaskModels(unittest.TestCase):
 
     def test_inspect_task(self) -> None:
         self.assertEqual({name: folo.inspect_task(path) for name, path in {**self.models, "detect": self.detector}.items()},
-                         {"segment": "segment", "pose": "pose", "pose2": "pose", "classify": "classify", "obb": "obb", "detect": "detect"})
+                         {"pose2": "pose", **{task: task for task in ("detect", "segment", "pose", "classify", "obb", "semseg", "depth")}})
         with self.assertRaises(FoloIoError): folo.inspect_task("missing.folo")
         with self.assertRaises(FoloInvalidWeightsError): folo.Segmenter(self.models["pose"], device="cpu")
         with self.assertRaises(FoloInvalidWeightsError): folo.PoseEstimator(self.detector, device="cpu")

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import colorsys
+import math
 import os
 from typing import Any, Callable, Iterable, Optional, Sequence, Tuple
 
 from ._images import MemoryImageSource, _is_pil_image, normalize_source
 from ._pillow import to_rgb
 from .errors import FoloMissingToolError
-from .types import ClassScore, DetectionBox, InstanceMask
+from .maps import ClassMap, DepthMap
+from .types import ClassScore, ClassShare, DetectionBox, InstanceMask
 
 # Told apart at a glance next to each other, and dark or light enough for the text colour picked below.
 _PALETTE = (
@@ -27,6 +30,11 @@ _LIMBS = {
     13: ((0, 1), (0, 2), (1, 2), (1, 3), (2, 4), (3, 5), (4, 6), (1, 7), (2, 8), (7, 8), (7, 9), (8, 10), (9, 11), (10, 12)),
 }
 _MASK_ALPHA = 115  # Of 255.
+# Every 15th of the 256 colours of Google's Turbo, by Anton Mikhailov, from far to near.
+_TURBO = (
+    "#30123b", "#3f3e9c", "#4666dd", "#458cfd", "#2fb2f4", "#1ad4d0", "#22ebaa", "#52fa7a", "#8bff4b", "#b7f735", "#dbe236",
+    "#f5c53a", "#fea130", "#f9751d", "#e84b0c", "#ce2d04", "#a91601", "#7a0403",
+)
 _DRAWN_CONF = 0.5  # Keypoints that are less likely to be there are left out.
 
 
@@ -53,11 +61,28 @@ def open_rgb(source: Any, *, bgr: bool = False, purpose: str = "drawing") -> Any
     return Image.frombytes("RGB", (width, height), data)
 
 
+def _rgb(color: str) -> Tuple[int, int, int]:
+    return int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
+
+
+def _with_text(fill: str) -> Tuple[str, str]:
+    """A colour and the text colour that reads on it."""
+    r, g, b = _rgb(fill)
+    return fill, "black" if 0.299 * r + 0.587 * g + 0.114 * b > 140 else "white"
+
+
 def _color(index: int) -> Tuple[str, str]:
     """A box colour and the text colour that reads on it."""
-    fill = _PALETTE[index % len(_PALETTE)]
-    r, g, b = (int(fill[i : i + 2], 16) for i in (1, 3, 5))
-    return fill, "black" if 0.299 * r + 0.587 * g + 0.114 * b > 140 else "white"
+    return _with_text(_PALETTE[index % len(_PALETTE)])
+
+
+def _map_color(class_id: int) -> str:
+    """The colour of a class in a map: that of its boxes, but no two of the 256 classes that a map can hold share one."""
+    if class_id < len(_PALETTE):
+        return _PALETTE[class_id]
+    step = class_id - len(_PALETTE)  # Steps of the golden ratio keep the hues of following classes apart.
+    rgb = colorsys.hsv_to_rgb(step * 0.618034 % 1.0, *((0.8, 0.95), (0.9, 0.6), (0.45, 1.0))[step % 3])
+    return "#" + "".join(f"{round(v * 255):02x}" for v in rgb)
 
 
 def _box_color(box: DetectionBox) -> Tuple[str, str]:
@@ -125,14 +150,63 @@ def draw_boxes(
     return image
 
 
-def draw_classes(image: Any, classes: Sequence[ClassScore], *, line_width: Optional[int] = None, conf: bool = True) -> Any:
-    """Lists the classes of an image in its upper left corner, the best first. Draws on ``image``."""
+def _list(image: Any, entries: Iterable[Tuple[str, Tuple[str, str]]], line_width: Optional[int]) -> Any:
+    """Writes texts in their colours below each other, from the upper left corner on, as far as the image goes."""
     _, ImageDraw, ImageFont, _ = _pillow()
     draw, line, below = ImageDraw.Draw(image), _line_width(image, line_width), 0.0
     font = _font(ImageFont, max(12, line * 6))
-    for one in classes:
-        text = f"{one.class_name} {one.conf:.2f}" if conf else one.class_name
-        below = _write(draw, font, text, _color(one.class_id), line, lambda w, h: (0.0, below)) + 1
+    for text, colors in entries:
+        if below >= image.height:
+            break
+        below = _write(draw, font, text, colors, line, lambda w, h: (0.0, below)) + 1
+    return image
+
+
+def draw_classes(image: Any, classes: Sequence[ClassScore], *, line_width: Optional[int] = None, conf: bool = True) -> Any:
+    """Lists the classes of an image in its upper left corner, the best first. Draws on ``image``."""
+    return _list(image, ((f"{one.class_name} {one.conf:.2f}" if conf else one.class_name, _color(one.class_id)) for one in classes), line_width)
+
+
+def percent(share: ClassShare) -> str:
+    """How much of an image a class covers. What is there is never called 0%."""
+    text = f"{share.fraction:.0%}"
+    return text if text != "0%" else "<1%"
+
+
+def draw_class_map(
+    image: Any, class_map: ClassMap, shares: Sequence[ClassShare], *, line_width: Optional[int] = None, labels: bool = True, conf: bool = True,
+) -> Any:
+    """Tints every pixel in the colour of its class, and lists the classes in the upper left corner. Draws on ``image``."""
+    Image, _, _, _ = _pillow()
+    colors = Image.frombytes("P", (class_map.width, class_map.height), class_map._data)
+    colors.putpalette([v for class_id in range(256) for v in _rgb(_map_color(class_id))])
+    image.paste(Image.blend(image, colors.convert("RGB"), 0.5))
+    if labels:
+        _list(image, ((f"{one.class_name} {percent(one)}" if conf else one.class_name, _with_text(_map_color(one.class_id))) for one in shares), line_width)
+    return image
+
+
+def draw_depth(
+    image: Any, depth: DepthMap, *, line_width: Optional[int] = None, labels: bool = True, depth_range: Optional[Tuple[float, float]] = None,
+) -> Any:
+    """Paints the depths over ``image``: near pixels red and far ones blue, with a key in the upper left corner.
+
+    ``depth_range`` are the depths of the two ends of the colours, by default those of the map.
+    """
+    Image, _, _, _ = _pillow()
+    near, far = (depth.min, depth.max) if depth_range is None else depth_range
+    # What is nearer or farther gets the colour of the end. A map with one depth everywhere is all near.
+    scale = -255.0 / (far - near) if far > near else 0.0
+    if not (near <= far and math.isfinite(far - near) and math.isfinite(scale)):
+        raise ValueError(f"depth_range is the nearest and the farthest depth, got {(near, far)!r}")
+    offset = 255.5 - near * scale
+    level = Image.frombytes("F", (depth.width, depth.height), depth._data).point(lambda v: v * scale + offset).convert("L")
+    anchors = [_rgb(color) for color in _TURBO]
+    table = [round(a + (b - a) * i / 15) for low, high in zip(anchors, anchors[1:]) for i in range(15) for a, b in zip(low, high)]
+    level.putpalette([*table, *anchors[-1]])
+    image.paste(level.convert("RGB"))
+    if labels:
+        _list(image, ((f"{near:.3g}", _with_text(_TURBO[-1])), (f"{far:.3g}", _with_text(_TURBO[0]))), line_width)
     return image
 
 

@@ -175,7 +175,7 @@ class _Request:
         spec, metadata = self.format, read_metadata(weights)
         self.task = metadata.get("folo.task", "detect")
         if self.task not in ("detect", "segment", "pose"):
-            raise _invalid_config(f"export() is for detection, segmentation and pose models, and {weights} is a `{self.task}` model")
+            raise _invalid_config(f"export() is for detection, instance segmentation and pose models, and {weights} is a `{self.task}` model")
         for name, value in (("half", half), ("int8", int8), ("dynamic", dynamic), ("dynamic_batch", dynamic_batch)):
             _require_bool(value, name=name)
         given = {name: value for name, value in options.items() if value is not None}
