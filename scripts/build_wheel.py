@@ -95,7 +95,7 @@ class Platform(NamedTuple):
 
 
 def parse_platform(tag: str) -> Platform:
-    """Reads a wheel platform tag, e.g. `manylinux_2_17_x86_64`, `win_amd64` or `macosx_11_0_arm64`."""
+    """Reads a wheel platform tag, e.g. `manylinux_2_28_x86_64`, `win_amd64` or `macosx_11_0_arm64`."""
     if tag == "win_amd64":
         return Platform(tag, "windows", "x86_64", None)
     if m := re.fullmatch(r"manylinux_(\d+)_(\d+)_(x86_64|aarch64)", tag):
@@ -424,7 +424,7 @@ def check_install(wheel: Path, report: Dict[str, Any]) -> Dict[str, Any]:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Build or check a self-contained folo wheel (docs/RELEASE.md).")
-    parser.add_argument("--platform", metavar="TAG", help="e.g. manylinux_2_17_x86_64, win_amd64, macosx_11_0_arm64")
+    parser.add_argument("--platform", metavar="TAG", help="e.g. manylinux_2_28_x86_64, win_amd64, macosx_11_0_arm64")
     parser.add_argument("--bin-dir", type=Path, metavar="DIR", help="cargo's output folder with both binaries")
     parser.add_argument("--lib", type=Path, metavar="FILE", help="the folo-ffi shared library (default: in --bin-dir)")
     parser.add_argument("--cli", type=Path, metavar="FILE", help="the folo program (default: in --bin-dir)")

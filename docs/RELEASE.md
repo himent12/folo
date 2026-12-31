@@ -96,7 +96,7 @@ git push origin :refs/tags/dryrun-0.2.0 && git tag -d dryrun-0.2.0     # once th
 | `web` | Linux | `apps/studio/dist`: folo-wasm first (`scripts/build-wasm.sh` with SIMD128, wasm-bindgen-cli at the `Cargo.lock` version, binaryen's `wasm-opt` pinned by version and checksum), then `npm ci && npm run build`; fails unless `dist/folo-wasm/` has the module. Shared with every CLI build. Also `folo-wasm.tar.gz`: a `folo-wasm/` folder with the ES module, the `.wasm`, the TypeScript declarations, docs/WASM.md as `README.md` and the licenses |
 | `cli` | Windows, Linux (built in an `ubuntu:22.04` container), macOS (hosted `macos-latest`) | `folo-<target>.zip` (Windows) / `.tar.gz`: a `folo-<target>/` folder with the binary (built with `--features embed-web`), `README.md`, the licenses and `NOTICE-IJG.md` ([folo-bench's](../crates/folo-bench/NOTICE.md)) |
 | `desktop` | Windows | `folo-desktop-x86_64-pc-windows-msvc.zip` with `folo-desktop.exe`, the licenses and `NOTICE-IJG.md`; built with `--profile dist` (thin LTO, one codegen unit; apps/desktop's plain `release` profile is the faster-building development one) |
-| `wheel` | Windows, Linux x86_64 and arm64 (built in manylinux2014 containers), macOS | `folo-<version>-py3-none-<platform>.whl`: the [Python wheels](#python-wheels) |
+| `wheel` | Windows, Linux x86_64 and arm64 (built in `manylinux_2_28` containers), macOS | `folo-<version>-py3-none-<platform>.whl`: the [Python wheels](#python-wheels) |
 | `docker` | Linux | nothing: builds the [`Dockerfile`](DOCKER.md) and checks the image (its user, `folo doctor` with the embedded Studio, `folo serve` on a published port, a clean `docker stop`). No registry gets the image |
 | `release` | Linux | adds `install.sh` and `install.ps1` from `scripts/`, checks every `.sha256`, writes `SHA256SUMS`, uploads everything as the `release-<version>` artifact, creates or refreshes the draft release (tags, and dispatches with `tag` and `draft`) or previews it (dispatches with `tag` only) |
 | `install-test` | Linux, Windows | runs the `install.sh` / `install.ps1` assets against those assets (`--base-url`), checks the installed `folo` (and `folo-desktop`), checks that a tampered archive is refused, and runs the installed Linux `folo` in an `ubuntu:22.04` container, where it must start without loader warnings |
@@ -114,13 +114,15 @@ library and the `folo` program (with Studio) into one wheel per platform:
 | wheel | built on | installed and run on |
 |---|---|---|
 | `win_amd64` | the Windows runner | the runner, with Python 3.13 and 3.9 |
-| `manylinux_2_17_x86_64` | the Linux runner, in PyPA's `manylinux2014` image | the runner with Python 3.13, and glibc 2.17 with Python 3.9 in that image |
-| `manylinux_2_17_aarch64` (optional) | GitHub-hosted `ubuntu-24.04-arm`, the same way | the same |
+| `manylinux_2_28_x86_64` | the Linux runner, in PyPA's `manylinux_2_28` image | the runner with Python 3.13, and glibc 2.28 with Python 3.9 in that image |
+| `manylinux_2_28_aarch64` (optional) | GitHub-hosted `ubuntu-24.04-arm`, the same way | the same |
 | `macosx_11_0_arm64` (optional, with the macOS build) | GitHub-hosted `macos-latest` | the runner, with Python 3.13 |
 
 "Installed and run" is `--verify`: pip installs the wheel offline into a fresh venv, `import folo` has to load the
 wheel's own library, `folo.devices()` has to list the CPU, and `folo --version` has to print the release's version.
 The packager also reads the binaries and refuses a wheel whose tag promises an older glibc or macOS than they need.
+glibc 2.28 (RHEL 8, Debian 10, Ubuntu 20.04) is as old as it gets: the `folo` program calls `renameat2`, which is not in
+2.17, the next older manylinux version. The Linux archive is a separate build and needs glibc 2.35 (see below).
 
 The wheels are release assets only. Nothing uploads them to PyPI. Their names carry the version, since pip reads it
 from there, so they have no `releases/latest/download/` address.

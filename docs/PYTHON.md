@@ -19,7 +19,7 @@ published as `latest` ([RELEASE.md](RELEASE.md)); until then, use a checkout as 
 native library and the `folo` program with Studio embedded, so it needs no Rust and no other package:
 
 ```sh
-pip install https://github.com/himent12/folo/releases/download/v0.1.0/folo-0.1.0-py3-none-manylinux_2_17_x86_64.whl
+pip install https://github.com/himent12/folo/releases/download/v0.1.0/folo-0.1.0-py3-none-manylinux_2_28_x86_64.whl
 python -c "import folo; print(folo.devices())"
 folo doctor
 ```
@@ -27,8 +27,8 @@ folo doctor
 | system | end of the wheel's name |
 |---|---|
 | Windows x64 | `win_amd64.whl` |
-| Linux x86_64, glibc 2.17 or newer | `manylinux_2_17_x86_64.whl` |
-| Linux arm64, glibc 2.17 or newer | `manylinux_2_17_aarch64.whl` |
+| Linux x86_64, glibc 2.28 or newer | `manylinux_2_28_x86_64.whl` |
+| Linux arm64, glibc 2.28 or newer | `manylinux_2_28_aarch64.whl` |
 | macOS 11 or newer on Apple silicon, when the release has it | `macosx_11_0_arm64.whl` |
 
 The version is in the file name, so there is no `latest` link: take the address from the release page. Add extras as

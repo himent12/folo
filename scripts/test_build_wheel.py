@@ -19,7 +19,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_wheel as bw  # noqa: E402
 
-LINUX, WINDOWS, MACOS = "manylinux_2_17_x86_64", "win_amd64", "macosx_11_0_arm64"
+LINUX, WINDOWS, MACOS = "manylinux_2_28_x86_64", "win_amd64", "macosx_11_0_arm64"
 
 
 def elf(versions=("GLIBC_2.2.5", "GLIBC_2.17"), needed=("libc.so.6", "libgcc_s.so.1"), machine=0x3E):
@@ -56,7 +56,7 @@ def macho(minimum=(11, 0), cpu=0x0100000C, legacy=False):
     return struct.pack("<8I", 0xFEEDFACF, cpu, 0, 6, 2, len(uuid + command), 0, 0) + uuid + command
 
 
-NATIVE = {LINUX: elf(), "manylinux_2_17_aarch64": elf(machine=0xB7), WINDOWS: pe(), MACOS: macho()}
+NATIVE = {LINUX: elf(), "manylinux_2_28_aarch64": elf(machine=0xB7), WINDOWS: pe(), MACOS: macho()}
 
 
 class WheelTest(unittest.TestCase):
@@ -94,7 +94,7 @@ class WheelTest(unittest.TestCase):
 class BuildTest(WheelTest):
     def test_every_release_platform_gets_its_library_and_program(self):
         for tag, library, program in ((LINUX, "libfolo_ffi.so", "folo"), (WINDOWS, "folo_ffi.dll", "folo.exe"),
-                                      ("manylinux_2_17_aarch64", "libfolo_ffi.so", "folo"),
+                                      ("manylinux_2_28_aarch64", "libfolo_ffi.so", "folo"),
                                       (MACOS, "libfolo_ffi.dylib", "folo")):
             with self.subTest(tag):
                 wheel = self.build(tag)
@@ -177,7 +177,7 @@ class PlatformTest(WheelTest):
             bw.check_binary("x", data, bw.parse_platform(tag))
 
     def test_a_tag_must_not_promise_more_than_the_binary_keeps(self):
-        self.refused(LINUX, elf(("GLIBC_2.4", "GLIBC_2.35", "GLIBC_2.9")), r"needs glibc 2\.35, newer than the 2\.17")
+        self.refused(LINUX, elf(("GLIBC_2.4", "GLIBC_2.35", "GLIBC_2.9")), r"needs glibc 2\.35, newer than the 2\.28")
         bw.check_binary("x", elf(("GLIBC_2.4", "GLIBC_2.35")), bw.parse_platform("manylinux_2_35_x86_64"))
         self.refused(LINUX, elf(needed=("libc.so.6", "libssl.so.3")), r"links libssl\.so\.3")
         self.refused(MACOS, macho((14, 2)), r"needs macOS 14\.2, newer than the 11\.0")
@@ -189,7 +189,7 @@ class PlatformTest(WheelTest):
     def test_damaged_and_unknown_files_are_refused(self):
         for data in (b"", b"#!/bin/sh\n", b"MZ", elf()[:70], macho()[:40]):
             self.refused(LINUX, data, "not an ELF|damaged")
-        for tag in ("linux_x86_64", "win32", "any", "manylinux_2_17_riscv64"):
+        for tag in ("linux_x86_64", "win32", "any", "manylinux_2_28_riscv64"):
             self.assertRaises(bw.WheelError, bw.parse_platform, tag)
 
     def test_no_wheel_is_left_behind_when_a_binary_is_refused(self):
