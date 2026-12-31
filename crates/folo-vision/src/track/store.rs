@@ -1,0 +1,283 @@
+//! The tracks a tracker holds, and the two-stage association that ByteTrack and BoT-SORT share.
+
+use crate::boxes::Xyxy;
+use crate::nms::Detection;
+
+use super::assign::Association;
+use super::gmc::AffineWarp;
+use super::kalman::{BoxFilter, KalmanBox};
+use super::{CoastingTrack, TrackConfig, TrackedDetection};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrackState {
+    Tentative,
+    Tracked,
+    Lost,
+}
+
+/// What a tracker remembers about a track besides its filter.
+pub(crate) trait Memory {
+    /// The box to report while the track is matched, if it is not the filtered one.
+    fn observed(&self) -> Option<Xyxy> {
+        None
+    }
+
+    /// Moves remembered positions with the camera.
+    fn warp(&mut self, _warp: &AffineWarp) {}
+}
+
+impl Memory for () {}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Track<F = KalmanBox, M = ()> {
+    pub(crate) id: u64,
+    pub(crate) kalman: F,
+    pub(crate) class_id: u32,
+    pub(crate) score: f32,
+    pub(crate) age: u32,
+    pub(crate) hits: u32,
+    pub(crate) time_since_update: u32,
+    pub(crate) state: TrackState,
+    pub(crate) memory: M,
+}
+
+impl<F: BoxFilter, M: Memory> Track<F, M> {
+    /// Counts a match. The caller updates the filter.
+    pub(super) fn count_match(&mut self, det: &Detection, class_aware: bool) {
+        self.hits += 1;
+        self.score = det.score;
+        self.time_since_update = 0;
+        if !class_aware {
+            self.class_id = det.class;
+        }
+    }
+
+    pub(super) fn to_detection(&self) -> TrackedDetection {
+        let observed = if self.time_since_update == 0 { self.memory.observed() } else { None };
+        TrackedDetection {
+            track_id: self.id,
+            age: self.age,
+            hits: self.hits,
+            class_id: self.class_id,
+            score: self.score,
+            bbox: observed.unwrap_or_else(|| self.kalman.bbox()),
+        }
+    }
+
+    fn forecast(&self, steps: u32) -> TrackedDetection {
+        let now = self.to_detection();
+        if steps == 0 {
+            return now;
+        }
+        TrackedDetection { bbox: self.kalman.forecast_bbox(steps, self.state == TrackState::Lost), ..now }
+    }
+}
+
+/// The three association rounds of [`TrackStore::two_stage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// Active and lost tracks against high-confidence detections.
+    High,
+    /// Active tracks that are still unmatched against low-confidence detections.
+    Low,
+    /// Tentative tracks against the high-confidence detections that are left.
+    Tentative,
+}
+
+/// Where the two-stage trackers differ. `id_of` maps a detection's index in `dets` to its canonical index.
+pub(super) trait TwoStagePolicy<F, M> {
+    fn associate(
+        &self,
+        stage: Stage,
+        tracks: &[Track<F, M>],
+        dets: &[Detection],
+        id_of: impl Fn(usize) -> usize,
+    ) -> Association;
+
+    /// Remembers the detection that a track was matched to.
+    fn remember(&self, memory: &mut M, id: usize);
+
+    /// The memory of a track that starts at a detection.
+    fn start(&self, id: usize) -> M;
+}
+
+/// Usable detections with a score of at least `low_thresh`, best first, and each one's index in the input.
+pub(super) fn canonical(detections: &[Detection], low_thresh: f32) -> Vec<(Detection, usize)> {
+    let mut valid: Vec<(Detection, usize)> = detections
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, d)| usable(d, low_thresh))
+        .map(|(i, d)| (d, i))
+        .collect();
+    valid.sort_unstable_by(|a, b| Detection::cmp_desc(&a.0, &b.0).then(a.1.cmp(&b.1)));
+    valid
+}
+
+pub(super) fn usable(d: &Detection, low_thresh: f32) -> bool {
+    d.score.is_finite()
+        && d.score >= low_thresh
+        && d.bbox.is_finite()
+        && d.bbox.x2 > d.bbox.x1
+        && d.bbox.y2 > d.bbox.y1
+}
+
+/// Every live track by state, each list sorted by ascending ID between updates.
+#[derive(Clone, Debug)]
+pub(crate) struct TrackStore<F = KalmanBox, M = ()> {
+    pub(crate) frame_id: u64,
+    pub(crate) next_id: u64,
+    pub(crate) tracked: Vec<Track<F, M>>,
+    pub(crate) tentative: Vec<Track<F, M>>,
+    pub(crate) lost: Vec<Track<F, M>>,
+}
+
+impl<F: BoxFilter, M: Memory> TrackStore<F, M> {
+    pub(super) fn new() -> Self {
+        TrackStore { frame_id: 0, next_id: 1, tracked: Vec::new(), tentative: Vec::new(), lost: Vec::new() }
+    }
+
+    pub(super) fn reset(&mut self) {
+        (self.frame_id, self.next_id) = (0, 1);
+        self.tracked.clear();
+        self.tentative.clear();
+        self.lost.clear();
+    }
+
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Track<F, M>> {
+        self.tracked.iter_mut().chain(&mut self.tentative).chain(&mut self.lost)
+    }
+
+    pub(super) fn active_tracks(&self) -> Vec<TrackedDetection> {
+        self.tracked.iter().map(Track::to_detection).collect()
+    }
+
+    pub(super) fn coasting_tracks(&self) -> Vec<CoastingTrack> {
+        self.lost
+            .iter()
+            .map(|t| CoastingTrack { track: t.to_detection(), time_since_update: t.time_since_update })
+            .collect()
+    }
+
+    pub(super) fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> {
+        self.tracked.iter().chain(&self.lost).find(|t| t.id == track_id).map(|t| t.kalman.velocity())
+    }
+
+    pub(super) fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> {
+        let cap = self.tracked.len() + if include_lost { self.lost.len() } else { 0 };
+        let mut out = Vec::with_capacity(cap);
+        out.extend(self.tracked.iter().map(|t| t.forecast(steps)));
+        if include_lost {
+            out.extend(self.lost.iter().map(|t| t.forecast(steps)));
+            out.sort_unstable_by_key(|t| t.track_id);
+        }
+        out
+    }
+
+    /// Starts a track at `det`.
+    pub(super) fn spawn(&mut self, det: &Detection, min_hits: u32, memory: M) {
+        let confirmed = min_hits <= 1;
+        let tr = Track {
+            id: self.next_id,
+            kalman: F::from_bbox(det.bbox),
+            class_id: det.class,
+            score: det.score,
+            age: 1,
+            hits: 1,
+            time_since_update: 0,
+            state: if confirmed { TrackState::Tracked } else { TrackState::Tentative },
+            memory,
+        };
+        self.next_id += 1;
+        if confirmed {
+            self.tracked.push(tr);
+        } else {
+            self.tentative.push(tr);
+        }
+    }
+
+    pub(super) fn sort(&mut self) {
+        self.tracked.sort_unstable_by_key(|t| t.id);
+        self.lost.sort_unstable_by_key(|t| t.id);
+    }
+
+    /// Matches predicted tracks to the canonical detections `valid`, then starts and retires tracks.
+    pub(super) fn two_stage(
+        &mut self,
+        cfg: &TrackConfig,
+        mut valid: Vec<Detection>,
+        policy: &impl TwoStagePolicy<F, M>,
+    ) {
+        let split = valid.partition_point(|d| d.score >= cfg.high_thresh);
+        let (high_dets, low_dets) = valid.split_at(split);
+
+        // Stage 1: active + lost vs high-conf detections. Refill the emptied state
+        // vectors in place. The assignment indexes the pool in its original ID order.
+        let mut pool = Vec::with_capacity(self.tracked.len() + self.lost.len());
+        pool.append(&mut self.tracked);
+        if !self.lost.is_empty() {
+            pool.append(&mut self.lost);
+            pool.sort_unstable_by_key(|t| t.id);
+        }
+        let first = policy.associate(Stage::High, &pool, high_dets, |i| i);
+        let mut remain_active = Vec::new();
+        for (mut tr, matched) in pool.into_iter().zip(first.by_track) {
+            if let Some(di) = matched {
+                tr.kalman.update(high_dets[di].bbox);
+                tr.count_match(&high_dets[di], cfg.class_aware);
+                policy.remember(&mut tr.memory, di);
+                tr.state = TrackState::Tracked;
+                self.tracked.push(tr);
+            } else if tr.state == TrackState::Tracked {
+                remain_active.push(tr);
+            } else {
+                tr.time_since_update += 1;
+                if tr.time_since_update <= cfg.track_buffer {
+                    self.lost.push(tr);
+                }
+            }
+        }
+
+        // Stage 2: unmatched active tracks vs low-conf detections.
+        let second = policy.associate(Stage::Low, &remain_active, low_dets, |i| split + i);
+        for (mut tr, matched) in remain_active.into_iter().zip(second.by_track) {
+            if let Some(di) = matched {
+                tr.kalman.update(low_dets[di].bbox);
+                tr.count_match(&low_dets[di], cfg.class_aware);
+                policy.remember(&mut tr.memory, split + di);
+                self.tracked.push(tr);
+            } else if cfg.track_buffer > 0 {
+                (tr.state, tr.time_since_update) = (TrackState::Lost, 1);
+                self.lost.push(tr);
+            }
+        }
+
+        // Stage 3: keep the surviving high detections in canonical order for confirmation and births.
+        let ids: Vec<usize> =
+            first.det_used.iter().enumerate().filter(|(_, used)| !**used).map(|(i, _)| i).collect();
+        valid.truncate(split);
+        let mut used = first.det_used.into_iter();
+        valid.retain(|_| !used.next().unwrap());
+        let third = policy.associate(Stage::Tentative, &self.tentative, &valid, |i| ids[i]);
+        let previous = std::mem::take(&mut self.tentative);
+        for (mut tr, matched) in previous.into_iter().zip(third.by_track) {
+            let Some(di) = matched else { continue };
+            tr.kalman.update(valid[di].bbox);
+            tr.count_match(&valid[di], cfg.class_aware);
+            policy.remember(&mut tr.memory, ids[di]);
+            if tr.hits >= cfg.min_hits {
+                tr.state = TrackState::Tracked;
+                self.tracked.push(tr);
+            } else {
+                self.tentative.push(tr);
+            }
+        }
+
+        for ((det, used), &id) in valid.iter().zip(third.det_used).zip(&ids) {
+            if !used && det.score >= cfg.new_track_thresh {
+                self.spawn(det, cfg.min_hits, policy.start(id));
+            }
+        }
+        self.sort();
+    }
+}

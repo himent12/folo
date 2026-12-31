@@ -32,7 +32,8 @@ tta/paired.rs      Reciprocal matching of a square view and a mirrored square vi
 tta/pyramid.rs     Four-view groups, scale-dependent scores and repeated localization
 tta/pyramid/readout/  Optional learned score and edge corrections, offline fit and tests
 edges/                Optional single-pass RGB box localization, runtime `LoadedEdgeTable` JSON loader (`table.rs`), training exporter and tests
-track/             ByteTrack multi-object tracking (mod.rs: ByteTracker, TrackConfig, TrackedDetection, Predictor::predict_sequence; kalman.rs; assign.rs)
+track/             Multi-object tracking: mod.rs (ByteTracker, TrackConfig, TrackedDetection, Predictor::predict_sequence), botsort.rs, ocsort.rs,
+                   multi.rs (MultiObjectTracker over all three), gmc.rs (camera motion), reid.rs (appearance), frame.rs, store.rs, kalman.rs, assign.rs
 segment/, pose/, task_head/   instance segmentation and pose models: heads, losses, metrics, files, trainer
 export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs / v2_frontier.rs (FOLO v2-Iso), task.rs (segmentation and pose heads), decode.rs, proto.rs
 precompile.rs      GPU pipeline precompile for a run's kernels
@@ -790,9 +791,32 @@ for end-to-end and preprocessing times.
 - `PredictOptions` explicitly rejects combining `tta` and `tile` in one call (`Error::Config`) so callers choose
   one inference strategy without compounding double-merge distortion.
 
-### Multi-object tracking (ByteTrack)
-`folo_vision::track` wires a deterministic, zero-external-dependency ByteTrack tracker (`ByteTracker`, `TrackConfig`,
-`TrackedDetection`) into `Predictor::predict_sequence` (`SequenceFrame`):
+### Multi-object tracking
+`folo_vision::track` has three deterministic trackers with no external dependencies. They share `TrackConfig`,
+`TrackedDetection` and the exact Hungarian assignment, and `MultiObjectTracker` puts all of them behind one interface:
+
+| `TrackerKind` | Choose it for | What it adds |
+|---|---|---|
+| `bytetrack` (default) | A camera that stands still, and the lowest cost | |
+| `botsort` | A camera that pans, zooms or shakes. Objects that differ in looks | Camera motion compensation, scores in the matching cost, optional appearance |
+| `ocsort` | Objects that turn or stop while hidden | Matching by the last observed box and by direction |
+
+```rust
+use folo_vision::track::{BotSortConfig, FrameContext, MultiObjectTracker, TrackerConfig};
+
+let config = TrackerConfig::BotSort(BotSortConfig { with_reid: true, ..Default::default() });
+let mut tracker = MultiObjectTracker::new(config)?;
+for frame in &frames {
+    let detections = predictor.predict(frame)?.detections;
+    let tracks = tracker.update_with(&detections, &FrameContext::new().with_image(frame)?)?;
+}
+```
+
+`tracker.update(&detections)` works for every kind too. Without pixels BoT-SORT cannot follow the camera or see color.
+`Predictor::predict_sequence_with` runs detection and any tracker over a slice of frames, and
+`Predictor::predict_sequence` does it with ByteTrack.
+
+**ByteTrack** (`ByteTracker`):
 - Each track runs a decoupled 8-state constant-velocity Kalman filter `[cx, cy, a, h, vx, vy, va, vh]` as four closed-form
   2×2 updates with coasting height-velocity damping.
 - Every `ByteTracker::update` step canonically sorts valid detections and runs optimal IoU assignment (exact rectangular
@@ -801,13 +825,76 @@ for end-to-end and preprocessing times.
   detections (`low_thresh <= score < high_thresh`) without spawning new tracks from low-score noise. Unmatched
   high-confidence detections above `new_track_thresh` spawn new tracks (`min_hits` confirmation), and lost tracks coast
   up to `track_buffer` missed frames before retiring.
-- Association skips disjoint boxes only for positive IoU thresholds. After removing rows and columns without
-  candidates, it can accept distinct, unique row minima directly in the solver's orientation. Ties and conflicts
-  still use the full rectangular Hungarian assignment so equal-cost matches keep the same IDs. Run
-  `cargo bench -p folo-vision --bench tracking` to measure tracker-only p50 and p95 on precomputed sequences.
-- `Predictor::predict_sequence` runs frames in bounded batches (with GPU OOM half-batch fallback) at
-  `conf.min(track_cfg.low_thresh)` without mutating `Predictor::config()`, so stage-2 occlusion recovery works out of
-  the box across CPU, int8 (`u8_stem`), GPU, `f16`, and `o2o` models.
+
+**BoT-SORT** (`BotSortTracker`, [Aharon et al. 2022](https://arxiv.org/abs/2206.14651)) has the same two stages, with:
+- A filter over `[cx, cy, w, h]` with noise in proportion to the width and height.
+- **Camera motion compensation.** Predicted tracks, with their velocity and covariance, move by the affine warp between
+  the last two frames before they are matched. The warp comes from the pixels (`GmcMethod::SparseBlockFlow`) or from
+  the caller (`FrameContext::with_warp`), for example from a gimbal. The paper multiplies the width and height by the
+  same 2×2 matrix as the center, which changes the size of boxes when the camera rolls. FOLO only scales them.
+- `IoU * score` as the similarity in the first stage and for tentative tracks (`fuse_score`).
+- **Appearance** (`with_reid`, off by default). The cost of a pair is the lower of its IoU cost and half its cosine
+  distance, if the IoU is at least `proximity_iou` and the half distance at most `appearance_dist`. Embeddings come
+  from the caller (`FrameContext::with_embeddings`), or else from a built-in color histogram of four horizontal bands
+  (`track::describe`). The histogram tells a red shirt from a blue one, not two players of the same team.
+
+**OC-SORT** (`OcSortTracker`, [Cao et al. 2023](https://arxiv.org/abs/2203.14360)) reports the observed box of an active
+track, and uses its filter over `[cx, cy, area, aspect ratio]` only to predict:
+- **Recovery** matches what is left by each track's last observed box, for objects that stopped or turned around.
+- **Momentum** lowers the cost of a pair that keeps the track's direction over the last `delta_t` frames, by up to
+  `inertia / 2`.
+- **Re-update** replays a gap once the object is found again, over the straight line between the two observations.
+- `use_low_scores` matches the tracks that are left to low-confidence detections before recovery, in the order of the
+  authors' code. Unlike ByteTrack's second stage, it includes lost and tentative tracks, so a low score can bring an ID
+  back or confirm a track. `gmc` adds camera motion compensation. Both are off by default.
+
+**Camera motion** (`CameraMotion`, `track/gmc.rs`) is found on a grayscale copy of at most 320 pixels per side. An
+exhaustive search gives one shift for the whole picture. Block matching of textured patches refines it on two levels,
+and Lucas-Kanade steps find the fraction of a pixel. A seeded RANSAC and least squares then fit the affine warp.
+Detected objects are left out, and a change of exposure does not look like motion. If too few patches agree, as after a
+cut, the warp is the identity. A warp always spans one frame: after a frame without pixels, the next one is not
+compensated. Known limits:
+- **Objects.** One that covers a large part of the picture and is *not* among the detections can be mistaken for the
+  camera. So can one that fills nearly all of it, detected or not: when detections leave too little background, as in a
+  dense crowd, their pixels count too.
+- **Pictures that repeat**, such as tiles or a fence. The shortest motion that fits is used, so a small shake usually
+  stays small, and a longer pan is taken for a shorter one. The result can still be off by a tile or more: some of these
+  pictures are not recognized as repeating.
+- **Small pictures.** Below about 100 pixels per side there are too few patches, and the warp is the identity.
+
+Association skips disjoint boxes only for positive IoU thresholds. After removing rows and columns without candidates, it
+can accept distinct, unique row minima directly in the solver's orientation. Ties and conflicts still use the full
+rectangular Hungarian assignment so equal-cost matches keep the same IDs.
+
+`predict_sequence` and `predict_sequence_with` run frames in bounded batches (with GPU OOM half-batch fallback) at
+`conf.min(low_thresh)` without mutating `Predictor::config()`, so stage-2 occlusion recovery works out of the box across
+CPU, int8 (`u8_stem`), GPU, `f16`, and `o2o` models.
+
+ID switches and the number of IDs given out, on the synthetic scenes of `tests/detect/track_scenes.rs`, from the
+`tracking` bench. Fewer is better, and the best possible is 0 switches:
+
+| Scene | People | ByteTrack | BoT-SORT | BoT-SORT without camera motion | OC-SORT | OC-SORT with camera motion |
+|---|---:|---:|---:|---:|---:|---:|
+| A camera that pans, turns and zooms | 56 | 983 / 409 | **0 / 56** | 981 / 467 | 981 / 358 | **0 / 56** |
+| Dancers that hide and turn, camera still | 120 | 216 / 277 | 238 / 310 | 238 / 310 | **123 / 200** | **123 / 200** |
+
+The scenes are built to show these two weaknesses of ByteTrack. They do not replace a real benchmark: the trackers have
+not been measured on MOT17, MOT20 or DanceTrack yet. In OC-SORT, recovery brings the whole gain on dancers. Over 32
+speeds and gap lengths with 8 seeds each, ByteTrack had 6,959 switches and OC-SORT 5,643, or 7,255 without recovery,
+5,615 without re-update and 5,596 without momentum.
+
+Time per frame from the same bench, p50 / p95, the median of three runs on a Core i7-1360P laptop that also ran other
+builds. Detection is not included. Expect twice these times when the processor runs at half its clock:
+
+| Objects | ByteTrack | BoT-SORT | OC-SORT |
+|---:|---:|---:|---:|
+| 4 | 0.6 / 0.7 µs | 0.8 / 0.8 µs | 1.0 / 1.3 µs |
+| 16 | 2.8 / 4.2 µs | 3.2 / 3.6 µs | 4.6 / 5.1 µs |
+| 96 | 33 / 35 µs | 42 / 65 µs | 51 / 56 µs |
+| 300 | 170 / 221 µs | 290 / 459 µs | 192 / 202 µs |
+
+Camera motion compensation adds 0.9 / 1.4 ms at 640×360 and 1280×720, 1.1 / 1.6 ms at 1920×1080 and 2.0 / 2.7 ms at
+3840×2160.
 
 ### Inference presets and device profiling (`preset/`)
 `folo_vision::preset` centralizes `fast`, `balanced`, and `accurate` inference presets (`InferencePreset`) and automatic
@@ -1018,5 +1105,5 @@ The integration tests in `crates/folo-vision/tests/` are grouped into four binar
 `v1.rs`, `v2.rs`, `v2_e2e.rs`, `v2_fdr_mhc.rs`, `v2_frontier.rs`, `o2o.rs`, `onnx.rs`, `task_onnx.rs`), `train/` (`main.rs`,
 `assign_loss.rs`, `distill.rs`, `distill_weights.rs`, `wave7.rs`, `auto_batch.rs`, `harden.rs`, `normuon_frontier.rs`), `detect/`
 (`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `presets/` (`mod.rs`, `profile.rs`),
-`tile_tta.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
+`tile_tta.rs`, `track_advanced.rs`, `track_scenes.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
 `distill.rs`, `train_amp.rs`).

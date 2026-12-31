@@ -1,7 +1,15 @@
-//! ByteTrack-style multi-object tracking ([`ByteTracker`]) wired into [`Predictor::predict_sequence`].
+//! Multi-object tracking: [`ByteTracker`], [`BotSortTracker`] and [`OcSortTracker`], each on its own or behind
+//! [`MultiObjectTracker`], wired into [`Predictor::predict_sequence`] and [`Predictor::predict_sequence_with`].
 
 mod assign;
+mod botsort;
+mod frame;
+mod gmc;
 mod kalman;
+mod multi;
+mod ocsort;
+mod reid;
+mod store;
 
 use folo_data::Image;
 use serde::{Deserialize, Serialize};
@@ -16,8 +24,16 @@ use crate::predict::{Predictor, Timing, add_preds_timing, ms, rect_canvas};
 use crate::tile::{check_image, check_unit};
 use crate::tta::run_views_with_oom_fallback;
 
-use self::assign::associate;
-use self::kalman::KalmanBox;
+use self::assign::{Association, associate};
+use self::kalman::BoxFilter;
+use self::store::{Stage, Track, TrackStore, TwoStagePolicy, usable};
+
+pub use self::botsort::{BotSortConfig, BotSortTracker};
+pub use self::frame::FrameContext;
+pub use self::gmc::{AffineWarp, CameraMotion, GmcMethod};
+pub use self::multi::{MultiObjectTracker, TrackerConfig, TrackerKind};
+pub use self::ocsort::{OcSortConfig, OcSortTracker};
+pub use self::reid::{APPEARANCE_DIM, describe};
 
 const SEQUENCE_BATCH: usize = 8;
 const CALIBRATED_LOGIT_HEADROOM: f64 = 1.5;
@@ -145,57 +161,75 @@ pub struct SequenceFrame {
     pub timing: Timing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TrackState {
-    Tentative,
-    Tracked,
-    Lost,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct Track {
-    pub(crate) id: u64,
-    pub(crate) kalman: KalmanBox,
-    pub(crate) class_id: u32,
-    pub(crate) score: f32,
-    pub(crate) age: u32,
-    pub(crate) hits: u32,
-    pub(crate) time_since_update: u32,
-    pub(crate) state: TrackState,
-}
-
-impl Track {
-    fn apply_match(&mut self, det: &Detection, class_aware: bool) {
-        self.kalman.update(det.bbox);
-        self.hits += 1;
-        self.score = det.score;
-        self.time_since_update = 0;
-        if !class_aware {
-            self.class_id = det.class;
+/// The read-only methods of a tracker with a `store`.
+macro_rules! tracker_accessors {
+    () => {
+        /// Number of frames processed since creation or the last `reset`.
+        pub fn frame_id(&self) -> u64 {
+            self.store.frame_id
         }
-    }
 
-    fn to_detection(&self) -> TrackedDetection {
-        TrackedDetection {
-            track_id: self.id,
-            age: self.age,
-            hits: self.hits,
-            class_id: self.class_id,
-            score: self.score,
-            bbox: self.kalman.bbox(),
+        /// Number of currently active confirmed tracks.
+        pub fn active_count(&self) -> usize {
+            self.store.tracked.len()
         }
-    }
+
+        /// Number of currently coasting lost tracks in the recovery buffer.
+        pub fn lost_count(&self) -> usize {
+            self.store.lost.len()
+        }
+
+        /// Snapshot of currently active confirmed tracks sorted by ascending `track_id`.
+        pub fn active_tracks(&self) -> Vec<TrackedDetection> {
+            self.store.active_tracks()
+        }
+
+        /// Snapshot of currently coasting (occluded/unmatched) confirmed tracks sorted by ascending `track_id`.
+        pub fn coasting_tracks(&self) -> Vec<CoastingTrack> {
+            self.store.coasting_tracks()
+        }
+
+        /// Current Kalman center velocity `(vx, vy)` in pixels per frame for an active or coasting track.
+        pub fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> {
+            self.store.track_velocity(track_id)
+        }
+
+        /// Non-mutating `steps`-ahead constant-velocity forecast for all active tracks (and optionally
+        /// coasting lost tracks), sorted by ascending `track_id`.
+        pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> {
+            self.store.forecast(steps, include_lost)
+        }
+    };
 }
+use tracker_accessors;
 
 /// Deterministic two-stage ByteTrack multi-object tracker.
 #[derive(Clone, Debug)]
 pub struct ByteTracker {
     cfg: TrackConfig,
-    frame_id: u64,
-    next_id: u64,
-    tracked: Vec<Track>,
-    tentative: Vec<Track>,
-    lost: Vec<Track>,
+    store: TrackStore,
+}
+
+/// ByteTrack matches by IoU alone and remembers nothing but the filter.
+impl<F: BoxFilter> TwoStagePolicy<F, ()> for TrackConfig {
+    fn associate(
+        &self,
+        stage: Stage,
+        tracks: &[Track<F>],
+        dets: &[Detection],
+        _id_of: impl Fn(usize) -> usize,
+    ) -> Association {
+        let min_iou = match stage {
+            Stage::High => self.match_iou,
+            Stage::Low => self.second_match_iou,
+            Stage::Tentative => self.tentative_match_iou,
+        };
+        associate(tracks, dets, min_iou, self.class_aware)
+    }
+
+    fn remember(&self, _memory: &mut (), _id: usize) {}
+
+    fn start(&self, _id: usize) {}
 }
 
 impl Default for ByteTracker {
@@ -208,14 +242,7 @@ impl ByteTracker {
     /// Create a new tracker with validated [`TrackConfig`].
     pub fn new(cfg: TrackConfig) -> Result<Self> {
         cfg.validate()?;
-        Ok(ByteTracker {
-            cfg,
-            frame_id: 0,
-            next_id: 1,
-            tracked: Vec::new(),
-            tentative: Vec::new(),
-            lost: Vec::new(),
-        })
+        Ok(ByteTracker { cfg, store: TrackStore::new() })
     }
 
     /// The tracker's configuration.
@@ -223,62 +250,11 @@ impl ByteTracker {
         &self.cfg
     }
 
-    /// Number of frames processed since creation or the last [`ByteTracker::reset`].
-    pub fn frame_id(&self) -> u64 {
-        self.frame_id
-    }
-
-    /// Number of currently active confirmed tracks.
-    pub fn active_count(&self) -> usize {
-        self.tracked.len()
-    }
-
-    /// Number of currently coasting lost tracks in the recovery buffer.
-    pub fn lost_count(&self) -> usize {
-        self.lost.len()
-    }
-
-    /// Snapshot of currently active confirmed tracks sorted by ascending `track_id`.
-    pub fn active_tracks(&self) -> Vec<TrackedDetection> {
-        self.tracked.iter().map(Track::to_detection).collect()
-    }
-
-    /// Snapshot of currently coasting (occluded/unmatched) confirmed tracks sorted by ascending `track_id`.
-    pub fn coasting_tracks(&self) -> Vec<CoastingTrack> {
-        self.lost
-            .iter()
-            .map(|t| CoastingTrack { track: t.to_detection(), time_since_update: t.time_since_update })
-            .collect()
-    }
-
-    /// Current Kalman center velocity `(vx, vy)` in pixels per frame for an active or coasting track.
-    pub fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> {
-        self.tracked.iter().chain(&self.lost).find(|t| t.id == track_id).map(|t| t.kalman.velocity())
-    }
-
-    /// Non-mutating `steps`-ahead constant-velocity forecast for all active tracks (and optionally
-    /// coasting lost tracks), sorted by ascending `track_id`.
-    pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> {
-        let cap = self.tracked.len() + if include_lost { self.lost.len() } else { 0 };
-        let mut out = Vec::with_capacity(cap);
-        for t in &self.tracked {
-            out.push(TrackedDetection { bbox: t.kalman.forecast_bbox(steps, false), ..t.to_detection() });
-        }
-        if include_lost {
-            for t in &self.lost {
-                out.push(TrackedDetection { bbox: t.kalman.forecast_bbox(steps, true), ..t.to_detection() });
-            }
-            out.sort_unstable_by_key(|t| t.track_id);
-        }
-        out
-    }
+    tracker_accessors!();
 
     /// Clear all active, tentative, and lost tracks and reset frame and track ID counters.
     pub fn reset(&mut self) {
-        (self.frame_id, self.next_id) = (0, 1);
-        self.tracked.clear();
-        self.tentative.clear();
-        self.lost.clear();
+        self.store.reset();
     }
 
     /// Process one frame's detections and return active confirmed [`TrackedDetection`]s sorted by ascending `track_id`.
@@ -296,119 +272,23 @@ impl ByteTracker {
         detections: &[Detection],
         priors: &[TrackPriorBox],
     ) -> Vec<TrackedDetection> {
-        self.frame_id += 1;
+        self.store.frame_id += 1;
 
-        let mut valid: Vec<Detection> = detections
-            .iter()
-            .copied()
-            .filter(|d| {
-                d.score.is_finite()
-                    && d.score >= self.cfg.low_thresh
-                    && d.bbox.is_finite()
-                    && d.bbox.x2 > d.bbox.x1
-                    && d.bbox.y2 > d.bbox.y1
-            })
-            .collect();
+        let mut valid: Vec<Detection> =
+            detections.iter().copied().filter(|d| usable(d, self.cfg.low_thresh)).collect();
         valid.sort_unstable_by(Detection::cmp_desc);
 
-        let split = valid.partition_point(|d| d.score >= self.cfg.high_thresh);
-        let (high_dets, low_dets) = valid.split_at(split);
-
-        for (list, coasting) in
-            [(&mut self.tracked, false), (&mut self.tentative, false), (&mut self.lost, true)]
-        {
-            for t in list.iter_mut() {
-                let prev_center = (!priors.is_empty()).then(|| t.kalman.center());
-                t.age += 1;
-                t.kalman.predict(coasting);
-                if let Some(prev) = prev_center
-                    && let Some(prior) = priors.iter().rfind(|p| p.track_id == t.id)
-                {
-                    t.kalman.blend_with_prior(prior.predicted_bbox, prev, prior.trust);
-                }
+        for t in self.store.iter_mut() {
+            let prev_center = (!priors.is_empty()).then(|| t.kalman.center());
+            t.age += 1;
+            t.kalman.predict(t.time_since_update > 0);
+            if let Some(prev) = prev_center
+                && let Some(prior) = priors.iter().rfind(|p| p.track_id == t.id)
+            {
+                t.kalman.blend_with_prior(prior.predicted_bbox, prev, prior.trust);
             }
         }
-
-        // Stage 1: active + lost vs high-conf detections. Refill the emptied state
-        // vectors in place. The assignment indexes the pool in its original ID order.
-        let mut pool = Vec::with_capacity(self.tracked.len() + self.lost.len());
-        pool.append(&mut self.tracked);
-        if !self.lost.is_empty() {
-            pool.append(&mut self.lost);
-            pool.sort_unstable_by_key(|t| t.id);
-        }
-        let first = associate(&pool, high_dets, self.cfg.match_iou, self.cfg.class_aware);
-        let mut remain_active = Vec::new();
-        for (mut tr, matched) in pool.into_iter().zip(first.by_track) {
-            if let Some(di) = matched {
-                tr.apply_match(&high_dets[di], self.cfg.class_aware);
-                tr.state = TrackState::Tracked;
-                self.tracked.push(tr);
-            } else if tr.state == TrackState::Tracked {
-                remain_active.push(tr);
-            } else {
-                tr.time_since_update += 1;
-                if tr.time_since_update <= self.cfg.track_buffer {
-                    self.lost.push(tr);
-                }
-            }
-        }
-
-        // Stage 2: unmatched active tracks vs low-conf detections.
-        let second = associate(&remain_active, low_dets, self.cfg.second_match_iou, self.cfg.class_aware);
-        for (mut tr, matched) in remain_active.into_iter().zip(second.by_track) {
-            if let Some(di) = matched {
-                tr.apply_match(&low_dets[di], self.cfg.class_aware);
-                self.tracked.push(tr);
-            } else if self.cfg.track_buffer > 0 {
-                (tr.state, tr.time_since_update) = (TrackState::Lost, 1);
-                self.lost.push(tr);
-            }
-        }
-
-        // Stage 3: keep the surviving high detections in canonical order for confirmation and births.
-        valid.truncate(split);
-        let mut used = first.det_used.into_iter();
-        valid.retain(|_| !used.next().unwrap());
-        let third = associate(&self.tentative, &valid, self.cfg.tentative_match_iou, self.cfg.class_aware);
-        let previous = std::mem::take(&mut self.tentative);
-        for (mut tr, matched) in previous.into_iter().zip(third.by_track) {
-            let Some(di) = matched else { continue };
-            tr.apply_match(&valid[di], self.cfg.class_aware);
-            if tr.hits >= self.cfg.min_hits {
-                tr.state = TrackState::Tracked;
-                self.tracked.push(tr);
-            } else {
-                self.tentative.push(tr);
-            }
-        }
-
-        for (det, used) in valid.iter().zip(third.det_used) {
-            if used || det.score < self.cfg.new_track_thresh {
-                continue;
-            }
-
-            let (id, confirmed) = (self.next_id, self.cfg.min_hits <= 1);
-            self.next_id += 1;
-            let tr = Track {
-                id,
-                kalman: KalmanBox::from_bbox(det.bbox),
-                class_id: det.class,
-                score: det.score,
-                age: 1,
-                hits: 1,
-                time_since_update: 0,
-                state: if confirmed { TrackState::Tracked } else { TrackState::Tentative },
-            };
-            if confirmed {
-                self.tracked.push(tr);
-            } else {
-                self.tentative.push(tr);
-            }
-        }
-
-        self.tracked.sort_unstable_by_key(|t| t.id);
-        self.lost.sort_unstable_by_key(|t| t.id);
+        self.store.two_stage(&self.cfg, valid, &self.cfg);
         self.active_tracks()
     }
 }
@@ -453,7 +333,18 @@ fn canvas_runs(frames: &[Image], imgsz: u32, rect: bool) -> Vec<(usize, usize)> 
 impl Predictor {
     /// Detect and track objects across an ordered sequence of frames using [`ByteTracker`].
     pub fn predict_sequence(&self, frames: &[Image], track_cfg: &TrackConfig) -> Result<Vec<SequenceFrame>> {
-        let mut tracker = ByteTracker::new(track_cfg.clone())?;
+        self.predict_sequence_with(frames, &TrackerConfig::ByteTrack(track_cfg.clone()))
+    }
+
+    /// [`Self::predict_sequence`] with any tracker. Those that follow the camera or match by appearance read the
+    /// frames too.
+    pub fn predict_sequence_with(
+        &self,
+        frames: &[Image],
+        tracker_cfg: &TrackerConfig,
+    ) -> Result<Vec<SequenceFrame>> {
+        let mut tracker = MultiObjectTracker::new(tracker_cfg.clone())?;
+        let track_cfg = tracker_cfg.shared();
         if frames.is_empty() {
             return Ok(Vec::new());
         }
@@ -487,7 +378,8 @@ impl Predictor {
 
             for pred in preds {
                 let t_trk = Instant::now();
-                let tracks = tracker.update(&pred.detections);
+                let context = FrameContext::new().with_image(&frames[frame_index])?;
+                let tracks = tracker.update_with(&pred.detections, &context)?;
                 out.push(SequenceFrame {
                     frame_index,
                     width: pred.width,

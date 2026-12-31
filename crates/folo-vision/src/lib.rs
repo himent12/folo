@@ -31,8 +31,9 @@
 //! - [`tile`]: SAHI tiled inference ([`TileConfig`], [`Predictor::predict_tiled`]) for small objects in large images.
 //! - [`tta`]: Test-Time Augmentation ([`TtaConfig`], [`PredictOptions`], [`Predictor::predict_tta`]) with
 //!   multi-scale + horizontal-flip ensembling and cross-view box fusion.
-//! - [`track`]: ByteTrack multi-object tracking ([`ByteTracker`], [`TrackConfig`], [`TrackedDetection`],
-//!   [`Predictor::predict_sequence`]).
+//! - [`track`]: multi-object tracking with ByteTrack, BoT-SORT and OC-SORT ([`ByteTracker`], [`BotSortTracker`],
+//!   [`OcSortTracker`], or [`MultiObjectTracker`] over all three) and camera motion compensation
+//!   ([`CameraMotion`]), wired into [`Predictor::predict_sequence`] and [`Predictor::predict_sequence_with`].
 //! - [`segment`] and [`pose`]: detectors that also outline objects or place keypoints on them, with their losses,
 //!   metrics, trainer and files.
 //! - [`condense`]: zero-teacher structural model condensation ([`CondenseOptions`], [`CondenseReport`],
@@ -109,7 +110,11 @@ pub use preset::{
     resolve_inference,
 };
 pub use tile::{TileConfig, TileMergeMetric, TileRect};
-pub use track::{ByteTracker, CoastingTrack, SequenceFrame, TrackConfig, TrackPriorBox, TrackedDetection};
+pub use track::{
+    AffineWarp, BotSortConfig, BotSortTracker, ByteTracker, CameraMotion, CoastingTrack, FrameContext,
+    GmcMethod, MultiObjectTracker, OcSortConfig, OcSortTracker, SequenceFrame, TrackConfig, TrackPriorBox,
+    TrackedDetection, TrackerConfig, TrackerKind,
+};
 pub use train::{
     AutoBatchPlan, AutoBatchRequest, BatchLimitFactor, LocalExchange, LocalSwarmTrainer, TrainConfig,
     TrainData, TrainOptions, TrainRecipe, Trainer, auto_batch_plan, parse_device_list, probe_batch_size,
