@@ -150,8 +150,9 @@ def shared(a: Scene, b: Scene) -> dict:
     """How alike the edge errors of two variants are on the objects both found.
 
     `shared` is their cosine: 1 if they point the same way, 0 if unrelated. A few very loose boxes can dominate it, so
-    `same_direction` counts edges instead (0.5 if unrelated). `ratio` is how large the errors of `b` are against those of `a`,
-    which a cosine does not see. `shuffled` is the cosine with every object paired with another one: an offset common to all."""
+    `same_direction` counts edges instead (about 0.5 if unrelated). `ratio` is how large the errors of `b` are against those of `a`,
+    which a cosine does not see. `shuffled` is the cosine with every object paired with another one: high if all have an offset
+    in common, or by chance if there are few."""
     _, i, j = np.intersect1d(a.match[0][a.hit], b.match[0][b.hit], return_indices=True)
     if len(i) < ENOUGH:
         return {"objects": len(i), "shared": None, "same_direction": None, "ratio": None, "shuffled": None}
@@ -183,8 +184,8 @@ def averaged(a: Scene, b: Scene) -> dict:
 
 
 def gain(a: Scene, b: Scene) -> dict:
-    """The mean gain of two variants from averaging with each other. What the weaker one gains only because its partner is
-    better, the better one loses, so this is close to what their differences are worth."""
+    """The mean gain of two variants from averaging with each other. The better one mostly loses what the weaker one gains
+    only because its partner is better, so this is nearer to what their differences are worth. The two need not cancel."""
     one, two = averaged(a, b), averaged(b, a)
     return {**{k: (one[k] + two[k]) / 2 for k in one}, "each": [one["both"], two["both"]]}
 

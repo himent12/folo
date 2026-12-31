@@ -164,8 +164,8 @@ It splits what is missing to 100 AP into three losses that add up:
 - **`centre` and `size`** share out `fit` between boxes in the wrong place and boxes of the wrong size. The two depend on
   each other, so each gets the mean of the AP from repairing it first and from repairing it last. About equal values are
   what four edges give that are off independently of each other, so they do not point to a problem with either.
-- **`opposite edges`** is near 0 for independent edges, positive if whole boxes are too large or too small, and negative
-  if they are shifted.
+- **`opposite edges`** is near 0 for edges that err independently and to both sides alike, positive if whole boxes are too
+  large or too small, and negative if they are shifted.
 - **`order`** is the AP to gain if the scores of the found objects of a class were dealt out again, the highest to the
   tightest box. Boxes with equal scores stay as they are. It uses the labels, so no model can count on it.
 
@@ -176,14 +176,16 @@ of them found is left out, so a variant that is far off on some objects does not
 
 - **`shared`** is the cosine of their edge errors, as shares of the object's sides: near 1 if both are wrong at the same
   edges in the same direction, near 0 if their errors are unrelated. A few very loose boxes can dominate it. `same
-  direction` is the share of edges that err to the same side and does not have that weakness; 0.5 means unrelated.
+  direction` is the share of edges that err to the same side and does not have that weakness. It is about 0.5 for unrelated
+  errors that go to both sides alike.
 - **`ratio`** is how large the errors of the second variant are against the first. `shared` does not see that: a variant
-  with half the error in the same places also gets 1.
-- **`shuffled`** is `shared` with every object paired with another one. If it is high, the variants have an offset in
-  common that is the same for all objects.
+  with half the error in the same places also gets 1. A few very loose boxes can dominate this number too.
+- **`shuffled`** is `shared` with every object paired with another one, in one random order. A value near `shared` over
+  many objects points to an offset that all objects have in common. With few objects it can be high by chance.
 - **`boxes`, `confidence` and `both`** are the AP from averaging these between the two variants, as the mean of both
-  directions. This shows what their differences are worth. One direction alone would also reward the better partner. A
-  box without a partner keeps half its score. It is not a way to run FOLO.
+  directions. This shows roughly what their differences are worth. One direction alone would also reward the better
+  partner; the mean removes most of that, but not always all, and it can be negative if one variant is much worse. A box
+  without a partner keeps half its score. It is not a way to run FOLO.
 
 A high `shared` with a `ratio` near 1 means that these two variants have most of their box error in common. It does not
 say why: inexact labels and a flaw that both have look the same. Nor does it say that no other model or training would
