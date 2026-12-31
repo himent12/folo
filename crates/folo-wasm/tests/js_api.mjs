@@ -11,8 +11,8 @@ const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const pkg = resolve(process.argv[2] ?? join(repo, "apps/studio/public/folo-wasm"));
 const folo = await import(pathToFileURL(join(pkg, "folo_wasm.js")));
 const {
-  FoloClassifier, FoloDetector, FoloObbDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloSemSeg, FoloTracker,
-  FoloWorld, inspectModelTask,
+  FoloClassifier, FoloDepth, FoloDetector, FoloObbDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloSemSeg,
+  FoloTracker, FoloWorld, inspectModelTask,
 } = folo;
 await folo.default({ module_or_path: readFileSync(join(pkg, "folo_wasm_bg.wasm")) });
 
@@ -246,19 +246,22 @@ test("loading a model with the wrong class names the right one", async () => {
   await assert.rejects(FoloClassifier.load(task("obb"), options), error("obb", "classify", "FoloObbDetector"));
   await assert.rejects(FoloSemSeg.load(task("segment"), options), error("segment", "semseg", "FoloSegmenter"));
   await assert.rejects(FoloSegmenter.load(task("semseg"), options), error("semseg", "segment", "FoloSemSeg"));
-  await assert.rejects(FoloObbDetector.load(task("depth"), options), {
-    message: "this .folo file holds a `depth` model, not a `obb` model",
+  await assert.rejects(FoloDepth.load(task("semseg"), options), error("semseg", "depth", "FoloSemSeg"));
+  await assert.rejects(FoloObbDetector.load(task("depth"), options), error("depth", "obb", "FoloDepth"));
+  await assert.rejects(FoloDepth.load(task("world-vae"), options), {
+    message: "this .folo file holds a `world-vae` model, not a `depth` model",
   });
 });
 
-/** A semantic segmentation model that gives every pixel class 2: its weights are zeros, but for the bias of that class. */
-async function semsegModel(classes) {
-  const detector = {
-    family: "folo", spec: 1, scale: "n", depth: 0.5, width: 0.25, max_channels: 1024, num_classes: classes.length,
-    in_channels: 3, strides: [8, 16, 32], reg_max: 16, head: "o2m", bn_eps: 0.001, bn_momentum: 0.03,
-  };
-  const config = { family: "folo-semseg", spec: 1, arch: "folo-n", classes, imgsz: 32, detector, ignore_index: 255 };
-  const metadata = { ...described, "folo.task": "semseg", "folo.arch": "folo-n-semseg", "folo.config": JSON.stringify(config) };
+const detector = {
+  family: "folo", spec: 1, scale: "n", depth: 0.5, width: 0.25, max_channels: 1024, num_classes: 1,
+  in_channels: 3, strides: [8, 16, 32], reg_max: 16, head: "o2m", bn_eps: 0.001, bn_momentum: 0.03,
+};
+
+/** A `.folo` file for `Class` with this task and config, whose weights are zeros, but for the value `one` of `bias`. */
+async function zeroModel(Class, name, config, bias, one) {
+  const full = { family: `folo-${name}`, spec: 1, arch: "folo-n", imgsz: 32, detector, ...config };
+  const metadata = { ...described, "folo.task": name, "folo.arch": `folo-n-${name}`, "folo.config": JSON.stringify(full) };
   const weights = (shapes) => {
     const tensors = {};
     let end = 0;
@@ -268,14 +271,13 @@ async function semsegModel(classes) {
       tensors[name] = { dtype: "F32", shape, data_offsets: [start, end] };
     }
     const bytes = file(metadata, end, tensors);
-    const bias = tensors["decoder.out.bias"];
-    if (bias?.shape[0] === classes.length) {
-      new DataView(bytes.buffer).setFloat32(bytes.length - end + bias.data_offsets[0] + 4 * 2, 1, true);
+    if (tensors[bias]?.shape[0] > one) {
+      new DataView(bytes.buffer).setFloat32(bytes.length - end + tensors[bias].data_offsets[0] + 4 * one, 1, true);
     }
     return bytes;
   };
   // The loader names the tensors that a file lacks, and then the shapes that it wants.
-  const problems = (shapes) => FoloSemSeg.load(weights(shapes), { backend: "cpu" }).then(() => assert.fail("loaded"), (e) => e.message);
+  const problems = (shapes) => Class.load(weights(shapes), { backend: "cpu" }).then(() => assert.fail("loaded"), (e) => e.message);
   const names = [...(await problems([])).matchAll(/missing `([^`]+)`/g)].map((m) => m[1]);
   const empty = await problems(names.map((name) => [name, [0]]));
   const wanted = empty.matchAll(/`([^`]+)` has shape \[0\] in the file, \[([\d, ]+)\] in the model/g);
@@ -284,9 +286,18 @@ async function semsegModel(classes) {
   return weights(shapes);
 }
 
+/** An array whose buffer was transferred away. */
+const detached = (array) => {
+  structuredClone(array, { transfer: [array.buffer] });
+  return array;
+};
+
 test("semantic segmentation returns a mask as bytes and paints it", async () => {
   const classes = ["road", "person", "sky"];
-  const model = await FoloSemSeg.load(await semsegModel(classes), { backend: "cpu", modelId: "m" });
+  // Every pixel gets class 2.
+  const config = { classes, ignore_index: 255, detector: { ...detector, num_classes: classes.length } };
+  const bytes = await zeroModel(FoloSemSeg, "semseg", config, "decoder.out.bias", 2);
+  const model = await FoloSemSeg.load(bytes, { backend: "cpu", modelId: "m" });
   const { colors, task: of } = model.info();
   assert.deepEqual([of, model.backend, colors], ["semseg", "cpu", ["#4cc9f0", "#f72585", "#ffb703"]]);
   const image = { data: Uint8ClampedArray.from({ length: 6 * 4 * 4 }, (_, i) => i), width: 6, height: 4 };
@@ -311,6 +322,7 @@ test("semantic segmentation returns a mask as bytes and paints it", async () => 
   assert.deepEqual(model.colorize(mask, { opacity: 1, classes: ["Person"] }), layer([9, 1, 9, 9, 9, 1], 255));
   const own = model.colorize(mask, { opacity: 1, colors: ["#010203", "#040506", "#070809"] });
   assert.deepEqual([...own.subarray(0, 12)], [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255]);
+  assert.deepEqual(model.colorize(mask, { range: "auto" }), model.colorize(mask), "an option of depth maps");
   const before = image.data.slice();
   const painted = model.overlayRgba(mask, image, undefined, undefined, { opacity: 1 });
   const want = before.map((v, i) => {
@@ -322,20 +334,94 @@ test("semantic segmentation returns a mask as bytes and paints it", async () => 
   assert.deepEqual(model.overlayRgba(mask, image.data, 6, 4, { opacity: 1 }), want);
   assert.deepEqual(image.data, before, "the image stays as it is");
 
-  const detached = Uint8Array.of(0, 1, 2, 255, 0, 1);
-  structuredClone(detached, { transfer: [detached.buffer] });
   for (const [bad, message] of [
     [undefined, "colorize: expected a mask { data, width, height }"],
     [mask.data, "colorize: expected a mask { data, width, height }"],
     [{ ...mask, width: 4 }, "colorize: expected one byte per pixel of a 4x2 mask, got 6"],
     [{ ...mask, height: 0 }, "colorize: height must be a positive integer, got 0"],
+    // Its picture would have 2 GiB, one byte more than wasm can allocate.
+    [{ ...mask, width: 32768, height: 16384 }, "colorize: mask is too large (32768x16384)"],
     [{ ...mask, data: [0, 1, 2, 0, 1, 2] }, "colorize: expected a Uint8Array, Uint8ClampedArray or ArrayBuffer"],
-    [{ ...mask, data: detached }, "colorize: the buffer is detached (it was transferred)"],
+    [{ ...mask, data: detached(Uint8Array.of(0, 1, 2, 255, 0, 1)) }, "colorize: the buffer is detached (it was transferred)"],
   ]) {
     assert.throws(() => model.colorize(bad), { message });
   }
   assert.throws(() => model.colorize(mask, { opacity: 2 }), /opacity must be finite and in \[0, 1\], got 2/);
   assert.throws(() => model.overlayRgba(mask, image.data), { message: "overlayRgba: width and height are required" });
+  model.free();
+});
+
+test("depth estimation returns a map of floats and paints it", async () => {
+  const config = { min_depth: 1, max_depth: 5 };
+  const bytes = await zeroModel(FoloDepth, "depth", config, "depth.out.bias", 0);
+  const model = await FoloDepth.load(bytes, { backend: "cpu", modelId: "m" });
+  const { depthRange, classes, task: of } = model.info();
+  assert.deepEqual([of, model.backend, depthRange, classes], ["depth", "cpu", [1, 5], []]);
+  const image = { data: Uint8ClampedArray.from({ length: 6 * 4 * 4 }, (_, i) => i), width: 6, height: 4 };
+  const { timing, depth: found, ...result } = await model.predict(image);
+  assert.deepEqual(result, { model_id: "m", image: { width: 6, height: 4 }, device: "cpu", backend: "cpu" });
+  assert.ok(timing.total_ms > 0);
+  // The bias of 1 goes through a sigmoid into the range.
+  const each = found.data[0];
+  assert.ok(Math.abs(each - (1 + 4 / (1 + Math.exp(-1)))) < 1e-5, `${each}`);
+  const { meanDepth, ...rest } = found;
+  assert.deepEqual(rest, { width: 6, height: 4, data: new Float32Array(24).fill(each), minDepth: each, maxDepth: each });
+  assert.ok(Math.abs(meanDepth - each) < 1e-6);
+  assert.equal((await model.predict(image.data, 6, 4, { rect: false })).depth.data.length, 24);
+  await assert.rejects(model.predict(image, undefined, undefined, { mapSize: 31 }), /^Error: map_size must be in 32/);
+
+  // A map over an image twice as large, with values that are no depth.
+  const map = { width: 3, height: 2, data: Float32Array.of(2, 4, 3, 0, NaN, 1) };
+  const alphas = (rgba) => [...rgba].filter((_, i) => i % 4 === 3);
+  const turbo = model.colorize(map);
+  assert.ok(turbo instanceof Uint8ClampedArray);
+  assert.deepEqual(alphas(turbo), [255, 255, 255, 0, 0, 255]);
+  assert.deepEqual([...turbo.subarray(4, 8), ...turbo.subarray(20)], [48, 18, 59, 255, 122, 4, 3, 255], "far, near");
+  const inferno = model.colorize(map, { colormap: "inferno", range: [2, 4], opacity: 0.2 });
+  assert.deepEqual([...inferno.subarray(0, 8)], [252, 255, 164, 51, 0, 0, 4, 51]);
+  assert.deepEqual(inferno.subarray(20), inferno.subarray(0, 4), "beyond the range");
+  // Its own copy of the values: an array in the middle of a buffer.
+  const shifted = { ...map, data: new Float32Array([9, 9, ...map.data, 9]).subarray(2, 8) };
+  assert.deepEqual(model.colorize(shifted), turbo);
+  const before = image.data.slice();
+  const want = before.map((v, i) => {
+    const cell = 3 * Math.floor((i >> 2) / 12) + Math.floor(((i >> 2) % 6) / 2);
+    return i % 4 < 3 && map.data[cell] > 0 ? turbo[4 * cell + (i % 4)] : v;
+  });
+  assert.deepEqual(model.overlayRgba(map, image, undefined, undefined, { opacity: 1 }), want);
+  assert.deepEqual(model.overlayRgba(map, image.data, 6, 4, { opacity: 1 }), want);
+  assert.notDeepEqual(model.overlayRgba(map, image), want, "half the strength by default");
+  assert.deepEqual(image.data, before, "the image stays as it is");
+
+  for (const [bad, message] of [
+    [undefined, "colorize: expected a depth map { data, width, height }"],
+    [map.data, "colorize: expected a depth map { data, width, height }"],
+    [{ ...map, width: 4 }, "colorize: expected one depth per pixel of a 4x2 depth map, got 6"],
+    [{ ...map, height: 1.5 }, "colorize: height must be a positive integer, got 1.5"],
+    [{ ...map, width: 32768, height: 16384 }, "colorize: depth map is too large (32768x16384)"],
+    [{ ...map, width: 65536, height: 65536 }, "colorize: depth map is too large (65536x65536)"],
+    [{ ...map, data: [...map.data] }, "colorize: expected the depths in a Float32Array"],
+    [{ ...map, data: new Uint8Array(24) }, "colorize: expected the depths in a Float32Array"],
+    [
+      { ...map, data: new Float32Array(new SharedArrayBuffer(24)) },
+      "colorize: the depths are in shared memory: pass a copy, such as data.slice()",
+    ],
+    [{ ...map, data: detached(Float32Array.of(1, 2, 3, 4, 5, 6)) }, "colorize: the buffer is detached (it was transferred)"],
+  ]) {
+    assert.throws(() => model.colorize(bad), { message });
+  }
+  for (const range of [[4, 2], [2, 2], [0, 1e39], [-3e38, 3e38]]) {
+    assert.throws(() => model.colorize(map, { range }), /^Error: range must be \[near, far\] with near < far and a finite/);
+  }
+  assert.throws(() => model.colorize(map, { range: [0, NaN] }), { message: "invalid options: range[1] must be finite, got NaN" });
+  for (const range of [[1], [1, 2, 3], ["1", 2], "auto", 5]) {
+    const message = "invalid options: range must be [near, far], two numbers";
+    assert.throws(() => model.colorize(map, { range }), { message }, String(range));
+    assert.throws(() => model.overlayRgba(map, image, undefined, undefined, { range }), { message }, String(range));
+  }
+  assert.throws(() => model.colorize(map, { colormap: "jet" }), /unknown variant `jet`, expected `turbo` or `inferno`/);
+  assert.throws(() => model.colorize(map, { opacity: 2 }), /opacity must be finite and in \[0, 1\], got 2/);
+  assert.throws(() => model.overlayRgba(map, image.data), { message: "overlayRgba: width and height are required" });
   model.free();
 });
 

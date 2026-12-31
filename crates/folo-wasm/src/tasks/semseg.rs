@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use super::TaskInfo;
 use super::paint::{PaintOptions, css_colors};
 use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime};
-use super::segment::{MASK_SIZE, grid_size, resized};
+use super::segment::{grid_size, resized};
 use crate::detector::{Backend, Instant, LoadOptions, err, ms, validate_rgba};
 
 /// Options of [`SemSegmenter::predict`]. `None` stands for the default. (JS: `FoloSemSegOptions`; camelCase, unknown
@@ -120,7 +120,7 @@ impl SemSegmenter {
         height: u32,
         opts: SemSegOptions,
     ) -> Result<SemSegResult, String> {
-        let grid = grid_size([width, height], opts.mask_size.unwrap_or(MASK_SIZE))?;
+        let grid = grid_size([width, height], "mask_size", opts.mask_size)?;
         let Outputs { net: logits, letterbox, preprocess_ms, inference_ms } =
             self.0.run(rgba, width, height, opts.rect.unwrap_or(true)).await?;
         let start = Instant::now();

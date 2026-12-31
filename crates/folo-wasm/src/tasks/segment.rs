@@ -14,8 +14,8 @@ use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime, detector_tensors};
 use super::{TaskInfo, TaskOptions, TaskResult};
 use crate::detector::{Instant, LoadOptions, err, ms};
 
-/// Default of [`SegmentOptions::mask_size`] and [`super::SemSegOptions::mask_size`].
-pub(super) const MASK_SIZE: u32 = 2048;
+/// Default of [`SegmentOptions::mask_size`], [`super::SemSegOptions::mask_size`] and [`super::DepthOptions::map_size`].
+const MASK_SIZE: u32 = 2048;
 /// Largest value of the same options.
 const MAX_MASK_SIZE: u32 = 8192;
 /// Memory that the masks of one call may take, if it finds as many objects as it may keep.
@@ -142,7 +142,7 @@ impl Segmenter {
         if !(0.0..=1.0).contains(&cfg.mask_threshold) {
             return Err(format!("mask_threshold must be in 0..=1, got {}", cfg.mask_threshold));
         }
-        let grid = mask_grid([width, height], opts.mask_size.unwrap_or(MASK_SIZE), cfg.nms.max_det)?;
+        let grid = mask_grid([width, height], opts.mask_size, cfg.nms.max_det)?;
         let Outputs { net, letterbox, preprocess_ms, inference_ms } =
             self.0.run(rgba, width, height, opts.common.rect()).await?;
         let start = Instant::now();
@@ -172,10 +172,12 @@ impl Segmenter {
     }
 }
 
-/// The size of the grid for the masks of an image: the image's own, unless its longest side is above `limit`.
-pub(super) fn grid_size(image: [u32; 2], limit: u32) -> Result<[u32; 2], String> {
+/// The size of the grid for the masks or the depth map of an image: the image's own, unless its longest side is above
+/// `limit`, which the option called `name` gives.
+pub(super) fn grid_size(image: [u32; 2], name: &str, limit: Option<u32>) -> Result<[u32; 2], String> {
+    let limit = limit.unwrap_or(MASK_SIZE);
     if !(32..=MAX_MASK_SIZE).contains(&limit) {
-        return Err(format!("mask_size must be in 32..={MAX_MASK_SIZE}, got {limit}"));
+        return Err(format!("{name} must be in 32..={MAX_MASK_SIZE}, got {limit}"));
     }
     let longest = image[0].max(image[1]);
     let scale = (f64::from(limit) / f64::from(longest)).min(1.0);
@@ -183,8 +185,8 @@ pub(super) fn grid_size(image: [u32; 2], limit: u32) -> Result<[u32; 2], String>
 }
 
 /// [`grid_size`], unless `max_det` masks of that size take too much memory.
-fn mask_grid(image: [u32; 2], limit: u32, max_det: usize) -> Result<[u32; 2], String> {
-    let grid @ [w, h] = grid_size(image, limit)?;
+fn mask_grid(image: [u32; 2], limit: Option<u32>, max_det: usize) -> Result<[u32; 2], String> {
+    let grid @ [w, h] = grid_size(image, "mask_size", limit)?;
     let bytes = u64::from(w.div_ceil(64)) * 8 * u64::from(h);
     if bytes.saturating_mul(max_det as u64) > MAX_MASK_BYTES {
         return Err(format!(
@@ -273,7 +275,7 @@ mod tests {
     #[test]
     fn points_on_the_edge_of_the_grid_stay_on_the_image() {
         let image = [2560, 173];
-        let grid = mask_grid(image, MASK_SIZE, 1).unwrap();
+        let grid = mask_grid(image, None, 1).unwrap();
         let corner = grid.map(|v| v as f32);
         let on_image = ToImage::new(image, grid);
         assert!(corner[1] * on_image.cell[1] > 173.0, "needs a size that rounds up: {grid:?}");

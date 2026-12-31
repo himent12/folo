@@ -65,7 +65,7 @@ Read [ARCHITECTURE](ARCHITECTURE.md) first: it is the map the others hang from.
 | [METRICS](METRICS.md) | How are mAP, precision, recall and the confusion matrix computed, how do they match pycocotools, and how are masks, keypoints and depth scored? |
 | [FORMAT](FORMAT.md) | What is in a `.folo` weights or checkpoint file? |
 | [SERVER](SERVER.md) | How is folo-server built: the router, the Store and the services behind the API? |
-| [WASM](WASM.md) | How does folo-wasm run detection, segmentation, pose, oriented boxes and classification in the browser: the build, the JS API, performance? |
+| [WASM](WASM.md) | How does folo-wasm run detection, segmentation, pose, oriented boxes, classification and depth in the browser: the build, the JS API, performance? |
 | [FFI](FFI.md) | How do I detect, segment, find poses and oriented boxes, and classify from C, C++, or foreign language bindings over the native `folo-ffi` shared library? |
 
 ## Measure and compare

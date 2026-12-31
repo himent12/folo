@@ -1,5 +1,7 @@
 //! Depth metrics: absolute and squared relative error, RMSE, log errors and the δ accuracies (Eigen et al. 2014).
+//! [`depth_maps`] turns the output of the network into the depth maps that they compare.
 
+use folo_core::Tensor;
 use folo_data::Letterbox;
 use folo_data::dataset::depth::DepthMap;
 use folo_data::dataset::task::Unreadable;
@@ -7,7 +9,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::DepthRange;
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::task_head::host_f32;
 
 /// How [`DepthEvaluator`] compares depths.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -162,11 +165,50 @@ impl DepthEvaluator {
     }
 }
 
+/// The depth of every pixel of the original images, given the depths `[B, 1, h, w]` that
+/// [`FoloDepthModel::forward`](super::FoloDepthModel::forward) predicts for their letterboxed versions. Depths between
+/// two cells are interpolated, and padding is never read.
+///
+/// `Letterbox::orig` is the size of a map. It may differ from the size of the image, for a coarser or finer map. A map
+/// without pixels is empty, and one that does not fit in memory is an error.
+pub fn depth_maps(depths: &Tensor, letterboxes: &[Letterbox]) -> Result<Vec<DepthMap>> {
+    let dims = depths.dims();
+    config_error_if!(
+        dims.len() != 4 || dims[0] != letterboxes.len() || dims[1] != 1 || dims[2] * dims[3] == 0,
+        "depth_maps: expected depths [{}, 1, h, w], got {}",
+        letterboxes.len(),
+        depths.shape()
+    );
+    let usable = |lb: &Letterbox| {
+        let bytes = lb.orig.iter().try_fold(size_of::<f32>(), |n, &v| n.checked_mul(v as usize));
+        lb.out.iter().chain(&lb.resized).all(|&v| v > 0)
+            && lb.pad.iter().all(|v| v.is_finite())
+            && bytes.is_some_and(|n| n <= isize::MAX as usize)
+    };
+    if let Some(lb) = letterboxes.iter().find(|lb| !usable(lb)) {
+        return Err(Error::Config(format!("depth_maps: {lb:?} gives no depth map")));
+    }
+    let cells = [dims[3], dims[2]];
+    let depths = host_f32(depths)?;
+    let maps = depths.chunks_exact(cells[0] * cells[1]).zip(letterboxes);
+    maps.map(|(depths, lb)| unletterbox(depths, cells, lb, lb.orig)).collect()
+}
+
+/// An empty vector with room for `len` values. Running out of memory is an error: in the browser, it would otherwise end
+/// the module.
+fn with_room<T>(len: usize) -> Result<Vec<T>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| Error::Config(format!("depth_maps: cannot allocate {len} values")))?;
+    Ok(values)
+}
+
 /// Where one output row or column reads from: the first cell, the second one and its weight.
 type Tap = (usize, usize, f32);
 
 /// The taps of `size` output pixels over the cells that the picture covers on one axis of a letterboxed prediction.
-fn taps(lb: &Letterbox, axis: usize, cells: usize, size: u32) -> Vec<Tap> {
+pub(super) fn taps(lb: &Letterbox, axis: usize, cells: usize, size: u32) -> Result<Vec<Tap>> {
     let stride = lb.out[axis] as f32 / cells as f32;
     let (start, len) = (lb.pad[axis] / stride, lb.resized[axis] as f32 / stride);
     // Cells whose centres are on the picture. A very thin picture can lie between two centres.
@@ -177,20 +219,34 @@ fn taps(lb: &Letterbox, axis: usize, cells: usize, size: u32) -> Vec<Tap> {
         let only = (start + len / 2.0).floor().clamp(0.0, cells as f32 - 1.0);
         (only, only)
     };
+    // `f32` does not hold every number above 2^24, so the last cell can come out as one past it.
+    let cell = |at: f32| (at as usize).min(cells - 1);
     let tap = |i: u32| {
         let at = (start + (i as f32 + 0.5) * len / size as f32 - 0.5).clamp(first, last);
         let low = at.floor();
-        (low as usize, (low + 1.0).min(last) as usize, at - low)
+        (cell(low), cell((low + 1.0).min(last)), at - low)
     };
-    (0..size).map(tap).collect()
+    let mut taps = with_room(size as usize)?;
+    taps.extend((0..size).map(tap));
+    Ok(taps)
 }
 
 /// Maps a letterboxed prediction of `cells = [columns, rows]` depths back to a picture of `size = [width, height]`
 /// pixels, interpolating between cells. Padding is never read.
-pub(crate) fn unletterbox(pred: &[f32], cells: [usize; 2], lb: &Letterbox, size: [u32; 2]) -> DepthMap {
-    let [cols, rows] = [0, 1].map(|axis| taps(lb, axis, cells[axis], size[axis]));
-    let mut data = vec![0.0; cols.len() * rows.len()];
-    data.par_chunks_mut(cols.len().max(1)).zip(&rows).for_each(|(out, &(y0, y1, fy))| {
+pub(crate) fn unletterbox(
+    pred: &[f32],
+    cells: [usize; 2],
+    lb: &Letterbox,
+    size: [u32; 2],
+) -> Result<DepthMap> {
+    let [width, height] = size;
+    if width == 0 || height == 0 {
+        return Ok(DepthMap { width, height, data: Vec::new() });
+    }
+    let (cols, rows) = (taps(lb, 0, cells[0], width)?, taps(lb, 1, cells[1], height)?);
+    let mut data = with_room(cols.len() * rows.len())?;
+    data.resize(cols.len() * rows.len(), 0.0);
+    data.par_chunks_mut(cols.len()).zip(&rows).for_each(|(out, &(y0, y1, fy))| {
         let line = |y: usize| &pred[y * cells[0]..(y + 1) * cells[0]];
         let (upper, lower) = (line(y0), line(y1));
         for (o, &(x0, x1, fx)) in out.iter_mut().zip(&cols) {
@@ -199,5 +255,5 @@ pub(crate) fn unletterbox(pred: &[f32], cells: [usize; 2], lb: &Letterbox, size:
             *o = a + (b - a) * fy;
         }
     });
-    DepthMap { width: size[0], height: size[1], data }
+    Ok(DepthMap { width, height, data })
 }

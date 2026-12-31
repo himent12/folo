@@ -27,9 +27,9 @@ pub(crate) fn header_len(start: &[u8], file_len: usize) -> Result<usize, String>
     Ok(8 + len as usize)
 }
 
-/// The task of the model in a `.folo` file: `detect`, `segment`, `pose`, `obb`, `classify`, `semseg`, `world`, `omni` or
-/// another name that `folo.task` gives. Reads and checks the header only, so `bytes` may end after it, and says nothing
-/// about the weights. (JS: `inspectModelTask`.)
+/// The task of the model in a `.folo` file: `detect`, `segment`, `pose`, `obb`, `classify`, `semseg`, `depth`, `world`,
+/// `omni` or another name that `folo.task` gives. Reads and checks the header only, so `bytes` may end after it, and
+/// says nothing about the weights. (JS: `inspectModelTask`.)
 pub fn inspect_model_task(bytes: &[u8]) -> Result<String, String> {
     let header = &bytes[8..header_len(bytes, bytes.len())?];
     let header: Header = serde_json::from_slice(header).map_err(|e| format!("not a .folo file: {e}"))?;
@@ -45,6 +45,7 @@ pub fn loader_of(task: &str) -> Option<&'static str> {
         "obb" => "FoloObbDetector",
         "classify" => "FoloClassifier",
         "semseg" => "FoloSemSeg",
+        "depth" => "FoloDepth",
         "world" => "FoloWorld",
         "omni" => "FoloOmni",
         _ => return None,

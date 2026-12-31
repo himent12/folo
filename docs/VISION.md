@@ -1148,7 +1148,7 @@ do not cover all tasks yet:
 | [Image classification](#image-classification-classify) | `classify` | no | no | yes | yes | `draw_classify_grid` |
 | [Oriented boxes](#oriented-boxes-obb) | `obb` | no | no | yes | yes | `draw_obb_mosaic` |
 | [Semantic segmentation](#semantic-segmentation) | `semseg` | no | no | no | yes | no |
-| [Monocular depth](#monocular-depth) | `depth` | no | no | no | no | no |
+| [Monocular depth](#monocular-depth) | `depth` | no | no | no | yes | no |
 
 - **`folo` commands and Python** also train, validate and export the tasks they run. C and the browser only run models,
   except that C also exports detectors.
@@ -1375,8 +1375,9 @@ model. It does not run, does not learn and is not saved.
   steps or less, validation is therefore much worse than the training loss suggests. Raise `bn_momentum` in the
   `ModelConfig`, for example to 0.3, for such a run.
 - **Prediction.** `predict` letterboxes each image and returns a `DepthMap` at its original size, interpolated between
-  the predicted cells. Padding never leaks into it. `colorize` paints a map with `Colormap::Turbo` or `Inferno`, near
-  pixels in the last colour.
+  the predicted cells. Padding never leaks into it. `depth_maps` does that last step alone, for code that runs `forward`
+  itself. `colorize` paints a map with `Colormap::Turbo` or `Inferno`, near pixels in the last colour. In the browser,
+  `FoloDepth` does all of this ([WASM.md](WASM.md#folodepth-monocular-depth)).
 - **Metrics.** `DepthEvaluator` ([METRICS.md](METRICS.md#depth-metrics)) compares at the resolution of the measured maps.
 - **Files.** `.folo` with `folo.task` `depth` ([FORMAT.md](FORMAT.md#depth-metadata)). `to_onnx` writes a graph with one
   output, `depth`, which is what `forward` returns.
