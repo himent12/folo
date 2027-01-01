@@ -18,6 +18,16 @@ use crate::world::{WorldPrecision, WorldPrecisionChoice};
 pub(crate) use codec::*;
 pub(crate) use ingest::{PooledBytes, RgbaFrame, RgbaPool, with_len};
 
+/// Empties the engine's cache of free CPU buffers when a model is dropped, so that other models can use the memory.
+/// Must be the last field of the model: fields drop in order, and the weights go into that cache when they drop.
+pub(crate) struct ClearBufferCache;
+
+impl Drop for ClearBufferCache {
+    fn drop(&mut self) {
+        folo_core::cpu::clear_buffer_cache();
+    }
+}
+
 /// Implement `pub const fn as_str(self) -> &'static str` and optional [`std::fmt::Display`] for an enum.
 macro_rules! impl_enum_str {
     ($ty:ty, doc = $doc:literal, display = $disp:tt { $($var:ident => $s:literal),+ $(,)? }) => {

@@ -880,6 +880,11 @@ and reuse it per image: loading parses and fuses the model and, on WebGPU, compi
   device before parsing, so a browser without one builds the model once, for the CPU. For a pixel-space model that
   also saves the second copy of the file kept for the fallback; a latent model loaded with its VAE still copies both
   files while parsing. `FoloDetector` and `FoloOmni` each keep one idle input buffer between frames.
+  On the CPU the engine keeps freed buffers for the next picture of the same shape, at most 64 MiB in the browser
+  ([CORE.md](CORE.md#the-buffer-cache)). folo-n at 640 takes 90 MiB of wasm memory with one picture shape and 140 MiB
+  after all 39 shapes that the letterbox can give. `free()` empties the cache once the model's open calls have ended, so
+  the next model can use the memory. The wasm memory itself only grows: to give it back to the system, run FOLO in a
+  worker and terminate the worker.
 
 ## Performance
 folo-n at 640 (a 640 × 640 image, `rect` letterbox, conf 0.25, a small shapes model), median of 20 calls after 3

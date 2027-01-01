@@ -444,6 +444,8 @@ pub struct FoloApp => fn defaults(
     subscriptions: HashMap<String, crate::api::Subscription>,
     subscribing: HashSet<String>,
     stream_lost: HashSet<String>,
+    /// Cloud runs whose stream last said that they wait for a machine.
+    provisioning: HashSet<String>,
     history_retry: HashSet<String>,
     reconnects: u64,
     sub_attempt: HashMap<String, u64>,

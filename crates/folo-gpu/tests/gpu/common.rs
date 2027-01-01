@@ -28,7 +28,7 @@ static SHARED_GPU_LOCK: Mutex<()> = Mutex::new(());
 fn assert_test_lock_held() {
     assert!(
         matches!(TEST_LOCK.try_write(), Err(TryLockError::WouldBlock)),
-        "take TEST_LOCK (or a PoisonGuard) before locking a shared GPU context"
+        "take TEST_LOCK (or a PoisonGuard) before using a GPU context"
     );
 }
 
@@ -104,7 +104,11 @@ impl Deref for PrivateContext {
     }
 }
 
+/// A context of its own, registered for this test. The caller must already hold `TEST_LOCK`, because caps that other
+/// tests set under its write lock, such as `set_storage_slots_cap`, apply to every context of the process.
+#[track_caller]
 pub(crate) fn private_dev_opts(opts: GpuOptions) -> Option<(Device, PrivateContext)> {
+    assert_test_lock_held();
     let ctx = GpuContext::with_options(&opts)
         .map_err(|e| eprintln!("note: skipping GPU test, no adapter: {e}"))
         .ok()?;
@@ -116,12 +120,15 @@ pub(crate) fn private_dev_opts(opts: GpuOptions) -> Option<(Device, PrivateConte
     folo_gpu::register(ctx.clone(), dev).ok()?;
     Some((dev, PrivateContext { ctx, _slot: slot }))
 }
+#[track_caller]
 pub(crate) fn private_dev() -> Option<(Device, PrivateContext)> {
     private_dev_opts(GpuOptions::from_env())
 }
+#[track_caller]
 pub(crate) fn private_dev_with_buffers(min: u32) -> Option<(Device, PrivateContext)> {
     private_dev().filter(|(_, ctx)| ctx.caps().max_storage_buffers >= min)
 }
+#[track_caller]
 pub(crate) fn private_no_f16_dev() -> Option<(Device, PrivateContext)> {
     private_dev_opts(GpuOptions { enable_f16: false, tensor_cores: Some(false), ..GpuOptions::from_env() })
 }

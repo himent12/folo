@@ -1,7 +1,7 @@
 //! Live run data: metric histories, derived chart series, and SSE event application.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::api::*;
 use crate::charts::{GrowingPoints, Points};
@@ -181,8 +181,6 @@ impl RunData {
         /// Change the steps per epoch. Zero (not known yet) is ignored.
         pub fn set_spe(&mut self, spe: u64) => if spe > 0 { self.spe = spe; };
         pub fn push_step(&mut self, s: Step) => if self.metrics.steps.last().is_none_or(|l| s.step > l.step) { self.metrics.steps.push(s); };
-        /// Discard steps past the last finished epoch (stale interrupted tail after resume).
-        pub fn cut_to_last_epoch(&mut self) => { let last = self.metrics.epochs.last().map_or(0, |e| e.epoch); self.metrics.steps.retain(|s| s.epoch <= last); self.history.take(); };
         pub fn push_epoch(&mut self, e: Epoch) => if self.metrics.epochs.last().is_none_or(|l| e.epoch > l.epoch) { self.metrics.epochs.push(e); };
         pub fn last_step(&self) -> Option<&Step> => self.metrics.steps.last();
         pub fn last_epoch(&self) -> Option<&Epoch> => self.metrics.epochs.last();
@@ -208,10 +206,12 @@ impl RunData {
 impl Store {
     crate::impl_fns! {
         fn is_history_loading(&self, run_id: &str) -> bool => matches!(self.run_data.get(run_id), Some(Load::Loading)) || matches!(self.logs.get(run_id), Some(Load::Loading));
-        /// Drop cached run history/samples/logs and mark as resumed so stale tails are trimmed.
-        pub fn reset_for_resume(&mut self, run_id: &str) => { self.run_data.remove(run_id); self.logs.remove(run_id); self.samples.remove(run_id); self.samples_stale.remove(run_id); self.samples_refreshing.remove(run_id); self.samples_refresh_error.remove(run_id); self.pending.remove(run_id); self.resumed.insert(run_id.to_string()); };
-        /// Clear buffered events, resumed markers, and live length overrides (when switching backends).
-        pub fn clear_pending(&mut self) => { self.pending.clear(); self.resumed.clear(); self.lengths.clear(); };
+        /// Drop cached run history/samples/logs. The server cuts its own history before it answers a resume.
+        pub fn reset_for_resume(&mut self, run_id: &str) => { self.run_data.remove(run_id); self.logs.remove(run_id); self.samples.remove(run_id); self.samples_stale.remove(run_id); self.samples_refreshing.remove(run_id); self.samples_refresh_error.remove(run_id); self.pending.remove(run_id); };
+        /// Clear buffered events and live length overrides (when switching backends).
+        pub fn clear_pending(&mut self) => { self.pending.clear(); self.lengths.clear(); };
+        /// Forget a run's metric history and what was streamed for it, so that it can load again. False if there was none.
+        pub fn forget_run_data(&mut self, run_id: &str) -> bool => { if let Some(p) = self.pending.get_mut(run_id) { p.retain(|ev| matches!(ev, RunEvent::Log(_))); } self.run_data.remove(run_id).is_some() };
         fn prune_pending(&mut self, run_id: &str) => if !self.is_history_loading(run_id) { self.pending.remove(run_id); };
         fn apply_length(run: &mut Run, (spe, epochs): (u64, u32)) => {
             if spe > 0 { run.steps_per_epoch = spe; }
@@ -223,9 +223,6 @@ impl Store {
     pub fn install_run_data(&mut self, run_id: &str, data: ApiResult<RunData>) {
         let mut load: Load<RunData> = data.into();
         if let Load::Ready(d) = &mut load {
-            if self.resumed.contains(run_id) {
-                d.cut_to_last_epoch();
-            }
             let known = self.lengths.get(run_id).map_or(0, |l| l.0);
             d.set_spe(if known > 0 { known } else { self.run(run_id).map_or(0, |r| r.steps_per_epoch) });
             for ev in self.pending.get(run_id).into_iter().flatten() {
@@ -272,9 +269,8 @@ impl Store {
         self.prune_pending(run_id);
     }
 
-    /// Re-apply streamed lengths and prune finished resumed markers after a run list refresh.
+    /// Re-apply streamed lengths after a run list refresh.
     pub fn sync_run_list(&mut self) {
-        self.sync_resumed();
         let Some(runs) = self.runs.ready_mut() else { return };
         for run in runs {
             let length = self.lengths.get(&run.id).copied().unwrap_or_default();
@@ -283,17 +279,6 @@ impl Store {
                 data.set_spe(run.steps_per_epoch);
             }
         }
-    }
-
-    /// Retain `resumed` markers only for runs the authoritative run list still reports active.
-    pub fn sync_resumed(&mut self) {
-        if self.resumed.is_empty() {
-            return;
-        }
-        let Some(runs) = self.runs.ready() else { return };
-        let active: HashSet<&str> =
-            runs.iter().filter(|r| r.status.is_active()).map(|r| r.id.as_str()).collect();
-        self.resumed.retain(|id| active.contains(id.as_str()));
     }
 
     fn invalidate_samples(&mut self, run_id: &str, finished: bool) {
@@ -393,7 +378,6 @@ impl Store {
                     }
                 }
                 if !st.status.is_active() {
-                    self.resumed.remove(run_id);
                     self.invalidate_samples(run_id, true);
                 }
             }
@@ -548,7 +532,7 @@ mod tests {
             match n {
                 37 => d.set_spe(25),
                 38 => d.set_spe(10),
-                64 => d.cut_to_last_epoch(),
+                64 => d.edit_metrics(|m| m.steps.truncate(60)),
                 _ => {}
             }
             // Steps also arrive in batches between two redraws.
@@ -596,35 +580,12 @@ mod tests {
     }
 
     #[test]
-    fn resume_cut_and_streamed_lengths_survive_stale_snapshots() {
-        let step = |n: u64| mk_step(n, ((n - 1) / 10 + 1) as u32, 10, 3);
-        let stale_m =
-            || RunMetrics { steps: (1..=24).map(step).collect(), epochs: vec![mk_epoch(1), mk_epoch(2)] };
+    fn streamed_lengths_survive_stale_snapshots() {
         let (_, mut store) = mock_store(4200);
-        let id = "run_r";
-        store.reset_for_resume(id);
-        store.run_data.insert(id.into(), Load::Loading);
-        store.apply(id, RunEvent::Step(step(23)));
-        store.install_run_data(id, Ok(RunData::new(stale_m(), 10)));
-        let d = store.run_data[id].ready().unwrap();
-        assert_eq!((d.metrics.steps.last().map(|s| s.step), d.metrics.steps.len()), (Some(23), 21));
-        assert!(!d.metrics.steps.iter().any(|s| s.step == 24));
-        for (finish, want_len) in [(false, 20), (true, 24)] {
-            if finish {
-                store.apply(id, RunEvent::Status(StatusEvent::new(RunStatus::Completed, None)));
-            }
-            store.run_data.insert(id.into(), Load::Loading);
-            store.install_run_data(id, Ok(RunData::new(stale_m(), 10)));
-            assert_eq!(store.run_data[id].ready().unwrap().metrics.steps.len(), want_len);
-        }
-
         let mut runs = store.api.runs().unwrap();
         let rid = runs[0].id.clone();
-        store.reset_for_resume(&rid);
         (runs[0].status, runs[0].steps_per_epoch) = (RunStatus::Stopped, 0);
         store.runs = Load::Ready(runs);
-        store.sync_resumed();
-        assert!(!store.resumed.contains(&rid));
 
         let steps = (1..=10).map(|n| mk_step(n, 1, 0, 0)).collect();
         store.install_run_data(&rid, Ok(RunData::new(RunMetrics { steps, epochs: vec![] }, 0)));
@@ -763,5 +724,30 @@ mod tests {
             ls.apply("run_ov", RunEvent::Log(ev));
             assert_eq!(ls.logs["run_ov"].ready().unwrap().lines.len(), want_len);
         }
+    }
+
+    #[test]
+    fn a_forgotten_history_takes_its_streamed_steps_along() {
+        let step = |n: u64| mk_step(n, ((n - 1) / 10 + 1) as u32, 10, 5);
+        let (_, mut store) = mock_store(4200);
+        let id = "run_r";
+        assert!(!store.forget_run_data(id));
+        store.run_data.insert(id.into(), Load::Loading);
+        store.logs.insert(id.into(), Load::Loading);
+        (29..=34).for_each(|n| store.apply(id, RunEvent::Step(step(n))));
+        store.apply(id, RunEvent::Epoch(mk_epoch(3)));
+        store.apply(id, RunEvent::Log(mk_log(0, "worker lost")));
+
+        // The run went back to epoch 2, and its new attempt is at step 22.
+        assert!(store.forget_run_data(id) && !store.run_data.contains_key(id));
+        store.run_data.insert(id.into(), Load::Loading);
+        (21..=22).for_each(|n| store.apply(id, RunEvent::Step(step(n))));
+        let history =
+            RunMetrics { steps: (1..=21).map(step).collect(), epochs: vec![mk_epoch(1), mk_epoch(2)] };
+        store.install_run_data(id, Ok(RunData::new(history, 10)));
+        let d = store.run_data[id].ready().unwrap();
+        assert_eq!((d.metrics.steps.len(), d.last_step().unwrap().step, d.metrics.epochs.len()), (22, 22, 2));
+        store.install_logs(id, Ok(RunLogs { lines: vec![], total: 0 }));
+        assert_eq!(store.logs[id].ready().unwrap().lines.len(), 1);
     }
 }

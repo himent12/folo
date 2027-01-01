@@ -33,7 +33,8 @@ pub(super) fn resume(
     if !ckpt.is_file() {
         return Err(not_found_err("path_not_found", format!("{} does not exist", json::path(ckpt))));
     }
-    let file = super::open_detector(ckpt)?;
+    let file = folo_vision::train::open_checkpoint(ckpt)
+        .map_err(|e| crate::task::unsupported("train", ckpt).unwrap_or_else(|| engine_error("train", e)))?;
     let Some(c) = file.checkpoint() else {
         return Err(invalid_config(format!(
             "{} is a weights file, not a training checkpoint",
@@ -124,7 +125,12 @@ pub(super) fn resume(
     } else {
         stored.data_format
     };
-    let (ds, _) = open_dataset(data_arg, format)?;
+    let (ds, _) = open_dataset(data_arg, format).map_err(|e| {
+        if args.data.is_none() && e.code == "dataset_not_found" {
+            return e.hint("the run used this dataset; if it has moved, pass its new path with --data");
+        }
+        e
+    })?;
     let data = train_data(&ds)?;
     let claim = match std::fs::create_dir_all(&run_dir).and_then(|()| RunClaim::take(&run_dir)) {
         Ok(Some(c)) => c,

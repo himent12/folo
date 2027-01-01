@@ -60,8 +60,12 @@ impl Error {
         };
         let too_big = matches!(core, Some(folo_core::Error::Backend { backend: "wgpu", msg })
             if msg.contains("bytes exceeds the device limit"));
+        // Errors about a file are left out: their text has its path, which can contain these words.
         too_big
-            || matches!(self, Error::Core(_) | Error::Nn(_)) && {
+            || matches!(
+                self,
+                Error::Core(_) | Error::Nn(folo_nn::Error::Core(_) | folo_nn::Error::Invalid(_))
+            ) && {
                 let m = self.to_string().to_ascii_lowercase();
                 m.contains("out of memory") || m.contains("outofmemory")
             }
@@ -133,9 +137,11 @@ mod tests {
         let wrapped =
             Error::Nn(folo_nn::Error::Core(folo_core::Error::Backend { backend: "wgpu", msg: buf.into() }));
         let fmt_err = Error::Nn(folo_nn::Error::Format(format!("tensor 'x': unknown dtype '{buf}'")));
+        let path = String::from("runs/out of memory/last.folo");
+        let io_err = Error::Nn(folo_nn::Error::Io { path, source: std::io::ErrorKind::NotFound.into() });
         assert_eq!(
-            [e.code(), wgpu_err(disp).code(), wrapped.code(), fmt_err.code()],
-            ["gpu_out_of_memory", "internal", "gpu_out_of_memory", "invalid_weights"]
+            [e.code(), wgpu_err(disp).code(), wrapped.code(), fmt_err.code(), io_err.code()],
+            ["gpu_out_of_memory", "internal", "gpu_out_of_memory", "invalid_weights", "io_error"]
         );
     }
 }

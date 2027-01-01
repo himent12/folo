@@ -321,6 +321,55 @@ fn a_number_opens_the_webcam_through_ffmpeg() {
     tiny.bare().usage("predict --model {0} 0 {2}");
 }
 
+#[test]
+fn cut_off_jpegs_are_predicted_with_a_warning() {
+    let t = fixture("cli-predict-cut-off");
+    let command = "predict --model @model.folo --conf 0 --max-det 3";
+    let image = folo_data::read_image(&t.join("in/a.png")).unwrap();
+    let jpeg = folo_data::encode(&image, folo_data::ImageFormat::Jpeg(95)).unwrap();
+    let half = &jpeg[..jpeg.len() / 2];
+    std::fs::create_dir_all(t.join("cut")).unwrap();
+    for (name, bytes) in [
+        ("a_whole.jpg", jpeg.as_slice()),
+        ("b_trailer.jpg", &[&jpeg, b"trailer".as_slice()].concat()),
+        ("c_no_end_marker.jpg", &jpeg[..jpeg.len() - 2]),
+        ("d_half.jpg", half),
+        ("e_broken.jpg", b"not an image"),
+    ] {
+        std::fs::write(t.join("cut").join(name), bytes).unwrap();
+    }
+    // The pixels that the decoder makes of the half file.
+    let pixels = folo_data::read_image(&t.join("cut/d_half.jpg")).unwrap();
+    folo_data::write_image(&pixels, &t.join("cut/f_pixels.png"), folo_data::ImageFormat::Png).unwrap();
+
+    let (code, lines, human) = t.run(&format!("{command} @cut --batch 2"));
+    assert_eq!(code, 0, "{human}");
+    let records = events_of(&lines, "prediction");
+    let marked: Vec<_> = records.iter().map(|r| r.get("truncated")).collect();
+    let yes = json!(true);
+    assert_eq!(marked, [None, None, Some(&yes), Some(&yes), None], "{records:?}");
+    assert_eq!(records[3]["boxes"], records[4]["boxes"]);
+    assert_match(lines.last().unwrap(), json!({"images": 5, "failed": 1, "truncated": 2}));
+    assert_eq!(human.matches("ends too early").count(), 2, "{human}");
+    assert!(human.contains("d_half.jpg ends too early") && human.contains(", 1 unreadable, 2 cut off; mean"));
+
+    let (_, lines, human) = t.run(&format!("{command} @in"));
+    assert!(
+        lines.iter().all(|line| line.get("truncated").is_none()) && !human.contains("cut off"),
+        "{human}"
+    );
+
+    let (url, server) = spawn_http_once("/cam.jpg?token=tok9", http_response("200 OK", "image/jpeg", half));
+    let (code, lines, human) = t.run(&format!("{command} {url}"));
+    server.join().unwrap();
+    assert_eq!(
+        (code, &lines[0]["truncated"], &lines[0]["boxes"]),
+        (0, &yes, &records[3]["boxes"]),
+        "{human}"
+    );
+    assert!(human.contains("/cam.jpg?token=*** ends too early"), "{human}");
+}
+
 fn http_response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

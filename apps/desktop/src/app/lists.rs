@@ -526,6 +526,7 @@ impl FoloApp {
         *self.sub_attempt.entry(id.to_string()).or_default() += 1;
         self.subscribing.remove(id);
         self.stream_lost.remove(id);
+        self.provisioning.remove(id);
         self.history_retry.remove(id);
     }
 

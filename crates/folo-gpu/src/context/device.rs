@@ -87,6 +87,17 @@ impl AdapterSummary {
     pub(crate) fn suits_auto(&self, asked: impl FnOnce() -> Option<String>) -> bool {
         !self.is_software() || asked().is_some()
     }
+
+    /// The text of [`crate::software_note`].
+    pub(crate) fn software_note(
+        &self,
+        device: folo_core::Device,
+        asked: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        let name = &self.name;
+        (!self.suits_auto(asked))
+            .then(|| format!("{device} runs on {name}, a software adapter; the CPU is usually faster"))
+    }
 }
 
 fn device_memory(adapter: &wgpu::Adapter) -> u64 {
@@ -620,6 +631,13 @@ mod tests {
                 assert!(a.suits_auto(|| unreachable!("a GPU needs no permission")), "{device_type}");
             }
         }
+        let note = |a: &AdapterSummary, asked: Option<&str>| {
+            a.software_note(folo_core::Device::Gpu(0), || asked.map(String::from))
+        };
+        let a = AdapterSummary { name: "llvmpipe".into(), device_type: "Cpu".into(), ..sample() };
+        let text = "gpu:0 runs on llvmpipe, a software adapter; the CPU is usually faster";
+        assert_eq!((note(&a, None).as_deref(), note(&a, Some("0"))), (Some(text), None));
+        assert_eq!(note(&sample(), None), None);
         // As `new` writes it.
         assert_eq!(format!("{:?}", wgpu::DeviceType::Cpu), "Cpu");
     }
