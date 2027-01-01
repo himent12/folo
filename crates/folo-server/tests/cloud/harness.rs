@@ -77,6 +77,8 @@ pub(super) struct Gates {
     pub(super) weights_held: AtomicU32,
     /// For weights files.
     pub(super) damage: Mutex<Option<Damage>>,
+    /// `weights` and `damage` leave `last.folo` alone.
+    pub(super) best_only: AtomicBool,
     pub(super) metrics: AtomicBool,
     pub(super) metrics_held: AtomicU32,
     pub(super) metrics_down: AtomicBool,
@@ -98,6 +100,8 @@ async fn proxy_gate(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
+    let weights = path.ends_with("/weights")
+        && !(g.best_only.load(Ordering::SeqCst) && path.ends_with("-last/weights"));
     if path.ends_with("/metrics") {
         hold_while(&g.metrics, &g.metrics_held).await;
         if g.metrics_down.load(Ordering::SeqCst) {
@@ -107,7 +111,7 @@ async fn proxy_gate(
     if path.ends_with("/stop") {
         g.stop_requests.fetch_add(1, Ordering::SeqCst);
     }
-    if path.ends_with("/weights") {
+    if weights {
         hold_while(&g.weights, &g.weights_held).await;
     }
     if gone.load(Ordering::SeqCst) {
@@ -133,7 +137,7 @@ async fn proxy_gate(
         return axum::Json(sys).into_response();
     }
     let damage = *g.damage.lock().unwrap();
-    let damage = damage.filter(|_| path.ends_with("/weights"));
+    let damage = damage.filter(|_| weights);
     let res = filter_folo2(req, next, &g.no_folo2).await;
     let Some(damage) = damage.filter(|_| res.status().is_success()) else { return res };
     let (head, body) = res.into_parts();

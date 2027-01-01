@@ -326,9 +326,10 @@ fn remove_samples_after(run_dir: &Path, resume_epoch: u32) {
 }
 
 impl RunEntry {
-    /// The local leader can publish its final checkpoint before the controller
-    /// persists its outcome. Restore progress from the same schedule and early
-    /// stopping checks used when accepting a continuation.
+    /// The final checkpoint can be here before the controller has persisted the
+    /// outcome (a local leader) or received the last metrics (a cloud swarm).
+    /// Restore progress from the same schedule and early stopping checks used when
+    /// accepting a continuation.
     pub(crate) fn recover_completed_checkpoint(&self) -> bool {
         let Ok(file) = engine::read_model_file(&self.dir.join("weights/last.folo")) else {
             return false;
