@@ -630,6 +630,12 @@ return within `patience` seconds. When the tracker gives somebody a new id, thei
 `peak`, those who were gone for too long and lost their place in this frame (`finished`), and `visits`, `mean_wait` and
 `longest_wait` over all of them.
 
+Where people are often hidden, such as behind a pillar, raise `patience` together with the memory of the tracker. `patience`
+is in seconds, and the tracker counts frames: at 30 processed frames per second, `patience=3` goes with
+`tracker={"track_buffer": 90}` in `model.track`. Somebody who is hidden for longer, or whom the tracker does not recognize,
+still starts again. A vehicle that the model calls a car in one frame and a truck in the next can get a second id, and then
+it waits twice. `tracker={"class_aware": False}` lets a track go on under another class, which can prevent that.
+
 **Speed.** Say how large things are in one of two ways:
 
 ```python
@@ -728,24 +734,40 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 | Source type | Notes |
 |---|---|
 | `str` / `pathlib.Path` | Image file decoded natively by `folo-data` (JPEG, PNG, BMP, WebP). |
-| `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`), or with `bgr=True` BGR or BGRA, as OpenCV has them. C-contiguous and row-strided slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. So do views of three colors that turn them around (`img[..., ::-1]`) or leave out the alpha (`rgba[..., :3]`). |
+| `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`), or with `bgr=True` BGR or BGRA, as OpenCV has them. C-contiguous and row-strided slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. So do views of three colors that turn them around (`img[..., ::-1]`). Views that leave out the alpha (`rgba[..., :3]`) do so for plain NumPy arrays that are not views of another type. From other types, such as `np.memmap`, such a view is copied. |
 | `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically, and 16-bit gray is scaled to 8 bits, as in a file. Pillow 13.0 and newer lend their pixels with **zero extra copy**, except images over Pillow's 16 MiB block size (about 4 megapixels), which are copied. Older versions always copy: their export can crash the process. |
 | `folo.ImageInput(data, width, height, channels=3, stride_bytes=0, bgr=False)` | Raw `bytes`, `bytearray`, or `memoryview` buffer with explicit geometry and optional row stride. |
 | `(buffer, width, height[, channels[, stride_bytes]])` | Compact tuple shorthand for `ImageInput`. |
 
 For OpenCV, pass the frame as it is: `det.predict(frame, bgr=True)`. The library reads blue and red in that order, so
-nothing is swapped or copied, for whole frames and for crops. `det.predict(frame[..., ::-1])` does the same.
+nothing is swapped or copied, for whole frames and for crops. For a frame with three channels,
+`det.predict(frame[..., ::-1])` does the same. With alpha, use `bgr=True`: turned around, the alpha would come first and
+be read as red.
+
+**Zero extra copy** holds for `predict`, and for `predict_batch` under the conditions below. `profile` copies images in
+memory before it measures.
+
+**A JPEG can give different results as a path than when you open it with Pillow**, for two reasons:
+
+- **Orientation.** For a path, FOLO turns a JPEG upright by its EXIF tag, which phones often set. Pillow leaves the
+  pixels as they are stored. Pass the image that `ImageOps.exif_transpose(image)` returns, or an array made from it. FOLO
+  turns no other format.
+- **Rounding.** The two decoders round some pixels differently. On 59 COCO photos with `folo-n` and the default
+  settings, 90% of the matched scores changed by less than 0.003, and 7 of about 830 objects were found only one way,
+  with scores of about 0.25 to 0.30. The same pixels saved as PNG gave identical results as a path and as an array.
+
+Use one way for a comparison.
 
 **Do not change a borrowed image until the call returns**, also not from another thread. The SDK reads a copy of arrays
 and views whose pixels are not next to each other in a row, such as `img[:, ::-1]`, of masked arrays (with their fill
 value), of read-only `memoryview`s unless NumPy is imported, and of Pillow images as the table says. Everything else is
 borrowed:
 
-- in `predict` and `profile`, always.
-- in `predict_batch`, when you pass a list or tuple of only paths, NumPy arrays, Pillow's own image types, `ImageInput`s
-  and buffer tuples. From any other iterable, or next to an object of another type, every image is copied as it is read:
-  a capture loop may read every frame into the same array, iterators such as `PIL.ImageSequence` decode every frame into
-  the same image, and a custom object's `tobytes()` may change an image before it in the list.
+- in `predict`, always.
+- in `predict_batch`, when you pass a list or tuple of only paths, plain NumPy arrays, Pillow's own image types,
+  `ImageInput`s and buffer tuples. From any other iterable, or next to an object of another type, every image is copied
+  as it is read: a capture loop may read every frame into the same array, iterators such as `PIL.ImageSequence` decode
+  every frame into the same image, and a custom object's `tobytes()` may change an image before it in the list.
 
 ## Hardware latency-budget profiling
 
