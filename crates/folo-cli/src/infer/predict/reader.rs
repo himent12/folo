@@ -307,10 +307,11 @@ impl FrameReader {
             return Ok(NextFrame::Interrupted);
         }
         self.request(recycled);
-        self.requested = false;
         let mut desk = self.shared.lock();
         loop {
             if let Some(frame) = desk.frame.take() {
+                // Not earlier. After an interruption the thread still reads the frame that was asked for.
+                self.requested = false;
                 return Ok(NextFrame::Frame(frame));
             }
             if let Some(end) = desk.end.take() {
@@ -491,6 +492,31 @@ mod tests {
         feeder.join().unwrap();
         assert_eq!(t.empty.load(Ordering::Relaxed), 1);
         assert_eq!(t.counts(), (6, 0));
+    }
+
+    #[test]
+    fn the_frame_that_was_asked_for_still_comes_after_an_interruption() {
+        let mut t = Test::new(Reading::OneAhead, false, 1);
+        let (stop, empty) = (AtomicBool::new(false), t.empty.clone());
+        let found = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Until the thread reads.
+                while empty.load(Ordering::Relaxed) == 0 {
+                    std::thread::yield_now();
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            t.reader.next(&mut t.recycled, &stop).unwrap()
+        });
+        assert!(matches!(found, NextFrame::Interrupted) && t.reader.requested);
+        for number in 0..3 {
+            t.image();
+            assert_eq!(t.next().unwrap(), Some(number));
+            t.reader.read_ahead(&mut t.recycled);
+        }
+        t.end();
+        assert_eq!(t.next().unwrap(), None);
+        assert_eq!(t.counts(), (3, 0));
     }
 
     #[test]
