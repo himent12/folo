@@ -41,6 +41,20 @@ fn touch_static<T: std::any::Any + Send + Sync>(
     Some(val)
 }
 
+/// Unused bytes at the end of each staging buffer, so that the kept ones can't fill a memory block to the last byte.
+///
+/// wgpu copies each `write_buffer` through a new upload buffer, and its allocator frees every empty memory block but the
+/// last. With the other blocks full, the first batch after each wait got a new one for its parameters, and the GPU
+/// started it about 2 ms late. Blocks are powers of two, and size classes from 1 MiB up are multiples of 256 KiB. So with
+/// these bytes, such buffers leave almost 256 KiB of any block they share.
+const STAGING_GAP: u64 = 256;
+
+/// The size of a staging buffer for `bytes`, at most `max`.
+pub(super) fn staging_size(bytes: u64, max: u64) -> u64 {
+    let class = aligned_within_limit(bytes, max).unwrap_or(bytes);
+    class.checked_add(STAGING_GAP).filter(|&size| size <= max).unwrap_or(class)
+}
+
 fn alloc_kind(usage: wgpu::BufferUsages) -> AllocationKind {
     if usage.contains(wgpu::BufferUsages::STORAGE) { AllocationKind::Storage } else { AllocationKind::Buffer }
 }
@@ -246,8 +260,6 @@ impl GpuContext {
             let staged: u64 = {
                 let mut free = self.staging();
                 free.generation += 1;
-                #[cfg(not(target_arch = "wasm32"))]
-                drop(free.room.take());
                 free.bufs.drain(..).map(|b| b.size()).sum()
             };
             b.chunks.clear();
@@ -589,10 +601,7 @@ impl GpuContext {
             Some(b) => (b, generation),
             None => {
                 #[cfg(not(target_arch = "wasm32"))]
-                let b = {
-                    self.keep_room_for_small_writes();
-                    self.new_staging(label, class)?
-                };
+                let b = self.new_staging(label, class)?;
                 #[cfg(target_arch = "wasm32")]
                 let b = self.create_buf_oom_guarded(
                     label,
@@ -623,7 +632,7 @@ impl GpuContext {
             .map(|s| s.max(wgpu::COPY_BUFFER_ALIGNMENT))
             .filter(|&s| aligned_within_limit(s, limit).is_some())
             .ok_or_else(|| GpuError::Limit(self.limit_diagnostic(len, kind)))?;
-        let class = aligned_within_limit(size, self.inner.caps.max_buffer_size).unwrap_or(size);
+        let class = staging_size(size, self.inner.caps.max_buffer_size);
         if taint {
             self.record_taint("an upload");
         }

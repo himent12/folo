@@ -72,20 +72,6 @@ impl GpuContext {
         self.checked_staging(label, size, |b| self.writes_slowly(b))
     }
 
-    /// Makes one small unused upload buffer, which is kept as long as the staging buffers. Call before making one of them.
-    ///
-    /// wgpu copies each `write_buffer` through a new upload buffer, and its allocator frees every empty memory block but
-    /// the last. The kept staging buffers can fill their blocks to the last byte. Then the first batch after each wait
-    /// got a new block for its parameters, and the GPU started it about 2 ms late. Staging buffers of 1 MiB or more come
-    /// in steps of at least 256 KiB, so they can't fill the block that this buffer is in. If it can't be made, uploads
-    /// work as before.
-    pub(super) fn keep_room_for_small_writes(&self) {
-        if self.staging().room.is_none() {
-            let room = self.try_create_buf_oom("folo-gpu room for small writes", 256, USAGE, false).ok();
-            self.staging().room = room;
-        }
-    }
-
     /// A new staging buffer that `is_slow` accepts, or the first one if it accepts none. `is_slow` gets each one with
     /// its first `SAMPLE` bytes mapped.
     fn checked_staging(
@@ -133,6 +119,7 @@ impl GpuContext {
 
 #[cfg(test)]
 mod tests {
+    use super::super::memory::staging_size;
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
@@ -206,7 +193,33 @@ mod tests {
     }
 
     #[test]
-    fn small_writes_need_no_new_memory_block_next_to_full_ones() {
+    fn staging_buffers_never_fill_a_memory_block() {
+        const KIB: u64 = 1 << 10;
+        let mut sizes: Vec<u64> =
+            (1024..=128 * 1024).step_by(256).map(|k| staging_size(k * KIB, u64::MAX)).collect();
+        sizes.dedup();
+        assert_eq!(sizes.len(), 29, "quarter steps from 1 to 128 MiB");
+        // All ways to place up to four of them, as many as are kept, in one block.
+        for block in (2..=7).map(|n| KIB * KIB << n) {
+            let mut used = vec![0];
+            for _ in 0..4 {
+                used = used
+                    .iter()
+                    .flat_map(|u| sizes.iter().map(move |s| u + s))
+                    .filter(|&u| u <= block)
+                    .collect();
+                used.sort_unstable();
+                used.dedup();
+                assert!(used.iter().all(|u| block - u >= 255 * KIB), "{} MiB", block >> 20);
+            }
+        }
+        let max = 16 * KIB * KIB;
+        assert_eq!(staging_size(max, max), max, "never above the limit of the device");
+        assert_eq!(staging_size(max - 4, max), max);
+    }
+
+    #[test]
+    fn small_writes_need_no_new_memory_block_next_to_staging_buffers() {
         let Some(ctx) = crate::tests::private_ctx() else { return };
         let blocks = || ctx.inner.device.generate_allocator_report().map(|r| r.blocks.len());
         let target = ctx.alloc(256).unwrap();
@@ -216,7 +229,7 @@ mod tests {
             return;
         }
         // With Vulkan, wgpu's first upload block has 4 MiB and each further one twice as much. While the first two are in
-        // use, the staging buffers below go into the third, which has exactly their size.
+        // use, a staging buffer of 10 MiB gets the third. Exactly 6 MiB would fill the rest of it.
         let others =
             [3, 5].map(|mib| ctx.try_create_buf_oom("folo-gpu other upload", mib << 20, USAGE, false));
         let staged = [10, 6].map(|mib| ctx.stage(&vec![1; mib << 20]).unwrap());
@@ -229,20 +242,6 @@ mod tests {
             ctx.submit_uploads().unwrap();
         }
         assert_eq!(ctx.read(target.raw(), 0, 256).unwrap(), [3; 256]);
-        drop(staged);
-    }
-
-    #[test]
-    fn room_for_small_writes_is_kept_only_with_staging_buffers() {
-        let Some(ctx) = crate::tests::private_ctx() else { return };
-        let kept = || ctx.staging().room.is_some();
-        ctx.release_memory().unwrap();
-        ctx.upload(&vec![1; 5 << 20]).unwrap();
-        assert!(!kept(), "no staging buffer was made");
-        let staged = ctx.stage(&[1; 256]).unwrap();
-        assert!(kept());
-        ctx.release_memory().unwrap();
-        assert!(!kept(), "freed with the staging buffers");
         drop(staged);
     }
 

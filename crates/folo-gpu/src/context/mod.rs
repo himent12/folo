@@ -360,9 +360,6 @@ struct Inner {
 #[derive(Default)]
 struct StagingFree {
     bufs: Vec<wgpu::Buffer>,
-    /// See [`GpuContext::keep_room_for_small_writes`].
-    #[cfg(not(target_arch = "wasm32"))]
-    room: Option<wgpu::Buffer>,
     in_flight: usize,
     generation: u64,
 }
