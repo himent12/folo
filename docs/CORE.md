@@ -275,6 +275,9 @@ the result.
 - A worker's own scratch for the transformed planes starts on a cache line (`with_aligned_scratch`), here, in F(4x4)
   and in the stride-2 polyphase kernel, as do the Winograd input planes that workers share. Windows aligns a small
   `Vec` to only 16 bytes, so AVX2 loads could straddle two lines.
+- In all three, transformed planes lie an odd number of cache lines apart (`plane_stride`). A transform touches the
+  same place of all 16, 25 or 36 planes in turn. Without the extra line these places are often a multiple of 4 KiB
+  apart, and so compete for the 8 or 12 ways of one L1 set.
 - Not bit for bit the direct conv: an F(2x2) output is within `(C + 8) · 2^-23 · 9 · Σ_c D_c · G_c` of the exact sum
   (`D_c`, `G_c`: the sums of |inputs| over its tile's 4x4 input patch and of |weights| over its 3x3 kernel in channel
   c; derived in the module doc and tested); COCO val AP of folo-n-coco changed by less than 1e-6.

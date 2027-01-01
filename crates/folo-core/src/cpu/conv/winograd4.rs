@@ -5,7 +5,9 @@ mod transform;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
 
-use super::winograd::{SEG, TileBlock, try_transform_weights_g, winograd_drive, winograd_shape};
+use super::winograd::{
+    SEG, TileBlock, plane_stride, try_transform_weights_g, winograd_drive, winograd_shape,
+};
 use super::{ChannelEpilogue, ConvGeom, ConvInput};
 use crate::cpu::gemm::MR;
 use transform::{input_transform, output_transform};
@@ -167,7 +169,20 @@ fn winograd4_run(
         },
         |m, os, blk, planes, out_ptr| {
             // SAFETY: `winograd_drive` guarantees exclusive ownership of channels `os` in `blk`.
-            unsafe { output_transform(m, os.len(), os, g, epi, blk, planes, wt, out_ptr, allow_simd) }
+            unsafe {
+                output_transform(
+                    m,
+                    plane_stride(os.len(), blk.tb),
+                    os,
+                    g,
+                    epi,
+                    blk,
+                    planes,
+                    wt,
+                    out_ptr,
+                    allow_simd,
+                )
+            }
         },
     );
 }
