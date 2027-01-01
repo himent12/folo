@@ -11,7 +11,8 @@
 
 use super::header::Frame;
 use super::huffman::{Bits, Stream, Table};
-use super::scan::{Part, Scan, Start};
+use super::rows::Start;
+use super::scan::{Part, Scan};
 use rayon::prelude::*;
 
 /// Most threads for one image: more gain little, as every band decodes up to two rows of its neighbours again.
@@ -88,7 +89,7 @@ pub(super) fn run<const N: usize, const H: usize, const V: usize>(
     data.par_chunks_mut(rows * scan.frame.width as usize * 3)
         .zip_eq(bands)
         .with_max_len(1)
-        .try_for_each(|(out, band)| scan.run(stream, &band.part, Some(&band.start), out))
+        .try_for_each(|(out, band)| scan.run(stream, &band.part, (band.part.rows[0], band.start), None, out))
 }
 
 /// The MCUs a reader sees that starts anywhere, and which are right once it is in step.

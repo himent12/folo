@@ -18,6 +18,11 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   decide when they are set ([docs/PYTHON.md](docs/PYTHON.md#native-library-discovery-order)).
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
+- A small `--max-det` / `max_det` gives the best objects. The presets `balanced` (the default) and `accurate` and every
+  `--score` rule cut the list before they computed the final scores. So `max_det=1` could give another object than the
+  first of the full list, and `max_det=10` fewer than ten although there were more. Results with the default of 300 or
+  more do not change. `folo val` with a `--max-det` under 300 can give slightly other numbers
+  ([docs/CLI.md](docs/CLI.md#class-filters-labels-and-crops)).
 - The command that Studio and the server show to repeat a run (`GET /api/runs/{id}/cli`) left out many recorded
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
@@ -49,6 +54,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   instead of 9 ms at 1080p, and 14 ms instead of 33 ms at 4K. With the model on the CPU, it helps while there is one
   request at a time. The server keeps up to 64 MiB of image memory until 30 s after the last request
   ([docs/SERVER.md](docs/SERVER.md#serving-latency)).
+- Training does less work on the CPU for JPEG files: with the default mosaic, the loader needs about 13% fewer
+  instructions and clock cycles per sample (`folo-n` at 640, COCO photos). The batches are the same bit for bit. This
+  helps when loading images slows training down. `--cache ram` and runs without mosaic gain nothing
+  ([docs/DATA.md](docs/DATA.md#dataloader-and-determinism)).
 - On the GPU, `f32` training steps take 8–9% less time and detector inference in `f32` 6–10% less (measured on an RTX
   4080 SUPER). Browsers use the same kernels. Training with `amp` on tensor cores is as fast as before
   ([docs/GPU.md](docs/GPU.md#choosing-a-tile)).
@@ -91,6 +100,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   the files ([docs/DATA.md](docs/DATA.md#disk-cache-of-decoded-images)).
 - **Experiment trackers**: a YOLO-style `results.csv`, TensorBoard event files, JSON lines and an HTTP webhook for
   training runs, all off by default ([docs/VISION.md](docs/VISION.md#experiment-trackers)).
+- **Several cameras on one model**: `Folo.track(frame, tracker=...)` also takes a `folo.Tracker`. With one for each camera,
+  their frames can share one loaded model in any order or from several threads, with the same tracks as with a model for
+  each. `persist=True` alone mixes the cameras ([docs/PYTHON.md](docs/PYTHON.md#track)).
 - **FOLO v2-Iso & frontier detector stack**: clean-sheet `folo2-n/s/m/l/x` detector family with `HyperContext`, `FullPadGate`, `LazyAlignHead` (`iou_head`), `LoopedFdrHead`, `BirkhoffNeckMix`, spatial-PE, P4 `AreaAttention`, P5 `AIFI`, wide-P5, cls-aware FDR, fused Looped-FDR and Birkhoff mHC inference paths, configurable `iou_alpha`, IoU-aware DFL-Rank, and pseudo-label tooling (#424, #560, #1211, #1217, #1234, #1251, #1255).
 - **FOLO-World**: action-conditioned Rectified Flow pixel and latent world models (`FlowWorldModel`, `DiTWorldModel`, `WorldVae`), `SpatialMemoryCell` / `DeltaMemoryCell`, `Split-MeanFlow`, `UniPc2`, single & batched GPU rollout engines, GPU MPC planners (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`), 2D/3D built-in environments, `folo world` CLI, `/api/world/*`, `folo-wasm` `FoloWorld`, 9 MCP world tools, and Studio/Desktop World Playgrounds (#933–#985, #1212, #1216).
 - **FOLO-Omni & RL**: unified Vision + World models (`folo-omni-tiny/n/s/m`, `LatentOmniModel`), bidirectional perception–dynamics bridges, `OmniRolloutEngine`, `TemporalDetectEngine` with strictly causal temporal confidence filtering, motion-guided adaptive high-resolution crops, opt-in stride-4 `P2` detection head, `dfl_margin` & sub-stride assignment controls, tiny-object diagnostics (`folo omni diagnose`), Object-Aware & Policy-Guided GPU MPC, native DreamerV3/TD-MPC2 imagination Actor-Critic RL (`folo omni rl-train` / `rl-fit`), agent-generated procedural RL environments (`folo rl`, `/api/rl`, Studio & Desktop RL workspaces), and browser `FoloOmni` (#990–#1015, #1115, #1213, #1218, #1237, #1240, #1245, #1250, #1256).

@@ -309,7 +309,7 @@ for result in model.track("clip.mp4", stream=True):
 
 camera = cv2.VideoCapture(0)                     # your own loop, here with OpenCV: one frame per call
 while (frame := camera.read()[1]) is not None:
-    result = model.track(frame, persist=True, bgr=True)
+    result = model.track(frame, persist=True, bgr=True)      # for one camera, see below for several
 ```
 
 `track` takes what `predict` takes and gives every box an `id`. `persist=True` continues the tracks of the previous call,
@@ -334,6 +334,25 @@ Video files and streams are tracked with ByteTrack. For the others, decode the f
 counts the frames it gets, not the time. So with `vid_stride=N` for a video, or when you pass only every `N`th frame,
 divide `track_buffer` by `N` to remember a hidden object for about the same time. Fast objects need a small `N` to
 keep their `id` ([CLI.md](CLI.md)).
+
+`persist=True` is for one camera: frames of a second one would continue the tracks of the first and mix them. Several
+cameras can share one model if each has its own [`folo.Tracker`](#multi-object-tracking):
+
+```python
+import itertools
+import cv2
+
+cameras = {"door": cv2.VideoCapture(0), "yard": cv2.VideoCapture(1)}
+trackers = {name: folo.Tracker("botsort") for name in cameras}
+for name in itertools.cycle(cameras):            # the cameras in turns, or any other order
+    ok, frame = cameras[name].read()
+    if not ok:
+        break
+    result = model.track(frame, tracker=trackers[name], bgr=True)
+```
+
+Such a tracker continues its tracks with every call, with or without `persist`, and may be used from a thread for each camera.
+It is yours: `reset()` and `close()` it yourself. The results are those of a model for each camera.
 
 ### Validate and train
 
@@ -592,7 +611,7 @@ door = solutions.ObjectCounter([(100, 400), (900, 400)], classes=["person"])
 
 camera = cv2.VideoCapture(0)                     # its frames are BGR, hence bgr=True below. Leave that out for RGB
 while (frame := camera.read()[1]) is not None:
-    result = model.track(frame, persist=True, bgr=True)
+    result = model.track(frame, persist=True, bgr=True)      # one camera; for several see "Track" above
     for crossing in door.update(result):
         print(crossing.track_id, crossing.direction)
     door.draw(result.plot()).save("now.jpg")

@@ -265,14 +265,15 @@ class Folo:
         return self._deliver(results, sources, stream, self._saver(save, save_dir, "predict"))
 
     def track(
-        self, source: Any, *, persist: bool = False, tracker: Optional[Union[str, Mapping[str, Any]]] = None, conf: Optional[float] = None,
+        self, source: Any, *, persist: bool = False, tracker: Optional[Union[str, Mapping[str, Any], Tracker]] = None, conf: Optional[float] = None,
         iou: Optional[float] = None, preset: Optional[str] = "balanced", batch: int = 1, stream: bool = False,
         save: bool = False, save_dir: Optional[PathLike] = None, bgr: bool = False, **options: Any,
     ) -> ResultsOrList:
         """Follows objects through frames in order. Every box of the results has an ``id``.
 
         ``source`` is what :meth:`predict` takes. To pass one frame at a time, use ``persist=True``, which continues the
-        tracks of the previous call.
+        tracks of the previous call. So it is for one camera. For several, give each its own :class:`folo.Tracker` as
+        ``tracker``: that one continues its tracks, with or without ``persist``, and this object never resets or closes it.
 
         ``tracker`` is ``"bytetrack"`` (the default), ``"botsort"`` for a camera that moves, or ``"ocsort"``, or the options
         of :class:`folo.Tracker` with the name as ``kind``, such as ``{"kind": "botsort", "with_reid": True}``. BoT-SORT
@@ -286,10 +287,13 @@ class Folo:
         """
         _require_bool(persist, name="persist")
         self._require_open()
+        own = _own_tracker(tracker)
         task = self._current_task()
         if task in _WITHOUT_BOXES:
             raise _invalid_config(f"track() follows boxes, and {self._weights} is a `{task}` model")
         if is_video(source):
+            if own is not None:
+                raise _invalid_config("the `folo` program tracks videos, with a tracker of its own: decode the frames and pass them instead")
             if persist:
                 raise _invalid_config("persist=True continues tracks between frames: a video is tracked in one call")
             flags = {
@@ -298,14 +302,14 @@ class Folo:
             }
             return self._video(source, flags, batch, stream, save, save_dir, "track")
         sources = self._sources(source, batch, stream, save)
-        settings = _tracker_settings(tracker)
+        settings = {"low_thresh": own._low_thresh} if own is not None else _tracker_settings(tracker)
         # A preset may move scores after the detector's own cut, so that one is set lower and `over` decides.
         inclusive = _require_bool(options.get("conf_inclusive", task == "obb"), name="conf_inclusive")
         over = None if conf is None else score_floor(conf, inclusive)
         predict = {**options, "iou": iou, "preset": preset}
         if task != "obb":  # These models always include their conf, and have no option for it.
             predict["conf_inclusive"] = True
-        active, owned = self._tracker_for(settings, persist)
+        active, owned = self._tracker_for(settings, persist) if own is None else (own, False)
         low = settings["low_thresh"] if conf is None else conf
         results = self._run(sources, batch, bgr, predict, tracker=active, owned=owned, low_thresh=low, over=over)
         return self._deliver(results, sources, stream, self._saver(save, save_dir, "track"))
@@ -665,7 +669,18 @@ def _options_for(detector: AnyDetector, options: Dict[str, Any]) -> Dict[str, An
     return {"polygons": True, **options} if isinstance(detector, Segmenter) else options
 
 
-def _tracker_settings(tracker: Optional[Union[str, Mapping[str, Any]]]) -> Dict[str, Any]:
+def _own_tracker(tracker: Any) -> Optional[Tracker]:
+    """``tracker`` if it is one that the caller made, and None for the name or the options of one."""
+    if tracker is None or isinstance(tracker, (str, Mapping)):
+        return None
+    if not isinstance(tracker, Tracker):
+        raise _invalid_config(f"tracker must be a name, a mapping of options or a folo.Tracker, got {type(tracker).__name__}")
+    if tracker.closed:
+        raise _status_error(FoloStatus.INVALID_HANDLE, "the tracker has been closed")
+    return tracker
+
+
+def _tracker_settings(tracker: Any) -> Dict[str, Any]:
     """Tracker options with thresholds that fit together when only one is given, as ``folo predict --track`` does it."""
     options = {"kind": tracker} if isinstance(tracker, str) else tracker or {}
     if not isinstance(options, Mapping):
