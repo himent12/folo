@@ -26,6 +26,7 @@ import fnmatch
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import struct
@@ -520,6 +521,11 @@ def compare_boxes(run: str, wanted: List[Dict[str, Any]], found: List[Dict[str, 
     """The largest difference in a score and in pixels. Fails unless each recorded box is there, and no other one."""
     if len(found) != len(wanted):
         raise WheelError(f"{run}: the wheel finds {len(found)} boxes instead of {len(wanted)}")
+    for box in found:  # Before any max() or min(): they can drop a NaN.
+        if not all(math.isfinite(box[key]) for key in ("score", "x1", "y1", "x2", "y2")):
+            raise WheelError(f"{run}: the wheel finds {box}, with a value that is not finite")
+    if any(a["score"] < b["score"] for a, b in zip(found, found[1:])):
+        raise WheelError(f"{run}: the wheel's boxes do not start with the highest score")
     far = 0.0, 0.0
     for want in wanted:
         def pixels(box: Dict[str, Any], want: Dict[str, Any] = want) -> float:
@@ -529,7 +535,7 @@ def compare_boxes(run: str, wanted: List[Dict[str, Any]], found: List[Dict[str, 
             raise WheelError(f"{run}: the wheel does not find {want}")
         box = min(same, key=pixels)
         score, px = abs(box["score"] - want["score"]), pixels(box)
-        if not (score <= SCORE_LIMIT and px <= PIXEL_LIMIT):  # Not with `>`: a NaN has to fail.
+        if score > SCORE_LIMIT or px > PIXEL_LIMIT:
             raise WheelError(f"{run}: the wheel finds {box} instead of {want}")
         far = max(far[0], score), max(far[1], px)
     return far
@@ -551,6 +557,8 @@ def check_boxes(python: str, folder: Path, cwd: str, env: Dict[str, str]) -> Dic
     """Predicts with the installed wheel and compares its boxes with the recorded ones."""
     start, runs = time.monotonic(), recorded_boxes(folder)
     found = json.loads(_run([python, "-I", "-c", PREDICT, str(folder)], cwd, env))
+    if len(found) != len(runs):
+        raise WheelError(f"the wheel predicted {len(found)} times instead of {len(runs)}")
     far = [compare_boxes(run["name"], run["boxes"], boxes) for run, boxes in zip(runs, found)]
     return {"boxes": sum(len(boxes) for boxes in found), "score_difference": max(score for score, _ in far),
             "pixel_difference": max(px for _, px in far), "seconds": round(time.monotonic() - start, 2)}

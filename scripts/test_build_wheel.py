@@ -5,6 +5,7 @@ import contextlib
 import email.parser
 import hashlib
 import io
+import itertools
 import json
 import os
 import struct
@@ -346,8 +347,8 @@ class BoxesTest(WheelTest):
             {"class": 2, "name": "c2", "score": 0.5, "x1": 0.0, "y1": 0.0, "x2": 50.0, "y2": 60.0}]
 
     def found(self, **change):
-        """The recorded boxes in another order, the first one with `change`."""
-        return [self.WANT[2], self.WANT[1], {**self.WANT[0], **change}]
+        """The recorded boxes, the first one with `change`."""
+        return [{**self.WANT[0], **change}, *self.WANT[1:]]
 
     def test_rounding_passes_and_is_reported(self):
         score, px = bw.compare_boxes("run", self.WANT, self.found(score=0.80005, x2=30.04))
@@ -355,14 +356,22 @@ class BoxesTest(WheelTest):
         self.assertAlmostEqual(px, 0.04)
 
     def test_other_boxes_fail(self):
-        nan = float("nan")
         for reason, found in (("moved", self.found(y1=20.06)), ("score", self.found(score=0.8002)),
                               ("class", self.found(**{"class": 2})), ("name", self.found(name="c2")),
-                              ("no number", self.found(x1=nan)), ("no score", self.found(score=nan)),
-                              ("missing", self.found()[1:]), ("one too many", self.found() + [self.WANT[0]]),
-                              ("one twice, one missing", [self.WANT[2], self.WANT[1], self.WANT[1]]), ("none", [])):
+                              ("missing", self.WANT[1:]), ("one too many", [*self.WANT, self.WANT[2]]),
+                              ("one twice, one missing", [self.WANT[0], self.WANT[1], self.WANT[1]]), ("none", []),
+                              ("lowest score first", self.WANT[::-1])):
             with self.subTest(reason):
                 self.assertRaisesRegex(bw.WheelError, "run: the wheel", bw.compare_boxes, "run", self.WANT, found)
+
+    def test_every_value_has_to_be_finite(self):
+        # Each place on its own: max(0.0, nan) is 0.0, and max(nan, 0.0) is nan.
+        for i, key in itertools.product(range(3), ("score", "x1", "y1", "x2", "y2")):
+            for value in (float("nan"), float("inf"), float("-inf")):
+                found = [dict(box) for box in self.WANT]
+                found[i][key] = value
+                with self.subTest(box=i, key=key, value=value):
+                    self.assertRaisesRegex(bw.WheelError, "not finite", bw.compare_boxes, "run", self.WANT, found)
 
     def test_nothing_to_compare_fails(self):
         runs = [{"name": "a", "rect": True, "boxes": self.WANT}, {"name": "b", "rect": False, "boxes": []}]
@@ -406,16 +415,17 @@ class CommandTest(WheelTest):
         before = os.getcwd()
         self.addCleanup(os.chdir, before)
         os.chdir(self.tmp)
-        for found, code in ((want, 0), (want[1:], 1)):
-            answers = ["", "", json.dumps(smoke), f"folo {version}", '{"web_source": "embedded"}', json.dumps([found])]
-            with self.subTest(code), mock.patch.object(bw, "_run", side_effect=answers) as run:
+        for found, reason in (([want], None), ([want[1:]], "2 boxes instead of 3"), ([], "predicted 0 times"),
+                              ([want, want], "predicted 2 times")):
+            answers = ["", "", json.dumps(smoke), f"folo {version}", '{"web_source": "embedded"}', json.dumps(found)]
+            with self.subTest(reason), mock.patch.object(bw, "_run", side_effect=answers) as run:
                 got, out, err = self.run_main("--verify", wheel, "--boxes", "files")
-                self.assertEqual(got, code, err)
+                self.assertEqual(got, 1 if reason else 0, err)
                 self.assertEqual(run.call_args.args[0][-1], str(folder.resolve()))
-                if code == 0:
-                    self.assertEqual(json.loads(out)["prediction"]["boxes"], 3)
+                if reason:
+                    self.assertIn(reason, err)
                 else:
-                    self.assertIn("2 boxes instead of 3", err)
+                    self.assertEqual(json.loads(out)["prediction"]["boxes"], 3)
 
     def test_mistakes_say_what_to_do(self):
         code, _, err = self.run_main("--platform", LINUX, "--bin-dir", self.tmp)
