@@ -365,10 +365,9 @@ pub(crate) fn transfer_from_with_options_impl(
     map_o2o: impl Fn(&str) -> Option<String>,
 ) -> Result<(LoadReport, Option<ClassTransferReport>)> {
     let src_classes = &file.metadata().classes;
-    let fresh_snapshot =
-        (match_classes && src_classes != dst_classes && src_classes.len() == dst_classes.len())
-            .then(|| snapshot_class_outputs(&state()))
-            .transpose()?;
+    let fresh_snapshot = (match_classes && src_classes.len() == dst_classes.len())
+        .then(|| snapshot_class_outputs(&state()))
+        .transpose()?;
     let opts = if load_ema && file.has_ema() {
         if file.metadata().fused {
             return Err(Error::Load(
@@ -395,7 +394,7 @@ pub(crate) fn transfer_from_with_options_impl(
                 dst_classes,
                 has_o2o,
                 file,
-                report.source,
+                &mut report,
                 fresh_snapshot.as_ref(),
             )
         })

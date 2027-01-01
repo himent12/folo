@@ -11,6 +11,7 @@ mod recipe;
 mod rect;
 mod swarm;
 mod time_limit;
+mod transfer;
 mod view;
 
 use std::path::Path;

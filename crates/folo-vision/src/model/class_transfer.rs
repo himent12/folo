@@ -8,12 +8,12 @@
 //! copies only the matched rows into recognized classification output tensors while leaving
 //! unmatched rows at their fresh initialization (including focal/BCE bias priors).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use folo_core::{CpuStorage, DType, Tensor, no_grad};
 use folo_nn::Result;
 use folo_nn::io::safetensors::FileDType;
-use folo_nn::io::{ModelFile, Namespace, Source, is_class_output};
+use folo_nn::io::{LoadReport, ModelFile, Namespace, Source, is_class_output};
 
 /// Summary of semantic class-name partial row transfer on classification output tensors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,6 +24,9 @@ pub struct ClassTransferReport {
     pub target_classes: usize,
     /// Number of classification output tensors that had matched rows copied.
     pub tensors_sliced: usize,
+    /// Number of classification output tensors that are in both models but stayed fresh although classes matched:
+    /// their rows, or those of the weight a bias belongs to, have another width or type in the source.
+    pub tensors_incompatible: usize,
 }
 
 /// Normalize a class name for matching: lowercase, trim, and collapse any run of whitespace,
@@ -132,10 +135,16 @@ fn o2o_fallback_o2m_name(dst_name: &str) -> Option<String> {
     None
 }
 
+/// The weight a class-output bias belongs to. Each class is one row of both, so neither is useful without the other.
+/// `None` for tensors that stand alone, such as `head.o2o.*.suppress.alpha_raw`.
+fn weight_of_bias(name: &str) -> Option<String> {
+    Some(format!("{}.weight", name.strip_suffix(".bias")?))
+}
+
 /// Snapshot the fresh host buffers of every recognized class-output tensor in `state`.
 ///
-/// Used before partial loading when `src_classes.len() == dst_classes.len()` with differing class
-/// names/order so unmatched destination rows are guaranteed to keep their fresh initialization.
+/// Used before partial loading when `src_classes.len() == dst_classes.len()`, so that unmatched destination rows and
+/// biases without their weight can go back to their fresh initialization.
 pub(crate) fn snapshot_class_outputs(state: &[(String, Tensor)]) -> Result<HashMap<String, CpuStorage>> {
     let mut snap = HashMap::new();
     for (name, tensor) in state {
@@ -167,39 +176,36 @@ pub(crate) fn restore_class_outputs(
     Ok(())
 }
 
-/// Copy matched class rows from `file` (from `source`: `Source::Ema` or `Source::Model`) into
-/// recognized classification output tensors of `state`, preserving fresh initialization on all
-/// unmatched destination rows.
+/// Copy matched class rows from `file` (from the namespace in `report`) into recognized classification output
+/// tensors of `state`, preserving fresh initialization on all unmatched destination rows.
 ///
-/// When `src_classes == dst_classes`, returns immediately without re-copying because standard
-/// partial loading already transferred the full class output tensors.
+/// A bias is copied only together with its weight: where the weight's rows have another width, both stay fresh.
+/// Class outputs that stand alone are copied on their own.
+///
+/// When `src_classes == dst_classes`, standard partial loading already copied every tensor that fits. Only a bias
+/// whose weight did not fit goes back to `fresh_snapshot`, and `report` no longer lists it as loaded.
 pub(crate) fn apply_class_row_transfer(
     state: &[(String, Tensor)],
     dst_classes: &[String],
     has_o2o: bool,
     file: &ModelFile,
-    source: Source,
+    report: &mut LoadReport,
     fresh_snapshot: Option<&HashMap<String, CpuStorage>>,
 ) -> Result<ClassTransferReport> {
-    let src_classes = &file.metadata().classes;
+    let (source, src_classes) = (report.source, &file.metadata().classes);
     let (src_nc, dst_nc) = (src_classes.len(), dst_classes.len());
+    let mut done = ClassTransferReport { target_classes: dst_nc, ..Default::default() };
     if src_nc == 0 || dst_nc == 0 {
-        return Ok(ClassTransferReport { matched_classes: 0, target_classes: dst_nc, tensors_sliced: 0 });
+        return Ok(done);
     }
-    if src_classes == dst_classes {
-        return Ok(ClassTransferReport {
-            matched_classes: dst_nc,
-            target_classes: dst_nc,
-            tensors_sliced: 0,
-        });
-    }
-
-    let pairs = match_class_indices(src_classes, dst_classes);
-    if pairs.is_empty() {
+    let same_list = src_classes == dst_classes;
+    let pairs = if same_list { Vec::new() } else { match_class_indices(src_classes, dst_classes) };
+    done.matched_classes = if same_list { dst_nc } else { pairs.len() };
+    if done.matched_classes == 0 {
         if let Some(fresh) = fresh_snapshot {
             restore_class_outputs(state, fresh)?;
         }
-        return Ok(ClassTransferReport { matched_classes: 0, target_classes: dst_nc, tensors_sliced: 0 });
+        return Ok(done);
     }
 
     let file_has_o2o = match source {
@@ -224,15 +230,18 @@ pub(crate) fn apply_class_row_transfer(
         }
         None
     };
+    // Whether rows of the file's tensor `key` can be copied into `dst`.
+    let rows_fit = |key: &str, dst: &Tensor| {
+        file.info(key).is_some_and(|src| {
+            (src.dtype.to_core() == Some(dst.dtype())
+                || (src.dtype == FileDType::F16 && dst.dtype() == DType::F32))
+                && is_valid_class_output_shape(&src.shape, src_nc)
+                && src.shape[1..] == dst.dims()[1..]
+        })
+    };
 
     let _g = no_grad();
-    let mut tensors_sliced = 0usize;
-    let maybe_restore = |name: &str, dst: &Tensor| -> Result<()> {
-        if let Some(buf) = fresh_snapshot.and_then(|s| s.get(name)) {
-            restore_one(dst, buf.clone())?;
-        }
-        Ok(())
-    };
+    let mut reset = HashSet::new();
     for (name, dst) in state {
         let (dst_dims, dst_dtype) = (dst.dims(), dst.dtype());
         if !is_class_output(name)
@@ -241,34 +250,46 @@ pub(crate) fn apply_class_row_transfer(
         {
             continue;
         }
+        let fresh = fresh_snapshot.and_then(|s| s.get(name));
         let Some(src_key) = resolve_file_key(name) else {
-            maybe_restore(name, dst)?;
+            if let Some(buf) = fresh {
+                restore_one(dst, buf.clone())?;
+            }
             continue;
         };
-        let Some(src_info) = file.info(&src_key) else { continue };
-        let dtype_ok = src_info.dtype.to_core() == Some(dst_dtype)
-            || (src_info.dtype == FileDType::F16 && dst_dtype == DType::F32);
-        if !dtype_ok
-            || !is_valid_class_output_shape(&src_info.shape, src_nc)
-            || src_info.shape[1..] != dst_dims[1..]
-        {
-            maybe_restore(name, dst)?;
+        let weight = weight_of_bias(name).and_then(|w| state.iter().find(|(n, _)| *n == w));
+        let weight_fits =
+            weight.is_none_or(|(n, w)| resolve_file_key(n).is_some_and(|key| rows_fit(&key, w)));
+        if !weight_fits || !rows_fit(&src_key, dst) {
+            if let Some(buf) = fresh {
+                restore_one(dst, buf.clone())?;
+                reset.insert(name.as_str());
+            }
+            done.tensors_incompatible += 1;
+            continue;
+        }
+        if same_list {
             continue;
         }
         let src_tensor = file.tensor(&src_key)?;
         let src_buf =
             (if src_tensor.dtype() == dst_dtype { src_tensor } else { src_tensor.to_dtype(dst_dtype)? })
                 .to_cpu_storage()?;
-        let mut dst_buf = match fresh_snapshot.and_then(|s| s.get(name)) {
+        let mut dst_buf = match fresh {
             Some(buf) => buf.clone(),
             None => dst.to_cpu_storage()?,
         };
         copy_matched_rows(&mut dst_buf, &src_buf, dst_dims[1..].iter().product(), &pairs);
         restore_one(dst, dst_buf)?;
-        tensors_sliced += 1;
+        done.tensors_sliced += 1;
     }
-
-    Ok(ClassTransferReport { matched_classes: pairs.len(), target_classes: dst_nc, tensors_sliced })
+    if report.loaded.iter().any(|n| reset.contains(n.as_str())) {
+        report.loaded.retain(|n| !reset.contains(n.as_str()));
+        let loaded: HashSet<&str> = report.loaded.iter().map(String::as_str).collect();
+        report.missing =
+            state.iter().map(|(n, _)| n).filter(|n| !loaded.contains(n.as_str())).cloned().collect();
+    }
+    Ok(done)
 }
 
 fn copy_rows<T: Copy>(d: &mut [T], s: &[T], row_len: usize, pairs: &[(usize, usize)]) {
@@ -298,6 +319,8 @@ fn cpu_storage_to_tensor(buf: CpuStorage, shape: &folo_core::Shape) -> Result<Te
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::FoloModel;
+    use folo_nn::io::ModelConfig;
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|&x| x.to_string()).collect()
@@ -370,6 +393,32 @@ mod tests {
         let dup_dst = s(&["Hot Dog", "TV", "  ", "---"]);
         assert_eq!(match_class_indices(&dup_src, &dup_dst), vec![(0, 0), (1, 2)]);
         assert!(match_class_indices(&s(&["", "  "]), &s(&["", "_"])).is_empty());
+    }
+
+    #[test]
+    fn a_class_output_without_a_weight_is_copied_on_its_own() -> Result<()> {
+        let dir = folo_test_support::TestDir::new("standalone-class-output");
+        let mut src = FoloModel::new(ModelConfig::new("n", 3)?)?;
+        src.set_classes(s(&["cat", "dog", "bird"]))?;
+        let bias = "head.cls.p3.out.bias";
+        let of_src = src.state().into_iter().find(|(n, _)| n == bias).unwrap().1;
+        folo_nn::init::copy_(&of_src, &Tensor::from_vec(vec![1.0f32, 2.0, 3.0], [3])?)?;
+        let path = dir.join("src.folo");
+        src.save(&path)?;
+        let (file, classes) = (ModelFile::open(&path)?, s(&["bird", "new"]));
+        // The same bias next to a weight that does not fit, and alone.
+        let weight = ("head.cls.p3.out.weight".to_string(), Tensor::zeros([2, 48, 1, 1]));
+        for (rest, want, counts) in [(vec![weight], [0.0f32, 0.0], [0, 2]), (vec![], [3.0, 0.0], [1, 0])] {
+            let mut state = vec![(bias.to_string(), Tensor::zeros([2]))];
+            state.extend(rest);
+            let mut report =
+                LoadReport { source: Source::Model, loaded: vec![], skipped: vec![], missing: vec![] };
+            let done = apply_class_row_transfer(&state, &classes, false, &file, &mut report, None)?;
+            assert_eq!(state[0].1.to_vec::<f32>()?, want);
+            assert_eq!([done.matched_classes, done.target_classes], [1, 2]);
+            assert_eq!([done.tensors_sliced, done.tensors_incompatible], counts);
+        }
+        Ok(())
     }
 
     #[test]

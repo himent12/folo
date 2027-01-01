@@ -2,9 +2,10 @@
 //! (`transfer_from_with_options(..., match_classes = true)`) across FOLO v1 and FOLO v2-Iso.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use folo_nn::io::{
-    BestState, CheckpointParts, ModelFile, RngState, Source, is_class_output, save_checkpoint,
+    BestState, CheckpointParts, Metadata, ModelFile, RngState, Source, is_class_output, save_checkpoint,
 };
 use folo_nn::optim::Sgd;
 use folo_nn::{DecayKind, LrSchedule, ModelEma, init};
@@ -138,8 +139,25 @@ fn save_stamped_v1(
     save_stamped_model(dir, name, &src.into(), offset)
 }
 
+/// A checkpoint with the live weights of `live` and the weights of `ema`.
+fn save_live_and_ema<M: Module>(path: &Path, meta: &Metadata, live: &M, ema: &ModelEma<M>) -> ModelFile {
+    let groups = folo_nn::optim::StandardGroups::from_module(live).into_groups(0.01, 0.9, 0.0);
+    let parts = CheckpointParts {
+        model: live,
+        ema: Some(ema),
+        optimizer: &Sgd::new(groups).unwrap(),
+        schedule: &LrSchedule::new(DecayKind::Linear, 2, 1, 0.1, 0.0, 0.1, 0.8).unwrap(),
+        epoch: 1,
+        best: BestState::default(),
+        train_config: &serde_json::json!({}),
+        rng: &RngState { seed: 0, streams: BTreeMap::new() },
+    };
+    save_checkpoint(path, meta, &parts).unwrap();
+    ModelFile::open(path).unwrap()
+}
+
 fn report(matched_classes: usize, target_classes: usize, tensors_sliced: usize) -> ClassTransferReport {
-    ClassTransferReport { matched_classes, target_classes, tensors_sliced }
+    ClassTransferReport { matched_classes, target_classes, tensors_sliced, tensors_incompatible: 0 }
 }
 
 #[test]
@@ -158,27 +176,8 @@ fn v2_semantic_class_transfer_o2m_o2o_fdr_and_ema() {
         stamp_class_outputs(ema.module(), 50_000.0);
         let src_ema = state_f32(ema.module());
 
-        let opt =
-            Sgd::new(folo_nn::optim::StandardGroups::from_module(&src).into_groups(0.01, 0.9, 0.0)).unwrap();
-        let sched = LrSchedule::new(DecayKind::Linear, 2, 1, 0.1, 0.0, 0.1, 0.8).unwrap();
-        let ckpt_path = dir.join(format!("v2_{}.folo", src_head.as_str()));
-        let (train_cfg, rng_state) = (serde_json::json!({}), RngState { seed: 0, streams: BTreeMap::new() });
-        save_checkpoint(
-            &ckpt_path,
-            &src.metadata().unwrap(),
-            &CheckpointParts {
-                model: &src,
-                ema: Some(&ema),
-                optimizer: &opt,
-                schedule: &sched,
-                epoch: 1,
-                best: BestState::default(),
-                train_config: &train_cfg,
-                rng: &rng_state,
-            },
-        )
-        .unwrap();
-        let file = ModelFile::open(&ckpt_path).unwrap();
+        let path = dir.join(format!("v2_{}.folo", src_head.as_str()));
+        let file = save_live_and_ema(&path, &src.metadata().unwrap(), &src, &ema);
 
         for dst_head in [HeadMode::O2m, HeadMode::O2o] {
             for load_ema in [false, true] {
@@ -317,25 +316,66 @@ fn same_nc_permuted_and_identical_class_lists_and_v1_transfer() {
             assert_rows_transferred(name, val, &fresh_v1[name], &src_v1_snap[&src_name], &v1_pairs);
         }
     }
+}
 
-    // 4. FoloModel (v1) folo-n 365 -> 80 where c_cls differs (100 vs 80): weights safely stay at fresh init,
-    //    biases [365] -> [80] slice cleanly without panicking or corrupting shapes.
-    let mut v1n_src_cls: Vec<String> = (0..365).map(|i| format!("c_{i}")).collect();
-    v1n_src_cls[5] = "Dinning Table".into();
-    let mut v1n_dst_cls: Vec<String> = (0..80).map(|i| format!("d_{i}")).collect();
-    v1n_dst_cls[12] = "dining table".into();
-    let (v1n_src_snap, v1n_file) = save_stamped_v1(&dir, "v1n_365.folo", "o2m", &v1n_src_cls, 51, 2.0);
+/// A V1 class branch of another width than the file's: no class output is copied, and the report says so. With the
+/// file's width, the same classes transfer. Both for live and EMA weights, one and two heads, and every kind of list.
+#[test]
+fn v1_class_outputs_transfer_only_with_the_class_branch_width_of_the_file() {
+    let dir = TestDir::new("v1-class-width");
+    let src_classes = s(&["person", "Hot_Dog", "Dinning Table", "car"]);
+    let (fewer, reordered) = (s(&["dining table", "new", "person"]), s(&["car", "new", "person", "hot dog"]));
+    let lists: [(&[String], &[(usize, usize)]); 3] = [
+        (&fewer, &[(0, 2), (2, 0)]),
+        (&reordered, &[(0, 3), (2, 0), (3, 1)]),
+        (&src_classes, &[(0, 0), (1, 1), (2, 2), (3, 3)]),
+    ];
+    let model = |head: &str, classes: &[String], cls_channels: Option<usize>, seed| {
+        let config = ModelConfig { cls_channels, ..v1_head_cfg("n", classes.len(), head) };
+        let mut m = FoloModel::with_rng(config, &mut CoreRng::seed(seed)).unwrap();
+        m.set_classes(classes.to_vec()).unwrap();
+        m
+    };
+    for (src_head, dst_head) in [("o2m", "o2m"), ("o2m", "o2o"), ("o2o", "o2o")] {
+        let src = model(src_head, &src_classes, Some(72), 41);
+        stamp_class_outputs(&src, 11.0);
+        let ema =
+            ModelEma::with_params(model(src_head, &src_classes, Some(72), 43), &src, 0.99, 100.0).unwrap();
+        stamp_class_outputs(ema.module(), 50_000.0);
+        let path = dir.join(format!("{src_head}-{dst_head}.folo"));
+        let file = save_live_and_ema(&path, &src.metadata().unwrap(), &src, &ema);
+        let sources = [(false, state_f32(&src)), (true, state_f32(ema.module()))];
+        let outputs = if dst_head == "o2o" { 12 } else { 6 };
 
-    let mut v1n_dst = FoloModel::with_rng(v1_head_cfg("n", 80, "o2m"), &mut CoreRng::seed(52)).unwrap();
-    v1n_dst.set_classes(v1n_dst_cls).unwrap();
-    let v1n_fresh = state_f32(&v1n_dst);
-    let (_, cr_v1n) = v1n_dst.transfer_from_with_options(&v1n_file, false, true).unwrap();
-    assert_eq!(cr_v1n, Some(report(1, 80, 3)));
-    let v1n_got = state_f32(&v1n_dst);
-    for lv in ["p3", "p4", "p5"] {
-        let (w, b) = (format!("head.cls.{lv}.out.weight"), format!("head.cls.{lv}.out.bias"));
-        assert_eq!(v1n_got[&w], v1n_fresh[&w], "{w}: mismatched c_cls must stay untouched");
-        assert_rows_transferred(&b, &v1n_got[&b], &v1n_fresh[&b], &v1n_src_snap[&b], &[(12, 5)]);
+        for ((classes, pairs), (load_ema, source)) in
+            lists.iter().flat_map(|l| sources.iter().map(move |s| (*l, s)))
+        {
+            let case = format!("{src_head} -> {dst_head}, ema {load_ema}, {classes:?}");
+            let n = classes.len();
+
+            let dst = model(dst_head, classes, None, 42);
+            let fresh = state_f32(&dst);
+            let (load, done) = dst.transfer_from_with_options(&file, *load_ema, true).unwrap();
+            let none = ClassTransferReport { tensors_incompatible: outputs, ..report(pairs.len(), n, 0) };
+            assert_eq!(done, Some(none), "{case}");
+            for (name, val) in state_f32(&dst).iter().filter(|(n, _)| is_class_output(n)) {
+                assert_eq!(val, &fresh[name], "{case}: {name} must stay fresh");
+            }
+            assert!(!load.loaded.iter().any(|n| is_class_output(n)), "{case}");
+            assert_eq!(load.missing.iter().filter(|n| is_class_output(n)).count(), outputs, "{case}");
+            assert_eq!(load.loaded.len() + load.missing.len(), fresh.len(), "{case}");
+
+            let dst = model(dst_head, classes, Some(72), 42);
+            let fresh = state_f32(&dst);
+            let (_, done) = dst.transfer_from_with_options(&file, *load_ema, true).unwrap();
+            let copied = if *classes == src_classes { 0 } else { outputs };
+            assert_eq!(done, Some(report(pairs.len(), n, copied)), "{case}");
+            for (name, val) in state_f32(&dst).iter().filter(|(n, _)| is_class_output(n)) {
+                let from = name.replace("head.o2o.cls.", "head.cls.");
+                let from = source.get(name).unwrap_or_else(|| &source[&from]);
+                assert_rows_transferred(name, val, &fresh[name], from, pairs);
+            }
+        }
     }
 }
 

@@ -12,6 +12,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
   could be wrong too ([docs/API.md](docs/API.md)).
+- With `transfer_match_classes=true`, fine-tuning a V1 Nano to another class count copied the biases of classes with the
+  same name without their weights, and reported the classes as transferred. Now both stay fresh. The log says what was not
+  loaded and why, and how `--set cls_channels=80` keeps the class branch of the COCO weights
+  ([docs/MODEL.md](docs/MODEL.md#class-branch-width-when-fine-tuning)).
 
 ### Changed
 - `POST /api/predict` answers faster for large JPEGs, with the same results: on an RTX 4080 SUPER with `folo-n` in 5 ms
