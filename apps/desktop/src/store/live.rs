@@ -212,6 +212,8 @@ impl Store {
         pub fn reset_for_resume(&mut self, run_id: &str) => { self.run_data.remove(run_id); self.logs.remove(run_id); self.samples.remove(run_id); self.samples_stale.remove(run_id); self.samples_refreshing.remove(run_id); self.samples_refresh_error.remove(run_id); self.pending.remove(run_id); self.resumed.insert(run_id.to_string()); };
         /// Clear buffered events, resumed markers, and live length overrides (when switching backends).
         pub fn clear_pending(&mut self) => { self.pending.clear(); self.resumed.clear(); self.lengths.clear(); };
+        /// Forget a run's metric history and what was streamed for it, so that it can load again. False if there was none.
+        pub fn forget_run_data(&mut self, run_id: &str) -> bool => { if let Some(p) = self.pending.get_mut(run_id) { p.retain(|ev| matches!(ev, RunEvent::Log(_))); } self.run_data.remove(run_id).is_some() };
         fn prune_pending(&mut self, run_id: &str) => if !self.is_history_loading(run_id) { self.pending.remove(run_id); };
         fn apply_length(run: &mut Run, (spe, epochs): (u64, u32)) => {
             if spe > 0 { run.steps_per_epoch = spe; }
@@ -763,5 +765,30 @@ mod tests {
             ls.apply("run_ov", RunEvent::Log(ev));
             assert_eq!(ls.logs["run_ov"].ready().unwrap().lines.len(), want_len);
         }
+    }
+
+    #[test]
+    fn a_forgotten_history_takes_its_streamed_steps_along() {
+        let step = |n: u64| mk_step(n, ((n - 1) / 10 + 1) as u32, 10, 5);
+        let (_, mut store) = mock_store(4200);
+        let id = "run_r";
+        assert!(!store.forget_run_data(id));
+        store.run_data.insert(id.into(), Load::Loading);
+        store.logs.insert(id.into(), Load::Loading);
+        (29..=34).for_each(|n| store.apply(id, RunEvent::Step(step(n))));
+        store.apply(id, RunEvent::Epoch(mk_epoch(3)));
+        store.apply(id, RunEvent::Log(mk_log(0, "worker lost")));
+
+        // The run went back to epoch 2, and its new attempt is at step 22.
+        assert!(store.forget_run_data(id) && !store.run_data.contains_key(id));
+        store.run_data.insert(id.into(), Load::Loading);
+        (21..=22).for_each(|n| store.apply(id, RunEvent::Step(step(n))));
+        let history =
+            RunMetrics { steps: (1..=21).map(step).collect(), epochs: vec![mk_epoch(1), mk_epoch(2)] };
+        store.install_run_data(id, Ok(RunData::new(history, 10)));
+        let d = store.run_data[id].ready().unwrap();
+        assert_eq!((d.metrics.steps.len(), d.last_step().unwrap().step, d.metrics.epochs.len()), (22, 22, 2));
+        store.install_logs(id, Ok(RunLogs { lines: vec![], total: 0 }));
+        assert_eq!(store.logs[id].ready().unwrap().lines.len(), 1);
     }
 }

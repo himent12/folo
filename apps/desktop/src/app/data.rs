@@ -552,10 +552,9 @@ impl FoloApp {
                 if this.stream_lost.remove(&id) {
                     this.invalidate_latest_samples(&id);
                 }
+                this.provisioning.remove(&id);
                 this.subscriptions.insert(id.clone(), sub);
-                if this.store.run_data.remove(&id).is_some() {
-                    this.ensure_run_data(&id, cx);
-                }
+                this.load_run_data_again(&id, cx);
                 if this.store.logs.remove(&id).is_some() {
                     this.ensure_logs(&id, cx);
                 }
@@ -566,9 +565,16 @@ impl FoloApp {
         .detach();
     }
 
+    fn load_run_data_again(&mut self, id: &str, cx: &mut Cx<'_>) {
+        if self.store.forget_run_data(id) {
+            self.ensure_run_data(id, cx);
+        }
+    }
+
     /// Drains buffered run events into the store; returns `true` if visible UI state changed.
     pub(crate) fn drain_streams(&mut self, cx: &mut Cx<'_>) -> bool {
         let (mut changed, mut ended, mut finished) = (false, Vec::new(), Vec::new());
+        let mut went_back = Vec::new();
         let ids: Vec<String> = self.subscriptions.keys().cloned().collect();
         for id in ids {
             let before = self.step_visible_sig(&id);
@@ -586,12 +592,25 @@ impl FoloApp {
                 {
                     finished.push((id.clone(), s.status));
                 }
+                // Waiting for a machine again: the last one was lost, and the server has gone back to the checkpoint.
+                // Every cost update repeats the phase.
+                if let RunEvent::Cloud(c) = &ev {
+                    if c.phase != CloudPhase::Provisioning {
+                        self.provisioning.remove(&id);
+                    } else if self.provisioning.insert(id.clone()) {
+                        went_back.push(id.clone());
+                    }
+                }
                 self.store.apply(&id, ev);
                 if is_step { saw_step = true } else { changed = true }
             }
             if saw_step && (self.step_needs_every_tick(&id) || self.step_visible_sig(&id) != before) {
                 changed = true;
             }
+        }
+        for id in went_back {
+            self.load_run_data_again(&id, cx);
+            self.invalidate_latest_samples(&id);
         }
         let (mut dropped, mut silent) = (Vec::new(), Vec::new());
         for id in ended.iter().filter(|id| !finished.iter().any(|(f, _)| f == *id)) {

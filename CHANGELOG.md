@@ -12,6 +12,8 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   adapter, and `folo doctor` says when there is no other ([docs/GPU.md](docs/GPU.md#device-gpucontext)).
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
+- FOLO Desktop kept the steps and epochs of the lost attempt in a run's charts when a cloud run lost its machine and went
+  back to its checkpoint. It now loads the history again at that moment.
 - The command that Studio and the server show to repeat a run (`GET /api/runs/{id}/cli`) left out many recorded
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
