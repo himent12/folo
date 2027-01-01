@@ -747,8 +747,8 @@ once.
   pixels as they are stored. Call `ImageOps.exif_transpose(image)` before you pass the image or its array. FOLO turns no
   other format.
 - **Rounding.** The two decoders round some pixels differently. On 59 COCO photos with `folo-n` and the default
-  settings, 90% of the matched scores changed by less than 0.003, and 7 of about 830 objects were found only one way, with
-  scores of about 0.25 to 0.30. The same pixels saved as PNG gave identical results as a path and as an array.
+  settings, 90% of the matched scores changed by less than 0.003, and 7 of about 830 objects were found only one way,
+  with scores of about 0.25 to 0.30. The same pixels saved as PNG gave identical results as a path and as an array.
 
 Use one way for a comparison.
 
