@@ -102,7 +102,8 @@ git push origin :refs/tags/dryrun-0.2.0 && git tag -d dryrun-0.2.0     # once th
 | `install-test` | Linux, Windows | runs the `install.sh` / `install.ps1` assets against those assets (`--base-url`), checks the installed `folo` (and `folo-desktop`), checks that a tampered archive is refused, and runs the installed Linux `folo` in an `ubuntu:22.04` container, where it must start without loader warnings |
 
 Targets: `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu` (runs on glibc 2.35 and newer, see below) and
-`aarch64-apple-darwin` (macOS 11+).
+`aarch64-apple-darwin` (macOS 11+). The Windows `folo.exe` has the C runtime linked in (`+crt-static`), and the job
+fails if it still needs the Visual C++ runtime, which Windows does not come with.
 The macOS build is optional: it can fail without blocking the release, and tag builds and dispatches skip it when
 the repository variable `FOLO_RELEASE_MACOS` is `false`. The desktop and wheel jobs are separate for the same reason;
 the release goes out with whatever desktop build and wheels succeeded.

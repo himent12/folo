@@ -269,10 +269,13 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       # The self-hosted Windows host occasionally crashes rustc: tools/ci-retry.sh retries once on a crash only.
+      # On Windows with the C runtime linked in: VCRUNTIME140.dll is not part of Windows, and folo.exe would not start
+      # without it.
       - name: build
         if: runner.os != 'Linux'
         env:
           ATTEMPTS: ${{ runner.environment == 'self-hosted' && runner.os == 'Windows' && '2' || '1' }}
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: bash tools/ci-retry.sh cargo build --release --locked -p folo-cli --features embed-web --target "$TARGET"
       # Linux links inside Ubuntu 22.04 (gcc, glibc 2.35) whatever the runner's distribution (self-hosted: 24.04),
       # with this job's Rust toolchain mounted read-only. Linked against a newer glibc, std's weak pidfd_* imports
@@ -309,6 +312,18 @@ jobs:
           if [ "$(printf '%s\n%s\n' "$need" "$floor" | sort -V | tail -n 1)" != "$floor" ]; then
             grep -F "GLIBC_$need" <<<"$syms"
             echo "::error::folo needs glibc $need, newer than the supported floor $floor"
+            exit 1
+          fi
+      # The runner has the Visual C++ runtime, so the smoke test passes even when folo.exe needs it. grep exits with 1
+      # when it finds nothing, and with 2 on an error.
+      - name: no Visual C++ runtime
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          exe="$CARGO_TARGET_DIR/$TARGET/release/folo.exe"
+          needs=$(LC_ALL=C grep -aoiE '(vcruntime|msvcp|msvcr|concrt|vcomp)[0-9][a-z0-9_]*\.dll' "$exe" || test $? = 1)
+          if [ -n "$needs" ]; then
+            echo "::error::folo.exe needs ${needs//$'\n'/, }, which Windows does not come with"
             exit 1
           fi
       - name: smoke test
