@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json, re, sys, unittest
+import ctypes, json, re, sys, unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -10,7 +10,7 @@ from unittest import mock
 
 import _helpers
 import folo
-from folo import _dataset  # Here, because a module that is first imported while `sys.modules` is patched is gone afterwards.
+from folo import _dataset, _ffi  # Here, because a module that is first imported while `sys.modules` is patched is gone afterwards.
 from folo._dataset import Labeled, Split
 from folo._ffi import DEFAULT_PRESET, get_lib
 import test_runtimes
@@ -19,8 +19,8 @@ from test_runtimes import METADATA, fake_onnxruntime
 np: Any = _helpers.optional_import("numpy")
 
 
-def has_library() -> bool:
-    try: return bool(get_lib())
+def has_library(function: str = "folo_abi_version") -> bool:
+    try: return getattr(get_lib(), function) is not None
     except folo.FoloError: return False
 
 
@@ -112,6 +112,34 @@ class TestBalanced(unittest.TestCase):
             self.assertRegex(result.effective.notes[0], "ran as fast, .*older than this SDK")
             self.assertEqual(self.record(detector), ("fast", "none", "none", 0.7))
 
+    @unittest.skipUnless(has_library(), "the native library is not built")
+    def test_a_library_from_before_it_still_tracks(self) -> None:
+        load = ctypes.CDLL
+
+        class Older:
+            """The built library without the one function, for the real binding."""
+
+            def __init__(self, path: str) -> None:
+                self._library = load(path)
+                self._handle = self._library._handle
+
+            def __getattr__(self, name: str) -> Any:
+                if name == "folo_postprocess":
+                    raise AttributeError(name)
+                return getattr(self._library, name)
+
+        with mock.patch.object(ctypes, "CDLL", Older):
+            lib = _ffi.FoloLib(get_lib().path)
+        self.patch(mock.patch.dict(_ffi._LIB_CACHE, {lib.path: lib}))
+        self.assertIs(get_lib(), lib)
+        self.patch(mock.patch.dict(sys.modules, {"onnxruntime": fake_onnxruntime(self.ROWS, metadata=metadata())}))
+        with folo.Folo(self.path) as model:
+            for preset in ("fast", "balanced"):
+                result = model.track(self.IMAGE, preset=preset)
+                self.assertEqual(sorted(result.boxes.id), [1, 2])
+                self.assertEqual((result.prediction.effective.preset, result.prediction.effective.fusion), ("fast", "none"))
+        self.assertRegex(result.prediction.effective.notes[0], "ran as fast, .* is older than this SDK")
+
     def record(self, detector: Any, **options: Any) -> Any:
         """What the record of ``val`` says about the settings, for a dataset of one image."""
         _helpers.write_rgb_png(self.tmp / "0.png", self.IMAGE.tobytes(), 64, 64)
@@ -192,7 +220,7 @@ class TestBalanced(unittest.TestCase):
         detector.predict(self.IMAGE, preset="balanced")
         self.assertEqual([(options["conf"], options["iou"], options.get("per_class_conf")) for options in given], [(0.5, 0.75, {"1": 0.25}), (0.125, 0.5, None), (None, None, None)])
 
-    @unittest.skipUnless(np is not None and has_library(), "the native library is not built")
+    @unittest.skipUnless(np is not None and has_library("folo_postprocess"), "the native library is not built")
     def test_the_library_finds_what_only_its_neighbours_lift(self) -> None:
         # Eight places see the same object, none of them with a score over 0.25.
         row: List[float] = [8, 8, 40, 40, *np.zeros(80)]
@@ -213,7 +241,7 @@ class TestBalanced(unittest.TestCase):
         self.assertEqual((preset, fusion, score, round(iou, 4)), ("balanced", "sebf", "dfl-loop", 0.78))
         self.assertIn("without the box distribution", self.last["notes"][0])
 
-    @unittest.skipUnless(np is not None and has_library(), "the native library is not built")
+    @unittest.skipUnless(np is not None and has_library("folo_postprocess"), "the native library is not built")
     def test_the_library_and_the_sdk_agree_on_the_kind_of_model(self) -> None:
         rows = [[*row, *np.zeros(78)] for row in self.ROWS]
         for changes in ({}, {"coco_fit": "false"}, {"onnx.reg_max": "8"}, {"config": '{"iou_head": true}'}, {"classes": json.dumps([f"c{i}" for i in range(80)])}):

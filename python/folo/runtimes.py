@@ -481,11 +481,13 @@ class ExportedDetector:
             raise _invalid_config(f"{self.path} has {count} classes, but {len(self._classes)} names")
         self._check(outputs, height, width)
         self._head = card.head or ("o2o" if self._kind == "end2end" else "o2m")
-        # Only the metadata of a decoded ONNX graph names it. All exports with an IoU head use the same one.
-        self._iou_alpha = card.quality_alpha or (IOU_ALPHA if card.fit.iou_head or "iou_raw" in outputs else 0.0)
+        # An engine with an older card shows its IoU head only by this output. All exports with one use the same weight,
+        # and only the metadata of a decoded ONNX graph names it.
+        self._fit = fit = card.fit._replace(iou_head=card.fit.iou_head or "iou_raw" in outputs or card.quality_alpha > 0)
+        self._iou_alpha = card.quality_alpha or (IOU_ALPHA if fit.iou_head else 0.0)
         precision = "f16" if session.dtype is np.float16 else "f32"
         # Names that the caller gives, such as translated ones, do not change what the model was trained on.
-        self._trained_on, fit = card.names or self._classes, card.fit
+        self._trained_on = card.names or self._classes
         profile = fit.profile(self._head, self._trained_on, self._strides)
         self._info = DetectorInfo(
             arch=card.arch, family=card.arch.split("-")[0], scale=card.arch.split("-")[-1] if "-" in card.arch else "",
@@ -742,7 +744,7 @@ class ExportedDetector:
         """What chooses the boxes for ``balanced``, or None where the rules of ``fast`` do, and what to tell the caller."""
         if preset != "balanced" or self._head == "o2o":  # A one-to-one head has one box for each object already.
             return None, ()
-        fit = self._open().card.fit
+        fit = self._fit
         if fit.reg_max is None:
             return None, ("balanced runs as fast: the file does not say how the model predicts boxes, so export it again with Folo.export()",)
         if fit.reg_max < 2:
@@ -753,6 +755,8 @@ class ExportedDetector:
             lib = get_lib(self._lib)
         except (FoloLibraryNotFoundError, FoloAbiMismatchError) as exc:
             return None, (f"balanced ran as fast, because it needs FOLO's library: {exc}",)
+        if lib.folo_postprocess is None:
+            return None, (f"balanced ran as fast, because it needs a newer library: {lib.path} is older than this SDK, so build or install it again",)
         return Balanced(lib, fit, self._info.arch, self._trained_on, self._strides, **options), ()
 
     def _side(self, imgsz: int) -> int:

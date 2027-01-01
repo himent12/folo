@@ -597,14 +597,14 @@ class TestExportedDetector(unittest.TestCase):
             self.engine(lambda batch: {"box_raw": boxes, "cls_raw": scores}, {"head": head, "tensors": tensors})
             with folo.Folo(self.path) as model:
                 self.assertEqual((len(model(image).boxes), model.info.head_mode), (count, head))
-                self.assertEqual(model(image).prediction.effective.iou_alpha, 0.0)
+                self.assertEqual((model(image).prediction.effective.iou_alpha, model.info.has_iou_head), (0.0, False))
         # With an IoU head, half of the score is how well the box fits, and the settings say so for boxes from any export.
         quality = np.zeros((1, 1, 84), np.float32)
         self.engine(lambda batch: {"box_raw": boxes, "cls_raw": scores, "iou_raw": quality}, {"tensors": (*tensors, "iou_raw")})
         with folo.Folo(self.path) as model:
             box, = model(image).boxes
             self.assertAlmostEqual(box.conf, (0.5 / (1 + np.exp(-2))) ** 0.5, places=5)
-            self.assertEqual(model(image).prediction.effective.iou_alpha, 0.5)
+            self.assertEqual((model(image).prediction.effective.iou_alpha, model.info.has_iou_head), (0.5, True))
         self.engine(lambda batch: {"detections": fill(self.ROWS, batch)}, {"reg_max": 16, "iou_head": True, "coco_fit": False})
         with folo.Folo(self.path) as model: self.assertEqual(model(image).prediction.effective.iou_alpha, 0.5)
         for card in (None, {"tensors": tensors, "strides": None}, {"tensors": tensors, "dfl_margin": None}, {"tensors": tensors, "head": ""}):

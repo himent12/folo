@@ -246,6 +246,9 @@ def resolve_library_path(lib_path: Optional[PathLike] = None) -> Tuple[str, Opti
     )
 
 
+# Libraries from before this function still do everything else, and its only caller does without it.
+_OPTIONAL = ("folo_postprocess",)
+
 # The functions that compute with the library's worker threads. A fork does not copy threads, so in a child process they would
 # wait for them forever. The others, such as those that free something, work there too.
 _USES_THREADS = ("_load", "_file", "_files", "_image", "_rgb", "_rgba", "_pixels", "_export", "_postprocess")
@@ -259,7 +262,7 @@ _THREADS_OF: Dict[int, int] = {}
 
 
 class FoloLib:
-    """Loaded ``folo_ffi`` shared library with every symbol of the C ABI bound and validated."""
+    """Loaded ``folo_ffi`` shared library with every symbol of the C ABI bound and validated. One of ``_OPTIONAL`` may be None."""
 
     def __init__(self, path: str) -> None:
         self.path: str = path
@@ -328,6 +331,9 @@ class FoloLib:
         for name, argtypes, restype in specs:
             try: fn = getattr(self._cdll, name)
             except AttributeError as exc:
+                if name in _OPTIONAL:
+                    setattr(self, name, None)
+                    continue
                 raise FoloLibraryNotFoundError(
                     f"loaded library {self.path} is missing required symbol `{name}`: it is older than this SDK, so build or install it again"
                 ) from exc
