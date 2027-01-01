@@ -446,6 +446,13 @@ All streaming modes support `--vid-stride N` (process every `N`th source frame, 
 Pressing Ctrl+C (or Ctrl+Break on Windows) finishes the current frame, finalizes `--save-video` if active, terminates any reader subprocess cleanly, and emits a valid final `done` JSON
 summary with `"stopped_early": true, "stop_reason": "interrupted"`; a second interrupt exits immediately (code 130).
 
+With `--track`, the tracker counts processed frames and does not know the time between them. So with `--vid-stride N`,
+a lost track waits `N` times as long for its object: divide `--track-buffer` by `N` to keep the same time. Objects
+also move farther from one processed frame to the next. Until a track knows its object's speed, the next box has to
+overlap the last one (`--track-match-iou`), so an object that moves more than about two thirds of its own width in
+between gets a new ID. At 30 frames per second, that is 20 widths per second for `N = 1` and 4 for `N = 5`. An object
+that suddenly turns back can lose its ID at about half that speed.
+
 With `--json`, each processed frame is flushed immediately as one compact JSON line:
 `{"event":"prediction","frame":0,"source_frame":0,"timestamp_ms":...,"source":"...","width":W,"height":H,"image":{"width":W,"height":H},"boxes":[...],"timing":{...},"device":"...","dtype":"...","saved":...}`
 (with `track_id`, `age`, `hits` on each box and `frame_index` when `--track` is active), followed by a final summary
