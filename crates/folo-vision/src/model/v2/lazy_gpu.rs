@@ -62,7 +62,9 @@ fn hash_cls_branch(h: &mut FnvHasher, c: &ClsBranchV2) {
     if let Some(a) = &c.align {
         hash_cba(h, a);
     }
-    hash_rep(h, &c.conv0);
+    c.conv0.is_some().hash(h);
+    c.conv0.iter().for_each(|r| hash_rep(h, r));
+    c.light.iter().flatten().for_each(|k| hash_cba(h, k));
     hash_conv2d(h, &c.out);
 }
 
@@ -138,20 +140,17 @@ impl FoloV2Model {
             super::V2Backbone::Cnn(b) => {
                 0u8.hash(&mut s);
                 b.stem.spd.hash(&mut s);
-                for c in [
-                    &b.stem.conv,
-                    &b.down2,
-                    &b.down3,
-                    &b.down4,
-                    &b.down5,
-                    &b.sppf.cv1,
-                    &b.sppf.cv2,
-                    &b.hyper.av_proj,
-                    &b.hyper.out_proj,
-                ]
-                .into_iter()
-                .chain(&b.hyper.pe)
-                .chain(b.area_attn.iter().flat_map(|aa| [&aa.qkv, &aa.pe, &aa.proj, &aa.ffn1, &aa.ffn2]))
+                for c in [&b.stem.conv, &b.down2, &b.down3, &b.down4, &b.down5, &b.sppf.cv1, &b.sppf.cv2]
+                    .into_iter()
+                    .chain(b.hyper.iter().flat_map(|h| [&h.av_proj, &h.out_proj].into_iter().chain(&h.pe)))
+                    .chain(b.psa.iter().flat_map(|p| {
+                        [&p.cv1, &p.cv2].into_iter().chain(
+                            p.blocks
+                                .iter()
+                                .flat_map(|k| [&k.attn.qkv, &k.attn.proj, &k.attn.pe, &k.ffn1, &k.ffn2]),
+                        )
+                    }))
+                    .chain(b.area_attn.iter().flat_map(|aa| [&aa.qkv, &aa.pe, &aa.proj, &aa.ffn1, &aa.ffn2]))
                 {
                     hash_cba(&mut s, c);
                 }
@@ -170,9 +169,8 @@ impl FoloV2Model {
                 }
                 (
                     b.sppf.k,
-                    b.hyper.m_edges,
-                    b.hyper.c_g,
-                    b.hyper.pe.is_some(),
+                    b.hyper.as_ref().map(|h| (h.m_edges, h.c_g, h.pe.is_some())),
+                    b.psa.as_ref().map(|p| (p.heads(), p.blocks.len())),
                     b.area_attn.as_ref().map(|a| (a.channels, a.heads, a.areas)),
                     b.aifi.len(),
                 )

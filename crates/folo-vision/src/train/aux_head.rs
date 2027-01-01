@@ -322,7 +322,7 @@ mod tests {
             ("area_attn", &bb.area_attn.as_ref().unwrap().gamma1),
             ("stage5", &bb.stage5.cv2.conv.weight),
             ("sppf", &bb.sppf.cv2.conv.weight),
-            ("hyper", &bb.hyper.out_proj.conv.weight),
+            ("hyper", &bb.hyper.as_ref().unwrap().out_proj.conv.weight),
             ("aifi", &bb.aifi.items()[0].gamma1),
         ] {
             assert!(has_nonzero(param), "{name} grad missing");

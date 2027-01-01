@@ -286,6 +286,12 @@ pub struct ModelConfig {
     /// FOLO v2 only: number of P5 AIFI 2-D sinusoidal-PE transformer encoder layers (`0..=4`; `None` or `Some(0)` = disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aifi_layers: Option<u32>,
+    /// FOLO v2 only: V1's attention stage `C2PSA` at P5 in place of `HyperContext` (`None` or `Some(false)` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psa_p5: Option<bool>,
+    /// FOLO v2 only: V1's depthwise-separable class branch with this many channels (`None` = the dense branch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_cls: Option<u32>,
     /// FOLO v2 only: inject `ClsBranchV2` feature context into `LoopedFdrHead` (`None` or `Some(false)` = disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fdr_cls_ctx: Option<bool>,
@@ -340,6 +346,8 @@ impl ModelConfig {
             spatial_pe: None,
             area_attn: None,
             aifi_layers: None,
+            psa_p5: None,
+            light_cls: None,
             fdr_cls_ctx: None,
             fdr_edge_sample: None,
             vit_backbone: None,
@@ -412,6 +420,7 @@ impl ModelConfig {
                     self.wide_p5,
                     self.spatial_pe,
                     self.area_attn,
+                    self.psa_p5,
                     self.fdr_cls_ctx,
                     self.fdr_edge_sample,
                     self.sparse_refine_iter,
@@ -420,10 +429,11 @@ impl ModelConfig {
                     v2_flags.iter().all(Option::is_none)
                         && self.fdr_loops.is_none()
                         && self.aifi_layers.is_none()
+                        && self.light_cls.is_none()
                         && self.vit_backbone.is_none()
                         && self.sparse_refine_k.is_none()
                         && self.sparse_refine_layers.is_none(),
-                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck, wide_p5, spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, fdr_edge_sample, vit_backbone, sparse_refine_k, sparse_refine_layers, sparse_refine_iter) are not valid for family `folo`"
+                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck, wide_p5, spatial_pe, area_attn, aifi_layers, psa_p5, light_cls, fdr_cls_ctx, fdr_edge_sample, vit_backbone, sparse_refine_k, sparse_refine_layers, sparse_refine_iter) are not valid for family `folo`"
                 );
                 Some(scale_row(&self.scale))
             }
@@ -443,6 +453,16 @@ impl ModelConfig {
                     self.aifi_layers.unwrap_or(0) <= 4,
                     "aifi_layers {} (requires <= 4)",
                     self.aifi_layers.unwrap_or(0)
+                );
+                check!(
+                    self.light_cls.is_none_or(|c| (16..=4096).contains(&c)),
+                    "light_cls must be in 16..=4096, got {:?}",
+                    self.light_cls
+                );
+                check!(
+                    !self.psa_p5.unwrap_or(false)
+                        || (!self.spatial_pe.unwrap_or(false) && self.vit_backbone.is_none()),
+                    "psa_p5 replaces HyperContext of the CNN backbone: it excludes spatial_pe and vit_backbone"
                 );
                 let sr_k = self.sparse_refine_k.unwrap_or(0);
                 let sr_l = self.sparse_refine_layers.unwrap_or(0);

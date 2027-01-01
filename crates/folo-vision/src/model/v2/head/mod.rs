@@ -81,6 +81,7 @@ impl LazyAlignHead {
             o2o,
             iou_head,
             mal_bias_prior,
+            false,
             &mut init_ctx.layers(),
         )
     }
@@ -96,15 +97,21 @@ impl LazyAlignHead {
         o2o: bool,
         iou_head: bool,
         mal_bias_prior: bool,
+        light_cls: bool,
         init_ctx: &mut LayerInit,
     ) -> Result<Self> {
         let levels = in_channels
             .iter()
             .zip(&strides)
-            .map(|(&c, &s)| HeadLevelV2::new(c, s, c_box, c_cls, num_classes, reg_max, iou_head, init_ctx))
+            .map(|(&c, &s)| {
+                HeadLevelV2::new(c, s, c_box, c_cls, num_classes, reg_max, iou_head, light_cls, init_ctx)
+            })
             .collect();
         let o2o_cls = o2o.then(|| {
-            in_channels.iter().map(|&c| O2oClsLevel::new(c, c_cls, num_classes, init_ctx)).collect()
+            in_channels
+                .iter()
+                .map(|&c| O2oClsLevel::new(c, c_cls, num_classes, light_cls, init_ctx))
+                .collect()
         });
         let head = LazyAlignHead {
             levels,

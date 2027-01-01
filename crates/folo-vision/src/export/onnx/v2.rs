@@ -275,8 +275,16 @@ impl Graph {
         let y = self.conv("backbone.down5", &b.down5, &p4)?;
         let y = self.folo_block("backbone.stage5", &b.stage5, &[&y])?;
         let y = self.sppf("backbone.sppf", &b.sppf, &y)?;
-        let (mut p5, g_scene) =
-            self.hyper_context("backbone.hyper", &b.hyper, &y, n.pad_p3.is_some() || n.pad_p4.is_some())?;
+        let scene = n.pad_p3.is_some() || n.pad_p4.is_some();
+        let (mut p5, g_scene) = match (&b.hyper, &b.psa) {
+            (Some(h), None) => self.hyper_context("backbone.hyper", h, &y, scene)?,
+            (None, Some(p)) => self.c2psa_with_scene("backbone.psa", p, &y, scene)?,
+            _ => {
+                return Err(
+                    folo_nn::Error::Invalid("BackboneV2 needs one of `hyper` and `psa`".into()).into()
+                );
+            }
+        };
         if !b.aifi.is_empty() {
             let pe = self.aifi_2d_sincos_pe("backbone.aifi", &p5, b.aifi.items()[0].channels)?;
             for (k, blk) in b.aifi.items().iter().enumerate() {
@@ -285,7 +293,7 @@ impl Graph {
         }
 
         let td4 = if project_neck {
-            let width = b.hyper.out_proj.conv.config().out_channels;
+            let width = b.sppf.cv2.conv.config().out_channels;
             let y = self.project_neck("neck.td4.cv1", &n.td4.cv1, &p5, width, &[&p4])?;
             self.folo_after_projection("neck.td4", &n.td4, &y)?
         } else {
@@ -324,11 +332,19 @@ impl Graph {
     }
 
     fn cls_branch_v2(&mut self, p: &str, cb: &ClsBranchV2, x: &str) -> Result<(String, String)> {
+        if let Some([dw0, pw0, dw1, pw1]) = &cb.light {
+            let y = self.conv(&format!("{p}.dw0"), dw0, x)?;
+            let y = self.conv(&format!("{p}.pw0"), pw0, &y)?;
+            let y = self.conv(&format!("{p}.dw1"), dw1, &y)?;
+            let feat = self.conv(&format!("{p}.pw1"), pw1, &y)?;
+            return Ok((self.conv2d(&format!("{p}.out"), &cb.out, &feat)?, feat));
+        }
         let h = match &cb.align {
             Some(a) => self.conv(&format!("{p}.align"), a, x)?,
             None => x.to_string(),
         };
-        let feat = self.ws_qarep(&format!("{p}.conv0"), &cb.conv0, &h)?;
+        let conv0 = cb.conv0.as_ref().expect("a class branch is dense or light");
+        let feat = self.ws_qarep(&format!("{p}.conv0"), conv0, &h)?;
         Ok((self.conv2d(&format!("{p}.out"), &cb.out, &feat)?, feat))
     }
 

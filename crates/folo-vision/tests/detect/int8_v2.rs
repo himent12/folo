@@ -413,7 +413,7 @@ fn hypercontext_and_fullpad_gate_fused_cpu_parity_and_concurrency() {
             );
         }
     }
-    let mhc = &m.backbone.cnn().hyper;
+    let mhc = m.backbone.cnn().hyper.as_ref().unwrap();
     let x_hc = Tensor::rand_uniform(
         [1, mhc.av_proj.conv.config().in_channels, 16, 16],
         -1.,

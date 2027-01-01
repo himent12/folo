@@ -879,7 +879,7 @@ impl C2Psa {
         Self::build(c1, n, &mut init.layers())
     }
 
-    pub(super) fn build(c1: usize, n: usize, init: &mut LayerInit) -> Result<Self> {
+    pub(in crate::model) fn build(c1: usize, n: usize, init: &mut LayerInit) -> Result<Self> {
         let c = c1 / 2;
         let cv1 = init.conv(c1, 2 * c, 1, 1);
         let cv2 = init.conv(2 * c, c1, 1, 1);
@@ -890,6 +890,20 @@ impl C2Psa {
     /// Heads of each attention block, `max(c1 / 2 / 64, 1)`.
     pub fn heads(&self) -> usize {
         self.blocks.items().first().map_or(0, |b| b.attn.heads)
+    }
+}
+
+impl C2Psa {
+    /// [`C2Psa::forward`] and the mean over all places of the attended half, `[B, c]` in `F32` (FOLO v2's scene vector).
+    pub(crate) fn forward_with_scene(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        let y = self.cv1.forward(x)?;
+        let ab = y.split_sizes(&[self.c, self.c], 1)?;
+        let b = self.blocks.forward(&ab[1])?;
+        let (n, c, h, w) = b.dims4()?;
+        let flat = b.reshape([n, c, h * w])?;
+        let flat =
+            if flat.dtype() == folo_core::DType::F32 { flat } else { flat.to_dtype(folo_core::DType::F32)? };
+        Ok((self.cv2.forward_cat(&[&ab[0], &b])?, flat.mean(2, false)?))
     }
 }
 

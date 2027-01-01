@@ -90,6 +90,9 @@ pub fn features_v2<E: Exec>(model: &FoloV2Model, e: &mut E, x: &Tensor) -> Resul
     let bb = model.backbone.as_cnn().ok_or_else(|| {
         folo_nn::Error::Invalid("CPU int8 quantization is not supported for ViT backbones".into())
     })?;
+    let hyper = bb.hyper.as_ref().ok_or_else(|| {
+        folo_nn::Error::Invalid("CPU int8 quantization does not support `psa_p5` yet".into())
+    })?;
     let nk = &model.neck;
     let mut nb = NameBuf::new();
 
@@ -151,8 +154,8 @@ pub fn features_v2<E: Exec>(model: &FoloV2Model, e: &mut E, x: &Tensor) -> Resul
         e.wants_f32("backbone.sppf.cv1", &bb.sppf.cv1),
     )?;
 
-    let hyper_in_f32 = e.wants_f32("backbone.hyper.av_proj", &bb.hyper.av_proj)
-        && e.wants_f32("backbone.hyper.out_proj", &bb.hyper.out_proj);
+    let hyper_in_f32 = e.wants_f32("backbone.hyper.av_proj", &hyper.av_proj)
+        && e.wants_f32("backbone.hyper.out_proj", &hyper.out_proj);
     nb.set("backbone.sppf");
     y = sppf(e, &mut nb, &bb.sppf, &y, hyper_in_f32)?;
 
@@ -160,7 +163,7 @@ pub fn features_v2<E: Exec>(model: &FoloV2Model, e: &mut E, x: &Tensor) -> Resul
         (e.wants_f32("neck.td4.cv1", &nk.td4.cv1), e.wants_f32("neck.out5.cv1", &nk.out5.cv1));
     nb.set("backbone.hyper");
     let (mut p5, g_scene) =
-        hyper_context(e, &mut nb, &bb.hyper, &y, (td4_f32 && out5_f32) || !bb.aifi.is_empty())?;
+        hyper_context(e, &mut nb, hyper, &y, (td4_f32 && out5_f32) || !bb.aifi.is_empty())?;
     drop(y);
     if !bb.aifi.is_empty() {
         p5 = e.aifi_f32(bb.aifi.items(), &p5, "backbone.aifi")?;

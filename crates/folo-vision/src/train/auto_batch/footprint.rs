@@ -527,11 +527,18 @@ impl ModelStats {
             self.conv2d_bias(c_box, 1, 1, h);
         }
     }
-    fn cls_branch_v2(&mut self, cin: usize, c_cls: usize, nc: usize, h: usize) {
-        if cin != c_cls {
-            self.pw(cin, c_cls, h);
+    fn cls_branch_v2(&mut self, cin: usize, c_cls: usize, nc: usize, light: bool, h: usize) {
+        if light {
+            for c in [cin, c_cls] {
+                self.conv(c, c, 3, c, h);
+                self.pw(c, c_cls, h);
+            }
+        } else {
+            if cin != c_cls {
+                self.pw(cin, c_cls, h);
+            }
+            self.ws_qarep(c_cls, c_cls, h);
         }
-        self.ws_qarep(c_cls, c_cls, h);
         self.conv2d_bias(c_cls, nc, 1, h);
     }
     fn detect_branch(
@@ -659,7 +666,11 @@ fn analyze_folo_v2_model(
         st.conv(c6, c7, 3, 1, h32);
         st.folo_block(c7, c8, s.stage5_m, c8 / 2, h32);
         st.sppf(c8, c9, h32);
-        st.hyper_context(c9, s.hyper_edges, cfg.spatial_pe, h32);
+        if cfg.psa_p5 {
+            st.c2psa(c9, 1, h32);
+        } else {
+            st.hyper_context(c9, s.hyper_edges, cfg.spatial_pe, h32);
+        }
         (0..cfg.aifi_layers).for_each(|_| st.aifi_block(c9, h32));
     }
     st.max_single_tensor = st.max_single_tensor.max(st.sq_bytes(c9 + c6, h16));
@@ -689,7 +700,7 @@ fn analyze_folo_v2_model(
     st.cross_widths = (s.c_box, s.c_cls);
     for (cin, h) in levels {
         st.v2_box_branch(cin, s.c_box, cfg.reg_max, h, cfg.iou_head);
-        st.cls_branch_v2(cin, s.c_cls, cfg.num_classes, h);
+        st.cls_branch_v2(cin, s.c_cls, cfg.num_classes, cfg.light_cls > 0, h);
     }
     if cfg.fdr_loops > 0 {
         let r4 = 4 * cfg.reg_max;
@@ -811,7 +822,7 @@ fn analyze_folo_v2_model(
     }
     if cfg.has_o2o() {
         for (cin, h) in levels {
-            st.cls_branch_v2(cin, s.c_cls, cfg.num_classes, h);
+            st.cls_branch_v2(cin, s.c_cls, cfg.num_classes, cfg.light_cls > 0, h);
             st.conv2d_bias(s.c_cls, 1, 1, h);
             let lb = st.sq_bytes(cfg.num_classes, h);
             st.add_act(mul(lb, 4), mul(lb, 4), lb);

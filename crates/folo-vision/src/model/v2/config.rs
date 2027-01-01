@@ -94,6 +94,13 @@ pub struct FoloV2Config {
     /// `backbone.hyper` (`0..=4`; `0` = disabled; omitted on serde when `0`).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub aifi_layers: usize,
+    /// V1's attention stage `C2PSA` at P5 in place of `HyperContext` (`false` = disabled; omitted on serde when `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub psa_p5: bool,
+    /// Width of V1's depthwise-separable class branch, used in place of the dense branch (`0` = the dense branch;
+    /// omitted on serde when `0`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub light_cls: usize,
     /// Inject zero-initialized `ClsBranchV2` feature context (`Conv1×1(c_cls → c_box, bias=false)`) into
     /// `LoopedFdrHead::step_hidden` when `fdr_loops > 0` (`false` = disabled; omitted on serde when `false`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -154,6 +161,8 @@ impl FoloV2Config {
             spatial_pe: false,
             area_attn: false,
             aifi_layers: 0,
+            psa_p5: false,
+            light_cls: 0,
             fdr_cls_ctx: false,
             fdr_edge_sample: false,
             vit_backbone: None,
@@ -199,6 +208,10 @@ impl FoloV2Config {
         pub fn with_area_attn(area_attn: bool);
         /// Set the number of P5 AIFI 2-D sinusoidal-PE transformer encoder layers (`0..=4`).
         pub fn with_aifi_layers(aifi_layers: usize);
+        /// Use V1's attention stage `C2PSA` at P5 (`true`) or `HyperContext` (`false`).
+        pub fn with_psa_p5(psa_p5: bool);
+        /// Set the width of V1's depthwise-separable class branch (`0` = the dense branch).
+        pub fn with_light_cls(light_cls: usize);
         /// Enable or disable classification-context injection into `LoopedFdrHead`.
         pub fn with_fdr_cls_ctx(fdr_cls_ctx: bool);
         /// Enable or disable differentiable 4-edge bilinear feature sampling inside `LoopedFdrHead`.
@@ -246,6 +259,8 @@ impl FoloV2Config {
         mc.spatial_pe = self.spatial_pe.then_some(true);
         mc.area_attn = self.area_attn.then_some(true);
         mc.aifi_layers = (self.aifi_layers > 0).then_some(self.aifi_layers as u32);
+        mc.psa_p5 = self.psa_p5.then_some(true);
+        mc.light_cls = (self.light_cls > 0).then_some(self.light_cls as u32);
         mc.fdr_cls_ctx = self.fdr_cls_ctx.then_some(true);
         mc.fdr_edge_sample = self.fdr_edge_sample.then_some(true);
         mc.vit_backbone = self.vit_backbone.clone();
@@ -292,6 +307,8 @@ impl FoloV2Config {
             spatial_pe: mc.spatial_pe.unwrap_or(false),
             area_attn: mc.area_attn.unwrap_or(false),
             aifi_layers: mc.aifi_layers.unwrap_or(0) as usize,
+            psa_p5: mc.psa_p5.unwrap_or(false),
+            light_cls: mc.light_cls.unwrap_or(0) as usize,
             fdr_cls_ctx: mc.fdr_cls_ctx.unwrap_or(false),
             fdr_edge_sample: mc.fdr_edge_sample.unwrap_or(false),
             vit_backbone: mc.vit_backbone.clone(),
@@ -331,6 +348,15 @@ impl FoloV2Config {
         check!(self.fdr_loops <= 8, "fdr_loops must be in 0..=8, got {}", self.fdr_loops);
         check!(!self.fdr_edge_sample || self.fdr_loops > 0, "fdr_edge_sample requires fdr_loops > 0");
         check!(self.aifi_layers <= 4, "aifi_layers must be in 0..=4, got {}", self.aifi_layers);
+        check!(
+            self.light_cls == 0 || (16..=4096).contains(&self.light_cls),
+            "light_cls must be 0 or in 16..=4096, got {}",
+            self.light_cls
+        );
+        check!(
+            !self.psa_p5 || (!self.spatial_pe && self.vit_backbone.is_none()),
+            "psa_p5 replaces HyperContext of the CNN backbone: it excludes spatial_pe and vit_backbone"
+        );
         check!(
             self.sparse_refine_k == 0 || (16..=512).contains(&self.sparse_refine_k),
             "sparse_refine_k must be 0 or in 16..=512, got {}",
@@ -477,7 +503,7 @@ impl ScalingV2 {
             out5_m: out5_m + if legacy { 0 } else { plus },
             hyper_edges,
             c_box,
-            c_cls,
+            c_cls: if cfg.light_cls > 0 { cfg.light_cls } else { c_cls },
         }
     }
 

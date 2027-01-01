@@ -4,7 +4,7 @@ use folo_nn::ConvBnAct;
 
 use super::HeadNames;
 use super::graph::Graph;
-use super::proto::AttrValue;
+use super::proto::{AttrValue, DataType};
 use crate::Result;
 use crate::model::blocks::{Attention, Bottleneck, C2Psa, C3k, C3k2, C3k2Block, PsaBlock, Sppf};
 use crate::model::head::LEVELS;
@@ -85,14 +85,29 @@ impl Graph {
     }
 
     fn c2psa(&mut self, p: &str, c: &C2Psa, x: &str) -> Result<String> {
+        Ok(self.c2psa_with_scene(p, c, x, false)?.0)
+    }
+
+    /// `C2PSA` and, when `scene`, the mean over all places of its attended half (`[B, c]` in `f32`).
+    pub(super) fn c2psa_with_scene(
+        &mut self,
+        p: &str,
+        c: &C2Psa,
+        x: &str,
+        scene: bool,
+    ) -> Result<(String, Option<String>)> {
         let y = self.conv(&format!("{p}.cv1"), &c.cv1, x)?;
         let half = (out_channels(&c.cv1) / 2) as i64;
         let [a, mut b] = self.split_n(&format!("{p}.split"), &y, &[half, half], 1);
         for (i, blk) in c.blocks.iter().enumerate() {
             b = self.psa_block(&format!("{p}.block{i}"), blk, &b)?;
         }
+        let g_scene = scene.then(|| {
+            let b = self.cast_if_half(&format!("{p}.b_f32"), &b, DataType::Float);
+            self.reduce_mean(&format!("{p}.g_scene"), &b, &[2, 3], false)
+        });
         let cat = self.concat(&format!("{p}.cat"), &[&a, &b], 1);
-        self.conv(&format!("{p}.cv2"), &c.cv2, &cat)
+        Ok((self.conv(&format!("{p}.cv2"), &c.cv2, &cat)?, g_scene))
     }
 
     pub(super) fn upsample(&mut self, name: &str, x: &str) -> String {

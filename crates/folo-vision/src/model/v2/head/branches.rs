@@ -7,7 +7,7 @@
 use folo_core::{Conv2dParams, DType, Tensor, is_grad_enabled, with_no_grad};
 use folo_nn::{Activation, Conv2d, Conv2dConfig, ConvBnAct, Error, Forward, Module, Result, TensorKind};
 
-use crate::model::blocks::{Init, impl_fuse, impl_module_children};
+use crate::model::blocks::{Fuse, Init, impl_fuse, impl_module_children};
 use crate::model::init::LayerInit;
 
 use super::super::blocks::WsQARepConv3x3;
@@ -171,29 +171,44 @@ impl Forward for BoxBranchV2 {
     }
 }
 
-/// Depthwise-free dense classification branch (`[1×1 align] + WS-QARepConv3x3 + 1×1 out`).
+/// Classification branch in one of two forms: dense (`[1×1 align] + WS-QARepConv3x3 + 1×1 out`), or `light`, V1's
+/// depthwise-separable branch (`DW3×3, 1×1, DW3×3, 1×1 + 1×1 out`, [`crate::model::ClsBranch`]) with `light_cls`.
 ///
-/// Tensor names: optional `align.*`, `conv0.*`, `out.{weight, bias}`.
+/// Tensor names: dense: optional `align.*`, `conv0.*`; light: `dw0.*`, `pw0.*`, `dw1.*`, `pw1.*`; `out.{weight, bias}`.
 pub struct ClsBranchV2 {
-    /// Optional `Conv(C_L → c_cls, 1×1)` (omitted when `C_L == c_cls`, e.g. P3 on `folo2-n`).
+    /// Dense form: optional `Conv(C_L → c_cls, 1×1)` (omitted when `C_L == c_cls`, e.g. P3 on `folo2-n`).
     pub align: Option<ConvBnAct>,
-    /// Dense `WS-QARepConv3x3(c_cls → c_cls)`.
-    pub conv0: WsQARepConv3x3,
+    /// Dense form: `WS-QARepConv3x3(c_cls → c_cls)`.
+    pub conv0: Option<WsQARepConv3x3>,
+    /// Light form: `DWConv(C_L, 3)`, `Conv(C_L → c_cls, 1×1)`, `DWConv(c_cls, 3)`, `Conv(c_cls → c_cls, 1×1)`.
+    pub light: Option<[ConvBnAct; 4]>,
     /// `Conv2d(c_cls → nc, 1×1)` with bias.
     pub out: Conv2d,
 }
 
 impl ClsBranchV2 {
-    /// Build a DW-free v2 classification branch for level input width `c_in`.
+    /// Build a dense v2 classification branch for level input width `c_in`.
     pub fn new(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut Init) -> Self {
-        Self::build(c_in, c_cls, num_classes, &mut init_ctx.layers())
+        Self::build(c_in, c_cls, num_classes, false, &mut init_ctx.layers())
     }
 
-    fn build(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut LayerInit) -> Self {
-        let align = (c_in != c_cls).then(|| init_ctx.conv(c_in, c_cls, 1, 1));
-        let conv0 = WsQARepConv3x3::build(c_cls, c_cls, init_ctx);
+    fn build(c_in: usize, c_cls: usize, num_classes: usize, light: bool, init_ctx: &mut LayerInit) -> Self {
+        let (align, conv0, light) = if light {
+            let dw0 = init_ctx.conv_with(c_in, c_in, 3, 1, c_in, Activation::Silu);
+            let pw0 = init_ctx.conv(c_in, c_cls, 1, 1);
+            let dw1 = init_ctx.conv_with(c_cls, c_cls, 3, 1, c_cls, Activation::Silu);
+            let pw1 = init_ctx.conv(c_cls, c_cls, 1, 1);
+            (None, None, Some([dw0, pw0, dw1, pw1]))
+        } else {
+            let align = (c_in != c_cls).then(|| init_ctx.conv(c_in, c_cls, 1, 1));
+            (align, Some(WsQARepConv3x3::build(c_cls, c_cls, init_ctx)), None)
+        };
         let out = init_ctx.conv2d(Conv2dConfig::new(c_cls, num_classes, 1));
-        ClsBranchV2 { align, conv0, out }
+        ClsBranchV2 { align, conv0, light, out }
+    }
+
+    fn dense_conv(&self) -> Result<&WsQARepConv3x3> {
+        self.conv0.as_ref().ok_or_else(|| Error::Invalid("ClsBranchV2 is neither dense nor light".into()))
     }
 
     /// Forward returning `(cls_logits [B, nc, H, W], pre_out_feat [B, c_cls, H, W])`.
@@ -203,13 +218,19 @@ impl ClsBranchV2 {
     }
 
     /// Forward returning `(cls_logits [B, nc, H, W], cross_feat [B, c_cls, H, W], feat_cls [B, c_cls, H, W])`,
-    /// where `cross_feat` is post-`align` (for CrossKD) and `feat_cls` is post-`conv0` (for `fdr_cls_ctx`).
+    /// where `cross_feat` is post-`align` (for CrossKD) and `feat_cls` is post-`conv0` (for `fdr_cls_ctx`). In the
+    /// light form they are post-`pw0` and post-`pw1`.
     pub fn forward_with_cross_and_cls_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+        if let Some([dw0, pw0, dw1, pw1]) = &self.light {
+            let mid = pw0.forward(&dw0.forward(x)?)?;
+            let feat = pw1.forward(&dw1.forward(&mid)?)?;
+            return Ok((self.out.forward(&feat)?, mid, feat));
+        }
         let aligned = match &self.align {
             Some(a) => a.forward(x)?,
             None => x.clone(),
         };
-        let feat = self.conv0.forward(&aligned)?;
+        let feat = self.dense_conv()?.forward(&aligned)?;
         Ok((self.out.forward(&feat)?, aligned, feat))
     }
 
@@ -224,12 +245,31 @@ impl ClsBranchV2 {
     /// weights strictly frozen (detached, zero parameter gradients, no BN stat updates) while preserving
     /// autograd gradients back into `aligned`.
     pub fn forward_tail_frozen(&self, aligned: &Tensor) -> Result<Tensor> {
-        conv2d_frozen(&self.out, &rep_conv_frozen(&self.conv0, aligned)?, Activation::Identity)
+        if self.light.is_some() {
+            return Err(Error::Invalid("a teacher with `light_cls` can't be used for CrossKD".into()));
+        }
+        conv2d_frozen(&self.out, &rep_conv_frozen(self.dense_conv()?, aligned)?, Activation::Identity)
     }
 }
 
-impl_module_children!(ClsBranchV2 => (opt "align": align), conv0, out);
-impl_fuse!(ClsBranchV2 => align, conv0);
+impl Module for ClsBranchV2 {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        self.align.iter().for_each(|m| f("align", m));
+        self.conv0.iter().for_each(|m| f("conv0", m));
+        for (name, m) in ["dw0", "pw0", "dw1", "pw1"].into_iter().zip(self.light.iter().flatten()) {
+            f(name, m);
+        }
+        f("out", &self.out);
+    }
+}
+
+impl Fuse for ClsBranchV2 {
+    fn fuse_(&mut self) -> Result<()> {
+        self.align.fuse_()?;
+        self.conv0.fuse_()?;
+        self.light.iter_mut().flatten().try_for_each(Fuse::fuse_)
+    }
+}
 
 impl Forward for ClsBranchV2 {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -300,9 +340,15 @@ pub struct O2oClsLevel {
 }
 
 impl O2oClsLevel {
-    pub(super) fn new(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut LayerInit) -> Self {
+    pub(super) fn new(
+        c_in: usize,
+        c_cls: usize,
+        num_classes: usize,
+        light: bool,
+        init_ctx: &mut LayerInit,
+    ) -> Self {
         O2oClsLevel {
-            cls_branch: ClsBranchV2::build(c_in, c_cls, num_classes, init_ctx),
+            cls_branch: ClsBranchV2::build(c_in, c_cls, num_classes, light, init_ctx),
             suppress: PeakSuppress::build(c_cls, num_classes, init_ctx),
         }
     }
@@ -343,11 +389,12 @@ impl HeadLevelV2 {
         nc: usize,
         reg_max: usize,
         iou_head: bool,
+        light: bool,
         init_ctx: &mut LayerInit,
     ) -> Self {
         HeadLevelV2 {
             box_branch: BoxBranchV2::build(c_in, c_box, reg_max, iou_head, init_ctx),
-            cls_branch: ClsBranchV2::build(c_in, c_cls, nc, init_ctx),
+            cls_branch: ClsBranchV2::build(c_in, c_cls, nc, light, init_ctx),
             stride,
         }
     }

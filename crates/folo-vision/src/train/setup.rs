@@ -658,6 +658,7 @@ pub(crate) fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
         (cfg.v2_wide_p5, &mut mc.wide_p5),
         (cfg.v2_spatial_pe, &mut mc.spatial_pe),
         (cfg.v2_area_attn, &mut mc.area_attn),
+        (cfg.v2_psa_p5, &mut mc.psa_p5),
         (cfg.v2_fdr_cls_ctx, &mut mc.fdr_cls_ctx),
         (cfg.v2_fdr_edge_sample, &mut mc.fdr_edge_sample),
         (cfg.v2_sparse_refine_iter, &mut mc.sparse_refine_iter),
@@ -669,6 +670,7 @@ pub(crate) fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
     for (src, dst) in [
         (cfg.v2_fdr_loops, &mut mc.fdr_loops),
         (cfg.v2_aifi_layers, &mut mc.aifi_layers),
+        (cfg.v2_light_cls, &mut mc.light_cls),
         (cfg.v2_sparse_refine_k, &mut mc.sparse_refine_k),
         (cfg.v2_sparse_refine_layers, &mut mc.sparse_refine_layers),
     ] {
@@ -771,6 +773,8 @@ pub(super) fn resolve_transfer_config(
                 spatial_pe: src.spatial_pe,
                 area_attn: src.area_attn,
                 aifi_layers: src.aifi_layers,
+                psa_p5: src.psa_p5,
+                light_cls: src.light_cls,
                 fdr_cls_ctx: src.fdr_cls_ctx,
                 fdr_edge_sample: src.fdr_edge_sample,
                 vit_backbone: src.vit_backbone.clone(),

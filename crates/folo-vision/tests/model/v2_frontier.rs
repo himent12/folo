@@ -50,6 +50,7 @@ fn v2_fused_gflops(m: &FoloV2Model, imgsz: usize) -> f64 {
     };
     let (h2, h4, h8, h16, h32) = (imgsz / 2, imgsz / 4, imgsz / 8, imgsz / 16, imgsz / 32);
     let (bb, nk) = (m.backbone.cnn(), &m.neck);
+    let hyper = bb.hyper.as_ref().unwrap();
     for (c, h) in [
         (&bb.stem.conv, h2),
         (&bb.down2, h4),
@@ -58,15 +59,15 @@ fn v2_fused_gflops(m: &FoloV2Model, imgsz: usize) -> f64 {
         (&bb.down5, h32),
         (&bb.sppf.cv1, h32),
         (&bb.sppf.cv2, h32),
-        (&bb.hyper.av_proj, h32),
-        (&bb.hyper.out_proj, h32),
+        (&hyper.av_proj, h32),
+        (&hyper.out_proj, h32),
         (&nk.p2_proj, h8),
         (&nk.down3, h16),
         (&nk.down4, h32),
     ] {
         c2d(&mut flops, &c.conv, h);
     }
-    if let Some(pe) = &bb.hyper.pe {
+    if let Some(pe) = &hyper.pe {
         c2d(&mut flops, &pe.conv, h32);
     }
     match &bb.stage2 {
@@ -97,16 +98,16 @@ fn v2_fused_gflops(m: &FoloV2Model, imgsz: usize) -> f64 {
         flops += 4.0 * (DEFAULT_AREA_ATTN_AREAS as f64) * ((l * l) as f64) * (c as f64);
     }
     let n32 = (h32 * h32) as f64;
-    flops += 4.0
-        * (bb.hyper.m_edges as f64)
-        * ((bb.hyper.c_g as f64) * n32 + (bb.hyper.c_g * bb.hyper.c_g) as f64);
+    flops += 4.0 * (hyper.m_edges as f64) * ((hyper.c_g as f64) * n32 + (hyper.c_g * hyper.c_g) as f64);
     for blk in bb.aifi.items() {
         let c = blk.channels as f64;
         flops += 2.0 * n32 * 8.0 * c * c + 4.0 * n32 * n32 * c;
     }
     for (lv, &h) in m.head.levels.iter().zip(&[h8, h16, h32]) {
         let (bb_lv, cb) = (&lv.box_branch, &lv.cls_branch);
-        [&bb_lv.conv0, &bb_lv.conv1, &cb.conv0].into_iter().for_each(|r| rep(&mut flops, r, h));
+        [&bb_lv.conv0, &bb_lv.conv1, cb.conv0.as_ref().unwrap()]
+            .into_iter()
+            .for_each(|r| rep(&mut flops, r, h));
         if let Some(al) = &cb.align {
             c2d(&mut flops, &al.conv, h);
         }

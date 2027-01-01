@@ -32,7 +32,7 @@ use folo_core::{DType, Device, Tensor};
 use folo_nn::{ConvBnAct, Error, Forward, Mode, Module, ModuleList, Result};
 
 use crate::decode::Anchors;
-use crate::model::blocks::{Init, Sppf, impl_fuse, impl_module_children};
+use crate::model::blocks::{C2Psa, Init, Sppf, impl_fuse, impl_module_children};
 use crate::model::init::LayerInit;
 use crate::model::{
     HeadMode, clone_active_int8, copy_named_tensors, finalize_eval_clone, impl_detector_common, quant,
@@ -180,17 +180,30 @@ pub struct BackboneV2 {
     pub stage5: FoloBlock,
     /// Layer 9: `SPPF(c8 → c9, k=5)`.
     pub sppf: Sppf,
-    /// Layer 10: `HyperContext(c9, M)` at P5, returning `(P5, g_scene)`.
-    pub hyper: HyperContext,
+    /// Layer 10: `HyperContext(c9, M)` at P5, returning `(P5, g_scene)` (`None` with `psa_p5`).
+    pub hyper: Option<HyperContext>,
+    /// Layer 10 with `psa_p5`: V1's `C2PSA(c9, n=1)`, whose attended half gives `g_scene`.
+    pub psa: Option<C2Psa>,
     /// Optional P5 AIFI 2-D sinusoidal-PE transformer encoder layers (`aifi0..aifi{k-1}`, `aifi_layers`).
     pub aifi: ModuleList<AifiBlock>,
 }
 
 impl_module_children!(
     BackboneV2 => stem, down2, stage2, down3, stage3, down4, stage4,
-        (opt "area_attn": area_attn), down5, stage5, sppf, hyper, (flat aifi)
+        (opt "area_attn": area_attn), down5, stage5, sppf, (opt "hyper": hyper), (opt "psa": psa), (flat aifi)
 );
-impl_fuse!(BackboneV2 => stem, down2, stage2, down3, stage3, down4, stage4, area_attn, down5, stage5, sppf, hyper, aifi);
+impl_fuse!(BackboneV2 => stem, down2, stage2, down3, stage3, down4, stage4, area_attn, down5, stage5, sppf, hyper, psa, aifi);
+
+impl BackboneV2 {
+    /// The global stage at P5 (`hyper` or `psa`) on `SPPF`'s output: `(P5 [B, C5, H, W], g_scene [B, C5 / 2])`.
+    pub fn context(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        match (&self.hyper, &self.psa) {
+            (Some(h), None) => h.forward_with_scene(x),
+            (None, Some(p)) => p.forward_with_scene(x),
+            _ => Err(Error::Invalid("BackboneV2 needs exactly one of `hyper` and `psa`".into())),
+        }
+    }
+}
 
 /// FOLO v2 SPD-PAN neck with lossless `SPD-P2→P3` cross-scale injection and relocated `FullPAD-Lite`
 /// FiLM gates applied strictly to `f32` head inputs (`P3_head`, `P4_head`) AFTER `down3`/`down4` taps.
@@ -302,7 +315,8 @@ impl FoloV2Model {
                 down5: i.conv(c6, c7, 3, 2),
                 stage5: FoloBlock::build(c7, c8, s.stage5_m, c8 / 2, i),
                 sppf: Sppf::build(c8, c9, 5, i),
-                hyper: HyperContext::build(c9, s.hyper_edges, config.spatial_pe, i),
+                hyper: (!config.psa_p5).then(|| HyperContext::build(c9, s.hyper_edges, config.spatial_pe, i)),
+                psa: config.psa_p5.then(|| C2Psa::build(c9, 1, i)).transpose()?,
                 aifi: ModuleList::with_prefix("aifi", Vec::new()),
             }))
         };
@@ -332,6 +346,7 @@ impl FoloV2Model {
             config.has_o2o(),
             config.iou_head,
             config.mal_bias_prior,
+            config.light_cls > 0,
             i,
         )?;
         // Initialize opt-in zero-init residual wrappers after the base backbone/neck/head so enabling
@@ -567,7 +582,7 @@ impl FoloV2Model {
                 let (mut p5, g_scene) = {
                     let mut y = b.stage5.forward(&b.down5.forward(&p4)?)?;
                     y = b.sppf.forward(&y)?;
-                    b.hyper.forward_with_scene(&y)?
+                    b.context(&y)?
                 };
                 for blk in b.aifi.items() {
                     p5 = blk.forward(&p5)?;

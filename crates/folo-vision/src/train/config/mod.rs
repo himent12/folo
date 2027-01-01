@@ -278,6 +278,12 @@ pub struct TrainConfig {
     /// FOLO v2 only: override `FoloV2Config::aifi_layers` (P5 AIFI encoder layers, `0..=4`) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_aifi_layers: Option<usize>,
+    /// FOLO v2 only: override `FoloV2Config::psa_p5` (V1's attention stage at P5 in place of `HyperContext`) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_psa_p5: Option<bool>,
+    /// FOLO v2 only: override `FoloV2Config::light_cls` (width of V1's class branch, `0` = dense) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_light_cls: Option<usize>,
     /// FOLO v2 only: override `FoloV2Config::fdr_cls_ctx` (cls-context injection in `LoopedFdrHead`) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_fdr_cls_ctx: Option<bool>,
@@ -465,6 +471,8 @@ impl Default for TrainConfig {
             v2_spatial_pe: None,
             v2_area_attn: None,
             v2_aifi_layers: None,
+            v2_psa_p5: None,
+            v2_light_cls: None,
             v2_fdr_cls_ctx: None,
             v2_fdr_edge_sample: None,
             v2_vit_backbone: None,
