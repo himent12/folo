@@ -50,8 +50,9 @@ FOLO's own WGSL on wgpu. Without a usable GPU, `--device auto` falls back to the
 (Vulkan)`). To choose a different one, set `FOLO_GPU_ADAPTER=<index or name substring>`, or limit the backends with
 `FOLO_GPU_BACKEND=vulkan,dx12,metal` ([GPU.md](GPU.md)).
 
-**Without a graphics card**, add `--device cpu` to the commands below if you use release 0.1.0. Otherwise it may choose a
-software adapter such as llvmpipe or WARP, which is much slower than FOLO on the CPU.
+If `folo doctor` shows only a software adapter, such as llvmpipe or WARP, and you use release 0.1.0, add `--device cpu` to
+`folo train`, `folo predict`, `folo val` and `folo serve`. Otherwise they use that adapter, which is much slower than
+FOLO on the CPU.
 
 ## 2. A first model on synthetic data
 
