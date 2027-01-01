@@ -29,8 +29,8 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
   had ended, for example during a long validation. It is now `interrupted`, like the runs that were waiting, and its
   log says how to resume it ([docs/API.md](docs/API.md)).
-- Live events over plain HTTP no longer wait one network round trip behind the event before them. Over such a link,
-  Studio could show the log line of an epoch twice until it loaded the log again
+- Over a slow link, a live event over plain HTTP sometimes waited one network round trip behind the event before it.
+  Studio could then show the log line of an epoch twice until it loaded the log again
   ([docs/SERVER.md](docs/SERVER.md#serving-latency)).
 
 ### Changed

@@ -466,13 +466,13 @@ rounds with four clients differ a lot:
 - **Uploads** (`-- predict`) include the client's own work: it copies the file into one request and sends it with
   `TCP_NODELAY` on. Reserving the server's buffer from `Content-Length` made a 25 MB BMP 8-20% faster, but let a
   stalled client hold memory it had not paid for. Collecting the chunks instead was safe and no faster than before.
-- **Live events** are sent at once: the plain HTTP listener sets `TCP_NODELAY`, as HTTPS does. Without it, the second of
-  two close events, such as an epoch and its log line, waited one round trip (80 ms on a simulated link of 80 ms). In
-  0.9% of the log requests there, the answer held a line whose live event came later, and Studio showed it twice. With
-  it, the second event followed in 0.3 ms and none of 1,775 requests did. Nothing got slower beyond the noise, measured
-  with equal servers side by side: on loopback, answers from 0.7 to 559 kB stayed within 2%, and a 20 MB file and a
-  20 MB upload within 5%. With a round trip of 20 ms the answers also stayed within about 2%, but the large transfers
-  varied by about 15%.
+- **Live events** are sent at once: the plain HTTP listener sets `TCP_NODELAY`, as HTTPS does. Without it, a small
+  event that just missed the write before it waited one round trip. On a simulated link of 80 ms this happened to 4 of
+  75 log lines, which follow their epoch at once. Some answers of `/logs` (3 of 712) then held a line whose live event
+  came later, and Studio showed it twice. With the option, neither happened (0 of 76 lines, 0 of 712 answers). Nothing
+  got slower beyond the noise, measured with equal servers side by side: on loopback, answers from 0.7 to 559 kB stayed
+  within 2%, and a 20 MB file and a 20 MB upload within 5%. With a round trip of 20 ms the answers also stayed within
+  about 2%, but the large transfers varied by about 15%.
 
 ## Tests
 `crates/folo-server/tests/` holds the integration tests, grouped into seven multi-file binaries plus four focused single-file binaries:

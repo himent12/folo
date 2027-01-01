@@ -486,8 +486,9 @@ pub async fn shutdown_signal() {
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
 }
 
-/// Sends small writes at once, as the HTTPS listener does. Otherwise the second of two live events waits until the
-/// client has acknowledged the first, a full round trip, and an answer on another connection can overtake it.
+/// Sends small writes at once, as the HTTPS listener does. Otherwise a live event that is written just after another one
+/// waits until the client has acknowledged that one, a full round trip, and an answer on another connection can
+/// overtake it.
 fn no_delay(listener: TcpListener) -> impl Listener<Io = TcpStream, Addr = SocketAddr> {
     listener.tap_io(|tcp| {
         let _ = tcp.set_nodelay(true);
