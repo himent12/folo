@@ -518,6 +518,7 @@ pub(super) struct FfmpegVideoSource {
     safe_label: String,
     raw_url: Option<String>,
     live: bool,
+    reads_ahead: bool,
     width: u32,
     height: u32,
     fps: f64,
@@ -614,6 +615,8 @@ impl FfmpegVideoSource {
             safe_label,
             raw_url,
             live: target.is_live(),
+            // A named pipe can have a live writer behind it.
+            reads_ahead: matches!(&target, StreamTarget::VideoFile(path) if path.is_file()),
             width: probe.width,
             height: probe.height,
             fps,
@@ -654,6 +657,10 @@ impl FfmpegVideoSource {
 impl FrameSource for FfmpegVideoSource {
     fn source_fps(&self) -> Option<f64> {
         Some(self.fps)
+    }
+
+    fn reads_ahead(&self) -> bool {
+        self.reads_ahead
     }
 
     fn next_frame(&mut self, mut pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {

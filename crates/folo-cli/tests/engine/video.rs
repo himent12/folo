@@ -499,7 +499,24 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
     assert_pid_dead(&pid_file);
     assert_no_temp_files(root.path());
 
-    // 6. Unix SIGINT graceful stop: finalizes `--save-video` atomically and kills/reaps `ffmpeg` reader.
+    // 6. Saving frame 1 fails while the reader already waits for frame 2: the error shows and the reader is gone.
+    let (fail_pid, two_frames, blocked) =
+        (root.join("fail-reader.pid"), root.join("two.rgb24"), root.join("blocked"));
+    std::fs::write(&two_frames, [&img0.data[..], &img0.data[..]].concat()).unwrap();
+    std::fs::create_dir_all(blocked.join("frame_000001.png/in-the-way")).unwrap();
+    let t0 = Instant::now();
+    let (code, lines_f, stderr_f) = run_cmd_json(
+        fake.video(best, &[s(&clip)], &two_frames)
+            .args(["--save", s(&blocked)])
+            .env("FAKE_FFMPEG_HANG_AFTER", "1")
+            .env("FAKE_FFMPEG_PID", &fail_pid),
+    );
+    assert!(code != 0 && lines_f.last().unwrap()["error"].is_object(), "{lines_f:?}: {stderr_f}");
+    assert_eq!(events_of(&lines_f, "prediction").len(), 1);
+    assert!(t0.elapsed() < Duration::from_secs(15));
+    assert_pid_dead(&fail_pid);
+
+    // 7. Unix SIGINT graceful stop: finalizes `--save-video` atomically and kills/reaps `ffmpeg` reader.
     #[cfg(unix)]
     {
         let (sig_pid_file, sig_out) = (root.join("sig-reader.pid"), root.join("interrupted.mp4"));

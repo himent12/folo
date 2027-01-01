@@ -64,6 +64,11 @@ pub(super) trait FrameSource: Send + 'static {
         None
     }
 
+    /// Whether the next frame may be read before it is needed. Live frames would be old by then.
+    fn reads_ahead(&self) -> bool {
+        false
+    }
+
     /// Reads one frame. RGB24 sources can overwrite `pixels`, an empty or recycled buffer from this source.
     fn next_frame(&mut self, pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError>;
 }
@@ -81,13 +86,16 @@ enum OpenOutcome {
 
 /// Request-driven background reader so Ctrl+C unblocks immediately even while opening a stream or waiting on
 /// stdin / a live socket / `ffmpeg`, while never reading ahead past `--max-frames` and always terminating
-/// spawned video subprocesses on drop or interrupt.
+/// spawned video subprocesses on drop or interrupt. Only video files read ahead, by one frame.
 struct InterruptibleReader {
     req_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     resp_rx: Option<mpsc::Receiver<Result<Option<RawFrame>, CliError>>>,
     cancel_slot: CancelSlot,
     join: Option<std::thread::JoinHandle<()>>,
     source_fps: Option<f64>,
+    reads_ahead: bool,
+    /// A frame was asked for and not taken yet.
+    requested: bool,
 }
 
 impl InterruptibleReader {
@@ -97,15 +105,14 @@ impl InterruptibleReader {
         }
         let cancel_slot = CancelSlot::default();
         let worker_cancel = cancel_slot.clone();
-        let (open_tx, open_rx) = mpsc::sync_channel::<Result<Option<f64>, CliError>>(1);
+        let (open_tx, open_rx) = mpsc::sync_channel::<Result<(Option<f64>, bool), CliError>>(1);
         let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(0);
         let (resp_tx, resp_rx) = mpsc::sync_channel::<Result<Option<RawFrame>, CliError>>(1);
         let join = std::thread::spawn(move || {
             let mut source =
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || open(worker_cancel))) {
                     Ok(Ok(src)) => {
-                        let fps = src.source_fps();
-                        if open_tx.send(Ok(fps)).is_err() {
+                        if open_tx.send(Ok((src.source_fps(), src.reads_ahead()))).is_err() {
                             return;
                         }
                         src
@@ -147,8 +154,16 @@ impl InterruptibleReader {
         };
         loop {
             match open_rx.recv_timeout(INTERRUPT_POLL) {
-                Ok(Ok(source_fps)) => {
-                    return Ok(OpenOutcome::Ready(Self { req_tx, resp_rx, cancel_slot, join, source_fps }));
+                Ok(Ok((source_fps, reads_ahead))) => {
+                    return Ok(OpenOutcome::Ready(Self {
+                        req_tx,
+                        resp_rx,
+                        cancel_slot,
+                        join,
+                        source_fps,
+                        reads_ahead,
+                        requested: false,
+                    }));
                 }
                 Ok(Err(e)) => {
                     drop(open_rx);
@@ -172,11 +187,27 @@ impl InterruptibleReader {
         self.source_fps
     }
 
-    fn next(&self, pixels: Vec<u8>, stop: &AtomicBool) -> Result<NextOutcome, CliError> {
+    /// Asks for the next frame, into one of the `recycled` buffers, unless one was asked for already.
+    fn request(&mut self, recycled: &mut Vec<Vec<u8>>) {
+        if !self.requested {
+            let pixels = recycled.pop().unwrap_or_default();
+            self.requested = self.req_tx.as_ref().is_some_and(|tx| tx.send(pixels).is_ok());
+        }
+    }
+
+    /// Lets a video file read its next frame during the prediction. [`Self::next`] returns it.
+    fn read_ahead(&mut self, recycled: &mut Vec<Vec<u8>>) {
+        if self.reads_ahead {
+            self.request(recycled);
+        }
+    }
+
+    fn next(&mut self, recycled: &mut Vec<Vec<u8>>, stop: &AtomicBool) -> Result<NextOutcome, CliError> {
         if stop.load(Ordering::Relaxed) {
             return Ok(NextOutcome::Interrupted);
         }
-        if self.req_tx.as_ref().is_none_or(|tx| tx.send(pixels).is_err()) {
+        self.request(recycled);
+        if !std::mem::take(&mut self.requested) {
             return Err(rt_err("internal", "stream reader thread terminated unexpectedly"));
         }
         let Some(ref resp_rx) = self.resp_rx else {
@@ -306,7 +337,7 @@ pub(super) fn run_stream_with_stop(
         {
             break 'sources;
         }
-        let reader = match InterruptibleReader::open(open, &stop)? {
+        let mut reader = match InterruptibleReader::open(open, &stop)? {
             OpenOutcome::Ready(r) => r,
             OpenOutcome::Interrupted => {
                 stopped_early = true;
@@ -320,7 +351,8 @@ pub(super) fn run_stream_with_stop(
         let mut pending_reset = src_idx > 0;
         let mut imgs: Vec<Image> = Vec::with_capacity(batch_size);
         let mut metas: Vec<FrameMeta> = Vec::with_capacity(batch_size);
-        // Grow on demand to at most one batch. A reset carry-over still owns its pixels until processed.
+        // Grow on demand to at most one batch and the frame read ahead. A reset carry-over still owns its
+        // pixels until processed.
         let mut recycled = Vec::new();
         let mut carry_over: Option<(Image, FrameMeta)> = None;
         let mut pending_decode_err: Option<(String, usize, String)> = None;
@@ -337,7 +369,7 @@ pub(super) fn run_stream_with_stop(
 
             while imgs.len() < target_batch && !source_eof {
                 let skip = !local_source_frame.is_multiple_of(vid_stride);
-                let raw = match reader.next(recycled.pop().unwrap_or_default(), &stop) {
+                let raw = match reader.next(&mut recycled, &stop) {
                     Ok(NextOutcome::Frame(f)) => f,
                     Ok(NextOutcome::Eof) => {
                         source_eof = true;
@@ -407,6 +439,10 @@ pub(super) fn run_stream_with_stop(
                 }
             }
 
+            // A full batch had no end or error. The remaining budget counts it too.
+            if imgs.len() == target_batch && imgs.len() < remaining_budget {
+                reader.read_ahead(&mut recycled);
+            }
             let predictions = session.run_batch(&imgs).map_err(eng)?;
             for ((mut img, meta), (mut p, view)) in imgs.drain(..).zip(metas.drain(..)).zip(predictions) {
                 if meta.reset && frames_processed > 0 {
@@ -557,7 +593,7 @@ pub(super) fn run_stream_with_stop(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use clap::Parser;
     use folo_data::Image;
@@ -575,9 +611,14 @@ mod tests {
         idx: usize,
         stop_after: Option<(usize, Arc<AtomicBool>, CancelSlot)>,
         panic_at: Option<usize>,
+        ahead: bool,
     }
 
     impl FrameSource for ScriptedSource {
+        fn reads_ahead(&self) -> bool {
+            self.ahead
+        }
+
         fn next_frame(&mut self, _pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
             if self.panic_at == Some(self.idx) {
                 panic!("simulated reader panic");
@@ -719,24 +760,28 @@ mod tests {
         };
         // 1. Interrupt while blocked in `next_frame` with `had_child() == true`: worker blocks until
         // `InterruptibleReader::drop` calls `cancel_slot.cancel()`, then returns a frame to verify `Drop`
-        // drops `resp_rx` before `join.join()` (no deadlock).
-        let session = fresh_session(&mut args);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = stop.clone();
-        let opener: StreamOpenFn = Box::new(move |cancel| {
-            cancel.mark_child_for_test();
-            Ok(Box::new(ScriptedSource {
-                label: "scripted".into(),
-                remaining: 10,
-                idx: 0,
-                stop_after: Some((2, stop_flag, cancel)),
-                panic_at: None,
-            }))
-        });
-        run_stream_with_stop(session, vec![("scripted".into(), opener)], &args, out, stop).unwrap();
-        assert!(dir.join("out/frame_000000.png").is_file());
-        assert!(dir.join("out/frame_000001.png").is_file());
-        assert!(!dir.join("out/frame_000002.png").exists());
+        // drops `resp_rx` before `join.join()` (no deadlock). A frame read ahead blocks during the prediction.
+        for ahead in [false, true] {
+            let session = fresh_session(&mut args);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let opener: StreamOpenFn = Box::new(move |cancel| {
+                cancel.mark_child_for_test();
+                Ok(Box::new(ScriptedSource {
+                    label: "scripted".into(),
+                    remaining: 10,
+                    idx: 0,
+                    stop_after: Some((2, stop_flag, cancel)),
+                    panic_at: None,
+                    ahead,
+                }))
+            });
+            run_stream_with_stop(session, vec![("scripted".into(), opener)], &args, out, stop).unwrap();
+            assert!(dir.join("out/frame_000000.png").is_file());
+            assert!(dir.join("out/frame_000001.png").is_file());
+            assert!(!dir.join("out/frame_000002.png").exists());
+            std::fs::remove_dir_all(dir.join("out")).unwrap();
+        }
 
         // 2. Interrupt while blocked inside `open()` returns Ok(()) immediately without waiting for network timeout.
         let session = fresh_session(&mut args);
@@ -752,25 +797,95 @@ mod tests {
             .unwrap();
         drop(open_rel_tx);
 
-        // 3. A worker-thread panic surfaces as `internal` error instead of silent EOF.
-        let session = fresh_session(&mut args);
-        let src_panic = ScriptedSource {
-            label: "panic".into(),
-            remaining: 5,
-            idx: 0,
-            stop_after: None,
-            panic_at: Some(1),
-        };
-        let panic_opener: StreamOpenFn = Box::new(move |_| Ok(Box::new(src_panic)));
-        let err = run_stream_with_stop(
-            session,
-            vec![("panic".into(), panic_opener)],
-            &args,
-            out,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap_err();
-        assert_eq!(err.code.as_str(), "internal", "{err:?}");
+        // 3. A worker-thread panic surfaces as `internal` error instead of silent EOF, after the frames before it.
+        for ahead in [false, true] {
+            let session = fresh_session(&mut args);
+            let src_panic = ScriptedSource {
+                label: "panic".into(),
+                remaining: 5,
+                idx: 0,
+                stop_after: None,
+                panic_at: Some(1),
+                ahead,
+            };
+            let panic_opener: StreamOpenFn = Box::new(move |_| Ok(Box::new(src_panic)));
+            let err = run_stream_with_stop(
+                session,
+                vec![("panic".into(), panic_opener)],
+                &args,
+                out,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap_err();
+            assert_eq!(err.code.as_str(), "internal", "{err:?}");
+            assert!(dir.join("out/frame_000000.png").is_file());
+            std::fs::remove_dir_all(dir.join("out")).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_video_files_read_one_frame_ahead_and_never_past_the_limit() {
+        /// Counts the reads, and those that got no recycled buffer.
+        struct Counted {
+            idx: usize,
+            ahead: bool,
+            seen: Arc<[AtomicUsize; 2]>,
+        }
+        impl FrameSource for Counted {
+            fn reads_ahead(&self) -> bool {
+                self.ahead
+            }
+            fn next_frame(&mut self, pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
+                self.seen[0].fetch_add(1, Ordering::Relaxed);
+                self.seen[1].fetch_add(pixels.is_empty().into(), Ordering::Relaxed);
+                let idx = self.idx;
+                self.idx += 1;
+                Ok((idx < 7).then(|| RawFrame {
+                    data: RawFrameData::Image(Image::new(32, 32, [(idx * 30) as u8, 80, 120])),
+                    source_frame: idx,
+                    timestamp_ms: idx as f64,
+                    source: "counted".into(),
+                    reset: false,
+                }))
+            }
+        }
+
+        let (dir, mut args) = tiny_predict_fixture("predict-stream-ahead");
+        let out = Out { json: false };
+        // Batch, stride, limit, saved frames, reads with the one at the end, and buffers without reading ahead.
+        for (batch, stride, limit, saved, reads, buffers) in [
+            (1, 1, None, 7, 8, 1),
+            (1, 1, Some(3), 3, 3, 1),
+            (1, 2, Some(3), 3, 5, 1),
+            (4, 1, Some(6), 6, 6, 4),
+            (4, 1, Some(4), 4, 4, 4),
+        ] {
+            (args.batch, args.vid_stride, args.max_frames) = (batch, stride, limit);
+            let mut images = Vec::new();
+            for ahead in [false, true] {
+                let seen = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+                let counts = seen.clone();
+                let open: StreamOpenFn = Box::new(move |cancel| {
+                    // Makes the drop wait for the reader, so that a read too many is counted.
+                    cancel.mark_child_for_test();
+                    Ok(Box::new(Counted { idx: 0, ahead, seen: counts }))
+                });
+                let (_, prepared) = validate_upfront(&mut args).unwrap();
+                let session = setup_session(&args, prepared, None, out).unwrap();
+                let stop = Arc::new(AtomicBool::new(false));
+                run_stream_with_stop(session, vec![("counted".into(), open)], &args, out, stop).unwrap();
+                let case = format!("batch {batch}, stride {stride}, limit {limit:?}, ahead {ahead}");
+                assert_eq!(seen[0].load(Ordering::Relaxed), reads, "{case}: reads");
+                // One more buffer shows that the request came while the batch still held its own.
+                let more = usize::from(ahead && limit != Some(batch as usize));
+                assert_eq!(seen[1].load(Ordering::Relaxed), buffers + more, "{case}: buffers");
+                let paths = (0..saved).map(|i| dir.join(format!("out/frame_{i:06}.png")));
+                images.push(paths.map(|p| folo_data::read_image(&p).unwrap()).collect::<Vec<_>>());
+                assert!(!dir.join(format!("out/frame_{saved:06}.png")).exists(), "{case}");
+                std::fs::remove_dir_all(dir.join("out")).unwrap();
+            }
+            assert_eq!(images[0], images[1]);
+        }
     }
 
     #[test]
