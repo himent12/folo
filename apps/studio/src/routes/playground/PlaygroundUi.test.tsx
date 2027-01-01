@@ -18,7 +18,7 @@ import DatasetCurateCli from '../dataset/DatasetCurateCli';
 import ModelPage from '../Model';
 import Playground from '../Playground';
 import ImagePanel from './ImagePanel';
-import { useMediaSession } from './media';
+import { captureVideoFrame, useMediaSession } from './media';
 import { formatConfThreshold, type PerClassConfMap } from './perClassConf';
 import PerClassThresholds from './PerClassThresholds';
 import { useWasmAvailability } from './playgroundState';
@@ -60,7 +60,7 @@ function mountImagePanel(over: { tablet?: boolean; phone?: boolean; sheetTitle: 
   return { target: view.container, moreOpen, outsideBtn, modalInput };
 }
 
-afterEach(() => { vi.useRealTimers(); cleanupPlayground(); document.body.innerHTML = ''; });
+afterEach(() => { vi.useRealTimers(); cleanupPlayground(); vi.unstubAllGlobals(); document.body.innerHTML = ''; });
 
 describe('JsonView', () => {
   it('renders syntax-highlighted lines via DocumentFragment and updates on value change', () => {
@@ -318,7 +318,7 @@ describe('ZoomStage, confidence summary, quick JSON copy, and deep-link recovery
 
 function mountVideoTrackHarness(opts: { onToBlob?: (cb: BlobCallback) => void } = {}) {
   mockVideoMedia({ onToBlob: opts.onToBlob });
-  const engine = makeFakeWasm({ withTracker: true, trackerMode: 'passthrough' }).makeEngine();
+  const wasm = makeFakeWasm({ withTracker: true, trackerMode: 'passthrough' }), engine = wasm.makeEngine();
   const pred = signal<Prediction | null>(null), sourceKey = signal<string | null>(null), predSourceKey = signal<string | null>(null);
   let frameSeqCounter = 0, media!: ReturnType<typeof useMediaSession>, tracking!: ReturnType<typeof useTracking>;
   const fakeVideo = document.createElement('video'), vid = setupVideoElement(fakeVideo, { width: 320, height: 180, duration: 5 });
@@ -337,8 +337,49 @@ function mountVideoTrackHarness(opts: { onToBlob?: (cb: BlobCallback) => void } 
     }));
     return <div />;
   });
-  return { media, tracking, pred, fakeVideo, vid, videoEv: { currentTarget: fakeVideo } as unknown as Event & { currentTarget: HTMLVideoElement }, getFrames: () => frameSeqCounter };
+  return { media, tracking, pred, fakeVideo, vid, spy: wasm.spy, videoEv: { currentTarget: fakeVideo } as unknown as Event & { currentTarget: HTMLVideoElement }, getFrames: () => frameSeqCounter };
 }
+
+interface Shot { timestamp: number; rotation?: number; flip?: boolean; displayWidth?: number; displayHeight?: number }
+/** A browser whose camera pictures carry `shot()`'s values. It throws where `shot()` does. */
+function stubVideoFrame(shot: () => Shot) {
+  const count = { opened: 0, closed: 0 };
+  vi.stubGlobal('VideoFrame', class { displayWidth = 320; displayHeight = 180; constructor() { Object.assign(this, shot()); count.opened++; } close() { count.closed++; } });
+  return count;
+}
+
+it('draws the camera picture that it has the time of, and the video when the browser has none that fits', async () => {
+  const { ctx } = mockVideoMedia(), video = document.createElement('video'), draw = vi.mocked(ctx.drawImage) as ReturnType<typeof vi.fn>; setupVideoElement(video, { width: 320, height: 180 });
+  const capture = async (camera = true) => { draw.mockClear(); const { cameraMs } = await captureVideoFrame(video, { camera }); return [draw.mock.lastCall![0] === video ? 'video' : 'frame', draw.mock.calls.length, cameraMs]; };
+  vi.stubGlobal('VideoFrame', undefined); expect(await capture()).toEqual(['video', 1, null]);
+  let shot = (): Shot => ({ timestamp: 0 }); const count = stubVideoFrame(() => shot());
+  expect(await capture()).toEqual(['frame', 1, 0]); // 0 is a time like any other.
+  shot = () => ({ timestamp: 5_033_333, rotation: 0, flip: false }); expect(await capture()).toEqual(['frame', 1, 5033.333]);
+  expect([await capture(false), count]).toEqual([['video', 1, null], { opened: 2, closed: 2 }]); // A video file has its own time.
+  for (const odd of [{ rotation: 90 }, { flip: true }, { displayWidth: 180, displayHeight: 320 }, { timestamp: NaN }]) { shot = () => ({ timestamp: 1, ...odd }); expect([odd, await capture()]).toEqual([odd, ['video', 1, null]]); }
+  expect(count).toEqual({ opened: 6, closed: 6 });
+  shot = () => { throw new Error('no picture yet'); }; expect(await capture()).toEqual(['video', 1, null]);
+  shot = () => ({ timestamp: 1 }); draw.mockImplementationOnce(() => { throw new Error('closed'); }); expect(await capture()).toEqual(['video', 2, null]);
+  expect(count).toEqual({ opened: 7, closed: 7 });
+});
+
+it('counts skipped camera pictures by their own times, and by the clock for both where one has none or it does not fit', async () => {
+  mockWebcam(); const h = mountVideoTrackHarness(); let clock = 1000, last = 70_000, camera: number | null = last;
+  vi.spyOn(performance, 'now').mockImplementation(() => clock);
+  const count = stubVideoFrame(() => { if (camera === null) throw new Error('no picture'); return { timestamp: camera * 1000 }; });
+  await h.media.startWebcam(); h.media.toggleCamPause(); h.tracking.setEnabled(true); await until(() => h.spy.updates.length === 1, 'first picture tracked');
+  const shoot = async (clockStep: number, cameraStep: number | null) => {
+    const updates = h.spy.updates.length; clock += clockStep; last += cameraStep ?? clockStep; camera = cameraStep === null ? null : last;
+    await h.media.detectCurrentFrame(); await until(() => h.spy.updates.length === updates + 1, 'next picture tracked'); return h.spy.skips.splice(0);
+  };
+  // Two pictures later by the camera, three by the clock. Then one without a camera time, which makes two differences by the clock.
+  expect([await shoot(110, 67), await shoot(110, null), await shoot(110, 67), await shoot(110, 67)]).toEqual([[1], [2], [2], [1]]);
+  // The same picture again, one from before, and a camera time that jumps.
+  expect([await shoot(67, 0), await shoot(67, -33), await shoot(100, 5000), await shoot(100, 133)]).toEqual([[1], [1], [2], [3]]);
+  h.tracking.reset(); expect([await shoot(100, 100), await shoot(100, 67)]).toEqual([[], [1]]);
+  expect(h.tracking.getObservations().map((o) => o.timestamp_ms)).toEqual([874, 974]); // Exports keep the clock since the camera's start.
+  expect(count.closed).toBe(count.opened);
+});
 
 it.each(['success', 'failure'])('keeps the replacement encoder in flight after a stale %s', async (outcome) => {
   const callbacks: BlobCallback[] = [], jpeg = new Blob(['jpg'], { type: 'image/jpeg' });
