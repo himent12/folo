@@ -24,7 +24,7 @@
 <text x="20" y="160" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">Current FOLO</text>
 <rect x="152" y="147" width="138.08" height="16" rx="2" fill="#0A8FD6"/>
 <text x="380" y="160" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">40.14</text>
-<text x="20" y="191" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">Current + edges</text>
+<text x="20" y="191" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">FOLO + edges</text>
 <rect x="152" y="178" width="138.84" height="16" rx="2" fill="url(#extra)"/>
 <text x="380" y="191" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">40.36</text>
 <text x="20" y="222" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">YOLO26 E2E</text>
@@ -33,7 +33,7 @@
 <text x="20" y="253" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">YOLO26 NMS</text>
 <rect x="152" y="240" width="140.66" height="16" rx="2" fill="#80868F" fill-opacity=".22" stroke="#80868F" stroke-width="1.5"/>
 <text x="380" y="253" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">40.89</text>
-<text x="20" y="290" text-anchor="start" font-size="14" font-weight="500" fill="#485362">Current + edges vs. YOLO26 E2E   +0.08 AP</text>
+<text x="20" y="290" text-anchor="start" font-size="14" font-weight="500" fill="#485362">FOLO + edges vs. YOLO26 E2E   +0.08 AP</text>
 <text x="20" y="328" text-anchor="start" font-size="17" font-weight="600" fill="#0C0E12">Small</text>
 <text x="152" y="328" text-anchor="middle" font-size="13" font-weight="400" fill="#5E6979">0</text>
 <path d="M152 340L152 495" fill="none" stroke="#0A0E1429" stroke-width="1"/>
@@ -53,7 +53,7 @@
 <text x="20" y="391" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">Current FOLO</text>
 <rect x="152" y="378" width="156.8" height="16" rx="2" fill="#0A8FD6"/>
 <text x="380" y="391" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">45.58</text>
-<text x="20" y="422" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">Current + edges</text>
+<text x="20" y="422" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">FOLO + edges</text>
 <rect x="152" y="409" width="157.31" height="16" rx="2" fill="url(#extra)"/>
 <text x="380" y="422" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">45.73</text>
 <text x="20" y="453" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">YOLO26 E2E</text>
@@ -62,7 +62,7 @@
 <text x="20" y="484" text-anchor="start" font-size="13" font-weight="500" fill="#0C0E12">YOLO26 NMS</text>
 <rect x="152" y="471" width="166.84" height="16" rx="2" fill="#80868F" fill-opacity=".22" stroke="#80868F" stroke-width="1.5"/>
 <text x="380" y="484" text-anchor="end" font-size="14" font-weight="600" fill="#0C0E12">48.50</text>
-<text x="20" y="521" text-anchor="start" font-size="14" font-weight="500" fill="#485362">Current + edges vs. YOLO26 E2E   −2.00 AP</text>
+<text x="20" y="521" text-anchor="start" font-size="14" font-weight="500" fill="#485362">FOLO + edges vs. YOLO26 E2E   −2.00 AP</text>
 <path d="M20 540L380 540" fill="none" stroke="#0A0E1429" stroke-width="1"/>
 <text x="20" y="564" text-anchor="start" font-size="13" font-weight="400" fill="#485362">E2E is the default YOLO26 head.</text>
 <text x="20" y="582" text-anchor="start" font-size="13" font-weight="400" fill="#485362">Edge refinement is optional in FOLO.</text>
