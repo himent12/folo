@@ -29,10 +29,6 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
   had ended, for example during a long validation. It is now `interrupted`, like the runs that were waiting, and its
   log says how to resume it ([docs/API.md](docs/API.md)).
-- `folo omni train --steps N`, resumed again and again, could write a `last.folo` that no command opened any more
-  (`step 4 is past the end (2)`), so the training since the first run was lost. Such files open now, and training goes
-  on from them. Version 0.1.0 still refuses them. A resumed run also says when its learning-rate schedule has ended and
-  that a larger `--epochs` makes it longer ([docs/OMNI.md](docs/OMNI.md)).
 
 ### Changed
 - `main` now has the development version `0.2.0-dev` (`0.2.0.dev0` in Python wheels) and no longer calls itself 0.1.0.
