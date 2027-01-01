@@ -416,6 +416,10 @@ def _fraction(value: Any, name: str) -> float:
     return float(value)
 
 
+def _given_fraction(value: Any, name: str) -> Optional[float]:
+    return None if value is None else _fraction(value, name)
+
+
 class ExportedDetector:
     """An exported model with the interface of :class:`folo.Detector`. :class:`folo.Folo` opens one for such a file.
 
@@ -617,9 +621,10 @@ class ExportedDetector:
         for name, value in (("bgr", bgr), ("conf_inclusive", conf_inclusive), ("detailed_timing", detailed_timing)):
             _require_bool(value, name=name)
         self._check_preset(preset, head, native)
+        conf, iou = _given_fraction(conf, "conf"), _given_fraction(iou, "iou")
         rules = Rules(
-            self._thresholds(0.25 if conf is None else _fraction(conf, "conf"), per_class_conf),
-            0.7 if iou is None else _fraction(iou, "iou"), _count(max_det, 300, "max_det"),
+            self._thresholds(0.25 if conf is None else conf, per_class_conf),
+            0.7 if iou is None else iou, _count(max_det, 300, "max_det"),
             _require_bool(multi_label if multi_label is not None else False, name="multi_label"), conf_inclusive,
         )
         balanced, notes = self._balanced(
@@ -631,7 +636,7 @@ class ExportedDetector:
         effective = EffectiveInference(
             preset="fast" if preset is not None else None, task="predict", checkpoint_profile=self._info.checkpoint_profile,
             imgsz=side, rect=trim,
-            conf=0.25 if conf is None else float(conf), iou=rules.iou, max_det=rules.max_det, multi_label=rules.multi_label,
+            conf=0.25 if conf is None else conf, iou=rules.iou, max_det=rules.max_det, multi_label=rules.multi_label,
             head=self._head, fusion="none", fusion_iou=0.0, score="none", nms_kind="standard", nms_sigma=None,
             iou_alpha=session.card.quality_alpha, refine_edges=False,
             overrides=tuple(name for name, value in (
@@ -791,10 +796,10 @@ class ExportedDetector:
 
         session, started = self._open(), time.perf_counter()
         self._check_preset(preset, None, {})
+        conf, iou = _given_fraction(conf, "conf"), _given_fraction(iou, "iou")
         balanced, notes = self._balanced(preset, task="val", conf=conf, iou=iou, max_det=max_det)
         side = self._side(imgsz) if imgsz is not None else self._imgsz
-        rules = Rules(0.001 if conf is None else _fraction(conf, "conf"), 0.7 if iou is None else _fraction(iou, "iou"),
-                      _count(max_det, 300, "max_det"), multi_label=True)
+        rules = Rules(0.001 if conf is None else conf, 0.7 if iou is None else iou, _count(max_det, 300, "max_det"), multi_label=True)
         size, name = _count(batch, 8, "batch"), split if split is not None else "val"
         size = self._batch or size
         dataset = load_split(data, name, cli=cli)

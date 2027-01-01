@@ -38,6 +38,7 @@ VALUES = {
     "solutions": "from folo import solutions",
     "model": 'model = folo.Folo("folo-n")',
     "faces": 'faces = folo.Folo("folo-n")',
+    "exported": 'folo.Folo("folo-n").export("onnx", "folo-n.onnx"); exported = folo.Folo("folo-n.onnx")',
     "frame": "import cv2; frame = cv2.VideoCapture(0).read()[1]",
     "frames": "import cv2; camera_ = cv2.VideoCapture(0); frames = [camera_.read()[1] for _ in range(3)]",
     "result": 'result = folo.Folo("folo-n").track("photo.jpg")',

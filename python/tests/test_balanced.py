@@ -10,6 +10,8 @@ from unittest import mock
 
 import _helpers
 import folo
+from folo import _dataset  # Here, because a module that is first imported while `sys.modules` is patched is gone afterwards.
+from folo._dataset import Labeled, Split
 from folo._ffi import DEFAULT_PRESET, get_lib
 import test_runtimes
 from test_runtimes import METADATA, fake_onnxruntime
@@ -42,6 +44,20 @@ class TestTheDefault(unittest.TestCase):
                  "multi_label per_class_conf").split()
         options = {**dict.fromkeys(names), "conf_inclusive": False, "detailed_timing": False}
         self.assertEqual(*(_build_predict_options(preset=preset, **options) for preset in (DEFAULT_PRESET, "balanced")))
+
+
+    def test_the_tracker_asks_for_each_of_them(self) -> None:
+        # An exported model scores boxes again only for a caller who asks, and then the detector needs a lower threshold.
+        tmp = _helpers.make_temp_dir("floors")
+        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        detector: Any = mock.Mock()
+        detector.predict = lambda source, *, preset, **_: SimpleNamespace(
+            effective=SimpleNamespace(score="none" if preset is DEFAULT_PRESET else "dfl-loop", head="o2m"))
+        with folo.Folo(_helpers.write_folo_header(tmp / "m.folo"), device="cpu") as model:
+            item: Any = SimpleNamespace(source=None, path=None)
+            floors = [model._track_floor(detector, item, False, {"preset": preset}, 0.1) for preset in (DEFAULT_PRESET, "balanced", DEFAULT_PRESET)]
+            model._detector = None
+        self.assertEqual([round(floor, 4) for floor in floors], [0.1, 0.0242, 0.1])
 
 
 @unittest.skipIf(np is None, "NumPy is not installed")
@@ -94,9 +110,6 @@ class TestBalanced(unittest.TestCase):
 
     def record(self, detector: Any, **options: Any) -> Any:
         """What the record of ``val`` says about the settings, for a dataset of one image."""
-        from folo import _dataset
-        from folo._dataset import Labeled, Split
-
         _helpers.write_rgb_png(self.tmp / "0.png", self.IMAGE.tobytes(), 64, 64)
         split = Split(detector.classes, [Labeled(str(self.tmp / "0.png"), [(8, 8, 40, 40)], [0])])
         with mock.patch.object(_dataset, "load_split", return_value=split):
@@ -162,6 +175,18 @@ class TestBalanced(unittest.TestCase):
         for known, want in ((stored, (16, True, False)), ({}, (None, False, False))):
             graph = SimpleNamespace(has_rt_info=lambda at: at[0] == "framework" and at[1] in known, get_rt_info=lambda at: SimpleNamespace(value=known[at[1]]))
             self.assertEqual(_openvino_fit(graph), want)
+
+    def test_numbers_of_numpy_reach_the_library(self) -> None:
+        from folo import runtimes
+
+        given: List[Dict[str, Any]] = []
+        self.patch(mock.patch.object(runtimes, "get_lib"))
+        self.patch(mock.patch.object(runtimes, "Balanced", side_effect=lambda *args, **options: given.append(json.loads(json.dumps(options)))))
+        detector = self.open(metadata())
+        detector.predict(self.IMAGE, preset="balanced", conf=np.float32(0.5), iou=np.float32(0.75), per_class_conf={"1": np.float32(0.25)})
+        self.record(detector, conf=np.float32(0.125), iou=np.float64(0.5))
+        detector.predict(self.IMAGE, preset="balanced")
+        self.assertEqual([(options["conf"], options["iou"], options.get("per_class_conf")) for options in given], [(0.5, 0.75, {"1": 0.25}), (0.125, 0.5, None), (None, None, None)])
 
     @unittest.skipUnless(np is not None and has_library(), "the native library is not built")
     def test_the_library_finds_what_only_its_neighbours_lift(self) -> None:

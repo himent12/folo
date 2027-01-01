@@ -186,6 +186,8 @@ fn what_cannot_work_is_refused() {
         (model(&classes, json!({ "strides": [8, 0, 32] })), "strides"),
         (model(&names(3), json!({})), "rows_len"),
         (model(&classes, json!({ "strides": [8, 16] })), "rows_len"),
+        // Counted before memory is taken for them.
+        (model(&classes, json!({ "strides": vec![1; 4096] })), "rows_len"),
     ] {
         let (status, message) = refused(&rows, SIZE, Some(&model), None);
         assert!(status == invalid && message.contains(why), "{message}");

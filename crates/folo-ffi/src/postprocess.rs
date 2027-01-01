@@ -22,13 +22,14 @@ use crate::options::{PostprocessModel, PostprocessOptions};
 use crate::results::{Metadata, MetadataJson, prediction_json};
 use crate::types::{FoloPrediction, alloc_prediction};
 
+/// How many places a head with this stride has on the canvas.
+fn places([width, height]: [u32; 2], stride: u32) -> usize {
+    width.div_ceil(stride) as usize * height.div_ceil(stride) as usize
+}
+
 /// The stride of every row, in the order of a FOLO head: stride by stride, each from the top left.
-fn row_strides(width: u32, height: u32, strides: &[u32]) -> Vec<f32> {
-    let places = |&stride: &u32| {
-        let count = width.div_ceil(stride) as usize * height.div_ceil(stride) as usize;
-        std::iter::repeat_n(stride as f32, count)
-    };
-    strides.iter().flat_map(places).collect()
+fn row_strides(canvas: [u32; 2], strides: &[u32]) -> Vec<f32> {
+    strides.iter().flat_map(|&stride| std::iter::repeat_n(stride as f32, places(canvas, stride))).collect()
 }
 
 fn profile(model: &PostprocessModel, imgsz: u32) -> FfiResult<CheckpointProfile> {
@@ -123,16 +124,19 @@ pub(crate) fn postprocess(
     }
 
     let num_classes = model.classes.len();
-    let strides = row_strides(width, height, &model.strides);
+    // Before anything is allocated for these rows: the strides are the caller's.
+    let count =
+        model.strides.iter().try_fold(0, |sum: usize, &s| sum.checked_add(places([width, height], s)));
     ensure_ffi!(
-        strides.len().checked_mul(4 + num_classes) == Some(rows.len()),
+        count.and_then(|n| n.checked_mul(4 + num_classes)) == Some(rows.len()),
         FfiError::invalid_config(format!(
             "rows_len is {}, but a {width}x{height} canvas with strides {:?} has {} rows of 4 + {num_classes} numbers",
             rows.len(),
             model.strides,
-            strides.len(),
+            count.map_or("too many".into(), |n| n.to_string()),
         )),
     );
+    let strides = row_strides([width, height], &model.strides);
     let precision: Vec<_> = strides.iter().map(|&s| [side_precision(0.0, 0.0, s); 4]).collect();
     let dfl = DflInputs { precision: Some(&precision), strides: Some(&strides), ..DflInputs::default() };
     let nms = NmsConfig { per_class_conf, conf_inclusive: opts.conf_inclusive, ..resolved.nms_config() };

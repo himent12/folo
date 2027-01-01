@@ -419,7 +419,8 @@ class Folo:
         """
         if isinstance(detector, _TaskModel):
             return low
-        key = (low, repr(sorted(options.items(), key=lambda kv: kv[0])))
+        # An exported model runs the default and a `preset="balanced"` of the caller in two ways, but both print the same.
+        key = (low, options.get("preset") is DEFAULT_PRESET, repr(sorted(options.items(), key=lambda kv: kv[0])))
         with self._lock:
             floor = self._track_floors.get(key)
         if floor is None:
