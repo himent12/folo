@@ -13,19 +13,20 @@ ABI, memory-ownership, error-handling, and integration guide.
 | Path | What it holds |
 |---|---|
 | `include/folo.h` | Self-contained C99/C++ header: `FOLO_ABI_VERSION`, `FoloStatus`, the enums for pixel formats, mask formats and tracker kinds, all handles and structs, and every exported `folo_*` symbol |
-| `src/lib.rs` | Exported `extern "C"` symbols (`folo_abi_version`, `folo_version`, `folo_last_error`, `folo_last_error_code`, `folo_clear_error`, `folo_string_free`, `folo_devices_json`, `folo_model_inspect_task`, `folo_detector_*`, `folo_prediction_free`, `folo_batch_prediction_free`, `folo_segment_*`, `folo_pose_*`, `folo_classify_*`, `folo_obb_*`, `folo_semseg_*`, `folo_depth_*`, `folo_tracker_*`, `folo_track_list_free`, `folo_export`) |
+| `src/lib.rs` | Exported `extern "C"` symbols (`folo_abi_version`, `folo_version`, `folo_last_error`, `folo_last_error_code`, `folo_clear_error`, `folo_string_free`, `folo_devices_json`, `folo_model_inspect_task`, `folo_detector_*`, `folo_postprocess`, `folo_prediction_free`, `folo_batch_prediction_free`, `folo_segment_*`, `folo_pose_*`, `folo_classify_*`, `folo_obb_*`, `folo_semseg_*`, `folo_depth_*`, `folo_tracker_*`, `folo_track_list_free`, `folo_export`) |
 | `src/error.rs` | `FoloStatus` (`#[repr(i32)]`), TLS-teardown-safe `LAST_ERROR`, `catch_unwind` FFI panic guard, and safe UTF-8/out-pointer/CString helpers |
 | `src/types.rs` | `#[repr(C)]` FFI structs and enums, the handle registry, and the allocation and release of every result |
 | `src/ingest.rs` | Overflow-checked `FoloImageView` validation, which borrows the caller's RGB, RGBA, BGR or BGRA pixels, or their central square, as a `folo_vision::predict::ImageView`, and packed pixels for the trackers |
 | `src/results.rs` | The JSON of predictions, batches and track lists, written straight into one buffer with the exact bytes `serde_json` gives |
 | `src/device.rs` | Physical wgpu GPU enumeration (`folo_devices_json`), multi-GPU `auto`/`cpu`/`gpu:<n>` backend registration honoring `FOLO_GPU_ADAPTER`, and `f32`/`f16`/`int8` precision resolution |
-| `src/options.rs` | Strict (`deny_unknown_fields`) JSON parsers for load, predict (with `folo_vision::preset::bindings` and `resolve_inference`), segmentation and pose, classification, oriented boxes, class and depth maps, profile, tracker, and export options |
+| `src/options.rs` | Strict (`deny_unknown_fields`) JSON parsers for load, predict (with `folo_vision::preset::bindings` and `resolve_inference`), segmentation and pose, classification, oriented boxes, class and depth maps, `folo_postprocess`, profile, tracker, and export options |
 | `src/detector.rs` | Thread-safe opaque handle table for `FoloDetector`, `.folo` loading (`folo-*` and `folo2-*`, including CPU `int8`), single/batch prediction, bounded parallel decoding of filename batches, and hardware preset profiling |
+| `src/postprocess.rs` | `folo_postprocess`: the boxes of a detector that another runtime ran, chosen by the rules of the presets without the box distribution |
 | `src/task/` | All tasks but detection. `mod.rs`: loading, prediction and timing that they share, and `folo_model_inspect_task`. `segment.rs`: masks cut to their window and packed. `pose.rs`: keypoints. `classify.rs`: class probabilities and the best classes. `obb.rs`: oriented boxes and the class filter. `semseg.rs`: the class of every pixel and how much each class covers. `depth.rs`: the depth of every pixel |
 | `src/tracker.rs` | Thread-safe opaque handle table for `FoloTracker` over `folo_vision::MultiObjectTracker`, and updates with a frame's pixels |
 | `src/export.rs` | Atomic `.folo` (`folo`, `folo-f16`, `weights`) and ONNX (opset 17) export preserving `folo.coco_fit` metadata |
 | `benches/bridge.rs` | C ABI latency and throughput: caller frames (640x640 to 4K, RGB, RGBA, BGR, BGRA and strided), two threads on one detector, result JSON, tracker updates and JPEG batches from disk |
-| `tests/ffi/` | Integration test binary (`main.rs`, `header.rs`, `soundness.rs`, `predict.rs`, `tasks.rs`, `classify_obb.rs`, `semseg_depth.rs`, `rect.rs`, `trackers.rs`, `tracker_export.rs`, `real_models.rs`). `header.rs` lets the C compilers on the machine check `folo.h` against the Rust layouts |
+| `tests/ffi/` | Integration test binary (`main.rs`, `header.rs`, `soundness.rs`, `predict.rs`, `postprocess.rs`, `tasks.rs`, `classify_obb.rs`, `semseg_depth.rs`, `rect.rs`, `trackers.rs`, `tracker_export.rs`, `real_models.rs`). `header.rs` lets the C compilers on the machine check `folo.h` against the Rust layouts |
 
 ## Building & testing
 

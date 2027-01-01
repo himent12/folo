@@ -169,6 +169,18 @@ opt_structs! {
         imgsz: Option<u32>, frame: Option<[u32; 2]>, batch: Option<usize>, @bool dynamic, @bool dynamic_batch, @bool dynamic_hw,
         @bool half, @bool project_neck, @bool decode, max_det: Option<usize>, @de("deserialize_name") head: Option<HeadMode>,
     }
+    /// What `folo_postprocess` has to know about the model that gave the rows.
+    PostprocessModel {
+        classes: Vec<String>, strides: Vec<u32>, reg_max: Option<usize>, in_channels: Option<usize>, arch: Option<String>,
+        @bool iou_head, @bool coco_fit,
+    }
+    /// Per-call options accepted by `folo_postprocess`.
+    PostprocessOptions {
+        @de("deserialize_name") preset: Option<InferencePreset>, @de("deserialize_name") task: Option<InferenceTask>,
+        conf: Option<f32>, iou: Option<f32>, max_det: Option<usize>, multi_label: Option<bool>,
+        @de("opt_fusion") fusion: Option<BoxFusion>, fusion_iou: Option<f32>, @de("opt_score") score: Option<ScoreRule>,
+        @de("SnakeCase::per_class_conf") per_class_conf: Option<BTreeMap<u32, f32>>, @bool conf_inclusive,
+    }
 }
 
 /// One entry of the `classes` option: a class id or a class name.
@@ -228,6 +240,7 @@ macro_rules! impl_parse_options {
 impl_parse_options!(
     PredictOptions => "predict", ProfileOptions => "profile", TaskOptions => "predict",
     ClassifyOptions => "predict", ObbOptions => "predict", ExportOptions => "export",
+    PostprocessModel => "model", PostprocessOptions => "postprocess",
 );
 
 impl TaskOptions {

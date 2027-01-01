@@ -177,6 +177,30 @@ optional booleans accept JSON `null` as `false`):
 Supported `options_json` fields for profiling: `budget_ms`, `override_preset`, `task` (`"predict"` | `"val"`), `imgsz`,
 `rect`, `conf`, `max_det`, `head`, `warmup`, `repeats`. The returned JSON matches [`InferenceProfileReport`](API.md).
 
+### Boxes from another runtime
+
+`folo_postprocess(rows, rows_len, width, height, model_json, options_json, out_prediction)` chooses the boxes of one picture
+when ONNX Runtime, OpenVINO, TensorRT or another runtime ran the detector. It needs no loaded model. Use it with a graph
+from `folo export --format onnx --decode` and a one-to-many head. A one-to-one head gives final boxes already.
+
+- **`rows`** is the output `detections` of one picture: for every place `x1, y1, x2, y2` in pixels of the canvas, then the
+  score of every class from 0 to 1. Pass all rows in the order of the graph, also those with low scores: boxes are fused
+  before `conf` counts. `rows` is only read during the call.
+- **`width` and `height`** are those of the graph's input, both multiples of 32 from 32 to 8192. The boxes come back in
+  pixels of that canvas, so map them to your picture yourself.
+- **`model_json`** needs `classes` (names), `strides` (`[8, 16, 32]`, each from 1 to 8192) and `reg_max`. Optional:
+  `coco_fit` (`false`), `iou_head` (`false`), `in_channels` (3) and `arch`. An exported ONNX file has them in its
+  [metadata](CLI.md#onnx-export).
+- **`options_json`** takes `preset` (`"balanced"` or `"fast"`), `task` (`"predict"` or `"val"`, which sets the defaults of
+  `conf` and `multi_label`), `conf`, `iou`, `max_det`, `multi_label`, `fusion`, `fusion_iou`, `score`, `per_class_conf` and
+  `conf_inclusive`. Unknown fields are refused.
+
+`balanced` fuses boxes. For a model with the [COCO mark](CLI.md#coco-mark) it also scores them again with `dfl-loop`, where
+weights use `dfl-rank`. The graph does not give the distribution of each side of a box, so what needs it is an error: the
+preset `accurate`, the fusion `dfl`, and the scores `dfl-rank` and `dfl-consensus`.
+
+The result is a `FoloPrediction`, with `effective` in its JSON as for a detector. Free it with `folo_prediction_free()`.
+
 ### Instance segmentation
 
 - `folo_segment_load(model_path, options_json, FoloSegmentModel** out_model)` — options as for `folo_detector_load`,

@@ -105,6 +105,7 @@ Set `FOLO_LIB` to a `debug/` or `release/` build directory to pin that build, bo
   `folo/_evaluate.py`: NumPy copies of FOLO's resize, box selection and accuracy, which have to change with the Rust code.
   So does `folo/_canvas.py`, the size of the canvas that a picture or a camera gets, which plans of an export need without
   NumPy.
+  `folo/_balanced.py`: `preset="balanced"` for an exported model, which FOLO's library runs (`folo_postprocess`).
   `folo/_dataset.py`: labels through `folo dataset export`. `folo/benchmark.py`: `Folo.benchmark`.
 - `folo/callbacks.py`: training callbacks, and the loggers for W&B, MLflow, ClearML and CSV. `folo/_training.py`: the LoRA and
   tracker arguments of `Folo.train` as `--set` keys, and which settings a logger may send.

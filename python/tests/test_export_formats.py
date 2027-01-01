@@ -25,7 +25,7 @@ def fake_onnx(weights: Any, format: str, output: Path, *, lib: Any = None, **opt
     # The final boxes of a one-to-one head stay in full precision.
     outputs = [{"name": "detections", "dtype": "float" if o2o else dtype, "shape": [batch, places, 6]}] if options.get("decode") else [
         {"name": "box_raw", "dtype": dtype, "shape": [batch, 64, places]}, {"name": "cls_raw", "dtype": dtype, "shape": [batch, 2, places]}]
-    data = {"path": str(output), "format": "onnx", "opset": 17, "imgsz": options.get("imgsz"), "arch": "folo-n", "head": "o2o" if o2o else "o2m",
+    data = {"path": str(output), "format": "onnx", "opset": 17, "imgsz": options.get("imgsz"), "arch": "folo-n", "head": "o2o" if o2o else "o2m", "coco_fit": True,
             "inputs": [{"name": "images", "dtype": dtype, "shape": [batch, 3, height, width]}], "outputs": outputs, "height": height, "width": width}
     return folo.ExportResult.from_dict(data)
 
@@ -245,6 +245,7 @@ class TestConverters(_Case):
         card = json.loads((Path(results["ncnn"].path) / "metadata.json").read_text())
         self.assertEqual(card, {"names": {"0": "cat", "1": "dog"}, "input": "in0", "shape": [1, 3, 64, 64], "end_to_end": False,
                                 "imgsz": 64, "arch": "folo-n", "head": "o2m", "strides": [8, 16, 32], "dfl_margin": 0,
+                                "reg_max": 16, "iou_head": False, "coco_fit": True,
                                 "outputs": [{"name": "out0", "tensor": "box_raw"}, {"name": "out1", "tensor": "cls_raw"}]})
 
     def test_cards_and_configs_have_the_shape_of_the_camera(self) -> None:

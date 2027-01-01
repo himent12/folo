@@ -567,7 +567,9 @@ and which detections pass `conf`, can differ (on 1080p frames PIL's resize kept 
 sides left, top, right, bottom) and `cls_raw: [B, nc, A]` (class logits), docs/MODEL.md §6.3. With `--decode`, one
 output `detections: [B, A, 4 + nc]`: per anchor `x1, y1, x2, y2` in input pixels, then the `nc` class scores after
 the sigmoid (docs/MODEL.md §6.4: the DFL softmax expectation and the anchor decode run in the graph). NMS is not in
-the graph: apply docs/MODEL.md §9.3 (class-aware, `iou 0.7`) and map the boxes back through the letterbox. `A` is
+the graph: apply docs/MODEL.md §9.3 (class-aware, `iou 0.7`) and map the boxes back through the letterbox. That gives the
+boxes of `--preset fast`. For most of what `balanced` adds, use the [Python SDK](PYTHON.md#balanced-for-exported-models) or
+[`folo_postprocess`](FFI.md#boxes-from-another-runtime) in C. `A` is
 the anchor count, `(H/8)(W/8) + (H/16)(W/16) + (H/32)(W/32)` (8400 at 640), level-major (stride 8 first), row-major
 within a level; it is the symbolic `anchors` with `--dynamic`, where the decode builds its anchor grid from the
 feature-map shapes. Weights are initializers under their `.folo` names (`backbone.stem.conv.weight`, ...).
@@ -581,7 +583,8 @@ max-class score, then the `K` best (anchor, class) pairs among them (`ReduceMax`
 `--half` graph does the selection in f32 and its `detections` stay f32 (an f16 class id is exact only up to 2048).
 
 `metadata_props` hold the model's `folo.*` metadata (`folo.arch`, `folo.config`, `folo.classes`, `folo.imgsz`,
-`folo.dtype`, `folo.fused = "true"`, and `folo.metrics` / `folo.created` and unknown `folo.*` keys of the source),
+`folo.dtype`, `folo.fused = "true"`, `folo.coco_fit` for a model with the [COCO mark](#coco-mark), and `folo.metrics` /
+`folo.created` and unknown `folo.*` keys of the source),
 `names` (`{"0": "<class 0>", ...}`) and `folo.onnx.*`: `outputs` (`raw`, `decoded`, or `end2end` for a decoded `o2o`
 head), `head` (`o2m` or `o2o`, the exported branch), `max_det` (end to end only), `output_names`, `imgsz`
 (`[H, W]`), `batch` (a number or `dynamic`), `dynamic`, `opset`, `strides`, `reg_max`.
