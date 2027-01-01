@@ -67,9 +67,16 @@ when they load their first model.
 - **There is no setting** for it in `folo` and in Python. A Rust program decides for itself: it keeps up to 1 GiB unless
   it calls `folo_core::cpu::set_buffer_cache_limit`, or `fit_buffer_cache` with the result of `folo_data::memory_limit`.
 
-The smaller amount can cost a little time, because FOLO asks the system for new memory more often. With what it is in a
-512 MB container (128 MiB), `folo-n` needed 1 to 3 MiB of new memory for each photo at 960 on one thread, where it
-needs almost none with 1 GiB. After 24 photos of different shapes the process had used 236 MiB instead of 345 MiB.
+The smaller amount can cost time, because FOLO asks the system for new memory more often. That happens when a single
+picture needs more than FOLO may keep: in a 512 MB container (128 MiB) not at the default 640, but at 960. We measured
+60 pictures of many shapes at 960 in such a container with eight cores:
+
+- **`folo predict` with a detector** finished every time and used at most 323 MiB. When it kept up to 1 GiB, the system
+  stopped it every time.
+- **A segmentation model in Python** took 18% longer, about 8 ms per picture, and needed hardly less memory: 303 to
+  317 MiB instead of 317 to 325 MiB.
+
+For large pictures, give the container 1 GB. Then FOLO keeps up to 256 MiB, enough for one such picture on eight cores.
 
 ## GPUs
 
