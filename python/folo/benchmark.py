@@ -136,7 +136,7 @@ def run_benchmark(
         raise _invalid_config(f"tolerance must be a number in 0..=1, got {tolerance!r}")
     _pillow()  # Pictures are decoded before they are timed. Without it, this fails here and not after a long validation.
     chosen = split if split is not None else "val"
-    dataset = load_split(data, chosen, cli=model._cli)
+    dataset = load_split(data, chosen, cli=model._program)
     whole = len(dataset.images), sum(len(image.classes) for image in dataset.images)
     if not whole[1]:
         raise _invalid_config(f"the {chosen} split of {data} has no labels, so there is no accuracy to compare")
@@ -197,7 +197,7 @@ def _measure(
     target = folder / f"{weights.stem}{get_format(name).suffix}"
     exported = model.export(name, target, half=half, imgsz=imgsz, verbose=verbose)
     with ExportedDetector(target, model.device, names=model.names) as detector:
-        record = detector.validate(data, split=split, batch=batch, cli=model._cli)
+        record = detector.validate(data, split=split, batch=batch, cli=model._program)
         total, network = _time(lambda image: detector.predict(image, preset="fast"), pictures, runs)
         device = detector.info.device
     metrics = ValMetrics.from_dict(record)

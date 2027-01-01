@@ -35,8 +35,9 @@ def _exe_name() -> str:
     return "folo.exe" if sys.platform == "win32" else "folo"
 
 
-def find_cli(cli: Optional[PathLike] = None) -> str:
-    """Locates the ``folo`` program: ``cli``, ``FOLO_CLI``, the package's ``_bin/``, a checkout's ``target/``, then ``PATH``."""
+def find_cli(cli: Optional[PathLike] = None, lib: Optional[PathLike] = None) -> str:
+    """Locates the ``folo`` program: ``cli``, ``FOLO_CLI``, the one built with the library that ``lib`` or ``FOLO_LIB`` names,
+    the package's ``_bin/``, a checkout's ``target/``, then ``PATH``."""
     exe = _exe_name()
     explicit = os.fspath(cli) if cli is not None else os.environ.get("FOLO_CLI", "").strip()
     if cli is not None or explicit:
@@ -46,7 +47,13 @@ def find_cli(cli: Optional[PathLike] = None) -> str:
         return str(Path(explicit).resolve())
     # Only absolute PATH entries: a relative one would run whatever the current folder holds.
     on_path = [Path(d) / exe for d in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(d)]
-    for candidate in (Path(__file__).resolve().parent / "_bin" / exe, *_candidate_paths(exe), *on_path):
+    same_build: List[Path] = []
+    if library := (os.fspath(lib) if lib is not None else os.environ.get("FOLO_LIB", "").strip()):
+        named = Path(library).resolve()  # As it is loaded: a link leads to its build.
+        folder = named if named.is_dir() else named.parent
+        # Cargo puts both in one folder, and a copy of the library in `deps`. A package has a folder for each.
+        same_build = [{"deps": folder.parent, "_libs": folder.parent / "_bin"}.get(folder.name, folder) / exe]
+    for candidate in (*same_build, Path(__file__).resolve().parent / "_bin" / exe, *_candidate_paths(exe), *on_path):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate.resolve())
     raise FoloCliNotFoundError(

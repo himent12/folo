@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import threading
+from contextlib import suppress
 from dataclasses import replace
 from inspect import signature
 from itertools import islice
@@ -20,7 +21,7 @@ from ._weights import class_names, exported_format, is_architecture, read_metada
 from .benchmark import BenchmarkReport, run_benchmark
 from .callbacks import TrainCallback, TrainRun, _Followers
 from .detector import Detector
-from .errors import FoloError, FoloStatus, _invalid_config, _status_error
+from .errors import FoloCliNotFoundError, FoloError, FoloStatus, _invalid_config, _status_error
 from .export_formats import ExportPlan, export_model, get_format
 from .results import Results
 from .tasks import (
@@ -102,7 +103,7 @@ class Folo:
         elif names is not None:
             raise _invalid_config("names only applies to an exported model: weights hold their class names")
         elif pretrained:
-            self._weights = resolve_weights(weights, auto_download=auto_download, cli=cli)
+            self._weights = resolve_weights(weights, auto_download=auto_download, cli=self._program)
         elif is_architecture(str(weights)):
             self._architecture = str(weights)
         else:
@@ -114,6 +115,14 @@ class Folo:
     def weights(self) -> Optional[Path]:
         """The ``.folo`` file or exported model in use, or ``None`` for an architecture that is not trained yet."""
         return self._weights
+
+    @property
+    def _program(self) -> Optional[PathLike]:
+        """``cli``, or the ``folo`` program that fits ``lib``. ``None`` leaves the search, and its error, to whoever runs it."""
+        if self._cli is None and self._lib is not None:
+            with suppress(FoloCliNotFoundError):
+                return find_cli(lib=self._lib)
+        return self._cli
 
     @property
     def detector(self) -> AnyDetector:
@@ -343,7 +352,7 @@ class Folo:
         weights = self._require_weights()
         if (task := _task_of(weights)) in _TASK_MODELS:
             raise _invalid_config(f"videos are for detection models: decode the frames and pass them to this `{task}` model instead")
-        cli = find_cli(self._cli)
+        cli = find_cli(self._program)
         saver = self._saver(save, save_dir, kind)
         saved = video_target(source, saver) if saver is not None else None
         own = {
@@ -469,7 +478,7 @@ class Folo:
         if self._exported is not None:
             return self._val_exported(data, device, options, split=split, imgsz=imgsz, batch=batch, conf=conf, iou=iou, preset=preset)
         self._program_task("val")
-        cli = find_cli(self._cli)
+        cli = find_cli(self._program)
         flags = {
             "model": self._require_weights(), "data": data, "device": device if device is not None else self.device,
             "precision": self.precision, "tensor_cores": self._tensor_cores or None, "split": split,
@@ -483,7 +492,7 @@ class Folo:
         if device is not None and device != self.device:
             raise _invalid_config(f"this model runs on {self.device}: pass device={device!r} to Folo")
         detector: Any = self.detector
-        return ValMetrics.from_dict(detector.validate(data, **settings, **options, cli=self._cli))
+        return ValMetrics.from_dict(detector.validate(data, **settings, **options, cli=self._program))
 
     def train(
         self, data: Optional[PathLike] = None, *, epochs: Optional[int] = None, imgsz: Optional[int] = None,
@@ -540,7 +549,7 @@ class Folo:
             shown["task"] = options["task"]
         run = TrainRun(model=self._training_name(resume), name=name, settings=shown, resumed=resume is not None)
         followers = _Followers(callbacks, run)
-        cli = find_cli(self._cli)
+        cli = find_cli(self._program)
         flags = {
             **start, "resume": resume, "data": data, "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe,
             "device": device, "project": project, "name": name, "set": keys or None,
@@ -614,7 +623,7 @@ class Folo:
             imgsz = self._imgsz
         return export_model(
             weights, format, output, half=half, int8=int8, dynamic=dynamic, imgsz=imgsz, batch=batch,
-            dry_run=dry_run, verbose=verbose, lib=self._lib, cli=self._cli, **options,
+            dry_run=dry_run, verbose=verbose, lib=self._lib, cli=self._program, **options,
         )
 
     def benchmark(

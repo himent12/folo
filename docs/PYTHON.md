@@ -88,8 +88,9 @@ this order and verifies `folo_abi_version() == 1` on load:
 4. `CARGO_TARGET_DIR/{release,fast,debug}/` and repository `target/{release,fast,debug}/`.
 5. Platform system library search path.
 
-The `folo` program is looked up in a similar order: the `cli=` argument of `Folo`, `FOLO_CLI`, the package (`folo/_bin/`),
-the same `target` folders, then `PATH`.
+The `folo` program is looked up in a similar order: the `cli=` argument of `Folo`, `FOLO_CLI`, the build of the library that
+`lib=` or `FOLO_LIB` names, the package (`folo/_bin/`), the same `target` folders, then `PATH`. So for a build of your own,
+`FOLO_LIB=target/debug` is enough for both.
 
 ## One object for everything: `folo.Folo`
 
@@ -917,10 +918,10 @@ The tests of exported models skip without NumPy, Pillow, `onnxruntime` or `openv
 Without a built library most of the suite still runs, and the tests that call native code skip. With `FOLO_LIB` set, a
 missing library is an error. [CI](CI.md) runs the suite on Linux and Windows, both with and without the library.
 
-If you also have a `target/release/` build alongside a newer `target/debug/` build, pass `FOLO_LIB` (and optionally
-`FOLO_CLI`) explicitly so discovery pins the intended binary. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing
-`folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run the published `models-v2` CPU + GPU exact parity,
-tracking, `folo.coco_fit` export, and 200-call soak tests too.
+If you also have a `target/release/` build alongside a newer `target/debug/` build, set `FOLO_LIB` to the folder of the one
+you want. The `folo` program is then taken from there too. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing
+`folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run the published `models-v2` CPU + GPU exact parity, tracking,
+`folo.coco_fit` export, and 200-call soak tests too.
 
 `python python/benchmarks/bench_sdk.py --baseline <other checkout>/python` compares the SDK's own time per frame (image
 conversion, options, results, tracking) with another checkout, taking turns in one process. It needs only the standard
