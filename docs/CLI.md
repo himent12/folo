@@ -922,9 +922,10 @@ of the image in place of `boxes`, the largest first:
   pixels.
 
 The files have the format of the masks of a dataset. A `label_mapping` in its `data.yaml` would change their values once
-more, so leave it out for them. A `--save` folder where a picture or a mask would replace the mask of an input is a `usage`
-error. Scores that are not finite numbers are an `internal` error: the weights of the model are damaged, or too large for
-`f16`.
+more, so leave it out for them. A `--save` folder where a picture or a mask would replace the mask of an input in `masks/`
+is a `usage` error. `predict` does not know a `masks_dir` from `data.yaml`, so do not save to such a folder: its masks can
+be replaced. Scores that are not finite numbers are an `internal` error: the weights of the model are damaged, or too
+large for `f16`.
 
 **`folo export`** writes the same formats as for a detector. The ONNX graph has one output. `logits` are the raw scores, at
 an eighth of the input size (a quarter for `folo2-*`). With `--decode` it is `scores`, the probabilities of the classes at

@@ -220,6 +220,8 @@ masks/{train,val}/a.png    the same path and name, always a PNG
   - `label_mapping`: from the values in the files to class IDs or to `ignore_label`, as in Ultralytics'
     `cityscapes8.yaml`. Values without an entry stay as they are;
   - `ignore_index`: the value of pixels without a class, by default 255. It cannot be one of the classes.
+- A `data.yaml` with images only under `test` is refused, also for `folo val --split test`. Give that folder as `val`
+  instead, and leave out `--split`.
 - An image without a mask, or with one that is broken or of another size, is left out and listed in
   `LoadedSemSeg::report`. `open_semseg_splits` opens only some splits. The values are checked when a mask is read: one
   that is neither a class nor the ignore index is an error with the file's name.
