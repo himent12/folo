@@ -86,6 +86,10 @@ fn only_a_median_below_the_limit_of_enough_boxes_gets_the_note() {
     // The median decides, not the mean: one large box changes nothing, and neither do a few small ones.
     assert!(note(&[squares(0, 10, 3.0), squares(0, 1, 600.0)].concat()).is_some());
     assert_eq!(note(&[squares(0, 10, 3.0), squares(0, 11, 30.0)].concat()), None);
+    // With an even number of boxes, the median is the mean of the two in the middle: 4.5 and 5.5 px.
+    let halves = |large: f32| note(&[squares(0, 5, large), squares(0, 5, 3.0)].concat());
+    assert!(halves(6.0).unwrap().contains("about 4.5 px"));
+    assert_eq!(halves(8.0), None);
     // A long thin box counts with the root of its area: 2 × 8 px is 4 px, and 2 × 18 px is 6 px.
     assert!(note(&[(0, 2.0, 8.0); 10]).unwrap().contains("about 4.0 px"));
     assert_eq!(note(&[(0, 2.0, 18.0); 10]), None);

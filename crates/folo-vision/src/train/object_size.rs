@@ -39,6 +39,18 @@ pub(super) fn tiny_box_area(train: &dyn Dataset, imgsz: u32, stride: u32) -> Opt
     (count > 0 && sum <= count as f64).then_some(sum / count as f64)
 }
 
+/// The median of `values`, of which there is at least one. For an even number of them it is the mean of the two in the
+/// middle.
+fn median(values: &mut [f64]) -> f64 {
+    let n = values.len();
+    let (below, &mut upper, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
+    if n.is_multiple_of(2) {
+        (below.iter().copied().fold(f64::NEG_INFINITY, f64::max) + upper) / 2.0
+    } else {
+        upper
+    }
+}
+
 /// The note about the class with the smallest objects, if the median size of its boxes is below [`SMALL_PX`]. Images of
 /// unknown size are left out, because a guess would show a wrong number.
 pub(super) fn small_class_note(train: &dyn Dataset, classes: &[String], cfg: &TrainConfig) -> Option<String> {
@@ -64,10 +76,7 @@ pub(super) fn small_class_note(train: &dyn Dataset, classes: &[String], cfg: &Tr
         .iter_mut()
         .zip(classes)
         .filter(|(px, _)| px.len() >= MIN_BOXES)
-        .map(|(px, class)| {
-            let (n, middle) = (px.len(), px.len() / 2);
-            (*px.select_nth_unstable_by(middle, f64::total_cmp).1, n, class)
-        })
+        .map(|(px, class)| (median(px), px.len(), class))
         .filter(|&(px, ..)| px < SMALL_PX)
         .collect();
     small.sort_by(|a, b| a.0.total_cmp(&b.0));
