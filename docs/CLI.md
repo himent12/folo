@@ -763,7 +763,7 @@ added, whose numbers are not a measurement:
 |---|---|
 | `images` | the images behind the metrics |
 | `images_without_depth` | more images, without any measured depth that counts |
-| `skipped_images` | images of the split that are unreadable or have no usable depth map. A warning names the first |
+| `skipped_images` | images of the split that are unreadable or have no usable depth map. A warning says how many |
 | `min_depth`, `max_depth`, `in_range_share` | the range of the model, and the share of the measured pixels inside it |
 | `depth_scale` | as used, or `null` if all maps have 8 bits |
 
