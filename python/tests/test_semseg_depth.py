@@ -505,7 +505,9 @@ class TestRealModels(unittest.TestCase):
         self.assertEqual(written, (self.WIDTH, self.HEIGHT, 16, steps))
         if _helpers.optional_import("PIL.Image") is not None:
             self.assertEqual(read_gray_png(depth.save(str(self.tmp / "python.png"), scale=256)), written)
-        self.assertEqual((lines[0]["depth"]["min"], lines[0]["depth"]["max"], lines[1]["depth_scale"]), (depth.min, depth.max, 256))
+        # JSON has the shortest digits of a 32-bit number, Python its exact value.
+        limits = struct.unpack("<2f", struct.pack("<2f", lines[0]["depth"]["min"], lines[0]["depth"]["max"]))
+        self.assertEqual((limits, lines[1]["depth_scale"]), ((depth.min, depth.max), 256))
 
     def test_bad_input_is_refused(self) -> None:
         options: Tuple[Dict[str, Any], ...] = ({"imgsz": 33}, {"imgsz": 0}, {"imgsz": -64}, {"imgsz": "64"}, {"imgsz": 64.5}, {"imgsz": True}, {"bgr": "yes"}, {"detailed_timing": 1})
