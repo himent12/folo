@@ -53,6 +53,7 @@ class MatchRecordTests(TempDirCase):
             for copies, ap in enumerate(expected, 1):
                 with self.subTest(boxes=boxes, copies=copies):
                     self.assertAlmostEqual(weighted(records, [copies]), ap, delta=1e-12)
+                    self.assertEqual(weighted(records, np.array([copies], dtype=np.uint64)), weighted(records, [copies]))
                     self.assertAlmostEqual(evaluate([1] * copies, *scene).stats[0], ap, delta=1e-12)
 
     def test_every_resample_of_four_images_equals_real_copies(self):
@@ -103,19 +104,37 @@ class MatchRecordTests(TempDirCase):
         records, _ = coco.match_records(ev)
         self.assertEqual([weighted(records, w) for w in ([1, 1], [2, 0], [0, 2])], [0, 0, -1])
 
-    def test_bootstrap_warns_about_records_without_marked_ties(self):
-        new = coco.match_records(evaluate([1, 2], [truth(1), truth(2)], [detection(1, HIT, 0.5), detection(1, AWAY, 0.5)]))
-        old = [r and {k: v for k, v in r.items() if k != "blocks"} for r in new[0]], new[1]
-        for name, records in (("new", new), ("old", old)):
-            (self.root / f"{name}.pkl").write_bytes(pickle.dumps(records))
-        for names, warned in ((["new", "new"], ""), (["new", "old"], "warning: old: ")):
-            out, err = io.StringIO(), io.StringIO()
-            with patch.object(sys, "argv", ["bootstrap.py", str(self.root), *names, "--n", "4", "--workers", "1"]), \
-                    patch.object(bootstrap, "ProcessPoolExecutor", InProcess), \
-                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                bootstrap.main()
-            self.assertTrue(err.getvalue().startswith(warned) and bool(err.getvalue()) == bool(warned), err.getvalue())
-            self.assertIn("(4 paired image resamples)", out.getvalue())
+    def bootstrap(self, *names):
+        """What bootstrap.py prints on stdout and stderr."""
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", ["bootstrap.py", str(self.root), *names, "--n", "20", "--workers", "1"]), \
+                patch.object(bootstrap, "ProcessPoolExecutor", InProcess), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            bootstrap.main()
+        return out.getvalue(), err.getvalue()
+
+    def test_bootstrap_compares_only_records_of_one_kind(self):
+        def save(name, images):
+            scene = [truth(i) for i in images], [detection(i, x, 0.5) for i in images for x in (HIT, AWAY)]
+            records, positions = coco.match_records(evaluate(images, *scene))
+            old = [r and {k: v for k, v in r.items() if k != "blocks"} for r in records]
+            for prefix, saved in (("new", records), ("old", old)):
+                (self.root / f"{prefix}{name}.pkl").write_bytes(pickle.dumps((saved, positions)))
+
+        save("", [1, 2, 3, 4])
+        save("-more-images", [1, 2, 3, 4, 5])
+        same = "diff +0.0000  95% [+0.0000, +0.0000]"
+        out, err = self.bootstrap("new", "new")
+        self.assertIn(same, out)
+        self.assertEqual(err, "")
+        out, err = self.bootstrap("old", "old")
+        self.assertIn(same, out)
+        self.assertRegex(err, "^warning: old, old: saved before .* may be off")
+        # The same predictions would seem to differ, because the two kinds order repeated ties differently.
+        for names, error in [(("new", "old"), "^old: .* cannot be compared"), (("old", "new"), "^old: .* cannot be compared"),
+                             (("new", "new-more-images"), "^new-more-images: .* other images than those of new$")]:
+            with self.subTest(names=names), self.assertRaisesRegex(SystemExit, error):
+                self.bootstrap(*names)
 
 
 class InProcess:

@@ -46,7 +46,8 @@ def _blocks(scores, imgs, tp, ig):
 
 def _repeat_blocks(blocks, w):
     """Record order and weights that repeat each block of several records as a whole, once per copy of its image."""
-    size = np.diff(blocks, append=len(w)); times = np.where(size > 1, w[blocks], w[blocks] > 0)
+    size = np.diff(blocks, append=len(w))
+    times = np.where(size > 1, w[blocks], w[blocks] > 0).astype(np.intp, casting="same_kind")  # any integer type
     start, size = np.repeat(blocks, times), np.repeat(size, times)
     order = np.arange(size.sum()) + np.repeat(start - (np.cumsum(size) - size), size)
     return order, np.where(np.repeat(size, size) > 1, 1, w[order])

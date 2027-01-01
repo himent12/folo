@@ -50,8 +50,8 @@ category) within `1e-12` on the 0–1 scale.
 - The interval reflects image sampling for these fixed predictions. It assumes independent images
   and does not measure training variability or correct for model selection on the same split.
   Full COCO evaluation can require several GB of RAM. For saved `run.py --records` pickles, use
-  [`fusion/bootstrap.py`](fusion/bootstrap.py). Older pickles do not say which scores are equal. The
-  command still reads them and warns that their intervals may be slightly off.
+  [`fusion/bootstrap.py`](fusion/bootstrap.py). Older pickles do not say which scores are equal.
+  The command compares them only with each other and warns that their intervals may be off.
 
 When only postprocessing changes, [replay one forward pass](../docs/notes/rank-decoder.md#replay-one-forward-pass)
 with the Rust `candidate_replay` example. It writes one COCO results file per invocation for the same

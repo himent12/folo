@@ -13,10 +13,11 @@ REC_THRS, _sets = np.linspace(0.0, 1.00, 101, endpoint=True), None
 
 
 def _load(records, names):
-    sets, img_pos, old = [], {}, []
+    sets, img_pos, old = [], None, []
     for n in names:
-        with open(os.path.join(records, f"{n}.pkl"), "rb") as f: recs, img_pos = pickle.load(f)
-        sets.append(recs)
+        with open(os.path.join(records, f"{n}.pkl"), "rb") as f: recs, positions = pickle.load(f)
+        if img_pos not in (None, positions): sys.exit(f"{n}: these records are for other images than those of {names[0]}")
+        img_pos = positions; sets.append(recs)
         if any(r is not None and "blocks" not in r for r in recs): old.append(n)
     return sets, len(img_pos), old
 
@@ -34,8 +35,10 @@ def main():
              ("--pair", {"action": "append", "default": [], "help": "A:B, also report B - A"})))
     names = [a.base] + a.names; sets, n_img, old = _load(a.records, names)
     if old:
-        print(f"warning: {', '.join(old)}: saved before records marked equal scores inside an image, so the intervals may be "
-              "slightly off. Save them again with run.py --records for exact ones.", file=sys.stderr)
+        why = f"{', '.join(old)}: saved before records marked equal scores inside an image"
+        if len(old) < len(names):  # two ways to order ties would show a difference between identical predictions
+            sys.exit(f"{why}, so they cannot be compared with newer records. Save them again with run.py --records.")
+        print(f"warning: {why}, so the intervals may be off. Save them again with run.py --records for exact ones.", file=sys.stderr)
     full = [coco.ap_from_records(r, np.ones(n_img, dtype=np.int64), REC_THRS) for r in sets]; del sets
     rng = np.random.default_rng(a.seed)
     weights = [np.bincount(rng.integers(0, n_img, n_img), minlength=n_img) for _ in range(a.n)]
