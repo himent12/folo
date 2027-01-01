@@ -209,7 +209,6 @@ impl Trainer {
                 stopped = true;
                 break;
             };
-            self.check_disk_cache();
             if self.swarm.is_some() {
                 self.average_swarm(e, 0, Some(&mut train_loss))?;
                 if self.stopping() {
@@ -269,6 +268,8 @@ impl Trainer {
             }
             (self.epoch, self.at_boundary) = (e + 1, true);
             let files = self.epoch_files(e, improved, &metrics, &val.samples)?;
+            // Only now that the last checkpoint is written: a warning held back with it is lost if it fails.
+            self.check_disk_cache();
             let duration_s = t0.elapsed().as_secs_f64();
             if let Some(s) = &self.swarm {
                 let epoch_images = self.loader.epoch_len();

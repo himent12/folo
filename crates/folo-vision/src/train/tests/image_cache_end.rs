@@ -5,6 +5,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use folo_api::RunStatus;
+use folo_data::disk_cache::{DISK_CACHE_SPARE, free_space};
 use folo_data::{BBox, CacheMode, LoaderConfig, Sample, Split};
 use folo_test_support::TestDir;
 
@@ -123,6 +124,17 @@ fn options(cache: &Path, events: EventSink) -> TrainOptions {
     }
 }
 
+/// A loader that shares the cache of a run on `data`.
+fn loader(cache: &Path, data: &TrainData) -> DataLoader {
+    let cfg = LoaderConfig {
+        imgsz: 64,
+        cache: CacheMode::Disk,
+        cache_dir: Some(cache.to_path_buf()),
+        ..LoaderConfig::default()
+    };
+    DataLoader::new(data.train.clone(), cfg).unwrap()
+}
+
 /// The first worker says how the run ended while a loader still holds an image, whose write then fails.
 #[test]
 fn writes_that_fail_after_the_last_epoch_are_reported_once() {
@@ -130,15 +142,10 @@ fn writes_that_fail_after_the_last_epoch_are_reported_once() {
     // the other is in the next epoch.
     for (workers, patience, epochs) in [(1, 100, 1), (1, 1, 2), (2, 100, 1)] {
         let dir = TestDir::new("train-disk-cache-end");
+        let roomy = free_space(&dir).is_none_or(|free| free > DISK_CACHE_SPARE + (1 << 30));
         let (cache, gate, logs) = (dir.join("cache"), Arc::new(Gate::default()), Logs::default());
         let data = data(&dir, &gate);
-        let same_cache = LoaderConfig {
-            imgsz: 64,
-            cache: CacheMode::Disk,
-            cache_dir: Some(cache.clone()),
-            ..LoaderConfig::default()
-        };
-        let writer = DataLoader::new(data.train.clone(), same_cache).unwrap();
+        let writer = loader(&cache, &data);
         let shared = writer.disk_cache().unwrap().clone();
         let (at, sink) = (gate.clone(), logs.clone());
         let events = Box::new(move |e: &RunEvent| {
@@ -180,8 +187,14 @@ fn writes_that_fail_after_the_last_epoch_are_reported_once() {
         };
         assert_eq!((u64::from(summary.epochs_completed), summary.early_stopped), (epochs, patience == 1));
         let logs = logs.lock().unwrap();
+        // On a drive that is almost full the run starts with another warning, and the rest is the same.
+        let full =
+            !roomy && logs[0].1.contains(" need 0 MiB, but it can take only 0 MiB and leave 10.0 GiB ");
         assert!(
-            logs.len() == 3 && logs[0].0 == LogLevel::Info && failed(&logs[1]) && logs[2].1 == "the end",
+            logs.len() == 3
+                && (logs[0].0 == LogLevel::Info || full)
+                && failed(&logs[1])
+                && logs[2].1 == "the end",
             "{workers} workers, patience {patience}: {logs:?}"
         );
     }
@@ -206,6 +219,49 @@ fn a_run_that_fails_reports_its_failed_writes_too() {
             && logs[1].0 == LogLevel::Error
             && logs[1].1.contains("the cause")
             && logs[2].1 == "the end",
+        "{logs:?}"
+    );
+}
+
+/// Once the first epoch is over, and its checkpoint is being written, no image can be written any more.
+struct FailsWrites(DataLoader);
+
+impl EpochHook for FailsWrites {
+    fn pauses(&mut self, _epoch: u32) -> bool {
+        self.0.flush_disk_cache();
+        std::fs::remove_dir_all(self.0.disk_cache().unwrap().dir()).unwrap();
+        self.0.epoch(0).for_each(|batch| drop(batch.unwrap()));
+        self.0.flush_disk_cache();
+        false
+    }
+    fn pause(&mut self, _epoch: u32, _stop: &AtomicBool) {}
+}
+
+/// What the run says while a checkpoint is written is held back, and dropped if that fails.
+#[test]
+fn a_failed_checkpoint_does_not_take_the_warning_along() {
+    let dir = TestDir::new("train-disk-cache-checkpoint");
+    let (cache, run_dir, logs) = (dir.join("cache"), dir.join("run"), Logs::default());
+    std::fs::create_dir_all(run_dir.join("weights/last.folo/a-folder-in-the-way")).unwrap();
+    let data = data(&dir, &Arc::default());
+    let sink = logs.clone();
+    let mut opts = options(&cache, Box::new(move |e| record(&sink, e)));
+    opts.after_epoch = Some(Box::new(FailsWrites(loader(&cache, &data))));
+    opts.run_dir = Some(run_dir.clone());
+    let cfg = TrainConfig { epochs: 3, ..small_cfg(OptimizerChoice::Adamw) };
+    let mut t = Trainer::new(cfg, data, opts).unwrap();
+    // The checkpoint of the first epoch fails once the second one has trained its last batch.
+    let batches = t.batches_per_epoch() as u32;
+    let checkpoint = crate::train::writer::tests::gate(&run_dir, 1, batches);
+    let e = t.run().unwrap_err();
+    assert_eq!((e.code(), checkpoint.state()), ("io_error", (batches, false, false)), "{e}");
+    let logs = logs.lock().unwrap();
+    assert!(
+        logs.len() == 4
+            && failed(&logs[1])
+            && logs[2].0 == LogLevel::Error
+            && logs[2].1.starts_with("run failed (io_error)")
+            && logs[3].1 == "the end",
         "{logs:?}"
     );
 }

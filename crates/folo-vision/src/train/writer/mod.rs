@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::val::ValSample;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 struct EpochSnapshot {
     path: PathBuf,
