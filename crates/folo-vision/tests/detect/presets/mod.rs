@@ -109,7 +109,8 @@ fn checkpoint_aware_resolution_never_applies_coco_fits_blindly_to_custom_o2o_or_
 
     // What the rules were not fitted on is named, and such a model keeps the notes without the command.
     assert!(fine_tuned.coco_mismatches().is_empty());
-    let edits: [(&str, fn(&mut CheckpointProfile)); 5] = [
+    type Edit = fn(&mut CheckpointProfile);
+    let edits: [(&str, Edit); 5] = [
         ("80 COCO classes", |p| p.is_coco_classes = false),
         ("reg_max is 8", |p| p.reg_max = 8),
         ("strides", |p| p.strides = [4, 8, 16]),
