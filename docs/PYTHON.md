@@ -297,7 +297,7 @@ yourself, for example with OpenCV, and pass each with `bgr=True`. Train these mo
 ### Track
 
 ```python
-import cv2
+import cv2                                       # pip install opencv-python
 
 for result in model.track("clip.mp4", stream=True):
     print(result.boxes.id, result.boxes.xyxy)
@@ -576,7 +576,7 @@ format, with `format`, `size_mb`, `latency_ms`, `inference_ms`, `map50`, `map50_
 These classes turn tracked boxes into answers. They need nothing but Python, and Pillow to draw. Use one object per camera.
 
 ```python
-import cv2
+import cv2                                       # pip install opencv-python
 from folo import Folo, solutions
 
 model = Folo("folo-n", auto_download=True)
