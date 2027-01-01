@@ -2029,14 +2029,21 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   `C32X32` / `C32X64` even at high batch, using `C16X32` / `C32X32` whenever `64×64` tiling would yield fewer than 80
   workgroups, plus shared plain-GEMM Split-K via `kernels::gemm::split` for long-`K` low-occupancy shapes),
   `pick_config_conv` / `pick_config_stride2_dx` pick for conv input gradients (see the occupancy rules
-  below), and weight gradients have `pick_config_weight_grad` / `pick_config_pointwise_wgrad`. The forward convs
-  (implicit GEMM, the 1×1 GEMM and the concatenation GEMM, routed or through `coop::conv2d` without a config) pick
-  through `coop::pick_config_forward` instead. Outputs of up to 32 channels have flat tiles (32×128 or 16×256, with
-  `BK = 16` when `K <= 16`). Where those give fewer than 64 workgroups over the batch, planes of more than 400 pixels take
-  the plain GEMM's 32- or 64-column tiles, so more of a large GPU has work at batch 1. All other shapes and the input
-  gradients go through `pick_config_conv_batched`: at batch 1 `C32X32` at `n <= 400, 17 <= m <= 512` and `C32X64` at
-  `401 <= n <= 1600, 33 <= m <= 256` (long-`K > 1152` 3×3 split-K layers stay on `pick_config_conv`), otherwise the flat
-  tiles, 64×64 or a 128-thread 128-long tile as below. Thin stride-1 3×3 F16 SiLU inference layers
+  below), and weight gradients have `pick_config_weight_grad` / `pick_config_pointwise_wgrad`. By default, forward
+  convs (implicit GEMM, the 1×1 GEMM and the concatenation GEMM, routed or through `coop::conv2d` without a config)
+  and input gradients pick through `coop::pick_config_conv_batched` (batch-1 `C32X32` at `n <= 400, 17 <= m <= 512`
+  and `C32X64` at `401 <= n <= 1600, 33 <= m <= 256`, keeping long-`K > 1152` 3×3 split-K layers on
+  `pick_config_conv`), giving flat tiles (`32×128` or `16×256`, with `BK = 16` when `K <= 16`) for `M ≤ 32`, and
+  otherwise 64×64 or a 128-thread 128-long tile as below. An experimental opt-in
+  (`FOLO_GPU_EXPERIMENTAL_SHORT_CONV_TILES=1`, or `ctx.set_experimental_short_conv_tiles(true)`, off by default and
+  not yet benchmarked end to end) lets batch-1, ungrouped, no-grad inference `1×1` and stride-1 `3×3` (`pad = 1`)
+  forward convs (excluding gradient paths including `conv2d_up2x_backward_input`, sparse `conv2d_sites`,
+  `conv2d_up2x`, and explicit `ConvPlan` overrides) try `coop::pick_config_forward_experimental` when `1 ≤ M ≤ 32`,
+  `N > 400`, and the wide tile yields fewer than 64 workgroups. That delegates to `pick_config(M, N, 1)`, which
+  selects 32- or 64-column tiles only while they stay within 128 workgroups (so wider shapes such as `M ≤ 16, N > 8192`,
+  and any multi-image or grouped call such as `16×6400` at batch 2, stay on the wide tile), and for `3×3` convs keeps
+  the shorter tile only when it fits workgroup storage and preserves the exact default split-K count and chunk
+  boundaries. Thin stride-1 3×3 F16 SiLU inference layers
   (`C_out <= 8` or `C_in <= 8, C_out <= 16`, such as `16→8` and `8→16`) bypass tensor cores and run on
   `conv_halo_silu`; stride-2 RGB stems stay on `coop_gemm`. On folo-n / folo-s's convs at batch 16, 128×128 was never
   the fastest and 64×64 took 14–63% less time than it at 40 and 20 px and on the stride-2 convs; the switch raised

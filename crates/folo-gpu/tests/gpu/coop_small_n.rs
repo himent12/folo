@@ -2,7 +2,7 @@
 //! `dx` weight loading on a private Tensor Core `GpuContext`.
 
 use folo_core::rng::Rng;
-use folo_gpu::kernels::conv::{self, Conv2dDesc};
+use folo_gpu::kernels::conv::{self, Conv2dDesc, Up2xDesc};
 use folo_gpu::kernels::coop::{self, CoopConfig};
 use folo_gpu::kernels::pooling::Window2d;
 use folo_gpu::{DType, GpuContext, GpuTensor, UnaryOp};
@@ -236,15 +236,6 @@ fn coop_p5_bk16_single_buf_and_thin_bypass_parity_vs_cpu() {
         ([16, 32, 16, 16, 64, 1], s1, si, "coop_gemm", &["FAST_DIV9=1"][..]),
         ([1, 19, 13, 15, 29, 1], s1, id, "coop_gemm", &["FAST_DIV9=1"][..]),
         ([16, 16, 16, 16, 32, 1], s2, id, "coop_gemm", &["FAST_DIV9=1"][..]),
-        // Narrow outputs that would leave GPU cores idle: folo-n's small layers, a depth of 16 and a low batch.
-        ([1, 32, 40, 40, 32, 1], s1, si, "coop_gemm", &["BM=32", "BN=32", "DOUBLE_BUF=1", "FAST_DIV9=1"][..]),
-        ([1, 64, 40, 40, 32, 1], s1, si, "coop_gemm", &["BM=32", "BN=32", "SPLIT=1"][..]),
-        ([1, 64, 40, 40, 32, 1], p1, si, "coop_gemm", &["BM=32", "BN=32", "DOUBLE_BUF=1"][..]),
-        ([1, 16, 80, 80, 32, 1], s1, si, "coop_gemm", &["BM=32", "BN=64", "DOUBLE_BUF=1"][..]),
-        ([1, 32, 80, 80, 16, 1], s1, si, "coop_gemm", &["BM=16", "BN=64", "DOUBLE_BUF=1"][..]),
-        ([1, 16, 40, 40, 16, 1], p1, si, "coop_gemm", &["BM=16", "BN=32", "BK=16", "DOUBLE_BUF=0"][..]),
-        ([1, 16, 80, 80, 16, 1], p1, si, "coop_gemm", &["BM=16", "BN=64", "BK=16", "DOUBLE_BUF=0"][..]),
-        ([4, 32, 40, 40, 24, 1], s1, si, "coop_gemm", &["BM=32", "BN=64", "FAST_DIV9=1"][..]),
         ([1, 3, 48, 64, 16, 1], s2, si, "coop_gemm", &["DOUBLE_BUF=0", "FAST_DIV9=1"][..]),
         ([1, 3, 256, 256, 16, 1], s2, si, "coop_gemm", &["DOUBLE_BUF=0", "FAST_DIV9=1"][..]),
         ([1, 16, 64, 64, 8, 1], s1, si, "conv_halo_silu", &["MODE=2"][..]),
@@ -270,5 +261,136 @@ fn coop_p5_bk16_single_buf_and_thin_bypass_parity_vs_cpu() {
         let op = ops.iter().find(|o| o.name == wk).unwrap_or_else(|| panic!("case {i} expected {wk}"));
         assert!(wspecs.iter().all(|s| op.spec.contains(s)), "case {i} spec `{}` missing {wspecs:?}", op.spec);
         assert_slice_close(&gy.to_vec().unwrap(), &wy, 2e-2, 2e-2, &format!("case {i}"));
+    }
+}
+
+#[test]
+fn coop_experimental_short_conv_tiles_opt_in_guards_and_parity() {
+    let _lk = TEST_LOCK.read().unwrap();
+    let Some((ctx, _guard)) = private_coop_ctx() else { return };
+    struct Restore<'a>(&'a GpuContext, bool);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set_experimental_short_conv_tiles(self.1);
+        }
+    }
+    let _restore = Restore(&ctx, ctx.experimental_short_conv_tiles());
+    let (s1, s2, p1) = (Window2d::square(3, 1, 1), Window2d::square(3, 2, 1), Window2d::square(1, 1, 0));
+    let si = UnaryOp::Silu;
+
+    let check_spec = |ops: &[folo_gpu::TracedOp], name: &str, want: &[&str], label: &str| {
+        let op = ops.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("{label}: missing {name}"));
+        assert!(
+            want.iter().all(|s| op.spec.split_whitespace().any(|tok| tok == *s)),
+            "{label}: spec `{}` missing {want:?}",
+            op.spec
+        );
+    };
+    let trace_zero = |dims: [usize; 6], win: Window2d| {
+        let [n, ci, h, w, co, g] = dims;
+        let d = cdesc(dims, win, si, DType::F16);
+        let (oh, ow) = d.output().unwrap();
+        let [gx, gw, gb, gy] =
+            [n * ci * h * w, co * (ci / g) * win.kernel.0 * win.kernel.1, co, n * co * oh * ow]
+                .map(|l| GpuTensor::zeros(&ctx, &[l], DType::F16).unwrap());
+        trace_ops(&ctx, || conv::conv2d(&ctx, &d, gx.raw(), gw.raw(), Some(gb.raw()), gy.raw()).unwrap()).1
+    };
+
+    // Default (opt-in off) and training forward (grad enabled) both keep the wide tiles.
+    let guard_cases = [
+        ([1, 32, 40, 40, 32, 1], s1, &["BM=32", "BN=128"][..]),
+        ([1, 32, 80, 80, 16, 1], s1, &["BM=16", "BN=256"][..]),
+        ([1, 16, 40, 40, 16, 1], p1, &["BM=16", "BN=256", "BK=16"][..]),
+    ];
+    ctx.set_experimental_short_conv_tiles(false);
+    folo_core::with_no_grad(|| {
+        for (i, &(dims, win, want)) in guard_cases.iter().enumerate() {
+            check_spec(&trace_zero(dims, win), "coop_gemm", want, &format!("default {i}"));
+        }
+    });
+    ctx.set_experimental_short_conv_tiles(true);
+    folo_core::with_grad(|| {
+        for (i, &(dims, win, want)) in guard_cases.iter().enumerate() {
+            check_spec(&trace_zero(dims, win), "coop_gemm", want, &format!("grad-enabled {i}"));
+        }
+    });
+
+    // Opt-in under no_grad(): eligible batch-1 1x1 and 3x3 s1 layers shorten and match the CPU reference.
+    let _ng = folo_core::no_grad();
+    let opt_in_cases = [
+        ([1, 32, 40, 40, 32, 1], s1, &["BM=32", "BN=32", "DOUBLE_BUF=1", "FAST_DIV9=1"][..]),
+        ([1, 64, 40, 40, 32, 1], s1, &["BM=32", "BN=32", "SPLIT=1"][..]),
+        ([1, 64, 40, 40, 32, 1], p1, &["BM=32", "BN=32", "DOUBLE_BUF=1"][..]),
+        ([1, 16, 80, 80, 32, 1], s1, &["BM=32", "BN=64", "DOUBLE_BUF=1"][..]),
+        ([1, 32, 80, 80, 16, 1], s1, &["BM=16", "BN=64", "DOUBLE_BUF=1"][..]),
+        ([1, 16, 40, 40, 16, 1], p1, &["BM=16", "BN=32", "BK=16", "DOUBLE_BUF=0"][..]),
+        ([1, 16, 80, 80, 16, 1], p1, &["BM=16", "BN=64", "BK=16", "DOUBLE_BUF=0"][..]),
+    ];
+    for (i, &(dims, win, want)) in opt_in_cases.iter().enumerate() {
+        let [n, ci, h, w, co, _] = dims;
+        let (d, mut rng) = (cdesc(dims, win, si, DType::F16), Rng::seed(9500 + i as u64));
+        let (oh, ow) = d.output().unwrap();
+        let x = rand_vec_dt(n * ci * h * w, -0.25, 0.25, DType::F16, &mut rng);
+        let wt = rand_vec_dt(co * ci * win.kernel.0 * win.kernel.1, -0.25, 0.25, DType::F16, &mut rng);
+        let bias = rand_vec_dt(co, -0.25, 0.25, DType::F16, &mut rng);
+        let (mut wy, _, _) = cpu_conv_ref(&d, &x, &wt, &bias, &vec![0.0f32; n * co * oh * ow]);
+        wy.iter_mut().for_each(|v| *v /= 1.0 + (-*v).exp());
+        let [gx, gw, gb, gy] =
+            [&x[..], &wt, &bias, &vec![f32::NAN; wy.len()]].map(|v| upload_dt(&ctx, v, DType::F16));
+        let (_, ops) =
+            trace_ops(&ctx, || conv::conv2d(&ctx, &d, gx.raw(), gw.raw(), Some(gb.raw()), gy.raw()).unwrap());
+        check_spec(&ops, "coop_gemm", want, &format!("opt-in {i}"));
+        if want.contains(&"SPLIT=1") {
+            check_spec(&ops, "conv_split_finish", &["S=2"], &format!("opt-in split {i}"));
+        }
+        assert_slice_close(&gy.to_vec().unwrap(), &wy, 2e-2, 2e-2, &format!("opt-in {i}"));
+    }
+
+    // Batch > 1 (including 16x6400 B2), grouped convs, stride-2, and split-K boundary mismatches stay wide.
+    for (label, dims, win, want, split_want) in [
+        ("batch4", [4, 32, 40, 40, 24, 1], s1, &["BM=32", "BN=128"][..], None),
+        ("16x6400 B2", [2, 32, 80, 80, 16, 1], s1, &["BM=16", "BN=256"][..], None),
+        ("grouped", [1, 32, 40, 40, 64, 2], s1, &["BM=32", "BN=128"][..], None),
+        ("stride2", [1, 3, 48, 64, 16, 1], s2, &["BM=16", "BN=256"][..], None),
+        ("split-k mismatch", [1, 256, 80, 80, 32, 1], s1, &["BM=32", "BN=128", "SPLIT=1"][..], Some("S=8")),
+    ] {
+        let ops = trace_zero(dims, win);
+        check_spec(&ops, "coop_gemm", want, label);
+        if let Some(sw) = split_want {
+            check_spec(&ops, "conv_split_finish", &[sw], label);
+        }
+    }
+
+    // Input gradients stay wide even under opt-in + no_grad(), including conv2d_up2x_backward_input.
+    let d_dx = cdesc([1, 32, 40, 40, 32, 1], s1, UnaryOp::Identity, DType::F16);
+    let [gg, gw, gx] =
+        [32 * 40 * 40, 32 * 32 * 9, 32 * 40 * 40].map(|l| GpuTensor::zeros(&ctx, &[l], DType::F16).unwrap());
+    let (_, dx_ops) =
+        trace_ops(&ctx, || conv::conv2d_backward_input(&ctx, &d_dx, gg.raw(), gw.raw(), gx.raw()).unwrap());
+    check_spec(&dx_ops, "coop_gemm", &["BM=32", "BN=128"], "conv2d_backward_input");
+
+    for (label, u, want_coop, want_split) in [
+        (
+            "up2x_dx B1 Cin32 Cout144 80x80",
+            Up2xDesc { n: 1, c_in: 32, h: 80, w: 80, c_out: 144, dtype: DType::F16 },
+            &["BM=32", "BN=128", "SPLIT=1"][..],
+            Some("S=8"),
+        ),
+        (
+            "up2x_dx B1 Cin32 Cout16 40x40",
+            Up2xDesc { n: 1, c_in: 32, h: 40, w: 40, c_out: 16, dtype: DType::F16 },
+            &["BM=32", "BN=128"][..],
+            None,
+        ),
+    ] {
+        let [grad, wt, out] = [u.n * u.c_out * 4 * u.h * u.w, u.c_out * u.c_in * 9, u.n * u.c_in * u.h * u.w]
+            .map(|l| GpuTensor::zeros(&ctx, &[l], DType::F16).unwrap());
+        let (_, ops) = trace_ops(&ctx, || {
+            conv::conv2d_up2x_backward_input(&ctx, u, grad.raw(), wt.raw(), out.raw()).unwrap()
+        });
+        check_spec(&ops, "coop_gemm", want_coop, label);
+        if let Some(sw) = want_split {
+            check_spec(&ops, "conv_split_finish", &[sw], label);
+        }
     }
 }

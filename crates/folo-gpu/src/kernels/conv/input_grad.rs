@@ -504,6 +504,7 @@ pub fn conv2d_backward_input(
             (oh, ow),
             bufs,
             (2, d.n * d.groups, DType::F16, None, None),
+            false,
         )?
     {
         return Ok(());

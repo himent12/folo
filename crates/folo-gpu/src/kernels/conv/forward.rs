@@ -104,7 +104,40 @@ pub fn conv2d_with_plan(
     y: &wgpu::Buffer,
     plan: ConvPlan,
 ) -> Result<(usize, usize)> {
-    conv2d_at(ctx, d, (x, ConvInput { offset: 0, n_stride: d.c_in * d.h * d.w }), weight, bias, None, y, plan)
+    conv2d_at(
+        ctx,
+        d,
+        (x, ConvInput { offset: 0, n_stride: d.c_in * d.h * d.w }),
+        weight,
+        bias,
+        None,
+        y,
+        plan,
+        true,
+    )
+}
+
+/// Internal forward-kernel entry for gradient paths (such as `conv2d_up2x_backward_input`) that run under
+/// `no_grad()` during autograd backward and must never take inference-only tile shortcuts.
+pub(super) fn conv2d_for_grad(
+    ctx: &GpuContext,
+    d: &Conv2dDesc,
+    x: &wgpu::Buffer,
+    weight: &wgpu::Buffer,
+    bias: Option<&wgpu::Buffer>,
+    y: &wgpu::Buffer,
+) -> Result<(usize, usize)> {
+    conv2d_at(
+        ctx,
+        d,
+        (x, ConvInput { offset: 0, n_stride: d.c_in * d.h * d.w }),
+        weight,
+        bias,
+        None,
+        y,
+        ConvPlan::default(),
+        false,
+    )
 }
 
 /// [`conv2d_with_config`] on a strided channel-slice input `at` in `x` (dense inputs only for depthwise).
@@ -117,7 +150,7 @@ pub fn conv2d_input(
     y: &wgpu::Buffer,
     cfg: Option<TileConfig>,
 ) -> Result<(usize, usize)> {
-    conv2d_at(ctx, d, (x, at), weight, bias, None, y, ConvPlan { tiles: cfg, splits: None })
+    conv2d_at(ctx, d, (x, at), weight, bias, None, y, ConvPlan { tiles: cfg, splits: None }, true)
 }
 
 /// Fused `y = act(conv2d(x, weight) + bias + res)` on a dense or channel-slice input `at` in `x`
@@ -132,7 +165,7 @@ pub fn conv2d_input_add(
     res: &wgpu::Buffer,
     y: &wgpu::Buffer,
 ) -> Result<(usize, usize)> {
-    conv2d_at(ctx, d, (x, at), weight, bias, Some(res), y, ConvPlan::default())
+    conv2d_at(ctx, d, (x, at), weight, bias, Some(res), y, ConvPlan::default(), true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -145,6 +178,7 @@ fn conv2d_at(
     res: Option<&wgpu::Buffer>,
     y: &wgpu::Buffer,
     plan: ConvPlan,
+    allow_infer_shortcuts: bool,
 ) -> Result<(usize, usize)> {
     check_dtype(ctx, d.dtype, "conv2d")?;
     if res.is_some() && ctx.caps().max_storage_buffers < 5 {
@@ -189,15 +223,15 @@ fn conv2d_at(
     g.b.outer = at.n_stride;
 
     let nvidia_vk = ctx.summary().vendor == 0x10de && ctx.summary().backend == "Vulkan";
+    let infer = allow_infer_shortcuts && plan == ConvPlan::default() && !folo_core::is_grad_enabled();
     // Thin stride-1 F16 3×3 inference layers underfill 16×16 tensor-core MMA rows:
     // - SiLU layers (`M <= 8`, or `C_in <= 8 && M <= 16`, e.g. `folo-n` `stage2` `16->8`/`8->16`) -> `HALO_SILU`
     // - 3-channel RGB heads (`M == 3`, Identity/Tanh, e.g. `WorldVae::dec_out`, `FlowWorldModel::out_conv`) -> `HALO_OUT3*`
     let thin_tc_halo = (d.act == UnaryOp::Silu && (d.c_out <= 8 || (d.c_in <= 8 && d.c_out <= 16)))
         || (d.c_out == 3 && res.is_none() && matches!(d.act, UnaryOp::Identity | UnaryOp::Tanh));
-    if plan == ConvPlan::default()
+    if infer
         && d.dtype == DType::F16
         && ctx.tensor_cores()
-        && !folo_core::is_grad_enabled()
         && !d.is_pointwise()
         && d.win.stride == (1, 1)
         && thin_tc_halo
@@ -212,8 +246,9 @@ fn conv2d_at(
 
     if plan.tiles.is_none() && d.dtype == DType::F16 && ctx.tensor_cores() && g.k > 0 {
         let bias_buf = bias.unwrap_or(ctx.dummy());
+        let exp_short = infer && coop::experimental_short_conv_eligible(ctx, d);
         let done = if d.is_pointwise() {
-            let cfg = coop::conv_config_batched(ctx, g.m, g.n, g.k, g.batch.0 * g.batch.1, true);
+            let cfg = coop::conv_config_batched(ctx, g.m, g.n, g.k, g.batch.0 * g.batch.1, exp_short);
             coop::encode_gemm_res(ctx, &g, DType::F16, weight, x, bias_buf, res, y, cfg)?
         } else {
             let extra = res.map_or(split::ConvExtra::None, split::ConvExtra::Residual);
@@ -224,6 +259,7 @@ fn conv2d_at(
                 (oh, ow),
                 (weight, x, bias, y, extra),
                 (1, d.n * d.groups, DType::F16, None, plan.splits),
+                exp_short,
             )?
         };
         if done {
@@ -241,7 +277,7 @@ fn conv2d_at(
         return Ok((oh, ow));
     }
 
-    let tiles = if plan == ConvPlan::default() && !folo_core::is_grad_enabled() {
+    let tiles = if infer {
         let base = gemm::pick_config_conv(ctx, &g);
         let tile = if nvidia_vk { spatial_tile(d, &g, base) } else { base };
         if let Some(bias) = bias
@@ -325,6 +361,7 @@ pub fn conv2d_cat(
             (oh, ow),
             (weight, parts[0].buf, bias, y, extra),
             (1, d.n, DType::F16, None, None),
+            coop::experimental_short_conv_eligible(ctx, d),
         )?
     {
         return Ok((oh, ow));
