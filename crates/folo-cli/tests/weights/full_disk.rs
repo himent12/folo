@@ -16,7 +16,7 @@ fn names(folder: &Path) -> Vec<String> {
     names
 }
 
-/// `spec` writes `out`. Once the space ends in the middle of the file, and once in its last bytes, which a buffer holds
+/// `spec` writes `out`. Once the space ends in the middle of the file, and once in its last bytes, which a buffer may hold
 /// until the end.
 #[track_caller]
 fn names_the_output(t: &Cli, spec: &str, out: &str, named: &str) {
@@ -89,8 +89,8 @@ fn an_export_to_a_free_name_does_not_blame_the_older_file() {
 #[test]
 fn quantize_and_tables_name_their_output() {
     let t = Cli::new("cli-full-disk-rest");
-    save_tiny_model(&t.join("m.folo"), &["cat", "dog"], Some(64), 1);
-    write_synth_yolo(&t.join("data"), 4, 64, &["cat", "dog"], 3, 0.5);
+    save_tiny_model(&t.join("m.folo"), &["circle", "square"], Some(64), 1);
+    write_synth_yolo(&t.join("data"), 4, 64, &["circle", "square"], 3, 0.5);
     names_the_output(
         &t,
         "quantize --model @m.folo --data @data --images 2 --imgsz 64 --output @int8.folo",
