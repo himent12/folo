@@ -2,8 +2,8 @@
 
 This walkthrough takes you from installing FOLO to a trained detector: on synthetic data first, then on your own
 YOLO or COCO folder. After that it covers fine-tuning, evaluation, export, FOLO Studio, and running the model in a
-browser. Every command here was run on our test machine (Windows 11, RTX 4080 SUPER, i7-14700KF); the timings come
-from it. For the full flag lists, see [CLI.md](CLI.md) or `folo describe --json`.
+browser. The timings come from our test machine (Windows 11, RTX 4080 SUPER, i7-14700KF). For the full flag lists, see
+[CLI.md](CLI.md) or `folo describe --json`.
 
 ## 1. Get `folo`
 
@@ -20,9 +20,11 @@ curl -fsSL https://github.com/himent12/folo/releases/latest/download/install.sh 
 irm https://github.com/himent12/folo/releases/latest/download/install.ps1 | iex
 ```
 
-- On Linux, the installer tells you if `~/.local/bin` is not on your `PATH` yet, and how to add it.
+- On Linux, the installer tells you if `~/.local/bin` is not on your `PATH` yet, and how to add it from the next login on.
+  For the terminal that is open now, run `export PATH="$HOME/.local/bin:$PATH"`.
 - If Windows says that `VCRUNTIME140.dll` was not found, install Microsoft's
-  [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe). Release 0.1.0 needs it, later ones will not.
+  [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe). Release 0.1.0 needs it. The current
+  release workflow links it into the programs.
 - For FOLO Desktop too, download
   [`install.ps1`](https://github.com/himent12/folo/releases/latest/download/install.ps1) and run
   `powershell -ExecutionPolicy Bypass -File install.ps1 -Desktop`.
@@ -47,6 +49,9 @@ FOLO's own WGSL on wgpu. Without a usable GPU, `--device auto` falls back to the
 `folo doctor` lists your GPU adapters and the one FOLO picks (`FOLO uses [0] NVIDIA GeForce RTX 4080 SUPER
 (Vulkan)`). To choose a different one, set `FOLO_GPU_ADAPTER=<index or name substring>`, or limit the backends with
 `FOLO_GPU_BACKEND=vulkan,dx12,metal` ([GPU.md](GPU.md)).
+
+**Without a graphics card**, add `--device cpu` to the commands below if you use release 0.1.0. Otherwise it may choose a
+software adapter such as llvmpipe or WARP, which is much slower than FOLO on the CPU.
 
 ## 2. A first model on synthetic data
 
@@ -251,13 +256,18 @@ python -c "import onnxruntime as ort, numpy as np; s = ort.InferenceSession('bes
 
 ## 7. FOLO Studio
 
-Studio is the web app for datasets, runs, models and the Playground. Build it once, then serve it:
+Studio is the web app for datasets, runs, models and the Playground. An installed release includes it, so just start it:
+
+```sh
+folo serve                      # http://127.0.0.1:7878
+```
+
+**From source**, build it once in the checkout before you start it:
 
 ```sh
 sh scripts/build-wasm.sh        # optional: the in-browser runtime for the Playground (PowerShell: scripts\build-wasm.ps1)
                                 # it needs wasm-bindgen-cli at Cargo.lock's version; the script prints the install command
 cd apps/studio && npm ci && npm run build && cd ../..
-folo serve                      # http://127.0.0.1:7878
 ```
 
 - **Data dir.** `folo serve` keeps its datasets, runs, models and exports in the data dir: `--data-dir`, or
@@ -405,16 +415,17 @@ folo serve                      # http://127.0.0.1:7878
   (`FOLO 0.1.0 … serving the real store on http://127.0.0.1:<port>`), or with `--json` the `listening` record's
   `url`, shows the address.
 
-[FOLO Desktop](../apps/desktop/README.md) connects to the same server. Run `cargo run --release` in `apps/desktop`
-for a native workspace with the same training, labeling, comparison and World Models workflows.
+[FOLO Desktop](../apps/desktop/README.md) connects to the same server. It is a native workspace with the same training,
+labeling, comparison and World Models workflows. On Windows, [`install.ps1 -Desktop`](#1-get-folo) installs it. From
+source, run `cargo run --release` in `apps/desktop`.
 
 ## 8. Run the model in a browser
 
 `crates/folo-wasm` compiles the predictor to wasm. It runs on **WebGPU** (folo-n at 640 in about 14 ms in Chrome)
 or, without WebGPU, on the wasm CPU (single-threaded, about 0.5 s) ([WASM.md](WASM.md)).
 
-- **In Studio**: build the wasm module (`sh scripts/build-wasm.sh`) *before* `npm run build`. Then the
-  Playground's "Run on" switch offers **WebGPU** and **CPU** next to **Server**. Studio downloads the model's f16
+- **In Studio**: the Playground's "Run on" switch offers **WebGPU** and **CPU** next to **Server**. An installed release
+  includes the wasm module. From source, build it (`sh scripts/build-wasm.sh`) *before* `npm run build`. Studio downloads the model's f16
   export from `GET /api/models/{id}/weights?format=f16` once and runs every image in the page.
 - **In your own page**:
 
@@ -430,7 +441,7 @@ or, without WebGPU, on the wasm CPU (single-threaded, about 0.5 s) ([WASM.md](WA
   `FoloDepth` load the models of [their tasks](VISION.md#vision-tasks). `inspectModelTask(bytes)` tells which class a
   file needs.
 
-- **Check it against the native predictor.** The page should find the same boxes as `folo predict`:
+- **Check it against the native predictor** (in a source checkout). The page should find the same boxes as `folo predict`:
 
   ```sh
   folo predict --model runs/shapes-n/weights/best.folo img.jpg --imgsz 640 --device cpu --json > native.json
@@ -482,10 +493,10 @@ out server addresses, paths, device names, credentials and raw error messages.
 
 | symptom | fix |
 |---|---|
-| `folo serve` says the web app is not built | `(cd apps/studio && npm ci && npm run build)` from the repo root, or pass `--web-dir` |
+| `folo serve` says the web app is not built (source builds only) | `(cd apps/studio && npm ci && npm run build)` from the repo root, or pass `--web-dir` |
 | `folo serve` cannot bind its port | another server holds port 7878: `--port 0` picks a free port |
 | `data_dir_in_use` (exit 1) | another `folo serve`, FOLO Desktop's local server, or local `folo mcp` / `folo label` / `folo bench` already owns `--data-dir`; for commands that accept `--server` (`folo mcp` without `--confine`, `folo label`, `folo bench`, Desktop), pass the URL reported in the error when an HTTP server owns it — otherwise (including `folo mcp --confine`) stop the existing process or pass a separate `--data-dir` on CLI commands that take it |
-| Playground shows "does not include the in-browser runtime" | run `scripts/build-wasm.sh` (or `scripts\build-wasm.ps1`), then rebuild Studio |
+| Playground shows "does not include the in-browser runtime" (source builds only) | run `scripts/build-wasm.sh` (or `scripts\build-wasm.ps1`), then rebuild Studio |
 | `scripts/build-wasm.sh` fails on `wasm-bindgen-cli` version | install the exact `wasm-bindgen-cli` version pinned in `Cargo.lock` (the script prints the exact `cargo install` command) |
 | training is on the CPU | `folo doctor`: is a GPU listed, and not only a software adapter such as llvmpipe? Try `FOLO_GPU_BACKEND=dx12` or `vulkan`, or `FOLO_GPU_ADAPTER=<index or substring>` |
 | `--amp` fails with `not_supported` (exit 4) | mixed-precision training requires GPU tensor cores (`folo doctor` shows whether your adapter supports them); drop `--amp` for f32, or start `folo serve --tensor-cores` / `folo mcp --tensor-cores` when running through Studio or MCP |

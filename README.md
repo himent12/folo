@@ -37,14 +37,14 @@ cargo install --locked --path crates/folo-cli
 ```
 
 Download the pretrained Nano detector and run it on the dashcam image above.
+If you used an installer, replace the `.webp` path with your own photo: the dashcam image is only in the repository.
 
 ```sh
 folo weights pull folo-n
 folo predict --model folo-n docs/img/omni-dashcam/rollout-strip.webp --save runs/demo
 ```
 
-Open `runs/demo/rollout-strip.jpg` to see the boxes. To try your own photo, replace the `.webp` path with yours.
-If you used an installer, start with your own photo: the dashcam image is only in the repository.
+Open the picture in `runs/demo/` to see the boxes.
 
 ## Choose a detector
 
