@@ -58,7 +58,7 @@ Intro.
 
 class Changelog(unittest.TestCase):
     def setUp(self) -> None:
-        folder = tempfile.TemporaryDirectory(prefix="folo-changelog-", dir=os.environ.get("FOLO_TEST_TMP"))
+        folder = tempfile.TemporaryDirectory(prefix="folo-changelog-", dir=os.environ.get("FOLO_TEST_TMP") or None)
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         (self.root / "docs").mkdir()
@@ -112,8 +112,9 @@ class Changelog(unittest.TestCase):
             ("x.md", "Fixes\n- X.\n", "changelog.d/x.md: the first line must be Fixed, Changed or Added, not 'Fixes'"),
             ("x.md", "- X.\n", "the first line must be"), ("x.md", "", "the first line must be"), ("x.md", "Fixed\n", "the second line must start the entry"),
             ("x.md", "Fixed\n\n- X.\n", "the second line must start the entry"), ("x.md", "Fixed\n- X.\nmore\n", "x.md, line 3: must start with '- ' or two spaces"),
-            ("x.md", "Fixed\n- X.\n\n## 0.2.0\n", "x.md, line 4: must start"), ("x.md", "Fixed\n- [X](../docs/CLI.md)\n", "the link ../docs/CLI.md leads nowhere"),
-            ("x.md", "Fixed\n- [X](docs/CLL.md#x)\n", "the link docs/CLL.md leads nowhere"), ("x.txt", "Fixed\n- X.\n", "x.txt: only files that end in .md belong here"),
+            ("x.md", "Fixed\n- X.\n\n## 0.2.0\n", "x.md, line 4: must start"), ("x.md", "Fixed\n- X.\n  ## 0.2.0\n", "x.md, line 3: an entry cannot have a heading"), ("x.md", "Fixed\n- [X](../docs/CLI.md)\n", "the link ../docs/CLI.md leads nowhere"),
+            ("x.md", "Fixed\n- [X](docs/CLL.md#x)\n", "the link docs/CLL.md leads nowhere"), ("x.md", "Fixed\n- [X](docs/../../CLI.md)\n", "leads nowhere"),
+            ("x.md", "Fixed\n- [X](changelog.d/good.md)\n", "the files in changelog.d are deleted"), ("x.md", "Fixed\n- [X](docs/../changelog.d/good.md#a)\n", "are deleted"), ("x.txt", "Fixed\n- X.\n", "x.txt: only files that end in .md belong here"),
         ):
             for check in (True, False):
                 with self.subTest(text=text, check=check):
@@ -123,6 +124,37 @@ class Changelog(unittest.TestCase):
                     self.assertIn(want, said)
                     self.assertEqual((self.text(), self.files()), (BEFORE, sorted(["README.md", "good.md", name])))
                     (self.root / "changelog.d" / name).unlink()
+
+    def test_a_file_that_is_not_utf8_is_named(self) -> None:
+        (self.root / "changelog.d/x.md").write_bytes("Fixed\n- X.\n".encode("utf-16"))  # as the shell of Windows writes it
+        code, said = self.run_it(check=True)
+        self.assertEqual((code, said), (1, "changelog.d/x.md: is not UTF-8\n"))
+
+    def test_right_entries_are_not_refused(self) -> None:
+        self.write("changelog.d/a.md", "\ufeffFixed\n- `arr[0](arg)` and ``a`[b](c)`` with [`x`](docs/CLI.md), [how](changelog.d/README.md), [us](mailto:a@b.c).\n")
+        self.write("changelog.d/b.md", "Fixed\n- Issue\n  #12 and ##13, and\n  #### a small heading.\n")
+        self.assertEqual(self.run_it(), (0, ""))
+        self.assertIn("  on two lines.\n- `arr[0](arg)` and", self.text())
+        self.assertEqual(self.run_it(check=True), (0, ""), "the result passes the check too")
+
+    def test_a_heading_in_another_form_stops_everything(self) -> None:
+        """Markdown reads more forms than the script looks for. An entry could then land in a version that is released."""
+        self.write("changelog.d/good.md", "Changed\n- Good.\n")
+        for old, new, want in (
+            ("## 0.1.0 (2026-11)", " ## 0.1.0 (2026-11)", "line 14: write '## 0.1.0 (2026-11)'"), ("## 0.1.0 (2026-11)", "##\t0.1.0 (2026-11)", "line 14: write"),
+            ("## 0.1.0 (2026-11)", "## 0.1.0 (2026-11) ##", "line 14: write"), ("## Unreleased", "## Unreleased ", "line 5: write '## Unreleased'"),
+            ("## Unreleased", "## unreleased", "line 5: write '## Unreleased'"), ("## Unreleased", "### Unreleased", "line 5: write '## Unreleased'"),
+            ("### Added", "   ### Added", "line 11: write '### Added'"), ("### Added", "## Added", "line 11: write '### Added'"),
+            ("### Added", "### Fixed", "line 11: '### Fixed' is there twice"), ("## 0.1.0 (2026-11)", "## Unreleased", "line 14: '## Unreleased' is there twice"),
+        ):
+            before = BEFORE.replace(old, new, 1)
+            self.write("CHANGELOG.md", before)
+            for check in (True, False):
+                with self.subTest(new=new, check=check):
+                    code, said = self.run_it(check)
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"CHANGELOG.md, {want}", said)
+                    self.assertEqual((self.text(), self.files()), (before, ["README.md", "good.md"]))
 
     def test_the_real_changelog_only_gains_lines(self) -> None:
         real = (ROOT / "CHANGELOG.md").read_bytes().decode().replace("\r\n", "\n")
@@ -134,6 +166,8 @@ class Changelog(unittest.TestCase):
         self.assertEqual([line for line in new if line.startswith("- Only in this test")], [f"- Only in this test: {s}." for s in changelog.SECTIONS])
         rest = iter(new)
         self.assertEqual([line for line in real.split("\n") if line not in rest], [], "every line is still there, in the same order")
+        released = next(line for line in real.split("\n") if line.startswith("## ") and line != "## Unreleased")
+        self.assertEqual(self.text()[self.text().index(f"\n{released}\n") :], real[real.index(f"\n{released}\n") :], "what is released stays as it is")
 
 
 if __name__ == "__main__":

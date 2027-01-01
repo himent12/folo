@@ -1,15 +1,19 @@
 """Moves the entries of changelog.d/ into CHANGELOG.md. changelog.d/README.md says how to write one.
 
-python3 tools/changelog.py --check    names every entry with a mistake and changes nothing
+python3 tools/changelog.py --check    names every mistake in the entries and in the headings of CHANGELOG.md
 python3 tools/changelog.py            for a release: puts each entry at the end of its section under Unreleased and
-                                      deletes its file
+                                      deletes its file. With a mistake anywhere it changes nothing
 """
+import posixpath
 import re
 import sys
 from pathlib import Path
 from typing import List, Tuple
 
 SECTIONS = ("Fixed", "Changed", "Added")  # in the order of CHANGELOG.md
+# What Markdown reads as a heading of level 2 or 3: its level and its text.
+HEADING = re.compile(r" {0,3}(#{2,3})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*")
+CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.S)
 Entry = Tuple[Path, str, List[str]]  # the file, its section and the lines below it
 
 
@@ -17,23 +21,65 @@ def read(root: Path) -> Tuple[List[Entry], List[str]]:
     """The entries by file name, and what is wrong with them."""
     found, wrong = [], []
     for path in sorted((root / "changelog.d").iterdir(), key=lambda path: path.name):
+        name = f"changelog.d/{path.name}"
         if path.name == "README.md":
             continue
         if path.suffix != ".md" or not path.is_file():
-            wrong.append(f"{path.name}: only files that end in .md belong here")
+            wrong.append(f"{name}: only files that end in .md belong here")
             continue
-        section, *lines = path.read_text(encoding="utf-8").rstrip().split("\n")
+        try:
+            text = path.read_text(encoding="utf-8-sig")  # some editors on Windows put a mark in front
+        except UnicodeDecodeError:
+            wrong.append(f"{name}: is not UTF-8")
+            continue
+        section, *lines = text.rstrip().split("\n")
         if section not in SECTIONS:
-            wrong.append(f"{path.name}: the first line must be {', '.join(SECTIONS[:-1])} or {SECTIONS[-1]}, not {section[:40]!r}")
+            wrong.append(f"{name}: the first line must be {', '.join(SECTIONS[:-1])} or {SECTIONS[-1]}, not {section[:40]!r}")
         if not lines or not lines[0].startswith("- "):
-            wrong.append(f"{path.name}: the second line must start the entry with '- '")
-        wrong += [f"{path.name}, line {i}: must start with '- ' or two spaces" for i, line in enumerate(lines[1:], 3) if not line.startswith(("- ", "  "))]
-        # An entry is read in CHANGELOG.md, so its links start at the root of the repository.
-        for link in re.findall(r"\]\(([^)#\s]+)", "\n".join(lines)):
-            if "://" not in link and (link.startswith(("../", "/")) or not (root / link).exists()):
-                wrong.append(f"{path.name}: the link {link} leads nowhere. Links start at the root of the repository, like docs/CLI.md")
+            wrong.append(f"{name}: the second line must start the entry with '- '")
+        for i, line in enumerate(lines[1:], 3):
+            if not line.startswith(("- ", "  ")):
+                wrong.append(f"{name}, line {i}: must start with '- ' or two spaces")
+            elif HEADING.fullmatch(line):
+                wrong.append(f"{name}, line {i}: an entry cannot have a heading")
+        for link in re.findall(r"\]\(([^)#\s]+)", CODE.sub("", "\n".join(lines))):
+            if problem := _problem(root, link):
+                wrong.append(f"{name}: the link {link} {problem}")
         found.append((path, section, lines))
     return found, wrong
+
+
+def _problem(root: Path, link: str) -> str:
+    """What is wrong with a link. People read an entry in CHANGELOG.md, so its links start at the root of the repository."""
+    if re.match(r"[a-z][a-z0-9+.-]*:", link):
+        return ""
+    place = posixpath.normpath(link)
+    if place.split("/")[0] == "changelog.d" and place != "changelog.d/README.md":
+        return "will lead nowhere: the files in changelog.d are deleted at the release"
+    if place.startswith(("../", "/")) or not (root / place).exists():
+        return "leads nowhere. Links start at the root of the repository, like docs/CLI.md"
+    return ""
+
+
+def headings(changelog: str) -> List[str]:
+    """What is wrong with the headings that ``merge`` looks for. It only knows their exact form, so no other may be there."""
+    wrong, seen, unreleased = [], set(), False
+    forms = {"unreleased": "## Unreleased", **{name.lower(): f"### {name}" for name in SECTIONS}}
+    for i, line in enumerate(changelog.split("\n"), 1):
+        if not (found := HEADING.fullmatch(line)):
+            continue
+        level, text = found[1], found[2] or ""
+        form = forms.get(text.lower(), f"{level} {text}")
+        if form.startswith("## "):
+            unreleased = form == "## Unreleased"
+        if line != form:
+            wrong.append(f"CHANGELOG.md, line {i}: write {form!r}, not {line!r}")
+            continue
+        if line == "## Unreleased" or (unreleased and line.startswith("### ")):
+            if line in seen:
+                wrong.append(f"CHANGELOG.md, line {i}: {line!r} is there twice")
+            seen.add(line)
+    return wrong
 
 
 def merge(changelog: str, entries: List[Entry]) -> str:
@@ -58,17 +104,18 @@ def merge(changelog: str, entries: List[Entry]) -> str:
 
 
 def main(root: Path, check: bool) -> int:
+    target = root / "CHANGELOG.md"
+    text = target.read_text(encoding="utf-8")
     entries, wrong = read(root)
+    wrong += headings(text)
     if wrong:
-        print("\n".join(f"changelog.d/{text}" for text in wrong), file=sys.stderr)
+        print("\n".join(wrong), file=sys.stderr)
         return 1
     if check or not entries:
         print(f"changelog.d: no mistakes (entries: {len(entries)})")
         return 0
-    target = root / "CHANGELOG.md"
-    text = merge(target.read_text(encoding="utf-8"), entries)
     with open(target, "w", encoding="utf-8", newline="\n") as file:
-        file.write(text)
+        file.write(merge(text, entries))
     for path, _, _ in entries:
         path.unlink()
     print(f"CHANGELOG.md: done (entries: {len(entries)}), and their files are deleted")

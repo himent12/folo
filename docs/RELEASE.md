@@ -25,7 +25,7 @@ is never released: the workflow refuses its tag. Builds without a tag, such as a
      and `cargo check --workspace` in `apps/desktop/`
    - `cargo test -p folo-cli --test version` checks they agree.
    - `python3 tools/changelog.py` moves the entries of [changelog.d/](../changelog.d/README.md) into `CHANGELOG.md`, under
-     Unreleased, and deletes their files. It changes nothing if an entry has a mistake.
+     Unreleased, and deletes their files. It changes nothing if an entry or a heading has a mistake.
    - turn that list into the version's section by hand (grouped as Engine, Training, Inference and export,
      Server/API/MCP, Studio, Desktop, Docs, Known issues; compare it with `gh pr list --state merged`), and leave an
      empty `## Unreleased` above it. Open the PR as usual and land it.
