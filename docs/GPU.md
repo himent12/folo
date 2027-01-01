@@ -408,7 +408,8 @@ The results keep their bits. How much time it saves has not been measured reliab
   the plan keeps the recorded order.
 - Every order is checked when its plan is built, in release builds too. No step may touch a buffer that another step of
   its level writes, and every step must find the values it found in the recording. Otherwise the recorded order stays.
-- A level is never split between two command buffers, so one can hold more steps than the flush interval.
+- The plan never splits a level between two command buffers, so one can hold more steps than the flush interval. Only a
+  flush interval that was lowered after the plan was built can still end a command buffer within a level.
 - A replay starts its own compute pass. Plans shorter than a batch submit the open batch before they start, once it holds
   a full batch.
 - `transition_resources` does nothing in a browser, so levels bring nothing there.
