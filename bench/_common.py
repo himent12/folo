@@ -282,6 +282,12 @@ def load_coco_quiet(src):
         return COCO(str(src))
 
 
+def load_coco_res_quiet(coco_gt, dets):
+    """Load detection results onto `coco_gt` with stdout muted, supporting empty detection lists."""
+    with contextlib.redirect_stdout(io.StringIO()):
+        return coco_gt.loadRes(dets) if len(dets) else load_coco_quiet({**coco_gt.dataset, "annotations": []})
+
+
 def run_cocoeval_quiet(coco_gt, dets, *, quiet: bool = True):
     """Run bbox `COCOeval` (evaluate + accumulate + summarize), optionally muting stdout."""
     from pycocotools.cocoeval import COCOeval

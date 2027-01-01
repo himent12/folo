@@ -12,7 +12,7 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
-from _common import cli, load_coco_quiet, read_json  # noqa: E402
+from _common import cli, load_coco_quiet, load_coco_res_quiet, read_json  # noqa: E402
 
 
 def _sibling(alias: str, path: Path):
@@ -49,13 +49,8 @@ def _check(gt: dict, dets: list[dict]) -> list[dict]:
 def _coco_eval(coco, dets: list[dict], caps: list[int], areas: int):
     from pycocotools.cocoeval import COCOeval
     with contextlib.redirect_stdout(io.StringIO()):
-        if dets:
-            found = coco.loadRes([dict(d) for d in dets])
-        else:  # loadRes refuses an empty list
-            found = load_coco_quiet({**coco.dataset, "annotations": []})
-        ev = COCOeval(coco, found, "bbox")
-        ev.params.maxDets = caps
-        ev.params.areaRng, ev.params.areaRngLbl = ev.params.areaRng[:areas], ev.params.areaRngLbl[:areas]
+        ev = COCOeval(coco, load_coco_res_quiet(coco, [dict(d) for d in dets]), "bbox")
+        ev.params.maxDets, ev.params.areaRng, ev.params.areaRngLbl = caps, ev.params.areaRng[:areas], ev.params.areaRngLbl[:areas]
         ev.evaluate(); ev.accumulate()
     return ev
 
