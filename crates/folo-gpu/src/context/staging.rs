@@ -24,6 +24,16 @@ const WINDOW: u64 = 256 << 20;
 /// whole buffer with zeros.
 const MAP_WAITS: u32 = 1000;
 
+/// An unused buffer that lives as long as its context and keeps a small memory block allocated with it.
+///
+/// wgpu copies each `write_buffer` through a new upload buffer, and its allocator frees every empty memory block but the
+/// last. Without this buffer, the staging buffers the context keeps could fill all blocks to the end. Then the first
+/// batch after each wait got a new block for its parameters, and the GPU started it about 2 ms late. Staging buffers of
+/// 4 MiB or more don't fit next to this buffer, so small writes still do.
+pub(super) fn keep_small_block(device: &wgpu::Device) -> wgpu::Buffer {
+    super::device_buf(device, "folo-gpu small uploads", 256, USAGE, false)
+}
+
 fn slow(bytes: u64, took: Duration) -> bool {
     bytes as f64 / took.as_secs_f64() < SLOW
 }
@@ -189,6 +199,24 @@ mod tests {
             ctx.copy_recorded(&buf, 0, out.raw(), 0, size);
             assert!(ctx.read(out.raw(), 0, size).unwrap() == bytes);
         }
+    }
+
+    #[test]
+    fn small_writes_need_no_new_memory_block_when_others_are_full() {
+        let Some(ctx) = crate::tests::private_ctx() else { return };
+        let blocks = || ctx.inner.device.generate_allocator_report().map(|r| r.blocks.len());
+        let target = ctx.alloc(256).unwrap();
+        ctx.release_memory().unwrap();
+        // wgpu's first block for uploads has 4 MiB, each further one twice as much as the one before.
+        let mut full = Vec::new();
+        for buffers in 1..=7 {
+            full.push(ctx.try_create_buf_oom("folo-gpu full block", 4 << 20, USAGE, false).unwrap());
+            ctx.sync().unwrap();
+            let before = blocks();
+            ctx.write(&target, 0, &[1; 256]).unwrap();
+            assert_eq!(blocks(), before, "{buffers} buffers of 4 MiB");
+        }
+        assert_eq!(ctx.read(target.raw(), 0, 256).unwrap(), [1; 256]);
     }
 
     #[test]

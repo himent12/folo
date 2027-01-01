@@ -324,6 +324,9 @@ struct Inner {
     oom_alloc_lock: Mutex<()>,
     lost: Arc<Mutex<wait::DeviceLoss>>,
     dummy: wgpu::Buffer,
+    /// See [`staging::keep_small_block`].
+    #[cfg(not(target_arch = "wasm32"))]
+    _small_uploads: wgpu::Buffer,
     stats: Counters,
     tensor_cores: AtomicBool,
     tensor_cores_status: Mutex<String>,

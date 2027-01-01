@@ -8,6 +8,8 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 ### Fixed
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
+- On the GPU, predicting a large image in tiles could take about twice as long as usual from the start to the end of a
+  run, while other runs were fast. Seen with Vulkan on an RTX 4080 SUPER ([docs/GPU.md](docs/GPU.md)).
 - The command that Studio and the server show to repeat a run (`GET /api/runs/{id}/cli`) left out many recorded
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
