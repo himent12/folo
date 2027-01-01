@@ -2477,10 +2477,12 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   takes 6, and wgpu's third upload block has 16. Without room elsewhere, the first batch with parameters after each wait
   got a new block, and on an RTX 4080 SUPER the GPU started it about 2 ms late. Whether that happened depended on the
   blocks in use when the staging buffers were made, so a process was slow from start to end or not at all. Each staging
-  buffer now has 256 unused bytes at its end, so that those of 1 MiB or more always leave some of a block free. This has
-  a price. Two that used to fill one block exactly now take two, so a context can reserve more upload memory. And a
-  staging buffer of 4, 8 or 16 MiB no longer fits a block of its size. In rare combinations, later uploads then need a
-  new block where they needed none before.
+  buffer now has 256 unused bytes at its end, unless the device's limit for a buffer leaves no room. With them, the
+  sizes of up to four buffers of 1 MiB or more, as many as are kept, don't add up to a whole block: at least 255 KiB
+  stay free in a block that only they share. That covers neither other buffers in the block nor sizes that the driver
+  rounds up, as DirectX 12 does (not tried there). This has a price. Two that used to fill one block exactly now take
+  two, so a context can reserve more upload memory. And a staging buffer of 4, 8 or 16 MiB no longer fits a block of
+  its size. In rare combinations, later uploads then need a new block where they needed none before.
 
 ### Benchmark: a YOLOv8n-shaped network
 

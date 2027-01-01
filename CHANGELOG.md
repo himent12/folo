@@ -18,8 +18,6 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   decide when they are set ([docs/PYTHON.md](docs/PYTHON.md#native-library-discovery-order)).
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
-- On the GPU, predicting a large image in tiles could take about twice as long as usual from the start to the end of a
-  run, while other runs were fast. Seen with Vulkan on an RTX 4080 SUPER ([docs/GPU.md](docs/GPU.md)).
 - A small `--max-det` / `max_det` gives the best objects. The presets `balanced` (the default) and `accurate` and every
   `--score` rule cut the list before they computed the final scores. So `max_det=1` could give another object than the
   first of the full list, and `max_det=10` fewer than ten although there were more. Results with the default of 300 or
