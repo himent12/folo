@@ -16,6 +16,8 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - Python: with `lib=` or `FOLO_LIB` set, video files, training, validation and export could start a `folo` program from
   another, older build without a message. The program of the same build now comes first. `cli=` and `FOLO_CLI` still
   decide when they are set ([docs/PYTHON.md](docs/PYTHON.md#native-library-discovery-order)).
+- FOLO Desktop could not open a model or run that had left the server's list and come back, for example because the
+  model's file was moved away and back. It said that the model was deleted until the app was restarted.
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
 - A small `--max-det` / `max_det` gives the best objects. The presets `balanced` (the default) and `accurate` and every
