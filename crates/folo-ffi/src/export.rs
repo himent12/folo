@@ -51,8 +51,10 @@ impl ExportFormat {
 
 fn ensure_parent(path: &Path) -> FfiResult<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| FfiError::io(format!("cannot create directory {}: {e}", parent.display())))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            let (path, parent) = (path.display(), parent.display());
+            FfiError::io(format!("cannot create {path}: its folder {parent} cannot be created: {e}"))
+        })?;
     }
     Ok(())
 }
@@ -94,7 +96,7 @@ where
             Ok(f) => break (candidate, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                return Err(FfiError::io(format!("cannot create temp file {}: {e}", candidate.display())));
+                return Err(FfiError::io(format!("cannot create {}: {e}", dst.display())));
             }
         }
     };
