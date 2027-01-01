@@ -8,7 +8,8 @@ use js_sys::{Float32Array, Promise, Reflect, Uint8Array, Uint8ClampedArray};
 use wasm_bindgen::prelude::*;
 
 use crate::js_util::{
-    ImageCall, bytes_of, class_mask_of, depth_map_of, header_bytes_of, js_err, parse_options, to_js,
+    ImageCall, bytes_of, catch_crash, class_mask_of, depth_map_of, header_bytes_of, js_err, parse_options,
+    to_js,
 };
 use crate::runtime::RgbaPool;
 use crate::tasks::{
@@ -44,9 +45,12 @@ macro_rules! task_class {
             /// Load a `.folo` file with a model of this task onto WebGPU or the CPU (`options.backend`).
             #[wasm_bindgen(skip_typescript)]
             pub async fn load(bytes: JsValue, options_: Option<JsValue>) -> Result<$class, JsValue> {
-                let bytes = bytes_of(&bytes, concat!(stringify!($class), ".load"))?;
-                let model = <$model>::load(bytes, parse_options(options_.as_ref())?).await.map_err(js_err)?;
-                Ok($class { inner: Rc::new(model), pool: Rc::default() })
+                catch_crash(async move {
+                    let bytes = bytes_of(&bytes, concat!(stringify!($class), ".load"))?;
+                    let model = <$model>::load(bytes, parse_options(options_.as_ref())?).await.map_err(js_err)?;
+                    Ok($class { inner: Rc::new(model), pool: Rc::default() })
+                })
+                .await
             }
 
             /// `"webgpu"` or `"cpu"`.

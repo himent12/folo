@@ -8,10 +8,11 @@ use wasm_bindgen::prelude::*;
 
 use crate::detector::DetectOptions;
 use crate::js_util::{
-    bytes_of, check_bounded_int, js_err, js_opt_bool, js_opt_f32, js_opt_u8, js_present, parse_bounded_usize,
-    parse_load_options_with_vae, parse_options, parse_options_with_policy, parse_required_world_step_options,
-    parse_seed_or, parse_u32_handle, parse_world_action, plan_and_step_to_js, prepare_rgba_input,
-    reject_omitted_js_field, reject_omitted_omni_plan_field, set_js_props, to_js, validate_option_f64_ranges,
+    bytes_of, catch_crash, check_bounded_int, js_err, js_opt_bool, js_opt_f32, js_opt_u8, js_present,
+    parse_bounded_usize, parse_load_options_with_vae, parse_options, parse_options_with_policy,
+    parse_required_world_step_options, parse_seed_or, parse_u32_handle, parse_world_action,
+    plan_and_step_to_js, prepare_rgba_input, promise, reject_omitted_js_field,
+    reject_omitted_omni_plan_field, set_js_props, to_js, validate_option_f64_ranges,
     validate_world_load_option_ranges, validate_world_plan_option_ranges, validate_world_step_option_ranges,
 };
 use crate::omni::{
@@ -34,17 +35,20 @@ impl FoloOmni {
     /// Load a `.folo` (`folo.task = "omni"`) file onto WebGPU or CPU. (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(skip_typescript)]
     pub async fn load(bytes: JsValue, options_: Option<JsValue>) -> Result<FoloOmni, JsValue> {
-        let bytes = bytes_of(&bytes, "FoloOmni.load")?;
-        let (mut opts, vae_bytes) = parse_load_options_with_vae::<OmniLoadOptions>(
-            options_.as_ref(),
-            true,
-            "FoloOmni.load(options.vaeBytes)",
-            validate_omni_load_ranges,
-        )?;
-        opts.vae_bytes = vae_bytes;
-        opts.validate().map_err(js_err)?;
-        let rt = OmniRuntime::load(bytes, opts).await.map_err(js_err)?;
-        Ok(FoloOmni { inner: Rc::new(rt), pool: Rc::default() })
+        catch_crash(async move {
+            let bytes = bytes_of(&bytes, "FoloOmni.load")?;
+            let (mut opts, vae_bytes) = parse_load_options_with_vae::<OmniLoadOptions>(
+                options_.as_ref(),
+                true,
+                "FoloOmni.load(options.vaeBytes)",
+                validate_omni_load_ranges,
+            )?;
+            opts.vae_bytes = vae_bytes;
+            opts.validate().map_err(js_err)?;
+            let rt = OmniRuntime::load(bytes, opts).await.map_err(js_err)?;
+            Ok(FoloOmni { inner: Rc::new(rt), pool: Rc::default() })
+        })
+        .await
     }
 
     /// Model architecture, capability flags, action space, backend, precision, and diagnostics.
@@ -71,7 +75,7 @@ impl FoloOmni {
         let prepared = prepare_rgba_input(&image, width.as_ref(), height.as_ref(), "detect", &self.pool)
             .and_then(|(buf, w, h)| Ok((buf, w, h, parse_options::<DetectOptions>(options_.as_ref())?)));
         let inner = self.inner.clone();
-        wasm_bindgen_futures::future_to_promise(async move {
+        promise(async move {
             let (rgba, w, h, opts) = prepared?;
             to_js(&inner.detect_rgba(&rgba.buf, w, h, opts).await.map_err(js_err)?)
         })
@@ -237,7 +241,7 @@ impl FoloOmni {
         &self,
         f: impl FnOnce(Rc<OmniRuntime>, u64) -> F,
     ) -> Promise {
-        wasm_bindgen_futures::future_to_promise(f(self.inner.clone(), self.inner.generation()))
+        promise(f(self.inner.clone(), self.inner.generation()))
     }
 }
 
