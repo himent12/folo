@@ -795,7 +795,7 @@ jobs:
             line=$(env $shell sh assets/install.sh --base-url "$PWD/assets" --dir "$dir" 2>&1 | sed -n 's/^folo-install: add .* e\.g\. //p')
             HOME="$home" sh -c "$line"
           done
-          for rc in .zshrc .profile; do test "$(sh -c ". '$home/$rc' && command -v folo")" = "$dir/folo"; done
+          for rc in .zshrc .profile; do test "$(sh -c '. "$1" && command -v folo' sh "$home/$rc")" = "$dir/folo"; done
           # A tampered archive must be refused.
           cp -r assets bad && echo junk >> bad/folo-x86_64-unknown-linux-gnu.tar.gz
           if sh assets/install.sh --base-url "$PWD/bad" --dir "$RUNNER_TEMP/bad"; then exit 1; fi
