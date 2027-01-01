@@ -562,6 +562,10 @@ parameters (0.65%). The option is stored in the new file, and a fine-tune from t
 too if the class count will change: 100 or more classes would get a width of 100, and `--set cls_channels=80` makes
 every hidden layer fit a model for the 80 classes of COCO.
 
+Measured with the published `folo-n` on 26 RF100-VL datasets, 100 epochs, one run each, best AP on the validation
+images: `--set cls_channels=80` made no clear difference, +0.07 AP (95% interval over the datasets -0.36 to +0.45).
+During the first half of a 100-epoch run, the model with `cls_channels=80` was ahead on average.
+
 `transfer_match_classes` copies the outputs of classes with the same name. This needs the same width too. A class is a
 row of the output weight and of its bias, so where the weight does not fit or is not in the file, the bias stays fresh
 as well. The training log reports the loaded tensors, a class branch of another width, and how many class outputs were
