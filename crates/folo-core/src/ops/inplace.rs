@@ -225,11 +225,10 @@ impl Tensor {
     /// multi-threaded pools keep parallel `Tensor::add` bandwidth). Otherwise falls back to
     /// [`Tensor::add`] without mutating `self`.
     ///
-    /// Note: IEEE-754 addition is bitwise commutative for all non-NaN operands (including signed
-    /// zeros and infinities), so call sites that reorder `residual + conv_out` into
-    /// `conv_out.add_into_unique(&residual)` stay bit-exact on every non-NaN value; if both
-    /// operands carry distinct NaN payloads at the same element, x86-64 preserves the first
-    /// operand's (`self`'s) payload, and other machines either of them.
+    /// Non-NaN results match [`Tensor::add`] bit for bit. NaN payloads are unspecified. IEEE-754
+    /// addition is bitwise commutative for all non-NaN operands (including signed zeros and
+    /// infinities), so call sites may reorder `residual + conv_out` into
+    /// `conv_out.add_into_unique(&residual)`.
     pub fn add_into_unique(mut self, rhs: &Tensor) -> Result<Tensor> {
         if self.try_add_into_unique_in_place(rhs) {
             return Ok(self);

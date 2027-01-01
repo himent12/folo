@@ -293,6 +293,16 @@ fn mul_add_dispatch(xrow: &mut [f32], src: &[f32], sw: usize, base: usize, wv: f
     }
 }
 
+/// Outputs of a row whose products go into one running sum per lane. A longer row is summed in pieces of this length,
+/// because each later product loses more of its low bits: 4e-5 of a constant row of 32768.
+const DOT_PIECE: usize = 2048;
+
+/// `Σ gs[k] · xrow[base + k · sw]`.
+fn dot_row(gs: &[f32], xrow: &[f32], sw: usize, base: usize, avx2: bool) -> f32 {
+    let pieces = gs.chunks(DOT_PIECE).enumerate();
+    pieces.fold(0.0, |sum, (i, gs)| sum + dot_dispatch(gs, xrow, sw, base + i * DOT_PIECE * sw, avx2))
+}
+
 #[inline(always)]
 fn dot_dispatch(gs: &[f32], xrow: &[f32], sw: usize, base: usize, avx2: bool) -> f32 {
     let _ = avx2;
@@ -437,13 +447,7 @@ impl<'a> PlaneWgrad<'a> {
                 for oy in 0..g.oh {
                     let Some(iy) = dw_iy(oy, sh, ky, dh, ph, g.h) else { continue };
                     let xrow = &xp[iy * g.w..(iy + 1) * g.w];
-                    acc += dot_dispatch(
-                        &gp[oy * g.ow..(oy + 1) * g.ow][cols.clone()],
-                        xrow,
-                        sw,
-                        *base,
-                        self.avx2,
-                    );
+                    acc += dot_row(&gp[oy * g.ow..(oy + 1) * g.ow][cols.clone()], xrow, sw, *base, self.avx2);
                 }
                 gk[ky * g.kw + kx] += acc;
             }

@@ -344,7 +344,6 @@ fn kernels_much_larger_than_the_output_take_the_row_loops() {
 }
 
 #[test]
-#[cfg_attr(target_arch = "aarch64", ignore = "the portable dot product never folds its running sums")]
 fn weight_gradient_of_a_long_constant_row_keeps_its_precision() {
     for (w, kw, stride) in [(32768, 1, 1), (32768 + 5, 3, 1), (65536, 1, 2)] {
         let p = Conv2dParams { stride: [1, stride], padding: [0, 0], dilation: [1, 1], groups: 2 };
