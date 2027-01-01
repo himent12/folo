@@ -244,7 +244,7 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
     let rtsp_url = "rtsp://admin:supersecret@127.0.0.1:8554/live?fps=25&token=tok999";
     let (lines_r, stderr_r) = vid_ok(
         predict_cmd(best)
-            .args([rtsp_url, "--save-video", s(&mkv_out)])
+            .args([rtsp_url, "--save-video", s(&mkv_out), "--batch", "2"])
             .env("FOLO_FFMPEG", &fake.ffmpeg)
             .env("FAKE_FFPROBE_JSON", PROBE_30)
             .env("FAKE_FFMPEG_FRAMES", &frames_bin)
@@ -252,12 +252,15 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
     );
     assert!(mkv_out.is_file());
     assert_no_temp_files(&out_dir);
+    // The saved video gets every frame, so nothing is dropped from this live stream.
+    assert!(stderr_r.contains("--save-video writes every frame of a live stream"), "{stderr_r}");
+    assert!(lines_r.last().unwrap().get("dropped").is_none());
     for txt in lines_r.iter().map(Value::to_string).chain([stderr_r]) {
         assert!(!txt.contains("supersecret") && !txt.contains("tok999"), "secret leaked: {txt}");
     }
     assert_match(
         lines_r.last().unwrap(),
-        json!({"source": "rtsp://***@127.0.0.1:8554/live?fps=25&token=***", "frames": 4}),
+        json!({"source": "rtsp://***@127.0.0.1:8554/live?fps=25&token=***", "frames": 4, "batch": 2}),
     );
     let rtsp_args = std::fs::read_to_string(&rtsp_log).unwrap();
     assert!(rtsp_args.contains("-rtsp_transport tcp") && !rtsp_args.contains("-rw_timeout"), "{rtsp_args}");

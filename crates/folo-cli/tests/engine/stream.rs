@@ -1,7 +1,8 @@
 //! End-to-end deterministic CPU tests for `folo predict` streaming inputs:
 //! `--stdin-rgb24`, `--reset-tags`, pure-Rust HTTP MJPEG loopback streams,
-//! `--vid-stride`, `--max-frames`, `--track`, `--thresholds`, `--save`, and error codes.
+//! `--vid-stride`, `--max-frames`, `--every-frame`, `--track`, `--thresholds`, `--save`, and error codes.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -58,9 +59,11 @@ fn send_tagged(pipe: &mut JsonPipe, tags: &[u8], data: &[u8]) {
     }
 }
 
+/// Sends `initial`, and `rest` once the test says so or `hold_secs` are over.
 fn spawn_hold_server(
     path: &str,
     initial: Vec<u8>,
+    rest: Vec<u8>,
     hold_secs: u64,
 ) -> (String, mpsc::Sender<()>, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -72,6 +75,7 @@ fn spawn_hold_server(
             let _ = stream.write_all(&initial);
             let _ = stream.flush();
             let _ = rx.recv_timeout(Duration::from_secs(hold_secs));
+            let _ = stream.write_all(&rest);
         }
     });
     (url, tx, h)
@@ -272,7 +276,7 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     let saved = root.join("mjpeg-saved");
     let lines = run_ok(
         &["predict", "--model", s(best), &authed_url, "--thresholds", s(&cal_path), "--save", s(&saved)],
-        "--vid-stride 2 --max-frames 2 --track --track-high-thresh 0.001 --track-low-thresh 0.0005 --track-new-thresh 0.001 --track-min-hits 1",
+        "--every-frame --vid-stride 2 --max-frames 2 --track --track-high-thresh 0.001 --track-low-thresh 0.0005 --track-new-thresh 0.001 --track-min-hits 1",
     );
     srv.join().unwrap();
 
@@ -325,7 +329,7 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
 
     // 2. Boundary-delimited MJPEG with corrupt middle frame skipped gracefully (flushing frame 0 first).
     let (url2, srv2) = mjpeg_once(mjpeg_resp("--cam", "cam", &[&jpg, b"not-a-valid-jpeg", &jpg], false));
-    let lines2 = run_ok(&["predict", "--model", s(best), &url2], "--conf 0.01 --batch 2");
+    let lines2 = run_ok(&["predict", "--model", s(best), &url2], "--conf 0.01 --batch 2 --every-frame");
     srv2.join().unwrap();
     assert_eq!(events_of(&lines2, "prediction").len(), 2);
     assert_match(&lines2[0], json!({"event": "prediction", "source_frame": 0}));
@@ -336,8 +340,57 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     assert_match(&lines2[2], json!({"event": "prediction", "source_frame": 2}));
     assert_match(
         lines2.last().unwrap(),
-        json!({"event": "done", "frames": 2, "source_frames": 3, "failed": 1}),
+        json!({"event": "done", "frames": 2, "source_frames": 3, "failed": 1, "batch": 2}),
     );
+
+    // 2b. Without --every-frame, only the newest frame is predicted. The last one always is, before the end.
+    // The first 101 come at once, and the others after the first result, so there are always at least two results.
+    let parts = vec![&jpg[..]; 301];
+    let mut first = mjpeg_resp("frame", "frame", &parts, true);
+    let end = "--frame--\r\n".len();
+    let rest = first.split_off(mjpeg_resp("frame", "frame", &parts[..101], true).len() - end);
+    let (burst_url, send_rest, srv_burst) = spawn_hold_server("/burst.mjpeg", first, rest, 60);
+    let pipe = stream(
+        best,
+        &[&[&burst_url[..], "--conf", "0.001", "--batch", "4", "--vid-stride", "2"], &TRACK_FLAGS[..]]
+            .concat(),
+    );
+    let mut lines = vec![pipe.next()];
+    send_rest.send(()).unwrap();
+    while lines.last().unwrap()["event"] != "done" {
+        lines.push(pipe.next());
+    }
+    let stderr = pipe.finish(0);
+    srv_burst.join().unwrap();
+    let predictions = events_of(&lines, "prediction");
+    let used: Vec<u64> = predictions.iter().map(|p| vu(&p["source_frame"])).collect();
+    assert!(used.is_sorted_by(|a, b| a < b) && used.iter().all(|n| n % 2 == 0), "{used:?}");
+    assert_eq!(used.last(), Some(&300));
+    let done = lines.last().unwrap();
+    assert_match(
+        done,
+        json!({"frames": used.len(), "source_frames": 301, "failed": 0, "stop_reason": "eof"}),
+    );
+    assert!(done.get("batch").is_none(), "newest-only live stream must not report ignored --batch: {done}");
+    assert!(used.len() < 151, "nothing was dropped");
+    assert_eq!(vu(&done["dropped"]), 151 - used.len() as u64);
+    assert_eq!(predictions.iter().map(|p| vu(&p["dropped"])).sum::<u64>(), vu(&done["dropped"]));
+    // The tracker counts every frame of the camera, so a track ages by the gaps too.
+    let ages = |p: &serde_json::Value| -> BTreeMap<u64, u64> {
+        varr(&p["boxes"]).iter().map(|b| (vu(&b["track_id"]), vu(&b["age"]))).collect()
+    };
+    let mut compared = 0;
+    for (pair, frames) in predictions.windows(2).zip(used.windows(2)) {
+        let (before, after) = (ages(pair[0]), ages(pair[1]));
+        for (id, age) in before.iter().filter(|(id, _)| after.contains_key(id)) {
+            assert_eq!(after[id] - age, frames[1] - frames[0], "track {id}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 0, "no track in two results: {used:?}");
+    for note in ["--every-frame uses all of them", "--batch has no effect on it"] {
+        assert_eq!(stderr.matches(note).count(), 1, "{stderr}");
+    }
 
     // 3. Oversized frame hits `payload_too_large` (exit 1).
     let (url3, srv3) = mjpeg_once(resp);
@@ -363,6 +416,7 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     let (stall_url, done_tx, stall_srv) = spawn_hold_server(
         "/stall.mjpeg",
         b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n--frame\r\nContent-Length: 500\r\n\r\n".to_vec(),
+        Vec::new(),
         5,
     );
     let (code_to, lines_to, stderr_to) =
@@ -381,7 +435,7 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
         let mut initial = format!("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpg.len()).into_bytes();
         initial.extend_from_slice(&jpg);
         initial.extend_from_slice(b"\r\n");
-        let (slow_url, stop_srv_tx, slow_srv) = spawn_hold_server("/slow.mjpeg", initial, 10);
+        let (slow_url, stop_srv_tx, slow_srv) = spawn_hold_server("/slow.mjpeg", initial, Vec::new(), 10);
         let pipe = stream(best, &[&slow_url, "--conf", "0.01"]);
         pipe.interrupt_prediction();
         let _ = stop_srv_tx.send(());

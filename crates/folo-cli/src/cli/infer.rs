@@ -166,6 +166,7 @@ pub struct PredictArgs {
     @arg(reset_tags: bool, [long, requires = "stdin_rgb24", conflicts_with = "sources"], "With `--stdin-rgb24`: prefix each frame with a byte (`0` = continue, `1` = reset ByteTrack before this frame)."),
     @arg(vid_stride: usize, [long, value_name = "N", default_value_t = 1], "Process every Nth frame of a stream or input list [>= 1]."),
     @opt_vn(max_frames: usize, "N", "Maximum number of processed frames to emit before stopping [>= 1]."),
+    @flag(every_frame, "Predict every frame of a webcam, `rtsp(s)://` or MJPEG stream, even if the results fall behind it. By default\nframes that arrive during a prediction are left out, except the newest one. `--save-video` also uses every frame."),
     @infer_preset,
     @arg(budget_ms: Option<f64>, [long, value_name = "MS", allow_negative_numbers = true, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS).chain(["fit_area", "auto_size", "thresholds", "track"])], "Per-image decoded latency budget in milliseconds (> 0; covers preprocess + inference + postprocess, excluding\nimage file decoding and `--save` writing): profiles `fast`, `balanced`, and `accurate` on this device and\ncheckpoint before running and selects the highest-accuracy feasible preset (unless `--preset` is passed explicitly)."),
     @def(conf: f32 = 0.25, "Confidence threshold [0..=1]."),

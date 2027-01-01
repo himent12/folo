@@ -332,7 +332,7 @@ fn a_number_opens_the_webcam_through_ffmpeg() {
         "[dshow @ 01] \"First\" (video)\n[dshow @ 01] \"Desk Camera\" (video)\n[dshow @ 01] \"Mic\" (audio)";
     let (code, lines, stderr) = run_cmd_json(
         fake.video(&tiny.best, &["1"], &frames)
-            .args(["--max-frames", "2", "--conf", "0.001", "--classes", "square"])
+            .args(["--every-frame", "--max-frames", "2", "--conf", "0.001", "--classes", "square"])
             .args(["--save", s(&out), "--save-txt", "--save-crop"])
             .env("FAKE_FFMPEG_PROBE_STDERR", listing)
             .env("FAKE_FFMPEG_LOG", &log),

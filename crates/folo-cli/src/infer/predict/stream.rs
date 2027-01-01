@@ -1,14 +1,14 @@
 //! Streaming frame inference loop for `folo predict` (`--stdin-rgb24`, HTTP/HTTPS MJPEG, etc.).
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use folo_api::json;
 use folo_data::{Image, ImageFormat};
+use folo_vision::{CoastingTrack, TrackedDetection};
 use serde_json::json;
 
 use crate::bench::rt_err;
@@ -17,12 +17,11 @@ use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
 use super::mjpeg::is_truncated_jpeg;
+use super::reader::{FrameReader, NextFrame, ReadOptions, Reading};
 use super::sidecar::Sidecars;
 use super::video::CancelSlot;
 use super::video_writer::VideoWriter;
 use super::{PredictSession, box_summary, boxes_json, image_line, save_frame};
-
-const INTERRUPT_POLL: Duration = Duration::from_millis(50);
 
 /// Shared HTTP read and video probe timeout.
 pub(super) fn stream_timeout() -> Duration {
@@ -64,186 +63,13 @@ pub(super) trait FrameSource: Send + 'static {
         None
     }
 
-    /// Whether the next frame may be read before it is needed. Live frames would be old by then.
-    fn reads_ahead(&self) -> bool {
-        false
+    /// When to read the next frame.
+    fn reading(&self) -> Reading {
+        Reading::WhenAsked
     }
 
     /// Reads one frame. RGB24 sources can overwrite `pixels`, an empty or recycled buffer from this source.
     fn next_frame(&mut self, pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError>;
-}
-
-enum NextOutcome {
-    Frame(RawFrame),
-    Eof,
-    Interrupted,
-}
-
-enum OpenOutcome {
-    Ready(InterruptibleReader),
-    Interrupted,
-}
-
-/// Request-driven background reader so Ctrl+C unblocks immediately even while opening a stream or waiting on
-/// stdin / a live socket / `ffmpeg`, while never reading ahead past `--max-frames` and always terminating
-/// spawned video subprocesses on drop or interrupt. Only video files read ahead, by one frame.
-struct InterruptibleReader {
-    req_tx: Option<mpsc::SyncSender<Vec<u8>>>,
-    resp_rx: Option<mpsc::Receiver<Result<Option<RawFrame>, CliError>>>,
-    cancel_slot: CancelSlot,
-    join: Option<std::thread::JoinHandle<()>>,
-    source_fps: Option<f64>,
-    reads_ahead: bool,
-    /// A frame was asked for and not taken yet.
-    requested: bool,
-}
-
-impl InterruptibleReader {
-    fn open(open: StreamOpenFn, stop: &AtomicBool) -> Result<OpenOutcome, CliError> {
-        if stop.load(Ordering::Relaxed) {
-            return Ok(OpenOutcome::Interrupted);
-        }
-        let cancel_slot = CancelSlot::default();
-        let worker_cancel = cancel_slot.clone();
-        let (open_tx, open_rx) = mpsc::sync_channel::<Result<(Option<f64>, bool), CliError>>(1);
-        let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(0);
-        let (resp_tx, resp_rx) = mpsc::sync_channel::<Result<Option<RawFrame>, CliError>>(1);
-        let join = std::thread::spawn(move || {
-            let mut source =
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || open(worker_cancel))) {
-                    Ok(Ok(src)) => {
-                        if open_tx.send(Ok((src.source_fps(), src.reads_ahead()))).is_err() {
-                            return;
-                        }
-                        src
-                    }
-                    Ok(Err(e)) => {
-                        let _ = open_tx.send(Err(e));
-                        return;
-                    }
-                    Err(_) => {
-                        let _ = open_tx.send(Err(rt_err("internal", "stream opener panicked")));
-                        return;
-                    }
-                };
-            while let Ok(pixels) = req_rx.recv() {
-                let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    source.next_frame(pixels)
-                })) {
-                    Ok(r) => r,
-                    Err(_) => Err(rt_err("internal", "stream reader thread panicked")),
-                };
-                let stop_after = matches!(res, Ok(None) | Err(_));
-                if resp_tx.send(res).is_err() || stop_after {
-                    break;
-                }
-            }
-        });
-        let (mut req_tx, mut resp_rx, mut join) = (Some(req_tx), Some(resp_rx), Some(join));
-        let mut cleanup = |cancel: bool| {
-            drop(req_tx.take());
-            drop(resp_rx.take());
-            if cancel {
-                cancel_slot.cancel();
-            }
-            if cancel_slot.had_child()
-                && let Some(j) = join.take()
-            {
-                let _ = j.join();
-            }
-        };
-        loop {
-            match open_rx.recv_timeout(INTERRUPT_POLL) {
-                Ok(Ok((source_fps, reads_ahead))) => {
-                    return Ok(OpenOutcome::Ready(Self {
-                        req_tx,
-                        resp_rx,
-                        cancel_slot,
-                        join,
-                        source_fps,
-                        reads_ahead,
-                        requested: false,
-                    }));
-                }
-                Ok(Err(e)) => {
-                    drop(open_rx);
-                    cleanup(false);
-                    return Err(e);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) if stop.load(Ordering::Relaxed) => {
-                    drop(open_rx);
-                    cleanup(true);
-                    return Ok(OpenOutcome::Interrupted);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(rt_err("internal", "stream opener terminated unexpectedly"));
-                }
-            }
-        }
-    }
-
-    fn source_fps(&self) -> Option<f64> {
-        self.source_fps
-    }
-
-    /// Asks for the next frame, into one of the `recycled` buffers, unless one was asked for already.
-    fn request(&mut self, recycled: &mut Vec<Vec<u8>>) {
-        if !self.requested {
-            let pixels = recycled.pop().unwrap_or_default();
-            self.requested = self.req_tx.as_ref().is_some_and(|tx| tx.send(pixels).is_ok());
-        }
-    }
-
-    /// Lets a video file read its next frame during the prediction. [`Self::next`] returns it.
-    fn read_ahead(&mut self, recycled: &mut Vec<Vec<u8>>) {
-        if self.reads_ahead {
-            self.request(recycled);
-        }
-    }
-
-    fn next(&mut self, recycled: &mut Vec<Vec<u8>>, stop: &AtomicBool) -> Result<NextOutcome, CliError> {
-        if stop.load(Ordering::Relaxed) {
-            return Ok(NextOutcome::Interrupted);
-        }
-        self.request(recycled);
-        if !std::mem::take(&mut self.requested) {
-            return Err(rt_err("internal", "stream reader thread terminated unexpectedly"));
-        }
-        let Some(ref resp_rx) = self.resp_rx else {
-            return Err(rt_err("internal", "stream reader closed"));
-        };
-        loop {
-            match resp_rx.recv_timeout(INTERRUPT_POLL) {
-                Ok(Ok(Some(frame))) => return Ok(NextOutcome::Frame(frame)),
-                Ok(Ok(None)) => return Ok(NextOutcome::Eof),
-                Ok(Err(e)) => return Err(e),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if stop.load(Ordering::Relaxed) {
-                        return Ok(NextOutcome::Interrupted);
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(rt_err("internal", "stream reader thread terminated unexpectedly"));
-                }
-            }
-        }
-    }
-}
-
-impl Drop for InterruptibleReader {
-    fn drop(&mut self) {
-        // Drop both channel endpoints BEFORE cancelling/joining so a worker finishing `next_frame()`
-        // can never block in `resp_tx.send(...)` while `drop()` waits on `join.join()`.
-        drop(self.req_tx.take());
-        drop(self.resp_rx.take());
-        self.cancel_slot.cancel();
-        if self.cancel_slot.had_child()
-            && let Some(join) = self.join.take()
-        {
-            let _ = join.join();
-        }
-    }
 }
 
 /// Closure opening one streaming [`FrameSource`] on the reader thread with a shared [`CancelSlot`].
@@ -267,31 +93,64 @@ pub(super) fn run_stream(
     run_stream_with_stop(session, sources, args, out, stop)
 }
 
-/// Bounded unique-track counter for long-running live streams: retains only track IDs seen within the active
-/// `ByteTracker` recovery window (`track_buffer + 1` frames) and clears on clip resets, keeping memory O(live).
+/// Counts the tracks of a run. It forgets an ID once the tracker has dropped it, so a long stream needs no more memory
+/// than its current tracks.
 #[derive(Default)]
-struct BoundedTrackCounter {
-    live_in_clip: BTreeMap<u64, u64>,
+struct TrackCounter {
+    /// The IDs of this clip that were counted and that the tracker still holds.
+    counted: BTreeSet<u64>,
     total: usize,
 }
 
-impl BoundedTrackCounter {
+impl TrackCounter {
     fn reset_clip(&mut self) {
-        self.live_in_clip.clear()
+        self.counted.clear()
     }
 
-    fn record(&mut self, frame_id: u64, track_buffer: u32, active: &[folo_vision::TrackedDetection]) {
-        for tr in active {
-            if self.live_in_clip.insert(tr.track_id, frame_id).is_none() {
-                self.total += 1;
-            }
+    /// `coasting` are the tracks whose object is hidden. Any of them can come back with its ID.
+    fn record(&mut self, active: &[TrackedDetection], coasting: &[CoastingTrack]) {
+        let hidden = coasting.iter().map(|c| c.track.track_id).filter(|id| self.counted.contains(id));
+        let held = hidden.chain(active.iter().map(|t| t.track_id)).collect();
+        self.total += active.iter().filter(|t| !self.counted.contains(&t.track_id)).count();
+        self.counted = held;
+    }
+}
+
+/// What is said once per run about reading a live stream.
+#[derive(Default)]
+struct Notes {
+    /// A source of this run leaves older frames out.
+    newest_only: bool,
+    every_frame: bool,
+    batch: bool,
+    dropped: bool,
+}
+
+impl Notes {
+    fn say(said: &mut bool, text: &str) {
+        if !std::mem::replace(said, true) {
+            eprintln!("note: {text}");
         }
-        let retain_after = frame_id.saturating_sub(u64::from(track_buffer).saturating_add(1));
-        self.live_in_clip.retain(|_, &mut seen_at| seen_at >= retain_after);
     }
 
-    fn total(&self) -> usize {
-        self.total
+    fn opened(&mut self, reader: &FrameReader, args: &PredictArgs) {
+        if reader.newest_only() {
+            self.newest_only = true;
+            if args.batch > 1 {
+                let text = "the newest frame of a live stream is predicted alone, so --batch has no effect on it. \
+                            With --every-frame it has";
+                Self::say(&mut self.batch, text);
+            }
+        } else if reader.is_live() && !args.every_frame {
+            let text = "--save-video writes every frame of a live stream, so the results can fall behind it";
+            Self::say(&mut self.every_frame, text);
+        }
+    }
+
+    fn dropped(&mut self) {
+        let text = "the predictions are slower than the live stream, so only its newest frame is used each time. \
+                    --every-frame uses all of them, but then the results fall behind";
+        Self::say(&mut self.dropped, text);
     }
 }
 
@@ -302,32 +161,50 @@ struct FrameMeta {
     timestamp_ms: f64,
     source: String,
     reset: bool,
+    /// How many frames a live stream left out since the prediction before.
+    dropped: Option<usize>,
 }
 
 /// Core streaming inference loop accepting an explicit stop flag (for Ctrl+C and deterministic tests).
 pub(super) fn run_stream_with_stop(
-    mut session: PredictSession,
+    session: PredictSession,
     sources: Vec<StreamOpener>,
     args: &PredictArgs,
     out: Out,
     stop: Arc<AtomicBool>,
 ) -> Result<(), CliError> {
-    let eng = |e| crate::engine::engine_error("predict", e);
-    let emit = |value: serde_json::Value| -> Result<(), CliError> {
+    run_stream_with_sink(session, sources, args, out, stop, |value| {
         out.try_record_value(value).map_err(|e| rt_err("io_error", format!("writing stream output: {e}")))
-    };
+    })
+}
+
+fn run_stream_with_sink(
+    mut session: PredictSession,
+    sources: Vec<StreamOpener>,
+    args: &PredictArgs,
+    out: Out,
+    stop: Arc<AtomicBool>,
+    mut emit: impl FnMut(serde_json::Value) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let eng = |e| crate::engine::engine_error("predict", e);
     let source_labels: Vec<String> = sources.iter().map(|(label, _)| label.clone()).collect();
     let multi_source = source_labels.len() > 1;
     let vid_stride = args.vid_stride.max(1);
     let max_frames = args.max_frames;
-    let batch_size = args.batch.max(1) as usize;
+    let options = ReadOptions {
+        // The video gets every frame, as its frame rate is a fixed one.
+        every_frame: args.every_frame || args.save_video.is_some(),
+        vid_stride,
+        counts: Arc::default(),
+    };
 
-    let (mut frames_processed, mut source_frames_seen, mut failed, mut boxes) =
-        (0usize, 0usize, 0usize, 0usize);
+    let (mut frames_processed, mut failed, mut boxes) = (0usize, 0usize, 0usize);
     let mut clip_index = 0u64;
-    let mut track_counter = BoundedTrackCounter::default();
+    let mut track_counter = TrackCounter::default();
     let t_all = Instant::now();
     let mut stopped_early = false;
+    let mut batch = 1u32;
+    let mut notes = Notes::default();
     let mut video_writer = VideoWriter::from_args(args);
     let mut sidecars = Sidecars::from_args(args, session.predictor.classes());
 
@@ -337,17 +214,19 @@ pub(super) fn run_stream_with_stop(
         {
             break 'sources;
         }
-        let mut reader = match InterruptibleReader::open(open, &stop)? {
-            OpenOutcome::Ready(r) => r,
-            OpenOutcome::Interrupted => {
-                stopped_early = true;
-                break 'sources;
-            }
+        let Some(mut reader) = FrameReader::open(open, &options, &stop)? else {
+            stopped_early = true;
+            break 'sources;
         };
+        let newest_only = reader.newest_only();
+        // Waiting for a full batch would make the first of its frames old.
+        let source_batch = if newest_only { 1 } else { args.batch.max(1) };
+        batch = batch.max(source_batch);
+        let batch_size = source_batch as usize;
+        notes.opened(&reader, args);
         if let (Some(writer), Some(fps)) = (video_writer.as_mut(), reader.source_fps()) {
             writer.set_fps(fps / vid_stride as f64)?;
         }
-        let mut local_source_frame = 0usize;
         let mut pending_reset = src_idx > 0;
         let mut imgs: Vec<Image> = Vec::with_capacity(batch_size);
         let mut metas: Vec<FrameMeta> = Vec::with_capacity(batch_size);
@@ -359,6 +238,9 @@ pub(super) fn run_stream_with_stop(
         let mut pending_fatal_err: Option<CliError> = None;
 
         let mut source_eof = false;
+        // With only the newest frame: the number that follows without a gap, and the frames in the gaps.
+        let (mut expected_frame, mut left_out) = (0usize, 0usize);
+        let mut last_tracked = None;
         loop {
             if let Some((img, meta)) = carry_over.take() {
                 imgs.push(img);
@@ -368,14 +250,13 @@ pub(super) fn run_stream_with_stop(
             let target_batch = batch_size.min(remaining_budget);
 
             while imgs.len() < target_batch && !source_eof {
-                let skip = !local_source_frame.is_multiple_of(vid_stride);
                 let raw = match reader.next(&mut recycled, &stop) {
-                    Ok(NextOutcome::Frame(f)) => f,
-                    Ok(NextOutcome::Eof) => {
+                    Ok(NextFrame::Frame(f)) => f,
+                    Ok(NextFrame::Eof) => {
                         source_eof = true;
                         break;
                     }
-                    Ok(NextOutcome::Interrupted) => {
+                    Ok(NextFrame::Interrupted) => {
                         stopped_early = true;
                         break;
                     }
@@ -387,15 +268,13 @@ pub(super) fn run_stream_with_stop(
                         break;
                     }
                 };
-                local_source_frame += 1;
-                source_frames_seen += 1;
                 pending_reset |= raw.reset;
-
-                if skip {
-                    if let RawFrameData::Image(img) = raw.data {
-                        recycled.push(img.data);
+                if newest_only {
+                    left_out += (raw.source_frame - expected_frame) / vid_stride;
+                    expected_frame = raw.source_frame + vid_stride;
+                    if left_out > 0 {
+                        notes.dropped();
                     }
-                    continue;
                 }
 
                 let t_dec = Instant::now();
@@ -422,6 +301,7 @@ pub(super) fn run_stream_with_stop(
                             timestamp_ms: raw.timestamp_ms,
                             source: raw.source,
                             reset,
+                            dropped: newest_only.then(|| std::mem::take(&mut left_out)),
                         };
                         // Do not cross a clip reset boundary within a micro-batch: flush current clip first.
                         if reset && !imgs.is_empty() {
@@ -452,8 +332,15 @@ pub(super) fn run_stream_with_stop(
                     track_counter.reset_clip();
                     clip_index += 1;
                 }
+                // All camera frames in between, also those of --vid-stride, so that tracks move and expire in real time.
+                if newest_only
+                    && let Some(last) = last_tracked.replace(meta.source_frame)
+                    && let Some(trk) = session.tracker.as_mut()
+                {
+                    trk.skip_frames(u32::try_from(meta.source_frame - last - 1).unwrap_or(u32::MAX));
+                }
                 let tracks = session.track_frame(&mut p, meta.decode_ms, |trk, active| {
-                    track_counter.record(trk.frame_id(), trk.config().track_buffer, active);
+                    track_counter.record(active, &trk.coasting_tracks());
                 });
                 let ti = p.timing;
                 let count = tracks.as_ref().map_or(p.detections.len(), Vec::len);
@@ -492,6 +379,9 @@ pub(super) fn run_stream_with_stop(
                         "dtype": session.precision, "saved": saved.map(record_path),
                     });
                     rec["boxes"] = boxes_json(&p, tracks.as_deref(), classes);
+                    if let Some(dropped) = meta.dropped {
+                        rec["dropped"] = json!(dropped);
+                    }
                     files.record(&mut rec);
                     view.record(&mut rec);
                     if tracks.is_some() {
@@ -536,6 +426,7 @@ pub(super) fn run_stream_with_stop(
         }
     }
 
+    let (source_frames_seen, dropped) = (options.counts.read(), options.counts.dropped());
     let stop_reason = if stopped_early {
         "interrupted"
     } else if max_frames.is_some_and(|limit| frames_processed >= limit) {
@@ -555,11 +446,14 @@ pub(super) fn run_stream_with_stop(
     let mut extra = json!({
         "stream": true, "source": primary_source, "frames": frames_processed,
         "source_frames": source_frames_seen, "failed": failed, "boxes": boxes, "fps": fps,
-        "tracks": track_counter.total(), "stopped_early": stopped_early,
+        "tracks": track_counter.total, "stopped_early": stopped_early,
         "stop_reason": stop_reason, "vid_stride": vid_stride,
     });
     if multi_source {
         extra["sources"] = json!(source_labels);
+    }
+    if notes.newest_only {
+        extra["dropped"] = json!(dropped);
     }
     if let Some(limit) = max_frames {
         extra["max_frames"] = json!(limit);
@@ -571,16 +465,18 @@ pub(super) fn run_stream_with_stop(
         saved_video.as_deref(),
         extra,
         (!out.json).then_some(out),
-        track_counter.total(),
+        track_counter.total,
+        batch,
     );
     emit(done_rec)?;
     if !out.json {
         print_effective_human(out, &session.effective);
         let (track_note, tail) =
-            session.footer_notes(args, track_counter.total(), "frames", saved_video.as_deref());
+            session.footer_notes(args, track_counter.total, "frames", saved_video.as_deref());
         let stop_note = if stopped_early { " (stopped early)" } else { "" };
+        let dropped_note = if dropped > 0 { format!(", {dropped} dropped") } else { String::new() };
         out.human(format!(
-            "{frames_processed} frames ({source_frames_seen} read, {fps:.1} fps), {boxes} boxes{track_note}{stop_note}; mean {:.1} ms{tail}",
+            "{frames_processed} frames ({source_frames_seen} read{dropped_note}, {fps:.1} fps), {boxes} boxes{track_note}{stop_note}; mean {:.1} ms{tail}",
             mean[3]
         ));
     }
@@ -594,6 +490,7 @@ pub(super) fn run_stream_with_stop(
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
     use clap::Parser;
     use folo_data::Image;
@@ -615,8 +512,8 @@ mod tests {
     }
 
     impl FrameSource for ScriptedSource {
-        fn reads_ahead(&self) -> bool {
-            self.ahead
+        fn reading(&self) -> Reading {
+            if self.ahead { Reading::OneAhead } else { Reading::WhenAsked }
         }
 
         fn next_frame(&mut self, _pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
@@ -627,8 +524,8 @@ mod tests {
                 && self.idx == *at
             {
                 flag.store(true, Ordering::Relaxed);
-                // Block until `InterruptibleReader::drop` calls `cancel_slot.cancel()`, then return a frame
-                // to prove `Drop` drops `resp_rx` before joining the worker (no rendezvous deadlock).
+                // Block until `FrameReader::drop` calls `cancel_slot.cancel()`, then return a frame that nobody
+                // takes. The thread must end anyway, because `Drop` waits for it.
                 assert!(
                     cancel.wait_cancelled(Duration::from_secs(5)),
                     "CancelSlot was not cancelled on drop"
@@ -759,8 +656,8 @@ mod tests {
             setup_session(args, prepared, None, out).unwrap()
         };
         // 1. Interrupt while blocked in `next_frame` with `had_child() == true`: worker blocks until
-        // `InterruptibleReader::drop` calls `cancel_slot.cancel()`, then returns a frame to verify `Drop`
-        // drops `resp_rx` before `join.join()` (no deadlock). A frame read ahead blocks during the prediction.
+        // `FrameReader::drop` calls `cancel_slot.cancel()`, then returns a frame that nobody takes, and `Drop` still
+        // gets to the end of the thread. A frame read ahead blocks during the prediction.
         for ahead in [false, true] {
             let session = fresh_session(&mut args);
             let stop = Arc::new(AtomicBool::new(false));
@@ -832,8 +729,8 @@ mod tests {
             seen: Arc<[AtomicUsize; 2]>,
         }
         impl FrameSource for Counted {
-            fn reads_ahead(&self) -> bool {
-                self.ahead
+            fn reading(&self) -> Reading {
+                if self.ahead { Reading::OneAhead } else { Reading::WhenAsked }
             }
             fn next_frame(&mut self, pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
                 self.seen[0].fetch_add(1, Ordering::Relaxed);
@@ -889,34 +786,119 @@ mod tests {
     }
 
     #[test]
-    fn bounded_track_counter_prunes_retired_ids_and_counts_across_resets() {
-        let mk = |track_id: u64| folo_vision::TrackedDetection {
-            track_id,
-            age: 1,
-            hits: 1,
-            class_id: 0,
-            score: 0.9,
-            bbox: folo_vision::Xyxy::new(0.0, 0.0, 10.0, 10.0),
+    fn a_track_counts_once_as_long_as_the_tracker_holds_it() {
+        let shown = |ids: &[u64]| -> Vec<TrackedDetection> {
+            let bbox = folo_vision::Xyxy::new(0.0, 0.0, 10.0, 10.0);
+            let track =
+                |&track_id| TrackedDetection { track_id, age: 1, hits: 1, class_id: 0, score: 0.9, bbox };
+            ids.iter().map(track).collect()
         };
-        let mut c = BoundedTrackCounter::default();
-        c.record(1, 2, &[mk(1), mk(2)]);
-        c.record(2, 2, &[mk(1)]);
-        // By frame 5 with track_buffer = 2, track 2 (seen at frame 1) is pruned (`5 - 3 = 2 > 1`),
-        // while track 1 (seen at frame 2) is kept for its last possible recovery step and pruned on frame 6.
-        c.record(5, 2, &[mk(3)]);
-        assert_eq!(c.total(), 3);
-        assert!(
-            !c.live_in_clip.contains_key(&2)
-                && c.live_in_clip.contains_key(&1)
-                && c.live_in_clip.contains_key(&3)
-        );
-        c.record(6, 2, &[]);
-        assert_eq!(c.live_in_clip.len(), 1);
-        assert!(c.live_in_clip.contains_key(&3));
-        // Resetting clip clears live IDs and counts fresh ID 1 as a new clip track.
+        let mut c = TrackCounter::default();
+        // IDs in the result, IDs of hidden objects, all so far, and how many IDs are kept. A hidden object can come
+        // back after any time. ID 4 was never shown, so it only counts once it is.
+        for (active, hidden, total, kept) in [
+            (&[1, 2][..], &[][..], 2, 2),
+            (&[1], &[2, 4], 2, 2),
+            (&[], &[1, 2, 4], 2, 2),
+            (&[2, 3, 4], &[], 4, 3),
+            (&[], &[], 4, 0),
+        ] {
+            let hidden =
+                shown(hidden).into_iter().map(|track| CoastingTrack { track, time_since_update: 90 });
+            c.record(&shown(active), &hidden.collect::<Vec<_>>());
+            assert_eq!((c.total, c.counted.len()), (total, kept), "{active:?}");
+        }
+        // The IDs of the next clip start from 1 again.
+        c.record(&shown(&[1]), &[]);
         c.reset_clip();
-        assert!(c.live_in_clip.is_empty());
-        c.record(1, 2, &[mk(1)]);
-        assert_eq!(c.total(), 4);
+        c.record(&shown(&[1]), &[]);
+        assert_eq!((c.total, c.counted.len()), (6, 1));
+    }
+
+    #[test]
+    fn done_record_reports_actual_stream_batch_size() {
+        struct FixedSource {
+            reading: Reading,
+            remaining: usize,
+            idx: usize,
+        }
+        impl FrameSource for FixedSource {
+            fn reading(&self) -> Reading {
+                self.reading
+            }
+            fn next_frame(&mut self, _pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
+                if self.idx >= self.remaining {
+                    return Ok(None);
+                }
+                let cur = self.idx;
+                self.idx += 1;
+                Ok(Some(RawFrame {
+                    data: RawFrameData::Image(Image::new(32, 32, [cur as u8, 64, 128])),
+                    source_frame: cur,
+                    timestamp_ms: cur as f64,
+                    source: "fixed".into(),
+                    reset: false,
+                }))
+            }
+        }
+
+        let (_dir, mut args) = tiny_predict_fixture("predict-stream-done-batch");
+        args.save = None;
+        let out = Out { json: true };
+        let run_case = |args: &mut PredictArgs, sources: &[Reading], stop: bool| -> serde_json::Value {
+            let (_, prepared) = validate_upfront(args).unwrap();
+            let session = setup_session(args, prepared, None, out).unwrap();
+            let openers = sources
+                .iter()
+                .map(|&reading| {
+                    let open: StreamOpenFn =
+                        Box::new(move |_| Ok(Box::new(FixedSource { reading, remaining: 2, idx: 0 })));
+                    ("fixed".into(), open)
+                })
+                .collect();
+            let mut records = Vec::new();
+            run_stream_with_sink(session, openers, args, out, Arc::new(AtomicBool::new(stop)), |v| {
+                records.push(v);
+                Ok(())
+            })
+            .unwrap();
+            let done = records.pop().expect("done record");
+            assert_eq!(done["event"], "done", "{done}");
+            done
+        };
+
+        // Live newest-only ignores --batch and omits `"batch"` from `done`.
+        args.batch = 8;
+        args.every_frame = false;
+        args.max_frames = None;
+        let live_done = run_case(&mut args, &[Reading::Newest], false);
+        assert!(live_done.get("batch").is_none(), "{live_done}");
+        assert!(live_done.get("dropped").is_some(), "{live_done}");
+
+        // With --every-frame, live streams batch normally and report `"batch": 8`.
+        args.every_frame = true;
+        let every_done = run_case(&mut args, &[Reading::Newest], false);
+        assert_eq!(every_done.get("batch"), Some(&json!(8)), "{every_done}");
+        assert!(every_done.get("dropped").is_none(), "{every_done}");
+
+        // Regular video footage preserves batch reporting, including when mixed with a live stream.
+        args.every_frame = false;
+        args.batch = 4;
+        let footage_done = run_case(&mut args, &[Reading::OneAhead], false);
+        assert_eq!(footage_done.get("batch"), Some(&json!(4)), "{footage_done}");
+        let mixed_done = run_case(&mut args, &[Reading::OneAhead, Reading::Newest], false);
+        assert_eq!(mixed_done.get("batch"), Some(&json!(4)), "{mixed_done}");
+        assert!(mixed_done.get("dropped").is_some(), "{mixed_done}");
+
+        // Stopping during a live source before a later footage source opens never ran batched inference.
+        args.max_frames = Some(1);
+        let early_mixed = run_case(&mut args, &[Reading::Newest, Reading::OneAhead], false);
+        assert!(early_mixed.get("batch").is_none(), "{early_mixed}");
+
+        // Interrupting before any source opens omits `"batch"`.
+        args.max_frames = None;
+        let interrupted = run_case(&mut args, &[Reading::Newest], true);
+        assert!(interrupted.get("batch").is_none(), "{interrupted}");
+        assert_eq!(interrupted["stop_reason"], "interrupted");
     }
 }

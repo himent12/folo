@@ -349,6 +349,7 @@ pub(super) fn run_images(
         counts,
         Some(out),
         unique_tracks.len(),
+        args.batch,
     );
     out.record(&done_rec);
     print_effective_human(out, &session.effective);
