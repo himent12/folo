@@ -9,7 +9,7 @@ const NOTE: &str = "note: this GPU can also train in mixed precision (--amp). On
 const FASTER_FROM: u32 = 640;
 
 /// [`NOTE`] for a new run that `cfg` trains in `f32` although `can_use` says that mixed precision works, unless
-/// `--set amp=...` (`sets`) chose that.
+/// `--set amp=false` (`sets`) chose that.
 pub(super) fn note(
     cfg: &TrainConfig,
     sets: &[String],
@@ -22,22 +22,30 @@ pub(super) fn note(
 #[cfg(test)]
 mod tests {
     use folo_core::Device;
+    use folo_vision::model::HeadMode;
     use folo_vision::train::amp_available;
 
+    use super::super::config::{apply_sets, config_of};
+    use super::super::tests::parse_train;
     use super::*;
+
+    /// The note of `folo train` with `args`, on a device that can or cannot use mixed precision.
+    fn note_of(args: &[&str], can_use: bool) -> Option<&'static str> {
+        let args = parse_train(&[&["folo", "train", "--data", "d"][..], args].concat());
+        let base = config_of(&args, "run".into(), "d".into(), args.model.clone(), HeadMode::O2m).unwrap();
+        note(&apply_sets(base, &args.set).unwrap(), &args.set, || can_use)
+    }
 
     #[test]
     fn the_note_appears_only_where_amp_works_and_helps() {
-        let cfg = |imgsz, amp| TrainConfig { imgsz, amp, ..TrainConfig::default() };
-        let other = ["momentum=0.9".to_string()];
-        for size in [640, 1280] {
-            assert_eq!(note(&cfg(size, false), &other, || true), Some(NOTE), "{size}");
+        let other: [&[&str]; 3] = [&[], &["--imgsz", "1280"], &["--set", "momentum=0.9"]];
+        for shown in other {
+            assert_eq!(note_of(shown, true), Some(NOTE), "{shown:?}");
         }
-        assert_eq!(note(&cfg(640, true), &[], || true), None, "already on");
-        assert_eq!(note(&cfg(608, false), &[], || true), None, "no gain in time");
-        for set in ["amp=false", " amp = false"] {
-            assert_eq!(note(&cfg(640, false), &[set.to_string()], || true), None, "turned off: {set}");
+        for silent in [["--imgsz", "608"], ["--set", "amp=false"], ["--set", " amp = false"]] {
+            assert_eq!(note_of(&silent, true), None, "{silent:?}");
         }
-        assert_eq!(note(&cfg(640, false), &[], || amp_available(Device::Cpu).is_ok()), None, "the CPU");
+        assert_eq!(note_of(&["--amp"], true), None, "already on");
+        assert_eq!(note_of(&[], amp_available(Device::Cpu).is_ok()), None, "the CPU");
     }
 }
