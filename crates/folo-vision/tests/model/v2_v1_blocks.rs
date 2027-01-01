@@ -179,10 +179,11 @@ fn v1_blocks_in_v2_cpu_vs_gpu() {
         let (a, b) = (cpu.forward(&x).unwrap(), gpu.forward(&xg).unwrap());
         let (ga, gb) = (loss(&a).backward().unwrap(), loss(&b).backward().unwrap());
         for ((name, p), (_, q)) in cpu.named_parameters().into_iter().zip(gpu.named_parameters()) {
-            if let (Some(u), Some(v)) = (ga.get(&p), gb.get(&q)) {
-                let d = max_abs_diff(&f32s(u), &f32_host(v));
-                assert!(d < 5e-3, "{label}: gradient of `{name}` differs by {d}");
-            }
+            let [u, v] = [ga.get(&p).map(f32s), gb.get(&q).map(f32_host)]
+                .map(|g| g.unwrap_or_else(|| panic!("{label}: no gradient for `{name}`")));
+            assert!(v.iter().any(|&v| v != 0.0), "{label}: the gradient of `{name}` is zero");
+            let d = max_abs_diff(&u, &v);
+            assert!(d < 5e-3, "{label}: gradient of `{name}` differs by {d}");
         }
 
         randomize_bn_params(&cpu, 604, (0.8, 1.2), (-0.1, 0.1));
