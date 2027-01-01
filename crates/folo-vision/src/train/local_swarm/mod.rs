@@ -123,11 +123,9 @@ pub(super) fn resolve_swarm_auto_batch_for_budgets(
     let mut reclaim = Vec::new();
     for (dev, budget) in budgets {
         let plan = super::auto_batch_plan(&req, budget)?;
-        config_error_if!(
-            !plan.fits,
-            "auto_batch: cannot fit training on {dev}: {}; enable --amp, lower --imgsz, or choose a smaller model scale",
-            plan.summary_line()
-        );
+        if !plan.fits {
+            return Err(plan.does_not_fit(*dev, probe_cfg.amp));
+        }
         if plan.needs_reclaim {
             reclaim.push(*dev);
         }

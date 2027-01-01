@@ -212,6 +212,7 @@ def _raise_failure(command: Sequence[str], code: int, failure: Optional[Record],
     if failure is not None:
         message, name = str(failure.get("message") or "the command failed"), failure.get("code")
         raise FoloCliError(message, code=str(name) if name else None, hint=failure.get("hint"), exit_code=code)
-    detail = "\n".join(line for line in tail if line.strip())[-2000:]
+    # A "note:" is advice from the start of a command, not the reason why it ended.
+    detail = "\n".join(line for line in tail if line.strip() and not line.startswith("note: "))[-2000:]
     how = f"was ended by signal {-code}" if code < 0 else f"failed with exit code {code}"
     raise FoloCliError(f"`folo {command[1]}` {how}" + (f":\n{detail}" if detail else ""), exit_code=code)
