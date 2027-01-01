@@ -2,11 +2,11 @@
 
 use std::path::Path;
 
-use folo_core::Tensor;
 use folo_core::rng::Rng;
+use folo_core::{Tensor, no_grad};
 use folo_data::dataset::pose::KeypointLayout;
-use folo_nn::Module;
 use folo_nn::io::{FoloFile, ModelConfig, Purpose};
+use folo_nn::{Module, init};
 use folo_test_support::TestDir;
 
 use super::tests::{configs, random_images, randomize};
@@ -24,6 +24,19 @@ use crate::test_util::f32v;
 fn tensors(m: &dyn Module) -> Vec<(String, Vec<u32>, bool)> {
     let bits = |t: &Tensor| f32v(t).into_iter().map(f32::to_bits).collect();
     m.named_tensors().into_iter().map(|t| (t.name, bits(&t.tensor), t.tensor.requires_grad())).collect()
+}
+
+/// Adds a little to every value, also to a bias of 0 and a scale of 1: a tensor that a load skips then differs.
+fn move_all(m: &dyn Module, seed: u64) {
+    let _g = no_grad();
+    let (before, mut rng) = (tensors(m), Rng::seed(seed));
+    for t in m.named_tensors() {
+        let step = Tensor::rand_uniform(t.tensor.shape().clone(), 0.001, 0.01, &mut rng);
+        init::copy_(&t.tensor, &t.tensor.add(&step).unwrap()).unwrap();
+    }
+    for ((name, now, _), (_, old, _)) in tensors(m).iter().zip(&before) {
+        assert!(now.iter().zip(old).all(|(a, b)| a != b), "{name} still has a start value");
+    }
 }
 
 /// What the tests need of a task model.
@@ -59,6 +72,7 @@ impl<M: Module> Task<M> {
         for cfg in configs(2) {
             let mut model = (self.new)(&cfg);
             randomize(&model, 7);
+            move_all(&model, 8);
             model.eval();
             for fused in [false, true] {
                 if fused {
