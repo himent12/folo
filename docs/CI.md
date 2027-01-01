@@ -1,8 +1,9 @@
 # CI
 
 Seven workflows check the code, one per part of the repo (an eighth, `release.yml`, builds releases: docs/RELEASE.md).
-A pull request runs only the ones whose files it touches (`paths` filters); every push to `main` runs all of them, so
-a filter that misses a dependency shows up there.
+A pull request runs only the ones whose files it touches (`paths` filters); a push to `main` runs all of them, so a
+filter that misses a dependency shows up there. During a series of merges not every one is tested
+([Rust workspace](#rust-workspace)).
 
 | workflow | runs for | what it does |
 |---|---|---|
@@ -23,6 +24,11 @@ a filter that misses a dependency shows up there.
   and `folo-omni`.
 - **`apps`** runs `cargo test --workspace` with `--exclude` for exactly those seven crates. Together the test
   shards cover the whole workspace on each OS. New crates under `crates/*` automatically run in `apps`.
+
+A new push to a pull request cancels the run before it. On `main` a run that has started finishes, and of the merges
+that come in meanwhile only the newest is tested next. So a green run on `main` holds for its own commit, which can be
+some merges old: compare it with the newest commit before you rely on it. The other workflows in the table still cancel
+on `main` too.
 
 `rust (linux, engine)` and `rust (linux, apps)` require ONNX export parity (docs/CLI.md, ONNX export):
 `crates/folo-vision/tests/model/onnx.rs` (in `engine`) and `crates/folo-cli/tests/onnx.rs` (in `apps`) run the
