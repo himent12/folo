@@ -317,7 +317,7 @@ impl LocalSwarmTrainer {
         );
         let ckpt = checkpoint.as_ref().to_path_buf();
         let shown = folo_api::json::path(&ckpt);
-        let file = ModelFile::open(&ckpt)?;
+        let file = super::checkpoint::open_checkpoint(&ckpt)?;
         let c = file
             .checkpoint()
             .ok_or_else(|| Error::Config(format!("{shown} is a weights file, not a training checkpoint")))?;

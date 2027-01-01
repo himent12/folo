@@ -237,6 +237,30 @@ fn eta_by_mosaic_phase() {
 }
 
 #[test]
+fn resuming_from_an_unreadable_checkpoint_names_the_file() {
+    let dir = folo_test_support::TestDir::new("train-cut-checkpoint");
+    let path = dir.join("last.folo");
+    // A header of 64 bytes is announced, and the file ends there.
+    std::fs::write(&path, 64u64.to_le_bytes()).unwrap();
+    let data = synthetic_data(4, &["circle"], 1, 0.5);
+    let single = Trainer::resume(&path, data.clone(), TrainOptions::default(), ResumeOverrides::default());
+    let swarm = LocalSwarmTrainer::resume(
+        &path,
+        vec![Device::Cpu, Device::Cpu],
+        data,
+        TrainOptions::default(),
+        ResumeOverrides::default(),
+    );
+    for err in [single.err().unwrap(), swarm.err().unwrap()] {
+        assert_eq!(err.code(), "invalid_weights");
+        let (message, shown) = (err.summary(), folo_api::json::path(&path));
+        for part in [shown.as_str(), "past the end of the 8-byte file", "copy it again"] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+}
+
+#[test]
 fn resumes_keep_their_close_mosaic() {
     let cfg = TrainConfig { epochs: 8, ..TrainConfig::default() };
     let old = serde_json::to_value(&cfg).unwrap();
