@@ -520,8 +520,8 @@ never writes a partial file. No FOLO v1 model has such a part.
 
 **A graph in the shape of your camera (`--frame`).** A graph is a square by default. A 1280x720 picture fills only 640x360
 pixels of a 640x640 square, and the graph computes the gray rest as well. With `--frame 1280x720`, width first, the input
-is 640x384: `--imgsz` stays the longer side, and the other one ends at the next multiple of 32. For folo-n that is 40%
-fewer multiplications. The command prints the size of the input.
+of such a model is 640x384: `--imgsz` stays the longer side, and the other one ends at the next multiple of 32. For folo-n
+that is 40% fewer multiplications. The command prints the size of the input.
 
 - **Detectors:** `folo predict` puts a single picture on the same canvas, so the graph finds the boxes of
   `folo predict --preset fast` without `--fit-area`. A square graph finds slightly different ones.
@@ -529,8 +529,11 @@ fewer multiplications. The command prints the size of the input.
   Classifiers always see a square, so `--frame` is an error for them.
 - **Use `--frame`** for one camera, or several with the same shape, and for runtimes that want fixed sizes, such as
   TensorRT or Core ML. **Use `--dynamic`** for pictures of different shapes, if your runtime can leave the sizes open.
-- **A picture of another shape still fits, but gets smaller.** On a 640x384 input, an upright 720x1280 picture shrinks to
+- **A picture of another shape still fits, but can get smaller.** On a 640x384 input, an upright 720x1280 picture shrinks to
   216x384 pixels. On the square it would be 360x640. Small objects get lost that way.
+- **If your own code feeds the graph,** scale a picture of the camera so that its longer side is `--imgsz`, round the other
+  side, and only then add the gray. Fitting it into the finished input can lose a pixel: 1920x1153 has to become 640x384,
+  not 639x384. FOLO's own runtimes in Python do it this way.
 
 **Input** `images: [B, 3, H, W]`, RGB in `[0, 1]` (`u8 / 255`, no mean/std), letterboxed as docs/MODEL.md §9.2
 says (gray 114 padding, and FOLO's resize: a box prefilter on 2× or larger reductions, then bilinear). Parity with

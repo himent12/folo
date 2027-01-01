@@ -494,8 +494,8 @@ model.export("deepstream", "ds", batch=4, conf=0.3)       # then run `make` in d
 - **For a camera, pass `frame=(width, height)` of its pictures.** A graph is a square by default, and a wide picture leaves
   almost half of it empty: 1280x720 fills 640x360 of 640x640 pixels. With `frame=(1280, 720)` the input is 640x384, which
   is 40% less to compute. `imgsz` stays the longer side. It works for every format but `folo`, whose weights have no fixed
-  size, and for every model but a classifier. Pictures of another shape still fit but get smaller, and an upright one in a
-  wide graph gets very small.
+  size. Pictures of another shape still fit but can get smaller, and an upright one in a wide graph gets very small. If your
+  own code feeds the graph, [CLI.md](CLI.md#onnx-export) says how to fit a picture in.
 - `dynamic=True` is for pictures of different shapes. Only `onnx` and `openvino` then leave the height and width open, so
   `frame` is an error there. In `tensorrt` and `triton` only the batch stays open, and both fit together.
   [CLI.md](CLI.md#onnx-export) says more about the choice.
@@ -589,7 +589,7 @@ All of them need NumPy, and Pillow for image files. The extras `onnx`, `openvino
   quota of 12 cores does the same.
 - A graph of a fixed size takes only its own `imgsz`, always sees its whole canvas, and fills up a fixed batch by itself.
   `dynamic=True` leaves both open.
-- `val` works on a graph with `frame=` too, and warns: photos of other shapes get smaller on it than on a square, so do not
+- `val` works on a graph with `frame=` too, and warns: photos of other shapes can get smaller on it than on a square, so do not
   compare its accuracy with that of a square graph.
 - The graph of a one-to-one head gives its 300 best pairs of box and class (`max_det` in the export). With a `conf` so low
   that boxes have several classes each, there can be fewer different boxes than the weights give.

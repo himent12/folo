@@ -404,8 +404,21 @@ class TestExportedDetector(unittest.TestCase):
         self.assertEqual(result.boxes[0].xyxy, (80, 40, 400, 240))  # Without the 4 rows of padding above, and cut at the bottom.
         detector.predict(np.zeros((640, 240, 3), np.uint8))  # Upright: it fits, but small.
         self.assertEqual(self.runtime.seen[-1].shape, (1, 3, 32, 64))
+        detector.predict(np.zeros((66, 130, 3), np.uint8))  # 64x32.49 in a square of 64, so it fills the whole canvas.
+        self.assertEqual(self.runtime.seen[-1].max(), 0)
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "exported for 64x32 pixels: .* imgsz=128 and your camera's frame=, or with dynamic=True"):
             detector.predict(np.zeros((64, 64, 3), np.uint8), imgsz=128)
+
+    def test_pictures_of_the_camera_keep_their_size_from_the_square(self) -> None:
+        from folo._canvas import graph_size
+        from folo._letterbox import Letterbox
+
+        for size in [(1920, 1153), (1153, 1920), *((w, h) for w in range(1, 2000, 37) for h in range(1, 2000, 41))]:
+            canvas = graph_size(640, size)
+            self.assertEqual(Letterbox.into(*size, canvas), Letterbox.fit(*size, (640, 640), rect=True), size)
+            self.assertEqual(Letterbox.into(*size, (640, 640)), Letterbox.fit(*size, (640, 640)), size)
+            if canvas != (640, 384): self.assertEqual(Letterbox.into(*size, (640, 384)), Letterbox.fit(*size, (640, 384)), size)
+        self.assertEqual(Letterbox.into(1920, 1153, (640, 384)).resized, (640, 384))
 
     def test_final_rows_of_a_one_to_one_head(self) -> None:
         rows = ((8, 8, 40, 40, 0.9, 0), (9, 9, 41, 41, 0.8, 0), (8, 8, 40, 40, 0.6, 1), (0, 0, 9, 9, 0.1, 1))
@@ -710,7 +723,10 @@ class TestRealRuntimes(unittest.TestCase):
 
     def compare_frames(self, kind: str) -> None:
         """A graph in the shape of a camera gives its pictures the canvas that FOLO gives them, here 64x32 or 32x64."""
-        for name, (width, height) in (("wide", (96, 40)), ("upright", (40, 96)), ("uneven", (201, 77))):
+        # The tight ones have 32.49 pixels on the short side. Fitted into the canvas itself, the long side would lose one.
+        for name, (width, height) in (
+            ("wide", (96, 40)), ("upright", (40, 96)), ("uneven", (201, 77)), ("tight", (130, 66)), ("tight-upright", (66, 130)),
+        ):
             path = self.exported(kind, name, frame=(width, height))
             # The last one is twice as large, so it has the same shape.
             pictures = [picture(7, width, height), picture(8, width, height), picture(9, 2 * width, 2 * height)]

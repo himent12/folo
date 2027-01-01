@@ -611,9 +611,10 @@ class ExportedDetector:
         if not images:
             return []
         target = self._fixed or (side, side)
-        fits = [Letterbox.fit(image.shape[1], image.shape[0], target, rect=trim) for image in images]
+        sizes = [(image.shape[1], image.shape[0]) for image in images]
+        fits = [Letterbox.fit(*size, target, rect=True) if trim else Letterbox.into(*size, target) for size in sizes]
         if trim and len({fit.out for fit in fits}) > 1:  # Images of one batch share a canvas.
-            fits = [Letterbox.fit(*fit.orig, target) for fit in fits]
+            fits = [Letterbox.fit(*size, target) for size in sizes]
         found, spent = self._detect(session, images, fits, rules)
         shares = [ms / len(images) for ms in spent]
         reading = (time.perf_counter() - started) * 1e3 / len(images) - sum(shares)
@@ -745,13 +746,13 @@ class ExportedDetector:
         evaluator, target = Evaluator(len(self._classes)), self._fixed or (side, side)
         if target[0] != target[1]:
             warnings.warn(
-                f"{self.path} takes {target[0]}x{target[1]} pixels, so images of another shape get smaller than on a square: "
+                f"{self.path} takes {target[0]}x{target[1]} pixels, so images of another shape can get smaller than on a square: "
                 "do not compare this accuracy with that of a square graph", stacklevel=3,
             )
         for start in range(0, len(dataset.images), size):
             part = dataset.images[start : start + size]
             images = [_pixels(image.path, False)[0] for image in part]
-            fits = [Letterbox.fit(image.shape[1], image.shape[0], target) for image in images]
+            fits = [Letterbox.into(image.shape[1], image.shape[0], target) for image in images]
             for labels, fit, found in zip(part, fits, self._detect(session, images, fits, rules)[0]):
                 truths = fit.forward(np.array(labels.boxes, np.float32).reshape(-1, 4))
                 evaluator.add(found._replace(boxes=fit.clip(found.boxes)), truths, np.array(labels.classes, np.intp))

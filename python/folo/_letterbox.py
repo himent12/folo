@@ -33,6 +33,16 @@ class Letterbox(NamedTuple):
         (w, h), out = _canvas.fit(width, height, target, rect=rect)
         return cls((width, height), (w, h), out, ((out[0] - w) // 2, (out[1] - h) // 2))
 
+    @classmethod
+    def into(cls, width: int, height: int, canvas: Tuple[int, int]) -> Letterbox:
+        """The geometry for a graph that only takes ``canvas``.
+
+        A picture that a square of the longer side would trim to this canvas gets the size it has there. Fitted into the canvas
+        itself it could lose a pixel: 1920x1153 is 640x384.33 in a square of 640, rounded to 640x384, but 639x384 in 640x384.
+        """
+        trimmed = cls.fit(width, height, (max(canvas), max(canvas)), rect=True)
+        return trimmed if trimmed.out == canvas else cls.fit(width, height, canvas)
+
     @property
     def ratio(self) -> Any:
         """Canvas pixels per image pixel, for ``x1 y1 x2 y2``."""
