@@ -42,10 +42,10 @@ impl RemoteEnv {
     }
 }
 
-async fn assert_v2_model(http: &Http, id: &str, arch: &str, expected: ModelV2Config) {
+async fn assert_v2_model(http: &Http, id: &str, arch: &str, expected: &ModelV2Config) {
     let model: Value = http.get(&format!("/api/models/{id}")).await;
     assert_eq!(model["arch_name"], arch, "{id}");
-    assert_eq!(serde_json::from_value::<ModelV2Config>(model["v2"].clone()).unwrap(), expected, "{id}");
+    assert_eq!(&serde_json::from_value::<ModelV2Config>(model["v2"].clone()).unwrap(), expected, "{id}");
 }
 
 fn write_v2_weights(path: &Path, cfg: FoloV2Config, classes: Vec<String>, imgsz: u32, coco_fit: bool) {
@@ -72,7 +72,7 @@ fn assert_weights_clean_v2(
     path: &Path,
     expected_arch: &str,
     expected_classes: &[&str],
-    expected_v2: ModelV2Config,
+    expected_v2: &ModelV2Config,
 ) {
     let file = ModelFile::open(path).unwrap();
     let meta = file.metadata();
@@ -86,7 +86,7 @@ fn assert_weights_clean_v2(
     );
     let c = &meta.config;
     assert_eq!(
-        ModelV2Config {
+        &ModelV2Config {
             spec: c.spec,
             plus: c.plus.unwrap_or(false),
             iou_head: c.iou_head.unwrap_or(false),
@@ -101,6 +101,9 @@ fn assert_weights_clean_v2(
             aifi_layers: c.aifi_layers.unwrap_or(0),
             fdr_cls_ctx: c.fdr_cls_ctx.unwrap_or(false),
             fdr_edge_sample: c.fdr_edge_sample.unwrap_or(false),
+            vit_backbone: c.vit_backbone.clone(),
+            convnext_backbone: c.convnext_backbone.clone(),
+            sta_rich: c.sta_rich.unwrap_or(false),
             sparse_refine_k: c.sparse_refine_k.unwrap_or(0),
             sparse_refine_layers: c.sparse_refine_layers.unwrap_or(0),
             sparse_refine_iter: c.sparse_refine_iter.unwrap_or(false),
@@ -124,13 +127,13 @@ fn remote_folo2_scratch_and_frontier_v2n_transfer_preserve_metadata() {
     let scratch_done = finished(&r.store, &scratch_run.id);
     assert_eq!(scratch_done.status, RunStatus::Completed, "{:?}", log_of(&r.store, &scratch_run.id));
     let scratch_mid = scratch_done.model_id.expect("scratch folo2-n model_id");
-    rt.block_on(assert_v2_model(&http, &scratch_mid, "folo2-n", ModelV2Config::compact_default()));
+    rt.block_on(assert_v2_model(&http, &scratch_mid, "folo2-n", &ModelV2Config::compact_default()));
     for file in ["best.folo", "last.folo"] {
         assert_weights_clean_v2(
             &r.home.join("runs").join(&scratch_run.id).join("weights").join(file),
             "folo2-n",
             &expected_classes,
-            ModelV2Config::compact_default(),
+            &ModelV2Config::compact_default(),
         );
     }
 
@@ -172,12 +175,12 @@ fn remote_folo2_scratch_and_frontier_v2n_transfer_preserve_metadata() {
     let front_done = finished(&r.store, &front_run.id);
     assert_eq!(front_done.status, RunStatus::Completed, "{:?}", log_of(&r.store, &front_run.id));
     let front_mid = front_done.model_id.expect("frontier model_id");
-    rt.block_on(assert_v2_model(&http, &front_mid, "folo2-n", expected_frontier_v2));
+    rt.block_on(assert_v2_model(&http, &front_mid, "folo2-n", &expected_frontier_v2));
     assert_weights_clean_v2(
         &r.home.join("runs").join(&front_run.id).join("weights/best.folo"),
         "folo2-n",
         &expected_classes,
-        expected_frontier_v2,
+        &expected_frontier_v2,
     );
 }
 
@@ -205,7 +208,7 @@ fn remote_folo2_s_frontier_transfer_resume_and_coco_fit_isolation() {
         .find(|m| m.name == "published-folo-s")
         .expect("seeded folo2-s model")
         .id;
-    rt.block_on(assert_v2_model(&http, &src_s_id, "folo2-s", expected_s_v2));
+    rt.block_on(assert_v2_model(&http, &src_s_id, "folo2-s", &expected_s_v2));
 
     r.worker.hold_runs_after_epochs(true);
     let transfer_run = rt.block_on(r.start_v2(&http, 2, json!({ "weights": src_s_id })));
@@ -240,14 +243,14 @@ fn remote_folo2_s_frontier_transfer_resume_and_coco_fit_isolation() {
     assert_eq!(epochs(&r.store.run_metrics(&transfer_run.id, &MetricsQuery::default()).unwrap()), [1, 2]);
     let transfer_mid = transfer_done.model_id.expect("transfer folo2-s model_id");
     for mid in [transfer_mid.clone(), format!("{transfer_mid}-last")] {
-        rt.block_on(assert_v2_model(&http, &mid, "folo2-s", expected_s_v2));
+        rt.block_on(assert_v2_model(&http, &mid, "folo2-s", &expected_s_v2));
     }
     for file in ["best.folo", "last.folo"] {
         assert_weights_clean_v2(
             &r.home.join("runs").join(&transfer_run.id).join("weights").join(file),
             "folo2-s",
             &expected_classes,
-            expected_s_v2,
+            &expected_s_v2,
         );
     }
 }
@@ -341,13 +344,13 @@ fn colab_swarm_supports_folo2_frontier_transfer_and_gates_on_worker_capability()
         ModelV2Config { plus: true, fdr_loops: 1, mhc_neck: true, ..ModelV2Config::compact_default() };
     let mid = done.model_id.expect("swarm folo2-s model_id");
     let (model, arch_name) = e.store.get_model_with_arch(&mid).unwrap();
-    assert_eq!((arch_name.as_str(), model.v2), ("folo2-s", Some(expected_v2)));
+    assert_eq!((arch_name.as_str(), model.v2.as_ref()), ("folo2-s", Some(&expected_v2)));
     for file in ["best.folo", "last.folo"] {
         assert_weights_clean_v2(
             &e.weights(&run.id).join(file),
             "folo2-s",
             &["circle", "square"],
-            expected_v2,
+            &expected_v2,
         );
     }
     let last = ModelFile::open(e.weights(&run.id).join("last.folo")).unwrap();

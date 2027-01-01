@@ -46,7 +46,9 @@ pub use conv::{try_stem_spd12_silu, uses_winograd4_3x3};
 pub use elementwise::{SILU_MAX_REL_ERR, fast_exp, silu, silu_backward};
 use pool_alloc::is_poison_uninit;
 pub(crate) use pool_alloc::{alloc_filled, alloc_uninit, alloc_zeroed, recycle};
-pub use pool_alloc::{buffer_cache_bytes, clear_buffer_cache, poison_uninit, set_buffer_cache_limit};
+pub use pool_alloc::{
+    buffer_cache_bytes, clear_buffer_cache, fit_buffer_cache, poison_uninit, set_buffer_cache_limit,
+};
 pub use pyramid::{try_project_upcat2x, try_project_upcat2x_silu};
 pub use snapshot::snapshot_f32;
 pub(crate) use snapshot::snapshot_into;
@@ -269,7 +271,8 @@ pub fn take_buffer(n: usize) -> Vec<f32> {
     alloc_uninit(n)
 }
 
-/// Return an owned `Vec<f32>` to the CPU buffer cache (drops immediately if ineligible or cache is full).
+/// Return a buffer of [`take_buffer`] to the CPU buffer cache. Any other `Vec<f32>` is mostly just dropped: the cache
+/// keeps no more free buffers of a length than were once asked for and missing.
 pub fn recycle_buffer(buf: Vec<f32>) {
     recycle(buf);
 }

@@ -139,6 +139,9 @@ pub struct TrainOptions {
     pub cache: folo_data::CacheMode,
     /// The folder of [`folo_data::CacheMode::Disk`], which needs it. Runs and datasets can share it.
     pub cache_dir: Option<PathBuf>,
+    /// Warnings of the caller for the log of the run, such as
+    /// [`LoadReport::left_out_warning`](folo_data::LoadReport::left_out_warning).
+    pub warnings: Vec<String>,
     /// Test support: pauses the run at chosen epoch boundaries.
     #[doc(hidden)]
     pub after_epoch: Option<Box<dyn EpochHook>>,
@@ -164,6 +167,7 @@ impl Default for TrainOptions {
             weights: None,
             cache: folo_data::CacheMode::None,
             cache_dir: None,
+            warnings: Vec::new(),
             after_epoch: None,
         }
     }

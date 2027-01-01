@@ -287,6 +287,9 @@ pub(crate) fn cache_dir() -> Option<PathBuf> {
 }
 
 fn init_caches() {
+    if let Some(memory) = folo_data::memory_limit() {
+        folo_core::cpu::fit_buffer_cache(memory);
+    }
     if let Some(dir) = cache_dir() {
         folo_gpu::set_pipeline_cache_dir(Some(dir.join("gpu")));
         folo_data::set_scan_cache_dir(Some(dir.join("scan")));

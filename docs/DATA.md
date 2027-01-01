@@ -295,9 +295,11 @@ the server can detect changes.
 ### Robustness
 Nothing in a dataset panics the loader. While opening, every image header is read in parallel (`verify_images`,
 default on): missing and undecodable images are skipped and recorded in `LoadedDataset::report` with an `IssueKind`
-(`corrupt_image`, `missing_image`, `broken_label`, `label_warning`, `other`). JPEG EXIF orientation is applied on
-decode (and when probing sizes), so boxes refer to the upright image. If an image still fails to decode during
-training, the loader records it (`DataLoader::failures`) and uses the next readable sample in its place
+(`corrupt_image`, `missing_image`, `broken_label`, `label_warning`, `other`). `folo val` of a detector and the training
+of detectors on this computer or on your own server warn about the images that are left out
+(`LoadReport::left_out_warning`), and `folo dataset check` lists them. JPEG EXIF orientation is applied on decode (and
+when probing sizes), so boxes refer to the upright image. If an image still fails to decode during training, the loader
+records it (`DataLoader::failures`) and uses the next readable sample in its place
 (`ImageMeta::index` names the image actually used).
 
 ### Read guard
@@ -803,8 +805,9 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   memory and, on Linux, at most what the tightest memory limit among the process's cgroups and their ancestors
   has left (a container, a systemd scope, cgroup v2 or v1: the limit less the usage, not counting the inactive file
   cache; the process's cgroups from `/proc/self/cgroup`, located through the cgroup mounts in `/proc/self/mountinfo`,
-  so co-mounted v1 controllers and mounted subtrees resolve). The reservation is process-wide and held until the
-  loader is dropped, so two loaders created before either has filled are not both admitted against the same
+  so co-mounted v1 controllers and mounted subtrees resolve). `memory_limit` gives the tightest limit itself, whatever
+  is in use, in v1 also one of a group above that only `memory.stat` names. The reservation is process-wide and held
+  until the loader is dropped, so two loaders created before either has filled are not both admitted against the same
   memory (a filled cache counts twice, in its reservation and in the memory it took: a further one is refused
   rather than risked). Loaders of one dataset share a single reservation through `DataLoader::new_with_shared_ram`. An image that cannot be read is not cached (the loader substitutes as without a cache).
 - Batches: `images` is `n * 3 * s * s` `f32` in `0..1` (`NCHW`, RGB), or, with `u8_images`, `images_u8` holds the same

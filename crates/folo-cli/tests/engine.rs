@@ -6,6 +6,8 @@ mod common;
 mod disk_cache;
 #[path = "engine/infer.rs"]
 mod infer;
+#[path = "engine/left_out.rs"]
+mod left_out;
 #[path = "engine/predict_save.rs"]
 mod predict_save;
 #[path = "engine/predict_ux.rs"]
@@ -148,8 +150,8 @@ fn tiny_run() -> Arc<TinyRun> {
     // Space in folder name: hints that print it must quote it (#314).
     let (data, project) = (root.join("shapes set"), root.join("runs"));
     write_synth_yolo(&data, 12, 64, &["circle", "square"], 5, 4.0 / 12.0);
-    let fl =
-        "--json --imgsz 64 --batch 4 --epochs 1 --workers 2 --close-mosaic 1 --set plots=true --name tiny";
+    let fl = "--json --imgsz 64 --batch 4 --epochs 1 --workers 2 --close-mosaic 1 --set plots=true \
+              --set keep_last_epochs=1 --name tiny";
     let train = folo_with(&argv(&["train", "--data", s(&data), "--project", s(&project)], fl), None);
     let run = project.join("tiny");
     let best = run.join("weights/best.folo");

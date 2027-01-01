@@ -324,12 +324,16 @@ fn coco_cache_codec_corrupt_fallback_and_skipped_label_images() {
             (p.report.skipped_images(), p.report.broken_labels(), p.report.skipped_label_images()),
             want
         );
+        assert_eq!(p.report.left_out(), want.0 + want.2);
         for _ in 0..2 {
             assert_eq!(env.load_cached().report, p.report);
         }
+        p.report.left_out_warning().unwrap()
     };
-    check(&Env::new("skipped-yolo", yolo), (1, 1, 1));
-    check(
+    let warning = check(&Env::new("skipped-yolo", yolo), (1, 1, 1));
+    let start = "2 image(s) are left out (1 missing or unreadable, 1 with a broken label), for example ";
+    assert!(warning.starts_with(start), "{warning}");
+    let warning = check(
         &Env::new("skipped-coco", |c| {
             mkdirs(c, &["images/train", "annotations"]);
             ["a.png", "b.png"].into_iter().for_each(|f| png(&c.join("images/train").join(f), 20, 20));
@@ -340,6 +344,24 @@ fn coco_cache_codec_corrupt_fallback_and_skipped_label_images() {
         }),
         (0, 4, 2),
     );
+    // Two of the four broken labels leave no image out, so none of them is named.
+    assert_eq!(warning, "2 image(s) are left out (2 with a broken label); `folo dataset check` names them");
+    let warning = check(
+        &Env::new("missing-coco", |c| {
+            mkdirs(c, &["images/train", "annotations"]);
+            png(&c.join("images/train/a.png"), 20, 20);
+            write(
+                &c.join("annotations/instances_train.json"),
+                r#"{"images":[{"id":1,"file_name":"a.png","width":20,"height":20},{"id":2,"file_name":"b.png","width":20,"height":20}],"annotations":[{"id":1,"image_id":1,"category_id":1,"bbox":[1,1,5,5]}],"categories":[{"id":1,"name":"cat"},{"name":"no_id"}]}"#,
+            );
+        }),
+        (1, 1, 0),
+    );
+    assert!(
+        warning.starts_with("1 image(s) are left out (1 missing or unreadable), for example "),
+        "{warning}"
+    );
+    assert!(warning.ends_with("b.png: image file not found"), "{warning}");
 }
 
 #[test]

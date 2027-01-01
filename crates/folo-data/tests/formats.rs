@@ -607,8 +607,13 @@ fn open_splits_reads_only_the_asked_splits() {
     assert_eq!((both.split_sizes(), both.train.entries()), ([1, 1, 0], full.train.entries()));
     write(&y.join("data.yaml"), "train: images/train\nval: images/val\n");
     write(&y.join("labels/train/1.txt"), "4 0.5 0.5 0.5 0.5\n");
-    let val = open_splits(&y, &opts, &[Split::Val]).unwrap();
-    assert_eq!((val.classes.len(), &val.classes), (5, &open(&y).unwrap().classes));
+    write_png(&y.join("images/train/3.png"), 8, 8, [0; 3]);
+    write(&y.join("labels/train/3.txt"), "0 0.5 abc 0.5 0.5\n");
+    let (full, val) = (open(&y).unwrap(), open_splits(&y, &opts, &[Split::Val]).unwrap());
+    assert_eq!((val.classes.len(), &val.classes), (5, &full.classes));
+    // The classes come from every split, the left out images only from the asked one.
+    assert_eq!((full.report.left_out(), val.report.left_out(), val.val.entries().len()), (2, 0, 1));
+    assert_eq!(val.report.left_out_warning(), None, "{:?}", val.report);
 
     let c = t.join("coco");
     write_png(&c.join("val2017/9.png"), 20, 20, [5; 3]);
