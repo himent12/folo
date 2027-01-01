@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 from enum import IntEnum
 from importlib import import_module
 from typing import Any, Dict, Optional, Type
@@ -135,11 +134,7 @@ def _invalid_config(message: str) -> FoloInvalidConfigError:
 
 def _require_extra(module: str, label: str, what: str, package: Optional[str] = None, *, code: Optional[str] = None) -> Any:
     """Imports an optional extra or raises :class:`FoloMissingToolError` with install guidance."""
-    if "." not in module:
-        mod = sys.modules.get(module)
-        if mod is not None:
-            return mod
     try:
-        return import_module(module)
+        return __import__(module) if "." not in module else import_module(module)
     except ImportError as exc:
         raise FoloMissingToolError(f"{what} needs {label}: pip install {package or module}", code=code) from exc
