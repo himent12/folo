@@ -77,6 +77,9 @@ impl Trainer {
     }
 
     pub(super) fn report_end(&mut self, r: Result<TrainSummary>) -> Result<TrainSummary> {
+        // Not when this trainer's epochs end: other ranks of a local swarm and an epoch fed ahead may still load images
+        // then. By now all of them have ended.
+        self.finish_disk_cache();
         match r {
             Ok(s) => {
                 self.emitter.ended(s.status, s.time_limit.then_some("time_limit"));
@@ -316,7 +319,6 @@ impl Trainer {
         if let Some(w) = plots.and_then(super::plots::RunPlots::finish) {
             self.log_warn(w);
         }
-        self.finish_disk_cache();
         // A stop inside an epoch comes before the averaged weights are brought up to date.
         if let Some(lora) = &self.lora {
             lora.sync_ema(self.ema.as_ref())?;

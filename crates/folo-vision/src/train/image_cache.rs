@@ -65,7 +65,7 @@ impl Trainer {
         }
     }
 
-    /// The same at the end of a run, once the last images are written.
+    /// The same once nothing loads images for the run any more, after the last of them is written.
     pub(super) fn finish_disk_cache(&mut self) {
         self.loader.flush_disk_cache();
         self.check_disk_cache();

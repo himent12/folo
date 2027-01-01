@@ -15,7 +15,7 @@ fn cfg() -> TrainConfig {
 }
 
 /// Synthetic images in files of different shapes, larger and smaller than the training size.
-fn data(dir: &Path) -> TrainData {
+pub(super) fn data(dir: &Path) -> TrainData {
     let source = synthetic_data(12, &["circle", "square"], 4, 0.25);
     let files = |ds: &Arc<dyn Dataset>, split: Split| -> Arc<dyn Dataset> {
         let entry = |i: usize| {
