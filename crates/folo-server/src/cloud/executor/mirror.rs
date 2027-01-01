@@ -11,8 +11,8 @@ use folo_api::{
 };
 use folo_client::transfer::{self, Control, TransferError};
 use folo_client::{Client, encode};
-use folo_nn::io::FORMAT_VERSION;
 use folo_nn::io::safetensors::Container;
+use folo_nn::io::{FORMAT_VERSION, FileKind};
 
 use crate::cloud::state::Outcome;
 use crate::cloud::worker;
@@ -347,7 +347,7 @@ fn check_copy(staged: &Path, last: bool) -> std::result::Result<(), TransferErro
     let what = match folo_vision::train::open_checkpoint(staged) {
         Ok(file) if last && file.checkpoint().is_none() => "the copy has no training state",
         Ok(_) => return Ok(()),
-        Err(folo_vision::Error::Nn(folo_nn::Error::Metadata(_))) if is_intact(staged) => return Ok(()),
+        Err(folo_vision::Error::Nn(folo_nn::Error::Metadata(_))) if is_intact(staged, last) => return Ok(()),
         Err(e) => {
             tracing::debug!("a weights file copied from a worker is damaged: {e}");
             "the copy arrived damaged"
@@ -359,15 +359,23 @@ fn check_copy(staged: &Path, last: bool) -> std::result::Result<(), TransferErro
 
 /// Whether a file with metadata that this version refuses is what the worker wrote. Zeros in the step counters, the
 /// first tensors, are refused in the same way as a setting of a newer FOLO, so the checksum decides. A file without one
-/// counts as intact only if it has another format.
-fn is_intact(path: &Path) -> bool {
+/// counts as intact only if it has a newer format. For `last.folo` it must also say that it is a checkpoint and have
+/// its training config.
+fn is_intact(path: &Path, last: bool) -> bool {
     let intact = || {
         let header = Container::read_header(path).ok()?;
         let meta = header.metadata.as_ref()?;
         let train = meta.get("folo.train").and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
+        let train = train.as_ref().and_then(|t| t.as_object());
+        if last && (train.is_none() || meta.get("folo.kind")? != FileKind::Checkpoint.as_str()) {
+            return None;
+        }
         match train.and_then(|t| t.get("data_crc32")?.as_u64()) {
             Some(written) => Some(written == u64::from(header.read_data_crc32(path).ok()?)),
-            None => Some(meta.get("folo.format")?.split('.').next() != Some(FORMAT_VERSION)),
+            None => {
+                let major = |format: &str| format.split('.').next()?.parse::<u32>().ok();
+                Some(major(meta.get("folo.format")?)? > major(FORMAT_VERSION)?)
+            }
         }
     };
     intact().unwrap_or(false)
@@ -467,9 +475,9 @@ mod tests {
             config["from_the_future"] = 1.into();
             m["folo.config"] = config.to_string().into();
         });
-        let format = |file| edited(file, |m| m["folo.format"] = "99".into());
+        let format = |file, format: &str| edited(file, |m| m["folo.format"] = format.into());
 
-        let newer = [format(&good), format(&bare), setting];
+        let newer = [format(&good, "99"), format(&bare, "99.1"), setting];
         for (i, whole) in [&good, &bare].into_iter().chain(&newer).enumerate() {
             std::fs::write(&staged, whole).unwrap();
             assert_eq!(folo_nn::io::ModelFile::open(&staged).is_ok(), i < 2);
@@ -477,8 +485,10 @@ mod tests {
             publish(&staged, &dest, &mut || panic!("the check still holds the file open")).unwrap();
             assert!(std::fs::read(&dest).unwrap() == *whole);
         }
-        let steps = [&good, &bare, &newer[0], &newer[2]].map(|f| with_another_step(f));
-        for damaged in steps.iter().map(Vec::as_slice).chain([&good[..good.len() / 2], &[]]) {
+        let mut refused = Vec::from([&good, &bare, &newer[0], &newer[2]].map(|f| with_another_step(f)));
+        refused.extend(["", "x", "0", ".99"].map(|f| format(&bare, f)));
+        refused.extend([good[..good.len() / 2].to_vec(), Vec::new()]);
+        for damaged in &refused {
             std::fs::write(&staged, damaged).unwrap();
             assert!(is_damaged(&check_copy(&staged, true).unwrap_err()));
         }
@@ -495,6 +505,16 @@ mod tests {
         check_copy(&staged, false).unwrap();
         let refused = check_copy(&staged, true).unwrap_err();
         assert!(is_damaged(&refused) && refused.to_string().contains("no training state"), "{refused}");
+
+        // This version cannot open the same weights in a newer format, nor a file that only calls itself a checkpoint.
+        let newer = edited(&std::fs::read(&staged).unwrap(), |m| m["folo.format"] = "99".into());
+        let named = edited(&newer, |m| m["folo.kind"] = "checkpoint".into());
+        let trained = edited(&newer, |m| m.extend([("folo.train".into(), "{}".into())]));
+        for file in [&newer, &named, &trained] {
+            std::fs::write(&staged, file).unwrap();
+            check_copy(&staged, false).unwrap();
+            assert!(is_damaged(&check_copy(&staged, true).unwrap_err()));
+        }
     }
 
     #[test]
