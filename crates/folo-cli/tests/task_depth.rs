@@ -229,4 +229,10 @@ fn a_depth_model_is_exported_and_runs_on() {
     assert_match(&onnx, json!({ "task": "depth", "imgsz": 64, "batch": "dynamic" }));
     assert_eq!(varr(&onnx["outputs"]).iter().map(|o| vs(&o["name"])).collect::<Vec<_>>(), ["depth"]);
     assert!(vu(&onnx["bytes"]) > 0, "{onnx}");
+
+    // The shape of a camera, and a depth for every fourth pixel of each side.
+    let wide = t.ok("export --model @depth.folo --format onnx --output @wide.onnx --frame 1280x480");
+    assert_match(&wide, json!({ "task": "depth", "imgsz": 64, "height": 32, "width": 64 }));
+    assert_eq!(wide["inputs"][0]["shape"], json!([1, 3, 32, 64]));
+    assert_eq!(wide["outputs"][0]["shape"], json!([1, 1, 8, 16]));
 }

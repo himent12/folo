@@ -21,7 +21,7 @@ use folo_vision::model::quant;
 use folo_vision::model::v2::{
     DEFAULT_AREA_ATTN_AREAS, DEFAULT_IOU_FUSION_ALPHA, FoloBlock, HyperContext, LoopedFdrHead, ScalingV2,
 };
-use folo_vision::train::{AutoBatchRequest, estimate_training_footprint};
+use folo_vision::train::{AutoBatchRequest, estimate_training_footprint, forward_gflops};
 use folo_vision::{Detector, TrainConfig, TrainOptions, Trainer};
 
 use crate::*;
@@ -127,6 +127,12 @@ fn v2_fused_gflops(m: &FoloV2Model, imgsz: usize) -> f64 {
             }
         }
     }
+    // The linear layers of the neck see one vector of the whole image.
+    for (name, t) in m.named_parameters() {
+        if name.starts_with("neck.") && t.dims().len() == 2 {
+            flops += 2.0 * t.numel() as f64;
+        }
+    }
     flops / 1e9
 }
 
@@ -140,10 +146,12 @@ fn folo2_frontier_params_gflops_serde_groups_and_footprint() {
     }
 
     let measure = |label: &str, cfg: FoloV2Config| -> (usize, f64) {
+        let counted = forward_gflops(&cfg.to_model_config().unwrap(), 640).unwrap();
         let mut m = v2_model(cfg, Some(7));
         m.fuse().unwrap();
         let (params, gflops) = (m.num_parameters(), v2_fused_gflops(&m, 640));
         println!("{label:<58} params={params:>10}  GFLOPs@640={gflops:.2}");
+        assert!((counted - gflops).abs() < 1e-9, "{label}: {counted} counted from the config");
         (params, gflops)
     };
 
@@ -152,6 +160,10 @@ fn folo2_frontier_params_gflops_serde_groups_and_footprint() {
     let (n_front_p, n_front_g) =
         measure("folo2-n wide_p5+spe+fdr1+cls_ctx+mhc", frontier_cfg("n", 80, 0).with_area_attn(false));
     let _ = measure("folo2-n wide_p5+spe+area_attn+fdr1+cls_ctx+mhc", frontier_cfg("n", 80, 0));
+    let _ = measure(
+        "folo2-n fdr2+edge_sample+iou",
+        v2_cfg("n", 80).with_fdr_loops(2).with_fdr_edge_sample(true).with_iou_head(true),
+    );
     assert_eq!(ScalingV2::of(&v2_cfg("n", 80).with_wide_p5(true)).ch(1024), 256);
     assert!(n_wide_p > n_base_p && n_wide_p < YOLO26N_FUSED_PARAMS && n_front_p < YOLO26N_FUSED_PARAMS);
     assert!(n_wide_g < 6.0 && n_front_g < 6.2, "n GFLOPs too high: {n_wide_g:.2} / {n_front_g:.2}");

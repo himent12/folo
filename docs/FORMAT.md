@@ -76,7 +76,7 @@ All values are strings; structured values are JSON encoded into a string.
 | `folo.best` | checkpoint | JSON: early-stopping state `{ "epoch": <best epoch, -1 if none>, "fitness": <best fitness, null if none> }`, see docs/MODEL.md (validation schedule) |
 | `folo.rank_table` | no | Compact DFL-Rank JSON from `bench/fusion/train_rank.py` with `num_features` 25 or 27. The 27-feature variant requires a v2 IoU head and `iou_alpha = 0`. |
 | `folo.edge_table` | no | Compact Box-Edges v1 JSON from `bench/fusion/train_edges.py --json` for RGB detectors. |
-| `folo.coco_fit` | no | `"true"` on COCO-fitted detection checkpoints/weights (used by preset resolution to gate COCO-calibrated `DFL-Rank` rules; preserved by `folo weights soup` only when every input carries `folo.coco_fit = "true"`) |
+| `folo.coco_fit` | no | `"true"` on COCO-fitted detection checkpoints/weights (used by preset resolution to gate COCO-calibrated `DFL-Rank` rules; [`folo weights tables`](CLI.md#coco-mark) sets and removes it; `"false"` unmarks a published file; training never keeps it; preserved by `folo weights soup` only when every input carries `folo.coco_fit = "true"`) |
 | `folo.wiou_iou_mean` | checkpoint, if `wiou_v3` | Decimal `f32` string holding the WIoU v3 running EMA `L_IoU_bar` for the one-to-many head |
 | `folo.wiou_iou_mean_o2o` | checkpoint, if `wiou_v3` + `o2o` | Decimal `f32` string holding the WIoU v3 running EMA `L_IoU_bar` for the one-to-one head |
 | `folo.nonfinite_streak` | checkpoint | Consecutive non-finite batch count at the end of the checkpoint's epoch (carried across resumes toward `MAX_NONFINITE_BATCHES = 10`) |
@@ -263,7 +263,7 @@ Older files fall back to the built-in COCO coefficients.
 bytes, including packed blocks, EMA and optimizer state. Detection weight export, Conv+BN
 fusion and LUT packing preserve both keys. `folo train --weights`, `folo weights soup`,
 structural `folo weights condense` and `folo quantize` discard them because transfer, averaging,
-pruning and int8 inference can change the detector outputs. Fit new tables for the resulting model.
+pruning and int8 inference can change the detector outputs. `folo train --resume` discards them too. Fit new tables for the resulting model.
 
 ## Packed detector weights
 
@@ -500,17 +500,17 @@ checks this count even when a change would leave `steps_per_epoch` unchanged. Ch
 keep counting all boxes on resume and subsequent saves. Use a binary that supports the key to resume new runs.
 
 ### Checksum of a checkpoint
-The checkpoints of a detector run store two checksums in `folo.train`, as JSON numbers. Both are the CRC-32 of zip and
-PNG, which Python has as `zlib.crc32`:
+The checkpoints of detector, World and omni runs store two checksums in `folo.train`, as JSON numbers. Both are the
+CRC-32 of zip and PNG, which Python has as `zlib.crc32`:
 - `data_crc32` covers the file's data section, every byte after the header.
 - `ema_crc32` covers the bytes of all `ema.*` tensors, `ema.__updates` included, joined in the order of their offsets.
   A checkpoint without averaged weights does not have it.
 
-Neither covers the header. Both are optional, and a missing one is no error: older versions of FOLO do not write them,
-and World and omni checkpoints do not have them. Zeros or parts of another file leave the header and the layout valid,
-so the acceptance rules above do not find them.
-- **Resume** compares `data_crc32` before the run starts, and refuses the file if it differs. If `ema_crc32` still
-  matches then, the message says how a new run starts from the averaged weights.
+Neither covers the header, with the epoch, the schedule and the random state in it. Both are optional, and a missing
+one is no error: older versions of FOLO do not write them. Zeros or parts of another file leave the header and the
+layout valid, so the acceptance rules above do not find them.
+- **Resume** compares `data_crc32` before the run starts, and refuses the file if it differs. If `ema_crc32` of a
+  detector still matches then, the message says how a new run starts from the averaged weights.
 - **Inference, export and a start with `--weights`** compare neither.
 - **A reader that uses only the averaged weights** can compare `ema_crc32`, if the model namespace has no non-floating
   tensor. Such a tensor is not part of `ema.*` ([EMA](#ema)). In every other case `data_crc32` is the one to compare.

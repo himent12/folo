@@ -7,8 +7,8 @@ use std::sync::Arc;
 use folo_api::LogLevel;
 use folo_core::Device;
 use folo_core::rng::Rng;
-use folo_data::{DataLoader, Letterbox, LetterboxOptions, LoaderConfig, RamCache, VfmStore};
-use folo_nn::io::{BestState, ModelConfig, ModelFile};
+use folo_data::{DataLoader, LoaderConfig, RamCache, VfmStore};
+use folo_nn::io::{BestState, Metadata, ModelConfig, ModelFile};
 use folo_nn::optim::{GradAccumulator, OptimKind};
 use folo_nn::{
     DEFAULT_ONE_CYCLE_DIV_FACTOR, DEFAULT_ONE_CYCLE_PCT_START, EmaMode, EmaPowerConfig, EmaState, GradScaler,
@@ -22,11 +22,13 @@ use super::view::Source;
 use super::{
     AMP_KEY, AutoBatchPlan, CLOSE_MOSAIC_KEY, LrScheduleKind, NONFINITE_STREAK_KEY, ResolvedOptim,
     ResumeOverrides, SHORT_RUN_STEPS, TRAIN_IMAGES_KEY, TrainConfig, TrainData, TrainOptions, Trainer,
-    WIOU_IOU_MEAN_KEY, WIOU_IOU_MEAN_O2O_KEY, amp_support, can_place, f32_decimal, place_detector,
+    WIOU_IOU_MEAN_KEY, WIOU_IOU_MEAN_O2O_KEY, amp_support, can_place, f32_decimal, object_size,
+    place_detector,
 };
 use crate::error::{Error, Result};
 use crate::loss::LossConfig;
 use crate::model::{Detector, HeadMode};
+use crate::preset::COCO_FIT_META_KEY;
 
 /// The closing epochs a resumed run keeps: [`CLOSE_MOSAIC_KEY`] of its `folo.train`, or `min(close_mosaic, epochs)`.
 pub fn resumed_close_mosaic(train: &serde_json::Value, cfg: &TrainConfig) -> u32 {
@@ -84,29 +86,6 @@ fn validate_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptions, is_r
     cfg.validate()
 }
 
-// Normalize the mean box area by the finest grid cell. Only use
-// training annotations, without decoding images or changing the sampler.
-fn tiny_box_area(train: &dyn folo_data::Dataset, imgsz: u32, stride: u32) -> Option<f64> {
-    let opts = LetterboxOptions::default();
-    let (mut sum, mut count) = (0.0, 0usize);
-    for i in 0..train.len() {
-        // Datasets without image headers use square normalized coordinates.
-        let resized = match train.image_size(i) {
-            Some((w, h)) if w > 0 && h > 0 => Letterbox::compute(w, h, imgsz, imgsz, &opts).resized,
-            _ => [imgsz; 2],
-        };
-        let [width, height] = resized.map(|v| f64::from(v) / f64::from(stride));
-        for b in train.boxes(i) {
-            let area = (f64::from(b.w) * width) * (f64::from(b.h) * height);
-            if area.is_finite() && area > 0.0 {
-                sum += area;
-                count += 1;
-            }
-        }
-    }
-    (count > 0 && sum <= count as f64).then_some(sum / count as f64)
-}
-
 // A cell center offset uniform on [-1/2, 1/2] adds 1/12 to the mean
 // squared distance from center to edge. Match this RMS in stride units,
 // so each coarser level initially spans a correspondingly larger object.
@@ -161,6 +140,8 @@ impl Trainer {
         let transfer_mc = resolve_transfer_config(&mut cfg, &data, opened.as_ref().map(|(_, f)| f))?;
         let mut t = Self::build(cfg, data, opts, None, transfer_mc.as_ref(), opened.as_ref(), shared_ram)?;
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), opened.is_none());
+        let small = object_size::small_class_note(t.data.train.as_ref(), &t.data.classes, &t.cfg);
+        t.pending_logs.extend(small.map(|note| (LogLevel::Info, note)));
         t.record_sources(opened.as_ref().map(|(_, f)| f));
         Ok(t)
     }
@@ -262,6 +243,10 @@ impl Trainer {
         t.best = r.best;
         t.extra_meta = extra.clone();
         [AMP_KEY, WIOU_IOU_MEAN_KEY, WIOU_IOU_MEAN_O2O_KEY].into_iter().for_each(|k| {
+            t.extra_meta.remove(k);
+        });
+        // A calibration that was attached to the checkpoint belongs to its weights, not to those of later epochs.
+        [COCO_FIT_META_KEY, Metadata::RANK_TABLE, Metadata::EDGE_TABLE].into_iter().for_each(|k| {
             t.extra_meta.remove(k);
         });
         let parse_pos = |k: &str, def: f32| -> Result<f32> {
@@ -494,7 +479,9 @@ impl Trainer {
         let mut model = Detector::from_model_config(&mconf, &mut Rng::seed(cfg.seed))?;
         if cfg.tiny_box_prior && !is_resume && !cfg.transfer {
             let stride = model.strides()[0];
-            let message = if let Some(area) = tiny_box_area(data.train.as_ref(), cfg.imgsz, stride) {
+            let message = if let Some(area) =
+                object_size::tiny_box_area(data.train.as_ref(), cfg.imgsz, stride)
+            {
                 init_tiny_boxes(&model, area)?;
                 format!(
                     "tiny box prior applied for a mean training box area of {:.2} px² at stride {stride}",

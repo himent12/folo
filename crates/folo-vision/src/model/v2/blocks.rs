@@ -176,7 +176,7 @@ impl WsQARepConv3x3 {
     pub(super) fn build(c_in: usize, c_out: usize, init_ctx: &mut LayerInit) -> Self {
         // A strict fused load replaces both tensors. Use the same frozen, biased
         // placeholder as Conv+BN instead of building and folding training branches.
-        if matches!(init_ctx, LayerInit::Load(meta) if meta.fused) {
+        if init_ctx.is_fused_load() {
             let layer = init_ctx.conv(c_in, c_out, 3, 1);
             return Self {
                 branches: None,
@@ -855,14 +855,10 @@ mod tests {
 
     #[test]
     fn fused_rep_load_builds_only_the_final_convolution() {
-        use folo_nn::io::{FileKind, Metadata, ModelConfig};
-
-        let cfg = ModelConfig::new_v2("n", 1).unwrap();
-        let mut meta = Metadata::new(FileKind::Weights, cfg, vec!["a".into()], 64).unwrap();
-        meta.fused = true;
+        let config = &folo_nn::io::ModelConfig::new_v2("n", 1).unwrap();
         // Inspect the layer before model-level fusion could hide a redundant branch fold.
         for ci in [4, 8] {
-            let rep = WsQARepConv3x3::build(ci, 4, &mut LayerInit::Load(&meta));
+            let rep = WsQARepConv3x3::build(ci, 4, &mut LayerInit::Load { config, fused: true });
             assert!(rep.branches.is_none() && rep.bn.is_none());
             assert_eq!(rep.act, Activation::Silu);
             let conv = rep.fused.unwrap();

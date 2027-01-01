@@ -1,11 +1,13 @@
 //! Unit tests of the trainer's internals on micro runs.
 
+mod calibration;
 mod checksum;
 mod class_weights;
 mod freeze_and_lr;
 mod image_cache;
 mod image_cache_end;
 mod local_swarm;
+mod object_size;
 mod optim_and_loss;
 mod plots;
 mod recipe;

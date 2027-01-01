@@ -285,6 +285,30 @@ fn rev2_o2o_resume_without_validation_clears_best_from_val() {
 }
 
 #[test]
+fn a_damaged_checkpoint_is_refused() {
+    let (ds_dir, dir) = (TestDir::new("omni-damaged-ds"), TestDir::new("omni-damaged"));
+    let (train_ds, _, mcfg) = make_tiny_vision_ds(&ds_dir, 6, 32, 911);
+    let mut trainer = new_vision_tr(mcfg, 912, train_ds.clone(), None, vision_cfg(2, 4, 913), None).unwrap();
+    trainer.train_epoch(0, None).unwrap().unwrap();
+    let path = dir.join("last.folo");
+    trainer.save_checkpoint(&path, 1).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    let (mut zeros, mut one_bit) = (good.clone(), good.clone());
+    zeros[good.len() / 2..].fill(0);
+    *one_bit.last_mut().unwrap() ^= 1;
+    for (bytes, refused) in [(&good, false), (&zeros, true), (&one_bit, true)] {
+        std::fs::write(&path, bytes).unwrap();
+        let message =
+            OmniTrainer::resume_vision(&path, train_ds.clone(), None, None).err().map(|e| e.to_string());
+        assert_eq!(message.is_some(), refused, "{message:?}");
+        if let Some(message) = message {
+            let says = format!("{} does not match its checksum", folo_api::json::path(&path));
+            assert!(message.contains(&says) && message.ends_with("Otherwise start a new run"), "{message}");
+        }
+    }
+}
+
+#[test]
 fn best_metric_validation_and_serde() {
     assert!(
         OmniBestMetric::ValPsnr.validate().is_ok()

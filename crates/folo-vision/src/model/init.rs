@@ -2,7 +2,7 @@
 
 use folo_core::rng::Rng;
 use folo_core::{Shape, Tensor};
-use folo_nn::io::{Metadata, ModelConfig};
+use folo_nn::io::ModelConfig;
 use folo_nn::{
     Activation, BN_EPS, BN_MOMENTUM, BatchNorm2d, Conv2d, Conv2dConfig, ConvBnAct, Linear, Result, init,
 };
@@ -50,36 +50,44 @@ impl<'a> Init<'a> {
 /// private so new models and partial loads always draw from the seeded stream.
 pub(super) enum LayerInit<'a> {
     Seeded(Init<'a>),
-    Load(&'a Metadata),
+    /// `fused` says whether the file is.
+    Load {
+        config: &'a ModelConfig,
+        fused: bool,
+    },
     Ema(&'a ModelConfig),
 }
 
 impl LayerInit<'_> {
     /// A tensor of zeros that a file or a copy overwrites.
     fn empty(&self, shape: impl Into<Shape>) -> Tensor {
+        self.full(shape, 0.0)
+    }
+
+    /// A tensor with `value` in every element, the start value of a fresh model.
+    pub(super) fn full(&self, shape: impl Into<Shape>, value: f32) -> Tensor {
         let shape = shape.into();
         match self {
             // Ordinary memory. A buffer of the engine's cache goes back there when the model moves to a GPU, and the
             // cache keeps it, because it was once missing.
-            Self::Load(_) => {
-                let zeros = vec![0f32; shape.numel()];
-                Tensor::from_vec(zeros, shape).expect("a zero for each element")
+            Self::Load { .. } => {
+                let values = vec![value; shape.numel()];
+                Tensor::from_vec(values, shape).expect("a value for each element")
             }
             // A training run asks the cache for them again.
-            Self::Ema(_) | Self::Seeded(_) => Tensor::zeros(shape),
+            Self::Ema(_) | Self::Seeded(_) => Tensor::full(shape, value),
         }
     }
 
     /// Whether the tensors come from a fused file, which holds folded scales inside its convolutions.
     pub(super) fn is_fused_load(&self) -> bool {
-        matches!(self, Self::Load(m) if m.fused)
+        matches!(self, Self::Load { fused: true, .. })
     }
 
     pub(super) fn batch_norm(&self, c: usize) -> BatchNorm2d {
         let (eps, momentum) = match self {
             Self::Seeded(i) => (i.bn_eps, i.bn_momentum),
-            Self::Load(m) => (m.config.bn_eps, m.config.bn_momentum),
-            Self::Ema(c) => (c.bn_eps, c.bn_momentum),
+            Self::Load { config: c, .. } | Self::Ema(c) => (c.bn_eps, c.bn_momentum),
         };
         BatchNorm2d::with_options(c, eps, momentum)
     }
@@ -96,7 +104,7 @@ impl LayerInit<'_> {
         let cfg = Conv2dConfig::new(c1, c2, k).stride(s).groups(g);
         match self {
             Self::Seeded(i) => ConvBnAct::with_config(cfg, act, i.bn_eps, i.bn_momentum, i.rng),
-            Self::Load(_) | Self::Ema(_) => {
+            Self::Load { .. } | Self::Ema(_) => {
                 // A fused file already contains the bias. Folded parameters have gradients off.
                 let fused = self.is_fused_load();
                 let conv = self.empty_conv(cfg.bias(fused), !fused);
@@ -123,7 +131,7 @@ impl LayerInit<'_> {
     pub(super) fn conv2d(&mut self, cfg: Conv2dConfig) -> Conv2d {
         match self {
             Self::Seeded(i) => Conv2d::new(cfg, i.rng),
-            Self::Load(_) | Self::Ema(_) => self.empty_conv(cfg, true),
+            Self::Load { .. } | Self::Ema(_) => self.empty_conv(cfg, true),
         }
     }
 
@@ -138,7 +146,7 @@ impl LayerInit<'_> {
     fn linear_with_bias(&mut self, inputs: usize, outputs: usize, bias: bool) -> Linear {
         match self {
             Self::Seeded(i) => Linear::new(inputs, outputs, bias, i.rng),
-            Self::Load(_) | Self::Ema(_) => Linear {
+            Self::Load { .. } | Self::Ema(_) => Linear {
                 weight: self.empty([outputs, inputs]).requires_grad_(),
                 bias: bias.then(|| self.empty([outputs]).requires_grad_()),
             },
@@ -158,7 +166,7 @@ impl LayerInit<'_> {
     pub(super) fn uniform(&mut self, shape: [usize; 4], bound: f64) -> Tensor {
         match self {
             Self::Seeded(i) => init::uniform(shape, bound, i.rng),
-            Self::Load(_) | Self::Ema(_) => self.empty(shape),
+            Self::Load { .. } | Self::Ema(_) => self.empty(shape),
         }
     }
 
@@ -166,7 +174,7 @@ impl LayerInit<'_> {
         let shape = shape.into();
         match self {
             Self::Seeded(i) => Tensor::randn(shape, 0.0, std, i.rng),
-            Self::Load(_) | Self::Ema(_) => self.empty(shape),
+            Self::Load { .. } | Self::Ema(_) => self.empty(shape),
         }
     }
 }

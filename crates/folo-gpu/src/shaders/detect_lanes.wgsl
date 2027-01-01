@@ -6,10 +6,10 @@ fn non_finite_v(x: VF) -> VB { return (bitcast<VU>(x) & VU(0x7f800000u)) == VU(0
 fn is_nan_v(x: VF) -> VB { return (bitcast<VU>(x) & VU(0x7fffffffu)) > VU(0x7f800000u); }
 fn fexp_v(x: VF) -> VF {
     let xc = clamp(x, VF(-104.0), VF(89.0)); let z = fma(xc, VF(1.442695041), VF(12582912.0));
-    let n = z - VF(12582912.0); let r = fma(n, VF(2.1219444e-4), fma(n, VF(-0.6933594), xc));
+    let ni = bitcast<VI>(z) - VI(0x4b400000); let n = VF(ni); let r = fma(n, VF(2.1219444e-4), fma(n, VF(-0.6933594), xc));
     var p = VF(8.290312e-3); p = fma(p, r, VF(4.1897953e-2)); p = fma(p, r, VF(1.6667636e-1));
     p = fma(p, r, VF(4.999915e-1)); p = fma(p, r, VF(9.999997e-1));
-    let y = fma(p, r, VF(1.0)); let ni = bitcast<VI>(z) - VI(0x4b400000); let n1 = ni >> VU(1u); let n2 = ni - n1;
+    let y = fma(p, r, VF(1.0)); let n1 = ni >> VU(1u); let n2 = ni - n1;
     return (y * bitcast<VF>(VU(n1 + VI(127)) << VU(23u))) * bitcast<VF>(VU(n2 + VI(127)) << VU(23u));
 }
 fn log1p_unit_v(e: VF) -> VF {

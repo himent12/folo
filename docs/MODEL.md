@@ -562,6 +562,10 @@ parameters (0.65%). The option is stored in the new file, and a fine-tune from t
 too if the class count will change: 100 or more classes would get a width of 100, and `--set cls_channels=80` makes
 every hidden layer fit a model for the 80 classes of COCO.
 
+Measured with the published `folo-n` on 26 RF100-VL datasets, 100 epochs, one run each, best AP on the validation
+images: `--set cls_channels=80` made no clear difference, +0.07 AP (95% interval over the datasets -0.36 to +0.45).
+During the first half of a 100-epoch run, the model with `cls_channels=80` was ahead on average.
+
 `transfer_match_classes` copies the outputs of classes with the same name. This needs the same width too. A class is a
 row of the output weight and of its bias, so where the weight does not fit or is not in the file, the bias stays fresh
 as well. The training log reports the loaded tensors, a class branch of another width, and how many class outputs were
@@ -1115,7 +1119,9 @@ Effective weight decay: `wd = weight_decay · batch · accumulate / nbs`.
   the defaults of Ultralytics' `MuSGD` class), from pretrained weights with `musgd.muon` / `musgd.sgd` (default 0.2 / 1.0,
   the reference trainer's). Whether a run starts from weights is `TrainConfig.transfer`, which the trainer sets from
   `--weights` and stores with the run, so a resume resolves the same. An explicit `sgd`/`adamw`/`musgd` uses `lr0`,
-  `momentum`, `warmup_bias_lr` and `musgd.*` as given. Rule 6 is rule 7 without the ViT and ConvNeXt AdamW branch; rule 5 is rule 6
+  `momentum`, `warmup_bias_lr` and `musgd.*` as given. If a new detector run names `musgd`
+  and keeps 0.2 / 1.0 where `auto` would take MuSGD with 0.5 / 0.5, its log says at the start that 0.5 / 0.5 did better
+  in short tests. A resumed run does not repeat it. Rule 6 is rule 7 without the ViT and ConvNeXt AdamW branch; rule 5 is rule 6
   with `lr0 = 0.01` for every run; rule 4 is rule 5 with `musgd.*` for every run.
 
 Why the step weights (docs/notes/hill/r2-learn.md): from scratch 0.5 / 0.5 trains folo-n on the COCO proxy to AP 0.1234
@@ -1319,9 +1325,10 @@ write in flight (a panic) waits for it without delivering any event.
 
 **On a GPU** (`--device gpu:0`, or `auto` with an adapter) the same loop runs with everything on the device: the model,
 the EMA, the optimizer state and the accumulation buffers live there; the loader delivers `u8` pixels and a feeder
-thread stages the next batch in a mapped buffer while the current step runs, so a step starts with one buffer copy
-and a `u8 → f32 / 255` conversion on the device (the same thread stages the VFM feature targets of the scales the epoch
-distills, §8.9, one batch ahead; one that would take a batch above 128 MiB of staging uploads with the step instead);
+thread stages the next batch in a mapped buffer while the current step runs, so a step starts with one buffer copy and
+a `u8 → f32 / 255` conversion on the device (the same thread stages the VFM feature targets of the scales the epoch
+distills, §8.9, one batch ahead; one that would take a batch above 128 MiB of staging, without the 256 unused bytes of
+a buffer up to 16 MiB, uploads with the step instead);
 the loss is folo-gpu's (§7.4); global-norm clipping computes the norm
 and the factor on the device. A step waits for the GPU twice, both after the loss: the reported items and the
 finiteness check of the running statistics (one readback for all of them). Validation uploads `u8` batches too and
@@ -2045,8 +2052,9 @@ rules preserve the `[0, 1]` score scale, single-label prediction with `conf > 0.
 to `0.10` so nearby supporting anchors enter the cluster before filtering final calibrated scores by `score > conf`;
 validation (`multi_label`, `conf = 0.001`) extracts at `conf` and re-ranks all kept boxes without post-filtering.
 Every score rule sees at least 300 kept boxes, and the list is cut to `max_det` after it. So for one view, a smaller
-`max_det` gives the first boxes of the default result. Tiles and augmented views are each cut this way before they are
-merged, so there a small `max_det` can still give other or fewer boxes.
+`max_det` gives the first boxes of the default result. Augmented views are each cut this way before they are merged, so
+there a small `max_det` can still give other or fewer boxes. Tiles give at least 300 boxes each to the merge
+([docs/VISION.md](VISION.md#tiled-inference-sahi)).
 With exclusive ownership demoting duplicates, keeping `--iou 0.70` (instead of `B*`'s `0.65`) recovers high-IoU boxes:
 on a locked 50/50 val2017 dev/test split (1,000 paired bootstrap resamples), `--fusion dfl --iou 0.7 --max-det 1000`
 with `--score elc` / `--score dfl-consensus` reaches **0.3758 / 0.3759** on `folo-n v5` (`+0.0058` over B0, `+0.0010`

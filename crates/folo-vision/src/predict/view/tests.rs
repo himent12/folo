@@ -1,6 +1,7 @@
 use folo_data::LetterboxOptions;
 
 use super::*;
+use crate::tile::{TileRect, crop_tile};
 
 fn byte(i: usize) -> u8 {
     (i.wrapping_mul(2654435761) >> 13) as u8
@@ -118,6 +119,76 @@ fn uploads_and_copies_are_packed_rgb_from_any_byte() {
             }
         });
     }
+}
+
+/// Tiles are parts of a frame, so a part must give the same pixels as an owned copy in every use.
+#[test]
+fn a_part_of_a_view_reads_like_an_owned_copy() {
+    let parts = [
+        // Everything, then the canvas size at two edges. The last one ends with the last byte of the frame.
+        (0, 0, 150, 90),
+        (0, 0, 64, 64),
+        (86, 26, 64, 64),
+        // Whole blocks, bilinear with a prefilter, and enlarged.
+        (3, 5, 128, 80),
+        (11, 0, 97, 90),
+        (40, 7, 20, 31),
+        // One pixel, one row and one column.
+        (149, 89, 1, 1),
+        (0, 17, 150, 1),
+        (149, 0, 1, 90),
+    ];
+    with_views(150, 90, |kind, img, view| {
+        for (x, y, w, h) in parts {
+            let want = crop_tile(img, TileRect { x, y, width: w, height: h }).unwrap();
+            let lb = Letterbox::compute(w, h, 64, 64, &LetterboxOptions::default());
+            let (mut want_planar, mut want_words) = (vec![0f32; 3 * 64 * 64], vec![0; 64 * 64]);
+            lb.apply_planar_f32(&want, PAD_VALUE, INV_255, &mut want_planar);
+            lb.apply_rgb0_u8(&want, PAD_VALUE, &mut want_words);
+
+            let (left, top) = (x / 2, y / 2);
+            let outer = view.crop(left, top, 150 - left, 90 - top).unwrap();
+            for part in [view.crop(x, y, w, h), outer.crop(x - left, y - top, w, h)] {
+                let part = part.unwrap();
+                let tag = format!("{kind} {w}x{h} at ({x}, {y})");
+                assert_eq!((part.width(), part.height()), (w, h), "{tag}");
+                assert_eq!(part.to_image(), want, "{tag}");
+                let mut bytes = vec![0; part.rgb_len()];
+                part.upload(0, (&mut bytes[..]).into());
+                assert_eq!(bytes, want.data, "{tag}");
+
+                let (mut planar, mut words) = (vec![f32::NAN; 3 * 64 * 64], vec![u32::MAX; 64 * 64]);
+                part.letterbox_planar(&lb, &mut planar);
+                part.letterbox_rgb0(&lb, &mut words);
+                let same = planar.iter().zip(&want_planar).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same && words == want_words, "{tag}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_part_must_be_inside_its_view() {
+    with_views(5, 4, |kind, _, view| {
+        for (x, y, w, h) in [
+            (0, 0, 0, 1),
+            (0, 0, 1, 0),
+            (5, 0, 1, 1),
+            (0, 4, 1, 1),
+            (1, 0, 5, 4),
+            (0, 1, 5, 4),
+            (u32::MAX, 0, 2, 1),
+            (0, 2, 1, u32::MAX),
+        ] {
+            let err = view.crop(x, y, w, h).expect_err(kind);
+            let message = format!("a part of {w}x{h} pixels at ({x}, {y}) is not inside a 5x4 image");
+            assert!(matches!(&err, Error::Config(m) if *m == message), "{kind}: {err}");
+        }
+    });
+    // The fields of an `Image` are public, so its size and its bytes may disagree.
+    let short = Image { width: 4, height: 4, data: vec![0; 47] };
+    let err = ImageView::from(&short).crop(0, 0, 1, 1).unwrap_err();
+    assert!(err.to_string().contains("47 bytes, expected 4x4x3"), "{err}");
 }
 
 #[test]

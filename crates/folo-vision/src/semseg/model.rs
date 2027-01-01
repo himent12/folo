@@ -79,7 +79,8 @@ struct SemSegHeadConfig {
 /// The logits have a quarter of the input's size with a v2 detector, whose backbone has features of that size, and an
 /// eighth with a v1 detector. The tensors are the detector's `backbone.*` and `neck.*`, then `decoder.*`.
 pub struct FoloSemSegModel {
-    /// The detector whose backbone and neck the model runs. Its head is not used, trained or saved.
+    /// The detector whose backbone and neck the model runs. Its head is not used, trained or saved. In a model opened
+    /// for inference the head holds only placeholders, so do not train this detector further.
     pub detector: Detector,
     /// The decoder.
     pub decoder: SemSegDecoder,
@@ -195,7 +196,7 @@ impl FoloSemSegModel {
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
         let cfg = task_head::read_config::<SemSegHeadConfig>(file, TASK)?;
         let mut rng = Rng::seed(0);
-        let detector = task_head::build_detector(&cfg, &mut rng)?;
+        let detector = task_head::build_detector(file, &cfg, purpose, &mut rng)?;
         let mut model = Self::from_detector(detector, cfg.head.ignore_index, &mut rng)?;
         if file.file_metadata().fused() && purpose == Purpose::Inference {
             model.fuse()?;

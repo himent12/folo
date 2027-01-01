@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 
 use axum::http::StatusCode;
 use folo_api::{BestEpoch, LogLevel, Run, RunCloud, RunEvent, RunStatus, TrainConfig};
+use folo_vision::train::open_checkpoint;
 
 use crate::engine;
 use crate::error::{Error, Result};
@@ -239,10 +240,13 @@ impl Runs {
         resumable(&st, &e.id)?;
         let last = e.dir.join("weights/last.folo");
         let has_last = last.is_file();
-        let ckpt = if has_last && (wanted.device == "hybrid" || st.file.run.config.device == "hybrid") {
+        let hybrid = wanted.device == "hybrid" || st.file.run.config.device == "hybrid";
+        let ckpt = if has_last && (cloud.is_some() || hybrid) {
             // Validate under the run lock before marking the run queued. A
             // completed or corrupt local checkpoint must never cause a rental.
-            let file = folo_vision::train::open_checkpoint(&last).map_err(engine::engine_error)?;
+            let file = open_checkpoint(&last).map_err(|e| {
+                engine::engine_error(e).hint("put a readable weights/last.folo back, or start a new run")
+            })?;
             validate_checkpoint(&file, &e.id, &e.id, Some(st.file.run.epochs as u64))?;
             file.checkpoint().map(|c| (c.epoch, c.best))
         } else if has_last {
@@ -347,15 +351,22 @@ impl RunEntry {
         true
     }
 
-    pub(crate) fn resumable_checkpoint(&self) -> Option<(u32, Option<BestEpoch>)> {
+    /// The epoch and best epoch an automatic resume continues from, or why it cannot. Studio and Desktop recognise
+    /// these two texts.
+    pub(crate) fn resumable_checkpoint(&self) -> std::result::Result<(u32, Option<BestEpoch>), String> {
         let last = self.dir.join("weights/last.folo");
         if !last.is_file() {
-            return None;
+            return Err("no synced checkpoint (weights/last.folo) is available to auto-resume from".into());
         }
-        let file = crate::engine::read_model_file(&last).ok()?;
         let run_epochs = self.state.lock().unwrap().file.run.epochs as u64;
-        let v = validate_checkpoint(&file, &self.id, &self.id, Some(run_epochs)).ok()?;
-        Some((v.resume_epoch, v.best))
+        open_checkpoint(&last)
+            .map_err(engine::engine_error)
+            .and_then(|file| validate_checkpoint(&file, &self.id, &self.id, Some(run_epochs)))
+            .map(|v| (v.resume_epoch, v.best))
+            .map_err(|e| {
+                let why = e.body.message;
+                format!("no incomplete weights/last.folo is available to auto-resume from: {why}")
+            })
     }
 
     fn apply_checkpoint_rollback(&self, st: &mut RunState, resume_epoch: u32, ckpt_best: Option<BestEpoch>) {
@@ -402,7 +413,7 @@ mod tests {
     use super::remove_samples_after;
     use crate::Store as _;
     use crate::runs::DatasetRef;
-    use crate::runs::tests::test_runs;
+    use crate::runs::tests::{sample_run, test_runs, write_valid_checkpoint};
     use crate::store::AutoBatchOptions;
     use axum::http::StatusCode;
     use folo_api::{DatasetFormat, RunStatus, SyntheticDataset, TrainConfig};
@@ -556,10 +567,29 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_checkpoint_never_goes_to_the_cloud() {
+        let (_dir, runs) = test_runs("resume-cloud-finished");
+        let e = sample_run(&runs, "finished");
+        runs.stop(e.id()).unwrap();
+        write_valid_checkpoint(&e.dir.join("weights/last.folo"), 5, 4, 0.4);
+        let before = e.run();
+        let cloud = serde_json::from_value(serde_json::json!({
+            "connection_id": "c_1", "provider": "runpod", "phase": "provisioning", "max_hours": 1.0,
+            "offer": { "id": "a100", "gpu": "A100", "gpu_count": 1, "vram_bytes": 80u64 << 30, "availability": "high" }
+        }))
+        .unwrap();
+        let err = runs.restart(&e, before.config.clone(), Some(cloud), None).err().unwrap();
+        assert_eq!(err.body.code, "run_not_resumable");
+        assert_eq!(e.run(), before);
+        assert!(e.resumable_checkpoint().unwrap_err().contains("already completed (5/5 epochs)"));
+        runs.shutdown(None);
+    }
+
+    #[test]
     fn validate_checkpoint_ignores_f32_overflowing_fitness() {
         let dir = TestDir::new("resume-validate-f32-overflow");
         let path = dir.join("last.folo");
-        crate::runs::tests::write_valid_checkpoint(&path, 2, 0, 1e100);
+        write_valid_checkpoint(&path, 2, 0, 1e100);
         let file = crate::engine::read_model_file(&path).unwrap();
         let validated = super::validate_checkpoint(&file, "m_1", "last", Some(5)).unwrap();
         assert_eq!((validated.resume_epoch, validated.best), (2, None));

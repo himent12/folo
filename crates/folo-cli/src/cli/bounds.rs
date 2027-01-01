@@ -517,7 +517,7 @@ define_bounds! {
     CONDENSE_FDR_LOOPS = NumericBounds::int_range(0, folo_vision::condense::MAX_FDR_LOOPS as u64) => "`folo weights condense --fdr-loops` (`0..=8`).";
 }
 
-/// Parses a `WxH` frame dimension spec for `--stdin-rgb24`, bounding each side to `1..=8192` before allocation.
+/// Parses the `WxH` of `--stdin-rgb24` and `folo export --frame`, bounding each side to `1..=8192` before allocation.
 pub fn rgb24_size(spec: &str) -> Result<[u32; 2], &'static str> {
     const USAGE: &str = "expected WxH with each side in 1..=8192 (e.g. 1920x1080)";
     let (w, h) = spec.split_once(['x', 'X']).ok_or(USAGE)?;

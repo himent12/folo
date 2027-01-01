@@ -329,7 +329,7 @@ mod native {
     use folo_nn::amp::GradScaler;
     use folo_nn::io::{
         BestState, CheckpointParts, FileKind, FileMetadata, FloatDType, FoloFile, Resumed, RngState,
-        export_module_any, save_checkpoint_any, save_weights_any,
+        check_checkpoint, export_module_any, save_checkpoint_any, save_weights_any,
     };
     use folo_nn::optim::Optimizer;
     use folo_nn::{EmaState, LrSchedule};
@@ -443,15 +443,17 @@ mod native {
     }
 
     /// Open a world checkpoint and restore `model`, `optimizer`, optional `ema`, `schedule`, `rng`, and
-    /// optional `GradScaler` in place for bit-exact continuation.
+    /// optional `GradScaler` in place for bit-exact continuation. A file that does not match its checksum is refused.
     pub fn resume_world_checkpoint(
         path: impl AsRef<Path>,
         model: &FlowWorldModel,
         optimizer: &mut dyn Optimizer,
         ema: Option<&mut dyn EmaState>,
     ) -> Result<WorldResumed> {
+        let path = path.as_ref();
         let file = FoloFile::open(path)?;
         let (cm, meta) = parse_world_meta(&file)?;
+        check_checkpoint(&file, path, &folo_api::json::path(path))?;
         check_meta_matches_model(model, &meta)?;
         let scaler = cm.extra.get("folo.amp").map(|s| GradScaler::from_json(s)).transpose()?;
         let best_from_val = match cm.extra.get("folo.world.best_from_val").map(String::as_str) {

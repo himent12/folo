@@ -94,11 +94,11 @@ fn compact_head_flops_follow_the_saved_architecture_and_resolution() {
     model.set_imgsz(640);
     model.save(&path).unwrap();
     let mut meta = read_meta(&path).unwrap();
-    assert!(meta.compact_box);
+    assert!(meta.detector.as_ref().unwrap().compact_box);
     let cost = |m: &FileMeta| model_of("m_1".into(), "compact".into(), m, None, None).flops_g;
     assert_eq!(cost(&meta), 5.49);
     meta.imgsz = 320;
-    assert_eq!(cost(&meta), 1.37);
+    assert_eq!(cost(&meta), 1.36);
 }
 
 #[test]
@@ -113,11 +113,14 @@ fn small_plus_catalog_uses_the_deeper_network_cost() {
     safetensors::write_file(&file, Some(&header.to_map()), &[weight]).unwrap();
     let mut meta = read_meta(&file).unwrap();
     let cost = |m: &FileMeta| model_of("folo-s".into(), "Small".into(), m, None, None).flops_g;
-    assert_eq!(cost(&meta), 20.46);
+    assert_eq!(cost(&meta), 20.37);
     meta.imgsz = 320;
-    assert_eq!(cost(&meta), 5.11);
-    meta.plus = false;
-    assert_eq!(cost(&meta), 4.55);
+    assert_eq!(cost(&meta), 5.1);
+    meta.detector.as_mut().unwrap().plus = Some(false);
+    assert_eq!(cost(&meta), 4.53);
+    // A config that cannot be counted does not take the model out of the list.
+    meta.detector.as_mut().unwrap().scale = "q".into();
+    assert_eq!(cost(&meta), 0.0);
 
     // Frontier v2 structural config round-trips through FileMeta -> Model.v2 and profile_for_model.
     let frontier_file = dir.join("frontier-v2.folo");

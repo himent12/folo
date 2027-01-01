@@ -87,7 +87,7 @@ export interface ResolvedTrain {
   warmup_iters: number; warmup_epochs: number; warmup_momentum: number; warmup_bias_lr: number;
   close_mosaic?: number; ema_decay?: number; ema_tau?: number; musgd?: { muon: number; sgd: number; cls_lr: number };
 }
-export interface CliCommand { cli: string; argv: string[]; }
+export interface CliCommand { cli: string; argv: string[]; warning?: string; }
 export type QueueRequest = { action: 'top' | 'up' | 'down' | 'bottom' | 'start' } | { position: number };
 export interface QueueEvent { position: number; waiting: number; }
 export interface Loss { box: number; cls: number; dfl: number; total: number; }

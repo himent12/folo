@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 
 use folo_data::{BBox, CacheMode, Sample, Split};
-use folo_nn::io::ModelFile;
+use folo_nn::io::{DATA_CRC_KEY, EMA_CRC_KEY, ModelFile};
 use folo_test_support::TestDir;
 
 use super::*;

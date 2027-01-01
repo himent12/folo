@@ -5,19 +5,17 @@
 //! [`folo_vision::tile::compute_tiles`], letterboxed to the model's operating resolution without
 //! distorting aspect ratio, evaluated in configurable GPU/CPU batches (`tile.tile_batch`),
 //! unmapped back into full-image `[0, width] x [0, height]` pixel coordinates, and merged with an
-//! optional full-frame global pass using [`folo_vision::tile::merge_tiled_detections`].
+//! optional full-frame global pass using [`folo_vision::tile::TiledBoxes`].
 
 use std::ops::Range;
 
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
 use folo_vision::boxes::Xyxy;
-use folo_vision::fusion::{BoxFusion, ScoreRule};
-use folo_vision::model::HeadMode;
-use folo_vision::nms::{Detection, NmsConfig, NmsKind, postprocess};
-use folo_vision::tile::{
-    TileConfig, TileMergeMetric, TileRect, compute_tiles, crop_tile_into, merge_tiled_detections,
-};
+use folo_vision::fusion::BoxFusion;
+use folo_vision::model::v2::HeadOutputV2;
+use folo_vision::nms::{Detection, NmsConfig, NmsKind};
+use folo_vision::tile::{TileConfig, TileMergeMetric, TileRect, TiledBoxes, compute_tiles, crop_tile_into};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -351,44 +349,58 @@ pub(super) fn pack_view_chunk(
 }
 
 #[inline]
-pub(super) fn has_letterbox_padding(lb: &Letterbox) -> bool {
+fn has_letterbox_padding(lb: &Letterbox) -> bool {
     lb.pad[0] > 0.0 || lb.pad[1] > 0.0 || lb.resized != lb.out
 }
 
-#[inline]
-pub(super) fn uses_dfl_aux(nms: &NmsConfig) -> bool {
-    !matches!(nms.fusion, BoxFusion::None | BoxFusion::Vote | BoxFusion::Sebf)
-        || !matches!(nms.score, ScoreRule::None)
+/// Whether `b` is a valid box that reaches into the image of a letterboxed view, not only onto the padding around it.
+fn is_on_image(b: &Xyxy, lb: &Letterbox) -> bool {
+    let [x1, y1] = lb.pad;
+    let (x2, y2) = (x1 + lb.resized[0] as f32, y1 + lb.resized[1] as f32);
+    let valid = b.to_array().iter().all(|v| v.is_finite()) && b.x2 > b.x1 && b.y2 > b.y1;
+    valid && b.x2 > x1 && b.x1 < x2 && b.y2 > y1 && b.y1 < y2
 }
 
-/// Zero per-anchor class scores for decoded boxes that do not intersect the letterboxed view's
-/// active content rectangle `[pad_x, pad_y, pad_x + resized_w, pad_y + resized_h]`.
-///
-/// Running this before per-view NMS / `max_det` ensures padding-only detections never suppress
-/// real content boxes or consume top-k slots on narrow letterboxed edge tiles.
-fn zero_padding_only_candidates(boxes: &[Xyxy], scores: &mut [f32], nc: usize, lb: &Letterbox) {
-    let cx1 = lb.pad[0];
-    let cy1 = lb.pad[1];
-    let cx2 = cx1 + lb.resized[0] as f32;
-    let cy2 = cy1 + lb.resized[1] as f32;
-    for (a, b) in boxes.iter().enumerate() {
-        let valid = b.x1.is_finite()
-            && b.y1.is_finite()
-            && b.x2.is_finite()
-            && b.y2.is_finite()
-            && b.x2 > b.x1
-            && b.y2 > b.y1
-            && b.x2 > cx1
-            && b.x1 < cx2
-            && b.y2 > cy1
-            && b.y1 < cy2;
-        if !valid {
-            let start = a * nc;
-            if let Some(row) = scores.get_mut(start..start + nc) {
-                row.fill(0.0);
+/// `head` without a score for the boxes that lie only on the padding of their view. This way they take no place of
+/// `max_det`, suppress no other box, and have no part in its score or position.
+fn without_padding(mut head: HeadOutputV2, chunk: &[ViewSpec], nms: &NmsConfig) -> Result<HeadOutputV2> {
+    let padded = |v: &ViewSpec| has_letterbox_padding(&v.letterbox);
+    let (Some(first), Some(last)) = (chunk.iter().position(padded), chunk.iter().rposition(padded)) else {
+        return Ok(head);
+    };
+    let (anchors, n) = (head.num_anchors(), last + 1 - first);
+    // Only the boxes are needed, so one class is enough.
+    let part = HeadOutputV2 {
+        box_raw: head.box_raw.narrow(0, first, n)?,
+        cls_raw: head.cls_raw.narrow(0, first, n)?.narrow(1, 0, 1)?,
+        iou_raw: None,
+        aux_box_raw: Vec::new(),
+        o2o: None,
+        anchors: head.anchors.clone(),
+        num_classes: 1,
+        ..head
+    };
+    let mut mask = vec![0.0f32; chunk.len() * anchors];
+    for (i, (boxes, _)) in (first..).zip(part.decode_images(0.0)?) {
+        if padded(&chunk[i]) {
+            for (m, b) in mask[i * anchors..].iter_mut().zip(&boxes) {
+                *m = f32::from(!is_on_image(b, &chunk[i].letterbox));
             }
         }
     }
+    // On the CPU, NaN is never a candidate. A shader may not tell it apart, so the GPU gets a logit with a score of
+    // zero, which half precision can store. Only an inclusive cutoff of zero lets that pass: then the CPU selects.
+    if nms.conf_inclusive && nms.min_conf() <= 0.0 {
+        for t in [&mut head.box_raw, &mut head.cls_raw].into_iter().chain(&mut head.iou_raw) {
+            *t = t.to_device(Device::Cpu)?.to_dtype(DType::F32)?;
+        }
+    }
+    let device = head.cls_raw.device();
+    let no_score = if device.is_cpu() { f32::NAN } else { -1e4 };
+    let mask = Tensor::from_vec(mask, [chunk.len(), 1, anchors])?.to_device(device)?;
+    head.cls_raw = head.cls_raw.masked_fill(&mask, no_score)?;
+    head.iou_raw = head.iou_raw.map(|t| t.masked_fill(&mask, no_score)).transpose()?;
+    Ok(head)
 }
 
 fn is_gpu_oom_or_limit(err: &OmniError) -> bool {
@@ -444,7 +456,7 @@ pub(super) fn run_range_with_oom_fallback<T>(
     }
 }
 
-pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
+fn run_vision_batch<M: OmniModel + ?Sized>(
     model: &M,
     neg1_cpu: &Tensor,
     chunk: &[ViewSpec],
@@ -462,52 +474,7 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
         helpers::encode_neg_one_batch_via_codec(model, &neg1_dev, batch, exec.device, exec.dtype, caller)?
     };
     let (head, _, _) = omni.forward_vision_inner(&model_in, None, true)?;
-    let any_padded = chunk.iter().any(|v| has_letterbox_padding(&v.letterbox));
-    let o2o_class_expand = head.mode == HeadMode::O2o && nms.classes.is_some();
-    let expanded_nms = || {
-        let mut expanded = nms.clone();
-        expanded.max_det = expanded.max_det.max(head.num_anchors());
-        expanded
-    };
-    let eff_nms = if o2o_class_expand {
-        std::borrow::Cow::Owned(expanded_nms())
-    } else {
-        std::borrow::Cow::Borrowed(nms)
-    };
-    if !any_padded {
-        let mut batch = head.detections(&eff_nms, iou_alpha)?;
-        if o2o_class_expand {
-            for dets in &mut batch {
-                dets.truncate(nms.max_det);
-            }
-        }
-        return Ok(batch);
-    }
-    if !uses_dfl_aux(nms) {
-        let decoded = head.decode_images(iou_alpha)?;
-        ensure_omni!(
-            decoded.len() == chunk.len(),
-            "{caller}: head decoded {} images for {} views",
-            decoded.len(),
-            chunk.len()
-        );
-        let (nc, mode) = (head.num_classes, head.mode);
-        return Ok(decoded
-            .into_iter()
-            .zip(chunk)
-            .map(|((boxes, mut scores), view)| {
-                if has_letterbox_padding(&view.letterbox) {
-                    zero_padding_only_candidates(&boxes, &mut scores, nc, &view.letterbox);
-                }
-                let mut dets = postprocess(&boxes, &scores, nc, &eff_nms, mode);
-                if o2o_class_expand {
-                    dets.truncate(nms.max_det);
-                }
-                dets
-            })
-            .collect());
-    }
-    Ok(head.detections(&expanded_nms(), iou_alpha)?)
+    Ok(without_padding(head, chunk, nms)?.detections(nms, iou_alpha)?)
 }
 
 pub(super) fn target_dims_u32(image_size: [usize; 2], caller: &str) -> Result<(u32, u32)> {
@@ -548,7 +515,6 @@ pub(super) fn run_views_batched<M: OmniModel + ?Sized>(
     crop_scratch: &mut Image,
     caller: &str,
 ) -> Result<Vec<(Option<TileRect>, Vec<Detection>)>> {
-    let dfl_aux = uses_dfl_aux(nms);
     let mut out = Vec::with_capacity(views.len());
     let mut on_oom = || release_gpu_pool(exec.device);
     let mut start = 0usize;
@@ -574,16 +540,8 @@ pub(super) fn run_views_batched<M: OmniModel + ?Sized>(
             );
             let mut pairs = Vec::with_capacity(sub_views.len());
             for (dets_raw, view) in batch_dets.into_iter().zip(sub_views) {
-                let mut mapped = unmap_tile_detections(
-                    &dets_raw,
-                    &view.letterbox,
-                    view.crop,
-                    [image.width, image.height],
-                )?;
-                if dfl_aux && has_letterbox_padding(&view.letterbox) && mapped.len() > nms.max_det {
-                    mapped.sort_unstable_by(cmp_det_desc);
-                    mapped.truncate(nms.max_det);
-                }
+                let image_size = [image.width, image.height];
+                let mapped = unmap_tile_detections(&dets_raw, &view.letterbox, view.crop, image_size)?;
                 pairs.push((view.crop, mapped));
             }
             Ok(pairs)
@@ -602,7 +560,8 @@ pub(super) fn run_views_batched<M: OmniModel + ?Sized>(
 /// - Larger images are sliced deterministically with [`folo_vision::tile::compute_tiles`],
 ///   letterboxed to `model.config().image_size` preserving aspect ratio, evaluated in batches up
 ///   to `tile_cfg.batch_tiles()`, unmapped into `[0, image.width] x [0, image.height]`, and merged
-///   with an optional full-frame global pass via [`folo_vision::tile::merge_tiled_detections`].
+///   with an optional full-frame global pass via [`folo_vision::tile::TiledBoxes`], which looks at boxes cut off
+///   at an edge between tiles last.
 /// - On `wasm32-unknown-unknown`, CPU-resident models are supported; GPU (WebGPU) models return
 ///   [`OmniError::Invalid`] because synchronous GPU readback is unsupported on WebGPU.
 pub fn detect_image_tiled<M: OmniModel + ?Sized>(
@@ -674,8 +633,9 @@ pub fn detect_image_tiled<M: OmniModel + ?Sized>(
                 dets.truncate(tile_cfg.tile.max_det);
                 dets
             } else {
-                let all_dets: Vec<Detection> = per_view.into_iter().flat_map(|(_, d)| d).collect();
-                merge_tiled_detections(all_dets, image.width, image.height, &tile_cfg.tile)?
+                let mut boxes = TiledBoxes::new(image.width, image.height);
+                per_view.into_iter().for_each(|(tile, dets)| boxes.add(tile, dets));
+                boxes.merge(&tile_cfg.tile)?
             };
             Ok((detections, full_frame_included))
         })?
@@ -691,17 +651,252 @@ pub fn detect_image_tiled<M: OmniModel + ?Sized>(
 
 #[cfg(test)]
 mod tests {
+    use folo_core::DType;
     use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
-    use folo_vision::boxes::Xyxy;
-    use folo_vision::model::HeadMode;
+    use folo_vision::boxes::{Xyxy, box_iou};
+    use folo_vision::fusion::{BoxFusion, ScoreRule};
     use folo_vision::nms::{Detection, NmsConfig, postprocess};
-    use folo_vision::tile::TileRect;
+    use folo_vision::tile::{TileRect, TiledBoxes, compute_tiles, crop_tile, merge_tiled_detections};
+
+    use folo_nn::Module;
 
     use super::{
-        OmniTileConfig, pack_letterboxed_neg_one, pack_rgb24_neg_one, pack_tile_direct_neg_one,
-        run_range_with_oom_fallback, unmap_tile_detections, zero_padding_only_candidates,
+        OmniTileConfig, ViewSpec, VisionExecSpec, detect_image_tiled, has_letterbox_padding, is_on_image,
+        pack_letterboxed_neg_one, pack_rgb24_neg_one, pack_tile_direct_neg_one, pack_view_chunk,
+        run_range_with_oom_fallback, run_views_batched, unmap_tile_detections, view_letterbox,
     };
+    use crate::FoloOmniModel;
     use crate::error::OmniError;
+
+    /// Class 1 is the best only on the finest level, and class 0 has the highest scores.
+    fn o2o_model() -> FoloOmniModel {
+        let cfg = crate::test_util::tiny_disc_cfg(2).with_o2o_head(true);
+        let model = FoloOmniModel::new(cfg, &mut folo_core::rng::Rng::seed(91)).unwrap();
+        let _ng = folo_core::no_grad();
+        for (name, p) in model.named_parameters() {
+            if name.contains("detect_head.o2o.") && name.ends_with(".out.bias") {
+                let bias = if name.contains(".p3.") { [-2.0f32, 0.8] } else { [2.5, 0.2] };
+                p.copy_from(&folo_core::Tensor::from_slice(&bias, [2]).unwrap()).unwrap();
+            }
+        }
+        model.eval();
+        model
+    }
+
+    fn o2m_model() -> FoloOmniModel {
+        let cfg = crate::test_util::tiny_disc_cfg(2);
+        let model = FoloOmniModel::new(cfg, &mut folo_core::rng::Rng::seed(91)).unwrap();
+        model.eval();
+        model
+    }
+
+    /// `max_det` counts only boxes of the wanted classes, with and without padding around a view.
+    #[test]
+    fn o2o_class_filter_applies_before_max_det() {
+        let model = o2o_model();
+        let all = NmsConfig { conf: 0.05, max_det: 10_000, ..NmsConfig::default() };
+        let tiles = OmniTileConfig::new(64, 64).with_full_image(false).with_max_det(10_000);
+        // Tiles that fill the model input, and one narrow image with padding at its sides.
+        for (w, h, count) in [(128, 64, 3), (40, 64, 1)] {
+            let mut img = Image::new(w, h, [40, 50, 60]);
+            img.fill_rect(8, 12, 30, 44, [200, 90, 30]);
+            let views = |nms: &NmsConfig| {
+                let out = detect_image_tiled(&model, &img, nms, 0.5, &tiles).unwrap();
+                assert_eq!(out.tile_count, count, "{w}x{h}");
+                out.detections
+            };
+            let top = views(&NmsConfig { max_det: 2, ..all.clone() });
+            assert!(!top.is_empty() && top.iter().all(|d| d.class == 0), "{w}x{h}: {top:?}");
+            let one = views(&NmsConfig { max_det: 2, classes: Some(vec![1]), ..all.clone() });
+            assert!(!one.is_empty() && one.iter().all(|d| d.class == 1), "{w}x{h}: {one:?}");
+            if count == 1 {
+                let mut want = views(&all);
+                want.retain(|d| d.class == 1);
+                want.truncate(2);
+                assert_eq!(one, want, "{w}x{h}");
+            }
+        }
+    }
+
+    /// Tiles without padding share a batch with the letterboxed full image. The limit per view stays the same.
+    #[test]
+    fn detections_do_not_depend_on_the_tile_batch() {
+        let mut img = Image::new(128, 64, [40, 50, 60]);
+        img.fill_rect(8, 12, 30, 44, [200, 90, 30]);
+        for (name, model) in [("o2o", o2o_model()), ("o2m", o2m_model())] {
+            for (score, limit) in [
+                (ScoreRule::None, None),
+                (ScoreRule::Consensus, None),
+                (ScoreRule::Consensus, Some([(0, 1.0)].into())),
+            ] {
+                let case = format!("{name} {score:?} {limit:?}");
+                // A one-to-one head applies the limit per class to its best boxes, here all of class 0.
+                let empty = name == "o2o" && limit.is_some();
+                let nms = NmsConfig {
+                    conf: 0.001,
+                    max_det: 2,
+                    classes: Some(vec![0, 1]),
+                    per_class_conf: limit,
+                    score,
+                    ..NmsConfig::default()
+                };
+                let detect = |batch| {
+                    let cfg = OmniTileConfig::new(64, 64).with_max_det(10_000).with_batch_tiles(batch);
+                    let out = detect_image_tiled(&model, &img, &nms, 0.5, &cfg).unwrap();
+                    assert_eq!((out.tile_count, out.full_frame_included), (3, true));
+                    out.detections
+                };
+                let one = detect(1);
+                assert_eq!(one.is_empty(), empty, "{case}");
+                for batch in [2, 3, 8] {
+                    assert_eq!(detect(batch), one, "{case}, batches of {batch}");
+                }
+            }
+        }
+    }
+
+    /// A view of 64x64 pixels that shows a part of an image, with padding if its shape is another.
+    fn view([x, y, width, height]: [u32; 4]) -> ViewSpec {
+        let opts = LetterboxOptions { scale_up: true, stride: None, center: true, pad_value: PAD_VALUE };
+        let letterbox = view_letterbox(width, height, 64, 64, &opts);
+        ViewSpec { crop: Some(TileRect { x, y, width, height }), letterbox }
+    }
+
+    fn detect_views(
+        model: &FoloOmniModel,
+        img: &Image,
+        views: &[ViewSpec],
+        nms: &NmsConfig,
+        batch: usize,
+    ) -> Vec<Vec<Detection>> {
+        let exec = VisionExecSpec { device: model.device(), dtype: model.weight_dtype() };
+        let (size, crop) = ([64, 64], &mut Image::new(1, 1, [0; 3]));
+        let out = run_views_batched(model, img, views, exec, size, PAD_VALUE, batch, nms, 0.5, crop, "test");
+        out.unwrap().into_iter().map(|(_, dets)| dets).collect()
+    }
+
+    /// An image, and views of it with and without padding.
+    fn mixed_views() -> (Image, [ViewSpec; 5]) {
+        let mut img = Image::new(160, 96, [40, 50, 60]);
+        img.fill_rect(8, 12, 60, 44, [200, 90, 30]);
+        let parts = [[0, 0, 64, 64], [4, 0, 24, 64], [50, 20, 64, 64], [0, 10, 90, 30], [96, 32, 64, 64]];
+        (img, parts.map(view))
+    }
+
+    /// Boxes on the padding of a view take no place of `max_det` and change no other box, whatever is in the batch.
+    #[test]
+    fn boxes_on_padding_have_no_effect() {
+        let (model, (img, views)) = (o2m_model(), mixed_views());
+        for (score, fusion) in [
+            (ScoreRule::None, BoxFusion::None),
+            (ScoreRule::Consensus, BoxFusion::Vote),
+            (ScoreRule::DflConsensus, BoxFusion::Dfl),
+        ] {
+            let nms = NmsConfig { conf: 0.001, iou: 0.5, max_det: 4, score, fusion, ..NmsConfig::default() };
+            let one = detect_views(&model, &img, &views, &nms, 1);
+            assert!(one.iter().all(|dets| dets.len() == nms.max_det), "{score:?}: {one:?}");
+            for batch in [2, 3, 4, 8] {
+                let dets = detect_views(&model, &img, &views, &nms, batch);
+                assert_eq!(dets, one, "{score:?}, batches of {batch}");
+            }
+            if score == ScoreRule::DflConsensus {
+                continue;
+            }
+            for (view, got) in views.iter().zip(one) {
+                let crop = &mut Image::new(1, 1, [0; 3]);
+                let x = pack_view_chunk(&img, &[*view], 64, 64, PAD_VALUE, crop, "test").unwrap();
+                let (head, _, _) = model.forward_vision_inner(&x, None, true).unwrap();
+                let (boxes, scores) = head.decode_images(0.5).unwrap().remove(0);
+                // The boxes found when only those that `keep` accepts exist.
+                let found = |keep: &dyn Fn(&Xyxy) -> bool| {
+                    let rows = boxes.iter().zip(scores.as_chunks::<2>().0).filter(|(b, _)| keep(b));
+                    let (boxes, scores): (Vec<_>, Vec<_>) = rows.map(|(b, s)| (*b, s.to_vec())).unzip();
+                    let dets = postprocess(&boxes, &scores.concat(), 2, &nms, head.mode);
+                    unmap_tile_detections(&dets, &view.letterbox, view.crop, [160, 96]).unwrap()
+                };
+                assert_eq!(got, found(&|b| is_on_image(b, &view.letterbox)), "{score:?} {:?}", view.crop);
+                let padded = has_letterbox_padding(&view.letterbox);
+                assert_eq!(got != found(&|_| true), padded, "{score:?} {:?}", view.crop);
+            }
+        }
+    }
+
+    /// On a GPU these boxes get a very low logit instead of NaN. The boxes found are those of the CPU.
+    #[test]
+    fn boxes_on_padding_have_no_effect_on_a_gpu() {
+        let Some((gpu, ctx)) = crate::test_util::gpu_ctx() else { return };
+        let (mut model, (img, views)) = (o2m_model(), mixed_views());
+        let nms = NmsConfig { conf: 0.001, iou: 0.5, max_det: 4, ..NmsConfig::default() };
+        let cpu = detect_views(&model, &img, &views, &nms, 1);
+        let same = |a: &Detection, b: &Detection| a.class == b.class && box_iou(&a.bbox, &b.bbox) > 0.95;
+        model.to_device(gpu).unwrap();
+        let half = ctx.caps().shader_f16.then_some(DType::F16);
+        for dtype in [DType::F32].into_iter().chain(half) {
+            model.to_dtype(dtype).unwrap();
+            for batch in [1, 5] {
+                let gpu = detect_views(&model, &img, &views, &nms, batch);
+                assert_eq!(gpu.len(), cpu.len(), "{dtype:?}: views");
+                for (a, b) in cpu.iter().zip(&gpu) {
+                    // In any order: rounding can swap boxes with nearly equal scores.
+                    let found = a.iter().all(|a| b.iter().any(|b| same(a, b)));
+                    assert!(a.len() == b.len() && found, "{dtype:?}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+
+    /// A score of zero passes an inclusive cutoff of zero. Boxes on the padding must not win such a tie either.
+    #[test]
+    fn padding_never_wins_a_tie_at_zero() {
+        let (img, views) =
+            (Image::new(64, 64, [90; 3]), [[0, 0, 24, 64], [0, 0, 64, 64], [0, 0, 64, 20]].map(view));
+        for model in [o2m_model(), o2o_model()] {
+            for (name, p) in model.named_parameters() {
+                let scores = name.contains("detect_head.cls.") || name.contains("detect_head.o2o.");
+                if scores && name.ends_with(".out.bias") {
+                    folo_nn::init::constant_(&p, -200.0).unwrap();
+                }
+            }
+            for (conf, per_class) in [(0.0, None), (0.5, Some([(0, 0.0)].into()))] {
+                let mut nms = NmsConfig { conf, conf_inclusive: true, max_det: 1, ..Default::default() };
+                nms.per_class_conf = per_class;
+                for batch in [1, 3] {
+                    let out = detect_views(&model, &img, &views, &nms, batch);
+                    assert!(
+                        out.iter().all(|dets| dets.len() == 1 && dets[0].score == 0.0),
+                        "{nms:?}: {out:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn boxes_cut_between_tiles_come_last() {
+        let model = o2o_model();
+        let nms = NmsConfig { conf: 0.05, ..NmsConfig::default() };
+        let mut img = Image::new(128, 64, [40, 50, 60]);
+        img.fill_rect(30, 12, 90, 44, [200, 90, 30]);
+        let detect = |img: &Image, cfg: &OmniTileConfig| {
+            let out = detect_image_tiled(&model, img, &nms, 0.5, cfg).unwrap();
+            (out.detections, out.full_frame_included)
+        };
+        // The same views one by one, each with one tile for everything.
+        let (whole, cfg) = (OmniTileConfig::new(128, 64), OmniTileConfig::new(64, 64).with_batch_tiles(1));
+        let (mut all, mut boxes) = (detect(&img, &whole).0, TiledBoxes::new(128, 64));
+        boxes.add(None, all.iter().copied());
+        for tile in compute_tiles(128, 64, &cfg.tile).unwrap() {
+            let (x, y) = (tile.x as f32, tile.y as f32);
+            let dets = detect(&crop_tile(&img, tile).unwrap(), &whole).0;
+            let moved: Vec<_> =
+                dets.into_iter().map(|d| Detection { bbox: d.bbox.translate(x, y), ..d }).collect();
+            all.extend(moved.iter().copied());
+            boxes.add(Some(tile), moved);
+        }
+        let want = boxes.merge(&cfg.tile).unwrap();
+        assert_ne!(want, merge_tiled_detections(all, 128, 64, &cfg.tile).unwrap(), "no cut box matters");
+        assert_eq!(detect(&img, &cfg), (want, true));
+    }
 
     #[test]
     fn tiled_config_packing_unmap_oom_and_padding_filter() {
@@ -798,24 +993,5 @@ mod tests {
             run_range_with_oom_fallback::<usize>(0..1, &mut || {}, &mut |_| Err(oom("Out of Memory")))
                 .is_err()
         );
-
-        // 5. Padding-only candidates excluded before per-view max_det.
-        let lb3 = Letterbox::compute(24, 96, 64, 64, &LetterboxOptions::default());
-        assert!(lb3.pad[0] > 10.0);
-        let boxes = [
-            Xyxy::new(2.0, 10.0, 18.0, 30.0),
-            Xyxy::new(45.0, 10.0, 60.0, 30.0),
-            Xyxy::new(26.0, 12.0, 38.0, 44.0),
-        ];
-        let mut scores = [0.99f32, 0.95, 0.60];
-        zero_padding_only_candidates(&boxes, &mut scores, 1, &lb3);
-        let kept = postprocess(
-            &boxes,
-            &scores,
-            1,
-            &NmsConfig { conf: 0.25, iou: 0.5, max_det: 1, ..Default::default() },
-            HeadMode::O2m,
-        );
-        assert!(kept.len() == 1 && kept[0].bbox == boxes[2] && (kept[0].score - 0.60).abs() < 1e-6);
     }
 }

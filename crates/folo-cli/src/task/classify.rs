@@ -50,6 +50,7 @@ pub(super) struct Classify;
 
 impl Task for Classify {
     const NAME: &'static str = "classify";
+    const CROPS: bool = true;
     type Model = FoloClassifier;
 
     fn load(file: &FoloFile, purpose: Purpose) -> folo_vision::Result<FoloClassifier> {

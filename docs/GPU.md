@@ -2476,7 +2476,23 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   still writes at less than 300 MB/s is replaced (`context/staging.rs`). That is measured on 64 KiB, before wgpu fills
   the whole buffer with zeros, which takes seconds in such memory. The search holds the slow ones, so that the driver
   runs out of that window and takes system memory, and gives up once they would add up to more than 256 MiB. In
-  `/proc/<pid>/smaps` such a mapping of `/dev/nvidia*` lacks the `ar` flag.
+  `/proc/<pid>/smaps` such a mapping of `/dev/nvidia*` lacks the `ar` flag. The missing flag alone proves nothing, fast
+  mappings often lack it too. Only the measured speed does.
+- **Room for small uploads.** Each `write_buffer` copies through a new upload buffer of wgpu's own, also for the
+  parameters of a batch. With Vulkan, wgpu's allocator frees every empty memory block but the last. The staging buffers
+  that a context keeps could fill a block to the last byte: eight 640×640 tiles take 10 MiB, the whole 1920×1080 image
+  takes 6, and wgpu's third upload block has 16. Without room elsewhere, the first batch with parameters after each wait
+  got a new block, and on an RTX 4080 SUPER the GPU started it about 2 ms late. Whether that happened depended on the
+  blocks in use when the staging buffers were made, so a process was slow from start to end or not at all. Each staging
+  buffer with a size class of up to 16 MiB now has 256 unused bytes at its end, unless the device's limit for a buffer
+  leaves no room. With them, the sizes of up to four such buffers of 1 MiB or more, as many as are kept, don't add up to
+  a whole block: at least 255 KiB stay free in a block that only they share. Larger buffers have no unused bytes. They
+  often get a block of their own, where the bytes would make no room for anything. In a shared block, large buffers alone
+  can still fill it exactly, for example 24 and 40 MiB a block of 64. Not covered either are other buffers in the block
+  and sizes that the driver rounds up, as DirectX 12 does (not tried there). This has a price. Two that used to fill one
+  block exactly now take two, so a context can reserve more upload memory. And a staging buffer of 4, 8 or 16 MiB no
+  longer fits a block of its size. In rare combinations, later uploads then need a new block where they needed none
+  before.
 
 ### Benchmark: a YOLOv8n-shaped network
 
@@ -2507,11 +2523,14 @@ of batch-1 inference.
 
 `cargo bench -p folo-vision --bench gpu` runs the real detector (fused inference forward, end-to-end predict,
 training step, peak memory); its numbers and the comparison with Ultralytics are in
-[BENCHMARKS.md](BENCHMARKS.md#folo-on-the-gpu). In short, folo-n at 640 on `main` after the second optimization round
-(2026-11-12, BENCHMARKS.md, Hill-climb 2): 1.14 ms batch-1 forward and 2081 img/s at batch 16 in f32 (0.95 ms / 4159
-img/s in f16 on tensor cores), 1.75 ms / 1469 img/s end to end through the predictor at batch 1 / 16 in f32 (1.56 ms
-/ 2155 img/s on tensor cores), a 380 img/s training step at batch 16 with a 3.4 GiB peak, and 594 img/s with mixed
-precision (`--amp`) at 2.0 GiB. The fused kernels' effect on the training step:
+[BENCHMARKS.md](BENCHMARKS.md#folo-on-the-gpu). The current numbers are in the
+[FOLO targets](BENCHMARKS.md#folo-targets). In short, the original folo-n at 640 on the RTX 4080 SUPER after the third
+optimization round (2026-11-13, build ffa0f8cb, [record](notes/hill/r3-fold-in.md)): a batch-1 forward takes 1.09 ms in
+f32 and 0.85 ms in f16 on tensor cores. End to end through the predictor, with trained weights, batch 1 takes 1.60 ms in
+f32 and 1.33 ms on tensor cores, and batch 16 reaches 1281 and 2428 img/s. The rest is from the round before
+(2026-11-12), and the third round did not move it: a batch-16 forward at 2081 img/s in f32 and 4159 img/s on tensor
+cores, a 380 img/s training step at batch 16 with a 3.4 GiB peak, and 594 img/s with mixed precision (`--amp`) at
+2.0 GiB. The fused kernels' effect on the training step:
 the SGD update went from 62 ms (about ten elementwise dispatches and copies per parameter) to 5 ms with the fused
 update kernel, and to about 2 ms with the multi-tensor one. On the RTX 4080 SUPER with `FOLO_GPU_TENSOR_CORES=1`
 (`f16tc`, `musgd`, release `folo-vision --bench gpu`): `folo-n` predict `b1` `1.17 ms` (`857 img/s`), `b16` `6.23 ms`

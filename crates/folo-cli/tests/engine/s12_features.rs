@@ -82,6 +82,36 @@ fn export_independent_dynamic_axes_and_folo2_v2_onnx() {
 
     t.usage("export --model {0} --format onnx --batch 2 --dynamic-batch");
 
+    // The shape of a camera: the longer side is --imgsz, and the other one is cut to a multiple of 32.
+    for (name, flags, size, batch) in [
+        ("wide", "--frame 1280x480", [32, 64], json!(1)),
+        ("upright", "--frame 480x1280 --decode --dynamic-batch", [64, 32], json!("batch")),
+    ] {
+        let spec = format!("export --model {{0}} --output @{name}.onnx --format onnx --imgsz 64 {flags}");
+        let (code, lines, text) = t.run(&spec);
+        let r = lines.last().unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert_match(r, json!({"imgsz": 64, "height": size[0], "width": size[1], "dynamic_hw": false}));
+        assert_eq!(r["inputs"][0]["shape"], json!([batch, 3, size[0], size[1]]));
+        let places =
+            (size[0] / 8) * (size[1] / 8) + (size[0] / 16) * (size[1] / 16) + size[0] * size[1] / 1024;
+        assert!(varr(&r["outputs"][0]["shape"]).contains(&json!(places)), "{r}");
+        assert!(text.contains(&format!("a canvas of {}x{} (width x height)", size[1], size[0])), "{text}");
+    }
+    let open = t.ok("export --model {0} --output @open.onnx --format onnx --imgsz 64 --dynamic");
+    assert!(open["height"].is_null() && open["width"].is_null() && open["imgsz"] == 64, "{open}");
+    for flags in [
+        "--format onnx --frame 1280x480 --dynamic",
+        "--format onnx --frame 1280x480 --dynamic-hw",
+        "--format onnx --frame 1280",
+        "--format onnx --frame 0x480",
+        "--format folo --frame 1280x480",
+    ] {
+        let e = t.usage(&format!("export --model {{0}} --output @no.onnx {flags}"));
+        assert!(vs(&e["message"]).contains("--frame"), "{e}");
+    }
+    assert!(!t.join("no.onnx").exists());
+
     let mut v2 = FoloV2Model::new(FoloV2Config::new("n", 2).unwrap()).unwrap();
     v2.set_classes(vec!["circle".into(), "square".into()]).unwrap();
     v2.set_imgsz(64);

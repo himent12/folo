@@ -36,6 +36,8 @@ cd folo
 cargo install --locked --path crates/folo-cli
 ```
 
+On a computer with few cores, add `--profile fast`. On a Mac with 3 cores the build then took 18 minutes instead of 33.
+
 Download the pretrained Nano detector and run it on the dashcam image above.
 If you used an installer, replace the `.webp` path with your own photo: the dashcam image is only in the repository.
 
@@ -57,7 +59,7 @@ You can [fine-tune either model](docs/QUICKSTART.md#fine-tune-from-pretrained-we
 | Small (`folo-s`) | 4.93 MB | 45.73 | 154.83 ms |
 
 We [measured both models](docs/BENCHMARKS.md#current-detector-downloads) at 640×640 with the optional `--refine-edges` flag.
-Average precision (AP) covers all 5,000 COCO val2017 images. Latency is the median time from decoded pixels to boxes on one i7-14700KF core.
+Average precision (AP) covers all 5,000 COCO val2017 images. Latency is the median time from decoded pixels to boxes on one i7-14700KF core, [measured on December 22, 2026](docs/BENCHMARKS.md#prediction-latency) with the engine code of `fcef92dbc`.
 
 On a GPU, add `--half` to ask for FP16. On supported NVIDIA cards with NVIDIA's Vulkan driver 580 or newer, FOLO then uses
 [tensor cores](docs/GPU.md#tensor-cores-cooperative-matrices) by default, after a short self-test.

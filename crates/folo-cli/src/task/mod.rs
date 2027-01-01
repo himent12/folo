@@ -61,6 +61,8 @@ trait Task: 'static {
     const FLAGS: &'static [&'static str] = &[];
     /// Whether an ONNX graph can decode what was found. Without it, `export` refuses `--decode` and `--max-det`.
     const DECODES: bool = true;
+    /// Whether the model sees only a square part of the image, so that its graph cannot get the image's shape (`--frame`).
+    const CROPS: bool = false;
     type Model: Module;
 
     fn load(file: &FoloFile, purpose: Purpose) -> folo_vision::Result<Self::Model>;

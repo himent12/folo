@@ -7,7 +7,7 @@ use std::path::Path;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
-use folo_nn::io::{LoadReport, Metadata, ModelConfig, ModelFile, Purpose};
+use folo_nn::io::{FoloFile, LoadReport, Metadata, ModelConfig, ModelFile, Purpose};
 use folo_nn::{Mode, Module, Result};
 
 use crate::boxes::Xyxy;
@@ -184,8 +184,27 @@ impl Detector {
 
     /// Unfused storage for a complete copy by `ModelEma`. Never use for a partial transfer.
     pub(crate) fn for_ema(mc: &ModelConfig) -> Result<Self> {
+        Self::placeholder(mc, super::LayerInit::Ema(mc))
+    }
+
+    /// The detector `mc` inside a task model that `file` will be loaded into. For inference it holds zeros instead of
+    /// weights drawn from `rng`, so load every tensor that the task model keeps. When the file is fused, call
+    /// [`Detector::fuse`] before the load: the layers are folded already, but not marked as such.
+    pub(crate) fn for_task_file(
+        file: &FoloFile,
+        mc: &ModelConfig,
+        purpose: Purpose,
+        rng: &mut Rng,
+    ) -> Result<Self> {
+        let fused = file.file_metadata().fused();
+        match purpose {
+            Purpose::Inference => Self::placeholder(mc, super::LayerInit::Load { config: mc, fused }),
+            Purpose::Training => Self::from_model_config(mc, rng),
+        }
+    }
+
+    fn placeholder(mc: &ModelConfig, mut init: super::LayerInit) -> Result<Self> {
         mc.validate()?;
-        let mut init = super::LayerInit::Ema(mc);
         if mc.is_v2() {
             Ok(FoloV2Model::build(FoloV2Config::from_model_config(mc)?, &mut init)?.into())
         } else {

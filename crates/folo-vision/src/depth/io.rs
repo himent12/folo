@@ -74,7 +74,7 @@ impl FoloDepthModel {
         let cfg: DepthConfig = meta.parse_config()?;
         config_error_if!(cfg.imgsz == 0, "folo.config says imgsz 0, but it must be positive");
         let mut rng = Rng::seed(0);
-        let mut detector = Detector::from_model_config(&cfg.detector, &mut rng)?;
+        let mut detector = Detector::for_task_file(file, &cfg.detector, purpose, &mut rng)?;
         config_error_if!(
             detector.arch() != cfg.arch,
             "folo.config says arch {}, but its detector is {}",
