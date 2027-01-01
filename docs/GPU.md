@@ -2468,14 +2468,15 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   runs out of that window and takes system memory, and gives up once they would add up to more than 256 MiB. In
   `/proc/<pid>/smaps` such a mapping of `/dev/nvidia*` lacks the `ar` flag.
 - **Room for small uploads.** Each `write_buffer` copies through a new upload buffer of wgpu's own, also for the
-  parameters of a batch, and wgpu's allocator frees every empty memory block but the last. The staging buffers that a
-  context keeps can fill their block completely: eight 640×640 tiles take 10 MiB, the whole 1920×1080 image takes 6, and
-  wgpu's third upload block has 16. Without room elsewhere, the first batch with parameters after each wait got a new
-  block, and with Vulkan on an RTX 4080 SUPER the GPU started it about 2 ms late. Whether that happened depended on the
-  blocks in use when the staging buffers were made, so a process was slow from start to end or not at all. A context now
-  makes an unused buffer of 256 bytes before all other upload buffers, which keeps its 4 MiB block allocated. Staging
-  buffers of 4 MiB or more don't fit next to it. Smaller ones do, and several of them can still use up most of that
-  room. In the browser there is no such buffer, because the browser manages upload memory itself.
+  parameters of a batch. With Vulkan, wgpu's allocator frees every empty memory block but the last. The staging buffers
+  that a context keeps can fill their block completely: eight 640×640 tiles take 10 MiB, the whole 1920×1080 image takes
+  6, and wgpu's third upload block has 16. Without room elsewhere, the first batch with parameters after each wait got a
+  new block, and on an RTX 4080 SUPER the GPU started it about 2 ms late. Whether that happened depended on the blocks
+  in use when the staging buffers were made, so a process was slow from start to end or not at all. A context now makes
+  an unused upload buffer of 256 bytes before its first staging buffer and keeps it as long as those. Large staging
+  buffers can't fill the block it is in, but many small ones can. The buffer keeps its whole block allocated, and later
+  blocks can be larger because of it, so a context can reserve more upload memory than before. `release_memory` frees
+  it, too. In the browser there is no such buffer, because the browser manages upload memory itself.
 
 ### Benchmark: a YOLOv8n-shaped network
 

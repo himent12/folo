@@ -246,6 +246,8 @@ impl GpuContext {
             let staged: u64 = {
                 let mut free = self.staging();
                 free.generation += 1;
+                #[cfg(not(target_arch = "wasm32"))]
+                drop(free.room.take());
                 free.bufs.drain(..).map(|b| b.size()).sum()
             };
             b.chunks.clear();
@@ -587,7 +589,10 @@ impl GpuContext {
             Some(b) => (b, generation),
             None => {
                 #[cfg(not(target_arch = "wasm32"))]
-                let b = self.new_staging(label, class)?;
+                let b = {
+                    self.keep_room_for_small_writes();
+                    self.new_staging(label, class)?
+                };
                 #[cfg(target_arch = "wasm32")]
                 let b = self.create_buf_oom_guarded(
                     label,

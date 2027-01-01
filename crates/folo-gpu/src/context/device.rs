@@ -425,9 +425,6 @@ impl GpuContext {
             .filter(|_| device.features().contains(wgpu::Features::PIPELINE_CACHE))
             .map(|path| crate::pipeline_cache::DiskCache::open(&device, &adapter.get_info(), path));
         let dummy = super::device_buf(&device, "folo-gpu dummy", 256, wgpu::BufferUsages::STORAGE, false);
-        // Before any other upload buffer, so that it gets the smallest block.
-        #[cfg(not(target_arch = "wasm32"))]
-        let small_uploads = super::staging::keep_small_block(&device);
         let vram = Arc::new(VramCounters::default());
         let soft_limit = super::env_parse::<u64>(super::ENV_VRAM_SOFT_LIMIT_MB)
             .map(|mb| mb.saturating_mul(1 << 20))
@@ -458,8 +455,6 @@ impl GpuContext {
                 oom_alloc_lock: Mutex::new(()),
                 lost,
                 dummy,
-                #[cfg(not(target_arch = "wasm32"))]
-                _small_uploads: small_uploads,
                 stats: Default::default(),
                 tensor_cores: AtomicBool::new(false),
                 tensor_cores_status: Mutex::new(status),

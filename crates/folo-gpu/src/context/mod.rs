@@ -324,9 +324,6 @@ struct Inner {
     oom_alloc_lock: Mutex<()>,
     lost: Arc<Mutex<wait::DeviceLoss>>,
     dummy: wgpu::Buffer,
-    /// See [`staging::keep_small_block`].
-    #[cfg(not(target_arch = "wasm32"))]
-    _small_uploads: wgpu::Buffer,
     stats: Counters,
     tensor_cores: AtomicBool,
     tensor_cores_status: Mutex<String>,
@@ -358,6 +355,9 @@ struct Inner {
 #[derive(Default)]
 struct StagingFree {
     bufs: Vec<wgpu::Buffer>,
+    /// See [`GpuContext::keep_room_for_small_writes`].
+    #[cfg(not(target_arch = "wasm32"))]
+    room: Option<wgpu::Buffer>,
     in_flight: usize,
     generation: u64,
 }

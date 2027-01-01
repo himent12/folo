@@ -24,16 +24,6 @@ const WINDOW: u64 = 256 << 20;
 /// whole buffer with zeros.
 const MAP_WAITS: u32 = 1000;
 
-/// An unused buffer that lives as long as its context and keeps a small memory block allocated with it.
-///
-/// wgpu copies each `write_buffer` through a new upload buffer, and its allocator frees every empty memory block but the
-/// last. Without this buffer, the staging buffers the context keeps could fill all blocks to the end. Then the first
-/// batch after each wait got a new block for its parameters, and the GPU started it about 2 ms late. Staging buffers of
-/// 4 MiB or more don't fit next to this buffer, so small writes still do.
-pub(super) fn keep_small_block(device: &wgpu::Device) -> wgpu::Buffer {
-    super::device_buf(device, "folo-gpu small uploads", 256, USAGE, false)
-}
-
 fn slow(bytes: u64, took: Duration) -> bool {
     bytes as f64 / took.as_secs_f64() < SLOW
 }
@@ -80,6 +70,20 @@ impl GpuContext {
             return self.create_buf_oom_guarded(label, size, USAGE, true);
         }
         self.checked_staging(label, size, |b| self.writes_slowly(b))
+    }
+
+    /// Makes one small unused upload buffer, which is kept as long as the staging buffers. Call before making one of them.
+    ///
+    /// wgpu copies each `write_buffer` through a new upload buffer, and its allocator frees every empty memory block but
+    /// the last. The kept staging buffers can fill their blocks to the last byte. Then the first batch after each wait
+    /// got a new block for its parameters, and the GPU started it about 2 ms late. Staging buffers of 1 MiB or more come
+    /// in steps of at least 256 KiB, so they can't fill the block that this buffer is in. If it can't be made, uploads
+    /// work as before.
+    pub(super) fn keep_room_for_small_writes(&self) {
+        if self.staging().room.is_none() {
+            let room = self.try_create_buf_oom("folo-gpu room for small writes", 256, USAGE, false).ok();
+            self.staging().room = room;
+        }
     }
 
     /// A new staging buffer that `is_slow` accepts, or the first one if it accepts none. `is_slow` gets each one with
@@ -202,21 +206,44 @@ mod tests {
     }
 
     #[test]
-    fn small_writes_need_no_new_memory_block_when_others_are_full() {
+    fn small_writes_need_no_new_memory_block_next_to_full_ones() {
         let Some(ctx) = crate::tests::private_ctx() else { return };
         let blocks = || ctx.inner.device.generate_allocator_report().map(|r| r.blocks.len());
         let target = ctx.alloc(256).unwrap();
         ctx.release_memory().unwrap();
-        // wgpu's first block for uploads has 4 MiB, each further one twice as much as the one before.
-        let mut full = Vec::new();
-        for buffers in 1..=7 {
-            full.push(ctx.try_create_buf_oom("folo-gpu full block", 4 << 20, USAGE, false).unwrap());
-            ctx.sync().unwrap();
-            let before = blocks();
-            ctx.write(&target, 0, &[1; 256]).unwrap();
-            assert_eq!(blocks(), before, "{buffers} buffers of 4 MiB");
+        if blocks().is_none() {
+            eprintln!("note: skipping, this backend doesn't report its memory blocks");
+            return;
         }
-        assert_eq!(ctx.read(target.raw(), 0, 256).unwrap(), [1; 256]);
+        // With Vulkan, wgpu's first upload block has 4 MiB and each further one twice as much. While the first two are in
+        // use, the staging buffers below go into the third, which has exactly their size.
+        let others =
+            [3, 5].map(|mib| ctx.try_create_buf_oom("folo-gpu other upload", mib << 20, USAGE, false));
+        let staged = [10, 6].map(|mib| ctx.stage(&vec![1; mib << 20]).unwrap());
+        drop(others.map(Result::unwrap));
+        for write in 1..=3 {
+            ctx.wait_idle().unwrap();
+            let before = blocks();
+            ctx.write(&target, 0, &[write; 256]).unwrap();
+            assert_eq!(blocks(), before, "write {write}");
+            ctx.submit_uploads().unwrap();
+        }
+        assert_eq!(ctx.read(target.raw(), 0, 256).unwrap(), [3; 256]);
+        drop(staged);
+    }
+
+    #[test]
+    fn room_for_small_writes_is_kept_only_with_staging_buffers() {
+        let Some(ctx) = crate::tests::private_ctx() else { return };
+        let kept = || ctx.staging().room.is_some();
+        ctx.release_memory().unwrap();
+        ctx.upload(&vec![1; 5 << 20]).unwrap();
+        assert!(!kept(), "no staging buffer was made");
+        let staged = ctx.stage(&[1; 256]).unwrap();
+        assert!(kept());
+        ctx.release_memory().unwrap();
+        assert!(!kept(), "freed with the staging buffers");
+        drop(staged);
     }
 
     #[test]
