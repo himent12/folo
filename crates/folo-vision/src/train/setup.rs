@@ -173,17 +173,20 @@ impl Trainer {
         opts: TrainOptions,
         overrides: ResumeOverrides,
     ) -> Result<Self> {
-        Self::resume_from(checkpoint, Source::Whole(data), opts, overrides)
+        let path = checkpoint.as_ref();
+        let file = super::checkpoint::open_checkpoint(path)?;
+        Self::resume_from(path, &file, Source::Whole(data), opts, overrides)
     }
 
+    /// Continues the run of `file`, which [`open_checkpoint`](super::open_checkpoint) opened at `path`.
     pub(super) fn resume_from(
-        checkpoint: impl AsRef<Path>,
+        path: &Path,
+        file: &ModelFile,
         source: Source,
         opts: TrainOptions,
         overrides: ResumeOverrides,
     ) -> Result<Self> {
-        let (path, shown) = (checkpoint.as_ref(), folo_api::json::path(checkpoint.as_ref()));
-        let file = super::checkpoint::open_checkpoint(path)?;
+        let shown = folo_api::json::path(path);
         let c = file
             .checkpoint()
             .ok_or_else(|| Error::Config(format!("{shown} is a weights file, not a training checkpoint")))?;
@@ -227,7 +230,7 @@ impl Trainer {
             distill_override,
         )?;
         if let Some(lora) = &mut t.lora {
-            lora.restore(&file)?;
+            lora.restore(file)?;
         }
         if c.optim.kind == OptimKind::AdamW
             && c.optim.param_steps.is_empty()
