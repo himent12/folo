@@ -48,11 +48,12 @@ impl FoloObbModel {
 
     /// Builds the model of `config`, with initial weights drawn from `rng`.
     pub fn with_rng(config: &ModelConfig, rng: &mut Rng) -> Result<Self> {
+        Self::check_config(config)?;
         Self::on_detector(Detector::from_model_config(config, rng)?, config, rng)
     }
 
-    /// Adds fresh angle branches to the `detector` of `config`.
-    fn on_detector(detector: Detector, config: &ModelConfig, rng: &mut Rng) -> Result<Self> {
+    /// Refuses the settings of a detector that assume upright boxes.
+    fn check_config(config: &ModelConfig) -> Result<()> {
         let refined = config.fdr_loops.unwrap_or(0) > 0 || config.sparse_refine_k.unwrap_or(0) > 0;
         for (unsupported, what) in [
             (config.dfl_margin != 0, "dfl_margin"),
@@ -65,6 +66,11 @@ impl FoloObbModel {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Adds fresh angle branches to the `detector` of `config`, which [`FoloObbModel::check_config`] accepts.
+    fn on_detector(detector: Detector, config: &ModelConfig, rng: &mut Rng) -> Result<Self> {
         let channels = detector.neck_channels();
         let mut init = Init { rng, bn_eps: config.bn_eps, bn_momentum: config.bn_momentum };
         let angle = AngleHead::new(channels, &mut init)?;
@@ -252,6 +258,7 @@ impl FoloObbModel {
     /// Builds the model an OBB `.folo` file describes and loads its weights.
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
         let config = FORMAT.config::<ObbSettings>(file)?;
+        Self::check_config(&config.detector)?;
         let mut rng = Rng::seed(0);
         let detector = Detector::for_task_file(file, &config.detector, purpose, &mut rng)?;
         let mut model = Self::on_detector(detector, &config.detector, &mut rng)?;

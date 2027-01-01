@@ -147,18 +147,18 @@ impl FoloClassifier {
 
     /// Builds a classifier with its own head settings and initial weights drawn from `rng`.
     pub fn with_rng(config: &ModelConfig, head: ClassifyHeadConfig, rng: &mut Rng) -> Result<Self> {
+        head.validate()?;
         // The whole detector is built and all but its backbone dropped, so both have the same initial weights.
         Self::on_backbone_of(Detector::from_model_config(config, rng)?, config, head, rng)
     }
 
-    /// Puts a fresh head on the backbone of the `detector` of `config`.
+    /// Puts a fresh head with valid settings on the backbone of the `detector` of `config`.
     fn on_backbone_of(
         detector: Detector,
         config: &ModelConfig,
         head: ClassifyHeadConfig,
         rng: &mut Rng,
     ) -> Result<Self> {
-        head.validate()?;
         let classes = detector.classes().into();
         let (c5, backbone) = match detector {
             Detector::V1(m) => (m.backbone_channels()[2], ClassifierBackbone::V1(Box::new(m.backbone))),
@@ -365,6 +365,7 @@ impl FoloClassifier {
     /// Builds the model a classifier `.folo` file describes and loads its weights.
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
         let config = FORMAT.config::<ClassifyHeadConfig>(file)?;
+        config.task.validate()?;
         let mut rng = Rng::seed(0);
         let detector = Detector::for_task_file(file, &config.detector, purpose, &mut rng)?;
         let mut model = Self::on_backbone_of(detector, &config.detector, config.task, &mut rng)?;

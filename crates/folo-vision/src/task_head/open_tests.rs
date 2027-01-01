@@ -10,7 +10,7 @@ use folo_nn::io::{FoloFile, ModelConfig, Purpose};
 use folo_test_support::TestDir;
 
 use super::tests::{configs, random_images, randomize};
-use crate::classify::FoloClassifier;
+use crate::classify::{ClassifyHeadConfig, FoloClassifier};
 use crate::depth::{DepthRange, FoloDepthModel};
 use crate::export::onnx::OnnxOptions;
 use crate::model::Detector;
@@ -67,7 +67,9 @@ impl<M: Module> Task<M> {
                 let what = format!("{}, fused: {fused}", cfg.family);
                 (self.save)(&model, &path);
                 let back = (self.open)(&path);
-                for (a, b) in tensors(&back).iter().zip(&tensors(&model)) {
+                let (got, want) = (tensors(&back), tensors(&model));
+                assert_eq!(got.len(), want.len(), "{what}: number of tensors");
+                for (a, b) in got.iter().zip(&want) {
                     assert!(a == b, "{what}: {} is not {}", a.0, b.0);
                 }
                 assert!(outputs(&back) == outputs(&model), "{what}: outputs");
@@ -165,4 +167,15 @@ fn only_training_draws_the_weights_of_the_detector() {
             assert_eq!(head_is_zero(model.detector()), zero);
         }
     }
+}
+
+#[test]
+fn refused_settings_draw_nothing() {
+    let (mut rng, start) = (Rng::seed(3), Rng::seed(3));
+    let head = ClassifyHeadConfig { dropout: 1.0, ..Default::default() };
+    for cfg in configs(2) {
+        assert!(FoloClassifier::with_rng(&cfg, head, &mut rng).is_err());
+        assert!(FoloObbModel::with_rng(&ModelConfig { dfl_margin: 1, ..cfg }, &mut rng).is_err());
+    }
+    assert!(rng == start);
 }

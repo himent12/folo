@@ -80,7 +80,7 @@ struct SemSegHeadConfig {
 /// eighth with a v1 detector. The tensors are the detector's `backbone.*` and `neck.*`, then `decoder.*`.
 pub struct FoloSemSegModel {
     /// The detector whose backbone and neck the model runs. Its head is not used, trained or saved. In a model opened
-    /// for inference the head is all zeros, so do not train this detector further.
+    /// for inference the head holds only placeholders, so do not train this detector further.
     pub detector: Detector,
     /// The decoder.
     pub decoder: SemSegDecoder,
