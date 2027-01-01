@@ -26,6 +26,14 @@ _c_vp, _c_cp, _c_i32, _c_u32, _c_u64, _c_f32, _c_f64, _c_sz = (
 )
 
 
+class _Default(str):
+    """Text that stands for "not given". It equals the same text from a caller, but is another object."""
+
+
+#: The default of ``preset``. Weights run it as ``balanced``. An exported model runs as ``fast`` unless the caller asks.
+DEFAULT_PRESET = _Default("balanced")
+
+
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -240,7 +248,7 @@ def resolve_library_path(lib_path: Optional[PathLike] = None) -> Tuple[str, Opti
 
 # The functions that compute with the library's worker threads. A fork does not copy threads, so in a child process they would
 # wait for them forever. The others, such as those that free something, work there too.
-_USES_THREADS = ("_load", "_file", "_files", "_image", "_rgb", "_rgba", "_pixels", "_export")
+_USES_THREADS = ("_load", "_file", "_files", "_image", "_rgb", "_rgba", "_pixels", "_export", "_postprocess")
 _FORKED = (
     "this process was forked after FOLO had been used, and a fork does not copy FOLO's worker threads. Use the model for the "
     "first time in the child process, or start processes with multiprocessing.get_context(\"spawn\")"
@@ -288,6 +296,7 @@ class FoloLib:
             ("folo_detector_predict_image", [vp, p_img, cp, pp_pred], i32),
             ("folo_detector_predict_batch_files", [vp, ctypes.POINTER(cp), sz, cp, pp_batch], i32),
             ("folo_detector_predict_batch_rgb", [vp, p_img, sz, cp, pp_batch], i32),
+            ("folo_postprocess", [vp, sz, u32, u32, cp, cp, pp_pred], i32),
             ("folo_prediction_free", [p_pred], None), ("folo_batch_prediction_free", [p_batch], None),
             ("folo_detector_profile_file", [vp, cp, cp, p_vp], i32),
             ("folo_detector_profile_rgb", [vp, vp, sz, u32, u32, cp, p_vp], i32),

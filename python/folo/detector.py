@@ -11,7 +11,7 @@ from typing import Any, Callable, ClassVar, Dict, Iterable, List, Mapping, Optio
 from ._canvas import check_frame, check_side
 from ._decode import PREDICTION, decode_prediction
 from ._ffi import (
-    CFoloBatchPrediction, CFoloImageView, CFoloPrediction, PathLike,
+    DEFAULT_PRESET, CFoloBatchPrediction, CFoloImageView, CFoloPrediction, PathLike,
     _NativeHandle, _is_strict_int, _options, _require_bool,
     encode_cstr, encode_options_json, get_lib,
 )
@@ -118,7 +118,7 @@ class Detector(LoadedModel):
         return self.predict(source, **kwargs)
 
     def predict(
-        self, source: Any, *, preset: Optional[str] = "balanced", conf: Optional[float] = None,
+        self, source: Any, *, preset: Optional[str] = DEFAULT_PRESET, conf: Optional[float] = None,
         iou: Optional[float] = None, imgsz: Optional[int] = None, max_det: Optional[int] = None,
         rect: Optional[bool] = None, head: Optional[str] = None, fusion: Optional[str] = None,
         fusion_iou: Optional[float] = None, score: Optional[str] = None,
@@ -183,7 +183,7 @@ class Detector(LoadedModel):
                 self._lib.folo_batch_prediction_free(batch_ptr)
 
     def predict_batch(
-        self, sources: Iterable[Any], *, preset: Optional[str] = "balanced", conf: Optional[float] = None,
+        self, sources: Iterable[Any], *, preset: Optional[str] = DEFAULT_PRESET, conf: Optional[float] = None,
         iou: Optional[float] = None, imgsz: Optional[int] = None, max_det: Optional[int] = None,
         rect: Optional[bool] = None, head: Optional[str] = None, fusion: Optional[str] = None,
         fusion_iou: Optional[float] = None, score: Optional[str] = None,

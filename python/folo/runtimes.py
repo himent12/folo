@@ -18,12 +18,12 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from ._converters import load_package
-from ._ffi import PathLike, _is_strict_int, _require_bool
+from ._ffi import DEFAULT_PRESET, PathLike, _is_strict_int, _require_bool, get_lib
 from ._images import FileImageSource, normalize_source, runs_no_user_code
 from ._weights import engine_card, exported_format
 from .errors import (
-    FoloDeviceNotFoundError, FoloError, FoloInvalidImageError, FoloIoError, FoloMissingToolError, FoloNotSupportedError, FoloStatus,
-    _invalid_config, _status_error,
+    FoloAbiMismatchError, FoloDeviceNotFoundError, FoloError, FoloInvalidImageError, FoloIoError, FoloLibraryNotFoundError,
+    FoloMissingToolError, FoloNotSupportedError, FoloStatus, _invalid_config, _status_error,
 )
 from .types import DetectionBox, DetectorInfo, EffectiveInference, PredictionResult, Timing
 
@@ -32,6 +32,7 @@ try:
 except ImportError as _exc:
     raise FoloMissingToolError("running an exported model needs NumPy: pip install numpy", code="missing_tool") from _exc
 
+from ._balanced import Balanced, Fit
 from ._canvas import MAX_SIDE, STRIDE, check_side
 from ._letterbox import Letterbox
 from ._select import Detections, Rules, decode, suppress, take_best, take_rows
@@ -68,6 +69,7 @@ class Card(NamedTuple):
     #: The names of the outputs in the file, and the tensors of FOLO's ONNX export that they are.
     tensors: Mapping[str, str] = {}
     quality_alpha: float = 0.0
+    fit: Fit = Fit()
     metadata: Mapping[str, Any] = {}
 
 
@@ -150,10 +152,16 @@ def _file_card(path: Path) -> Card:
         tensors = {str(output["name"]): str(output["tensor"]) for output in data["outputs"]}
         final = _require_bool(data["end_to_end"], name="end_to_end")
         size = data.get("imgsz")
+        fit = Fit()
+        if "reg_max" in data:  # Earlier exports did not write it.
+            fit = Fit(
+                _whole([data["reg_max"]], "reg_max", 0)[0], _require_bool(data["coco_fit"], name="coco_fit"),
+                _require_bool(data["iou_head"], name="iou_head"),
+            )
         return _card(
             data["names"], data.get("arch", ""), [size] if size is not None else data["shape"][2:],
             "o2o" if final else str(data.get("head", "")), "box_raw" in tensors.values(), data.get("strides"), data.get("dfl_margin"),
-            tensors=tensors, metadata=data,
+            tensors=tensors, fit=fit, metadata=data,
         )
     except FoloNotSupportedError:
         raise
@@ -178,7 +186,7 @@ def _onnx_card(path: Path, metadata: Mapping[str, str]) -> Card:
             json.loads(metadata.get("folo.classes", "[]")), metadata.get("folo.arch", ""),
             json.loads(metadata.get("folo.onnx.imgsz", "[1]")), metadata["folo.onnx.head"], metadata.get("folo.onnx.outputs") == "raw",
             json.loads(metadata.get("folo.onnx.strides", "null")), config.get("dfl_margin", 0) if config is not None else None,
-            quality_alpha=float(metadata.get("folo.onnx.iou_fusion_alpha", 0.0)), metadata=dict(metadata),
+            quality_alpha=float(metadata.get("folo.onnx.iou_fusion_alpha", 0.0)), fit=Fit.read(metadata), metadata=dict(metadata),
         )
     except (ValueError, TypeError, AttributeError) as exc:
         raise _bad_model(path, f"has metadata that no FOLO export writes: {exc}") from exc
@@ -282,6 +290,15 @@ def _network(folder: Path) -> Path:
     raise _invalid_config(f"{folder} has several networks: pass one of {', '.join(path.name for path in found)}")
 
 
+def _openvino_fit(graph: Any) -> Fit:
+    """From the metadata of the ONNX file that the network was converted from, for folders whose card is from an earlier export."""
+    found = {}
+    for name in ("folo.config", "folo.onnx.reg_max", "folo.coco_fit"):
+        if graph.has_rt_info(["framework", name]):
+            found[name] = str(graph.get_rt_info(["framework", name]).value)
+    return Fit.read(found)
+
+
 def _open_openvino(path: Path, device: str) -> Session:
     ov = _runtime("openvino", "pip install openvino", "an OpenVINO model")
     folder = path if path.is_dir() else path.parent
@@ -297,7 +314,10 @@ def _open_openvino(path: Path, device: str) -> Session:
     config: Dict[str, Any] = {"PERFORMANCE_HINT": "LATENCY", **({} if on_gpu else {"INFERENCE_PRECISION_HINT": "f32"})}
     if not on_gpu and (threads := _thread_limit(_allowed_cpus())):
         config["INFERENCE_NUM_THREADS"] = threads
-    compiled = core.compile_model(core.read_model(str(network)), gpus[number or 0] if on_gpu else "CPU", config)
+    graph = core.read_model(str(network))
+    if card.fit.reg_max is None:
+        card = card._replace(fit=_openvino_fit(graph))
+    compiled = core.compile_model(graph, gpus[number or 0] if on_gpu else "CPU", config)
     image = _only_input(network, compiled.inputs)
     names = [output.get_any_name() for output in compiled.outputs]
     request, lock = compiled.create_infer_request(), threading.Lock()
@@ -399,17 +419,21 @@ def _fraction(value: Any, name: str) -> float:
 class ExportedDetector:
     """An exported model with the interface of :class:`folo.Detector`. :class:`folo.Folo` opens one for such a file.
 
-    It keeps every box that FOLO's ``fast`` preset keeps. The other presets use more outputs of the network than an export
-    has, so ``balanced`` runs as ``fast`` here, and ``accurate`` is refused.
+    It keeps every box that FOLO's ``fast`` preset keeps, unless you pass ``preset="balanced"``. That fuses boxes, and for
+    models fitted to COCO it also scores them again, both in FOLO's library and without the distribution of each side of a box,
+    which an export does not give. ``effective`` of a result says what ran. ``accurate`` needs the picture too and is refused.
     """
 
-    def __init__(self, path: PathLike, device: str = "auto", *, imgsz: Optional[int] = None, names: Optional[Names] = None) -> None:
+    def __init__(
+        self, path: PathLike, device: str = "auto", *, imgsz: Optional[int] = None, names: Optional[Names] = None,
+        lib: Optional[PathLike] = None,
+    ) -> None:
         """Opens ``path``: an ``.onnx`` file, a folder with OpenVINO IR, or a TensorRT ``.engine``.
 
         ``names`` are the class names. What :meth:`folo.Folo.export` writes has them, for an engine in the ``.metadata.json``
-        next to it. An engine from another tool needs them here.
+        next to it. An engine from another tool needs them here. ``lib`` is FOLO's library, which only ``balanced`` uses.
         """
-        self.path = Path(path)
+        self.path, self._lib = Path(path), lib
         if (kind := exported_format(self.path)) is None:
             raise _bad_model(self.path, "is not an ONNX file, an OpenVINO folder or a TensorRT engine")
         if not self.path.exists():
@@ -454,12 +478,16 @@ class ExportedDetector:
         self._check(outputs, height, width)
         self._head = card.head or ("o2o" if self._kind == "end2end" else "o2m")
         precision = "f16" if session.dtype is np.float16 else "f32"
+        # Names that the caller gives, such as translated ones, do not change what the model was trained on.
+        self._trained_on, fit = card.names or self._classes, card.fit
+        profile = fit.profile(self._head, self._trained_on, self._strides)
         self._info = DetectorInfo(
             arch=card.arch, family=card.arch.split("-")[0], scale=card.arch.split("-")[-1] if "-" in card.arch else "",
             task="detect", device=session.device, adapter=None, precision=precision, precision_fallback=None,
             tensor_cores=False, tensor_cores_status=None, imgsz=self._imgsz, model_imgsz=card.imgsz or self._imgsz,
             in_channels=3, num_classes=len(self._classes), classes=self._classes,
-            head_mode=self._head, has_o2o=self._head == "o2o", has_iou_head=card.quality_alpha > 0, coco_fit=False, checkpoint_profile="exported",
+            head_mode=self._head, has_o2o=self._head == "o2o", has_iou_head=fit.iou_head or card.quality_alpha > 0,
+            coco_fit=fit.coco_fit, checkpoint_profile=profile,
             is_int8=False, raw_json={"runtime": session.runtime, "format": self.format, **card.metadata},
         )
 
@@ -572,7 +600,7 @@ class ExportedDetector:
         return self.predict_batch((source,), bgr=bgr, **options)[0]
 
     def predict_batch(
-        self, sources: Iterable[Any], *, preset: Optional[str] = "balanced", conf: Optional[float] = None,
+        self, sources: Iterable[Any], *, preset: Optional[str] = DEFAULT_PRESET, conf: Optional[float] = None,
         iou: Optional[float] = None, imgsz: Optional[int] = None, max_det: Optional[int] = None, rect: Optional[bool] = None,
         head: Optional[str] = None, multi_label: Optional[bool] = None,
         per_class_conf: Optional[Mapping[Union[int, str], float]] = None, conf_inclusive: bool = False,
@@ -581,26 +609,34 @@ class ExportedDetector:
         """Finds objects in several images, with the meaning that these options have in :meth:`folo.Detector.predict`.
 
         A graph of a fixed size always sees its whole canvas. One with open sizes trims the padding unless ``rect=False``.
+        Without ``preset`` it runs as ``fast``.
         """
         session = self._open()
         if isinstance(sources, (str, bytes, bytearray, memoryview, os.PathLike)):
             raise _invalid_config("predict_batch expects an iterable of image sources: use predict() for a single image")
         for name, value in (("bgr", bgr), ("conf_inclusive", conf_inclusive), ("detailed_timing", detailed_timing)):
             _require_bool(value, name=name)
-        notes = self._check_preset(preset, head, native)
+        self._check_preset(preset, head, native)
         rules = Rules(
             self._thresholds(0.25 if conf is None else _fraction(conf, "conf"), per_class_conf),
             0.7 if iou is None else _fraction(iou, "iou"), _count(max_det, 300, "max_det"),
             _require_bool(multi_label if multi_label is not None else False, name="multi_label"), conf_inclusive,
         )
+        balanced, notes = self._balanced(
+            preset, conf=conf, iou=iou, max_det=max_det, multi_label=multi_label, conf_inclusive=conf_inclusive,
+            per_class_conf={int(k): float(v) for k, v in per_class_conf.items()} if per_class_conf else None,
+            fusion=native.get("fusion"), score=native.get("score"),
+        )
         side, trim = self._side(imgsz) if imgsz is not None else self._imgsz, self._trims(rect)
         effective = EffectiveInference(
-            preset="fast" if preset is not None else None, task="predict", checkpoint_profile="exported", imgsz=side, rect=trim,
+            preset="fast" if preset is not None else None, task="predict", checkpoint_profile=self._info.checkpoint_profile,
+            imgsz=side, rect=trim,
             conf=0.25 if conf is None else float(conf), iou=rules.iou, max_det=rules.max_det, multi_label=rules.multi_label,
             head=self._head, fusion="none", fusion_iou=0.0, score="none", nms_kind="standard", nms_sigma=None,
             iou_alpha=session.card.quality_alpha, refine_edges=False,
             overrides=tuple(name for name, value in (
                 ("imgsz", imgsz), ("rect", rect), ("conf", conf), ("iou", iou), ("max_det", max_det), ("multi_label", multi_label),
+                ("fusion", native.get("fusion")), ("score", native.get("score")),
             ) if value is not None), notes=notes,
         )
         started = time.perf_counter()
@@ -615,7 +651,9 @@ class ExportedDetector:
         fits = [Letterbox.fit(*size, target, rect=True) if trim else Letterbox.into(*size, target) for size in sizes]
         if trim and len({fit.out for fit in fits}) > 1:  # Images of one batch share a canvas.
             fits = [Letterbox.fit(*size, target) for size in sizes]
-        found, spent = self._detect(session, images, fits, rules)
+        found, spent = self._detect(session, images, fits, rules, balanced)
+        if balanced is not None:
+            effective = balanced.describe(effective)
         shares = [ms / len(images) for ms in spent]
         reading = (time.perf_counter() - started) * 1e3 / len(images) - sum(shares)
         timing = Timing(shares[0] + max(reading, 0.0), shares[1], shares[2], max(reading, 0.0) + sum(shares))
@@ -635,7 +673,7 @@ class ExportedDetector:
         )
 
     def _detect(
-        self, session: Session, images: Sequence[Any], fits: Sequence[Letterbox], rules: Rules,
+        self, session: Session, images: Sequence[Any], fits: Sequence[Letterbox], rules: Rules, balanced: Optional[Balanced],
     ) -> Tuple[List[Detections], List[float]]:
         """The boxes of every image in canvas pixels, and the milliseconds of preparing, running and selecting them."""
         found: List[Detections] = []
@@ -654,41 +692,61 @@ class ExportedDetector:
             outputs = self._run(session, batch)
             t2 = time.perf_counter()
             self._check(outputs, height, width)
-            found += self._select(outputs, len(part), (height, width), session.card, rules)
+            found += self._select(outputs, len(part), (height, width), session.card, rules, balanced)
             for i, end in enumerate((t1 - t0, t2 - t1, time.perf_counter() - t2)):
                 spent[i] += end * 1e3
         return found, spent
 
-    def _select(self, outputs: Dict[str, Any], count: int, size: Tuple[int, int], card: Card, rules: Rules) -> List[Detections]:
+    def _select(
+        self, outputs: Dict[str, Any], count: int, size: Tuple[int, int], card: Card, rules: Rules, balanced: Optional[Balanced],
+    ) -> List[Detections]:
         if self._kind == "raw":
             boxes, scores = decode(
                 outputs["box_raw"][:count], outputs["cls_raw"][:count], _head(outputs, count), size, self._strides, card.margin or 0,
             )
+            if balanced is not None:
+                return [balanced.choose(rows, size) for rows in np.concatenate((boxes, scores), axis=2)]
             choose = take_best if self._head == "o2o" else suppress
             return [choose(b, s, rules) for b, s in zip(boxes, scores)]
         rows = outputs["detections"][:count]
         if self._kind == "end2end":
             return [take_rows(image, rules) for image in rows]
+        if balanced is not None:
+            return [balanced.choose(image, size) for image in rows]
         rows = rows.astype(np.float32, copy=False)
         return [suppress(image[:, :4], image[:, 4:], rules) for image in rows]
 
     # --- Options ----------------------------------------------------------------------------------------------------
 
-    def _check_preset(self, preset: Optional[str], head: Optional[str], native: Mapping[str, Any]) -> Tuple[str, ...]:
+    def _check_preset(self, preset: Optional[str], head: Optional[str], native: Mapping[str, Any]) -> None:
         if preset not in (None, "fast", "balanced", "accurate"):
-            raise _invalid_config(f"unknown preset {preset!r}: an exported model takes fast")
+            raise _invalid_config(f"unknown preset {preset!r}: an exported model takes fast or balanced")
         for name, value in native.items():
             if name not in _NATIVE_ONLY:
                 raise _invalid_config(f"`{name}` is not an option of an exported model")
             if value is not None and value not in _NATIVE_ONLY[name]:
                 raise _invalid_config(f"`{name}` needs FOLO's own runtime: an exported graph does not have the outputs it uses")
         if preset == "accurate":
-            raise _invalid_config("the accurate preset needs FOLO's own runtime: an exported model takes fast")
+            raise _invalid_config("the accurate preset needs FOLO's own runtime: an exported model takes fast or balanced")
         if head is not None and head != self._head:
             raise _invalid_config(f"{self.path} was exported with the {self._head} head: export it again with head={head!r}")
-        if preset == "balanced" and self._head != "o2o":
-            return ("an exported model runs balanced as fast: the graph does not have the outputs that balanced refines boxes with",)
-        return ()
+
+    def _balanced(self, preset: Optional[str], **options: Any) -> Tuple[Optional[Balanced], Tuple[str, ...]]:
+        """What chooses the boxes for ``balanced``, or None where the rules of ``fast`` do, and what to tell the caller."""
+        if preset != "balanced" or self._head == "o2o":  # A one-to-one head has one box for each object already.
+            return None, ()
+        fit = self._open().card.fit
+        if fit.reg_max is None:
+            return None, ("balanced runs as fast: the file does not say how the model predicts boxes, so export it again with Folo.export()",)
+        if fit.reg_max < 2:
+            return None, ("balanced runs as fast: this model predicts each side of a box as one number (reg_max below 2)",)
+        if preset is DEFAULT_PRESET:
+            return None, ('an exported model runs as fast by default: pass preset="balanced" to refine its boxes',)
+        try:
+            lib = get_lib(self._lib)
+        except (FoloLibraryNotFoundError, FoloAbiMismatchError) as exc:
+            return None, (f"balanced ran as fast, because it needs FOLO's library: {exc}",)
+        return Balanced(lib, fit, self._info.arch, self._trained_on, self._strides, **options), ()
 
     def _side(self, imgsz: int) -> int:
         """Checks an input size against the graph."""
@@ -733,6 +791,7 @@ class ExportedDetector:
 
         session, started = self._open(), time.perf_counter()
         self._check_preset(preset, None, {})
+        balanced, notes = self._balanced(preset, task="val", conf=conf, iou=iou, max_det=max_det)
         side = self._side(imgsz) if imgsz is not None else self._imgsz
         rules = Rules(0.001 if conf is None else _fraction(conf, "conf"), 0.7 if iou is None else _fraction(iou, "iou"),
                       _count(max_det, 300, "max_det"), multi_label=True)
@@ -753,13 +812,16 @@ class ExportedDetector:
             part = dataset.images[start : start + size]
             images = [_pixels(image.path, False)[0] for image in part]
             fits = [Letterbox.into(image.shape[1], image.shape[0], target) for image in images]
-            for labels, fit, found in zip(part, fits, self._detect(session, images, fits, rules)[0]):
+            for labels, fit, found in zip(part, fits, self._detect(session, images, fits, rules, balanced)[0]):
                 truths = fit.forward(np.array(labels.boxes, np.float32).reshape(-1, 4))
                 evaluator.add(found._replace(boxes=fit.clip(found.boxes)), truths, np.array(labels.classes, np.intp))
+        ran = {"preset": "fast", "fusion": "none", "score": "none", "iou": rules.iou, "notes": list(notes)}
+        if balanced is not None:
+            ran = balanced.ran(*ran)
         return {
             "model": str(self.path), "data": os.fspath(data), "split": name, "imgsz": side, **evaluator.record(self._classes),
-            "device": session.device, "dtype": self._info.precision, "head": self._head, "preset": "fast",
-            "fusion": "none", "score": "none", "runtime": session.runtime, "seconds": time.perf_counter() - started, "coco": None,
+            "device": session.device, "dtype": self._info.precision, "head": self._head, **ran, "runtime": session.runtime,
+            "seconds": time.perf_counter() - started, "coco": None,
         }
 
 

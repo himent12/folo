@@ -1253,6 +1253,9 @@ checkpoint-aware resolver (`resolve_inference`):
     (matching `docs/BENCHMARKS.md`'s Nano 40.36 / Small 45.73 AP) and analytical `sebf` + `dfl-loop` (`iou = 0.78`) on
     `CustomO2m` checkpoints without blindly applying COCO-fitted `dfl-rank` or `refine_edges` to incompatible heads or
     custom models.
+  - Exported graphs do not give the box distribution. For their boxes,
+    [`folo_postprocess`](FFI.md#boxes-from-another-runtime) resolves `balanced` in the same way, but runs `dfl-loop` in place
+    of `dfl-rank`, counts each side of a box as equally sure for its stride, and refuses `accurate`.
   - Public callers apply resolved settings (including `multi_label`, `refine_edges`, and `nms_sigma` reporting on
     `EffectiveInference`) via `Predictor::from_resolved`, `Predictor::from_resolved_with_precision`, or
     `Predictor::apply_resolved`, so `Predictor::predict`, `predict_file`, and `predict_batch` execute the exact pipeline

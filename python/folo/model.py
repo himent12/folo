@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Type, Union
 
 from ._cli import EventHook, ProgramOf, Record, build_flags, find_cli, run_cli
-from ._ffi import PathLike, _is_strict_int, _require_bool, lock_of
+from ._ffi import DEFAULT_PRESET, PathLike, _is_strict_int, _require_bool, lock_of
 from ._sources import Item, SaveNames, Sources, expand_sources, fresh_dir, input_keys, own_frame
 from ._training import public_settings, read_overrides, training_keys
 from ._video import is_live, is_video, predict_flags, score_floor, track_flags, video_command, video_results, video_target
@@ -127,7 +127,9 @@ class Folo:
             if self._detector is None and self._exported is not None:
                 from .runtimes import ExportedDetector
 
-                self._detector = ExportedDetector(self._require_weights(), self.device, imgsz=self._imgsz, names=self._class_names)
+                self._detector = ExportedDetector(
+                    self._require_weights(), self.device, imgsz=self._imgsz, names=self._class_names, lib=self._lib,
+                )
             elif self._detector is None:
                 weights = self._require_weights()
                 # Of a task without a model here, the detector says what the file holds.
@@ -226,7 +228,7 @@ class Folo:
         return self.predict(source, **options)
 
     def predict(
-        self, source: Any, *, conf: Optional[float] = None, iou: Optional[float] = None, preset: Optional[str] = "balanced",
+        self, source: Any, *, conf: Optional[float] = None, iou: Optional[float] = None, preset: Optional[str] = DEFAULT_PRESET,
         batch: int = 1, stream: bool = False, save: bool = False, save_dir: Optional[PathLike] = None, bgr: bool = False,
         **options: Any,
     ) -> ResultsOrList:
@@ -265,7 +267,7 @@ class Folo:
 
     def track(
         self, source: Any, *, persist: bool = False, tracker: Optional[Union[str, Mapping[str, Any], Tracker]] = None, conf: Optional[float] = None,
-        iou: Optional[float] = None, preset: Optional[str] = "balanced", batch: int = 1, stream: bool = False,
+        iou: Optional[float] = None, preset: Optional[str] = DEFAULT_PRESET, batch: int = 1, stream: bool = False,
         save: bool = False, save_dir: Optional[PathLike] = None, bgr: bool = False, **options: Any,
     ) -> ResultsOrList:
         """Follows objects through frames in order. Every box of the results has an ``id``.

@@ -540,6 +540,41 @@ int32_t folo_detector_predict_batch_rgb(
     FoloBatchPrediction** out_batch
 );
 
+/**
+ * Chooses the boxes of one picture from the output of a one-to-many detector
+ * that another runtime ran, such as a graph exported with `decode`. This is what
+ * `preset: "balanced"` adds to plain NMS there: fused boxes, and for models
+ * fitted to COCO also new scores.
+ *
+ * `rows` holds `rows_len` floats: for every place of the head `x1, y1, x2, y2` in
+ * pixels of the `width` x `height` canvas, then a score in 0..1 for every class.
+ * Places go stride by stride, each from left to right and top to bottom, as in a
+ * FOLO export. Pass all of them, not only those over `conf`. Both sides of the
+ * canvas are multiples of 32. The boxes come back in pixels of the canvas.
+ *
+ * `model_json` says what the model is. Required: `classes` (their names),
+ * `strides` (such as `[8,16,32]`) and `reg_max`. Optional: `coco_fit` (the
+ * `folo.coco_fit` mark, default false), `iou_head` (default false),
+ * `in_channels` (default 3) and `arch`.
+ *
+ * `options_json` may be NULL or empty. Supported fields: `preset`
+ * (`"fast"|"balanced"`, default `"balanced"`), `task` (`"predict"|"val"`, for the
+ * defaults of `conf` and `multi_label`), `conf`, `iou`, `max_det`,
+ * `multi_label`, `fusion`, `fusion_iou`, `score`, `per_class_conf` and
+ * `conf_inclusive`. What needs the box distribution is refused: the preset
+ * `"accurate"`, the fusion `"dfl"`, and the scores `"dfl-rank"` and
+ * `"dfl-consensus"`. `effective` in the result's JSON says what ran.
+ */
+int32_t folo_postprocess(
+    const float* rows,
+    size_t rows_len,
+    uint32_t width,
+    uint32_t height,
+    const char* model_json,
+    const char* options_json,
+    FoloPrediction** out_prediction
+);
+
 /** Frees a FoloPrediction. Safe on NULL; each non-NULL pointer must be freed at most once. */
 void folo_prediction_free(FoloPrediction* prediction);
 

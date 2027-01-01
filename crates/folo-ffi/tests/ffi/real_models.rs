@@ -104,5 +104,9 @@ fn published_models_v2_folo_n_and_folo_s_parity_and_coco_fit_export() {
         let summary = take_json(output(|out| export(src, "folo-f16", &out_f16, None, Some(out))));
         assert_eq!(summary["coco_fit"], true);
         assert_eq!(metadata_coco_fit(ModelFile::open(&out_f16).unwrap().metadata()), Some(true));
+        // An exported graph has other bytes, so it can only be recognized by the mark.
+        let graph = tmp.join("marked.onnx");
+        assert_eq!(export(src, "onnx", &graph, None, None), folo_ffi::FoloStatus::Ok.code());
+        assert!(std::fs::read(&graph).unwrap().windows(13).any(|part| part == b"folo.coco_fit"));
     }
 }

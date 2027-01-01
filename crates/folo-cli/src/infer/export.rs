@@ -243,6 +243,8 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
     let from = ExportSource { weights, arch: &meta.arch, classes: &meta.classes, task: None };
     if onnx {
         let [width, height] = onnx::graph_size(imgsz, args.frame);
+        let mut marked = meta.for_weights();
+        folo_vision::preset::propagate_coco_fit(&file, &mut marked);
         let mut opts = OnnxOptions {
             height,
             width,
@@ -252,7 +254,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
             decode: args.decode,
             max_det: args.max_det,
             head: args.head.map(Into::into),
-            metadata: meta.for_weights().to_map(),
+            metadata: marked.to_map(),
         };
         let x = if args.project_neck {
             onnx::export_projected_file(&file, &opts, axes).map_err(eng)?

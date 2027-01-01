@@ -11,6 +11,7 @@ mod error;
 mod export;
 mod ingest;
 mod options;
+mod postprocess;
 mod results;
 mod task;
 mod tracker;
@@ -36,9 +37,10 @@ use crate::error::{
 use crate::export::export_model;
 use crate::ingest::{borrow_frame, borrow_image};
 use crate::options::{
-    ClassifyOptions, ExportOptions, LoadOptions, MapOptions, ObbOptions, PredictOptions, ProfileOptions,
-    TaskOptions, TrackerOptions,
+    ClassifyOptions, ExportOptions, LoadOptions, MapOptions, ObbOptions, PostprocessModel,
+    PostprocessOptions, PredictOptions, ProfileOptions, TaskOptions, TrackerOptions,
 };
+use crate::postprocess::postprocess;
 use crate::task::{
     CLASSIFY_MODELS, DEPTH_MODELS, OBB_MODELS, POSE_MODELS, SEGMENT_MODELS, SEMSEG_MODELS, Source,
     TaskHandle, TaskNet, classify_info_json, depth_info_json, inspect_task, obb_info_json, pose_info_json,
@@ -396,6 +398,21 @@ ffi_out_fns! {
         }
         let opts = PredictOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
         predict_view(&handle, borrow_image(&*image)?, &opts, 0.0)
+    };
+    /// Chooses the boxes of one picture from the output of a detector that another runtime ran, such as an exported
+    /// graph. Free `*out_prediction` at most once with [`folo_prediction_free`].
+    ///
+    /// # Safety
+    /// - If `rows_len > 0`, `rows` must be an aligned pointer to `rows_len` readable, initialized `f32`s that do not
+    ///   change during the call.
+    /// - `model_json` must be a valid NUL-terminated UTF-8 C string.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_prediction` must be a valid, aligned, writable pointer to `*mut FoloPrediction`.
+    fn folo_postprocess(rows: *const f32, rows_len: usize, width: u32, height: u32, model_json: *const c_char, options_json: *const c_char) -> (out_prediction: *mut *mut FoloPrediction) => {
+        let rows = read_slice_checked(rows, rows_len, "rows", "rows_len", 0)?;
+        let model = PostprocessModel::parse(Some(read_cstr(model_json, "model_json")?))?;
+        let opts = PostprocessOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
+        postprocess(rows, width, height, &model, &opts)
     };
     /// Runs batched inference on `count` image file paths. Free `*out_batch` at most once with [`folo_batch_prediction_free`].
     ///
