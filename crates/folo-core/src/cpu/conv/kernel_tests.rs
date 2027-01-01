@@ -545,6 +545,17 @@ fn image_scratch_budget_does_not_change_results() {
 }
 
 #[test]
+fn transformed_planes_start_in_different_l1_sets() {
+    for (channels, tb) in (1..=512).flat_map(|c| (1..=8).map(move |w| (c, 16 * w))) {
+        let stride = super::winograd::plane_stride(channels, tb);
+        assert!(stride >= channels * tb && stride % 16 == 0);
+        // 64 sets of 64 bytes, and at most 36 planes.
+        let sets: std::collections::HashSet<_> = (0..36).map(|plane| plane * stride / 16 % 64).collect();
+        assert_eq!(sets.len(), 36, "{channels} channels, {tb} tiles");
+    }
+}
+
+#[test]
 fn winograd_f2_and_f4_reference_determinism_and_simd_parity() {
     use UnaryOp::*;
     let ones = |_: usize, g: &ConvGeom| (vec![1.0; g.n * g.c * g.h * g.w], vec![0.1; g.o * g.kdim()]);

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use smallvec::SmallVec;
 
+pub(super) use super::winograd::plane_stride;
 use super::winograd::{TileBlock, Tiles, try_transform_weights_g};
 use crate::backend::Conv2dParams;
 use crate::cpu::elementwise::SendPtr;
@@ -615,12 +616,6 @@ impl Grid {
 
         !failed.load(Ordering::Relaxed) && peaks_ok()
     }
-}
-
-// Offset adjacent transform planes by one cache line, avoiding the
-// power-of-two strides that otherwise map 25 streams to the same sets.
-pub(super) fn plane_stride(channels: usize, tb: usize) -> usize {
-    channels * tb + 16
 }
 
 // Setup and work distribution dominate on small maps. Gate strictly on shapes

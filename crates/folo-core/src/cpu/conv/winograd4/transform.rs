@@ -4,7 +4,7 @@
 #[cfg(target_arch = "x86_64")]
 use crate::backend::UnaryOp;
 #[cfg(target_arch = "x86_64")]
-use crate::cpu::conv::winograd::{DenseRows, dense_epi, has_avx2_fma};
+use crate::cpu::conv::winograd::{DenseRows, dense_epi, has_avx2_fma, plane_stride};
 use crate::cpu::conv::{ChannelEpilogue, ConvGeom};
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -76,16 +76,17 @@ macro_rules! winograd4_input_body {
         h_simd: |$hs:ident, $htr:ident, $hlen:ident, $hk:ident| $h_simd:block,
         v_simd: |$vtr:ident, $vj:ident, $vdsts:ident, $vlen:ident, $vk:ident| $v_simd:block
     ) => {{
-        use $crate::cpu::conv::winograd::{SEG, load_row_seg};
+        use $crate::cpu::conv::winograd::{SEG, load_row_seg, plane_stride};
         use $crate::cpu::conv::winograd4::transform::bt_1d_scalar;
         let (c, h, w) = ($g.c, $g.h as isize, $g.w as isize);
         let [ph, pw] = $g.p.padding.map(|p| p as isize);
         let (tw, n, tb) = ($g.ow.div_ceil(4), $blk.n(), $blk.tb);
+        let vs = plane_stride(c, tb);
         let (mut tr, mut seg) = ([[[0f32; SEG]; 6]; 6], [0f32; 4 * SEG + 2]);
         for (cl, plane) in $planes.iter().enumerate() {
             let ci = $ci0 + cl;
             // SAFETY: row `(xi, ci)` belongs exclusively to this task.
-            let row = |xi: usize| unsafe { std::slice::from_raw_parts_mut($v.add((xi * c + ci) * tb), tb) };
+            let row = |xi: usize| unsafe { std::slice::from_raw_parts_mut($v.add(xi * vs + ci * tb), tb) };
             for (ty, tx0, len, pos) in $blk.segments(tw) {
                 let x0 = 4 * tx0 as isize - pw;
                 let (lo, hi) = (x0.max(0), (x0 + 4 * len as isize + 2).min(w));
@@ -139,7 +140,7 @@ macro_rules! winograd4_output_body {
         let tw = ow.div_ceil(4);
         let (mut sm, mut y) = ([[[0f32; SEG]; 6]; 4], [0f32; 4 * SEG]);
         for oc in $os {
-            let mrow = |xi: usize| &$m[(xi * $m_stride + (oc - oc0)) * tb..][..tb];
+            let mrow = |xi: usize| &$m[xi * $m_stride + (oc - oc0) * tb..][..tb];
             for (ty, tx0, len, pos) in $blk.segments(tw) {
                 for j in 0..6 {
                     let ps: [*const f32; 6] = std::array::from_fn(|i| mrow(i * 6 + j)[pos..].as_ptr());
@@ -316,7 +317,7 @@ unsafe fn dense_input(
     v: *mut f32,
     plan: &DenseRows<4, true>,
 ) {
-    let mut rows = [[0f32; 4 * SEG + 2]; 6];
+    let (mut rows, vs) = ([[0f32; 4 * SEG + 2]; 6], plane_stride(g.c, blk.tb));
     for (cl, plane) in planes.iter().enumerate() {
         plan.load(plane, g.w, &mut rows);
         let ci = ci0 + cl;
@@ -333,7 +334,7 @@ unsafe fn dense_input(
                 for j in 0..6 {
                     let ys = bt8!(tr.each_ref().map(|row| row[j]));
                     for (i, y) in ys.into_iter().enumerate() {
-                        _mm256_storeu_ps(v.add(((i * 6 + j) * g.c + ci) * blk.tb + k), y);
+                        _mm256_storeu_ps(v.add((i * 6 + j) * vs + ci * blk.tb + k), y);
                     }
                 }
             }
@@ -445,7 +446,8 @@ pub(super) unsafe fn direct_bad_tiles(
     }
 }
 
-/// Output transform `Y = Aᵀ M A` of `m` (`36 x m_stride x tb`, channels `os`) into `out`, plus epilogue.
+/// Output transform `Y = Aᵀ M A` of `m` (36 planes `m_stride` floats apart, each
+/// `os.len() x tb`) into `out`, plus epilogue.
 ///
 /// # Safety
 /// `out` is the image's `[O, OH, OW]` output and no other task accesses channels `os` in `blk`.
@@ -487,7 +489,7 @@ pub(super) unsafe fn output_transform(
 }
 
 /// # Safety
-/// As for `output_transform`, with 36 × m_stride × tb values in `m`. The output plan must
+/// As for `output_transform`, with all 36 planes in `m`. The output plan must
 /// cover `blk`, and AVX2 and FMA must be available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -514,11 +516,11 @@ unsafe fn dense_output(
         let (act, bv) = dense_epi(epi, oc);
         let mut bad = 0u64;
         for k in (0..blk.n()).step_by(8) {
-            // SAFETY: tb is a multiple of 8 <= SEG and m contains all 36 * m_stride rows.
+            // SAFETY: tb is a multiple of 8 <= SEG and m contains all 36 planes.
             unsafe {
                 let sm: [[_; 4]; 6] = std::array::from_fn(|j| {
                     at8!(std::array::from_fn(|i| {
-                        let off = ((i * 6 + j) * m_stride + (oc - oc0)) * blk.tb + k;
+                        let off = (i * 6 + j) * m_stride + (oc - oc0) * blk.tb + k;
                         _mm256_loadu_ps(m.as_ptr().add(off))
                     }))
                 });

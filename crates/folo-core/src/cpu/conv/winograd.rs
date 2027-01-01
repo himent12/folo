@@ -16,6 +16,14 @@ use crate::cpu::{par_for, run_par};
 pub(super) const SEG: usize = 64;
 const MAX_CHANNELS: usize = 4096;
 
+/// Floats between two transformed planes of `channels` rows of `tb` tiles. The transforms touch the same place of
+/// every plane in turn, for more planes than an L1 set has ways. An odd number of cache lines puts these places in
+/// different sets for up to 64 planes. `channels * tb` floats alone are often a multiple of the 4 KiB at which sets
+/// repeat.
+pub(super) fn plane_stride(channels: usize, tb: usize) -> usize {
+    ((channels * tb).div_ceil(16) | 1) * 16
+}
+
 /// Whether `g` has the 3x3 stride-1 dilation-1 single-group shape Winograd handles.
 pub(crate) fn winograd_shape(g: &ConvGeom) -> bool {
     g.kh == 3
@@ -190,10 +198,10 @@ fn run_winograd_gemms<const XI: usize>(
     let (mo, tb) = (os.len(), blk.tb);
     debug_assert!(os.start.is_multiple_of(MR));
     let (p0, p1) = (os.start / MR, os.end.div_ceil(MR));
+    let (vs, ms) = (plane_stride(c, tb), plane_stride(mo, tb));
     for xi in 0..XI {
         let a = &u[(xi * pm + p0) * c * MR..(xi * pm + p1) * c * MR];
-        let b = &v[xi * c * tb..(xi + 1) * c * tb];
-        let m = &mut m[xi * mo * tb..(xi + 1) * mo * tb];
+        let (b, m) = (&v[xi * vs..][..c * tb], &mut m[xi * ms..][..mo * tb]);
         gemm_packed_a_strided_b_serial(mo, blk.cols, c, a, b, tb, m, tb);
     }
 }
@@ -258,7 +266,8 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
         let optr = SendPtr(out_img.as_mut_ptr());
         let optr = &optr;
         if two_passes(blocks, threads, (c, o)) {
-            let (cparts, vlen) = (threads.div_ceil(blocks).min(c.div_ceil(8)).max(1), XI * c * tb);
+            let (cparts, vlen) =
+                (threads.div_ceil(blocks).min(c.div_ceil(8)).max(1), XI * plane_stride(c, tb));
             let mut vall = crate::cpu::alloc_uninit(blocks * vlen + 16);
             let off = vall.as_ptr().align_offset(64).min(16);
             let vptr = &SendPtr(vall[off..].as_mut_ptr());
@@ -268,8 +277,9 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
                 in_tx(&planes_ref[ci.clone()], ci.start, blk(b), unsafe { vptr.0.add(b * vlen) });
             });
             let vall_ref = &vall[off..];
-            let m_total =
-                blocks.checked_mul(XI).and_then(|v| v.checked_mul(o)).and_then(|v| v.checked_mul(tb));
+            // Every panel of every block has its own `XI` planes, all with room for `MR` rows.
+            let panel_len = XI * plane_stride(MR, tb);
+            let m_total = blocks.checked_mul(pm).and_then(|v| v.checked_mul(panel_len));
             if blocks * pm < threads && c.saturating_mul(o) >= 8192 && m_total.is_some_and(|v| v <= (1 << 24))
             {
                 // Parallelize across the `XI` independent GEMM planes into `mall` before parallel `out_tx` over `o`.
@@ -280,15 +290,14 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
                     let (bp, xp) = (q / xi_parts, q % xi_parts);
                     let (b, part) = (bp / pm, bp % pm);
                     let (o0, o1) = (part * MR, ((part + 1) * MR).min(o));
-                    let (mo, v, m_base) =
-                        (o1 - o0, &vall_ref[b * vlen..(b + 1) * vlen], (b * o + o0) * XI * tb);
+                    let (mo, v) = (o1 - o0, &vall_ref[b * vlen..(b + 1) * vlen]);
+                    let (base, vs, ms) = (bp * panel_len, plane_stride(c, tb), plane_stride(mo, tb));
                     for xi in part_range(XI, xi_parts, xp) {
                         let a = &u[(xi * pm + part) * c * MR..(xi * pm + part + 1) * c * MR];
-                        let bv = &v[xi * c * tb..(xi + 1) * c * tb];
-                        // SAFETY: `(b, part, xi)` owns disjoint `[m_base + xi * mo * tb .. + mo * tb]` in `mall`.
-                        let m_dst = unsafe {
-                            std::slice::from_raw_parts_mut(mptr.0.add(m_base + xi * mo * tb), mo * tb)
-                        };
+                        let bv = &v[xi * vs..][..c * tb];
+                        // SAFETY: `(b, part, xi)` owns disjoint `[base + xi * ms .. + mo * tb]` in `mall`.
+                        let m_dst =
+                            unsafe { std::slice::from_raw_parts_mut(mptr.0.add(base + xi * ms), mo * tb) };
                         gemm_packed_a_strided_b_serial(mo, blk(b).cols, c, a, bv, tb, m_dst, tb);
                     }
                 });
@@ -296,9 +305,8 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
                 par_for(blocks * pm, &|q| {
                     let (b, part) = (q / pm, q % pm);
                     let (o0, o1) = (part * MR, ((part + 1) * MR).min(o));
-                    let m_base = (b * o + o0) * XI * tb;
                     out_tx(
-                        &mall_ref[m_base..m_base + XI * (o1 - o0) * tb],
+                        &mall_ref[q * panel_len..][..XI * plane_stride(o1 - o0, tb)],
                         o0..o1,
                         blk(b),
                         planes_ref,
@@ -313,8 +321,7 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
                     let (b, s) = (q / oparts, part_range(pm, oparts, q % oparts));
                     let (o0, o1) = (s.start * MR, (s.end * MR).min(o));
                     let v = &vall_ref[b * vlen..(b + 1) * vlen];
-                    with_aligned_scratch(XI * (o1 - o0) * tb, |m| {
-                        let m = &mut m[..XI * (o1 - o0) * tb];
+                    with_aligned_scratch(XI * plane_stride(o1 - o0, tb), |m| {
                         run_winograd_gemms::<XI>(u, v, o0..o1, pm, c, blk(b), m);
                         out_tx(m, o0..o1, blk(b), planes_ref, optr.0);
                     });
@@ -324,8 +331,8 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
             return;
         }
         run_par(blocks, threads > 1, |b| {
-            with_aligned_scratch(XI * (c + o) * tb, |buf| {
-                let (v, m) = buf[..XI * (c + o) * tb].split_at_mut(XI * c * tb);
+            with_aligned_scratch(XI * (plane_stride(c, tb) + plane_stride(o, tb)), |buf| {
+                let (v, m) = buf.split_at_mut(XI * plane_stride(c, tb));
                 in_tx(planes_ref, 0, blk(b), v.as_mut_ptr());
                 run_winograd_gemms::<XI>(u, v, 0..o, pm, c, blk(b), m);
                 out_tx(m, 0..o, blk(b), planes_ref, optr.0);
@@ -405,10 +412,11 @@ macro_rules! winograd2_input_body {
         planes: $planes:expr, ci0: $ci0:expr, g: $g:expr, blk: $blk:expr, v: $v:expr
         $(, simd: { lanes: $lanes:expr, deint: $deint:expr, load: $load:expr, store: $store:expr, add: $add:expr, sub: $sub:expr })?
     ) => {{
-        use $crate::cpu::conv::winograd::{SEG, load_row_seg};
+        use $crate::cpu::conv::winograd::{SEG, load_row_seg, plane_stride};
         let (c, h, w) = ($g.c, $g.h as isize, $g.w as isize);
         let [ph, pw] = $g.p.padding.map(|p| p as isize);
         let (tw, n, tb) = ($g.ow.div_ceil(2), $blk.n(), $blk.tb);
+        let vs = plane_stride(c, tb);
         let (mut tr, mut seg) = ([[[0f32; SEG]; 4]; 4], [0f32; 2 * SEG + 2]);
         for (cl, plane) in $planes.iter().enumerate() {
             let ci = $ci0 + cl;
@@ -440,7 +448,7 @@ macro_rules! winograd2_input_body {
                 }
                 for j in 0..4 {
                     // SAFETY: distinct `xi` rows `j, 4+j, 8+j, 12+j` for channel `ci`, exclusively owned.
-                    let dsts: [*mut f32; 4] = std::array::from_fn(|i| unsafe { $v.add(((4 * i + j) * c + ci) * tb + pos) });
+                    let dsts: [*mut f32; 4] = std::array::from_fn(|i| unsafe { $v.add((4 * i + j) * vs + ci * tb + pos) });
                     #[allow(unused_mut)]
                     let mut k = 0usize;
                     $(
@@ -465,7 +473,7 @@ macro_rules! winograd2_input_body {
             if n < tb {
                 for xi in 0..16 {
                     // SAFETY: row `(xi, ci)` of `V` is `tb` floats inside `$v`, exclusively owned.
-                    unsafe { std::slice::from_raw_parts_mut($v.add((xi * c + ci) * tb + n), tb - n) }.fill(0.0);
+                    unsafe { std::slice::from_raw_parts_mut($v.add(xi * vs + ci * tb + n), tb - n) }.fill(0.0);
                 }
             }
         }
@@ -480,8 +488,9 @@ macro_rules! winograd2_output_body {
         m: $m:expr, mo: $mo:expr, o0: $o0:expr, g: $g:expr, epi: $epi:expr, blk: $blk:expr, out: $out:expr
         $(, simd: { lanes: $lanes:expr, splat: $splat:expr, load: $load:expr, store: $store:expr, add: $add:expr, sub: $sub:expr, interleave: $interleave:expr, apply_epi: $apply_epi:expr })?
     ) => {{
-        use $crate::cpu::conv::winograd::SEG;
+        use $crate::cpu::conv::winograd::{SEG, plane_stride};
         let (oh, ow, tb) = ($g.oh, $g.ow, $blk.tb);
+        let ms = plane_stride($mo, tb);
         let tw = ow.div_ceil(2);
         let (mut sm, mut y_tail) = ([[[0f32; SEG]; 4]; 2], [0f32; 2 * SEG]);
         #[allow(unused_variables)]
@@ -492,7 +501,7 @@ macro_rules! winograd2_output_body {
         )?
         for ol in 0..$mo {
             let oc = $o0 + ol;
-            let mrow = |xi: usize| &$m[(xi * $mo + ol) * tb..][..tb];
+            let mrow = |xi: usize| &$m[xi * ms + ol * tb..][..tb];
             for (ty, tx0, len, pos) in $blk.segments(tw) {
                 assert!(len <= SEG && pos + len <= tb);
                 for j in 0..4 {
@@ -608,7 +617,7 @@ unsafe fn input_transform(
 
 /// # Safety
 /// The input plan must cover `blk`. The caller owns the rows for these input channels
-/// in `v` (16 × C × tb floats), and AVX2 and FMA must be available.
+/// in `v` (16 planes, `plane_stride` apart), and AVX2 and FMA must be available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dense_input(
@@ -620,7 +629,7 @@ unsafe fn dense_input(
     plan: &DenseRows<2, true>,
 ) {
     use std::arch::x86_64::*;
-    let mut rows = [[0f32; 2 * SEG + 2]; 4];
+    let (mut rows, vs) = ([[0f32; 2 * SEG + 2]; 4], plane_stride(g.c, blk.tb));
     for (cl, plane) in planes.iter().enumerate() {
         plan.load(plane, g.w, &mut rows);
         let ci = ci0 + cl;
@@ -644,7 +653,7 @@ unsafe fn dense_input(
                     let ys =
                         [_mm256_sub_ps(a, c), _mm256_add_ps(b, c), _mm256_sub_ps(c, b), _mm256_sub_ps(b, d)];
                     for (i, y) in ys.into_iter().enumerate() {
-                        _mm256_storeu_ps(v.add(((i * 4 + j) * g.c + ci) * blk.tb + k), y);
+                        _mm256_storeu_ps(v.add((i * 4 + j) * vs + ci * blk.tb + k), y);
                     }
                 }
             }
@@ -695,7 +704,7 @@ unsafe fn output_transform(
 
 /// # Safety
 /// The output plan must cover `blk`. The caller owns that block in channels o0..o0+mo
-/// of `out`, `m` contains 16 × mo × tb floats, and AVX2 and FMA must be available.
+/// of `out`, `m` contains 16 planes of mo × tb floats, `plane_stride` apart, and AVX2 and FMA must be available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -710,16 +719,16 @@ unsafe fn dense_output(
     plan: &DenseRows<2, false>,
 ) {
     use std::arch::x86_64::*;
-    let mut rows = [[0.0f32; 2 * SEG]; 2];
+    let (mut rows, ms) = ([[0.0f32; 2 * SEG]; 2], plane_stride(mo, blk.tb));
     for ol in 0..mo {
         let oc = o0 + ol;
         let (act, bv) = dense_epi(epi, oc);
         for k in (0..blk.n()).step_by(8) {
-            // SAFETY: tb is a multiple of 8 <= SEG and m contains all 16 * mo rows.
+            // SAFETY: tb is a multiple of 8 <= SEG and m contains all 16 planes.
             unsafe {
                 let sm: [[_; 2]; 4] = std::array::from_fn(|j| {
                     let [a, b, c, d] = std::array::from_fn(|i| {
-                        let off = ((i * 4 + j) * mo + ol) * blk.tb + k;
+                        let off = (i * 4 + j) * ms + ol * blk.tb + k;
                         _mm256_loadu_ps(m.as_ptr().add(off))
                     });
                     [_mm256_add_ps(_mm256_add_ps(a, b), c), _mm256_sub_ps(_mm256_sub_ps(b, c), d)]
