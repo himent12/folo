@@ -11,6 +11,7 @@ use folo_core::rng::Rng;
 use folo_data::dataset::semseg::ClassMask;
 use folo_nn::Module;
 use folo_nn::io::ModelConfig;
+use folo_vision::InputSize;
 use folo_vision::semseg::FoloSemSegModel;
 use serde_json::{Value, json};
 
@@ -48,6 +49,23 @@ fn set_bias(model: &FoloSemSegModel, values: [f32; 5]) {
     bias.copy_from(&Tensor::from_vec(values.to_vec(), bias.dims()).unwrap()).unwrap();
 }
 
+/// Searches the score with which `ghost` gets about half of a picture, and `road` the rest.
+fn mix(model: &FoloSemSegModel, name: &str, t: &Cli) {
+    let picture = [folo_data::read_image(&t.join(format!("data/images/val/{name}.png"))).unwrap()];
+    let (mut low, mut high) = (-100.0, 100.0);
+    loop {
+        let score = (low + high) / 2.0;
+        set_bias(model, [0.0, -1e4, -1e4, score, -1e4]);
+        let map = model.predict(&picture, 64).unwrap().remove(0);
+        let ghost = map.data().iter().filter(|&&class| class == 3).count() as f32 / map.data().len() as f32;
+        if (0.3..=0.7).contains(&ghost) {
+            break;
+        }
+        *(if ghost < 0.3 { &mut low } else { &mut high }) = score;
+        assert!(high - low > 1e-4, "the scores are the same for every pixel");
+    }
+}
+
 /// `@semseg.folo`, and `@data` with one image to train on and [`PICTURES`] to validate on.
 fn files(t: &Cli) -> FoloSemSegModel {
     for (split, name, [w, h]) in
@@ -71,20 +89,7 @@ fn files(t: &Cli) -> FoloSemSegModel {
     model.train();
     model.forward(&Tensor::from_vec(noise, [2, 3, 64, 64]).unwrap()).unwrap();
     model.eval();
-    // Searches the score with which `ghost` gets about half of the first picture, and `road` the rest.
-    let first = [folo_data::read_image(&t.join("data/images/val/a.png")).unwrap()];
-    let (mut low, mut high) = (-100.0, 100.0);
-    loop {
-        let score = (low + high) / 2.0;
-        set_bias(&model, [0.0, -1e4, -1e4, score, -1e4]);
-        let map = model.predict(&first, 64).unwrap().remove(0);
-        let ghost = map.data().iter().filter(|&&class| class == 3).count() as f32 / map.data().len() as f32;
-        if (0.3..=0.7).contains(&ghost) {
-            break;
-        }
-        *(if ghost < 0.3 { &mut low } else { &mut high }) = score;
-        assert!(high - low > 1e-4, "the scores are the same for every pixel");
-    }
+    mix(&model, "a", t);
     model.save(t.join("semseg.folo")).unwrap();
     model
 }
@@ -304,4 +309,26 @@ fn a_model_is_exported_and_runs_on() {
             (1, &json!(name), &json!([1, 5, side, side]))
         );
     }
+}
+
+#[test]
+fn the_padding_of_a_wide_picture_can_be_left_out() {
+    let t = Cli::new("task-semseg-rect").cpu();
+    let mut model = files(&t);
+    mix(&model, "c", &t);
+    model.save(t.join("wide.folo")).unwrap();
+    model.fuse().unwrap();
+    let picture = [folo_data::read_image(&t.join("data/images/val/c.png")).unwrap()];
+    let [square, trimmed] =
+        [("", InputSize::from(64)), ("--rect", InputSize::rect(64))].map(|(flag, size)| {
+            let out = format!("out{flag}");
+            let command =
+                format!("predict --model @wide.folo @data/images/val/c.png --save @{out} --save-maps {flag}");
+            let lines = t.lines(&command);
+            assert_match(lines.last().unwrap(), json!({ "event": "done", "imgsz": 64, "rect": size.rect }));
+            let saved = ClassMask::read_png(&t.join(out).join("masks/c.png")).unwrap();
+            assert!(saved == model.predict(&picture, size).unwrap()[0], "{command}");
+            saved
+        });
+    assert!(square.data() != trimmed.data(), "nothing was compared");
 }

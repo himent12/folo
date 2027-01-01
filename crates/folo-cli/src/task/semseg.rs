@@ -6,6 +6,7 @@ use std::path::Path;
 use folo_data::dataset::semseg::{ClassMask, LoadedSemSeg, SemSegDataset, open_semseg_splits};
 use folo_data::{Image, Split};
 use folo_nn::io::{FoloFile, Purpose};
+use folo_vision::InputSize;
 use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use folo_vision::semseg::{FoloSemSegModel, SemSegReport, TASK};
 use serde_json::{Value, json};
@@ -70,8 +71,12 @@ impl MapTask for SemSeg {
         &MapFiles { name: "mask", folder: "masks", saved_to: "masks_saved_to", key: "mask" };
     type Map = ClassMask;
 
-    fn predict(model: &FoloSemSegModel, images: &[Image], imgsz: u32) -> folo_vision::Result<Vec<ClassMask>> {
-        model.predict(images, imgsz)
+    fn predict(
+        model: &FoloSemSegModel,
+        images: &[Image],
+        size: InputSize,
+    ) -> folo_vision::Result<Vec<ClassMask>> {
+        model.predict(images, size)
     }
 
     fn summary(model: &FoloSemSegModel, map: &ClassMask) -> (Value, String) {
