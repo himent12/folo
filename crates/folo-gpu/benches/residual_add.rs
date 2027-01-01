@@ -4,7 +4,11 @@
 //! Each row replays one recorded chain of dependent Bottlenecks at batch 1, as a prediction does. `separate` is the
 //! code of today (conv, conv, add), `fused` adds in the second convolution through `conv2d_input_add`. That function
 //! adds before the activation and the model adds after it: the same work in another order, so the times count and the
-//! values don't. An argument keeps only the rows whose name contains it. `control` is a second recording of `separate`, and its difference shows the noise.
+//! values don't. `control` is `separate` once more, and its difference shows the noise. Each of the three has a
+//! device context of its own, so the control also has compiled pipelines and buffers of its own.
+//!
+//! An argument keeps only the rows whose name contains it. `FOLO_BENCH_ORDER` (0 to 5) picks which form is set up
+//! first and where the balanced order of the timed runs starts.
 
 mod common;
 
@@ -28,6 +32,8 @@ const SHAPES: [(&str, usize, usize, usize, usize); 5] = [
 ];
 /// Bottlenecks in one recorded chain.
 const CHAIN: usize = 16;
+/// All orders of the three forms, arranged so that over six rounds each form follows each other form equally often.
+const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [2, 1, 0], [1, 0, 2], [1, 2, 0], [2, 0, 1]];
 
 fn record(ctx: &GpuContext, (c, hidden, side): (usize, usize, usize), dtype: DType, fused: bool) -> Frozen {
     let desc = |c_in, c_out| Conv2dDesc {
@@ -83,7 +89,14 @@ fn interval(v: &[f64]) -> [f64; 3] {
 }
 
 fn main() {
-    let Some(ctx) = common::init_ctx("residual_add") else { return };
+    let first = common::env_usize("FOLO_BENCH_ORDER", 0) % ORDERS.len();
+    let mut contexts = [const { None }; 3];
+    for which in ORDERS[first] {
+        let Some(ctx) = common::init_ctx("residual_add") else { return };
+        contexts[which] = Some(ctx);
+    }
+    let contexts = contexts.map(|ctx| ctx.expect("every order names all three forms"));
+    let ctx = &contexts[0];
     if ctx.caps().max_storage_buffers < 5 {
         eprintln!("skipping residual_add bench: fewer than 5 storage buffers per shader stage");
         return;
@@ -101,7 +114,9 @@ fn main() {
             println!("\n{label}: not available on this adapter");
             continue;
         }
-        ctx.set_tensor_cores(tensor_cores);
+        contexts.iter().for_each(|ctx| {
+            ctx.set_tensor_cores(tensor_cores);
+        });
         println!("\n{label}, batch 1, {CHAIN} Bottlenecks in a chain, {rounds} rounds, us per Bottleneck");
         println!(
             "{:<14} {:>3} {:>9} {:>9} {:>9} {:>26} {:>26}",
@@ -110,11 +125,15 @@ fn main() {
         let mut total = 0.0;
         for (name, c, hidden, side, times) in SHAPES.into_iter().filter(|s| s.0.contains(&only)) {
             let shape = (c, hidden, side);
-            let plans = [false, true, false].map(|fused| record(&ctx, shape, dtype, fused));
+            let mut plans = [const { None }; 3];
+            for which in ORDERS[first] {
+                plans[which] = Some(record(&contexts[which], shape, dtype, which == 1));
+            }
+            let plans = plans.map(|plan| plan.expect("every order names all three forms"));
             let mut samples = [const { Vec::new() }; 3];
             for round in 0..rounds {
-                for turn in 0..3 {
-                    let which = (round + turn) % 3;
+                for which in ORDERS[(first + round) % ORDERS.len()] {
+                    let ctx = &contexts[which];
                     let run = |n| (0..n).for_each(|_| ctx.replay_frozen(&plans[which]));
                     run(4);
                     ctx.sync().unwrap();
