@@ -1,7 +1,7 @@
 # Changelog
 
 All notable changes to FOLO. Versions follow [Semantic Versioning](https://semver.org); the release process is in
-[docs/RELEASE.md](docs/RELEASE.md).
+[docs/RELEASE.md](docs/RELEASE.md). Between releases, the newest entries are files in [changelog.d/](changelog.d/README.md).
 
 ## Unreleased
 
