@@ -108,9 +108,19 @@ fn line(what: &str, unit: f64, arms: &[Arm], t: &[Vec<f64>]) {
 
 fn layers(n: usize, shift: usize) {
     let p = Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 1 };
-    for (c, o, h) in
-        [(32, 32, 40), (64, 64, 20), (64, 32, 40), (32, 64, 40), (64, 64, 80), (128, 128, 40), (192, 192, 20)]
-    {
+    // With 8 threads the last one puts its products into one shared buffer, which no layer of folo-n or folo-s does.
+    for (c, o, h) in [
+        (32, 32, 40),
+        (64, 64, 20),
+        (64, 32, 40),
+        (32, 64, 40),
+        (64, 64, 80),
+        (128, 128, 40),
+        (192, 192, 20),
+        (24, 32, 40),
+        (24, 32, 20),
+        (512, 16, 20),
+    ] {
         let mut rng = Rng::seed(3);
         let x = Tensor::randn([1, c, h, h], 0., 1., &mut rng);
         let w = Tensor::randn([o, c, 3, 3], 0., 0.1, &mut rng);
