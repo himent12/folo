@@ -13,7 +13,7 @@ from ._ffi import (
 )
 from ._images import FileImageSource, MemoryImageSource, normalize_source
 from .errors import _invalid_config
-from .types import DetectionBox, ObbResult, PoseResult, PredictionResult, SegmentResult, TrackResult
+from .types import DetectionBox, PredictionResult, TrackResult
 
 #: The trackers by name, with their ``FoloTrackerKind``.
 _KINDS = {"bytetrack": 0, "botsort": 1, "ocsort": 2}
@@ -160,17 +160,18 @@ class Tracker(_NativeHandle):
             raise _invalid_config("Tracker.update expects a PredictionResult or an iterable of detections")
         if class_names is not None and isinstance(class_names, (str, bytes, bytearray)):
             raise _invalid_config("class_names must be a sequence of names or a {class_id: name} mapping, not a str/bytes")
-        items: Iterable[Any] = detections.boxes if isinstance(detections, PredictionResult) else detections
+        items = tuple(detections.boxes if isinstance(detections, PredictionResult) else detections)
         known = class_names if class_names is not None else detections.class_names if isinstance(detections, PredictionResult) else ()
         frame_names: Dict[int, str] = {}
         packed = [_pack_detection(item, frame_names) for item in items]
+        data = b"".join(packed)
         image = self._frame(frame, bgr, detections)
 
         with self._lock:
             handle = self._require_handle_unlocked()
             self._known_names.update(frame_names)
             count, tracks_ptr = len(packed), ctypes.POINTER(CFoloTrackList)()
-            arr = (CFoloDetection * count).from_buffer_copy(b"".join(packed)) if count else None
+            arr = (CFoloDetection * count).from_buffer_copy(data) if count else None
             if image is None:
                 rc = self._lib.folo_tracker_update(handle, arr, count, ctypes.byref(tracks_ptr))
             else:
@@ -184,8 +185,10 @@ class Tracker(_NativeHandle):
             finally:
                 if tracks_ptr:
                     self._lib.folo_track_list_free(tracks_ptr)
-        if isinstance(detections, (SegmentResult, PoseResult, ObbResult)):  # Those have more than a box for each object.
-            tracks._match(detections.boxes)
+        if type(detections) is PredictionResult:  # It has nothing but boxes, so nobody looks for the mask of a track.
+            tracks.__dict__["_count"] = count
+        else:
+            tracks._remember(items, packed, data)
         return tracks
 
     def _resolve_class_name(

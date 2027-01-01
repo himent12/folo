@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
+import struct
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, NoReturn, Optional, Sequence, Tuple, Union, overload
 
+from ._decode import DETECTION
 from ._ffi import PathLike
-from .errors import FoloMissingToolError
+from .errors import FoloError, FoloMissingToolError
 from .maps import ClassMap, DepthMap
+from .tracker import _pack_detection
 from .types import (
     ClassifyResult, ClassShare, DepthResult, DetectionBox, InstanceMask, ObbResult, Outline, PoseResult, PredictionResult, SegmentResult,
-    SemsegResult, TrackResult, _class_and_score,
+    SemsegResult, TrackResult,
 )
 
 Point = Tuple[float, float]
@@ -352,21 +357,66 @@ class Keypoints:
 def _detections_of(tracks: TrackResult, found: Sequence[DetectionBox]) -> List[Optional[int]]:
     """The index in ``found`` of the detection that each track was matched to in this frame, or ``None`` when that is not sure.
 
-    An older library does not say which one it is, and neither do tracks made from other boxes than those in ``found``. A track
-    repeats the class and the exact score of its detection, but its box is smoothed and can be closer to that of another one.
-    So detections with the same class and score cannot be told apart then.
+    The library says which one it was of those that the tracker got. ``found`` can be the same ones, or some of them in any order,
+    and also boxes that were made from them.
     """
-    matched: Optional[Tuple[Optional[DetectionBox], ...]] = tracks.__dict__.get("_matched")
-    if matched is not None and len(matched) == len(tracks.tracks):
-        places = {id(box): index for index, box in enumerate(found)}
-        rows = [places.get(id(box), -1) if box is not None else None for box in matched]
-        if len(places) == len(found) and -1 not in rows:
-            return rows
-    alike: Dict[Tuple[int, float], List[int]] = {}
-    for index, box in enumerate(found):
-        alike.setdefault(_class_and_score(box), []).append(index)
-    candidates = [alike.get(_class_and_score(track), ()) for track in tracks.tracks]
-    return [row[0] if len(row) == 1 else None for row in candidates]
+    state, sources = tracks.__dict__, tracks._read_sources()
+    if sources is False or "_given" not in state:  # From an older library, or not as a tracker returned them.
+        return _by_class_and_score(tracks, found)
+    if sources is None:
+        return [None] * len(tracks.tracks)
+    given, twins, packed = state["_given"], state.get("_twins"), _packed(found)
+    if twins is None and b"".join(packed) == given:
+        return [row if _repeats(track, found[row]) else None for row, track in zip(sources, tracks.tracks)]
+    size = DETECTION.size
+    own = [given[source * size:(source + 1) * size] for source in sources]
+    places = _only_places(packed)
+    rows = [places.get(one) for one in own]
+    if None in rows:  # It is gone, or someone has moved it since then. Then its score and class, the last 8 bytes, can still tell.
+        alike, only = _only_places([one[-8:] for one in packed]), _only_places([given[at - 8:at] for at in range(size, len(given) + 1, size)])
+        rows = [row if row is not None or only[one[-8:]] is None else alike.get(one[-8:]) for row, one in zip(rows, own)]
+    if twins is not None:
+        objects = _only_places([id(box) for box in found])
+        rows = [objects.get(id(twins[source])) if source in twins else row for source, row in zip(sources, rows)]
+    repeated = DETECTION.iter_unpack(b"".join(own))
+    return [row if one[4] == track.conf and one[5] == track.class_id else None for row, one, track in zip(rows, repeated, tracks.tracks)]
+
+
+def _repeats(track: DetectionBox, found: DetectionBox) -> bool:
+    """Whether the track has the class and score of this detection, as every track does. The library has 32 bits for a score."""
+    return track.class_id == found.class_id and (track.conf == found.conf or track.conf == ctypes.c_float(found.conf).value)
+
+
+def _packed(boxes: Sequence[DetectionBox]) -> List[bytes]:
+    """The bytes that a tracker gets for each box, or none for one that it would not take."""
+    def one(box: DetectionBox) -> bytes:
+        try: return _pack_detection(box, {})
+        except (FoloError, TypeError, ValueError): return b""
+
+    try: return [DETECTION.pack(box.x1, box.y1, box.x2, box.y2, box.conf, box.class_id) for box in boxes]
+    except (struct.error, OverflowError, TypeError): return [one(box) for box in boxes]
+
+
+def _only_places(keys: Sequence[Any]) -> Dict[Any, Optional[int]]:
+    """Where each key is, or ``None`` for one that is there more than once."""
+    places: Dict[Any, Optional[int]] = {key: index for index, key in enumerate(keys)}
+    if len(places) != len(keys):
+        places.update((key, None) for key, times in Counter(keys).items() if times > 1)
+    return places
+
+
+def _by_class_and_score(tracks: TrackResult, found: Sequence[DetectionBox]) -> List[Optional[int]]:
+    """Like :func:`_detections_of`, without knowing which ones they were.
+
+    A track repeats the class and the exact score of its detection, but its box is smoothed and can be closer to that of another
+    one. So detections with the same class and score cannot be told apart, and neither can such tracks.
+    """
+    def key(box: DetectionBox) -> Tuple[int, float]: return box.class_id, ctypes.c_float(box.conf).value  # As the library has it.
+
+    places = _only_places([key(box) for box in found])
+    keys = [key(track) for track in tracks.tracks]
+    only = _only_places(keys)
+    return [places.get(one) if only[one] is not None else None for one in keys]
 
 
 def _same_length(kind: str, count: int, **columns: Optional[Sequence[Any]]) -> None:

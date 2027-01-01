@@ -824,12 +824,19 @@ BoT-SORT looks at the pixels, and OC-SORT does with `gmc`. Pass them the frame t
 whether a tracker has a use for it. `Folo.track` does this for you. A file is opened with Pillow.
 
 `Tracker.update` also accepts lists of `DetectionBox`, 6-tuples `(x1, y1, x2, y2, score, class_id)`, or dicts with
-`x1/y1/x2/y2/score|conf/class_id|class`. If you know more about each of them, `sources` tells which one a track has:
+`x1/y1/x2/y2/score|conf/class_id|class`. If `notes` has one entry per detection in `found`, use
+`tracks.sources` to look up each track's detection and note. Older native libraries omit the indices, so
+`tracks.sources` is `None` and the example prints just the track IDs.
 
 ```python
 tracks = trk.update(found)
-for track, index in zip(tracks, tracks.sources):      # None when the native library is too old to say it
-    print(track.track_id, found[index], notes[index])
+sources = tracks.sources
+for pos, track in enumerate(tracks):
+    if sources is None:
+        print(track.track_id)
+    else:
+        index = sources[pos]
+        print(track.track_id, found[index], notes[index])
 ```
 
 ## Native export (`folo.coco_fit` preserved)

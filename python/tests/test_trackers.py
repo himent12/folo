@@ -99,6 +99,8 @@ class TestWhichDetectionATrackHas(unittest.TestCase):
             with folo.Tracker(kind, **options, **({} if kind == "bytetrack" else {"gmc": "none"})) as tracker:
                 last.append([tracker.update(found) for found in seen][-1])
         self.assertEqual((last[0].tracks, last[0].raw_json), (last[1].tracks, last[1].raw_json))
+        mine, other = (folo.Results(frames[-1], {0: "a"}, tracks=tracks) for tracks in last)
+        self.assertEqual((mine.keypoints is None) or mine.keypoints.data, (other.keypoints is None) or other.keypoints.data)
         return last[0]
 
     def test_equal_scores(self) -> None:

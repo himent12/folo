@@ -197,35 +197,68 @@ class TestResults(unittest.TestCase):
     def test_sources_say_which_detection_a_track_has(self) -> None:
         def box(x: float, conf: float = 0.5, class_id: int = 0) -> folo.DetectionBox: return folo.DetectionBox(x, 0.0, x + 10, 10.0, conf, class_id)
         found = [box(0.0), box(0.0), box(4.0), box(30.0, 0.25), box(30.0, 0.6), box(0.0, class_id=1)]
-        both = (box(1.0), box(1.0))
+        both, apart = (box(1.0), box(1.0)), (box(1.0), box(30.0, 0.25))
 
-        def rows(tracks: Sequence[folo.DetectionBox], sources: Any, given: Sequence[folo.DetectionBox] = found, among: Any = found) -> List[Optional[int]]:
+        def rows(tracks: Sequence[folo.DetectionBox], sources: Any, given: Sequence[Any] = found, among: Any = None) -> List[Optional[int]]:
             result = folo.TrackResult(1, len(tracks), 0, tuple(tracks), {} if sources == "old library" else {"sources": sources})
-            result._match(given)
-            return _detections_of(result, among)
+            return _detections_of(_helpers.tracked_from(result, given), given if among is None else among)
         self.assertEqual(rows(both, [2, 0]), [2, 0])
         self.assertEqual(rows((box(9.0, 0.6000000238418579), *both), [4, 1, 0]), [4, 1, 0])  # The library has 32 bits for a score.
         self.assertEqual(rows((), []), [])
-        # The tracker got them in another order, and not all.
-        self.assertEqual(rows((*both, box(30.0, 0.25)), [1, 0, 2], given=[found[2], found[1], found[3]]), [1, 2, 3])
-        # Nothing is guessed when a source is out of range or has another class or score, or when the list makes no sense.
-        self.assertEqual(rows((*both, box(30.0, 0.25)), [2, 6, 4]), [2, None, None])
-        self.assertEqual(rows((box(1.0), box(30.0, 0.25)), [5, 3]), [None, 3])
-        for wrong in ([0], [0, 0], [0, -1], [0, "1"], [], {}, "0"):
-            with self.subTest(wrong): self.assertEqual(rows((box(1.0), box(30.0, 0.25)), wrong), [None, None])
-        # Without sources, or with other detections than those of the tracker, only a class and score that are unique count.
+        # A track without its detection has another class or score than the library says. The other tracks keep theirs.
+        self.assertEqual(rows((*both, box(30.0, 0.25)), [2, 0, 4]), [2, 0, None])
+        self.assertEqual(rows(apart, [5, 3]), [None, 3])
+        for wrong in ([0], [0, 0], [0, -1], [0, 6], [0, "1"], [0, True], [], {}, "0", None, False, 0):
+            with self.subTest(wrong): self.assertEqual(rows(apart, wrong), [None, None])
+        # The tracker got them in another order and not all, or only some are left since then.
+        part = [found[3], box(7.0), found[2]]
+        self.assertEqual(rows((*both, box(30.0, 0.25)), [1, 2, 0], part, [*found, part[1]]), [6, 2, 3])
+        self.assertEqual(rows(both, [1, 2], [found[3], found[1], found[2]], found), [None, 2])  # Equal to one that it did not get.
+        for left, want in ((found[1:], [1, None]), (found[:1], [None, 0]), ([found[2]], [0, None]), (found[3:], [None, None]), ([found[1]], [None, None]), ([], [None, None])):
+            self.assertEqual(rows(both, [2, 0], among=left), want)
+        self.assertEqual(rows((box(1.0),), [2], among=found[:1]), [None])  # Not that of another object with the same score.
+        # One that is there twice has no row of its own, and that says nothing about the others.
+        one, other = box(0.0, 0.75), box(9.0, 0.875)
+        for sources, track, want in (([99], 0.875, None), ([0], 0.875, None), ([0], 0.75, None), ([1], 0.75, None), ([2], 0.875, 2)):
+            self.assertEqual(rows((box(1.0, track),), sources, [one, one, other]), [want])
+        self.assertEqual(rows(both, [2, 0], among=[*found, found[3], found[3]]), [2, 0])
+        self.assertEqual(rows(both, [2, 0], among=[*found, found[0]]), [2, None])
+        # Copies are as good, except for boxes that are equal in everything.
         copies = [copy.copy(one) for one in found]
-        for tracks in (both, (box(30.0, 0.25), box(1.0))):
-            want = [None, None] if tracks is both else [3, None]
-            self.assertEqual((rows(tracks, "old library"), rows(tracks, [3, 0] if want[0] else [2, 0], among=copies)), (want, want))
-        self.assertEqual(rows(both, [2, 0], [found[0]] * 3, [found[0]] * 3), [None, None])
+        for tracks, sources, wanted in ((both, [2, 1], [2, None]), (apart, [2, 3], [2, 3])): self.assertEqual(rows(tracks, sources, among=copies), wanted)
+        self.assertEqual(rows(both, [1, 0], [(0.0, 0.0, 10.0, 10.0, 0.5, 0), dict(x1=4, y1=0, x2=14, y2=10, conf=0.5, class_id=0)], found[1:]), [1, 0])
+        # Without sources, or with other boxes than those of the tracker, only a class and score that are unique count, on both sides.
+        moved = [folo.DetectionBox(one.x1 + 1, one.y1, one.x2, one.y2, one.conf, one.class_id) for one in found]
+        for source, among in (("old library", found), ([2, 3], moved)):
+            self.assertEqual((rows(both, source, among=among), rows(apart, source, among=among)), ([None, None], [None, 3]))
+            self.assertEqual(rows(both, source, among=among[2:]), [None, None])  # It can only be that of one of them.
+        self.assertEqual(rows(both[:1], "old library", among=found[2:]), [0])
+        self.assertEqual(rows((*both, box(30.0, 0.25)), [2, 0, 3], among=[*moved[:2], *found[2:3], *moved[3:]]), [2, None, 3])  # Some are cut off.
+        self.assertEqual(rows(both[:1], [2], among=moved[:1]), [None])
+        self.assertEqual(_detections_of(folo.TrackResult(1, 2, 0, apart, {"sources": [0, 1]}), found), [None, 3])  # Made by hand.
+
+    def test_copied_and_pickled_tracks_fit_their_detections(self) -> None:
+        pose = _with(poses(), boxes=tuple(folo.DetectionBox(*BOXES[i][:4], 0.5, 1) for i in (0, 0, 2)))
+        tracks = folo.TrackResult(1, 2, 0, pose.boxes[:2], {"sources": [1, 0]})
+        for given in (pose.boxes, list(pose.boxes)):
+            pair = (_helpers.tracked_from(tracks, given), pose)
+            for clone in (lambda p: p, copy.deepcopy, lambda p: pickle.loads(pickle.dumps(p)), lambda p: (copy.copy(p[0]), p[1])):
+                mine, its = clone(pair)
+                self.assertEqual(folo.Results(its, NAMES, tracks=mine).keypoints.data, [list(POINTS[1]), list(POINTS[0])])  # type: ignore[union-attr]
+
+    def test_filtered_detections_leave_no_wrong_keypoints(self) -> None:
+        pose = _with(poses(), boxes=tuple(folo.DetectionBox(*box[:4], 0.5, 1) for box in BOXES))
+        tracks = _helpers.tracked_from(folo.TrackResult(1, 2, 0, pose.boxes[:2], {"sources": [2, 0]}), pose.boxes)
+        kept = _with(pose, boxes=pose.boxes[:1], keypoints=pose.keypoints[:1])
+        data = folo.Results(kept, NAMES, tracks=tracks).keypoints.data  # type: ignore[union-attr]
+        self.assertEqual((data[0] == list(POINTS[0]), data[1]), (False, list(POINTS[0])))
 
     def test_equal_scores_keep_their_masks_and_keypoints(self) -> None:
         same = tuple(folo.DetectionBox(*box[:4], 0.5, 1, CLASSES[1]) for box in BOXES)
         for made in (segments(), poses()):
             result = _with(made, boxes=same)
             tracks = folo.TrackResult(1, 2, 0, tuple(folo.DetectionBox(0.0, 0.0, 1.0, 1.0, 0.5, 1, CLASSES[1], i, 1, 1) for i in (4, 5)), {"sources": [2, 0]})
-            tracks._match(result.boxes)
+            _helpers.tracked_from(tracks, result.boxes)
             drawn = folo.Results(result, NAMES, tracks=tracks)
             if isinstance(made, folo.SegmentResult): self.assertEqual(drawn.masks.data, (made.masks[2], made.masks[0]))  # type: ignore[union-attr]
             else: self.assertEqual(drawn.keypoints.data, [list(POINTS[2]), list(POINTS[0])])  # type: ignore[union-attr]

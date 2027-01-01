@@ -164,7 +164,7 @@ class TestContainers(NearlyEqual):
         for box in result.boxes: box.__dict__.update(conf=0.5, class_id=1)
         tracks = folo.TrackResult(1, 2, 0, tracked((1, 0.5, 7), (1, 0.5, 8)).tracks, {"sources": [2, 0]})
         self.assertEqual([math.isnan(box[0]) for box in folo.Results(result, NAMES, tracks=tracks).obb.xywhr], [True, True])  # type: ignore[union-attr]
-        tracks._match(result.boxes)
+        _helpers.tracked_from(tracks, result.boxes)
         self.assertEqual(folo.Results(result, NAMES, tracks=tracks).obb.xywhr, (result.boxes[2].xywhr, result.boxes[0].xywhr))  # type: ignore[union-attr]
 
     def test_a_track_has_the_box_of_its_detection(self) -> None:
@@ -358,8 +358,9 @@ class TestFoloOnTaskModels(unittest.TestCase):
         model, predict = self.scripted(folo.ObbDetector, "obb", same)
         with mock.patch("folo.model.Tracker") as tracker:
             tracker.return_value.uses_frames = False
-            for sources, want in (([1, 0], [2, 1]), ([0, 1], [1, 2]), ([1, 2], [2, None]), ([1], [None, None])):
-                tracker.return_value.update.return_value = folo.TrackResult(1, 2, 0, tracked((2, 0.5, 7), (2, 0.5, 8)).tracks, {"sources": sources})
+            for sources, want in (([1, 0], [2, 1]), ([0, 1], [1, 2]), ([1, 2], [None, None]), ([1], [None, None])):
+                made = folo.TrackResult(1, 2, 0, tracked((2, 0.5, 7), (2, 0.5, 8)).tracks, {"sources": sources})
+                tracker.return_value.update.side_effect = lambda boxes, tracks=made, **_: _helpers.tracked_from(tracks, boxes)
                 turned: Any = model.track(self.FRAME, conf=0.5).obb  # type: ignore[union-attr]
                 self.assertEqual([next((i for i, box in enumerate(same.boxes) if box.xywhr == row), None) for row in turned.xywhr], want)
         with self.assertRaisesRegex(FoloInvalidConfigError, r"track\(\) follows boxes.*`classify` model"): self.model("classify").track(self.FRAME, stream=True)
