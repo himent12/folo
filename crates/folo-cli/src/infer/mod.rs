@@ -41,6 +41,7 @@ use crate::bench::{rt_err, usage_err};
 use crate::cli::{InferRuntimeArgs, PrecisionArg, ScoreArg, ValArgs, bounds};
 use crate::engine::{engine_error, open_dataset_splits};
 use crate::output::{CliError, ExitCode, Out, record_path};
+use crate::weights::Epochs;
 
 const TC_F16_NOTE: &str =
     "note: --tensor-cores only affects f16 inference (--half on a GPU); running without them";
@@ -153,24 +154,26 @@ fn check_val_views(args: &ValArgs) -> Result<(), CliError> {
 
 pub(super) use crate::output_file::{ensure_parent, write_atomic};
 
-/// Opens weights for inference (EMA when present, fused) on `rt.device` in the requested precision. Also returns
-/// the [`Epochs`](crate::weights::Epochs) of that open file, because a running training can replace it at any time.
+/// A model and the epochs of the file it was read from. A running training can replace that file at any time.
+type Opened = (Detector, Option<Epochs>);
+
+/// Opens weights for inference (EMA when present, fused) on `rt.device` in the requested precision.
 pub(super) fn open_model(
     command: &str,
     path: &Path,
     rt: &InferRuntimeArgs,
     shape: &str,
-) -> Result<(Detector, Option<crate::weights::Epochs>), CliError> {
+) -> Result<Opened, CliError> {
     let path = &crate::weights::resolve(path)?;
     if rt.precision == Some(PrecisionArg::Int8) {
-        return Ok((open_int8(command, path, &rt.device, rt.tensor_cores)?, None));
+        return open_int8(command, path, &rt.device, rt.tensor_cores);
     }
     let (device, precision) = place(command, rt)?;
     let file = ModelFile::open(path).map_err(|e| weights_error(command, path, e))?;
     folo_vision::precompile::precompile_inference(&file, device, precision.dtype(), command, shape);
     let model = Detector::from_file_for_inference(&file, device, precision.dtype())
         .map_err(|e| nn_error(command, e))?;
-    Ok((model, crate::weights::Epochs::of(&file)))
+    Ok((model, Epochs::of(&file)))
 }
 
 /// The device and the precision that the flags of `folo <command>` ask for: `f32` where `f16` cannot run.
@@ -202,7 +205,7 @@ pub(crate) fn place(command: &str, rt: &InferRuntimeArgs) -> Result<(Device, Pre
     Ok((device, precision))
 }
 
-fn open_int8(command: &str, path: &Path, device: &str, tensor_cores: bool) -> Result<Detector, CliError> {
+fn open_int8(command: &str, path: &Path, device: &str, tensor_cores: bool) -> Result<Opened, CliError> {
     if !matches!(device.trim().to_ascii_lowercase().as_str(), "auto" | "" | "cpu") {
         return Err(usage_err(format!("--precision int8 runs on the CPU, not --device {device}"))
             .hint("pass --device cpu (or auto)"));
@@ -229,7 +232,7 @@ fn open_int8(command: &str, path: &Path, device: &str, tensor_cores: bool) -> Re
     let mut model = Detector::from_file_for_inference(&file, cpu, Precision::F32.dtype())
         .map_err(|e| nn_error(command, e))?;
     model.set_int8(Some(cal)).map_err(|e| cal_err(e.to_string()))?;
-    Ok(model)
+    Ok((model, Epochs::of(&file)))
 }
 
 /// Returns a stderr note when `--precision int8` is not running on a fast VNNI kernel.
@@ -843,9 +846,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         "preset": effective.preset, "fusion": cfg.nms.fusion.as_str(), "score": cfg.nms.score.as_str(),
         "iou_alpha": cfg.iou_alpha, "effective": effective, "seconds": r.seconds, "coco": coco,
     });
-    if let Some(epochs) = &epochs {
-        epochs.report(&mut record);
-    }
+    Epochs::report(epochs.as_ref(), &mut record);
     if cfg.nms.iou_rank_blend > 0.0 {
         record["iou_rank_blend"] = json!(cfg.nms.iou_rank_blend);
     }

@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::common::{Cli, assert_match, edit_folo_meta, read_json, s, varr, vf, vs, vu};
+use super::common::{Cli, assert_match, edit_folo_meta, read_folo_meta, read_json, s, varr, vf, vs, vu};
 use super::tiny_run;
 
 #[test]
@@ -92,28 +92,37 @@ fn weights_names_export_and_coco_val() {
 fn describe_and_val_say_how_far_the_run_of_a_checkpoint_got() {
     let tiny = tiny_run();
     let t = Cli::new("cli-epochs").cpu().with(&[&tiny.run.join("weights"), &tiny.data]);
-    let val = |file: &str| {
+    let val = |args: &str| {
         let (code, mut lines, stderr) =
-            t.run(&format!("val --model {file} --data {{1}} --imgsz 64 --batch 4"));
-        assert_eq!(code, 0, "{file}: {stderr}");
+            t.run(&format!("val --data {{1}} --imgsz 64 --batch 4 --model {args}"));
+        assert_eq!(code, 0, "{args}: {stderr}");
         (lines.pop().unwrap(), stderr)
     };
 
     assert_match(&t.ok("describe {0}/last.folo"), json!({"epochs_completed": 1, "epochs": 1}));
 
-    // The checkpoint of a run that ended after 12 of 30 epochs.
+    // The checkpoint of a run that ended after 12 of 30 epochs. Its informational `folo.train` is empty, and it
+    // has an int8 calibration, which `folo quantize` only writes into weights files.
+    t.ok("quantize --model {0}/last.folo --data {1} --output @int8.folo --images 2");
+    let quant = read_folo_meta(&t.join("int8.folo")).remove("folo.quant").unwrap();
     std::fs::copy(tiny.run.join("weights/last.folo"), t.join("cut.folo")).unwrap();
     edit_folo_meta(&t.join("cut.folo"), |meta| {
-        let mut train: Value = serde_json::from_str(vs(&meta["folo.train"])).unwrap();
-        train["epochs"] = json!(30);
-        meta.insert("folo.train".into(), json!(train.to_string()));
-        meta.insert("folo.epoch".into(), json!("12"));
+        let mut sched: Value = serde_json::from_str(vs(&meta["folo.sched"])).unwrap();
+        sched["epochs"] = json!(30);
+        for (key, value) in
+            [("sched", sched.to_string()), ("epoch", "12".into()), ("train", "{}".into()), ("quant", quant)]
+        {
+            meta.insert(format!("folo.{key}"), json!(value));
+        }
     });
     let want = json!({"epochs_completed": 12, "epochs": 30});
     assert_match(&t.ok("describe @cut.folo"), want.clone());
-    let (record, text) = val("@cut.folo");
-    assert_match(&record, want);
-    assert!(text.contains("cut.folo (12 of 30 epochs completed) on val ("), "{text}");
+    for (args, dtype) in [("@cut.folo", "f32"), ("@cut.folo --precision int8", "int8")] {
+        let (record, text) = val(args);
+        assert_match(&record, want.clone());
+        assert_eq!(record["dtype"], dtype);
+        assert!(text.contains("cut.folo (12 of 30 epochs completed) on val ("), "{text}");
+    }
 
     // A weights file keeps quiet, although this one has `folo.epoch`.
     let snapshot = "{0}/epoch_001.folo";

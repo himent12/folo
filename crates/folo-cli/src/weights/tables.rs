@@ -24,14 +24,16 @@ impl Epochs {
     /// `None` for a weights file. Its `folo.epoch` can count an epoch that is still running (`step.folo`), and it
     /// has no planned number.
     pub(crate) fn of(file: &ModelFile) -> Option<Self> {
-        let checkpoint = file.checkpoint()?;
-        Some(Self { completed: checkpoint.epoch, planned: checkpoint.train.get("epochs")?.as_u64()? })
+        // The schedule always has the planned number. `folo.train` is informational and can be empty.
+        file.checkpoint().map(|c| Self { completed: c.epoch, planned: c.sched.epochs })
     }
 
     /// Adds the names that `folo train` ends with.
-    pub(crate) fn report(&self, record: &mut Value) {
-        record["epochs_completed"] = json!(self.completed);
-        record["epochs"] = json!(self.planned);
+    pub(crate) fn report(epochs: Option<&Self>, record: &mut Value) {
+        if let Some(e) = epochs {
+            record["epochs_completed"] = json!(e.completed);
+            record["epochs"] = json!(e.planned);
+        }
     }
 }
 
@@ -53,9 +55,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Value, CliError> {
         "fused": meta.fused, "packed": file.is_packed(), "ema": file.has_ema(),
         "rank_table": meta.rank_table_json().is_some(), "edge_table": meta.edge_table_json().is_some(),
     });
-    if let Some(epochs) = Epochs::of(&file) {
-        epochs.report(&mut summary);
-    }
+    Epochs::report(Epochs::of(&file).as_ref(), &mut summary);
     Ok(summary)
 }
 
