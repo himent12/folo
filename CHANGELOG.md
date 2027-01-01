@@ -14,6 +14,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   could be wrong too ([docs/API.md](docs/API.md)).
 
 ### Changed
+- Python: NumPy frames given as `frame[..., ::-1]` or `rgba[..., :3]` are read where they are and no longer copied. With
+  `folo-n` on the CPU, predicting such a 1080p frame takes 29 to 31% fewer instructions, with the same results. As with
+  other arrays, do not change the frame until the call returns
+  ([docs/PYTHON.md](docs/PYTHON.md#accepted-image-sources-source)).
 - `POST /api/predict` answers faster for large JPEGs, with the same results: on an RTX 4080 SUPER with `folo-n` in 5 ms
   instead of 9 ms at 1080p, and 14 ms instead of 33 ms at 4K. With the model on the CPU, it helps while there is one
   request at a time. The server keeps up to 64 MiB of image memory until 30 s after the last request

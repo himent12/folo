@@ -46,9 +46,12 @@ FRAME = (bytes(8 * 6 * 3), 8, 6)
 class _ForeignArray:
     """An array of another library: it shows its 8 x 6 pixels, but has no ``copy``."""
 
-    def __init__(self, buffer: Any) -> None:
+    def __init__(self, buffer: Any, turned: bool = False) -> None:
         self.memory = (ctypes.c_uint8 * len(buffer)).from_buffer(buffer)
-        self.__array_interface__ = {"shape": (6, 8, 3), "typestr": "|u1", "data": (ctypes.addressof(self.memory), False), "version": 3}
+        first, strides = (2, (24, 3, -1)) if turned else (0, None)  # `turned`: the colors from the last to the first.
+        self.__array_interface__ = {
+            "shape": (6, 8, 3), "typestr": "|u1", "data": (ctypes.addressof(self.memory) + first, False), "strides": strides, "version": 3,
+        }
 
 
 class TestFolo(unittest.TestCase):
@@ -154,9 +157,11 @@ class TestFolo(unittest.TestCase):
         for source in (
             (view[::2], 4, 6), (view.cast("B", (6, 24))[::2], 7, 3, 3, 48), (view.cast("B", (6, 24))[::2], 8, 3, 3, 48), (view[::-1], 8, 6),
             folo.ImageInput(view.cast("B", (6, 24))[::2], 5, 3, 4, 48, bgr=True), (view, 7, 6, 3, 24), _ForeignArray(bytearray(pixels)),
+            _ForeignArray(bytearray(pixels), turned=True),
         ):
-            want, got = (normalize_source(s, bgr=False).to_tight_rgb_bytes() for s in (source, own_frame(Item(source)).source))
-            self.assertEqual(want, got)
+            for bgr in (False, True):
+                want, got = (normalize_source(s, bgr=bgr).to_tight_rgb_bytes() for s in (source, own_frame(Item(source)).source))
+                self.assertEqual(want, got)
         with self.assertRaisesRegex(folo.FoloInvalidImageError, "must be positive"): self.model(iter([(view.cast("B", (6, 24))[::2], 8, 0, 3, 48)]))
 
     def test_bgr_applies_to_frames_and_never_to_files(self) -> None:
