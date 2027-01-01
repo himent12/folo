@@ -63,7 +63,7 @@ def fake_onnxruntime(
     return module
 
 
-def fake_tensorrt(answer: Any) -> Tuple[Dict[str, Any], Any]:
+def fake_tensorrt(answer: Any, dtype: str = "float32") -> Tuple[Dict[str, Any], Any]:
     """Modules like TensorRT and polygraphy whose engines give ``answer(batch)``, and the class of their runners."""
     class Runner:
         active = 0
@@ -71,7 +71,7 @@ def fake_tensorrt(answer: Any) -> Tuple[Dict[str, Any], Any]:
         def __init__(self, engine: bytes) -> None: self.engine = engine
         def activate(self) -> None: Runner.active += 1
         def deactivate(self) -> None: Runner.active -= 1
-        def get_input_metadata(self, use_numpy_dtypes: bool) -> Any: return {"images": (SimpleNamespace(numpy=lambda: np.float32), [1, 3, 64, 64])}
+        def get_input_metadata(self, use_numpy_dtypes: bool) -> Any: return {"images": (SimpleNamespace(numpy=lambda: getattr(np, dtype)), [1, 3, 64, 64])}
         def infer(self, feed: Dict[str, Any]) -> Dict[str, Any]: return answer(feed["images"])
 
     return {
@@ -513,9 +513,9 @@ class TestExportedDetector(unittest.TestCase):
             if HAS_LIB:  # The tracker is native.
                 self.assertEqual([result.boxes.id for result in model.track(frames)], [[1, 2]] * 3)
 
-    def engine(self, answer: Any, card: Any = None) -> Any:
+    def engine(self, answer: Any, card: Any = None, **options: Any) -> Any:
         """An engine that gives ``answer(batch)``, with or without the card that an export writes. Returns the class of its runner."""
-        modules, runner = fake_tensorrt(answer)
+        modules, runner = fake_tensorrt(answer, **options)
         patch = mock.patch.dict(sys.modules, modules)
         patch.start()
         self.addCleanup(patch.stop)
@@ -537,6 +537,10 @@ class TestExportedDetector(unittest.TestCase):
             self.assertEqual((model.info.device, model.info.arch, runner.active), ("gpu:0", "folo-n", 1))
         self.assertEqual(runner.active, 0)
         with self.assertRaises(folo.FoloDeviceNotFoundError): folo.Folo(self.path, device="cpu")(image)
+        seen: list = []  # TensorRT 11 makes FP16 engines that take and give float16.
+        self.engine(lambda batch: seen.append(batch.dtype) or {"detections": fill(self.ROWS, batch).astype(np.float16)}, {}, dtype="float16")
+        with folo.Folo(self.path) as model: self.assertEqual(([b.class_name for b in model(image).boxes], model.info.precision), (["cat", "dog"], "f16"))
+        self.assertEqual(set(seen), {np.dtype(np.float16)})
         self.engine(lambda batch: {"detections": fill(self.ROWS, batch)[:, :7]}, card={})
         with self.assertRaisesRegex(folo.FoloInvalidWeightsError, "not \\(84, 6\\)"): folo.Folo(self.path)(image)
 

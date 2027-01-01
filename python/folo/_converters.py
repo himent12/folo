@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -154,6 +155,7 @@ def _copy_onnx(job: Job, name: str) -> ExportStep:
 
 def _model_card(
     job: Job, path: Optional[Path] = None, *, input_name: Optional[str] = None, output_names: Sequence[str] = (),
+    input_type: Optional[str] = None,
 ) -> ExportStep:
     """What a runtime needs to know and the converted files do not say, by default in ``metadata.json``.
 
@@ -163,7 +165,8 @@ def _model_card(
     names = output_names or [t.name for t in job.outputs]
     card = {
         "names": {str(i): name for i, name in enumerate(job.classes)}, "input": input_name or job.inputs[0].name,
-        "shape": list(job.shape), "outputs": [{"name": n, "tensor": t.name} for n, t in zip(names, job.outputs)],
+        **({"input_type": input_type} if input_type else {}), "shape": list(job.shape),
+        "outputs": [{"name": n, "tensor": t.name} for n, t in zip(names, job.outputs)],
         "end_to_end": job.end_to_end, **job.about,
     }
     return _write(path.parent, path.name, json.dumps(card, indent=2, ensure_ascii=False) + "\n")
@@ -175,19 +178,67 @@ def _dims(shape: Sequence[int]) -> str:
 
 # --- TensorRT -------------------------------------------------------------------------------------------------------
 
+def reads_fp16_from_the_graph(tool: Tool) -> bool:
+    """Whether this TensorRT has no switch for FP16 and takes the types from the graph alone, as 11 and newer do.
+
+    An FP32 graph would give an FP32 engine there. False if the tool is not installed, which only a plan gets to see.
+    """
+    if not tool.available:
+        return False
+    if (program := tool.program) is None:
+        try:
+            return not hasattr(import_module("tensorrt").BuilderFlag, "FP16")
+        except (ImportError, OSError, AttributeError) as exc:
+            raise FoloError(f"cannot load TensorRT to see how it builds FP16 engines: {exc}", code="export_failed") from exc
+    try:
+        text = subprocess.run(
+            (program, "--help"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
+            encoding="utf-8", errors="replace",
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise FoloError(f"cannot ask trtexec how it builds FP16 engines: {exc}", code="export_failed") from exc
+    if re.search(r"^\s*--saveEngine\b", text, re.MULTILINE) is None:
+        raise FoloError(f"trtexec --help does not list its options:\n{text.strip()[-3000:]}", code="export_failed")
+    return re.search(r"^\s*--fp16\b", text, re.MULTILINE) is None
+
+
+def _require_fp16(layers: Sequence[Any]) -> None:
+    """Refuses an engine whose convolutions do not run in FP16, by the list of layers it gives with detailed profiling.
+
+    Only convolutions count: the decode at the end of FOLO's FP16 graph keeps some steps in FP32.
+    """
+    def convolutions(*keys: str) -> List[Any]:
+        return [
+            layer for layer in layers
+            if isinstance(layer, dict) and re.search("conv(?!ert)|corr", " ".join(str(layer.get(k)) for k in keys), re.IGNORECASE)
+        ]
+
+    # TensorRT 11 calls them `correlation`. A name comes from the graph and can say anything, so it only counts without a kind.
+    found = convolutions("LayerType", "ParameterType") or convolutions("Name")
+    # TensorRT 10 has the type inside the format.
+    types = {str(t.get("Datatype") or t.get("Format/Datatype") or t.get("Format")) for layer in found for t in layer.get("Inputs", ())}
+    if not types or not all(re.search("half|fp16|float16", t, re.IGNORECASE) for t in types):
+        listed = ", ".join(sorted(types)) or "no type at all"
+        raise FoloError(f"TensorRT built an engine whose convolutions should read FP16, but it lists {listed}", code="export_failed")
+
+
 def _engine_steps(job: Job, target: Path) -> List[ExportStep]:
     image, dynamic = job.inputs[0], isinstance(job.inputs[0].shape[0], str)
     smallest = (1, *job.shape[1:])
+    description = "build the TensorRT engine for this GPU"
+    switch = job.half and image.dtype != "float16"
+    if switch and not job.tool.available:
+        description += " (TensorRT 11 and newer: without --fp16, from an FP16 graph)"
     if job.tool.commands:
         command = ["trtexec", f"--onnx={job.onnx}", f"--saveEngine={target}"]
-        if job.half:
+        if switch:
             command.append("--fp16")
         if dynamic:
             command += [
                 f"--{bound}Shapes={image.name}:{_dims(shape)}"
                 for bound, shape in (("min", smallest), ("opt", job.shape), ("max", job.shape))
             ]
-        return [_program("build the TensorRT engine for this GPU", command)]
+        return [_program(description, command)]
 
     def build() -> None:
         trt = import_module("tensorrt")
@@ -201,23 +252,29 @@ def _engine_steps(job: Job, target: Path) -> List[ExportStep]:
             errors = "; ".join(str(parser.get_error(i)) for i in range(parser.num_errors))
             raise FoloError(f"TensorRT cannot read the ONNX model: {errors}", code="export_failed")
         config = builder.create_builder_config()
-        if job.half:
+        if switch:
             config.set_flag(trt.BuilderFlag.FP16)
+        elif job.half:
+            config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED  # Otherwise the engine does not tell its types.
         if dynamic:
             profile = builder.create_optimization_profile()
             profile.set_shape(image.name, smallest, job.shape, job.shape)
             config.add_optimization_profile(profile)
         if (engine := builder.build_serialized_network(network, config)) is None:
             raise FoloError("TensorRT could not build an engine from the ONNX model", code="export_failed")
+        if job.half and not switch:
+            inspector = trt.Runtime(logger).deserialize_cuda_engine(engine).create_engine_inspector()
+            _require_fp16(json.loads(inspector.get_engine_information(trt.LayerInformationFormat.JSON))["Layers"])
         target.write_bytes(bytes(engine))
 
     code = f"tensorrt.Builder(...).build_serialized_network({str(job.onnx)!r}) -> {str(target)!r}"
-    return [_call("build the TensorRT engine for this GPU", code, build)]
+    return [_call(description, code, build)]
 
 
 def tensorrt(job: Job) -> List[ExportStep]:
     """A TensorRT engine for this machine's GPU, with ``trtexec`` or the ``tensorrt`` package, and a model card next to it."""
-    return [*_engine_steps(job, job.out), _model_card(job, engine_card(job.out))]
+    dtype = "float16" if job.inputs[0].dtype == "float16" else "float32"
+    return [*_engine_steps(job, job.out), _model_card(job, engine_card(job.out), input_type=dtype)]
 
 
 # --- Python converters ----------------------------------------------------------------------------------------------
