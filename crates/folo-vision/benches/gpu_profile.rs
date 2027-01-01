@@ -1,7 +1,7 @@
 //! Where the GPU time of a fused inference forward goes, step by step. Run with
 //! `cargo bench -p folo-vision --bench gpu_profile` (`FOLO_BENCH_SCALES=n,s`, `FOLO_BENCH_PRECISION=f32,f16,f16tc`,
-//! `FOLO_BENCH_BATCH=1,16`, `FOLO_BENCH_ROUNDS`). `FOLO_BENCH_WEIGHTS` names a model file to time in place of random
-//! weights (`{scale}` is filled in).
+//! `FOLO_BENCH_BATCH=1,16`, `FOLO_BENCH_ROUNDS` of at least 2). `FOLO_BENCH_WEIGHTS` names a model file to time in
+//! place of random weights (`{scale}` is filled in).
 //!
 //! Each step is timed alone: many repeats in a row, each waiting for the one before. With `FOLO_GPU_PROFILE=1` the
 //! times are GPU timestamps around every step of a whole forward instead. Both include the wait for the step before.
@@ -96,6 +96,9 @@ fn stamped(dev: Device, ctx: &GpuContext, ops: &[TracedOp], rounds: usize) -> (V
         if ctx.work_stats().submissions != before + 1 {
             continue;
         }
+        // A failed readback drops the times of a submission.
+        let complete = rows.len() == ops.len() + 1 && rows.iter().all(|row| row.count == 1);
+        assert!(complete, "only {} of {} GPU timestamps could be read", rows.len(), ops.len() + 1);
         left -= 1;
         for row in rows {
             let (i, _) = row.label.split_once('/').expect("tag");
@@ -139,8 +142,9 @@ fn profile(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: bool
     let (enc, sub, wait) = (median(&mut enc), median(&mut sub), median(&mut wait));
     let piped = gpu_throughput(dev, 0, iters, forward);
     println!(
-        "\nfolo-{scale} {label} b{batch}: encode {enc:.2} ms, submit {sub:.2} ms, wait {wait:.2} ms (sum {:.2}); \
+        "\n{} {label} b{batch}: encode {enc:.2} ms, submit {sub:.2} ms, wait {wait:.2} ms (sum {:.2}); \
          pipelined {piped:.2} ms/call = {:.0} img/s",
+        model.arch(),
         enc + sub + wait,
         batch as f64 * 1e3 / piped
     );
@@ -149,12 +153,17 @@ fn profile(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: bool
     forward();
     let ops = ctx.trace_end();
     synchronize(dev).expect("sync");
+    let rounds = |default| {
+        let rounds: usize = env("FOLO_BENCH_ROUNDS", default);
+        assert!(rounds >= 2, "FOLO_BENCH_ROUNDS has to be at least 2, one even and one odd round");
+        rounds
+    };
     let (times, whole) = if ctx.profiling() {
-        stamped(dev, ctx, &ops, env("FOLO_BENCH_ROUNDS", 200))
+        stamped(dev, ctx, &ops, rounds(200))
     } else {
         // At batch 1 the CPU can need longer to encode a row than one forward takes.
-        let (rounds, lead, rows) = if batch == 1 { (8, 3, 4) } else { (4, 1, 1) };
-        alone(dev, ctx, &ops, (env("FOLO_BENCH_ROUNDS", rounds), lead, rows))
+        let (default, lead, rows) = if batch == 1 { (8, 3, 4) } else { (4, 1, 1) };
+        alone(dev, ctx, &ops, (rounds(default), lead, rows))
     };
     if list {
         for (i, (op, t)) in ops.iter().zip(&times).enumerate() {

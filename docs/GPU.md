@@ -453,8 +453,10 @@ one; `ctx.freeze(&ops)` makes the list ready to encode whole without the cache l
 the buffers it was traced on (the `plan_gate` bench of folo-vision times both against the forward). `cargo bench -p folo-vision --bench gpu_profile` uses them on a fused forward: the host split of a
 synchronised call (encode, submit, wait), then every recorded dispatch replayed alone, summed per kernel and per
 kernel variant (`FOLO_BENCH_OPS=1` lists every dispatch). The repeats of a dispatch wait behind whole forwards, whose
-time is subtracted, so the time to encode them does not count. With `FOLO_GPU_PROFILE=1` it reads the timestamps of a
-whole forward instead. `FOLO_BENCH_WEIGHTS` names a model file to time in place of random weights. Host-side, a dispatch costs about 8–12 µs on this
+time is subtracted. The time to encode them then doesn't count, as long as the CPU is done before those forwards are. A
+slower CPU leaves gaps on the GPU, which do count: the odd rounds wait behind twice as many forwards and come out
+shorter. With `FOLO_GPU_PROFILE=1` it reads the timestamps of a whole forward instead. `FOLO_BENCH_WEIGHTS` names a
+model file to time in place of random weights. Host-side, a dispatch costs about 8–12 µs on this
 machine (bind group creation about 3–4 µs; the rest lands in wgpu's submission), so batch-1 forwards are
 host-bound: folo-n's 117 dispatches take about as long to encode and submit as the GPU takes to run them.
 
