@@ -1115,9 +1115,9 @@ Effective weight decay: `wd = weight_decay · batch · accumulate / nbs`.
   the defaults of Ultralytics' `MuSGD` class), from pretrained weights with `musgd.muon` / `musgd.sgd` (default 0.2 / 1.0,
   the reference trainer's). Whether a run starts from weights is `TrainConfig.transfer`, which the trainer sets from
   `--weights` and stores with the run, so a resume resolves the same. An explicit `sgd`/`adamw`/`musgd` uses `lr0`,
-  `momentum`, `warmup_bias_lr` and `musgd.*` as given. If a detector run names `musgd` and
-  keeps 0.2 / 1.0 where `auto` would take MuSGD with 0.5 / 0.5, its log says at the start that 0.5 / 0.5 did better in
-  short tests. Rule 6 is rule 7 without the ViT and ConvNeXt AdamW branch; rule 5 is rule 6
+  `momentum`, `warmup_bias_lr` and `musgd.*` as given. If a new detector run names `musgd`
+  and keeps 0.2 / 1.0 where `auto` would take MuSGD with 0.5 / 0.5, its log says at the start that 0.5 / 0.5 did better
+  in short tests. A resumed run does not repeat it. Rule 6 is rule 7 without the ViT and ConvNeXt AdamW branch; rule 5 is rule 6
   with `lr0 = 0.01` for every run; rule 4 is rule 5 with `musgd.*` for every run.
 
 Why the step weights (docs/notes/hill/r2-learn.md): from scratch 0.5 / 0.5 trains folo-n on the COCO proxy to AP 0.1234
