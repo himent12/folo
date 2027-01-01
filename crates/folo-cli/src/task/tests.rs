@@ -238,6 +238,10 @@ fn training_flags_that_do_not_fit_are_refused() {
 #[test]
 fn files_that_do_not_fit_a_task_are_refused() {
     let f = Files::new("task-files").shapes("shapes", &SHAPES).turned().classifier().obb("o2m");
+    let obb = FoloFile::open(f.at("obb.folo")).unwrap();
+    let (meta, tensors) =
+        (obb.as_custom_metadata().unwrap(), [("other.weight".into(), Tensor::zeros([2, 3]))]);
+    safetensors::write_file(&f.at("bare.folo"), Some(&meta.to_map()), &tensors).unwrap();
     let (usage, missing, failed) = (ExitCode::Usage, ExitCode::NotFound, ExitCode::Runtime);
     let train = "train --imgsz 64 --project @runs";
     for (exit, code, needle, command) in [
@@ -249,6 +253,13 @@ fn files_that_do_not_fit_a_task_are_refused() {
             "model_not_found",
             "",
             format!("{train} --task classify --data @shapes --weights @none.folo"),
+        ),
+        // `--task classify` starts from such a file, so the error is about its weights.
+        (
+            failed,
+            "invalid_weights",
+            "no backbone tensor of this `folo-n-obb` file fits",
+            format!("{train} --task classify --data @shapes --weights @bare.folo"),
         ),
         (
             usage,

@@ -49,7 +49,8 @@ pub(super) fn nn_error(command: &str, e: folo_nn::Error) -> CliError {
     engine_error(command, e.into())
 }
 
-/// A file that is not a detector's: `invalid_weights` saying which task it is for, or that it is not a weights file.
+/// A file that cannot be opened as a detector's: `invalid_weights` saying which task it is for, or that it is not a
+/// weights file. Not for what fails later with a file of a task that `command` supports.
 pub(crate) fn weights_error(command: &str, path: &Path, e: folo_nn::Error) -> CliError {
     let mut err = nn_error(command, e);
     if err.code == "invalid_weights" {
@@ -714,8 +715,11 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         } else {
             "pass --split train, val or test for a split that has images".into()
         };
-        let why = ds.report.issues.first().map(|i| format!(" ({}: {})", json::path(&i.path), i.message));
-        let message = format!("the dataset has no {} images{}", split.as_str(), why.unwrap_or_default());
+        // The report can also have problems of other splits. This one names its split.
+        let missing = format!("{} path ", split.as_str());
+        let why = ds.report.issues.iter().find(|i| i.message.starts_with(&missing));
+        let why = why.map(|i| format!(": {}", i.message)).unwrap_or_default();
+        let message = format!("{} has no {} images{why}", json::path(&args.data), split.as_str());
         return Err(rt_err("invalid_dataset", message).hint(hint));
     }
     let mut cfg = ValConfig {
