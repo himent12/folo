@@ -60,11 +60,14 @@ jobs:
         env:
           ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
         run: bash ../../tools/ci-retry.sh cargo fmt --all -- --check
+      # The first command that resolves dependencies. `--locked` fails on an outdated apps/desktop/Cargo.lock, which
+      # cargo would otherwise update here unseen (the release build is locked too). To fix it, run
+      # `cargo check --workspace` in apps/desktop and commit the file.
       - name: clippy
         shell: bash
         env:
           ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
-        run: bash ../../tools/ci-retry.sh cargo clippy --workspace --all-targets -- -D warnings
+        run: bash ../../tools/ci-retry.sh cargo clippy --locked --workspace --all-targets -- -D warnings
       # folo-ui's portable text backend (cosmic-text, what the deterministic text tests use) and the winit backend,
       # which on Windows are opt-in features.
       - name: clippy (folo-ui, portable-text + winit)
@@ -129,8 +132,9 @@ jobs:
         if: runner.environment == 'github-hosted'
         with:
           workspaces: apps/desktop
+      # `--locked`: as in the Windows job.
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: test
         run: bash ../../tools/test-tmp.sh cargo test --workspace
       # The app renders a scenario on folo-ui's headless platform and writes a PNG: the whole UI stack (runtime,
