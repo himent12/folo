@@ -734,11 +734,22 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 | `(buffer, width, height[, channels[, stride_bytes]])` | Compact tuple shorthand for `ImageInput`. |
 
 For OpenCV, pass the frame as it is: `det.predict(frame, bgr=True)`. The library reads blue and red in that order, so
-nothing is swapped or copied, for whole frames and for crops. `det.predict(frame[..., ::-1])` does the same.
+nothing is swapped or copied, for whole frames and for crops. For a frame with three channels,
+`det.predict(frame[..., ::-1])` does the same. With alpha, use `bgr=True`: turned around, the alpha would come first and
+be read as red.
 
-**A JPEG gives slightly different results as a path and as an array from Pillow**, because the two decoders round some
-pixels differently. On 59 COCO photos with `folo-n` and the default settings, 90% of the scores moved by less than 0.003,
-and 7 of about 830 objects were found only one way, all with scores below 0.3. A PNG gives the same results both ways.
+**Zero extra copy** holds for `predict`, and for `predict_batch` under the conditions below. `profile` copies the pixels
+once.
+
+**A JPEG can give different results as a path than when you open it with Pillow**, for two reasons:
+
+- **Orientation.** For a path, FOLO turns a JPEG upright by its EXIF tag, which phones often set. Pillow leaves the
+  pixels as they are stored. Call `ImageOps.exif_transpose(image)` before you pass the image or its array. FOLO turns no
+  other format.
+- **Rounding.** The two decoders round some pixels differently. On 59 COCO photos with `folo-n` and the default
+  settings, 90% of the matched scores changed by less than 0.003, and 7 of about 830 objects were found only one way, with
+  scores of about 0.25 to 0.30. The same pixels saved as PNG gave identical results as a path and as an array.
+
 Use one way for a comparison.
 
 **Do not change a borrowed image until the call returns**, also not from another thread. The SDK reads a copy of arrays
@@ -746,11 +757,11 @@ and views whose pixels are not next to each other in a row, such as `img[:, ::-1
 value), of read-only `memoryview`s unless NumPy is imported, and of Pillow images as the table says. Everything else is
 borrowed:
 
-- in `predict` and `profile`, always.
-- in `predict_batch`, when you pass a list or tuple of only paths, NumPy arrays, Pillow's own image types, `ImageInput`s
-  and buffer tuples. From any other iterable, or next to an object of another type, every image is copied as it is read:
-  a capture loop may read every frame into the same array, iterators such as `PIL.ImageSequence` decode every frame into
-  the same image, and a custom object's `tobytes()` may change an image before it in the list.
+- in `predict`, always.
+- in `predict_batch`, when you pass a list or tuple of only paths, plain NumPy arrays, Pillow's own image types,
+  `ImageInput`s and buffer tuples. From any other iterable, or next to an object of another type, every image is copied
+  as it is read: a capture loop may read every frame into the same array, iterators such as `PIL.ImageSequence` decode
+  every frame into the same image, and a custom object's `tobytes()` may change an image before it in the list.
 
 ## Hardware latency-budget profiling
 
