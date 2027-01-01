@@ -42,7 +42,7 @@ pub fn conv2d(
             x,
             bias.unwrap_or(ctx.dummy()),
             y,
-            cfg.or_else(|| conv_config_batched(ctx, g.m, g.n, g.k, d.n * d.groups)),
+            cfg.or_else(|| conv_config_batched(ctx, g.m, g.n, g.k, d.n * d.groups, true)),
         )?
     } else {
         encode_conv_split(

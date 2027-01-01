@@ -213,7 +213,7 @@ fn conv2d_at(
     if plan.tiles.is_none() && d.dtype == DType::F16 && ctx.tensor_cores() && g.k > 0 {
         let bias_buf = bias.unwrap_or(ctx.dummy());
         let done = if d.is_pointwise() {
-            let cfg = coop::conv_config_batched(ctx, g.m, g.n, g.k, g.batch.0 * g.batch.1);
+            let cfg = coop::conv_config_batched(ctx, g.m, g.n, g.k, g.batch.0 * g.batch.1, true);
             coop::encode_gemm_res(ctx, &g, DType::F16, weight, x, bias_buf, res, y, cfg)?
         } else {
             let extra = res.map_or(split::ConvExtra::None, split::ConvExtra::Residual);
