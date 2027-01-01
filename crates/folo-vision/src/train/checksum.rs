@@ -3,14 +3,40 @@
 
 use std::path::Path;
 
-use folo_nn::io::FoloFile;
 pub use folo_nn::io::Reads;
+use folo_nn::io::{FoloFile, ModelFile};
 
+use super::checkpoint::open_named;
 use crate::error::Result;
 
 /// [`folo_nn::io::check_weights`], with `path` as FOLO shows it.
 pub fn check_weights(path: &Path, file: &FoloFile, reads: Reads) -> Result<()> {
     Ok(folo_nn::io::check_weights(file, reads, folo_api::json::path(path))?)
+}
+
+/// [`folo_nn::io::check_start`], with `path` as FOLO shows it.
+pub fn check_start(path: &Path, file: &FoloFile, averaged: &str) -> Result<()> {
+    Ok(folo_nn::io::check_start(file, folo_api::json::path(path), averaged)?)
+}
+
+/// Opens the weights that a new run starts from, and refuses a damaged checkpoint. `load_ema` is
+/// [`TrainConfig::transfer_load_ema`](super::TrainConfig::transfer_load_ema): the averaged weights are read then, if the
+/// file has them.
+pub(super) fn open_start(path: &Path, load_ema: bool) -> Result<ModelFile> {
+    let file = open_named(path, "a .folo file")?;
+    if load_ema {
+        check_weights(path, file.as_folo_file(), Reads::Averaged)?;
+    } else {
+        check_start(path, file.as_folo_file(), "--set transfer_load_ema=true starts from those")?;
+    }
+    Ok(file)
+}
+
+/// Opens a teacher, and refuses a damaged checkpoint: the student would learn from the damage.
+pub(super) fn open_teacher(path: &Path) -> Result<ModelFile> {
+    let file = open_named(path, "a .folo file")?;
+    check_weights(path, file.as_folo_file(), Reads::Averaged)?;
+    Ok(file)
 }
 
 #[cfg(test)]

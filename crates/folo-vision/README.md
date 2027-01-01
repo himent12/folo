@@ -36,8 +36,9 @@ depend on it. The box maths, decode, NMS, metrics and assigner work on plain sli
 | `src/train/object_size.rs` (tests: `tests/object_size.rs`) | How large the training objects are at the run's image size: the start value of `tiny_box_prior`, and the note about classes of a few pixels |
 | `src/train/view.rs`, `class_weights.rs`, `time_limit.rs` | Opt-in training controls: the part of the dataset a run sees (`classes`, `single_cls`, `fraction`), the weight of each class in the classification loss, and the time limit |
 | `src/train/tests/calibration.rs` | That neither a fine-tune nor a resumed run keeps the COCO mark or the tables of the file it starts from |
-| `src/train/checksum.rs` | `check_weights`, which every command that writes weights to a new file calls. The rule is in folo-nn's `io/checksum.rs`, its tests are here, because they need a whole model |
+| `src/train/checksum.rs` | `check_weights`, which every command that writes weights to a new file calls, `check_start` for a new run, and where a run opens its start weights and teachers. The rule is in folo-nn's `io/checksum.rs`, its tests are here, because they need a whole model |
 | `src/train/tests/checksum.rs` | Which damaged checkpoints a resume refuses, and what it says then |
+| `src/train/tests/damaged_start.rs` | Which damaged checkpoints a new run refuses as its start or its teacher |
 | `src/train/start_record/` | What a run read and started from ([FORMAT.md](../../docs/FORMAT.md#start-record-of-a-run)): `mod.rs` (writes the record of a new run, compares a resumed one), `inputs.rs` (the lists of dataset files) |
 | `src/train/tests/start_record.rs` | What a start record holds, that it changes neither the training nor the files of other runs, and when a run or a resume stops because its data or its record changed |
 | `src/train/plots.rs` | The plots of a run (`TrainConfig::plots`), drawn with `src/plots/`: at the start, and after each epoch on a thread |

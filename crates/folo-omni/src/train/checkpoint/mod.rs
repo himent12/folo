@@ -405,11 +405,15 @@ fn is_omni_box_margin_head_tensor(name: &str) -> bool {
 /// For `omni -> omni` transfers, if source and destination `dfl_margin` differ,
 /// `detect_head.box.{p2,p3,p4,p5}.{out,iou_out}.{weight,bias}` are skipped (keeping fresh priors)
 /// so semantically shifted box/IoU heads are never loaded silently.
+///
+/// A damaged checkpoint is refused (docs/FORMAT.md, Checksum of a checkpoint). The averaged weights are the ones that are
+/// read, so damage elsewhere in the file does not matter.
 pub fn transfer_from_world_or_vision(
     model: &FoloOmniModel,
     path: impl AsRef<Path>,
 ) -> Result<TransferReport> {
-    let file = FoloFile::open(path)?;
+    let file = FoloFile::open(&path)?;
+    folo_vision::train::check_weights(path.as_ref(), &file, folo_vision::train::Reads::Averaged)?;
     if file.task().is_detect() {
         return transfer_from_vision_detector(model, &file);
     }

@@ -1075,8 +1075,17 @@ the damage too. They stop with `invalid_weights` (exit 1) if the weights they ne
 for example after a broken copy. Damage outside the averaged weights, such as in the state of the optimizer, stops only
 `weights tables`, which copies everything, and `weights soup --no-ema`. It stops the others too if the checkpoint has no
 averaged weights, no checksum for them alone, or tensors without an average, because then the whole file is compared.
-`train --resume` needs the whole file. `predict`, `val` and `train --weights` do not compare. Weights files and
-checkpoints of older versions have no checksum, and are accepted as before.
+Weights files and checkpoints of older versions have no checksum, and are accepted as before.
+
+Training compares the files that it reads, before it prepares the run:
+- `train --resume` needs the whole file.
+- `train --weights` starts from the trained weights, and refuses a checkpoint if anything in it is damaged. If its
+  averaged weights are whole, the message says how to start from those: with `--set transfer_load_ema=true`, or for
+  another `--task` from the file that `folo export --format weights` writes.
+- `train --teacher` and `omni train --transfer-from` use the averaged weights, so they follow the rule for exports.
+
+If you changed a checkpoint on purpose, [give it new checksums](FORMAT.md#checksum-of-a-checkpoint). `predict` and `val`
+do not compare.
 
 ### Detector calibration tables
 

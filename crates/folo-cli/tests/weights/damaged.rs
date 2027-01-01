@@ -1,8 +1,10 @@
 //! A checkpoint whose tensors changed after it was written. A command that writes its weights to a new file refuses it,
-//! because nobody would see the damage in there.
+//! because nobody would see the damage in there, and so does a training run that starts from it.
 
 use std::path::Path;
 
+use folo_data::synthetic::polygons::write_seg_yolo;
+use folo_data::{ImageFormat, synthetic::SyntheticConfig};
 use folo_nn::io::{DATA_CRC_KEY, EMA_CRC_KEY, ModelFile};
 
 use crate::common::{Cli, assert_no_temp_files, insert_meta_keys, tiny_model, write_synth_yolo};
@@ -128,4 +130,38 @@ fn a_checkpoint_with_one_checksum_or_none() {
     checkpoint(&t.join("m.folo"), &[], Some(AVERAGED));
     works(&t, &["export --model @m.folo --output @out.file"]);
     works(&t, &READ_MORE);
+}
+
+/// A run starts from the trained weights. If only those are damaged, the message says how to start from the averaged ones.
+#[test]
+fn training_does_not_start_from_damaged_weights_and_its_advice_works() {
+    let t = folder("cli-damaged-start").cpu();
+    checkpoint(&t.join("m.folo"), &BOTH, Some(TRAINED));
+    let says = |way: &str| format!("here. Its averaged weights are whole: {way}");
+
+    write_synth_yolo(&t.join("boxes"), 4, 64, &["circle", "square"], 3, 0.5);
+    let boxes = "train --data @boxes --project @runs --imgsz 64 --batch 4 --epochs 1 --workers 0";
+    let advice = says("--set transfer_load_ema=true starts from those.");
+    t.err_msg(1, "invalid_weights", &advice, &format!("{boxes} --weights @m.folo"));
+    t.lines(&format!("{boxes} --weights @m.folo --set transfer_load_ema=true"));
+
+    // Another task has no such setting.
+    let classes = vec!["circle".into(), "square".into()];
+    let cfg = SyntheticConfig { images: 3, imgsz: 64, classes, val_fraction: 0.0, ..Default::default() };
+    write_seg_yolo(&cfg, &t.join("shapes"), ImageFormat::Png).unwrap();
+    let shapes = "train --task segment --data @shapes --project @runs --imgsz 64 --batch 4 --epochs 1";
+    let advice = says("folo export --format weights writes them to a new file that training can start from.");
+    t.err_msg(1, "invalid_weights", &advice, &format!("{shapes} --weights @m.folo"));
+    t.ok("export --model @m.folo --format weights --output @averaged.folo");
+    t.lines(&format!("{shapes} --weights @averaged.folo"));
+
+    checkpoint(&t.join("m.folo"), &BOTH, Some(AVERAGED));
+    for run in [boxes, shapes] {
+        let e = t.err(1, "invalid_weights", &format!("{run} --weights @m.folo"));
+        let message = e["message"].as_str().unwrap();
+        assert!(
+            message.contains("does not match its checksum") && !message.contains("averaged"),
+            "{message}"
+        );
+    }
 }

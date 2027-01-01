@@ -610,12 +610,42 @@ layout valid, so the acceptance rules above do not find them.
   the value differs. The new file would have the damage too, and nothing would show it there. `export`, `quantize`,
   `weights condense` and `weights soup` read only the averaged weights, so they follow the next rule. `weights tables`
   and `weights soup --no-ema` compare `data_crc32`.
+- **A new run** compares the files that it starts from, before it prepares anything. `--weights` reads the trained
+  weights, so `data_crc32` counts. With `transfer_load_ema`, as a teacher, and as the start of an omni model, a file is
+  read for its averaged weights, so the next rule counts. If only the trained weights are damaged, the message says how
+  to start from the averaged ones.
 - **A reader that uses only the averaged weights** compares `ema_crc32`, if every tensor that it reads is in `ema.*`. A
   tensor that is not `F32` or `F16`, such as one of integers, can be missing there ([EMA](#ema)) and comes from the model
   namespace then. In every other case `data_crc32` is the one to compare.
-- **Inference and a start with `--weights`** compare neither.
+- **Inference** compares neither.
 - **A tool that changes tensor bytes or their order** must write new values or remove both keys. Otherwise an old value
-  makes a good file look damaged. A tool that changes only the metadata keeps them.
+  makes a good file look damaged, and a run does not start from it. A tool that changes only the metadata keeps them.
+
+`step.folo` and the snapshots of single epochs are weights files. They have no checksum, so damage in them stays unseen.
+
+This gives a checkpoint that you changed on purpose new values. Do not use it on a file that was damaged, because the
+damage stays in it:
+
+```python
+import json, struct, zlib
+
+with open("changed.folo", "rb") as file:
+    raw = file.read()
+size = struct.unpack("<Q", raw[:8])[0]
+header, data = json.loads(raw[8 : 8 + size]), raw[8 + size :]
+averaged = sorted(tensor["data_offsets"] for name, tensor in header.items() if name.startswith("ema."))
+
+train = json.loads(header["__metadata__"]["folo.train"])
+train["data_crc32"] = zlib.crc32(data)
+if averaged:
+    train["ema_crc32"] = zlib.crc32(b"".join(data[start:end] for start, end in averaged))
+header["__metadata__"]["folo.train"] = json.dumps(train)
+
+text = json.dumps(header).encode()
+text += b" " * (-len(text) % 8)
+with open("new.folo", "wb") as file:
+    file.write(struct.pack("<Q", len(text)) + text + data)
+```
 
 ## Loading rules
 1. Parse and validate the header (acceptance rules above). Partition tensors by namespace.

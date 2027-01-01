@@ -3,6 +3,7 @@
 mod calibration;
 mod checksum;
 mod class_weights;
+mod damaged_start;
 mod freeze_and_lr;
 mod image_cache;
 mod image_cache_end;
