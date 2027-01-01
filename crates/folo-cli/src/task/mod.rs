@@ -28,7 +28,7 @@ mod setup;
 mod tests;
 mod visible;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use clap::{CommandFactory, ValueEnum};
 use folo_api::json;
@@ -223,7 +223,6 @@ fn imgsz(meta: &CustomMetadata) -> u32 {
 
 /// An opened `.folo` file of one of the [`TASKS`].
 pub(crate) struct TaskFile {
-    path: PathBuf,
     file: FoloFile,
     task: &'static Commands,
 }
@@ -234,7 +233,7 @@ pub(crate) fn open(model: &Path) -> Option<TaskFile> {
     let path = crate::weights::resolve(model).ok()?;
     let file = FoloFile::open(&path).ok()?;
     let task = find(file.task().as_str())?;
-    Some(TaskFile { path, file, task })
+    Some(TaskFile { file, task })
 }
 
 impl TaskFile {
