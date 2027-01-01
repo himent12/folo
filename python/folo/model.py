@@ -11,7 +11,7 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Type, Union
 
-from ._cli import EventHook, Record, build_flags, find_cli, run_cli
+from ._cli import EventHook, ProgramOf, Record, build_flags, find_cli, run_cli
 from ._ffi import PathLike, _is_strict_int, _require_bool
 from ._sources import Item, SaveNames, Sources, expand_sources, fresh_dir, input_keys, own_frame
 from ._training import public_settings, read_overrides, training_keys
@@ -82,7 +82,8 @@ class Folo:
         for name, value in (("pretrained", pretrained), ("auto_download", auto_download), ("tensor_cores", tensor_cores)):
             _require_bool(value, name=name)
         self.device, self.precision = device, precision
-        self._imgsz, self._tensor_cores, self._lib, self._cli = imgsz, tensor_cores, lib, cli
+        self._imgsz, self._tensor_cores, self._lib = imgsz, tensor_cores, lib
+        self._cli = ProgramOf(lib) if cli is None and lib is not None else cli
         self._lock = threading.RLock()
         self._detector: Optional[AnyDetector] = None
         self._tracker: Optional[Tracker] = None
@@ -102,7 +103,7 @@ class Folo:
         elif names is not None:
             raise _invalid_config("names only applies to an exported model: weights hold their class names")
         elif pretrained:
-            self._weights = resolve_weights(weights, auto_download=auto_download, cli=cli)
+            self._weights = resolve_weights(weights, auto_download=auto_download, cli=self._cli)
         elif is_architecture(str(weights)):
             self._architecture = str(weights)
         else:

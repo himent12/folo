@@ -73,6 +73,10 @@ struct RunFile {
     arch_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_preempt_retries: Option<u32>,
+    /// Whether the shutdown of the server asked for the stop, not a client. It is saved with the `stopping` status
+    /// because the process can end before the run does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    interrupted: bool,
 }
 
 impl RunFile {
@@ -126,6 +130,7 @@ impl RunFile {
             auto_batch: options.auto_batch,
             arch_override: options.arch,
             max_preempt_retries: options.max_preempt_retries,
+            interrupted: false,
         }
     }
 
@@ -181,7 +186,6 @@ struct RunState {
     claimed: bool,
     outcome: Option<(RunStatus, Option<String>, Option<String>)>,
     deleted: bool,
-    interrupted: bool,
     alive_written: Option<Instant>,
 }
 
