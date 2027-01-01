@@ -495,10 +495,13 @@ mod tests {
 
     #[test]
     fn a_cut_off_picture_does_not_replace_a_good_one() {
-        let (good, cut_off) = ([0xff, 0xd8, 1, 2, 0xff, 0xd9], [0xff, 0xd8, 1, 2, 3, 4]);
-        for (frames, used) in [([&good, &cut_off], 0), ([&cut_off, &good], 1), ([&good, &good], 1)] {
+        // The start, the scan and two bytes of its data. Only the good one has an end.
+        let good = [0xff, 0xd8, 0xff, 0xda, 0, 2, 1, 2, 0xff, 0xd9];
+        let cut_off = &good[..8];
+        assert!(is_truncated_jpeg(cut_off) && !is_truncated_jpeg(&good));
+        for (frames, used) in [([&good, cut_off], 0), ([cut_off, &good], 1), ([&good, &good[..]], 1)] {
             let mut t = Test::new(Reading::Newest, false, 1);
-            frames.iter().for_each(|bytes| t.jpeg(*bytes));
+            frames.iter().for_each(|bytes| t.jpeg(bytes));
             t.end();
             assert_eq!(t.next().unwrap(), Some(used));
             assert_eq!(t.counts(), (2, 1));
