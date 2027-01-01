@@ -50,6 +50,15 @@ class PairedAPTests(TempDirCase):
         expected = np.percentile(np.array([34, 67, 0, 67, 33]) * 100 / 101, [2.5, 97.5])
         np.testing.assert_allclose(report["delta_ci95_ap_points"], expected, atol=1e-12)
 
+    def test_tied_detections_of_a_repeated_image_repeat_together(self):
+        tied = self.write("tied.json", [detection(2), dict(detection(2), bbox=[50, 2, 3, 4])])
+        report = paired_ap.compare(self.instances, self.write("empty.json", []), tied, draws=5)
+        self.assertAlmostEqual(report["delta_ap_points"], 3400 / 101)
+        # Image 2 is drawn 0, 1, 3, 0 and 1 times. Three copies give hit, false alarm, hit, false alarm, hit, false alarm:
+        # precision 1, 2/3 and 3/5 over 34, 33 and 34 recall thresholds.
+        expected = np.percentile(np.array([0, 34, 34 + 33 * 2 / 3 + 34 * 3 / 5, 0, 34]) * 100 / 101, [2.5, 97.5])
+        np.testing.assert_allclose(report["delta_ci95_ap_points"], expected, atol=1e-12)
+
     def test_identical_arms_have_zero_interval(self):
         report = paired_ap.compare(self.instances, self.original, self.original)
         self.assertEqual(report["valid_draws"], 300)
