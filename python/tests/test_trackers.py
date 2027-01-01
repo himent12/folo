@@ -133,9 +133,9 @@ class TestWhichDetectionATrackHas(unittest.TestCase):
                 self.assertEqual(([box.track_id for box in again], again.sources), ([box.track_id for box in first], (2, 4, 0)))
                 gone = tracker.update([broken, strong[1]])
                 self.assertEqual(([box.track_id for box in gone], gone.sources), ([first[1].track_id], (1,)))
-                self.assertEqual((tracker.update([]).sources, tracker.update([broken]).sources), ((), ()))
-                if kind == "bytetrack":  # A box that is too weak for a track of its own can continue one.
+                if kind == "bytetrack":  # A box that is too weak for a track of its own can continue one that is not lost.
                     self.assertEqual(tracker.update([weak, (*strong[1][:4], 0.2, 0)]).sources, (1,))
+                self.assertEqual((tracker.update([]).sources, tracker.update([broken]).sources), ((), ()))
 
     def test_masks_and_keypoints_change_nothing_for_the_tracker(self) -> None:
         # Two equal scores just below the one that a new track needs, and two at the highest one.
