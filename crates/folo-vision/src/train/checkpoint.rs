@@ -208,14 +208,18 @@ pub(super) fn filter_weights_snapshot_tensors(
         .collect()
 }
 
-pub(super) const DOWNLOAD_CHUNK: u64 = 128 << 20;
+pub(crate) const DOWNLOAD_CHUNK: u64 = 128 << 20;
 
-/// Replace device tensors by host copies in batched chunks of at most [`DOWNLOAD_CHUNK`] bytes per dtype.
-pub(crate) fn download_all(tensors: &mut [(String, folo_core::Tensor)]) -> Result<()> {
+/// Replace device tensors by host copies in batched chunks of at most [`DOWNLOAD_CHUNK`] bytes per dtype. A larger
+/// tensor is a chunk of its own.
+pub(crate) fn download_all(tensors: &mut [(String, folo_core::Tensor)]) -> folo_core::Result<()> {
     download_all_chunked(tensors, DOWNLOAD_CHUNK)
 }
 
-pub(super) fn download_all_chunked(tensors: &mut [(String, folo_core::Tensor)], chunk: u64) -> Result<()> {
+pub(super) fn download_all_chunked(
+    tensors: &mut [(String, folo_core::Tensor)],
+    chunk: u64,
+) -> folo_core::Result<()> {
     let _g = folo_core::no_grad();
     let mut groups: Vec<((Device, folo_core::DType), Vec<usize>)> = Vec::new();
     for (i, (_, t)) in tensors.iter_mut().enumerate().filter(|(_, (_, t))| !t.device().is_cpu()) {

@@ -1,13 +1,57 @@
 //! Shared runtime helpers for [`super::FoloModel`] and [`super::v2::FoloV2Model`]: named tensor
 //! copying, eval-clone finalisation, and int8 plan validation/lookup.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use folo_core::{DType, Device, Tensor};
-use folo_nn::{Error, Module, Result};
+use folo_nn::{BatchNorm2d, Error, Module, NamedTensor, Result};
 
 use super::quant;
+use crate::train::{DOWNLOAD_CHUNK, download_all};
 
+/// The tensors of `src` and `dst` in pairs, after checking that they line up.
+fn tensor_pairs(src: &dyn Module, dst: &dyn Module, ctx: &str) -> Result<Vec<(NamedTensor, NamedTensor)>> {
+    let (src, dst) = (src.named_tensors(), dst.named_tensors());
+    if src.len() != dst.len() {
+        return Err(Error::Invalid(format!("{ctx}: tensor count mismatch ({} vs {})", src.len(), dst.len())));
+    }
+    for (s, d) in src.iter().zip(&dst) {
+        if s.name != d.name {
+            return Err(Error::Invalid(format!(
+                "{ctx}: tensor name mismatch (`{}` vs `{}`)",
+                s.name, d.name
+            )));
+        }
+        if s.tensor.dims() != d.tensor.dims() {
+            let (a, b) = (s.tensor.dims(), d.tensor.dims());
+            return Err(Error::Invalid(format!("{ctx}: `{}` is {a:?}, expected {b:?}", s.name)));
+        }
+    }
+    Ok(src.into_iter().zip(dst).collect())
+}
+
+/// Copy tensors into `F32` tensors on the CPU, with one readback per dtype for every `chunk` bytes. A larger tensor is
+/// read back on its own, in one piece.
+fn copy_to_cpu_f32(mut pairs: &[(NamedTensor, NamedTensor)], chunk: u64) -> Result<()> {
+    while !pairs.is_empty() {
+        let mut bytes = 0;
+        let fits = |(s, _): &&(NamedTensor, NamedTensor)| {
+            bytes += (s.tensor.numel() * s.tensor.dtype().size_in_bytes()) as u64;
+            bytes <= chunk
+        };
+        let (part, rest) = pairs.split_at(pairs.iter().take_while(fits).count().max(1));
+        let mut host: Vec<_> = part.iter().map(|(s, _)| (String::new(), s.tensor.clone())).collect();
+        download_all(&mut host)?;
+        for ((_, t), (_, d)) in host.iter().zip(part) {
+            d.tensor.copy_from(&t.to_dtype(DType::F32)?)?;
+        }
+        pairs = rest;
+    }
+    Ok(())
+}
+
+/// Copy every tensor of `src` to its namesake in `dst`, which is on the CPU in `F32` if `to_cpu_f32`.
 pub(crate) fn copy_named_tensors(
     src: &dyn Module,
     dst: &dyn Module,
@@ -15,37 +59,54 @@ pub(crate) fn copy_named_tensors(
     to_cpu_f32: bool,
 ) -> Result<()> {
     let _g = folo_core::no_grad();
-    let src_ts = src.named_tensors();
-    let dst_ts = dst.named_tensors();
-    if src_ts.len() != dst_ts.len() {
-        return Err(Error::Invalid(format!(
-            "{ctx}: tensor count mismatch ({} vs {})",
-            src_ts.len(),
-            dst_ts.len()
-        )));
+    let pairs = tensor_pairs(src, dst, ctx)?;
+    if to_cpu_f32 {
+        return copy_to_cpu_f32(&pairs, DOWNLOAD_CHUNK);
     }
-    for (s, d) in src_ts.iter().zip(&dst_ts) {
-        if s.name != d.name {
-            return Err(Error::Invalid(format!(
-                "{ctx}: tensor name mismatch (`{}` vs `{}`)",
-                s.name, d.name
-            )));
-        }
-        let src_t = if to_cpu_f32 {
-            let cpu = if s.tensor.device().is_cpu() {
-                s.tensor.clone()
-            } else {
-                s.tensor.to_device(Device::Cpu)?
-            };
-            if cpu.dtype() == DType::F32 { cpu } else { cpu.to_dtype(DType::F32)? }
-        } else if d.tensor.device() != s.tensor.device() {
-            s.tensor.to_device(d.tensor.device())?
-        } else {
-            s.tensor.clone()
-        };
-        d.tensor.copy_from(&src_t)?;
+    for (s, d) in &pairs {
+        d.tensor.copy_from(&s.tensor.to_device(d.tensor.device())?)?;
     }
     Ok(())
+}
+
+fn parent(name: &str) -> &str {
+    name.rsplit_once('.').map_or("", |(p, _)| p)
+}
+
+/// Tells by name which tensors of `m` fusing rewrites: those of every layer with a BatchNorm, and the LayerScale
+/// `gamma` next to such a layer. Other parameters there, such as position embeddings, stay as they are.
+fn rewritten_by_fusing(m: &dyn Module) -> impl Fn(&str) -> bool + use<> {
+    let (mut layers, mut gammas) = (HashSet::new(), HashSet::new());
+    m.for_each_module(&mut |name, m| {
+        if (m as &dyn std::any::Any).is::<BatchNorm2d>() {
+            let layer = parent(name);
+            layers.insert(layer.to_string());
+            gammas.insert(format!("{}.gamma", parent(layer)));
+        }
+    });
+    move |name| {
+        gammas.contains(name)
+            || std::iter::successors(Some(parent(name)), |p| (!p.is_empty()).then(|| parent(p)))
+                .any(|p| layers.contains(p))
+    }
+}
+
+/// Copy `src`, an unfused model on a GPU, to `dst`, an unfused `F32` model on the CPU that is fused next.
+///
+/// Fusing is computed on the CPU (docs/MODEL.md §9.1). The tensors it rewrites are read back together and stay there
+/// until the caller moves `dst`: read one by one, they cost five waits for the GPU per layer. All others move to the
+/// device of `src` and are copied on it. In a ViT or ConvNeXt backbone these are nearly all weights.
+pub(crate) fn copy_for_fusing(src: &dyn Module, dst: &dyn Module, ctx: &str) -> Result<()> {
+    let _g = folo_core::no_grad();
+    let rewritten = rewritten_by_fusing(src);
+    let (host, kept): (Vec<_>, Vec<_>) =
+        tensor_pairs(src, dst, ctx)?.into_iter().partition(|(s, _)| rewritten(&s.name));
+    for (s, d) in &kept {
+        d.tensor.to_dtype_(s.tensor.dtype())?;
+        d.tensor.to_device_(s.tensor.device())?;
+        d.tensor.copy_from(&s.tensor)?;
+    }
+    copy_to_cpu_f32(&host, DOWNLOAD_CHUNK)
 }
 
 pub(crate) fn clone_active_int8(
@@ -431,3 +492,74 @@ macro_rules! impl_detector_common {
     };
 }
 pub(crate) use impl_detector_common;
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_nn::{Conv2d, Conv2dConfig, ModuleList};
+
+    use super::*;
+    use crate::model::v2::{FoloV2Config, FoloV2Model};
+
+    fn bits(m: &dyn Module) -> Vec<(String, Vec<u8>)> {
+        let host = |t: &NamedTensor| t.tensor.to_cpu_storage().unwrap().as_bytes().to_vec();
+        m.named_tensors().iter().map(|t| (t.name.clone(), host(t))).collect()
+    }
+
+    fn layers(channels: &[usize], seed: u64) -> ModuleList<Conv2d> {
+        let mut rng = Rng::seed(seed);
+        ModuleList::new(channels.iter().map(|&c| Conv2d::new(Conv2dConfig::new(c, 4, 1), &mut rng)).collect())
+    }
+
+    #[test]
+    fn tensors_reach_the_cpu_in_chunks_and_must_line_up() {
+        let _g = folo_core::no_grad();
+        let mut src = layers(&[3, 5, 2], 1);
+        let want = bits(&src);
+        if let Some(dev) = crate::test_util::test_gpu() {
+            src.to_device(dev).unwrap();
+        }
+        // Everything at once, about one layer at a time, and one tensor at a time.
+        for chunk in [DOWNLOAD_CHUNK, 64, 1] {
+            let dst = layers(&[3, 5, 2], 2);
+            copy_to_cpu_f32(&tensor_pairs(&src, &dst, "test").unwrap(), chunk).unwrap();
+            assert_eq!(bits(&dst), want, "chunk {chunk}");
+        }
+        for (other, message) in [
+            (layers(&[3, 5], 2), "test: tensor count mismatch (6 vs 4)"),
+            (layers(&[3, 5, 4], 2), "test: `2.weight` is [4, 2, 1, 1], expected [4, 4, 1, 1]"),
+        ] {
+            for to_cpu_f32 in [false, true] {
+                let before = bits(&other);
+                let e = copy_named_tensors(&src, &other, "test", to_cpu_f32).unwrap_err();
+                assert_eq!(e.to_string(), message);
+                assert_eq!(bits(&other), before, "a mismatch copies nothing");
+            }
+        }
+    }
+
+    #[test]
+    fn exactly_the_tensors_that_fusing_rewrites_are_read_back() {
+        let _g = folo_core::no_grad();
+        let cfg = || FoloV2Config::new("n", 2).unwrap();
+        for (cfg, read, kept) in [
+            (cfg().with_area_attn(true), "backbone.area_attn.qkv.bn.weight", "backbone.area_attn.gamma1"),
+            (
+                cfg().with_vit_backbone(Some("vit_t".into())).with_sta_rich(true),
+                "backbone.sta_stem.bn.weight",
+                "backbone.pos_embed",
+            ),
+        ] {
+            let mut m = FoloV2Model::with_rng(cfg, &mut Rng::seed(1)).unwrap();
+            let rewritten = rewritten_by_fusing(&m);
+            assert!(rewritten(read) && !rewritten(kept));
+            let before = bits(&m);
+            assert!([read, kept].iter().all(|n| before.iter().any(|(name, _)| name == n)));
+            m.fuse().unwrap();
+            let after: std::collections::HashMap<_, _> = bits(&m).into_iter().collect();
+            for (name, was) in &before {
+                assert_eq!(rewritten(name), after.get(name) != Some(was), "{name}");
+            }
+        }
+    }
+}

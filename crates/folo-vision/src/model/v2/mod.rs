@@ -38,8 +38,8 @@ use crate::decode::Anchors;
 use crate::model::blocks::{Init, Sppf, impl_fuse, impl_module_children};
 use crate::model::init::LayerInit;
 use crate::model::{
-    HeadMode, clone_active_int8, copy_named_tensors, finalize_eval_clone, impl_detector_common, quant,
-    validate_set_int8,
+    HeadMode, clone_active_int8, copy_for_fusing, copy_named_tensors, finalize_eval_clone,
+    impl_detector_common, quant, validate_set_int8,
 };
 
 pub use aifi::{AifiBlock, build_2d_sincos_pe_vec, default_aifi_heads};
@@ -419,20 +419,25 @@ impl FoloV2Model {
         if self.fused {
             clone.fuse()?;
         }
-        let dtype = self.dtype();
-        if !to_cpu_f32 {
+        let (dev, dtype) = (self.device(), self.dtype());
+        if to_cpu_f32 {
+            copy_named_tensors(self, &clone, ctx, true)?;
+            clone.fuse()?;
+        } else if self.fused {
             clone.to_dtype(dtype)?;
-            clone.to_device(self.device())?;
-        }
-        copy_named_tensors(self, &clone, ctx, to_cpu_f32)?;
-        if !self.fused {
-            if !to_cpu_f32 && dtype != DType::F32 {
+            clone.to_device(dev)?;
+            copy_named_tensors(self, &clone, ctx, false)?;
+        } else {
+            if dev.is_cpu() {
+                clone.to_dtype(dtype)?;
+                copy_named_tensors(self, &clone, ctx, false)?;
                 clone.to_dtype(DType::F32)?;
+            } else {
+                copy_for_fusing(self, &clone, ctx)?;
             }
             clone.fuse()?;
-            if !to_cpu_f32 && dtype != DType::F32 {
-                clone.to_dtype(dtype)?;
-            }
+            clone.to_dtype(dtype)?;
+            clone.to_device(dev)?;
         }
         clone.int8 = clone_active_int8(&clone, self.active_int8());
         finalize_eval_clone(&clone);

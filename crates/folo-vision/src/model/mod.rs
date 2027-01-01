@@ -50,8 +50,8 @@ pub mod v2;
 
 pub use class_transfer::ClassTransferReport;
 pub(crate) use common::{
-    active_int8_plan, clone_active_int8, copy_named_tensors, finalize_eval_clone, has_u8_stem,
-    impl_detector_common, u8_stem_plan, validate_set_int8,
+    active_int8_plan, clone_active_int8, copy_for_fusing, copy_named_tensors, finalize_eval_clone,
+    has_u8_stem, impl_detector_common, u8_stem_plan, validate_set_int8,
 };
 pub use detector::{Detector, DetectorOutput};
 
@@ -391,15 +391,17 @@ impl FoloModel {
         if self.fused {
             clone.fuse()?;
         }
-        if self.device() != clone.device() {
-            clone.to_device(self.device())?;
-        }
-        if self.dtype() != clone.dtype() {
-            Module::to_dtype(&mut clone, self.dtype())?;
-        }
-        copy_named_tensors(self, &clone, "fused_eval_clone", false)?;
-        if !self.fused {
+        let (dev, dtype) = (self.device(), self.dtype());
+        if self.fused || dev.is_cpu() {
+            clone.to_dtype(dtype)?;
+            clone.to_device(dev)?;
+            copy_named_tensors(self, &clone, "fused_eval_clone", false)?;
             clone.fuse()?;
+        } else {
+            copy_for_fusing(self, &clone, "fused_eval_clone")?;
+            clone.fuse()?;
+            clone.to_dtype(dtype)?;
+            clone.to_device(dev)?;
         }
         clone.int8 = clone_active_int8(&clone, self.active_int8());
         finalize_eval_clone(&clone);
