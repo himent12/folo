@@ -20,6 +20,11 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
 - On the GPU, predicting a large image in tiles could take about twice as long as usual from the start to the end of a
   run, while other runs were fast. Seen with Vulkan on an RTX 4080 SUPER ([docs/GPU.md](docs/GPU.md)).
+- A small `--max-det` / `max_det` gives the best objects. The presets `balanced` (the default) and `accurate` and every
+  `--score` rule cut the list before they computed the final scores. So `max_det=1` could give another object than the
+  first of the full list, and `max_det=10` fewer than ten although there were more. Results with the default of 300 or
+  more do not change. `folo val` with a `--max-det` under 300 can give slightly other numbers
+  ([docs/CLI.md](docs/CLI.md#class-filters-labels-and-crops)).
 - The command that Studio and the server show to repeat a run (`GET /api/runs/{id}/cli`) left out many recorded
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
@@ -73,6 +78,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - `folo weights list` and `folo weights pull` say when the cached `folo-n` or `folo-s` is not the published file, for
   example after an earlier release. They never replace it without `--force`, and scripts can read `official` with `--json`
   ([docs/CLI.md](docs/CLI.md#weights)).
+- `folo world import` and `folo world check` warn when an episode goes on after `done`, for example because one folder holds
+  several games. World-model training then mixes the end of one game with the start of the next. The warning says what to
+  do, and the data stays as it is ([docs/CLI.md](docs/CLI.md)).
 
 ### Added
 - **LoRA fine-tuning**: `folo train --weights W --set lora_rank=8` trains low-rank adapters and the detection head and
