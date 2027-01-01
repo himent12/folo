@@ -95,7 +95,7 @@ define_args! {
     /// Shared device and precision options for `val`, `predict`, and `profile`.
     pub struct InferRuntimeArgs {
         @arg(device: String, [long, default_value = "auto"], "Device: auto, cpu or gpu:<n>."),
-        @flag(half, "Half precision: f16 weights and activations (f32 accumulation) on a GPU with shader-f16; runs in f32 with a\nnote anywhere else."),
+        @flag(half, "Half precision: f16 weights and activations (f32 accumulation) on a GPU with shader-f16; runs in f32 with a\nnote anywhere else. Saves the most time with larger batches or models on tensor cores. Nano gains little on\nphotos read one at a time."),
         @arg(precision: Option<PrecisionArg>, [long, value_enum, conflicts_with = "half"], "Precision: f32, f16 (the same as --half) or int8 (the backbone and neck on the CPU's int8 kernels, with the\ncalibration `folo quantize` stored in the weights; CPU only) [default: f32]."),
         @flag(tensor_cores, "With --half, run the f16 convolutions and matrix products on the GPU's tensor cores (wgpu's experimental\ncooperative matrices; the same as FOLO_GPU_TENSOR_CORES=1). They are\non by default on NVIDIA GPUs that have them, such as RTX (Vulkan driver 580 or newer). Elsewhere this asks\nfor them, and falls back to the regular kernels, with a note, where they are not available."),
     }
