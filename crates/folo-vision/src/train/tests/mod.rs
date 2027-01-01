@@ -12,6 +12,7 @@ mod rect;
 mod sources;
 mod swarm;
 mod time_limit;
+mod transfer;
 mod view;
 
 use std::path::Path;

@@ -154,6 +154,8 @@ pub enum SkipReason {
     },
     /// Classification output layer skipped because class lists differ.
     ClassMismatch,
+    /// Bias of a classification output whose weight was not loaded, when a transfer matches classes by name.
+    BiasWithoutWeight,
 }
 
 /// A file tensor that was not loaded.
@@ -720,6 +722,7 @@ fn describe(name: &str, r: &SkipReason) -> String {
             format!("`{name}` is {file} in the file, {model} in the model")
         }
         SkipReason::ClassMismatch => format!("`{name}` depends on the class list"),
+        SkipReason::BiasWithoutWeight => format!("the weight of `{name}` was not loaded"),
         SkipReason::NotInModel => format!("unexpected `{name}`"),
     }
 }
