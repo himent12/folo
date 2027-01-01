@@ -1103,7 +1103,8 @@ let tracks = tracker.update(&detections);
 - After a pause longer than `track_buffer`, an active track that is not found at once has one more update to be found,
   unless `track_buffer` is 0. One that was lost before the pause has only the first update.
 - Several calls add up until the next update, and `reset` clears them. An update that returns an error does not use them
-  up. A pause moves the boxes by 1,000 frames at most, however long it was. The counters have no such limit.
+  up. A pause moves the boxes by 1,000 frames at most, however long it was. The counters have no such limit. After a
+  longer pause, the speed that OC-SORT takes from it is too high until new boxes correct it.
 - A camera warp that you pass yourself has to span the whole pause. The one that is found in the pixels does.
 
 **Masks and keypoints** go through any of the three with `update_segments` and `update_poses`:
