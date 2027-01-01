@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import array, copy, ctypes, dataclasses, gc, json, pickle, struct, sys, threading, unittest, zlib
+import array, copy, ctypes, dataclasses, gc, json, pickle, struct, subprocess, sys, threading, unittest, zlib
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Tuple
@@ -464,6 +464,9 @@ class TestRealModels(unittest.TestCase):
             self.assertGreater(len(result), 1, "a map with one class proves little")
             self.assertEqual([(row["class"], row["name"], row["pixels"]) for row in result.raw_json["classes"]], [(one.class_id, one.class_name, one.pixels) for one in result])
             self.check_native(model, CFoloSemsegResult, "class_map", result.class_map)
+            trimmed = model.predict(self.frame, imgsz=96, rect=True)
+            self.assertEqual((trimmed.class_map.shape, trimmed.effective.rect, result.effective.rect), ((self.HEIGHT, self.WIDTH), True, False))
+            self.assertNotEqual(trimmed.class_map, result.class_map)
             for name, source, bgr in self.sources:
                 with self.subTest(name): self.assertEqual(model(source, bgr=bgr, imgsz=96).class_map, result.class_map)
             # The checks above would prove nothing with a model that answers the same to every picture.
@@ -483,6 +486,9 @@ class TestRealModels(unittest.TestCase):
             self.assertTrue(0.5 <= result.depth.min < result.depth.max - 1.0 and result.depth.max <= 20.0, result.depth)
             native = self.check_native(model, CFoloDepthResult, "depth", result.depth)
             self.assertEqual((native.min_depth, native.max_depth, native.mean_depth), (result.depth.min, result.depth.max, result.depth.mean))
+            trimmed = model.predict(self.frame, imgsz=96, rect=True)
+            self.assertEqual((trimmed.depth.shape, trimmed.effective.rect, result.effective.rect), ((self.HEIGHT, self.WIDTH), True, False))
+            self.assertNotEqual(trimmed.depth, result.depth)
             for name, source, bgr in self.sources:
                 with self.subTest(name): self.assertEqual(model(source, bgr=bgr, imgsz=96).depth, result.depth)
             for source, bgr in ((self.frame, True), ((bytes(len(self.rgb)), *self.frame[1:]), False)):
@@ -490,8 +496,27 @@ class TestRealModels(unittest.TestCase):
                 self.assertGreater(sum(abs(a - b) for a, b in zip(depths, other)) / len(depths), 0.05)
         with self.assertRaises(FoloInvalidHandleError): model.predict(self.frame)
 
+    def test_depth_maps_of_the_program(self) -> None:
+        """``folo predict --save-maps`` writes the depths of Python, and the same pixels as ``DepthMap.save``."""
+        cli, model = _helpers.find_folo_cli(), str(self.models["depth"])
+        assert cli is not None, "setUp needs the program too"
+        command = [str(cli), "predict", "--model", model, str(self.tmp / "a.png"), "--imgsz", "96", "--device", "cpu", "--json",
+                   "--save", str(self.tmp / "out"), "--save-maps", "--depth-scale", "256"]
+        lines = [json.loads(line) for line in subprocess.run(command, check=True, capture_output=True, text=True).stdout.splitlines()]
+        with folo.DepthEstimator(model, device="cpu") as estimator:
+            depth = estimator.predict(self.tmp / "a.png", imgsz=96).depth
+        # Times 256 is exact, and halves are rounded up.
+        steps = [max(int(d * 256 + 0.5), 1) for row in depth.pixels.tolist() for d in row]
+        written = read_gray_png(str(self.tmp / "out" / "depths" / "a.png"))
+        self.assertEqual(written, (self.WIDTH, self.HEIGHT, 16, steps))
+        if _helpers.optional_import("PIL.Image") is not None:
+            self.assertEqual(read_gray_png(depth.save(str(self.tmp / "python.png"), scale=256)), written)
+        # JSON has the shortest digits of a 32-bit number, Python its exact value.
+        limits = struct.unpack("<2f", struct.pack("<2f", lines[0]["depth"]["min"], lines[0]["depth"]["max"]))
+        self.assertEqual((limits, lines[1]["depth_scale"]), ((depth.min, depth.max), 256))
+
     def test_bad_input_is_refused(self) -> None:
-        options: Tuple[Dict[str, Any], ...] = ({"imgsz": 33}, {"imgsz": 0}, {"imgsz": -64}, {"imgsz": "64"}, {"imgsz": 64.5}, {"imgsz": True}, {"bgr": "yes"}, {"detailed_timing": 1})
+        options: Tuple[Dict[str, Any], ...] = ({"imgsz": 33}, {"imgsz": 0}, {"imgsz": -64}, {"imgsz": "64"}, {"imgsz": 64.5}, {"imgsz": True}, {"bgr": "yes"}, {"detailed_timing": 1}, {"rect": 1})
         for kind, task in ((folo.SemanticSegmenter, "semseg"), (folo.DepthEstimator, "depth")):
             with kind(self.models[task], device="cpu") as model:
                 for bad in options:

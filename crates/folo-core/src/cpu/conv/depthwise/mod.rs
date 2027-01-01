@@ -293,6 +293,24 @@ fn mul_add_dispatch(xrow: &mut [f32], src: &[f32], sw: usize, base: usize, wv: f
     }
 }
 
+/// `Σ gs[k] · xrow[base + k · sw]`. A long row is summed in pieces, so no running sum takes more than 256 products:
+/// each further one loses more of its low bits, 4e-5 of a constant row of 32768 with eight sums and 3e-4 with one.
+fn dot_row(gs: &[f32], xrow: &[f32], sw: usize, base: usize, avx2: bool) -> f32 {
+    // `dot_dispatch` has eight running sums for strides 1 and 2, and one for the others.
+    let piece = if sw <= 2 { 8 * 256 } else { 256 };
+    if gs.len() <= piece {
+        return dot_dispatch(gs, xrow, sw, base, avx2);
+    }
+    dot_long_row(gs, xrow, sw, base, avx2, piece)
+}
+
+/// Apart from [`dot_row`], so that the short rows of every feature map do not pay for the split.
+#[cold]
+fn dot_long_row(gs: &[f32], xrow: &[f32], sw: usize, base: usize, avx2: bool, piece: usize) -> f32 {
+    let pieces = gs.chunks(piece).enumerate();
+    pieces.map(|(i, gs)| dot_dispatch(gs, xrow, sw, base + i * piece * sw, avx2)).sum()
+}
+
 #[inline(always)]
 fn dot_dispatch(gs: &[f32], xrow: &[f32], sw: usize, base: usize, avx2: bool) -> f32 {
     let _ = avx2;
@@ -437,13 +455,7 @@ impl<'a> PlaneWgrad<'a> {
                 for oy in 0..g.oh {
                     let Some(iy) = dw_iy(oy, sh, ky, dh, ph, g.h) else { continue };
                     let xrow = &xp[iy * g.w..(iy + 1) * g.w];
-                    acc += dot_dispatch(
-                        &gp[oy * g.ow..(oy + 1) * g.ow][cols.clone()],
-                        xrow,
-                        sw,
-                        *base,
-                        self.avx2,
-                    );
+                    acc += dot_row(&gp[oy * g.ow..(oy + 1) * g.ow][cols.clone()], xrow, sw, *base, self.avx2);
                 }
                 gk[ky * g.kw + kx] += acc;
             }

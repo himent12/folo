@@ -7,9 +7,9 @@ use std::ptr;
 use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
 use folo_data::dataset::classify::center_crop;
-use folo_data::dataset::obb::{ObbSample, unletterbox};
+use folo_data::dataset::obb::unletterbox;
 use folo_data::dataset::pose::KeypointLayout;
-use folo_data::{Image, ImageFormat, Letterbox, write_image};
+use folo_data::{Image, ImageFormat, Letterbox, LetterboxOptions, write_image};
 use folo_ffi::{
     FoloClassifyModel, FoloClassifyResult, FoloImageView, FoloObbDetection, FoloObbModel, FoloObbResult,
     FoloPixelFormat, FoloStatus, folo_classify_free, folo_classify_info_json, folo_classify_load,
@@ -24,6 +24,7 @@ use folo_vision::ModelConfig;
 use folo_vision::classify::{ClassifyHeadConfig, FoloClassifier};
 use folo_vision::model::HeadMode;
 use folo_vision::obb::{self, ObbDetection, ObbNmsConfig, obb_nms};
+use folo_vision::predict::InputSize;
 
 use crate::real_models::has_gpu;
 use crate::tasks::{CPU, IMGSZ, array, config, images, read, save_pose, save_segment, swapped};
@@ -88,7 +89,7 @@ fn open_classify(path: &Path, opts: &CStr) -> OwnedPtr<FoloClassifyModel> {
     )
 }
 
-fn open_obb(path: &Path, opts: &CStr) -> OwnedPtr<FoloObbModel> {
+pub(crate) fn open_obb(path: &Path, opts: &CStr) -> OwnedPtr<FoloObbModel> {
     let path = path_cstr(path);
     OwnedPtr::new(output(|out| unsafe { folo_obb_load(path.as_ptr(), opts.as_ptr(), out) }), folo_obb_free)
 }
@@ -106,7 +107,11 @@ fn classify(
 }
 
 #[track_caller]
-fn detect(model: &OwnedPtr<FoloObbModel>, view: &FoloImageView, opts: &CStr) -> OwnedPtr<FoloObbResult> {
+pub(crate) fn detect(
+    model: &OwnedPtr<FoloObbModel>,
+    view: &FoloImageView,
+    opts: &CStr,
+) -> OwnedPtr<FoloObbResult> {
     OwnedPtr::new(
         output(|out| unsafe { folo_obb_predict_image(model.as_ptr(), view, opts.as_ptr(), out) }),
         folo_obb_result_free,
@@ -248,7 +253,7 @@ fn a_classifier_whose_scores_are_not_finite_gives_an_error() {
 }
 
 #[track_caller]
-fn assert_obbs(result: &FoloObbResult, want: &[ObbDetection]) -> serde_json::Value {
+pub(crate) fn assert_obbs(result: &FoloObbResult, want: &[ObbDetection]) -> serde_json::Value {
     // SAFETY: The result owns this array until it is freed.
     let got = unsafe { array(result.detections, result.num_detections) };
     let json = borrow_json(result.json);
@@ -268,16 +273,17 @@ fn assert_obbs(result: &FoloObbResult, want: &[ObbDetection]) -> serde_json::Val
 }
 
 /// The engine's results on the input that the C ABI makes.
-struct Reference<'a> {
+pub(crate) struct Reference<'a> {
     model: &'a obb::FoloObbModel,
     input: Tensor,
     letterbox: Letterbox,
 }
 
 impl<'a> Reference<'a> {
-    fn new(model: &'a obb::FoloObbModel, img: &Image, size: u32) -> Self {
-        let (fitted, letterbox) = ObbSample { image: img.clone(), boxes: Vec::new() }.letterbox(size);
-        Reference { model, input: network_input(&fitted.image), letterbox }
+    pub(crate) fn new(model: &'a obb::FoloObbModel, img: &Image, size: impl Into<InputSize>) -> Self {
+        let letterbox = size.into().letterbox(img.width, img.height);
+        let fitted = letterbox.apply(img, LetterboxOptions::default().pad_value);
+        Reference { model, input: network_input(&fitted), letterbox }
     }
 
     fn to_image(&self, mut found: Vec<ObbDetection>) -> Vec<ObbDetection> {
@@ -285,7 +291,7 @@ impl<'a> Reference<'a> {
         found
     }
 
-    fn detect(&self, nms: &ObbNmsConfig) -> Vec<ObbDetection> {
+    pub(crate) fn detect(&self, nms: &ObbNmsConfig) -> Vec<ObbDetection> {
         self.to_image(self.model.detect(&self.input, nms).unwrap().remove(0))
     }
 
@@ -427,7 +433,13 @@ fn classifiers_and_oriented_boxes_check_handles_pointers_images_and_options() {
     // Options of one kind, checked before the file is opened.
     let missing = path_cstr(&dir.join("missing.png"));
     let (mut c, mut o) = (ptr::null_mut(), ptr::null_mut());
-    for (opts, needle) in [(cr#"{"top_k":0}"#, "top_k"), (cr#"{"conf":0.5}"#, "conf"), (c"", "missing.png")] {
+    for (opts, needle) in [
+        (cr#"{"top_k":0}"#, "top_k"),
+        (cr#"{"conf":0.5}"#, "conf"),
+        // The network sees the central square, which has no padding to trim.
+        (cr#"{"rect":true}"#, "rect"),
+        (c"", "missing.png"),
+    ] {
         let status =
             unsafe { folo_classify_predict_file(cls.as_ptr(), missing.as_ptr(), opts.as_ptr(), &mut c) };
         let want = if opts.is_empty() { FoloStatus::Io } else { FoloStatus::InvalidConfig };

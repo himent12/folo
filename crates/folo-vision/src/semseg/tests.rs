@@ -177,15 +177,15 @@ fn check_files(cfg: &ModelConfig) {
     }
 }
 
-#[test]
-fn class_masks_match_a_pixel_by_pixel_reference() {
-    let [nc, lh, lw] = [5, 16, 24];
-    let sizes = [[60, 40], [31, 77], [200, 90], [7, 5]];
-    let boxes = sizes.map(|[w, h]| Letterbox::compute(w, h, 96, 64, &LetterboxOptions::default()));
-    let logits = random_images([4, nc, lh, lw], 5);
-    let found = class_masks(&logits, &boxes).unwrap();
+/// Compares the classes of random scores with a plain reading of them, pixel by pixel, and returns the scores. All
+/// images share one input.
+fn check_class_masks(boxes: &[Letterbox]) -> Tensor {
+    let [nc, lw, lh] = [5, boxes[0].out[0] as usize / 4, boxes[0].out[1] as usize / 4];
+    let logits = random_images([boxes.len(), nc, lh, lw], 5);
+    let found = class_masks(&logits, boxes).unwrap();
     let values = f32v(&logits);
-    for (n, ([w, h], (lb, mask))) in sizes.into_iter().zip(boxes.iter().zip(&found)).enumerate() {
+    for (n, (lb, mask)) in boxes.iter().zip(&found).enumerate() {
+        let [w, h] = lb.orig;
         assert_eq!((mask.width(), mask.height()), (w as usize, h as usize));
         let at = |c: usize, v: usize, u: usize| values[((n * nc + c) * lh + v) * lw + u];
         for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
@@ -205,6 +205,22 @@ fn class_masks_match_a_pixel_by_pixel_reference() {
             assert!(best - score(usize::from(got)) < 1e-5, "image {n} at {x},{y}: class {got}");
         }
     }
+    logits
+}
+
+#[test]
+fn class_masks_match_a_pixel_by_pixel_reference() {
+    // Without the padding that a tall or wide image does not need.
+    for (sizes, out) in
+        [([[33, 101], [20, 64], [32, 131]], [32, 96]), ([[101, 33], [64, 20], [131, 32]], [96, 32])]
+    {
+        let boxes = sizes.map(|[w, h]| InputSize::rect(96).letterbox(w, h));
+        assert_eq!(boxes.map(|lb| lb.out), [out; 3]);
+        check_class_masks(&boxes);
+    }
+    let sizes = [[60, 40], [31, 77], [200, 90], [7, 5]];
+    let boxes = sizes.map(|[w, h]| Letterbox::compute(w, h, 96, 64, &LetterboxOptions::default()));
+    let logits = check_class_masks(&boxes);
     // The first of equal classes, and class 0 where nothing is a number.
     for value in [0.0, f32::NAN] {
         let flat = Tensor::full([1, 3, 2, 2], value);

@@ -17,6 +17,7 @@ mod presets;
 mod tile_tta;
 mod track_advanced;
 mod track_scenes;
+mod track_skip;
 mod track_tasks;
 mod track_thresholds;
 

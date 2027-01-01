@@ -20,7 +20,7 @@ use super::frame::FrameContext;
 use super::gmc::{AffineWarp, CameraMotion, GmcMethod, warp_tracks};
 use super::kalman::{BoxFilter, KalmanSort, Warp};
 use super::shape::{Candidate, Shape, canonical};
-use super::store::{Memory, Track, TrackState, TrackStore};
+use super::store::{MOST_STEPS, Memory, Track, TrackState, TrackStore};
 use super::{CoastingTrack, TrackConfig, TrackedDetection};
 
 /// Settings for [`OcSortTracker`].
@@ -83,6 +83,8 @@ pub(crate) struct Observations<F: BoxFilter> {
     direction: Option<[f64; 2]>,
     /// The filter as the last observation left it.
     filter: F,
+    /// Steps that the filter took in updates without a match since then.
+    steps: u64,
 }
 
 impl<F: BoxFilter + Warp> Memory<F> for Observations<F> {
@@ -114,23 +116,40 @@ fn heading<B: Shape>(a: &B, b: &B) -> Option<[f64; 2]> {
 
 impl<F: BoxFilter> Observations<F> {
     fn new(b: F::Shape) -> Self {
-        Observations { last: b, recent: VecDeque::from([(1, b)]), direction: None, filter: F::from_bbox(b) }
+        Observations {
+            last: b,
+            steps: 0,
+            recent: VecDeque::from([(1, b)]),
+            direction: None,
+            filter: F::from_bbox(b),
+        }
+    }
+
+    /// Steps of the filter from the last observation to an update that stands for `frames` camera frames.
+    fn steps_to(&self, frames: u64) -> u64 {
+        self.steps + frames.min(MOST_STEPS)
     }
 
     /// The oldest box seen at most `delta_t` frames before `age`, or else the last one.
     fn before(&self, age: u32, delta_t: u32) -> &F::Shape {
-        self.recent.iter().find(|(a, _)| a + delta_t >= age).map_or(&self.last, |(_, b)| b)
+        self.recent.iter().find(|(a, _)| a.saturating_add(delta_t) >= age).map_or(&self.last, |(_, b)| b)
     }
 }
 
 type OcTrack<F> = Track<F, Observations<F>>;
 
-fn matched<F: BoxFilter + Warp>(t: &mut OcTrack<F>, det: &Candidate<F::Shape>, cfg: &OcSortConfig) {
+/// `frames` is how many camera frames this update stands for.
+fn matched<F: BoxFilter + Warp>(
+    t: &mut OcTrack<F>,
+    det: &Candidate<F::Shape>,
+    cfg: &OcSortConfig,
+    frames: u64,
+) {
     let seen = &mut t.memory;
     let bbox = det.bbox.described_like(&t.kalman.bbox());
-    if t.time_since_update > 0 {
+    let steps = seen.steps_to(frames);
+    if steps > 1 {
         // Re-update: replay the gap from the last observation along the line to this one.
-        let steps = t.time_since_update + 1;
         t.kalman = seen.filter.clone();
         for i in 1..=steps {
             t.kalman.predict(false);
@@ -140,9 +159,9 @@ fn matched<F: BoxFilter + Warp>(t: &mut OcTrack<F>, det: &Candidate<F::Shape>, c
         t.kalman.update(bbox);
     }
     seen.direction = heading(seen.before(t.age, cfg.delta_t), &bbox);
-    seen.last = bbox;
+    (seen.last, seen.steps) = (bbox, 0);
     seen.recent.push_back((t.age, bbox));
-    while seen.recent.front().is_some_and(|(a, _)| a + cfg.delta_t <= t.age) {
+    while seen.recent.front().is_some_and(|(a, _)| a.saturating_add(cfg.delta_t) <= t.age) {
         seen.recent.pop_front();
     }
     seen.filter = t.kalman.clone();
@@ -266,13 +285,15 @@ impl<F: BoxFilter + Warp> OcCore<F> {
 
         for (mut t, det) in pool.into_iter().zip(found) {
             if let Some(det) = det {
-                matched(&mut t, det, cfg);
+                matched(&mut t, det, cfg, self.store.frames);
             } else if t.state == TrackState::Tentative {
                 continue;
             } else {
+                // However long a pause was, the next update can still find a track that was active before it.
+                let was_active = t.time_since_update == 0 && shared.track_buffer > 0;
                 t.state = TrackState::Lost;
-                t.time_since_update += 1;
-                if t.time_since_update > shared.track_buffer {
+                t.memory.steps = t.memory.steps_to(self.store.frames);
+                if !t.miss(self.store.frames, shared.track_buffer) && !was_active {
                     continue;
                 }
             }
@@ -349,4 +370,26 @@ fn by_iou<'d, F: BoxFilter>(
         }
     }
     got.det_used
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::det;
+
+    #[test]
+    fn every_pause_in_a_gap_is_replayed_with_a_limit() {
+        let track = TrackConfig { track_buffer: u32::MAX, ..Default::default() };
+        let mut tracker = OcSortTracker::new(OcSortConfig { track, ..Default::default() }).unwrap();
+        tracker.update(&[det(0., 0., 30., 30., 0.9, 0)]);
+        let mut steps = 0;
+        for (skipped, more) in
+            [(0, 1), (4, 5), (998, 999), (999, 1000), (1000, 1000), (u32::MAX - 9999, 1000), (0, 1)]
+        {
+            tracker.skip_frames(skipped);
+            tracker.update(&[]);
+            steps += more;
+            assert_eq!(tracker.core.store.lost[0].memory.steps_to(1), steps + 1, "{skipped}");
+        }
+    }
 }

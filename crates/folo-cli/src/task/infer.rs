@@ -1,4 +1,4 @@
-//! `folo val`, `predict` and `export` of a file of any [`Task`].
+//! `folo val` and `export` of a file of any [`Task`], and how `predict` loads it.
 
 use std::time::Instant;
 
@@ -10,48 +10,22 @@ use folo_vision::export::onnx::{OnnxOptions, graph_size};
 use folo_vision::{NmsConfig, Precision};
 use serde_json::{Value, json};
 
-use super::{Evaluation, Measured, RANKED, Task, TaskFile, check_flags, given};
-use crate::bench::{rt_err, usage_err};
-use crate::cli::{
-    ExportArgs, ExportFormatArg, InferRuntimeArgs, PrecisionArg, PredictArgs, SplitArg, ValArgs, bounds,
-};
+use super::{Evaluation, Measured, Task, TaskFile, check_flags};
+use crate::bench::usage_err;
+use crate::cli::{ExportArgs, ExportFormatArg, InferRuntimeArgs, PrecisionArg, SplitArg, ValArgs, bounds};
 use crate::engine::engine_error;
 use crate::infer::{
-    ExportSource, ExportTarget, Inputs, check_infer_args, check_infer_imgsz_usage, class_name,
-    cut_off_warning, fused_source_error, image_line, place, problem_files, resolve_classes,
+    ExportSource, ExportTarget, check_infer_args, check_infer_imgsz_usage, class_name, fused_source_error,
+    place,
 };
-use crate::output::{CliError, Out, record_path};
+use crate::output::{CliError, Out};
 use crate::output_file::{OutputFile, write_folo_to_output};
 
 const VAL_FLAGS: [&str; 9] =
     ["model", "data", "split", "batch", "imgsz", "device", "half", "precision", "tensor_cores"];
 
-const PREDICT_FLAGS: [&str; 13] = [
-    "model",
-    "sources",
-    "max_det",
-    "batch",
-    "imgsz",
-    // The input is always square.
-    "square",
-    "device",
-    "half",
-    "precision",
-    "tensor_cores",
-    "save",
-    "vid_stride",
-    "max_frames",
-];
-/// The flags of `predict` for a task that finds objects.
-const OBJECT_FLAGS: [&str; 5] = ["conf", "iou", "agnostic_nms", "classes", "multi_label"];
-/// The flags of `predict` for a task with label files.
-const LABEL_FLAGS: [&str; 2] = ["save_txt", "save_conf"];
-
-/// How many objects the line of an image lists.
-const LISTED: usize = 6;
-
 /// Loads the model, fused, where and how the flags ask for.
-fn load<T: Task>(
+pub(super) fn load<T: Task>(
     command: &str,
     file: &TaskFile,
     rt: &InferRuntimeArgs,
@@ -78,7 +52,7 @@ fn open<T: Task>(file: &TaskFile, fused: bool) -> folo_vision::Result<T::Model> 
 }
 
 pub(super) fn val<T: Task>(file: &TaskFile, args: &ValArgs, out: Out) -> Result<(), CliError> {
-    check_flags("val", T::NAME, &args.explicit, &VAL_FLAGS)?;
+    check_flags("val", T::NAME, &args.explicit, &[&VAL_FLAGS[..], T::FLAGS].concat())?;
     let nms = NmsConfig::val();
     check_infer_args(
         "val",
@@ -92,7 +66,14 @@ pub(super) fn val<T: Task>(file: &TaskFile, args: &ValArgs, out: Out) -> Result<
     let (model, device, precision) = load::<T>("val", file, &args.runtime)?;
     let imgsz = args.imgsz.unwrap_or(file.imgsz());
     let started = Instant::now();
-    let on = Evaluation { data: &args.data, split: args.split, imgsz, batch: args.batch as usize };
+    let on = Evaluation {
+        data: &args.data,
+        split: args.split,
+        imgsz,
+        batch: args.batch as usize,
+        depth_scale: args.depth_scale,
+        median_scaling: args.median_scaling,
+    };
     let Measured { images, objects, mut metrics, columns, overall, per_class, notes, warnings, .. } =
         T::evaluate(&model, &on)?;
     let seconds = started.elapsed().as_secs_f64();
@@ -127,17 +108,20 @@ pub(super) fn val<T: Task>(file: &TaskFile, args: &ValArgs, out: Out) -> Result<
         json::path(&args.model),
         precision.as_str(),
     ));
-    let line = |label: &str, cells: Vec<String>| {
-        let cells: String = cells.iter().map(|c| format!("  {c}")).collect();
-        out.human(format!("  {label:<16}{cells}"));
+    let numbers = |values: &[f32]| values.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>();
+    let line = |label: &str, cells: &[String]| {
+        let cells = cells.iter().zip(&columns).zip(&overall);
+        let cells =
+            cells.map(|((c, name), v)| format!("  {c:>w$}", w = name.len().max(format!("{v:.3}").len())));
+        out.human(format!("  {label:<16}{}", cells.collect::<String>()));
     };
-    let numbers = |values: &[f32]| {
-        values.iter().zip(&columns).map(|(v, name)| format!("{v:>w$.3}", w = name.len())).collect()
-    };
-    line("class", columns.iter().map(ToString::to_string).collect());
-    line("all", numbers(&overall));
+    line(
+        if classes.is_empty() { "" } else { "class" },
+        &columns.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    );
+    line("all", &numbers(&overall));
     for (class, values) in &per_class {
-        line(&class_name(&classes, *class), numbers(values));
+        line(&class_name(&classes, *class), &numbers(values));
     }
     notes.iter().for_each(|note| out.human(format!("  {note}")));
     Ok(())
@@ -157,143 +141,6 @@ fn name_classes(metrics: &mut Value, classes: &[String]) {
     }
 }
 
-pub(super) fn predict<T: Task>(file: &TaskFile, mut args: PredictArgs, out: Out) -> Result<(), CliError> {
-    let object_flags = if T::RANKS { &[][..] } else { &OBJECT_FLAGS };
-    let label_flags = if T::LABELS.is_some() { &LABEL_FLAGS[..] } else { &[] };
-    let used = [&PREDICT_FLAGS, object_flags, label_flags].concat();
-    check_flags("predict", T::NAME, &args.explicit, &used)?;
-    let (iou, batch) = (args.iou.unwrap_or(T::IOU), args.batch);
-    let max_det = if T::RANKS && !given(&args.explicit, "max_det") { RANKED } else { args.max_det };
-    check_infer_args("predict", args.conf, iou, max_det, args.imgsz, bounds::INFER_IMGSZ, Some(batch))?;
-    let classes = file.classes();
-    let nms = NmsConfig {
-        conf: args.conf,
-        iou,
-        max_det: max_det as usize,
-        classes: resolve_classes(&args.classes, &classes)?,
-        agnostic: args.agnostic_nms,
-        multi_label: args.multi_label,
-        ..Default::default()
-    };
-    let inputs = Inputs::open(&mut args, T::NAME)?;
-    let (model, device, precision) = load::<T>("predict", file, &args.runtime)?;
-    let imgsz = args.imgsz.unwrap_or(file.imgsz());
-
-    let started = Instant::now();
-    let (mut total, mut times, mut failed, mut cut_off) = (0, Vec::new(), 0, 0);
-    for first in (0..inputs.len()).step_by(batch as usize) {
-        let (decoded, decode_ms) = inputs.decode(first..(first + batch as usize).min(inputs.len()));
-        let mut images = Vec::with_capacity(decoded.len());
-        // Unreadable images are reported in their place, and are not in the batch.
-        let mut keep = |(image, cut)| {
-            images.push(image);
-            cut
-        };
-        let slots: Vec<_> = decoded.into_iter().map(|r| r.map(&mut keep)).collect();
-        let t = Instant::now();
-        let found = T::predict(&model, &images, imgsz, &nms).map_err(|e| engine_error("predict", e))?;
-        let time = [decode_ms, t.elapsed().as_secs_f64() * 1e3].map(|ms| ms / images.len().max(1) as f64);
-        let mut results = images.into_iter().zip(found);
-        for (i, slot) in (first..).zip(slots) {
-            let name = inputs.record_path(i);
-            let cut: bool = match slot {
-                Ok(cut) => cut,
-                Err(e) => {
-                    failed += 1;
-                    let error = json!({ "code": e.code, "message": e.message });
-                    out.record(&json!({ "event": "error", "file": inputs.record_path(i), "error": error }));
-                    out.human(format!("{name}: {}", e.message));
-                    continue;
-                }
-            };
-            cut_off += usize::from(cut);
-            let (image, found) = results.next().expect("every read image has its result");
-            let size = json!({ "width": image.width, "height": image.height });
-            let labels = T::LABELS
-                .filter(|_| args.save_txt)
-                .map(|labels| labels(&found, (image.width, image.height), args.save_conf));
-            let saved = inputs.save(i, image, labels, |canvas| T::draw(&model, canvas, &found))?;
-            times.push(time);
-            total += found.len();
-            if out.json {
-                let mut record = json!({
-                    "event": "prediction", "task": T::NAME, "file": inputs.record_path(i), "image": size,
-                    "timing": timing(time), "device": device.to_string(), "dtype": precision.as_str(),
-                    "saved": saved.as_ref().map(|saved| record_path(saved.copy())),
-                });
-                if cut {
-                    record["truncated"] = json!(true);
-                }
-                saved.iter().for_each(|saved| saved.record_labels(&mut record));
-                record[T::FOUND] = found.iter().map(|f| object::<T>(f, &classes)).collect();
-                out.record(&record);
-            }
-            let listed = found.iter().take(LISTED).map(|f| {
-                let (class, score) = T::label(f);
-                format!("{} {score:.2}", class_name(&classes, class))
-            });
-            let (listed, ms) = (listed.collect::<Vec<_>>(), time.iter().sum());
-            out.human(if T::RANKS {
-                format!("{name}: {} {ms:.1} ms", listed.join(", "))
-            } else {
-                image_line(&name, found.len(), &listed, ms)
-            });
-            if cut {
-                out.human(cut_off_warning(&name));
-            }
-        }
-    }
-
-    // The first image includes the warm-up.
-    let counted = if times.len() > 1 { &times[1..] } else { &times[..] };
-    let mean = [0, 1].map(|k| counted.iter().map(|t| t[k]).sum::<f64>() / counted.len().max(1) as f64);
-    let done = times.len();
-    let mut record = json!({
-        "event": "done", "task": T::NAME, "images": done, "failed": failed, "imgsz": imgsz,
-        "mean_timing": timing(mean), "seconds": started.elapsed().as_secs_f64(),
-        "saved_to": args.save.as_ref().map(record_path),
-    });
-    // A ranking is as long for every image.
-    if !T::RANKS {
-        record[T::FOUND] = json!(total);
-    }
-    if cut_off > 0 {
-        record["truncated"] = json!(cut_off);
-    }
-    Inputs::report_labels(&args, &mut record);
-    out.record(&record);
-    let total = if T::RANKS { String::new() } else { format!(", {total} {}", T::FOUND) };
-    let copies = args.save.as_ref().map_or(String::new(), |d| {
-        format!("; annotated images in {}{}", json::path(d), Inputs::labels_note(&args))
-    });
-    let warm = if done > 1 { ", the first image, with warm-up, left out" } else { "" };
-    out.human(format!(
-        "{done} images{total}{}; mean {:.1} ms (decode {:.1}, predict {:.1}{warm}){copies}",
-        problem_files(failed, cut_off),
-        mean[0] + mean[1],
-        mean[0],
-        mean[1],
-    ));
-    if done == 0 {
-        return Err(rt_err("image_decode_failed", "no image could be decoded"));
-    }
-    Ok(())
-}
-
-fn timing([decode, predict]: [f64; 2]) -> Value {
-    let [decode_ms, predict_ms, total_ms] = [decode, predict, decode + predict].map(json::round_ms);
-    json!({ "decode_ms": decode_ms, "predict_ms": predict_ms, "total_ms": total_ms })
-}
-
-fn object<T: Task>(found: &T::Found, classes: &[String]) -> Value {
-    let (class, score) = T::label(found);
-    let mut object = T::place(found);
-    object["class"] = json!(class);
-    object["name"] = json!(class_name(classes, class));
-    object["score"] = json!(score);
-    object
-}
-
 pub(super) fn export<T: Task>(
     file: &TaskFile,
     args: &ExportArgs,
@@ -303,9 +150,16 @@ pub(super) fn export<T: Task>(
     for (flag, given) in [("--head", args.head.is_some()), ("--project-neck", args.project_neck)] {
         usage_if!(given, "{flag} is for detectors: `folo export` does not use it for {} models", T::NAME);
     }
+    for (flag, given) in [("--decode", args.decode), ("--max-det", args.max_det.is_some())] {
+        usage_if!(
+            given && !T::DECODES,
+            "{flag} is for models that find objects: the graph of a {} model already gives its final values",
+            T::NAME
+        );
+    }
     usage_if!(
-        args.frame.is_some() && T::RANKS,
-        "--frame is for models that find objects: a {} model always sees a square part of the picture",
+        args.frame.is_some() && T::CROPS,
+        "--frame does not apply: a {} model always sees a square part of the picture",
         T::NAME
     );
     let meta = file.meta();
@@ -335,7 +189,7 @@ pub(super) fn export<T: Task>(
             dynamic: target.axes.batch && target.axes.hw,
             half: args.half,
             decode: args.decode,
-            max_det: args.max_det,
+            max_det: args.max_det.unwrap_or(bounds::EXPORT_MAX_DET),
             head: None,
             metadata: meta.to_map(),
         };

@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use super::fit::{self, Settings};
 use super::run::{Epoch, Epochs, LogLines, save_weights};
 use super::setup::{self, Source, scratch_config};
-use super::{Evaluation, Measured, Task, check_flags, draw, find, given, run};
+use super::{Evaluation, FindTask, Measured, Task, check_flags, draw, find, given, run};
 use crate::bench::rt_err;
 use crate::cli::TrainArgs;
 use crate::draw::class_color;
@@ -50,14 +50,8 @@ pub(super) struct Classify;
 
 impl Task for Classify {
     const NAME: &'static str = "classify";
-    const FOUND: &'static str = "top";
-    const RANKS: bool = true;
+    const CROPS: bool = true;
     type Model = FoloClassifier;
-    type Found = Ranked;
-
-    fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
-        train(args, out)
-    }
 
     fn load(file: &FoloFile, purpose: Purpose) -> folo_vision::Result<FoloClassifier> {
         Ok(FoloClassifier::from_file(file, purpose)?)
@@ -68,13 +62,31 @@ impl Task for Classify {
     }
 
     fn evaluate(model: &FoloClassifier, on: &Evaluation<'_>) -> Result<Measured, CliError> {
-        let LoadedClassifyDataset { train, val, test, .. } = open(on.data)?;
-        let split = setup::pick(on.split, [train, val, test], |split| split.len())?;
+        let LoadedClassifyDataset { train, val, test, report, .. } = open(on.data)?;
+        let split = setup::pick(on, [train, val, test], &report, |split| split.len())?;
         let source = Arc::new(renumber(split, model.classes())?);
         let loader = ClassifyLoader::new(source, ClassifyLoaderConfig::val(on.batch, on.imgsz))
             .map_err(fit::data_error("val"))?;
         let report = evaluate_classifier(model, &loader).map_err(|e| engine_error("val", e))?;
         Ok(measured(&report, model.classes()))
+    }
+
+    fn to_onnx(
+        model: &FoloClassifier,
+        opts: &OnnxOptions,
+        axes: DynamicAxes,
+    ) -> folo_vision::Result<OnnxExport> {
+        model.to_onnx_with_axes(opts, axes)
+    }
+}
+
+impl FindTask for Classify {
+    const FOUND: &'static str = "top";
+    const RANKS: bool = true;
+    type Found = Ranked;
+
+    fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
+        train(args, out)
     }
 
     fn predict(
@@ -107,14 +119,6 @@ impl Task for Classify {
             color: class_color(f.class),
         };
         draw::ranking(canvas, &found.iter().map(row).collect::<Vec<_>>());
-    }
-
-    fn to_onnx(
-        model: &FoloClassifier,
-        opts: &OnnxOptions,
-        axes: DynamicAxes,
-    ) -> folo_vision::Result<OnnxExport> {
-        model.to_onnx_with_axes(opts, axes)
     }
 }
 

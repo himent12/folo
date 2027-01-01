@@ -5,6 +5,7 @@ mod header;
 mod postprocess;
 mod predict;
 mod real_models;
+mod rect;
 mod semseg_depth;
 mod soundness;
 mod tasks;

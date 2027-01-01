@@ -608,7 +608,8 @@ in the short blocks, so the gain is sensitive to scheduling and workload.
   output that most taps would read padding. A weight gradient that is not finite is computed again from the taps inside
   the input only. So the padding never turns an infinity into NaN. Other strides and CPUs use non-FMA AVX2 row updates
   (`mul_add_row_avx2`, `mul_add_stride2_avx2`) and 8-lane dot products (`dot_avx2`, `dot_stride2_avx2`), or their Wasm
-  SIMD128 counterparts in `wasm.rs`.
+  SIMD128 counterparts in `wasm.rs`. The portable loops do the same. `dot_row` adds up long rows in pieces, so that
+  no running sum takes more than 256 products here either.
 
 `cargo bench -p folo-core --bench conv_train` times all 87 convs of one folo-n training step (320 px, batch 8), C2PSA's
 seven included, weighted by their call counts. The ratios below compare them with the col2im, pack-everything and
@@ -1402,19 +1403,18 @@ the caller's fallback.
 CPU readers can compare the generation before and after a set of read-locked tasks to detect writes between
 them. The autograd version can advance while a writer is still waiting for the lock.
 
-`Tensor::add_into_unique(self, rhs)` computes `self + rhs` bit-for-bit identically to `Tensor::add` (exact on all
-non-NaN values — including signed zeros and infinities — when model call sites reorder `residual + conv_out` into
-`conv_out.add_into_unique(&residual)`; distinct NaN payloads at the same element follow `self`). It reuses `self`'s
-buffer in place via the serial SIMD CPU kernel (`cpu::elementwise::inplace_simd`: AVX-512F / AVX2 / Wasm SIMD128 /
-scalar, holding no storage locks across Rayon joins and acquiring `self`'s write lock to clear caches before reading
-`rhs`) whenever `no_grad` is active, neither operand requires gradients, both are non-aliasing contiguous CPU `F32`
-tensors of identical shape (non-zero `rhs` storage offsets are supported), `self` has `offset() == 0`, tight
-backing storage (`storage.len() == numel()`), and exclusive ownership of its handle and storage cell (bumping the
-storage version and write generation and invalidating derived and `F16` caches), and either `numel() <= 131_072` or
-`rayon::current_num_threads() <= 1` (so larger L3/DRAM feature maps on multi-threaded pools retain parallel
-`Tensor::add` bandwidth); all other cases (training, GPU, `F16`, shared/aliased, strided, non-zero `self` offset,
-oversized/prefix-narrowed `self` storage, large multi-threaded tensors, or broadcast tensors) fall back directly to
-`Tensor::add` without mutating `self`.
+`Tensor::add_into_unique(self, rhs)` computes `self + rhs`. Non-NaN results match `Tensor::add` bit for bit, including
+signed zeros and infinities, also when model call sites reorder `residual + conv_out` into
+`conv_out.add_into_unique(&residual)`. NaN payloads are unspecified. It reuses `self`'s buffer in place via the serial
+SIMD CPU kernel (`cpu::elementwise::inplace_simd`: AVX-512F / AVX2 / Wasm SIMD128 / scalar, holding no storage locks
+across Rayon joins and acquiring `self`'s write lock to clear caches before reading `rhs`) whenever `no_grad` is active,
+neither operand requires gradients, both are non-aliasing contiguous CPU `F32` tensors of identical shape (non-zero
+`rhs` storage offsets are supported), `self` has `offset() == 0`, tight backing storage (`storage.len() == numel()`),
+and exclusive ownership of its handle and storage cell (bumping the storage version and write generation and
+invalidating derived and `F16` caches), and either `numel() <= 131_072` or `rayon::current_num_threads() <= 1` (so
+larger L3/DRAM feature maps on multi-threaded pools retain parallel `Tensor::add` bandwidth); all other cases (training,
+GPU, `F16`, shared/aliased, strided, non-zero `self` offset, oversized/prefix-narrowed `self` storage, large
+multi-threaded tensors, or broadcast tensors) fall back directly to `Tensor::add` without mutating `self`.
 
 ## Custom and fused ops
 - `Tensor::custom_op(name, inputs, output, backward)` lets downstream crates record fused kernels (Conv+BN+SiLU,

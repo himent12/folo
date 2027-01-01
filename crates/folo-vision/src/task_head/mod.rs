@@ -11,6 +11,8 @@ mod io;
 #[cfg(test)]
 mod open_tests;
 mod positives;
+#[cfg(test)]
+mod rect_tests;
 mod select;
 mod step;
 #[cfg(test)]

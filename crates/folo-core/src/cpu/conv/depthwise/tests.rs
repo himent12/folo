@@ -345,7 +345,8 @@ fn kernels_much_larger_than_the_output_take_the_row_loops() {
 
 #[test]
 fn weight_gradient_of_a_long_constant_row_keeps_its_precision() {
-    for (w, kw, stride) in [(32768, 1, 1), (32768 + 5, 3, 1), (65536, 1, 2)] {
+    let strided = [(65536, 1, 2), (12030, 1, 3), (18000, 1, 3), (98304, 1, 3)];
+    for (w, kw, stride) in [(32768, 1, 1), (32768 + 5, 3, 1)].into_iter().chain(strided) {
         let p = Conv2dParams { stride: [1, stride], padding: [0, 0], dilation: [1, 1], groups: 2 };
         let g = geom(1, 2, [1, w], 2, [1, kw], p);
         let (x, gy) = (vec![0.1f32; 2 * w], vec![1.0f32; 2 * g.ow]);

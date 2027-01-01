@@ -35,13 +35,13 @@ fn write_folo_export_with(
         let (mut model, _) = FoloV2Model::from_file(file, Purpose::Inference).map_err(nn)?;
         model.fuse().map_err(nn)?;
         out_meta.fused = true;
-        output.write_with(|w| folo_nn::io::write_export(w, &out_meta, model.state(), dtype).map_err(nn))
+        output.write_folo(|w| folo_nn::io::write_export(w, &out_meta, model.state(), dtype), nn)
     } else if fused {
         let tensors = file.inference_tensors().map_err(nn)?;
-        output.write_with(|w| folo_nn::io::write_export(w, &out_meta, tensors, dtype).map_err(nn))
+        output.write_folo(|w| folo_nn::io::write_export(w, &out_meta, tensors, dtype), nn)
     } else {
         let (model, _) = Detector::from_file(file, Purpose::Inference).map_err(nn)?;
-        output.write_with(|w| folo_nn::io::write_weights(w, &out_meta, &model).map_err(nn))
+        output.write_folo(|w| folo_nn::io::write_weights(w, &out_meta, &model), nn)
     }
 }
 
@@ -196,7 +196,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
         return Err(usage_err("--batch and --dynamic / --dynamic-batch exclude each other")
             .hint("symbolic batch makes the batch dimension dynamic; leave out --batch"));
     }
-    for (flag, val) in [("--batch", args.batch), ("--max-det", Some(args.max_det))] {
+    for (flag, val) in [("--batch", args.batch), ("--max-det", args.max_det)] {
         usage_if!(
             val.is_some_and(|v| !bounds::POSITIVE_INT.contains_u64(v as u64)),
             "{flag} must be at least 1"
@@ -252,7 +252,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
             dynamic: axes.batch && axes.hw,
             half: args.half,
             decode: args.decode,
-            max_det: args.max_det,
+            max_det: args.max_det.unwrap_or(bounds::EXPORT_MAX_DET),
             head: args.head.map(Into::into),
             metadata: marked.to_map(),
         };

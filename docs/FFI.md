@@ -211,10 +211,15 @@ The result is a `FoloPrediction`, with `effective` in its JSON as for a detector
 - `folo_segment_predict_file(model, image_path, options_json, out_result)`
 - `folo_segment_result_free(result)` / `folo_segment_free(model)`
 
-`options_json` fields: `conf` (0.25), `iou` (0.7), `imgsz`, `max_det` (300), `nms_kind` (`"standard"` or `"diou"`),
-`multi_label`, `per_class_conf`, `conf_inclusive`, `detailed_timing`, `mask_threshold` (0.5), `mask_format` (`"bits"` or
-`"bytes"`) and `polygons` (`false`). Presets, box fusion and score rules are for detection only. The input is always an
-`imgsz` square.
+`options_json` fields: `conf` (0.25), `iou` (0.7), `imgsz`, `rect` (`false`), `max_det` (300), `nms_kind` (`"standard"`
+or `"diou"`), `multi_label`, `per_class_conf`, `conf_inclusive`, `detailed_timing`, `mask_threshold` (0.5),
+`mask_format` (`"bits"` or `"bytes"`) and `polygons` (`false`). Presets, box fusion and score rules are for detection
+only.
+
+By default the image is padded to an `imgsz` square. `"rect": true` leaves out the padding that it does not need, as
+detectors do by default: 1280x720 runs at 640x384 instead of 640x640, which is 40% fewer input pixels. Results can
+change, and neither speed nor accuracy has been compared ([VISION.md](VISION.md#shape-of-the-input)). `effective` says
+which of the two was used. All models below take `rect` except classifiers.
 
 `FoloSegmentResult` holds `num_detections` boxes in `detections` and as many masks in `masks`. A `FoloMask` covers only
 the window of the image that has the object's pixels: `x`, `y`, `width` and `height` place it, `area` counts its pixels,
@@ -300,6 +305,7 @@ A probability is always a finite number. If a model gives others, because its we
 | `classes` | all | Ids or names of the only classes to look for, such as `[0, "ship"]` |
 | `agnostic_nms` | `false` | Let boxes of different classes drop each other |
 | `imgsz` | the model's | Side of the square input |
+| `rect` | `false` | Leave out the padding that the image does not need, as for [segmentation](#instance-segmentation) |
 | `detailed_timing` | `false` | Wait for the device before `inference_ms` ends |
 
 `classes` applies before `iou` and `max_det`, so objects of other classes neither drop a wanted box nor use up
@@ -323,13 +329,14 @@ drawing order. All are in image pixels, and corners can lie outside the image. `
 - `folo_semseg_predict_file(model, image_path, options_json, out_result)`
 - `folo_semseg_result_free(result)` / `folo_semseg_free(model)`
 
-`options_json` fields: `imgsz` and `detailed_timing`. The input is always an `imgsz` square.
+`options_json` fields: `imgsz`, `detailed_timing` and `rect` (`false`), which leaves out the padding that the image does
+not need, as for [instance segmentation](#instance-segmentation). The map has the size of the image either way.
 
 `FoloSemsegResult.class_map` has one byte for each pixel of the image, row by row without padding:
 `class_map[y * width + x]` is the pixel's class id. Every pixel gets the class with the highest score, so the map never
 holds `ignore_index`. `shares` lists the classes that have pixels, the largest first: `class_id`, `pixels`, `fraction`
 (of the image, 0 to 1) and `name`. `FoloSemsegResult.json` has `image`, `classes` (`class`, `name`, `pixels`,
-`fraction`), `timing`, `device`, `precision` and `effective` (`imgsz`). It leaves out the map.
+`fraction`), `timing`, `device`, `precision` and `effective` (`imgsz`, `rect`). It leaves out the map.
 
 The map takes time and memory for every pixel of the image. If a coarser map is enough, pass a smaller image.
 
@@ -343,12 +350,13 @@ The map takes time and memory for every pixel of the image. If a coarser map is 
 - `folo_depth_predict_file(model, image_path, options_json, out_result)`
 - `folo_depth_result_free(result)` / `folo_depth_free(model)`
 
-`options_json` fields: `imgsz` and `detailed_timing`. The input is always an `imgsz` square.
+`options_json` fields: `imgsz`, `detailed_timing` and `rect` (`false`), which leaves out the padding that the image does
+not need, as for [instance segmentation](#instance-segmentation). The map has the size of the image either way.
 
 `FoloDepthResult.depth` has one `float` for each pixel of the image, row by row without padding:
 `depth[y * width + x]` is how far away it is, in the unit of the training data (metres for metric data). `min_depth`,
 `max_depth` and `mean_depth` are those of this map. `FoloDepthResult.json` has `image`, `depth` (`min`, `max`,
-`mean`), `timing`, `device`, `precision` and `effective` (`imgsz`). It leaves out the map.
+`mean`), `timing`, `device`, `precision` and `effective` (`imgsz`, `rect`). It leaves out the map.
 
 If a semantic segmentation or depth model gives values that are not finite numbers, because its weights are damaged or
 too large for `f16`, the call fails with `FOLO_ERR_INTERNAL`.

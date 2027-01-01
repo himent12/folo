@@ -15,10 +15,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::run::{LogLines, Plan};
-use super::{Task, a};
+use super::{Evaluation, Task, a};
 use crate::bench::{rt_err, usage_err};
 use crate::cli::{BatchArg, FormatArg, SplitArg, TrainArgs};
-use crate::engine::{dataset_name, engine_error, init_device, weights_error};
+use crate::engine::{dataset_name, engine_error, init_device, no_images, weights_error};
 use crate::output::{CliError, invalid_config};
 use crate::train::absolute;
 
@@ -283,16 +283,22 @@ impl About<'_> {
     }
 }
 
-/// The split of `splits` (train, val and test) to evaluate on. `len` counts its images.
-pub(super) fn pick<D>(split: SplitArg, splits: [D; 3], len: impl Fn(&D) -> usize) -> Result<D, CliError> {
+/// The split of `splits` (train, val and test) to evaluate `on`. `len` counts its images, and `report` has the problems
+/// found while loading them.
+pub(super) fn pick<D>(
+    on: &Evaluation<'_>,
+    splits: [D; 3],
+    report: &LoadReport,
+    len: impl Fn(&D) -> usize,
+) -> Result<D, CliError> {
     let [train, val, test] = splits;
-    let (data, name) = match split {
-        SplitArg::Train => (train, "train"),
-        SplitArg::Val => (val, "val"),
-        SplitArg::Test => (test, "test"),
+    let data = match on.split {
+        SplitArg::Train => train,
+        SplitArg::Val => val,
+        SplitArg::Test => test,
     };
     if len(&data) == 0 {
-        return Err(rt_err("invalid_dataset", format!("the dataset has no {name} images"))
+        return Err(no_images(on.data, on.split.into(), report)
             .hint("pass --split train, val or test for a split that has images"));
     }
     Ok(data)

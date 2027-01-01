@@ -19,7 +19,7 @@ pub use export::export;
 pub(crate) use export::{ExportSource, ExportTarget, fused_source_error};
 pub use predict::predict;
 pub(crate) use predict::{
-    Inputs, cut_off_warning, image_line, problem_files, read_rgb24_record, resolve_classes,
+    Inputs, Saved, SideFile, cut_off_warning, image_line, problem_files, read_rgb24_record, resolve_classes,
 };
 pub use profile::profile;
 
@@ -39,7 +39,7 @@ use serde_json::json;
 
 use crate::bench::{rt_err, usage_err};
 use crate::cli::{InferRuntimeArgs, PrecisionArg, ScoreArg, ValArgs, bounds};
-use crate::engine::{engine_error, open_dataset_splits, weights_error};
+use crate::engine::{engine_error, no_images, open_dataset_splits, weights_error};
 use crate::output::{CliError, ExitCode, Out, record_path};
 use crate::weights::Epochs;
 
@@ -54,7 +54,7 @@ pub(crate) fn class_name(classes: &[String], class: u32) -> String {
     classes.get(class as usize).cloned().unwrap_or_else(|| class.to_string())
 }
 
-pub(super) fn invalid_config(command: &str, message: impl Into<String>) -> CliError {
+pub(crate) fn invalid_config(command: &str, message: impl Into<String>) -> CliError {
     CliError::new(ExitCode::Usage, "invalid_config", message)
         .hint(format!("see `folo describe {command} --json` for the accepted ranges"))
 }
@@ -655,6 +655,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     if let Some(file) = crate::task::open(&args.model) {
         return file.val(&args, out);
     }
+    crate::task::check_detector_flags("val", &args.model, &args.explicit)?;
     let eng = |e| engine_error("val", e);
     let imgsz_bounds = if args.fit_area { bounds::INFER_IMGSZ } else { bounds::VAL_IMGSZ };
     let (views, ov) =
@@ -702,12 +703,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         } else {
             "pass --split train, val or test for a split that has images".into()
         };
-        // The report can also have problems of other splits. This one names its split.
-        let missing = format!("{} path ", split.as_str());
-        let why = ds.report.issues.iter().find(|i| i.message.starts_with(&missing));
-        let why = why.map(|i| format!(": {}", i.message)).unwrap_or_default();
-        let message = format!("{} has no {} images{why}", json::path(&args.data), split.as_str());
-        return Err(rt_err("invalid_dataset", message).hint(hint));
+        return Err(no_images(&args.data, split, &ds.report).hint(hint));
     }
     if let Some(warning) = ds.report.left_out_warning() {
         out.human(format!("warning: {warning}"));

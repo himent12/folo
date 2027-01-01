@@ -122,6 +122,9 @@ fn oriented_boxes_are_those_of_native_prediction() {
             check(&json, &want, false);
         }
 
+        let want = reference.predict_at(&picture.rgb, InputSize::rect(IMGSZ), &nms).unwrap();
+        check(&format!(r#"{{"conf":{conf}}}"#), &want, false);
+
         let _g = no_grad();
         let mut want = reference.forward(&input).unwrap().detections(&nms).unwrap().remove(0);
         want.retain_mut(|d| unletterbox(&d.bbox, &lb).map(|b| d.bbox = b).is_some());

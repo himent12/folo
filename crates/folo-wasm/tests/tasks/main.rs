@@ -17,7 +17,8 @@ use folo_data::dataset::seg::{BitMask, rasterize_polygon};
 use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
 use folo_nn::io::{FoloFile, Purpose};
 use folo_vision::nms::NmsConfig;
-use folo_vision::pose::{self, FoloPoseModel, PoseDetection};
+use folo_vision::pose::{FoloPoseModel, PoseDetection};
+use folo_vision::predict::InputSize;
 use folo_vision::segment::{self, FoloSegmentModel, SegDetection, SegPredictConfig};
 use folo_vision::{FoloV2Config, ModelConfig};
 use folo_wasm::detector::rgba_to_image;
@@ -173,8 +174,6 @@ fn seg_config(conf: f32, max_det: usize) -> SegPredictConfig {
 #[test]
 fn masks_are_those_of_native_prediction() {
     let picture = Picture::new(90, 50);
-    let (input, lb) = picture.rect_input();
-    assert_eq!(input.dims(), [1, 3, 64, 96]);
     for (bytes, name) in [(segment_v1(), "v1"), (segment_v2(), "v2")] {
         let model = segmenter(bytes.clone(), BackendChoice::Cpu);
         let reference = native_segmenter(bytes);
@@ -189,8 +188,9 @@ fn masks_are_those_of_native_prediction() {
         let [got, rle] = run(r#","rect":false"#);
         assert_masks_match(&got, &rle, &want, &format!("{name} square"));
 
-        let _g = no_grad();
-        let want = segment::postprocess(&reference.forward(&input).unwrap(), &[lb], &cfg).unwrap().remove(0);
+        let size = InputSize::rect(IMGSZ);
+        assert_eq!(size.letterbox(90, 50).out, [96, 64]);
+        let want = reference.predict(std::slice::from_ref(&picture.rgb), size, &cfg).unwrap().remove(0);
         let [got, rle] = run("");
         assert_masks_match(&got, &rle, &want, &format!("{name} rect"));
     }
@@ -209,7 +209,6 @@ fn assert_poses_match(got: &PoseResult, want: &[PoseDetection], what: &str) {
 #[test]
 fn keypoints_are_those_of_native_prediction() {
     let picture = Picture::new(90, 50);
-    let (input, lb) = picture.rect_input();
     for (bytes, shape) in [(pose_v1(), [5, 3]), (pose_v2(), [4, 2])] {
         let model = estimator(bytes.clone(), BackendChoice::Cpu);
         let reference = native_estimator(bytes);
@@ -237,9 +236,8 @@ fn keypoints_are_those_of_native_prediction() {
             assert!(got.boxes.iter().flat_map(|b| &b.keypoints).all(|k| k[2] == 1.0));
         }
 
-        let _g = no_grad();
-        let out = reference.forward(&input).unwrap();
-        let want = pose::postprocess(&out, reference.layout(), &[lb], &nms).unwrap().remove(0);
+        let size = InputSize::rect(IMGSZ);
+        let want = reference.predict(std::slice::from_ref(&picture.rgb), size, &nms).unwrap().remove(0);
         assert_poses_match(&picture.pose(&model, opts("")), &want, &format!("{shape:?} rect"));
     }
 }
