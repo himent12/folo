@@ -86,7 +86,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | `tools/` | CI and development helpers including `file-size.sh` (+ `file-size-test.sh`), `test-tmp.sh`, `ci-retry.sh` (+ `ci-retry-test.sh`), `changelog.py` (+ `changelog-test.py`), `bench-ab.ps1`, `boat.py`, `charts/` | [tools/README.md](../tools/README.md) |
 | `changelog.d/` | one small file for each changelog entry since the last release; `tools/changelog.py` moves them into `CHANGELOG.md` | [changelog.d/README.md](../changelog.d/README.md) |
 | `scripts/` | `build-wasm.sh` / `.ps1` (folo-wasm into `apps/studio/public/folo-wasm/`), `install.sh` / `.ps1` (the CLI from a release), `build_wheel.py` (the Python wheels), `convert_backbone.py` (pretrained ConvNeXt and DINOv2 weights to `.folo`) | [scripts/README.md](../scripts/README.md) |
-| `.github/` | CI workflows (`ci`, `web`, `wasm`, `desktop`, `site`, `wheels`, `release`), issue and PR templates | [CI.md](CI.md), [RELEASE.md](RELEASE.md) |
+| `.github/` | CI workflows (`ci`, `arm`, `web`, `wasm`, `desktop`, `site`, `python`, `wheels`, `release`), issue and PR templates | [CI.md](CI.md), [RELEASE.md](RELEASE.md) |
 | `Cargo.toml`, `.cargo/`, `rust-toolchain.toml`, `rustfmt.toml` | the workspace and its build settings | [AGENTS.md](../AGENTS.md) |
 | `Dockerfile`, `.dockerignore` | the container image; `.dockerignore` lists what its build may read | [DOCKER.md](DOCKER.md) |
 | `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `llms.txt` | rules and entry points for contributors and agents | [AGENTS.md](../AGENTS.md) |
