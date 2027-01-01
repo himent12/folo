@@ -1952,7 +1952,8 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   f32 is the default precision, and its kernels run at the same speed on such a device. Creating a context takes about
   30 ms longer (the self-test), or about 4 s once when the driver's shader cache is cold (on a busy machine). So
   `folo predict`, `folo val` and `folo profile` leave tensor cores out (`context::leave_out_tensor_cores()`) unless f16
-  or `--tensor-cores` is asked for or the variable is set. `ctx.device()` is `None` on a context with tensor cores
+  or `--tensor-cores` is asked for, or `FOLO_GPU_TENSOR_CORES` is set to a non-blank value (blank or whitespace-only
+  counts as unset). `ctx.device()` is `None` on a context with tensor cores
   (below), so a program that shares FOLO's `wgpu::Device` must pass `Some(false)`.
 - **Self-test, then routing.** The device is created with the experimental feature, then a probe fragment and a
   ragged GEMM (70×90×75, row bias + SiLU, f16 and f32 output) run against the CPU before `caps().coop_f16` is set.

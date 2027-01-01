@@ -117,7 +117,8 @@ pub fn choose_tensor_cores(on: bool) -> bool {
 }
 
 /// Keeps tensor cores off like [`choose_tensor_cores`], for a process that calculates only in `f32`. It never uses
-/// them, so their self-test would only make its start slower. The status is then [`TENSOR_CORES_LEFT_OUT`].
+/// them, so skipping cooperative-matrix setup avoids an unnecessary self-test. The status is then
+/// [`TENSOR_CORES_LEFT_OUT`].
 pub fn leave_out_tensor_cores() -> bool {
     choose(TensorCores::LeftOut)
 }
@@ -125,9 +126,13 @@ pub fn leave_out_tensor_cores() -> bool {
 fn choose(choice: TensorCores) -> bool {
     let _creating = lock_unpoison(&SHARED_INIT);
     *lock_unpoison(&TENSOR_CORES_CHOICE) = Some(choice);
-    match SHARED.get() {
-        Some(Ok(c)) => c.caps().coop_f16 == (choice == TensorCores::On),
-        Some(Err(_)) => false,
+    choose_matches(SHARED.get().map(|r| r.as_ref().map(|c| c.caps().coop_f16).map_err(|_| ())), choice)
+}
+
+fn choose_matches(shared: Option<Result<bool, ()>>, choice: TensorCores) -> bool {
+    match shared {
+        Some(Ok(coop_f16)) => coop_f16 == (choice == TensorCores::On),
+        Some(Err(())) => false,
         None => true,
     }
 }
@@ -147,8 +152,6 @@ pub struct GpuOptions {
     /// was tested on, `Some(true)` on every adapter that has what they need, `Some(false)` never. In each case they
     /// must pass a self-test first.
     pub tensor_cores: Option<bool>,
-    /// Whether [`GpuOptions::tensor_cores`] is `Some(false)` because of [`leave_out_tensor_cores`], for the status.
-    pub tensor_cores_left_out: bool,
     /// Enable per-kernel timestamp profiling ([`crate::profile`]).
     pub profile: bool,
     /// Persistent pipeline cache folder (`None` disables it).
@@ -163,7 +166,6 @@ impl Default for GpuOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             enable_f16: true,
             tensor_cores: None,
-            tensor_cores_left_out: false,
             profile: false,
             pipeline_cache_dir: crate::pipeline_cache::pipeline_cache_dir(),
         }
@@ -171,8 +173,13 @@ impl Default for GpuOptions {
 }
 
 impl GpuOptions {
-    /// Defaults overridden by `FOLO_GPU_*` environment variables and [`choose_tensor_cores`].
+    /// Defaults overridden by `FOLO_GPU_*` environment variables and [`choose_tensor_cores`] (including
+    /// [`leave_out_tensor_cores`]).
     pub fn from_env() -> Self {
+        Self::from_env_with_left_out().0
+    }
+
+    pub(super) fn from_env_with_left_out() -> (Self, bool) {
         let mut o = Self { adapter: adapter_from_env(), ..Self::default() };
         if let Ok(b) = std::env::var(ENV_BACKEND) {
             o.backends = parse_backends(&b);
@@ -181,13 +188,33 @@ impl GpuOptions {
             o.enable_f16 = false;
         }
         let chosen = *lock_unpoison(&TENSOR_CORES_CHOICE);
-        o.tensor_cores = chosen
-            .map(|c| c == TensorCores::On)
-            .or_else(|| std::env::var(ENV_TENSOR_CORES).ok().and_then(|v| parse_switch(&v)));
-        o.tensor_cores_left_out = chosen == Some(TensorCores::LeftOut);
+        let (tensor_cores, left_out) = resolve_tensor_cores(chosen, || std::env::var(ENV_TENSOR_CORES).ok());
+        o.tensor_cores = tensor_cores;
         o.profile = env_flag(crate::profile::ENV_PROFILE);
-        o
+        (o, left_out)
     }
+
+    pub(super) fn from_env_configured(configure: impl FnOnce(&mut Self)) -> (Self, bool) {
+        configure_env_options(Self::from_env_with_left_out(), configure)
+    }
+}
+
+fn resolve_tensor_cores(
+    chosen: Option<TensorCores>,
+    env: impl FnOnce() -> Option<String>,
+) -> (Option<bool>, bool) {
+    let tensor_cores = chosen.map(|c| c == TensorCores::On).or_else(|| env().and_then(|v| parse_switch(&v)));
+    (tensor_cores, chosen == Some(TensorCores::LeftOut))
+}
+
+fn configure_env_options(
+    (mut options, left_out): (GpuOptions, bool),
+    configure: impl FnOnce(&mut GpuOptions),
+) -> (GpuOptions, bool) {
+    let original = options.tensor_cores;
+    configure(&mut options);
+    let keep_left_out = left_out && options.tensor_cores == original;
+    (options, keep_left_out)
 }
 
 /// The adapter that [`ENV_ADAPTER`] asks for, if it is set.
@@ -726,5 +753,92 @@ impl GpuContext {
     /// Whether two handles refer to the same device.
     pub fn same_device(&self, other: &GpuContext) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_options_preserves_exhaustive_public_layout() {
+        let opts = GpuOptions {
+            adapter: Some("0".into()),
+            backends: Some(wgpu::Backends::VULKAN),
+            power_preference: wgpu::PowerPreference::LowPower,
+            enable_f16: false,
+            tensor_cores: Some(false),
+            profile: true,
+            pipeline_cache_dir: None,
+        };
+        let GpuOptions {
+            adapter,
+            backends,
+            power_preference,
+            enable_f16,
+            tensor_cores,
+            profile,
+            pipeline_cache_dir,
+        } = opts;
+        assert_eq!(adapter.as_deref(), Some("0"));
+        assert_eq!(backends, Some(wgpu::Backends::VULKAN));
+        assert_eq!(power_preference, wgpu::PowerPreference::LowPower);
+        assert!(!enable_f16);
+        assert_eq!(tensor_cores, Some(false));
+        assert!(profile);
+        assert!(pipeline_cache_dir.is_none());
+    }
+
+    #[test]
+    fn resolve_tensor_cores_routes_left_out_without_reading_env() {
+        let never = || -> Option<String> { panic!("process choice must win over env") };
+        assert_eq!(resolve_tensor_cores(Some(TensorCores::On), never), (Some(true), false));
+        assert_eq!(resolve_tensor_cores(Some(TensorCores::Off), never), (Some(false), false));
+        assert_eq!(resolve_tensor_cores(Some(TensorCores::LeftOut), never), (Some(false), true));
+
+        for blank in [None, Some(""), Some("  \t ")] {
+            assert_eq!(resolve_tensor_cores(None, || blank.map(String::from)), (None, false), "{blank:?}");
+        }
+        for off in ["0", "off", "false", " 0 "] {
+            assert_eq!(resolve_tensor_cores(None, || Some(off.into())), (Some(false), false), "{off}");
+        }
+        for on in ["1", "on", "true", " 1 "] {
+            assert_eq!(resolve_tensor_cores(None, || Some(on.into())), (Some(true), false), "{on}");
+        }
+        assert_eq!(resolve_tensor_cores(None, || Some("ture".into())), (None, false));
+    }
+
+    #[test]
+    fn configure_env_options_keeps_left_out_only_when_tensor_cores_unchanged() {
+        let base = || (GpuOptions { tensor_cores: Some(false), ..GpuOptions::default() }, true);
+
+        let (opts, left_out) = configure_env_options(base(), |o| o.adapter = Some("1".into()));
+        assert_eq!(opts.adapter.as_deref(), Some("1"));
+        assert_eq!(opts.tensor_cores, Some(false));
+        assert!(left_out);
+
+        for override_tc in [Some(true), None] {
+            let (opts, left_out) = configure_env_options(base(), |o| o.tensor_cores = override_tc);
+            assert_eq!(opts.tensor_cores, override_tc);
+            assert!(!left_out);
+        }
+
+        let turned_off = (GpuOptions { tensor_cores: Some(false), ..GpuOptions::default() }, false);
+        let (_, left_out) = configure_env_options(turned_off, |o| o.adapter = Some("1".into()));
+        assert!(!left_out);
+    }
+
+    #[test]
+    fn choose_matches_reports_agreement_with_shared_context() {
+        for choice in [TensorCores::On, TensorCores::Off, TensorCores::LeftOut] {
+            assert!(choose_matches(None, choice));
+            assert!(!choose_matches(Some(Err(())), choice));
+        }
+        assert!(choose_matches(Some(Ok(true)), TensorCores::On));
+        assert!(!choose_matches(Some(Ok(true)), TensorCores::Off));
+        assert!(!choose_matches(Some(Ok(true)), TensorCores::LeftOut));
+        assert!(!choose_matches(Some(Ok(false)), TensorCores::On));
+        assert!(choose_matches(Some(Ok(false)), TensorCores::Off));
+        assert!(choose_matches(Some(Ok(false)), TensorCores::LeftOut));
     }
 }

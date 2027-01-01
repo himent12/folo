@@ -1,5 +1,4 @@
 Changed
-- `folo predict`, `folo val` and `folo profile` in `f32` no longer check the GPU's tensor cores when they start. Only
-  `f16` uses them.
-- Rust: `folo_gpu::GpuOptions` has a new public field `tensor_cores_left_out`. Code that lists every field needs
-  `tensor_cores_left_out: false` or `..Default::default()`.
+- `folo predict`, `folo val` and `folo profile` in `f32` no longer enable or self-test the GPU's tensor cores when they
+  start unless `--tensor-cores` is passed or `FOLO_GPU_TENSOR_CORES` is set to a non-blank value (blank counts as
+  unset). Only `f16` uses them.

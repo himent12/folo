@@ -222,6 +222,22 @@ fn pick(adapters: &[Candidate], options: &GpuOptions) -> Option<usize> {
     all.filter(|&i| adapters[i].0.to_ascii_lowercase().contains(&name)).max_by_key(score)
 }
 
+fn tensor_cores_refusal(
+    tensor_cores: Option<bool>,
+    left_out: bool,
+    unavailable: impl FnOnce() -> Option<String>,
+    tested_on: impl FnOnce() -> bool,
+) -> Option<String> {
+    if tensor_cores == Some(false) {
+        let why = if left_out { TENSOR_CORES_LEFT_OUT } else { TENSOR_CORES_TURNED_OFF };
+        return Some(why.to_string());
+    }
+    if let Some(why) = unavailable() {
+        return Some(format!("off: {why}"));
+    }
+    (tensor_cores.is_none() && !tested_on()).then(|| TENSOR_CORES_NOT_REQUESTED.to_string())
+}
+
 impl GpuContext {
     /// Lists adapters visible with `options.backends` (empty in the browser).
     pub fn enumerate(options: &GpuOptions) -> Vec<AdapterSummary> {
@@ -243,12 +259,22 @@ impl GpuContext {
 
     /// Creates a context with [`GpuOptions::from_env`] (blocking; use [`Self::new_async`] in the browser).
     pub fn new() -> Result<Self> {
-        Self::with_options(&GpuOptions::from_env())
+        let (options, left_out) = GpuOptions::from_env_with_left_out();
+        Self::with_options_inner(&options, left_out)
     }
 
     /// Non-blocking [`GpuContext::new`].
     pub async fn new_async() -> Result<Self> {
-        Self::with_options_async(&GpuOptions::from_env()).await
+        let (options, left_out) = GpuOptions::from_env_with_left_out();
+        Self::with_options_async_inner(&options, left_out).await
+    }
+
+    /// Creates a context with [`GpuOptions::from_env`] adjusted by `configure` (blocking). Preserves the
+    /// [`crate::context::TENSOR_CORES_LEFT_OUT`] status when [`crate::context::leave_out_tensor_cores`] set
+    /// [`GpuOptions::tensor_cores`] and `configure` leaves it unchanged.
+    pub fn from_env_with(configure: impl FnOnce(&mut GpuOptions)) -> Result<Self> {
+        let (options, left_out) = GpuOptions::from_env_configured(configure);
+        Self::with_options_inner(&options, left_out)
     }
 
     /// Process-wide shared context (blocking on native; returns the already-created context in the browser).
@@ -284,19 +310,27 @@ impl GpuContext {
 
     /// Creates a context with explicit options (blocking; use [`Self::with_options_async`] in the browser).
     pub fn with_options(options: &GpuOptions) -> Result<Self> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            pollster::block_on(Self::with_options_async(options))
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = options;
-            Err(GpuError::Unsupported(NO_BLOCKING))
-        }
+        Self::with_options_inner(options, false)
     }
 
     /// Non-blocking [`GpuContext::with_options`].
     pub async fn with_options_async(options: &GpuOptions) -> Result<Self> {
+        Self::with_options_async_inner(options, false).await
+    }
+
+    pub(crate) fn with_options_inner(options: &GpuOptions, tensor_cores_left_out: bool) -> Result<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            pollster::block_on(Self::with_options_async_inner(options, tensor_cores_left_out))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (options, tensor_cores_left_out);
+            Err(GpuError::Unsupported(NO_BLOCKING))
+        }
+    }
+
+    async fn with_options_async_inner(options: &GpuOptions, tensor_cores_left_out: bool) -> Result<Self> {
         let inst = instance(options.backends.unwrap_or_else(default_backends));
         #[cfg(windows)]
         let adapters =
@@ -330,10 +364,15 @@ impl GpuContext {
                 GpuError::NoAdapter(format!("{ENV_ADAPTER}={filter} matched no adapter"))
             })?
         };
-        Self::from_adapter(index, adapter, options).await
+        Self::from_adapter(index, adapter, options, tensor_cores_left_out).await
     }
 
-    async fn from_adapter(index: usize, adapter: wgpu::Adapter, options: &GpuOptions) -> Result<Self> {
+    async fn from_adapter(
+        index: usize,
+        adapter: wgpu::Adapter,
+        options: &GpuOptions,
+        tensor_cores_left_out: bool,
+    ) -> Result<Self> {
         let summary = AdapterSummary::new(index, &adapter);
         let limits = adapter.limits();
         let problems: Vec<&str> = [
@@ -367,16 +406,12 @@ impl GpuContext {
         if profile {
             features |= Profiler::features();
         }
-        let refusal = if options.tensor_cores == Some(false) {
-            let why =
-                if options.tensor_cores_left_out { TENSOR_CORES_LEFT_OUT } else { TENSOR_CORES_TURNED_OFF };
-            Some(why.to_string())
-        } else if let Some(why) = crate::kernels::coop::unavailable_reason(&adapter, features) {
-            Some(format!("off: {why}"))
-        } else {
-            let by_default = crate::kernels::coop::tested_on(&adapter.get_info());
-            (options.tensor_cores.is_none() && !by_default).then(|| TENSOR_CORES_NOT_REQUESTED.to_string())
-        };
+        let refusal = tensor_cores_refusal(
+            options.tensor_cores,
+            tensor_cores_left_out,
+            || crate::kernels::coop::unavailable_reason(&adapter, features),
+            || crate::kernels::coop::tested_on(&adapter.get_info()),
+        );
         let want_coop = refusal.is_none();
         let mut status = refusal.unwrap_or_default();
         // Keep the same allocation policy if the cooperative-matrix request needs a retry.
@@ -537,7 +572,7 @@ impl GpuContext {
                 let adapter = inner.adapter.clone();
                 drop(inner);
                 let plain = GpuOptions { tensor_cores: Some(false), ..options.clone() };
-                let ctx = Box::pin(Self::from_adapter(index, adapter, &plain)).await?;
+                let ctx = Box::pin(Self::from_adapter(index, adapter, &plain, false)).await?;
                 *ctx.inner.tensor_cores_status.lock().expect("status lock") =
                     format!("off: the tensor-core self-test failed ({e})");
                 Ok(ctx)
@@ -679,5 +714,37 @@ mod tests {
         assert!(a.to_string().contains("driver NVIDIA 591.44; memory 15.7 GiB; shader-f16 yes"), "{a}");
         a.memory_bytes = 0;
         assert!(!a.to_string().contains("memory"), "{a}");
+    }
+
+    #[test]
+    fn tensor_cores_refusal_separates_left_out_from_turned_off_and_auto() {
+        let no_probe = || -> Option<String> { panic!("must not probe adapter when explicitly off") };
+        let no_driver = || -> bool { panic!("must not check driver when refusal is decided") };
+        assert_eq!(
+            tensor_cores_refusal(Some(false), true, no_probe, no_driver).as_deref(),
+            Some(TENSOR_CORES_LEFT_OUT)
+        );
+        assert_eq!(
+            tensor_cores_refusal(Some(false), false, no_probe, no_driver).as_deref(),
+            Some(TENSOR_CORES_TURNED_OFF)
+        );
+        assert_eq!(
+            tensor_cores_refusal(Some(true), true, || None, no_driver),
+            None,
+            "explicit Some(true) must not be blocked by left_out"
+        );
+        assert_eq!(
+            tensor_cores_refusal(Some(true), false, || Some("no shader-f16".into()), no_driver).as_deref(),
+            Some("off: no shader-f16")
+        );
+        assert_eq!(
+            tensor_cores_refusal(None, false, || Some("no coop".into()), no_driver).as_deref(),
+            Some("off: no coop")
+        );
+        assert_eq!(
+            tensor_cores_refusal(None, false, || None, || false).as_deref(),
+            Some(TENSOR_CORES_NOT_REQUESTED)
+        );
+        assert_eq!(tensor_cores_refusal(None, false, || None, || true), None);
     }
 }

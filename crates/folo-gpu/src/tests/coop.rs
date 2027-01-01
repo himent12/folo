@@ -142,10 +142,10 @@ fn each_tensor_core_choice_reports_what_it_did() {
     };
     let off = with(Some(false));
     assert_eq!(off.tensor_cores_status(), crate::context::TENSOR_CORES_TURNED_OFF);
-    let opts =
-        GpuOptions { tensor_cores: Some(false), tensor_cores_left_out: true, ..GpuOptions::from_env() };
-    let left_out = GpuContext::with_options(&opts).unwrap();
+    let opts = GpuOptions { tensor_cores: Some(false), ..GpuOptions::from_env() };
+    let left_out = GpuContext::with_options_inner(&opts, true).unwrap();
     assert_eq!(left_out.tensor_cores_status(), crate::context::TENSOR_CORES_LEFT_OUT);
+    assert!(left_out.device().is_some() && !left_out.tensor_cores() && !left_out.set_tensor_cores(true));
     assert!(off.device().is_some() && !off.tensor_cores() && !off.set_tensor_cores(true));
     let f16 = GpuOptions::from_env().enable_f16;
     let missing = coop_k::adapter_unavailable_reason(shared.adapter()).is_some() || !f16;
