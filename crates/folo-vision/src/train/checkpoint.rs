@@ -69,21 +69,19 @@ fn check_data(path: &Path, file: &ModelFile) -> Result<()> {
     // A hard link to the damaged file fails in the same way, so this names only another, whole file.
     let best = ModelFile::open(path.with_file_name("best.folo")).ok().filter(|f| intact(f) == Some(true));
     let best = best.and_then(|f| Some(f.checkpoint()?.epoch)).map_or_else(String::new, |epoch| {
-        format!(
-            ", or resume from best.folo next to it if that is from the same run. It is intact and ends with epoch {epoch}"
-        )
+        format!(", or resume from best.folo next to it if that is from the same run (whole, epoch {epoch})")
     });
     let ema = file.checkpoint().and_then(|c| c.train.get(EMA_CRC_KEY)?.as_u64());
-    // --weights alone would take the trained weights, which may be the damaged part.
+    // --weights alone would take the trained weights, which may be the damaged part. So it comes last, because
+    // `Error::summary` cuts off the end if the path is long.
     let fresh = if ema.is_some() && ema == file.ema_crc32().map(u64::from) {
-        "The averaged weights in the refused file are whole, so a new run can start from them with --weights and --set \
-         transfer_load_ema=true"
+        "The averaged weights of the refused file are whole: --set transfer_load_ema=true with --weights starts a new run"
     } else {
         "If it was changed on purpose, start a new run from it with --weights"
     };
     Err(Error::Nn(folo_nn::Error::Load(format!(
-        "{} does not match its checksum: it is damaged, or another tool changed it. If it was copied here, copy it \
-         again{best}. {fresh}",
+        "{} does not match its checksum: it is damaged, or another tool changed it. Copy it again if it was copied \
+         here{best}. {fresh}",
         folo_api::json::path(path)
     ))))
 }

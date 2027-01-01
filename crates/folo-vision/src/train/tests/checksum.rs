@@ -63,12 +63,13 @@ fn a_checkpoint_with_other_tensors_than_it_was_written_with_is_refused() {
     std::fs::create_dir(&moved).unwrap();
     let (last, best) = (moved.join("last.folo"), moved.join("best.folo"));
     // Only the flipped bit is in the averaged weights.
+    let averaged = "--set transfer_load_ema=true with --weights";
+    let shown = folo_api::json::path(&last);
     for (bad, ema_whole) in [(&zeros, true), (&mixed, true), (&one_bit, false)] {
         std::fs::write(&last, bad).unwrap();
         let message = refused(&last);
-        let averaged = "with --weights and --set transfer_load_ema=true";
         assert_eq!(message.contains(averaged), ema_whole, "{message}");
-        for part in [folo_api::json::path(&last).as_str(), "copy it again. ", "with --weights"] {
+        for part in [shown.as_str(), "Copy it again if it was copied here. ", "with --weights"] {
             assert!(message.contains(part), "{message}");
         }
     }
@@ -89,13 +90,17 @@ fn a_checkpoint_with_other_tensors_than_it_was_written_with_is_refused() {
     for (content, named) in [(&first, true), (&one_bit, false), (&without, false)] {
         std::fs::write(&best, content).unwrap();
         let message = refused(&last);
-        assert_eq!(
-            message.contains(
-                "best.folo next to it if that is from the same run. It is intact and ends with epoch 1"
-            ),
-            named
-        );
+        let advice = "best.folo next to it if that is from the same run (whole, epoch 1)";
+        assert_eq!(message.contains(advice), named, "{message}");
     }
+
+    // The longest message leaves room for a path of 160 characters. A longer one cuts off `--weights` before the setting.
+    std::fs::write(&last, &zeros).unwrap();
+    std::fs::write(&best, &first).unwrap();
+    let message = refused(&last);
+    let without_path = message.chars().count() - shown.chars().count();
+    assert!(without_path + 160 <= folo_api::codes::MAX_MESSAGE_CHARS, "{without_path}: {message}");
+    assert!(message.contains("same run") && message.contains(averaged), "{message}");
 
     // A file of an older FOLO has no checksum, so nothing is checked.
     std::fs::write(&last, &without).unwrap();
