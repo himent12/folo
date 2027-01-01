@@ -750,14 +750,16 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   its headers, which give the size that the mosaic and the affine need, and decodes afterwards: rows below the visible
   part stay encoded, blocks beside or above it are stepped over without an inverse transform, and a mosaic tile outside
   the crop is not decoded at all. While it trains, a loader also notes where the rows of blocks start in each file, as
-  far as it has decoded it, and later epochs jump over the rows above the visible part and over what lies right of it
-  (`src/jpeg/rows.rs`). A 640 × 480 photo takes 0.4 to 0.7 kB for that, and a loader at most 256 MiB, after which
-  further photos are stepped through as in the first epoch. A file that changes is noticed by a hash of its bytes. **The
-  batches are the same bit for bit**, and so are the substitutes for unreadable images: decoding is put off only for
-  files whose headers and markers guarantee that it cannot fail. This covers baseline JPEGs, grey or YCbCr at 4:4:4,
-  4:2:2 or 4:2:0, with or without restart markers, on x86-64 CPUs with AVX2 (elsewhere hidden tiles are still skipped,
-  and visible ones decoded whole). Progressive and other files, and corrupt data, go through `image` as before. A custom
-  `Dataset` opts in with `Dataset::encoded_image`; the default keeps calling `get`.
+  far as it has decoded it. The next time it needs the file, in a later epoch or for another mosaic of the same one, it
+  jumps over the rows above the visible part and over what lies right of it (`src/jpeg/rows.rs`). That saves 13% of the
+  loader's CPU instructions for `folo-n` at 640 with the default mosaic, and next to nothing without mosaic. A 640 × 480
+  photo takes 0.4 to 0.7 kB for the notes, and a loader at most 256 MiB, after which further photos are stepped through
+  each time. A file that changes is noticed by a hash of its bytes. **The batches are the same bit for bit**, and so are
+  the substitutes for unreadable images: decoding is put off only for files whose headers and markers guarantee that it
+  cannot fail. This covers baseline JPEGs, grey or YCbCr at 4:4:4, 4:2:2 or 4:2:0, with or without restart markers, on
+  x86-64 CPUs with AVX2 (elsewhere hidden tiles are still skipped, and visible ones decoded whole). Progressive and
+  other files, and corrupt data, go through `image` as before. A custom `Dataset` opts in with `Dataset::encoded_image`;
+  the default keeps calling `get`.
 - On square batches, `cache: CacheMode::Ram` (`folo train --cache ram`) keeps every image decoded and resized to long side `imgsz`
   (what `resize_long_side` makes of it; when `multi_scale > 0`, kept at full decoded resolution so every sampled
   batch resizes directly from the decoded image without double-resizing) in memory, filled the first time a worker
