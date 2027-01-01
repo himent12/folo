@@ -15,6 +15,7 @@ use super::shifted::deint8_even_odd;
 use super::with_tls_scratch;
 use crate::backend::View;
 use crate::cpu::elementwise::{SendPtr, silu_epilogue_scalar};
+use crate::cpu::gemm::madd;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::has_avx2_fma;
 use crate::cpu::{alloc_uninit, f32s, recycle, run_par, snapshot_into};
@@ -292,7 +293,7 @@ unsafe fn stem_spd12_row_scalar(
             for (i, d) in dst.iter_mut().enumerate() {
                 let mut acc = 0.0f32;
                 for k in 0..12 {
-                    acc += wrow[k] * tile[k * strip + i];
+                    acc = madd(wrow[k], tile[k * strip + i], acc);
                 }
                 if has_bias {
                     acc += bv;
@@ -550,13 +551,14 @@ mod tests {
     }
 
     #[test]
-    fn stem_spd12_scalar_path_matches_portable_non_fma_rounding() {
-        // Pin non-FMA rounding matching `gemm/kernel.rs`: `(-2^46) + (2^23 + 1) * (2^23 - 1) == 0.0`.
+    fn stem_spd12_scalar_path_rounds_like_the_portable_gemm() {
+        // `(-2^46) + (2^23 + 1) * (2^23 - 1)` is -1, and 0 if the product is rounded first (see `madd`). SiLU follows.
         let (mut x, mut wt, mut out) = (vec![0.0f32; 12], vec![0.0f32; 12], vec![f32::NAN; 1]);
         (x[0], x[4], wt[0], wt[1]) =
             (-((1u64 << 46) as f32), ((1u32 << 23) - 1) as f32, 1.0, ((1u32 << 23) + 1) as f32);
         run_band(&x, &wt, None, out.as_mut_ptr(), 0..1, 1, 1, 4, 2, 1, 1, false);
-        assert_eq!(out[0].to_bits(), 0.0f32.to_bits(), "expected portable non-FMA 0.0, got {}", out[0]);
+        let want = silu_epilogue_scalar(if cfg!(target_arch = "aarch64") { -1.0 } else { 0.0 });
+        assert_eq!(out[0].to_bits(), want.to_bits(), "expected {want}, got {}", out[0]);
 
         let (mut rng, o, oh, ow) = (Rng::seed(777), 5, 2, 530);
         let (h, w) = (oh * 2, ow * 2);

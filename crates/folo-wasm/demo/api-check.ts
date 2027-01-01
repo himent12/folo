@@ -203,6 +203,9 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   const _badKind: FoloTrackOptions = { kind: "sort" };
   if (botSort.info().usesFrames) botSort.update(r1.boxes, img);
   botSort.update(r1.boxes, rgba, 64, 48);
+  tracker.skipFrames(4);
+  // @ts-expect-error a count, not a time as text
+  tracker.skipFrames("4");
   const tracks: FoloTrackedBox[] = tracker.update(r1.boxes);
   const cfg: FoloTrackConfig = tracker.config();
   const tinfo: FoloTrackerInfo = tracker.info();

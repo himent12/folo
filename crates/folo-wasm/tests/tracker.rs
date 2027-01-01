@@ -80,6 +80,40 @@ fn matches_folo_vision_bytetracker_across_motion_occlusion_and_reset() {
 }
 
 #[test]
+fn skipped_frames_count_as_in_folo_vision() {
+    let at = |t: u32| vec![ibox(10.0 + 8.0 * t as f32, 10.0, 50.0 + 8.0 * t as f32, 60.0, 0.9, 1, Some("a"))];
+    for kind in ["bytetrack", "botsort", "ocsort"] {
+        let options: TrackerOptions = from_json(&format!(r#"{{"kind":"{kind}"}}"#));
+        let mut native = MultiObjectTracker::new(options.kind).unwrap();
+        let mut told = Tracker::new(options.clone()).unwrap();
+        let mut untold = Tracker::new(options).unwrap();
+        for t in 0..10 {
+            told.update(&at(t));
+            untold.update(&at(t));
+            native.update(&at(t).iter().map(det).collect::<Vec<_>>());
+        }
+        told.skip_frames(4);
+        told.skip_frames(5);
+        native.skip_frames(9);
+        untold.skip_frames(0);
+        let (got, lost) = (told.update(&at(19)), untold.update(&at(19)));
+        let want = native.update(&at(19).iter().map(det).collect::<Vec<_>>());
+        assert_eq!((got.len(), got[0].track_id, got[0].age, told.frame_id()), (1, 1, 20, 20), "{kind}");
+        assert_eq!((want[0].track_id, want[0].age, native.frame_id()), (1, 20, 20), "{kind}");
+        assert_eq!((got[0].x1, got[0].x2), (want[0].bbox.x1, want[0].bbox.x2), "{kind}");
+        assert!(lost.iter().all(|t| t.track_id != 1) && untold.frame_id() == 11, "{kind}");
+
+        told.skip_frames(7);
+        told.reset();
+        assert_eq!(
+            (told.update(&at(0))[0].age, told.frame_id()),
+            (1, 1),
+            "{kind}: a reset forgets the pause"
+        );
+    }
+}
+
+#[test]
 fn occlusion_recovery_label_isolation_min_hits_and_json_contract() {
     // Stage-2 low-confidence recovery + dynamic names cleared on reset.
     let mut trk = Tracker::default();

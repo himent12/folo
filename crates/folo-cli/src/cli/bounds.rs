@@ -533,6 +533,7 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
         ["lr0"]: TRAIN_LR0, ["lrf"]: TRAIN_LRF, ["scale"]: TRAIN_SCALE,
         ["fraction"]: TRAIN_FRACTION,
         ["warmup_epochs", "hsv", "translate"]: NON_NEGATIVE_FLOAT,
+        ["min_depth", "max_depth", "depth_scale"]: POSITIVE_FLOAT,
         ["mosaic", "mixup", "fliplr", "auto_cls_weights"]: UNIT_INTERVAL,
         ["max_hours"]: TRAIN_MAX_HOURS, ["disk_gb"]: CLOUD_DISK_GB,
         ["swarm_size"]: CLOUD_SWARM_SIZE, ["max_preempt_retries"]: CLOUD_MAX_PREEMPT_RETRIES,
@@ -731,7 +732,10 @@ pub const EXPORT_MAX_DET: usize = 300;
 
 /// Effective defaults for conditional `Option<T>` arguments that cannot carry clap `default_value_t`.
 pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = cmd_table! {
-    "folo train" => { ["auto_batch_target"]: "0.80", ["swarm_size"]: "1", ["max_preempt_retries"]: "3" },
+    "folo train" => {
+        ["auto_batch_target"]: "0.80", ["swarm_size"]: "1", ["max_preempt_retries"]: "3",
+        ["min_depth"]: "0.1", ["max_depth"]: "10", ["depth_scale"]: "1000",
+    },
     "folo weights soup" => {
         ["format"]: "auto", ["recalibrate_batches"]: "64", ["batch"]: "16", ["device"]: "auto", ["seed"]: "0",
         ["greedy_min_delta"]: "0.0",

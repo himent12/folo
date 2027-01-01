@@ -10,5 +10,6 @@ define_value_enums! {
         Pose => "Boxes, each with the keypoints of its object (pose estimation).",
         Classify => "One class for the whole image (image classification).",
         Obb => "Boxes turned to follow their objects (oriented bounding boxes).",
+        Depth => "How far away each pixel is (monocular depth).",
     }
 }

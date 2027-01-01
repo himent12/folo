@@ -554,7 +554,7 @@ with `--json`) and uses stable exit codes. `cli.rs` is the clap tree and `main.r
 module of their own; `val`, `predict`, `profile` and `export` share `infer/`, `dataset` is `dataset/`, `stop` shares
 `train/`, and `weights`, `label`, `bench`, `world`, `omni`, and `rl` are folders (`src/weights/`, `src/label/`,
 `src/bench/`, `src/world/`, `src/omni/`, `src/rl/`).
-`task/` has the models other than detectors (`train --task segment|pose|classify|obb`): `train`, `val`, `predict`,
+`task/` has the models other than detectors (`train --task segment|pose|classify|obb|depth`): `train`, `val`, `predict`,
 `export` and `describe` ask it first, and go on with the detector when the run or the `.folo` file is not one of its
 tasks.
 

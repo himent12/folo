@@ -180,6 +180,28 @@ test("a tracker reads the frame only if it uses frames", () => {
   assert.equal(bot.info().frameId, 3, "a call that throws leaves the tracker as it was");
 });
 
+test("skipped frames move and age the tracks", () => {
+  const walk = (skipped) => {
+    const tracker = new FoloTracker();
+    const at = (t) => [box({ x1: 10 + 8 * t, x2: 50 + 8 * t })];
+    for (let t = 0; t < 10; t++) tracker.update(at(t));
+    for (const frames of skipped) tracker.skipFrames(frames);
+    const [found] = tracker.update(at(19));
+    return [found.track_id, found.age, tracker.info().frameId];
+  };
+  assert.deepEqual(walk([9]), [1, 20, 20]);
+  assert.deepEqual(walk([4, 0, 5]), [1, 20, 20], "calls add up");
+  assert.deepEqual(walk([]), walk([0]));
+  assert.notEqual(walk([])[0], 1, "without the call the person is somebody else");
+
+  const tracker = new FoloTracker();
+  for (const [frames, got] of [[-1, ", got -1"], [1.5, ", got 1.5"], [NaN, ", got NaN"], [2 ** 32, ", got 4294967296"], ["3", ""], [undefined, ""]]) {
+    assert.throws(() => tracker.skipFrames(frames), { message: `skipFrames: frames must be a non-negative integer${got}` });
+  }
+  tracker.update([box()]);
+  assert.equal(tracker.info().frameId, 1, "a call that throws skips nothing");
+});
+
 test("boxes of the task classes are tracked as they are", () => {
   const outline = Array.from({ length: 30_000 }, (_, i) => i % 97);
   const mask = { area: 900.5, polygons: [outline, [1, 2, 3, 4, 5, 6]] };

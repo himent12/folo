@@ -53,7 +53,7 @@ impl Files {
         Files(TestDir::new(tag))
     }
 
-    fn at(&self, name: &str) -> PathBuf {
+    pub(super) fn at(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }
 
@@ -142,8 +142,24 @@ impl Files {
         self
     }
 
+    /// `@depth.folo`, a depth model with a weight that is no number.
+    pub(super) fn damaged(self) -> Self {
+        let range = DepthRange { min_depth: 0.5, max_depth: 20.0 };
+        let config = ModelConfig::new("n", 2).unwrap();
+        let mut model = FoloDepthModel::new(&config, range, &mut Rng::seed(1)).unwrap();
+        model.set_imgsz(32);
+        let parameters = model.named_parameters();
+        let (_, bias) = parameters.iter().find(|(name, _)| name == "depth.out.bias").unwrap();
+        {
+            let _guard = folo_core::no_grad();
+            bias.copy_from(&Tensor::from_vec(vec![f32::NAN; bias.numel()], bias.dims()).unwrap()).unwrap();
+        }
+        model.save(self.at("depth.folo")).unwrap();
+        self
+    }
+
     /// `@rooms`, an image with its depth map to validate on.
-    fn rooms(self) -> Self {
+    pub(super) fn rooms(self) -> Self {
         let cfg = SyntheticDepthConfig {
             images: 1,
             width: 32,
@@ -211,8 +227,7 @@ fn every_task_value_but_detect_has_its_training() {
         .filter(|t| **t != TaskArg::Detect)
         .map(|t| t.to_possible_value().unwrap().get_name().to_string())
         .collect();
-    let trained = TASKS.iter().filter(|t| t.train.is_some()).map(|t| t.name);
-    assert_eq!(names, trained.collect::<Vec<_>>());
+    assert_eq!(names, TASKS.iter().map(|t| t.name).collect::<Vec<_>>());
 }
 
 #[test]
@@ -227,9 +242,13 @@ fn flags_that_a_task_does_not_use_are_refused_by_name() {
 
 #[test]
 fn training_flags_that_do_not_fit_are_refused() {
-    let f = Files::new("task-train-flags").shapes("shapes", &SHAPES).turned().obb("o2m");
+    let f = Files::new("task-train-flags").shapes("shapes", &SHAPES).turned().rooms().obb("o2m");
     let train = |task: &str, flags: &str| {
-        let data = if task == "obb" { "@turned" } else { "@shapes" };
+        let data = match task {
+            "obb" => "@turned",
+            "depth" => "@rooms",
+            _ => "@shapes",
+        };
         format!("train --task {task} --data {data} --project @runs {flags}")
     };
     for (task, flags, needle) in [
@@ -241,6 +260,16 @@ fn training_flags_that_do_not_fit_are_refused() {
         ("obb", "--resume @obb.folo", "not use --resume for obb"),
         ("obb", "--format coco", "YOLO"),
         ("obb", "--device gpu:0,1", "one device"),
+        ("obb", "--max-depth 80", "not use --max-depth for obb"),
+        ("detect", "--max-depth 80", "--max-depth for depth models, not for detectors"),
+        ("detect", "--depth-scale 256", "add --task depth"),
+        ("depth", "--mosaic 0.5", "not use --mosaic for depth"),
+        ("depth", "--hsv 0,0,0", "not use --hsv for depth"),
+        ("depth", "--cos-lr", "not use --cos-lr for depth"),
+        ("depth", "--format yolo", "not use --format for depth"),
+        ("depth", "--resume @obb.folo", "not use --resume for depth"),
+        ("depth", "--optimizer musgd", "adamw or sgd"),
+        ("depth", "--batch auto", "--batch auto"),
     ] {
         f.refuses(ExitCode::Usage, "usage", needle, &train(task, flags));
     }
@@ -254,6 +283,16 @@ fn training_flags_that_do_not_fit_are_refused() {
         ("obb", "--imgsz 64 --set augment.mixup=0.5", "mixup"),
         ("obb", "--set augment={}", "name one key"),
         ("obb", "--model folo-q", "folo-q"),
+        ("depth", "--min-depth 5 --max-depth 2", "min_depth < max_depth"),
+        ("depth", "--max-depth inf", "max_depth"),
+        ("depth", "--set min_depth=0", "min_depth"),
+        ("depth", "--depth-scale 0", "--depth-scale"),
+        ("depth", "--set depth_scale=-1", "--depth-scale"),
+        ("depth", "--set loss.nope=1", "no training key `nope`"),
+        ("depth", "--set loss.grad_gain=many", "--set loss.grad_gain=1"),
+        ("depth", "--set augment.hsv_h=0", "no training key `augment`"),
+        ("depth", "--imgsz 65", "32"),
+        ("depth", "--epochs 0", "epochs"),
     ] {
         f.refuses(ExitCode::Usage, "invalid_config", needle, &train(task, flags));
     }
@@ -262,7 +301,8 @@ fn training_flags_that_do_not_fit_are_refused() {
 
 #[test]
 fn files_that_do_not_fit_a_task_are_refused() {
-    let f = Files::new("task-files").shapes("shapes", &SHAPES).turned().classifier().obb("o2m");
+    let f = Files::new("task-files").shapes("shapes", &SHAPES).turned().rooms().classifier().obb("o2m");
+    let f = f.depth_model(20.0);
     let obb = FoloFile::open(f.at("obb.folo")).unwrap();
     let (meta, tensors) =
         (obb.as_custom_metadata().unwrap(), [("other.weight".into(), Tensor::zeros([2, 3]))]);
@@ -300,6 +340,17 @@ fn files_that_do_not_fit_a_task_are_refused() {
         ),
         (usage, "usage", "is a classify model", format!("{train} --data @turned --model @classify.folo")),
         (usage, "usage", "add --task classify", format!("{train} --data @turned --model @classify.folo")),
+        (usage, "usage", "add --task depth", format!("{train} --data @turned --weights @depth.folo")),
+        (usage, "usage", "whose runs cannot be resumed", "train --resume @depth.folo".into()),
+        (
+            usage,
+            "usage",
+            "start from a detector or a depth model",
+            format!("{train} --task depth --data @rooms --weights @obb.folo"),
+        ),
+        (missing, "dataset_not_found", "images/train", format!("{train} --task depth --data @none")),
+        // It has only an image to validate on.
+        (failed, "invalid_dataset", "depths/train", format!("{train} --task depth --data @rooms")),
         (
             failed,
             "invalid_dataset",
@@ -345,9 +396,9 @@ fn a_model_of_a_task_that_a_command_does_not_support_is_named() {
     }
     for start in ["--weights", "--model", "--resume"] {
         let data = if start == "--resume" { "" } else { "--data @turned --project @runs" };
-        let (message, hint) = error(&format!("train {start} @depth.folo {data}"));
-        assert!(message.ends_with("is a depth model, which `folo train` does not support yet"), "{message}");
-        assert!(hint.contains("`folo predict`, `folo val`") && hint.contains("docs/VISION.md#"), "{hint}");
+        let (message, hint) = error(&format!("train {start} @semseg.folo {data}"));
+        assert!(message.ends_with("model, which `folo train` does not support yet"), "{message}");
+        assert!(hint.contains("the Rust API also trains") && hint.contains("docs/VISION.md#"), "{hint}");
     }
     for (command, kind, needle) in [
         ("predict --model @world.folo", "a world model, which `folo predict` does", "folo world --help"),
@@ -534,18 +585,7 @@ fn depth_maps_never_replace_a_file_that_is_needed() {
 
 #[test]
 fn depths_that_are_not_finite_numbers_are_an_error() {
-    let f = Files::new("task-depth-damaged").rooms();
-    let range = DepthRange { min_depth: 0.5, max_depth: 20.0 };
-    let mut model =
-        FoloDepthModel::new(&ModelConfig::new("n", 2).unwrap(), range, &mut Rng::seed(1)).unwrap();
-    model.set_imgsz(32);
-    let parameters = model.named_parameters();
-    let (_, bias) = parameters.iter().find(|(name, _)| name == "depth.out.bias").unwrap();
-    {
-        let _guard = folo_core::no_grad();
-        bias.copy_from(&Tensor::from_vec(vec![f32::NAN; bias.numel()], bias.dims()).unwrap()).unwrap();
-    }
-    model.save(f.at("depth.folo")).unwrap();
+    let f = Files::new("task-depth-damaged").rooms().damaged();
     for command in [
         "val --data @rooms",
         "predict @rooms/images/val",

@@ -307,7 +307,7 @@ impl From<&VisionConfig> for TrackerConfig {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackerInfo {
-    /// Number of frames processed since creation or the last [`Tracker::reset`].
+    /// Number of camera frames since creation or the last [`Tracker::reset`], with those of [`Tracker::skip_frames`].
     pub frame_id: u64,
     /// Number of currently active confirmed tracks.
     pub active_tracks: usize,
@@ -458,6 +458,11 @@ impl Tracker {
         Ok(self.name_tracks(boxes, tracks.map_err(err)?))
     }
 
+    /// Notes that `frames` camera frames passed without a detection, as [`MultiObjectTracker::skip_frames`] does.
+    pub fn skip_frames(&mut self, frames: u32) {
+        self.inner.skip_frames(frames);
+    }
+
     /// Whether frames change the result: with camera motion compensation or matching by appearance.
     pub fn uses_frames(&self) -> bool {
         self.inner.uses_pixels()
@@ -534,7 +539,7 @@ impl Tracker {
         }
     }
 
-    /// Number of frames processed since creation or the last [`Tracker::reset`].
+    /// Number of camera frames since creation or the last [`Tracker::reset`], with those of [`Tracker::skip_frames`].
     pub fn frame_id(&self) -> u64 {
         self.inner.frame_id()
     }

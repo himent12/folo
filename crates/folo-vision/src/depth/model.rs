@@ -195,6 +195,14 @@ impl FoloDepthModel {
         self.range
     }
 
+    /// Changes the depths the model can predict. The same weights then predict other depths, in proportion to the new
+    /// range, until the model has learned it.
+    pub fn set_range(&mut self, range: DepthRange) -> Result<()> {
+        range.check()?;
+        self.range = range;
+        Ok(())
+    }
+
     /// Input size the model was trained at.
     pub fn imgsz(&self) -> u32 {
         self.detector.imgsz()

@@ -74,8 +74,8 @@ pub use detector::{
     TtaDetectOptions,
 };
 use js_util::{
-    ImageCall, bytes_of, catch_crash, js_err, js_present, parse_options, parse_track_boxes,
-    parse_track_options, prepare_rgba_input, promise, to_js,
+    ImageCall, bytes_of, catch_crash, js_err, js_present, parse_frame_count, parse_options,
+    parse_track_boxes, parse_track_options, prepare_rgba_input, promise, to_js,
 };
 pub use omni::{
     MAX_OMNI_ANTICIPATE_EVALS, MAX_OMNI_ANTICIPATE_HORIZON, MAX_OMNI_SNAPSHOTS, MAX_OMNI_SNAPSHOTS_CAP,
@@ -340,6 +340,17 @@ impl FoloTracker {
             None => self.inner.update(&parsed),
         };
         to_js(&tracks)
+    }
+
+    /// Note that `frames` camera frames passed without an `update`, so that the next one moves and ages every track by
+    /// them too. Calls add up. Throws if `frames` is not a non-negative integer.
+    #[wasm_bindgen(js_name = skipFrames)]
+    pub fn skip_frames(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "number")] frames: JsValue,
+    ) -> Result<(), JsValue> {
+        self.inner.skip_frames(parse_frame_count(&frames, "skipFrames")?);
+        Ok(())
     }
 
     /// Clear all active, tentative, and lost tracks and reset frame and track ID counters.
