@@ -19,7 +19,7 @@ use folo_world::{
 use crate::error::{Error, Result};
 use crate::index::requested_path;
 use crate::store::{Weights, WeightsBody, WeightsFormat, weights_file_name};
-use crate::util::{fnv1a, lock_m, read_rw, rfc3339, slug, unique_id, unix_now, write_rw};
+use crate::util::{fnv1a, lock_m, read_rw, rfc3339, slug, sort_newest, unique_id, unix_now, write_rw};
 use crate::world::models::{
     ValidatedWorldWeights, build_flow_model, build_vae_model, check_guard, check_vae_compat,
     empty_split_eval_err, invalid_weights_err, open_regular_file, parse_vae_id_opt, resolve_display_name,
@@ -35,7 +35,7 @@ use super::{MockModelEntry, MockWorlds};
 impl MockWorlds {
     pub(super) fn list_models_impl(&self) -> Result<Vec<WorldModel>> {
         let mut out: Vec<WorldModel> = read_rw(&self.models).iter().map(|m| m.model.clone()).collect();
-        out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
+        sort_newest(&mut out, |m| (&m.created, &m.id));
         Ok(out)
     }
 
@@ -72,13 +72,7 @@ impl MockWorlds {
                 Ok(meta)
             },
             |meta, vid| {
-                let vae = self.find_model(vid)?;
-                if !vae.is_vae {
-                    return Err(err_invalid_config(format!(
-                        "vae_id '{vid}' refers to a world flow model, not a `{WORLD_VAE_TASK}` spatial VAE"
-                    )));
-                }
-                if let Some(ref vcfg) = vae.vae_config {
+                if let Some(ref vcfg) = self.find_vae(vid)?.vae_config {
                     check_vae_compat(meta, vid, vcfg)?;
                 }
                 Ok(())

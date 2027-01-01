@@ -3,7 +3,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::http::StatusCode;
 use folo_api::{
     BBox, Dataset, DatasetFormat, DatasetIssue, ImageInfo, ImagePage, IssuePage, IssueSeverity,
     RegisterDataset, Split, Splits, SyntheticDataset,
@@ -14,7 +13,7 @@ use crate::index::{Index, default_name, free_name, read_image, requested_path};
 use crate::raster::{Canvas, Rgb, hsv, shade};
 use crate::stats::StatsBuilder;
 use crate::store::{ImageData, ImageQuery, IssueQuery};
-use crate::util::{Rng, fnv1a, mix64, rfc3339, unique_id, unix_now};
+use crate::util::{Rng, fnv1a, mix64, read_rw, rfc3339, unique_id, unix_now, write_rw};
 
 use super::MockStore;
 
@@ -541,9 +540,7 @@ impl DatasetEntry {
 
 impl MockStore {
     pub(super) fn dataset(&self, id: &str) -> Result<Arc<DatasetEntry>> {
-        self.datasets
-            .read()
-            .unwrap()
+        read_rw(&self.datasets)
             .iter()
             .find(|d| d.meta().id == id)
             .cloned()
@@ -575,16 +572,16 @@ impl MockStore {
                 _ => None,
             })
         };
-        if let Some(d) = same(&self.datasets.read().unwrap(), want.as_ref()) {
+        if let Some(d) = same(&read_rw(&self.datasets), want.as_ref()) {
             return Ok(d);
         }
         let index = Index::build(&req.path, req.format, &[])?;
         let canonical = want.or_else(|| std::fs::canonicalize(&req.path).ok());
-        let mut list = self.datasets.write().unwrap();
+        let mut list = write_rw(&self.datasets);
         if let Some(d) = same(&list, canonical.as_ref()) {
             return Ok(d);
         }
-        let mut retired = self.retired.write().unwrap();
+        let mut retired = write_rw(&self.retired);
         let back = retired.iter().position(|(p, f, id)| {
             p.is_some() && *p == canonical && *f == index.format && !list.iter().any(|d| d.meta().id == *id)
         });
@@ -625,7 +622,7 @@ impl MockStore {
             ((32..=4096).contains(&req.imgsz), "imgsz must be in 32..=4096"),
         ] {
             if !ok {
-                return Err(Error::new(StatusCode::BAD_REQUEST, "invalid_body", msg));
+                return Err(Error::invalid_body(msg));
             }
         }
         let seed = fnv1a(req.name.as_bytes()) ^ req.seed ^ unix_now().to_bits();
@@ -643,8 +640,8 @@ impl MockStore {
             rfc3339(unix_now()),
             0,
         );
-        let mut list = self.datasets.write().unwrap();
-        ds.meta.id = Self::next_ds_id(&list, &self.retired.read().unwrap(), seed);
+        let mut list = write_rw(&self.datasets);
+        ds.meta.id = Self::next_ds_id(&list, &read_rw(&self.retired), seed);
         ds.meta.name = free_name(std::mem::take(&mut ds.meta.name), |n| {
             list.iter().any(|d| d.meta().name.eq_ignore_ascii_case(n))
         });
@@ -656,9 +653,7 @@ impl MockStore {
 
     pub(super) fn delete_dataset_files_impl(&self, id: &str) -> Result<()> {
         if matches!(&*self.dataset(id)?, DatasetEntry::Disk(..)) {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_query",
+            return Err(Error::invalid_query(
                 "a folder registered from disk is not one this server wrote; its files are never deleted",
             ));
         }
@@ -673,14 +668,14 @@ impl MockStore {
     }
 
     pub(super) fn delete_dataset_impl(&self, id: &str) -> Result<()> {
-        let mut ds = self.datasets.write().unwrap();
+        let mut ds = write_rw(&self.datasets);
         let i = ds.iter().position(|d| d.meta().id == id).ok_or_else(|| Error::not_found("dataset", id))?;
         let gone = ds.remove(i);
         let path = match &*gone {
             DatasetEntry::Disk(_, _, canonical) => canonical.clone(),
             DatasetEntry::Proc(_) => None,
         };
-        self.retired.write().unwrap().push((path, gone.meta().format, id.to_string()));
+        write_rw(&self.retired).push((path, gone.meta().format, id.to_string()));
         Ok(())
     }
 }

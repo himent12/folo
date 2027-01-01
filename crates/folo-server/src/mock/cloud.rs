@@ -13,7 +13,7 @@ use folo_api::{
 use super::runs::Snap;
 use super::{MockStore, r2};
 use crate::error::{Error, Result};
-use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
+use crate::util::{fnv1a, read_rw, rfc3339, unique_id, unix_now, write_rw};
 
 /// Environment variable that picks how much of the cloud the mock serves ([`MockCloud`]).
 pub const ENV_MOCK_CLOUD: &str = "FOLO_MOCK_CLOUD";
@@ -120,11 +120,7 @@ fn connect(
         let v = req.values.get(&f.key).map(|v| v.trim()).unwrap_or_default();
         if v.is_empty() {
             if f.required {
-                return Err(Error::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_body",
-                    format!("`{}` is required", f.key),
-                ));
+                return Err(Error::invalid_body(format!("`{}` is required", f.key)));
             }
             continue;
         }
@@ -304,9 +300,7 @@ impl MockStore {
 
     pub(super) fn connection(&self, id: &str) -> Result<CloudConnection> {
         self.providers()?;
-        self.connections
-            .read()
-            .unwrap()
+        read_rw(&self.connections)
             .iter()
             .find(|c| c.id == id)
             .cloned()
@@ -363,7 +357,7 @@ impl MockStore {
         let provider = self.providers()?.into_iter().find(|p| p.id == req.provider).ok_or_else(|| {
             Error::not_found("provider", &req.provider).hint("GET /api/cloud/providers lists the providers")
         })?;
-        let mut list = self.connections.write().unwrap();
+        let mut list = write_rw(&self.connections);
         let id = unique_id("cc", fnv1a(req.provider.as_bytes()) ^ unix_now().to_bits(), |id| {
             list.iter().any(|c| c.id == id)
         });
@@ -374,7 +368,7 @@ impl MockStore {
 
     pub(super) fn check_cloud_impl(&self, id: &str) -> Result<CloudConnection> {
         self.providers()?;
-        let mut list = self.connections.write().unwrap();
+        let mut list = write_rw(&self.connections);
         let c = list.iter_mut().find(|c| c.id == id).ok_or_else(|| crate::cloud::connection_not_found(id))?;
         c.checked = Some(rfc3339(unix_now()));
         Ok(c.clone())
@@ -398,7 +392,7 @@ impl MockStore {
             )
             .hint("stop its runs and wait until GET /api/cloud/instances shows its instances terminated"));
         }
-        self.connections.write().unwrap().retain(|c| c.id != id);
+        write_rw(&self.connections).retain(|c| c.id != id);
         Ok(())
     }
 

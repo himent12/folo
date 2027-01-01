@@ -176,9 +176,7 @@ impl Store for RealStore {
         let e = self.runs.get(id)?;
         let config = e.run().config;
         if config.compute.as_ref().is_some_and(|c| c.swarm_size > 1) && e.started_from_checkpoint() {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_config",
+            return Err(Error::invalid_config(
                 "folo train --cloud cannot continue a checkpoint. Use the run API with checkpoint instead.",
             ));
         }
@@ -238,18 +236,18 @@ impl Store for RealStore {
     }
 
     fn create_synthetic(&self, req: SyntheticDataset) -> Result<Dataset> {
-        let bad = |m: String| Error::new(StatusCode::BAD_REQUEST, "invalid_body", m);
         if req.name.trim().is_empty() {
-            return Err(bad("name must not be empty".into()));
+            return Err(Error::invalid_body("name must not be empty"));
         }
         if !(1..=MAX_SYNTHETIC_IMAGES).contains(&req.images) {
-            return Err(bad(format!("images must be in 1..={MAX_SYNTHETIC_IMAGES}")));
+            return Err(Error::invalid_body(format!("images must be in 1..={MAX_SYNTHETIC_IMAGES}")));
         }
         if !(32..=4096).contains(&req.imgsz) {
-            return Err(bad("imgsz must be in 32..=4096".into()));
+            return Err(Error::invalid_body("imgsz must be in 32..=4096"));
         }
         let names: Vec<String> = req.classes.iter().map(|c| c.trim().to_string()).collect();
-        let shapes = folo_data::synthetic::shapes_for(&names).map_err(|e| bad(e.to_string()))?;
+        let shapes =
+            folo_data::synthetic::shapes_for(&names).map_err(|e| Error::invalid_body(e.to_string()))?;
         let cfg = folo_data::synthetic::SyntheticConfig {
             images: req.images as usize,
             classes: shapes,
@@ -352,9 +350,7 @@ impl Store for RealStore {
     ) -> Result<Run> {
         check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?;
         if config.weights.is_some() {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_body",
+            return Err(Error::invalid_body(
                 "checkpoint and weights cannot be combined: the checkpoint holds the weights",
             ));
         }
@@ -386,9 +382,7 @@ impl Store for RealStore {
         let (entry, wanted, max_preempt_retries) = self.runs.resume_config(id, fields)?;
         let Some(compute) = wanted.compute.clone() else { return self.runs.resume(&entry, wanted) };
         if entry.auto_batch().enabled {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_config",
+            return Err(Error::invalid_config(
                 "auto_batch is not supported for cloud runs yet (resume this run locally, or start a new cloud run with an explicit integer `batch`)",
             ));
         }

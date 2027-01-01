@@ -109,11 +109,11 @@ pub(crate) fn provider_error(provisions: bool) -> impl Fn(folo_cloud::Error) -> 
             }
             _ => None,
         };
-        let err = Error::new(status, code, e.message);
-        match hint {
-            Some(h) => err.hint(h),
-            None => err,
+        let mut err = Error::new(status, code, e.message);
+        if let Some(h) = hint {
+            err = err.hint(h);
         }
+        err
     }
 }
 
@@ -548,14 +548,10 @@ pub(crate) mod test_util {
 
     pub(crate) struct StubProvider;
     impl Provider for StubProvider {
-        fn info(&self) -> CloudProvider {
-            test_provider_info("stub", "Stub")
-        }
-        fn check(&self, _: &Values) -> folo_cloud::Result<Account> {
-            Ok(Account::default())
-        }
-        fn offers(&self, _: &Values) -> folo_cloud::Result<Vec<CloudOffer>> {
-            Ok(Vec::new())
+        crate::util::delegate_methods! {
+            fn info(&self) -> CloudProvider => test_provider_info("stub", "Stub");
+            fn check(&self, _v: &Values) -> folo_cloud::Result<Account> => Ok(Account::default());
+            fn offers(&self, _v: &Values) -> folo_cloud::Result<Vec<CloudOffer>> => Ok(Vec::new());
         }
     }
 }

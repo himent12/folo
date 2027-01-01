@@ -113,27 +113,17 @@ async fn provenance_model_proposals_empty_frames_and_validation() {
     let home = t.join("home");
     let f = fixture(&home, vec![]);
 
-    let system: Value = f.app.get("/api/system").await;
-    let features = system["features"].as_array().unwrap();
-    assert!(features.contains(&json!("label_provenance")), "{system}");
-    assert!(features.contains(&json!("label_video_splits")), "{system}");
-    assert!(features.contains(&json!("label_random_holdout_guard")), "{system}");
+    for feat in ["label_provenance", "label_video_splits", "label_random_holdout_guard"] {
+        assert!(f.app.has_feature(feat).await, "missing {feat}");
+    }
 
     let job = f.video_job("court-al", &["player", "ball"]).await;
 
     // Invalid meta payloads fail atomically without leaving temp files or images behind.
     let bad_files = [("f1.png", patterned_png(1)), ("f2.png", patterned_png(2))];
     let bad_box_meta = json!([
-        {
-            "file": "f1.png",
-            "boxes": [{ "class": 99, "x1": 2, "y1": 2, "x2": 20, "y2": 20 }],
-            "provenance": { "clip": "game.mp4", "timestamp_ms": 1000 }
-        },
-        {
-            "file": "f2.png",
-            "boxes": [],
-            "provenance": { "clip": "game.mp4", "timestamp_ms": 2000 }
-        }
+        { "file": "f1.png", "boxes": [{ "class": 99, "x1": 2, "y1": 2, "x2": 20, "y2": 20 }], "provenance": { "clip": "game.mp4", "timestamp_ms": 1000 } },
+        { "file": "f2.png", "boxes": [], "provenance": { "clip": "game.mp4", "timestamp_ms": 2000 } }
     ]);
     f.app.err(upload_with_meta(&job.id, &bad_files, &bad_box_meta), 400, "invalid_body").await;
     assert_eq!(f.images(&job.id, "").await.total, 0);
@@ -154,40 +144,24 @@ async fn provenance_model_proposals_empty_frames_and_validation() {
             "file": "game_001.png",
             "boxes": [{ "class": 0, "x1": 5, "y1": 5, "x2": 40, "y2": 30 }],
             "provenance": {
-                "clip": "game.mp4",
-                "timestamp_ms": 12_500,
-                "frame_index": 300,
-                "model_id": "m_folo_n",
-                "model_name": "folo-n",
-                "compare_model_id": "m_folo_s",
-                "compare_model_name": "folo-s",
+                "clip": "game.mp4", "timestamp_ms": 12_500, "frame_index": 300,
+                "model_id": "m_folo_n", "model_name": "folo-n",
+                "compare_model_id": "m_folo_s", "compare_model_name": "folo-s",
                 "reasons": ["uncertain", "disagreement"],
-                "detail": "Model A missed ball predicted by Model B",
-                "score": 0.91,
-                "split_hint": "train"
+                "detail": "Model A missed ball predicted by Model B", "score": 0.91, "split_hint": "train"
             }
         },
         {
-            "file": "game_002.png",
-            "boxes": [],
+            "file": "game_002.png", "boxes": [],
             "provenance": {
-                "clip": "game.mp4",
-                "timestamp_ms": 25_000,
-                "model_id": "m_folo_n",
+                "clip": "game.mp4", "timestamp_ms": 25_000, "model_id": "m_folo_n",
                 "reasons": ["disappeared", "empty_frame"],
-                "detail": "Track #4 disappeared mid-court",
-                "score": 0.87,
-                "split_hint": "train"
+                "detail": "Track #4 disappeared mid-court", "score": 0.87, "split_hint": "train"
             }
         },
         {
             "file": "game_003.png",
-            "provenance": {
-                "clip": "game3.mp4",
-                "timestamp_ms": 5_000,
-                "reasons": ["uncertain"],
-                "split_hint": "val"
-            }
+            "provenance": { "clip": "game3.mp4", "timestamp_ms": 5_000, "reasons": ["uncertain"], "split_hint": "val" }
         }
     ]);
     let added = f.upload_frames(&job.id, &files, &meta).await;
@@ -195,55 +169,59 @@ async fn provenance_model_proposals_empty_frames_and_validation() {
     assert_eq!(added.job.counts, LabelCounts { images: 3, pending: 1, labeled: 2, failed: 0, boxes: 1 });
 
     let (img1, img2, img3) = (&added.added[0], &added.added[1], &added.added[2]);
-    assert_eq!(
-        (img1.status, img1.source, img1.reviewed, img1.boxes.len()),
-        (LabelImageStatus::Labeled, Some(LabelSource::Model), false, 1)
-    );
-    assert_eq!(
-        (img2.status, img2.source, img2.reviewed, img2.boxes.len()),
-        (LabelImageStatus::Labeled, Some(LabelSource::Model), false, 0)
-    );
-    assert_eq!(
-        (img3.status, img3.source, img3.reviewed, img3.boxes.len()),
-        (LabelImageStatus::Pending, None, false, 0)
-    );
+    for (img, want) in [
+        (img1, (LabelImageStatus::Labeled, Some(LabelSource::Model), false, 1)),
+        (img2, (LabelImageStatus::Labeled, Some(LabelSource::Model), false, 0)),
+        (img3, (LabelImageStatus::Pending, None, false, 0)),
+    ] {
+        assert_eq!((img.status, img.source, img.reviewed, img.boxes.len()), want);
+    }
 
     let p1 = img1.provenance.as_ref().unwrap();
     assert_eq!(
-        (p1.clip.as_str(), p1.timestamp_ms, p1.proposed_boxes, p1.split_hint),
-        ("game.mp4", Some(12_500), Some(1), Some(Split::Train))
+        (
+            p1.clip.as_str(),
+            p1.timestamp_ms,
+            p1.proposed_boxes,
+            p1.split_hint,
+            p1.dhash.as_deref().map(str::len)
+        ),
+        ("game.mp4", Some(12_500), Some(1), Some(Split::Train), Some(16))
     );
-    assert_eq!(p1.dhash.as_deref().map(str::len), Some(16));
     assert_eq!(img2.provenance.as_ref().unwrap().proposed_boxes, Some(0));
 
     // Reviewing img2 as an empty frame keeps source=model and preserves provenance.
     let rev2 = f.put_img(&job.id, &img2.id, json!({ "reviewed": true })).await;
-    assert_eq!((rev2.reviewed, rev2.source), (true, Some(LabelSource::Model)));
-    assert_eq!(rev2.provenance.as_ref().unwrap().clip, "game.mp4");
+    assert_eq!(
+        (rev2.reviewed, rev2.source, rev2.provenance.as_ref().unwrap().clip.as_str()),
+        (true, Some(LabelSource::Model), "game.mp4")
+    );
 
     // Editing img1 switches source=manual, reviewed=true, and preserves original provenance & proposed_boxes.
     let edit1 = f
         .put_img(
             &job.id,
             &img1.id,
-            json!({
-                "boxes": [
-                    { "class": 0, "x1": 5, "y1": 5, "x2": 40, "y2": 30 },
-                    { "class": 1, "x1": 44, "y1": 10, "x2": 60, "y2": 26 }
-                ]
-            }),
+            json!({ "boxes": [
+                { "class": 0, "x1": 5, "y1": 5, "x2": 40, "y2": 30 },
+                { "class": 1, "x1": 44, "y1": 10, "x2": 60, "y2": 26 }
+            ] }),
         )
         .await;
-    assert_eq!((edit1.reviewed, edit1.source, edit1.boxes.len()), (true, Some(LabelSource::Manual), 2));
-    assert_eq!(edit1.provenance.as_ref().unwrap().proposed_boxes, Some(1));
+    assert_eq!(
+        (edit1.reviewed, edit1.source, edit1.boxes.len(), edit1.provenance.as_ref().unwrap().proposed_boxes),
+        (true, Some(LabelSource::Manual), 2, Some(1))
+    );
 
     // Reload from disk: provenance and review state survive restart.
     drop(f);
     let f = fixture(&home, vec![]);
     let reloaded = f.images(&job.id, "").await;
-    assert_eq!(reloaded.images[0].provenance.as_ref().unwrap().clip, "game.mp4");
-    assert_eq!(reloaded.images[0].provenance.as_ref().unwrap().compare_model_id.as_deref(), Some("m_folo_s"));
-    assert!(reloaded.images[1].reviewed);
+    let rp0 = reloaded.images[0].provenance.as_ref().unwrap();
+    assert_eq!(
+        (rp0.clip.as_str(), rp0.compare_model_id.as_deref(), reloaded.images[1].reviewed),
+        ("game.mp4", Some("m_folo_s"), true)
+    );
 }
 
 #[tokio::test]
@@ -258,35 +236,31 @@ async fn temporal_blocks_guard_gaps_and_perceptual_dedup_produce_clean_leak_free
     // - 0s..60s are train block, 80s..90s are val block; 70s falls inside a 15s guard gap before 80s.
     // - Plus 1 near-duplicate of frame 0 placed at 85s (in the val block!) with different PNG bytes
     //   so byte-hashing alone would miss it, and 1 unreviewed frame at 95s.
+    let bx = json!([{ "class": 0, "x1": 6, "y1": 6, "x2": 36, "y2": 30 }]);
     let mut files = Vec::new();
     let mut meta = Vec::new();
     for i in 0..10u32 {
         let name = format!("frame_{i:02}.png");
         files.push((name.clone(), patterned_png(100 + i)));
-        meta.push(json!({
-            "file": name,
-            "boxes": [{ "class": 0, "x1": 6, "y1": 6, "x2": 36, "y2": 30 }],
-            "provenance": {
-                "clip": "game.mp4",
-                "timestamp_ms": (i as u64) * 10_000,
-                "split_hint": if i >= 8 { "val" } else { "train" }
-            }
-        }));
+        meta.push(frame_meta(
+            &name,
+            "game.mp4",
+            (i as u64) * 10_000,
+            if i >= 8 { "val" } else { "train" },
+            &bx,
+        ));
     }
-    // Cross-split near-duplicate (1-pixel tweak of frame_00) placed in val block at 85s.
+    // Cross-split near-duplicate (1-pixel tweak of frame_00) placed in val block at 85s, plus unreviewed at 95s.
     files.push(("frame_leak.png".into(), near_duplicate_png(100)));
-    meta.push(json!({
-        "file": "frame_leak.png",
-        "boxes": [{ "class": 0, "x1": 6, "y1": 6, "x2": 36, "y2": 30 }],
-        "provenance": { "clip": "game.mp4", "timestamp_ms": 85_000, "split_hint": "val" }
-    }));
-    // Unreviewed model proposal placed at 95s.
+    meta.push(frame_meta("frame_leak.png", "game.mp4", 85_000, "val", &bx));
     files.push(("frame_unreviewed.png".into(), patterned_png(999)));
-    meta.push(json!({
-        "file": "frame_unreviewed.png",
-        "boxes": [{ "class": 0, "x1": 10, "y1": 10, "x2": 40, "y2": 36 }],
-        "provenance": { "clip": "game.mp4", "timestamp_ms": 95_000, "split_hint": "val" }
-    }));
+    meta.push(frame_meta(
+        "frame_unreviewed.png",
+        "game.mp4",
+        95_000,
+        "val",
+        &json!([{ "class": 0, "x1": 10, "y1": 10, "x2": 40, "y2": 36 }]),
+    ));
 
     let added = f.upload_frames(&job.id, &files, &Value::Array(meta)).await;
     assert_eq!(added.added.len(), 12);
@@ -301,19 +275,24 @@ async fn temporal_blocks_guard_gaps_and_perceptual_dedup_produce_clean_leak_free
     f.reject_export(&job.id, req.clone()).await;
 
     // Review the first 11 frames (leaving frame_unreviewed unreviewed).
-    let rev = f.review_frames(&job.id, &added.added[..11]).await;
-    assert_eq!(rev.updated, 11);
+    assert_eq!(f.review_frames(&job.id, &added.added[..11]).await.updated, 11);
 
     let preview = f.preview(&job.id, req.clone()).await;
     // Train frames: 0s..60s (7 images; 70s dropped by 15s guard gap against 80s).
     // Val frames: 80s and 90s (2 images; 85s frame_leak dropped by dHash dedup against 0s).
-    assert_eq!(preview.strategy, LabelSplitStrategy::TemporalBlocks);
-    assert!(preview.reviewed_only);
-    assert_eq!(preview.excluded_unreviewed, 1);
-    assert_eq!(preview.excluded_guard_gap, 1);
-    assert_eq!(preview.excluded_near_duplicates, 1);
-    assert_eq!((preview.train_images, preview.val_images), (7, 2));
-    assert_eq!(preview.min_cross_split_gap_s, Some(20.0));
+    assert_eq!(
+        (
+            preview.strategy,
+            preview.reviewed_only,
+            preview.excluded_unreviewed,
+            preview.excluded_guard_gap,
+            preview.excluded_near_duplicates,
+            preview.train_images,
+            preview.val_images,
+            preview.min_cross_split_gap_s
+        ),
+        (LabelSplitStrategy::TemporalBlocks, true, 1, 1, 1, 7, 2, Some(20.0))
+    );
     assert!(preview.min_cross_split_dhash_distance.is_some_and(|d| d > 6));
 
     // Export and verify the written dataset passes folo_data's perceptual leakage audit cleanly!
@@ -405,11 +384,20 @@ async fn three_way_train_val_untouched_test_split_and_empty_proposal_review_gate
     // Because reserved `test` is protected first during dedup, `test_leak.png` stays in `test` (3 frames)
     // and its colliding `t0.png` duplicate in `train` is dropped instead (2 train, 2 val, 3 test).
     let pre = f.preview(&job.id, req.clone()).await;
-    assert_eq!((pre.train_images, pre.val_images, pre.test_images), (2, 2, 3));
-    assert_eq!((pre.excluded_unreviewed, pre.excluded_near_duplicates), (1, 1));
-    assert_eq!(pre.train_clips, ["game1.mp4"]);
-    assert_eq!(pre.val_clips, ["game2.mp4"]);
-    assert_eq!(pre.test_clips, ["game3.mp4"]);
+    assert_eq!(
+        (
+            pre.train_images,
+            pre.val_images,
+            pre.test_images,
+            pre.excluded_unreviewed,
+            pre.excluded_near_duplicates
+        ),
+        (2, 2, 3, 1, 1)
+    );
+    assert_eq!(
+        (pre.train_clips.as_slice(), pre.val_clips.as_slice(), pre.test_clips.as_slice()),
+        (&["game1.mp4".into()][..], &["game2.mp4".into()][..], &["game3.mp4".into()][..])
+    );
 
     // Once the empty proposal is explicitly reviewed, it enters `train` as a verified background image.
     f.put_img(&job.id, &added.added[3].id, json!({ "reviewed": true })).await;
@@ -562,24 +550,26 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
 
     // 5. Verbatim whitespace filename matching + exact-before-basename resolution + ambiguous basename
     //    rejection + positional matching.
-    let ws_files = [(" frame.png", patterned_png(50)), ("frame.png", patterned_png(51))];
-    let ws_meta = json!([
-        { "file": " frame.png", "boxes": [], "provenance": { "clip": "ws_clip.mp4", "timestamp_ms": 1000 } }
-    ]);
-    let ws_added = f.upload_frames(&job.id, &ws_files, &ws_meta).await;
-    assert_eq!(ws_added.added.len(), 2);
-    assert_eq!(ws_added.added[0].provenance.as_ref().unwrap().clip, "ws_clip.mp4");
-    assert!(ws_added.added[1].provenance.is_none());
-
-    // Exact match `exact.png` must succeed even when `nested/exact.png` shares its basename!
-    let exact_nested_files = [("exact.png", patterned_png(56)), ("nested/exact.png", patterned_png(57))];
-    let exact_nested_meta = json!([
-        { "file": "exact.png", "boxes": [], "provenance": { "clip": "exact_clip.mp4", "timestamp_ms": 1000 } }
-    ]);
-    let exact_nested = f.upload_frames(&job.id, &exact_nested_files, &exact_nested_meta).await;
-    assert_eq!(exact_nested.added.len(), 2);
-    assert_eq!(exact_nested.added[0].provenance.as_ref().unwrap().clip, "exact_clip.mp4");
-    assert!(exact_nested.added[1].provenance.is_none());
+    for (files, meta_file, clip) in [
+        ([(" frame.png", patterned_png(50)), ("frame.png", patterned_png(51))], " frame.png", "ws_clip.mp4"),
+        (
+            [("exact.png", patterned_png(56)), ("nested/exact.png", patterned_png(57))],
+            "exact.png",
+            "exact_clip.mp4",
+        ),
+    ] {
+        let meta =
+            json!([{ "file": meta_file, "boxes": [], "provenance": { "clip": clip, "timestamp_ms": 1000 } }]);
+        let added = f.upload_frames(&job.id, &files, &meta).await;
+        assert_eq!(
+            (
+                added.added.len(),
+                added.added[0].provenance.as_ref().unwrap().clip.as_str(),
+                added.added[1].provenance.is_none()
+            ),
+            (2, clip, true)
+        );
+    }
 
     // Ambiguous basename across two subdirectories must fail with 400 invalid_body.
     let ambig_files = [("dir1/same.png", patterned_png(52)), ("dir2/same.png", patterned_png(53))];
@@ -665,18 +655,13 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
         .await;
     f.review_frames(&unmatched_job.id, &uadded.added).await;
 
-    // Partial mismatch: one real clip + one misspelled clip in test_clips -> 400 invalid_dataset!
-    f.reject_export(
-        &unmatched_job.id,
-        reviewed_temporal(json!({ "test_clips": ["real_test.mp4", "misspelled.mp4"] })),
-    )
-    .await;
-    // Partial mismatch in val_clips -> 400 invalid_dataset!
-    f.reject_export(
-        &unmatched_job.id,
-        reviewed_temporal(json!({ "val_clips": ["real_val.mp4", "misspelled_val.mp4"] })),
-    )
-    .await;
+    // Partial mismatches in test_clips / val_clips -> 400 invalid_dataset!
+    for body in [
+        json!({ "test_clips": ["real_test.mp4", "misspelled.mp4"] }),
+        json!({ "val_clips": ["real_val.mp4", "misspelled_val.mp4"] }),
+    ] {
+        f.reject_export(&unmatched_job.id, reviewed_temporal(body)).await;
+    }
 
     // Tamper u3.png on disk (metadata-bearing upload whose sha256, dHash AND .luma sidecar are all
     // cached, AND which deduplication would discard as a near-duplicate of u1.png!).

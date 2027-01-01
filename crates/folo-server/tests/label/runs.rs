@@ -692,8 +692,7 @@ async fn start_refuses_what_it_cannot_run() {
 #[tokio::test]
 async fn the_mock_server_has_no_agent_labeling() {
     let app = Http::mock_app();
-    let system: Value = app.get("/api/system").await;
-    assert!(!system["features"].as_array().unwrap().contains(&json!("agent_labeling")));
+    assert!(!app.has_feature("agent_labeling").await);
     app.err_gets(&[
         ("/api/label/agents", 501, "not_implemented"),
         ("/api/label/jobs", 501, "not_implemented"),

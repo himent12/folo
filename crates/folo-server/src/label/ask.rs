@@ -347,14 +347,11 @@ mod tests {
     struct Scripted(Mutex<Vec<Step>>, AtomicUsize, fn(&str) -> Option<String>);
 
     impl Agent for Scripted {
-        fn id(&self) -> LabelAgentId {
-            LabelAgentId::Claude
-        }
-        fn info(&self) -> LabelAgent {
-            unreachable!()
-        }
-        fn default_batch(&self) -> usize {
-            1
+        crate::util::delegate_methods! {
+            fn id(&self) -> LabelAgentId => LabelAgentId::Claude;
+            fn info(&self) -> LabelAgent => unreachable!();
+            fn default_batch(&self) -> usize => 1;
+            fn hint(&self, m: &str) -> Option<String> => (self.2)(m);
         }
         fn label(&self, _: &AgentRequest<'_>) -> Result<AgentReply, AgentError> {
             self.1.fetch_add(1, Ordering::SeqCst);
@@ -365,9 +362,6 @@ mod tests {
                 Some(Step::Reply(t)) => Ok(AgentReply { text: t.into(), usage: u }),
                 None => Ok(AgentReply { text: "{}".into(), usage: u }),
             }
-        }
-        fn hint(&self, m: &str) -> Option<String> {
-            (self.2)(m)
         }
     }
 

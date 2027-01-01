@@ -20,8 +20,7 @@ fn failed_codes(r: &LabelReviewResult) -> Vec<(&str, &str)> {
 async fn conditional_job_edits_compare_only_supplied_fields_and_commit_together() {
     let t = TestDir::new("label-job-expect");
     let f = fixture(&t.join("home"), vec![]);
-    let system: Value = f.app.get("/api/system").await;
-    assert!(system["features"].as_array().unwrap().contains(&json!("label_job_expect")));
+    assert!(f.app.has_feature("label_job_expect").await);
     let opened = f.job_with_images(0).await;
     let uri = format!("/api/label/jobs/{}", opened.id);
     // An older, unconditional client appends a class before the other client's event arrives.
@@ -89,8 +88,7 @@ async fn upload_label_review_and_make_a_dataset() {
     let home = t.join("home");
     let f = fixture(&home, vec![]);
 
-    let system: Value = f.app.get("/api/system").await;
-    assert!(system["features"].as_array().unwrap().contains(&json!("agent_labeling")), "{system}");
+    assert!(f.app.has_feature("agent_labeling").await);
     let agents: LabelAgentList = f.app.get("/api/label/agents").await;
     let a = &agents.agents;
     assert!(a.len() == 2 && a[0].available && a[0].version.is_some() && a[0].hint.is_none());

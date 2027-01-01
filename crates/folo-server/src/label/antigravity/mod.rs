@@ -76,8 +76,10 @@ impl Default for Antigravity {
 }
 
 impl Agent for Antigravity {
-    fn id(&self) -> LabelAgentId {
-        LabelAgentId::Antigravity
+    crate::util::delegate_methods! {
+        fn id(&self) -> LabelAgentId => LabelAgentId::Antigravity;
+        fn default_batch(&self) -> usize => 8;
+        fn label(&self, req: &AgentRequest<'_>) -> Result<AgentReply, AgentError> => process::run_acp(&self.cli.path()?, req, CALL_TIMEOUT);
     }
 
     fn info(&self) -> LabelAgent {
@@ -91,10 +93,6 @@ impl Agent for Antigravity {
             None,
             false,
         )
-    }
-
-    fn default_batch(&self) -> usize {
-        8
     }
 
     fn resolve_request(
@@ -121,10 +119,6 @@ impl Agent for Antigravity {
             return Ok((model, mapped));
         }
         Ok((model, effort.unwrap_or(LabelEffort::Low)))
-    }
-
-    fn label(&self, req: &AgentRequest<'_>) -> Result<AgentReply, AgentError> {
-        process::run_acp(&self.cli.path()?, req, CALL_TIMEOUT)
     }
 
     fn hint(&self, message: &str) -> Option<String> {

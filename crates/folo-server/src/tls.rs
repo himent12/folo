@@ -49,20 +49,14 @@ pub struct TlsError {
 }
 
 impl TlsError {
-    fn new(kind: TlsErrorKind, message: impl Into<String>, hint: &'static str) -> Self {
-        Self { kind, message: message.into(), hint }
-    }
-    /// Failure category.
-    pub fn kind(&self) -> TlsErrorKind {
-        self.kind
-    }
-    /// Actionable recovery hint.
-    pub fn hint(&self) -> &'static str {
-        self.hint
-    }
-    /// True when the certificate or key file does not exist.
-    pub fn is_not_found(&self) -> bool {
-        matches!(self.kind, TlsErrorKind::CertNotFound | TlsErrorKind::KeyNotFound)
+    crate::util::delegate_methods! {
+        fn new(kind: TlsErrorKind, message: impl Into<String>, hint: &'static str) -> Self => Self { kind, message: message.into(), hint };
+        /// Failure category.
+        pub fn kind(&self) -> TlsErrorKind => self.kind;
+        /// Actionable recovery hint.
+        pub fn hint(&self) -> &'static str => self.hint;
+        /// True when the certificate or key file does not exist.
+        pub fn is_not_found(&self) -> bool => matches!(self.kind, TlsErrorKind::CertNotFound | TlsErrorKind::KeyNotFound);
     }
 }
 
@@ -369,22 +363,14 @@ mod tests {
 
         let bad_cert = b"-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n";
         let bad_key = b"-----BEGIN PRIVATE KEY-----\n!!!not-base64!!!\n-----END PRIVATE KEY-----\n";
-        assert_eq!(
-            TlsConfig::from_pem(b"not a pem", key_a.as_bytes()).unwrap_err().kind(),
-            TlsErrorKind::InvalidCert
-        );
-        assert_eq!(
-            TlsConfig::from_pem(cert_a.as_bytes(), b"not a key").unwrap_err().kind(),
-            TlsErrorKind::InvalidKey
-        );
-        assert_eq!(
-            TlsConfig::from_pem(bad_cert, key_a.as_bytes()).unwrap_err().kind(),
-            TlsErrorKind::InvalidCert
-        );
-        assert_eq!(
-            TlsConfig::from_pem(cert_a.as_bytes(), bad_key).unwrap_err().kind(),
-            TlsErrorKind::InvalidKey
-        );
+        for (cert, key, kind) in [
+            (b"not a pem".as_slice(), key_a.as_bytes(), TlsErrorKind::InvalidCert),
+            (cert_a.as_bytes(), b"not a key".as_slice(), TlsErrorKind::InvalidKey),
+            (bad_cert.as_slice(), key_a.as_bytes(), TlsErrorKind::InvalidCert),
+            (cert_a.as_bytes(), bad_key.as_slice(), TlsErrorKind::InvalidKey),
+        ] {
+            assert_eq!(TlsConfig::from_pem(cert, key).unwrap_err().kind(), kind);
+        }
 
         let err = TlsConfig::from_pem(cert_a.as_bytes(), format!("{key_a}\n{key_b}").as_bytes()).unwrap_err();
         assert!(err.kind() == TlsErrorKind::InvalidKey && err.to_string().contains("found 2"));

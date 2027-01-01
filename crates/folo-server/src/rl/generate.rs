@@ -24,7 +24,7 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::label::{TimedAsk, ask_once_timed, check_text, resolve_agent};
 use crate::store::Store;
-use crate::util::{rfc3339, unix_now};
+use crate::util::{rfc3339, trimmed, unix_now};
 
 use super::base_models::{RlBaseModels, collect_sample_jpegs};
 use super::envs::{RlEnvs, derive_default_objectives};
@@ -82,7 +82,7 @@ pub fn user_prompt(
     if !goal.trim().is_empty() {
         p.push_str(&format!("Training goal: {}\n", goal.trim()));
     }
-    if let Some(spread) = difficulty_spread.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(spread) = trimmed(difficulty_spread) {
         p.push_str(&format!("Difficulty spread: {spread}\n"));
     } else if count > 1 {
         p.push_str("Difficulty spread: progress across easy, medium, hard, and adversarial tiers.\n");
@@ -206,12 +206,7 @@ pub fn parse_generated_envs(
         (None, None) => return Err("the answer has no JSON object with an environments array".into()),
     };
 
-    let rationale = reply
-        .rationale
-        .as_ref()
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let rationale = trimmed(reply.rationale.as_ref().and_then(Value::as_str))
         .map(|s| folo_api::codes::cap(s, MAX_RATIONALE_CHARS));
 
     let mut parsed = Vec::new();
@@ -228,26 +223,16 @@ pub fn parse_generated_envs(
                 continue;
             }
         };
-        let name = item
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!spec.name.trim().is_empty()).then_some(spec.name.trim()))
-            .unwrap_or("generated_env")
-            .chars()
-            .take(80)
-            .collect::<String>();
-        let description = item
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!spec.description.trim().is_empty()).then_some(spec.description.trim()))
-            .unwrap_or("Agent-generated procedural RL environment")
-            .chars()
-            .take(500)
-            .collect::<String>();
+        let pick = |pref: Option<&str>, alt: &str, fallback: &str, max: usize| -> String {
+            trimmed(pref).or_else(|| trimmed(Some(alt))).unwrap_or(fallback).chars().take(max).collect()
+        };
+        let name = pick(item.name.as_deref(), &spec.name, "generated_env", 80);
+        let description = pick(
+            item.description.as_deref(),
+            &spec.description,
+            "Agent-generated procedural RL environment",
+            500,
+        );
 
         spec.name = name.clone();
         spec.description = description.clone();
@@ -270,12 +255,8 @@ pub fn parse_generated_envs(
             .as_deref()
             .and_then(|s| RlEnvDifficulty::parse(&s.trim().to_ascii_lowercase()))
             .unwrap_or_default();
-        let env_rationale = item
-            .rationale
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| folo_api::codes::cap(s, MAX_ENV_RATIONALE_CHARS));
+        let env_rationale =
+            trimmed(item.rationale.as_deref()).map(|s| folo_api::codes::cap(s, MAX_ENV_RATIONALE_CHARS));
         let mut objectives: Vec<OmniPlanObjective> = item
             .objectives_json
             .map(parse_objectives_value)
@@ -354,13 +335,16 @@ fn normalize_spec(
     spec.fps = clamp_finite(spec.fps, 1.0, 120.0, 15.0);
     spec.max_steps = spec.max_steps.clamp(MIN_PROCEDURAL_STEPS, MAX_PROCEDURAL_STEPS);
 
+    let pick_class = |cur: &str, base: Option<&String>, fallback: &str| -> String {
+        if let Some(t) = trimmed(Some(cur)) {
+            t.chars().take(64).collect()
+        } else {
+            base.filter(|s| !s.trim().is_empty()).cloned().unwrap_or_else(|| fallback.into())
+        }
+    };
+
     // Player
-    if spec.player.class_name.trim().is_empty() {
-        spec.player.class_name =
-            base_classes.first().cloned().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "player".into());
-    } else {
-        spec.player.class_name = spec.player.class_name.trim().chars().take(64).collect();
-    }
+    spec.player.class_name = pick_class(&spec.player.class_name, base_classes.first(), "player");
     spec.player.radius = clamp_finite(spec.player.radius, 0.02, 0.20, 0.055);
     spec.player.speed = clamp_finite(spec.player.speed, 0.005, 0.25, 0.045);
     spec.player.start_pos[0] = clamp_finite(spec.player.start_pos[0], 0.05, 0.95, 0.5);
@@ -383,24 +367,17 @@ fn normalize_spec(
     // Entities
     spec.entities.truncate(MAX_PROCEDURAL_ENTITIES);
     if spec.entities.is_empty() {
-        let cls =
-            base_classes.get(1).cloned().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "target".into());
+        let cls = pick_class("", base_classes.get(1), "target");
         spec.entities.push(ProceduralEntitySpec { class_name: cls, ..ProceduralEntitySpec::default() });
     }
     for (i, e) in spec.entities.iter_mut().enumerate() {
-        if e.class_name.trim().is_empty() {
-            e.class_name =
-                base_classes.get(i + 1).cloned().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| match e
-                    .role
-                {
-                    ProceduralRole::Hazard => "hazard".into(),
-                    ProceduralRole::Obstacle => "obstacle".into(),
-                    ProceduralRole::Checkpoint => "checkpoint".into(),
-                    _ => "target".into(),
-                });
-        } else {
-            e.class_name = e.class_name.trim().chars().take(64).collect();
-        }
+        let fallback = match e.role {
+            ProceduralRole::Hazard => "hazard",
+            ProceduralRole::Obstacle => "obstacle",
+            ProceduralRole::Checkpoint => "checkpoint",
+            _ => "target",
+        };
+        e.class_name = pick_class(&e.class_name, base_classes.get(i + 1), fallback);
         e.radius = clamp_finite(e.radius, 0.015, 0.20, 0.05);
         e.count = e.count.clamp(1, 16);
         e.speed = clamp_finite(e.speed, 0.0, 0.20, 0.02);
@@ -410,14 +387,7 @@ fn normalize_spec(
     let r = &mut spec.rules;
     r.step_reward = clamp_finite(r.step_reward, -10.0, 10.0, 0.0);
     for opt in [&mut r.approach_class, &mut r.avoid_class, &mut r.align_class] {
-        if let Some(s) = opt {
-            let trimmed = s.trim().to_string();
-            if trimmed.is_empty() {
-                *opt = None;
-            } else {
-                *s = trimmed;
-            }
-        }
+        *opt = trimmed(opt.as_deref()).map(str::to_string);
     }
     r.approach_weight = clamp_finite(r.approach_weight, -100.0, 100.0, 0.5);
     r.avoid_min_dist = clamp_finite(r.avoid_min_dist, 0.0, 1.0, 0.18);

@@ -55,40 +55,34 @@ impl Labeler {
                 return Err(skip(u.name, NOT_IMAGE));
             }
             let tmp = dir.join(format!(".upload-{pid}-{}", N.fetch_add(1, Ordering::Relaxed)));
-            let probed = std::fs::write(&tmp, &u.bytes)
-                .map_err(|e| format!("could not be stored: {e}"))
-                .and_then(|()| folo_data::probe_size(&tmp).map_err(|_| UNREADABLE_IMAGE.to_string()));
-            let size = match probed {
-                Ok(size) => size,
-                Err(reason) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(skip(u.name, reason));
-                }
+            let fail = |name: String, reason: String| {
+                let _ = std::fs::remove_file(&tmp);
+                Err(skip(name, reason))
             };
-            let need_decode = u.provenance.is_some() || u.boxes.is_some();
-            let (dhash, luma_sig, mut provenance) = if need_decode {
+            let size = match std::fs::write(&tmp, &u.bytes)
+                .map_err(|e| format!("could not be stored: {e}"))
+                .and_then(|()| folo_data::probe_size(&tmp).map_err(|_| UNREADABLE_IMAGE.to_string()))
+            {
+                Ok(size) => size,
+                Err(reason) => return fail(u.name, reason),
+            };
+            let (dhash, luma_sig, mut provenance) = if u.provenance.is_some() || u.boxes.is_some() {
                 if u64::from(size.0) * u64::from(size.1) > MAX_DECODE_PIXELS {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(skip(
+                    return fail(
                         u.name,
                         format!("image exceeds {MAX_DECODE_PIXELS} pixels ({}x{})", size.0, size.1),
-                    ));
+                    );
                 }
-                if folo_data::jpeg_truncated(&u.bytes) {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(skip(u.name, UNREADABLE_IMAGE));
-                }
-                let Ok(decoded) = folo_data::par::serial(|| folo_data::decode(&u.bytes)) else {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(skip(u.name, UNREADABLE_IMAGE));
-                };
-                if (decoded.width, decoded.height) != size {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(skip(u.name, UNREADABLE_IMAGE));
-                }
-                let dh = folo_data::dhash_image(&decoded);
-                let luma = Arc::new(luma_grid_64x36(&decoded));
-                (Some(dh), Some(luma), u.provenance)
+                let decoded = (!folo_data::jpeg_truncated(&u.bytes))
+                    .then(|| folo_data::par::serial(|| folo_data::decode(&u.bytes)).ok())
+                    .flatten()
+                    .filter(|d| (d.width, d.height) == size);
+                let Some(decoded) = decoded else { return fail(u.name, UNREADABLE_IMAGE.into()) };
+                (
+                    Some(folo_data::dhash_image(&decoded)),
+                    Some(Arc::new(luma_grid_64x36(&decoded))),
+                    u.provenance,
+                )
             } else {
                 (None, None, None)
             };
@@ -199,30 +193,27 @@ impl Labeler {
                 }
             }
         }
+        let prov_key = |sha: &String, p: &LabelImageProvenance| {
+            (sha.clone(), p.clip.clone(), p.split_hint, p.timestamp_ms)
+        };
         let mut taken: HashSet<String> = state.file.images.iter().map(|r| stem_key(&r.file)).collect();
         let mut uploads: HashMap<u64, String> =
             state.file.images.iter().filter_map(|r| Some((r.hash?, r.file.clone()))).collect();
-        let mut prov_uploads: HashMap<(String, String, Option<folo_api::Split>, Option<u64>), String> = state
+        let mut prov_uploads: HashMap<_, String> = state
             .file
             .images
             .iter()
             .filter(|r| r.hash.is_some())
-            .filter_map(|r| {
-                let sha = r.sha256.as_ref()?;
-                let p = r.provenance.as_deref()?;
-                Some(((sha.clone(), p.clip.clone(), p.split_hint, p.timestamp_ms), r.file.clone()))
-            })
+            .filter_map(|r| Some((prov_key(r.sha256.as_ref()?, r.provenance.as_deref()?), r.file.clone())))
             .collect();
         let mut folders: HashSet<PathBuf> =
             state.file.images.iter().filter_map(|r| r.external.clone()).collect();
         let (first_new, next_image) = (state.file.images.len(), state.file.next_image);
         for Candidate { name, source, sha256, dhash, luma_sig, size, boxes, mut provenance } in staged {
             let duplicate = if let Source::Upload { hash, .. } = &source {
-                if let Some(p) = provenance.as_ref() {
-                    prov_uploads.get(&(sha256.clone(), p.clip.clone(), p.split_hint, p.timestamp_ms))
-                } else {
-                    uploads.get(hash)
-                }
+                provenance
+                    .as_ref()
+                    .map_or_else(|| uploads.get(hash), |p| prov_uploads.get(&prov_key(&sha256, p)))
             } else {
                 None
             };
@@ -255,10 +246,7 @@ impl Labeler {
                     }
                     uploads.insert(hash, file.clone());
                     if let Some(p) = provenance.as_ref() {
-                        prov_uploads.insert(
-                            (sha256.clone(), p.clip.clone(), p.split_hint, p.timestamp_ms),
-                            file.clone(),
-                        );
+                        prov_uploads.insert(prov_key(&sha256, p), file.clone());
                     }
                     (None, Some(hash))
                 }
@@ -291,10 +279,7 @@ impl Labeler {
         if !added.is_empty() {
             if let Err(e) = job.save(&state) {
                 for r in state.file.images.drain(first_new..) {
-                    if r.external.is_none() {
-                        let _ = std::fs::remove_file(job.image_path(&r));
-                    }
-                    let _ = std::fs::remove_file(job.luma_sig_path(&r.id));
+                    remove_record_files(job, &r);
                 }
                 state.file.next_image = next_image;
                 return Err(e);
@@ -485,10 +470,7 @@ impl Labeler {
             restore_waiting(&mut state, total, waiting.then_some(image_id));
             return Err(e);
         }
-        if record.external.is_none() {
-            let _ = std::fs::remove_file(job.image_path(&record));
-        }
-        let _ = std::fs::remove_file(job.luma_sig_path(&record.id));
+        remove_record_files(&job, &record);
         job.emit(LabelEvent::Removed(RemovedImage { id: record.id }));
         job.emit_job(&state);
         Ok(())
@@ -498,6 +480,13 @@ impl Labeler {
 /// Most images one `POST /api/label/jobs/{id}/review` marks.
 pub const MAX_REVIEW: usize = 1000;
 const FAILED_FIRST: usize = 20;
+
+fn remove_record_files(job: &Job, r: &Record) {
+    if r.external.is_none() {
+        let _ = std::fs::remove_file(job.image_path(r));
+    }
+    let _ = std::fs::remove_file(job.luma_sig_path(&r.id));
+}
 
 fn check_reviewable(state: &State, image_id: &str, expect: Option<&str>, suffix: &str) -> Result<bool> {
     let r = state.record(image_id)?;

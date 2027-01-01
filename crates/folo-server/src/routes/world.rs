@@ -20,8 +20,7 @@ use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use crate::AppState;
 use crate::error::{ApiPath, ApiQuery, Error, Result};
 use crate::routes::{
-    Path1, Path2, St, blocking, clamp_limit, serve_image, serve_weights, sse_response,
-    status_resync_sse_frames,
+    Path1, Path2, St, blocking, clamp_limit, serve_image, sse_response, status_resync_sse_frames,
 };
 use crate::store::SseFrame;
 use crate::world::{RegisterWorldModel, WorldEpisodeQuery, WorldRunSseSubscription};
@@ -165,7 +164,7 @@ pub(super) fn routes() -> Router<AppState> {
             "/models/{id}/export",
             post(handler!(json |s, id, wjson r: WorldExportSpec| s.worlds()?.export_model(id, r))),
         )
-        .route("/models/{id}/weights", get(model_weights))
+        .route("/models/{id}/weights", get(handler!(weights | s, id | s.worlds()?.model_weights(id))))
         .route(
             "/sessions",
             post(handler!(created |s, wjson r: CreateWorldSession| s.worlds()?.create_session(r)))
@@ -189,7 +188,10 @@ pub(super) fn routes() -> Router<AppState> {
             "/sessions/{id}/rollout",
             post(handler!(json |s, id, wjson r: WorldRolloutRequest| s.worlds()?.rollout_session(id, r))),
         )
-        .route("/sessions/{id}/frames/{key}", get(session_frame))
+        .route(
+            "/sessions/{id}/frames/{key}",
+            get(handler!(img2 | s, id, key | s.worlds()?.session_frame(id, key))),
+        )
 }
 
 #[derive(Deserialize)]
@@ -256,15 +258,6 @@ async fn run_events(
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
     let sub = blocking(&st, move |s| s.worlds()?.subscribe_run_sse(&id)).await?;
     Ok(sse_response(&st, world_sse_frames(sub)))
-}
-
-async fn model_weights(State(st): St, ApiPath(id): Path1, headers: HeaderMap) -> Result<Response> {
-    let w = blocking(&st, move |s| s.worlds()?.model_weights(&id)).await?;
-    serve_weights(&headers, w).await
-}
-
-async fn session_frame(State(st): St, ApiPath((id, key)): Path2, headers: HeaderMap) -> Result<Response> {
-    serve_image(&st, &headers, move |s| s.worlds()?.session_frame(&id, &key)).await
 }
 
 #[cfg(test)]

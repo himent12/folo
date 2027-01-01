@@ -172,10 +172,7 @@ async fn real_store_disk_dataset_and_engine_checks() {
     ] {
         c.err_post(uri, body, s, code).await;
     }
-    assert!(
-        c.get::<RunList>("/api/runs").await.runs.is_empty()
-            && c.get::<ModelList>("/api/models").await.models.is_empty()
-    );
+    assert!(c.runs_list().await.is_empty() && c.models_list().await.is_empty());
     let sys: SystemInfo = c.get("/api/system").await;
     assert!(sys.gpus.iter().enumerate().all(|(i, g)| g.ordinal == i as u32 && !g.name.is_empty()));
     c.del(&format!("/api/datasets/{}", ds.id)).await;
@@ -271,16 +268,10 @@ async fn models() {
 #[tokio::test]
 async fn predict_json_and_multipart() {
     let c = Http::mock_app();
-    let model = c
-        .get::<ModelList>("/api/models")
-        .await
-        .models
-        .into_iter()
-        .find(|m| m.name == "traffic-s-best")
-        .unwrap();
+    let model_id = c.model_id("traffic-s-best").await;
     let traffic = c.ds_list().await.into_iter().find(|d| d.name == "traffic-cams").unwrap();
 
-    let req = json!({ "model_id": model.id, "dataset_id": traffic.id, "image_id": "000010", "conf": 0.3 });
+    let req = json!({ "model_id": model_id, "dataset_id": traffic.id, "image_id": "000010", "conf": 0.3 });
     let p: PredictResponse = c.post("/api/predict", req.clone()).await;
     assert_eq!((p.image.width, p.image.height), (1280, 720));
     assert!(
@@ -294,7 +285,7 @@ async fn predict_json_and_multipart() {
     let mp = |bytes: &[u8], max_det: &str| {
         multipart(
             "/api/predict",
-            &[("model_id", &model.id), ("conf", "0.1"), ("max_det", max_det)],
+            &[("model_id", &model_id), ("conf", "0.1"), ("max_det", max_det)],
             &[("image", "a.jpg", Some("image/jpeg"), bytes)],
         )
     };
@@ -308,7 +299,7 @@ async fn predict_json_and_multipart() {
     // The last image wins, even when the fields span multiple body frames.
     let repeated = multipart(
         "/api/predict",
-        &[("model_id", &model.id), ("conf", "0.1"), ("max_det", "300")],
+        &[("model_id", &model_id), ("conf", "0.1"), ("max_det", "300")],
         &[("image", "first.jpg", None, b"invalid"), ("image", "last.jpg", Some("image/jpeg"), &jpg)],
     );
     assert_eq!(c.ok::<PredictResponse>(super::common::fragmented(repeated).await).await, up);
@@ -327,7 +318,7 @@ async fn predict_json_and_multipart() {
         (
             post_req(
                 "/api/predict",
-                json!({ "model_id": model.id, "dataset_id": traffic.id, "image_id": "000001", "conf": 2 }),
+                json!({ "model_id": model_id, "dataset_id": traffic.id, "image_id": "000001", "conf": 2 }),
             ),
             400,
             "invalid_body",
@@ -385,7 +376,7 @@ async fn mock_agnostic_nms_drops_overlapping_boxes_of_other_classes() {
 #[tokio::test]
 async fn model_eval_curves_and_confusion() {
     let c = Http::mock_app();
-    for m in c.get::<ModelList>("/api/models").await.models {
+    for m in c.models_list().await {
         let (ev, n): (ModelEval, usize) =
             (c.get(&format!("/api/models/{}/eval", m.id)).await, m.classes.len());
         assert!(ev.images > 0 && ev.pr.len() == n && ev.per_class.len() == n);
@@ -580,7 +571,7 @@ async fn mock_model_and_run_metrics_consistency() {
         x.is_some_and(|v| (0.001..1.0).contains(&v) && (v * 1000.0 - (v * 1000.0).round()).abs() < 1e-3)
     };
     let (mut bad, mut checked) = (Vec::new(), 0);
-    for m in c.get::<ModelList>("/api/models").await.models {
+    for m in c.models_list().await {
         let metrics = m.metrics.unwrap();
         assert!(conf_ok(metrics.best_f1_conf), "{}: {metrics:?}", m.id);
         let rid = m.run_id.as_deref().unwrap();
@@ -647,7 +638,7 @@ async fn mock_model_and_run_metrics_consistency() {
     }
     assert!(bad.is_empty() && checked >= 5, "{}", bad.join("\n"));
 
-    for r in c.get::<RunList>("/api/runs").await.runs {
+    for r in c.runs_list().await {
         let hist = c.run_metrics(&r.id).await;
         assert!(
             (!hist.epochs.is_empty() || r.epoch == 0)
@@ -778,8 +769,7 @@ async fn mock_run_estimates() {
     let cli = e.cli.unwrap();
     assert!(cli.starts_with("folo train --data ") && cli.ends_with("--epochs 10 --imgsz 320 --device cpu"));
 
-    let other =
-        c.get::<ModelList>("/api/models").await.models.into_iter().find(|m| m.arch != Arch::N).unwrap();
+    let other = c.models_list().await.into_iter().find(|m| m.arch != Arch::N).unwrap();
     let nano: RunEstimate = c.post(est, json!({ "dataset_id": "ds_5a1e", "arch": "folo-n" })).await;
     let exp: RunEstimate = c.post(est, json!({ "dataset_id": "ds_5a1e", "arch": other.arch })).await;
     assert_ne!(nano.est_total_s, exp.est_total_s);
@@ -821,7 +811,7 @@ async fn mock_run_estimates() {
     let long = json!({ "dataset_id": "ds_5a1e", "name": "n".repeat(65) });
     let _: RunEstimate = c.post(est, long.clone()).await;
     c.err_post("/api/runs", long, 400, "invalid_config").await;
-    assert_eq!(c.get::<RunList>("/api/runs").await.runs.len(), 7);
+    assert_eq!(c.runs_list().await.len(), 7);
 
     let run: Run = c.post("/api/runs", json!({ "dataset_id": "ds_5a1e", "epochs": 3, "name": "a b" })).await;
     let cmd: CliCommand = c.get(&format!("/api/runs/{}/cli", run.id)).await;

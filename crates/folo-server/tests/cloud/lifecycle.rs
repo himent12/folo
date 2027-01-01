@@ -12,7 +12,7 @@ use folo_server::store::MetricsQuery;
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use super::common::{Http, dir_names_opt, empty_req, merge, walk_files};
+use super::common::{Http, dir_names_opt, empty_req, merge, patch_folo_header, walk_files};
 use super::harness::{
     Call, Env, Fault, RemoteEnv, SECRET, TestCloud, dataset, epochs, fast, finished, log_of, logged, no_gpu,
     phase, plane, record, resume, run_of, steps, until,
@@ -27,7 +27,7 @@ async fn the_cloud_routes_check_redact_cache_and_refuse() {
     let store = plane(&home, &cloud, fast());
     let c = Http::from_store(store.clone());
 
-    assert!(c.get::<Value>("/api/system").await["features"].as_array().unwrap().iter().any(|f| f == "cloud"));
+    assert!(c.has_feature("cloud").await);
     assert_eq!(c.get::<Value>("/api/cloud/providers").await["providers"][0]["id"], "test");
 
     let conn = |values: Value| json!({ "provider": "test", "values": values });
@@ -418,18 +418,14 @@ fn remote_lost_start_answer_deduplicates_completed_and_failed_worker_runs() {
 
     // 2. Worker run failed before the lost POST /api/runs answer was retried.
     let best = std::fs::read(r.home.join("runs").join(&run1.id).join("weights/best.folo")).unwrap();
-    let n = u64::from_le_bytes(best[..8].try_into().unwrap()) as usize;
-    let header = std::str::from_utf8(&best[8..8 + n]).unwrap();
-    let tensors: Value = serde_json::from_str(header.trim_end()).unwrap();
-    let name = tensors.as_object().unwrap().keys().find(|k| k.starts_with("backbone.")).unwrap().clone();
-    let renamed = format!("{}~", &name[..name.len() - 1]);
-    let header = header.replacen(&format!("\"{name}\""), &format!("\"{renamed}\""), 1);
+    let broken_bytes = patch_folo_header(&best, |hdr| {
+        let obj = hdr.as_object_mut().unwrap();
+        let name = obj.keys().find(|k| k.starts_with("backbone.")).unwrap().clone();
+        let val = obj.remove(&name).unwrap();
+        obj.insert(format!("{}~", &name[..name.len() - 1]), val);
+    });
     std::fs::create_dir_all(r.home.join("models")).unwrap();
-    std::fs::write(
-        r.home.join("models/broken.folo"),
-        [&best[..8], header.as_bytes(), &best[8 + n..]].concat(),
-    )
-    .unwrap();
+    std::fs::write(r.home.join("models/broken.folo"), broken_bytes).unwrap();
     let broken = r.store.list_models().unwrap().into_iter().find(|m| m.name == "broken").unwrap().id;
 
     r.gates.lose.store(true, Ordering::SeqCst);

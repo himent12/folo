@@ -136,8 +136,11 @@ impl Default for Codex {
 }
 
 impl Agent for Codex {
-    fn id(&self) -> LabelAgentId {
-        LabelAgentId::Codex
+    crate::util::delegate_methods! {
+        fn id(&self) -> LabelAgentId => LabelAgentId::Codex;
+        fn default_batch(&self) -> usize => 8;
+        fn image_side(&self) -> u32 => 768;
+        fn check_fast(&self, model: Option<&str>) -> Result<(), String> => self.catalog().check_fast(model);
     }
 
     fn info(&self) -> LabelAgent {
@@ -145,16 +148,6 @@ impl Agent for Codex {
         let catalog = if version.is_some() { self.catalog() } else { Catalog::default() };
         let fast = catalog.check_fast(None).is_ok();
         self.cli.agent_info(self.id(), INSTALL, version, catalog.models, None, fast)
-    }
-
-    fn default_batch(&self) -> usize {
-        8
-    }
-    fn image_side(&self) -> u32 {
-        768
-    }
-    fn check_fast(&self, model: Option<&str>) -> Result<(), String> {
-        self.catalog().check_fast(model)
     }
 
     fn notice(&self) -> Option<String> {

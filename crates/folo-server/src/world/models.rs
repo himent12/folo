@@ -29,8 +29,8 @@ use crate::error::{Error, Result};
 use crate::index::{requested_path, write_atomic};
 use crate::store::{Weights, WeightsFormat, check_run_name, weights_file_name};
 use crate::util::{
-    file_stamp, fnv1a, lock_m, mtime_secs, read_json, remove_file_if_exists, rfc3339, slug, unique_id,
-    write_pretty, write_pretty_warn,
+    file_stamp, fnv1a, lock_m, mtime_secs, read_json, remove_file_if_exists, rfc3339, slug, sort_newest,
+    unique_id, write_pretty, write_pretty_warn,
 };
 
 use super::datasets::WorldDatasets;
@@ -85,16 +85,45 @@ impl WorldModels {
         Self { models_dir, eval_dir, vae_dir, vae_links_lock: Mutex::new(()), datasets, runs }
     }
 
-    /// Lists all world models (from finished runs and `<data_dir>/world/models/`), newest first.
-    pub fn list(&self) -> Vec<WorldModel> {
-        let mut all = self.all_refs();
-        all.sort_by(|a, b| b.model.created.cmp(&a.model.created).then_with(|| a.model.id.cmp(&b.model.id)));
-        all.into_iter().map(|r| r.model).collect()
+    crate::util::delegate_methods! {
+        /// Returns one world model by id.
+        pub fn get(&self, id: &str) -> Result<WorldModel> => Ok(self.resolve(id)?.model);
+        /// Resolves `id` to a registered `.folo` file path and verifies it is a valid `world-vae` codec.
+        pub fn resolve_vae_path(&self, id: &str) -> Result<PathBuf> => Ok(self.resolve_vae(id)?.0);
+        /// Find the codec file required by a stored latent model reference.
+        pub(crate) fn resolve_model_vae_path(&self, mref: &WorldModelRef) -> Result<PathBuf> => self.resolve_vae_for(&mref.model.id, mref.vae_id.as_deref(), mref.vae_path.as_deref());
+        fn vae_links_path(&self) -> PathBuf => self.models_dir.join(VAE_LINKS_FILE);
+        fn read_vae_links(&self) -> BTreeMap<String, String> => read_json(&self.vae_links_path()).unwrap_or_default();
     }
 
-    /// Returns one world model by id.
-    pub fn get(&self, id: &str) -> Result<WorldModel> {
-        Ok(self.resolve(id)?.model)
+    /// Lists all world models (from finished runs and `<data_dir>/world/models/`), newest first.
+    pub fn list(&self) -> Vec<WorldModel> {
+        let mut all: Vec<WorldModel> = self.all_refs().into_iter().map(|r| r.model).collect();
+        sort_newest(&mut all, |m| (&m.created, &m.id));
+        all
+    }
+
+    fn publish_staged<T>(
+        &self,
+        base_stem: &str,
+        write: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<(PathBuf, T)> {
+        std::fs::create_dir_all(&self.models_dir)
+            .map_err(|e| Error::io_at("creating", &self.models_dir, e))?;
+        let name = |n: u32| {
+            let tag = if n == 1 { String::new() } else { format!("-{n}") };
+            self.models_dir.join(format!("{base_stem}{tag}.folo"))
+        };
+        let creating = |e: std::io::Error| Error::io_at("creating", &name(1), e);
+        let tmp = folo_nn::io::temp_path(&self.models_dir).map_err(creating)?;
+        (|| -> Result<(PathBuf, T)> {
+            let extra = write(&tmp)?;
+            let out_path = folo_nn::io::publish_free(&tmp, name).map_err(creating)?;
+            Ok((out_path, extra))
+        })()
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
     }
 
     /// Registers/imports an existing `.folo` world model (`world`) or spatial VAE (`world-vae`)
@@ -107,34 +136,24 @@ impl WorldModels {
         let stem = slug(&resolve_display_name(req.name.as_deref(), &src, "world-model")?, "world-model");
         let req_vae_id = parse_vae_id_opt(req.vae_id.as_deref())?;
         let mut src_file = open_regular_file(&src)?;
-        std::fs::create_dir_all(&self.models_dir)
-            .map_err(|e| Error::io_at("creating", &self.models_dir, e))?;
-        let name = |n: u32| {
-            let tag = if n == 1 { String::new() } else { format!("-{n}") };
-            self.models_dir.join(format!("{stem}{tag}.folo"))
-        };
-        let creating = |e: std::io::Error| Error::io_at("creating", &name(1), e);
-        let tmp = folo_nn::io::temp_path(&self.models_dir).map_err(creating)?;
-
-        type StagedVae = (String, Vec<u8>);
-        let (out_path, vae_link) = (|| -> Result<(PathBuf, Option<StagedVae>)> {
+        let (out_path, vae_link) = self.publish_staged(&stem, |tmp| {
             {
-                let mut dst = std::fs::File::create(&tmp).map_err(|e| Error::io_at("creating", &tmp, e))?;
+                let mut dst = std::fs::File::create(tmp).map_err(|e| Error::io_at("creating", tmp, e))?;
                 std::io::copy(&mut src_file, &mut dst)
                     .map_err(|e| Error::io(format!("copying {} to {}: {e}", src.display(), tmp.display())))?;
             }
-            let header = Container::read_header(&tmp)
+            let header = Container::read_header(tmp)
                 .map_err(|e| invalid_weights_err(format!("not a readable .folo weights file: {e}")))?;
             let (validated, _, _) = validate_registered_world_header(
                 &header,
                 req_vae_id.as_deref(),
                 || {
-                    load_world_vae(&tmp)
+                    load_world_vae(tmp)
                         .map(|_| ())
                         .map_err(|e| invalid_weights_err(format!("invalid world-vae weights: {e}")))
                 },
                 || {
-                    inspect_world_meta(&tmp)
+                    inspect_world_meta(tmp)
                         .map_err(|e| invalid_weights_err(format!("invalid world weights: {e}")))
                 },
                 |meta, vid| {
@@ -143,32 +162,18 @@ impl WorldModels {
                     Ok((vid.to_string(), read_model_bytes(&vpath, vid)?))
                 },
             )?;
-            let vae_link = match validated {
+            Ok(match validated {
                 ValidatedWorldWeights::Flow(_, link) => link,
                 ValidatedWorldWeights::Vae(()) => None,
-            };
-            let out_path = folo_nn::io::publish_free(&tmp, name).map_err(creating)?;
-            Ok((out_path, vae_link))
-        })()
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
+            })
         })?;
 
-        if let Some((vid, vbytes)) = vae_link
-            && let Err(err) = self.save_standalone_vae(&out_path, Some(&vid), Some(&vbytes))
-        {
-            let _ = std::fs::remove_file(&out_path);
-            return Err(err);
+        if let Some((vid, vbytes)) = vae_link {
+            self.save_standalone_vae_or_remove(&out_path, Some(&vid), Some(&vbytes))?;
         }
-
         self.all_refs().into_iter().find(|r| r.path == out_path).map(|r| r.model).ok_or_else(|| {
             Error::internal(format!("registered model '{}' could not be inspected", out_path.display()))
         })
-    }
-
-    /// Resolves `id` to a registered `.folo` file path and verifies it is a valid `world-vae` codec.
-    pub fn resolve_vae_path(&self, id: &str) -> Result<PathBuf> {
-        Ok(self.resolve_vae(id)?.0)
     }
 
     pub(crate) fn resolve_vae(&self, id: &str) -> Result<(PathBuf, WorldVaeMeta)> {
@@ -200,11 +205,6 @@ impl WorldModels {
             err_invalid_config(format!("latent world model '{model_id}' has no associated `vae_id`"))
         })?;
         self.resolve_vae_path(vae_id)
-    }
-
-    /// Find the codec file required by a stored latent model reference.
-    pub(crate) fn resolve_model_vae_path(&self, mref: &WorldModelRef) -> Result<PathBuf> {
-        self.resolve_vae_for(&mref.model.id, mref.vae_id.as_deref(), mref.vae_path.as_deref())
     }
 
     pub(crate) fn resolve(&self, id: &str) -> Result<WorldModelRef> {
@@ -277,60 +277,42 @@ impl WorldModels {
                 .hint("export `folo-f16` or `folo-f32` instead"));
         }
         let mref = self.resolve(id)?;
-        std::fs::create_dir_all(&self.models_dir)
-            .map_err(|e| Error::io_at("creating", &self.models_dir, e))?;
-        let suffix = match spec.format {
-            WorldExportFormat::FoloF16 => "f16",
-            WorldExportFormat::FoloF32 => "f32",
-            WorldExportFormat::Onnx => unreachable!(),
-        };
-        let stem = slug(&mref.model.name, "world-model");
-        let id_slug = slug(&mref.model.id, "model");
-        let name = |n: u32| {
-            let tag = if n == 1 { String::new() } else { format!("-{n}") };
-            self.models_dir.join(format!("{stem}-{id_slug}-{suffix}{tag}.folo"))
-        };
+        let f16 = spec.format == WorldExportFormat::FoloF16;
+        let suffix = if f16 { "f16" } else { "f32" };
+        let base_stem =
+            format!("{}-{}-{suffix}", slug(&mref.model.name, "world-model"), slug(&mref.model.id, "model"));
         let is_latent = matches!(&mref.kind, WorldWeightsKind::Flow(meta) if meta.model.latent_space);
         let vae_bytes_for_export = is_latent
             .then(|| self.resolve_model_vae_path(&mref).ok().and_then(|vp| std::fs::read(vp).ok()))
             .flatten();
-        let creating = |e: std::io::Error| Error::io_at("creating", &name(1), e);
-        let tmp = folo_nn::io::temp_path(&self.models_dir).map_err(creating)?;
-        let out_path = (|| -> Result<PathBuf> {
+        let (out_path, ()) = self.publish_staged(&base_stem, |tmp| {
             let bytes = read_model_bytes(&mref.path, id)?;
-            let f16 = spec.format == WorldExportFormat::FoloF16;
             match &mref.kind {
                 WorldWeightsKind::Flow(_) => {
                     let (m, meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
                     if f16 {
-                        export_world_f16(&tmp, &m, &meta, None)
+                        export_world_f16(tmp, &m, &meta, None)
                     } else {
-                        save_world_weights(&tmp, &m, &meta, None)
+                        save_world_weights(tmp, &m, &meta, None)
                     }
-                    .map_err(world_error)?;
                 }
                 WorldWeightsKind::Vae => {
                     let (v, meta) = load_world_vae_from_bytes(bytes).map_err(world_error)?;
                     if f16 {
-                        export_world_vae_f16(&tmp, &v, &meta, None)
+                        export_world_vae_f16(tmp, &v, &meta, None)
                     } else {
-                        save_world_vae(&tmp, &v, &meta, None)
+                        save_world_vae(tmp, &v, &meta, None)
                     }
-                    .map_err(world_error)?;
                 }
             }
-            folo_nn::io::publish_free(&tmp, name).map_err(creating)
-        })()
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
+            .map_err(world_error)
         })?;
-        if is_latent
-            && (mref.vae_id.is_some() || vae_bytes_for_export.is_some())
-            && let Err(err) =
-                self.save_standalone_vae(&out_path, mref.vae_id.as_deref(), vae_bytes_for_export.as_deref())
-        {
-            let _ = std::fs::remove_file(&out_path);
-            return Err(err);
+        if is_latent && (mref.vae_id.is_some() || vae_bytes_for_export.is_some()) {
+            self.save_standalone_vae_or_remove(
+                &out_path,
+                mref.vae_id.as_deref(),
+                vae_bytes_for_export.as_deref(),
+            )?;
         }
         let written_bytes =
             std::fs::metadata(&out_path).map_err(|e| Error::io_at("stat", &out_path, e))?.len();
@@ -562,14 +544,6 @@ impl WorldModels {
         );
     }
 
-    fn vae_links_path(&self) -> PathBuf {
-        self.models_dir.join(VAE_LINKS_FILE)
-    }
-
-    fn read_vae_links(&self) -> BTreeMap<String, String> {
-        read_json(&self.vae_links_path()).unwrap_or_default()
-    }
-
     fn set_vae_link(&self, fname: &str, vae_id: &str) -> Result<()> {
         let _guard = lock_m(&self.vae_links_lock);
         let mut links = self.read_vae_links();
@@ -585,7 +559,7 @@ impl WorldModels {
         }
     }
 
-    fn save_standalone_vae(
+    fn save_standalone_vae_or_remove(
         &self,
         out_path: &Path,
         vae_id: Option<&str>,
@@ -595,7 +569,7 @@ impl WorldModels {
             return Ok(());
         };
         let snap_path = self.vae_dir.join(fname);
-        let res = (|| -> Result<()> {
+        (|| -> Result<()> {
             if let Some(bytes) = vae_bytes {
                 write_atomic(&snap_path, bytes)
                     .map_err(|e| Error::io(format!("writing {}: {e}", snap_path.display())))?;
@@ -604,12 +578,12 @@ impl WorldModels {
                 self.set_vae_link(fname, vid)?;
             }
             Ok(())
-        })();
-        if res.is_err() {
+        })()
+        .inspect_err(|_| {
             let _ = std::fs::remove_file(&snap_path);
             self.remove_vae_link(fname);
-        }
-        res
+            let _ = std::fs::remove_file(out_path);
+        })
     }
 }
 

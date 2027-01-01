@@ -12,7 +12,7 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::common::{Http, dir_names, merge, multipart, save_model_at};
+use crate::common::{Http, dir_names, merge, multipart, patch_folo_header, save_model_at};
 use crate::{TIMEOUT, tiny};
 
 fn count_ev(events: &[(String, Value)], name: &str) -> usize {
@@ -20,18 +20,13 @@ fn count_ev(events: &[(String, Value)], name: &str) -> usize {
 }
 
 fn with_metadata(bytes: &[u8], key: &str, value: Option<&str>) -> Vec<u8> {
-    let n = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-    let mut header: Value = serde_json::from_slice(&bytes[8..8 + n]).unwrap();
-    let meta = header["__metadata__"].as_object_mut().unwrap();
-    match value {
-        Some(v) => meta.insert(key.into(), v.into()),
-        None => meta.remove(key),
-    };
-    let header = serde_json::to_vec(&header).unwrap();
-    let mut out = (header.len() as u64).to_le_bytes().to_vec();
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&bytes[8 + n..]);
-    out
+    patch_folo_header(bytes, |header| {
+        let meta = header["__metadata__"].as_object_mut().unwrap();
+        match value {
+            Some(v) => meta.insert(key.into(), v.into()),
+            None => meta.remove(key),
+        };
+    })
 }
 
 fn write_run_with(
@@ -393,7 +388,7 @@ async fn train_evaluate_predict_and_reload() {
     drop(s);
     let (app, _) = Http::real_cpu(&home);
     assert_eq!((app.run_get(&run.id).await, app.run_metrics(&run.id).await), (done, m));
-    assert_eq!(app.get::<ModelList>("/api/models").await.models.len(), models.models.len() + 2);
+    assert_eq!(app.models_list().await.len(), models.models.len() + 2);
     assert_eq!(app.get::<ModelEval>(&eval_uri).await, eval);
     assert_eq!(app.post::<PredictResponse>("/api/predict", p).await.boxes, r.boxes);
     assert_eq!(app.get::<SystemInfo>("/api/system").await.gpus, system.gpus);
@@ -405,10 +400,7 @@ async fn train_evaluate_predict_and_reload() {
     assert!(!home.join("runs").join(&tuned.id).exists());
     app.err_get(&format!("/api/runs/{}", tuned.id), 404, "run_not_found").await;
     app.err_post("/api/runs", json!({ "resume_run_id": tuned.id }), 404, "run_not_found").await;
-    assert_eq!(
-        (app.get::<ModelList>("/api/models").await.models.len(), cached(&format!("{tuned_model}."))),
-        (models.models.len(), 0)
-    );
+    assert_eq!((app.models_list().await.len(), cached(&format!("{tuned_model}."))), (models.models.len(), 0));
     app.err_get(&format!("/api/models/{tuned_model}/weights"), 404, "model_not_found").await;
 
     let yaml = home.join("datasets/tiny/data.yaml");
@@ -459,7 +451,7 @@ async fn predict_maps_corrupt_and_missing_dataset_images() {
 
     let (app, _) = Http::real_cpu(&home);
     let ds = app.synth_ds("pred-errs", 2).await;
-    let model_id = app.get::<ModelList>("/api/models").await.models[0].id.clone();
+    let model_id = app.models_list().await[0].id.clone();
     let page = app.ds_imgs(&ds.id, "").await;
     let ds_dir = Path::new(&ds.path);
 
@@ -487,7 +479,7 @@ async fn published_weights_list_as_models_and_fine_tune_by_name() {
     let s =
         Arc::new(RealStore::open(home).recheck_every(Duration::ZERO).device("cpu").published_weights(&cache));
     let app = Http::from_store(s);
-    let models = app.get::<ModelList>("/api/models").await.models;
+    let models = app.models_list().await;
     let published: Vec<&Model> = models.iter().filter(|m| m.source == Some(ModelSource::Published)).collect();
     assert_eq!(published.len(), 1);
     let p = published[0];

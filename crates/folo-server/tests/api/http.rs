@@ -185,7 +185,7 @@ async fn cors_and_gzip() {
 
     let (s, h, _) = c.send(get_h("/api/runs", header::ACCEPT_ENCODING, "gzip")).await;
     assert_eq!((s, hdr(&h, header::CONTENT_ENCODING)), (StatusCode::OK, "gzip"));
-    let id = c.get::<RunList>("/api/runs").await.runs[0].id.clone();
+    let id = c.runs_list().await[0].id.clone();
     let sse = get_h(&format!("/api/runs/{id}/events"), header::ACCEPT_ENCODING, "gzip");
     assert!(c.0.clone().oneshot(sse).await.unwrap().headers().get(header::CONTENT_ENCODING).is_none());
 }
@@ -193,14 +193,7 @@ async fn cors_and_gzip() {
 #[tokio::test]
 async fn cross_origin_mutations_are_refused() {
     let c = Http::mock_app();
-    let live = c
-        .get::<RunList>("/api/runs")
-        .await
-        .runs
-        .into_iter()
-        .find(|r| r.status == RunStatus::Running)
-        .unwrap()
-        .id;
+    let live = c.runs_list().await.into_iter().find(|r| r.status == RunStatus::Running).unwrap().id;
     let stop_uri = format!("/api/runs/{live}/stop");
     for origin in ["https://evil.example", "null"] {
         c.err(
@@ -265,7 +258,7 @@ async fn foreign_host_is_refused_on_a_loopback_server() {
             .status(),
         StatusCode::FORBIDDEN
     );
-    assert_eq!(c.get::<RunList>("/api/runs").await.runs.len(), list.runs.len());
+    assert_eq!(c.runs_list().await.len(), list.runs.len());
 
     c.err(
         req_h(

@@ -1,11 +1,9 @@
 //! Single-flight cached model evaluation (`/api/models/{id}/eval`) and ad-hoc validation (`POST /api/val`).
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use axum::http::StatusCode;
 use folo_api::{InferenceTask, ModelEval, PrCurve, SplitFallback, ValReport, ValTiming};
 use folo_core::Device;
 use folo_data::{Dataset as _, Split};
@@ -134,15 +132,11 @@ fn open_for(model: &Detector, dataset: &DatasetRef) -> Result<folo_data::LoadedD
     let ds = folo_data::open_with(Path::new(&dataset.path), &opts)
         .map_err(|e| crate::index::data_error(e, &dataset.path))?;
     if ds.classes != model.classes() {
-        return Err(Error::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_dataset",
-            format!(
-                "the dataset's classes {:?} are not the model's {:?} (in the same order)",
-                ds.classes,
-                model.classes()
-            ),
-        ));
+        return Err(Error::invalid_dataset(format!(
+            "the dataset's classes {:?} are not the model's {:?} (in the same order)",
+            ds.classes,
+            model.classes()
+        )));
     }
     Ok(ds)
 }
@@ -153,11 +147,7 @@ fn evaluate(path: &Path, dataset: &DatasetRef, device: Device) -> Result<ModelEv
     let split = if ds.val.is_empty() { Split::Train } else { Split::Val };
     let part = ds.split(split);
     if part.is_empty() {
-        return Err(Error::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_dataset",
-            "the dataset has no images to validate on",
-        ));
+        return Err(Error::invalid_dataset("the dataset has no images to validate on"));
     }
     let cfg = ValConfig { samples: 0, ..ValConfig::new(model.imgsz(), EVAL_BATCH) };
     let r = validate_detector(&model, Arc::new(part.clone()), &cfg).map_err(engine_error)?;
@@ -188,14 +178,13 @@ pub(crate) fn check_val_fields(
     iou: f32,
     threshold_error: impl FnOnce() -> String,
 ) -> Result<()> {
-    let bad = |msg: String| Error::new(StatusCode::BAD_REQUEST, "invalid_body", msg);
     if !(0.0..=1.0).contains(&conf) || !(0.0..=1.0).contains(&iou) {
-        return Err(bad(threshold_error()));
+        return Err(Error::invalid_body(threshold_error()));
     }
     if let Some(s) = imgsz
         && (!s.is_multiple_of(32) || !(32..=4096).contains(&s))
     {
-        return Err(bad(format!("imgsz must be a multiple of 32 in 32..=4096, got {s}")));
+        return Err(Error::invalid_body(format!("imgsz must be a multiple of 32 in 32..=4096, got {s}")));
     }
     Ok(())
 }
@@ -240,11 +229,11 @@ pub fn val_with_spec(
         folo_api::Split::Test => Split::Test,
     });
     if part.is_empty() {
-        return Err(Error::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_dataset",
-            format!("dataset '{}' has no {} images", dataset.id, split.as_str()),
-        ));
+        return Err(Error::invalid_dataset(format!(
+            "dataset '{}' has no {} images",
+            dataset.id,
+            split.as_str()
+        )));
     }
     let ov = spec.to_preset_overrides(imgsz, MultiViewMode::SinglePass);
     let resolved =
@@ -345,18 +334,18 @@ impl HashedDataset {
             };
             hasher.update(digest);
         }
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(digest.len() * 2);
-        for b in digest {
-            let _ = write!(&mut hex, "{b:02x}");
-        }
-        Some(hex)
+        Some(crate::label::dataset::hex_digest(&hasher.finalize()))
     }
 }
 
 impl folo_data::Dataset for HashedDataset {
-    fn len(&self) -> usize {
-        self.inner.len()
+    crate::util::delegate_methods! {
+        fn len(&self) -> usize => self.inner.len();
+        fn boxes(&self, index: usize) -> &[folo_data::BBox] => self.inner.boxes(index);
+        fn class_names(&self) -> &[String] => self.inner.class_names();
+        fn split(&self) -> Split => self.inner.split();
+        fn image_size(&self, index: usize) -> Option<(u32, u32)> => self.inner.image_size(index);
+        fn image_path(&self, index: usize) -> Option<&Path> => self.inner.image_path(index);
     }
 
     fn get(&self, index: usize) -> folo_data::Result<folo_data::Sample> {
@@ -378,13 +367,11 @@ impl folo_data::Dataset for HashedDataset {
                 h.update((sample.boxes.len() as u64).to_le_bytes());
                 for b in &sample.boxes {
                     h.update(b.class.to_le_bytes());
-                    h.update((b.cx + 0.0).to_bits().to_le_bytes());
-                    h.update((b.cy + 0.0).to_bits().to_le_bytes());
-                    h.update((b.w + 0.0).to_bits().to_le_bytes());
-                    h.update((b.h + 0.0).to_bits().to_le_bytes());
+                    for v in [b.cx, b.cy, b.w, b.h] {
+                        h.update((v + 0.0).to_bits().to_le_bytes());
+                    }
                 }
-                let digest: [u8; 32] = h.finalize().into();
-                self.record(index, SampleDigest::Ok(digest));
+                self.record(index, SampleDigest::Ok(h.finalize().into()));
                 Ok(sample)
             }
             Err(e) => {
@@ -392,26 +379,6 @@ impl folo_data::Dataset for HashedDataset {
                 Err(e)
             }
         }
-    }
-
-    fn boxes(&self, index: usize) -> &[folo_data::BBox] {
-        self.inner.boxes(index)
-    }
-
-    fn class_names(&self) -> &[String] {
-        self.inner.class_names()
-    }
-
-    fn split(&self) -> Split {
-        self.inner.split()
-    }
-
-    fn image_size(&self, index: usize) -> Option<(u32, u32)> {
-        self.inner.image_size(index)
-    }
-
-    fn image_path(&self, index: usize) -> Option<&Path> {
-        self.inner.image_path(index)
     }
 }
 
@@ -542,6 +509,7 @@ pub fn eval_of(r: &folo_vision::EvalReport) -> ModelEval {
 mod tests {
     use super::*;
     use crate::Store as _;
+    use axum::http::StatusCode;
     use folo_api::{Split, ValRequest};
     use folo_test_support::TestDir;
 
@@ -576,10 +544,9 @@ mod tests {
     fn hashed_dataset_revision_tracks_decoded_pixels_boxes_and_errors() {
         let dir = TestDir::new("eval-split-rev");
         let root = dir.path();
-        std::fs::create_dir_all(root.join("images/train")).unwrap();
-        std::fs::create_dir_all(root.join("labels/train")).unwrap();
-        std::fs::create_dir_all(root.join("images/test")).unwrap();
-        std::fs::create_dir_all(root.join("labels/test")).unwrap();
+        for sub in ["images/train", "labels/train", "images/test", "labels/test"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
         std::fs::write(root.join("data.yaml"), "train: images/train\ntest: images/test\nnames:\n  0: ball\n")
             .unwrap();
         let img = folo_data::Image::new(16, 16, [42, 42, 42]);

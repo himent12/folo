@@ -56,12 +56,9 @@ pub(super) struct MockRlRunEntry {
 }
 
 impl MockRlRunEntry {
-    pub(super) fn status_event(r: &RlRun) -> StatusEvent {
-        StatusEvent::new(rl_status_to_run_status(r.status), r.error.clone())
-    }
-
-    pub(super) fn broadcast(&self, ev: &RlEvent) {
-        let _ = self.sse_tx.send(SseFrame::rl(ev));
+    crate::util::delegate_methods! {
+        pub(super) fn status_event(r: &RlRun) -> StatusEvent => StatusEvent::new(rl_status_to_run_status(r.status), r.error.clone());
+        pub(super) fn broadcast(&self, ev: &RlEvent) => { let _ = self.sse_tx.send(SseFrame::rl(ev)); };
     }
 
     fn lock_live(&self) -> Result<MutexGuard<'_, MockRlRunState>> {
@@ -165,10 +162,10 @@ impl MockRl {
     }
 
     fn all_base_models(&self, store: &dyn Store) -> Vec<RlBaseModel> {
-        let mut out = self.base_models.read().unwrap().clone();
+        let mut out = read_rw(&self.base_models).clone();
         let mut seen: std::collections::HashSet<String> = out.iter().map(|m| m.id.clone()).collect();
         append_store_base_models(store, &mut seen, &mut out);
-        for p in self.policies.read().unwrap().iter() {
+        for p in read_rw(&self.policies).iter() {
             let id = format!("omni-rl:{}", p.policy.id);
             if seen.insert(id.clone()) {
                 out.push(RlBaseModel {
@@ -192,15 +189,10 @@ impl MockRl {
         out
     }
 
-    fn find_base_model(&self, store: &dyn Store, id: &str) -> Result<RlBaseModel> {
-        self.all_base_models(store)
-            .into_iter()
-            .find(|m| m.id == id)
-            .ok_or_else(|| err_base_model_not_found(id))
-    }
-
-    fn find_run(&self, id: &str) -> Result<Arc<MockRlRunEntry>> {
-        read_rw(&self.runs).iter().find(|r| r.id == id).cloned().ok_or_else(|| err_run_not_found(id))
+    crate::util::delegate_methods! {
+        fn find_base_model(&self, store: &dyn Store, id: &str) -> Result<RlBaseModel> => self.all_base_models(store).into_iter().find(|m| m.id == id).ok_or_else(|| err_base_model_not_found(id));
+        fn find_run(&self, id: &str) -> Result<Arc<MockRlRunEntry>> => read_rw(&self.runs).iter().find(|r| r.id == id).cloned().ok_or_else(|| err_run_not_found(id));
+        fn find_policy(&self, id: &str) -> Result<MockPolicyEntry> => read_rw(&self.policies).iter().find(|p| p.policy.id == id).cloned().ok_or_else(|| err_policy_not_found(id));
     }
 }
 
@@ -211,12 +203,14 @@ impl Default for MockRl {
 }
 
 impl RlStore for MockRl {
-    fn list_agents(&self, _store: &dyn Store) -> Result<Vec<LabelAgent>> {
-        Ok(mock_agents())
-    }
-
-    fn list_base_models(&self, store: &dyn Store) -> Result<Vec<RlBaseModel>> {
-        Ok(self.all_base_models(store))
+    crate::util::delegate_methods! {
+        fn list_agents(&self, _store: &dyn Store) -> Result<Vec<LabelAgent>> => Ok(mock_agents());
+        fn list_base_models(&self, store: &dyn Store) -> Result<Vec<RlBaseModel>> => Ok(self.all_base_models(store));
+        fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>> => Ok(list_saved_and_builtin(&self.envs, filter));
+        fn get_env(&self, id: &str) -> Result<RlEnv> => get_saved_or_builtin(&self.envs, id);
+        fn preview_env(&self, id: &str, seed: u64, step: u32) -> Result<ImageData> => preview_env_meta(self.get_env(id)?, seed, step);
+        fn get_run(&self, id: &str) -> Result<RlRun> => Ok(self.find_run(id)?.lock_live()?.run.clone());
+        fn get_policy(&self, id: &str) -> Result<RlPolicy> => Ok(self.find_policy(id)?.policy);
     }
 
     fn register_base_model(&self, req: RegisterRlBaseModel) -> Result<RlBaseModel> {
@@ -235,17 +229,9 @@ impl RlStore for MockRl {
         Ok(model)
     }
 
-    fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>> {
-        Ok(list_saved_and_builtin(&self.envs, filter))
-    }
-
-    fn get_env(&self, id: &str) -> Result<RlEnv> {
-        get_saved_or_builtin(&self.envs, id)
-    }
-
     fn create_env(&self, req: CreateRlEnvRequest) -> Result<RlEnv> {
         let validated = validate_custom_env(req)?;
-        let mut guard = self.envs.write().unwrap();
+        let mut guard = write_rw(&self.envs);
         let id = unique_id("rlenv", fnv1a(validated.name.as_bytes()) ^ unix_now().to_bits(), |c| {
             guard.iter().any(|e| e.id == c)
         });
@@ -336,10 +322,6 @@ impl RlStore for MockRl {
         })
     }
 
-    fn preview_env(&self, id: &str, seed: u64, step: u32) -> Result<ImageData> {
-        preview_env_meta(self.get_env(id)?, seed, step)
-    }
-
     fn delete_env(&self, id: &str) -> Result<()> {
         if id.starts_with("builtin:") {
             return Err(err_invalid_body("built-in environments cannot be deleted"));
@@ -366,16 +348,12 @@ impl RlStore for MockRl {
             |eid| self.get_env(eid),
             |id, _| format!("'{id}' differs"),
         )?;
-        let run_name = config
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let run_name = trimmed(config.name.as_deref())
             .map(str::to_string)
             .unwrap_or_else(|| format!("{}-rl-{}", base.name, config.preset.as_str()));
         config.name = Some(run_name.clone());
 
-        let mut guard = self.runs.write().unwrap();
+        let mut guard = write_rw(&self.runs);
         let id = unique_id("rlrun", fnv1a(run_name.as_bytes()) ^ unix_now().to_bits(), |c| {
             guard.iter().any(|r| r.id == c)
         });
@@ -398,10 +376,6 @@ impl RlStore for MockRl {
         });
 
         Ok(run)
-    }
-
-    fn get_run(&self, id: &str) -> Result<RlRun> {
-        Ok(self.find_run(id)?.lock_live()?.run.clone())
     }
 
     fn stop_run(&self, id: &str) -> Result<RlRun> {
@@ -456,20 +430,8 @@ impl RlStore for MockRl {
         Ok(out)
     }
 
-    fn get_policy(&self, id: &str) -> Result<RlPolicy> {
-        read_rw(&self.policies)
-            .iter()
-            .find(|p| p.policy.id == id)
-            .map(|p| p.policy.clone())
-            .ok_or_else(|| err_policy_not_found(id))
-    }
-
     fn policy_weights(&self, id: &str) -> Result<Weights> {
-        let entry = read_rw(&self.policies)
-            .iter()
-            .find(|p| p.policy.id == id)
-            .cloned()
-            .ok_or_else(|| err_policy_not_found(id))?;
+        let entry = self.find_policy(id)?;
         let len = entry.weights.len() as u64;
         Ok(Weights {
             body: WeightsBody::Bytes(entry.weights),
