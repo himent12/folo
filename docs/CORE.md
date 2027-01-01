@@ -83,6 +83,11 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   FMA order, and `RegEpi` epilogue arithmetic, its non-NaN outputs are bitwise identical to the AVX2 micro-kernel
   (preserving exact NaN classification, infinities, and signed zeros). In `gemm/kernel.rs`, single-row strips (`mr == 1`)
   take a specialized path that avoids padded multi-row tail loops.
+- CPUs without AVX2+FMA, 64-bit ARM and WebAssembly run the portable micro-kernels. `gemm::madd` is their one
+  multiply-add: rounded once on 64-bit ARM, which always has the instruction, and twice elsewhere, where
+  `f32::mul_add` may be a library call. Every portable loop that promises the bits of the GEMM goes through it: the
+  direct convs with few input channels, the split-pixel stem, and the scores of attention, which its gradient
+  recomputes with the GEMM. A loop that rounds differently from its counterpart breaks that promise without an error.
 - Packed B panels use an odd-cache-line panel stride `b_panel_stride(kc) = (kc | 1) * NR` (64-byte aligned and coprime
   to 64 L1D sets, preventing 4 KiB set-aliasing evictions at `KC = 256`), and `pack_rows_into_panels` tiles output
   columns in 8-panel groups so packing stays L1-friendly on both P-cores and E-cores. Each GEMM task normally packs the

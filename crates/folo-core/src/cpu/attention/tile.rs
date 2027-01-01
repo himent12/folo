@@ -6,6 +6,7 @@
 //! tile sees keys `0..common` in full and the triangle `common..limit` per lane.
 
 use crate::cpu::elementwise::{fast_exp, ln_scalar};
+use crate::cpu::gemm::madd;
 
 /// Queries per tile, one per lane.
 pub(super) const QUERIES: usize = 8;
@@ -107,7 +108,7 @@ pub(super) fn normalise(peak: &Lanes, sum: &Lanes, lse: Option<&mut [f32]>) -> L
     sum.map(|sum| 1.0 / sum)
 }
 
-/// `scores[key] = Q k * scale` for `K` consecutive keys.
+/// `scores[key] = Q k * scale` for `K` consecutive keys, rounded like the GEMM: the gradient recomputes them with it.
 #[inline]
 fn score_panel<const K: usize>(packed: &[Lanes], k: &[f32], scale: f32, scores: &mut [Lanes]) {
     let d = packed.len();
@@ -116,7 +117,7 @@ fn score_panel<const K: usize>(packed: &[Lanes], k: &[f32], scale: f32, scores: 
         for (r, acc) in acc.iter_mut().enumerate() {
             let x = k[r * d + i];
             for (a, &q) in acc.iter_mut().zip(q) {
-                *a += q * x;
+                *a = madd(q, x, *a);
             }
         }
     }

@@ -31,6 +31,14 @@ pub(crate) use kernel::gemm_packed_a_strided_b_serial;
 pub use kernel::{uses_avx2, uses_simd128};
 pub(crate) use rows::{ColumnMap, RowPtrs, gemm_rows};
 
+/// `a * b + c` in the portable kernels. 64-bit ARM always has a fused multiply-add, so it rounds once there. Other
+/// machines round the product first: without the instruction `f32::mul_add` is a library call. Kernels that promise
+/// each other's bits all go through this.
+#[inline(always)]
+pub(crate) fn madd(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(target_arch = "aarch64") { a.mul_add(b, c) } else { c + a * b }
+}
+
 /// True if the AVX-512F twin-column micro-kernel is available and enabled.
 pub fn uses_avx512() -> bool {
     #[cfg(target_arch = "x86_64")]

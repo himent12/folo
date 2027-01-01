@@ -13,7 +13,7 @@
 use super::{Geometry, OP, SendPtr, has_simd, scratch_len};
 use crate::backend::FlashAttnParams;
 use crate::cpu::elementwise::{fast_exp, transpose_f32_2d_serial};
-use crate::cpu::gemm::{NR, Operand, Strided, Sum, gemm_arows_as};
+use crate::cpu::gemm::{NR, Operand, Strided, Sum, gemm_arows_as, madd};
 use crate::cpu::reduce::col_sum_slice;
 use crate::cpu::snapshot::run_reading;
 use crate::cpu::{alloc_uninit, recycle, run_par};
@@ -345,7 +345,7 @@ impl Tile<'_> {
 }
 
 /// Dot products of the columns of `x` and `y`, both in panels of `d` rows by [`NR`] columns. Products are added in
-/// order of the row, fused if `simd`, which is what [`Sum::InOrder`] does.
+/// order of the row, fused if `simd` and else by [`madd`], which is what [`Sum::InOrder`] does.
 fn column_dots(x: &[f32], y: &[f32], d: usize, out: &mut [f32], simd: bool) {
     #[inline(always)]
     fn go(x: &[f32], y: &[f32], d: usize, out: &mut [f32], add: impl Fn(f32, f32, f32) -> f32) {
@@ -373,7 +373,7 @@ fn column_dots(x: &[f32], y: &[f32], d: usize, out: &mut [f32], simd: bool) {
         return;
     }
     debug_assert!(!simd);
-    go(x, y, d, out, |acc, x, y| acc + x * y);
+    go(x, y, d, out, |acc, x, y| madd(x, y, acc));
 }
 
 /// `p = exp(p * scale - log_sum)`, then `ds = p * (ds - mean) * scale` unless `ds` is empty. Lengths are multiples

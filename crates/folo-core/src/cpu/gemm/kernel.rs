@@ -1,7 +1,7 @@
 //! The packed-panel micro-kernel (`C (+)= A_panel · B_panel` on one `MR x NR` block), the strided-B
 //! micro-kernel, shared AVX2/FMA micro-kernel macros and block stores, and `gemm_packed_a_strided_b_serial`.
 
-use super::{KC, MR, NR, RegEpi};
+use super::{KC, MR, NR, RegEpi, madd};
 #[cfg(target_arch = "x86_64")]
 use crate::backend::UnaryOp;
 
@@ -121,9 +121,9 @@ define_microkernel!(
     generic_body: {
         // SAFETY: caller guarantees `kc * MR` at `a`, `kc * NR` at `b`, and owns `mr x nr` at `c`.
         unsafe {
-            let (a, b) = (std::slice::from_raw_parts(a, kc * MR), std::slice::from_raw_parts(b, kc * NR));
             run_generic_kernel::<false>(kc, c, ldc, mr, nr, acc, epi, |p, tile| {
-                rank1_update(tile, a[p * MR..][..MR].try_into().unwrap(), b[p * NR..][..NR].try_into().unwrap());
+                // No bounds checks: LLVM would store all the sums before each of them.
+                rank1_update(tile, &*a.add(p * MR).cast(), &*b.add(p * NR).cast());
             });
         }
     }
@@ -203,12 +203,12 @@ pub(super) unsafe fn run_generic_kernel<const SEED: bool>(
     }
 }
 
-/// Rank-1 outer product update `acc[i][j] += av[i] * bv[j]` on an `MR x NR` tile.
+/// Rank-1 outer product update `acc[i][j] += av[i] * bv[j]` on an `MR x NR` tile, rounded like [`madd`].
 #[inline(always)]
 pub(super) fn rank1_update(acc: &mut [[f32; NR]; MR], av: &[f32; MR], bv: &[f32; NR]) {
     for i in 0..MR {
         for j in 0..NR {
-            acc[i][j] += av[i] * bv[j];
+            acc[i][j] = madd(av[i], bv[j], acc[i][j]);
         }
     }
 }
