@@ -207,7 +207,7 @@ pub fn profile(args: ProfileArgs, out: Out) -> Result<(), CliError> {
         .transpose()?;
 
     let shape = format!("profile imgsz {:?} head {:?} task {:?}", args.imgsz, args.head, args.task);
-    let model = open_model("profile", &args.model, &args.runtime, &shape)?;
+    let (model, _) = open_model("profile", &args.model, &args.runtime, &shape)?;
     let cfg = ProfileConfig {
         budget_ms: args.budget_ms,
         override_preset: args.preset.map(Into::into),
