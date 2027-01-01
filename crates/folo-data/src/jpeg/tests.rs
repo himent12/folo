@@ -609,7 +609,7 @@ fn notes_stay_within_their_limit() {
     let frame = Frame::parse(&bytes).unwrap();
     // Each image has 99 rows after the first, in 10 bytes each: two fit, and the third only in part.
     let notes = RowStarts::with_limit(4, 3000);
-    let mut note = |image: usize, rows: u32| {
+    let note = |image: usize, rows: u32| {
         let region = [0, 0, 16, rows * 8];
         let whole = notes.decode(image, &bytes, |rows| frame.decode_region(&bytes, region, Some(rows)));
         assert_region(&whole.unwrap(), &reference(&bytes).unwrap(), region, &spec);
