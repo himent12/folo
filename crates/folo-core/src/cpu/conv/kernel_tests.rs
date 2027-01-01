@@ -171,6 +171,8 @@ fn winograd_cases() -> Vec<Case> {
         (1, 4, [3, 3], 5, 0), (1, 4, [6, 5], 3, 0), (1, 3, [4, 7], 2, 3), (1, 7, [33, 35], 9, 1),
         (1, 2, [5, 300], 3, 1), (1, 300, [6, 7], 13, 1), (3, 32, [20, 20], 64, 1), (1, 192, [20, 20], 192, 1),
         (1, 256, [20, 20], 64, 1), (1, 192, [20, 20], 32, 1), (1, 64, [40, 40], 64, 1), (1, 16, [80, 80], 32, 1),
+        // Few outputs of many channels: with 8 threads, F(4x4) writes its products to one buffer for all of them.
+        (1, 512, [20, 20], 16, 1),
     ];
     specs.into_iter().map(|(n, c, hw, o, pad)| (n, c, hw, o, [3, 3], iso(1, pad, 1, 1))).collect()
 }
