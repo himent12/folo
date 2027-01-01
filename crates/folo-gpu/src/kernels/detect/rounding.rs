@@ -161,11 +161,15 @@ fn log1p_and_the_nan_marks_come_from_bits() {
             "fn gn_welford_finish_shifted(",
         ),
     ] {
-        let one_value =
-            body(text, name, "\n}").lines().find(|l| l.contains("if (!VEC)")).expect("the `!VEC` line");
+        let text = body(text, name, "\n}");
+        let one_value = text.lines().find(|l| l.contains("if (!VEC)")).expect("the `!VEC` line");
         assert!(
             one_value.contains("select(q4.x, bitcast<f32>(nan_bits), !"),
             "{file}: the mark for a bad value is a NaN from bits. `x - x` lets a compiler make it 0"
+        );
+        assert!(
+            text.contains("let nan_bits = 0x7fc00000u | min(pu(0u), 1u);"),
+            "{file}: the NaN depends on a parameter. NVIDIA's compiler folds sums with a NaN that it knows"
         );
     }
 }

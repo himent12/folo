@@ -3,7 +3,8 @@
 // Params: 0 = units, 1 = splits, 2 = chunk, 3 = eps (f32).
 
 fn gn_welford_finish_shifted(k: f32, a4: vec4<f32>, m4: vec4<f32>, q4: vec4<f32>) -> vec3<f32> {
-    let nan_bits = 0x7fc00000u; // not `a4.x - a4.x`: compilers may make that 0
+    // Compilers may make a NaN from `x - x` 0 (Mesa), or fold sums with a NaN they know (NVIDIA). `pu(0u)` is at least 1.
+    let nan_bits = 0x7fc00000u | min(pu(0u), 1u);
     if (!VEC) { return vec3<f32>(k, a4.x + m4.x, select(q4.x, bitcast<f32>(nan_bits), !is_finite1(a4.x))); }
     let r0 = m4.x; let r1 = (a4.y - a4.x) + m4.y; let r2 = (a4.z - a4.x) + m4.z; let r3 = (a4.w - a4.x) + m4.w;
     let d01 = r1 - r0; let m01 = r0 + 0.5 * d01; let q01 = q4.x + q4.y + (0.5 * k * d01) * d01;
