@@ -57,32 +57,55 @@ fn random<M: Module>(model: M, seed: u64) -> M {
     model
 }
 
-/// A model that finds more than one class in each of our pictures. A fresh one gives every pixel the same class, the one
-/// with the largest bias, and then no input can be told from another.
+fn varies(mask: &semseg::ClassMask) -> bool {
+    mask.data().iter().any(|&c| c != mask.data()[0])
+}
+
+/// A model that gives each of our pictures two classes, and not in the same places with and without the padding. Most
+/// models give every pixel the same class, the one with the largest bias, and then no input can be told from another.
+/// So this tries random models, and shifts between two of the classes, until one will do. None can if `predict` never
+/// trims the padding.
 fn random_class_maps(cfg: &ModelConfig) -> FoloSemSegModel {
     let _g = no_grad();
     let cfg = ModelConfig { bn_momentum: 0.999, ..cfg.clone() };
-    let model = FoloSemSegModel::new(&cfg, &mut Rng::seed(5)).unwrap();
     let input = |images: &[Image]| {
         let boxes: Vec<_> = images.iter().map(|i| TRIMMED.letterbox(i.width, i.height)).collect();
         letterbox_on_host(images, &boxes).unwrap()
     };
-    // Batch norm takes the statistics of two pictures without padding, so that what they show reaches the last layer.
-    model.train();
-    model.forward(&input(&[picture([96, 96]), picture([70, 70])])).unwrap();
-    model.eval();
-    // The scores of every class get the mean 0 over our pictures, so that none of the classes wins everywhere.
-    let sizes = SIZES.map(|(size, _)| size);
-    let mut shift = [0.0; 3];
-    for size in sizes {
-        let scores = f32v(&model.forward(&input(&[picture(size)])).unwrap());
-        for (shift, class) in shift.iter_mut().zip(scores.chunks_exact(scores.len() / 3)) {
-            *shift -= class.iter().sum::<f32>() / (class.len() * sizes.len()) as f32;
+    let tells_inputs_apart = |model: &FoloSemSegModel| {
+        SIZES.iter().all(|(size, _)| {
+            let [trimmed, square] = [TRIMMED, SIDE.into()]
+                .map(|input| model.predict(&[picture(*size)], input).unwrap().remove(0));
+            varies(&trimmed) && varies(&square) && (trimmed != square || size[0] == size[1])
+        })
+    };
+    for seed in 0..50 {
+        let model = FoloSemSegModel::new(&cfg, &mut Rng::seed(seed)).unwrap();
+        // Batch norm takes the statistics of two pictures without padding, so that what they show reaches the last
+        // layer.
+        model.train();
+        model.forward(&input(&[picture([96, 96]), picture([70, 70])])).unwrap();
+        model.eval();
+        // By how much class 1 beats class 0, everywhere in our pictures.
+        let mut leads = Vec::new();
+        for (size, _) in SIZES {
+            let scores = f32v(&model.forward(&input(&[picture(size)])).unwrap());
+            let (first, others) = scores.split_at(scores.len() / 3);
+            leads.extend(first.iter().zip(others).map(|(a, b)| b - a));
+        }
+        leads.sort_by(f32::total_cmp);
+        let bias = model.decoder.out.bias.as_ref().unwrap();
+        let fresh = f32v(bias);
+        for tenth in [5, 4, 6, 3, 7, 2, 8, 1, 9] {
+            // Class 2 never wins.
+            let shifted = vec![fresh[0], fresh[1] - leads[leads.len() * tenth / 10], fresh[2] - 100.0];
+            init::copy_(bias, &Tensor::from_vec(shifted, [3]).unwrap()).unwrap();
+            if tells_inputs_apart(&model) {
+                return model;
+            }
         }
     }
-    let bias = model.decoder.out.bias.as_ref().unwrap();
-    init::copy_(bias, &bias.add(&Tensor::from_vec(shift.to_vec(), [3]).unwrap()).unwrap()).unwrap();
-    model
+    panic!("no model tells a trimmed input from a square one");
 }
 
 fn nms() -> NmsConfig {
@@ -164,7 +187,6 @@ fn classes_of_pixels_come_from_the_trimmed_input() {
         check(
             |images, size| {
                 let found = model.predict(images, size).unwrap();
-                let varies = |mask: &semseg::ClassMask| mask.data().iter().any(|&c| c != mask.data()[0]);
                 assert!(found.iter().any(varies), "one class everywhere, so nothing to compare");
                 let sizes = |mask: &semseg::ClassMask| [mask.width() as u32, mask.height() as u32];
                 assert!(found.iter().zip(images).all(|(m, i)| sizes(m) == [i.width, i.height]));
