@@ -2,6 +2,7 @@
 //! and atomic file replace/publish.
 
 mod checkpoint;
+mod checksum;
 mod export;
 mod file;
 mod lut;
@@ -19,6 +20,7 @@ pub use checkpoint::{
     checkpoint_contents_any_with_lora, checkpoint_contents_with_adapters, checkpoint_contents_with_extras,
     save_checkpoint, save_checkpoint_any,
 };
+pub use checksum::{DATA_CRC_KEY, EMA_CRC_KEY, check_checkpoint, write_checkpoint};
 pub use export::{
     export_module, export_module_any, export_tensors, export_tensors_any, fuse_bn_tensors, save_weights,
     save_weights_any, write_export, write_export_any, write_weights, write_weights_any,

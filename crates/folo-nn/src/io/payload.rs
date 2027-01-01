@@ -31,6 +31,10 @@ pub(in crate::io) struct Entry<'a> {
 }
 
 impl Entry<'_> {
+    pub fn nbytes(&self) -> usize {
+        self.tensor.numel() * self.dtype.size_in_bytes()
+    }
+
     /// Another handle can convert a tensor in place after the header is written.
     fn check(&self, dtype: DType) -> Result<()> {
         if dtype != self.dtype {

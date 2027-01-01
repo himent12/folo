@@ -128,6 +128,35 @@ fn trainer_checkpoint_bit_exact_resume_and_events() {
 }
 
 #[test]
+fn a_damaged_checkpoint_is_refused() {
+    let dir = TestDir::new("world-damaged");
+    let ds = record_env_dataset("arena", 32, 1, 8, 29, Split::Train);
+    let cfg = |epochs| WorldTrainConfig { batch_size: 2, ..tiny_train_cfg(32, 2, 9, epochs) };
+    let first = WorldTrainConfig { save_dir: Some(dir.join("run")), ..cfg(1) };
+    WorldTrainer::new(first, ds.clone(), None).unwrap().train().unwrap();
+    let good = std::fs::read(dir.join("run/weights/last.folo")).unwrap();
+    let (mut zeros, mut one_bit) = (good.clone(), good.clone());
+    zeros[good.len() / 2..].fill(0);
+    *one_bit.last_mut().unwrap() ^= 1;
+    // As a file of an older FOLO, which has no checksum.
+    let mut unmarked = zeros.clone();
+    let key = b"data_crc32";
+    let at = unmarked.windows(key.len()).position(|w| w == key).unwrap();
+    unmarked[at..at + key.len()].copy_from_slice(b"other_name");
+
+    let path = dir.join("last.folo");
+    for (bytes, refused) in [(&good, false), (&zeros, true), (&one_bit, true), (&unmarked, false)] {
+        std::fs::write(&path, bytes).unwrap();
+        let message = WorldTrainer::resume(&path, cfg(2), ds.clone(), None).err().map(|e| e.to_string());
+        assert_eq!(message.is_some(), refused, "{message:?}");
+        if let Some(message) = message {
+            let says = format!("{} does not match its checksum", folo_api::json::path(&path));
+            assert!(message.contains(&says) && message.ends_with("Otherwise start a new run"), "{message}");
+        }
+    }
+}
+
+#[test]
 fn accumulation_beyond_an_epoch_takes_one_step_per_epoch() {
     let ds = record_env_dataset("arena", 32, 1, 8, 23, Split::Train);
     let run = |grad_accum_steps| {
