@@ -116,7 +116,8 @@ impl Pool {
         n * 4 <= limit && self.free.get(&n).is_some_and(Class::wants)
     }
 
-    /// Count buffers that the magazines lost. They don't come back.
+    /// Count buffers that the magazines lost. They don't come back. One from outside looks the same here. Then a buffer
+    /// of its length that is still lent can be turned away when it comes back, and is missing once more.
     fn lost(&mut self, bufs: &[Vec<f32>]) {
         for v in bufs {
             if let Some(c) = self.free.get_mut(&v.len()).filter(|c| c.wants()) {
@@ -222,6 +223,8 @@ impl Pool {
             self.bytes = 0;
             std::mem::take(&mut self.free)
         } else {
+            // A lent buffer that is too large now is turned away when it comes back, so its count ends here.
+            self.free.retain(|n, _| n * 4 <= bytes);
             HashMap::new()
         };
         (self.next_stale, self.next_forget) = (0, 0);
@@ -603,11 +606,14 @@ impl Cache {
         };
         let (mut refused, mut drained) = (Vec::new(), Vec::new());
         if self.tls_credit.load(Ordering::Acquire) > 0 && tight(&self.total_credit, &pending) {
-            // The magazines only make room for buffers that the pool will keep.
+            // The magazines make no room for a buffer whose length nobody misses.
             let g = lock(&self.pool);
             let accepts = |v: &Vec<f32>| g.pool.as_ref().is_some_and(|p| p.accepts(v.len(), limit));
             (pending, refused) = pending.into_iter().partition(accepts);
             drop(g);
+            if pending.is_empty() {
+                return;
+            }
             if tight(&self.total_credit, &pending) {
                 self.reclaim_idle_credit();
             }

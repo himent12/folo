@@ -228,6 +228,17 @@ fn counts_follow_what_the_cache_drops_and_lends_for_long() {
     WORK.set_limit(6 << 20);
     WORK.recycle_with_slot(None, vec![0.0; 4 * work]);
     assert_eq!((WORK.bytes(), lacked(4 * work)), (0, Some(0)));
+
+    // Neither does a lent buffer that comes back while a lower limit has no room for it.
+    for _ in 0..8 {
+        WORK.set_limit(8 << 20);
+        let held = WORK.take_with_slot(None, work).unwrap_or_else(|| vec![0.0; work]);
+        WORK.set_limit(1 << 19);
+        WORK.recycle_with_slot(None, held);
+    }
+    WORK.set_limit(8 << 20);
+    (0..8).for_each(|_| WORK.recycle_with_slot(None, vec![0.0; work]));
+    assert_eq!((WORK.bytes(), lacked(work)), (0, None));
 }
 
 #[test]
