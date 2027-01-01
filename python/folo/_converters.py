@@ -207,19 +207,20 @@ def _require_fp16(layers: Sequence[Any]) -> None:
 
     Only convolutions count: the decode at the end of FOLO's FP16 graph keeps some steps in FP32.
     """
-    def convolutions(*keys: str) -> List[Any]:
-        return [
-            layer for layer in layers
-            if isinstance(layer, dict) and re.search("conv(?!ert)|corr", " ".join(str(layer.get(k)) for k in keys), re.IGNORECASE)
-        ]
+    listed = [layer for layer in layers if isinstance(layer, dict)]
 
-    # TensorRT 11 calls them `correlation`. A name comes from the graph and can say anything, so it only counts without a kind.
-    found = convolutions("LayerType", "ParameterType") or convolutions("Name")
+    def says(layer: Mapping[str, Any], *keys: str) -> bool:
+        return re.search("conv(?!ert)|corr", " ".join(str(layer.get(k)) for k in keys), re.IGNORECASE) is not None
+
+    # TensorRT 11 calls them `correlation`, or `fusion` when one is joined with the steps after it, which only its name tells.
+    # Other names do not count next to a kind, because they come from the graph and can say anything.
+    found = [x for x in listed if says(x, "LayerType", "ParameterType") or (x.get("LayerType") == "fusion" and says(x, "Name"))]
+    found = found or [x for x in listed if says(x, "Name")]
     # TensorRT 10 has the type inside the format.
     types = {str(t.get("Datatype") or t.get("Format/Datatype") or t.get("Format")) for layer in found for t in layer.get("Inputs", ())}
     if not types or not all(re.search("half|fp16|float16", t, re.IGNORECASE) for t in types):
-        listed = ", ".join(sorted(types)) or "no type at all"
-        raise FoloError(f"TensorRT built an engine whose convolutions should read FP16, but it lists {listed}", code="export_failed")
+        told = ", ".join(sorted(types)) or "no type at all"
+        raise FoloError(f"TensorRT built an engine whose convolutions should read FP16, but it lists {told}", code="export_failed")
 
 
 def _engine_steps(job: Job, target: Path) -> List[ExportStep]:

@@ -364,14 +364,16 @@ class TestConverters(_Case):
 
         # As TensorRT 11.2 lists them. The last step decodes the boxes and reads both types, and its name can say anything.
         conv, decode = layer("node_conv2d_myl0_2", "Half", LayerType="correlation"), layer("/head/Conv_myl0_9", "Float", "Half", LayerType="kgen")
+        joined = "__myl_CorrMulTanhMulAdd_myl0_7"
         older = layer("a", "N FP16", key="Format/Datatype", LayerType="CaskConvolution", ParameterType="Convolution")
-        for layers in ([conv, decode, "text"], [older, decode], [layer("__myl_conv_0", "Half"), layer("__myl_Convert_1", "Float")]):
+        other = layer("__myl_MulAdd_myl0_8", "Float", LayerType="fusion")
+        for layers in ([conv, decode, "text"], [older, decode], [conv, layer(joined, "Half", LayerType="fusion"), other], [layer("__myl_conv_0", "Half"), layer("__myl_Convert_1", "Float")]):
             told.return_value = json.dumps({"Layers": layers})
             with self.subTest(layers): self.assertEqual(Path(self.model.export("tensorrt", half=True).path).read_bytes(), b"engine")
         trt.OnnxParser.return_value.parse.assert_called_with(b"onnx float16")
         trt.Builder.return_value.create_builder_config.return_value.set_flag.assert_not_called()
-        wrong = layer("b", "Float", LayerType="correlation")
-        for layers, found in (([conv, wrong], "Float, Half"), ([layer("Mul", "Half")], "no type at all"), (["Conv_0"], "no type at all")):
+        wrong, unseen = layer("b", "Float", LayerType="correlation"), layer(joined, "Float", LayerType="fusion")
+        for layers, found in (([conv, wrong], "Float, Half"), ([conv, unseen], "Float, Half"), ([layer("Mul", "Half")], "no type at all"), (["Conv_0"], "no type at all")):
             told.return_value = json.dumps({"Layers": layers})
             with self.subTest(found), self.assertRaisesRegex(folo.FoloError, f"should read FP16, but it lists {found}"): self.model.export("tensorrt", half=True)
 
