@@ -366,8 +366,8 @@ def _detections_of(tracks: TrackResult, found: Sequence[DetectionBox]) -> List[O
     if sources is None:
         return [None] * len(tracks.tracks)
     given, twins, packed = state["_given"], state.get("_twins"), _packed(found)
-    if twins is None and b"".join(packed) == given:
-        return [row if _repeats(track, found[row]) else None for row, track in zip(sources, tracks.tracks)]
+    if twins is None and len(packed) == state["_count"] and b"".join(packed) == given:
+        return [row if _repeats(track, found[row].class_id, found[row].conf) else None for row, track in zip(sources, tracks.tracks)]
     size = DETECTION.size
     own = [given[source * size:(source + 1) * size] for source in sources]
     places = _only_places(packed)
@@ -376,15 +376,15 @@ def _detections_of(tracks: TrackResult, found: Sequence[DetectionBox]) -> List[O
         alike, only = _only_places([one[-8:] for one in packed]), _only_places([given[at - 8:at] for at in range(size, len(given) + 1, size)])
         rows = [row if row is not None or only[one[-8:]] is None else alike.get(one[-8:]) for row, one in zip(rows, own)]
     if twins is not None:
-        objects = _only_places([id(box) for box in found])
+        objects = _only_places([id(box) for box in found])  # ``None`` stands for a twin that cannot be told apart, and is in no result.
         rows = [objects.get(id(twins[source])) if source in twins else row for source, row in zip(sources, rows)]
     repeated = DETECTION.iter_unpack(b"".join(own))
-    return [row if one[4] == track.conf and one[5] == track.class_id else None for row, one, track in zip(rows, repeated, tracks.tracks)]
+    return [row if _repeats(track, one[5], one[4]) else None for row, one, track in zip(rows, repeated, tracks.tracks)]
 
 
-def _repeats(track: DetectionBox, found: DetectionBox) -> bool:
-    """Whether the track has the class and score of this detection, as every track does. The library has 32 bits for a score."""
-    return track.class_id == found.class_id and (track.conf == found.conf or track.conf == ctypes.c_float(found.conf).value)
+def _repeats(track: DetectionBox, class_id: int, conf: float) -> bool:
+    """Whether the track has the class and score of its detection, as every track does. The library has 32 bits for a score."""
+    return track.class_id == class_id and (track.conf == conf or ctypes.c_float(track.conf).value == ctypes.c_float(conf).value)
 
 
 def _packed(boxes: Sequence[DetectionBox]) -> List[bytes]:

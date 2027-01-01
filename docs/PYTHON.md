@@ -828,6 +828,10 @@ whether a tracker has a use for it. `Folo.track` does this for you. A file is op
 `tracks.sources` to look up each track's detection and note. Older native libraries omit the indices, so
 `tracks.sources` is `None` and the example prints just the track IDs.
 
+`tracks.sources` is also `None` when the library reports indices that cannot be right, such as one past the last detection.
+The two cases differ for `folo.Results`. With an older library, it still looks for the only detection that has the class and
+score of a track. Wrong indices say that the report cannot be trusted, so no track gets a mask, keypoints or a rotated box.
+
 ```python
 tracks = trk.update(found)
 sources = tracks.sources

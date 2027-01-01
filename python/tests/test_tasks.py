@@ -223,6 +223,17 @@ class TestResults(unittest.TestCase):
             self.assertEqual(rows((box(1.0, track),), sources, [one, one, other]), [want])
         self.assertEqual(rows(both, [2, 0], among=[*found, found[3], found[3]]), [2, 0])
         self.assertEqual(rows(both, [2, 0], among=[*found, found[0]]), [2, None])
+        # The tracker got the same object twice, and nobody can say which of the two is left.
+        for sources, want in (([0, 1, 2], [None, None, 1]), ([1, 2], [None, 1])):
+            self.assertEqual(rows([box(1.0, 0.75), box(1.0, 0.75), box(1.0, 0.875)][-len(sources):], sources, [one, one, other], [one, other]), want)
+        # A box that no tracker would take moves the others, and has no track itself.
+        for bad in (box(0.0, class_id=-1), folo.DetectionBox("bad", 0.0, 10.0, 10.0, 0.5, 0)):  # type: ignore[arg-type]
+            self.assertEqual(rows(both, [0, 1], found[1:3], [bad, *found[1:3]]), [1, 2])
+        # Python's own 64 bits for a score are as good, in either of them.
+        precise = [box(0.0, 0.6), box(20.0, 0.6)]
+        short = [box(one.x1, 0.6000000238418579) for one in precise]
+        for tracks, given in ((precise, precise), (short, precise), (precise, short)):
+            self.assertEqual((rows(tracks, [0, 1], given), rows(tracks, [0, 1], given, given[::-1])), ([0, 1], [1, 0]))
         # Copies are as good, except for boxes that are equal in everything.
         copies = [copy.copy(one) for one in found]
         for tracks, sources, wanted in ((both, [2, 1], [2, None]), (apart, [2, 3], [2, 3])): self.assertEqual(rows(tracks, sources, among=copies), wanted)
@@ -245,6 +256,12 @@ class TestResults(unittest.TestCase):
             for clone in (lambda p: p, copy.deepcopy, lambda p: pickle.loads(pickle.dumps(p)), lambda p: (copy.copy(p[0]), p[1])):
                 mine, its = clone(pair)
                 self.assertEqual(folo.Results(its, NAMES, tracks=mine).keypoints.data, [list(POINTS[1]), list(POINTS[0])])  # type: ignore[union-attr]
+
+    def test_tracks_keep_nothing_but_boxes(self) -> None:
+        given = [dict(x1=0, y1=0, x2=10, y2=10, conf=0.5, class_id=0, frame=memoryview(b"RGB"))] * 2
+        tracks = _helpers.tracked_from(folo.TrackResult(1, 1, 0, (folo.DetectionBox(0.0, 0.0, 10.0, 10.0, 0.5, 0),), {"sources": [1]}), given)
+        for mine in (tracks, pickle.loads(pickle.dumps(tracks))):
+            for among in (1, 2): self.assertEqual(_detections_of(mine, [folo.DetectionBox(0.0, 0.0, 10.0, 10.0, 0.5, 0)] * among), [None])
 
     def test_filtered_detections_leave_no_wrong_keypoints(self) -> None:
         pose = _with(poses(), boxes=tuple(folo.DetectionBox(*box[:4], 0.5, 1) for box in BOXES))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import itertools
 import struct
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple, Union
 
@@ -160,10 +161,12 @@ class Tracker(_NativeHandle):
             raise _invalid_config("Tracker.update expects a PredictionResult or an iterable of detections")
         if class_names is not None and isinstance(class_names, (str, bytes, bytearray)):
             raise _invalid_config("class_names must be a sequence of names or a {class_id: name} mapping, not a str/bytes")
-        items = tuple(detections.boxes if isinstance(detections, PredictionResult) else detections)
+        boxes: Any = detections.boxes if isinstance(detections, PredictionResult) else detections
+        # A generator may change a mapping and yield it again, so each is packed before the next is taken. ``items`` is for ``_remember``.
+        items, each = (tuple(boxes),) * 2 if type(boxes) in (tuple, list) else itertools.tee(boxes)
         known = class_names if class_names is not None else detections.class_names if isinstance(detections, PredictionResult) else ()
         frame_names: Dict[int, str] = {}
-        packed = [_pack_detection(item, frame_names) for item in items]
+        packed = [_pack_detection(item, frame_names) for item in each]
         data = b"".join(packed)
         image = self._frame(frame, bgr, detections)
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random, sys, unittest
-from typing import Any, List, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Sequence, Tuple
 from unittest import mock
 
 import _helpers
@@ -138,6 +138,14 @@ class TestWhichDetectionATrackHas(unittest.TestCase):
                 if kind == "bytetrack":  # A box that is too weak for a track of its own can continue one that is not lost.
                     self.assertEqual(tracker.update([weak, (*strong[1][:4], 0.2, 0)]).sources, (1,))
                 self.assertEqual((tracker.update([]).sources, tracker.update([broken]).sources), ((), ()))
+
+    def test_a_generator_may_change_one_mapping_and_yield_it_again(self) -> None:
+        def boxes() -> Iterator[Dict[str, float]]:
+            one: Dict[str, float] = dict(y1=0, y2=20, score=0.9, class_id=0)
+            for x in (0, 50, 100):
+                one.update(x1=x, x2=x + 20)
+                yield one
+        with folo.Tracker() as tracker: self.assertEqual([round(track.x1) for track in tracker.update(boxes())], [0, 50, 100])
 
     def test_masks_and_keypoints_change_nothing_for_the_tracker(self) -> None:
         # Two equal scores just below the one that a new track needs, and two at the highest one.

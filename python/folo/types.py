@@ -7,7 +7,7 @@ import math
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import (
-    TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic, Iterator, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union, overload,
+    TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic, Iterable, Iterator, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union, overload,
 )
 
 from .errors import FoloMissingToolError
@@ -449,7 +449,8 @@ class TrackResult(_NativeResult[DetectionBox]):
         """For each of :attr:`tracks`, the index of its detection in what :meth:`folo.Tracker.update` got for this frame.
 
         Use it to look up what else you know about that detection. It is for the tracks in the order in which the tracker
-        returned them. ``None`` when an older native library does not say it.
+        returned them. ``None`` when an older native library does not say it, and also when what it says cannot be right, such as
+        an index that is there twice or past the last detection. :class:`folo.Results` then uses none of it.
         """
         found = self._read_sources()
         return None if found is False else found
@@ -480,13 +481,16 @@ class TrackResult(_NativeResult[DetectionBox]):
             return None
         return tuple(found)
 
-    def _remember(self, given: Sequence[Any], packed: Sequence[bytes], data: bytes) -> None:
+    def _remember(self, given: Iterable[Any], packed: Sequence[bytes], data: bytes) -> None:
         """Notes what the tracker got for this frame, for :class:`folo.Results`: its bytes, and not the boxes themselves."""
         state = self.__dict__
-        state["_count"], state["_given"] = len(given), data
-        if len(set(packed)) != len(packed):  # Only the objects tell those apart that are equal in everything.
+        state["_count"], state["_given"] = len(packed), data
+        if len(set(packed)) != len(packed):
+            # Only the objects tell those apart that are equal in everything: boxes, and each of them given once. Else it is ``None``.
             times = Counter(packed)
-            state["_twins"] = {index: given[index] for index, one in enumerate(packed) if times[one] > 1}
+            twins = {index: item if isinstance(item, DetectionBox) else None for index, item in enumerate(given) if times[packed[index]] > 1}
+            times_given = Counter(map(id, twins.values()))
+            state["_twins"] = {index: box if times_given[id(box)] == 1 else None for index, box in twins.items()}
 
 
 _JSON = json.JSONDecoder()
