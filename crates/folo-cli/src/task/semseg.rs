@@ -160,11 +160,15 @@ fn check_names(data: &[String], model: &[String]) -> Result<(), CliError> {
 /// The scores of a model with these classes, in the order of the records.
 fn measured(report: &SemSegReport, classes: &[String]) -> Measured {
     let all = &report.per_class;
-    let (total, scored) = (all.len(), all.iter().filter(|c| c.iou.is_some()).count());
+    let total = all.len();
+    let scored = all.iter().filter(|c| c.iou.is_some()).count();
+    let in_masks = all.iter().filter(|c| c.accuracy.is_some()).count();
     let mut notes = Vec::new();
-    if scored < total {
+    // A class that is only predicted has an IoU, but no accuracy.
+    if in_masks < total {
         notes.push(format!(
-            "means over {scored} of {total} classes: the others (-) are neither in the masks nor predicted"
+            "mean IoU over {scored} of {total} classes (in the masks or predicted), mean accuracy over {in_masks} (in \
+             the masks): the others show -"
         ));
     }
     // Without them the mean would be higher, and nothing else says where it comes from.
@@ -248,7 +252,8 @@ mod tests {
         // A car is nowhere, and a bus only where the model sees one.
         let some = of(&[0, 1, 3, 1], &[0, 1, 1, 1]);
         assert_eq!(some.notes.len(), 2, "{:?}", some.notes);
-        assert!(some.notes[0].starts_with("means over 3 of 4 classes"), "{}", some.notes[0]);
+        assert!(some.notes[0].starts_with("mean IoU over 3 of 4 classes"), "{}", some.notes[0]);
+        assert!(some.notes[0].contains("mean accuracy over 2 (in the masks)"), "{}", some.notes[0]);
         assert!(some.notes[1].ends_with("an IoU of 0: bus"), "{}", some.notes[1]);
         let car = &some.metrics["per_class"][2];
         assert_eq!(car, &json!({ "class": 2, "pixels": 0, "iou": null, "accuracy": null }));
@@ -257,6 +262,12 @@ mod tests {
         assert_eq!(some.metrics["per_class"][3]["iou"], 0.0);
         assert_eq!(some.metrics["confusion"][1], json!([0, 2, 0, 1]));
         assert_eq!(some.overall.len(), some.columns.len());
+
+        // Every class has an IoU, but the bus has no accuracy.
+        let bus = of(&[0, 1, 2, 3], &[0, 1, 2, 2]);
+        assert!(bus.notes[0].starts_with("mean IoU over 4 of 4 classes"), "{}", bus.notes[0]);
+        assert!(bus.notes[0].contains("mean accuracy over 3 (in the masks)"), "{}", bus.notes[0]);
+        assert_eq!(bus.metrics["mean_accuracy"], json!(2.5 / 3.0));
     }
 
     #[test]

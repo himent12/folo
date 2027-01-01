@@ -891,7 +891,7 @@ more. The formulas are in [METRICS.md](METRICS.md#mean-iou).
 
 | key | meaning |
 |---|---|
-| `miou`, `mean_accuracy` | the means over the classes |
+| `miou`, `mean_accuracy` | the mean IoU over the classes that are in the masks or predicted, and the mean accuracy over those in the masks |
 | `fw_iou`, `pixel_accuracy` | the IoU weighted by how common each class is, and the share of all pixels with the right class |
 | `pixels` | the measured pixels. Those with the ignore index do not count |
 | `per_class` | for each class `class`, `name`, `pixels` (true ones), `iou` and `accuracy`, which are `null` where there is nothing to divide by |

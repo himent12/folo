@@ -188,7 +188,13 @@ fn the_scores_are_those_of_the_masks_that_predict_saves() {
             assert!(close, "{key}: {want:?} in {one}");
         }
     }
-    for needle in ["(3 images) at 64px", "pixel acc", "means over 4 of 5 classes", "an IoU of 0: ghost"] {
+    for needle in [
+        "(3 images) at 64px",
+        "pixel acc",
+        "mean IoU over 4 of 5 classes",
+        "mean accuracy over 3 (in the masks)",
+        "an IoU of 0: ghost",
+    ] {
         assert!(text.contains(needle), "{needle}: {text}");
     }
     let row = |name: &str| text.lines().find_map(|l| l.trim_start().strip_prefix(name)).unwrap_or_default();
