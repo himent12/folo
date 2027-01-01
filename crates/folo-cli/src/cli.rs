@@ -97,7 +97,7 @@ define_args! {
     }
     /// `folo describe`.
     pub struct DescribeArgs {
-        @pos(command: Vec<String>, "Describe one command, e.g. `train` or `dataset check`, or inspect a detection, segmentation, pose, classification or oriented-box MODEL.folo file."),
+        @pos(command: Vec<String>, "Describe one command, e.g. `train` or `dataset check`, or inspect a detection, segmentation, pose, classification or oriented-box MODEL.folo file or a downloaded published model by name, e.g. `folo-n`."),
         @flag(no_mcp_tools, "Leave out `mcp_tools` (the `folo mcp` tool schemas), which most of the full output is."),
     }
     /// `folo stop`.
