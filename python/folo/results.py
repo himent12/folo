@@ -359,13 +359,14 @@ def _detections_of(tracks: TrackResult, found: Sequence[DetectionBox]) -> List[O
     matched: Optional[Tuple[Optional[DetectionBox], ...]] = tracks.__dict__.get("_matched")
     if matched is not None and len(matched) == len(tracks.tracks):
         places = {id(box): index for index, box in enumerate(found)}
-        if len(places) == len(found) and all(box is None or id(box) in places for box in matched):
-            return [places[id(box)] if box is not None else None for box in matched]
+        rows = [places.get(id(box), -1) if box is not None else None for box in matched]
+        if len(places) == len(found) and -1 not in rows:
+            return rows
     alike: Dict[Tuple[int, float], List[int]] = {}
     for index, box in enumerate(found):
         alike.setdefault(_class_and_score(box), []).append(index)
-    rows = [alike.get(_class_and_score(track), ()) for track in tracks.tracks]
-    return [row[0] if len(row) == 1 else None for row in rows]
+    candidates = [alike.get(_class_and_score(track), ()) for track in tracks.tracks]
+    return [row[0] if len(row) == 1 else None for row in candidates]
 
 
 def _same_length(kind: str, count: int, **columns: Optional[Sequence[Any]]) -> None:

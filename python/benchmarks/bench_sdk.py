@@ -179,6 +179,11 @@ def calls(sdk: SimpleNamespace, args: argparse.Namespace) -> Dict[str, Callable[
             found[f"predict + raw_json, {count} boxes"] = lambda d=detector: d.predict(small, conf=0.25).raw_json
         if count:
             found[f"track, {count} boxes"] = lambda t=tracker, r=result: t.update(r)
+            points = tuple(((box.x1, box.y1, 1.0),) for box in result.boxes)
+            pose = sdk.folo.PoseResult(
+                result.width, result.height, result.boxes, result.timing, "cpu", "f32", result.effective, keypoints=points, kpt_shape=(1, 3),
+            )
+            found[f"track + keypoints, {count} poses"] = lambda t=tracker, p=pose: sdk.folo.Results(p, {}, tracks=t.update(p)).keypoints
     several = stub_detector(sdk, 5, batch=8)
     found["predict_batch of 8, 5 boxes"] = lambda: several.predict_batch([small] * 8)
     if hasattr(sdk.folo, "DepthEstimator"):
