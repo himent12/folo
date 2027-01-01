@@ -5,7 +5,9 @@ use folo_nn::Module;
 use folo_test_support::TestDir;
 
 use super::super::*;
-use super::{gpu_device_or_skip, micro, micro_on, rewrite_checkpoint_meta, small_cfg, synthetic_data};
+use super::{
+    StopAfter, gpu_device_or_skip, micro, micro_on, rewrite_checkpoint_meta, small_cfg, synthetic_data,
+};
 
 fn assert_nonfinite_step_skipped(
     t: &mut Trainer,
@@ -238,4 +240,76 @@ fn wiou_v3_o2o_tracks_independent_ema_and_round_trips_checkpoint() {
     .save_checkpoint(&o2m_ckpt)
     .unwrap();
     check_o2o_keys(&o2m_ckpt, false);
+}
+
+#[test]
+fn naming_musgd_points_to_the_step_weights_auto_would_take() {
+    use crate::train::optim::step_weight_hint;
+    use folo_nn::optim::{AUTO_MUSGD_SCRATCH_WEIGHTS, AUTO_V2_SCRATCH_LR0};
+
+    let named = |arch: &str| TrainConfig::for_arch_and_optimizer(arch, OptimizerChoice::Musgd);
+    let hint = |cfg: &TrainConfig| step_weight_hint(cfg, &cfg.resolve_optimizer(2000, 80), 2000, 80);
+    for arch in ["folo-n", "folo2-n"] {
+        let own_lr = TrainConfig { lr0: 0.003, momentum: 0.9, ..named(arch) };
+        let text = hint(&own_lr).unwrap();
+        assert!(text.contains("--set musgd.muon=0.5 --set musgd.sgd=0.5. --optimizer auto"), "{text}");
+
+        // The settings it names bring the step weights and keep the user's own lr0 and momentum. `auto` would not.
+        let mut followed = own_lr.clone();
+        (followed.musgd.muon, followed.musgd.sgd) = (0.5, 0.5);
+        let r = followed.resolve_optimizer(2000, 80);
+        assert_eq!((r.musgd, r.lr0, r.momentum), (AUTO_MUSGD_SCRATCH_WEIGHTS, 0.003, 0.9));
+        assert_eq!(hint(&followed), None, "{arch}: nothing left to say");
+    }
+    let auto = TrainConfig { lr0: 0.003, ..TrainConfig::for_arch("folo2-n") };
+    assert_eq!(auto.resolve_optimizer(2000, 80).lr0, AUTO_V2_SCRATCH_LR0);
+
+    let mut own_weights = named("folo-n");
+    own_weights.musgd.muon = 0.3;
+    let silent = [
+        ("auto", auto),
+        ("sgd", TrainConfig::for_arch_and_optimizer("folo-n", OptimizerChoice::Sgd)),
+        ("adamw", TrainConfig::for_arch_and_optimizer("folo-n", OptimizerChoice::Adamw)),
+        ("own step weights", own_weights),
+        ("start weights", TrainConfig { transfer: true, ..named("folo-n") }),
+        ("rule 4", TrainConfig { auto_rule: 4, ..named("folo-n") }),
+        ("ViT", TrainConfig { v2_vit_backbone: Some("vit_t".into()), ..named("folo2-n") }),
+        ("ConvNeXt", TrainConfig { v2_convnext_backbone: Some("convnext_t".into()), ..named("folo2-n") }),
+    ];
+    for (what, cfg) in silent {
+        assert_eq!(hint(&cfg), None, "{what}");
+    }
+}
+
+#[test]
+fn the_step_weight_hint_follows_the_first_line_of_a_new_run_only() {
+    let dir = TestDir::new("step-weight-hint");
+    let data = synthetic_data(5, &["circle", "square"], 3, 0.2);
+    let options = |run: &str, epoch, weights| TrainOptions {
+        run_dir: Some(dir.join(run)),
+        after_epoch: Some(Box::new(StopAfter(epoch))),
+        weights,
+        ..TrainOptions::default()
+    };
+    // For every hint in the log of a run: does the line before it name the optimizer?
+    let hints = |run: &str| -> Vec<bool> {
+        let log = std::fs::read_to_string(dir.join(run).join("metrics.jsonl")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        let hints = (1..lines.len()).filter(|&i| lines[i].contains("MuSGD did better"));
+        hints.map(|i| lines[i - 1].contains("optimizer musgd lr0 0.01 ")).collect()
+    };
+    let cfg = small_cfg(OptimizerChoice::Musgd);
+    Trainer::new(cfg.clone(), data.clone(), options("new", 1, None)).unwrap().run().unwrap();
+    assert_eq!(hints("new"), [true]);
+
+    // A resumed run from scratch has no start weights either, but its step weights are decided.
+    let last = dir.join("new/weights/last.folo");
+    let mut resumed =
+        Trainer::resume(&last, data.clone(), options("new", 2, None), ResumeOverrides::default()).unwrap();
+    assert!(!resumed.cfg.transfer);
+    resumed.run().unwrap();
+    assert_eq!(hints("new"), [true]);
+
+    Trainer::new(cfg, data, options("tuned", 1, Some(last))).unwrap().run().unwrap();
+    assert!(hints("tuned").is_empty());
 }
