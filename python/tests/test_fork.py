@@ -117,7 +117,7 @@ class TestLocks(unittest.TestCase):
         class Mine(folo.Folo):  # Without a hash.
             def __eq__(self, other: object) -> bool: return True
 
-        models = [Mine("folo-n.folo"), Mine("folo-n.folo")]
+        models = [Mine("folo-n", pretrained=False), Mine("folo-n", pretrained=False)]
         old = [model._lock for model in models]
         _ffi._free_locks()
         self.assertEqual([model._lock is lock for model, lock in zip(models, old)], [False, False])
