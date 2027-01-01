@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use super::letterbox::INV_255;
 use super::{Prediction, Predictor, PreparedBatch};
 use crate::error::{Error, Result};
-use crate::tile::check_image;
+use crate::tile::{TileConfig, check_image};
 
 /// Borrowed 8-bit RGB, RGBA, BGR or BGRA pixels, rows top to bottom, that a [`Predictor`] reads without copying the
 /// frame.
@@ -185,6 +185,46 @@ impl<'a> ImageView<'a> {
         [self.width, self.height]
     }
 
+    /// The `width * height` pixels whose top left one is at `(x, y)`, without copying them. An error if the part is
+    /// empty or reaches past an edge.
+    ///
+    /// ```
+    /// use folo_vision::predict::ImageView;
+    ///
+    /// let frame: Vec<u8> = (0..4 * 3 * 3).collect();
+    /// let part = ImageView::rgb(4, 3, &frame)?.crop(2, 1, 2, 2)?;
+    /// assert_eq!(part.to_image().data, [18, 19, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35]);
+    /// # Ok::<(), folo_vision::Error>(())
+    /// ```
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Result<ImageView<'a>> {
+        self.check()?;
+        let inside =
+            |start: u32, len: u32, size| len > 0 && start.checked_add(len).is_some_and(|end| end <= size);
+        config_error_if!(
+            !inside(x, width, self.width) || !inside(y, height, self.height),
+            "a part of {width}x{height} pixels at ({x}, {y}) is not inside a {}x{} image",
+            self.width,
+            self.height
+        );
+        if [width, height] == self.size() {
+            return Ok(*self);
+        }
+        let raw = match self.pixels {
+            Pixels::Image(img) => Raw {
+                data: &img.data,
+                width: img.width as usize,
+                height: img.height as usize,
+                layout: Layout::Rgb,
+                stride: img.stride(),
+            },
+            Pixels::Raw(raw) => raw,
+        };
+        let (w, h, channels) = (width as usize, height as usize, raw.layout.channels());
+        let start = y as usize * raw.stride + x as usize * channels;
+        let data = &raw.data[start..][..(h - 1) * raw.stride + w * channels];
+        Ok(ImageView { width, height, pixels: Pixels::Raw(Raw { data, width: w, height: h, ..raw }) })
+    }
+
     /// The pixels as an owned RGB [`Image`]. This is the full copy that predicting from the view avoids.
     pub fn to_image(&self) -> Image {
         self.image().into_owned()
@@ -206,7 +246,7 @@ impl<'a> ImageView<'a> {
     }
 
     /// An [`Image`] has public fields that may disagree. Raw pixels were checked when the view was made.
-    pub(super) fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         self.as_image().map_or(Ok(()), check_image)
     }
 
@@ -341,6 +381,12 @@ impl Predictor {
     /// `ImageView::from(&image)` mixes in owned images. See [`Self::predict_view`].
     pub fn predict_batch_views(&self, views: &[ImageView<'_>]) -> Result<Vec<Prediction>> {
         self.predict_image_views(views, self.refine_edges())
+    }
+
+    /// [`Self::predict_tiled`] from borrowed pixels, with bit-identical detections. The tiles are read from the
+    /// caller's rows, so neither the frame nor a tile is copied.
+    pub fn predict_tiled_view(&self, view: ImageView<'_>, tile_cfg: &TileConfig) -> Result<Prediction> {
+        Ok(self.predict_batch_tiled_views(&[view], tile_cfg)?.pop().expect("one image"))
     }
 
     /// [`Self::prepare`] from borrowed pixels.

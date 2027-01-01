@@ -257,9 +257,7 @@ impl Container {
         }
         header.push('}');
         write_header(writer, header)?;
-        writer
-            .write_all(&bytes[self.data_start..])
-            .map_err(|source| Error::Io { path: "<writer>".into(), source })
+        writer.write_all(&bytes[self.data_start..]).map_err(Error::write)
     }
 
     /// Raw little-endian bytes of `info` within `bytes`.
@@ -365,22 +363,19 @@ pub(super) fn write_header(w: &mut dyn Write, mut header: String) -> Result<()> 
     while !(8 + header.len()).is_multiple_of(8) {
         header.push(' ');
     }
-    let io = |e| Error::Io { path: "<writer>".into(), source: e };
     ensure_err!(header.len() as u64 <= MAX_HEADER, Format, "header exceeds the {MAX_HEADER}-byte limit");
-    w.write_all(&(header.len() as u64).to_le_bytes()).map_err(io)?;
-    w.write_all(header.as_bytes()).map_err(io)
+    w.write_all(&(header.len() as u64).to_le_bytes()).map_err(Error::write)?;
+    w.write_all(header.as_bytes()).map_err(Error::write)
 }
 
-/// Create a uniquely named temp file next to `path` (`<path>.<pid>.<n>.tmp`, `create_new`).
+/// Create a uniquely named temp file next to `path` (`<path>.<pid>.<n>.tmp`, `create_new`). An error names `path`.
 pub fn create_temp_beside(path: &Path) -> Result<(PathBuf, std::fs::File)> {
-    let mut last = PathBuf::new();
     super::create_unique_temp(|n| {
         let mut name = path.as_os_str().to_owned();
         name.push(format!(".{}.{n}.tmp", std::process::id()));
-        last = PathBuf::from(name);
-        last.clone()
+        PathBuf::from(name)
     })
-    .map_err(|e| Error::io(&last, e))
+    .map_err(|e| Error::io(path, e))
 }
 
 /// [`write()`] to `path` atomically via [`create_temp_beside`] and [`rename_over`](super::rename_over).
@@ -398,14 +393,15 @@ pub(crate) fn write_file_with(
     tensors: &[(String, Tensor)],
     retry: super::RenameRetry,
 ) -> Result<()> {
-    replace_file(path, retry, |file, temp| {
+    replace_file(path, retry, |file, path| {
         let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
         write_to(&mut w, metadata, tensors, Sink::Own)?;
-        w.flush().map_err(|e| Error::io(temp, e))
+        w.flush().map_err(|e| Error::io(path, e))
     })
 }
 
-/// Put what `write` writes in the place of `path`, atomically. `write` gets a temporary file and its path.
+/// Put what `write` writes in the place of `path`, atomically. `write` gets a temporary file, and `path` for its errors:
+/// the temporary file is gone when somebody reads the message.
 pub(super) fn replace_file(
     path: &Path,
     retry: super::RenameRetry,
@@ -413,8 +409,8 @@ pub(super) fn replace_file(
 ) -> Result<()> {
     let (tmp, mut f) = create_temp_beside(path)?;
     let res = (|| {
-        write(&mut f, &tmp)?;
-        f.sync_all().map_err(|e| Error::io(&tmp, e))?;
+        write(&mut f, path).map_err(|e| e.in_file(path))?;
+        f.sync_all().map_err(|e| Error::io(path, e))?;
         drop(f);
         super::rename_over_with(&tmp, path, retry).map(drop).map_err(|e| Error::io(path, e))
     })();
@@ -573,5 +569,13 @@ mod tests {
                 .contains("limit")
         );
         assert!(Container::read_header(&dir.join("missing")).is_err());
+    }
+
+    #[test]
+    fn a_write_that_cannot_start_names_the_file_and_not_the_temporary_one() {
+        let dir = TestDir::new("nn-write-start");
+        let path = dir.join("missing").join("m.folo");
+        let e = write_file(&path, None, &[]).unwrap_err().to_string();
+        assert!(e.starts_with(&format!("{}: ", path.display())), "{e}");
     }
 }

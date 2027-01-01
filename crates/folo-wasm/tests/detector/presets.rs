@@ -187,11 +187,19 @@ fn coco_presets_overrides_legacy_compat_and_multiview_match_predictor() {
         f.tiled(
             &det,
             from_json(&format!(
-                r#"{{"preset":"accurate","conf":0.3,"maxDet":{max_det},"tileSize":112,"overlap":0.25}}"#
+                r#"{{"preset":"accurate","conf":0.3,"maxDet":{max_det},"tileSize":112,"overlap":0.25,
+                    "mergeMetric":"iou","mergeThreshold":0.9}}"#
             )),
         )
     };
     check_mv(tile_acc(40), tile_acc(1), "SAHI tiled inference");
+    for max_det in [1, 3] {
+        assert_eq!(
+            tile_acc(max_det).response.boxes,
+            tile_acc(40).response.boxes[..max_det],
+            "the best boxes"
+        );
+    }
     assert!(
         block_on(det.detect_tiled(&f.img, f.w, f.h, from_json(r#"{"refineEdges":true,"tileSize":112}"#)))
             .unwrap_err()

@@ -18,16 +18,23 @@ use super::{
 use crate::error::{Error, Result};
 use crate::loss::BoxLossKind;
 
-/// Opens the checkpoint that a run continues from, and compares its checksum if it has one. If its content is unreadable
-/// or not what was written, the error names the file, and says what to do about a damaged one. That is part of the
-/// message because the server shows a failed run's message only.
+/// Opens the checkpoint that a run continues from, with the errors of [`open_named`], and compares its checksum if it has
+/// one.
 pub fn open_checkpoint(path: &Path) -> Result<ModelFile> {
+    let file = open_named(path, "a checkpoint")?;
+    folo_nn::io::check_checkpoint(file.as_folo_file(), path, &folo_api::json::path(path))?;
+    Ok(file)
+}
+
+/// Opens a file that a run needs, which should be `what`. If its content is unreadable, the error names the file, and says
+/// what to do about a damaged one. That is part of the message because the server shows a failed run's message only.
+pub(super) fn open_named(path: &Path, what: &str) -> Result<ModelFile> {
     use folo_nn::Error::{Format, Load, Metadata};
     let shown = || folo_api::json::path(path);
     let damaged = |reason: String| {
         let file = shown();
         Load(format!(
-            "{file} is damaged, incomplete or not a checkpoint; if it was copied here, copy it again ({reason})"
+            "{file} is damaged, incomplete or not {what}; if it was copied here, copy it again ({reason})"
         ))
     };
     let file = ModelFile::open(path).map_err(|e| match e {
@@ -37,7 +44,6 @@ pub fn open_checkpoint(path: &Path) -> Result<ModelFile> {
         Metadata(reason) => Metadata(format!("{}: {reason}", shown())),
         e => e,
     })?;
-    folo_nn::io::check_checkpoint(file.as_folo_file(), path, &shown())?;
     Ok(file)
 }
 

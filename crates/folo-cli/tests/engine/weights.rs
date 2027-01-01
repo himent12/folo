@@ -35,6 +35,14 @@ fn weights_names_export_and_coco_val() {
         std::fs::metadata(t.join("base-weights.folo")).unwrap().len()
             < std::fs::metadata(&tiny.best).unwrap().len()
     );
+    let whole = std::fs::read(t.join("base-weights.folo")).unwrap();
+    std::fs::write(t.join("half.folo"), &whole[..whole.len() / 2]).unwrap();
+    t.err_msg(
+        1,
+        "invalid_weights",
+        "half.folo is not a .folo weights file",
+        "train --data {1} --project @runs --name half --weights @half.folo",
+    );
     t.ok("export --model {0} --output @base-f16.folo");
     t.usage("export --model @base-f16.folo --output @x.folo --format weights");
 
