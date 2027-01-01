@@ -276,7 +276,7 @@ fn label_files_are_numbered_and_never_replace_the_labels_of_an_input() {
         let e = planned(dir, &images).unwrap_err();
         assert_eq!(e.code, "usage", "{dir}");
         assert!(
-            e.message.starts_with("--save-txt would overwrite") && e.message.ends_with("or its label file"),
+            e.message.starts_with("--save-txt would overwrite the label file of the input image"),
             "{}",
             e.message
         );
@@ -310,14 +310,13 @@ fn depth_maps_are_numbered_and_no_output_replaces_the_map_of_an_input() {
     let planned = |dir: &str| plan_maps(&root.join(dir), &images, 1, 9, false);
     let paths: Vec<_> = planned("out/depths").unwrap().iter().map(|d| d.path().to_owned()).collect();
     assert_eq!(paths, ["a.png", "a_2.png"].map(|n| root.join("out/depths/val").join(n)));
-    let pictures = |dir: &str| plan_depth_pictures(&root.join(dir), &images, 1, 9, false);
+    let pictures = |dir: &str| plan(&root.join(dir), &images, 1, 9, false);
     let paths: Vec<_> = pictures("out").unwrap().iter().map(|d| d.path().to_owned()).collect();
     assert_eq!(paths, ["a.jpg", "a.png"].map(|n| root.join("out/val").join(n)));
     for (flag, planned) in [("--save-maps", planned("depths")), ("--save", pictures("depths"))] {
         let e = planned.unwrap_err();
         assert!(
-            e.message.starts_with(&format!("{flag} would overwrite"))
-                && e.message.ends_with("or its depth map"),
+            e.message.starts_with(&format!("{flag} would overwrite the depth map of the input image")),
             "{}",
             e.message
         );

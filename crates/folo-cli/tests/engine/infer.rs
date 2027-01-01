@@ -646,6 +646,15 @@ fn failed_export_leaves_no_partial_output_or_temp_files() {
     std::fs::create_dir_all(t.join("out")).unwrap();
 
     t.bad("export --model {0} --output @out/bad-o2o.onnx --format onnx --head o2o");
+    // Only a one-to-one head selects boxes in the graph. Every other export has no use for the number.
+    for flags in ["", " --format onnx", " --format onnx --decode"] {
+        t.err_msg(
+            2,
+            "usage",
+            "--max-det",
+            &format!("export --model {{0}} --output @out/no{flags} --max-det 5"),
+        );
+    }
     assert!(!t.join("out/bad-o2o.onnx").exists() && std::fs::read_dir(t.join("out")).unwrap().count() == 0);
 
     let mut bytes = std::fs::read(&tiny.best).unwrap();

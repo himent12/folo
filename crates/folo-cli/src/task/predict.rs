@@ -166,7 +166,7 @@ struct Run<T: Task> {
 
 impl<T: Task> Run<T> {
     fn open(file: &TaskFile, mut args: PredictArgs, out: Out) -> Result<Self, CliError> {
-        let inputs = Inputs::open(&mut args, T::NAME, T::FLAGS.contains(&"save_maps"))?;
+        let inputs = Inputs::open(&mut args, T::NAME)?;
         let (model, device, precision) = load::<T>("predict", file, &args.runtime)?;
         let imgsz = args.imgsz.unwrap_or(file.imgsz());
         Ok(Run { args, inputs, model, device, precision, imgsz, out, started: Instant::now() })
