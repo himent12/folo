@@ -52,18 +52,17 @@ impl GpuIdle {
         Device::Gpu(self.gpu.load(Ordering::SeqCst))
     }
 
-    /// Whether no request has run for the release time.
-    fn unused(&self) -> bool {
+    /// Whether no request has run for `ms` milliseconds.
+    fn unused(&self, ms: &AtomicU64) -> bool {
         // `active` first: a request that ends writes the time before it leaves `active`.
         self.active.load(Ordering::SeqCst) == 0
-            && self.now_ms().saturating_sub(self.last_ms.load(Ordering::SeqCst))
-                >= self.release_after_ms.load(Ordering::Relaxed)
+            && self.now_ms().saturating_sub(self.last_ms.load(Ordering::SeqCst)) >= ms.load(Ordering::Relaxed)
     }
 
     /// Frees the memory kept for the next images when no request has needed it for the release time. Returns whether it
     /// did.
     fn release_images(&self, images: &ImageDecoder) -> bool {
-        let unused = self.unused();
+        let unused = self.unused(&self.release_after_ms);
         if unused {
             images.clear();
         }
@@ -76,15 +75,17 @@ impl GpuIdle {
         self.cpu_used.store(true, Ordering::SeqCst);
     }
 
-    /// Frees the CPU buffers that the engine keeps for reuse (up to 1 GiB), once after each use and only when no request
-    /// or run has needed them for the release time. Returns whether it did.
+    /// Gives the system back the CPU buffers that the engine keeps for reuse (up to 1 GiB), once after each use and only
+    /// when no request or run has needed them for as long as cached predictors are kept. Before that, the next picture
+    /// would have to get them from the system again. Afterwards it has to load its model anyway. Returns whether it did.
     fn release_cpu_buffers(&self) -> bool {
-        let release = self.unused()
+        let release = self.unused(&self.predictors_after_ms)
             && self.now_ms().saturating_sub(self.run_ms.load(Ordering::SeqCst))
-                >= self.release_after_ms.load(Ordering::Relaxed)
+                >= self.predictors_after_ms.load(Ordering::Relaxed)
             && self.cpu_used.swap(false, Ordering::SeqCst);
         if release {
             folo_core::cpu::clear_buffer_cache();
+            trim_heap();
         }
         release
     }
@@ -92,6 +93,17 @@ impl GpuIdle {
     pub(super) fn using(self: &Arc<Self>) -> GpuUse {
         self.active.fetch_add(1, Ordering::SeqCst);
         GpuUse { idle: self.clone(), gpu: AtomicBool::new(false) }
+    }
+}
+
+/// Gives freed memory back to the system. glibc keeps freed blocks of up to 32 MiB for itself, and most buffers of a
+/// model are smaller: without this, more than half of an emptied buffer cache stays with the process. The C libraries of
+/// other systems have no such call.
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim` takes no pointers, locks the heap itself and may be called from any thread.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -232,8 +244,9 @@ mod tests {
     fn cpu_buffers_are_freed_once_after_the_last_request_or_run() {
         let idle = Arc::new(GpuIdle::new());
         drop(idle.using());
-        assert!(!idle.release_cpu_buffers(), "before the release time");
         idle.release_after_ms.store(0, Ordering::Relaxed);
+        assert!(!idle.release_cpu_buffers(), "while the models are kept");
+        idle.predictors_after_ms.store(0, Ordering::Relaxed);
         let request = idle.using();
         assert!(!idle.release_cpu_buffers(), "while a request runs");
         drop(request);
@@ -243,9 +256,9 @@ mod tests {
         assert!(idle.release_cpu_buffers());
 
         idle.run_seen();
-        idle.release_after_ms.store(60_000, Ordering::Relaxed);
+        idle.predictors_after_ms.store(60_000, Ordering::Relaxed);
         assert!(!idle.release_cpu_buffers(), "right after a run");
-        idle.release_after_ms.store(0, Ordering::Relaxed);
+        idle.predictors_after_ms.store(0, Ordering::Relaxed);
         assert!(idle.release_cpu_buffers(), "no request has to follow");
     }
 }

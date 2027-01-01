@@ -143,9 +143,8 @@ fn an_idle_server_keeps_no_cpu_buffers_of_a_finished_run() {
     let dir = TestDir::new("serving-limits-idle");
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     rt.block_on(async {
-        // The models are kept for longer than the test, so that only the release of buffers can empty the cache.
-        let store =
-            RealStore::open(dir.join("home")).gpu_idle_release(Duration::from_millis(500), 10 * PATIENCE);
+        let idle = Duration::from_millis(500);
+        let store = RealStore::open(dir.join("home")).gpu_idle_release(idle, idle);
         let app = Http::from_store(Arc::new(store));
         let ds = app.synth_ds("idle", 6).await;
         let train = json!({ "dataset_id": ds.id, "epochs": 1, "batch": 4, "imgsz": 64, "device": "cpu" });
