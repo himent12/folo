@@ -164,16 +164,29 @@ impl CheckpointProfile {
         if self.has_iou_head {
             return CheckpointTier::IouHeadO2m;
         }
-        if self.coco_fit
-            && self.is_coco_classes
-            && self.reg_max == COCO_REG_MAX
-            && self.strides == COCO_STRIDES
-            && self.in_channels == 3
-        {
+        if self.coco_fit && self.coco_mismatches().is_empty() {
             CheckpointTier::CocoO2m
         } else {
             CheckpointTier::CustomO2m
         }
+    }
+
+    /// What keeps the COCO-fitted score and edge rules from fitting this model, whether or not it is marked with
+    /// `folo.coco_fit`. Empty for a model with the geometry and the classes the rules were fitted on.
+    pub fn coco_mismatches(&self) -> Vec<String> {
+        [
+            (!self.is_coco_classes, "its classes are not the 80 COCO classes in their order".into()),
+            (self.reg_max != COCO_REG_MAX, format!("reg_max is {}, not {COCO_REG_MAX}", self.reg_max)),
+            (
+                self.strides != COCO_STRIDES,
+                format!("the strides are {:?}, not {COCO_STRIDES:?}", self.strides),
+            ),
+            (self.in_channels != 3, format!("it takes {} input channels, not 3", self.in_channels)),
+            (self.has_iou_head, "it has an iou_head, which scores its boxes itself".into()),
+        ]
+        .into_iter()
+        .filter_map(|(differs, what)| differs.then_some(what))
+        .collect()
     }
 }
 
@@ -325,6 +338,10 @@ pub fn nms_kind_as_str(kind: NmsKind) -> &'static str {
 
 const EDGE_ADVISORY: &str = "explicit refine_edges enabled on";
 const RANK_ADVISORY: &str = "explicit score=dfl-rank enabled on";
+/// For a model that could be COCO-fitted but is not marked. Any other custom model gets the notes that name no command,
+/// because `folo weights tables --coco-fit` would refuse it.
+const UNMARKED_BALANCED: &str = "this model has the 80 COCO classes but is not marked as fitted to COCO, so the balanced preset uses SEBF box fusion without dfl-rank (if it was trained on COCO, `folo weights tables FILE -o OUT --coco-fit` marks a copy)";
+const UNMARKED_ACCURATE: &str = "this model has the 80 COCO classes but is not marked as fitted to COCO, so the accurate preset uses SEBF + dfl-loop without dfl-rank and refine_edges (if it was trained on COCO, `folo weights tables FILE -o OUT --coco-fit` marks a copy)";
 
 impl ResolvedInference {
     fn has_override(&self, name: &str) -> bool {
@@ -438,8 +455,10 @@ impl ResolvedInference {
         self.notes.retain(|note| {
             !(self.rank_table.is_some() && note.starts_with(RANK_ADVISORY)
                 || self.edge_table.is_some() && note.starts_with(EDGE_ADVISORY)
+                || (auto_enabled_rank || auto_enabled_edges) && note == UNMARKED_ACCURATE
                 || auto_enabled_rank
-                    && (note.contains("skipping COCO-fitted dfl-rank")
+                    && (note == UNMARKED_BALANCED
+                        || note.contains("skipping COCO-fitted dfl-rank")
                         || note.contains("skips COCO-fitted dfl-rank")
                         || note.contains("COCO-fitted dfl-rank and refine_edges are not auto-enabled"))
                 || auto_enabled_edges
@@ -608,6 +627,7 @@ pub fn resolve_inference(
     );
 
     let tier = profile.tier_for(head);
+    let unmarked = !profile.coco_fit && profile.coco_mismatches().is_empty();
     let mut notes = Vec::new();
     let fusion_iou = pick!(fusion_iou).unwrap_or(FUSION_IOU);
     let nms_kind = pick!(nms_kind).unwrap_or_default();
@@ -631,6 +651,9 @@ pub fn resolve_inference(
         (Some(InferencePreset::Fast), _) => plain,
         (Some(InferencePreset::Balanced), CheckpointTier::CocoO2m) => {
             (BoxFusion::Sebf, RANK_IOU, ScoreRule::DflRank, false)
+        }
+        (Some(InferencePreset::Balanced), CheckpointTier::CustomO2m) if unmarked => {
+            noted(UNMARKED_BALANCED, sebf_plain)
         }
         (Some(InferencePreset::Balanced), CheckpointTier::CustomO2m) => noted(
             "balanced preset enables model-free SEBF box fusion and skips COCO-fitted dfl-rank for non-COCO checkpoints (pass score=dfl-loop or score=dfl-rank explicitly to override)",
@@ -656,6 +679,9 @@ pub fn resolve_inference(
                 ));
             }
             (BoxFusion::Sebf, RANK_IOU, ScoreRule::DflRank, edges)
+        }
+        (Some(InferencePreset::Accurate), CheckpointTier::CustomO2m) if unmarked => {
+            noted(UNMARKED_ACCURATE, (BoxFusion::Sebf, RANK_IOU, ScoreRule::DflLoop, false))
         }
         (Some(InferencePreset::Accurate), CheckpointTier::CustomO2m) => noted(
             "accurate preset uses analytical SEBF + dfl-loop for non-COCO checkpoints; COCO-fitted dfl-rank and refine_edges are not auto-enabled (pass them explicitly after validating on your dataset)",

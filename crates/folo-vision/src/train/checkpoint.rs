@@ -139,9 +139,6 @@ impl Trainer {
             });
         }
         meta.created = Some(rfc3339_now());
-        if self.extra_meta.get(crate::preset::COCO_FIT_META_KEY).is_some_and(|v| v.trim() == "true") {
-            meta.extra.insert(crate::preset::COCO_FIT_META_KEY.into(), "true".into());
-        }
         meta.extra.insert("folo.epoch".into(), (epoch + 1).to_string());
         let mut map = meta.to_map();
         map.insert("folo.fused".into(), "false".into());

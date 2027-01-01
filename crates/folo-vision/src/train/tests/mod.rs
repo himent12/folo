@@ -1,5 +1,6 @@
 //! Unit tests of the trainer's internals on micro runs.
 
+mod calibration;
 mod class_weights;
 mod freeze_and_lr;
 mod image_cache;

@@ -218,6 +218,15 @@ read the files. Verify both the checksums and an anonymous `folo weights pull`
 from a fresh cache before retiring a previous set. Existing caches retain their
 files until `pull --force`. See [Weights](CLI.md#weights) for paths and mirrors.
 
+Before you publish a detector trained on COCO, decide about its [COCO mark](CLI.md#coco-mark):
+
+1. Mark a copy with `folo weights tables best.folo -o marked.folo --coco-fit`.
+2. Compare both files on development images that the model was not trained on and that no published result uses. Run
+   `folo val` with `--preset balanced` and with `--preset accurate`, which adds the edge rules.
+3. Publish the marked file if it is better with both presets. If it is better with only one of them, say so in the
+   release notes, or fit tables for this model and attach them.
+4. Check `coco_fit` in `folo describe FILE --json` for the file that you upload.
+
 **If "latest" is a weights release.** When no published release is marked latest, GitHub picks one, which can be
 a weights release. Then `releases/latest/download/...` and `install.sh` without `--version` do not find the
 binaries. The fix is one flag on the newest FOLO release: `gh release edit v0.2.0 --latest`.

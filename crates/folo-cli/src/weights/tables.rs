@@ -1,9 +1,11 @@
 //! Edit detector calibration metadata without decoding or re-encoding weights.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use folo_nn::io::{Metadata, ModelFile};
-use folo_vision::preset::{COCO_FIT_META_KEY, file_has_coco_fit};
+use folo_vision::model::HeadMode;
+use folo_vision::preset::{COCO_FIT_META_KEY, CheckpointProfile, file_has_coco_fit, metadata_coco_fit};
 use serde_json::{Value, json};
 
 use crate::cli::WeightsTablesArgs;
@@ -25,6 +27,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Value, CliError> {
         "imgsz": meta.imgsz, "classes": meta.classes, "dtype": meta.dtype.as_str(),
         "fused": meta.fused, "packed": file.is_packed(), "ema": file.has_ema(),
         "rank_table": meta.rank_table_json().is_some(), "edge_table": meta.edge_table_json().is_some(),
+        "coco_fit": file_has_coco_fit(&file),
     }))
 }
 
@@ -44,18 +47,32 @@ pub(super) fn run(args: WeightsTablesArgs, out: Out) -> Result<(), CliError> {
     if edge.is_some() && meta.config.in_channels != 3 {
         return Err(invalid_config("--edge-table requires a 3-channel RGB model"));
     }
+    let profile = CheckpointProfile::from_file(&file);
+    if args.coco_fit {
+        let differs = profile.coco_mismatches();
+        if !differs.is_empty() {
+            return Err(invalid_config(format!(
+                "--coco-fit: the rules fitted on COCO do not fit this model: {}",
+                differs.join("; ")
+            ))
+            .hint("fit tables of its own and attach them with --rank-table and --edge-table"));
+        }
+    }
 
     let eng = |e| engine_error(COMMAND, e);
     let rank = rank.map(|t| t.to_compact_json_string()).transpose().map_err(eng)?;
     let edge = edge.map(|t| t.to_json_string()).transpose().map_err(eng)?;
     let has_rank = rank.is_some() || (!args.clear_rank_table && meta.rank_table_json().is_some());
     let has_edge = edge.is_some() || (!args.clear_edge_table && meta.edge_table_json().is_some());
+    let has_fit = args.coco_fit || (profile.coco_fit && !args.clear_coco_fit);
+    let notes = if has_fit { mark_notes(&profile, has_rank, has_edge) } else { Vec::new() };
     let protected = [Some(input.as_path()), args.rank_table.as_deref(), args.edge_table.as_deref()];
     OutputFile::write_explicit(COMMAND, output, args.overwrite, &protected, |w| {
         file.write_with_metadata_edits(w, |header| {
-            // A header edit changes the digest of a known published COCO release.
-            if file_has_coco_fit(&file) {
-                header.insert(COCO_FIT_META_KEY.into(), "true".into());
+            // A published COCO release is known by its digest, which a header edit changes.
+            let known_by_digest = profile.coco_fit && metadata_coco_fit(meta).is_none();
+            if args.coco_fit || args.clear_coco_fit || known_by_digest {
+                mark(header, has_fit, known_by_digest);
             }
             for (key, value, clear) in [
                 (Metadata::RANK_TABLE, rank, args.clear_rank_table),
@@ -72,8 +89,54 @@ pub(super) fn run(args: WeightsTablesArgs, out: Out) -> Result<(), CliError> {
     })?;
     out.record(&json!({
         "input": record_path(&input), "output": record_path(output), "arch": meta.arch,
-        "rank_table": has_rank, "edge_table": has_edge,
+        "rank_table": has_rank, "edge_table": has_edge, "coco_fit": has_fit, "notes": notes,
     }));
-    out.human(format!("Wrote {} (rank_table={has_rank}, edge_table={has_edge})", record_path(output)));
+    out.human(format!(
+        "Wrote {} (rank_table={has_rank}, edge_table={has_edge}, coco_fit={has_fit})",
+        record_path(output)
+    ));
+    out.human_lines(notes.iter().map(|n| format!("Note: {n}")));
     Ok(())
+}
+
+/// Writes or removes the mark. A model `known_by_digest` gets `"false"`, so that it stays unmarked even if its bytes
+/// were to come out unchanged.
+fn mark(header: &mut BTreeMap<String, String>, fit: bool, known_by_digest: bool) {
+    if fit || known_by_digest {
+        header.insert(COCO_FIT_META_KEY.into(), fit.to_string());
+    } else {
+        header.remove(COCO_FIT_META_KEY);
+    }
+}
+
+/// What a marked model does that its owner may not expect.
+fn mark_notes(profile: &CheckpointProfile, has_rank: bool, has_edge: bool) -> Vec<&'static str> {
+    [
+        (has_rank && !has_edge, "the accurate preset refines boxes with the built-in COCO edge table, because the model has a score table but no edge table of its own"),
+        (profile.default_head == HeadMode::O2o, "the model runs its NMS-free o2o head by default, where the mark has no effect; it counts with --head o2m"),
+    ]
+    .into_iter()
+    .filter_map(|(applies, note)| applies.then_some(note))
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cleared_mark_stays_cleared_for_a_model_known_by_its_digest() {
+        for (before, fit, known, after) in [
+            (None, true, false, Some("true")),
+            (None, true, true, Some("true")),
+            (Some("true"), false, false, None),
+            (None, false, true, Some("false")),
+            (None, false, false, None),
+        ] {
+            let mut header: BTreeMap<String, String> =
+                before.map(|v: &str| (COCO_FIT_META_KEY.into(), v.into())).into_iter().collect();
+            mark(&mut header, fit, known);
+            assert_eq!(header.get(COCO_FIT_META_KEY).map(String::as_str), after, "{before:?} {fit} {known}");
+        }
+    }
 }

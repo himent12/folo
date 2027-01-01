@@ -76,7 +76,7 @@ All values are strings; structured values are JSON encoded into a string.
 | `folo.best` | checkpoint | JSON: early-stopping state `{ "epoch": <best epoch, -1 if none>, "fitness": <best fitness, null if none> }`, see docs/MODEL.md (validation schedule) |
 | `folo.rank_table` | no | Compact DFL-Rank JSON from `bench/fusion/train_rank.py` with `num_features` 25 or 27. The 27-feature variant requires a v2 IoU head and `iou_alpha = 0`. |
 | `folo.edge_table` | no | Compact Box-Edges v1 JSON from `bench/fusion/train_edges.py --json` for RGB detectors. |
-| `folo.coco_fit` | no | `"true"` on COCO-fitted detection checkpoints/weights (used by preset resolution to gate COCO-calibrated `DFL-Rank` rules; preserved by `folo weights soup` only when every input carries `folo.coco_fit = "true"`) |
+| `folo.coco_fit` | no | `"true"` on COCO-fitted detection checkpoints/weights (used by preset resolution to gate COCO-calibrated `DFL-Rank` rules; [`folo weights tables`](CLI.md#coco-mark) sets and removes it; `"false"` unmarks a published file; training never keeps it; preserved by `folo weights soup` only when every input carries `folo.coco_fit = "true"`) |
 | `folo.wiou_iou_mean` | checkpoint, if `wiou_v3` | Decimal `f32` string holding the WIoU v3 running EMA `L_IoU_bar` for the one-to-many head |
 | `folo.wiou_iou_mean_o2o` | checkpoint, if `wiou_v3` + `o2o` | Decimal `f32` string holding the WIoU v3 running EMA `L_IoU_bar` for the one-to-one head |
 | `folo.nonfinite_streak` | checkpoint | Consecutive non-finite batch count at the end of the checkpoint's epoch (carried across resumes toward `MAX_NONFINITE_BATCHES = 10`) |
@@ -260,7 +260,7 @@ Older files fall back to the built-in COCO coefficients.
 bytes, including packed blocks, EMA and optimizer state. Detection weight export, Conv+BN
 fusion and LUT packing preserve both keys. `folo train --weights`, `folo weights soup`,
 structural `folo weights condense` and `folo quantize` discard them because transfer, averaging,
-pruning and int8 inference can change the detector outputs. Fit new tables for the resulting model.
+pruning and int8 inference can change the detector outputs. `folo train --resume` discards them too. Fit new tables for the resulting model.
 
 ## Packed detector weights
 
