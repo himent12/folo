@@ -581,7 +581,7 @@ fn setup_session(
         ),
         false,
     );
-    let model = open_model("predict", &args.model, &args.runtime, &shape)?;
+    let (model, _) = open_model("predict", &args.model, &args.runtime, &shape)?;
     if let Some((path, loaded)) = &cal {
         super::thresholds::check_thresholds_for_model(path, &loaded.calibration, model.classes().len())?;
     }

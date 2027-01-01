@@ -1,0 +1,40 @@
+//! The layers that a strict load fills do not come from the CPU buffer cache. Otherwise their memory goes there when the
+//! model moves to a GPU, and stays. Dropping the model returns the same tensors, so this test needs no GPU. It is alone in
+//! its file because the cache belongs to the whole process.
+
+use std::path::Path;
+
+use folo_core::cpu::{buffer_cache_bytes, clear_buffer_cache};
+use folo_core::rng::Rng;
+use folo_nn::io::ModelConfig;
+use folo_test_support::TestDir;
+use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
+use folo_vision::{Detector, FoloModel};
+
+/// What the cache holds after `path` was loaded and dropped on a thread that has ended. A running thread keeps some free
+/// buffers of its own, wherever they come from.
+fn left_by_a_load(path: &Path) -> usize {
+    clear_buffer_cache();
+    std::thread::scope(|s| s.spawn(|| drop(Detector::open(path).unwrap())).join()).unwrap();
+    buffer_cache_bytes()
+}
+
+#[test]
+fn a_loaded_model_leaves_no_weights_in_the_buffer_cache() {
+    let dir = TestDir::new("load-buffers");
+    let (v1, v2) = (dir.join("v1.folo"), dir.join("v2.folo"));
+    // Folding in the BatchNorm takes buffers of its own from the cache, so the files are fused.
+    let mut model = FoloModel::with_rng(ModelConfig::new("n", 2).unwrap(), &mut Rng::seed(1)).unwrap();
+    model.fuse().unwrap();
+    model.save(&v1).unwrap();
+    // This backbone has linear layers and free parameters besides convolutions.
+    let config = FoloV2Config::new("s", 2).unwrap().with_vit_backbone(Some("vit_t".into()));
+    let mut model = FoloV2Model::with_rng(config, &mut Rng::seed(2)).unwrap();
+    model.fuse().unwrap();
+    model.save(&v2).unwrap();
+
+    for path in [&v1, &v2] {
+        let (left, file) = (left_by_a_load(path), std::fs::metadata(path).unwrap().len() as usize);
+        assert!(left * 10 < file, "{}: {left} of {file} bytes", path.display());
+    }
+}
