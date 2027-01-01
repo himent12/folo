@@ -332,14 +332,15 @@ fn training_says_what_is_wrong_with_the_depths() {
     assert!(vs(&failed["error"]).contains("no training image has a measured depth between"), "{failed}");
 
     // 8-bit maps have no scale, in whichever split they are and however it is given.
-    for (split, scale) in [("val", "--set depth_scale=1000"), ("train", "--depth-scale 1000")] {
+    for (split, flag, value) in [("val", "--set depth_scale", "=1000"), ("train", "--depth-scale", " 1000")] {
         for entry in std::fs::read_dir(t.join("data/depths").join(split)).unwrap() {
             let gray = image::GrayImage::from_fn(64, 48, |x, _| image::Luma([if x < 16 { 51 } else { 204 }]));
             gray.save(entry.unwrap().path()).unwrap();
         }
-        let e = t.usage(&format!("{TRAIN} --epochs 1 {scale}"));
+        let e = t.usage(&format!("{TRAIN} --epochs 1 {flag}{value}"));
         let message = vs(&e["message"]);
         assert!(message.contains("has 8 bits") && message.contains(&format!("depths/{split}")), "{e}");
+        assert!(vs(&e["hint"]).contains(flag), "{e}");
     }
 
     // An image whose file ends in its pixels can be opened, but not read. Another one takes its place.

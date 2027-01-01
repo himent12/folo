@@ -223,8 +223,9 @@ masks/{train,val}/a.png    the same path and name, always a PNG
 
 ### Depth maps
 
-`dataset::depth::open_depth(folder, &units)` and [`folo val`](CLI.md#depth) with a depth model read images that have a
-depth map each, for the models of [VISION.md](VISION.md#monocular-depth):
+`dataset::depth::open_depth(folder, &units)`, `folo train --task depth` and `folo val` with a depth model
+([CLI.md](CLI.md#depth)) read images that have a depth map each, for the models of
+[VISION.md](VISION.md#monocular-depth):
 
 ```text
 dataset/

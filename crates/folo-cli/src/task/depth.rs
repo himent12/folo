@@ -153,9 +153,10 @@ fn normalized_maps(files: &DepthFiles, depth_scale: Option<f32>) -> Result<Optio
     let Some(first) = coarse().next() else { return Ok(None) };
     let first = json::path(&first.depth);
     if depth_scale.is_some() {
-        return Err(usage_err(format!("--depth-scale is for 16-bit depth maps, and {first} has 8 bits"))
+        return Err(usage_err(format!("a depth scale is for 16-bit depth maps, and {first} has 8 bits"))
             .hint(
-                "leave it out to read 8-bit maps as depths from 0 to 1, or save the distances with 16 bits",
+                "leave out --depth-scale, or --set depth_scale in `folo train`, to read 8-bit maps as depths from \
+                 0 to 1, or save the distances with 16 bits",
             ));
     }
     Ok(Some(format!(
