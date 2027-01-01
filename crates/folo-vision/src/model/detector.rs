@@ -184,8 +184,20 @@ impl Detector {
 
     /// Unfused storage for a complete copy by `ModelEma`. Never use for a partial transfer.
     pub(crate) fn for_ema(mc: &ModelConfig) -> Result<Self> {
+        Self::placeholder(mc, super::LayerInit::Ema(mc))
+    }
+
+    /// The detector inside a task model whose file will be loaded for `purpose`, always unfused. For inference it
+    /// holds zeros instead of weights drawn from `rng`, so load every tensor that the task model keeps.
+    pub(crate) fn for_task_file(mc: &ModelConfig, purpose: Purpose, rng: &mut Rng) -> Result<Self> {
+        match purpose {
+            Purpose::Inference => Self::placeholder(mc, super::LayerInit::LoadUnfused(mc)),
+            Purpose::Training => Self::from_model_config(mc, rng),
+        }
+    }
+
+    fn placeholder(mc: &ModelConfig, mut init: super::LayerInit) -> Result<Self> {
         mc.validate()?;
-        let mut init = super::LayerInit::Ema(mc);
         if mc.is_v2() {
             Ok(FoloV2Model::build(FoloV2Config::from_model_config(mc)?, &mut init)?.into())
         } else {

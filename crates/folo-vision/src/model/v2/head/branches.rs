@@ -263,7 +263,7 @@ impl PeakSuppress {
 
     fn build(c_cls: usize, num_classes: usize, init_ctx: &mut LayerInit) -> Self {
         let gate = init_ctx.conv2d(Conv2dConfig::new(c_cls, 1, 1));
-        let alpha_raw = Tensor::full([num_classes], PEAK_SUPPRESS_ALPHA_INIT).requires_grad_();
+        let alpha_raw = init_ctx.full([num_classes], PEAK_SUPPRESS_ALPHA_INIT).requires_grad_();
         PeakSuppress { gate, alpha_raw, num_classes }
     }
 

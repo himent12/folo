@@ -645,7 +645,9 @@ placeholders for weights it would otherwise draw at random. For fused files it b
 ordinary Conv+BN layers and v2 `WS-QARepConv3x3` layers directly as convolutions with bias.
 This skips allocating and folding the RepConv training branches. The loader still checks
 every tensor before returning a model. Training and transfer keep the seeded initialization
-so that layers skipped during partial loading retain their starting values.
+so that layers skipped during partial loading retain their starting values. The detector inside
+a model of another task (segmentation, pose, depth, classification, oriented boxes) gets the
+same placeholders. It is always built unfused, and a fused file folds it before it is loaded.
 
 Use `folo_vision::val::validate_rect_detector` or `folo val --rect` to evaluate the same
 canvas policy. The loader first resizes into a square. Before GPU staging or CPU inference,
