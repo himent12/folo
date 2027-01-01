@@ -567,7 +567,8 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   its config: every other field in the body must equal it or be omitted (`dataset_id` too; an empty `name` counts
   as omitted), except `device` and `compute`, which may change. Errors: `run_not_found`, `run_active` (still queued / running /
   stopping), `run_not_resumable` (it completed; start a new run with `weights` set to its model instead),
-  `invalid_config` (a field differs; the message names it), `dataset_not_found` (its dataset folder is gone).
+  `invalid_config` (a field differs; the message names it), `dataset_not_found` (its dataset folder is gone),
+  `422 invalid_weights` (a run that continues on a cloud connection has a damaged `weights/last.folo`; nothing is rented).
   `weights: <model id>` without `resume_run_id` starts a **new** run initialised from those weights (matching
   tensors load; the class outputs are re-initialised when the class lists differ; no optimizer state).
   `"checkpoint": "<model id>"` (feature `run_checkpoint`; not part of `Run.config`) starts a new run that

@@ -38,6 +38,8 @@ pub(super) const ATTEMPTS: u32 = 5;
 const GONE_POLLS: u32 = 10;
 const STATE_POLLS: u32 = 5;
 const COPY_RETRY_EVERY: Duration = Duration::from_secs(60);
+/// Early retries for a checkpoint that keeps arriving damaged.
+const DAMAGED_COPY_RETRIES: u32 = 3;
 const SLOW_STEP: Duration = Duration::from_secs(5);
 
 pub(crate) struct Job {
@@ -373,6 +375,8 @@ struct Exec {
     dir: PathBuf,
     queued_at: Option<u32>,
     copy_failed: Option<Instant>,
+    /// Checkpoint copies in a row that arrived damaged.
+    damaged_copies: u32,
     copying: Option<Copying>,
     // One coordinator owns the run lock and publishes progress. Scoped helpers share the
     // first failure, so a refused allocation interrupts every other boot or upload.
@@ -392,6 +396,7 @@ impl Exec {
             dir,
             queued_at: None,
             copy_failed: None,
+            damaged_copies: 0,
             copying: None,
             coordinator_lock: Some(lock),
             launch_error: None,
@@ -584,14 +589,10 @@ impl Exec {
                 ),
             ));
         }
-        let Some((resume_epoch, ckpt_best)) = self.entry.resumable_checkpoint() else {
-            let reason = if self.dir.join("weights").join("last.folo").is_file() {
-                "the synced weights/last.folo has no incomplete training state to auto-resume from"
-            } else {
-                "no synced checkpoint (weights/last.folo) is available to auto-resume from"
-            };
-            return Err(failed("cloud_instance_lost", format!("{why}; {reason}")));
-        };
+        let (resume_epoch, ckpt_best) = self
+            .entry
+            .resumable_checkpoint()
+            .map_err(|reason| failed("cloud_instance_lost", format!("{why}; {reason}")))?;
         if let Some(id) = self.private.instance_id.as_deref()
             && !self.core.ledger.begin_release(id).unwrap_or(false)
         {
@@ -618,7 +619,7 @@ impl Exec {
             self.private.after_epoch,
             self.private.after_log,
         ) = (true, 0, 0, 0);
-        (self.queued_at, self.copy_failed) = (None, None);
+        (self.queued_at, self.copy_failed, self.damaged_copies) = (None, None, 0);
         self.entry.rollback_to_checkpoint(resume_epoch, ckpt_best);
         self.save();
 

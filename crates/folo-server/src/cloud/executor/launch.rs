@@ -302,11 +302,12 @@ impl Exec {
                     "during preemption recovery",
                 )
                 .and_then(|()| {
-                    if self.entry.resumable_checkpoint().is_none() {
-                        Err(failed("cloud_instance_lost", "server restarted during preemption recovery, but no incomplete weights/last.folo is available to resume from"))
-                    } else {
-                        Ok(())
-                    }
+                    self.entry.resumable_checkpoint().map(drop).map_err(|why| {
+                        failed(
+                            "cloud_instance_lost",
+                            format!("server restarted during preemption recovery, but {why}"),
+                        )
+                    })
                 });
             if let Err(halt) = check {
                 self.private.recovering_preemption = false;

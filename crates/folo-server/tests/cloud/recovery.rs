@@ -588,6 +588,7 @@ fn preemption_during_replacement_sync_auto_reprovisions_again() {
 fn restart_during_preemption_recovery_continues_auto_resume() {
     let e = Env::tuning("cloud-spot-restart-backoff", |t| t.preemption_backoff = Duration::from_secs(60));
     let (home1, home2, cloud) = (e.home.clone(), e.dir.join("home2"), e.cloud.clone());
+    let damaged = e.dir.join("damaged");
     let run = e.start_synced(3);
     cloud.kill(0);
     let cjson = home1.join("runs").join(&run.id).join("cloud.json");
@@ -600,10 +601,25 @@ fn restart_during_preemption_recovery_continues_auto_resume() {
     });
 
     copy_dir_without_locks(&home1, &home2);
+    copy_dir_without_locks(&home1, &damaged);
     e.store.stop_run(&run.id).unwrap();
     let _ = e.finish(&run.id);
     e.store.shutdown();
     drop(e.store);
+
+    let last = damaged.join("runs").join(&run.id).join("weights/last.folo");
+    let good = std::fs::read(&last).unwrap();
+    std::fs::write(&last, &good[..good.len() / 2]).unwrap();
+    let store = plane(&damaged, &cloud, fast());
+    let failed = finished(&store, &run.id);
+    assert_eq!((failed.status, cloud.calls(Call::Launch)), (RunStatus::Failed, 1));
+    let error = failed.error.unwrap();
+    for part in
+        ["restarted during preemption recovery, but no incomplete weights/last.folo", "last.folo is damaged"]
+    {
+        assert!(error.contains(part), "{error}");
+    }
+    store.shutdown();
 
     cloud.hold_epochs(false);
     let store2 = plane(&home2, &cloud, fast());

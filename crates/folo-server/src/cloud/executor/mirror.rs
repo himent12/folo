@@ -17,7 +17,9 @@ use crate::cloud::worker;
 use crate::runs::run_model_id;
 use crate::util::{rfc3339, unix_now};
 
-use super::{COPY_RETRY_EVERY, Copying, Exec, Halt, LOG_PAGE, SLOW_STEP, failed, staged_copy};
+use super::{
+    COPY_RETRY_EVERY, Copying, DAMAGED_COPY_RETRIES, Exec, Halt, LOG_PAGE, SLOW_STEP, failed, staged_copy,
+};
 
 impl Exec {
     pub(super) fn mirror(&mut self, client: &Client, run_id: &str) -> folo_client::Result<Option<Run>> {
@@ -110,7 +112,7 @@ impl Exec {
         self.reap_copy();
         let every = self.core.tuning.checkpoint_every;
         let due = self.private.synced.is_none_or(|t| unix_now() - t >= every.as_secs_f64())
-            && self.copy_failed.is_none_or(|t| t.elapsed() >= COPY_RETRY_EVERY.min(every));
+            && self.copy_failed.is_none_or(|t| t.elapsed() >= retry_after(self.damaged_copies, every));
         if epoch_done && active && due && self.copying.is_none() {
             self.start_copy(client, run_id);
         }
@@ -128,7 +130,7 @@ impl Exec {
             std::fs::create_dir_all(&weights).map_err(TransferError::Io)?;
             let stop = || cancelled.load(Ordering::SeqCst) || core.halt.is_on() || entry.stop_requested();
             let mut ctl = Control { progress: &mut |_| {}, stop: &stop, backoff: transfer::FIRST_BACKOFF };
-            let fetched = transfer::download(&client, &path, &dest, &mut ctl).map(drop);
+            let fetched = transfer::download(&client, &path, &dest, &mut ctl).and_then(|_| check_copy(&dest));
             if cancelled.load(Ordering::SeqCst) {
                 let _ = std::fs::remove_file(&dest);
             }
@@ -163,14 +165,18 @@ impl Exec {
         });
         match placed {
             Ok(()) => {
-                self.copy_failed = None;
+                (self.copy_failed, self.damaged_copies) = (None, 0);
                 self.synced_now();
             }
             Err(TransferError::Stopped) => {}
             Err(TransferError::Failed(e)) if e.code() == "model_not_found" => {}
             Err(e) => {
                 self.copy_failed = Some(Instant::now());
-                self.warn(format!("copying weights/last.folo (retried later): {e}"));
+                let damaged = is_damaged(&e);
+                self.damaged_copies += u32::from(damaged);
+                if !damaged || self.damaged_copies == 1 {
+                    self.warn(format!("copying weights/last.folo (retried later): {e}"));
+                }
             }
         }
     }
@@ -247,9 +253,15 @@ impl Exec {
         let mut ctl = Control { progress: &mut progress, stop: &stop, backoff: transfer::FIRST_BACKOFF };
         let (staged, dest) = (weights.join(format!(".{file}.final.download")), weights.join(file));
         match transfer::download(bounded.as_ref().unwrap_or(client), &path, &staged, &mut ctl)
-            .and_then(|_| publish(&staged, &dest, &mut || {}).map_err(TransferError::Io))
+            .and_then(|_| check_copy(&staged))
+            .and_then(|()| publish(&staged, &dest, &mut || {}).map_err(TransferError::Io))
         {
             Ok(()) => {}
+            // Not fetched again: the instance is paid for until both files are here.
+            Err(e) if is_damaged(&e) => {
+                let _ = std::fs::remove_file(&staged);
+                return Err(e);
+            }
             Err(TransferError::Failed(e)) if e.code() == "model_not_found" => return Ok(false),
             Err(_) if timed_out() && !self.core.halt.is_on() => {
                 return Err(TransferError::Io(std::io::Error::new(
@@ -324,6 +336,29 @@ impl Exec {
     }
 }
 
+/// Opens a weights file copied from a worker, so that a damaged one never replaces an earlier good copy. An intact file
+/// of a newer FOLO passes. It is closed again on return, because Windows does not rename an open file.
+fn check_copy(staged: &Path) -> std::result::Result<(), TransferError> {
+    use std::io::{Error, ErrorKind};
+    match folo_vision::train::open_checkpoint(staged) {
+        Ok(_) | Err(folo_vision::Error::Nn(folo_nn::Error::Metadata(_))) => Ok(()),
+        Err(e) => {
+            tracing::debug!("a weights file copied from a worker is damaged: {e}");
+            let why = "the copy arrived damaged and was thrown away; an earlier copy, if there is one, stays";
+            Err(TransferError::Io(Error::new(ErrorKind::InvalidData, why)))
+        }
+    }
+}
+
+fn is_damaged(e: &TransferError) -> bool {
+    matches!(e, TransferError::Io(e) if e.kind() == std::io::ErrorKind::InvalidData)
+}
+
+/// How long a failed checkpoint copy waits. One that stays damaged is soon fetched no more often than a good one.
+fn retry_after(damaged_copies: u32, every: Duration) -> Duration {
+    if damaged_copies > DAMAGED_COPY_RETRIES { every } else { COPY_RETRY_EVERY.min(every) }
+}
+
 /// Publish a staged mirror file and report retries to the caller.
 pub(crate) fn publish(staged: &Path, dest: &Path, retrying: &mut dyn FnMut()) -> std::io::Result<()> {
     let placed = folo_nn::io::rename_over_observed(staged, dest, folo_nn::io::RenameRetry::DEFAULT, retrying);
@@ -337,8 +372,9 @@ pub(crate) fn publish(staged: &Path, dest: &Path, retrying: &mut dyn FnMut()) ->
 mod tests {
     use folo_test_support::TestDir;
     use std::path::PathBuf;
+    use std::time::Duration;
 
-    use super::publish;
+    use super::{check_copy, is_damaged, publish, retry_after};
 
     fn staged_pair(name: &str) -> (TestDir, PathBuf, PathBuf) {
         let dir = TestDir::new(name);
@@ -370,6 +406,29 @@ mod tests {
         std::fs::create_dir(&dest).unwrap();
         assert!(publish(&staged, &dest, &mut || {}).is_err());
         assert!(dest.is_dir() && names(&dir) == ["last.folo"]);
+    }
+
+    #[test]
+    fn a_damaged_copy_is_refused_and_an_intact_one_of_a_newer_folo_is_not() {
+        let (_dir, staged, dest) = staged_pair("cloud-check-copy");
+        let header = br#"{"__metadata__":{"folo.format":"99"}}"#;
+        let newer = [&(header.len() as u64).to_le_bytes()[..], header].concat();
+        for damaged in [&newer[..20], &[]] {
+            std::fs::write(&staged, damaged).unwrap();
+            assert!(is_damaged(&check_copy(&staged).unwrap_err()));
+        }
+        std::fs::write(&staged, &newer).unwrap();
+        check_copy(&staged).unwrap();
+        publish(&staged, &dest, &mut || panic!("the check still holds the file open")).unwrap();
+        assert!(std::fs::read(&dest).unwrap() == newer);
+    }
+
+    #[test]
+    fn a_checkpoint_that_stays_damaged_is_not_fetched_every_minute() {
+        let s = Duration::from_secs;
+        for (damaged, every, wait) in [(0, 600, 60), (3, 600, 60), (4, 600, 600), (0, 10, 10), (4, 10, 10)] {
+            assert_eq!(retry_after(damaged, s(every)), s(wait));
+        }
     }
 
     #[cfg(windows)]
