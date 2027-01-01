@@ -1,8 +1,9 @@
-# FOLO detector: model and training specification (v1)
+# FOLO detector: model and training specification
 
-This is the normative spec for the FOLO detector family (`folo-n/s/m/l/x`), its loss, its training recipe and its
-inference path. folo-nn implements the blocks, folo-vision implements the model, head, assigner, loss, trainer and
-predictor. If code and this file disagree, one of them is a bug: fix the code, or change this file in the same PR.
+This is the normative spec for the FOLO detectors, their loss, their training recipe and their inference path.
+Sections 2 to 6 define the V1 architecture and section 11 defines V2. folo-nn implements the blocks, folo-vision
+implements the model, head, assigner, loss, trainer and predictor. If code and this file disagree, one of them is a bug:
+fix the code, or change this file in the same PR.
 
 Conventions used throughout:
 - Tensors are `NCHW`, `f32`. Images enter the model as RGB in `[0, 1]` (`u8 / 255`), no mean/std normalisation.
@@ -16,16 +17,35 @@ Conventions used throughout:
 - Input height and width must be multiples of 32 (the largest stride). Training and validation use square inputs;
   prediction may use rectangular ones (§9.2).
 
+## Model names and architectures
+
+The public model names are `folo-n` (Nano), `folo-s` (Small), `folo-m` (Medium), `folo-l` (Large) and `folo-x`
+(Extra large). `folo-n` and `folo-s` have [pretrained downloads](CLI.md#weights).
+
+FOLO has two detector architectures. **V1** is the earlier, legacy architecture. **V2** is the new one, called
+FOLO v2-Iso in §11. Training from scratch chooses between them by name, and `folo2-*` is the technical name of V2:
+
+| In a command | What it uses |
+|---|---|
+| `folo predict --model folo-n`, `folo train --weights folo-n` | the download with that name, with the architecture stored in it |
+| `folo train --model folo-n` to `folo-x` | a new V1 model |
+| `folo train --model folo2-n` to `folo2-x` | a new V2 model (`--recipe frontier`, `vit` and `convnext` work only with V2) |
+
+A file name does not settle the architecture. The current `folo-n.folo` is a V1 model with the
+[compact box head](#compact-nano-box-head), and the current `folo-s.folo` is a V2 model. Every `.folo` file records its
+own in [`folo.config`](FORMAT.md): `"family": "folo"` is V1 and `"family": "folo2"` is V2. The `v2` in the release tag
+`models-v2` and in older weights such as `folo-n-coco-v2` counts releases or training runs, not architectures.
+
 ## 0. Summary of decisions
 
-| topic | FOLO v1 choice |
+| topic | V1 choice |
 |---|---|
 | topology | YOLO11-class: Conv stem, C3k2 stages, SPPF, C2PSA (attention at P5 only), PAN-FPN neck, 3 levels (P3/P4/P5, strides 8/16/32) |
 | scales | `n s m l x` = YOLO11 depth/width/max-channel multipliers; parameter shapes identical to YOLO11 (verified, §4) |
 | head | anchor-free, decoupled box/class branches, DFL box regression with `reg_max = 16`, one-to-many + NMS by default; `head = "o2o"` adds the NMS-free one-to-one branch (dual assignment, predicts without NMS, §6.6) |
 | assigner | task-aligned (TAL): `top_k = 10`, `alpha = 0.5`, `beta = 6.0`, CIoU overlaps, small-target box enlargement to 16 px, deterministic ties |
 | loss | `7.5 · CIoU + 0.5 · BCE + 1.5 · DFL`, each normalised by the target-score sum, times the batch size |
-| optimizer | `auto`: MuSGD (SGD + Nesterov plus a Muon step on conv weights) for every run since rule 4; v1 picked AdamW for short runs, SGD for long ones (§8.2) |
+| optimizer | `auto`: MuSGD (SGD + Nesterov plus a Muon step on conv weights) for every run since rule 4; the first version picked AdamW for short runs, SGD for long ones (§8.2) |
 | schedule | linear LR decay to `lrf = 0.01`, 3 warmup epochs (bias LR 0.1 → lr0, momentum 0.8 → 0.937), nominal batch 64 via gradient accumulation |
 | EMA | `d = 0.9999 · (1 − exp(−updates / 2000))`, over parameters and BN running stats |
 | precision | f32 training by default, opt-in f16 AMP with dynamic loss scaling (§8.8); f32, f16, or CPU int8 (§9.6) inference after Conv+BN fusion |
@@ -91,7 +111,7 @@ are broken by index and conflicts are resolved only among the ground truths that
 reference leaves ties to the GPU top-k, and resolves conflicts across all ground truths. Ours is deterministic and
 easier to test.
 
-**Optimizer: SGD and AdamW in v1, MuSGD since.** v1 left out MuSGD (YOLO26: a batched Newton–Schulz
+**Optimizer: SGD and AdamW at first, MuSGD since.** The first version left out MuSGD (YOLO26: a batched Newton–Schulz
 orthogonalisation for every conv weight, a lot of new kernel surface for a gain reported mainly on long COCO runs)
 and had `auto` pick SGD with Nesterov momentum for long runs and AdamW with the reference's class-count-fitted LR for
 short runs and small datasets. MuSGD has since been implemented (§8.2) and measured: it beats both on every run
@@ -101,7 +121,7 @@ length tried, fine-tunes included, so `auto` rule 4 picks it everywhere (docs/no
 epochs (it removes the train/test distribution gap), EMA (smoother, better validation weights for one extra copy of the weights), LR and
 momentum warmup with a high bias LR (stability in the first epoch), gradient-norm clipping at 10 (insurance against
 spikes), the nominal batch of 64 with gradient accumulation (the recipe works at any batch size that fits in memory),
-and the prior-probability bias init (a sane initial classification loss). **Left out of v1:** mixup, copy-paste,
+and the prior-probability bias init (a sane initial classification loss). **Left out of the first version:** mixup, copy-paste,
 multi-scale training, rectangular training batches, AMP, label smoothing and test-time augmentation. They are
 either small or negative for n/s models, or they add pipeline complexity before we can measure them.
 
@@ -1526,7 +1546,7 @@ Measured on an RTX 4080 SUPER with 1920 COCO images, batch 16 and 640 pixels: a 
   (Rust API), the time is checked between epochs only, where `save_checkpoint` works. The learning rate follows `epochs`,
   not the time, so a run that stops early never reached its low final rate: choose `epochs` so that they fit. A local
   swarm checks before each epoch only, on the clock of its first worker.
-- v1 reports training losses only (API `Epoch.train_loss`). Validation loss is not computed.
+- The trainer reports training losses only (API `Epoch.train_loss`). Validation loss is not computed.
 
 ### 8.8 Mixed precision (`amp`)
 Opt-in (`amp = true`, `folo train --amp`; default `false`), as `torch.autocast` + `torch.cuda.amp.GradScaler`:
@@ -1941,7 +1961,8 @@ folo-wasm uses it) weigh every side alike, which is `vote`. The NMS-free `o2o` s
 
 **Chosen how.** Hill-climb 3's lane `fusion` (docs/notes/hill/r3-fusion.md) compared hard-NMS settings, Soft-NMS,
 Matrix NMS, per-level score offsets, DFL temperature and windowed expectations, box voting variants, lattice pooling
-of the distributions and this fusion on 5000 seeded train2017 images (folo-n v1, v2 and folo-s), then read val2017
+of the distributions and this fusion on 5000 seeded train2017 images (`folo-n-coco`, `folo-n-coco-v2`
+and `folo-s-coco`), then read val2017
 once. The best combination for COCO AP is `--fusion dfl --iou 0.65 --max-det 1000` (`fusion_iou` 0.75). On
 val2017 it adds +0.0043 (folo-n-coco), +0.0034 (folo-n-coco-v2) and +0.0025 (folo-s-coco) AP over §9.3, of which
 voting alone gives most; the DFL weights add +0.0003 to +0.0010 over voting (paired bootstrap intervals in the note).

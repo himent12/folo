@@ -128,16 +128,16 @@ with the last 10 epochs mosaic-free, HSV, flips, scale and translate jitter, and
 
 ```sh
 folo train --data my-data --model folo-s --epochs 100 --imgsz 640
-folo train --data my-data --model folo2-l --recipe frontier --amp          # zero-teacher FOLO v2 CNN frontier recipe
-folo train --data my-data --model folo2-l --recipe vit --amp               # zero-teacher FOLO v2 ViT+STA + auto AdamW/LLRD
-folo train --data my-data --recipe convnext --amp --weights convnext_s.folo   # FOLO v2 with a pretrained ConvNeXt backbone
+folo train --data my-data --model folo2-l --recipe frontier --amp          # zero-teacher V2 CNN frontier recipe
+folo train --data my-data --model folo2-l --recipe vit --amp               # zero-teacher V2 ViT+STA + auto AdamW/LLRD
+folo train --data my-data --recipe convnext --amp --weights convnext_s.folo   # V2 with a pretrained ConvNeXt backbone
 ```
 
 Things to know:
-- **Zero-teacher recipes (`--recipe`)**: pass `--recipe frontier` for FOLO v2's full zero-teacher CNN stack or `--recipe vit` for a scale-matched ViT+STA backbone (`vit_t` on `n`/`s`, `dinov2_s_reg4` on `m`/`l`/`x`) with gradient checkpointing and automatic `AdamW` + LLRD (`auto` rule 7). `--recipe convnext` does the same with a ConvNeXt backbone (`convnext_t` on `n`/`s`/`m`, `convnext_s` on `l`, `convnext_b` on `x`); [`scripts/convert_backbone.py`](../scripts/README.md#convert_backbonepy) writes its pretrained `--weights`. Any explicit flag or `--set key=val` cleanly overrides the recipe.
-- **Training from scratch** supports both detector families: FOLO v1 (`folo-n`, `folo-s`, `folo-m`, `folo-l`, `folo-x`)
-  and FOLO v2-Iso (`folo2-n`, `folo2-s`, `folo2-m`, `folo2-l`, `folo2-x`).
-  The standard v1 Nano has 2.6 M parameters and 6.5 GFLOPs at 640, and Small has 9.5 M
+- **Zero-teacher recipes (`--recipe`)**: pass `--recipe frontier` for V2's full zero-teacher CNN stack or `--recipe vit` for a scale-matched ViT+STA backbone (`vit_t` on `n`/`s`, `dinov2_s_reg4` on `m`/`l`/`x`) with gradient checkpointing and automatic `AdamW` + LLRD (`auto` rule 7). `--recipe convnext` does the same with a ConvNeXt backbone (`convnext_t` on `n`/`s`/`m`, `convnext_s` on `l`, `convnext_b` on `x`); [`scripts/convert_backbone.py`](../scripts/README.md#convert_backbonepy) writes its pretrained `--weights`. Any explicit flag or `--set key=val` cleanly overrides the recipe.
+- **Training from scratch**: `--model folo-n` to `folo-x` train V1, the earlier architecture. `--model folo2-n` to
+  `folo2-x` train V2, the new one. The recipes above work only with V2 ([names and architectures](MODEL.md#model-names-and-architectures)).
+  The standard V1 Nano has 2.6 M parameters and 6.5 GFLOPs at 640, and Small has 9.5 M
   and 21.6 GFLOPs. The [pretrained downloads](CLI.md#weights) use different heads
   or backbones. Use `--weights` to inherit the downloaded architecture.
 - **Small objects**: use a larger `--imgsz` (a multiple of 32) when targets are only a few pixels across at 640 px.
@@ -181,7 +181,7 @@ are re-initialised, and everything else is kept. As a check: fine-tuning the sha
 
 ### Fine-tune from pretrained weights
 
-Choose `folo-n` for a compact detector or `folo-s` for the larger v2 Plus model.
+Choose `folo-n` (Nano) for speed or `folo-s` (Small) for higher accuracy.
 Each file contains COCO weights for prediction and fine-tuning. The CLI verifies
 the release checksum and caches the file under `~/.folo/weights/` by default.
 
@@ -193,7 +193,9 @@ folo train --data my-data --weights folo-n --epochs 20
 ```
 
 Use `--weights` to inherit the downloaded model's architecture. In a training
-command, `--model folo-n` and `--model folo-s` select scratch architectures.
+command, `--model folo-n` and `--model folo-s` start from scratch with the V1
+architecture. The `folo-s` download is a V2 model, so `--model folo-s` and
+`--weights folo-s` train [different networks](MODEL.md#model-names-and-architectures).
 If the selected weights are missing, the CLI shows the [pull command](CLI.md#weights)
 before starting any training.
 
