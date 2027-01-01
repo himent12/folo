@@ -34,6 +34,7 @@ depend on it. The box maths, decode, NMS, metrics and assigner work on plain sli
 | `src/train/lora.rs` | LoRA fine-tuning runs: what is frozen, the averaged factors, the `best.lora.folo` file and `Detector::open_with_lora` |
 | `src/train/image_cache.rs` | What a run's log says about its disk cache of training images (`TrainOptions::cache`) |
 | `src/train/view.rs`, `class_weights.rs`, `time_limit.rs` | Opt-in training controls: the part of the dataset a run sees (`classes`, `single_cls`, `fraction`), the weight of each class in the classification loss, and the time limit |
+| `src/train/tests/checksum.rs` | Which damaged checkpoints a resume refuses, and what it says then |
 | `src/train/plots.rs` | The plots of a run (`TrainConfig::plots`), drawn with `src/plots/`: at the start, and after each epoch on a thread |
 | `src/train/trackers/` | Records of a run for other tools ([VISION.md](../../docs/VISION.md#experiment-trackers)): `mod.rs` (`TrackerConfig`, the `TrainTracker` trait), `csv.rs`, `tensorboard.rs`, `jsonl.rs`, `webhook.rs` |
 | `src/readout.rs` | Lazy loading of [embedded detector tables](../../docs/VISION.md#embedded-detector-calibration), JSON conversion, dimension checks and fingerprints for DFL-Rank and Box-Edges. `readout/tests.rs` checks selection, transfer and prediction/validation parity |

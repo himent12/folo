@@ -12,15 +12,23 @@ use folo_nn::io::{
 use folo_nn::{EmaState, Module};
 
 use super::{
-    AMP_KEY, CLOSE_MOSAIC_KEY, NONFINITE_STREAK_KEY, SOURCES_KEY, STEP_KEY, TRAIN_IMAGES_KEY, Trainer,
-    WIOU_IOU_MEAN_KEY, WIOU_IOU_MEAN_O2O_KEY, f32_decimal, rfc3339_now,
+    AMP_KEY, CLOSE_MOSAIC_KEY, DATA_CRC_KEY, EMA_CRC_KEY, NONFINITE_STREAK_KEY, SOURCES_KEY, STEP_KEY,
+    TRAIN_IMAGES_KEY, Trainer, WIOU_IOU_MEAN_KEY, WIOU_IOU_MEAN_O2O_KEY, f32_decimal, rfc3339_now,
 };
 use crate::error::{Error, Result};
 use crate::loss::BoxLossKind;
 
-/// Opens the checkpoint that a run continues from. If its content is unreadable, the error names the file, and says what
-/// to do about a damaged one. That is part of the message because the server shows a failed run's message only.
+/// Opens the checkpoint that a run continues from, and compares its checksum if it has one. If its content is unreadable
+/// or not what was written, the error names the file, and says what to do about a damaged one. That is part of the
+/// message because the server shows a failed run's message only.
 pub fn open_checkpoint(path: &Path) -> Result<ModelFile> {
+    let file = open_unchecked(path)?;
+    check_data(path, &file)?;
+    Ok(file)
+}
+
+/// [`open_checkpoint`] without the checksum, for the workers of a local swarm, which has compared it before.
+pub(super) fn open_unchecked(path: &Path) -> Result<ModelFile> {
     use folo_nn::Error::{Format, Load, Metadata};
     let shown = || folo_api::json::path(path);
     let damaged = |reason: String| {
@@ -39,11 +47,55 @@ pub fn open_checkpoint(path: &Path) -> Result<ModelFile> {
     Ok(file)
 }
 
+/// Writes a checkpoint atomically, with its checksums. [`check_data`] compares the one of the whole file.
+pub(super) fn write_checkpoint(path: &Path, (map, tensors): &mut FileContents) -> Result<()> {
+    let train = map.get_mut("folo.train").expect("a checkpoint has folo.train");
+    let mut json: serde_json::Value = serde_json::from_str(train).expect("folo.train is JSON");
+    json[DATA_CRC_KEY] = folo_nn::io::safetensors::data_crc32(tensors)?.into();
+    let ema: Vec<_> = tensors.iter().filter(|(name, _)| name.starts_with("ema.")).cloned().collect();
+    if !ema.is_empty() {
+        json[EMA_CRC_KEY] = folo_nn::io::safetensors::data_crc32(&ema)?.into();
+    }
+    *train = json.to_string();
+    Ok(folo_nn::io::safetensors::write_file(path, Some(map), tensors)?)
+}
+
+/// Whether the tensors of a checkpoint are the ones that were written. `None` if the file has no checksum.
+fn intact(file: &ModelFile) -> Option<bool> {
+    let written = file.checkpoint()?.train.get(DATA_CRC_KEY)?.as_u64()?;
+    Some(written == u64::from(file.data_crc32()))
+}
+
+/// Refuses a checkpoint whose tensors are not the ones that were written. Zeros or parts of another file leave the
+/// container readable, and the run would train on with them.
+fn check_data(path: &Path, file: &ModelFile) -> Result<()> {
+    if intact(file) != Some(false) {
+        return Ok(());
+    }
+    // A hard link to the damaged file fails in the same way, so this names only another, whole file.
+    let best = ModelFile::open(path.with_file_name("best.folo")).ok().filter(|f| intact(f) == Some(true));
+    let best = best.and_then(|f| Some(f.checkpoint()?.epoch)).map_or_else(String::new, |epoch| {
+        format!(", or resume from best.folo next to it, which is intact and ends with epoch {epoch}")
+    });
+    let ema = file.checkpoint().and_then(|c| c.train.get(EMA_CRC_KEY)?.as_u64());
+    // --weights alone would take the trained weights, which may be the damaged part.
+    let fresh = if ema.is_some() && ema == file.ema_crc32().map(u64::from) {
+        "The averaged weights in the refused file are whole, so a new run can start from them with --weights and --set \
+         transfer_load_ema=true"
+    } else {
+        "If it was changed on purpose, start a new run from it with --weights"
+    };
+    Err(Error::Nn(folo_nn::Error::Load(format!(
+        "{} does not match its checksum: it is damaged, or another tool changed it. If it was copied here, copy it \
+         again{best}. {fresh}",
+        folo_api::json::path(path)
+    ))))
+}
+
 impl Trainer {
     /// Write the complete training state (FORMAT.md checkpoint) to `path`, atomically, at an epoch boundary.
     pub fn save_checkpoint(&self, path: impl AsRef<Path>) -> Result<()> {
-        let (map, tensors) = self.checkpoint_snapshot()?;
-        Ok(folo_nn::io::safetensors::write_file(path.as_ref(), Some(&map), &tensors)?)
+        write_checkpoint(path.as_ref(), &mut self.checkpoint_snapshot()?)
     }
 
     pub(super) fn checkpoint_snapshot(&self) -> Result<FileContents> {

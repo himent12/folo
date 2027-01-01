@@ -72,10 +72,10 @@ impl Drop for WriterThread {
 }
 
 impl EpochFiles {
-    fn write(self) -> Result<()> {
+    fn write(mut self) -> Result<()> {
         #[cfg(test)]
         tests::wrote(&self);
-        folo_nn::io::safetensors::write_file(&self.last, Some(&self.contents.0), &self.contents.1)?;
+        super::checkpoint::write_checkpoint(&self.last, &mut self.contents)?;
         if let Some(best) = &self.best {
             promote_best(&self.last, best)?;
         }

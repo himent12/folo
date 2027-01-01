@@ -182,7 +182,10 @@ impl Trainer {
         overrides: ResumeOverrides,
     ) -> Result<Self> {
         let (path, shown) = (checkpoint.as_ref(), folo_api::json::path(checkpoint.as_ref()));
-        let file = super::checkpoint::open_checkpoint(path)?;
+        let file = match &source {
+            Source::Whole(_) => super::checkpoint::open_checkpoint(path)?,
+            Source::View(..) => super::checkpoint::open_unchecked(path)?,
+        };
         let c = file
             .checkpoint()
             .ok_or_else(|| Error::Config(format!("{shown} is a weights file, not a training checkpoint")))?;
