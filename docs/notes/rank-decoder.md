@@ -136,8 +136,10 @@ cargo bench -p folo-vision --bench post
 
 To compare postprocessing settings, save the pre-NMS candidates once and
 run `candidate_replay` once per setting. The example runs multi-label NMS,
-SEBF and DFL-Rank on CPU. It reads the saved boxes, scores, DFL logits and
-strides. [Box-Edges](box-edges.md) uses the saved letterboxed RGB bytes.
+SEBF and DFL-Rank on CPU, and can
+[turn SEBF and DFL-Rank off](#measure-each-step). It reads the saved boxes,
+scores, DFL logits and strides. [Box-Edges](box-edges.md) uses the saved
+letterboxed RGB bytes.
 
 From the repository root, set `MODEL` to a local COCO checkpoint, `COCO`
 to the dataset root and `OUT` to a fresh scratch directory. Use Python 3.10+
@@ -155,8 +157,7 @@ cargo run --release -p folo-vision --example candidate_dump -- \
 split="$OUT/instances_traindev.json"
 replay_candidates() {
   cargo run --release -p folo-vision --example candidate_replay -- \
-    --dump "$OUT/dump" --annotations "$split" --conf 0.001 --iou 0.78 \
-    --fusion-iou 0.75 --max-det 1000 "$@"
+    --dump "$OUT/dump" --annotations "$split" --conf 0.001 --max-det 1000 "$@"
 }
 replay_candidates --out "$OUT/base.json"
 replay_candidates --refine-edges --out "$OUT/edges.json"
@@ -187,6 +188,48 @@ python bench/fusion/paired_ap.py "$split" "$OUT/base.json" "$OUT/edges.json" \
 - The detector may have trained on these images. Use train-dev for
   selection and evaluate a fixed choice on untouched data before drawing
   conclusions about released weights.
+
+### Measure each step
+
+To see what the NMS threshold, SEBF and DFL-Rank each contribute, replay the
+same dump with every combination, using `replay_candidates` from above:
+
+```sh
+for iou in 0.70 0.78; do for fusion in none sebf; do for score in none dfl-rank; do
+  replay_candidates --iou "$iou" --fusion "$fusion" --score "$score" \
+    --out "$OUT/$iou-$fusion-$score.json"
+done; done; done
+```
+
+- The defaults are `--iou 0.78 --fusion sebf --fusion-iou 0.75 --score dfl-rank`.
+  Turning a step off does not change `--iou`, so set it yourself. For an `o2m`
+  head, `folo val --preset fast` uses 0.70, `none` and `none`.
+- Only these fusion and score values work here. `folo val` has more.
+- Replay uses only the dump and its own flags. `folo val` can use more:
+  - It applies
+    [tables stored in the checkpoint](../CLI.md#detector-calibration-tables).
+    Replay does not see them and uses the built-in ones, so pass the same
+    tables with `--rank-table` and `--edge-table`.
+  - For a model with an IoU head, use the same `--iou-alpha` for
+    `candidate_dump` and `folo val`. Validation normally uses 0.5.
+    A 27-feature rank table or a positive `--iou-rank-blend` requires
+    `--iou-alpha 0` for both commands, as in the dump above. When
+    `folo val` uses an embedded 27-feature table and you omit the flag,
+    it selects 0 automatically. Replay reads the value from the dump.
+- A setting of a step that is off is an error: `--fusion-iou` needs
+  `--fusion sebf`, and `--rank-table` or a positive `--iou-rank-blend` needs
+  `--score dfl-rank`.
+- Every combination is multi-label, like `folo val`: an anchor can give one
+  candidate per class. The results do not describe `folo predict`, which by
+  default keeps only the best class of each anchor.
+- `--max-det` applies before ranking, so ranking never adds or removes a box in
+  the results file. It can still change which boxes a scorer keeps under its own
+  limit.
+- Every combination needs a complete dump, also with both steps off, because
+  replay always checks the boxes against their DFL logits.
+- A test compares all eight combinations with the CPU postprocessing of
+  `folo val` on one small synthetic image. It checks that they agree, not which
+  one is more accurate.
 
 ## Validation
 
