@@ -236,7 +236,7 @@ fn coop_p5_bk16_single_buf_and_thin_bypass_parity_vs_cpu() {
         ([16, 32, 16, 16, 64, 1], s1, si, "coop_gemm", &["FAST_DIV9=1"][..]),
         ([1, 19, 13, 15, 29, 1], s1, id, "coop_gemm", &["FAST_DIV9=1"][..]),
         ([16, 16, 16, 16, 32, 1], s2, id, "coop_gemm", &["FAST_DIV9=1"][..]),
-        // Narrow outputs that would leave GPU cores idle: folo-n's small layers, a depth of 16 and a low batch.
+        // Narrow outputs of one image that would leave GPU cores idle: folo-n's small layers and a depth of 16.
         ([1, 32, 40, 40, 32, 1], s1, si, "coop_gemm", &["BM=32", "BN=32", "DOUBLE_BUF=1", "FAST_DIV9=1"][..]),
         ([1, 64, 40, 40, 32, 1], s1, si, "coop_gemm", &["BM=32", "BN=32", "SPLIT=1"][..]),
         ([1, 64, 40, 40, 32, 1], p1, si, "coop_gemm", &["BM=32", "BN=32", "DOUBLE_BUF=1"][..]),
@@ -244,7 +244,9 @@ fn coop_p5_bk16_single_buf_and_thin_bypass_parity_vs_cpu() {
         ([1, 32, 80, 80, 16, 1], s1, si, "coop_gemm", &["BM=16", "BN=64", "DOUBLE_BUF=1"][..]),
         ([1, 16, 40, 40, 16, 1], p1, si, "coop_gemm", &["BM=16", "BN=32", "BK=16", "DOUBLE_BUF=0"][..]),
         ([1, 16, 80, 80, 16, 1], p1, si, "coop_gemm", &["BM=16", "BN=64", "BK=16", "DOUBLE_BUF=0"][..]),
-        ([4, 32, 40, 40, 24, 1], s1, si, "coop_gemm", &["BM=32", "BN=64", "FAST_DIV9=1"][..]),
+        // Split in depth or with more images, the wide tiles already keep the GPU busy.
+        ([1, 64, 80, 80, 24, 1], s1, si, "coop_gemm", &["BM=32", "BN=128", "SPLIT=1"][..]),
+        ([4, 32, 40, 40, 24, 1], s1, si, "coop_gemm", &["BM=32", "BN=128", "FAST_DIV9=1"][..]),
         ([1, 3, 48, 64, 16, 1], s2, si, "coop_gemm", &["DOUBLE_BUF=0", "FAST_DIV9=1"][..]),
         ([1, 3, 256, 256, 16, 1], s2, si, "coop_gemm", &["DOUBLE_BUF=0", "FAST_DIV9=1"][..]),
         ([1, 16, 64, 64, 8, 1], s1, si, "conv_halo_silu", &["MODE=2"][..]),

@@ -1,7 +1,7 @@
 //! Small convolutions of FOLO-n at batch 1 in F16: short tensor-core tiles, the wide ones, or the ordinary kernel
 //! (`cargo bench -p folo-gpu --bench small_layers`).
 //!
-//! The rows are the layers of one 640x640 prediction whose tile `coop::pick_config_forward` changes. `today` has the
+//! The rows are the layers of one 640x640 prediction whose tile `coop::busier_tile` changes. `today` has the
 //! wide tiles, `tile` the short ones, `plain` is the ordinary kernel, and `control` is `today` once more. Each form has
 //! a device context of its own, so the control also has compiled pipelines and buffers of its own.
 //!
@@ -31,13 +31,12 @@ use folo_gpu::{DType, Frozen, GpuContext, GpuTensor, TracedOp, UnaryOp};
 /// `(name, kernel, input channels, output channels, side of the map, listed pixels, how many of them one picture
 /// needs)`. A prediction calculates the second layer of the box branch only at listed pixels, at most this many.
 type Layer = (&'static str, usize, usize, usize, usize, Option<usize>, usize);
-const LAYERS: [Layer; 9] = [
+const LAYERS: [Layer; 8] = [
     ("3x3 32-16 80x80", 3, 32, 16, 80, None, 2),
     ("3x3 16-32 80x80", 3, 16, 32, 80, None, 2),
     ("3x3 32-32 40x40", 3, 32, 32, 40, None, 4),
     ("3x3 64-32 40x40", 3, 64, 32, 40, None, 2),
     ("1x1 64-32 40x40", 1, 64, 32, 40, None, 2),
-    ("box 64-24 80x80", 3, 64, 24, 80, None, 1),
     ("box 24-32 80x80", 3, 24, 32, 80, Some(1024), 1),
     ("box 128-24 40x40", 3, 128, 24, 40, None, 1),
     ("box 24-32 40x40", 3, 24, 32, 40, Some(512), 1),
