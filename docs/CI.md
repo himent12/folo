@@ -20,10 +20,12 @@ not every one is tested ([Rust workspace](#rust-workspace)).
 `ci.yml` runs three shards in parallel on each OS.
 
 - **`check`** runs `cargo clippy --locked --workspace --all-targets -- -D warnings`, which also fails on an outdated
-  `Cargo.lock`. On Linux it first runs `cargo fmt --all -- --check`, and at the end `cargo check -p folo-ffi --target
-  aarch64-apple-darwin`. That type-checks the library crates for macOS, where FOLO is built from source. Nothing is
-  linked or run there, and `folo-cli`, `folo-server`, `folo-world` and `folo-omni` are not part of it: the TLS libraries
-  of the first two (`ring`, `aws-lc-sys`) compile C and would need a macOS compiler.
+  `Cargo.lock`. On Linux it first runs `cargo fmt --all -- --check`, and at the end `cargo check --all-targets --target
+  aarch64-apple-darwin` for the engine crates and `folo-ffi`. That type-checks them with their tests and benches for
+  macOS, where FOLO is built from source. Nothing is linked or run there. It also shows when a test uses something that
+  only x86-64 has: then `cargo test --workspace` would not compile on any ARM machine. `folo-cli`, `folo-server` and the
+  crates around them are not part of it, because TLS libraries (`ring`, `aws-lc-sys`) compile C and would need a macOS
+  compiler.
 - **`engine`** runs `cargo test` for `folo-core`, `folo-gpu`, `folo-nn`, `folo-data`, `folo-vision`, `folo-world`
   and `folo-omni`.
 - **`apps`** runs `cargo test --workspace` with `--exclude` for exactly those seven crates. Together the test

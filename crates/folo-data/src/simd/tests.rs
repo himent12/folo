@@ -30,12 +30,17 @@ fn a_row_too_close_to_the_horizon_is_left_to_the_scalar_path() {
     let img = noisy_image(3, 32, 32);
     let window = Window { img: &img, at: [0, 0], lo: [0, 0], hi: [31, 29] };
     let mut planes = [[0u8; 8]; 3];
+    // How many of the 8 pixels the vector path takes when all are seen. There is one for AVX2 only.
+    #[cfg(target_arch = "x86_64")]
+    let taken = if super::has_avx2() { 8 } else { 0 };
+    #[cfg(not(target_arch = "x86_64"))]
+    let taken = 0;
     for (w, seen) in [(1.0, true), (f64::MIN_POSITIVE, true), (0.5 * f64::MIN_POSITIVE, false), (0.0, false)]
     {
         let curve = Curve { start: [10.0 * w, 10.0 * w, w], step: [0.0; 3] };
         assert_eq!(curve.at(0.0).is_some(), seen, "{w:e}");
         let done = sample_curve(&window, &curve, 0.0, 1.0, planes.each_mut().map(|p| &mut p[..]));
-        assert_eq!(done, if seen && super::has_avx2() { 8 } else { 0 }, "{w:e}");
+        assert_eq!(done, if seen { taken } else { 0 }, "{w:e}");
     }
 }
 
@@ -373,9 +378,9 @@ fn fma_div255_is_bit_exact_for_all_u8_values() {
             &format!("fma_div255 flip={flip}"),
         );
     }
-    let f0 = planes(256, 0f32, |r, g, b| rgb_to_planar_f32_div255_scalar(&src, r, g, b, false));
     #[cfg(target_arch = "x86_64")]
     if super::has_avx2() {
+        let f0 = planes(256, 0f32, |r, g, b| rgb_to_planar_f32_div255_scalar(&src, r, g, b, false));
         let f1 = planes(256, 0f32, |r, g, b| unsafe {
             super::planar::rgb_to_planar_f32_div255_avx2(&src, r, g, b, false)
         });
