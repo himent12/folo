@@ -314,18 +314,14 @@ jobs:
             echo "::error::folo needs glibc $need, newer than the supported floor $floor"
             exit 1
           fi
-      # The runner has the Visual C++ runtime, so the smoke test passes even when folo.exe needs it. grep exits with 1
-      # when it finds nothing, and with 2 on an error.
+      # The runner has the Visual C++ runtime, so the smoke test passes even when folo.exe needs it. This is the wheel's
+      # check: folo.exe may link only libraries that every Windows has.
       - name: no Visual C++ runtime
         if: runner.os == 'Windows'
         run: |
-          set -euo pipefail
-          exe="$CARGO_TARGET_DIR/$TARGET/release/folo.exe"
-          needs=$(LC_ALL=C grep -aoiE '(vcruntime|msvcp|msvcr|concrt|vcomp)[0-9][a-z0-9_]*\.dll' "$exe" || test $? = 1)
-          if [ -n "$needs" ]; then
-            echo "::error::folo.exe needs ${needs//$'\n'/, }, which Windows does not come with"
-            exit 1
-          fi
+          PYTHONPATH=scripts python -c 'import pathlib, sys, build_wheel as wheel
+          wheel.check_binary("folo.exe", pathlib.Path(sys.argv[1]).read_bytes(), wheel.parse_platform("win_amd64"))
+          ' "$CARGO_TARGET_DIR/$TARGET/release/folo.exe"
       - name: smoke test
         run: |
           set -euo pipefail
