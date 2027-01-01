@@ -830,17 +830,17 @@ input size. `--frame` gives it the shape of your camera. `--decode`, `--max-det`
 ## Input of the other models
 
 `folo predict` pads an image to a square of `--imgsz` pixels for models that find masks, keypoints, oriented boxes or
-depths. With `--rect` it leaves out the padding that the image does not need, as it always does for detectors:
+depths. With `--rect` it leaves out the padding that the image does not need, as it does for detectors by default:
 
 ```sh
 # 1280x720 runs at 640x384 instead of 640x640
-folo predict --model street-depth.folo street.jpg --rect
+folo predict --model street-depth.folo street.jpg --imgsz 640 --rect
 ```
 
 That is 40% fewer input pixels. Results can change, and neither speed nor accuracy has been compared
 ([VISION.md](VISION.md#shape-of-the-input)). With `--batch` over 1, a batch whose images need different inputs gets the
 square, so what is found in an image can depend on the others. The `done` record has the flag as `rect`. `folo val`
-always uses the square, and classifiers look at the central square of an image, so they refuse the flag.
+always uses the square for these models. Classifiers look at the central square of an image, so they refuse the flag.
 
 ## Datasets
 
