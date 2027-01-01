@@ -11,14 +11,12 @@ import { DatasetDialog, type DatasetDialogProps } from './Dialogs';
 import { LabelTile } from './ImagesArea';
 import { formatTimestampMs, hasVideoProvenance, ProvenanceBadge, ProvenancePanel, reasonLabel, splitHintLabel } from './Provenance';
 import {
-  addBox, button, byAria, click, deferred, editor, footer, inEditor, loadEditorImage, makeLabelImage,
-  openEditor, openJobPage, pressKey, q, qa, settle, submitForm, typeInput, until, useLabelDom,
+  addBox, button, byAria, chooseOpt, click, deferred, editor, footer, inEditor, loadEditorImage, makeLabelImage,
+  openEditor, openJobPage, pressKey, q, qa, settle, submitForm, text, typeInput, until, useLabelDom,
 } from './testHelpers';
 
 const env = useLabelDom(), noop = () => {};
-const text = (root: ParentNode = document.body) => root.textContent ?? '';
 const selectByAria = (label: string, root: ParentNode = document) => root.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
-const setSelect = (el: HTMLSelectElement, value: string) => { el.value = value; el.dispatchEvent(new Event('change', { bubbles: true })); flushSync(); };
 
 const makeProv = (over: Partial<LabelImageProvenance> = {}): LabelImageProvenance => ({
   clip: 'dashcam-01.mp4', timestamp_ms: 65_400, frame_index: 1962, model_id: 'm_fasteners_s', model_name: 'folo-s',
@@ -138,22 +136,22 @@ describe('LabelJob gallery provenance filters and tiles', () => {
 
     const statusAll = () => qa<HTMLButtonElement>('[aria-label="Filter images by status"] [role="radio"]', env.target).find((b) => b.textContent?.startsWith('All'))?.textContent;
     expect(statusAll()).toBe('All4');
-    setSelect(clipSel, 'dashcam-01.mp4'); expect([router.route.query.get('clip'), statusAll()]).toEqual(['dashcam-01.mp4', 'All2']);
-    setSelect(clipSel, ''); expect([router.route.query.has('clip'), statusAll()]).toEqual([false, 'All4']);
+    chooseOpt(clipSel, 'dashcam-01.mp4'); expect([router.route.query.get('clip'), statusAll()]).toEqual(['dashcam-01.mp4', 'All2']);
+    chooseOpt(clipSel, ''); expect([router.route.query.has('clip'), statusAll()]).toEqual([false, 'All4']);
 
     router.go(`/datasets/label/${fixture.job.id}?show=unreviewed`, { replace: true }); flushSync();
     expect(qa<HTMLButtonElement>('[aria-label="Filter images by status"] [role="radio"]', env.target).find((b) => b.textContent?.startsWith('To review'))!.getAttribute('aria-checked')).toBe('true');
     router.go(`/datasets/label/${fixture.job.id}`, { replace: true }); flushSync();
 
-    setSelect(reasonSel, 'uncertain'); expect([router.route.query.get('reason'), statusAll()]).toEqual(['uncertain', 'All2']);
-    setSelect(splitSel, 'val'); expect([router.route.query.get('split'), statusAll()]).toEqual(['val', 'All1']);
+    chooseOpt(reasonSel, 'uncertain'); expect([router.route.query.get('reason'), statusAll()]).toEqual(['uncertain', 'All2']);
+    chooseOpt(splitSel, 'val'); expect([router.route.query.get('split'), statusAll()]).toEqual(['val', 'All1']);
 
     router.go(`/datasets/label/${fixture.job.id}?reason=uncertain&split=val&image=v3`, { replace: true }); flushSync();
     await until(() => editor()?.open && editor()?.querySelector('.ed'), 'filtered editor open');
     expect([q('.pos', editor()!).textContent?.trim(), byAria('Previous image').disabled, byAria('Next image').disabled]).toEqual(['1 of 1', true, true]);
     click(byAria('Close')); await until(() => !editor()?.open, 'filtered editor closed');
 
-    setSelect(splitSel, 'test');
+    chooseOpt(splitSel, 'test');
     await until(() => button('Show all', env.target), 'empty filter');
     expect(text(env.target)).toMatch(/Uncertain.*Untouched test/);
     click(button('Show all', env.target));

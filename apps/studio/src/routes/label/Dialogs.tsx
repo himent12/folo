@@ -36,13 +36,12 @@ import TextArea from '$lib/ui/TextArea';
 import { toast } from '$lib/ui/toast';
 import Viewfinder from '$lib/ui/Viewfinder';
 import { NAME_RE, suggestName, uniqueName } from '../datasets/AddDatasetDialog';
-import { isNotImplemented, usePhone } from '../routeUi';
+import { labelUnavailable, usePhone } from '../routeUi';
 import { distinctClips, hasModelProposals, hasVideoProvenance } from './Provenance';
 import { whyNothingAdded, type Uploads } from './UploadStatus';
 import { images, leftOutText } from './words';
 
-export const labelUnavailable = (system: SystemInfo | undefined, error?: unknown): boolean =>
-  hub.lacks(LABEL_FEATURE) || isNotImplemented(error) || (!!system && !hasFeature(system, LABEL_FEATURE));
+export { labelUnavailable };
 
 export const Unsupported = () => (
   <Panel pad="none"><EmptyState icon={Tags} title="This server cannot label images" description="Labeling asks Claude Code, Codex or Antigravity on the server's machine, so it needs a current `folo serve` started without `--mock`." actions={() => <Button icon={ArrowLeft} href={href('/datasets')}>All datasets</Button>} /></Panel>

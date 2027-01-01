@@ -21,8 +21,7 @@ import {
   createHtmlVideoFrameSource, createServerFrameDetector, createWasmFrameDetector, scanVideoClips, uniqueClipName,
   type FrameDetector, type ScanProgress, type ScanVideoResult, type SelectedVideoFrame, type VideoFrameSource,
 } from '$lib/video/scanner';
-import { isNotImplemented, useSystem, useWasmProbe } from '../routeUi';
-import { labelUnavailable } from '../label/Dialogs';
+import { useLabelJobs, useSystem, useWasmProbe } from '../routeUi';
 import { probeVideoFrameStep } from '../playground/media';
 import { alignCompareBoxesToPrimary, classesMatchExactOrder, countSharedClassNames, resolveUploadClassMapping, type UploadClassMappingResult } from './classMap';
 import { consumePendingVideoHandoff } from './handoffStore';
@@ -51,17 +50,8 @@ export function createVideoActiveLearningState() {
   const step = signal<VideoStep>('footage'), handoffNote = signal<string | null>(null);
 
   // Server resources & capability confirmation
-  const system = useSystem(), saw501 = signal(false);
-  effect(() => { void hub.epoch; void hub.back; saw501.set(false); });
-  const noLabel = computed(() => labelUnavailable(system.data) || saw501.get());
+  const system = useSystem(), { jobs: labelJobs, unsupported } = useLabelJobs(system);
   const models = detectorsResource(), datasets = new Resource((s) => hub.api.datasets(s));
-  const labelJobs = new Resource<LabelJob[] | undefined>(
-    (s) => (noLabel.get() ? Promise.resolve(undefined) : hub.api.labelJobs(s).catch((e) => {
-      if (isNotImplemented(e)) saw501.set(true);
-      throw e;
-    })),
-  );
-  const unsupported = computed(() => noLabel.get() || labelUnavailable(system.data, labelJobs.error));
   const videoFeatureStatus = computed(() => (unsupported.get() ? 'unsupported' : videoFeatureState(system.data, hub.features)));
   const videoSplitsUnsupported = computed(() => !unsupported.get() && videoFeatureStatus.get() === 'unsupported');
   const videoSplitsConfirmed = computed(() => !unsupported.get() && videoFeatureStatus.get() === 'confirmed');

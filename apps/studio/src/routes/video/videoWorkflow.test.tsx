@@ -9,7 +9,6 @@ import type { Prediction, Run, Split } from '$lib/api/types';
 import { parse, router, section } from '$lib/router';
 import { backPath } from '$lib/shell/shortcuts';
 import LabelJobs from '../LabelJobs';
-import Playground from '../Playground';
 import { openPlaygroundVideo, selectFiles, videoPrediction } from '../playground/testHelpers';
 import { btn, chooseOpt, click, deferred, enabledButton, openRoute, q, qa, stubDialogEnv, teardownRoute, textOf, typeIn, until } from '../routeTestHarness.testing';
 import VideoActiveLearning from '../VideoActiveLearning';
@@ -35,7 +34,7 @@ describe('Video active learning: routing, LabelJobs link, and Playground handoff
     expect(consumePendingVideoHandoff()).toBeNull();
 
     const goSpy = vi.spyOn(router, 'go').mockImplementation(() => {}), pgApi = new MockApi('normal', 0);
-    const bar = await openPlaygroundVideo(() => <Playground />, pgApi, sampleClip, '/playground?model=m_hard_s');
+    const bar = await openPlaygroundVideo(pgApi, sampleClip, '/playground?model=m_hard_s');
     const reviewBtn = await enabledButton(bar, 'button[data-video-action="review-frames"]', 'Find review frames enabled');
     expect(textOf(reviewBtn)).toBe('Find review frames');
     click(reviewBtn);

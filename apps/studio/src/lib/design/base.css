@@ -47,6 +47,7 @@ a.ident:hover, :where(.table) td a:hover { text-decoration: underline; text-unde
 :where(.sk-page) { max-width: calc(var(--size-content-max) + 2 * var(--space-6)); margin: 0 auto; padding: var(--space-6); display: grid; gap: var(--space-5); }
 :where(.sk-head) { display: grid; gap: var(--space-2); }
 :where(.m-main) { flex: 1; min-width: 0; display: grid; }
+:where(.spacer) { flex: 1; }
 .overline, .group-label { font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-medium); color: var(--text-secondary); }
 .muted { color: var(--text-secondary); }
 .faint { color: var(--text-tertiary); }
@@ -105,6 +106,7 @@ a.ident:hover, :where(.table) td a:hover { text-decoration: underline; text-unde
 
 /* List toolbars & footers */
 .list-toolbar { --control-md: var(--control-lg); display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
+.list-toolbar[hidden] { display: none; }
 .list-toolbar .lt-filter { min-width: 0; max-width: 100%; }
 .list-toolbar .lt-search { width: 280px; margin-left: auto; }
 @media (max-width: 1023px) {

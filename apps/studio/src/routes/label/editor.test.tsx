@@ -14,7 +14,7 @@ import { stubMatchMedia } from '../routeTestHarness.testing';
 import EditCanvas, { duplicateBox, EditorHints, tidy } from './EditCanvas';
 import {
   addBox, asking, boxBtn, boxCount, button, byAria, captureLabelStream, click, deferred, editor,
-  editorStatus, firstSize, footer, holdApiMethod, inEditor, loadEditorImage, makeLabelImage, mockSoleImage,
+  editorStatus, firstSize, footer, holdApiMethod, hoverTooltip as hoverTip, inEditor, loadEditorImage, makeLabelImage, mockSoleImage,
   noteInput, openEditor, pressKey, q, qa, removeDialog, selectedSize, settle, stubClientSize, tick, until, useLabelDom,
 } from './testHelpers';
 
@@ -32,11 +32,6 @@ const openModalOver = (html = '') => {
 const startPendingRemove = () => {
   const del = deferred(), spy = vi.spyOn(hub.api, 'deleteLabelImage').mockReturnValue(del.promise);
   click(inEditor('Remove image')); return { del, spy, confirm: () => click(button('Remove image', removeDialog()!)) };
-};
-const hoverTip = (el: Element) => {
-  el.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })); vi.advanceTimersByTime(500);
-  const text = document.getElementById('folo-tooltip')?.textContent ?? '';
-  el.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true })); vi.advanceTimersByTime(200); return text;
 };
 const holdLoad = () => {
   const gate = deferred<boolean>(), list = hub.api.labelImages.bind(hub.api);

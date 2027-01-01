@@ -27,7 +27,6 @@ export interface RlBaseModel {
   resolution: [number, number]; action_space?: WorldActionSpace | null; predict_reward_done: boolean;
   size_bytes: number; created: Time; path?: string | null; ready_for_direct_rl: boolean;
 }
-export interface RlBaseModelList { models: RlBaseModel[]; }
 export interface RegisterRlBaseModel { name?: string | null; path: string; vae_path?: string | null; }
 export interface RlEnvGenerator { agent: LabelAgentId; model?: string | null; effort?: LabelEffort | null; }
 
@@ -38,7 +37,6 @@ export interface RlEnv {
   max_steps: number; action_space: WorldActionSpace; classes: string[]; objectives: OmniPlanObjective[];
   spec?: Record<string, unknown> | null; preview_url: string; created: Time;
 }
-export interface RlEnvList { envs: RlEnv[]; }
 export interface RlEnvsQuery { source?: RlEnvSource; base_model_id?: string; difficulty?: RlEnvDifficulty; }
 
 export interface GenerateRlEnvsRequest {
@@ -77,7 +75,6 @@ export interface RlRun {
   env_scores: RlEnvScore[]; policy_id?: string | null; error?: string | null;
   created: Time; started?: Time | null; finished?: Time | null;
 }
-export interface RlRunList { runs: RlRun[]; }
 export interface RlRunMetrics { run_id: string; iterations: RlRunIteration[]; env_scores: RlEnvScore[]; }
 
 export interface RlPolicy {
@@ -85,7 +82,6 @@ export interface RlPolicy {
   base_model_name: string; env_ids: string[]; action_space: WorldActionSpace;
   mean_return?: number | null; size_bytes: number; created: Time;
 }
-export interface RlPolicyList { policies: RlPolicy[]; }
 
 export interface RlEventMap {
   status: { status: RunStatus | RlRunStatus; error: string | null };

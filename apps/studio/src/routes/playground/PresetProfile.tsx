@@ -4,6 +4,7 @@ import { hub } from '$lib/api/index';
 import type { EffectiveInference, InferencePreset, InferenceProfileReport, PresetProfileEntry } from '$lib/api/types';
 import { ms } from '$lib/format';
 import { effectiveSummary, INFERENCE_PRESET_OPTIONS, inferencePresetLabel, normalizeBrowserPrecision, type BrowserEngine, type BrowserPrecision } from '$lib/inference/browser';
+import { selectProfilePreset } from '$lib/inference/options';
 import Button from '$lib/ui/Button';
 import Segmented from '$lib/ui/Segmented';
 import { errorDetail } from '$lib/ui/toast';
@@ -60,24 +61,10 @@ function simulateBrowserProfile(report: InferenceProfileReport, backend: 'webgpu
       meets_budget: report.budget_ms != null ? median_ms <= report.budget_ms : null,
     };
   });
-  const budget = report.budget_ms ?? null;
-  let recommended: InferencePreset = report.recommended, meets_budget = report.meets_budget ?? null;
-  let reason = `Balanced is the checkpoint-aware default (${presets.map((e) => `${e.preset} ${e.median_ms.toFixed(2)} ms`).join(', ')}). Set a budget to select by latency.`;
-  if (budget !== null) {
-    const bStr = budget >= 1 ? budget.toFixed(1) : budget >= 0.05 ? budget.toFixed(2) : String(budget);
-    const sameExec = (a: PresetProfileEntry, b: PresetProfileEntry) =>
-      a.effective.fusion === b.effective.fusion && a.effective.score === b.effective.score && a.effective.refine_edges === b.effective.refine_edges && a.effective.iou === b.effective.iou;
-    const distinct = presets.filter((e, i) => !presets.slice(0, i).some((p) => sameExec(p, e)));
-    const pick = [...distinct].reverse().find((e) => e.median_ms <= budget);
-    if (pick) {
-      recommended = pick.preset; meets_budget = true;
-      reason = `${pick.preset} meets the ${bStr} ms budget (median ${pick.median_ms.toFixed(2)} ms, p90 ${pick.p90_ms.toFixed(2)} ms)`;
-    } else {
-      const fastest = distinct.reduce((best, cur) => (cur.median_ms < best.median_ms ? cur : best), distinct[0]!);
-      recommended = fastest.preset; meets_budget = false;
-      reason = `fastest measured preset (${fastest.preset}, median ${fastest.median_ms.toFixed(2)} ms) exceeds the ${bStr} ms budget`;
-    }
-  }
+  const { recommended, meets_budget, reason } = selectProfilePreset(presets, report.budget_ms ?? null, {
+    recommended: report.recommended, meets_budget: report.meets_budget ?? null,
+    reason: `Balanced is the checkpoint-aware default (${presets.map((e) => `${e.preset} ${e.median_ms.toFixed(2)} ms`).join(', ')}). Set a budget to select by latency.`,
+  });
   return { ...report, backend, device: backend === 'webgpu' ? 'gpu:0' : 'cpu', presets, recommended, selected: report.overridden ? report.selected : recommended, meets_budget, reason };
 }
 

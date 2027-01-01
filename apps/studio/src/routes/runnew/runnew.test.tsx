@@ -18,8 +18,8 @@ import { splitCliFlags, trainCommand, withAutoBatch } from '$lib/trainCli';
 import { toast } from '$lib/ui/toast';
 import type { ListedDataset } from '../datasets/problem';
 import {
-  btn, chooseOpt, click, deferred, hostEl, mountRoot, mountView, openRunNew, pressKey, q, qa, resetSubcase,
-  saveRouteState, setViewportWidth, stubClipboard, submitForm, teardownRoute, textOf, typeIn, until,
+  btn, chooseOpt, click, deferred, hostEl, inp, mountRoot, mountView, openRunNew, pressKey, q, qa, resetSubcase,
+  saveRouteState, sel, setViewportWidth, stubClipboard, submitForm, teardownRoute, textOf, typeIn, until,
 } from '../routeTestHarness.testing';
 import {
   canonicalDevice, clipName, DEFAULT_AUGMENT, DRAFT_DEBOUNCE_MS, DRAFT_KEY, errorCount, FIELD, firstError, formErrors,
@@ -38,8 +38,6 @@ beforeEach(saveRouteState);
 afterEach(teardownRoute);
 
 const SERVER = 'http://127.0.0.1:7878', GiB = 2 ** 30;
-const inp = (s: string, root: ParentNode) => q<HTMLInputElement>(s, root)!;
-const sel = (s: string, root: ParentNode) => q<HTMLSelectElement>(s, root)!;
 const cleanErrors = (): FormErrors => Object.fromEntries(Object.keys(FIELD).map((k) => [k, null])) as FormErrors;
 const open = (query = '', api?: MockApi, waitFor: 'dataset' | 'none' = 'dataset') =>
   openRunNew({ query, api, stubRouterGo: true, waitFor, clearSession: true });
