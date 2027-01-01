@@ -16,14 +16,15 @@ import { filterIouFor, predPresetKey, score } from './predict';
 interface TrackTrailPoint { x: number; y: number }
 export interface TrackTrail { track_id: number; class: number; points: TrackTrailPoint[] }
 export interface TrackObservation { frame: number; timestamp_ms: number; track_id: number; class_id: number; class_name: string; confidence: number; x1: number; y1: number; x2: number; y2: number }
-interface TrackClassCount { class_id: number; class_name: string; unique_tracks: number; observations: number }
-export interface TrackSessionSummary { active_tracks: number; unique_tracks: number; frames_recorded: number; observations_recorded: number; observations_dropped: number; truncated: boolean; by_class: TrackClassCount[] }
+/** `unique_tracks` are all IDs, `lasting_tracks` those that were seen for at least a second. */
+interface TrackClassCount { class_id: number; class_name: string; unique_tracks: number; lasting_tracks: number; observations: number }
+export interface TrackSessionSummary { active_tracks: number; unique_tracks: number; lasting_tracks: number; frames_recorded: number; observations_recorded: number; observations_dropped: number; truncated: boolean; by_class: TrackClassCount[] }
 export interface TrackExportPayload { source: string; mode: 'video' | 'webcam'; model_id: string | null; model_name: string | null; summary: TrackSessionSummary; observations: TrackObservation[] }
 
 const MAX_TRAIL_POINTS = 20;
 export const MAX_TRACK_OBSERVATIONS = 10_000, MAX_TRACK_SUMMARIES = 5_000;
 export const TRACK_CSV_HEADERS = ['frame', 'timestamp_ms', 'track_id', 'class_id', 'class_name', 'confidence', 'x1', 'y1', 'x2', 'y2'] as const;
-export const EMPTY_TRACK_SUMMARY: TrackSessionSummary = { active_tracks: 0, unique_tracks: 0, frames_recorded: 0, observations_recorded: 0, observations_dropped: 0, truncated: false, by_class: [] };
+export const EMPTY_TRACK_SUMMARY: TrackSessionSummary = { active_tracks: 0, unique_tracks: 0, lasting_tracks: 0, frames_recorded: 0, observations_recorded: 0, observations_dropped: 0, truncated: false, by_class: [] };
 
 const fix = (v: number, digits: number) => (Number.isFinite(v) ? Number(v.toFixed(digits)) : 0);
 
@@ -103,22 +104,27 @@ export class TrackTrailHistory {
   clear(): void { this.#entries.clear(); }
 }
 
+/** From its first to its last result, an ID has to be seen this long to count as lasting. Most shorter ones are an object that got a new ID. */
+const LASTING_MS = 1000;
+
 export class TrackHistoryRecorder {
   #observations: TrackObservation[] = [];
-  #seenTracks = new Map<number, { class_id: number; class_name: string; observations: number }>();
+  #seenTracks = new Map<number, { class_id: number; class_name: string; observations: number; firstMs: number; lastMs: number }>();
   #framesRecorded = 0; #activeTracks = 0; #droppedObservations = 0; #trackSummaryCapped = false;
   constructor(readonly maxObservations = MAX_TRACK_OBSERVATIONS, readonly maxTrackSummaries = MAX_TRACK_SUMMARIES) {}
 
-  record(frame: number, timestampMs: number, boxes: readonly Pick<FoloTrackedBox, 'track_id' | 'class' | 'name' | 'score' | 'x1' | 'y1' | 'x2' | 'y2'>[], classes: readonly string[]): TrackSessionSummary {
+  /** Without a time (null), an ID is lasting at once. */
+  record(frame: number, timestampMs: number | null, boxes: readonly Pick<FoloTrackedBox, 'track_id' | 'class' | 'name' | 'score' | 'x1' | 'y1' | 'x2' | 'y2'>[], classes: readonly string[]): TrackSessionSummary {
     const safeFrame = Number.isFinite(frame) ? Math.max(0, Math.round(frame)) : this.#framesRecorded + 1;
-    const safeTs = Number.isFinite(timestampMs) ? Math.max(0, Math.round(timestampMs)) : 0;
+    const timed = timestampMs !== null && Number.isFinite(timestampMs), safeTs = timed ? Math.max(0, Math.round(timestampMs)) : 0, firstMs = timed ? safeTs : -Infinity;
     this.#framesRecorded++; this.#activeTracks = boxes.length;
     for (const b of boxes) {
       const className = classes[b.class] ?? b.name ?? `class ${b.class}`;
       this.#observations.push({ frame: safeFrame, timestamp_ms: safeTs, track_id: b.track_id, class_id: b.class, class_name: className, confidence: fix(b.score, 4), x1: fix(b.x1, 2), y1: fix(b.y1, 2), x2: fix(b.x2, 2), y2: fix(b.y2, 2) });
       const prev = this.#seenTracks.get(b.track_id);
-      if (prev) { prev.class_id = b.class; prev.class_name = className; prev.observations++; }
-      else if (this.#seenTracks.size < this.maxTrackSummaries) this.#seenTracks.set(b.track_id, { class_id: b.class, class_name: className, observations: 1 });
+      // A video can go back, so the earliest and the latest time count, not the first and the last result.
+      if (prev) { prev.class_id = b.class; prev.class_name = className; prev.observations++; prev.firstMs = Math.min(prev.firstMs, firstMs); prev.lastMs = Math.max(prev.lastMs, safeTs); }
+      else if (this.#seenTracks.size < this.maxTrackSummaries) this.#seenTracks.set(b.track_id, { class_id: b.class, class_name: className, observations: 1, firstMs, lastMs: safeTs });
       else this.#trackSummaryCapped = true;
     }
     if (this.#observations.length > this.maxObservations) { const excess = this.#observations.length - this.maxObservations; this.#observations.splice(0, excess); this.#droppedObservations += excess; }
@@ -126,14 +132,15 @@ export class TrackHistoryRecorder {
   }
   observations(): TrackObservation[] { return this.#observations.slice(); }
   summary(): TrackSessionSummary {
-    const byClass = new Map<number, TrackClassCount>();
+    const byClass = new Map<number, TrackClassCount>(); let lasting = 0;
     for (const e of this.#seenTracks.values()) {
-      const cur = byClass.get(e.class_id);
-      if (cur) { cur.unique_tracks++; cur.observations += e.observations; }
-      else byClass.set(e.class_id, { class_id: e.class_id, class_name: e.class_name, unique_tracks: 1, observations: e.observations });
+      const cur = byClass.get(e.class_id), lasts = e.lastMs - e.firstMs >= LASTING_MS ? 1 : 0;
+      lasting += lasts;
+      if (cur) { cur.unique_tracks++; cur.lasting_tracks += lasts; cur.observations += e.observations; }
+      else byClass.set(e.class_id, { class_id: e.class_id, class_name: e.class_name, unique_tracks: 1, lasting_tracks: lasts, observations: e.observations });
     }
     return {
-      active_tracks: this.#activeTracks, unique_tracks: this.#seenTracks.size, frames_recorded: this.#framesRecorded,
+      active_tracks: this.#activeTracks, unique_tracks: this.#seenTracks.size, lasting_tracks: lasting, frames_recorded: this.#framesRecorded,
       observations_recorded: this.#observations.length, observations_dropped: this.#droppedObservations,
       truncated: this.#droppedObservations > 0 || this.#trackSummaryCapped,
       by_class: [...byClass.values()].sort((a, b) => b.unique_tracks - a.unique_tracks || b.observations - a.observations || a.class_id - b.class_id),
@@ -254,7 +261,7 @@ export function useTracking(input: UseTrackingInput) {
       fallbackFrame++;
       trackedFrame.set({ pred: p, frameKey: fk, threshKey: curThreshKey(), boxes });
       trails.set(trailHistory.update(tracked)); activeCount.set(tracked.length);
-      summary.set(trackHistory.record(meta ? meta.frame : fallbackFrame, meta ? meta.timestampMs : 0, tracked, cls));
+      summary.set(trackHistory.record(meta ? meta.frame : fallbackFrame, meta ? meta.timestampMs : null, tracked, cls));
     });
   });
 
