@@ -17,6 +17,7 @@ use crate::cpu::{par_for, run_par};
 /// Tiles a segment of one tile row is processed in at most (stack buffers).
 pub(super) const SEG: usize = 64;
 const MAX_CHANNELS: usize = 4096;
+const TIMED_THREADS: usize = 8;
 
 /// Floats between two transformed planes of `channels` rows of `tb` tiles, an odd number of cache lines. The transforms
 /// touch the same place of every plane in turn, for more planes than an L1 set has ways. The odd number puts these
@@ -255,8 +256,11 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
         let planes = x.planes(img, hw);
         let planes_ref = &planes;
         let pair = pairs_panels(o, 2 * NR, c);
+        // For AVX-512 both narrower widths are timed with up to 8 threads. With more, blocks keep their L2-sized one.
+        let timed = threads <= TIMED_THREADS || !uses_avx512();
         #[cfg(target_arch = "x86_64")]
         let narrow = !pair
+            && timed
             && (threads > 1 || !g.w.is_multiple_of(16))
             && matches!(ts, Tiles::All(_))
             && g.p.padding == [1, 1]
@@ -265,7 +269,7 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
             && has_avx2_fma();
         #[cfg(not(target_arch = "x86_64"))]
         let narrow = false;
-        let tb = block_tiles((tiles, threads), (c, o), (XI, MAX_MULT), (pair, narrow));
+        let tb = block_tiles((tiles, threads), (c, o), (XI, MAX_MULT), (pair && timed, narrow));
         let blocks = tiles.div_ceil(tb);
         let blk = |b: usize| {
             let (t0, t1) = (b * tb, ((b + 1) * tb).min(tiles));

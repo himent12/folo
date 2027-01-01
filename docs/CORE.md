@@ -277,6 +277,7 @@ the result.
   for. A block keeps its L2-sized width if 32 would give the busiest thread more columns, if the fewer blocks would turn
   the single pass into the two passes above, or if its planes would take more than 2 MiB (from 456 channels in and out
   together in F(4x4)). On AVX2, maps with up to 128 channels in and out together mostly use blocks of 16.
+  With more than 8 threads, AVX-512 keeps the L2-sized width, because the other widths are timed only up to there.
   `cpu/conv/winograd_blocks.rs` decides, and no width changes a bit of the result.
 - A worker's own scratch for the transformed planes starts on a cache line (`with_aligned_scratch`), here, in F(4x4)
   and in the stride-2 polyphase kernel, as do the Winograd input planes that workers share. Windows aligns a small
