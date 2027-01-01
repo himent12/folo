@@ -59,7 +59,7 @@ import { queueState } from './run/queueState';
 import { goneEvalOn } from './run/runModel';
 import { HEAD_LABEL } from './run/runModel';
 import RunCharts, { RunChart, RunSkeleton, SHORT } from './run/RunCharts';
-import { buildCheckpointCli, runExportMenuItems, runExportPageCommands } from './run/runExport';
+import { buildCheckpointCli, COPIED_NOT_EXACT, runExportMenuItems, runExportPageCommands } from './run/runExport';
 import { ACTIVE, RunModel } from './run/runModel';
 import Samples from './run/Samples';
 import { DeleteRun, stopDescription, stoppedToast } from './run/StopRun';
@@ -260,7 +260,7 @@ export default function Run() {
       { id: 'run-compare', label: `Compare ${r.name}`, match: ['Compare run'], icon: GitCompare, run: () => router.go(`/runs/compare?ids=${r.id}`) },
       { id: 'run-clone', label: 'New run like this', match: ['Clone run', 'Duplicate run', 'Copy settings', r.name], icon: Copy, run: () => router.go(`/runs/new?from=${r.id}`) },
       { id: 'run-copy-id', label: 'Copy run id', match: [r.id], icon: Copy, run: () => void copyText(r.id, 'run id') },
-      ...(line ? [{ id: 'run-copy-cli', label: 'Copy CLI command', match: ['folo train', 'PowerShell'], icon: Copy, run: () => void copyText(line, 'CLI command') }] : []),
+      ...(line ? [{ id: 'run-copy-cli', label: 'Copy CLI command', match: ['folo train', 'PowerShell'], icon: Copy, run: () => void copyText(line, 'CLI command', cliWarning.peek() ? COPIED_NOT_EXACT : undefined) }] : []),
       ...runExportPageCommands(() => run.peek(), () => live.epochs, () => classes.get(), () => datasetName.get(), checkpointCli.get(), epochsDone.get() > 0, hasPerClass.get()),
     ];
   });

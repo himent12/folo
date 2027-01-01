@@ -27,8 +27,11 @@ import { copyWithToast, usePhone } from '../routeUi';
 import Callout from './Callout';
 import { tooltip } from '$lib/ui/tooltip';
 import type { IconType } from '$lib/ui/types';
-import { buildLatestPerClass, type CheckpointCliBundle, type CheckpointCliMode } from './runExport';
+import { buildLatestPerClass, COPIED_NOT_EXACT, NOT_EXACT, type CheckpointCliBundle, type CheckpointCliMode } from './runExport';
 import { batchSetting, closeMosaicSetting, effectiveBatchSetting, headSetting, lrSetting, optimizerSetting, precisionSetting, resolvedRows, type Setting } from './runModel';
+
+/** `text` with each flag such as `--weights` kept on one line: a browser may break it after either hyphen. */
+const wholeFlags = (text: string) => text.split(/(?<=^|\s)(--[a-z-]+)/).map((part, i) => (i % 2 ? <span class="nowrap">{part}</span> : part));
 
 export interface ConfigPanelProps {
   config: TrainConfig; resolved?: ResolvedTrain | null; datasetName?: string; compact?: boolean; essential?: boolean;
@@ -75,7 +78,7 @@ export default function ConfigPanel(props: ConfigPanelProps) {
     JSON.stringify(withoutInexactSeed(props.config), null, 2), 'Config copied', 'Could not copy',
     `The request as POST /api/runs and MCP train take it.${exactSeed(props.config.seed) ? '' : ` ${SEED_LEFT_OUT}`}`,
   );
-  const copiedCli = () => props.cliWarning ?? "The run's folo train command, for the server's machine.";
+  const copiedCli = () => props.cliWarning ? COPIED_NOT_EXACT : "The run's folo train command, for the server's machine.";
   const copyCli = () => void copyWithToast(props.cli ?? '', `${SHELL} command copied`, 'Could not copy', copiedCli());
 
   const list = (heading: string | null, items: () => Row[]) => (
@@ -138,7 +141,7 @@ export default function ConfigPanel(props: ConfigPanelProps) {
         <div class="cli">
           <p class="shell">In {SHELL} (for the server&apos;s machine):</p>
           <CommandLine command={props.cli} label={`${SHELL} command`} copied={copiedCli()} />
-          {props.cliWarning ? <Callout tone="warning" icon={TriangleAlert} title="This command does not repeat the run exactly" role="note">{props.cliWarning}</Callout> : null}
+          {props.cliWarning ? <Callout tone="warning" icon={TriangleAlert} title={NOT_EXACT} role="note">{wholeFlags(props.cliWarning)}</Callout> : null}
         </div>
       ) : null}
       {props.checkpointCli ? <CheckpointCli bundle={props.checkpointCli} /> : null}
