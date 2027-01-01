@@ -35,6 +35,8 @@ on:
       - scripts/install.ps1
       - scripts/build-wasm.sh
       - scripts/build_wheel.py
+      - crates/folo-wasm/tests/native_model.mjs
+      - crates/folo-wasm/tests/native_boxes.json
       - python/pyproject.toml
       - Dockerfile
       - .dockerignore
@@ -211,6 +213,20 @@ jobs:
           # Exactly the module built above (vite copies public/ as is).
           cmp apps/studio/public/folo-wasm/folo_wasm_bg.wasm apps/studio/dist/folo-wasm/folo_wasm_bg.wasm
           wc -c apps/studio/dist/folo-wasm/* | tee -a "$GITHUB_STEP_SUMMARY"
+      # A small model, a picture and the boxes that the native x86 build finds, for the check of the wheels. Written here
+      # because this job has Node. A mistake in it must not stop the CLI release, which needs this job: without the
+      # folder only the wheel jobs fail. Its artifact's name must not start with cli-, wheel- or desktop-, because the
+      # release job takes all of those.
+      - name: recorded boxes for the wheels
+        continue-on-error: true
+        run: node crates/folo-wasm/tests/native_model.mjs recorded-boxes
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: recorded-boxes
+          path: recorded-boxes
+          if-no-files-found: error
+          retention-days: 7
       # The browser module on its own (docs/WASM.md), for pages other than Studio: folo-wasm/ with the ES module,
       # the .wasm, the TypeScript declarations, docs/WASM.md as its README and the licenses.
       - name: package folo-wasm
@@ -425,6 +441,11 @@ jobs:
         with:
           name: web-dist
           path: apps/studio/dist
+      # Inside the checkout, which is all that the container below sees, and not in dist/, which is uploaded.
+      - uses: actions/download-artifact@v4
+        with:
+          name: recorded-boxes
+          path: recorded-boxes
       # A fresh target dir, as in the cli job. The image matches the runner's architecture, not the target's name.
       - name: fresh target dir
         run: |
@@ -466,12 +487,13 @@ jobs:
             "$MANYLINUX" bash -c '
               export PATH="/opt/rust/bin:$PATH"
               exec cargo build --release --locked -p folo-ffi -p folo-cli --features folo-cli/embed-web --target "$TARGET"'
-      # Installs the wheel into a fresh venv, imports folo, lists the devices and runs `folo`, which must embed Studio.
+      # Installs the wheel into a fresh venv, imports folo, lists the devices, runs `folo`, which must embed Studio, and
+      # predicts on the CPU: the wheel has to find the recorded boxes.
       - name: wheel
         run: |
           set -euo pipefail
-          python scripts/build_wheel.py --platform "$PLATFORM" --bin-dir "$CARGO_TARGET_DIR/$TARGET/release" --verify |
-            tee report.json
+          python scripts/build_wheel.py --platform "$PLATFORM" --bin-dir "$CARGO_TARGET_DIR/$TARGET/release" --verify \
+            --boxes recorded-boxes | tee report.json
           cat report.json >> "$GITHUB_STEP_SUMMARY"
           grep -q '"studio": true' report.json || { echo "::error::the wheel's program has no Studio"; exit 1; }
           cd dist
@@ -485,14 +507,14 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -w /src "$MANYLINUX" bash -c '
-            exec /opt/python/cp39-cp39/bin/python scripts/build_wheel.py --verify dist/*.whl'
+            exec /opt/python/cp39-cp39/bin/python scripts/build_wheel.py --verify dist/*.whl --boxes recorded-boxes'
       - uses: actions/setup-python@v5
         if: runner.os != 'Linux'
         with:
           python-version: "3.9"
       - name: wheel on Python 3.9
         if: runner.os != 'Linux'
-        run: python scripts/build_wheel.py --verify dist/*.whl
+        run: python scripts/build_wheel.py --verify dist/*.whl --boxes recorded-boxes
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.platform }}

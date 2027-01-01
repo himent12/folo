@@ -4,6 +4,7 @@
     cargo build --release -p folo-ffi -p folo-cli
     python scripts/build_wheel.py --platform win_amd64 --bin-dir target/release --verify
     python scripts/build_wheel.py --verify dist/folo-0.1.0-py3-none-win_amd64.whl
+    python scripts/build_wheel.py --verify dist/folo-0.1.0-py3-none-win_amd64.whl --boxes DIR
 
 The wheel is self-contained: `pip install <wheel>` needs no Rust, no compiler and no other package. Only the standard
 library is used here (no `wheel`, `setuptools` or `maturin`). Building needs Python 3.11 or newer (`tomllib`),
@@ -25,6 +26,7 @@ import fnmatch
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import struct
@@ -114,6 +116,19 @@ report, lib = folo.devices(), os.path.realpath(folo._ffi.get_lib().path)
 print(json.dumps({"lib": lib, "package": os.path.dirname(os.path.realpath(folo.__file__)), "python": folo.__version__,
                   "library": folo.library_version(), "devices": [d.id for d in report.devices]}))
 """
+# The boxes that the installed wheel finds on the CPU, with the files of crates/folo-wasm/tests/native_model.mjs.
+PREDICT = """
+import json, pathlib, sys, folo
+folder = pathlib.Path(sys.argv[1])
+wanted = json.loads((folder / "boxes.json").read_text("utf-8"))
+image = ((folder / "image.rgba").read_bytes(), wanted["width"], wanted["height"], 4)
+with folo.Detector(folder / "model.folo", device="cpu") as detector:
+    found = [detector.predict(image, preset="fast", rect=run["rect"]).boxes for run in wanted["runs"]]
+print(json.dumps([[dict(zip(("x1", "y1", "x2", "y2"), b.xyxy), name=b.class_name, score=b.conf, **{"class": b.class_id})
+                   for b in boxes] for boxes in found]))
+"""
+# How far a box may be from the recorded one, as in crates/folo-wasm/tests/native_boxes.mjs: CPUs round differently.
+SCORE_LIMIT, PIXEL_LIMIT = 1e-4, 0.05
 
 
 class WheelError(Exception):
@@ -502,8 +517,55 @@ def _run(command: List[str], cwd: str, env: Dict[str, str]) -> str:
     return done.stdout
 
 
-def check_install(wheel: Path, report: Dict[str, Any]) -> Dict[str, Any]:
-    """Installs the wheel into a fresh venv, offline, then imports folo, lists the devices and runs `folo`."""
+def compare_boxes(run: str, wanted: List[Dict[str, Any]], found: List[Dict[str, Any]]) -> Tuple[float, float]:
+    """The largest difference in a score and in pixels. Fails unless each recorded box is there, and no other one."""
+    if len(found) != len(wanted):
+        raise WheelError(f"{run}: the wheel finds {len(found)} boxes instead of {len(wanted)}")
+    for box in found:  # Before any max() or min(): they can drop a NaN.
+        if not all(math.isfinite(box[key]) for key in ("score", "x1", "y1", "x2", "y2")):
+            raise WheelError(f"{run}: the wheel finds {box}, with a value that is not finite")
+    if any(a["score"] < b["score"] for a, b in zip(found, found[1:])):
+        raise WheelError(f"{run}: the wheel's boxes do not start with the highest score")
+    far = 0.0, 0.0
+    for want in wanted:
+        def pixels(box: Dict[str, Any], want: Dict[str, Any] = want) -> float:
+            return max(abs(box[side] - want[side]) for side in ("x1", "y1", "x2", "y2"))
+        same = [box for box in found if (box["class"], box["name"]) == (want["class"], want["name"])]
+        if not same:
+            raise WheelError(f"{run}: the wheel does not find {want}")
+        box = min(same, key=pixels)
+        score, px = abs(box["score"] - want["score"]), pixels(box)
+        if score > SCORE_LIMIT or px > PIXEL_LIMIT:
+            raise WheelError(f"{run}: the wheel finds {box} instead of {want}")
+        far = max(far[0], score), max(far[1], px)
+    return far
+
+
+def recorded_boxes(folder: Path) -> List[Dict[str, Any]]:
+    """The runs of a folder that crates/folo-wasm/tests/native_model.mjs wrote. Fails if there is nothing to compare."""
+    try:
+        runs = json.loads((folder / "boxes.json").read_text("utf-8"))["runs"]
+        if not runs or not all(run["boxes"] for run in runs):
+            raise WheelError(f"{folder} has a run without recorded boxes, so there is nothing to compare")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise WheelError(f"{folder} has no recorded boxes: {exc!r}. Write them into a new folder with "
+                         "`node crates/folo-wasm/tests/native_model.mjs DIR`") from exc
+    return runs
+
+
+def check_boxes(python: str, folder: Path, cwd: str, env: Dict[str, str]) -> Dict[str, Any]:
+    """Predicts with the installed wheel and compares its boxes with the recorded ones."""
+    start, runs = time.monotonic(), recorded_boxes(folder)
+    found = json.loads(_run([python, "-I", "-c", PREDICT, str(folder)], cwd, env))
+    if len(found) != len(runs):
+        raise WheelError(f"the wheel predicted {len(found)} times instead of {len(runs)}")
+    far = [compare_boxes(run["name"], run["boxes"], boxes) for run, boxes in zip(runs, found)]
+    return {"boxes": sum(len(boxes) for boxes in found), "score_difference": max(score for score, _ in far),
+            "pixel_difference": max(px for _, px in far), "seconds": round(time.monotonic() - start, 2)}
+
+
+def check_install(wheel: Path, report: Dict[str, Any], boxes: Optional[Path] = None) -> Dict[str, Any]:
+    """Installs the wheel into a fresh venv, offline, then imports folo, lists the devices, runs `folo` and predicts."""
     with tempfile.TemporaryDirectory(prefix="folo-wheel-") as tmp:
         # Nothing of this checkout or the user's setup may help the wheel: no FOLO_LIB, target dir or PYTHONPATH.
         env = {key: value for key, value in os.environ.items()
@@ -530,6 +592,8 @@ def check_install(wheel: Path, report: Dict[str, Any]) -> Dict[str, Any]:
         if report["program"]:
             doctor = json.loads(_run([os.path.join(scripts, "folo"), "doctor", "--json"], tmp, env))
             report["studio"] = doctor["web_source"] == "embedded"
+        if boxes is not None:
+            report["prediction"] = check_boxes(python, boxes, tmp, env)
     return report
 
 
@@ -544,6 +608,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--verify", nargs="?", const=True, metavar="WHEEL",
                         help="check the wheel just built, or WHEEL, and install it into a fresh venv")
     parser.add_argument("--no-install", action="store_true", help="--verify: only check the archive, e.g. for another OS")
+    parser.add_argument("--boxes", type=Path, metavar="DIR",
+                        help="--verify: also predict, with what crates/folo-wasm/tests/native_model.mjs wrote to DIR")
     args = parser.parse_args(argv)
     building = args.platform is not None
     if building == isinstance(args.verify, str):
@@ -552,6 +618,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("--platform needs --bin-dir or --lib")
     if building and not (args.cli or args.bin_dir or args.no_cli):
         parser.error("pass --cli, --bin-dir or --no-cli")
+    if args.boxes and (args.no_install or not args.verify):
+        parser.error("--boxes predicts with the installed wheel: pass --verify, without --no-install")
     try:
         if building:
             platform = parse_platform(args.platform)
@@ -562,7 +630,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             wheel = Path(args.verify)
         report = check_archive(wheel)
         if args.verify and not args.no_install:
-            report = check_install(wheel, report)
+            report = check_install(wheel, report, args.boxes and args.boxes.resolve())  # It runs in another folder.
     except (WheelError, OSError, subprocess.TimeoutExpired) as exc:
         print(f"build_wheel.py: {exc}", file=sys.stderr)
         return 1
