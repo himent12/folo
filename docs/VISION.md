@@ -1231,6 +1231,8 @@ do not cover all tasks yet:
 
 - **`folo` commands and Python** train, validate and export detectors, instance segmentation models and pose models.
   The CLI also trains, validates and exports [classifiers and oriented-box detectors](CLI.md#classification-and-oriented-boxes).
+  Of semantic segmentation and depth models, it only shows the settings (`folo describe`); the other commands say what can
+  run the file.
   Python can run inference on all seven tasks. C and the browser run all seven, and C also exports detectors.
 - **Server, Studio and Desktop** list the files of every task. The server and [`folo mcp`](MCP.md) predict with all
   but semantic segmentation and depth ([API.md](API.md#inference)). Studio and Desktop run only detectors.

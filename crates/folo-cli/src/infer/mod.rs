@@ -45,10 +45,13 @@ pub(super) fn nn_error(command: &str, e: folo_nn::Error) -> CliError {
     engine_error(command, e.into())
 }
 
-/// A weights file that cannot be read: `invalid_weights` saying what the file is not.
+/// A file that is not a detector's: `invalid_weights` saying which task it is for, or that it is not a weights file.
 pub(crate) fn weights_error(command: &str, path: &Path, e: folo_nn::Error) -> CliError {
     let mut err = nn_error(command, e);
     if err.code == "invalid_weights" {
+        if let Some(other_task) = crate::task::unsupported(command, path) {
+            return other_task;
+        }
         err.message = folo_api::codes::cap(
             &format!("{} is not a .folo weights file ({})", json::path(path), err.message),
             folo_api::codes::MAX_MESSAGE_CHARS,
@@ -704,9 +707,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         } else {
             "pass --split train, val or test for a split that has images".into()
         };
-        return Err(
-            rt_err("invalid_dataset", format!("the dataset has no {} images", split.as_str())).hint(hint)
-        );
+        let why = ds.report.issues.first().map(|i| format!(" ({}: {})", json::path(&i.path), i.message));
+        let message = format!("the dataset has no {} images{}", split.as_str(), why.unwrap_or_default());
+        return Err(rt_err("invalid_dataset", message).hint(hint));
     }
     let mut cfg = ValConfig {
         imgsz,

@@ -33,7 +33,7 @@ pub(super) fn resume(
     if !ckpt.is_file() {
         return Err(not_found_err("path_not_found", format!("{} does not exist", json::path(ckpt))));
     }
-    let file = folo_nn::io::ModelFile::open(ckpt).map_err(|e| engine_error("train", e.into()))?;
+    let file = super::open_detector(ckpt)?;
     let Some(c) = file.checkpoint() else {
         return Err(invalid_config(format!(
             "{} is a weights file, not a training checkpoint",

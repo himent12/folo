@@ -84,7 +84,8 @@ pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Images, CliError> {
         }
     }
     if out.paths.is_empty() {
-        return Err(not_found_err("path_not_found", "no images found in the given sources")
+        let given: Vec<_> = sources.iter().map(json::path).collect();
+        return Err(not_found_err("path_not_found", format!("no images found in {}", given.join(", ")))
             .hint(format!("supported extensions: {}", folo_data::IMAGE_EXTENSIONS.join(", "))));
     }
     Ok(out)

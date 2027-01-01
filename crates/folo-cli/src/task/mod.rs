@@ -11,7 +11,8 @@
 //! - `visible.rs`: the part of a rotated box inside its image, for label files.
 //!
 //! A new task is a file with a type that implements [`Task`], its line in [`TASKS`], and its value in
-//! `cli/task.rs`. The detector commands ask [`open`] about every model first, so they need no change.
+//! `cli/task.rs`. The detector commands ask [`open`] about every model first, so they need no change. What they say about
+//! files of any other task is in [`unsupported`].
 
 mod classify;
 mod draw;
@@ -37,9 +38,10 @@ use folo_nn::io::{CustomMetadata, FoloFile, Purpose};
 use folo_vision::NmsConfig;
 use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use folo_vision::preset::FAST_IOU;
+use folo_vision::{depth, semseg};
 use serde_json::{Value, json};
 
-use crate::bench::usage_err;
+use crate::bench::{rt_err, usage_err};
 use crate::cli::{Cli, ExportArgs, PredictArgs, SplitArg, TaskArg, TrainArgs, ValArgs};
 use crate::infer::ExportTarget;
 use crate::output::{CliError, Out, record_path};
@@ -152,6 +154,73 @@ fn find(name: &str) -> Option<&'static Commands> {
     TASKS.iter().find(|t| t.name == name)
 }
 
+/// Tasks that give every pixel a value. The commands only [`describe`] their files so far.
+const MAPS: [&str; 2] = [semseg::TASK, depth::TASK];
+
+/// What `folo <command>` says about a valid `.folo` file of a task that it does not support. `None` for the file of a
+/// detector, and for one that cannot be read.
+pub(crate) fn unsupported(command: &str, path: &Path) -> Option<CliError> {
+    let task = FoloFile::open(path).ok()?.task();
+    if task.is_detect() {
+        return None;
+    }
+    let task = task.as_str();
+    let kind = a(if task == semseg::TASK { "semantic segmentation" } else { task });
+    let yet = if MAPS.contains(&task) { " yet" } else { "" };
+    let python = |found: &str, anchor: &str| {
+        format!(
+            "Python runs it: folo.Folo(\"model.folo\")(\"photo.jpg\").{found}; the Rust API also trains, validates and \
+             exports it (docs/VISION.md#{anchor})"
+        )
+    };
+    let hint = match task {
+        semseg::TASK => python("class_map", "semantic-segmentation"),
+        depth::TASK => python("depth", "monocular-depth"),
+        "world" | "world-vae" => "see `folo world --help` for its commands".into(),
+        "omni" | "omni-rl" => "see `folo omni --help` for its commands".into(),
+        _ if find(task).is_some() => {
+            format!("`folo predict`, `folo val`, `folo export` and `folo describe` take {task} models")
+        }
+        _ => format!("`folo {command}` takes detectors, such as runs/<name>/weights/best.folo"),
+    };
+    let message =
+        format!("{} is {kind} model, which `folo {command}` does not support{yet}", json::path(path));
+    Some(rt_err("invalid_weights", message).hint(hint))
+}
+
+/// `folo describe MODEL.folo`: the keys of a detector's summary that apply, the task, and the settings of its head. `None`
+/// leaves every file but those of the [`TASKS`] and [`MAPS`] to the detector's code.
+pub(crate) fn describe(path: &Path) -> Option<Value> {
+    let file = FoloFile::open(path).ok()?;
+    let meta = file.as_custom_metadata()?;
+    let task = meta.task.as_str();
+    let commands = find(task);
+    if commands.is_none() && !MAPS.contains(&task) {
+        return None;
+    }
+    let mut summary = json!({
+        "path": record_path(path), "task": task, "arch": meta.arch, "kind": meta.kind.as_str(),
+        "imgsz": imgsz(meta), "dtype": meta.dtype.as_str(), "fused": meta.fused,
+        "packed": file.is_packed(), "ema": file.has_ema(), "metrics": meta.metrics,
+    });
+    // The others have only the backbone, or the backbone and the neck, of their detector.
+    if commands.is_some_and(|t| !t.ranks) {
+        summary["head"] = meta.config["detector"]["head"].clone();
+    }
+    for (key, value) in meta.config.as_object().into_iter().flatten() {
+        // A setting never replaces one of the keys above.
+        if !matches!(key.as_str(), "family" | "spec" | "detector") && summary.get(key).is_none() {
+            summary[key] = value.clone();
+        }
+    }
+    Some(summary)
+}
+
+/// The input size a model was trained for.
+fn imgsz(meta: &CustomMetadata) -> u32 {
+    meta.config["imgsz"].as_u64().and_then(|n| n.try_into().ok()).unwrap_or(640)
+}
+
 /// An opened `.folo` file of one of the [`TASKS`].
 pub(crate) struct TaskFile {
     path: PathBuf,
@@ -181,27 +250,6 @@ impl TaskFile {
         (self.task.export)(self, args, target, out)
     }
 
-    /// `folo describe MODEL.folo`: the keys of a detector's summary that apply, the task, and the settings of its head.
-    pub(crate) fn describe(&self) -> Value {
-        let meta = self.meta();
-        let mut summary = json!({
-            "path": record_path(&self.path), "task": self.task.name, "arch": meta.arch, "kind": meta.kind.as_str(),
-            "imgsz": self.imgsz(), "classes": self.classes(), "dtype": meta.dtype.as_str(), "fused": meta.fused,
-            "packed": self.file.is_packed(), "ema": self.file.has_ema(), "metrics": meta.metrics,
-        });
-        // A classifier has only the backbone of its detector.
-        if !self.task.ranks {
-            summary["head"] = meta.config["detector"]["head"].clone();
-        }
-        for (key, value) in meta.config.as_object().into_iter().flatten() {
-            // A setting never replaces one of the keys above.
-            if !matches!(key.as_str(), "family" | "spec" | "detector") && summary.get(key).is_none() {
-                summary[key] = value.clone();
-            }
-        }
-        summary
-    }
-
     fn meta(&self) -> &CustomMetadata {
         self.file.as_custom_metadata().expect("a task file has custom metadata")
     }
@@ -212,7 +260,7 @@ impl TaskFile {
 
     /// The input size the model was trained for.
     fn imgsz(&self) -> u32 {
-        self.meta().config["imgsz"].as_u64().and_then(|n| n.try_into().ok()).unwrap_or(640)
+        imgsz(self.meta())
     }
 }
 

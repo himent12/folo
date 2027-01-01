@@ -255,6 +255,17 @@ fn globs_expand_in_name_order_and_must_match() {
 }
 
 #[test]
+fn a_folder_without_images_is_named() {
+    let t = fixture("cli-predict-no-images");
+    std::fs::create_dir(t.join("none")).unwrap();
+    let e = t.err_msg(3, "path_not_found", "no images found in ", "predict --model @model.folo @none");
+    assert!(vs(&e["message"]).ends_with("/none"), "{e}");
+    std::fs::write(t.join("data.yaml"), "train: in\nval: gone\nnames: [a]\n").unwrap();
+    let missing = "val path \"gone\" does not exist";
+    t.err_msg(1, "invalid_dataset", missing, "val --model @model.folo --data @data.yaml");
+}
+
+#[test]
 fn a_number_opens_the_webcam_through_ffmpeg() {
     let tiny = tiny_run();
     let (_, img0, img1) = tiny.validation_pair();
