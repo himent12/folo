@@ -47,7 +47,7 @@ From the `Command` enum in `src/cli.rs` and the `run` match in `src/main.rs`.
 | command | implemented in |
 |---|---|
 | `serve` | `src/serve.rs` |
-| `describe` | `src/describe.rs` (printed by `run` in `src/main.rs`) |
+| `describe` | `src/describe.rs` for commands, `src/weights/tables.rs` (`inspect`) for models (printed by `run` in `src/main.rs`) |
 | `doctor` | `src/doctor.rs` |
 | `train` | `src/train/mod.rs` |
 | `stop` | `src/train/stop.rs` (`request_stop`) |
@@ -130,7 +130,7 @@ Append `-- --list` to see the matching test names.
 | `tests/task_seg_pose.rs` | `train --task segment` and `--task pose` on generated datasets, then `val`, `predict --save`, `export` and `describe` of their files; starting from other weights, `folo stop`, and what is refused |
 | [`tests/task_classify_obb.rs`](tests/task_classify_obb.rs) | End-to-end CLI tests for `--task classify` and `--task obb` cover training, model descriptions, validation, prediction and ONNX export. The oriented-box test also checks class filtering and labels written with `--save-txt --save-conf`. |
 | `tests/dataset.rs`, `tests/dataset/curate.rs`, `tests/dataset/split_voc.rs` | `dataset synth \| stats \| check \| convert \| split \| merge \| filter \| export`, Pascal VOC round-trip, and exact / `--perceptual` dHash duplicate & split-leakage detection end to end |
-| `tests/weights/` | `main.rs` (binary), `tables.rs` (calibration edits, inspection and export), `pull.rs` (`weights pull` against a release server on loopback with `gh` fallback), `soup.rs` (`weights soup` weighted averaging, `--fuse-bn`, opt-in `--recalibrate-data` SWA BatchNorm recalibration on v1/`folo2-*`/Frontier v2, checkpoints/EMA, and error/temp hygiene), `greedy_soup.rs` (opt-in `--greedy-data` Greedy Validation-Guided Model Soup ranking, selection/rejection, `--greedy-min-delta`, `--half`, combined `--recalibrate-data` + `--fuse-bn`, single-winner in-place overwrite, `folo2-n`, and error/temp hygiene), `condense.rs` (`weights condense` human + `--json` output, structural pruning/fusion/f16, error codes, input-overwrite protection, and `folo describe weights condense`) |
+| `tests/weights/` | `main.rs` (binary), `tables.rs` (calibration edits, inspection and export), `pull.rs` (`weights pull` against a release server on loopback with `gh` fallback), `soup.rs` (`weights soup` weighted averaging, `--fuse-bn`, opt-in `--recalibrate-data` SWA BatchNorm recalibration on v1/`folo2-*`/Frontier v2, checkpoints/EMA, and error/temp hygiene), `greedy_soup.rs` (opt-in `--greedy-data` Greedy Validation-Guided Model Soup ranking, selection/rejection, `--greedy-min-delta`, `--half`, combined `--recalibrate-data` + `--fuse-bn`, single-winner in-place overwrite, `folo2-n`, and error/temp hygiene), `condense.rs` (`weights condense` human + `--json` output, structural pruning/fusion/f16, error codes, input-overwrite protection, and `folo describe weights condense`), `describe.rs` (`folo describe folo-n`, the downloaded file of a published name) |
 | `tests/cloud.rs` | `folo cloud` against a `folo serve --token` child as a `remote` connection |
 | `tests/label.rs` | `folo label`'s flags, JSON records and exit codes with a fake `claude` script, in process and through a `folo serve` child (found by its data dir, and with `--server`); every child has a deadline |
 | `tests/bench.rs` | `folo bench`'s flags, JSON records and exit codes on a synthetic dataset and an untrained folo-n on the CPU, in process and through a `folo serve` child; a file of predictions, also one that is refused |

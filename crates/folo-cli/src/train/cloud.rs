@@ -186,7 +186,9 @@ pub(super) fn train_cloud(mut args: TrainArgs, out: Out) -> Result<(), CliError>
             return Err(invalid_config(format!(
                 "`--weights {w}` uses {model_arch} (FOLO v2-Iso), which is not supported for cloud runs yet"
             ))
-            .hint("use v1 weights (`folo-n`..`folo-x`) for `--cloud`, or omit `--cloud` to train locally"));
+            .hint(
+                "use weights with a v1 architecture for `--cloud`, or omit `--cloud` to train these locally",
+            ));
         }
         (arch, weights_head) = (parsed, Some(model.head));
     }

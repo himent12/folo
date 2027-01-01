@@ -6,6 +6,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 ## Unreleased
 
 ### Fixed
+- `--device auto`, the default of the CLI and of `folo serve`, took a software GPU adapter such as llvmpipe or WARP on a
+  machine without a GPU. `folo predict` with `folo-n` then took about 13 s for its first image and 0.8 s in later runs,
+  instead of 0.1 s. `auto` now uses the CPU there. `--device gpu` and `FOLO_GPU_ADAPTER` still select the software
+  adapter, and `folo doctor` says when there is no other ([docs/GPU.md](docs/GPU.md#device-gpucontext)).
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
 - The command that Studio and the server show to repeat a run (`GET /api/runs/{id}/cli`) left out many recorded
@@ -16,8 +20,15 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   same name without their weights, and reported the classes as transferred. Now both stay fresh. The log says what was not
   loaded and why, and how `--set cls_channels=80` keeps the class branch of the COCO weights
   ([docs/MODEL.md](docs/MODEL.md#class-branch-width-when-fine-tuning)).
+- The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`
+  ([docs/PYTHON.md](docs/PYTHON.md)).
 
 ### Changed
+- Python: `predict` reads NumPy frames given as `frame[..., ::-1]` (three channels) or `rgba[..., :3]` where they are
+  and no longer copies them. With `folo-n` on a cloud CPU (AMD EPYC, 8 virtual CPUs), such a 1080p frame takes 9 to
+  10 ms instead of 16 to 17 ms, with the same results. As with other arrays, do not change the frame until the call
+  returns
+  ([docs/PYTHON.md](docs/PYTHON.md#accepted-image-sources-source)).
 - `POST /api/predict` answers faster for large JPEGs, with the same results: on an RTX 4080 SUPER with `folo-n` in 5 ms
   instead of 9 ms at 1080p, and 14 ms instead of 33 ms at 4K. With the model on the CPU, it helps while there is one
   request at a time. The server keeps up to 64 MiB of image memory until 30 s after the last request
@@ -44,6 +55,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   the new files. Existing local checkpoints still work by path.
 - Use `folo train --weights folo-n` to fine-tune. The same name passed to
   `train --model` selects a scratch architecture, even if weights are cached.
+- `folo weights list` and `folo weights pull` say when the cached `folo-n` or `folo-s` is not the published file, for
+  example after an earlier release. They never replace it without `--force`, and scripts can read `official` with `--json`
+  ([docs/CLI.md](docs/CLI.md#weights)).
 
 ### Added
 - **LoRA fine-tuning**: `folo train --weights W --set lora_rank=8` trains low-rank adapters and the detection head and

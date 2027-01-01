@@ -125,6 +125,8 @@ def own_frame(item: Item) -> Item:
         return item._replace(source=(data, *source[1:4], *((stride,) if len(source) == 5 else ())))
     if hasattr(source, "__array_interface__"):  # An array type of someone else's that cannot copy itself.
         view = _normalize_array_interface(source, bgr=False)
+        if view.bgr:  # ``bgr`` of the call will say what the array shows, not how its memory is laid out.
+            return item._replace(source=ImageInput(*view.to_tight_rgb_bytes()))
         return item._replace(source=ImageInput(ctypes.string_at(view.ptr, view.data_len), view.width, view.height, view.channels, view.stride_bytes))
     return item
 

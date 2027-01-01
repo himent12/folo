@@ -54,17 +54,17 @@ export function release(opts, { rows }) {
     const folo = rows[2 * i], yolo = rows[2 * i + 1], delta = folo.edges[0] - yolo.e2e[0];
     return {
       label, values: [folo.previous, folo.rank[0], folo.edges[0], yolo.e2e[0], yolo.nms[0]],
-      detail: `v2 + edges vs. YOLO26 E2E   ${(delta > 0 ? '+' : delta < 0 ? '−' : '') + Math.abs(delta).toFixed(2)} AP`,
+      detail: `FOLO + edges vs. YOLO26 E2E   ${(delta > 0 ? '+' : delta < 0 ? '−' : '') + Math.abs(delta).toFixed(2)} AP`,
     };
   });
   return columns(opts, {
     title: 'COCO detection accuracy',
     subtitle: opts.narrow ? 'AP ↑  ·  5,000 images  ·  640 × 640' : 'Average precision (AP) ↑   ·   5,000 val2017 images   ·   One pass at 640 × 640',
-    desc: groups.map((g) => `${g.label} AP for prior FOLO, v2, v2 with edges, YOLO26 end-to-end and YOLO26 NMS in order — ${g.values.map((v) => v.toFixed(2)).join(', ')}.`).join(' '),
+    desc: groups.map((g) => `${g.label} AP for prior FOLO, current FOLO, current FOLO with edges, YOLO26 end-to-end and YOLO26 NMS in order — ${g.values.map((v) => v.toFixed(2)).join(', ')}.`).join(' '),
     groups, ticks: [0, 10, 20, 30, 40, 50], format: (v) => v.toFixed(2),
     series: [
-      { label: 'Prior FOLO', kind: 'main', outline: true }, { label: 'FOLO v2', kind: 'main' },
-      { label: 'v2 + edges', kind: 'extra' }, { label: 'YOLO26 E2E', kind: 'reference' }, { label: 'YOLO26 NMS', kind: 'reference', outline: true },
+      { label: 'Prior FOLO', kind: 'main', outline: true }, { label: 'Current FOLO', kind: 'main' },
+      { label: 'FOLO + edges', kind: 'extra' }, { label: 'YOLO26 E2E', kind: 'reference' }, { label: 'YOLO26 NMS', kind: 'reference', outline: true },
     ],
     notes: opts.narrow
       ? ['E2E is the default YOLO26 head.', 'Edge refinement is optional in FOLO.', 'Training data and budgets differed.']

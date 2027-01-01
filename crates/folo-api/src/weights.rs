@@ -17,6 +17,9 @@ pub struct Published {
     pub release: &'static str,
     /// Release asset (also the cached file name).
     pub asset: &'static str,
+    /// SHA-256 of that asset in lowercase hex. A cached file with another one is not wrong: it can be an earlier
+    /// release's, a mirror's or the user's own.
+    pub sha256: &'static str,
     /// One line for `folo weights list` and `Model.about`.
     pub about: &'static str,
 }
@@ -27,12 +30,14 @@ pub const PUBLISHED: &[Published] = &[
         name: "folo-n",
         release: "models-v2",
         asset: "folo-n.folo",
+        sha256: "c594c3b36737bb3c4a8048781b09b54b2309195223141f4ba44425b645d58565",
         about: "Nano trained on COCO · 640 px · compact box head · predict or fine-tune",
     },
     Published {
         name: "folo-s",
         release: "models-v2",
         asset: "folo-s.folo",
+        sha256: "74ebda5b0e8dfb60101b38470d58e4ee7e397199c31c226f264e94fc6d8caff2",
         about: "Small trained on COCO · 640 px · v2 Plus · predict or fine-tune",
     },
 ];
@@ -81,6 +86,7 @@ mod tests {
         for p in PUBLISHED {
             assert_eq!(p.asset, format!("{}.folo", p.name));
             assert_eq!(p.release, "models-v2");
+            assert!(p.sha256.len() == 64 && p.sha256.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
         }
     }
 }

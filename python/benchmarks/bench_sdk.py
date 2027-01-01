@@ -157,6 +157,7 @@ def images() -> Dict[str, Tuple[Any, bool]]:
         found.update({
             "NumPy RGB": (frame, False), "NumPy RGB crop": (frame[:, 8:-8], False), "NumPy BGR": (frame, True),
             "NumPy BGR crop": (frame[:, 8:-8], True), "NumPy BGRA": (frame4, True),
+            "NumPy BGR[..., ::-1]": (frame[..., ::-1], False), "NumPy RGBA[..., :3]": (frame4[..., :3], False),
         })
     if (pil := sys.modules.get("PIL.Image")) is not None:
         image, image4 = pil.frombytes("RGB", (WIDTH, HEIGHT), rgb), pil.frombytes("RGBA", (WIDTH, HEIGHT), rgba)

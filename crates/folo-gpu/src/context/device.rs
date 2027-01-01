@@ -76,6 +76,17 @@ impl AdapterSummary {
             subgroup_size: (i.subgroup_min_size, i.subgroup_max_size),
         }
     }
+
+    /// Whether the adapter draws on the CPU, like llvmpipe and WARP. FOLO runs on it, but usually much slower than with its
+    /// own CPU kernels.
+    pub fn is_software(&self) -> bool {
+        self.device_type == "Cpu"
+    }
+
+    /// The rule of [`crate::auto_may_use`], where `asked` gives [`GpuOptions::adapter`]. Only a software adapter needs it.
+    pub(crate) fn suits_auto(&self, asked: impl FnOnce() -> Option<String>) -> bool {
+        !self.is_software() || asked().is_some()
+    }
 }
 
 fn device_memory(adapter: &wgpu::Adapter) -> u64 {
@@ -163,9 +174,11 @@ async fn windows_adapters<A, F: Future<Output = Vec<A>>>(
     adapters
 }
 
-fn adapter_score(a: &wgpu::Adapter, power: wgpu::PowerPreference) -> (u32, u32) {
-    let info = a.get_info();
-    let ty = match (info.device_type, power) {
+/// What [`pick`] goes by: the name, type and backend of an adapter.
+type Candidate = (String, wgpu::DeviceType, wgpu::Backend);
+
+fn adapter_score(&(_, device_type, backend): &Candidate, power: wgpu::PowerPreference) -> (u32, u32) {
+    let ty = match (device_type, power) {
         (wgpu::DeviceType::DiscreteGpu, wgpu::PowerPreference::LowPower) => 3,
         (wgpu::DeviceType::IntegratedGpu, wgpu::PowerPreference::LowPower) => 4,
         (wgpu::DeviceType::DiscreteGpu, _) => 4,
@@ -174,12 +187,27 @@ fn adapter_score(a: &wgpu::Adapter, power: wgpu::PowerPreference) -> (u32, u32) 
         (wgpu::DeviceType::Other, _) => 1,
         (wgpu::DeviceType::Cpu, _) => 0,
     };
-    let backend = match info.backend {
+    let backend = match backend {
         wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::BrowserWebGpu => 3,
         wgpu::Backend::Dx12 => 2,
         _ => 1,
     };
     (ty, backend)
+}
+
+/// The index of the adapter that [`GpuOptions::adapter`] asks for, if there is one: an index, else the best whose name
+/// contains it. Without it, the best of all, so a software adapter only when there is no other.
+fn pick(adapters: &[Candidate], options: &GpuOptions) -> Option<usize> {
+    let score = |i: &usize| adapter_score(&adapters[*i], options.power_preference);
+    let all = 0..adapters.len();
+    let Some(filter) = &options.adapter else {
+        return all.max_by_key(|i| (score(i), std::cmp::Reverse(*i)));
+    };
+    if let Ok(i) = filter.parse::<usize>() {
+        return all.contains(&i).then_some(i);
+    }
+    let name = filter.to_ascii_lowercase();
+    all.filter(|&i| adapters[i].0.to_ascii_lowercase().contains(&name)).max_by_key(score)
 }
 
 impl GpuContext {
@@ -278,24 +306,17 @@ impl GpuContext {
                 .await
                 .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
             (0, a)
-        } else if let Some(filter) = &options.adapter {
-            let found = if let Ok(i) = filter.parse::<usize>() {
-                adapters.into_iter().enumerate().nth(i)
-            } else {
-                let f = filter.to_ascii_lowercase();
-                adapters
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, a)| a.get_info().name.to_ascii_lowercase().contains(&f))
-                    .max_by_key(|(_, a)| adapter_score(a, options.power_preference))
-            };
-            found.ok_or_else(|| GpuError::NoAdapter(format!("{ENV_ADAPTER}={filter} matched no adapter")))?
         } else {
-            adapters
-                .into_iter()
-                .enumerate()
-                .max_by_key(|(i, a)| (adapter_score(a, options.power_preference), std::cmp::Reverse(*i)))
-                .expect("non-empty")
+            let candidates: Vec<Candidate> = adapters
+                .iter()
+                .map(|a| a.get_info())
+                .map(|info| (info.name, info.device_type, info.backend))
+                .collect();
+            let picked = pick(&candidates, options).and_then(|i| adapters.into_iter().enumerate().nth(i));
+            picked.ok_or_else(|| {
+                let filter = options.adapter.as_deref().unwrap_or_default();
+                GpuError::NoAdapter(format!("{ENV_ADAPTER}={filter} matched no adapter"))
+            })?
         };
         Self::from_adapter(index, adapter, options).await
     }
@@ -513,7 +534,7 @@ impl GpuContext {
 
 #[cfg(test)]
 mod tests {
-    use super::AdapterSummary;
+    use super::*;
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -560,9 +581,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_adapter_line_names_its_memory_when_known() {
-        let mut a = AdapterSummary {
+    fn sample() -> AdapterSummary {
+        AdapterSummary {
             index: 0,
             name: "NVIDIA GeForce RTX 4080 SUPER".into(),
             vendor: 0x10de,
@@ -579,7 +599,62 @@ mod tests {
             max_compute_workgroup_storage_size: 49_152,
             max_compute_invocations_per_workgroup: 1024,
             subgroup_size: (32, 32),
+        }
+    }
+
+    #[test]
+    fn auto_takes_a_software_adapter_only_by_name() {
+        for (device_type, software) in [
+            ("DiscreteGpu", false),
+            ("IntegratedGpu", false),
+            ("VirtualGpu", false),
+            ("Other", false),
+            ("Cpu", true),
+        ] {
+            let a = AdapterSummary { device_type: device_type.into(), ..sample() };
+            assert_eq!(a.is_software(), software, "{device_type}");
+            if software {
+                assert!(!a.suits_auto(|| None));
+                assert!(a.suits_auto(|| Some("0".into())) && a.suits_auto(|| Some("llvmpipe".into())));
+            } else {
+                assert!(a.suits_auto(|| unreachable!("a GPU needs no permission")), "{device_type}");
+            }
+        }
+        // As `new` writes it.
+        assert_eq!(format!("{:?}", wgpu::DeviceType::Cpu), "Cpu");
+    }
+
+    #[test]
+    fn a_software_adapter_is_the_last_choice() {
+        use wgpu::{Backend as B, DeviceType as T};
+        let software = || ("llvmpipe (LLVM 22.1.2, 256 bits)".to_string(), T::Cpu, B::Vulkan);
+        let warp = || ("Microsoft Basic Render Driver".to_string(), T::Cpu, B::Dx12);
+        let picked = |adapters: &[Candidate], adapter: Option<&str>| {
+            pick(adapters, &GpuOptions { adapter: adapter.map(String::from), ..Default::default() })
         };
+        // Any other adapter goes first, also through a backend that FOLO likes less, wherever it is in the list.
+        for other in [T::DiscreteGpu, T::IntegratedGpu, T::VirtualGpu, T::Other] {
+            for backend in [B::Vulkan, B::Dx12] {
+                let gpu = ("Some GPU".to_string(), other, backend);
+                assert_eq!(picked(&[software(), gpu.clone(), warp()], None), Some(1), "{other:?}");
+                assert_eq!(picked(&[gpu.clone(), software()], None), Some(0), "{other:?}");
+                // Unless the user asks for it, by index or by name.
+                assert_eq!(picked(&[software(), gpu.clone()], Some("0")), Some(0));
+                assert_eq!(picked(&[gpu, software()], Some("LLVMpipe")), Some(1));
+            }
+        }
+        assert_eq!(picked(&[warp(), software(), software()], None), Some(1), "the first of the best");
+        assert_eq!(picked(&[software(), software()], Some("llvm")), Some(1), "the last of equal names");
+        // What matches nothing picks nothing, not another adapter.
+        for wrong in ["2", "-1", "RTX"] {
+            assert_eq!(picked(&[software(), warp()], Some(wrong)), None, "{wrong}");
+        }
+        assert_eq!(picked(&[], None), None);
+    }
+
+    #[test]
+    fn an_adapter_line_names_its_memory_when_known() {
+        let mut a = sample();
         assert!(a.to_string().contains("driver NVIDIA 591.44; memory 15.7 GiB; shader-f16 yes"), "{a}");
         a.memory_bytes = 0;
         assert!(!a.to_string().contains("memory"), "{a}");

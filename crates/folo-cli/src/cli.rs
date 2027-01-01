@@ -97,7 +97,7 @@ define_args! {
     }
     /// `folo describe`.
     pub struct DescribeArgs {
-        @pos(command: Vec<String>, "Describe one command, e.g. `train` or `dataset check`, or inspect a detection, segmentation, pose, classification or oriented-box MODEL.folo file."),
+        @pos(command: Vec<String>, "Describe one command, e.g. `train` or `dataset check`, or inspect a detection, segmentation, pose, classification or oriented-box MODEL.folo file or a downloaded published model by name, e.g. `folo-n`."),
         @flag(no_mcp_tools, "Leave out `mcp_tools` (the `folo mcp` tool schemas), which most of the full output is."),
     }
     /// `folo stop`.
@@ -219,7 +219,7 @@ define_args! {
         @enum_def(task: TaskArg = TaskArg::Detect, "What the model learns. `segment`, `pose` and `obb` read YOLO datasets with polygons, keypoints or rotated boxes,\nand `classify` a folder of images per class. All take fewer of these flags (docs/CLI.md)."),
         @opt(data: String, "Dataset: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or VOC .xml."),
         @enum_def(format: FormatArg = FormatArg::Auto, "Format of --data: auto (detect from the files), or yolo / coco / voc for a folder that has multiple."),
-        @arg(model: String, [long, visible_alias = "arch", default_value = "folo-n"], "Architecture for training from scratch (folo-n through folo-x or folo2-n through folo2-x).\nUse --weights for published models. A local .folo file also starts a fine-tune."),
+        @arg(model: String, [long, visible_alias = "arch", default_value = "folo-n"], "Architecture for training from scratch (folo-n through folo-x or folo2-n through folo2-x).\nEven folo-n starts from random weights here: --weights folo-n fine-tunes the published model.\nA local .folo file also starts a fine-tune."),
         @arg(recipe: RecipeArg, [long, value_enum, default_value_t = RecipeArg::Standard, conflicts_with_all = ["cloud", "resume"]], "Zero-teacher training recipe: standard (default), frontier (FOLO v2 CNN breakthrough recipe), vit or\nconvnext (Frontier + a scale-matched ViT+STA or ConvNeXt backbone with automatic AdamW + LLRD). Explicit flags\nand `--set` override any recipe field."),
         @arg(weights: Option<String>, [long, conflicts_with = "model"], "Start from these weights (transfer learning; the architecture is theirs): a .folo file (local training) or a\nmodel id / published name in the store such as folo-n (`folo weights list`; download with `folo weights pull`)."),
         @arg(teacher: Option<String>, [long, conflicts_with = "cloud"], "Distil from this frozen teacher (docs/MODEL.md §8.9): a .folo file, a published name such as folo-s,\nor a comma-separated list of teachers (`path1.folo,path2.folo`) for multi-teacher logit ensembling\n(equal-weight by default, or weighted via `--set distill.teacher_weights=[w1,w2,...]`),\nwith the student's classes, reg_max and strides. Starts with distill.cls_gain 0.5, distill.dfl_gain 1.5,\nand distill.temperature 4; change them with --set distill.<key>=<value>."),

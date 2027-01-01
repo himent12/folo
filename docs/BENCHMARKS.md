@@ -19,12 +19,12 @@ refinement enabled on both models and **5.44 points** above Nano with it off.
 
 ### Compare detectors
 
-With [edge refinement](notes/box-edges.md), **FOLO v2 Nano scores 40.36 AP** in a 1.80 MB file.
+With [edge refinement](notes/box-edges.md), **FOLO Nano scores 40.36 AP** in a 1.80 MB file.
 YOLO26n scores **40.28 AP** with its default end-to-end head and **40.89 AP** with
 non-maximum suppression (NMS). The 0.08-point lead over the default head is a difference
 on this validation set. We have no uncertainty estimate for the difference.
 
-FOLO v2 Small with refinement scores **45.73 AP** at 4.93 MB. YOLO26s scores **47.73 AP**
+FOLO Small with refinement scores **45.73 AP** at 4.93 MB. YOLO26s scores **47.73 AP**
 end-to-end and **48.50 AP** with NMS at 20.42 MB. Small also fits in a smaller file than
 YOLO26n (5.54 MB), though it uses about 3.75 times as much [computation](#download-size-and-computation).
 
@@ -58,7 +58,7 @@ end-to-end by 2.15 and 2.00 AP.
     <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/accuracy-narrow-dark.svg">
     <source media="(max-width: 639px)" srcset="img/charts/accuracy-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/accuracy-dark.svg">
-    <img src="img/charts/accuracy-light.svg" alt="COCO AP for Nano and Small. Prior FOLO scored 38.66 and 43.56. FOLO v2 scored 40.14 and 45.58, or 40.36 and 45.73 with edge refinement. YOLO26 scored 40.28 and 47.73 end-to-end, or 40.89 and 48.50 with NMS." width="800">
+    <img src="img/charts/accuracy-light.svg" alt="COCO AP for Nano and Small. Prior FOLO scored 38.66 and 43.56. Current FOLO scored 40.14 and 45.58, or 40.36 and 45.73 with edge refinement. YOLO26 scored 40.28 and 47.73 end-to-end, or 40.89 and 48.50 with NMS." width="800">
   </picture>
 </p>
 
