@@ -29,6 +29,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
   had ended, for example during a long validation. It is now `interrupted`, like the runs that were waiting, and its
   log says how to resume it ([docs/API.md](docs/API.md)).
+- Live events over plain HTTP no longer wait one network round trip behind the event before them. Over such a link,
+  Studio could show the log line of an epoch twice until it loaded the log again
+  ([docs/SERVER.md](docs/SERVER.md#serving-latency)).
 
 ### Changed
 - `main` now has the development version `0.2.0-dev` (`0.2.0.dev0` in Python wheels) and no longer calls itself 0.1.0.

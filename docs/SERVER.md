@@ -466,8 +466,12 @@ rounds with four clients differ a lot:
 - **Uploads** (`-- predict`) include the client's own work: it copies the file into one request and sends it with
   `TCP_NODELAY` on. Reserving the server's buffer from `Content-Length` made a 25 MB BMP 8-20% faster, but let a
   stalled client hold memory it had not paid for. Collecting the chunks instead was safe and no faster than before.
-- **Live events** reached a loopback client in 0.1-0.2 ms (median) without `TCP_NODELAY`, so the plain HTTP listener does
-  not set it. Links with a real round trip were not measured.
+- **Live events** are sent at once: the plain HTTP listener sets `TCP_NODELAY`, as HTTPS does. Without it, the second of
+  two close events, such as an epoch and its log line, waited one round trip (80 ms on a simulated link of 80 ms). In
+  0.9% of the log requests there, the answer held a line whose live event came later, and Studio showed it twice. With
+  it, the second event followed in 0.3 ms and none of 1,775 requests did. On loopback, answers from 0.7 to 559 kB, a
+  20 MB file and a 20 MB upload took as long as before, within 3%. With a round trip of 20 ms the file came 10% sooner.
+  The answers took as long as before, and uploads varied by about 15% from one to the next, with no clear difference.
 
 ## Tests
 `crates/folo-server/tests/` holds the integration tests, grouped into seven multi-file binaries plus four focused single-file binaries:
