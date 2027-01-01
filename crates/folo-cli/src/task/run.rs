@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use folo_api::{LogLevel, LogLine, RunEvent, RunStatus, StatusEvent, json};
-use folo_nn::io::BestState;
+use folo_nn::Module;
+use folo_nn::io::{BestState, FileMetadata, save_weights_any};
 use folo_vision::train::{event_record, rfc3339_now, update_best};
 use serde_json::{Value, json};
 
@@ -56,6 +57,19 @@ pub(super) trait Epochs {
     ) -> folo_vision::Result<Option<Epoch>>;
     /// Writes the current weights, with `metrics` as what they score.
     fn save(&self, path: &Path, metrics: &Value) -> folo_vision::Result<()>;
+}
+
+/// Writes the weights of `model` with `metrics` as what they score. For [`Epochs::save`].
+pub(super) fn save_weights(
+    path: &Path,
+    mut meta: FileMetadata,
+    metrics: &Value,
+    model: &dyn Module,
+) -> folo_vision::Result<()> {
+    if let FileMetadata::Custom(meta) = &mut meta {
+        (meta.metrics, meta.created) = (Some(metrics.clone()), Some(rfc3339_now()));
+    }
+    Ok(save_weights_any(path, &meta, model)?)
 }
 
 /// Trains for the epochs of `plan`, or until `--patience` or a stop request ends the run.
@@ -113,10 +127,15 @@ fn run(
 
     let file = |name: &str| Some(weights.join(name)).filter(|p| p.is_file()).map(json::path);
     let best_epoch = best.fitness.map(|f| (best.epoch + 1, f));
+    // The value has the metric's own name, without the path to it.
+    let best = |(epoch, value)| {
+        let key = fitness_name.rsplit('.').next().unwrap_or(fitness_name);
+        json!({ "epoch": epoch, "metric": fitness_name, key: value })
+    };
     out.record(&json!({
         "event": "done", "task": plan.task, "status": ended, "run_dir": json::path(dir),
         "epochs_completed": done, "epochs": plan.epochs, "early_stopped": early_stopped,
-        "best": best_epoch.map(|(epoch, f)| json!({ "epoch": epoch, "map50_95": f, "metric": fitness_name })),
+        "best": best_epoch.map(best),
         "best_metrics": best_metrics, "weights": { "best": file("best.folo"), "last": file("last.folo") },
     }));
     let verb = if stopped {
@@ -325,12 +344,13 @@ mod tests {
             }
             let val = Measured {
                 images: 1,
-                objects: 1,
+                objects: Some(1),
                 metrics: json!({ "map50": 0.5 }),
                 fitness: ("map50", 0.5 / (epoch + 1) as f64),
                 columns: vec!["mAP50"],
                 overall: vec![0.5],
                 per_class: Vec::new(),
+                notes: Vec::new(),
                 warnings: Vec::new(),
             };
             Ok(Some(Epoch { loss: vec![("box", 1.0)], total: 1.0, val }))

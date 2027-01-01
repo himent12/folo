@@ -1224,13 +1224,14 @@ do not cover all tasks yet:
 | Detection | none, or `detect` | yes | yes | yes | yes | `plot_batch_mosaic` |
 | [Instance segmentation](#instance-segmentation-and-pose) | `segment` | yes | yes | yes | yes | `draw_segment_mosaic` |
 | [Pose](#instance-segmentation-and-pose) | `pose` | yes | yes | yes | yes | `draw_pose_mosaic` |
-| [Image classification](#image-classification-classify) | `classify` | no | yes | yes | yes | `draw_classify_grid` |
-| [Oriented boxes](#oriented-boxes-obb) | `obb` | no | yes | yes | yes | `draw_obb_mosaic` |
+| [Image classification](#image-classification-classify) | `classify` | yes | yes | yes | yes | `draw_classify_grid` |
+| [Oriented boxes](#oriented-boxes-obb) | `obb` | yes | yes | yes | yes | `draw_obb_mosaic` |
 | [Semantic segmentation](#semantic-segmentation) | `semseg` | no | yes | yes | yes | no |
 | [Monocular depth](#monocular-depth) | `depth` | no | yes | yes | yes | no |
 
-- **`folo` commands and Python** also train, validate and export detectors, instance segmentation and pose models. Python
-  only runs the other four. C and the browser only run models, except that C also exports detectors.
+- **`folo` commands and Python** train, validate and export detectors, instance segmentation models and pose models.
+  The CLI also trains, validates and exports [classifiers and oriented-box detectors](CLI.md#classification-and-oriented-boxes).
+  Python can run inference on all seven tasks. C and the browser run all seven, and C also exports detectors.
 - **Server, Studio and Desktop** list the files of every task. The server and [`folo mcp`](MCP.md) predict with all
   but semantic segmentation and depth ([API.md](API.md#inference)). Studio and Desktop run only detectors.
 - **Contact sheets** are Rust functions that draw a batch with its labels or predictions. `draw_classify_grid` needs
@@ -1345,7 +1346,8 @@ in pixels and radians ([DATA.md](DATA.md#yolo-obb-rotated-boxes) defines the ang
   (shoelace formula), in `f64`. Boxes whose circumscribed upright rectangles do not meet skip the clipping.
 - **NMS.** `obb_nms` uses that exact IoU, so results do not depend on an approximation. An upright-rectangle test
   removes most pairs first. By default a box is dropped above an IoU of 0.45 with a better one. For mAP
-  (`ObbNmsConfig::eval`) the limit is 0.7, as in the detectors' validation.
+  (`ObbNmsConfig::eval`) the limit is 0.7, as in the detectors' validation. `ObbOutput::detections_of` looks for some
+  classes alone: the others go before NMS and before every limit.
 - **Loss.** `obb_loss` adds a class term, ProbIoU, DFL and an angle term. ProbIoU treats each box as a Gaussian and has
   a gradient even when boxes do not touch, but it cannot see the angle of a square. The angle term
   `4 sin²(Δ)` covers those, and its weight falls as a box gets longer. Positives come from the task-aligned assigner
@@ -1367,10 +1369,12 @@ in pixels and radians ([DATA.md](DATA.md#yolo-obb-rotated-boxes) defines the ang
 gradient accumulation to a nominal batch of 64, clipping and weight averaging, with the detection trainer's defaults.
 They run on the CPU or a GPU in `F32`. The assigner and the box part of the oriented loss run on the host.
 
-Trained models of both tasks also run from [Python](PYTHON.md#classification-and-oriented-boxes),
-[C and C++](FFI.md#image-classification) and in the [browser](WASM.md#foloobbdetector-oriented-boxes). Training needs the
-Rust API: `folo` commands, Python and Studio do not train these two tasks yet. See also their datasets ([rotated boxes](DATA.md#yolo-obb-rotated-boxes),
-[image folders](DATA.md#image-folders-classification)) and [files](FORMAT.md#classification-and-oriented-box-metadata-folotask--classify-obb).
+`folo train --task classify` and `--task obb` run both trainers, and the other `folo` commands take their files
+([CLI.md](CLI.md#classification-and-oriented-boxes)). Trained models of both tasks also run from
+[Python](PYTHON.md#classification-and-oriented-boxes), [C and C++](FFI.md#image-classification) and in the
+[browser](WASM.md#foloobbdetector-oriented-boxes). Python and Studio do not train these two tasks yet. See also their
+datasets ([rotated boxes](DATA.md#yolo-obb-rotated-boxes), [image folders](DATA.md#image-folders-classification)) and
+[files](FORMAT.md#classification-and-oriented-box-metadata-folotask--classify-obb).
 
 ## Semantic segmentation
 

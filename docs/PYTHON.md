@@ -254,8 +254,8 @@ one, in the same order, so [`track`](#track), `save_crop` and [`folo.solutions`]
 those. A label file cannot have corners outside the image: for a box over the edge, `save_txt` writes the largest box at the
 same angle that fits inside both that one and the image.
 
-Like the models above, these take one image at a time, have no presets and do not read videos. The `folo` program does not
-train, validate or export them, so neither does `Folo`. Train them with the [Rust API](VISION.md#image-classification-classify).
+Like the models above, these take one image at a time, have no presets and do not read videos. `Folo` does not train, validate
+or export them yet: use the [`folo` program](CLI.md#classification-and-oriented-boxes).
 
 ### Semantic segmentation and depth
 

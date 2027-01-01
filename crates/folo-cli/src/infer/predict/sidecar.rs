@@ -183,7 +183,7 @@ impl Sidecars {
 }
 
 /// The folder of `--save-txt` and that of `--save-crop`.
-fn folders(args: &PredictArgs) -> [Option<PathBuf>; 2] {
+pub(super) fn folders(args: &PredictArgs) -> [Option<PathBuf>; 2] {
     [("labels", args.save_txt), ("crops", args.save_crop)]
         .map(|(name, on)| args.save.as_deref().filter(|_| on).map(|dir| dir.join(name)))
 }
@@ -204,6 +204,12 @@ pub(super) fn folders_note(args: &PredictArgs) -> String {
 }
 
 impl ImageFiles {
+    /// Only a label file, for a model whose labels are not upright boxes.
+    pub(super) fn label(path: &Path, text: String) -> Self {
+        let files = vec![(path.to_path_buf(), Content::Label(text))];
+        Self { files, label: Some(record_path(path)), crops: None }
+    }
+
     pub(super) fn record(&self, record: &mut Value) {
         if let Some(label) = &self.label {
             record["labels"] = json!(label);

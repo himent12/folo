@@ -159,9 +159,12 @@ impl FoloObbModel {
         }
     }
 
-    /// The raw outputs for images `[B, 3, H, W]` in `0..1`, with sides that are multiples of 32.
+    /// The raw outputs for images `[B, 3, H, W]` in `0..1`, with sides that are multiples of 32. The images may have
+    /// another floating-point type than the weights.
     pub fn forward(&self, x: &Tensor) -> Result<ObbOutput> {
-        let (out, feats) = self.detector.forward_with_pyramid(x)?;
+        let dtype = self.detector.dtype();
+        let x = if x.dtype() == dtype { x.clone() } else { x.to_dtype(dtype)? };
+        let (out, feats) = self.detector.forward_with_pyramid(&x)?;
         let head = out.head;
         let angle_raw = self.angle_head(head.mode).forward(&feats)?;
         let o2o = head
@@ -203,7 +206,8 @@ impl FoloObbModel {
         Ok(dets)
     }
 
-    pub(crate) fn metadata(&self) -> Result<FileMetadata> {
+    /// The metadata of a file with these weights (`folo.task = "obb"`), without metrics and a creation time.
+    pub fn metadata(&self) -> Result<FileMetadata> {
         let (classes, imgsz) = (self.classes().to_vec(), self.imgsz());
         let config = FORMAT.task_config(self.config()?, classes, imgsz, ObbSettings {});
         FORMAT.metadata(&config, self.is_fused())

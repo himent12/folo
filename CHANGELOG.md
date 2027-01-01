@@ -64,6 +64,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   keep an object's mask or keypoints with its track, `PoseSmoother` steadies keypoints, and `ObbTracker` follows rotated
   boxes with ByteTrack, BoT-SORT and OC-SORT ([docs/VISION.md](docs/VISION.md#multi-object-tracking)).
 - **Instance segmentation and pose** (`folo train --task segment|pose` and the Rust API): `FoloSegmentModel` and `FoloPoseModel` add YOLO-seg masks or YOLO-pose keypoints to any FOLO detector, with YOLO label readers, synthetic data, `TaskTrainer`, mask and OKS mAP, `.folo` files and ONNX export. `folo val`, `predict` and `export` find the task in the file ([docs/CLI.md](docs/CLI.md#segmentation-and-pose), [docs/VISION.md](docs/VISION.md#instance-segmentation-and-pose)).
+- **Image classification and oriented boxes in the CLI**: `folo train`, `val`, `predict`, `export` and `describe` work
+  with image classifiers (`--task classify`) and oriented-box detectors (`--task obb`)
+  ([docs/CLI.md](docs/CLI.md#classification-and-oriented-boxes)).
 - **Segmentation, pose and more trackers in Python**: `folo.Folo`, `folo.Segmenter` and `folo.PoseEstimator` give masks and
   keypoints, `track` takes `botsort` and `ocsort`, and OpenCV frames are read without a copy. `Folo.export` writes
   segmentation and pose models in every format but DeepStream, and the W&B, MLflow, ClearML and CSV callbacks log the

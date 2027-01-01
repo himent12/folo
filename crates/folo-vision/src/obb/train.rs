@@ -85,7 +85,7 @@ impl ObbTrainer {
     }
 
     /// Learns from one batch and returns its loss terms. The weights change once enough batches have been seen
-    /// ([`FitConfig::nominal_batch`]).
+    /// ([`FitConfig::nominal_batch`]). Call [`ObbTrainer::end_epoch`] after the last batch of an epoch.
     ///
     /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error
     /// before the update itself, the batches that wait for it are dropped, and the model is what it was after the last
@@ -100,6 +100,12 @@ impl ObbTrainer {
         })
     }
 
+    /// Ends an epoch of [`ObbTrainer::train_step`]s: learns from the batches that still wait for more, and counts the
+    /// epoch. [`ObbTrainer::train_epoch`] and [`ObbTrainer::fit`] do this themselves.
+    pub fn end_epoch(&mut self) -> Result<()> {
+        self.fitter.end_epoch()
+    }
+
     /// Trains on every batch of the next epoch and returns the mean loss terms.
     pub fn train_epoch(&mut self, loader: &ObbLoader) -> Result<ObbLossItems> {
         let (mut sum, mut n) = (ObbLossItems::default(), 0u32);
@@ -107,13 +113,19 @@ impl ObbTrainer {
             sum = sum.zip(self.train_step(&batch?)?, |a, b| a + b);
             n += 1;
         }
-        self.fitter.end_epoch()?;
+        self.end_epoch()?;
         Ok(sum.zip(sum, |a, _| a / n.max(1) as f32))
+    }
+
+    /// Runs `f` on the model that [`ObbTrainer::into_model`] would give now, in evaluation mode: the averaged weights,
+    /// or the trained ones without averaging. To save or test it during a run.
+    pub fn with_averaged<R>(&self, f: impl FnOnce(&FoloObbModel) -> Result<R>) -> Result<R> {
+        self.fitter.evaluate(f)
     }
 
     /// Rotated mAP of the averaged weights (or of the model itself without averaging).
     pub fn validate(&self, loader: &ObbLoader) -> Result<ObbReport> {
-        self.fitter.evaluate(|m| evaluate_obb(m, loader, &ObbNmsConfig::eval()))
+        self.with_averaged(|m| evaluate_obb(m, loader, &ObbNmsConfig::eval()))
     }
 
     /// Trains the remaining epochs, validating after each when `val` is given, and calls `on_epoch` with the results.

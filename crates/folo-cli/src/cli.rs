@@ -57,9 +57,9 @@ define_subcommands! {
     #[allow(clippy::large_enum_variant)]
     pub enum Command {
         Serve(ServeArgs) => "Run the HTTP API (docs/API.md) and serve FOLO Studio.",
-        Describe(DescribeArgs) => "Print the CLI surface, one command, or a detection, segmentation or pose .folo file summary as JSON.",
+        Describe(DescribeArgs) => "Print the CLI surface, one command, or a detection, segmentation, pose, classification or oriented-box .folo file summary as JSON.",
         Doctor(DoctorArgs) => "Check the environment: version, OS, CPU, memory, GPU adapters and the one FOLO picks, web app build.",
-        #[command(allow_negative_numbers = true)] Train(TrainArgs) => "Train a detector, or a segmentation or pose model with --task.",
+        #[command(allow_negative_numbers = true)] Train(TrainArgs) => "Train a detector, or a segmentation, pose, classification or oriented-box model with --task.",
         Stop(StopArgs) => "Ask a running `folo train` to stop after its current batch (it keeps the last epoch's checkpoint; a request\nthat comes after its last batch ends `completed`).\n\nA run is the CLI's to stop while a `folo train` process holds its folder, also a FOLO server's run resumed in\nplace with `folo train --resume`; a server's run folder (`run.json`) that no `folo train` holds is stopped in\nStudio or with POST /api/runs/{id}/stop. A run of an older FOLO can be stopped once it is resumed with this\nversion (it then gets its folo-train.json); a finished one needs no stop.",
         Val(ValArgs) => "Evaluate weights on a dataset split (mAP, precision, recall).",
         Predict(PredictArgs) => "Run inference on images, folders, video files, or live streams (stdin RGB24 / HTTP MJPEG / RTSP).",
@@ -97,7 +97,7 @@ define_args! {
     }
     /// `folo describe`.
     pub struct DescribeArgs {
-        @pos(command: Vec<String>, "Describe one command, e.g. `train` or `dataset check`, or inspect a detection, segmentation or pose MODEL.folo file."),
+        @pos(command: Vec<String>, "Describe one command, e.g. `train` or `dataset check`, or inspect a detection, segmentation, pose, classification or oriented-box MODEL.folo file."),
         @flag(no_mcp_tools, "Leave out `mcp_tools` (the `folo mcp` tool schemas), which most of the full output is."),
     }
     /// `folo stop`.
@@ -216,7 +216,7 @@ define_args! {
     /// `folo train`. Mirrors `TrainConfig` in docs/API.md (plus the docs/MODEL.md §8.1 recipe keys).
     #[command(group(clap::ArgGroup::new("input").required(true).multiple(true).args(["data", "resume"])))]
     pub struct TrainArgs {
-        @enum_def(task: TaskArg = TaskArg::Detect, "What the model learns. `segment` and `pose` read YOLO datasets with polygons or keypoints and take fewer of these\nflags (docs/CLI.md, Segmentation and pose)."),
+        @enum_def(task: TaskArg = TaskArg::Detect, "What the model learns. `segment`, `pose` and `obb` read YOLO datasets with polygons, keypoints or rotated boxes,\nand `classify` a folder of images per class. All take fewer of these flags (docs/CLI.md)."),
         @opt(data: String, "Dataset: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or VOC .xml."),
         @enum_def(format: FormatArg = FormatArg::Auto, "Format of --data: auto (detect from the files), or yolo / coco / voc for a folder that has multiple."),
         @arg(model: String, [long, visible_alias = "arch", default_value = "folo-n"], "Architecture for training from scratch (folo-n through folo-x or folo2-n through folo2-x).\nUse --weights for published models. A local .folo file also starts a fine-tune."),
