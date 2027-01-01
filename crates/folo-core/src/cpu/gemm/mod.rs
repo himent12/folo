@@ -7,8 +7,8 @@
 //!
 //! Files: `mod.rs` holds [`Operand`], [`gemm`] / [`sgemm`] and panel packing; `blocked.rs` the blocked driver;
 //! `kernel.rs` the micro-kernels; `rows.rs` and `arows.rs` the variants reading B or A in place through row
-//! pointers; `pair.rs` the AVX-512F twin-column micro-kernel; `pointwise.rs` dense AVX2 inference
-//! from cached pointwise weights; `tests.rs` the unit tests.
+//! pointers; `pair.rs` the AVX-512F twin-column micro-kernel; `pointwise.rs` dense AVX2 and AVX-512F
+//! inference from cached pointwise weights; `tests.rs` the unit tests.
 
 mod arows;
 mod blocked;
