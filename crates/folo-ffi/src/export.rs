@@ -106,13 +106,21 @@ where
         write_fn(&mut writer)?;
         let inner = writer
             .into_inner()
-            .map_err(|e| FfiError::io(format!("cannot flush {}: {}", guard.path.display(), e.error())))?;
-        inner.sync_all().map_err(|e| FfiError::io(format!("cannot sync {}: {e}", guard.path.display())))?;
+            .map_err(|e| FfiError::io(format!("cannot write {}: {}", dst.display(), e.error())))?;
+        inner.sync_all().map_err(|e| FfiError::io(format!("cannot write {}: {e}", dst.display())))?;
     }
     folo_nn::io::rename_over(&guard.path, dst)
         .map_err(|e| FfiError::io(format!("cannot publish {}: {e}", dst.display())))?;
     guard.armed = false;
     Ok(())
+}
+
+/// [`write_atomic_with`] for a `.folo` writer, which does not know the file. A failed write gets its name here.
+fn write_folo_atomic<F>(dst: &Path, write_fn: F) -> FfiResult<()>
+where
+    F: FnOnce(&mut BufWriter<std::fs::File>) -> folo_nn::Result<()>,
+{
+    write_atomic_with(dst, |w| write_fn(w).map_err(|e| FfiError::from_nn(e.in_file(dst))))
 }
 
 /// Exports `model_path` to `output_path` in `format_str`, returning a JSON summary string.
@@ -262,19 +270,13 @@ pub(crate) fn export_model(
         let (mut model, _) = FoloV2Model::from_file(&file, Purpose::Inference).map_err(FfiError::from_nn)?;
         model.fuse().map_err(FfiError::from_nn)?;
         out_meta.fused = true;
-        write_atomic_with(output_path, |w| {
-            folo_nn::io::write_export(w, &out_meta, model.state(), dtype).map_err(FfiError::from_nn)
-        })?;
+        write_folo_atomic(output_path, |w| folo_nn::io::write_export(w, &out_meta, model.state(), dtype))?;
     } else if fused {
         let tensors = file.inference_tensors().map_err(FfiError::from_nn)?;
-        write_atomic_with(output_path, |w| {
-            folo_nn::io::write_export(w, &out_meta, tensors, dtype).map_err(FfiError::from_nn)
-        })?;
+        write_folo_atomic(output_path, |w| folo_nn::io::write_export(w, &out_meta, tensors, dtype))?;
     } else {
         let (model, _) = Detector::from_file(&file, Purpose::Inference).map_err(FfiError::from_nn)?;
-        write_atomic_with(output_path, |w| {
-            folo_nn::io::write_weights(w, &out_meta, &model).map_err(FfiError::from_nn)
-        })?;
+        write_folo_atomic(output_path, |w| folo_nn::io::write_weights(w, &out_meta, &model))?;
     }
     let bytes = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     to_json(&summary(bytes, format.as_str(), &dtype.as_str().to_ascii_lowercase(), fused))
