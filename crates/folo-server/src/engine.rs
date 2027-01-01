@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 use std::time::SystemTime;
 
 use axum::http::StatusCode;
@@ -79,7 +79,8 @@ fn init_gpu_for(device: &str) {
     }
 }
 
-/// Resolves `device` (`auto`, `cpu`, `gpu`, `gpu:<n>`) and checks placement.
+/// Resolves `device` (`auto`, `cpu`, `gpu`, `gpu:<n>`) and checks placement. The first time that a GPU named here is a
+/// software adapter, the log says so.
 pub fn resolve(device: &str) -> Result<Device> {
     init_gpu_for(device);
     let d = resolve_device(device).map_err(engine_error)?;
@@ -87,6 +88,12 @@ pub fn resolve(device: &str) -> Result<Device> {
         return Ok(Device::Cpu);
     }
     can_place(d).map_err(engine_error)?;
+    if !is_auto(device)
+        && let Some(note) = folo_gpu::software_note(d)
+    {
+        static NOTED: Once = Once::new();
+        NOTED.call_once(|| tracing::warn!("{note}"));
+    }
     Ok(d)
 }
 
@@ -235,11 +242,14 @@ pub fn release_gpu_memory(device: Device) {
     }
 }
 
-/// GPU buffer pool stats for `gpu:0` if its context already exists.
+/// GPU buffer pool stats for `gpu:0` if its context already exists. Resolving `auto` also opens a software adapter that it
+/// then refuses. Such an adapter counts once something ran on it.
 pub fn gpu_pool() -> Option<folo_api::GpuPool> {
-    let s = folo_gpu::context_for(Device::Gpu(0))?.pool_stats();
-    Some(folo_api::GpuPool {
-        device: Device::Gpu(0).to_string(),
+    let gpu = Device::Gpu(0);
+    let s = folo_gpu::context_for(gpu)?.pool_stats();
+    let used = s.live_bytes.max(s.cached_bytes).max(s.peak_live_bytes) > 0;
+    (used || folo_gpu::auto_may_use(gpu)).then(|| folo_api::GpuPool {
+        device: gpu.to_string(),
         live_bytes: s.live_bytes,
         cached_bytes: s.cached_bytes,
         peak_live_bytes: s.peak_live_bytes,

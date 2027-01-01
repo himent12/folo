@@ -28,8 +28,8 @@ fn unknown_enums_additive_fields_and_events() {
     );
 
     let m: Model = serde_json::from_str(OLD_MODEL).unwrap();
-    assert_eq!((m.head, m.trained_with, m.precision, m.fused, m.v2), (Head::O2m, None, None, None, None));
-    assert_eq!(m.task, None);
+    assert_eq!((m.head, m.trained_with, m.precision, m.fused), (Head::O2m, None, None, None));
+    assert_eq!((&m.task, &m.v2), (&None, &None));
     let mut mv = test_util::assert_omits_keys(&m, &["precision", "fused", "task", "v2"]);
     assert!(mv["head"] == "o2m" && mv["trained_with"].is_null());
     mv["task"] = json!("segment");
@@ -37,7 +37,7 @@ fn unknown_enums_additive_fields_and_events() {
     assert_eq!((segment.task.as_deref(), serde_json::to_value(&segment).unwrap()), (Some("segment"), mv));
     let compact_v2 = ModelV2Config::compact_default();
     assert_eq!(
-        serde_json::to_value(compact_v2).unwrap(),
+        serde_json::to_value(&compact_v2).unwrap(),
         json!({ "spec": 3, "plus": false, "iou_head": false, "spd_stem": true, "fullpad": true })
     );
     let frontier_v2 = ModelV2Config {
@@ -50,12 +50,14 @@ fn unknown_enums_additive_fields_and_events() {
         aifi_layers: 2,
         fdr_cls_ctx: true,
         fdr_edge_sample: true,
+        vit_backbone: Some("dinov2_s_reg4".into()),
+        sta_rich: true,
         sparse_refine_k: 300,
         sparse_refine_layers: 2,
         sparse_refine_iter: true,
-        ..compact_v2
+        ..compact_v2.clone()
     };
-    let fv2 = serde_json::to_value(frontier_v2).unwrap();
+    let fv2 = serde_json::to_value(&frontier_v2).unwrap();
     assert_eq!(serde_json::from_value::<ModelV2Config>(fv2.clone()).unwrap(), frontier_v2);
     assert_eq!(serde_json::from_value::<ModelV2Config>(json!({ "spec": 3 })).unwrap(), compact_v2);
     assert_eq!(
@@ -64,11 +66,23 @@ fn unknown_enums_additive_fields_and_events() {
             &fv2["mhc_neck"],
             &fv2["aifi_layers"],
             &fv2["fdr_edge_sample"],
+            &fv2["vit_backbone"],
+            &fv2["sta_rich"],
             &fv2["sparse_refine_k"],
             &fv2["sparse_refine_layers"],
             &fv2["sparse_refine_iter"],
         ),
-        (&json!(1), &json!(true), &json!(2), &json!(true), &json!(300), &json!(2), &json!(true))
+        (
+            &json!(1),
+            &json!(true),
+            &json!(2),
+            &json!(true),
+            &json!("dinov2_s_reg4"),
+            &json!(true),
+            &json!(300),
+            &json!(2),
+            &json!(true),
+        )
     );
     for p in [r#""bf16""#, r#""F16""#, "null", "16"] {
         let j = OLD_MODEL.replace(r#""metrics":null"#, &format!(r#""metrics":null,"precision":{p}"#));
@@ -307,6 +321,9 @@ fn schema_leaves_unknown_out() {
         "aifi_layers",
         "fdr_cls_ctx",
         "fdr_edge_sample",
+        "vit_backbone",
+        "convnext_backbone",
+        "sta_rich",
         "sparse_refine_k",
         "sparse_refine_layers",
         "sparse_refine_iter",

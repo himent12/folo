@@ -144,7 +144,7 @@ fn small_plus_catalog_uses_the_deeper_network_cost() {
     .unwrap();
     let fmeta = read_meta(&frontier_file).unwrap();
     let fmodel = model_of("m_front".into(), "frontier".into(), &fmeta, None, None);
-    let v2 = fmodel.v2.expect("folo2 model carries v2 structural metadata");
+    let v2 = fmodel.v2.clone().expect("folo2 model carries v2 structural metadata");
     assert_eq!(
         v2,
         folo_api::ModelV2Config {
@@ -162,6 +162,9 @@ fn small_plus_catalog_uses_the_deeper_network_cost() {
             aifi_layers: 2,
             fdr_cls_ctx: true,
             fdr_edge_sample: true,
+            vit_backbone: None,
+            convnext_backbone: None,
+            sta_rich: false,
             sparse_refine_k: 0,
             sparse_refine_layers: 0,
             sparse_refine_iter: false,
@@ -175,6 +178,48 @@ fn small_plus_catalog_uses_the_deeper_network_cost() {
     with_iou.v2.as_mut().unwrap().iou_head = true;
     assert!(checkpoint_profile_for_model(&with_iou, &fmeta.arch_name).has_iou_head);
     assert!(!checkpoint_profile_for_model(&with_iou, "folo-s").has_iou_head);
+}
+
+/// Two models that differ only in the backbone must look different in `GET /api/models` and in MCP's `list_models`.
+#[test]
+fn another_backbone_is_part_of_the_model_description() {
+    use folo_nn::io::{FileKind, Metadata, ModelConfig, safetensors};
+    let dir = folo_test_support::TestDir::new("backbone-model-meta");
+    let describe = |name: &str, cfg: ModelConfig| {
+        let file = dir.join(format!("{name}.folo"));
+        let header = Metadata::new(FileKind::Weights, cfg, vec!["ball".into()], 640).unwrap();
+        let weight = ("layer.weight".into(), folo_core::Tensor::zeros([1]));
+        safetensors::write_file(&file, Some(&header.to_map()), &[weight]).unwrap();
+        let model = model_of("m_1".into(), name.into(), &read_meta(&file).unwrap(), None, None);
+        serde_json::to_value(model).unwrap()["v2"].take()
+    };
+    let v2 = |change: fn(&mut ModelConfig)| {
+        let mut cfg = ModelConfig::new_v2("n", 1).unwrap();
+        change(&mut cfg);
+        cfg
+    };
+    let plain = serde_json::json!({
+        "spec": 3, "plus": false, "iou_head": false, "spd_stem": true, "fullpad": true
+    });
+    let with = |extra: &[(&str, serde_json::Value)]| {
+        let mut v = plain.clone();
+        extra.iter().for_each(|(k, x)| v[*k] = x.clone());
+        v
+    };
+    assert_eq!(describe("v1", ModelConfig::new("n", 1).unwrap()), serde_json::Value::Null);
+    assert_eq!(describe("plain", v2(|_| ())), plain);
+    assert_eq!(
+        describe("convnext", v2(|c| c.convnext_backbone = Some("convnext_t".into()))),
+        with(&[("convnext_backbone", "convnext_t".into())])
+    );
+    assert_eq!(
+        describe("dinov2", v2(|c| c.vit_backbone = Some("dinov2_s_reg4".into()))),
+        with(&[("vit_backbone", "dinov2_s_reg4".into())])
+    );
+    assert_eq!(
+        describe("rich", v2(|c| (c.vit_backbone, c.sta_rich) = (Some("dinov2_s_reg4".into()), Some(true)))),
+        with(&[("vit_backbone", "dinov2_s_reg4".into()), ("sta_rich", true.into())])
+    );
 }
 
 #[test]

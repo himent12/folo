@@ -5,18 +5,22 @@
 //! - `export.rs`: `folo export` (`.folo` and ONNX with independent dynamic axes and `folo2-*` support).
 //! - `predict/`: `predict` (static images/folders, `--stdin-rgb24` / `--reset-tags`, HTTP/HTTPS MJPEG streams, ByteTrack `--track`, `--save`).
 //! - `profile.rs`: `profile` (device/model preset profiler and latency-budget recommender).
+//! - `tensor_cores.rs`: the note when `f16` runs without the GPU's tensor cores.
 //! - `thresholds.rs`: calibrated per-class F1 threshold persistence (`--save-thresholds`) and loading (`--thresholds`).
 
 mod diag;
 mod export;
 mod predict;
 mod profile;
+mod tensor_cores;
 mod thresholds;
 
 pub use export::export;
 pub(crate) use export::{ExportSource, ExportTarget, fused_source_error};
 pub use predict::predict;
-pub(crate) use predict::{Inputs, image_line, read_rgb24_record, resolve_classes};
+pub(crate) use predict::{
+    Inputs, cut_off_warning, image_line, problem_files, read_rgb24_record, resolve_classes,
+};
 pub use profile::profile;
 
 use std::path::Path;
@@ -45,10 +49,14 @@ pub(super) fn nn_error(command: &str, e: folo_nn::Error) -> CliError {
     engine_error(command, e.into())
 }
 
-/// A weights file that cannot be read: `invalid_weights` saying what the file is not.
+/// A file that cannot be opened as a detector's: `invalid_weights` saying which task it is for, or that it is not a
+/// weights file. Not for what fails later with a file of a task that `command` supports.
 pub(crate) fn weights_error(command: &str, path: &Path, e: folo_nn::Error) -> CliError {
     let mut err = nn_error(command, e);
     if err.code == "invalid_weights" {
+        if let Some(other_task) = crate::task::unsupported(command, path) {
+            return other_task;
+        }
         err.message = folo_api::codes::cap(
             &format!("{} is not a .folo weights file ({})", json::path(path), err.message),
             folo_api::codes::MAX_MESSAGE_CHARS,
@@ -180,13 +188,16 @@ pub(crate) fn place(command: &str, rt: &InferRuntimeArgs) -> Result<(Device, Pre
         eprintln!("note: --half: {why}");
     }
     let precision = if half && fallback.is_none() { Precision::F16 } else { Precision::F32 };
-    if rt.tensor_cores {
-        if precision != Precision::F16 {
+    if precision != Precision::F16 {
+        if rt.tensor_cores {
             eprintln!("{TC_F16_NOTE}");
-        } else if let Some(ctx) = folo_gpu::context_for(device)
-            && !ctx.tensor_cores()
-        {
-            eprintln!("note: --tensor-cores: {}", ctx.tensor_cores_status());
+        }
+    } else if let Some(ctx) = folo_gpu::context_for(device)
+        && !ctx.tensor_cores()
+    {
+        let can_run = || folo_gpu::kernels::coop::adapter_unavailable_reason(ctx.adapter()).is_none();
+        if let Some(note) = tensor_cores::note(rt.tensor_cores, &ctx.tensor_cores_status(), can_run) {
+            eprintln!("{note}");
         }
     }
     Ok((device, precision))
@@ -704,9 +715,15 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         } else {
             "pass --split train, val or test for a split that has images".into()
         };
-        return Err(
-            rt_err("invalid_dataset", format!("the dataset has no {} images", split.as_str())).hint(hint)
-        );
+        // The report can also have problems of other splits. This one names its split.
+        let missing = format!("{} path ", split.as_str());
+        let why = ds.report.issues.iter().find(|i| i.message.starts_with(&missing));
+        let why = why.map(|i| format!(": {}", i.message)).unwrap_or_default();
+        let message = format!("{} has no {} images{why}", json::path(&args.data), split.as_str());
+        return Err(rt_err("invalid_dataset", message).hint(hint));
+    }
+    if let Some(warning) = ds.report.left_out_warning() {
+        out.human(format!("warning: {warning}"));
     }
     let mut cfg = ValConfig {
         imgsz,
@@ -826,7 +843,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     }
     let mut record = json!({
         "model": json::path(&args.model), "data": json::path(&args.data), "split": split.as_str(),
-        "imgsz": imgsz, "images": r.report.num_images, "boxes": r.report.num_truths,
+        "imgsz": imgsz, "images": r.report.num_images, "skipped_images": ds.report.left_out(),
+        "boxes": r.report.num_truths,
         "map50": m.map50, "map50_95": m.map50_95, "precision": m.precision, "recall": m.recall,
         "best_f1_conf": m.best_f1_conf, "thresholds": thresholds::thresholds_json(cal, names),
         "per_class": per_class, "device": device, "dtype": precision, "head": head,

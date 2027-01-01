@@ -501,8 +501,10 @@ Resuming requires the saved group size. Using the model as starting weights perm
 - **Pretrained weights (`train/transfer.rs`).** For a new run with `--weights`, the trainer builds the seeded
   detector on the CPU and sets the class priors before partial loading. It copies matching tensors and any
   requested class rows, then applies optional gauge normalization. Unmatched rows keep their seeded values
-  and priors. The trainer moves the resulting detector to the training device once and initializes the EMA
-  from those weights. A resume restores the checkpoint's live and EMA states separately and skips transfer.
+  and priors. With `transfer_match_classes=true`, so does a class bias whose weight cannot be copied
+  ([class branch width](MODEL.md#class-branch-width-when-fine-tuning)). The trainer moves the resulting detector to the
+  training device once and initializes the EMA from those weights. A resume restores the checkpoint's live and EMA states
+  separately and skips transfer.
 - **LoRA fine-tuning (`train/lora.rs`, MODEL.md §8.10).** With `lora_rank > 0`, `LoraRun::new` freezes the model after the
   transfer and attaches folo-nn's `LoraAdapters`. `project` turns the gradients of the adapted weights into those of
   the factors before they are accumulated. `stepped` writes the merged weights back after each optimizer step and
@@ -1231,6 +1233,8 @@ do not cover all tasks yet:
 
 - **`folo` commands and Python** train, validate and export detectors, instance segmentation models and pose models.
   The CLI also trains, validates and exports [classifiers and oriented-box detectors](CLI.md#classification-and-oriented-boxes).
+  Of semantic segmentation and depth models, it only shows the settings (`folo describe`); the other commands say what can
+  run the file.
   Python can run inference on all seven tasks. C and the browser run all seven, and C also exports detectors.
 - **Server, Studio and Desktop** list the files of every task. The server and [`folo mcp`](MCP.md) predict with all
   but semantic segmentation and depth ([API.md](API.md#inference)). Studio and Desktop run only detectors.

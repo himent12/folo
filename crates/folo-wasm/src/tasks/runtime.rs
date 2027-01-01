@@ -14,7 +14,9 @@ use crate::detector::{
     Backend, BackendChoice, Instant, LoadOptions, Precision, err, ms, network_input, validate_imgsz,
     validate_rgba,
 };
-use crate::runtime::{TensorDownloadBatch, available_threads, ensure_f32, gpu_adapter_name};
+use crate::runtime::{
+    ClearBufferCache, TensorDownloadBatch, available_threads, ensure_f32, gpu_adapter_name,
+};
 use crate::simd::RgbaScratch;
 
 /// A model of `folo-vision`, as [`TaskRuntime`] loads and runs it.
@@ -85,6 +87,7 @@ pub(super) struct TaskRuntime<M> {
     device: Device,
     dtype: DType,
     scratch: RefCell<RgbaScratch>,
+    _clear_cache: ClearBufferCache,
 }
 
 impl<M: TaskNet> TaskRuntime<M> {
@@ -164,7 +167,15 @@ impl<M: TaskNet> TaskRuntime<M> {
             colors: net.colors,
             depth_range: net.depth_range,
         };
-        Ok(TaskRuntime { model, info, gpu, device, dtype, scratch: RefCell::default() })
+        Ok(TaskRuntime {
+            model,
+            info,
+            gpu,
+            device,
+            dtype,
+            scratch: RefCell::default(),
+            _clear_cache: ClearBufferCache,
+        })
     }
 
     /// Runs the network on an RGBA image. Holds no borrow across the wait for the GPU, so calls may overlap.

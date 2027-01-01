@@ -4,14 +4,17 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use clap::FromArgMatches;
+use folo_core::Tensor;
 use folo_core::rng::Rng;
 use folo_data::ImageFormat;
 use folo_data::dataset::classify::{SyntheticClassifyConfig, write_synthetic_image_folder};
 use folo_data::dataset::obb::{SyntheticObbConfig, write_synthetic_obb};
-use folo_nn::io::ModelConfig;
+use folo_nn::io::{FileKind, ModelConfig, TaskKind, safetensors};
 use folo_test_support::TestDir;
 use folo_vision::classify::{ClassifyHeadConfig, FoloClassifier};
+use folo_vision::depth::{DepthRange, FoloDepthModel};
 use folo_vision::obb::FoloObbModel;
+use folo_vision::semseg::FoloSemSegModel;
 use folo_vision::{FoloModel, FoloV2Config, FoloV2Model};
 
 use super::classify::Classify;
@@ -119,6 +122,25 @@ impl Files {
         self
     }
 
+    /// `@depth.folo` and `@semseg.folo`, models that give every pixel a value.
+    fn maps(self) -> Self {
+        let (config, mut rng) = (ModelConfig::new("n", 2).unwrap(), Rng::seed(1));
+        let range = DepthRange { min_depth: 0.5, max_depth: 20.0 };
+        FoloDepthModel::new(&config, range, &mut rng).unwrap().save(self.at("depth.folo")).unwrap();
+        FoloSemSegModel::new(&config, &mut rng).unwrap().save(self.at("semseg.folo")).unwrap();
+        self
+    }
+
+    /// `@<task>.folo`, a file of this task with one tensor.
+    fn of_task(self, task: &str) -> Self {
+        let config = json!({ "family": format!("folo-{task}"), "spec": 1 });
+        let kind = TaskKind::parse(task).unwrap();
+        let meta = CustomMetadata::new(kind, FileKind::Weights, task, config).unwrap();
+        let tensors = [("backbone.weight".into(), Tensor::zeros([2, 3]))];
+        safetensors::write_file(&self.at(&format!("{task}.folo")), Some(&meta.to_map()), &tensors).unwrap();
+        self
+    }
+
     /// Reads a command line as the program does, on the CPU unless it names a device.
     fn parse(&self, command: &str) -> Result<Cli, CliError> {
         let device = ["train", "val", "predict"].iter().any(|c| command.starts_with(c));
@@ -216,6 +238,10 @@ fn training_flags_that_do_not_fit_are_refused() {
 #[test]
 fn files_that_do_not_fit_a_task_are_refused() {
     let f = Files::new("task-files").shapes("shapes", &SHAPES).turned().classifier().obb("o2m");
+    let obb = FoloFile::open(f.at("obb.folo")).unwrap();
+    let (meta, tensors) =
+        (obb.as_custom_metadata().unwrap(), [("other.weight".into(), Tensor::zeros([2, 3]))]);
+    safetensors::write_file(&f.at("bare.folo"), Some(&meta.to_map()), &tensors).unwrap();
     let (usage, missing, failed) = (ExitCode::Usage, ExitCode::NotFound, ExitCode::Runtime);
     let train = "train --imgsz 64 --project @runs";
     for (exit, code, needle, command) in [
@@ -227,6 +253,13 @@ fn files_that_do_not_fit_a_task_are_refused() {
             "model_not_found",
             "",
             format!("{train} --task classify --data @shapes --weights @none.folo"),
+        ),
+        // `--task classify` starts from such a file, so the error is about its weights.
+        (
+            failed,
+            "invalid_weights",
+            "no backbone tensor of this `folo-n-obb` file fits",
+            format!("{train} --task classify --data @shapes --weights @bare.folo"),
         ),
         (
             usage,
@@ -254,6 +287,87 @@ fn files_that_do_not_fit_a_task_are_refused() {
         f.refuses(exit, code, needle, &command);
     }
     assert!(!f.at("runs").exists(), "a refused run leaves no folder");
+}
+
+#[test]
+fn a_model_of_a_task_that_a_command_does_not_support_is_named() {
+    let f = Files::new("task-unsupported").turned().maps().obb("o2m");
+    let f = f.of_task("world").of_task("omni-rl").of_task("video");
+    std::fs::write(f.at("text.folo"), "no weights").unwrap();
+    let error = |command: &str| {
+        let e = f.run(command).expect_err(command);
+        assert_eq!(
+            (e.exit, e.code.as_str()),
+            (ExitCode::Runtime, "invalid_weights"),
+            "{command}: {}",
+            e.message
+        );
+        (e.message, e.hint.unwrap_or_default())
+    };
+    let image = std::fs::read_dir(f.at("turned/images/train")).unwrap().next().unwrap().unwrap().path();
+    for (name, rest) in [
+        ("predict", image.to_str().unwrap()),
+        ("val", "--data @turned"),
+        ("export", "--output @no.folo"),
+        ("profile", "--device cpu"),
+        ("quantize", "--data @turned --output @no.folo"),
+    ] {
+        for (task, kind, python) in [
+            ("depth", "a depth model", ").depth;"),
+            ("semseg", "a semantic segmentation model", ").class_map;"),
+        ] {
+            let (message, hint) = error(&format!("{name} --model @{task}.folo {rest}"));
+            assert!(
+                message
+                    .ends_with(&format!("{task}.folo is {kind}, which `folo {name}` does not support yet")),
+                "{message}"
+            );
+            assert!(hint.contains(python) && hint.contains("docs/VISION.md#"), "{hint}");
+        }
+    }
+    for start in ["--weights", "--model", "--resume"] {
+        let data = if start == "--resume" { "" } else { "--data @turned --project @runs" };
+        let (message, _) = error(&format!("train {start} @depth.folo {data}"));
+        assert!(message.ends_with("is a depth model, which `folo train` does not support yet"), "{message}");
+    }
+    for (command, kind, needle) in [
+        ("predict --model @world.folo", "a world model, which `folo predict` does", "folo world --help"),
+        ("predict --model @omni-rl.folo", "an omni-rl model, which `folo predict` does", "folo omni --help"),
+        ("predict --model @video.folo", "a video model, which `folo predict` does", "takes detectors"),
+        (
+            "profile --model @obb.folo --device cpu",
+            "an obb model, which `folo profile` does",
+            "`folo predict`, `folo val`",
+        ),
+        ("describe @world.folo", "a world model, which `folo describe` does", "folo world --help"),
+    ] {
+        let command = if command.starts_with("predict") {
+            format!("{command} {}", image.display())
+        } else {
+            command.into()
+        };
+        let (message, hint) = error(&command);
+        assert!(
+            message.ends_with(&format!("is {kind} not support")) && hint.contains(needle),
+            "{message} {hint}"
+        );
+    }
+    // What is not a weights file is still called that.
+    assert!(error("export --model @text.folo").0.contains("text.folo is not a .folo weights file ("));
+    assert!(!f.at("runs").exists() && !f.at("no.folo").exists());
+}
+
+#[test]
+fn models_of_maps_are_described() {
+    let f = Files::new("task-describe-maps").maps();
+    let of = |name: &str| crate::weights::inspect(&f.at(name)).unwrap();
+    let depth = of("depth.folo");
+    assert_eq!((&depth["task"], &depth["arch"]), (&json!("depth"), &json!("folo-n-depth")));
+    assert_eq!((&depth["min_depth"], &depth["max_depth"]), (&json!(0.5), &json!(20.0)));
+    assert!(depth.get("classes").is_none() && depth.get("head").is_none(), "{depth}");
+    let semseg = of("semseg.folo");
+    assert_eq!((&semseg["task"], &semseg["classes"]), (&json!("semseg"), &json!(["class0", "class1"])));
+    assert_eq!((&semseg["ignore_index"], &semseg["imgsz"]), (&json!(255), &json!(640)));
 }
 
 #[test]

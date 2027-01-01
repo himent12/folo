@@ -295,9 +295,11 @@ the server can detect changes.
 ### Robustness
 Nothing in a dataset panics the loader. While opening, every image header is read in parallel (`verify_images`,
 default on): missing and undecodable images are skipped and recorded in `LoadedDataset::report` with an `IssueKind`
-(`corrupt_image`, `missing_image`, `broken_label`, `label_warning`, `other`). JPEG EXIF orientation is applied on
-decode (and when probing sizes), so boxes refer to the upright image. If an image still fails to decode during
-training, the loader records it (`DataLoader::failures`) and uses the next readable sample in its place
+(`corrupt_image`, `missing_image`, `broken_label`, `label_warning`, `other`). `folo val` of a detector and the training
+of detectors on this computer or on your own server warn about the images that are left out
+(`LoadReport::left_out_warning`), and `folo dataset check` lists them. JPEG EXIF orientation is applied on decode (and
+when probing sizes), so boxes refer to the upright image. If an image still fails to decode during training, the loader
+records it (`DataLoader::failures`) and uses the next readable sample in its place
 (`ImageMeta::index` names the image actually used).
 
 ### Read guard
@@ -335,8 +337,9 @@ rebuilds its dataset indexes then). Nothing installs one by default; `folo mcp
   64-bit difference-hash (`dHash`) perceptual near-duplicate detection (`dhash_image`, `dhash_bytes`, `dhash_file`,
   `hamming_distance`) using anti-aliased `9x8` BT.601 luminance gradients, exact pigeonhole multi-index hashing, and
   per-run reuse of already-decoded hashes across byte-identical copies, populating `near_duplicate_groups`,
-  `near_duplicate_leakage`, and `near_duplicate_image_count()` so recompressed, resized, brightened, EXIF-rotated,
-  or lightly cropped cross-split leaks are caught alongside exact byte duplicates.
+  `near_duplicate_leakage`, and `near_duplicate_image_count()` so recompressed, resized, brightened or EXIF-rotated
+  cross-split leaks are caught alongside exact byte duplicates. Cropping can sharply reduce the matches, and different
+  images can match ([What the near-duplicate check finds](#what-the-near-duplicate-check-finds)).
 - `curate::remap_classes(&loaded, &RemapConfig)` / `LoadedDataset::remap_classes` renames, unifies, or drops classes
   with `ClassNormalize::Exact` or `ClassNormalize::CaseAndWhitespace`, compacting surviving class ids to `0..n` and
   optionally dropping images left empty.
@@ -356,6 +359,8 @@ rebuilds its dataset indexes then). Nothing installs one by default; `folo mcp
   and cross-split leakage resolution supports `CrossSplitPolicy::{PreferTrain, PreferVal, PreferTest, IgnoreSplit,
   WithinSplitOnly}`. When `dry_run` is `false`, `write_deduplicated` materialises a clean YOLO dataset into a new/empty
   output directory via `unfinished::claim` and collision-safe exclusive file creation without mutating source images.
+  The perceptual comparison is on by default and can drop different images with the same background: look at a
+  `dry_run` report first.
 - `LoadedDataset::split_stratified(&cfg)` / `split::split_dataset(&loaded, &cfg)` (plus `split_indices` for any
   `Dataset` and `write_split` to materialise on disk) performs seeded iterative multi-label stratification across
   `train` / `val` / optional `test`, processing rarest classes first with relative-deficit scoring so rare classes and
@@ -384,6 +389,32 @@ rebuilds its dataset indexes then). Nothing installs one by default; `folo mcp
 - `detect_format(path, format)` finds the format without reading labels; a path with nothing recognisable fails with
   a `DataError::Format` whose message starts with `UNDETECTED`. A folder a writer has not finished (below) is refused
   as unfinished first, whatever it holds.
+
+### What the near-duplicate check finds
+`folo dataset check --perceptual`, `audit_with(&AuditOptions::perceptual(6))` and the MCP tool `audit_dataset` report
+two images when at most 6 of the 64 bits of their hashes differ. Such pairs join into groups: if A matches B and B
+matches C, all three are one group, even if A and C differ in more bits. So the `dHash max distance` of a group can be
+above 6. `folo dataset check` names the first image of the group in each message, but the image that matched can be
+another one of the group. The MCP tool returns the whole groups.
+
+The hash sees brightness steps on a 9x8 grid, so it knows the layout of an image but not its details. The table shows
+how many copies of 885 COCO photos, each with one change, matched their original at 6 bits. A Python version of the hash
+compared them. In three folders it gave the same groups as FOLO 0.1.0.
+
+| Copy | Found |
+|---|---:|
+| JPEG quality 75 / 50 / 30 / 10 | 100 / 99.9 / 99.8 / 98.1% |
+| Resized to 75 / 50 / 25% | 100 / 99.9 / 99.3% |
+| Brightness x0.7 / x1.2 / x1.5 | 100 / 98.4 / 88.8% |
+| Cropped on all sides, 98 / 95 / 90 / 80% of width and height left | 98.1 / 68.2 / 14.2 / 0.8% |
+| Cropped on the left by 2 / 5 / 10% | 89.7 / 28.5 / 1.4% |
+| Mirrored | 0.2% |
+
+**Different images can match.** Among these 885 photos no pair did, among 2,655 photos 9 of 3.5 million pairs. The
+number of pairs grows with the square of the dataset, so expect more in a large one. Images with the same background
+are the real risk: 50 made-up frames of a fixed camera, each with another object, were one group of near-duplicates,
+and so were 50 different objects on plain white. A lower `--dhash-threshold` did not separate them, even at 4. Look at
+the images before you remove any.
 
 ### Unfinished datasets
 Every writer (`synthetic::write_yolo`, `convert::convert`, `curate::write_merged`, the server's sample sets) starts with
@@ -964,7 +995,7 @@ A world dataset directory holds a `world.yaml` manifest (`format_version: 1`, `s
 - **Entity box sidecars (`world::boxes/`)**: canonical semantic class registries (`env_entity_classes`) for all 10 built-in environments, normalized `FrameBox` conversion (`entities_to_frame_boxes`), zero-`libm` spatial object masks (`render_object_mask`), additive `<split>_boxes.json` sidecar persistence (`WorldBoxSidecar`, `load_world_boxes`, `save_world_boxes`), and `export_world_split_to_yolo` for apples-to-apples detector benchmarks.
 - **Multi-domain mixing (`world::multi`)**: `MultiWorldDataset` combines multiple `WorldDataset`s with `DomainBalanceMode::{Concat, EqualPerDomain}`, paired with `merge_box_sidecars` (namespaced `"{domain_idx}:{ep_id}"` episode IDs and strict ordered class validation).
 - **Custom dataset & video importers (`world::import/`)**: `import_frames_passive`, `import_frames_with_log`, `import_video_passive`, `import_video_with_log`, and `import_episodes_jsonl` (`WorldImportConfig`, `VideoImportConfig`, `ActionLogMapping`, `TimestampAlignMode`, `TimestampUnit`, `chunk_episode_ranges`) ingest frame directories, videos, and timestamped action logs into `.fep` shards or loose frames, plus `infer_flip_action_map` for automatic horizontal-flip action remapping.
-- **Validation, shot-boundary detection, stats & IEEE metrics**: `world::check_world` detects unfinished markers, corrupt/truncated shards, digest mismatches, bad frames, out-of-range actions, non-finite rewards, duplicate IDs, cross-split leakage, degenerate actions, episodes that go on after `done` (`WorldCheckKind::StepsAfterDone`, a warning, also in `WorldImportReport::steps_after_done`), and (when opt-in `WorldCheckOptions::check_scene_cuts` is set) suspected mid-episode hard scene cuts (`WorldCheckKind::SceneCut`, non-fatal `Severity::Warning`). `world::scene_cut` provides deterministic, zero-`libm`, `wasm32`-clean RGB L1 + 3×16-bin colour-histogram total-variation shot-boundary detection (`frame_l1_delta`, `frame_hist_delta`, streaming O(1)-frame-memory `SceneCutDetector`, `detect_scene_cuts`, `split_into_shots`, and `detect_dataset_scene_cuts`) with adaptive local-median gating and `min_shot_len` cooldown. `LoadedWorldDataset::stats()` reports per-split counts, episode-length histograms, discrete normalized entropy, and continuous action/reward/done summaries. `world::{mse, l1, psnr, ssim, motion_delta_l1, motion_delta_error, track_entities_by_color}` and all synthetic environments/policies use **zero platform `libm`** (only IEEE basic ops plus `synthetic::math::{sin_cos, exp2, ln}`) so results are bit-identical across OS, CPU, and build profiles.
+- **Validation, shot-boundary detection, stats & IEEE metrics**: `world::check_world` detects unfinished markers, corrupt/truncated shards, digest mismatches, bad frames, out-of-range actions, non-finite rewards, duplicate IDs, cross-split leakage, degenerate actions, episodes that go on after `done` with a step that is not done (`WorldCheckKind::StepsAfterDone`, a warning, also in `WorldImportReport::steps_after_done`), and (when opt-in `WorldCheckOptions::check_scene_cuts` is set) suspected mid-episode hard scene cuts (`WorldCheckKind::SceneCut`, non-fatal `Severity::Warning`). `world::scene_cut` provides deterministic, zero-`libm`, `wasm32`-clean RGB L1 + 3×16-bin colour-histogram total-variation shot-boundary detection (`frame_l1_delta`, `frame_hist_delta`, streaming O(1)-frame-memory `SceneCutDetector`, `detect_scene_cuts`, `split_into_shots`, and `detect_dataset_scene_cuts`) with adaptive local-median gating and `min_shot_len` cooldown. `LoadedWorldDataset::stats()` reports per-split counts, episode-length histograms, discrete normalized entropy, and continuous action/reward/done summaries. `world::{mse, l1, psnr, ssim, motion_delta_l1, motion_delta_error, track_entities_by_color}` and all synthetic environments/policies use **zero platform `libm`** (only IEEE basic ops plus `synthetic::math::{sin_cos, exp2, ln}`) so results are bit-identical across OS, CPU, and build profiles.
 
 ## Benchmark
 `cargo bench -p folo-data --bench pipeline [-- --images N]` writes a synthetic 640 px JPEG dataset and reports stage

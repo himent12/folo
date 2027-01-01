@@ -30,7 +30,8 @@ irm https://github.com/himent12/folo/releases/latest/download/install.ps1 | iex
   `powershell -ExecutionPolicy Bypass -File install.ps1 -Desktop`.
 
 This guide describes the current source, which can be ahead of the release. If `folo` does not know an option shown here,
-look for it under [Unreleased](../CHANGELOG.md#unreleased): what is listed there needs a build from source.
+look for it under [Unreleased](../CHANGELOG.md#unreleased) and in the newest entries, the files in
+[changelog.d](https://github.com/himent12/folo/tree/main/changelog.d). What is listed there needs a build from source.
 
 **Build from source** on macOS, or for the newest features. You need Rust stable:
 
@@ -198,8 +199,13 @@ folo train --data my-data --model runs/shapes-n/weights/best.folo --epochs 30 --
 ```
 
 The tensors that match are loaded. If your dataset's class list differs from the weights' classes, the class outputs
-are re-initialised, and everything else is kept. As a check: fine-tuning the shapes model above on a new
-`star, ring, heart` dataset reached mAP50 0.32 after 2 epochs, while a from-scratch model is near 0 at that point.
+are re-initialised. The log says how many tensors were loaded and why others were not. As a check: fine-tuning the
+shapes model above on a new `star, ring, heart` dataset reached mAP50 0.32 after 2 epochs, while a from-scratch model is
+near 0 at that point.
+
+With the `folo-n` download, more than the class outputs starts fresh: its class branch is 80 channels wide for COCO, but
+64 for a dataset with up to 64 classes, so its hidden class layers do not fit. To keep them, add
+`--set cls_channels=80` ([details](MODEL.md#class-branch-width-when-fine-tuning)). `folo-s` keeps them anyway.
 
 ### Fine-tune from pretrained weights
 

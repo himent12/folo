@@ -12,6 +12,7 @@ mod rect;
 mod sources;
 mod swarm;
 mod time_limit;
+mod transfer;
 mod view;
 
 use std::path::Path;
@@ -235,6 +236,46 @@ fn eta_by_mosaic_phase() {
     c.ended_epoch(3.0, 2.0);
     assert!((eta_s(&c, 100, 8, 49, 10, phase) - (150.0 * 0.1 + 2.0 * (2.0 + 1.25))).abs() < 1e-9);
     assert_eq!(eta_s(&Clock::default(), 100, 0, 0, 10, |_| 1), 0.0);
+}
+
+#[test]
+fn resuming_from_an_unreadable_checkpoint_names_the_file() {
+    let dir = folo_test_support::TestDir::new("train-cut-checkpoint");
+    // The name of this folder must not turn a file error into `gpu_out_of_memory`.
+    let folder = dir.join("out of memory");
+    std::fs::create_dir(&folder).unwrap();
+    let file = |name: &str, header: &str, data: &[u8]| {
+        let path = folder.join(name);
+        std::fs::write(&path, [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), data].concat())
+            .unwrap();
+        path
+    };
+    // A header of 64 bytes is announced, and the file ends there.
+    let cut = folder.join("cut.folo");
+    std::fs::write(&cut, 64u64.to_le_bytes()).unwrap();
+    // The container is fine, and its packed weights are not.
+    let packed = r#"{"__metadata__":{"folo.packing":"lut1","folo.kind":"weights","folo.fused":"true","folo.dtype":"F16"},
+        "a.weight":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
+    let packed = file("packed.folo", packed, &[0]);
+    // An intact file of a later FOLO: a new copy would not help.
+    let newer = file("newer.folo", r#"{"__metadata__":{"folo.format":"2"}}"#, &[]);
+
+    let data = synthetic_data(4, &["circle"], 1, 0.5);
+    for (path, reason, damaged) in [
+        (&cut, "past the end of the 8-byte file", true),
+        (&packed, "copy it again (invalid LUT1 weight block)", true),
+        (&newer, "folo.format `2` is not supported", false),
+    ] {
+        let (opts, over, cpus) = (TrainOptions::default, ResumeOverrides::default, vec![Device::Cpu; 2]);
+        let single = Trainer::resume(path, data.clone(), opts(), over());
+        let swarm = LocalSwarmTrainer::resume(path, cpus, data.clone(), opts(), over());
+        for err in [single.err().unwrap(), swarm.err().unwrap()] {
+            assert_eq!(err.code(), "invalid_weights");
+            let (message, shown) = (err.summary(), folo_api::json::path(path));
+            assert!(message.contains(&shown) && message.contains(reason), "{message}");
+            assert_eq!(message.contains("copy it again"), damaged, "{message}");
+        }
+    }
 }
 
 #[test]

@@ -55,7 +55,7 @@ crate::data_structs! {
         pub frames: [usize; 3] => "Frames written `[train, val, test]`.",
         pub transitions: [usize; 3] => "Transitions written `[train, val, test]`.",
         @opt pub inferred_flip_action_map: Option<FlipActionMap> => "Automatically inferred horizontal-flip action map, if any.",
-        pub steps_after_done: Vec<StepsAfterDone> => "Episodes that go on after `done`, so they may hold several games.",
+        @def pub steps_after_done: Vec<StepsAfterDone> => "Episodes that go on after `done`, so they may hold several games.",
     }
 }
 

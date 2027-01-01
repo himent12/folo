@@ -31,7 +31,7 @@ use crate::bench::rt_err;
 use crate::cli::TrainArgs;
 use crate::draw::class_color;
 use crate::engine::{engine_error, open_path};
-use crate::infer::{class_name, weights_error};
+use crate::infer::class_name;
 use crate::output::{CliError, Out, invalid_config};
 
 /// Image size without `--imgsz`, the usual one for classifiers.
@@ -232,7 +232,7 @@ fn build(
     model.set_classes(classes.to_vec()).map_err(nn)?;
     model.seed_dropout(settings.seed);
     let Some(source) = source else { return Ok((model, Vec::new())) };
-    let loaded = model.transfer_from(&source.file).map_err(|e| weights_error("train", &source.path, e))?;
+    let loaded = model.transfer_from(&source.file).map_err(nn)?;
     let log = setup::transferred(loaded.loaded.len(), &model, &source.path);
     Ok((model, vec![log]))
 }

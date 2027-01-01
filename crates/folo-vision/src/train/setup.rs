@@ -182,7 +182,7 @@ impl Trainer {
         overrides: ResumeOverrides,
     ) -> Result<Self> {
         let (path, shown) = (checkpoint.as_ref(), folo_api::json::path(checkpoint.as_ref()));
-        let file = ModelFile::open(path)?;
+        let file = super::checkpoint::open_checkpoint(path)?;
         let c = file
             .checkpoint()
             .ok_or_else(|| Error::Config(format!("{shown} is a weights file, not a training checkpoint")))?;
@@ -318,7 +318,7 @@ impl Trainer {
                 )
             }));
         }
-        let mut pending_logs = Vec::new();
+        let mut pending_logs: Vec<_> = opts.warnings.iter().map(|w| (LogLevel::Warn, w.clone())).collect();
         let (close, close_eff) = (cfg.augment.close_mosaic, cfg.augment.close_mosaic_epochs(cfg.epochs));
         if cfg.augment.mosaic > 0.0 && cfg.augment.close_mosaic_fixed.is_none() && close > close_eff {
             pending_logs.push((
