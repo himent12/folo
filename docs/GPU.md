@@ -406,6 +406,9 @@ The results keep their bits. How much time it saves has not been measured reliab
 - The plan holds more memory, because those buffers can't be reused within the pass: in f16 at 640 and batch 1 about
   10 MB more for a Nano model and 5 MB more for a Small one. When that passes the limit per plan or can't be allocated,
   the plan keeps the recorded order.
+- FOLO keeps a plan for each input shape, up to 32, so the extra memory adds up. Calculated for a Nano model at 640: about
+  150 to 190 MB over the 26 input shapes that occur more than once in COCO's validation photos, and about 210 MB at most.
+  At larger inputs, a card with little memory also keeps fewer plans than in the recorded order.
 - Every order is checked when its plan is built, in release builds too. No step may touch a buffer that another step of
   its level writes, and every step must find the values it found in the recording. Otherwise the recorded order stays.
 - The plan never splits a level between two command buffers, so one can hold more steps than the flush interval. Only a
