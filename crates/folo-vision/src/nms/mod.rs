@@ -126,6 +126,10 @@ fn by_cand<'a, T: Copy>(slice: Option<&'a [T]>, cs: &'a [Cand]) -> Option<impl F
     slice.map(|s| move |k: usize| s[cs[k].idx as usize])
 }
 
+/// A score rule changes the order of what NMS keeps and can drop some of it. It sees at least this many boxes, so that
+/// a small [`NmsConfig::max_det`] gives the first boxes of the default result.
+const MIN_RESCORED: usize = 300;
+
 fn finish(
     mut cands: Vec<Cand>,
     cfg: &NmsConfig,
@@ -134,6 +138,7 @@ fn finish(
 ) -> Vec<Detection> {
     let use_score_rule = cfg.score != ScoreRule::None && !cfg.nms_kind.is_soft();
     let calibrated = use_score_rule && cfg.score.is_calibrated();
+    let keep = if use_score_rule { cfg.max_det.max(MIN_RESCORED) } else { cfg.max_det };
     let (cands, boxes): (Vec<Cand>, Vec<Xyxy>) = if calibrated {
         let mut valid: Vec<(Cand, Xyxy)> = cands
             .into_iter()
@@ -164,7 +169,7 @@ fn finish(
             &scores,
             &classes,
             cfg.iou,
-            cfg.max_det,
+            keep,
             cfg.agnostic,
             want_owner,
             cfg.nms_kind == NmsKind::Diou,
@@ -319,6 +324,7 @@ fn finish(
                     || cfg.score_passes(d.score, cfg.conf_for_class(d.class))
             });
         }
+        dets.truncate(cfg.max_det);
     }
     dets
 }

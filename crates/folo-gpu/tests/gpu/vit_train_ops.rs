@@ -454,6 +454,7 @@ fn vit_qkv_poison_guard_and_zero_dim() {
 
 #[test]
 fn vit_win_unpart_bwd_divides_registers_in_f32_before_f16_cast() {
+    let _lk = TEST_LOCK.read().unwrap();
     let Some((dev, ctx)) = private_dev() else { return };
     if !ctx.caps().shader_f16 || ctx.caps().max_storage_buffers < 8 {
         return;

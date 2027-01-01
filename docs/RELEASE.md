@@ -24,8 +24,11 @@ is never released: the workflow refuses its tag. Builds without a tag, such as a
    - refresh both lock files, which the release builds use with `--locked`: `cargo check --workspace` at the root
      and `cargo check --workspace` in `apps/desktop/`
    - `cargo test -p folo-cli --test version` checks they agree.
-   - add the version's section to `CHANGELOG.md` (grouped as Engine, Training, Inference and export, Server/API/MCP,
-     Studio, Desktop, Docs, Known issues; from `gh pr list --state merged`). Open the PR as usual and land it.
+   - `python3 tools/changelog.py` moves the entries of [changelog.d/](../changelog.d/README.md) into `CHANGELOG.md`, under
+     Unreleased, and deletes their files. It changes nothing if an entry or a heading has a mistake.
+   - turn that list into the version's section by hand (grouped as Engine, Training, Inference and export,
+     Server/API/MCP, Studio, Desktop, Docs, Known issues; compare it with `gh pr list --state merged`), and leave an
+     empty `## Unreleased` above it. Open the PR as usual and land it.
 2. **Rehearse the tag** on the merged `main`, without creating anything:
    ```sh
    gh workflow run release.yml --ref main -f tag=v0.2.0          # add -f macos=false to skip the macOS build
@@ -36,7 +39,15 @@ is never released: the workflow refuses its tag. Builds without a tag, such as a
    notes and what would happen to the draft. The assets are uploaded as the run's `release-<version>` artifact.
    Download it (`gh run download <run id> -n release-0.2.0 -D dist`) to try the binaries before tagging (see
    [Checking a build](#checking-a-build)).
-3. **Create the draft**, either way:
+3. **Check that no changelog entry came in late.** An entry that was merged after step 1 would appear under the next
+   version, although its change is in this one. Look at the very commit that you release:
+   ```sh
+   git fetch origin && git ls-tree --name-only origin/main changelog.d/    # must print only changelog.d/README.md
+   git rev-parse origin/main                                              # the commit to tag or to dispatch
+   ```
+   With another entry, run the script again, and move its entries from Unreleased into the version's section. If `main`
+   moves on before the next step, check again: the tag, or the commit that the dispatched run shows, must be this one.
+4. **Create the draft**, either way:
    - **Tag `main`** and push the tag:
      ```sh
      git switch main && git pull --ff-only
@@ -53,7 +64,7 @@ is never released: the workflow refuses its tag. Builds without a tag, such as a
      merged `main` before publishing, so the draft (and the tag publishing creates) points at `main`'s commit. A
      re-run for an existing draft moves its target to the new commit and replaces its assets. It refuses when the
      tag already exists at another commit.
-4. **Review the draft** (`gh release view v0.2.0`, or Releases on GitHub):
+5. **Review the draft** (`gh release view v0.2.0`, or Releases on GitHub):
    - the assets: three CLI archives (macOS may be missing if its optional build failed or was skipped, see
      [Runners](#runners); the run's summary says so), `folo-desktop-x86_64-pc-windows-msvc.zip`,
      `folo-wasm.tar.gz`, `install.sh` and `install.ps1`, the [Python wheels](#python-wheels) (up to four), a `.sha256`
@@ -61,7 +72,7 @@ is never released: the workflow refuses its tag. Builds without a tag, such as a
    - the notes: edit them into the release notes (highlights, benchmarks, known issues; from the CHANGELOG section),
      `gh release edit v0.2.0 --notes-file notes.md`. A re-run of the workflow for the draft keeps them;
    - optionally download an archive and run the [checks below](#checking-a-build).
-5. **Publish**: `gh release edit v0.2.0 --draft=false --latest` (or "Publish release" on GitHub, with "Set as the
+6. **Publish**: `gh release edit v0.2.0 --draft=false --latest` (or "Publish release" on GitHub, with "Set as the
    latest release" ticked; [Weights releases](#weights-releases) says why the flag matters). Only now do
    `releases/latest/download/...` and the install scripts (`scripts/install.sh`, `scripts/install.ps1`) see it.
    Check with a fresh install: `sh scripts/install.sh --dir /tmp/folo-check && /tmp/folo-check/folo --version`.
@@ -70,7 +81,7 @@ is never released: the workflow refuses its tag. Builds without a tag, such as a
    PowerShell); no account is needed. The scripts' token path (`GH_TOKEN`, `GITHUB_TOKEN`, else a logged-in `gh`)
    is for private forks and mirrors.
 
-6. **Open the next version**: a PR that sets the next development version (`0.3.0-dev`) in the same files as step 1,
+7. **Open the next version**: a PR that sets the next development version (`0.3.0-dev`) in the same files as step 1,
    without a CHANGELOG section. Merge it while nobody measures speed: the version is part of the GPU shader cache's
    key, so the first run after it compiles the shaders again.
 
@@ -172,6 +183,11 @@ writes the chosen `runs-on` into each CLI matrix entry, and its summary lists th
   found`` on every start on older systems. Two checks hold the line: the `cli` job fails when `objdump -T` shows any
   symbol version above 2.35 (weak ones included), and `install-test` runs the installed binary in `ubuntu:22.04` and
   fails if `folo --version` writes anything to stderr.
+- **No debug info in the Linux programs.** It would be inside the program there: 324 of 447 MB in 0.1.0. So the `cli`
+  and `wheel` jobs and the `Dockerfile` build with `CARGO_PROFILE_RELEASE_STRIP=debuginfo`, and the `cli` job fails when
+  its archive still has any. A backtrace (`RUST_BACKTRACE=1`) then names functions without files and lines. To find the
+  line, build the commit that `folo --version` shows without that variable. Addresses can differ, so go by the
+  function's name.
 - **Windows retries.** The Windows `cargo build` steps run through `tools/ci-retry.sh`, which retries once on
   the maintainers' self-hosted Windows runner when rustc crashes (docs/CI.md, Unstable self-hosted Windows host).
 - **Isolation.** The CLI smoke test and the install test use a throwaway `FOLO_HOME` in `$RUNNER_TEMP`, so they

@@ -141,6 +141,9 @@ fn world_pack_split_and_import_frames_csv() {
     assert_match(&t.ok("world stats @resplit_ds"), json!({"splits": {"train": 2, "val": 1, "test": 1}}));
     assert_eq!(t.ok("world check @resplit_ds")["ok"], true);
 
+    assert_eq!(imp["steps_after_done"], json!([]));
+    world_recordings_that_go_on_after_done(&t);
+
     std::fs::write(t.join("clip.mp4"), b"not a real mp4").unwrap();
     t.exists("world pack --data @imported_frames_ds --out @packed_raw_ds --codec raw");
     t.bad("world split --data @packed_raw_ds --out @bad_split --val-fraction 0.7 --test-fraction 0.5");
@@ -171,6 +174,44 @@ fn world_pixel_vae_mismatch_and_resume_flag_checks() {
     ]);
     let r = t.ok("world train --data @arena_ds --resume @pixel_run/weights/last.folo --out @pixel_run --epochs 2 --no-val --cache ram --device cpu");
     assert_match(&r, json!({"epochs_completed": 2, "cache_ram": true}));
+}
+
+/// All recordings but the last hold two games: a warning, three names in the text and all of them in the JSON.
+fn world_recordings_that_go_on_after_done(t: &Cli) {
+    for (src, mixed, more) in [
+        ("games", 5, "2 more episodes go on after done"),
+        ("few_games", 4, "1 more episode goes on after done"),
+    ] {
+        for ep in 0..=mixed {
+            let dir = t.join(format!("{src}/ep_{ep}"));
+            write_frames(
+                &dir,
+                5,
+                32,
+                32,
+                |f| format!("frames/{f:04}.png"),
+                |f| [(ep * 30 + f * 9) as u8, 90, 40],
+            );
+            let first = u8::from(ep != mixed);
+            let csv = format!("frame,action,done\n0,left,0\n1,right,{first}\n2,left,0\n3,right,1\n");
+            std::fs::write(dir.join("actions.csv"), csv).unwrap();
+        }
+        for (args, list) in [
+            (
+                format!("world import --json --src @{src} --out @{src}_ds --val-fraction 0.0"),
+                "steps_after_done",
+            ),
+            (format!("world check --json @{src}_ds"), "issues"),
+        ] {
+            let (rc, lines, text) = run_cmd_json(folo_cmd().args(t.args(&args)));
+            let found = lines.last().unwrap()[list].as_array().unwrap();
+            assert_eq!((rc, found.len()), (0, mixed), "{text}");
+            assert!(found.iter().all(|i| i["episode_id"] != format!("ep_{mixed}")), "{found:?}");
+            assert_eq!(text.matches("goes on after done at step 1").count(), 3, "{text}");
+            assert!(text.contains(more), "{text}");
+            assert_eq!(text.matches("if these are separate games").count(), 1, "{text}");
+        }
+    }
 }
 
 #[test]

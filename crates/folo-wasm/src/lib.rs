@@ -112,9 +112,15 @@ extern "C" {
     fn console_error(msg: &str);
 }
 
-/// Module start: route Rust panics to `console.error` (instead of a bare "unreachable").
+/// Most bytes of free CPU buffers that the engine keeps for reuse. It reuses a buffer only for exactly the same length, so
+/// each new picture shape adds its own, and the memory of a page never shrinks. With the engine's default of 1 GiB,
+/// folo-n at 640 needed 712 MiB after all 39 picture shapes. It needs 140 MiB with this limit and is as fast.
+const BUFFER_CACHE_LIMIT: usize = 64 << 20;
+
+/// Module start: route Rust panics to `console.error` (instead of a bare "unreachable") and limit the buffer cache.
 #[wasm_bindgen(start)]
 pub fn start() {
+    folo_core::cpu::set_buffer_cache_limit(BUFFER_CACHE_LIMIT);
     std::panic::set_hook(Box::new(|info| console_error(&format!("folo-wasm panicked: {info}"))));
 }
 

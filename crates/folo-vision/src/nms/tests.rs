@@ -665,11 +665,12 @@ fn capped_nms_all_tail_owned_nan_scores_boxes_and_fusion_parity() {
     (boxes[4], boxes[120]) = (b(f32::NAN, 0., 4., 4.), b(0., f32::NAN, 4., 4.));
     check_batched_parity(&boxes, &scores, &classes, &[4, 10], "nan_straddle");
 
-    // End-to-end SEBF + ELC fusion parity under the capped path (n = 200, max_det = 10).
-    let (m, max_det, iou_thr) = (200usize, 10usize, 0.5f32);
+    // End-to-end SEBF + ELC fusion parity under the capped path: NMS keeps 300 of 401 boxes, and the 10 best by their
+    // new scores are returned.
+    let (m, max_det, iou_thr) = (1604usize, 10usize, 0.5f32);
     let fboxes: Vec<_> = (0..m)
         .map(|i| {
-            let x = (i % 19) as f32 * 12. + (i / 19) as f32 * 0.25;
+            let x = (i % 401) as f32 * 12. + (i / 401) as f32 * 0.25;
             b(x, 0., x + 10., 10.)
         })
         .collect();
@@ -689,7 +690,8 @@ fn capped_nms_all_tail_owned_nan_scores_boxes_and_fusion_parity() {
         };
         let got = nms_detections(&dets, &cfg);
         let (kept, own) =
-            naive_batched_ref(&fboxes, &fscores, &fclasses, iou_thr, max_det, agnostic, true, false);
+            naive_batched_ref(&fboxes, &fscores, &fclasses, iou_thr, MIN_RESCORED, agnostic, true, false);
+        assert_eq!(kept.len(), MIN_RESCORED);
         let own = own.unwrap();
         let fused =
             fuse_boxes_sebf(&kept, &fboxes, &fscores, &fclasses, agnostic, 0.5, Some(&own), iou_thr, None);
@@ -698,6 +700,7 @@ fn capped_nms_all_tail_owned_nan_scores_boxes_and_fusion_parity() {
         let mut want: Vec<_> =
             kept.iter().enumerate().map(|(i, &k)| det(fused[i], new_scores[i], fclasses[k])).collect();
         want.sort_by(|a, b| b.score.total_cmp(&a.score));
+        want.truncate(max_det);
         assert_eq!(got.len(), want.len());
         for (g, w) in got.iter().zip(&want) {
             assert_eq!(
@@ -877,6 +880,57 @@ fn diou_nms_non_finite_boxes_match_reference() {
                     naive_batched_ref(&boxes, &scores, &classes, thr, n, agnostic, own, true),
                     "thr={thr} agnostic={agnostic} own={own}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_small_max_det_gives_the_first_boxes_of_the_default_result() {
+    // Crowded boxes of two classes: the score rules reorder them and push some below `conf`.
+    let mut state = 11;
+    let mut next = |from: f32, size: f32| from + lcg(&mut state) * size;
+    let dets: Vec<_> = (0..900)
+        .map(|i| {
+            let (x, y, w, h) = (next(0., 300.), next(0., 300.), next(20., 40.), next(20., 40.));
+            det(b(x, y, x + w, y + h), next(0.05, 0.9), i % 2)
+        })
+        .collect();
+    let precision: Vec<_> = dets.iter().map(|_| [(); 4].map(|()| next(0.2, 2.))).collect();
+    let entropy: Vec<_> = dets.iter().map(|_| next(0.2, 2.)).collect();
+    let strides: Vec<_> = (0..dets.len()).map(|i| [8., 16., 32.][i % 3]).collect();
+    let run = |cfg: &NmsConfig| {
+        let dfl = DflInputs {
+            precision: Some(&precision),
+            bin_precision: Some(&precision),
+            entropy: Some(&entropy),
+            strides: Some(&strides),
+            ..Default::default()
+        };
+        let cand = |(i, d): (usize, &Detection)| Cand { score: d.score, idx: i as u32, class: d.class };
+        finish(dets.iter().enumerate().map(cand).collect(), cfg, |i| dets[i as usize].bbox, dfl)
+    };
+    for score in [
+        ScoreRule::None,
+        ScoreRule::Consensus,
+        ScoreRule::Elc,
+        ScoreRule::DflConsensus,
+        ScoreRule::DflRepulse,
+        ScoreRule::DflCgr,
+        ScoreRule::DflCgrDiou,
+        ScoreRule::DflLoop,
+        ScoreRule::DflRank,
+    ] {
+        for fusion in [BoxFusion::None, BoxFusion::Vote, BoxFusion::Dfl, BoxFusion::Sebf, BoxFusion::W2] {
+            for agnostic in [false, true] {
+                let cfg = NmsConfig { conf: 0.3, iou: 0.6, fusion, score, agnostic, ..Default::default() };
+                let all = run(&cfg);
+                assert!(all.len() > 50, "{score:?} {fusion:?} agnostic={agnostic}: {}", all.len());
+                for max_det in [0, 1, 2, 7, 50, all.len() - 1, all.len(), 299] {
+                    let some = run(&NmsConfig { max_det, ..cfg.clone() });
+                    let want = &all[..max_det.min(all.len())];
+                    assert_eq!(some, want, "{score:?} {fusion:?} agnostic={agnostic} max_det={max_det}");
+                }
             }
         }
     }

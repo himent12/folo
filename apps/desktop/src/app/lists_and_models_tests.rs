@@ -82,6 +82,7 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
     assert!(held.is_held());
     h.release(held);
     h.check(|t| !t.has_run("run_52e8") && !t.has_model(&made));
+    h.check(|t| t.deleted.get("run_52e8").is_some() && t.deleted.get(&made).is_some());
 
     let id = h.read(|t| t.ds_list()[1].id.clone());
     let held = h.hold_step(&api, "datasets", |t, _, cx| t.refresh_lists(cx));

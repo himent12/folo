@@ -16,6 +16,7 @@ use crate::dataset::{guarded_is_dir, guarded_is_file};
 use crate::error::{DataError, Result};
 use crate::image::is_image_path;
 use crate::world::augment::{FlipActionMap, ResizeMode};
+use crate::world::check::StepsAfterDone;
 use crate::world::dataset::EpisodeTransitions;
 use crate::world::import::align::{align_records_to_frames, resolve_action_space_and_transitions};
 use crate::world::import::log::{ParsedLog, parse_action_log};
@@ -54,6 +55,7 @@ crate::data_structs! {
         pub frames: [usize; 3] => "Frames written `[train, val, test]`.",
         pub transitions: [usize; 3] => "Transitions written `[train, val, test]`.",
         @opt pub inferred_flip_action_map: Option<FlipActionMap> => "Automatically inferred horizontal-flip action map, if any.",
+        @def pub steps_after_done: Vec<StepsAfterDone> => "Episodes that go on after `done`, so they may hold several games.",
     }
 }
 

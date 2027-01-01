@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random, sys, unittest
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Iterator, List, Sequence, Tuple
 from unittest import mock
 
@@ -288,6 +289,58 @@ class TestFoloTrackers(unittest.TestCase):
             with self.assertRaisesRegex(FoloInvalidConfigError, "reset_tracker"): model.track(frame, persist=True, tracker="ocsort")
             model.reset_tracker()
             self.assertEqual(model.track(frame, persist=True, tracker="ocsort").tracks.frame_id, 1)  # type: ignore[union-attr]
+
+    def test_one_model_follows_several_cameras(self) -> None:
+        if (models := _helpers.task_models()) is None: self.skipTest("no built folo program")
+        picture = _helpers.synthetic_rgb_bytes(96, 48)
+        def view(left: int) -> Any: return b"".join(picture[(y * 96 + left) * 3 : (y * 96 + left + 64) * 3] for y in range(48)), 64, 48
+        cameras = [[view(left) for left in lefts] for lefts in ((0, 2, 4, 6, 8), (32, 28, 24, 20, 16))]
+        # Far from the default thresholds, under which these models find nothing at all.
+        thresholds = {"high_thresh": 0.0002, "low_thresh": 0.0001, "new_track_thresh": 0.0002}
+        def rows(result: Any) -> Any: return result.boxes.id, result.boxes.data, result.keypoints.data
+        for kind, options in (("bytetrack", {}), ("botsort", {"fuse_score": False}), ("ocsort", {})):
+            low: Dict[str, Any] = {**thresholds, **options}
+            with self.subTest(kind):
+                want: List[Any] = []
+                for frames in cameras:  # A model for each camera.
+                    with folo.Folo(models["pose"], device="cpu", imgsz=64) as model:
+                        want.append([rows(model.track(frame, persist=True, tracker={"kind": kind, **low}, max_det=8)) for frame in frames])
+                self.assertTrue(all(ids for camera in want for ids, _, _ in camera))
+                self.assertNotEqual(want[0], want[1])
+                with folo.Folo(models["pose"], device="cpu", imgsz=64) as model:
+                    def follow(tracker: folo.Tracker, frames: Sequence[Any]) -> List[Any]:
+                        return [rows(model.track(frame, tracker=tracker, max_det=8)) for frame in frames]
+                    with folo.Tracker(kind, **low) as one, folo.Tracker(kind, **low) as two:
+                        turns = [(follow(one, [a])[0], follow(two, [b])[0]) for a, b in zip(*cameras)]
+                    self.assertEqual([list(camera) for camera in zip(*turns)], want)
+                    with folo.Tracker(kind, **low) as one, folo.Tracker(kind, **low) as two, ThreadPoolExecutor(2) as threads:
+                        self.assertEqual(list(threads.map(follow, (one, two), cameras)), want)
+                    # What the trackers are for: one that sees both cameras mixes them.
+                    with folo.Tracker(kind, **low) as one:
+                        mixed = [(follow(one, [a])[0], follow(one, [b])[0]) for a, b in zip(*cameras)]
+                    self.assertNotEqual([list(camera) for camera in zip(*mixed)], want)
+
+    def test_a_tracker_of_the_caller_stays_theirs(self) -> None:
+        if (run := _helpers.synthetic_run()) is None: self.skipTest("no built folo program")
+        frame = (_helpers.synthetic_rgb_bytes(64, 48), 64, 48)
+        def number(result: Any) -> int: return int(result.tracks.frame_id)
+        own = folo.Tracker(); self.addCleanup(own.close)
+        with folo.Folo(run.model, device="cpu", imgsz=64) as model:
+            self.assertEqual(number(model.track(frame, persist=True)), 1)
+            self.assertEqual([number(model.track(frame, tracker=own, persist=persist)) for persist in (False, True)], [1, 2])
+            self.assertEqual(number(model.track(frame, persist=True)), 2)  # The object's own tracker knows nothing of it.
+            results: Any = model.track([frame] * 3, tracker=own, stream=True)
+            self.assertEqual(number(next(results)), 3)
+            results.close()
+            model.reset_tracker()
+            self.assertEqual(number(model.track(frame, tracker=own)), 4)
+        self.assertFalse(own.closed)
+        with folo.Folo(run.model, device="cpu", imgsz=64) as model, mock.patch.object(folo.Detector, "predict") as predict:
+            with self.assertRaisesRegex(FoloInvalidConfigError, "decode the frames"): model.track("clip.mp4", tracker=own)
+            own.close()
+            with self.assertRaisesRegex(FoloInvalidHandleError, "tracker has been closed"): model.track(frame, tracker=own)
+            with self.assertRaisesRegex(FoloInvalidConfigError, "or a folo.Tracker, got Folo"): model.track(frame, tracker=model)  # type: ignore[arg-type]
+            predict.assert_not_called()
 
 
 if __name__ == "__main__":

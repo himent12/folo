@@ -126,6 +126,20 @@ fn train_multi_gpu_device_validation_and_missing_gpus() {
     corrupt[digit] = b'9';
     copy("corrupt-swarm-run", &corrupt);
     t.err_msg(1, "invalid_weights", "swarm_size is 9", "train --resume @corrupt-swarm-run/weights/last.folo");
+
+    // A file cut short while it was copied is named, with what to do.
+    copy("cut-run", &corrupt[..corrupt.len() / 2]);
+    let e = t.err(1, "invalid_weights", "train --resume @cut-run/weights/last.folo");
+    for part in ["cut-run/weights/last.folo is damaged, incomplete or not a checkpoint", "copy it again"] {
+        assert!(vs(&e["message"]).contains(part), "{e}");
+    }
+
+    // A dataset that is no longer where the run found it: the hint names the option for its new place.
+    corrupt[digit] = b'2';
+    copy("moved-data-run", &corrupt);
+    std::fs::rename(&synth_dir, t.join("moved")).unwrap();
+    let e = t.err(3, "dataset_not_found", "train --resume @moved-data-run/weights/last.folo");
+    assert!(vs(&e["hint"]).contains("--data"), "{e}");
 }
 
 #[test]

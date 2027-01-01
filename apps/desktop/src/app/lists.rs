@@ -55,7 +55,9 @@ impl ListTickets {
         pub fn detail_ticket(&self, id: &str) -> u64 => self.detail_installed.get(id).copied().unwrap_or(0);
         pub fn forget_detail(&mut self, id: &str) => { self.detail_installed.remove(id); self.detail_in_flight.remove(id); };
         pub fn start(&mut self, list: List) -> u64 => { let t = self.ask(); self.in_flight[list as usize].push(t); t };
-        pub fn refresh_if_idle(&mut self, list: List) -> Option<u64> => { let i = list as usize; (self.retrying[i] == 0 && !self.in_flight[i].iter().any(|&t| self.current(list, t))).then(|| self.start(list)) };
+        pub fn refresh_if_idle(&mut self, list: List) -> Option<u64> => { let i = list as usize; (self.retrying[i] == 0 && !self.pending(list)).then(|| self.start(list)) };
+        /// Whether an answer that would still count is under way.
+        fn pending(&self, list: List) -> bool => self.in_flight[list as usize].iter().any(|&t| self.current(list, t));
         pub fn current(&self, list: List, ticket: u64) -> bool => ticket > self.installed[list as usize] && ticket > self.changed[list as usize];
         pub fn installed(&mut self, list: List, ticket: u64) => self.installed[list as usize] = ticket;
         pub fn changed(&mut self, list: List) => self.changed[list as usize] = self.seq;
@@ -208,9 +210,8 @@ impl FoloApp {
                     })
                 })
                 .collect();
-            for (id, name) in gone_from(self.store.datasets.ready(), &list, |d| (&d.id, &d.name)) {
-                self.removed_elsewhere(&id, name, cx);
-            }
+            let gone = gone_from(self.store.datasets.ready(), &list, |d| (&d.id, &d.name));
+            self.removed_elsewhere(List::Datasets, gone, cx);
             for d in &list {
                 self.deleted.remove(&d.id);
             }
@@ -274,8 +275,10 @@ impl FoloApp {
     fn install_models(&mut self, mut models: Vec<Model>, cx: &mut Cx<'_>) {
         models.sort_by(|a, b| b.created.cmp(&a.created));
         if self.store.models.ready() != Some(&models) {
-            for (id, name) in gone_from(self.store.models.ready(), &models, |m| (&m.id, &m.name)) {
-                self.removed_elsewhere(&id, name, cx);
+            let gone = gone_from(self.store.models.ready(), &models, |m| (&m.id, &m.name));
+            self.removed_elsewhere(List::Models, gone, cx);
+            for m in &models {
+                self.deleted.remove(&m.id);
             }
             // A resumed run or an overwritten file can publish new weights under the same id.
             // Drop cached reports and ignore outstanding reads for that checkpoint.
@@ -505,8 +508,10 @@ impl FoloApp {
 
     fn install_runs(&mut self, mut runs: Vec<Run>, cx: &mut Cx<'_>) {
         self.store.sync_known_archs();
-        for (id, name) in gone_from(self.store.runs.ready(), &runs, |r| (&r.id, &r.name)) {
-            self.removed_elsewhere(&id, name, cx);
+        let gone = gone_from(self.store.runs.ready(), &runs, |r| (&r.id, &r.name));
+        self.removed_elsewhere(List::Runs, gone, cx);
+        for r in &runs {
+            self.deleted.remove(&r.id);
         }
         runs.sort_by(|a, b| b.created.cmp(&a.created));
         self.store.runs = Load::Ready(runs);
@@ -521,6 +526,7 @@ impl FoloApp {
         *self.sub_attempt.entry(id.to_string()).or_default() += 1;
         self.subscribing.remove(id);
         self.stream_lost.remove(id);
+        self.provisioning.remove(id);
         self.history_retry.remove(id);
     }
 
@@ -560,16 +566,28 @@ impl FoloApp {
         drop_textures(textures, cx);
     }
 
-    fn removed_elsewhere(&mut self, id: &str, name: String, cx: &mut Cx<'_>) {
-        self.deleted.insert(id.to_string(), name);
-        self.purge_run_cache(id);
-        self.purge_dataset_cache(id, cx);
-        self.store.evals.remove(id);
-        self.model_eval_cache.clear();
-        self.store.calibrations.remove(id);
-        if let Some((name, list)) = super::navigation::deleted_route(&self.deleted, &self.route) {
-            self.toast(crate::ui::Tone::Neutral, super::navigation::gone_title(&name, &self.route), None, cx);
-            self.route_pending = Some(list);
+    /// Takes what left `list` on the server out of the app. A request under way may have read the list before that,
+    /// whichever was asked first, and would bring it back: its answer is dropped and the list is asked for again.
+    fn removed_elsewhere(&mut self, list: List, gone: Vec<(String, String)>, cx: &mut Cx<'_>) {
+        if !gone.is_empty() && self.list_tickets.pending(list) {
+            self.changed_here(list, cx);
+        }
+        for (id, name) in gone {
+            self.deleted.insert(id.clone(), name);
+            self.purge_run_cache(&id);
+            self.purge_dataset_cache(&id, cx);
+            self.store.evals.remove(&id);
+            self.model_eval_cache.clear();
+            self.store.calibrations.remove(&id);
+            if let Some((name, list)) = super::navigation::deleted_route(&self.deleted, &self.route) {
+                self.toast(
+                    crate::ui::Tone::Neutral,
+                    super::navigation::gone_title(&name, &self.route),
+                    None,
+                    cx,
+                );
+                self.route_pending = Some(list);
+            }
         }
     }
 }
@@ -604,7 +622,9 @@ fn gone_from<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{ArchProbe, List, ListTickets, gone_from};
+    use super::{ArchProbe, Cx, FoloApp, List, ListTickets, gone_from};
+    use crate::app::Route;
+    use crate::app::test_helpers::AppHarness;
 
     #[test]
     fn refresh_keeps_deletions_in_old_order_and_ignores_renames() {
@@ -671,5 +691,101 @@ mod tests {
         assert!(t.refresh_if_idle(List::Models).is_some());
         t.answered(List::Datasets, first);
         assert!(t.refresh_if_idle(List::Datasets).is_some());
+    }
+
+    /// The id of a model file comes from its path, so a file moved away and back returns with the same id.
+    #[test]
+    fn models_and_runs_that_come_back_open_again() {
+        let mut h = AppHarness::open();
+        let (id, other) = h.stage_play_image();
+        let (all, title) = h
+            .read(|t| (t.model_list().to_vec(), format!("{} was deleted", t.store.model(&id).unwrap().name)));
+        let without: Vec<_> = all.iter().filter(|m| m.id != id).cloned().collect();
+        let page = Route::Model(id.clone());
+        h.nav(page.clone());
+
+        // What the poll every 5 s installs once the file is gone.
+        h.act_settle(|t, cx| t.install_models(without, cx));
+        h.check(|t| t.route == Route::Models && t.toast_count(&title) >= 1);
+        h.check(|t| !t.play_model_is(&id) && t.play_ready());
+        let used = h.read(|t| t.play_model.clone());
+        assert!(used.is_some());
+        h.mutate(|t| t.toasts.clear());
+
+        // The file is back: the selection stays, and the model can be opened and chosen like any other.
+        h.act_settle(|t, cx| t.install_models(all, cx));
+        h.check(|t| t.has_model(&id) && t.play_model == used);
+        h.nav(page.clone());
+        h.assert_route(page.clone());
+        h.nav(Route::Model(other));
+        h.back();
+        h.assert_route(page);
+        h.check(|t| t.toast_count(&title) == 0);
+        h.pick_play_model(&id);
+        h.check(|t| t.play_model_is(&id) && t.play_ready());
+
+        // A run returns when the server was started with another data folder in between.
+        let all = h.read(|t| t.run_list().to_vec());
+        let page = Route::Run(all.iter().find(|r| !r.status.is_active()).unwrap().id.clone());
+        h.nav(page.clone());
+        h.act_settle(|t, cx| t.install_runs(Vec::new(), cx));
+        h.assert_route(Route::Runs);
+        h.act_settle(|t, cx| t.install_runs(all, cx));
+        h.nav(page.clone());
+        h.assert_route(page);
+    }
+
+    /// Two requests overlap while something disappears. The newer one was answered before that but arrives last.
+    #[test]
+    fn a_late_answer_does_not_bring_back_what_has_left() {
+        for list in [List::Datasets, List::Models, List::Runs] {
+            let mut h = AppHarness::open();
+            let (datasets, models, runs) =
+                h.read(|t| (t.ds_list().to_vec(), t.model_list().to_vec(), t.run_list().to_vec()));
+            let (id, page) = match list {
+                List::Datasets => (datasets[0].id.clone(), Route::Dataset as fn(String) -> Route),
+                List::Models => (models[0].id.clone(), Route::Model as _),
+                List::Runs => (runs[0].id.clone(), Route::Run as _),
+            };
+            let page = page(id.clone());
+            // The server's answer to a request: every row, or none.
+            let answer = |t: &mut FoloApp, ticket: u64, all: bool, cx: &mut Cx<'_>| {
+                macro_rules! deliver {
+                    ($rows:expr, |$v:ident| $install:expr) => {{
+                        let rows = if all { $rows.clone() } else { Vec::new() };
+                        if let Some($v) = t.take_list_answer(list, ticket, Ok(rows)) {
+                            $install;
+                        }
+                    }};
+                }
+                match list {
+                    List::Datasets => deliver!(datasets, |v| t.install_datasets(v, ticket, cx)),
+                    List::Models => deliver!(models, |v| t.install_models(v, cx)),
+                    List::Runs => deliver!(runs, |v| t.install_runs(v, cx)),
+                }
+            };
+            let waiting = |t: &FoloApp| t.list_tickets.in_flight[list as usize].len();
+            let gone = |t: &FoloApp| t.deleted.get(&id).is_some() && t.list_state(list).1;
+
+            h.act_settle(|t, cx| {
+                assert_eq!(waiting(t), 0);
+                let alone = t.list_tickets.start(list);
+                answer(t, alone, false, cx);
+                assert!(gone(t) && waiting(t) == 0, "nothing overlaps, so nothing is asked again");
+                let next = t.list_tickets.start(list);
+                answer(t, next, true, cx);
+                assert!(!gone(t));
+
+                let (older, newer) = (t.list_tickets.start(list), t.list_tickets.start(list));
+                answer(t, older, false, cx);
+                assert!(gone(t) && waiting(t) == 2, "one new request, however many rows are gone");
+                answer(t, newer, true, cx);
+                assert!(gone(t) && waiting(t) == 1, "the late answer is dropped");
+            });
+            // The new request finds it there again.
+            h.check(|t| !gone(t) && waiting(t) == 0);
+            h.nav(page.clone());
+            h.assert_route(page);
+        }
     }
 }
