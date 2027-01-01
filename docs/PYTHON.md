@@ -143,7 +143,9 @@ The file decides what the model does: detection, [instance segmentation or pose]
 Videos run through the `folo` program and ffmpeg, without the native library. They also take the options of
 `folo predict`, such as `vid_stride=2` or `max_frames=100`. Their results hold no pixels, so `plot()` does not work on
 them, but `save=True` writes one annotated MP4. A camera has no end, so a URL needs `stream=True` or `max_frames`,
-unless it is an `http(s)://` one that names a video file.
+unless it is an `http(s)://` one that names a video file. If the model is slower than an RTSP or MJPEG camera, each
+result is for its newest frame, and the older ones are left out, with one warning. `every_frame=True` predicts all of them, and then the
+results fall behind ([CLI.md](CLI.md#live-streaming-in-folo-predict)).
 
 The program runs until the last frame, or until the generator is closed. That happens by itself when you leave a loop
 written as `for result in model.track(..., stream=True)`. If you keep the generator in a variable, close it:
@@ -337,7 +339,8 @@ model.track(frames, tracker={"track_buffer": 60}, stream=True)                  
 Video files and streams are tracked with ByteTrack. For the others, decode the frames and pass them. The tracker
 counts the frames it gets, not the time. So with `vid_stride=N` for a video, or when you pass only every `N`th frame,
 divide `track_buffer` by `N` to remember a hidden object for about the same time. It has to stay a whole number, such as
-`tracker={"track_buffer": max(1, round(30 / N))}` for the default of 30. Fast objects need a small `N` to keep their `id`
+`tracker={"track_buffer": max(1, round(30 / N))}` for the default of 30. An RTSP or MJPEG URL needs no such change, because
+there the tracker also counts the frames that were left out. Fast objects need a small `N` to keep their `id`
 ([CLI.md](CLI.md)).
 
 `persist=True` is for one camera: frames of a second one would continue the tracks of the first and mix them. Several

@@ -17,6 +17,7 @@ use crate::output::CliError;
 
 use super::StreamTarget;
 use super::mjpeg::{extract_url_secrets, redact_urls_in_text};
+use super::reader::Reading;
 use super::stream::{FrameSource, RawFrame, RawFrameData, frame_byte_limit, stream_timeout};
 
 use proc::run_command_with_cancel;
@@ -518,7 +519,7 @@ pub(super) struct FfmpegVideoSource {
     safe_label: String,
     raw_url: Option<String>,
     live: bool,
-    reads_ahead: bool,
+    reading: Reading,
     width: u32,
     height: u32,
     fps: f64,
@@ -615,8 +616,12 @@ impl FfmpegVideoSource {
             safe_label,
             raw_url,
             live: target.is_live(),
-            // A named pipe can have a live writer behind it.
-            reads_ahead: matches!(&target, StreamTarget::VideoFile(path) if path.is_file()),
+            reading: match &target {
+                StreamTarget::VideoFile(path) if path.is_file() => Reading::OneAhead,
+                StreamTarget::Webcam(_) | StreamTarget::Rtsp(_) => Reading::Newest,
+                // A named pipe can have a live writer behind it, and a URL a file that arrives faster than it plays.
+                StreamTarget::VideoFile(_) | StreamTarget::Http(_) => Reading::WhenAsked,
+            },
             width: probe.width,
             height: probe.height,
             fps,
@@ -659,8 +664,8 @@ impl FrameSource for FfmpegVideoSource {
         Some(self.fps)
     }
 
-    fn reads_ahead(&self) -> bool {
-        self.reads_ahead
+    fn reading(&self) -> Reading {
+        self.reading
     }
 
     fn next_frame(&mut self, mut pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {

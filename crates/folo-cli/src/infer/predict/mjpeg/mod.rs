@@ -14,6 +14,7 @@ use ureq::ResponseExt;
 use crate::bench::rt_err;
 use crate::output::CliError;
 
+use super::reader::Reading;
 use super::stream::{FrameSource, RawFrame, RawFrameData, frame_byte_limit, stream_timeout};
 use parser::MjpegParser;
 
@@ -530,6 +531,13 @@ impl MjpegSource {
 }
 
 impl FrameSource for MjpegSource {
+    fn reading(&self) -> Reading {
+        match self.inner {
+            MjpegInner::Multipart(_) => Reading::Newest,
+            MjpegInner::SingleImage { .. } => Reading::WhenAsked,
+        }
+    }
+
     fn next_frame(&mut self, _pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
         let bytes = match &mut self.inner {
             MjpegInner::Multipart(parser) => match parser.next_frame_bytes()? {

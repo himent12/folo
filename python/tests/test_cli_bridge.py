@@ -49,7 +49,8 @@ elif args[0] == "predict":
     while not stopped and (endless or frame < 2):
         say(event="prediction", frame=frame, source_frame=frame * 2, source=args[1], width=40, height=30, device="cpu", dtype="f32",
             timing=dict(total_ms=2.0), boxes=[dict(box, track_id=7, age=frame, hits=1)] if "--track" in args else [box],
-            **(dict(frame_index=frame) if "--track" in args else {}))
+            **(dict(frame_index=frame) if "--track" in args else {}),
+            **(dict(dropped=3) if args[1].startswith("https:") and "--every-frame" not in args else {}))
         frame += 1
         if not endless: say(event="error", source=args[1], source_frame=frame, error=dict(code="image_decode_failed", message="bad frame"))
     if stopped: (here / "stopped").touch()
@@ -256,6 +257,14 @@ class TestCliBridge(unittest.TestCase):
         })
         self.assertEqual((found[0].boxes.id, found[0].save_path), (None, str(self.tmp / "out" / "clip.mp4")))
         self.assertTrue({"--conf=0.4", "--no-refine-edges", "--square", "--preset=balanced"} <= set(self.calls()[-1]))
+
+    def test_a_camera_that_is_faster_than_the_model_is_named_once(self) -> None:
+        for options, times in (({}, 1), ({"every_frame": True}, 0)):
+            with self.subTest(options), warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                self.model.track("https://camera/mjpeg", max_frames=2, **options)
+                self.assertEqual(sum("its newest frame" in str(w.message) for w in caught), times)
+                self.assertEqual("--every-frame" in self.calls()[-1], bool(options))
 
     def test_a_video_does_not_need_the_native_library(self) -> None:
         with mock.patch("folo._ffi.FoloLib", side_effect=AssertionError("loaded")), self.assertWarns(RuntimeWarning):

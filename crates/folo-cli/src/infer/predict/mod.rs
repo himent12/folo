@@ -7,6 +7,7 @@ mod images;
 mod input;
 mod inputs;
 mod mjpeg;
+mod reader;
 mod rgb24;
 mod save;
 mod saver;

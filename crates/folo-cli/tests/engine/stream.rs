@@ -1,7 +1,8 @@
 //! End-to-end deterministic CPU tests for `folo predict` streaming inputs:
 //! `--stdin-rgb24`, `--reset-tags`, pure-Rust HTTP MJPEG loopback streams,
-//! `--vid-stride`, `--max-frames`, `--track`, `--thresholds`, `--save`, and error codes.
+//! `--vid-stride`, `--max-frames`, `--every-frame`, `--track`, `--thresholds`, `--save`, and error codes.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -272,7 +273,7 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     let saved = root.join("mjpeg-saved");
     let lines = run_ok(
         &["predict", "--model", s(best), &authed_url, "--thresholds", s(&cal_path), "--save", s(&saved)],
-        "--vid-stride 2 --max-frames 2 --track --track-high-thresh 0.001 --track-low-thresh 0.0005 --track-new-thresh 0.001 --track-min-hits 1",
+        "--every-frame --vid-stride 2 --max-frames 2 --track --track-high-thresh 0.001 --track-low-thresh 0.0005 --track-new-thresh 0.001 --track-min-hits 1",
     );
     srv.join().unwrap();
 
@@ -325,7 +326,7 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
 
     // 2. Boundary-delimited MJPEG with corrupt middle frame skipped gracefully (flushing frame 0 first).
     let (url2, srv2) = mjpeg_once(mjpeg_resp("--cam", "cam", &[&jpg, b"not-a-valid-jpeg", &jpg], false));
-    let lines2 = run_ok(&["predict", "--model", s(best), &url2], "--conf 0.01 --batch 2");
+    let lines2 = run_ok(&["predict", "--model", s(best), &url2], "--conf 0.01 --batch 2 --every-frame");
     srv2.join().unwrap();
     assert_eq!(events_of(&lines2, "prediction").len(), 2);
     assert_match(&lines2[0], json!({"event": "prediction", "source_frame": 0}));
@@ -338,6 +339,45 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
         lines2.last().unwrap(),
         json!({"event": "done", "frames": 2, "source_frames": 3, "failed": 1}),
     );
+
+    // 2b. Without --every-frame, only the newest frame is predicted. The last one always is, before the end.
+    let parts = vec![&jpg[..]; 301];
+    let (burst_url, srv_burst) = mjpeg_once(mjpeg_resp("frame", "frame", &parts, true));
+    let (code, lines, stderr) = run_cmd_json(
+        predict_cmd(best)
+            .args([&burst_url, "--conf", "0.001", "--batch", "4", "--vid-stride", "2"])
+            .args(TRACK_FLAGS),
+    );
+    srv_burst.join().unwrap();
+    assert_eq!(code, 0, "{stderr}");
+    let predictions = events_of(&lines, "prediction");
+    let used: Vec<u64> = predictions.iter().map(|p| vu(&p["source_frame"])).collect();
+    assert!(used.is_sorted_by(|a, b| a < b) && used.iter().all(|n| n % 2 == 0), "{used:?}");
+    assert_eq!(used.last(), Some(&300));
+    let done = lines.last().unwrap();
+    assert_match(
+        done,
+        json!({"frames": used.len(), "source_frames": 301, "failed": 0, "stop_reason": "eof"}),
+    );
+    assert!(used.len() < 151, "nothing was dropped");
+    assert_eq!(vu(&done["dropped"]), 151 - used.len() as u64);
+    assert_eq!(predictions.iter().map(|p| vu(&p["dropped"])).sum::<u64>(), vu(&done["dropped"]));
+    // The tracker counts every frame of the camera, so a track ages by the gaps too.
+    let ages = |p: &serde_json::Value| -> BTreeMap<u64, u64> {
+        varr(&p["boxes"]).iter().map(|b| (vu(&b["track_id"]), vu(&b["age"]))).collect()
+    };
+    let mut compared = 0;
+    for (pair, frames) in predictions.windows(2).zip(used.windows(2)) {
+        let (before, after) = (ages(pair[0]), ages(pair[1]));
+        for (id, age) in before.iter().filter(|(id, _)| after.contains_key(id)) {
+            assert_eq!(after[id] - age, frames[1] - frames[0], "track {id}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 0, "no track in two results");
+    for note in ["--every-frame uses all of them", "--batch has no effect on it"] {
+        assert_eq!(stderr.matches(note).count(), 1, "{stderr}");
+    }
 
     // 3. Oversized frame hits `payload_too_large` (exit 1).
     let (url3, srv3) = mjpeg_once(resp);

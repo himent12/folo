@@ -135,9 +135,16 @@ def video_command(source: Any, flags: List[str]) -> List[str]:
 
 def video_results(args: List[str], names: Mapping[int, str], *, cli: str, saved: Optional[Path]) -> Iterator[Results]:
     """Yields one result per frame while the command runs. Closing the generator early stops it."""
+    told = False
     with closing(cast(Generator[Record, None, None], stream_cli(args, cli=cli))) as records:
         for record in records:
             if record.get("event") == "prediction":
+                if record.get("dropped") and not told:
+                    told = True
+                    warnings.warn(
+                        f"the predictions are slower than {record.get('source')}, so only its newest frame is used each time: "
+                        "every_frame=True uses all of them, but then the results fall behind", RuntimeWarning, stacklevel=2,
+                    )
                 result = _result(record, names)
                 result.save_path = str(saved) if saved is not None else None
                 yield result
