@@ -17,7 +17,9 @@ _MODES = ("blur", "pixelate", "fill")
 class ObjectBlurrer(Solution):
     """Covers detected objects, for recordings that must not show faces, number plates or screens.
 
+    >>> from pathlib import Path
     >>> from folo import Folo
+    >>> Path("out").mkdir(exist_ok=True)                                    # doctest: +SKIP
     >>> blurrer = ObjectBlurrer(["face", "license_plate"], hold=5)          # doctest: +SKIP
     >>> with Folo("faces.folo") as model:                                   # doctest: +SKIP
     ...     for i, result in enumerate(model.track(frames, stream=True)):

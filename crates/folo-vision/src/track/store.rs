@@ -1,11 +1,9 @@
 //! The tracks a tracker holds, and the two-stage association that ByteTrack and BoT-SORT share.
 
-use crate::boxes::Xyxy;
-use crate::nms::Detection;
-
 use super::assign::Association;
 use super::gmc::AffineWarp;
 use super::kalman::{BoxFilter, KalmanBox};
+use super::shape::{Candidate, Shape};
 use super::{CoastingTrack, TrackConfig, TrackedDetection};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,10 +13,13 @@ pub(crate) enum TrackState {
     Lost,
 }
 
-/// What a tracker remembers about a track besides its filter.
-pub(crate) trait Memory {
+/// The box that callers see of a filter's.
+type Public<F> = <<F as BoxFilter>::Shape as Shape>::Public;
+
+/// What a tracker remembers about a track besides its filter `F`.
+pub(crate) trait Memory<F: BoxFilter> {
     /// The box to report while the track is matched, if it is not the filtered one.
-    fn observed(&self) -> Option<Xyxy> {
+    fn observed(&self) -> Option<F::Shape> {
         None
     }
 
@@ -26,7 +27,7 @@ pub(crate) trait Memory {
     fn warp(&mut self, _warp: &AffineWarp) {}
 }
 
-impl Memory for () {}
+impl<F: BoxFilter> Memory<F> for () {}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Track<F = KalmanBox, M = ()> {
@@ -34,6 +35,8 @@ pub(crate) struct Track<F = KalmanBox, M = ()> {
     pub(crate) kalman: F,
     pub(crate) class_id: u32,
     pub(crate) score: f32,
+    /// Index of the last matched detection in the input of its frame.
+    pub(crate) source: usize,
     pub(crate) age: u32,
     pub(crate) hits: u32,
     pub(crate) time_since_update: u32,
@@ -41,18 +44,19 @@ pub(crate) struct Track<F = KalmanBox, M = ()> {
     pub(crate) memory: M,
 }
 
-impl<F: BoxFilter, M: Memory> Track<F, M> {
+impl<F: BoxFilter, M: Memory<F>> Track<F, M> {
     /// Counts a match. The caller updates the filter.
-    pub(super) fn count_match(&mut self, det: &Detection, class_aware: bool) {
+    pub(super) fn count_match(&mut self, det: &Candidate<F::Shape>, class_aware: bool) {
         self.hits += 1;
         self.score = det.score;
+        self.source = det.source;
         self.time_since_update = 0;
         if !class_aware {
             self.class_id = det.class;
         }
     }
 
-    pub(super) fn to_detection(&self) -> TrackedDetection {
+    pub(super) fn to_detection(&self) -> TrackedDetection<Public<F>> {
         let observed = if self.time_since_update == 0 { self.memory.observed() } else { None };
         TrackedDetection {
             track_id: self.id,
@@ -60,16 +64,17 @@ impl<F: BoxFilter, M: Memory> Track<F, M> {
             hits: self.hits,
             class_id: self.class_id,
             score: self.score,
-            bbox: observed.unwrap_or_else(|| self.kalman.bbox()),
+            bbox: observed.unwrap_or_else(|| self.kalman.bbox()).public(),
         }
     }
 
-    fn forecast(&self, steps: u32) -> TrackedDetection {
+    fn forecast(&self, steps: u32) -> TrackedDetection<Public<F>> {
         let now = self.to_detection();
         if steps == 0 {
             return now;
         }
-        TrackedDetection { bbox: self.kalman.forecast_bbox(steps, self.state == TrackState::Lost), ..now }
+        let bbox = self.kalman.forecast_bbox(steps, self.state == TrackState::Lost).public();
+        TrackedDetection { bbox, ..now }
     }
 }
 
@@ -85,12 +90,12 @@ pub(super) enum Stage {
 }
 
 /// Where the two-stage trackers differ. `id_of` maps a detection's index in `dets` to its canonical index.
-pub(super) trait TwoStagePolicy<F, M> {
+pub(super) trait TwoStagePolicy<F: BoxFilter, M> {
     fn associate(
         &self,
         stage: Stage,
         tracks: &[Track<F, M>],
-        dets: &[Detection],
+        dets: &[Candidate<F::Shape>],
         id_of: impl Fn(usize) -> usize,
     ) -> Association;
 
@@ -99,27 +104,6 @@ pub(super) trait TwoStagePolicy<F, M> {
 
     /// The memory of a track that starts at a detection.
     fn start(&self, id: usize) -> M;
-}
-
-/// Usable detections with a score of at least `low_thresh`, best first, and each one's index in the input.
-pub(super) fn canonical(detections: &[Detection], low_thresh: f32) -> Vec<(Detection, usize)> {
-    let mut valid: Vec<(Detection, usize)> = detections
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(_, d)| usable(d, low_thresh))
-        .map(|(i, d)| (d, i))
-        .collect();
-    valid.sort_unstable_by(|a, b| Detection::cmp_desc(&a.0, &b.0).then(a.1.cmp(&b.1)));
-    valid
-}
-
-pub(super) fn usable(d: &Detection, low_thresh: f32) -> bool {
-    d.score.is_finite()
-        && d.score >= low_thresh
-        && d.bbox.is_finite()
-        && d.bbox.x2 > d.bbox.x1
-        && d.bbox.y2 > d.bbox.y1
 }
 
 /// Every live track by state, each list sorted by ascending ID between updates.
@@ -132,7 +116,7 @@ pub(crate) struct TrackStore<F = KalmanBox, M = ()> {
     pub(crate) lost: Vec<Track<F, M>>,
 }
 
-impl<F: BoxFilter, M: Memory> TrackStore<F, M> {
+impl<F: BoxFilter, M: Memory<F>> TrackStore<F, M> {
     pub(super) fn new() -> Self {
         TrackStore { frame_id: 0, next_id: 1, tracked: Vec::new(), tentative: Vec::new(), lost: Vec::new() }
     }
@@ -148,11 +132,25 @@ impl<F: BoxFilter, M: Memory> TrackStore<F, M> {
         self.tracked.iter_mut().chain(&mut self.tentative).chain(&mut self.lost)
     }
 
-    pub(super) fn active_tracks(&self) -> Vec<TrackedDetection> {
+    /// Starts a frame: every track ages and moves one step ahead.
+    pub(super) fn advance(&mut self) {
+        self.frame_id += 1;
+        for t in self.iter_mut() {
+            t.age += 1;
+            t.kalman.predict(t.time_since_update > 0);
+        }
+    }
+
+    pub(super) fn active_tracks(&self) -> Vec<TrackedDetection<Public<F>>> {
         self.tracked.iter().map(Track::to_detection).collect()
     }
 
-    pub(super) fn coasting_tracks(&self) -> Vec<CoastingTrack> {
+    /// Between updates, every active track has been matched in the last frame.
+    pub(super) fn active_sources(&self) -> Vec<usize> {
+        self.tracked.iter().map(|t| t.source).collect()
+    }
+
+    pub(super) fn coasting_tracks(&self) -> Vec<CoastingTrack<Public<F>>> {
         self.lost
             .iter()
             .map(|t| CoastingTrack { track: t.to_detection(), time_since_update: t.time_since_update })
@@ -163,7 +161,7 @@ impl<F: BoxFilter, M: Memory> TrackStore<F, M> {
         self.tracked.iter().chain(&self.lost).find(|t| t.id == track_id).map(|t| t.kalman.velocity())
     }
 
-    pub(super) fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> {
+    pub(super) fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection<Public<F>>> {
         let cap = self.tracked.len() + if include_lost { self.lost.len() } else { 0 };
         let mut out = Vec::with_capacity(cap);
         out.extend(self.tracked.iter().map(|t| t.forecast(steps)));
@@ -175,13 +173,14 @@ impl<F: BoxFilter, M: Memory> TrackStore<F, M> {
     }
 
     /// Starts a track at `det`.
-    pub(super) fn spawn(&mut self, det: &Detection, min_hits: u32, memory: M) {
+    pub(super) fn spawn(&mut self, det: &Candidate<F::Shape>, min_hits: u32, memory: M) {
         let confirmed = min_hits <= 1;
         let tr = Track {
             id: self.next_id,
             kalman: F::from_bbox(det.bbox),
             class_id: det.class,
             score: det.score,
+            source: det.source,
             age: 1,
             hits: 1,
             time_since_update: 0,
@@ -205,7 +204,7 @@ impl<F: BoxFilter, M: Memory> TrackStore<F, M> {
     pub(super) fn two_stage(
         &mut self,
         cfg: &TrackConfig,
-        mut valid: Vec<Detection>,
+        mut valid: Vec<Candidate<F::Shape>>,
         policy: &impl TwoStagePolicy<F, M>,
     ) {
         let split = valid.partition_point(|d| d.score >= cfg.high_thresh);

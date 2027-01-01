@@ -176,11 +176,12 @@ def read_folo(path: Path) -> Tuple[Dict[str, str], Dict[str, Any], bytes]:
 
 
 def write_task_model(detector: Path, path: Path, task: str, kpt_shape: Sequence[int] = (13, 3), seed: int = 0) -> Path:
-    """Adds the head of a ``segment``, ``pose``, ``obb`` or ``classify`` model, with random weights, to an unfused detector's file.
+    """Adds the head of a model of another task, with random weights, to an unfused detector's file.
 
     A ``segment`` or ``pose`` model finds what the detector finds. Its masks and keypoints mean nothing, but differ from
     object to object. The detector has learned so little that its deep layers hardly see the picture, so the layers of the
-    other two are amplified: their boxes, angles and class probabilities mean nothing either, but depend on the picture.
+    other models are amplified: their boxes, angles, probabilities, classes and distances mean nothing either, but depend on
+    the picture.
     """
     meta, table, data = read_folo(detector)
     config = json.loads(meta["folo.config"])
@@ -213,12 +214,12 @@ def write_task_model(detector: Path, path: Path, task: str, kpt_shape: Sequence[
         tensors[name] = shape, kernels.tobytes()
 
     channels = [tensors[f"head.box.{level}.conv0.conv.weight"][0][1] for level in ("p3", "p4", "p5")]
-    if task in ("classify", "obb"):
+    if task not in ("segment", "pose"):
         for name, (shape, raw) in tensors.items():
             if name.endswith(".bn.weight"):
                 tensors[name] = shape, array.array("f", [v * (2.0 if task == "classify" else 2.6) for v in array.array("f", raw)]).tobytes()
     extra: Dict[str, Any] = {}
-    branch, outputs = {"segment": ("coef", 32), "pose": ("kpt", math.prod(kpt_shape)), "obb": ("angle", 1), "classify": ("", 0)}[task]
+    branch, outputs = {"segment": ("coef", 32), "pose": ("kpt", math.prod(kpt_shape)), "obb": ("angle", 1)}.get(task, ("", 0))
     if task == "segment":
         extra = {"num_protos": 32}
         # So that the masks have a shape and are not all or nothing.
@@ -232,6 +233,20 @@ def write_task_model(detector: Path, path: Path, task: str, kpt_shape: Sequence[
         tensors = {name: tensor for name, tensor in tensors.items() if name.startswith("backbone.")}
         conv("head.conv", tensors["backbone.psa.cv2.conv.weight"][0][0], 24, 20.0, size=1)
         add("head.linear.weight", (config["num_classes"], 24)); add("head.linear.bias", (config["num_classes"],), 0.0)
+    elif task in ("semseg", "depth"):
+        # The convolution before the last one answers to edges only, so that not every pixel gets the same.
+        tensors = {name: tensor for name, tensor in tensors.items() if not name.startswith("head.")}
+        width = channels[0] if task == "semseg" else max(channels[0] // 2, 32)
+        if task == "semseg":
+            extra = {"ignore_index": 255}
+            for i, inputs in enumerate(channels): conv(f"decoder.lateral{i}", inputs, width, size=1)
+            conv("decoder.fuse", width, width, 200.0); last("decoder.out", width, config["num_classes"])
+        else:
+            extra = {"min_depth": 0.5, "max_depth": 20.0}
+            conv("depth.entry", channels[2], width, size=1)
+            for i, inputs in enumerate(channels[1::-1]): conv(f"depth.stage{i}.lateral", inputs, width, size=1); conv(f"depth.stage{i}.fuse", width, width)
+            conv("depth.refine", width, width, 50.0); last("depth.out", width, 1)
+        edges_only("decoder.fuse.conv.weight" if task == "semseg" else "depth.refine.conv.weight")
     hidden = max(channels[0] // 4, outputs)
     for level, width in zip(("p3", "p4", "p5"), channels) if branch else ():
         conv(f"{branch}.{level}.conv0", width, hidden, 400.0 if task == "obb" else 1.0); conv(f"{branch}.{level}.conv1", hidden, hidden); last(f"{branch}.{level}.out", hidden, outputs)
@@ -268,6 +283,8 @@ def task_models() -> Optional[Dict[str, Path]]:
         "pose2": write_task_model(run.model, folder / "pose2.folo", "pose", (5, 2)),
         "classify": write_task_model(run.model, folder / "classify.folo", "classify"),
         "obb": write_task_model(run.model, folder / "obb.folo", "obb"),
+        "semseg": write_task_model(run.model, folder / "semseg.folo", "semseg"),
+        "depth": write_task_model(run.model, folder / "depth.folo", "depth"),
     }
 
 
@@ -312,3 +329,12 @@ def write_program(path: Path, body: str) -> Path:
     path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
     path.chmod(0o755)
     return path
+
+
+def tracked_from(tracks: Any, given: Sequence[Any], *, plain: bool = False) -> Any:
+    """These tracks as if ``Tracker.update`` had returned them for ``given``, or for a ``PredictionResult`` with these boxes."""
+    from folo.tracker import _pack_detection
+
+    packed = [_pack_detection(item, {}) for item in given]
+    tracks._remember(None if plain else given, packed, b"".join(packed))
+    return tracks

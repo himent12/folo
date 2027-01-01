@@ -27,7 +27,8 @@ FOLO-Omni gets four frames and an estimate of how the camera car moves over the 
 
 ## Quickstart
 
-[Try your own image in the browser](https://getfolo.net/#detector) or install the CLI with [stable Rust](https://rustup.rs/) on Linux, macOS or Windows.
+[Try your own image in the browser](https://getfolo.net/#detector) or install the CLI.
+On Linux and Windows, [use an installer](docs/QUICKSTART.md#1-get-folo). On macOS, or for the newest features, build it with [stable Rust](https://rustup.rs/):
 
 ```sh
 git clone https://github.com/himent12/folo
@@ -36,20 +37,21 @@ cargo install --locked --path crates/folo-cli
 ```
 
 Download the pretrained Nano detector and run it on the dashcam image above.
+If you used an installer, replace the `.webp` path with your own photo: the dashcam image is only in the repository.
 
 ```sh
 folo weights pull folo-n
 folo predict --model folo-n docs/img/omni-dashcam/rollout-strip.webp --save runs/demo
 ```
 
-Open `runs/demo/rollout-strip.jpg` to see the boxes. To try your own photo, replace the `.webp` path with yours.
+Open the picture in `runs/demo/` to see the boxes.
 
 ## Choose a detector
 
 Start with **Nano** for speed. For higher accuracy, use `folo-s` in both commands.
 You can [fine-tune either model](docs/QUICKSTART.md#fine-tune-from-pretrained-weights) on a YOLO, COCO or Pascal VOC dataset.
 
-| FOLO v2 | Download | COCO AP ↑ | CPU latency ↓ |
+| Detector | Download | COCO AP ↑ | CPU latency ↓ |
 |---|---:|---:|---:|
 | Nano (`folo-n`) | 1.80 MB | 40.36 | 49.96 ms |
 | Small (`folo-s`) | 4.93 MB | 45.73 | 154.83 ms |
@@ -63,8 +65,8 @@ On a GPU, add `--half` to ask for FP16. On supported NVIDIA cards with NVIDIA's 
 ## What to try next
 
 - **Track objects.** Use [`folo predict --track`](docs/CLI.md#live-streaming-in-folo-predict) to follow the same car across video frames with ByteTrack. [Python](docs/PYTHON.md#multi-object-tracking) also has BoT-SORT and OC-SORT.
-- **Find masks and keypoints.** Train with [`folo train --task segment` or `--task pose`](docs/CLI.md#segmentation-and-pose). From Rust, you can also train image classification, oriented boxes, semantic segmentation and depth. [See where each task runs](docs/VISION.md#vision-tasks).
-- **Try another backbone.** Train a `folo2-*` model, such as `--model folo2-n`, with [`--recipe vit` or `--recipe convnext`](docs/QUICKSTART.md#4-train-on-your-own-data) for a vision transformer or a ConvNeXt.
+- **Find masks and keypoints.** Train with [`folo train --task segment` or `--task pose`](docs/CLI.md#segmentation-and-pose). [`--task classify` and `--task obb`](docs/CLI.md#classification-and-oriented-boxes) train image classifiers and oriented boxes. From Rust, you can also train semantic segmentation and depth. [See where each task runs](docs/VISION.md#vision-tasks).
+- **Try another backbone.** Train the new [V2 architecture](docs/MODEL.md#model-names-and-architectures), for example `--model folo2-n`, with [`--recipe vit` or `--recipe convnext`](docs/QUICKSTART.md#4-train-on-your-own-data) for a vision transformer or a ConvNeXt.
 - **Simulate a turn.** Pause a [world model](docs/HOME.md#world-models) in Studio and compare turning left with driving straight from the same point.
 - **Train a controller.** [FOLO-Omni](docs/OMNI.md#cli-quickstart-folo-omni) predicts frames and bounding boxes together. Use simulator rewards to [learn a steering policy](docs/OMNI.md#learning-to-steer-from-simulator-rewards).
 - **Inspect a run.** Review labels and compare checkpoints in [FOLO Studio](docs/QUICKSTART.md#7-folo-studio) or [FOLO Desktop](apps/desktop/README.md).

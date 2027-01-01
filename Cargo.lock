@@ -769,7 +769,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "folo-api"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "schemars",
  "serde",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "folo-bench"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "folo-api",
  "folo-core",
@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "folo-cli"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "base64",
  "clap",
@@ -825,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "folo-client"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "folo-api",
  "folo-test-support",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "folo-cloud"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "base64",
  "folo-api",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "folo-core"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "bytemuck",
  "half",
@@ -868,11 +868,12 @@ dependencies = [
 
 [[package]]
 name = "folo-data"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "crossbeam-channel",
  "folo-test-support",
  "image",
+ "libc",
  "rayon",
  "serde",
  "serde_json",
@@ -886,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "folo-ffi"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "folo-api",
  "folo-core",
@@ -905,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "folo-gpu"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "bytemuck",
  "folo-core",
@@ -919,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "folo-mcp"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "base64",
  "folo-api",
@@ -945,8 +946,9 @@ dependencies = [
 
 [[package]]
 name = "folo-nn"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
+ "crc32fast",
  "folo-core",
  "folo-gpu",
  "folo-test-support",
@@ -960,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "folo-omni"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "folo-api",
  "folo-core",
@@ -978,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "folo-server"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "axum",
  "base64",
@@ -1025,11 +1027,11 @@ dependencies = [
 
 [[package]]
 name = "folo-test-support"
-version = "0.1.0"
+version = "0.2.0-dev"
 
 [[package]]
 name = "folo-vision"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "bytemuck",
  "folo-api",
@@ -1048,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "folo-wasm"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "folo-api",
  "folo-core",
@@ -1070,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "folo-world"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "folo-api",
  "folo-bench",

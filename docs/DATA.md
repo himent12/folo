@@ -295,9 +295,11 @@ the server can detect changes.
 ### Robustness
 Nothing in a dataset panics the loader. While opening, every image header is read in parallel (`verify_images`,
 default on): missing and undecodable images are skipped and recorded in `LoadedDataset::report` with an `IssueKind`
-(`corrupt_image`, `missing_image`, `broken_label`, `label_warning`, `other`). JPEG EXIF orientation is applied on
-decode (and when probing sizes), so boxes refer to the upright image. If an image still fails to decode during
-training, the loader records it (`DataLoader::failures`) and uses the next readable sample in its place
+(`corrupt_image`, `missing_image`, `broken_label`, `label_warning`, `other`). `folo val` of a detector and the training
+of detectors on this computer or on your own server warn about the images that are left out
+(`LoadReport::left_out_warning`), and `folo dataset check` lists them. JPEG EXIF orientation is applied on decode (and
+when probing sizes), so boxes refer to the upright image. If an image still fails to decode during training, the loader
+records it (`DataLoader::failures`) and uses the next readable sample in its place
 (`ImageMeta::index` names the image actually used).
 
 ### Read guard
@@ -335,8 +337,9 @@ rebuilds its dataset indexes then). Nothing installs one by default; `folo mcp
   64-bit difference-hash (`dHash`) perceptual near-duplicate detection (`dhash_image`, `dhash_bytes`, `dhash_file`,
   `hamming_distance`) using anti-aliased `9x8` BT.601 luminance gradients, exact pigeonhole multi-index hashing, and
   per-run reuse of already-decoded hashes across byte-identical copies, populating `near_duplicate_groups`,
-  `near_duplicate_leakage`, and `near_duplicate_image_count()` so recompressed, resized, brightened, EXIF-rotated,
-  or lightly cropped cross-split leaks are caught alongside exact byte duplicates.
+  `near_duplicate_leakage`, and `near_duplicate_image_count()` so recompressed, resized, brightened or EXIF-rotated
+  cross-split leaks are caught alongside exact byte duplicates. Cropping can sharply reduce the matches, and different
+  images can match ([What the near-duplicate check finds](#what-the-near-duplicate-check-finds)).
 - `curate::remap_classes(&loaded, &RemapConfig)` / `LoadedDataset::remap_classes` renames, unifies, or drops classes
   with `ClassNormalize::Exact` or `ClassNormalize::CaseAndWhitespace`, compacting surviving class ids to `0..n` and
   optionally dropping images left empty.
@@ -356,6 +359,8 @@ rebuilds its dataset indexes then). Nothing installs one by default; `folo mcp
   and cross-split leakage resolution supports `CrossSplitPolicy::{PreferTrain, PreferVal, PreferTest, IgnoreSplit,
   WithinSplitOnly}`. When `dry_run` is `false`, `write_deduplicated` materialises a clean YOLO dataset into a new/empty
   output directory via `unfinished::claim` and collision-safe exclusive file creation without mutating source images.
+  The perceptual comparison is on by default and can drop different images with the same background: look at a
+  `dry_run` report first.
 - `LoadedDataset::split_stratified(&cfg)` / `split::split_dataset(&loaded, &cfg)` (plus `split_indices` for any
   `Dataset` and `write_split` to materialise on disk) performs seeded iterative multi-label stratification across
   `train` / `val` / optional `test`, processing rarest classes first with relative-deficit scoring so rare classes and
@@ -384,6 +389,32 @@ rebuilds its dataset indexes then). Nothing installs one by default; `folo mcp
 - `detect_format(path, format)` finds the format without reading labels; a path with nothing recognisable fails with
   a `DataError::Format` whose message starts with `UNDETECTED`. A folder a writer has not finished (below) is refused
   as unfinished first, whatever it holds.
+
+### What the near-duplicate check finds
+`folo dataset check --perceptual`, `audit_with(&AuditOptions::perceptual(6))` and the MCP tool `audit_dataset` report
+two images when at most 6 of the 64 bits of their hashes differ. Such pairs join into groups: if A matches B and B
+matches C, all three are one group, even if A and C differ in more bits. So the `dHash max distance` of a group can be
+above 6. `folo dataset check` names the first image of the group in each message, but the image that matched can be
+another one of the group. The MCP tool returns the whole groups.
+
+The hash sees brightness steps on a 9x8 grid, so it knows the layout of an image but not its details. The table shows
+how many copies of 885 COCO photos, each with one change, matched their original at 6 bits. A Python version of the hash
+compared them. In three folders it gave the same groups as FOLO 0.1.0.
+
+| Copy | Found |
+|---|---:|
+| JPEG quality 75 / 50 / 30 / 10 | 100 / 99.9 / 99.8 / 98.1% |
+| Resized to 75 / 50 / 25% | 100 / 99.9 / 99.3% |
+| Brightness x0.7 / x1.2 / x1.5 | 100 / 98.4 / 88.8% |
+| Cropped on all sides, 98 / 95 / 90 / 80% of width and height left | 98.1 / 68.2 / 14.2 / 0.8% |
+| Cropped on the left by 2 / 5 / 10% | 89.7 / 28.5 / 1.4% |
+| Mirrored | 0.2% |
+
+**Different images can match.** Among these 885 photos no pair did, among 2,655 photos 9 of 3.5 million pairs. The
+number of pairs grows with the square of the dataset, so expect more in a large one. Images with the same background
+are the real risk: 50 made-up frames of a fixed camera, each with another object, were one group of near-duplicates,
+and so were 50 different objects on plain white. A lower `--dhash-threshold` did not separate them, even at 4. Look at
+the images before you remove any.
 
 ### Unfinished datasets
 Every writer (`synthetic::write_yolo`, `convert::convert`, `curate::write_merged`, the server's sample sets) starts with
@@ -748,13 +779,18 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   cells, and dataset images absent from `VfmStore` emit `mask = 0.0` cleanly without failing training.
 - Without the RAM cache, a JPEG is decoded only where the sample shows it (`src/jpeg/`). The loader reads the file and
   its headers, which give the size that the mosaic and the affine need, and decodes afterwards: rows below the visible
-  part stay encoded, blocks beside or above it are stepped over without an inverse transform, and a mosaic tile
-  outside the crop is not decoded at all. **The batches are the same bit for bit**, and so are the substitutes for
-  unreadable images: decoding is put off only for files whose headers and markers guarantee that it cannot fail. This
-  covers baseline JPEGs, grey or YCbCr at 4:4:4, 4:2:2 or 4:2:0, with or without restart markers, on x86-64 CPUs with
-  AVX2 (elsewhere hidden tiles are still skipped, and visible ones decoded whole). Progressive and other files, and
-  corrupt data, go through `image` as before. A custom `Dataset` opts in with `Dataset::encoded_image`; the default
-  keeps calling `get`.
+  part stay encoded, blocks beside or above it are stepped over without an inverse transform, and a mosaic tile outside
+  the crop is not decoded at all. While it trains, a loader also notes where the rows of blocks start in each file, as
+  far as it has decoded it. The next time it needs the file, in a later epoch or for another mosaic of the same one, it
+  jumps over the rows above the visible part and over what lies right of it (`src/jpeg/rows.rs`). That saves about 13%
+  of the loader's CPU work for `folo-n` at 640 with the default mosaic, and next to nothing without mosaic. A 640 × 480
+  photo takes 0.4 to 0.7 kB for the notes, and a loader keeps at most about 256 MiB of them, with its list of images.
+  After that, further photos are stepped through each time. A file that changes is noticed by a hash of its bytes. **The
+  batches are the same bit for bit**, and so are the substitutes for unreadable images: decoding is put off only for
+  files whose headers and markers guarantee that it cannot fail. This covers baseline JPEGs, grey or YCbCr at 4:4:4,
+  4:2:2 or 4:2:0, with or without restart markers, on x86-64 CPUs with AVX2 (elsewhere hidden tiles are still skipped,
+  and visible ones decoded whole). Progressive and other files, and corrupt data, go through `image` as before. A custom
+  `Dataset` opts in with `Dataset::encoded_image`; the default keeps calling `get`.
 - On square batches, `cache: CacheMode::Ram` (`folo train --cache ram`) keeps every image decoded and resized to long side `imgsz`
   (what `resize_long_side` makes of it; when `multi_scale > 0`, kept at full decoded resolution so every sampled
   batch resizes directly from the decoded image without double-resizing) in memory, filled the first time a worker
@@ -769,8 +805,9 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   memory and, on Linux, at most what the tightest memory limit among the process's cgroups and their ancestors
   has left (a container, a systemd scope, cgroup v2 or v1: the limit less the usage, not counting the inactive file
   cache; the process's cgroups from `/proc/self/cgroup`, located through the cgroup mounts in `/proc/self/mountinfo`,
-  so co-mounted v1 controllers and mounted subtrees resolve). The reservation is process-wide and held until the
-  loader is dropped, so two loaders created before either has filled are not both admitted against the same
+  so co-mounted v1 controllers and mounted subtrees resolve). `memory_limit` gives the tightest limit itself, whatever
+  is in use, in v1 also one of a group above that only `memory.stat` names. The reservation is process-wide and held
+  until the loader is dropped, so two loaders created before either has filled are not both admitted against the same
   memory (a filled cache counts twice, in its reservation and in the memory it took: a further one is refused
   rather than risked). Loaders of one dataset share a single reservation through `DataLoader::new_with_shared_ram`. An image that cannot be read is not cached (the loader substitutes as without a cache).
 - Batches: `images` is `n * 3 * s * s` `f32` in `0..1` (`NCHW`, RGB), or, with `u8_images`, `images_u8` holds the same
@@ -811,11 +848,33 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   and `tests/formats.rs`): a change that alters a batch's bytes fails there.
 
 ### Disk cache of decoded images
-`disk_cache::DiskImageCache` keeps decoded images in a folder, for a dataset that does not fit in memory. YOLO trainers
-call this `cache=disk`. There is no CLI flag for it yet: it is for Rust code.
+`folo train --cache disk` decodes each training image once and keeps its pixels in a file, for a dataset that does not fit in
+memory. YOLO trainers call this `cache=disk`. In Rust, set `cache: CacheMode::Disk` and `cache_dir` in `LoaderConfig` or in
+`TrainOptions`.
+
+- **The batches are the same bit for bit.** An image above the training size is stored with its long side at `imgsz`, a
+  smaller one as it is. The size it had before is stored too, and boxes, letterbox geometry and `ImageMeta::orig_size` come
+  from that. With `--rect`, a mosaic can need an image at another size: then it is decoded from its own file. With
+  `multi_scale` every batch has another size, so images are stored in full. JPEGs larger than the largest batch are left
+  out then: decoding the part that a batch shows is faster than reading all their pixels. So are images whose pixels take
+  more than 128 MiB.
+- **The drive does not hold up training.** A thread of its own writes the images. At most 128 MiB wait for the drive. Beyond that,
+  the loader goes on as without a cache, and an image it skipped is stored in a later epoch. The loaders of one process,
+  such as those of several GPUs, share one cache and this thread.
+- **One folder for everything.** The command line uses `$FOLO_CACHE_DIR/images` (default `~/.folo/cache/images`). Datasets,
+  runs, image sizes and the GPUs of one run share it, and a later run starts with what is there.
+- **It leaves room on the drive.** The log says how much the images need. The cache adds nothing that would leave less than
+  10 GiB free (`DISK_CACHE_SPARE`), whoever filled the drive. Images of other datasets and sizes make way first, the oldest
+  first. What does not fit is decoded in every epoch, the images that are stored stay, and the log warns. Images stored more
+  than 60 days ago are deleted when a run opens the cache. Deleting the folder is always safe.
+- **Errors are reported.** A folder that cannot be created or written to is refused before the run starts. If a write fails
+  later, the image is used all the same, and the log warns after the epoch, or at the end of the run.
+- Validation images are not cached, and neither are images of a `Dataset` without files (`Dataset::encoded_image`).
+
+`disk_cache::DiskImageCache` is the cache on its own, with other limits:
 
 ```rust
-let options = DiskCacheOptions { max_side: Some(640), max_bytes: Some(200 << 30) };
+let options = DiskCacheOptions { max_side: Some(640), max_bytes: Some(200 << 30), ..Default::default() };
 let cache = DiskImageCache::open("D:/cache/coco", options)?;
 let cached = cache.get_or_decode(path)?; // cached.image and cached.orig_size
 ```
@@ -829,22 +888,42 @@ let cached = cache.get_or_decode(path)?; // cached.image and cached.orig_size
   removes temporary files that are more than an hour old.
 - `max_bytes` limits the size of the folder. A new entry replaces entries that were not used since the cache was opened,
   the oldest first. Entries in use stay, and images that do not fit are decoded every time. The limit covers what was in
-  the folder at the start and what this process adds, not what other processes add later.
+  the folder at the start and what this process adds, not what other processes add later. `min_free` does: it asks the
+  system for the free space before each write.
+- `max_age_days` deletes entries that were written longer ago when the cache is opened.
 - If an entry cannot be written, for example because the disk is full, the image is still returned.
-- `stats()` gives hits, misses, writes, evictions, failed writes, entries and bytes. `clear()` deletes the entries and
-  no other file.
-- Use one folder per dataset and `max_side`. An image has one entry, so two runs that share a folder but not `max_side`
-  replace each other's entries and gain nothing.
-- An image is known by its absolute path. If a symbolic link in the path is changed to lead to another image, the cache
-  notices only when the length or the modification time differs.
+- `stats()` gives hits, misses, writes, evictions, failed writes, images without room, entries and bytes.
+  `clear()` deletes the entries and no other file. `DataLoader::disk_cache()` gives the cache of a loader, and
+  `disk_cache_need()` what its dataset takes and whether that fits.
+- An image is known by its absolute path, and has one entry for each `max_side`. If a symbolic link in the path is changed to
+  lead to another image, the cache notices only when the length or the modification time differs.
 
-`CachedDataset::new(dataset, cache)` puts the cache in front of a `Dataset`, for use with `DataLoader`. Batches are the
-same as without it. It needs a cache without `max_side`, because a `Dataset` cannot report the size an image had before it
-was shrunk.
+`CachedDataset::new(dataset, cache)` puts such a cache in front of a `Dataset`. It needs a cache without `max_side`, because a
+`Dataset` cannot report the size an image had before it was shrunk.
 
-**When it helps.** Pixels take much more space than a JPEG, and FOLO decodes JPEGs quickly. These are times per image on
-an i7-14700KF with other work running, with all files in the operating system's memory
-(`cargo bench -p folo-data --bench disk_cache`):
+**When it helps.** Pixels take much more space than a JPEG, and FOLO decodes JPEGs quickly. So the gain is large for images
+well above the training size, and small for others. These are images per second that `DataLoader` delivers at 640 px with
+mosaic and 8 workers on an i7-14700KF, with other work running and all files in the operating system's memory
+(`cargo bench -p folo-data --bench pipeline -- --data PATH --workers 8 --cache disk`):
+
+| images | no cache | disk, first epoch | disk, later | RAM, later |
+|---|---|---|---|---|
+| 1920 x 1080 | 358, 372 | 515, 515 | 1487, 1589 | 2538, 2350 |
+| 1920 x 1080, `--rect` | 452 | 393 | 2224 | |
+| 1920 x 1080, `multi_scale` 0.25 (no image is kept) | 351 | 347 | 356 | |
+| COCO val2017 | 1149, 1188 | 973, 1130 | 1294, 891 | 2156, 2297 |
+| COCO val2017, `--rect` | 1458 | 1133 | 1549 | |
+| COCO val2017, `multi_scale` 0.25 | 1225 | 865 | 1546 | |
+
+- It speeds up training only where the loader is the limit. `folo-n` on an RTX 4080 SUPER trained on 512 of the
+  1920 x 1080 images at about 250 images per second. With 8 workers the epochs took 2 s with and without the cache. With 2
+  workers the 4 epochs of a run took 8.1, 5.9, 4.1 and 4.0 s without it, and 3.9, 3.7, 3.7 and 3.6 s on stored images.
+- **When the entries do not fit in memory, the drive decides.** A mosaic sample reads 4 images. To be as fast as decoding in
+  the table, the drive must deliver about 1 GB/s for 1920 x 1080 images (691 KB per entry) and about 4 GB/s for COCO
+  (823 KB). In the second COCO run one epoch had to wait for a busy drive and fell to 143 images per second.
+- If the decoded images fit in memory, use `CacheMode::Ram`, which needs no reads at all.
+
+The cache alone, in time per image (`cargo bench -p folo-data --bench disk_cache`):
 
 | images | stored | 1 thread: JPEG, cache | 8 threads: JPEG, cache | size of the JPEG, entry |
 |---|---|---|---|---|
@@ -853,13 +932,6 @@ an i7-14700KF with other work running, with all files in the operating system's 
 | 1280 x 720 | 640 px | 2.67 ms, 0.25 ms | 0.49 ms, 0.09 ms | 163 KB, 691 KB |
 | 1920 x 1080 | in full | 5.60 ms, 3.09 ms | 1.08 ms, 0.67 ms | 365 KB, 6221 KB |
 | 1920 x 1080 | 640 px | 5.99 ms, 0.23 ms | 1.03 ms, 0.11 ms | 365 KB, 691 KB |
-
-- Large images stored at the training size gain the most: 4 to 27 times.
-- Through `DataLoader` with 8 workers there was no clear gain: three runs gave 0.86 to 1.20 times the images per second.
-  Images are stored in full there, and the loader decodes only the pixels of a JPEG that a sample shows.
-- When the files do not fit in memory, the drive decides. For the 8 threads of the COCO row it would have to deliver
-  4.3 GB/s for the cache to be as fast as decoding, and 0.35 GB/s for 1920 x 1080 images stored at 640 px.
-- If the decoded images fit in memory, use `CacheMode::Ram`, which needs no reads at all.
 
 An entry (`<hash of the path>.fimg`) is a header of 80 bytes followed by the pixels, `R G B`, rows top to bottom.
 `src/disk_cache/entry.rs` lists the fields.
@@ -924,7 +996,7 @@ A world dataset directory holds a `world.yaml` manifest (`format_version: 1`, `s
 - **Entity box sidecars (`world::boxes/`)**: canonical semantic class registries (`env_entity_classes`) for all 10 built-in environments, normalized `FrameBox` conversion (`entities_to_frame_boxes`), zero-`libm` spatial object masks (`render_object_mask`), additive `<split>_boxes.json` sidecar persistence (`WorldBoxSidecar`, `load_world_boxes`, `save_world_boxes`), and `export_world_split_to_yolo` for apples-to-apples detector benchmarks.
 - **Multi-domain mixing (`world::multi`)**: `MultiWorldDataset` combines multiple `WorldDataset`s with `DomainBalanceMode::{Concat, EqualPerDomain}`, paired with `merge_box_sidecars` (namespaced `"{domain_idx}:{ep_id}"` episode IDs and strict ordered class validation).
 - **Custom dataset & video importers (`world::import/`)**: `import_frames_passive`, `import_frames_with_log`, `import_video_passive`, `import_video_with_log`, and `import_episodes_jsonl` (`WorldImportConfig`, `VideoImportConfig`, `ActionLogMapping`, `TimestampAlignMode`, `TimestampUnit`, `chunk_episode_ranges`) ingest frame directories, videos, and timestamped action logs into `.fep` shards or loose frames, plus `infer_flip_action_map` for automatic horizontal-flip action remapping.
-- **Validation, shot-boundary detection, stats & IEEE metrics**: `world::check_world` detects unfinished markers, corrupt/truncated shards, digest mismatches, bad frames, out-of-range actions, non-finite rewards, duplicate IDs, cross-split leakage, degenerate actions, and (when opt-in `WorldCheckOptions::check_scene_cuts` is set) suspected mid-episode hard scene cuts (`WorldCheckKind::SceneCut`, non-fatal `Severity::Warning`). `world::scene_cut` provides deterministic, zero-`libm`, `wasm32`-clean RGB L1 + 3×16-bin colour-histogram total-variation shot-boundary detection (`frame_l1_delta`, `frame_hist_delta`, streaming O(1)-frame-memory `SceneCutDetector`, `detect_scene_cuts`, `split_into_shots`, and `detect_dataset_scene_cuts`) with adaptive local-median gating and `min_shot_len` cooldown. `LoadedWorldDataset::stats()` reports per-split counts, episode-length histograms, discrete normalized entropy, and continuous action/reward/done summaries. `world::{mse, l1, psnr, ssim, motion_delta_l1, motion_delta_error, track_entities_by_color}` and all synthetic environments/policies use **zero platform `libm`** (only IEEE basic ops plus `synthetic::math::{sin_cos, exp2, ln}`) so results are bit-identical across OS, CPU, and build profiles.
+- **Validation, shot-boundary detection, stats & IEEE metrics**: `world::check_world` detects unfinished markers, corrupt/truncated shards, digest mismatches, bad frames, out-of-range actions, non-finite rewards, duplicate IDs, cross-split leakage, degenerate actions, episodes that go on after `done` with a step that is not done (`WorldCheckKind::StepsAfterDone`, a warning, also in `WorldImportReport::steps_after_done`), and (when opt-in `WorldCheckOptions::check_scene_cuts` is set) suspected mid-episode hard scene cuts (`WorldCheckKind::SceneCut`, non-fatal `Severity::Warning`). `world::scene_cut` provides deterministic, zero-`libm`, `wasm32`-clean RGB L1 + 3×16-bin colour-histogram total-variation shot-boundary detection (`frame_l1_delta`, `frame_hist_delta`, streaming O(1)-frame-memory `SceneCutDetector`, `detect_scene_cuts`, `split_into_shots`, and `detect_dataset_scene_cuts`) with adaptive local-median gating and `min_shot_len` cooldown. `LoadedWorldDataset::stats()` reports per-split counts, episode-length histograms, discrete normalized entropy, and continuous action/reward/done summaries. `world::{mse, l1, psnr, ssim, motion_delta_l1, motion_delta_error, track_entities_by_color}` and all synthetic environments/policies use **zero platform `libm`** (only IEEE basic ops plus `synthetic::math::{sin_cos, exp2, ln}`) so results are bit-identical across OS, CPU, and build profiles.
 
 ## Benchmark
 `cargo bench -p folo-data --bench pipeline [-- --images N]` writes a synthetic 640 px JPEG dataset and reports stage

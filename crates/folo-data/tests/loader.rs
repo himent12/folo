@@ -292,10 +292,7 @@ fn ram_cache_loads_each_image_once() {
         assert!(gets.swap(0, Ordering::SeqCst) >= 10);
         collect(&loader, 1);
         let again = gets.load(Ordering::SeqCst);
-        match cache {
-            CacheMode::Ram => assert_eq!(again, 0),
-            CacheMode::None => assert!(again >= 10),
-        }
+        assert!(if cache == CacheMode::Ram { again == 0 } else { again >= 10 }, "{cache:?}: {again}");
     }
 }
 
@@ -710,6 +707,7 @@ fn deferred_jpegs_give_the_batches_of_decoded_images() {
     let middle = garbled.len() * 2 / 3;
     garbled[middle..middle + 40].iter_mut().for_each(|b| *b = b.wrapping_mul(7) & 0x7F);
     let cut = jpeg(8, 100, 60)[..900].to_vec();
+    let changed = jpeg(11, 300, 200);
     let png = encode(&Image::new(70, 50, [200, 30, 90]), ImageFormat::Png).unwrap();
     let files: Vec<(&str, Vec<u8>)> = vec![
         ("a.jpg", jpeg(1, 150, 90)),
@@ -758,7 +756,9 @@ fn deferred_jpegs_give_the_batches_of_decoded_images() {
                 DataLoader::new(decoded.clone(), cfg(0)).unwrap(),
                 DataLoader::new(on_disk.clone(), cfg(3)).unwrap(),
             );
-            for epoch in 0..2 {
+            // Later epochs use what the loader noted about a file, unless the file has changed since.
+            for epoch in 0..4 {
+                write(&dir.join("c.jpg"), if epoch < 2 { &files[2].1 } else { &changed });
                 assert!(collect(&deferred, epoch) == collect(&reference, epoch), "augment {k} at {imgsz}");
             }
             assert_eq!(deferred.failures(), reference_failures(&reference, &on_disk));

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "folo"
-version = "0.1.0"
+version = "0.2.0-dev"
 description = "Native Python SDK for FOLO real-time object detection, instance segmentation, pose, multi-object tracking, training, and export"
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
@@ -33,13 +33,13 @@ dependencies = []
 
 [project.optional-dependencies]
 numpy = ["numpy>=1.21"]
-pillow = ["pillow>=9.0"]
+pillow = ["pillow>=9.5"]
 pandas = ["pandas>=1.3"]
-all = ["numpy>=1.21", "pillow>=9.0", "pandas>=1.3"]
+all = ["numpy>=1.21", "pillow>=9.5", "pandas>=1.3"]
 # Runtimes that `Folo` opens exported models with. Each is only imported when such a model is used.
-onnx = ["onnxruntime>=1.15", "numpy>=1.21", "pillow>=9.0"]
-openvino = ["openvino>=2023.1", "numpy>=1.21", "pillow>=9.0"]
-tensorrt = ["tensorrt", "polygraphy", "numpy>=1.21", "pillow>=9.0"]
+onnx = ["onnxruntime>=1.15", "numpy>=1.21", "pillow>=9.5"]
+openvino = ["openvino>=2023.1", "numpy>=1.21", "pillow>=9.5"]
+tensorrt = ["tensorrt", "polygraphy", "numpy>=1.21", "pillow>=9.5"]
 # Converters of `Folo.export`, as is OpenVINO. Each is only imported when its format is exported.
 ncnn = ["pnnx"]
 mnn = ["MNN"]

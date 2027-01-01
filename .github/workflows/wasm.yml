@@ -52,7 +52,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen@${{ env.WASM_BINDGEN_VERSION }}
-      - run: cargo clippy --target wasm32-unknown-unknown -p folo-wasm -- -D warnings
+      # `--locked`: see clippy in ci.yml.
+      - run: cargo clippy --locked --target wasm32-unknown-unknown -p folo-wasm -- -D warnings
       - run: sh scripts/build-wasm.sh
       - uses: actions/setup-node@v4
         with:

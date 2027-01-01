@@ -1,12 +1,13 @@
-//! CPU-only replay of every tracker on precomputed detections, camera motion compensation by frame size, and the
-//! identity errors on scenes with known identities. Run with cargo bench -p folo-vision --bench tracking.
+//! CPU-only replay of every tracker on precomputed detections, upright and rotated, camera motion compensation by frame
+//! size, and the identity errors on scenes with known identities. Run with cargo bench -p folo-vision --bench tracking.
 use std::hint::black_box;
 use std::time::Instant;
 
 use folo_data::Image;
+use folo_vision::obb::{ObbBox, ObbDetection};
 use folo_vision::track::{
-    AffineWarp, BotSortConfig, CameraMotion, FrameContext, GmcMethod, MultiObjectTracker, OcSortConfig,
-    TrackerConfig, TrackerKind,
+    AffineWarp, BotSortConfig, CameraMotion, FrameContext, GmcMethod, MultiObjectTracker, ObbTracker,
+    OcSortConfig, TrackerConfig, TrackerKind,
 };
 use folo_vision::{Detection, Xyxy};
 
@@ -14,7 +15,9 @@ use folo_vision::{Detection, Xyxy};
 #[allow(dead_code)]
 #[path = "../tests/detect/track_scenes.rs"]
 mod track_scenes;
-use track_scenes::{Errors, Ground, dancers, follow, moving_camera};
+use track_scenes::{
+    Errors, Ground, dancers, diagonal_lanes, follow, follow_turned, follow_upright, moving_camera,
+};
 
 const FRAMES: usize = 300;
 
@@ -77,14 +80,22 @@ fn frames(n: usize, scene: Scene) -> Vec<Vec<Detection>> {
         .collect()
 }
 
-fn replay(input: &[Vec<Detection>], cfg: &TrackerConfig, times: &mut Vec<u128>) {
-    let mut tracker = MultiObjectTracker::new(cfg.clone()).unwrap();
+fn replay<D, T>(input: &[Vec<D>], mut update: impl FnMut(&[D]) -> T, times: &mut Vec<u128>) {
     for frame in input {
         let start = Instant::now();
-        let active = tracker.update(black_box(frame));
+        let active = update(black_box(frame));
         times.push(start.elapsed().as_nanos());
         black_box(active);
     }
+}
+
+/// The percentiles of ten replays after one to warm up. `replay` runs a new tracker over the scene.
+fn time(mut replay: impl FnMut(&mut Vec<u128>)) -> (u128, u128) {
+    let mut times = Vec::with_capacity(10 * FRAMES);
+    replay(&mut times);
+    times.clear();
+    (0..10).for_each(|_| replay(&mut times));
+    percentiles(&mut times)
 }
 
 fn percentiles(times: &mut [u128]) -> (u128, u128) {
@@ -102,17 +113,25 @@ fn updates() {
         (96, Scene::Miss),
     ] {
         let input = frames(n, scene);
+        // The same boxes, each turned by an angle of its own.
+        let turn = |(i, d): (usize, &Detection)| {
+            let ((cx, cy), (w, h)) = (d.bbox.center(), (d.bbox.width(), d.bbox.height()));
+            let angle = (i * 7 % 22) as f32 * 0.14;
+            ObbDetection { bbox: ObbBox::new(cx, cy, w, h, angle), score: d.score, class: d.class }
+        };
+        let turned: Vec<Vec<_>> = input.iter().map(|f| f.iter().enumerate().map(turn).collect()).collect();
         for kind in TrackerKind::ALL {
             let mut cfg = TrackerConfig::from(kind);
             cfg.shared_mut().track_buffer = if scene == Scene::Miss { 300 } else { 30 };
-            let mut times = Vec::with_capacity(10 * FRAMES);
-            replay(&input, &cfg, &mut times);
-            times.clear();
-            for _ in 0..10 {
-                replay(&input, &cfg, &mut times);
-            }
-            let (p50, p95) = percentiles(&mut times);
-            println!("{kind} {scene:?} {n}: p50 {p50} ns, p95 {p95} ns");
+            let (p50, p95) = time(|times| {
+                let mut tracker = MultiObjectTracker::new(cfg.clone()).unwrap();
+                replay(&input, |frame| tracker.update(frame), times);
+            });
+            let (t50, t95) = time(|times| {
+                let mut tracker = ObbTracker::new(cfg.clone()).unwrap();
+                replay(&turned, |frame| tracker.update(frame), times);
+            });
+            println!("{kind} {scene:?} {n}: p50 {p50} ns, p95 {p95} ns; rotated p50 {t50} ns, p95 {t95} ns");
         }
     }
 }
@@ -196,8 +215,28 @@ fn identities() {
     table("dancers", 12, &|seed| dancers(seed, 160));
 }
 
+/// Rotated boxes against the upright boxes around them, on the same detections.
+fn rotated_identities() {
+    let seeds = 12;
+    let scenes = [("diagonal lanes", false), ("diagonal lanes, ships collide", true)];
+    for ((scene_name, collide), kind) in scenes.into_iter().flat_map(|s| TrackerKind::ALL.map(|k| (s, k))) {
+        let (mut turned, mut upright) = (Errors::default(), Errors::default());
+        for scene in (1..=seeds).map(|seed| diagonal_lanes(seed, 160, collide)) {
+            turned += follow_turned(&mut ObbTracker::new(kind).unwrap(), &scene);
+            upright += follow_upright(&mut MultiObjectTracker::new(kind).unwrap(), &scene);
+        }
+        for (name, e) in [("rotated boxes", turned), ("upright boxes", upright)] {
+            println!(
+                "{scene_name}, {seeds} seeds, {kind}, {name}: {} ID switches, {} IDs, {} of {} objects missed",
+                e.switches, e.ids, e.missed, e.objects
+            );
+        }
+    }
+}
+
 fn main() {
     updates();
     camera_motion();
     identities();
+    rotated_identities();
 }

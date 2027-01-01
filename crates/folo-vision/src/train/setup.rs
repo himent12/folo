@@ -161,6 +161,7 @@ impl Trainer {
         let transfer_mc = resolve_transfer_config(&mut cfg, &data, opened.as_ref().map(|(_, f)| f))?;
         let mut t = Self::build(cfg, data, opts, None, transfer_mc.as_ref(), opened.as_ref(), shared_ram)?;
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), opened.is_none());
+        t.record_sources(opened.as_ref().map(|(_, f)| f));
         Ok(t)
     }
 
@@ -171,17 +172,20 @@ impl Trainer {
         opts: TrainOptions,
         overrides: ResumeOverrides,
     ) -> Result<Self> {
-        Self::resume_from(checkpoint, Source::Whole(data), opts, overrides)
+        let path = checkpoint.as_ref();
+        let file = super::checkpoint::open_checkpoint(path)?;
+        Self::resume_from(path, &file, Source::Whole(data), opts, overrides)
     }
 
+    /// Continues the run of `file`, which [`open_checkpoint`](super::open_checkpoint) opened at `path`.
     pub(super) fn resume_from(
-        checkpoint: impl AsRef<Path>,
+        path: &Path,
+        file: &ModelFile,
         source: Source,
         opts: TrainOptions,
         overrides: ResumeOverrides,
     ) -> Result<Self> {
-        let (path, shown) = (checkpoint.as_ref(), folo_api::json::path(checkpoint.as_ref()));
-        let file = ModelFile::open(path)?;
+        let shown = folo_api::json::path(path);
         let c = file
             .checkpoint()
             .ok_or_else(|| Error::Config(format!("{shown} is a weights file, not a training checkpoint")))?;
@@ -225,7 +229,7 @@ impl Trainer {
             distill_override,
         )?;
         if let Some(lora) = &mut t.lora {
-            lora.restore(&file)?;
+            lora.restore(file)?;
         }
         if c.optim.kind == OptimKind::AdamW
             && c.optim.param_steps.is_empty()
@@ -241,6 +245,7 @@ impl Trainer {
                 got.epochs, got.steps_per_epoch, want.epochs, want.steps_per_epoch
             )));
         }
+        t.resume_sources(&c.train, overrides.new_teacher, &shown)?;
         t.sched = r.schedule;
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), false);
         let extra = &file.metadata().extra;
@@ -316,7 +321,7 @@ impl Trainer {
                 )
             }));
         }
-        let mut pending_logs = Vec::new();
+        let mut pending_logs: Vec<_> = opts.warnings.iter().map(|w| (LogLevel::Warn, w.clone())).collect();
         let (close, close_eff) = (cfg.augment.close_mosaic, cfg.augment.close_mosaic_epochs(cfg.epochs));
         if cfg.augment.mosaic > 0.0 && cfg.augment.close_mosaic_fixed.is_none() && close > close_eff {
             pending_logs.push((
@@ -441,6 +446,7 @@ impl Trainer {
             prefetch_batches,
             u8_images,
             cache: opts.cache,
+            cache_dir: opts.cache_dir.clone(),
             multi_scale: cfg.multi_scale,
             multi_scale_interval: cfg.multi_scale_interval,
             rect: cfg.rect_train,
@@ -656,12 +662,14 @@ impl Trainer {
             opts_dir: opts.run_dir,
             stop: opts.stop,
             pending_logs,
+            disk_cache_warned: Default::default(),
             warnings: Vec::new(),
             at_boundary: true,
             consecutive_bad: 0,
             wiou_iou_mean: 1.0,
             wiou_iou_mean_o2o: 1.0,
             extra_meta: BTreeMap::new(),
+            sources: None,
             last_saved: None,
             scaler,
             prefetched: None,
@@ -932,11 +940,9 @@ fn apply_auto_batch(
     let orig_wd = cfg.resolved_wd_mode(cfg.resolve_optimizer(n_train, nc).kind, cfg.accumulate()).2;
     let req = build_auto_batch_request(cfg, mconf, n_train, nc, vfm_channels)?;
     let plan = super::auto_batch_plan(&req, &ctx.memory_budget())?;
-    config_error_if!(
-        !plan.fits,
-        "auto_batch: cannot fit training on {device}: {}; enable --amp, lower --imgsz, or choose a smaller model scale",
-        plan.summary_line()
-    );
+    if !plan.fits {
+        return Err(plan.does_not_fit(device, cfg.amp));
+    }
     if plan.needs_reclaim {
         ctx.release_memory().map_err(|e| Error::Core(e.into()))?;
     }

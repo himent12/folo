@@ -1,8 +1,9 @@
 # Python SDK (`folo`)
 
 The native FOLO Python SDK (`python/folo/`) gives Python 3.9–3.13 applications direct, typed access to FOLO's Rust
-object detection, instance segmentation, pose estimation, image classification, oriented boxes, hardware preset profiling,
-multi-object tracking (ByteTrack, BoT-SORT, OC-SORT), and `.folo`/ONNX export engine over [`folo-ffi`](FFI.md) (`ctypes`).
+object detection, instance and semantic segmentation, pose estimation, image classification, oriented boxes, depth
+estimation, hardware preset profiling, multi-object tracking (ByteTrack, BoT-SORT, OC-SORT), and `.folo`/ONNX export engine
+over [`folo-ffi`](FFI.md) (`ctypes`).
 
 There are three ways to use it:
 
@@ -11,8 +12,8 @@ There are three ways to use it:
 - [`folo.solutions`](#video-analytics-folosolutions): counting, zones, queues, speed, distances, repetitions, heat maps and
   anonymization on top of its results.
 - [`folo.Detector`](#the-detector-directly), [`folo.Segmenter`, `folo.PoseEstimator`, `folo.Classifier`,
-  `folo.ObbDetector`](#models-of-the-other-tasks-directly) and [`folo.Tracker`](#multi-object-tracking): the native handles
-  that `Folo` is built on, with nothing in between.
+  `folo.ObbDetector`, `folo.SemanticSegmenter`, `folo.DepthEstimator`](#models-of-the-other-tasks-directly) and
+  [`folo.Tracker`](#multi-object-tracking): the native handles that `Folo` is built on, with nothing in between.
 
 - **Zero required dependencies**: installs and runs on Python 3.9–3.13 stdlib alone — no PyTorch, ONNX Runtime,
   CUDA, or CPython C-extension build toolchain (`python3-dev` / `maturin`).
@@ -24,9 +25,9 @@ There are three ways to use it:
 
 ## Install a release wheel
 
-Each [release](https://github.com/himent12/folo/releases) with binaries has one wheel per platform, once one is
-published as `latest` ([RELEASE.md](RELEASE.md)); until then, use a checkout as below. A wheel holds the SDK, the
-native library and the `folo` program with Studio embedded, so it needs no Rust and no other package:
+A [release](https://github.com/himent12/folo/releases) with programs has the wheels that were built successfully, at
+most one for each platform. A wheel holds the SDK, the native library and the `folo` program with Studio embedded, so it
+needs no Rust and no other package:
 
 ```sh
 pip install https://github.com/himent12/folo/releases/download/v0.1.0/folo-0.1.0-py3-none-manylinux_2_28_x86_64.whl
@@ -38,14 +39,19 @@ folo doctor
 |---|---|
 | Windows x64 | `win_amd64.whl` |
 | Linux x86_64, glibc 2.28 or newer | `manylinux_2_28_x86_64.whl` |
-| Linux arm64, glibc 2.28 or newer | `manylinux_2_28_aarch64.whl` |
+| Linux arm64, glibc 2.28 or newer, when the release has it | `manylinux_2_28_aarch64.whl` |
 | macOS 11 or newer on Apple silicon, when the release has it | `macosx_11_0_arm64.whl` |
+
+This page describes `main`. For a release's wheel, read it at the release's tag, such as
+[v0.1.0](https://github.com/himent12/folo/blob/v0.1.0/docs/PYTHON.md).
 
 The version is in the file name, so there is no `latest` link: take the address from the release page. Add extras as
 `pip install "folo[numpy] @ https://github.com/..."`. The wheels are not on PyPI, so `pip install folo` does not get
 them. Alpine Linux (musl) has no wheel.
 
 To build the wheel of your own machine from a checkout, see [scripts/README.md](../scripts/README.md#build_wheelpy).
+All builds of `main` between two releases have the same version, so pip keeps the installed one. To replace it with a
+newer build, use `pip install --force-reinstall <wheel>`.
 
 ## Setup from a checkout
 
@@ -87,8 +93,9 @@ this order and verifies `folo_abi_version() == 1` on load:
 4. `CARGO_TARGET_DIR/{release,fast,debug}/` and repository `target/{release,fast,debug}/`.
 5. Platform system library search path.
 
-The `folo` program is looked up in a similar order: the `cli=` argument of `Folo`, `FOLO_CLI`, the package (`folo/_bin/`),
-the same `target` folders, then `PATH`.
+The `folo` program is looked up in a similar order: the `cli=` argument of `Folo`, `FOLO_CLI`, the build of the library that
+`lib=` or `FOLO_LIB` names, the package (`folo/_bin/`), the same `target` folders, then `PATH`. So for a build of your own,
+`FOLO_LIB=target/debug` is enough for both.
 
 ## One object for everything: `folo.Folo`
 
@@ -165,12 +172,13 @@ has to keep them. With `stream=True` and `batch=1` each result holds the iterato
 | `result.boxes` | A sequence of `DetectionBox` with one list per column: `.xyxy`, `.xywh` (centre and size), `.xyxyn`, `.xywhn` (fractions of the image), `.conf`, `.cls`, `.id` (`None` unless tracked), `.data`, and `.numpy()`. |
 | `result.masks`, `.keypoints` | What [segmentation and pose models](#segmentation-and-pose) add to each box, else `None`. |
 | `result.obb`, `.probs` | The rotated boxes of an oriented-box model and the class probabilities of a [classification model](#classification-and-oriented-boxes), else `None`. |
+| `result.class_map`, `.depth` | The class and the distance of every pixel, from a model for [semantic segmentation or depth](#semantic-segmentation-and-depth), else `None`. |
 | `result.names`, `.orig_shape`, `.speed`, `.path` | Class names by id, `(height, width)`, milliseconds per stage, and the source file. |
-| `result.summary()`, `.to_json()`, `.to_df()` | One entry per box, with its `polygons`, `keypoints` or `corners`, or one per class of a classification. `normalize=True` gives fractions. `to_df()` needs pandas. |
-| `result.plot()`, `.save(path)` | The image with its boxes, masks, skeletons or class names, as a `PIL.Image` or a file. `boxes=False`, `masks=False`, `keypoints=False` and `probs=False` leave them out. Needs Pillow. |
+| `result.summary()`, `.to_json()`, `.to_df()` | One entry per box, with its `polygons`, `keypoints` or `corners`, or one per class of a classification or a class map. `normalize=True` gives fractions. `to_df()` needs pandas. |
+| `result.plot()`, `.save(path)` | The image with its boxes, masks, skeletons, class names, class colours or depths, as a `PIL.Image` or a file. `boxes=False`, `masks=False`, `keypoints=False`, `probs=False`, `class_map=False` and `depth=False` leave them out. Needs Pillow. |
 | `result.save_txt(path, save_conf=False)` | YOLO labels of the task: `class cx cy w h [keypoints] [conf] [track id]`, `class` and an outline for masks, or `class` and four corners for rotated boxes. Replaces an existing file. |
 | `result.save_crop(folder)` | Each box as an image, in one folder per class. Needs Pillow. |
-| `result.prediction`, `.tracks` | The native `PredictionResult`, or `ClassifyResult`, and, when tracked, `TrackResult`. |
+| `result.prediction`, `.tracks` | The native `PredictionResult`, `ClassifyResult`, `SemsegResult` or `DepthResult` and, when tracked, `TrackResult`. |
 
 The columns are plain Python lists. One image gives one `Results`, not a list, and it is true even when nothing was
 found. It keeps the image you passed, not a copy, so draw before you change it.
@@ -252,26 +260,67 @@ one, in the same order, so [`track`](#track), `save_crop` and [`folo.solutions`]
 those. A label file cannot have corners outside the image: for a box over the edge, `save_txt` writes the largest box at the
 same angle that fits inside both that one and the image.
 
-Like the models above, these take one image at a time, have no presets and do not read videos. The `folo` program does not
-train, validate or export them, so neither does `Folo`. Train them with the [Rust API](VISION.md#image-classification-classify).
+Like the models above, these take one image at a time, have no presets and do not read videos. `Folo` does not train, validate
+or export them yet: use the [`folo` program](CLI.md#classification-and-oriented-boxes).
+
+### Semantic segmentation and depth
+
+A model for semantic segmentation gives every pixel a class, and a depth model tells how far away every pixel is. Both maps
+have the size of the image.
+
+```python
+street = folo.Folo("street-semseg.folo")("photo.jpg")
+for part in street.prediction.shares:            # the classes in the image, the largest first
+    print(part.class_name, part.pixels, f"{part.fraction:.0%}")
+print(street.names[street.class_map.pixels[400, 320]])     # the class of the pixel at x=320, y=400
+street.save("street.jpg")                        # every class in its colour
+street.class_map.save("masks/photo.png")         # the class ids, as a mask to train on
+
+depth = folo.Folo("street-depth.folo")("photo.jpg").depth
+print(depth.min, depth.max, depth.mean)
+for box in folo.Folo("folo-n")("photo.jpg").boxes:
+    x, y, _, _ = box.xywh
+    print(box.class_name, depth.pixels[int(y), int(x)])    # how far away the middle of each object is
+```
+
+| | |
+|---|---|
+| `class_map.pixels[y, x]`, `depth.pixels[y, x]` | One value: a class id, or a distance in the unit of the training data, which is metres for metric data. `pixels` is a read-only `memoryview` and needs no other package. The first use copies the map once. |
+| `class_map.numpy()`, `depth.numpy()` | All values as a `(height, width)` array of `uint8` or `float32`. Read-only and not a copy: take `.copy()` to change it. Arrays stay valid when the model is closed. A part of one keeps the whole map in memory. |
+| `class_map.save(path)` | A gray PNG with the class ids, as in [datasets for semantic segmentation](DATA.md#semantic-segmentation-masks). It looks almost black. Needs Pillow. |
+| `depth.save(path, scale=1000)` | A gray PNG with 16 bits and `scale` steps per metre, as in [datasets for depth](DATA.md#depth-maps). 1000 gives millimetres and reaches 65.5 metres. Needs Pillow. |
+| `depth.min`, `.max`, `.mean` | The nearest and the farthest pixel, and the mean of all. |
+
+With NumPy, `street.class_map.numpy() == 3` is the mask of class 3, and `depth.numpy()[y1:y2, x1:x2]` are the depths in a
+box. `plot()` paints near pixels red and far ones blue, from the nearest to the farthest pixel of that image. Give the frames of
+a video the same colours with fixed ends: `result.plot(depth_range=(0, 20))`.
+
+The only options are `imgsz=`, `bgr=` and `detailed_timing=`. `result.boxes` is empty, so `track` refuses these models, and `save_txt` does too: a
+label file has no place for a value per pixel. Lists and folders of images work. Video files do not: decode the frames
+yourself, for example with OpenCV, and pass each with `bgr=True`. Train these models with the Rust API, for
+[semantic segmentation](VISION.md#semantic-segmentation) or [depth](VISION.md#monocular-depth).
 
 ### Track
 
 ```python
+import cv2                                       # pip install opencv-python
+
 for result in model.track("clip.mp4", stream=True):
     print(result.boxes.id, result.boxes.xyxy)
 
-while (frame := camera.read()) is not None:      # your own loop: one frame per call
-    result = model.track(frame, persist=True, bgr=True)
+camera = cv2.VideoCapture(0)                     # your own loop, here with OpenCV: one frame per call
+while (frame := camera.read()[1]) is not None:
+    result = model.track(frame, persist=True, bgr=True)      # for one camera, see below for several
 ```
 
 `track` takes what `predict` takes and gives every box an `id`. `persist=True` continues the tracks of the previous call,
 and `reset_tracker()` ends them. Leave `conf` out unless you want weak boxes gone: a tracker uses them to keep a track
 through an occlusion. With `conf`, only boxes that score over it are tracked, or at least that much for
 [oriented boxes](#classification-and-oriented-boxes). A tracked frame without boxes has an empty `id` list, not `None`.
-Masks, keypoints and rotated boxes belong to the tracked boxes, one for each. When detections of one class have exactly the
-same score, it is not known which of them a track has. For that frame, such a track gets an empty mask, a rotated box of NaN,
-or keypoints with probability 0. From a model without probabilities it gets no keypoints.
+Masks, keypoints and rotated boxes belong to the tracked boxes, one for each: every track has those of the very detection that
+it was matched to. With an older native library, which one that is stays unknown when detections of one class have exactly
+the same score. For that frame, such a track gets an empty mask, a rotated box of NaN, or keypoints with probability 0. From a
+model without probabilities it gets no keypoints.
 
 `tracker=` is the name of a [tracker](#multi-object-tracking), or a dict with its options and, unless it is ByteTrack, its
 `kind`:
@@ -282,7 +331,30 @@ model.track(frames, tracker={"kind": "botsort", "with_reid": True}, stream=True)
 model.track(frames, tracker={"track_buffer": 60}, stream=True)                       # ByteTrack with a longer memory
 ```
 
-Video files and streams are tracked with ByteTrack. For the others, decode the frames and pass them.
+Video files and streams are tracked with ByteTrack. For the others, decode the frames and pass them. The tracker
+counts the frames it gets, not the time. So with `vid_stride=N` for a video, or when you pass only every `N`th frame,
+divide `track_buffer` by `N` to remember a hidden object for about the same time. It has to stay a whole number, such as
+`tracker={"track_buffer": max(1, round(30 / N))}` for the default of 30. Fast objects need a small `N` to keep their `id`
+([CLI.md](CLI.md)).
+
+`persist=True` is for one camera: frames of a second one would continue the tracks of the first and mix them. Several
+cameras can share one model if each has its own [`folo.Tracker`](#multi-object-tracking):
+
+```python
+import itertools
+import cv2
+
+cameras = {"door": cv2.VideoCapture(0), "yard": cv2.VideoCapture(1)}
+trackers = {name: folo.Tracker("botsort") for name in cameras}
+for name in itertools.cycle(cameras):            # the cameras in turns, or any other order
+    ok, frame = cameras[name].read()
+    if not ok:
+        break
+    result = model.track(frame, tracker=trackers[name], bgr=True)
+```
+
+Such a tracker continues its tracks with every call, with or without `persist`, and may be used from a thread for each camera.
+It is yours: `reset()` and `close()` it yourself. The results are those of a model for each camera.
 
 ### Validate and train
 
@@ -489,6 +561,15 @@ All of them need NumPy, and Pillow for image files. The extras `onnx`, `openvino
 - JPEG files are decoded by Pillow, which rounds some pixels differently from FOLO's decoder. On 40 COCO photos that moved
   mAP50-95 by up to 0.0015. With PNG copies of them the difference was 0.00000001.
 - `half=True` stores ONNX numbers in 16 bits, so scores move by about 0.0001 and corners by a fraction of a pixel.
+- **In a container with a CPU limit**, ONNX Runtime and OpenVINO never get more threads than FOLO's own engine uses. By
+  themselves they start one for every core of the computer, and under a limit of one core that is several times slower. On
+  Linux, FOLO reads the processors that the process may use (`taskset`) and the CPU quota, which `docker run --cpus` sets
+  (cgroup v2 only). `RAYON_NUM_THREADS` comes before both, and on Windows and macOS only that variable counts. Without a
+  limit FOLO changes nothing.
+- FOLO only ever lowers the number of threads, as long as it knows how many cores there are. On Windows and macOS, and on
+  Linux without the lists of cores in `/sys`, it only knows the processors. With 8 cores and 16 processors,
+  `RAYON_NUM_THREADS=12` then gives 12 threads, although ONNX Runtime would start 8 by itself. On such a Linux, a CPU
+  quota of 12 cores does the same.
 - A graph of a fixed size takes only its own `imgsz`, always sees the whole square canvas, and fills up a fixed batch by
   itself. `dynamic=True` leaves both open.
 - The graph of a one-to-one head gives its 300 best pairs of box and class (`max_det` in the export). With a `conf` so low
@@ -533,13 +614,15 @@ format, with `format`, `size_mb`, `latency_ms`, `inference_ms`, `map50`, `map50_
 These classes turn tracked boxes into answers. They need nothing but Python, and Pillow to draw. Use one object per camera.
 
 ```python
+import cv2                                       # pip install opencv-python
 from folo import Folo, solutions
 
 model = Folo("folo-n", auto_download=True)
 door = solutions.ObjectCounter([(100, 400), (900, 400)], classes=["person"])
 
-while (frame := camera.read()) is not None:
-    result = model.track(frame, persist=True, bgr=True)
+camera = cv2.VideoCapture(0)                     # its frames are BGR, hence bgr=True below. Leave that out for RGB
+while (frame := camera.read()[1]) is not None:
+    result = model.track(frame, persist=True, bgr=True)      # one camera; for several see "Track" above
     for crossing in door.update(result):
         print(crossing.track_id, crossing.direction)
     door.draw(result.plot()).save("now.jpg")
@@ -589,6 +672,12 @@ keeps the place and the time. Somebody who is seen outside is not waiting from t
 return within `patience` seconds. When the tracker gives somebody a new id, their time starts again. A `QueueStatus` also has
 `peak`, those who were gone for too long and lost their place in this frame (`finished`), and `visits`, `mean_wait` and
 `longest_wait` over all of them.
+
+Where people are often hidden, such as behind a pillar, raise `patience` together with the memory of the tracker. `patience`
+is in seconds, and the tracker counts frames: at 30 processed frames per second, `patience=3` goes with
+`tracker={"track_buffer": 90}` in `model.track`. Somebody who is hidden for longer, or whom the tracker does not recognize,
+still starts again. A vehicle that the model calls a car in one frame and a truck in the next can get a second id, and then
+it waits twice. `tracker={"class_aware": False}` lets a track go on under another class, which can prevent that.
 
 **Speed.** Say how large things are in one of two ways:
 
@@ -644,6 +733,9 @@ follow weaker objects too, lower both thresholds, as in `tracker={"high_thresh":
 output before you publish it. Only `fill` surely leaves nothing of the pixels.
 
 ```python
+from pathlib import Path
+
+Path("out").mkdir(exist_ok=True)                 # apply() returns a Pillow image, whose save() needs the folder
 blurrer = solutions.ObjectBlurrer(["face", "license_plate"], hold=10)
 for i, result in enumerate(faces.track(frames, stream=True, conf=0.1)):
     blurrer.apply(result).save(f"out/{i:06}.jpg")
@@ -688,24 +780,40 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 | Source type | Notes |
 |---|---|
 | `str` / `pathlib.Path` | Image file decoded natively by `folo-data` (JPEG, PNG, BMP, WebP). |
-| `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`), or with `bgr=True` BGR or BGRA, as OpenCV has them. C-contiguous and row-strided slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. |
+| `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`), or with `bgr=True` BGR or BGRA, as OpenCV has them. C-contiguous and row-strided slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. So do views of three colors that turn them around (`img[..., ::-1]`). Views that leave out the alpha (`rgba[..., :3]`) do so for plain NumPy arrays that are not views of another type. From other types, such as `np.memmap`, such a view is copied. |
 | `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically, and 16-bit gray is scaled to 8 bits, as in a file. Pillow 13.0 and newer lend their pixels with **zero extra copy**, except images over Pillow's 16 MiB block size (about 4 megapixels), which are copied. Older versions always copy: their export can crash the process. |
 | `folo.ImageInput(data, width, height, channels=3, stride_bytes=0, bgr=False)` | Raw `bytes`, `bytearray`, or `memoryview` buffer with explicit geometry and optional row stride. |
 | `(buffer, width, height[, channels[, stride_bytes]])` | Compact tuple shorthand for `ImageInput`. |
 
 For OpenCV, pass the frame as it is: `det.predict(frame, bgr=True)`. The library reads blue and red in that order, so
-nothing is swapped or copied, for whole frames and for crops.
+nothing is swapped or copied, for whole frames and for crops. For a frame with three channels,
+`det.predict(frame[..., ::-1])` does the same. With alpha, use `bgr=True`: turned around, the alpha would come first and
+be read as red.
+
+**Zero extra copy** holds for `predict`, and for `predict_batch` under the conditions below. `profile` copies images in
+memory before it measures.
+
+**A JPEG can give different results as a path than when you open it with Pillow**, for two reasons:
+
+- **Orientation.** For a path, FOLO turns a JPEG upright by its EXIF tag, which phones often set. Pillow leaves the
+  pixels as they are stored. Pass the image that `ImageOps.exif_transpose(image)` returns, or an array made from it. FOLO
+  turns no other format.
+- **Rounding.** The two decoders round some pixels differently. On 59 COCO photos with `folo-n` and the default
+  settings, 90% of the matched scores changed by less than 0.003, and 7 of about 830 objects were found only one way,
+  with scores of about 0.25 to 0.30. The same pixels saved as PNG gave identical results as a path and as an array.
+
+Use one way for a comparison.
 
 **Do not change a borrowed image until the call returns**, also not from another thread. The SDK reads a copy of arrays
 and views whose pixels are not next to each other in a row, such as `img[:, ::-1]`, of masked arrays (with their fill
 value), of read-only `memoryview`s unless NumPy is imported, and of Pillow images as the table says. Everything else is
 borrowed:
 
-- in `predict` and `profile`, always.
-- in `predict_batch`, when you pass a list or tuple of only paths, NumPy arrays, Pillow's own image types, `ImageInput`s
-  and buffer tuples. From any other iterable, or next to an object of another type, every image is copied as it is read:
-  a capture loop may read every frame into the same array, iterators such as `PIL.ImageSequence` decode every frame into
-  the same image, and a custom object's `tobytes()` may change an image before it in the list.
+- in `predict`, always.
+- in `predict_batch`, when you pass a list or tuple of only paths, plain NumPy arrays, Pillow's own image types,
+  `ImageInput`s and buffer tuples. From any other iterable, or next to an object of another type, every image is copied
+  as it is read: a capture loop may read every frame into the same array, iterators such as `PIL.ImageSequence` decode
+  every frame into the same image, and a custom object's `tobytes()` may change an image before it in the list.
 
 ## Hardware latency-budget profiling
 
@@ -722,8 +830,9 @@ with folo.Detector("folo-s.folo", device="auto") as det:
 
 ## Models of the other tasks directly
 
-`folo.Segmenter`, `folo.PoseEstimator`, `folo.Classifier` and `folo.ObbDetector` open like `folo.Detector` and take the same
-images. `folo.inspect_task("model.folo")` says which of them a file needs, without loading its weights.
+`folo.Segmenter`, `folo.PoseEstimator`, `folo.Classifier`, `folo.ObbDetector`, `folo.SemanticSegmenter` and
+`folo.DepthEstimator` open like `folo.Detector` and take the same images. `folo.inspect_task("model.folo")` says which of them
+a file needs, without loading its weights.
 
 ```python
 with folo.Segmenter("shapes-seg.folo", device="auto") as seg:
@@ -743,6 +852,14 @@ with folo.Classifier("scenes-cls.folo") as scenes:
 with folo.ObbDetector("harbor-obb.folo") as harbor:
     for box in harbor.predict(frame, classes=["ship", 4], agnostic_nms=True, bgr=True):
         print(box.class_name, box.conf, box.xywhr, box.corners)
+
+with folo.SemanticSegmenter("street-semseg.folo") as street:
+    ground = street.predict(frame, bgr=True)
+    print(ground[0].class_name, ground[0].fraction, ground.class_map.pixels[-1, 0])
+
+with folo.DepthEstimator("street-depth.folo") as street:
+    print(street.info.min_depth, street.info.max_depth)    # no depth is outside these
+    print(street.predict(frame, bgr=True).depth.min)
 ```
 
 Here the outlines are only traced with `polygons=True`. `Folo` asks for them by default. An `OrientedBox` is a
@@ -775,7 +892,24 @@ BoT-SORT looks at the pixels, and OC-SORT does with `gmc`. Pass them the frame t
 whether a tracker has a use for it. `Folo.track` does this for you. A file is opened with Pillow.
 
 `Tracker.update` also accepts lists of `DetectionBox`, 6-tuples `(x1, y1, x2, y2, score, class_id)`, or dicts with
-`x1/y1/x2/y2/score|conf/class_id|class`.
+`x1/y1/x2/y2/score|conf/class_id|class`. If `notes` has one entry per detection in `found`, use
+`tracks.sources` to look up each track's detection and note. Older native libraries omit the indices, so
+`tracks.sources` is `None` and the example prints just the track IDs.
+
+`tracks.sources` is also `None` when the library reports indices that cannot be right, such as one past the last detection.
+The two cases differ for `folo.Results`. With an older library, it still looks for the only detection that has the class and
+score of a track. Wrong indices say that the report cannot be trusted, so no track gets a mask, keypoints or a rotated box.
+
+```python
+tracks = trk.update(found)
+sources = tracks.sources
+for pos, track in enumerate(tracks):
+    if sources is None:
+        print(track.track_id)
+    else:
+        index = sources[pos]
+        print(track.track_id, found[index], notes[index])
+```
 
 ## Native export (`folo.coco_fit` preserved)
 
@@ -800,12 +934,26 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
 ## Resource management, types, and errors
 
 - **Deterministic cleanup**: use `with folo.Detector(...) as det:` and `with folo.Tracker(...) as trk:`, or call
-  `.close()` explicitly (idempotent). Finalizers (`__del__`) also release native handles on GC, and every per-call
-  native prediction/JSON buffer is freed immediately in `finally:` blocks.
+  `.close()` explicitly (idempotent). Finalizers (`__del__`) also release native handles on GC. Every per-call
+  native prediction/JSON buffer is freed before the call returns, except a class or depth map: that is freed when
+  nothing uses it any more, also after `.close()`.
+- **Several processes**: use a model for the first time in the process that needs it. A fork does not copy FOLO's worker
+  threads. So if the parent process has loaded a model (reading `model.names` is enough), exported one or followed a
+  camera with BoT-SORT, models raise `FoloNotSupportedError` in a child that was forked afterwards. Creating
+  `folo.Folo("folo-n.folo")` before the fork is fine, since that loads nothing. Or start the processes with
+  `multiprocessing.get_context("spawn")`. On Linux these fork: `multiprocessing.Pool`, `ProcessPoolExecutor` and the
+  workers of PyTorch's `DataLoader`, all up to Python 3.13, and gunicorn with `--preload`. Tried with gunicorn 27.0.1: a
+  model that the preloaded app only creates answers in every worker, one that it has loaded or used raises the error, and
+  without `--preload` both answer.
+  A tracker that another thread is using at the moment of the fork raises the error in the child too. If the fork lands
+  in the short moment in which another thread creates, looks up or closes a tracker, a tracker call in the child can still
+  wait forever. So with threads that track, use `spawn`. Exported models don't have this check, since ONNX Runtime or
+  OpenVINO run them. With ONNX Runtime 1.31 one still answered in the child.
 - **Typed results** (`folo/py.typed`): `DetectionBox` (`.xyxy`, `.xywh`, `.tlwh`, `.area`, `.conf`/`.score`,
   `.class_id`, `.class_name`, `.track_id`, `.age`, `.hits`), `Timing`, `EffectiveInference`, `PredictionResult`,
-  `SegmentResult`, `InstanceMask`, `PoseResult`, `ClassifyResult`, `ClassScore`, `ObbResult`, `OrientedBox`, `TrackResult`,
-  `DeviceInfo`, `DevicesReport`, `DetectorInfo`, `PresetProfileEntry`, `ProfileReport`, `ExportResult`, and from `Folo` also
+  `SegmentResult`, `InstanceMask`, `PoseResult`, `ClassifyResult`, `ClassScore`, `ObbResult`, `OrientedBox`, `SemsegResult`,
+  `ClassShare`, `ClassMap`, `DepthResult`, `DepthMap`, `TrackResult`, `DeviceInfo`, `DevicesReport`, `DetectorInfo`,
+  `PresetProfileEntry`, `ProfileReport`, `ExportResult`, and from `Folo` also
   `Results`, `Boxes`, `Masks`, `Keypoints`, `Probs`, `ObbBoxes`, `ValMetrics`, `ClassMetrics`, `TaskMetrics`, `TrainResult`,
   `ExportPlan` and `BenchmarkReport`. `.raw_json` of a prediction or track result is parsed the first time you read it, so a
   loop that only uses the typed fields does not pay for it.
@@ -815,6 +963,8 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
   `FoloInvalidImageError`, `FoloInvalidWeightsError`, `FoloIoError`, `FoloDeviceNotFoundError`,
   `FoloGpuOomError`, `FoloNotSupportedError`, `FoloInternalError`, and `FoloPanicError`. The `folo` program adds
   `FoloCliError` and `FoloCliNotFoundError`. `FoloMissingToolError` is also an `ImportError`.
+- **Memory in a container**: on the CPU, each process keeps up to 1 GiB of freed memory for the next picture, and under a
+  memory limit a quarter of it, at least 64 MiB ([DOCKER.md](DOCKER.md#memory-limits)). Python has no setting for it.
 
 ## Testing
 
@@ -827,10 +977,10 @@ The tests of exported models skip without NumPy, Pillow, `onnxruntime` or `openv
 Without a built library most of the suite still runs, and the tests that call native code skip. With `FOLO_LIB` set, a
 missing library is an error. [CI](CI.md) runs the suite on Linux and Windows, both with and without the library.
 
-If you also have a `target/release/` build alongside a newer `target/debug/` build, pass `FOLO_LIB` (and optionally
-`FOLO_CLI`) explicitly so discovery pins the intended binary. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing
-`folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run the published `models-v2` CPU + GPU exact parity,
-tracking, `folo.coco_fit` export, and 200-call soak tests too.
+If you also have a `target/release/` build alongside a newer `target/debug/` build, set `FOLO_LIB` to the folder of the one
+you want. The `folo` program is then taken from there too. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing
+`folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run the published `models-v2` CPU + GPU exact parity, tracking,
+`folo.coco_fit` export, and 200-call soak tests too.
 
 `python python/benchmarks/bench_sdk.py --baseline <other checkout>/python` compares the SDK's own time per frame (image
 conversion, options, results, tracking) with another checkout, taking turns in one process. It needs only the standard

@@ -4,6 +4,7 @@ use crate::augment::AugmentConfig;
 use crate::ram_cache::CacheMode;
 use crate::rng::Rng;
 use crate::vfm::VfmStore;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 crate::data_structs! {
@@ -19,7 +20,8 @@ crate::data_structs! {
         pub epochs: u32 => "Total epochs for `decay_epochs` and `close_mosaic` (0 = unknown, no taper or closure).",
         pub prefetch_batches: usize = 3 => "Finished batches buffered ahead of the consumer.",
         pub u8_images: bool => "Deliver the pixels as `u8` ([`Batch::images_u8`], a quarter of the bytes, for uploading to a GPU that converts them) instead of `f32` in `0..1` ([`Batch::images`]).",
-        pub cache: CacheMode => "Keep images between epochs ([`CacheMode::Ram`]: decoded and resized, `--cache ram`). Batches are the same either way.",
+        pub cache: CacheMode => "Keep images between epochs ([`CacheMode::Ram`]: decoded and resized, `--cache ram`; [`CacheMode::Disk`]: the same in files, `--cache disk`). Batches are the same either way.",
+        pub cache_dir: Option<PathBuf> => "The folder of [`CacheMode::Disk`], which needs it. It is created if it does not exist. Datasets, image sizes and other processes can share it, and what it holds serves later runs.",
         pub multi_scale: f32 => "Multi-scale training jitter in `[0.0, 0.5]` (default `0.0`, disabled). When `> 0.0`, each batch deterministically samples a square multiple-of-32 resolution in `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`).",
         pub multi_scale_interval: usize = 1 => "Number of consecutive batches to hold each sampled multi-scale resolution (default `1`, resample every batch; must be `>= 1`). Ignored when `multi_scale == 0.0`.",
         pub rect: bool => "Rectangular training batches: images of a similar shape share a batch, in a random order each epoch, and the batch is the smallest multiple-of-32 rectangle (long side `imgsz`, or the batch's `multi_scale` size) that holds them at the scale they have in a square. Images whose size is not known without decoding count as square. Default `false`.",

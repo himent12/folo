@@ -1,4 +1,5 @@
-//! Replay one unaugmented candidate_dump through validation's SEBF + DFL-Rank on CPU.
+//! Replay one unaugmented candidate_dump through validation's multi-label NMS on CPU.
+//! SEBF and DFL-Rank are on by default and can each be turned off to measure its effect.
 //! See docs/notes/rank-decoder.md for a paired comparison on held-out images.
 
 use std::collections::{HashMap, HashSet};
@@ -20,8 +21,10 @@ mod tests;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "candidate_replay --dump DIR --annotations INSTANCES.json --out NEW.json
-  [--conf 0.001] [--iou 0.78] [--fusion-iou 0.75] [--max-det 300]
-  [--rank-table FILE] [--iou-rank-blend 0] [--refine-edges [--edge-table FILE]]";
+  [--conf 0.001] [--iou 0.78] [--max-det 300]
+  [--fusion sebf [--fusion-iou 0.75] | --fusion none]
+  [--score dfl-rank [--rank-table FILE] [--iou-rank-blend 0] | --score none]
+  [--refine-edges [--edge-table FILE]]";
 
 struct Options {
     dump: PathBuf,
@@ -54,6 +57,20 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--out" => out = Some(value()?.into()),
             "--conf" => nms.conf = value()?.parse()?,
             "--iou" => nms.iou = value()?.parse()?,
+            "--fusion" => {
+                nms.fusion = match value()?.as_str() {
+                    "none" => BoxFusion::None,
+                    "sebf" => BoxFusion::Sebf,
+                    other => return Err(format!("--fusion must be none or sebf, got {other}").into()),
+                }
+            }
+            "--score" => {
+                nms.score = match value()?.as_str() {
+                    "none" => ScoreRule::None,
+                    "dfl-rank" => ScoreRule::DflRank,
+                    other => return Err(format!("--score must be none or dfl-rank, got {other}").into()),
+                }
+            }
             "--fusion-iou" => nms.fusion_iou = value()?.parse()?,
             "--max-det" => nms.max_det = value()?.parse()?,
             "--iou-rank-blend" => nms.iou_rank_blend = value()?.parse()?,
@@ -65,6 +82,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
     }
     if ![nms.conf, nms.iou, nms.fusion_iou, nms.iou_rank_blend].into_iter().all(unit) || nms.max_det == 0 {
         return Err("thresholds and blend must be in [0, 1] and --max-det must be positive".into());
+    }
+    // NMS ignores the settings of a step that is off. Refuse them, so no run looks like it used them.
+    if nms.fusion == BoxFusion::None && seen.contains("--fusion-iou") {
+        return Err("--fusion-iou requires --fusion sebf".into());
+    }
+    if nms.score == ScoreRule::None && (nms.rank_table.is_some() || nms.iou_rank_blend > 0.0) {
+        return Err("--rank-table and --iou-rank-blend require --score dfl-rank".into());
     }
     if edge_table.is_some() && !refine_edges {
         return Err("--edge-table requires --refine-edges".into());

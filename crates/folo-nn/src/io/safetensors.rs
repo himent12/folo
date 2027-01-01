@@ -110,6 +110,11 @@ impl Container {
         Self::parse_header(bytes, bytes.len() as u64)
     }
 
+    /// Everything after the header of `bytes`, the file this was parsed from.
+    pub(super) fn data_section<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        &bytes[self.data_start..]
+    }
+
     /// Read and validate only the header of `path` (`8 + N` bytes) without reading tensor payloads.
     pub fn read_header(path: &Path) -> Result<Self> {
         let f = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
@@ -301,9 +306,7 @@ pub(super) fn write_to(
             "safetensors writer: duplicate or reserved tensor name `{n}`"
         );
     }
-    let mut entries: Vec<Entry<'_>> =
-        tensors.iter().map(|(name, tensor)| Entry { name, tensor, dtype: tensor.dtype() }).collect();
-    entries.sort_by_key(|e| (std::cmp::Reverse(e.dtype.size_in_bytes()), e.name));
+    let entries = entries(tensors);
     let (mut header, mut first, mut offset) = (String::from("{"), true, 0usize);
     if let Some(m) = metadata {
         let _ = write!(header, "\"__metadata__\":{}", to_json(m));
@@ -329,6 +332,33 @@ pub(super) fn write_to(
     header.push('}');
     write_header(w, header)?;
     super::payload::write_all(w, &entries, sink)
+}
+
+/// The tensors in the order of the file.
+fn entries(tensors: &[(String, Tensor)]) -> Vec<Entry<'_>> {
+    let mut entries: Vec<Entry<'_>> =
+        tensors.iter().map(|(name, tensor)| Entry { name, tensor, dtype: tensor.dtype() }).collect();
+    entries.sort_by_key(|e| (std::cmp::Reverse(e.dtype.size_in_bytes()), e.name));
+    entries
+}
+
+/// CRC-32 (the one of zip and PNG) of the data section that [`write_file`] gives a file with these tensors. A file's own
+/// is [`ModelFile::data_crc32`](super::ModelFile::data_crc32). With the `ema.*` tensors only it is
+/// [`ModelFile::ema_crc32`](super::ModelFile::ema_crc32), because other tensors between them do not change their order.
+pub fn data_crc32(tensors: &[(String, Tensor)]) -> Result<u32> {
+    struct Crc(crc32fast::Hasher);
+    impl Write for Crc {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut crc = Crc(crc32fast::Hasher::new());
+    super::payload::write_all(&mut crc, &entries(tensors), Sink::Own)?;
+    Ok(crc.0.finalize())
 }
 
 fn write_header(w: &mut dyn Write, mut header: String) -> Result<()> {
@@ -453,6 +483,21 @@ mod tests {
         v.extend_from_slice(header.as_bytes());
         v.extend_from_slice(data);
         v
+    }
+
+    #[test]
+    fn the_checksum_of_tensors_is_the_one_of_their_data_section() {
+        let bytes =
+            |name: &str, b: &[u8]| (name.to_string(), Tensor::from_bytes(b, DType::U8, [b.len()]).unwrap());
+        // The check value that every description of CRC-32 gives.
+        assert_eq!(data_crc32(&[bytes("a", b"123456789")]).unwrap(), 0xCBF4_3926);
+
+        let wide = Tensor::from_bytes(&[7u8; 24], DType::F32, [2, 3]).unwrap();
+        let tensors = [bytes("a", b"xyz"), ("b".into(), wide.transpose(0, 1).unwrap()), ("c".into(), wide)];
+        let mut out = Vec::new();
+        write(&mut out, None, &tensors).unwrap();
+        let section = Container::parse(&out).unwrap().data_section(&out).to_vec();
+        assert_eq!((section.len(), crc32fast::hash(&section)), (51, data_crc32(&tensors).unwrap()));
     }
 
     #[test]

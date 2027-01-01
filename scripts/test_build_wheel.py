@@ -177,9 +177,10 @@ class BuildTest(WheelTest):
         self.assertFalse(bw.check_archive(wheel)["program"])
 
     def test_versions_and_requirements(self):
-        for cargo, python in (("0.1.0", "0.1.0"), ("1.2.3-rc.1", "1.2.3rc1"), ("1.0.0-beta.2", "1.0.0b2")):
+        for cargo, python in (("0.1.0", "0.1.0"), ("1.2.3-rc.1", "1.2.3rc1"), ("1.0.0-beta.2", "1.0.0b2"),
+                              ("0.2.0-dev", "0.2.0.dev0")):
             self.assertEqual(bw.wheel_version(cargo), python)
-        for bad in ("1.0.0-nightly", "1.0.0+cpu", ""):
+        for bad in ("1.0.0-nightly", "1.0.0+cpu", "", "1.0.0-dev.1", "1.0.0.dev", "1.0.0-rc.1-dev"):
             self.assertRaises(bw.WheelError, bw.wheel_version, bad)
         self.assertEqual(bw._requirement("a>1; python_version<'3.10' or x", "all"),
                          "a>1 ; (python_version<'3.10' or x) and extra == \"all\"")
@@ -196,6 +197,7 @@ class PlatformTest(WheelTest):
         self.refused(LINUX, elf(needed=("libc.so.6", "libssl.so.3")), r"links libssl\.so\.3")
         self.refused(LINUX, elf(("GLIBC_2.4", "GLIBC_2.17", "GLIBC_ABI_DT_RELR")), r"needs glibc 2\.36")
         self.refused(WINDOWS, pe(needed=("KERNEL32.dll", "VCRUNTIME140.dll")), r"links VCRUNTIME140\.dll.*crt-static")
+        bw.check_binary("x", pe(needed=("dwrite.dll", "imm32.dll", "uiautomationcore.dll")), bw.parse_platform(WINDOWS))
         self.refused(WINDOWS, pe(needed=("libstdc++-6.dll", "ucrtbased.dll")), r"libstdc\+\+-6\.dll, ucrtbased\.dll.*have$")
         self.refused(MACOS, macho((14, 2, 0)), r"needs macOS 14\.2, newer than the 11\.0")
         self.refused(MACOS, macho((12, 0, 0), legacy=True), r"needs macOS 12\.0")

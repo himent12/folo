@@ -110,6 +110,14 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 3, G_F16 = true, f16, sg),
             sp!(RMS = true, PAIRS = false, HAS_W = false, VEC4 = false, COLS = 8, sg),
         ],
+        ["norm_planes_fwd"] => [
+            sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 1, X_F16 = true, Y_F16 = true, f16, sg),
+            sp!(HAS_W = false, HAS_B = false, STATS = false, COLS = 8, X_F16 = true, f16, sg),
+        ],
+        ["norm_planes_bwd"] => [
+            sp!(HAS_W = true, COLS = 1, X_F16 = true, G_F16 = true, f16, sg),
+            sp!(HAS_W = false, COLS = 8, X_F16 = true, f16, sg),
+        ],
         ["vit_qkv_split"] =>
             [sp!(WINDOWED = false, VEC4 = true, f16), sp!(WINDOWED = true, VEC4 = false)],
         ["vit_qkv_pack_bias_bwd"] => [
@@ -274,7 +282,7 @@ fn call_site_constants_fit_and_others_do_not() {
         ["move"] => [sp!(EB = 2, MODE = 1, RANK = 0)],
         ["move_vec4"] => [sp!(MODE = 1, RANK = 0)],
         ["scatter_vec4"] => [sp!(RANK = 8)],
-        ["cast_f16_vec4", "cast_u8_vec4"] => [sp!(TO_F16 = true)],
+        ["cast_f16_vec4", "cast_u8_vec4", "cast_transpose_vec4"] => [sp!(TO_F16 = true)],
         ["u8_to_float_scale"] => [sp!(VEC4 = true, f16)],
         ["tal_decode"] => [sp!(R = 16, VEC4 = true, BOX_F16 = false), sp!(R = 2, VEC4 = false, BOX_F16 = true, f16)],
         ["tal_topk"] => [sp!(K = 64, WG = 16), sp!(K = 10, WG = 128, HAS_STAL = true), sp!(K = 10, WG = 128, CLS_F16 = true, f16)],
@@ -655,6 +663,19 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 3),
             sp!(RMS = true, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 3, sg),
             sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 3, f16, sg),
+        ],
+        ["norm_planes_fwd"] => [
+            sp!(),
+            sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 9, X_F16 = true, f16, sg),
+            sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 1, X_F16 = true, f16),
+            sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 1, sg),
+            sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 1, X_F16 = true, WARPS = 8, f16, sg),
+        ],
+        ["norm_planes_bwd"] => [
+            sp!(),
+            sp!(HAS_W = true, COLS = 0, X_F16 = true, f16, sg),
+            sp!(HAS_W = true, COLS = 1, X_F16 = true, f16),
+            sp!(HAS_W = true, COLS = 1, sg),
         ],
         ["vit_qkv_split"] =>
             [sp!(), sp!(WINDOWED = true), sp!(WINDOWED = false, VEC4 = true, sg)],

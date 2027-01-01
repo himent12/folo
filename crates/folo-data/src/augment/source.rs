@@ -8,7 +8,7 @@ use crate::buffers;
 use crate::dataset::Dataset;
 use crate::error::Result;
 use crate::image::{Image, Sample, decode_with_path};
-use crate::jpeg::Deferred;
+use crate::jpeg::{Deferred, RowStarts};
 use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE};
 use crate::ram_cache::Entry as RamEntry;
 use crate::resize::{region_source, resize_region};
@@ -16,6 +16,7 @@ use crate::rng::Rng;
 use crate::simd::PlanarDst;
 use crate::vfm::{VfmContext, VfmSamples, VfmTile, warp_vfm_from_tiles};
 use crate::warp::{Affine, Plane, PlaneTiles, Projective, Tile};
+use std::sync::Arc;
 
 crate::data_structs! {
     /// A sample as the transform's `fetch` delivers it.
@@ -79,8 +80,8 @@ impl FetchedSample {
     }
 
     /// Sample `index` of `ds`, equal to [`Dataset::get`] (also in failing), but with a JPEG's pixels left encoded
-    /// when the dataset names its file.
-    pub(crate) fn load(ds: &dyn Dataset, index: usize) -> Result<Self> {
+    /// when the dataset names its file. `notes` about the dataset's JPEGs make decoding them again cheaper.
+    pub(crate) fn load(ds: &dyn Dataset, index: usize, notes: Option<&Arc<RowStarts>>) -> Result<Self> {
         let Some(path) = ds.encoded_image(index) else {
             return ds.get(index).map(|s| FetchedSample::decoded(index, s));
         };
@@ -90,7 +91,10 @@ impl FetchedSample {
             weights: ds.weights(index).map(<[f32]>::to_vec),
         };
         match Deferred::new(buffers::read_file(path)?, path) {
-            Ok(jpeg) => {
+            Ok(mut jpeg) => {
+                if let Some(notes) = notes {
+                    jpeg = jpeg.with_notes(notes, index);
+                }
                 let [width, height] = jpeg.size();
                 let sample = Fetched::decoded(index, sample(Image { width, height, data: Vec::new() }));
                 Ok(FetchedSample::Encoded { sample, jpeg: Box::new(jpeg) })
@@ -169,7 +173,7 @@ impl FetchedSample {
         }
     }
 
-    pub(super) fn into_fit_rect(self, [out_w, out_h]: [u32; 2]) -> Result<Self> {
+    pub(crate) fn into_fit_rect(self, [out_w, out_h]: [u32; 2]) -> Result<Self> {
         let (w, h) = (self.sample().image.width, self.sample().image.height);
         let (nw, nh) = fit_rect_dims(w, h, out_w, out_h);
         if (nw, nh) == (w, h) {

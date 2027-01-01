@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import math
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import (
-    TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic, Iterator, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union, overload,
+    TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic, Iterable, Iterator, Mapping, Optional, Sequence, Set, Tuple, Type, TypeVar, Union,
+    overload,
 )
 
 from .errors import FoloMissingToolError
+from .maps import ClassMap, DepthMap
 
 _T = TypeVar("_T")
 #: A closed line through these points in image pixels.
@@ -47,14 +50,12 @@ def _from_spec(
     return cls(**kw)
 
 
-_R = TypeVar("_R", bound="_NativeResult[Any]")
+_R = TypeVar("_R", bound="_NativeReport")
 _Item = TypeVar("_Item")
 
 
-class _NativeResult(Generic[_Item]):
-    """A sequence of what was found, whose ``raw_json`` is parsed from the native JSON text the first time it is read."""
-
-    _items_attr: ClassVar[str]
+class _NativeReport:
+    """A result whose ``raw_json`` is parsed from the native JSON text the first time it is read."""
 
     @classmethod
     def _with_json(cls: Type[_R], raw: bytes, **fields: Any) -> _R:
@@ -75,6 +76,12 @@ class _NativeResult(Generic[_Item]):
                 if "raw_json" in state:
                     return state["raw_json"]
             raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+
+class _NativeResult(_NativeReport, Generic[_Item]):
+    """A report that is also a sequence of what was found."""
+
+    _items_attr: ClassVar[str]
 
     def _items(self) -> Tuple[_Item, ...]:
         return getattr(self, self._items_attr)
@@ -187,6 +194,17 @@ class ClassScore:
     def score(self) -> float:
         """Probability in ``[0, 1]`` (alias for :attr:`conf`)."""
         return self.conf
+
+
+@dataclass(frozen=True)
+class ClassShare:
+    """How much of an image one class covers."""
+
+    class_id: int
+    #: The number of pixels of the class, and their part of the image: over 0, and at most 1.
+    pixels: int
+    fraction: float
+    class_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -370,6 +388,51 @@ class ClassifyResult(_NativeResult[ClassScore]):
 
 
 @dataclass(frozen=True)
+class SemsegResult(_NativeResult[ClassShare]):
+    """The class of every pixel of one image, returned by :meth:`folo.SemanticSegmenter.predict`. As a sequence it is :attr:`shares`."""
+
+    _items_attr = "shares"
+    width: int
+    height: int
+    #: The class of every pixel, at the size of the image.
+    class_map: ClassMap
+    #: The classes in the image, the largest first.
+    shares: Tuple[ClassShare, ...]
+    timing: Timing
+    device: str
+    precision: str
+    effective: EffectiveInference
+    raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
+    #: Every class that the model knows, by class id.
+    class_names: Union[Sequence[str], Mapping[int, str]] = field(default=(), repr=False, compare=False)
+
+    @property
+    def boxes(self) -> Tuple[DetectionBox, ...]:
+        """Always empty: a class of pixels is not divided into objects."""
+        return ()
+
+
+@dataclass(frozen=True)
+class DepthResult(_NativeReport):
+    """How far away every pixel of one image is, returned by :meth:`folo.DepthEstimator.predict`."""
+
+    width: int
+    height: int
+    #: The depth of every pixel, at the size of the image.
+    depth: DepthMap
+    timing: Timing
+    device: str
+    precision: str
+    effective: EffectiveInference
+    raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def boxes(self) -> Tuple[DetectionBox, ...]:
+        """Always empty: a depth model does not look for objects."""
+        return ()
+
+
+@dataclass(frozen=True)
 class TrackResult(_NativeResult[DetectionBox]):
     """Active tracked objects returned by :meth:`folo.Tracker.update`."""
 
@@ -381,6 +444,73 @@ class TrackResult(_NativeResult[DetectionBox]):
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
     #: Every class that the model knows, by class id, or empty when the tracker was not told.
     class_names: Union[Sequence[str], Mapping[int, str]] = field(default=(), repr=False, compare=False)
+
+    @property
+    def sources(self) -> Optional[Tuple[int, ...]]:
+        """For each of :attr:`tracks`, the index of its detection in what :meth:`folo.Tracker.update` got for this frame.
+
+        Use it to look up what else you know about that detection. It is for the tracks in the order in which the tracker
+        returned them. ``None`` when an older native library does not say it, and also when what it says cannot be right, such as
+        an index that is there twice or past the last detection. :class:`folo.Results` then uses none of it. A copy with fewer or
+        more tracks has none either.
+        """
+        found = self._read_sources()
+        return None if found is False else found
+
+    def _read_sources(self) -> Any:
+        """:attr:`sources`, or ``False`` when none are reported for these tracks, and ``None`` when they make no sense."""
+        state = self.__dict__
+        if "_sources" not in state:
+            try: state["_sources"] = self._usable(self._reported_sources())
+            except KeyError: state["_sources"] = False
+        return state["_sources"]
+
+    def _reported_sources(self) -> Any:
+        """The sources as the library wrote them, or a ``KeyError`` when it did not."""
+        if (raw := self.__dict__.get("_raw_json")) is not None:
+            # As the library writes it, they are the end of the report, and the long list of tracks need not be parsed.
+            _, key, end = raw.rpartition(b'],"sources":[')
+            if key and end.endswith(b"]}") and not end[:-2].strip(b"0123456789,"):
+                return _JSON.decode(f"[{end[:-2].decode()}]")
+            if b'"sources"' not in raw:
+                raise KeyError("sources")
+        return self.raw_json["sources"]
+
+    def _usable(self, found: Any) -> Any:
+        count = self.__dict__.get("_count", math.inf)  # Only what the tracker itself returned has one.
+        if not isinstance(found, list) or not set(map(type, found)) <= {int}:
+            return None
+        if len(set(found)) != len(found) or min(found, default=0) < 0 or max(found, default=-1) >= count:
+            return None
+        if len(found) != len(self.tracks):  # In a copy, someone has taken tracks out, and these are for all of them.
+            return False if count == math.inf else None
+        return tuple(found)
+
+    def _remember(self, given: Optional[Iterable[Any]], packed: Sequence[bytes], data: bytes) -> None:
+        """Notes what the tracker got for this frame, for :class:`folo.Results`: its bytes, and not the boxes themselves.
+
+        Only the objects tell those apart that are equal in everything. ``_twins`` has them by index, or ``None`` for what is not a
+        box or was given twice. Without ``given``, nobody has looked for such boxes yet.
+        """
+        state = self.__dict__
+        state["_count"], state["_given"] = len(packed), data
+        if given is not None:
+            state["_twins"] = {}
+            if repeated := _repeated(packed):
+                twins = {index: item if isinstance(item, DetectionBox) else None for index, item in enumerate(given) if index in repeated}
+                times = Counter(map(id, twins.values()))
+                state["_twins"] = {index: box if times[id(box)] == 1 else None for index, box in twins.items()}
+
+
+def _repeated(keys: Sequence[Any]) -> Set[int]:
+    """The places of those that are there more than once."""
+    if len(set(keys)) == len(keys):
+        return set()
+    times = Counter(keys)
+    return {index for index, key in enumerate(keys) if times[key] > 1}
+
+
+_JSON = json.JSONDecoder()
 
 
 @dataclass(frozen=True)
@@ -460,6 +590,11 @@ class DetectorInfo:
     flip_idx: Optional[Tuple[int, ...]] = None
     #: For classification models, how many values describe an image before the last layer.
     embed: Optional[int] = None
+    #: For semantic segmentation models, the value of pixels without a class in the masks that they learned from.
+    ignore_index: Optional[int] = None
+    #: For depth models, the smallest and the largest depth that they can give.
+    min_depth: Optional[float] = None
+    max_depth: Optional[float] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> DetectorInfo:
@@ -472,7 +607,7 @@ class DetectorInfo:
             "head_mode": (str, ""), "has_o2o": (bool, False), "has_iou_head": (bool, False),
             "coco_fit": (bool, False), "checkpoint_profile": (str, ""), "is_int8": (bool, False),
             "num_protos": (None, None), "kpt_shape": (_opt_ints, None), "flip_idx": (_opt_ints, None),
-            "embed": (None, None),
+            "embed": (None, None), "ignore_index": (None, None), "min_depth": (_opt_float, None), "max_depth": (_opt_float, None),
         }, raw_json=data)
 
 

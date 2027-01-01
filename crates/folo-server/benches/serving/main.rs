@@ -3,8 +3,8 @@
 //! `-- upload` for one section.
 //!
 //! It uses only the crate's public API and a plain `TcpStream` client (`TCP_NODELAY` on), so the same file measures
-//! any revision. `FOLO_BENCH_MODEL` names a `.folo` file to predict with (default: an untrained folo-n at 320 px)
-//! and `FOLO_BENCH_DEVICE` the device (default `cpu`).
+//! any revision. `FOLO_BENCH_MODEL` names a `.folo` file to predict with (default: an untrained folo-n at 320 px),
+//! `FOLO_BENCH_DEVICE` the device (default `cpu`) and `FOLO_BENCH_IMAGES` a folder of images to predict on.
 
 mod files;
 mod history;
@@ -311,23 +311,37 @@ fn save_model(home: &Path) -> String {
     store.list_models().unwrap()[0].id.clone()
 }
 
-/// `POST /api/predict` with an uploaded file. "around the engine" is the wall time less the response's own
-/// `timing.total_ms` (decode, preprocess, forward, post-process): sockets, multipart, hand-off and JSON.
+/// Files to predict on by name: those in the folder `FOLO_BENCH_IMAGES`, else made ones.
+fn uploads() -> Vec<(String, Vec<u8>)> {
+    if let Some(dir) = std::env::var_os("FOLO_BENCH_IMAGES") {
+        let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        paths.sort();
+        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        return paths.iter().map(|p| (name(p), std::fs::read(p).unwrap())).collect();
+    }
+    let (vga, hd, uhd) = (photo(640, 480), photo(1920, 1080), photo(3840, 2160));
+    let (jpeg, bmp) = (image::ImageFormat::Jpeg, image::ImageFormat::Bmp);
+    [
+        ("640x480 JPEG", encoded(&vga, jpeg)),
+        ("1080p JPEG", encoded(&hd, jpeg)),
+        ("1080p BMP", encoded(&hd, bmp)),
+        ("4K JPEG", encoded(&uhd, jpeg)),
+        ("4K BMP", encoded(&uhd, bmp)),
+    ]
+    .map(|(name, file)| (name.to_string(), file))
+    .into()
+}
+
+/// `POST /api/predict` with an uploaded file, from one client and from four at once. "around the engine" is the wall
+/// time less the response's own `timing.total_ms` (decode, preprocess, forward, post-process): sockets, multipart,
+/// hand-off and JSON.
 fn predict() {
     println!("predict: multipart upload -> boxes");
     let dir = TestDir::new("bench-serving-predict");
     let model = save_model(&dir);
     let device = std::env::var("FOLO_BENCH_DEVICE").unwrap_or_else(|_| "cpu".into());
     let live = Live::start(Arc::new(RealStore::open(dir.to_path_buf()).device(&device)));
-    let (hd, uhd) = (photo(1920, 1080), photo(3840, 2160));
-    let files = [
-        ("1080p JPEG", encoded(&hd, image::ImageFormat::Jpeg)),
-        ("1080p BMP", encoded(&hd, image::ImageFormat::Bmp)),
-        ("4K JPEG", encoded(&uhd, image::ImageFormat::Jpeg)),
-        ("4K BMP", encoded(&uhd, image::ImageFormat::Bmp)),
-    ];
-    let mut c = live.connect();
-    for (name, file) in &files {
+    for (name, file) in &uploads() {
         let mut body = format!(
             "--XBOUNDX\r\nContent-Disposition: form-data; name=\"model_id\"\r\n\r\n{model}\r\n--XBOUNDX\r\n\
              Content-Disposition: form-data; name=\"image\"; filename=\"f\"\r\nContent-Type: application/octet-stream\r\n\r\n"
@@ -335,26 +349,45 @@ fn predict() {
         .into_bytes();
         body.extend_from_slice(file);
         body.extend_from_slice(b"\r\n--XBOUNDX--\r\n");
-        let (mut wall, mut around) = (Vec::new(), Vec::new());
-        for i in 0..33 {
+        // The wall time and the part of it around the engine, in ms.
+        let request = |c: &mut Conn| {
             let t = Instant::now();
-            let a = c.call(
-                "POST",
-                "/api/predict",
-                "Content-Type: multipart/form-data; boundary=XBOUNDX\r\n",
-                &body,
-            );
+            let headers = "Content-Type: multipart/form-data; boundary=XBOUNDX\r\n";
+            let a = c.call("POST", "/api/predict", headers, &body);
             let ms = t.elapsed().as_secs_f64() * 1e3;
             assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
             let v: serde_json::Value = serde_json::from_slice(&a.body).unwrap();
-            if i >= 3 {
-                wall.push(ms);
-                around.push(ms - v["timing"]["total_ms"].as_f64().unwrap());
-            }
+            (ms, ms - v["timing"]["total_ms"].as_f64().unwrap())
+        };
+        for (clients, rounds) in [(1, 100), (4, 50)] {
+            let start = std::sync::Barrier::new(clients);
+            let client = || {
+                let mut c = live.connect();
+                for _ in 0..4 {
+                    request(&mut c);
+                }
+                start.wait();
+                let t = Instant::now();
+                let times: Vec<_> = (0..rounds).map(|_| request(&mut c)).collect();
+                (times, t.elapsed().as_secs_f64())
+            };
+            let done: Vec<_> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..clients).map(|_| s.spawn(client)).collect();
+                all.into_iter().map(|c| c.join().unwrap()).collect()
+            });
+            let rate: f64 = done.iter().map(|(times, secs)| times.len() as f64 / secs).sum();
+            let (mut wall, mut around): (Vec<f64>, Vec<f64>) = done.into_iter().flat_map(|(t, _)| t).unzip();
+            wall.sort_by(f64::total_cmp);
+            around.sort_by(f64::total_cmp);
+            println!(
+                "  {name:<20} {:4.1} MB  {clients} client(s)   p50 {:7.2} ms   p95 {:7.2} ms   {rate:6.1}/s   around the \
+                 engine p50 {:6.2} ms",
+                file.len() as f64 / 1e6,
+                wall[wall.len() / 2],
+                wall[wall.len() * 95 / 100],
+                around[around.len() / 2],
+            );
         }
-        let size = format!("{:.1} MB", file.len() as f64 / 1e6);
-        row(&format!("{name}, wall"), quantiles(wall), &size);
-        row(&format!("{name}, around the engine"), quantiles(around), "");
     }
 }
 

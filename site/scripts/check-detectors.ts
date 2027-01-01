@@ -152,7 +152,7 @@ try {
     const xml = await downloadData(page, 'svg');
     expectPatterns(xml, [/AP vs\. Download \(MB\)/, /folo-n  ·  reference/, /YOLO26n, NMS, AP 40\.89 COCO points/, /folo-n \(reference\), DFL-Rank \+ edges, AP 40\.36 COCO points, Download \(MB\) 1\.80/]);
     assert.doesNotMatch(xml, /var\(--|<script/);
-    await checkMatchup(page, xml, ['FOLO v2 + edges vs. YOLO26 NMS', 'Nano −0.53 AP', 'Small −2.77 AP', 'NMS at IoU 0.70']);
+    await checkMatchup(page, xml, ['FOLO + edges vs. YOLO26 NMS', 'Nano −0.53 AP', 'Small −2.77 AP', 'NMS at IoU 0.70']);
     assert.ok(await page.evaluate((s) => {
       const doc = new DOMParser().parseFromString(s, 'image/svg+xml'), pts = doc.querySelectorAll('.plot-mark');
       return doc.documentElement.localName === 'svg' && pts.length === 4 && !!pts[0].getAttribute('fill') && doc.querySelectorAll('.plot-reference').length === 2;
@@ -173,7 +173,7 @@ try {
     if (width === 390) assert.equal(await downloadData(page, 'svg'), close);
     await header.click();
     const sorted = await downloadData(page, 'svg');
-    await checkMatchup(page, sorted, ['FOLO v2 vs. YOLO26 NMS', 'Nano −0.05 AP small', 'Small −4.67 AP small']);
+    await checkMatchup(page, sorted, ['FOLO vs. YOLO26 NMS', 'Nano −0.05 AP small', 'Small −4.67 AP small']);
     assert.ok(await page.evaluate(([before, after]) => {
       const parse = (s: string) => new DOMParser().parseFromString(s, 'image/svg+xml'), doc = parse(before), reordered = parse(after);
       const order = (svg: Document) => [...svg.querySelectorAll('svg > text')].map((t) => t.textContent).filter((s) => /^(folo-|YOLO26)[ns]$/.test(s)).join(',');
@@ -222,7 +222,7 @@ try {
   await offline.goto(offlineUrl); await expectMatchup(offline, ['Nano +0.08 AP', 'Small −2.00 AP']);
   await offline.locator('.detector-cost').selectOption('Median (ms)');
   const endToEnd = await downloadData(offline, 'svg');
-  await checkMatchup(offline, endToEnd, ['FOLO v2 + edges vs. YOLO26 end-to-end', 'Nano +0.08 AP', 'Small −2.00 AP', 'default end-to-end head']);
+  await checkMatchup(offline, endToEnd, ['FOLO + edges vs. YOLO26 end-to-end', 'Nano +0.08 AP', 'Small −2.00 AP', 'default end-to-end head']);
   assert.doesNotMatch(endToEnd, /IoU 0\.70/);
   expectPatterns(endToEnd, [/YOLO26n, End-to-end, AP 40\.28 COCO points, Median \(ms\) 69\.69/, /YOLO26s, End-to-end, AP 47\.73 COCO points, Median \(ms\) 216\.83/]);
   expectPatterns(await downloadData(offline, 'csv'), [/"yolo26n","End-to-end","40\.28"[^\r\n]*"None","","300"/, /"yolo26s","End-to-end","47\.73"[^\r\n]*"None","","300"/]);

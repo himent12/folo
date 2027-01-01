@@ -22,11 +22,11 @@ use crate::kernels::split_k_plan;
 use crate::pool::GpuBuffer;
 use crate::profile;
 
-fn is_gpu_float(dt: CoreDType) -> bool {
+pub(super) fn is_gpu_float(dt: CoreDType) -> bool {
     matches!(dt, CoreDType::F32 | CoreDType::F16)
 }
 
-fn prep_bwd_grad(
+pub(super) fn prep_bwd_grad(
     ctx: &GpuContext,
     g: &Tensor,
     dev: Device,
@@ -46,7 +46,7 @@ fn prep_bwd_grad(
     }
 }
 
-fn wrap_param_grad(dev: Device, d: usize, target_dt: CoreDType, buf: GpuBuffer) -> Result<Tensor> {
+pub(super) fn wrap_param_grad(dev: Device, d: usize, target_dt: CoreDType, buf: GpuBuffer) -> Result<Tensor> {
     let t = tensor_from_buffer(dev, CoreDType::F32, [d], buf)?;
     if target_dt == CoreDType::F32 {
         Ok(t)

@@ -1,15 +1,39 @@
 # FOLO quickstart
 
-This walkthrough takes you from a fresh checkout to a trained detector: on synthetic data first, then on your own
+This walkthrough takes you from installing FOLO to a trained detector: on synthetic data first, then on your own
 YOLO or COCO folder. After that it covers fine-tuning, evaluation, export, FOLO Studio, and running the model in a
-browser. Every command here was run on our test machine (Windows 11, RTX 4080 SUPER, i7-14700KF); the timings come
-from it. For the full flag lists, see [CLI.md](CLI.md) or `folo describe --json`.
+browser. The timings come from our test machine (Windows 11, RTX 4080 SUPER, i7-14700KF). For the full flag lists, see
+[CLI.md](CLI.md) or `folo describe --json`.
 
 ## 1. Get `folo`
 
-You need Rust stable and, for training at speed, a GPU with Vulkan, DX12 or Metal. The GPU kernels are FOLO's own
-WGSL on wgpu, so there is no CUDA or PyTorch to install (`folo doctor` shows whether your adapter qualifies). Without a usable GPU, `--device auto` falls back to the
-CPU, which is about 25× slower to train.
+On Linux and Windows (x86_64), install the [latest release](https://github.com/himent12/folo/releases/latest). It includes
+FOLO Studio and needs neither Rust nor CUDA nor PyTorch.
+
+```sh
+# Linux with glibc 2.35 or newer, such as Ubuntu 22.04: installs ~/.local/bin/folo
+curl -fsSL https://github.com/himent12/folo/releases/latest/download/install.sh | sh
+```
+
+```powershell
+# Windows: also adds folo to your PATH
+irm https://github.com/himent12/folo/releases/latest/download/install.ps1 | iex
+```
+
+- On Linux, the installer tells you if `~/.local/bin` is not on your `PATH` yet, and how to add it from the next login on.
+  For the terminal that is open now, run `export PATH="$HOME/.local/bin:$PATH"`.
+- If Windows says that `VCRUNTIME140.dll` was not found, install Microsoft's
+  [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe). Release 0.1.0 needs it. The current
+  release workflow links it into the programs.
+- For FOLO Desktop too, download
+  [`install.ps1`](https://github.com/himent12/folo/releases/latest/download/install.ps1) and run
+  `powershell -ExecutionPolicy Bypass -File install.ps1 -Desktop`.
+
+This guide describes the current source, which can be ahead of the release. If `folo` does not know an option shown here,
+look for it under [Unreleased](../CHANGELOG.md#unreleased) and in the newest entries, the files in
+[changelog.d](https://github.com/himent12/folo/tree/main/changelog.d). What is listed there needs a build from source.
+
+**Build from source** on macOS, or for the newest features. You need Rust stable:
 
 ```sh
 git clone https://github.com/himent12/folo && cd folo
@@ -18,19 +42,18 @@ cargo folo doctor        # builds the CLI on first use (a few minutes), then pri
 
 `cargo folo ...` is an alias for `cargo run --release -p folo-cli -- ...` (`.cargo/config.toml`). Every `folo`
 command below works as `cargo folo` from the checkout. You can also put the built binary on your `PATH`
-(`target/release/folo`, or `cargo install --path crates/folo-cli`).
+(`target/release/folo`, or `cargo install --locked --path crates/folo-cli`). See
+[how to build with Studio](HOME.md#install).
 
+**Check your GPU** with `folo doctor`. Training at speed needs a GPU with Vulkan, DX12 or Metal. The GPU kernels are
+FOLO's own WGSL on wgpu. Without a usable GPU, `--device auto` falls back to the CPU, which is about 25× slower to train.
 `folo doctor` lists your GPU adapters and the one FOLO picks (`FOLO uses [0] NVIDIA GeForce RTX 4080 SUPER
 (Vulkan)`). To choose a different one, set `FOLO_GPU_ADAPTER=<index or name substring>`, or limit the backends with
 `FOLO_GPU_BACKEND=vulkan,dx12,metal` ([GPU.md](GPU.md)).
 
-Once a tagged binary release is published as `latest` on Releases ([RELEASE.md](RELEASE.md)), prebuilt `x86_64`
-installers will also ship `folo` for Windows and Linux with Studio embedded (and FOLO Desktop for Windows); until then,
-build from source above. On Linux:
-`curl -fsSL https://github.com/himent12/folo/releases/latest/download/install.sh | sh`. In PowerShell on Windows:
-`irm https://github.com/himent12/folo/releases/latest/download/install.ps1 | iex`. For FOLO Desktop too, download
-`install.ps1` and run `powershell -ExecutionPolicy Bypass -File install.ps1 -Desktop`. The commands below then work
-as plain `folo`. See [how to build with Studio](HOME.md#install) and [RELEASE.md](RELEASE.md).
+If `folo doctor` shows only a software adapter, such as llvmpipe or WARP, and you use release 0.1.0, add `--device cpu` to
+`folo train`, `folo predict`, `folo val` and `folo serve`. Otherwise they use that adapter, which is much slower than
+FOLO on the CPU.
 
 ## 2. A first model on synthetic data
 
@@ -128,22 +151,23 @@ with the last 10 epochs mosaic-free, HSV, flips, scale and translate jitter, and
 
 ```sh
 folo train --data my-data --model folo-s --epochs 100 --imgsz 640
-folo train --data my-data --model folo2-l --recipe frontier --amp          # zero-teacher FOLO v2 CNN frontier recipe
-folo train --data my-data --model folo2-l --recipe vit --amp               # zero-teacher FOLO v2 ViT+STA + auto AdamW/LLRD
-folo train --data my-data --recipe convnext --amp --weights convnext_s.folo   # FOLO v2 with a pretrained ConvNeXt backbone
+folo train --data my-data --model folo2-l --recipe frontier --amp          # zero-teacher V2 CNN frontier recipe
+folo train --data my-data --model folo2-l --recipe vit --amp               # zero-teacher V2 ViT+STA + auto AdamW/LLRD
+folo train --data my-data --recipe convnext --amp --weights convnext_s.folo   # V2 with a pretrained ConvNeXt backbone
 ```
 
 Things to know:
-- **Zero-teacher recipes (`--recipe`)**: pass `--recipe frontier` for FOLO v2's full zero-teacher CNN stack or `--recipe vit` for a scale-matched ViT+STA backbone (`vit_t` on `n`/`s`, `dinov2_s_reg4` on `m`/`l`/`x`) with gradient checkpointing and automatic `AdamW` + LLRD (`auto` rule 7). `--recipe convnext` does the same with a ConvNeXt backbone (`convnext_t` on `n`/`s`/`m`, `convnext_s` on `l`, `convnext_b` on `x`); [`scripts/convert_backbone.py`](../scripts/README.md#convert_backbonepy) writes its pretrained `--weights`. Any explicit flag or `--set key=val` cleanly overrides the recipe.
-- **Training from scratch** supports both detector families: FOLO v1 (`folo-n`, `folo-s`, `folo-m`, `folo-l`, `folo-x`)
-  and FOLO v2-Iso (`folo2-n`, `folo2-s`, `folo2-m`, `folo2-l`, `folo2-x`).
-  The standard v1 Nano has 2.6 M parameters and 6.5 GFLOPs at 640, and Small has 9.5 M
+- **Zero-teacher recipes (`--recipe`)**: pass `--recipe frontier` for V2's full zero-teacher CNN stack or `--recipe vit` for a scale-matched ViT+STA backbone (`vit_t` on `n`/`s`, `dinov2_s_reg4` on `m`/`l`/`x`) with gradient checkpointing and automatic `AdamW` + LLRD (`auto` rule 7). `--recipe convnext` does the same with a ConvNeXt backbone (`convnext_t` on `n`/`s`/`m`, `convnext_s` on `l`, `convnext_b` on `x`); [`scripts/convert_backbone.py`](../scripts/README.md#convert_backbonepy) writes its pretrained `--weights`. Any explicit flag or `--set key=val` cleanly overrides the recipe.
+- **Training from scratch**: `--model folo-n` to `folo-x` train V1, the earlier architecture. `--model folo2-n` to
+  `folo2-x` train V2, the new one. The recipes above work only with V2 ([names and architectures](MODEL.md#model-names-and-architectures)).
+  The standard V1 Nano has 2.6 M parameters and 6.5 GFLOPs at 640, and Small has 9.5 M
   and 21.6 GFLOPs. The [pretrained downloads](CLI.md#weights) use different heads
   or backbones. Use `--weights` to inherit the downloaded architecture.
 - **Small objects**: use a larger `--imgsz` (a multiple of 32) when targets are only a few pixels across at 640 px.
 - **Data loading**: with large JPEGs and mosaic, the data loader can set the pace. `--workers N` (default
   `min(cores, 16)`) adds decode threads, and `--cache ram` decodes and resizes each training image once into RAM
-  between epochs (refused up front if it does not fit).
+  between epochs (refused up front if it does not fit). `--cache disk` keeps them in files instead, for datasets that do
+  not fit in memory.
 - **Device**: `--device cpu` or `--device gpu:<n>` pins the device. `gpu:<n>` without a usable adapter fails with
   `device_not_found` (exit 3), and the hint lists the devices this machine has.
 - **Mixed precision**: `--amp` trains with f16 activations on the GPU's tensor cores and f32 master weights, about
@@ -154,7 +178,9 @@ Things to know:
 - **Masks and keypoints**: `--task segment` trains a model that also outlines each object, and `--task pose` one that
   also finds keypoints. Both read YOLO datasets with [labels of their own](DATA.md#segmentation-and-pose-labels).
   `val`, `predict` and `export` find the task in the file ([CLI.md](CLI.md#segmentation-and-pose)).
-  [Four more tasks](VISION.md#vision-tasks), such as image classification, train through the Rust API.
+- **Classes and rotated boxes**: `--task classify` trains on a folder of images per class, and `--task obb` a detector
+  whose boxes turn with their objects ([CLI.md](CLI.md#classification-and-oriented-boxes)).
+  [Two more tasks](VISION.md#vision-tasks), semantic segmentation and depth, train through the Rust API.
 - **Watching a run**: add `--json` and read stdout line by line (`--json-events epoch` omits per-batch `step`
   records). Each `epoch` record carries the validation metrics, and the run ends with a `done` record that names the
   weights.
@@ -173,12 +199,17 @@ folo train --data my-data --model runs/shapes-n/weights/best.folo --epochs 30 --
 ```
 
 The tensors that match are loaded. If your dataset's class list differs from the weights' classes, the class outputs
-are re-initialised, and everything else is kept. As a check: fine-tuning the shapes model above on a new
-`star, ring, heart` dataset reached mAP50 0.32 after 2 epochs, while a from-scratch model is near 0 at that point.
+are re-initialised. The log says how many tensors were loaded and why others were not. As a check: fine-tuning the
+shapes model above on a new `star, ring, heart` dataset reached mAP50 0.32 after 2 epochs, while a from-scratch model is
+near 0 at that point.
+
+With the `folo-n` download, more than the class outputs starts fresh: its class branch is 80 channels wide for COCO, but
+64 for a dataset with up to 64 classes, so its hidden class layers do not fit. To keep them, add
+`--set cls_channels=80` ([details](MODEL.md#class-branch-width-when-fine-tuning)). `folo-s` keeps them anyway.
 
 ### Fine-tune from pretrained weights
 
-Choose `folo-n` for a compact detector or `folo-s` for the larger v2 Plus model.
+Choose `folo-n` (Nano) for speed or `folo-s` (Small) for higher accuracy.
 Each file contains COCO weights for prediction and fine-tuning. The CLI verifies
 the release checksum and caches the file under `~/.folo/weights/` by default.
 
@@ -190,7 +221,9 @@ folo train --data my-data --weights folo-n --epochs 20
 ```
 
 Use `--weights` to inherit the downloaded model's architecture. In a training
-command, `--model folo-n` and `--model folo-s` select scratch architectures.
+command, `--model folo-n` and `--model folo-s` start from scratch with the V1
+architecture. The `folo-s` download is a V2 model, so `--model folo-s` and
+`--weights folo-s` train [different networks](MODEL.md#model-names-and-architectures).
 If the selected weights are missing, the CLI shows the [pull command](CLI.md#weights)
 before starting any training.
 
@@ -230,13 +263,18 @@ python -c "import onnxruntime as ort, numpy as np; s = ort.InferenceSession('bes
 
 ## 7. FOLO Studio
 
-Studio is the web app for datasets, runs, models and the Playground. Build it once, then serve it:
+Studio is the web app for datasets, runs, models and the Playground. An installed release includes it, so just start it:
+
+```sh
+folo serve                      # http://127.0.0.1:7878
+```
+
+**From source**, build it once in the checkout before you start it:
 
 ```sh
 sh scripts/build-wasm.sh        # optional: the in-browser runtime for the Playground (PowerShell: scripts\build-wasm.ps1)
                                 # it needs wasm-bindgen-cli at Cargo.lock's version; the script prints the install command
 cd apps/studio && npm ci && npm run build && cd ../..
-folo serve                      # http://127.0.0.1:7878
 ```
 
 - **Data dir.** `folo serve` keeps its datasets, runs, models and exports in the data dir: `--data-dir`, or
@@ -384,16 +422,17 @@ folo serve                      # http://127.0.0.1:7878
   (`FOLO 0.1.0 … serving the real store on http://127.0.0.1:<port>`), or with `--json` the `listening` record's
   `url`, shows the address.
 
-[FOLO Desktop](../apps/desktop/README.md) connects to the same server. Run `cargo run --release` in `apps/desktop`
-for a native workspace with the same training, labeling, comparison and World Models workflows.
+[FOLO Desktop](../apps/desktop/README.md) connects to the same server. It is a native workspace with the same training,
+labeling, comparison and World Models workflows. On Windows, [`install.ps1 -Desktop`](#1-get-folo) installs it. From
+source, run `cargo run --release` in `apps/desktop`.
 
 ## 8. Run the model in a browser
 
 `crates/folo-wasm` compiles the predictor to wasm. It runs on **WebGPU** (folo-n at 640 in about 14 ms in Chrome)
 or, without WebGPU, on the wasm CPU (single-threaded, about 0.5 s) ([WASM.md](WASM.md)).
 
-- **In Studio**: build the wasm module (`sh scripts/build-wasm.sh`) *before* `npm run build`. Then the
-  Playground's "Run on" switch offers **WebGPU** and **CPU** next to **Server**. Studio downloads the model's f16
+- **In Studio**: the Playground's "Run on" switch offers **WebGPU** and **CPU** next to **Server**. An installed release
+  includes the wasm module. From source, build it (`sh scripts/build-wasm.sh`) *before* `npm run build`. Studio downloads the model's f16
   export from `GET /api/models/{id}/weights?format=f16` once and runs every image in the page.
 - **In your own page**:
 
@@ -409,7 +448,7 @@ or, without WebGPU, on the wasm CPU (single-threaded, about 0.5 s) ([WASM.md](WA
   `FoloDepth` load the models of [their tasks](VISION.md#vision-tasks). `inspectModelTask(bytes)` tells which class a
   file needs.
 
-- **Check it against the native predictor.** The page should find the same boxes as `folo predict`:
+- **Check it against the native predictor** (in a source checkout). The page should find the same boxes as `folo predict`:
 
   ```sh
   folo predict --model runs/shapes-n/weights/best.folo img.jpg --imgsz 640 --device cpu --json > native.json
@@ -435,10 +474,9 @@ with folo.Detector("runs/shapes-n/weights/best.folo", device="auto") as det:
     print(det.profile(budget_ms=15.0).recommended)
 ```
 
-`folo.Segmenter`, `folo.PoseEstimator`, `folo.Classifier` and `folo.ObbDetector` run
-[models of other tasks](PYTHON.md#models-of-the-other-tasks-directly): masks, keypoints, image classification and oriented
-boxes. The [C ABI](FFI.md) runs them too, and adds [semantic segmentation](FFI.md#semantic-segmentation) and
-[depth](FFI.md#depth).
+`folo.Folo` also opens [models of other tasks](PYTHON.md#models-of-the-other-tasks-directly): masks, keypoints, image
+classification, oriented boxes, and a [class or a distance for every pixel](PYTHON.md#semantic-segmentation-and-depth). The
+[C ABI](FFI.md) runs all of them too.
 
 ## 10. From an agent
 
@@ -462,12 +500,12 @@ out server addresses, paths, device names, credentials and raw error messages.
 
 | symptom | fix |
 |---|---|
-| `folo serve` says the web app is not built | `(cd apps/studio && npm ci && npm run build)` from the repo root, or pass `--web-dir` |
+| `folo serve` says the web app is not built (source builds only) | `(cd apps/studio && npm ci && npm run build)` from the repo root, or pass `--web-dir` |
 | `folo serve` cannot bind its port | another server holds port 7878: `--port 0` picks a free port |
 | `data_dir_in_use` (exit 1) | another `folo serve`, FOLO Desktop's local server, or local `folo mcp` / `folo label` / `folo bench` already owns `--data-dir`; for commands that accept `--server` (`folo mcp` without `--confine`, `folo label`, `folo bench`, Desktop), pass the URL reported in the error when an HTTP server owns it — otherwise (including `folo mcp --confine`) stop the existing process or pass a separate `--data-dir` on CLI commands that take it |
-| Playground shows "does not include the in-browser runtime" | run `scripts/build-wasm.sh` (or `scripts\build-wasm.ps1`), then rebuild Studio |
+| Playground shows "does not include the in-browser runtime" (source builds only) | run `scripts/build-wasm.sh` (or `scripts\build-wasm.ps1`), then rebuild Studio |
 | `scripts/build-wasm.sh` fails on `wasm-bindgen-cli` version | install the exact `wasm-bindgen-cli` version pinned in `Cargo.lock` (the script prints the exact `cargo install` command) |
-| training is on the CPU | `folo doctor`: is a GPU listed? Try `FOLO_GPU_BACKEND=dx12` or `vulkan`, or `FOLO_GPU_ADAPTER=<index or substring>` |
+| training is on the CPU | `folo doctor`: is a GPU listed, and not only a software adapter such as llvmpipe? Try `FOLO_GPU_BACKEND=dx12` or `vulkan`, or `FOLO_GPU_ADAPTER=<index or substring>` |
 | `--amp` fails with `not_supported` (exit 4) | mixed-precision training requires GPU tensor cores (`folo doctor` shows whether your adapter supports them); drop `--amp` for f32, or start `folo serve --tensor-cores` / `folo mcp --tensor-cores` when running through Studio or MCP |
 | `weights_not_found` (exit 3) on `--weights` | `train` never downloads weights automatically; run `folo weights pull <name>` first (`folo weights list` shows published names) |
 | `gpu_out_of_memory` (exit 1) | lower `--batch` or `--imgsz`, enable `--amp` (when tensor cores are available), or pick a smaller scale (`folo-n`) |

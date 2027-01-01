@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="557" viewBox="0 0 800 557" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums;max-width:100%;height:auto">
 <title id="title">COCO detection accuracy</title>
-<desc id="desc">Average precision (AP) ↑   ·   5,000 val2017 images   ·   One pass at 640 × 640 Nano AP for prior FOLO, v2, v2 with edges, YOLO26 end-to-end and YOLO26 NMS in order — 38.66, 40.14, 40.36, 40.28, 40.89. Small AP for prior FOLO, v2, v2 with edges, YOLO26 end-to-end and YOLO26 NMS in order — 43.56, 45.58, 45.73, 47.73, 48.50. FOLO trained on COCO alone. YOLO26 used Objects365 pretraining. YOLO26 defaults to end-to-end (E2E). FOLO edge refinement is optional.</desc>
+<desc id="desc">Average precision (AP) ↑   ·   5,000 val2017 images   ·   One pass at 640 × 640 Nano AP for prior FOLO, current FOLO, current FOLO with edges, YOLO26 end-to-end and YOLO26 NMS in order — 38.66, 40.14, 40.36, 40.28, 40.89. Small AP for prior FOLO, current FOLO, current FOLO with edges, YOLO26 end-to-end and YOLO26 NMS in order — 43.56, 45.58, 45.73, 47.73, 48.50. FOLO trained on COCO alone. YOLO26 used Objects365 pretraining. YOLO26 defaults to end-to-end (E2E). FOLO edge refinement is optional.</desc>
 <rect x=".5" y=".5" width="799" height="556" rx="12" fill="#FFFFFF" stroke="#15223922"/>
 <text x="36" y="51" text-anchor="start" font-size="30" font-weight="600" fill="#0C0E12" letter-spacing="-0.02em">COCO detection accuracy</text>
 <text x="36" y="80" text-anchor="start" font-size="17" font-weight="400" fill="#485362">Average precision (AP) ↑   ·   5,000 val2017 images   ·   One pass at 640 × 640</text>
@@ -8,9 +8,9 @@
 <path d="M36 111V99.33q0 -2.33 2.33 -2.33h9.33q2.33 0 2.33 2.33V111Z" fill="#0A8FD6" fill-opacity=".22" stroke="#0A8FD6" stroke-width="1.5"/>
 <text x="57" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#0C0E12">Prior FOLO</text>
 <rect x="181.6" y="97" width="14" height="14" rx="2" fill="#0A8FD6"/>
-<text x="202.6" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#0C0E12">FOLO v2</text>
+<text x="202.6" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#0C0E12">Current FOLO</text>
 <rect x="327.2" y="97" width="14" height="14" rx="2" fill="url(#extra)"/>
-<text x="348.2" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#0C0E12">v2 + edges</text>
+<text x="348.2" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#0C0E12">FOLO + edges</text>
 <rect x="472.8" y="97" width="14" height="14" rx="2" fill="#80868F"/>
 <text x="493.8" y="109" text-anchor="start" font-size="16" font-weight="500" fill="#0C0E12">YOLO26 E2E</text>
 <path d="M618.4 111V99.33q0 -2.33 2.33 -2.33h9.33q2.33 0 2.33 2.33V111Z" fill="#80868F" fill-opacity=".22" stroke="#80868F" stroke-width="1.5"/>
@@ -38,7 +38,7 @@
 <path d="M339.92 396V203.09q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="#80868F" fill-opacity=".22" stroke="#80868F" stroke-width="1.5"/>
 <text x="364.64" y="188.09" text-anchor="middle" font-size="18" font-weight="600" fill="#0C0E12">40.89</text>
 <text x="251.75" y="429" text-anchor="middle" font-size="20" font-weight="600" fill="#0C0E12">Nano</text>
-<text x="251.75" y="453" text-anchor="middle" font-size="15" font-weight="400" fill="#485362">v2 + edges vs. YOLO26 E2E   +0.08 AP</text>
+<text x="251.75" y="453" text-anchor="middle" font-size="15" font-weight="400" fill="#485362">FOLO + edges vs. YOLO26 E2E   +0.08 AP</text>
 <path d="M455.63 396V190.17q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="#0A8FD6" fill-opacity=".22" stroke="#0A8FD6" stroke-width="1.5"/>
 <text x="480.36" y="175.17" text-anchor="middle" font-size="18" font-weight="600" fill="#0C0E12">43.56</text>
 <path d="M512.08 396V180.39q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="#0A8FD6"/>
@@ -50,7 +50,7 @@
 <path d="M681.42 396V166.26q0 -5 5 -5h39.45q5 0 5 5V396Z" fill="#80868F" fill-opacity=".22" stroke="#80868F" stroke-width="1.5"/>
 <text x="706.14" y="151.26" text-anchor="middle" font-size="18" font-weight="600" fill="#0C0E12">48.50</text>
 <text x="593.25" y="429" text-anchor="middle" font-size="20" font-weight="600" fill="#0C0E12">Small</text>
-<text x="593.25" y="453" text-anchor="middle" font-size="15" font-weight="400" fill="#485362">v2 + edges vs. YOLO26 E2E   −2.00 AP</text>
+<text x="593.25" y="453" text-anchor="middle" font-size="15" font-weight="400" fill="#485362">FOLO + edges vs. YOLO26 E2E   −2.00 AP</text>
 <path d="M36 479L764 479" fill="none" stroke="#0A0E1429" stroke-width="1"/>
 <text x="36" y="510" text-anchor="start" font-size="15" font-weight="400" fill="#485362">FOLO trained on COCO alone. YOLO26 used Objects365 pretraining.</text>
 <text x="36" y="530" text-anchor="start" font-size="15" font-weight="400" fill="#485362">YOLO26 defaults to end-to-end (E2E). FOLO edge refinement is optional.</text>

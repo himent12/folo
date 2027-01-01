@@ -1,32 +1,104 @@
 # Changelog
 
 All notable changes to FOLO. Versions follow [Semantic Versioning](https://semver.org); the release process is in
-[docs/RELEASE.md](docs/RELEASE.md).
+[docs/RELEASE.md](docs/RELEASE.md). Between releases, the newest entries are files in [changelog.d/](changelog.d/README.md).
 
 ## Unreleased
 
 ### Fixed
-- Tiled detection (`folo predict --tile`, `predict_tiled`, `detectTiled`, `detect_image_tiled`) could return a box cut off
-  at the edge of a tile instead of the box of the whole object. On COCO photos with `folo-n`, tiled AP rises from
-  29.3 to 38.4 ([docs/VISION.md](docs/VISION.md#tiled-inference-sahi)).
-- `detect_image_tiled` and `AdaptiveCropRunner` in folo-omni could return more boxes per tile than `max_det` when a tile
-  with padding was in the same batch. Boxes on the padding of a tile no longer affect its other
-  boxes. A one-to-one head now applies `per_class_conf` after `max_det`, like folo-vision.
+- `--half` ran slower without a word when the GPU's tensor cores failed to start: because its memory was full, the
+  driver refused them or their self-test gave a wrong result. `folo` now prints a note with the reason
+  ([docs/GPU.md](docs/GPU.md#tensor-cores-cooperative-matrices)).
+- Studio's run page stood still when a run went back to its last checkpoint unseen: stopped and resumed while the page was
+  disconnected, or a cloud run that lost its worker. It kept the steps of the lost attempt until training had passed them.
+  It now shows the new attempt.
+- `folo train --resume` with a damaged or half-copied checkpoint named neither the file nor a next step, and neither did a
+  run continued in Studio or through the API. The message now has both. If the run's dataset has moved, the hint says to
+  pass its new path with `--data`.
+- `--device auto`, the default of the CLI and of `folo serve`, took a software GPU adapter such as llvmpipe or WARP on a
+  machine without a GPU. `folo predict` with `folo-n` then took about 13 s for its first image and 0.8 s in later runs,
+  instead of 0.1 s. `auto` now uses the CPU. `--device gpu` (with a note) and `FOLO_GPU_ADAPTER` still select the software
+  adapter, and `folo doctor` says when there is no other ([docs/GPU.md](docs/GPU.md#device-gpucontext)).
+- Python: a process that was forked after its parent had used a model waited forever at its first prediction, for example
+  in `multiprocessing.Pool` or under gunicorn with `--preload`. It now gets a `FoloNotSupportedError` that names the ways
+  out. A child of a process that had only followed a camera with BoT-SORT gets it too, although its predictions worked
+  ([docs/PYTHON.md](docs/PYTHON.md#resource-management-types-and-errors)).
+- Python: with `lib=` or `FOLO_LIB` set, video files, training, validation and export could start a `folo` program from
+  another, older build without a message. The program of the same build now comes first. `cli=` and `FOLO_CLI` still
+  decide when they are set ([docs/PYTHON.md](docs/PYTHON.md#native-library-discovery-order)).
+- FOLO Desktop could not open a model or run that had left the server's list and come back, for example because the
+  model's file was moved away and back. It said that the model was deleted until the app was restarted.
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
+- A small `--max-det` / `max_det` gives the best objects. The presets `balanced` (the default) and `accurate` and every
+  `--score` rule cut the list before they computed the final scores. So `max_det=1` could give another object than the
+  first of the full list, and `max_det=10` fewer than ten although there were more. Results with the default of 300 or
+  more do not change. `folo val` with a `--max-det` under 300 can give slightly other numbers
+  ([docs/CLI.md](docs/CLI.md#class-filters-labels-and-crops)).
+- FOLO Desktop kept the steps, epochs and sample pictures of the lost attempt when a cloud run lost its machine and went
+  back to its checkpoint. It now loads them again at that moment. After a resume in the app, the charts no longer leave
+  out steps of the unfinished epoch.
 - The command that Studio and the server show to repeat a run (`GET /api/runs/{id}/cli`) left out many recorded
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
   could be wrong too ([docs/API.md](docs/API.md)).
+- `folo predict` gave no warning when a JPEG was cut off, for example by an interrupted download, and missed the objects
+  in the lost part. It still predicts such a file, but now a warning names it and its record has `"truncated": true`.
+  The last line also counts these files and the ones that could not be read
+  ([docs/CLI.md](docs/CLI.md#image-folders-in-folo-predict)).
+- Windows: `folo.exe` and `folo-desktop.exe` from the release archives start without the Visual C++ runtime, which is
+  not part of Windows. The Python wheel never needed it.
+- Python: exported ONNX and OpenVINO models no longer start a thread for every core of the computer when the process may
+  use fewer. In a container with a CPU limit that made them several times slower: with `folo-n` on one core of a laptop,
+  an image now takes about 0.5 s instead of 2 s or more. `RAYON_NUM_THREADS` now limits them too, and ONNX Runtime stays
+  on the cores that `taskset` allows ([docs/PYTHON.md](docs/PYTHON.md#exported-models-onnx-openvino-tensorrt)).
+- The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`
+  ([docs/PYTHON.md](docs/PYTHON.md)).
+- The line that `install.sh` prints for `PATH` works in zsh, the default shell on macOS: it names `~/.zshrc` there. zsh
+  does not read `~/.profile`, so `folo` was not found. The line also works when the folder name has an apostrophe, a
+  dollar sign, a backtick or a double quote ([scripts/README.md](scripts/README.md)).
+- A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
+  had ended, for example during a long validation. It is now `interrupted`, like the runs that were waiting, and its
+  log says how to resume it ([docs/API.md](docs/API.md)).
+- Browser, CPU backend: a page that predicts pictures of many shapes needs much less memory: 140 MiB instead of 712 MiB
+  for `folo-n` at 640 after all 39 shapes that the letterbox can give, at the same speed. `free()` now makes a model's
+  memory usable for the next model ([docs/WASM.md](docs/WASM.md#how-it-works)).
 
 ### Changed
+- `main` now has the development version `0.2.0-dev` (`0.2.0.dev0` in Python wheels) and no longer calls itself 0.1.0.
+  pip installs its wheels over the released one. Cloud training from such a build needs a worker download URL, because
+  a development version has no release; FOLO says so before it rents anything ([docs/CLOUD.md](docs/CLOUD.md)). Colab
+  swarms don't need one: they build the worker from the same public commit.
+- Python: `predict` reads NumPy frames given as `frame[..., ::-1]` (three channels) or `rgba[..., :3]` where they are
+  and no longer copies them. With `folo-n` on a cloud CPU (AMD EPYC, 8 virtual CPUs), such a 1080p frame takes 9 to
+  10 ms instead of 16 to 17 ms, with the same results. As with other arrays, do not change the frame until the call
+  returns
+  ([docs/PYTHON.md](docs/PYTHON.md#accepted-image-sources-source)).
+- Python: the optional Pillow has to be 9.5 or newer. Before 9.5, drawing and saving class maps and depths failed, and
+  before 9.2 everything that writes text into an image, such as `result.plot()`.
+- `POST /api/predict` answers faster for large JPEGs, with the same results: on an RTX 4080 SUPER with `folo-n` in 5 ms
+  instead of 9 ms at 1080p, and 14 ms instead of 33 ms at 4K. With the model on the CPU, it helps while there is one
+  request at a time. The server keeps up to 64 MiB of image memory until 30 s after the last request
+  ([docs/SERVER.md](docs/SERVER.md#serving-latency)).
+- Training does less work on the CPU for JPEG files: with the default mosaic, the loader needs about 13% fewer
+  instructions and clock cycles per sample (`folo-n` at 640, COCO photos). The batches are the same bit for bit. This
+  helps when loading images slows training down. `--cache ram` and runs without mosaic gain nothing
+  ([docs/DATA.md](docs/DATA.md#dataloader-and-determinism)).
 - On the GPU, `f32` training steps take 8–9% less time and detector inference in `f32` 6–10% less (measured on an RTX
   4080 SUPER). Browsers use the same kernels. Training with `amp` on tensor cores is as fast as before
   ([docs/GPU.md](docs/GPU.md#choosing-a-tile)).
+- Detectors with a ConvNeXt backbone run faster in `amp` and `f16` on GPUs with 32-wide subgroups, such as NVIDIA's.
+  With `folo2-s` and ConvNeXt-T on an RTX 4080 SUPER, an `amp` training step takes 11% less time and the model's `f16`
+  inference 14 to 20% less. `f32` is as fast as before ([docs/GPU.md](docs/GPU.md#layernorm-from-planes-to-tokens)).
 - `f16` inference and `folo serve` / `folo mcp` runs with `amp` use the GPU's tensor cores by default on NVIDIA
   GPUs that have them (such as RTX), with Vulkan driver 580 or newer. If such a run crashes or misbehaves,
   `FOLO_GPU_TENSOR_CORES=0` turns them off. Rust programs: `GpuOptions::tensor_cores` is now an `Option<bool>`, and
   `GpuContext::device()` returns `None` while they are on ([docs/GPU.md](docs/GPU.md)).
+- Training on a GPU waits less between epochs: the copy of the model that is validated reads its weights back together,
+  not layer by layer: once instead of 405 times for `folo-n`, and in pieces of about 128 MiB for large models. This
+  matters most for small datasets, whose epochs are short.
+- The Linux download of the `folo` program is less than half as large (about 43 instead of 110 MB), because it no longer
+  contains debug info. After a crash, `RUST_BACKTRACE=1` still names the functions, but not their files and lines.
 - Semantic segmentation turns logits into class masks much faster, with the same class for every pixel. For 80 classes at
   1280×720 it is about 20 to 100 times faster where regions are clear, and 2 to 6 times on pure noise.
 - Published `models-v2` COCO detector weights (`folo weights pull folo-n` → `1.80 MB`, `40.14 AP` / `40.36 AP` with `--refine-edges`; `folo weights pull folo-s` → `4.93 MB`, `45.58 AP` / `45.73 AP` with `--refine-edges`; see [docs/notes/coco-superkd-campaign.md](docs/notes/coco-superkd-campaign.md)). The previous `models` release remains online for older builds; use `folo weights pull <name> --force` to refresh an existing cache.
@@ -36,11 +108,18 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   the new files. Existing local checkpoints still work by path.
 - Use `folo train --weights folo-n` to fine-tune. The same name passed to
   `train --model` selects a scratch architecture, even if weights are cached.
+- `folo weights list` and `folo weights pull` say when the cached `folo-n` or `folo-s` is not the published file, for
+  example after an earlier release. They never replace it without `--force`, and scripts can read `official` with `--json`
+  ([docs/CLI.md](docs/CLI.md#weights)).
+- `folo world import` and `folo world check` warn when an episode goes on after `done`, for example because one folder holds
+  several games. World-model training then mixes the end of one game with the start of the next. The warning says what to
+  do, and the data stays as it is ([docs/CLI.md](docs/CLI.md)).
 
 ### Added
-- **Tiled detection without copies**: tiles are read from the rows of the frame, and `Predictor::predict_tiled_view` takes
-  borrowed RGB, RGBA, BGR and BGRA frames. `ImageView::crop` gives a part of a frame without a copy
-  ([docs/VISION.md](docs/VISION.md#borrowed-frames)).
+- **Which weights a run used**: detector training records the SHA-256 of its start weights and of every teacher in
+  `config.json` and in its checkpoints. Resuming with a teacher file that has changed now stops with an error;
+  name it again with `--teacher` to continue with the new one. Rust programs: `ResumeOverrides` has the new field
+  `new_teacher` ([docs/FORMAT.md](docs/FORMAT.md#weights-files-a-run-used)).
 - **LoRA fine-tuning**: `folo train --weights W --set lora_rank=8` trains low-rank adapters and the detection head and
   keeps the rest of the pretrained model frozen. `best.folo` has merged weights, and `best.lora.folo` only what was trained
   ([docs/MODEL.md](docs/MODEL.md) §8.10).
@@ -48,8 +127,14 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   `--single-cls` and `--fraction` (train on a part of a dataset without copying it), `--rect` (batches of similar shapes with
   less padding), and `--cls-weights` or `--auto-cls-weights` (class weights for the classification loss)
   ([docs/CLI.md](docs/CLI.md#time-limit-a-part-of-the-dataset-rectangular-batches-and-class-weights)).
+- **Disk cache for training images**: `folo train --cache disk` decodes each training image once and keeps it in files, shrunk
+  to the training size, for datasets that do not fit in memory. The batches are the same as without it, and later runs reuse
+  the files ([docs/DATA.md](docs/DATA.md#disk-cache-of-decoded-images)).
 - **Experiment trackers**: a YOLO-style `results.csv`, TensorBoard event files, JSON lines and an HTTP webhook for
   training runs, all off by default ([docs/VISION.md](docs/VISION.md#experiment-trackers)).
+- **Several cameras on one model**: `Folo.track(frame, tracker=...)` also takes a `folo.Tracker`. With one for each camera,
+  their frames can share one loaded model in any order or from several threads, with the same tracks as with a model for
+  each. `persist=True` alone mixes the cameras ([docs/PYTHON.md](docs/PYTHON.md#track)).
 - **FOLO v2-Iso & frontier detector stack**: clean-sheet `folo2-n/s/m/l/x` detector family with `HyperContext`, `FullPadGate`, `LazyAlignHead` (`iou_head`), `LoopedFdrHead`, `BirkhoffNeckMix`, spatial-PE, P4 `AreaAttention`, P5 `AIFI`, wide-P5, cls-aware FDR, fused Looped-FDR and Birkhoff mHC inference paths, configurable `iou_alpha`, IoU-aware DFL-Rank, and pseudo-label tooling (#424, #560, #1211, #1217, #1234, #1251, #1255).
 - **FOLO-World**: action-conditioned Rectified Flow pixel and latent world models (`FlowWorldModel`, `DiTWorldModel`, `WorldVae`), `SpatialMemoryCell` / `DeltaMemoryCell`, `Split-MeanFlow`, `UniPc2`, single & batched GPU rollout engines, GPU MPC planners (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`), 2D/3D built-in environments, `folo world` CLI, `/api/world/*`, `folo-wasm` `FoloWorld`, 9 MCP world tools, and Studio/Desktop World Playgrounds (#933–#985, #1212, #1216).
 - **FOLO-Omni & RL**: unified Vision + World models (`folo-omni-tiny/n/s/m`, `LatentOmniModel`), bidirectional perception–dynamics bridges, `OmniRolloutEngine`, `TemporalDetectEngine` with strictly causal temporal confidence filtering, motion-guided adaptive high-resolution crops, opt-in stride-4 `P2` detection head, `dfl_margin` & sub-stride assignment controls, tiny-object diagnostics (`folo omni diagnose`), Object-Aware & Policy-Guided GPU MPC, native DreamerV3/TD-MPC2 imagination Actor-Critic RL (`folo omni rl-train` / `rl-fit`), agent-generated procedural RL environments (`folo rl`, `/api/rl`, Studio & Desktop RL workspaces), and browser `FoloOmni` (#990–#1015, #1115, #1213, #1218, #1237, #1240, #1245, #1250, #1256).
@@ -63,7 +148,13 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - **C API for semantic segmentation and depth**: `folo_semseg_*` with the class of every pixel and how much of the image
   each class covers, and `folo_depth_*` with the depth of every pixel. The C API now runs models of all seven vision
   tasks. All existing symbols and structs are unchanged ([docs/FFI.md](docs/FFI.md)).
+- **Tracking of masks, keypoints and rotated boxes** (Rust API): `MultiObjectTracker::update_segments` and `update_poses`
+  keep an object's mask or keypoints with its track, `PoseSmoother` steadies keypoints, and `ObbTracker` follows rotated
+  boxes with ByteTrack, BoT-SORT and OC-SORT ([docs/VISION.md](docs/VISION.md#multi-object-tracking)).
 - **Instance segmentation and pose** (`folo train --task segment|pose` and the Rust API): `FoloSegmentModel` and `FoloPoseModel` add YOLO-seg masks or YOLO-pose keypoints to any FOLO detector, with YOLO label readers, synthetic data, `TaskTrainer`, mask and OKS mAP, `.folo` files and ONNX export. `folo val`, `predict` and `export` find the task in the file ([docs/CLI.md](docs/CLI.md#segmentation-and-pose), [docs/VISION.md](docs/VISION.md#instance-segmentation-and-pose)).
+- **Image classification and oriented boxes in the CLI**: `folo train`, `val`, `predict`, `export` and `describe` work
+  with image classifiers (`--task classify`) and oriented-box detectors (`--task obb`)
+  ([docs/CLI.md](docs/CLI.md#classification-and-oriented-boxes)).
 - **Segmentation, pose and more trackers in Python**: `folo.Folo`, `folo.Segmenter` and `folo.PoseEstimator` give masks and
   keypoints, `track` takes `botsort` and `ocsort`, and OpenCV frames are read without a copy. `Folo.export` writes
   segmentation and pose models in every format but DeepStream, and the W&B, MLflow, ClearML and CSV callbacks log the
@@ -71,6 +162,14 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - **Image classification and oriented boxes in Python**: `folo.Folo` and the new `folo.Classifier` and `folo.ObbDetector` give
   class probabilities and rotated boxes with their corners. `plot`, `summary`, `save_txt` and `to_df` know both, and `track`
   follows rotated boxes ([docs/PYTHON.md](docs/PYTHON.md#classification-and-oriented-boxes)).
+- **Semantic segmentation and depth in Python**: `folo.Folo` and the new `folo.SemanticSegmenter` and `folo.DepthEstimator`
+  give the class or the distance of every pixel, as a NumPy array that is not a copy or without NumPy. `plot` paints both,
+  and `save` writes them as PNG labels to train on. Python now runs models of all seven vision tasks
+  ([docs/PYTHON.md](docs/PYTHON.md#semantic-segmentation-and-depth)).
+- **Which detection a track has**: `folo_tracker_update*` reports the index of every track's detection in this frame
+  (`sources` in its JSON), and Python has it as `TrackResult.sources`. `Folo.track` uses it, so tracks keep their masks,
+  keypoints and rotated boxes when detections have exactly the same score ([docs/FFI.md](docs/FFI.md),
+  [docs/PYTHON.md](docs/PYTHON.md#track)).
 - **Queues, distances and repetitions in Python**: `folo.solutions` gets `QueueManager` (who is waiting, for how long, and an
   alert when that is too much), `DistanceCalculator` (pixels or metres between objects, and one alert when two come too close)
   and `RepCounter` (repetitions per person from the keypoints of a pose model)

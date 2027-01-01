@@ -14,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Generator, Iterator, List, Mapping, NoReturn, Optional, Sequence, Tuple, cast
 
-from ._ffi import PathLike, _candidate_paths
+from ._ffi import PathLike, _candidate_paths, _platform_lib_name
 from .errors import FoloCliError, FoloCliNotFoundError, _invalid_config
 
 Record = Dict[str, Any]
@@ -35,8 +35,9 @@ def _exe_name() -> str:
     return "folo.exe" if sys.platform == "win32" else "folo"
 
 
-def find_cli(cli: Optional[PathLike] = None) -> str:
-    """Locates the ``folo`` program: ``cli``, ``FOLO_CLI``, the package's ``_bin/``, a checkout's ``target/``, then ``PATH``."""
+def find_cli(cli: Optional[PathLike] = None, lib: Optional[PathLike] = None) -> str:
+    """Locates the ``folo`` program: ``cli``, ``FOLO_CLI``, the one built with the library that ``lib`` or ``FOLO_LIB`` names,
+    the package's ``_bin/``, a checkout's ``target/``, then ``PATH``."""
     exe = _exe_name()
     explicit = os.fspath(cli) if cli is not None else os.environ.get("FOLO_CLI", "").strip()
     if cli is not None or explicit:
@@ -46,13 +47,30 @@ def find_cli(cli: Optional[PathLike] = None) -> str:
         return str(Path(explicit).resolve())
     # Only absolute PATH entries: a relative one would run whatever the current folder holds.
     on_path = [Path(d) / exe for d in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(d)]
-    for candidate in (Path(__file__).resolve().parent / "_bin" / exe, *_candidate_paths(exe), *on_path):
+    same_build: List[Path] = []
+    if library := (os.fspath(lib) if lib is not None else os.environ.get("FOLO_LIB", "").strip()):
+        named = Path(library)
+        # As it is loaded: a link leads to its build, also one inside a folder.
+        folder = (named / _platform_lib_name() if named.is_dir() else named).resolve().parent
+        # Cargo puts both in one folder, and a copy of the library in `deps`. A package has a folder for each.
+        same_build = [{"deps": folder.parent, "_libs": folder.parent / "_bin"}.get(folder.name, folder) / exe]
+    for candidate in (*same_build, Path(__file__).resolve().parent / "_bin" / exe, *_candidate_paths(exe), *on_path):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate.resolve())
     raise FoloCliNotFoundError(
         "this needs the `folo` command-line program, and none was found. Build it with "
         "`cargo build --release -p folo-cli`, or set FOLO_CLI=/path/to/folo"
     )
+
+
+class ProgramOf(os.PathLike[str]):
+    """The ``folo`` program that fits ``lib``. It is looked up, and may be missing, only where a program is run."""
+
+    def __init__(self, lib: PathLike) -> None:
+        self.lib = lib
+
+    def __fspath__(self) -> str:
+        return find_cli(lib=self.lib)
 
 
 def _text(value: Any) -> str:
@@ -194,6 +212,7 @@ def _raise_failure(command: Sequence[str], code: int, failure: Optional[Record],
     if failure is not None:
         message, name = str(failure.get("message") or "the command failed"), failure.get("code")
         raise FoloCliError(message, code=str(name) if name else None, hint=failure.get("hint"), exit_code=code)
-    detail = "\n".join(line for line in tail if line.strip())[-2000:]
+    # A "note:" is advice from the start of a command, not the reason why it ended.
+    detail = "\n".join(line for line in tail if line.strip() and not line.startswith("note: "))[-2000:]
     how = f"was ended by signal {-code}" if code < 0 else f"failed with exit code {code}"
     raise FoloCliError(f"`folo {command[1]}` {how}" + (f":\n{detail}" if detail else ""), exit_code=code)

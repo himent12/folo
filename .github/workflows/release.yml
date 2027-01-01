@@ -107,6 +107,11 @@ jobs:
           # The single source of truth: [workspace.package] version in the root Cargo.toml.
           version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml)
           test -n "$version" || { echo "::error::no [workspace.package] version in Cargo.toml"; exit 1; }
+          # `main` has a development version between releases. Builds without a tag (pull requests) accept it.
+          if [ -n "$TAG" ] && [[ "$version" == *-dev ]]; then
+            echo "::error::$version is a development version and is never released; set the release's version first (docs/RELEASE.md)"
+            exit 1
+          fi
           if [ -n "$TAG" ] && [ "$TAG" != "v$version" ]; then
             echo "::error::tag $TAG does not match the workspace version $version (expected v$version)"
             exit 1
@@ -269,10 +274,13 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       # The self-hosted Windows host occasionally crashes rustc: tools/ci-retry.sh retries once on a crash only.
+      # On Windows with the C runtime linked in: VCRUNTIME140.dll is not part of Windows, and folo.exe would not start
+      # without it.
       - name: build
         if: runner.os != 'Linux'
         env:
           ATTEMPTS: ${{ runner.environment == 'self-hosted' && runner.os == 'Windows' && '2' || '1' }}
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: bash tools/ci-retry.sh cargo build --release --locked -p folo-cli --features embed-web --target "$TARGET"
       # Linux links inside Ubuntu 22.04 (gcc, glibc 2.35) whatever the runner's distribution (self-hosted: 24.04),
       # with this job's Rust toolchain mounted read-only. Linked against a newer glibc, std's weak pidfd_* imports
@@ -288,6 +296,7 @@ jobs:
             -v "$CARGO_TARGET_DIR:$CARGO_TARGET_DIR" \
             -v "$(rustc --print sysroot):/opt/rust:ro" \
             -e CARGO_TARGET_DIR -e CARGO_TERM_COLOR -e FOLO_GIT_SHA -e FOLO_RELEASE_TAG -e TARGET \
+            -e CARGO_PROFILE_RELEASE_STRIP=debuginfo \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             "$UBUNTU_2204" bash -c '
               set -euo pipefail
@@ -311,6 +320,18 @@ jobs:
             echo "::error::folo needs glibc $need, newer than the supported floor $floor"
             exit 1
           fi
+      # The runner has the Visual C++ runtime, so the smoke test passes even when folo.exe needs it. This is the wheel's
+      # check: folo.exe may link only libraries that every Windows has.
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: "3.13"
+      - name: no Visual C++ runtime
+        if: runner.os == 'Windows'
+        run: |
+          PYTHONPATH=scripts python -c 'import pathlib, sys, build_wheel as wheel
+          wheel.check_binary("folo.exe", pathlib.Path(sys.argv[1]).read_bytes(), wheel.parse_platform("win_amd64"))
+          ' "$CARGO_TARGET_DIR/$TARGET/release/folo.exe"
       - name: smoke test
         run: |
           set -euo pipefail
@@ -354,6 +375,23 @@ jobs:
           if command -v sha256sum >/dev/null; then sum=$(sha256sum "$archive"); else sum=$(shasum -a 256 "$archive"); fi
           printf '%s  %s\n' "${sum%% *}" "$archive" > "$archive.sha256"
           cat "$archive.sha256"
+      # On Linux, debug info is inside the program: in 0.1.0 it was 324 of 447 MB. Backtraces name functions without it.
+      # The wheel and the Docker image leave it out too. A stripped program still has a tiny .debug_gdb_scripts.
+      - name: no debug info in the archive
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          packed=$RUNNER_TEMP/packed-folo
+          tar -xzOf "dist/folo-$TARGET.tar.gz" "folo-$TARGET/folo" > "$packed"
+          sections=$(objdump -h "$packed")
+          size=$(stat -c %s "$packed")
+          rm "$packed"
+          echo "folo: $((size / 1000000)) MB, archive: $(($(stat -c %s "dist/folo-$TARGET.tar.gz") / 1000000)) MB" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          if grep -E '\.debug_(info|line) ' <<<"$sections"; then
+            echo "::error::folo contains debug info, which makes the download more than twice as large"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.target }}
@@ -535,11 +573,24 @@ jobs:
         run: echo "CARGO_TARGET_DIR=$(cygpath -m "$RUNNER_TEMP")/folo-desktop-release-target" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         if: steps.desktop.outputs.present == 'true'
+      # With the C runtime linked in, as in the cli job.
       - name: build
         if: steps.desktop.outputs.present == 'true'
         env:
           ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
+          RUSTFLAGS: -C target-feature=+crt-static
         run: bash tools/ci-retry.sh cargo build --profile dist --locked --manifest-path apps/desktop/Cargo.toml
+      # The cli job's check.
+      - uses: actions/setup-python@v5
+        if: steps.desktop.outputs.present == 'true'
+        with:
+          python-version: "3.13"
+      - name: no Visual C++ runtime
+        if: steps.desktop.outputs.present == 'true'
+        run: |
+          PYTHONPATH=scripts python -c 'import pathlib, sys, build_wheel as wheel
+          wheel.check_binary("folo-desktop.exe", pathlib.Path(sys.argv[1]).read_bytes(), wheel.parse_platform("win_amd64"))
+          ' "$CARGO_TARGET_DIR/dist/folo-desktop.exe"
       - name: smoke test
         if: steps.desktop.outputs.present == 'true'
         env:
@@ -761,6 +812,13 @@ jobs:
           "$RUNNER_TEMP/bin/folo" --version
           "$RUNNER_TEMP/bin/folo" doctor --json | grep -q '"web_source":"embedded"'
           "$RUNNER_TEMP/bin/folo" doctor --json | grep -q '"web_folo_wasm":true'
+          # The printed PATH line, pasted in a new home folder: for zsh, and without SHELL. The folder has an apostrophe.
+          home="$RUNNER_TEMP/home" dir="$RUNNER_TEMP/it's/bin"; mkdir -p "$home"
+          for shell in SHELL=/bin/zsh "-u SHELL"; do
+            line=$(env $shell sh assets/install.sh --base-url "$PWD/assets" --dir "$dir" 2>&1 | sed -n 's/^folo-install: add .* e\.g\. //p')
+            HOME="$home" sh -c "$line"
+          done
+          for rc in .zshrc .profile; do test "$(sh -c '. "$1" && command -v folo' sh "$home/$rc")" = "$dir/folo"; done
           # A tampered archive must be refused.
           cp -r assets bad && echo junk >> bad/folo-x86_64-unknown-linux-gnu.tar.gz
           if sh assets/install.sh --base-url "$PWD/bad" --dir "$RUNNER_TEMP/bad"; then exit 1; fi

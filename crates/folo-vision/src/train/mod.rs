@@ -16,12 +16,14 @@ mod epoch;
 mod events;
 pub(crate) mod feed;
 pub mod gauge;
+mod image_cache;
 pub mod local_swarm;
 mod lora;
 mod optim;
 mod plots;
 mod run;
 mod setup;
+mod sources;
 pub mod swarm;
 mod teacher;
 #[cfg(test)]
@@ -39,6 +41,8 @@ pub use auto_batch::{
 };
 pub use aux_head::{AuxBackboneHead, AuxBackboneLevel, AuxBranch};
 pub use bn_recal::{BnRecalReport, recalibrate_bn_stats};
+pub use checkpoint::open_checkpoint;
+pub(crate) use checkpoint::{DOWNLOAD_CHUNK, download_all};
 pub use config::{
     DEFAULT_DFL_OT_WEIGHT, FOLO2_CAUTIOUS_WEIGHT_DECAY, FOLO2_RPIOU_BOX_GAIN, LrScheduleKind, MuSgdConfig,
     OptimizerChoice, ResolvedOptim, TrainConfig, TrainRecipe, WsdTailKind, default_workers, f32_decimal,
@@ -55,6 +59,7 @@ pub use gauge::{GAUGE_TARGET_NORM, GaugeNormReport, apply_floor_gauge_norm};
 pub use local_swarm::{LocalExchange, LocalSwarmTrainer, resume_local_swarm, train_local_swarm};
 pub use run::{early_stopped_at, update_best};
 pub use setup::{resumed_close_mosaic, schedule_warnings};
+pub use sources::SourceFiles;
 pub use teacher::{resolve_teacher, resolve_teachers};
 pub use trackers::{TrackerConfig, TrainTracker};
 
@@ -84,6 +89,13 @@ pub const MUSGD_CLS_LR_FACTOR: f64 = 3.0;
 pub const MAX_NONFINITE_BATCHES: usize = 10;
 /// Extra `folo.train` key holding the number of training images, checked on resume.
 pub const TRAIN_IMAGES_KEY: &str = "train_images";
+/// Extra `folo.train` and `config.json` key holding the run's [`SourceFiles`].
+pub const SOURCES_KEY: &str = "source_sha256";
+/// Extra `folo.train` key holding the CRC-32 of the checkpoint's data section, checked on resume. A file without it, such
+/// as one of an older FOLO, is not checked.
+pub const DATA_CRC_KEY: &str = "data_crc32";
+/// Extra `folo.train` key holding the CRC-32 of the averaged weights only, for what reads nothing else of a checkpoint.
+pub const EMA_CRC_KEY: &str = "ema_crc32";
 /// Present only for runs that exclude pseudo-label ignore regions from repeat-factor sampling.
 const RFS_POSITIVE_EPOCH_LEN: &str = "rfs_positive_epoch_len";
 /// Extra `folo.train` key holding the epochs at the end of the run with mosaic off.
@@ -128,8 +140,13 @@ pub struct TrainOptions {
     pub stop: Arc<AtomicBool>,
     /// Start from these weights (transfer learning; ignored by [`Trainer::resume`]).
     pub weights: Option<PathBuf>,
-    /// How the training loader keeps images between epochs.
+    /// How the training loader keeps images between epochs. It does not change what is trained.
     pub cache: folo_data::CacheMode,
+    /// The folder of [`folo_data::CacheMode::Disk`], which needs it. Runs and datasets can share it.
+    pub cache_dir: Option<PathBuf>,
+    /// Warnings of the caller for the log of the run, such as
+    /// [`LoadReport::left_out_warning`](folo_data::LoadReport::left_out_warning).
+    pub warnings: Vec<String>,
     /// Test support: pauses the run at chosen epoch boundaries.
     #[doc(hidden)]
     pub after_epoch: Option<Box<dyn EpochHook>>,
@@ -154,6 +171,8 @@ impl Default for TrainOptions {
             stop: Arc::new(AtomicBool::new(false)),
             weights: None,
             cache: folo_data::CacheMode::None,
+            cache_dir: None,
+            warnings: Vec::new(),
             after_epoch: None,
         }
     }
@@ -170,6 +189,9 @@ pub struct ResumeOverrides {
     pub data_format: Option<folo_data::Format>,
     /// Distillation from the resumed epoch on (`None` keeps what the run stored).
     pub distill: Option<crate::loss::DistillConfig>,
+    /// The teacher was named for this resume, so a teacher file with other content than before is intended. Without it,
+    /// such a file fails the resume, unless [`Self::distill`] names another teacher than the run stored.
+    pub new_teacher: bool,
     /// Another [`TrainConfig::max_time_secs`] (`None` keeps the stored one). The time counts again from the resume.
     pub max_time_secs: Option<f64>,
 }
@@ -227,12 +249,14 @@ pub struct Trainer {
     opts_dir: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     pending_logs: Vec<(LogLevel, String)>,
+    disk_cache_warned: image_cache::Warned,
     warnings: Vec<String>,
     at_boundary: bool,
     consecutive_bad: usize,
     wiou_iou_mean: f32,
     wiou_iou_mean_o2o: f32,
     extra_meta: BTreeMap<String, String>,
+    sources: Option<SourceFiles>,
     last_saved: Option<(PathBuf, u32)>,
     scaler: Option<GradScaler>,
     prefetched: Option<(u32, feed::TrainSource)>,
@@ -341,6 +365,11 @@ impl Trainer {
         self.auto_batch_plan.as_ref()
     }
 
+    /// The files the run took weights from, `None` when it was resumed from a checkpoint that does not say.
+    pub fn sources(&self) -> Option<&SourceFiles> {
+        self.sources.as_ref()
+    }
+
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -388,6 +417,9 @@ impl Trainer {
         });
         if let (Some(plan), Some(map)) = (&self.auto_batch_plan, obj.as_object_mut()) {
             map.insert("auto_batch".into(), serde_json::json!(plan));
+        }
+        if let Some(s) = &self.sources {
+            obj[SOURCES_KEY] = serde_json::json!(s);
         }
         if let Some(s) = &self.swarm {
             obj["swarm"] = serde_json::json!({"rank": s.rank(), "size": s.size(), "local_images": s.images(self.loader.epoch_len())});

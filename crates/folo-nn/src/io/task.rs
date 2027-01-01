@@ -13,7 +13,7 @@ use super::meta::{
     CommonOpt, FORMAT_VERSION, FileKind, FloatDType, Metadata, drop_checkpoint_keys, parse_common_opt,
     parse_format, parse_kind, take_req, write_optional_meta,
 };
-use super::{ensure_err, parse_json, to_json};
+use super::{config_error, ensure_err, parse_json, to_json};
 use crate::{Error, Result};
 
 /// Task identifier carried by `folo.task` (docs/FORMAT.md).
@@ -174,7 +174,7 @@ impl CustomMetadata {
 
     /// Deserialise `folo.config` into a strongly typed config struct.
     pub fn parse_config<C: DeserializeOwned>(&self) -> Result<C> {
-        serde_json::from_value(self.config.clone()).map_err(|e| Error::Metadata(format!("folo.config: {e}")))
+        serde_json::from_value(self.config.clone()).map_err(|e| config_error(&e, self.version.as_deref()))
     }
 
     /// Validate all non-detection metadata invariants (docs/FORMAT.md).

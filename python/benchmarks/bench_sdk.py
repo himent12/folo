@@ -96,6 +96,7 @@ def stub_tracker(sdk: SimpleNamespace, count: int) -> Any:
     report = {
         "frame_id": 9, "active_count": count, "lost_count": 1,
         "tracks": [dict(zip(("x1", "y1", "x2", "y2", "score", "class_id"), b), track_id=i + 1, age=9, hits=8) for i, b in enumerate(boxes(count))],
+        "sources": list(range(count)),
     }
     found = ffi.CFoloTrackList(
         tracks=ctypes.cast(tracks, ctypes.POINTER(ffi.CFoloTrackedDetection)), count=count, frame_id=9,
@@ -114,6 +115,34 @@ def stub_tracker(sdk: SimpleNamespace, count: int) -> Any:
     return tracker
 
 
+def stub_map(sdk: SimpleNamespace, task: str, width: int, height: int) -> Any:
+    """A model for semantic segmentation or depth whose native library returns a map at once."""
+    ffi, pixels = sdk.ffi, width * height
+    report = {
+        "image": {"width": width, "height": height}, "timing": {"preprocess_ms": 1.0, "inference_ms": 2.0, "postprocess_ms": 0.5, "total_ms": 3.5},
+        "device": "cpu", "precision": "f32", "effective": {"imgsz": 640},
+    }
+    text = json.dumps(report, separators=(",", ":")).encode()
+    timing = ffi.CFoloTiming(1.0, 2.0, 0.5, 3.5)
+    if task == "semseg":
+        shares = (ffi.CFoloClassShare * 1)(ffi.CFoloClassShare(3, pixels, 1.0, b"class 3"))
+        kind, found = sdk.folo.SemanticSegmenter, ffi.CFoloSemsegResult(width, height, (ctypes.c_uint8 * pixels)(), pixels, shares, 1, timing, text)
+    else:
+        kind, found = sdk.folo.DepthEstimator, ffi.CFoloDepthResult(width, height, (ctypes.c_float * pixels)(), pixels, 1.0, 1.0, 1.0, timing, text)
+
+    def predict(*args: Any) -> int:
+        args[-1]._obj.contents = found
+        return 0
+
+    lib = object.__new__(ffi.FoloLib)
+    setattr(lib, f"folo_{task}_predict_image", predict)
+    setattr(lib, f"folo_{task}_result_free", lambda ptr: None)
+    model = object.__new__(kind)
+    ffi._NativeHandle.__init__(model, lib, kind.__name__, lambda handle: None)
+    model._handle, model._info = ctypes.c_void_p(1), SimpleNamespace(classes=CLASSES)
+    return model
+
+
 def images() -> Dict[str, Tuple[Any, bool]]:
     """Every in-memory source the SDK accepts, as ``name: (source, bgr)``."""
     pixels = os.urandom(4096) * (WIDTH * HEIGHT * 4 // 4096 + 1)
@@ -128,6 +157,7 @@ def images() -> Dict[str, Tuple[Any, bool]]:
         found.update({
             "NumPy RGB": (frame, False), "NumPy RGB crop": (frame[:, 8:-8], False), "NumPy BGR": (frame, True),
             "NumPy BGR crop": (frame[:, 8:-8], True), "NumPy BGRA": (frame4, True),
+            "NumPy BGR[..., ::-1]": (frame[..., ::-1], False), "NumPy RGBA[..., :3]": (frame4[..., :3], False),
         })
     if (pil := sys.modules.get("PIL.Image")) is not None:
         image, image4 = pil.frombytes("RGB", (WIDTH, HEIGHT), rgb), pil.frombytes("RGBA", (WIDTH, HEIGHT), rgba)
@@ -150,8 +180,18 @@ def calls(sdk: SimpleNamespace, args: argparse.Namespace) -> Dict[str, Callable[
             found[f"predict + raw_json, {count} boxes"] = lambda d=detector: d.predict(small, conf=0.25).raw_json
         if count:
             found[f"track, {count} boxes"] = lambda t=tracker, r=result: t.update(r)
+            points = tuple(((box.x1, box.y1, 1.0),) for box in result.boxes)
+            pose = sdk.folo.PoseResult(
+                result.width, result.height, result.boxes, result.timing, "cpu", "f32", result.effective, keypoints=points, kpt_shape=(1, 3),
+            )
+            found[f"track + keypoints, {count} poses"] = lambda t=tracker, p=pose: sdk.folo.Results(p, {}, tracks=t.update(p)).keypoints
     several = stub_detector(sdk, 5, batch=8)
     found["predict_batch of 8, 5 boxes"] = lambda: several.predict_batch([small] * 8)
+    if hasattr(sdk.folo, "DepthEstimator"):
+        for task, title in (("semseg", "class map"), ("depth", "depth map")):
+            for width, height in ((WIDTH, HEIGHT), (2 * WIDTH, 2 * HEIGHT)):
+                model = stub_map(sdk, task, width, height)
+                found[f"{title}, {width}x{height}"] = lambda m=model: m.predict(small)
     sources = images()
     for name, (source, bgr) in sources.items():
         found[f"image: {name}"] = lambda s=source, b=bgr: sdk.images.normalize_source(s, bgr=b)
@@ -189,7 +229,7 @@ def main() -> None:
     old, new = calls(before, args), calls(after, args)
     print("| case | before (us) | after (us) | speedup | rounds won |\n|---|---:|---:|---:|---:|")
     for name in old:
-        if args.only not in name:
+        if args.only not in name or name not in new:
             continue
         repeats = max(1, min(2000, int(0.01 / max(1e-7, seconds(old[name], 2)))))
         pairs = []

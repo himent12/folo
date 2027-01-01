@@ -32,7 +32,7 @@ pub mod web;
 pub mod world;
 
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,7 +41,8 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use tokio::net::TcpListener;
+use axum::serve::{Listener, ListenerExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tower_http::CompressionLevel;
 use tower_http::compression::CompressionLayer;
@@ -426,7 +427,7 @@ impl Server {
     ) -> std::io::Result<()> {
         self.warn_unprotected_listener(&listener);
         let shutdown = self.shutdown.clone();
-        let served = axum::serve(listener, self.router)
+        let served = axum::serve(no_delay(listener), self.router)
             .with_graceful_shutdown(async move {
                 signal.await;
                 tracing::info!("shutting down");
@@ -483,6 +484,15 @@ pub async fn shutdown_signal() {
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+/// Sends small writes at once, as the HTTPS listener does. Otherwise a live event that is written just after another one
+/// waits until the client has acknowledged that one, a full round trip, and an answer on another connection can
+/// overtake it.
+fn no_delay(listener: TcpListener) -> impl Listener<Io = TcpStream, Addr = SocketAddr> {
+    listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    })
 }
 
 #[cfg(test)]
@@ -546,6 +556,14 @@ mod tests {
             sizes.push(axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().len());
         }
         assert!(sizes[0] > 100_000 && sizes[1] * 100 < sizes[0] * 15, "{sizes:?}");
+    }
+
+    #[tokio::test]
+    async fn plain_http_connections_send_small_writes_at_once() {
+        let mut listener = no_delay(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let client = TcpStream::connect(listener.local_addr().unwrap());
+        let (client, (tcp, _)) = tokio::join!(client, listener.accept());
+        assert!(client.is_ok() && tcp.nodelay().unwrap());
     }
 
     #[test]

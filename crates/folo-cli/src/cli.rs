@@ -57,9 +57,9 @@ define_subcommands! {
     #[allow(clippy::large_enum_variant)]
     pub enum Command {
         Serve(ServeArgs) => "Run the HTTP API (docs/API.md) and serve FOLO Studio.",
-        Describe(DescribeArgs) => "Print the CLI surface, one command, or a detection, segmentation or pose .folo file summary as JSON.",
+        Describe(DescribeArgs) => "Print the CLI surface, one command, or a summary of the .folo file of a detector or another vision model as JSON.",
         Doctor(DoctorArgs) => "Check the environment: version, OS, CPU, memory, GPU adapters and the one FOLO picks, web app build.",
-        #[command(allow_negative_numbers = true)] Train(TrainArgs) => "Train a detector, or a segmentation or pose model with --task.",
+        #[command(allow_negative_numbers = true)] Train(TrainArgs) => "Train a detector, or a segmentation, pose, classification or oriented-box model with --task.",
         Stop(StopArgs) => "Ask a running `folo train` to stop after its current batch (it keeps the last epoch's checkpoint; a request\nthat comes after its last batch ends `completed`).\n\nA run is the CLI's to stop while a `folo train` process holds its folder, also a FOLO server's run resumed in\nplace with `folo train --resume`; a server's run folder (`run.json`) that no `folo train` holds is stopped in\nStudio or with POST /api/runs/{id}/stop. A run of an older FOLO can be stopped once it is resumed with this\nversion (it then gets its folo-train.json); a finished one needs no stop.",
         Val(ValArgs) => "Evaluate weights on a dataset split (mAP, precision, recall).",
         Predict(PredictArgs) => "Run inference on images, folders, video files, or live streams (stdin RGB24 / HTTP MJPEG / RTSP).",
@@ -97,7 +97,7 @@ define_args! {
     }
     /// `folo describe`.
     pub struct DescribeArgs {
-        @pos(command: Vec<String>, "Describe one command, e.g. `train` or `dataset check`, or inspect a detection, segmentation or pose MODEL.folo file."),
+        @pos(command: Vec<String>, "Describe one command, e.g. `train` or `dataset check`, or inspect the MODEL.folo file of a detector or another vision model, or a downloaded published model by name, e.g. `folo-n`."),
         @flag(no_mcp_tools, "Leave out `mcp_tools` (the `folo mcp` tool schemas), which most of the full output is."),
     }
     /// `folo stop`.
@@ -114,6 +114,7 @@ define_value_enums! {
     pub enum CacheArg [Default] {
         #[default] None => "Decode every image every epoch.",
         Ram => "Decoded and resized images in memory.",
+        Disk => "Decoded images in FOLO's cache folder, shrunk to the training size.",
     }
     /// Which `folo train --json` records to print.
     pub enum JsonEvents [Default] {
@@ -148,7 +149,7 @@ define_value_enums! {
         F16 => "Half-precision (`f16`) floating weights (~50% smaller storage footprint).",
     }
 }
-impl_enum_from!(CacheArg => folo_data::CacheMode { None, Ram });
+impl_enum_from!(CacheArg => folo_data::CacheMode { None, Ram, Disk });
 impl_enum_from!(OptimizerArg => folo_vision::train::OptimizerChoice { Auto, Sgd, Adamw, Musgd });
 impl_enum_from!(RecipeArg => folo_vision::train::TrainRecipe { Standard, Frontier, Vit, ConvNeXt });
 impl_enum_from!(OptimizerArg => folo_api::Optimizer { Auto, Sgd, Adamw, Musgd });
@@ -215,10 +216,10 @@ define_args! {
     /// `folo train`. Mirrors `TrainConfig` in docs/API.md (plus the docs/MODEL.md §8.1 recipe keys).
     #[command(group(clap::ArgGroup::new("input").required(true).multiple(true).args(["data", "resume"])))]
     pub struct TrainArgs {
-        @enum_def(task: TaskArg = TaskArg::Detect, "What the model learns. `segment` and `pose` read YOLO datasets with polygons or keypoints and take fewer of these\nflags (docs/CLI.md, Segmentation and pose)."),
+        @enum_def(task: TaskArg = TaskArg::Detect, "What the model learns. `segment`, `pose` and `obb` read YOLO datasets with polygons, keypoints or rotated boxes,\nand `classify` a folder of images per class. All take fewer of these flags (docs/CLI.md)."),
         @opt(data: String, "Dataset: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or VOC .xml."),
         @enum_def(format: FormatArg = FormatArg::Auto, "Format of --data: auto (detect from the files), or yolo / coco / voc for a folder that has multiple."),
-        @arg(model: String, [long, visible_alias = "arch", default_value = "folo-n"], "Architecture for training from scratch (folo-n through folo-x or folo2-n through folo2-x).\nUse --weights for published models. A local .folo file also starts a fine-tune."),
+        @arg(model: String, [long, visible_alias = "arch", default_value = "folo-n"], "Architecture for training from scratch (folo-n through folo-x or folo2-n through folo2-x).\nEven folo-n starts from random weights here: --weights folo-n fine-tunes the published model.\nA local .folo file also starts a fine-tune."),
         @arg(recipe: RecipeArg, [long, value_enum, default_value_t = RecipeArg::Standard, conflicts_with_all = ["cloud", "resume"]], "Zero-teacher training recipe: standard (default), frontier (FOLO v2 CNN breakthrough recipe), vit or\nconvnext (Frontier + a scale-matched ViT+STA or ConvNeXt backbone with automatic AdamW + LLRD). Explicit flags\nand `--set` override any recipe field."),
         @arg(weights: Option<String>, [long, conflicts_with = "model"], "Start from these weights (transfer learning; the architecture is theirs): a .folo file (local training) or a\nmodel id / published name in the store such as folo-n (`folo weights list`; download with `folo weights pull`)."),
         @arg(teacher: Option<String>, [long, conflicts_with = "cloud"], "Distil from this frozen teacher (docs/MODEL.md §8.9): a .folo file, a published name such as folo-s,\nor a comma-separated list of teachers (`path1.folo,path2.folo`) for multi-teacher logit ensembling\n(equal-weight by default, or weighted via `--set distill.teacher_weights=[w1,w2,...]`),\nwith the student's classes, reg_max and strides. Starts with distill.cls_gain 0.5, distill.dfl_gain 1.5,\nand distill.temperature 4; change them with --set distill.<key>=<value>."),
@@ -230,7 +231,7 @@ define_args! {
         @def(imgsz: u32 = 640, "Square input size in pixels [64..=4096, multiple of 32]."),
         @arg(device: String, [long, default_value = "auto", conflicts_with = "cloud"], "Device: auto, cpu, gpu:<n>, comma-separated local GPUs (`gpu:0,1`, `gpu:0,1,2,3`), or `gpu:all` to train across all top-tier local hardware GPUs."),
         @arg(workers: Option<usize>, [long, conflicts_with = "cloud"], "Data loader worker threads [default: min(cores, 16)]."),
-        @arg(cache: CacheArg, [long, value_enum, default_value_t = CacheArg::None, conflicts_with = "cloud"], "Keep the training images between epochs: `ram` decodes each once and keeps it resized in memory (faster\nepochs for large JPEGs; refused up front when it does not fit). The batches are the same either way."),
+        @arg(cache: CacheArg, [long, value_enum, default_value_t = CacheArg::None, conflicts_with = "cloud"], "Keep the training images between epochs: `ram` decodes each once and keeps it resized in memory (faster\nepochs for large JPEGs; refused up front when it does not fit), and `disk` keeps it in files under\n$FOLO_CACHE_DIR/images (default ~/.folo/cache/images), also for later runs. The batches are the same either way."),
         @arg(classes: Vec<String>, [long, value_name = "CLASS", value_delimiter = ',', conflicts_with = "cloud"], "Train on these classes only (comma-separated names or ids, e.g. `person,car` or `0,2`; `name:X` or `id:N` when\nboth could be meant, `id:N` for a name with a comma). They are numbered from 0 in the order of the dataset. Boxes of other classes are ignored,\nand their images stay as background."),
         @arg(single_cls: bool, [long, conflicts_with = "cloud"], "Train with all classes (or all of --classes) as one class, `object`."),
         @arg(fraction: f64, [long, default_value_t = 1.0, conflicts_with = "cloud"], "Share of the training images to use, in (0, 1]; --seed chooses them. Validation keeps all its images."),

@@ -591,6 +591,28 @@ fn partition_workers_and_heterogeneous_swarm_auto_batch_preserve_limits_and_wd_e
     assert_eq!(plan.chosen_batch, single_small.chosen_batch);
     assert_eq!(cfg.batch, plan.chosen_batch);
 
+    // Where not even one image fits, the error proposes `--amp` only to a run without it.
+    let tiny = MemoryBudget { limits: MemoryLimits { dedicated_bytes: Some(64 << 20), ..big.limits }, ..big };
+    for amp in [false, true] {
+        let mut cfg = TrainConfig { arch: "folo-n".into(), auto_batch: true, amp, ..TrainConfig::default() };
+        let gpus = [(Device::Gpu(0), big), (Device::Gpu(1), tiny)];
+        let mut probe = cfg.clone();
+        let error = resolve_swarm_auto_batch_for_budgets(
+            &mut cfg,
+            &mut probe,
+            &mconf,
+            256,
+            2,
+            None,
+            Device::Gpu(0),
+            &gpus,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cannot fit training on gpu:1: batch 1 does not fit"), "{error}");
+        assert_eq!(error.contains("try --amp if `folo doctor` shows tensor cores"), !amp, "{error}");
+    }
+
     // When rank 0 has the smaller VRAM and gpu:1 is larger, rank 0 caps val_batch explicitly.
     let mut cfg_r0_small = TrainConfig {
         arch: "folo-n".into(),
@@ -683,8 +705,10 @@ fn root_error_is_the_first_aborting_rank_then_any_failing_rank() {
     assert_eq!(code(None, vec![ok(), oom(), peer()]).unwrap().0, "gpu_out_of_memory");
     assert_eq!(code(Some(0), vec![ok(), peer()]).unwrap().0, "training_failed");
     assert!(code(Some(1), vec![peer(), Err(())]).unwrap().1.contains("swarm worker 2 panicked"));
-    // A failed thread spawn leaves a single outcome for the rank that never ran.
-    assert_eq!(code(Some(3), vec![peer()]).unwrap().0, "training_failed");
+    // A rank whose thread cannot be spawned comes last, after those that ran. An earlier panic stays the cause.
+    let not_spawned = || Ok(Err(Error::Failed("cannot spawn".into())));
+    assert!(code(Some(2), vec![peer(), peer(), not_spawned()]).unwrap().1.contains("cannot spawn"));
+    assert!(code(Some(0), vec![Err(()), not_spawned()]).unwrap().1.contains("swarm worker 1 panicked"));
     assert_eq!(code(None, vec![ok(), ok()]), None);
 }
 

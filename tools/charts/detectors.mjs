@@ -27,6 +27,6 @@ export function downloads(opts, { rows }) {
     text(px + dx, py + dy + (tiny ? 20 : 24), `${score(r)} AP · ${mb(r)} MB`, tiny ? 15 : 17, g.secondary, 400, anchor, true);
   }
   return g.finish(bottom + 74, tiny
-    ? ['FOLO v2 with optional edge refinement', 'YOLO26’s default end-to-end head', 'Training data and budgets differed.']
-    : ['FOLO v2 with optional edge refinement   ·   YOLO26 default end-to-end (E2E)', 'File sizes include packaging. Both FOLO models expand in memory.', 'FOLO trained on COCO alone. YOLO26 used Objects365 pretraining.']);
+    ? ['FOLO with optional edge refinement', 'YOLO26’s default end-to-end head', 'Training data and budgets differed.']
+    : ['FOLO with optional edge refinement   ·   YOLO26 default end-to-end (E2E)', 'File sizes include packaging. Both FOLO models expand in memory.', 'FOLO trained on COCO alone. YOLO26 used Objects365 pretraining.']);
 }

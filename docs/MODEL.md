@@ -1,8 +1,9 @@
-# FOLO detector: model and training specification (v1)
+# FOLO detector: model and training specification
 
-This is the normative spec for the FOLO detector family (`folo-n/s/m/l/x`), its loss, its training recipe and its
-inference path. folo-nn implements the blocks, folo-vision implements the model, head, assigner, loss, trainer and
-predictor. If code and this file disagree, one of them is a bug: fix the code, or change this file in the same PR.
+This is the normative spec for the FOLO detectors, their loss, their training recipe and their inference path.
+Sections 2 to 6 define the V1 architecture and section 11 defines V2. folo-nn implements the blocks, folo-vision
+implements the model, head, assigner, loss, trainer and predictor. If code and this file disagree, one of them is a bug:
+fix the code, or change this file in the same PR.
 
 Conventions used throughout:
 - Tensors are `NCHW`, `f32`. Images enter the model as RGB in `[0, 1]` (`u8 / 255`), no mean/std normalisation.
@@ -16,16 +17,36 @@ Conventions used throughout:
 - Input height and width must be multiples of 32 (the largest stride). Training and validation use square inputs;
   prediction may use rectangular ones (§9.2).
 
+## Model names and architectures
+
+The public model names are `folo-n` (Nano), `folo-s` (Small), `folo-m` (Medium), `folo-l` (Large) and `folo-x`
+(Extra large). `folo-n` and `folo-s` have [pretrained downloads](CLI.md#weights).
+
+FOLO has two detector architectures. **V1** is the earlier, legacy architecture. **V2** is the new one, called
+FOLO v2-Iso in §11. Training from scratch chooses between them by name, and `folo2-*` is the technical name of V2:
+
+| In a command | What it uses |
+|---|---|
+| `folo predict --model folo-n`, `folo train --weights folo-n` | the cached download of that name, or a local file if one has exactly that path. The architecture is the one stored in the file |
+| `folo train --model folo-n` to `folo-x` | a new V1 model |
+| `folo train --model folo2-n` to `folo2-x` | a new V2 model (`--recipe frontier`, `vit` and `convnext` work only with V2) |
+
+A file name does not settle the architecture. The current `folo-n.folo` is a V1 model with the
+[compact box head](#compact-nano-box-head), and the current `folo-s.folo` is a V2 model. Every detector file
+records its own in [`folo.config`](FORMAT.md): `"family": "folo"` is V1 and `"family": "folo2"` is V2. The `v2` in the
+release tag `models-v2` and in older weights such as `folo-n-coco-v2` counts releases or training runs, not
+architectures.
+
 ## 0. Summary of decisions
 
-| topic | FOLO v1 choice |
+| topic | V1 choice |
 |---|---|
 | topology | YOLO11-class: Conv stem, C3k2 stages, SPPF, C2PSA (attention at P5 only), PAN-FPN neck, 3 levels (P3/P4/P5, strides 8/16/32) |
 | scales | `n s m l x` = YOLO11 depth/width/max-channel multipliers; parameter shapes identical to YOLO11 (verified, §4) |
 | head | anchor-free, decoupled box/class branches, DFL box regression with `reg_max = 16`, one-to-many + NMS by default; `head = "o2o"` adds the NMS-free one-to-one branch (dual assignment, predicts without NMS, §6.6) |
 | assigner | task-aligned (TAL): `top_k = 10`, `alpha = 0.5`, `beta = 6.0`, CIoU overlaps, small-target box enlargement to 16 px, deterministic ties |
 | loss | `7.5 · CIoU + 0.5 · BCE + 1.5 · DFL`, each normalised by the target-score sum, times the batch size |
-| optimizer | `auto`: MuSGD (SGD + Nesterov plus a Muon step on conv weights) for every run since rule 4; v1 picked AdamW for short runs, SGD for long ones (§8.2) |
+| optimizer | `auto`: MuSGD (SGD + Nesterov plus a Muon step on conv weights) for every run since rule 4; the first version picked AdamW for short runs, SGD for long ones (§8.2) |
 | schedule | linear LR decay to `lrf = 0.01`, 3 warmup epochs (bias LR 0.1 → lr0, momentum 0.8 → 0.937), nominal batch 64 via gradient accumulation |
 | EMA | `d = 0.9999 · (1 − exp(−updates / 2000))`, over parameters and BN running stats |
 | precision | f32 training by default, opt-in f16 AMP with dynamic loss scaling (§8.8); f32, f16, or CPU int8 (§9.6) inference after Conv+BN fusion |
@@ -91,7 +112,7 @@ are broken by index and conflicts are resolved only among the ground truths that
 reference leaves ties to the GPU top-k, and resolves conflicts across all ground truths. Ours is deterministic and
 easier to test.
 
-**Optimizer: SGD and AdamW in v1, MuSGD since.** v1 left out MuSGD (YOLO26: a batched Newton–Schulz
+**Optimizer: SGD and AdamW at first, MuSGD since.** The first version left out MuSGD (YOLO26: a batched Newton–Schulz
 orthogonalisation for every conv weight, a lot of new kernel surface for a gain reported mainly on long COCO runs)
 and had `auto` pick SGD with Nesterov momentum for long runs and AdamW with the reference's class-count-fitted LR for
 short runs and small datasets. MuSGD has since been implemented (§8.2) and measured: it beats both on every run
@@ -101,7 +122,7 @@ length tried, fine-tunes included, so `auto` rule 4 picks it everywhere (docs/no
 epochs (it removes the train/test distribution gap), EMA (smoother, better validation weights for one extra copy of the weights), LR and
 momentum warmup with a high bias LR (stability in the first epoch), gradient-norm clipping at 10 (insurance against
 spikes), the nominal batch of 64 with gradient accumulation (the recipe works at any batch size that fits in memory),
-and the prior-probability bias init (a sane initial classification loss). **Left out of v1:** mixup, copy-paste,
+and the prior-probability bias init (a sane initial classification loss). **Left out of the first version:** mixup, copy-paste,
 multi-scale training, rectangular training batches, AMP, label smoothing and test-time augmentation. They are
 either small or negative for n/s models, or they add pipeline complexity before we can measure them.
 
@@ -519,15 +540,32 @@ operations does not predict the latency gain at any particular confidence thresh
 
 Select the head with `folo train --model folo-n --set compact_box=true`. When
 fine-tuning compact weights, `folo train --weights` inherits the head unless
-overridden. For v1 cross-dataset pretraining where `max(C_P3, min(nc, 100))`
-would change between pretraining and target class counts (such as 365-class
-Objects365 pretraining to 80-class COCO on `folo-n`, where 365-class pretraining
-defaults `c_cls` to 100 while 80-class COCO defaults to 80), `--set cls_channels=80` fixes the v1
-classification branch hidden width so every classification conv and matched
-class output row transfers cleanly into the target detector. Training with a different width uses partial transfer. The
+overridden. Training with a different width uses partial transfer. The
 [warm start](notes/compact-nano.md) fits the replacement branches on the original
 detector's features before full training. Inference and export read the
 [checkpoint field](FORMAT.md) automatically.
+
+#### Class branch width when fine-tuning
+
+On the V1 `folo-n`, where `C_P3` is 64, `c_cls` follows the class count: 64 for up to 64 classes, then the class count,
+and at most 100. The larger V1 models always use `C_P3`, and V2 does not use the class count. So a fine-tune of Nano can
+get another class branch than its weights file has. Layers of another shape cannot be loaded and start fresh. From the
+80 classes of COCO to a dataset with 10 classes, for example:
+
+| `folo train --weights folo-n` | `c_cls` | Tensors loaded | What starts fresh |
+|---|---:|---:|---|
+| default | 64 | 366 of 417 | the 6 class outputs, and 45 tensors of `pw0`, `dw1` and `pw1` in the class branch |
+| `--set cls_channels=80` | 80 | 411 of 417 | the 6 class outputs |
+
+`cls_channels` sets `c_cls` for V1 models, here to the width of the file. With 10 classes this adds 15,136 fused
+parameters (0.65%). The option is stored in the new file, and a fine-tune from that file inherits it. Use it in pretraining
+too if the class count will change: 100 or more classes would get a width of 100, and `--set cls_channels=80` makes
+every hidden layer fit a model for the 80 classes of COCO.
+
+`transfer_match_classes` copies the outputs of classes with the same name. This needs the same width too. A class is a
+row of the output weight and of its bias, so where the weight does not fit or is not in the file, the bias stays fresh
+as well. The training log reports the loaded tensors, a class branch of another width, and how many class outputs were
+copied.
 
 ### 6.2 Anchors
 Level `l` with stride `s_l ∈ {8, 16, 32}` has a grid `H_l × W_l = (H / s_l) × (W / s_l)`. Anchor points are cell centres
@@ -1272,11 +1310,12 @@ Its batches are the same whenever it starts (everything is seeded by the epoch a
 run ends (finished, stopped, stopped early or failed) a loader started for an epoch that will not train is dropped,
 joining its workers and the feeder. The epoch's checkpoint is snapshotted on the training thread (every tensor
 downloaded to the host) and its files (`weights/last.folo`, `best.folo` when it improved, the samples) are written by a
-writer thread, each to a temporary name, synced and renamed, while the next epoch trains; the `epoch` event and every
-event after it wait until the files are on disk (docs/API.md), and the next epoch's end, a stop, a failure and the
-end of the run wait for the write (one at a time; a wait at the next epoch's end counts in that epoch's
-`duration_s`). A write that fails fails the run without that epoch's event. A trainer dropped with a write in
-flight (a panic) waits for it without delivering any event.
+writer thread, each to a temporary name, synced and renamed, while the next epoch trains. That thread also computes
+the checkpoint's two [checksums](FORMAT.md#checksum-of-a-checkpoint), and a resume compares the one of the whole file.
+The `epoch` event and every event after it wait until the files are on disk (docs/API.md), and the next epoch's end, a
+stop, a failure and the end of the run wait for the write (one at a time; a wait at the next epoch's end counts in
+that epoch's `duration_s`). A write that fails fails the run without that epoch's event. A trainer dropped with a
+write in flight (a panic) waits for it without delivering any event.
 
 **On a GPU** (`--device gpu:0`, or `auto` with an adapter) the same loop runs with everything on the device: the model,
 the EMA, the optimizer state and the accumulation buffers live there; the loader delivers `u8` pixels and a feeder
@@ -1526,7 +1565,7 @@ Measured on an RTX 4080 SUPER with 1920 COCO images, batch 16 and 640 pixels: a 
   (Rust API), the time is checked between epochs only, where `save_checkpoint` works. The learning rate follows `epochs`,
   not the time, so a run that stops early never reached its low final rate: choose `epochs` so that they fit. A local
   swarm checks before each epoch only, on the clock of its first worker.
-- v1 reports training losses only (API `Epoch.train_loss`). Validation loss is not computed.
+- The trainer reports training losses only (API `Epoch.train_loss`). Validation loss is not computed.
 
 ### 8.8 Mixed precision (`amp`)
 Opt-in (`amp = true`, `folo train --amp`; default `false`), as `torch.autocast` + `torch.cuda.amp.GradScaler`:
@@ -1612,7 +1651,8 @@ derives the gains from its current epoch. The teacher files and feature banks mu
 file fails the run with an error naming `distill.teacher`; a resume may also turn distillation on or change it,
 `ResumeOverrides::distill`, `folo train --resume --teacher`, from the resumed epoch on, recorded in the run's config: the
 teacher holds no optimizer state, and `ResumeOverrides::distill` cleanly adds, replaces, or drops training-only
-`DistillAdapters` while preserving live model weights, EMA, and model optimizer state), fused (§9.1), eval mode, on the
+`DistillAdapters` while preserving live model weights, EMA, and model optimizer state; a teacher file whose content
+has changed fails the resume unless the teacher is named again, docs/FORMAT.md), fused (§9.1), eval mode, on the
 trainer's device, in f16 on a GPU when `amp` is on and in f32 otherwise; each teacher's one-to-many branch is used whatever
 its `head`. Any teacher with another `nc`, `reg_max`, `dfl_margin` or strides is refused (both heads must have the same
 anchors, §6.2, and channels, §6.3, so the raw outputs align element by element). Class names that differ are only warned
@@ -1864,10 +1904,16 @@ pad as §8.6. Predicted boxes map back with the per-axis ratios, `x = (x' − le
 
 The resize (`folo_data::resize`, used by training, `val`, `predict`, the server and the browser) aligns pixel
 centres (`src = (dst + 0.5) · scale − 0.5`) with 11-bit fixed-point weights, and when an axis shrinks by 2× or more
-it first averages `fx × fy` blocks, `fx = floor(w0 / nw)` and `fy = floor(h0 / nh)` (an integer box filter), then
-resamples bilinearly. So a 1920×1080 frame at 640 is an exact 3×3 block average. Another runtime fed by an ONNX
-export should resize the same way: PIL's antialiased `BILINEAR` gives the same boxes on 1080p frames but scores up to
-0.15 apart, and OpenCV's `INTER_LINEAR` (no prefilter) aliases on large reductions.
+it first averages `fx × fy` blocks, `fx = max(1, floor(w0 / nw))` and `fy = max(1, floor(h0 / nh))` (an integer box
+filter), then resamples bilinearly. So a 1920×1080 frame at 640 is an exact 3×3 block average. The average of a block is
+rounded to a whole number, halves up, before the bilinear step. Incomplete blocks at the right and bottom edge average
+only the pixels they have. The scale still comes from the original size: `w0 / (fx · nw)` across and `h0 / (fy · nh)`
+down, not from the number of blocks. A `src` position outside the image, which enlarging needs, takes the nearest edge
+pixel. The weights are rounded to the nearest 1/2048. The bilinear result is rounded once at the end, halves up, not
+after each direction.
+
+Another runtime fed by an ONNX export should resize the same way: PIL's antialiased `BILINEAR` gives the same boxes on
+1080p frames but scores up to 0.15 apart, and OpenCV's `INTER_LINEAR` (no prefilter) aliases on large reductions.
 
 ### 9.3 Post-processing (NMS)
 | | predict | val |
@@ -1941,7 +1987,8 @@ folo-wasm uses it) weigh every side alike, which is `vote`. The NMS-free `o2o` s
 
 **Chosen how.** Hill-climb 3's lane `fusion` (docs/notes/hill/r3-fusion.md) compared hard-NMS settings, Soft-NMS,
 Matrix NMS, per-level score offsets, DFL temperature and windowed expectations, box voting variants, lattice pooling
-of the distributions and this fusion on 5000 seeded train2017 images (folo-n v1, v2 and folo-s), then read val2017
+of the distributions and this fusion on 5000 seeded train2017 images (`folo-n-coco`, `folo-n-coco-v2`
+and `folo-s-coco`), then read val2017
 once. The best combination for COCO AP is `--fusion dfl --iou 0.65 --max-det 1000` (`fusion_iou` 0.75). On
 val2017 it adds +0.0043 (folo-n-coco), +0.0034 (folo-n-coco-v2) and +0.0025 (folo-s-coco) AP over §9.3, of which
 voting alone gives most; the DFL weights add +0.0003 to +0.0010 over voting (paired bootstrap intervals in the note).
@@ -1959,9 +2006,8 @@ cluster), on the boxes as NMS saw them (before any fusion):
 
 summed in f64 in candidate order, rounded to f32. `k` is always in its own cluster; a member whose score is not `> 0`
 or whose box is not finite adds nothing, and a kept box that is not finite has no other member. The detections are
-then sorted by `s'` (stable: ties stay in NMS's order). Boxes, classes and which candidates are kept do not change;
-`conf`, NMS and `max_det` all act on the class score, before this step, so `max_det` picks the boxes and the rule only
-re-ranks them. It works with and without `--fusion`.
+then sorted by `s'` (stable: ties stay in NMS's order). Boxes and classes do not change. `conf` and NMS act on the class
+score, before this step. `max_det` cuts the sorted list after it. It works with and without `--fusion`.
 
 **The score scale changes.** `s' ∈ [s / √10, s]`: a box whose cluster carries ten times its score keeps it, and a box
 that fired alone is divided by 3.16. `conf` still filters the class score, so a box of score 0.50 passes `conf` 0.25
@@ -1998,6 +2044,9 @@ back cleanly to `elc` when callers provide boxes without DFL moments (`nms_detec
 rules preserve the `[0, 1]` score scale, single-label prediction with `conf > 0.10` lowers pre-NMS candidate extraction
 to `0.10` so nearby supporting anchors enter the cluster before filtering final calibrated scores by `score > conf`;
 validation (`multi_label`, `conf = 0.001`) extracts at `conf` and re-ranks all kept boxes without post-filtering.
+Every score rule sees at least 300 kept boxes, and the list is cut to `max_det` after it. So for one view, a smaller
+`max_det` gives the first boxes of the default result. Tiles and augmented views are each cut this way before they are
+merged, so there a small `max_det` can still give other or fewer boxes.
 With exclusive ownership demoting duplicates, keeping `--iou 0.70` (instead of `B*`'s `0.65`) recovers high-IoU boxes:
 on a locked 50/50 val2017 dev/test split (1,000 paired bootstrap resamples), `--fusion dfl --iou 0.7 --max-det 1000`
 with `--score elc` / `--score dfl-consensus` reaches **0.3758 / 0.3759** on `folo-n v5` (`+0.0058` over B0, `+0.0010`

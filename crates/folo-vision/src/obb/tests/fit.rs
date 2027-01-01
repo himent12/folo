@@ -1,6 +1,6 @@
 //! Training: a small model learns two images by heart.
 
-use folo_core::Device;
+use folo_core::{DType, Device, Tensor};
 use folo_data::Split;
 use folo_data::dataset::obb::{OBB_SHAPES, ObbLoader, ObbLoaderConfig, SyntheticObb, SyntheticObbConfig};
 use folo_nn::optim::OptimKind;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::model::ModelConfig;
 use crate::obb::*;
 use crate::task_head::tests::statistics;
-use crate::test_util::{f32v, test_gpu};
+use crate::test_util::{f32v, test_gpu, test_gpu_context};
 
 /// Two synthetic 64-pixel images with rotated shapes, in one batch without augmentation.
 fn loader(classes: usize) -> ObbLoader {
@@ -68,7 +68,7 @@ fn a_small_model_overfits_rotated_shapes() {
     assert_eq!(model.imgsz(), 64);
     let nms = ObbNmsConfig { conf: 0.3, ..ObbNmsConfig::default() };
     let batch = data.epoch(0).next().unwrap().unwrap();
-    let x = folo_core::Tensor::from_slice(&batch.images, batch.shape).unwrap();
+    let x = Tensor::from_slice(&batch.images, batch.shape).unwrap();
     for (dets, truths) in model.detect(&x, &nms).unwrap().iter().zip(&batch.targets) {
         for t in truths {
             let iou = dets
@@ -109,6 +109,30 @@ fn trainer_steps_average_and_check_their_input() {
     let mut m = model(true);
     m.set_head_mode(crate::model::HeadMode::O2m).unwrap();
     assert_eq!(m.twin().unwrap().head_mode(), crate::model::HeadMode::O2m);
+}
+
+#[test]
+fn a_loop_of_steps_trains_like_train_epoch() {
+    let source = loader(2).source().clone();
+    let data = ObbLoader::new(source, ObbLoaderConfig::val(1, 64)).unwrap();
+    // One-to-one training weighs its two branches by the number of finished epochs.
+    let cfg =
+        ObbTrainConfig { fit: FitConfig { ema: true, ..fit_config(2) }, loss: ObbLossConfig::default() };
+    let trainer = || ObbTrainer::new(FoloObbModel::new(&config(true)).unwrap(), cfg, &data).unwrap();
+    let (mut whole, mut steps) = (trainer(), trainer());
+    for epoch in 0..2 {
+        whole.train_epoch(&data).unwrap();
+        for batch in data.epoch(epoch) {
+            steps.train_step(&batch.unwrap()).unwrap();
+        }
+        steps.end_epoch().unwrap();
+    }
+    let weights = |m: &FoloObbModel| f32v(&m.angle.levels[0].out.weight);
+    let averaged = steps.with_averaged(|m| Ok(weights(m))).unwrap();
+    assert_ne!(averaged, weights(steps.model()));
+    for trainer in [whole, steps] {
+        assert_eq!(weights(&trainer.into_model().unwrap()), averaged);
+    }
 }
 
 #[test]
@@ -177,4 +201,29 @@ fn a_malformed_batch_takes_the_batches_before_it_along() {
     assert!(state(&t).0 == start.0, "an update with one batch");
     t.train_step(&good).unwrap();
     assert!(state(&t).0 != start.0, "no update with two batches");
+}
+
+#[test]
+fn half_precision_takes_the_same_images() {
+    let Some((gpu, ctx)) = test_gpu_context() else { return };
+    if !ctx.caps().shader_f16 {
+        return;
+    }
+    let data = loader(2);
+    let batch = data.epoch(0).next().unwrap().unwrap();
+    let x = Tensor::from_slice(&batch.images, batch.shape).unwrap();
+    let mut model = FoloObbModel::new(&config(false)).unwrap();
+    model.fuse().unwrap();
+    let outputs = |model: &FoloObbModel, x: &Tensor| {
+        let out = model.forward(x).unwrap().main;
+        [out.box_raw, out.cls_raw, out.angle_raw].map(|t| f32v(&t.to_dtype(DType::F32).unwrap()))
+    };
+    let want = outputs(&model, &x);
+    model.to_dtype(DType::F16).unwrap();
+    model.to_device(gpu).unwrap();
+    let got = outputs(&model, &x.to_device(gpu).unwrap());
+    for (want, got) in want.iter().zip(&got) {
+        assert!(want.iter().zip(got).all(|(w, g)| (w - g).abs() < 3e-2 * w.abs().max(1.0)));
+    }
+    assert_eq!(evaluate_obb(&model, &data, &ObbNmsConfig::eval()).unwrap().images, 2);
 }

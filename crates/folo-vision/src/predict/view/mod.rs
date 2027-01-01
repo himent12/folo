@@ -281,6 +281,14 @@ impl<'a> ImageView<'a> {
         }
     }
 
+    /// Whether the bytes already lie as [`Self::upload`] writes them.
+    pub(super) fn is_packed_rgb(&self) -> bool {
+        match self.pixels {
+            Pixels::Image(_) => true,
+            Pixels::Raw(raw) => raw.is_packed_rgb(),
+        }
+    }
+
     /// Writes the packed RGB bytes from `start` on into mapped memory.
     pub(super) fn upload(&self, start: usize, mut dst: folo_gpu::WriteOnly<'_, [u8]>) {
         match self.pixels {
@@ -294,6 +302,10 @@ impl<'a> Raw<'a> {
     #[inline]
     fn row(&self, y: usize) -> &'a [u8] {
         &self.data[y * self.stride..][..self.width * self.layout.channels()]
+    }
+
+    fn is_packed_rgb(&self) -> bool {
+        self.layout == Layout::Rgb && self.stride == self.width * 3
     }
 
     /// Copies a rectangle into packed 3-byte pixels, whose channels keep the order they have here.
@@ -320,7 +332,7 @@ impl<'a> Raw<'a> {
 
     fn upload(&self, start: usize, mut dst: folo_gpu::WriteOnly<'_, [u8]>) {
         let (row, len) = (self.width * 3, dst.len());
-        if self.layout == Layout::Rgb && self.stride == row {
+        if self.is_packed_rgb() {
             return dst.copy_from_slice(&self.data[start..start + len]);
         }
         // Mapped memory cannot be read back, so other layouts are packed in a buffer that stays in the L1 cache.

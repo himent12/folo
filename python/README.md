@@ -39,6 +39,7 @@ for frame in model.track("clip.mp4", stream=True):
 masks = folo.Folo("shapes-seg.folo")("photo.jpg").masks    # a pose model gives .keypoints
 print(masks.xy[0], masks.data[0].area)
 print(folo.Folo("harbor-obb.folo")("aerial.jpg").obb.xywhr)    # rotated boxes. A classification model gives .probs
+print(folo.Folo("street-depth.folo")("photo.jpg").depth.pixels[400, 320])    # distance. Semantic segmentation: .class_map
 
 model.train("data.yaml", epochs=50)
 print(model.val("data.yaml").map50_95)
@@ -79,7 +80,8 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 4. `CARGO_TARGET_DIR/{release,fast,debug}/` and repo checkout `target/{release,fast,debug}/`.
 5. System library search path.
 
-`Folo` finds the `folo` program in a similar order: `cli=`, `FOLO_CLI`, `folo/_bin/`, the same `target` folders, `PATH`.
+`Folo` finds the `folo` program in a similar order: `cli=`, `FOLO_CLI`, the build of the library that `lib=` or `FOLO_LIB`
+names, `folo/_bin/`, the same `target` folders, `PATH`.
 
 ## Running the test suite
 
@@ -88,7 +90,7 @@ cargo build -p folo-ffi -p folo-cli
 PYTHONPATH=python python -m unittest discover -s python/tests -p "test_*.py" -v
 ```
 
-Pass `FOLO_LIB` (and optionally `FOLO_CLI`) if you want to pin a specific `debug/` or `release/` build directory.
+Set `FOLO_LIB` to a `debug/` or `release/` build directory to pin that build, both its library and its `folo` program.
 
 ## Layout and benchmark
 
@@ -106,8 +108,10 @@ Pass `FOLO_LIB` (and optionally `FOLO_CLI`) if you want to pin a specific `debug
   tracker arguments of `Folo.train` as `--set` keys, and which settings a logger may send.
 - `folo/solutions/`: counting, zones, queues, speed, distances, repetitions, heat maps and anonymization. `_common.py` has what
   they share.
-- `folo/detector.py`, `folo/tasks.py` (segmentation and pose), `folo/tracker.py`: the public handles. `folo/_ffi.py`: the
-  C ABI over `ctypes`.
+- `folo/detector.py` and `folo/tracker.py` expose detection and tracking. `folo/tasks.py` handles instance segmentation,
+  pose, classification, oriented boxes, semantic segmentation and depth. `folo/_ffi.py` calls the C ABI through `ctypes`.
+- `folo/maps.py` defines `ClassMap` and `DepthMap` for per-pixel labels and distances, with NumPy views and PNG export.
+  `tests/test_semseg_depth.py` covers both tasks, including drawing and PNG output.
 - `folo/_images.py`, `folo/_pillow.py`: image sources to borrowed or packed pixels.
 - `folo/_decode.py`: native results to the dataclasses of `folo/types.py`, reading JSON only where a field needs it.
 - `benchmarks/bench_sdk.py`: the SDK's own time per frame, taking turns with another checkout (`--baseline`). Start here

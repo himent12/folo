@@ -134,8 +134,39 @@ def _serializes_itself(source: Any) -> bool:
     return isinstance(ndarray, type) and isinstance(source, ndarray) and type(source).tobytes is not ndarray.tobytes
 
 
+def _base_holds(source: Any, start: int, end: int) -> bool:
+    """Whether ``source`` is a view of a NumPy array that holds the bytes from ``start`` up to ``end``.
+
+    Another type can have any ``base``, also one that does not stay alive, and a C extension can give a NumPy array one
+    that it is not a view of.
+    """
+    ndarray = _loaded("numpy", "ndarray")
+    if type(source) is not ndarray or type(owner := source.base) is not ndarray or owner.size == 0: return False
+    low = high = owner.__array_interface__["data"][0]
+    for size, step in zip(owner.shape, owner.strides):
+        if step < 0: low += (size - 1) * step
+        else: high += (size - 1) * step
+    return low <= start and end <= high + owner.itemsize
+
+
+def _color_view(source: Any, ptr: int, width: int, height: int, strides: Tuple[int, int, int]) -> Optional[Tuple[int, int, bool]]:
+    """What a view of three colors shows of pixels that the library reads in place: their address, their bytes per pixel
+    and whether the view turns the colors around. ``img[..., ::-1]`` does, and ``rgba[..., :3]`` skips the alpha.
+    """
+    row, step, color = strides
+    if not (_is_strict_int(step) and _is_strict_int(color)) or step not in (3, 4) or color not in (1, -1) or row < width * step: return None
+    start = ptr if color == 1 else ptr - 2
+    if start <= 0: return None
+    # The view does not show the fourth byte of its last pixel, so it may lie outside of the memory.
+    if step == 4 and not _base_holds(source, start, start + (height - 1) * row + width * 4): return None
+    return start, step, color == -1
+
+
 def _normalize_array_interface(source: Any, *, bgr: bool, borrow: bool = True) -> MemoryImageSource:
-    """NumPy-like array adapter, without a copy when the ``uint8`` pixels are packed or have a row stride."""
+    """NumPy-like array adapter, without a copy when the ``uint8`` pixels are packed or have a row stride.
+
+    The result can have another order of the colors than ``bgr`` says, or an alpha channel that ``source`` leaves out.
+    """
     iface = source.__array_interface__
     shape, typestr = iface.get("shape"), str(iface.get("typestr", ""))
     if not isinstance(shape, tuple) or len(shape) != 3: raise _invalid_image(f"array image must have 3 dimensions (H, W, C), got shape {shape!r}")
@@ -148,12 +179,15 @@ def _normalize_array_interface(source: Any, *, bgr: bool, borrow: bool = True) -
         if isinstance(data_info, tuple) and data_info and _is_strict_int(data_info[0]) and data_info[0] > 0 and _is_strict_int(offset) and offset >= 0 else None
     )
     row_stride: Optional[int] = None
-    if valid_ptr is not None:
+    if valid_ptr is not None and not _serializes_itself(source):
         if strides is None: row_stride = row_bytes
-        elif isinstance(strides, tuple) and len(strides) == 3 and strides[2] == 1 and strides[1] == channels and _is_strict_int(strides[0]) and strides[0] >= row_bytes:
-            row_stride = strides[0]
+        elif isinstance(strides, tuple) and len(strides) == 3 and _is_strict_int(strides[0]):
+            if strides[2] == 1 and strides[1] == channels and strides[0] >= row_bytes: row_stride = strides[0]
+            elif channels == 3 and (view := _color_view(source, valid_ptr, width, height, strides)) is not None:
+                valid_ptr, channels, turned = view
+                row_stride, row_bytes, bgr = strides[0], width * channels, bgr != turned
 
-    if valid_ptr is not None and row_stride is not None and not _serializes_itself(source):
+    if valid_ptr is not None and row_stride is not None:
         size, stride = (height - 1) * row_stride + row_bytes, 0 if row_stride == row_bytes else row_stride
         if borrow: return MemoryImageSource(valid_ptr, size, width, height, channels, stride, (source, iface), bgr)
         return _buffer_to_memory_source(ctypes.string_at(valid_ptr, size), width, height, channels, stride, bgr)

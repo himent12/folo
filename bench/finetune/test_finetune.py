@@ -248,6 +248,54 @@ class Render(unittest.TestCase):
                   "0.600 (0.500–0.700), 2 of 3 seeds", "0.400, 1 of 3 seeds", "+0.200"): self.assertIn(s, text)
         self.assertEqual(summary["ignored_other_epochs"], 1)
 
+    FULL = [("folo", "pretrained", s, 0.5) for s in range(3)] + [("ultralytics", "pretrained", s, 0.6) for s in range(3)] + [("folo", "scratch", 0, 0.1)]
+
+    def full(self, **other):
+        """A complete matrix; `other` replaces fields of the Ultralytics runs."""
+        same = {"epochs_run": 100, "imgsz": 640, "batch": 16, "eval_split": "test", "versions": {"dataset_layout_sha256": "a" * 64}}
+        return [{**result(t, "bccd", v, s, ap), **same, **(other if t == "ultralytics" else {})} for t, v, s, ap in self.FULL]
+
+    def test_two_files_for_one_run_are_refused(self):
+        rs = self.full()
+        with self.assertRaises(SystemExit) as e: render_table.render(rs[1:] + [rs[2]], self.META, epochs=100, seeds=3)
+        self.assertIn("folo-n-bccd-pretrained-s2", str(e.exception))
+        smoke = {**rs[0], "epochs_planned": 3}
+        self.assertIn("all 7 runs", render_table.render(rs + [smoke, smoke], self.META, epochs=100, seeds=3)[0])
+
+    def test_only_scored_runs_of_the_table_are_counted(self):
+        rs = self.full()[1:]
+        for extra in ([], [result("folo", "other", "pretrained", 0, 0.9)], [result("ultralytics", "bccd", "pretrained", 3, 0.6)],
+                      [result("ultralytics", "bccd", "scratch", 0, 0.1)], [{**self.full()[0], "metrics": None}]):
+            self.assertIn("partial**: 6 of the 7 runs", render_table.render(rs + extra, self.META, epochs=100, seeds=3)[0])
+
+    def test_another_seed_does_not_stand_in_for_a_missing_one(self):
+        for at, seed in ((1, 3), (4, 9), (6, 7)):
+            rs = self.full(); rs[at] = {**rs[at], "seed": seed, "metrics": {**rs[at]["metrics"], "ap": 0.9}}
+            text, summary = render_table.render(rs, self.META, epochs=100, seeds=3)
+            self.assertIn("partial**: 6 of the 7 runs", text); self.assertIn(f"the seed is not planned: {render_table.run_name(rs[at])}.)", text)
+            self.assertNotIn("0.9", text, "nor in the mean"); self.assertEqual(summary["ignored_other_seeds"], [render_table.run_name(rs[at])])
+
+    def test_unequal_settings_are_named(self):
+        text = lambda **other: render_table.render(self.full(**other), self.META, epochs=100, seeds=3)[0]
+        plain = text()
+        self.assertNotIn("Not an equal comparison", plain)
+        self.assertEqual(text(imgsz=None, batch=None, eval_split=None, epochs_run=None, versions={"dataset_layout_sha256": None}), plain)
+        for other, want in (({"imgsz": 320}, "bccd: image size folo-n 640, yolo26n 320"), ({"batch": 8}, "batch folo-n 16, yolo26n 8"),
+                            ({"eval_split": "val"}, "split folo-n test, yolo26n val"), ({"epochs_run": 40}, "epochs run folo-n 100, yolo26n 40"),
+                            ({"versions": {"dataset_layout_sha256": "b" * 64}}, "dataset files folo-n aaaaaaaa, yolo26n bbbbbbbb")):
+            self.assertIn(want, text(**other))
+        self.assertIn("batch folo-n 16, yolo26n auto", text(batch="auto"))
+        self.assertIn("dataset files", text(versions={"dataset_layout_sha256": "a" * 63 + "b"}), "all of it is compared")
+        unseen = {**self.full()[3], "variant": "scratch", "seed": 0, "batch": 8}
+        self.assertEqual(render_table.render(self.full() + [unseen], self.META, epochs=100, seeds=3)[0], plain, "the table has no such run")
+        rs = self.full(); rs[0] = {**rs[0], "metrics": None, "train_wall_s": None, "batch": 3}
+        self.assertNotIn("Not an equal comparison", render_table.render(rs, self.META, epochs=100, seeds=3)[0], "a run without a score")
+
+    def test_the_published_tables_come_from_the_committed_results(self):
+        doc = (HERE.parent.parent / "docs" / "BENCHMARKS.md").read_text(encoding="utf-8")
+        text, _ = render_table.render(common.load_results(HERE / "results"), json.loads((HERE / "datasets.json").read_text()), epochs=100, seeds=3)
+        self.assertEqual(doc.split(render_table.BEGIN)[1].split(render_table.END)[0].strip("\n"), text.strip("\n"))
+
     def test_each_size_gets_its_own_table(self):
         rs = [result("folo", "bccd", "pretrained", 0, 0.5), result("folo", "bccd", "pretrained", 0, 0.6, model="folo-s"),
               result("ultralytics", "bccd", "pretrained", 0, 0.7, model="yolo26s")]

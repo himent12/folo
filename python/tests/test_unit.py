@@ -9,8 +9,9 @@ from unittest import mock
 import _helpers  # noqa: F401 - ensures python/ is on sys.path
 import folo
 from folo._ffi import (
-    CFoloBatchPrediction, CFoloClassifyResult, CFoloClassScore, CFoloDetection, CFoloImageView, CFoloMask, CFoloObbDetection,
-    CFoloObbResult, CFoloPoseResult, CFoloPrediction, CFoloSegmentResult, CFoloTiming, CFoloTrackedDetection, CFoloTrackList, FoloLib, _NativeHandle, _candidate_paths, encode_cstr,
+    CFoloBatchPrediction, CFoloClassifyResult, CFoloClassScore, CFoloClassShare, CFoloDepthResult, CFoloDetection, CFoloImageView,
+    CFoloMask, CFoloObbDetection, CFoloObbResult, CFoloPoseResult, CFoloPrediction, CFoloSegmentResult, CFoloSemsegResult,
+    CFoloTiming, CFoloTrackedDetection, CFoloTrackList, FoloLib, _NativeHandle, _candidate_paths, encode_cstr,
 )
 from folo._images import FileImageSource, MemoryImageSource, normalize_source, runs_no_user_code
 from folo._pillow import _ArrowArray, _ArrowSchema, borrow_pixels
@@ -111,16 +112,18 @@ class TestAbiAndDevices(unittest.TestCase):
         c_types: dict[str, Any] = {
             "uint32_t": ctypes.c_uint32, "uint64_t": ctypes.c_uint64, "size_t": ctypes.c_size_t, "float": ctypes.c_float,
             "double": ctypes.c_double, "float*": ctypes.POINTER(ctypes.c_float), "const char*": ctypes.c_char_p,
-            "uint8_t*": ctypes.c_void_p, "const uint8_t*": ctypes.c_void_p,
+            "uint8_t*": ctypes.c_void_p, "const uint8_t*": ctypes.c_void_p, "uint8_t* class_map": ctypes.POINTER(ctypes.c_uint8),
         }
         for struct in (CFoloDetection, CFoloTiming, CFoloPrediction, CFoloBatchPrediction, CFoloImageView, CFoloMask, CFoloSegmentResult,
-                       CFoloPoseResult, CFoloClassScore, CFoloClassifyResult, CFoloObbDetection, CFoloObbResult, CFoloTrackedDetection, CFoloTrackList):
+                       CFoloPoseResult, CFoloClassScore, CFoloClassifyResult, CFoloObbDetection, CFoloObbResult, CFoloClassShare,
+                       CFoloSemsegResult, CFoloDepthResult, CFoloTrackedDetection, CFoloTrackList):
             name = struct.__name__[1:]
             body = re.search(r"typedef struct %s \{(.*?)\} %s;" % (name, name), text, re.S)
             assert body is not None, name
             fields: list[Any] = []
             for kind, field, length in re.findall(r"([^;]+?)\s+(\w+)(?:\[(\d+)\])?;", body.group(1)):
-                fields.append((field, c_types[kind.strip()] * int(length) if length else c_types[kind.strip()]))
+                c_type = c_types.get(f"{kind.strip()} {field}") or c_types[kind.strip()]
+                fields.append((field, c_type * int(length) if length else c_type))
             self.assertEqual(fields, [tuple(field) for field in struct._fields_], name)
             c_types.update({name: struct, name + "*": ctypes.POINTER(struct)})  # For the structs after it.
 
@@ -164,8 +167,9 @@ class TestImageNormalization(unittest.TestCase):
             readonly = np.frombuffer(b"!" + frame.tobytes(), dtype=np.uint8, offset=1).reshape(frame.shape)
             in_place = [frame, readonly, frame[:, 1:6], readonly[1:], np.pad(frame, ((0, 0), (0, 2), (0, 0)))[:, :7]]
             # A step inside a row, a flip, another order of the axes: nothing that a pointer and a row stride can describe.
-            copied = [np.pad(frame, ((0, 0), (0, 0), (0, 1)))[..., :channels], np.asfortranarray(frame), readonly[:, ::2],
-                      frame[::-1, ::-1], frame[..., ::-1], frame.transpose(1, 0, 2), np.broadcast_to(frame[:1], frame.shape)]
+            copied = [np.pad(frame, ((0, 0), (0, 0), (0, 2)))[..., :channels], np.asfortranarray(frame), readonly[:, ::2],
+                      frame[::-1, ::-1], frame.transpose(1, 0, 2), np.broadcast_to(frame[:1], frame.shape)]
+            if channels == 4: copied.append(frame[..., ::-1])  # Alpha first.
             kept = []
             for source, borrowed in [*((s, True) for s in in_place), *((s, False) for s in copied)]:
                 with self.subTest(channels=channels, strides=source.strides, writable=source.flags.writeable):
@@ -186,6 +190,75 @@ class TestImageNormalization(unittest.TestCase):
             frame.fill(0)
             for norm, want in kept:
                 self.assertEqual(_in_rgb(norm), want)
+
+    def test_views_of_three_colors_are_borrowed_with_their_order(self) -> None:
+        if (np := _helpers.optional_import("numpy")) is None:
+            self.skipTest("NumPy not installed")
+        def parts() -> tuple[Any, Any]:
+            return np.arange(63, dtype=np.uint8).reshape(3, 7, 3), np.arange(84, dtype=np.uint8).reshape(3, 7, 4)
+        three, four = parts()
+        readonly = np.frombuffer(b"!" + four.tobytes(), dtype=np.uint8, offset=1).reshape(four.shape)
+        # Each view with the address of its first pixel in memory, its bytes per pixel and whether it turns the colors around.
+        for view, start, size, turned in (
+            (three[..., ::-1], three, 3, True), (three[1:, 2:6, ::-1], three[1:, 2:], 3, True), (three[1:2, ::1, ::-1], three[1:], 3, True),
+            (four[..., :3], four, 4, False), (four[..., 2::-1], four, 4, True), (four[:2, 1:5, :3], four[:, 1:], 4, False),
+            (readonly[..., :3], readonly, 4, False), (readonly[1:, :, 2::-1], readonly[1:], 4, True),
+            # The byte after each pixel's blue is the alpha of the next one, and the last pixel has a next one.
+            (four[:, :-1, 1:], four[..., 1:], 4, False), (four[:-1, :, :0:-1], four[..., 1:], 4, True),
+        ):
+            for bgr in (False, True):
+                with self.subTest(strides=view.strides, shape=view.shape, bgr=bgr):
+                    norm = _memory(view, bgr=bgr)
+                    self.assertEqual((norm.ptr, norm.channels, norm.bgr), (start.ctypes.data, size, bgr != turned))
+                    want = view[..., ::-1].tobytes() if bgr else view.tobytes()
+                    self.assertEqual(norm.to_tight_rgb_bytes(), (want, view.shape[1], view.shape[0]))
+                    self.assertEqual(bytes(v for i, v in enumerate(_in_rgb(norm)) if i % size < 3), want)
+
+        # A fourth byte after the last pixel that is not known to be memory is never read, and masked arrays fill what is masked.
+        alone = np.lib.stride_tricks.as_strided(four, (3, 7, 3), (28, 4, 1))
+        masked = np.ma.masked_array(three, mask=three % 4 == 0, fill_value=231)[..., ::-1]
+        for view, pixels in ((four[..., 1:], four[..., 1:]), (four[..., :0:-1], four[..., :0:-1]), (alone, alone), (masked, masked.filled())):
+            for bgr in (False, True):
+                norm = _memory(view, bgr=bgr)
+                self.assertFalse(four.ctypes.data <= norm.ptr < four.ctypes.data + four.nbytes or three.ctypes.data <= norm.ptr < three.ctypes.data + three.nbytes)
+                self.assertEqual((norm.channels, norm.to_tight_rgb_bytes()[0]), (3, (pixels[..., ::-1] if bgr else pixels).tobytes()))
+
+        # Copies for a batch do not change with the array.
+        kept = [(normalize_source(view, borrow=False), view.tobytes()) for view in (three[..., ::-1], four[..., :3], four[1:, 1:, 2::-1])]
+        three.fill(0); four.fill(0)
+        for norm, want in kept:
+            assert isinstance(norm, MemoryImageSource)
+            self.assertEqual(norm.to_tight_rgb_bytes()[0], want)
+
+    def test_an_array_type_cannot_claim_bytes_that_it_does_not_have(self) -> None:
+        if (np := _helpers.optional_import("numpy")) is None:
+            self.skipTest("NumPy not installed")
+        memory = np.arange(200, dtype=np.uint8)
+        start, later = memory.ctypes.data, memory[100:]
+
+        class Foreign:
+            def __init__(self, strides: Any, address: int, base: Any = None) -> None:
+                self.base = base
+                self.__array_interface__ = {"shape": (3, 7, 3), "typestr": "|u1", "strides": strides, "data": (address, False), "version": 3}
+
+            def tobytes(self) -> bytes:
+                return bytes(63)
+
+        class Derived(np.ndarray):
+            base = memory
+
+        # The last pixel of each ends at byte 83. ``base`` starts after it, or holds the next byte but is not known to stay.
+        derived = Derived((3, 7, 3), np.uint8, memory[:83].data, 0, (28, 4, 1))
+        for name, source, want in (
+            ("later base", Foreign((28, 4, 1), start, later), bytes(63)), ("foreign base", Foreign((28, 4, 1), start, memory), bytes(63)),
+            ("derived base", derived, derived.tobytes()),
+            ("float step", Foreign((21, 3.0, -1), start + 2), bytes(63)), ("float color", Foreign((21, 3, -1.0), start + 2), bytes(63)),
+            ("no address 0", Foreign((21, 3, -1), 2), bytes(63)), ("no address -1", Foreign((21, 3, -1), 1), bytes(63)),
+        ):
+            with self.subTest(name):
+                norm = _memory(source)
+                self.assertFalse(norm.ptr < 3 or start <= norm.ptr < start + memory.nbytes)
+                self.assertEqual((type(norm.channels), norm.data_len, norm.to_tight_rgb_bytes()[0]), (int, 63, want))
 
     def test_one_bgr_row_may_declare_any_stride(self) -> None:
         _helpers.optional_import("numpy")

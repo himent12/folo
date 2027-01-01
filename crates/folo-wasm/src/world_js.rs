@@ -6,10 +6,10 @@ use js_sys::{Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 
 use crate::js_util::{
-    bytes_of, checked_rgba_len, copy_exact_rgba, is_js_array, js_err, js_opt_bool, js_opt_f32, js_opt_u8,
-    parse_dim, parse_optional_seed, parse_required_world_step_options, parse_seed_or, parse_u32_handle,
-    parse_world_action, parse_world_load_options_with_vae, parse_world_plan_options,
-    parse_world_step_options, plan_and_step_to_js, read_js_array_len, set_js_props, to_js, zeroed,
+    bytes_of, catch_crash, checked_rgba_len, copy_exact_rgba, is_js_array, js_err, js_opt_bool, js_opt_f32,
+    js_opt_u8, parse_dim, parse_optional_seed, parse_required_world_step_options, parse_seed_or,
+    parse_u32_handle, parse_world_action, parse_world_load_options_with_vae, parse_world_plan_options,
+    parse_world_step_options, plan_and_step_to_js, promise, read_js_array_len, set_js_props, to_js, zeroed,
 };
 use crate::world::{WorldRuntime, WorldStepOutput};
 
@@ -24,7 +24,7 @@ impl FoloWorld {
         &self,
         f: impl FnOnce(Rc<WorldRuntime>, u64) -> F,
     ) -> Promise {
-        wasm_bindgen_futures::future_to_promise(f(self.inner.clone(), self.inner.generation()))
+        promise(f(self.inner.clone(), self.inner.generation()))
     }
 }
 
@@ -34,13 +34,16 @@ impl FoloWorld {
     /// (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(skip_typescript)]
     pub async fn load(bytes: JsValue, options_: Option<JsValue>) -> Result<FoloWorld, JsValue> {
-        let bytes = bytes_of(&bytes, "load")?;
-        let (opts, vae_bytes) = parse_world_load_options_with_vae(options_.as_ref(), true)?;
-        let rt = match vae_bytes {
-            Some(vae) => WorldRuntime::load_with_vae(&bytes, &vae, opts).await.map_err(js_err)?,
-            None => WorldRuntime::load(bytes, opts).await.map_err(js_err)?,
-        };
-        Ok(FoloWorld { inner: Rc::new(rt) })
+        catch_crash(async move {
+            let bytes = bytes_of(&bytes, "load")?;
+            let (opts, vae_bytes) = parse_world_load_options_with_vae(options_.as_ref(), true)?;
+            let rt = match vae_bytes {
+                Some(vae) => WorldRuntime::load_with_vae(&bytes, &vae, opts).await.map_err(js_err)?,
+                None => WorldRuntime::load(bytes, opts).await.map_err(js_err)?,
+            };
+            Ok(FoloWorld { inner: Rc::new(rt) })
+        })
+        .await
     }
 
     /// Load a latent-space `.folo` model paired with a `world-vae` `.folo` VAE.
@@ -51,11 +54,14 @@ impl FoloWorld {
         vae_bytes: JsValue,
         options_: Option<JsValue>,
     ) -> Result<FoloWorld, JsValue> {
-        let model_bytes = bytes_of(&model_bytes, "loadWithVae(modelBytes)")?;
-        let vae_bytes = bytes_of(&vae_bytes, "loadWithVae(vaeBytes)")?;
-        let (opts, _) = parse_world_load_options_with_vae(options_.as_ref(), false)?;
-        let rt = WorldRuntime::load_with_vae(&model_bytes, &vae_bytes, opts).await.map_err(js_err)?;
-        Ok(FoloWorld { inner: Rc::new(rt) })
+        catch_crash(async move {
+            let model_bytes = bytes_of(&model_bytes, "loadWithVae(modelBytes)")?;
+            let vae_bytes = bytes_of(&vae_bytes, "loadWithVae(vaeBytes)")?;
+            let (opts, _) = parse_world_load_options_with_vae(options_.as_ref(), false)?;
+            let rt = WorldRuntime::load_with_vae(&model_bytes, &vae_bytes, opts).await.map_err(js_err)?;
+            Ok(FoloWorld { inner: Rc::new(rt) })
+        })
+        .await
     }
 
     /// Reset the context window from one or more RGBA frames. (TypeScript: declared in `TS_TYPES`.)

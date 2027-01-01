@@ -101,6 +101,30 @@ pub fn engine_error(command: &str, e: folo_vision::Error) -> CliError {
     hint.map_or(err.clone(), |h| err.hint(h))
 }
 
+/// A file that cannot be opened as a detector's: `invalid_weights` saying which task it is for, or that it is not a
+/// weights file. Not for what fails later with a file of a task that `command` supports. One with an unknown setting is a
+/// weights file, and its message already says what to do.
+pub(crate) fn weights_error(command: &str, path: &Path, e: folo_nn::Error) -> CliError {
+    let unknown = matches!(&e, folo_nn::Error::Metadata(m) if m.starts_with(folo_nn::io::UNKNOWN_SETTING));
+    let mut err = engine_error(command, e.into());
+    if unknown {
+        let message = format!("{}: {}", folo_api::json::path(path), err.message);
+        err.message = folo_api::codes::cap(&message, folo_api::codes::MAX_MESSAGE_CHARS);
+    } else if err.code == "invalid_weights" {
+        if let Some(other_task) = crate::task::unsupported(command, path) {
+            return other_task;
+        }
+        err.message = folo_api::codes::cap(
+            &format!("{} is not a .folo weights file ({})", folo_api::json::path(path), err.message),
+            folo_api::codes::MAX_MESSAGE_CHARS,
+        );
+        err = err.hint(
+            "pass a .folo file written by `folo train` (runs/<name>/weights/best.folo) or `folo export`",
+        );
+    }
+    err
+}
+
 /// Registers the GPU backend(s) when `--device` may use one or more GPUs (`auto`, `gpu`, `gpu:<n>`,
 /// `gpu:0,1,...`, or `gpu:all`).
 pub fn init_device(device: &str) {
@@ -114,6 +138,8 @@ pub fn init_device(device: &str) {
 /// Every spec numbers the cards alike, as `folo serve` and `folo-ffi` do:
 /// - `gpu:0` (also `auto`, `gpu` and `cuda`) is the adapter [`folo_gpu::init`] opens: the one
 ///   `FOLO_GPU_ADAPTER` picks, else the best one. Alone it needs no adapter enumeration here.
+/// - `auto` then resolves to the CPU when that is a software adapter nobody asked for
+///   ([`folo_gpu::auto_may_use`]).
 /// - `gpu:<n>` from 1 on indexes [`folo_vision::train::discover_hardware_adapters`], whose ordinal 0
 ///   is that same adapter.
 /// - `gpu:all` / `cuda:all` registers the top-tier hardware adapters of that list under their ordinals,
@@ -124,11 +150,10 @@ pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> 
         return None;
     }
     if d == "auto" || d.is_empty() || matches!(d.as_str(), "gpu" | "cuda") {
-        let explicit = d.starts_with("gpu") || d.starts_with("cuda");
-        if let Err(e) = folo_gpu::init()
-            && explicit
-        {
-            eprintln!("warning: no usable GPU: {e}");
+        if matches!(d.as_str(), "gpu" | "cuda") {
+            init_named_gpu();
+        } else {
+            let _ = folo_gpu::init();
         }
         return None;
     }
@@ -163,10 +188,8 @@ pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> 
     if ordinals.is_empty() {
         return None;
     }
-    if ordinals.contains(&0)
-        && let Err(e) = folo_gpu::init()
-    {
-        eprintln!("warning: no usable GPU: {e}");
+    if ordinals.contains(&0) {
+        init_named_gpu();
     }
     if ordinals == [0] {
         return None;
@@ -182,6 +205,18 @@ pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> 
         }
     }
     None
+}
+
+/// Registers `gpu:0` for a `--device` that names it. A software adapter is used too, but not without a note.
+fn init_named_gpu() {
+    match folo_gpu::init() {
+        Err(e) => eprintln!("warning: no usable GPU: {e}"),
+        Ok(gpu) => {
+            if let Some(note) = folo_gpu::software_note(gpu) {
+                eprintln!("note: {note}");
+            }
+        }
+    }
 }
 
 fn register_gpu_ordinal(ordinal: usize, summary: &folo_gpu::AdapterSummary) -> bool {

@@ -242,7 +242,7 @@ impl Runs {
         let ckpt = if has_last && (wanted.device == "hybrid" || st.file.run.config.device == "hybrid") {
             // Validate under the run lock before marking the run queued. A
             // completed or corrupt local checkpoint must never cause a rental.
-            let file = engine::read_model_file(&last)?;
+            let file = folo_vision::train::open_checkpoint(&last).map_err(engine::engine_error)?;
             validate_checkpoint(&file, &e.id, &e.id, Some(st.file.run.epochs as u64))?;
             file.checkpoint().map(|c| (c.epoch, c.best))
         } else if has_last {
@@ -274,7 +274,7 @@ impl Runs {
         let r = &mut file.run;
         (r.config.device, r.config.compute, r.cloud) = (wanted.device, wanted.compute, cloud);
         (r.status, r.finished, r.error, r.error_code) = (RunStatus::Queued, None, None, None);
-        (st.outcome, st.interrupted) = (None, false);
+        (st.outcome, st.file.interrupted) = (None, false);
         let attempt = st.attempt;
         e.stop.store(false, Ordering::Relaxed);
         e.persist(&st);
@@ -536,6 +536,22 @@ mod tests {
         let err = store.resume_run(unqueued.id(), &cloud_fields).unwrap_err();
         assert_eq!(err.body.code, "invalid_config");
         assert!(err.body.message.contains("auto_batch"), "{}", err.body.message);
+
+        // A hybrid run reads its checkpoint before anything is rented: one that was cut short is named.
+        let last = unqueued.dir().join("weights/last.folo");
+        std::fs::create_dir_all(last.parent().unwrap()).unwrap();
+        std::fs::write(&last, 64u64.to_le_bytes()).unwrap();
+        let mut hybrid = unqueued.state.lock().unwrap().file.run.config.clone();
+        hybrid.device = "hybrid".into();
+        let err = store.runs_for_test().restart(&unqueued, hybrid, None, None).err().unwrap();
+        assert_eq!(
+            (err.status, err.body.code.as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, "invalid_weights")
+        );
+        for part in ["weights/last.folo is damaged", "copy it again"] {
+            assert!(err.body.message.contains(part), "{}", err.body.message);
+        }
+        assert_eq!(unqueued.state.lock().unwrap().file.run.status, RunStatus::Stopped);
         store.shutdown();
     }
 

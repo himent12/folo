@@ -234,6 +234,7 @@ fn build(
         after_epoch: Some(Box::new(HoldHook(hold))),
         stop,
         weights,
+        warnings: ds.report.left_out_warning().into_iter().collect(),
         ..TrainOptions::default()
     };
     let last = e.dir.join("weights").join("last.folo");
@@ -246,8 +247,7 @@ fn build(
                 workers: None,
                 device: Some(device.to_string()),
                 data_format: Some(format),
-                distill: None,
-                max_time_secs: None,
+                ..ResumeOverrides::default()
             },
         )
     } else {

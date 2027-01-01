@@ -4,6 +4,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 mod datasets;
+mod predict_images;
 mod predict_tasks;
 mod queue_hw;
 mod runs;

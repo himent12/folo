@@ -35,7 +35,8 @@ tta/pyramid.rs     Four-view groups, scale-dependent scores and repeated localiz
 tta/pyramid/readout/  Optional learned score and edge corrections, offline fit and tests
 edges/                Optional single-pass RGB box localization, runtime `LoadedEdgeTable` JSON loader (`table.rs`), training exporter and tests
 track/             Multi-object tracking: mod.rs (ByteTracker, TrackConfig, TrackedDetection, Predictor::predict_sequence), botsort.rs, ocsort.rs,
-                   multi.rs (MultiObjectTracker over all three), gmc.rs (camera motion), reid.rs (appearance), frame.rs, store.rs, kalman.rs, assign.rs
+                   multi.rs (MultiObjectTracker over all three), tasks.rs (masks and keypoints), smooth.rs (PoseSmoother), obb.rs (ObbTracker), turned.rs, gaussian.rs,
+                   shape.rs, gmc.rs (camera motion), reid.rs (appearance), frame.rs, store.rs, kalman.rs, assign.rs
 classify/          image classification: model.rs (FoloClassifier), loss.rs, result.rs, eval.rs, train.rs
 obb/               oriented boxes: geometry.rs (exact rotated IoU), probiou.rs, nms.rs, head.rs, model.rs (FoloObbModel), assign.rs, loss.rs, eval.rs, train.rs
 tasks/             what classify/ and obb/ share: io.rs (`.folo` metadata), fit.rs (FitConfig and the training loop)
@@ -500,8 +501,10 @@ Resuming requires the saved group size. Using the model as starting weights perm
 - **Pretrained weights (`train/transfer.rs`).** For a new run with `--weights`, the trainer builds the seeded
   detector on the CPU and sets the class priors before partial loading. It copies matching tensors and any
   requested class rows, then applies optional gauge normalization. Unmatched rows keep their seeded values
-  and priors. The trainer moves the resulting detector to the training device once and initializes the EMA
-  from those weights. A resume restores the checkpoint's live and EMA states separately and skips transfer.
+  and priors. With `transfer_match_classes=true`, so does a class bias whose weight cannot be copied
+  ([class branch width](MODEL.md#class-branch-width-when-fine-tuning)). The trainer moves the resulting detector to the
+  training device once and initializes the EMA from those weights. A resume restores the checkpoint's live and EMA states
+  separately and skips transfer.
 - **LoRA fine-tuning (`train/lora.rs`, MODEL.md §8.10).** With `lora_rank > 0`, `LoraRun::new` freezes the model after the
   transfer and attaches folo-nn's `LoraAdapters`. `project` turns the gradients of the adapted weights into those of
   the factors before they are accumulated. `stepped` writes the merged weights back after each optimizer step and
@@ -532,7 +535,8 @@ Resuming requires the saved group size. Using the model as starting weights perm
   per-batch snapshot tensor allocations or module-tree walks.
 - **After every epoch:** validation runs on a pre-folded eval clone (`FoloModel::fused_eval_clone()`, with GPU
   `ForwardPlans` enabled) of the EMA model (or live model when `ema = false`) so Conv+BN is folded once per epoch
-  instead of per batch while leaving the live and EMA models untouched, scored with `metrics::Evaluator` (fitness
+  instead of per batch while leaving the live and EMA models untouched (on a GPU, all layers to fold are read back
+  together, because folding runs on the CPU), scored with `metrics::Evaluator` (fitness
   mAP@0.5:0.95), followed by `last.folo` / `best.folo` checkpoints (complete FORMAT.md state, atomic — `best.folo` uses
   an O(1) same-filesystem hardlink + atomic rename on non-Windows with atomic-copy fallback, and an independent atomic
   copy on Windows so open readers on `best.folo` cannot block future `last.folo` writes) and early stopping. Resume from
@@ -1076,6 +1080,51 @@ for frame in &frames {
 `Predictor::predict_sequence_with` runs detection and any tracker over a slice of frames, and
 `Predictor::predict_sequence` does it with ByteTrack.
 
+**Masks and keypoints** go through any of the three with `update_segments` and `update_poses`:
+
+```rust
+let people = pose_model.predict(&[frame], 640, &nms)?.remove(0);
+for person in tracker.update_poses(people, &FrameContext::new())? {
+    println!("{} at {:?}: {:?}", person.track.track_id, person.velocity, person.object.keypoints);
+}
+```
+
+- A `TrackedSegment` or `TrackedPose` is a `Tracked<T>`: the track with its ID and box, its velocity, and the object as
+  it was detected in this frame. `update_objects` does the same for any type that implements `Trackable`.
+- Objects are matched by their boxes, so the IDs are those that `update_with` gives for the boxes alone.
+- Objects are moved and never cloned, and those without an active track are dropped. Pass references to keep them.
+  A track that is hidden coasts with its box only, and has a mask or keypoints again once it is found.
+- `PoseSmoother` is a separate step against jitter, and nothing uses it by itself. It averages keypoints over time,
+  weighted by their scores, in coordinates of the track's box. So they do not lag behind a person who walks, but they
+  do lag behind limbs that move fast.
+
+**Rotated boxes** have a tracker of their own, `ObbTracker`, with the same three algorithms and settings:
+
+```rust
+let mut tracker = ObbTracker::new(TrackerKind::ByteTrack)?;
+let ships = tracker.update(&detections); // `ObbDetection`s in, `TrackedObb`s out
+```
+
+- Boxes are matched by ProbIoU, and all thresholds on the IoU apply to it. The upright boxes of ships in neighboring
+  diagonal lanes overlap, and ProbIoU still tells the ships apart. The trackers leave out the constant that keeps the
+  gradient of the loss finite. So equal boxes have exactly 1, and boxes of any size are matched alike.
+- The filter of each algorithm follows the center and the sides, and one more filter follows the angle and its rate of
+  turn. A rectangle has many descriptions: half a turn changes nothing, and a quarter turn swaps the sides. Each
+  detection is first described as its track is, so it does not matter which one the detector chose. A track keeps `w`
+  on the side it began on, the long one, and reports its angle in `[-π/2, π/2)`. The sides can only change places when a
+  box turns by over 45° more in a frame than its track expects, or when its lengths change a lot. The longer the box,
+  the more it takes.
+- Angles are `f32` radians, which hold no quarter turn exactly. Below 4096, the value nearest to a quarter turn counts
+  as exactly that. Larger values are too coarse for it and keep the direction they have. So bring a rotation that adds
+  up over time back to one turn before you make it an `f32`.
+- Camera motion turns the boxes too. The built-in appearance is a color histogram of four nested frames instead of four
+  bands, because a rotated box has no top.
+- **Known limit.** ProbIoU falls off slowly along a long box and fast across it. When two boxes of the same direction
+  lie on top of each other, an error of a pixel or two across them can outweigh their distance along them, and the
+  tracks trade IDs. BoT-SORT also takes a hidden box under another for a duplicate and drops its track
+  (`duplicate_iou`). Upright boxes do better there, as the table of rotated scenes below shows. A detector's NMS
+  usually leaves only one of two such boxes.
+
 **ByteTrack** (`ByteTracker`):
 - Each track runs a decoupled 8-state constant-velocity Kalman filter `[cx, cy, a, h, vx, vy, va, vh]` as four closed-form
   2×2 updates with coasting height-velocity damping.
@@ -1143,6 +1192,18 @@ not been measured on MOT17, MOT20 or DanceTrack yet. In OC-SORT, recovery brings
 speeds and gap lengths with 8 seeds each, ByteTrack had 6,959 switches and OC-SORT 5,643, or 7,255 without recovery,
 5,615 without re-update and 5,596 without momentum.
 
+The same for 360 ships in diagonal lanes, 12 scenes of 160 frames. `ObbTracker` gets the rotated boxes, and
+`MultiObjectTracker` the upright boxes around them:
+
+| Scene | Boxes | ByteTrack | BoT-SORT | OC-SORT |
+|---|---|---:|---:|---:|
+| The ships of a lane speed up and slow down together | rotated | **0 / 360** | **0 / 360** | **0 / 360** |
+| | upright | 71 / 380 | 117 / 426 | 38 / 368 |
+| Each ship drives through slower ones ahead (the known limit) | rotated | 386 / 360 | 515 / 540 | 404 / 360 |
+| | upright | **116 / 360** | **227 / 442** | **129 / 360** |
+
+These are synthetic too. `ObbTracker` has not been measured on a dataset of real videos.
+
 Time per frame from the same bench, p50 / p95, the median of three runs on a Core i7-1360P laptop that also ran other
 builds. Detection is not included. Expect twice these times when the processor runs at half its clock:
 
@@ -1152,6 +1213,9 @@ builds. Detection is not included. Expect twice these times when the processor r
 | 16 | 2.8 / 4.2 µs | 3.2 / 3.6 µs | 4.6 / 5.1 µs |
 | 96 | 33 / 35 µs | 42 / 65 µs | 51 / 56 µs |
 | 300 | 170 / 221 µs | 290 / 459 µs | 192 / 202 µs |
+
+`ObbTracker` takes 1.2 to 2 times as long as `MultiObjectTracker` for the same number of objects, compared in the same
+runs.
 
 Camera motion compensation adds 0.9 / 1.4 ms at 640×360 and 1280×720, 1.1 / 1.6 ms at 1920×1080 and 2.0 / 2.7 ms at
 3840×2160.
@@ -1217,13 +1281,16 @@ do not cover all tasks yet:
 | Detection | none, or `detect` | yes | yes | yes | yes | `plot_batch_mosaic` |
 | [Instance segmentation](#instance-segmentation-and-pose) | `segment` | yes | yes | yes | yes | `draw_segment_mosaic` |
 | [Pose](#instance-segmentation-and-pose) | `pose` | yes | yes | yes | yes | `draw_pose_mosaic` |
-| [Image classification](#image-classification-classify) | `classify` | no | yes | yes | yes | `draw_classify_grid` |
-| [Oriented boxes](#oriented-boxes-obb) | `obb` | no | yes | yes | yes | `draw_obb_mosaic` |
-| [Semantic segmentation](#semantic-segmentation) | `semseg` | no | no | yes | yes | no |
-| [Monocular depth](#monocular-depth) | `depth` | no | no | yes | yes | no |
+| [Image classification](#image-classification-classify) | `classify` | yes | yes | yes | yes | `draw_classify_grid` |
+| [Oriented boxes](#oriented-boxes-obb) | `obb` | yes | yes | yes | yes | `draw_obb_mosaic` |
+| [Semantic segmentation](#semantic-segmentation) | `semseg` | no | yes | yes | yes | no |
+| [Monocular depth](#monocular-depth) | `depth` | no | yes | yes | yes | no |
 
-- **`folo` commands and Python** also train, validate and export detectors, segmentation and pose models. Python only runs
-  the other two. C and the browser only run models, except that C also exports detectors.
+- **`folo` commands and Python** train, validate and export detectors, instance segmentation models and pose models.
+  The CLI also trains, validates and exports [classifiers and oriented-box detectors](CLI.md#classification-and-oriented-boxes).
+  Of semantic segmentation and depth models, it only shows the settings (`folo describe`); the other commands say what can
+  run the file.
+  Python can run inference on all seven tasks. C and the browser run all seven, and C also exports detectors.
 - **Server, Studio and Desktop** list the files of every task. The server and [`folo mcp`](MCP.md) predict with all
   but semantic segmentation and depth ([API.md](API.md#inference)). Studio and Desktop run only detectors.
 - **Contact sheets** are Rust functions that draw a batch with its labels or predictions. `draw_classify_grid` needs
@@ -1338,7 +1405,8 @@ in pixels and radians ([DATA.md](DATA.md#yolo-obb-rotated-boxes) defines the ang
   (shoelace formula), in `f64`. Boxes whose circumscribed upright rectangles do not meet skip the clipping.
 - **NMS.** `obb_nms` uses that exact IoU, so results do not depend on an approximation. An upright-rectangle test
   removes most pairs first. By default a box is dropped above an IoU of 0.45 with a better one. For mAP
-  (`ObbNmsConfig::eval`) the limit is 0.7, as in the detectors' validation.
+  (`ObbNmsConfig::eval`) the limit is 0.7, as in the detectors' validation. `ObbOutput::detections_of` looks for some
+  classes alone: the others go before NMS and before every limit.
 - **Loss.** `obb_loss` adds a class term, ProbIoU, DFL and an angle term. ProbIoU treats each box as a Gaussian and has
   a gradient even when boxes do not touch, but it cannot see the angle of a square. The angle term
   `4 sin²(Δ)` covers those, and its weight falls as a box gets longer. Positives come from the task-aligned assigner
@@ -1360,10 +1428,12 @@ in pixels and radians ([DATA.md](DATA.md#yolo-obb-rotated-boxes) defines the ang
 gradient accumulation to a nominal batch of 64, clipping and weight averaging, with the detection trainer's defaults.
 They run on the CPU or a GPU in `F32`. The assigner and the box part of the oriented loss run on the host.
 
-Trained models of both tasks also run from [Python](PYTHON.md#classification-and-oriented-boxes),
-[C and C++](FFI.md#image-classification) and in the [browser](WASM.md#foloobbdetector-oriented-boxes). Training needs the
-Rust API: `folo` commands, Python and Studio do not train these two tasks yet. See also their datasets ([rotated boxes](DATA.md#yolo-obb-rotated-boxes),
-[image folders](DATA.md#image-folders-classification)) and [files](FORMAT.md#classification-and-oriented-box-metadata-folotask--classify-obb).
+`folo train --task classify` and `--task obb` run both trainers, and the other `folo` commands take their files
+([CLI.md](CLI.md#classification-and-oriented-boxes)). Trained models of both tasks also run from
+[Python](PYTHON.md#classification-and-oriented-boxes), [C and C++](FFI.md#image-classification) and in the
+[browser](WASM.md#foloobbdetector-oriented-boxes). Python and Studio do not train these two tasks yet. See also their
+datasets ([rotated boxes](DATA.md#yolo-obb-rotated-boxes), [image folders](DATA.md#image-folders-classification)) and
+[files](FORMAT.md#classification-and-oriented-box-metadata-folotask--classify-obb).
 
 ## Semantic segmentation
 
@@ -1396,7 +1466,7 @@ P2 -> 1x1 --------------------+-> 3x3 -> 1x1 -> logits [B, classes, H/s, W/s]
   `folo train` nor Studio offers this task.
 - **Prediction.** `predict` returns one `ClassMask` per image, at the image's own size. It goes from the logits to the
   image in one bilinear step and takes the class with the largest logit. [`FoloSemSeg`](WASM.md#folosemseg-semantic-segmentation)
-  runs these models in the browser.
+  runs these models in the browser, and [`folo.Folo`](PYTHON.md#semantic-segmentation-and-depth) in Python.
 - **Metric.** `validate` and `SemSegEvaluator` give mean, frequency-weighted and per-class IoU and pixel accuracy
   ([METRICS.md](METRICS.md#mean-iou)).
 - **Files.** `.folo` with `folo.task` `semseg` ([FORMAT.md](FORMAT.md#semantic-segmentation-metadata)). ONNX graphs come
@@ -1450,7 +1520,8 @@ model. It does not run, does not learn and is not saved.
 - **Prediction.** `predict` letterboxes each image and returns a `DepthMap` at its original size, interpolated between
   the predicted cells. Padding never leaks into it. `depth_maps` does that last step alone, for code that runs `forward`
   itself. `colorize` paints a map with `Colormap::Turbo` or `Inferno`, near pixels in the last colour. In the browser,
-  `FoloDepth` does all of this ([WASM.md](WASM.md#folodepth-monocular-depth)).
+  `FoloDepth` does all of this ([WASM.md](WASM.md#folodepth-monocular-depth)), and
+  [`folo.Folo`](PYTHON.md#semantic-segmentation-and-depth) in Python.
 - **Metrics.** `DepthEvaluator` ([METRICS.md](METRICS.md#depth-metrics)) compares at the resolution of the measured maps.
 - **Files.** `.folo` with `folo.task` `depth` ([FORMAT.md](FORMAT.md#depth-metadata)). `to_onnx` writes a graph with one
   output, `depth`, which is what `forward` returns.
@@ -1575,5 +1646,5 @@ The integration tests in `crates/folo-vision/tests/` are grouped into four binar
 `onnx_tasks.rs`), `train/` (`main.rs`,
 `assign_loss.rs`, `distill.rs`, `distill_weights.rs`, `wave7.rs`, `auto_batch.rs`, `harden.rs`, `normuon_frontier.rs`), `detect/`
 (`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `plot_inputs.rs`, `plots.rs`, `presets/` (`mod.rs`, `profile.rs`),
-`tile_tta.rs`, `track_advanced.rs`, `track_scenes.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
+`tile_tta.rs`, `track_advanced.rs`, `track_scenes.rs`, `track_tasks.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
 `distill.rs`, `train_amp.rs`).

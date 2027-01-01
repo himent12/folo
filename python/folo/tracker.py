@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import itertools
 import struct
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple, Union
 
@@ -115,6 +116,8 @@ class Tracker(_NativeHandle):
             use_low_scores=use_low_scores,
         )
         self._open(self._lib.folo_tracker_new_kind, _KINDS[kind], encode_options_json(opts))
+        # The lowest score of a box that it has a use for. Without the option, the library sets it by this rule.
+        self._low_thresh = low_thresh if low_thresh is not None else 0.1 if high_thresh is None else min(0.1, high_thresh)
         # The library accepted the options, so each of them belongs to this kind.
         self._uses_frames = bool(with_reid) or (gmc or ("sparse_block_flow" if kind == "botsort" else "none")) != "none"
 
@@ -160,30 +163,36 @@ class Tracker(_NativeHandle):
             raise _invalid_config("Tracker.update expects a PredictionResult or an iterable of detections")
         if class_names is not None and isinstance(class_names, (str, bytes, bytearray)):
             raise _invalid_config("class_names must be a sequence of names or a {class_id: name} mapping, not a str/bytes")
-        items: Iterable[Any] = detections.boxes if isinstance(detections, PredictionResult) else detections
+        boxes: Any = detections.boxes if isinstance(detections, PredictionResult) else detections
+        # A generator may change a mapping and yield it again, so each is packed before the next is taken. ``items`` is for ``_remember``.
+        items, each = (tuple(boxes),) * 2 if type(boxes) in (tuple, list) else itertools.tee(boxes)
         known = class_names if class_names is not None else detections.class_names if isinstance(detections, PredictionResult) else ()
         frame_names: Dict[int, str] = {}
-        packed = [_pack_detection(item, frame_names) for item in items]
+        packed = [_pack_detection(item, frame_names) for item in each]
+        data = b"".join(packed)
         image = self._frame(frame, bgr, detections)
 
         with self._lock:
             handle = self._require_handle_unlocked()
             self._known_names.update(frame_names)
             count, tracks_ptr = len(packed), ctypes.POINTER(CFoloTrackList)()
-            arr = (CFoloDetection * count).from_buffer_copy(b"".join(packed)) if count else None
+            arr = (CFoloDetection * count).from_buffer_copy(data) if count else None
             if image is None:
                 rc = self._lib.folo_tracker_update(handle, arr, count, ctypes.byref(tracks_ptr))
             else:
                 rc = self._lib.folo_tracker_update_pixels(handle, arr, count, ctypes.byref(image.to_c_view()), ctypes.byref(tracks_ptr))
             try:
                 tl = self._lib._checked_result(rc, tracks_ptr, "tracker update")
-                return decode_tracks(
+                tracks = decode_tracks(
                     ctypes.cast(tl.tracks, ctypes.c_void_p).value or 0, tl.count, tl.frame_id, tl.json or b"{}",
                     lambda class_id: self._resolve_class_name(class_id, class_names), known,
                 )
             finally:
                 if tracks_ptr:
                     self._lib.folo_track_list_free(tracks_ptr)
+        # A plain result has nothing but boxes, so hardly anyone looks for more of its tracks. That is not worth a search in every frame.
+        tracks._remember(None if type(detections) is PredictionResult else items, packed, data)
+        return tracks
 
     def _resolve_class_name(
         self, class_id: int, class_names: Optional[Union[Sequence[str], Mapping[int, str]]],

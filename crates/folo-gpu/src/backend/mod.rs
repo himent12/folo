@@ -14,6 +14,7 @@ mod fdr_mhc;
 mod fdr_refine;
 mod flash_attn;
 mod norm;
+mod norm_planes;
 mod norm_residual;
 mod ops;
 mod plan;
@@ -58,6 +59,7 @@ pub use self::fdr_refine::{
 pub use self::flash_attn::{
     try_flash_attn_key_mask, try_vit_qkv_bias_flash_attn_key_mask, try_vit_qkv_flash_attn_key_mask,
 };
+pub use self::norm_planes::try_layer_norm_planes;
 pub use self::norm_residual::{
     try_gated_residual_add, try_gated_residual_add_nchw, try_norm_residual_adaln, try_norm_residual_affine,
 };
@@ -78,7 +80,7 @@ pub use self::vit::{
     try_vit_window_unpartition,
 };
 pub use self::ws_repconv::{try_ws_repconv_fold, ws_repconv_fold};
-use crate::context::{GpuContext, WeakGpuContext};
+use crate::context::{GpuContext, WeakGpuContext, adapter_from_env};
 use crate::error::GpuError;
 use crate::kernels::strided;
 use crate::pool::GpuBuffer;
@@ -302,6 +304,18 @@ pub fn register(ctx: GpuContext, device: Device) -> Result<()> {
 fn contexts() -> &'static std::sync::Mutex<Vec<(Device, GpuContext)>> {
     static CONTEXTS: OnceLock<std::sync::Mutex<Vec<(Device, GpuContext)>>> = OnceLock::new();
     CONTEXTS.get_or_init(Default::default)
+}
+
+/// Whether `device: auto` may use the GPU `device`. Not when its adapter is a software one
+/// ([`AdapterSummary::is_software`](crate::AdapterSummary::is_software)), unless `FOLO_GPU_ADAPTER` asks for it: a
+/// machine without a GPU often has one, and FOLO's own CPU kernels are usually much faster.
+pub fn auto_may_use(device: Device) -> bool {
+    context_for(device).is_none_or(|ctx| ctx.summary().suits_auto(adapter_from_env))
+}
+
+/// What to tell a user who named the GPU `device`, when it is a software adapter that [`auto_may_use`] refuses.
+pub fn software_note(device: Device) -> Option<String> {
+    context_for(device)?.summary().software_note(device, adapter_from_env)
 }
 
 /// Context serving `device`, if registered through [`init`] or [`register`].

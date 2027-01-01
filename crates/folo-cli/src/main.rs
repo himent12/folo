@@ -242,7 +242,10 @@ fn run(cli: Cli, out: Out) -> Result<(), CliError> {
         Command::Serve(args) => serve::serve(args, out),
         Command::Describe(args) => {
             let surface = match args.command.as_slice() {
-                [path] if path.to_ascii_lowercase().ends_with(".folo") => weights::inspect(path.as_ref())?,
+                // No command has a published name (`describe_covers_every_command`).
+                [name] if name.to_ascii_lowercase().ends_with(".folo") || weights::find(name).is_some() => {
+                    weights::inspect(&weights::resolve(name.as_ref())?)?
+                }
                 _ => describe::describe(&Cli::command(), &args.command, !args.no_mcp_tools)?,
             };
             if out.json {
@@ -272,16 +275,25 @@ fn run(cli: Cli, out: Out) -> Result<(), CliError> {
     }
 }
 
-fn init_caches() {
+/// `$FOLO_CACHE_DIR`, else `cache` in [`default_data_dir`]. `None` when `FOLO_NO_CACHE` is set.
+pub(crate) fn cache_dir() -> Option<PathBuf> {
     if std::env::var_os("FOLO_NO_CACHE").is_some_and(|v| !v.is_empty() && v != "0") {
-        return;
+        return None;
     }
-    let dir = match std::env::var_os("FOLO_CACHE_DIR") {
+    Some(match std::env::var_os("FOLO_CACHE_DIR") {
         Some(d) if !d.is_empty() => PathBuf::from(d),
         _ => folo_api::weights::home_dir().join("cache"),
-    };
-    folo_gpu::set_pipeline_cache_dir(Some(dir.join("gpu")));
-    folo_data::set_scan_cache_dir(Some(dir.join("scan")));
+    })
+}
+
+fn init_caches() {
+    if let Some(memory) = folo_data::memory_limit() {
+        folo_core::cpu::fit_buffer_cache(memory);
+    }
+    if let Some(dir) = cache_dir() {
+        folo_gpu::set_pipeline_cache_dir(Some(dir.join("gpu")));
+        folo_data::set_scan_cache_dir(Some(dir.join("scan")));
+    }
 }
 
 /// `$FOLO_HOME`, else `~/.folo`, else `./.folo`.
@@ -460,6 +472,7 @@ mod tests {
         ] {
             assert!(names.contains(&want), "{want} missing from {names:?}");
         }
+        assert!(names.iter().all(|n| weights::find(n).is_none()), "`folo describe` could mean a model");
         assert_eq!(d["global_args"][0]["long"], "--json");
         let serve = find_cmd(&d, "folo serve").unwrap();
         assert_eq!(

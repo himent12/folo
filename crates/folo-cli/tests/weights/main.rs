@@ -6,11 +6,13 @@
 //!   `--half`, combined `--recalibrate-data` + `--fuse-bn`, single-winner selection, and error hygiene.
 //! - `condense.rs`: `folo weights condense` zero-teacher structural condensation, `--json`/human output,
 //!   error codes, input-overwrite protection, and `folo describe weights condense`.
+//! - `describe.rs`: `folo describe folo-n`, the downloaded file of a published name.
 
 #[path = "../common/mod.rs"]
 mod common;
 
 mod condense;
+mod describe;
 mod greedy_soup;
 mod pull;
 mod soup;

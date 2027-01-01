@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import random, sys, unittest
-from typing import Any, List, Sequence, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, Iterator, List, Sequence, Tuple
 from unittest import mock
 
 import _helpers
 import folo
+from folo._decode import decode_tracks
 from folo._video import track_flags
 from folo.errors import FoloInvalidConfigError, FoloInvalidHandleError, FoloInvalidImageError, FoloMissingToolError
 from folo.model import _tracker_settings
@@ -84,6 +86,13 @@ def with_points(*found: Tuple[float, float, float, float, float]) -> folo.PoseRe
     )
 
 
+def reporting(sources: bytes) -> Any:
+    """Patches the library: this is what it says about the detections of the tracks, or nothing, as an older one."""
+    def decode(address: int, count: int, frame_id: int, raw: bytes, *names: Any) -> folo.TrackResult:
+        return decode_tracks(address, count, frame_id, raw.partition(b',"sources":')[0].rstrip(b"}") + sources + b"}", *names)
+    return mock.patch("folo.tracker.decode_tracks", decode)
+
+
 @_helpers.needs_library
 class TestWhichDetectionATrackHas(unittest.TestCase):
     def follow(self, kind: str, *frames: Any, **options: Any) -> folo.TrackResult:
@@ -93,9 +102,11 @@ class TestWhichDetectionATrackHas(unittest.TestCase):
             with folo.Tracker(kind, **options, **({} if kind == "bytetrack" else {"gmc": "none"})) as tracker:
                 last.append([tracker.update(found) for found in seen][-1])
         self.assertEqual((last[0].tracks, last[0].raw_json), (last[1].tracks, last[1].raw_json))
+        mine, other = (folo.Results(frames[-1], {0: "a"}, tracks=tracks) for tracks in last)
+        self.assertEqual((mine.keypoints is None) or mine.keypoints.data, (other.keypoints is None) or other.keypoints.data)
         return last[0]
 
-    def test_equal_scores_are_not_guessed(self) -> None:
+    def test_equal_scores(self) -> None:
         start = with_points((50, 50, 150, 150, 0.875), (120, 50, 150, 150, 0.875))
         # Here the smoothed box of each track is closer to the detection of the other one.
         apart, tied = (with_points((75, 50, 160, 180, 0.875), (70, 70, 140, 190, score)) for score in (0.8125, 0.875))
@@ -104,12 +115,49 @@ class TestWhichDetectionATrackHas(unittest.TestCase):
         for kind in ("bytetrack", "botsort", "ocsort"):
             with self.subTest(kind):
                 tracks = self.follow(kind, start, start, start, apart)
-                points = folo.Results(apart, {0: "a"}, tracks=tracks).keypoints
-                self.assertEqual([apart.boxes[int(rows[0][0])].conf for rows in points.data], [track.conf for track in tracks])  # type: ignore[union-attr]
-                for frames in ((start, start, start, tied), (twice,)):
+                points = folo.Results(apart, {0: "a"}, tracks=tracks).keypoints.data  # type: ignore[union-attr]
+                self.assertEqual([apart.boxes[int(rows[0][0])].conf for rows in points], [track.conf for track in tracks])
+                for frames, want in (((start, start, start, tied), points), ((twice,), [[(0.0, 0.0, 1.0)], [(1.0, 0.0, 1.0)]])):
                     tracks = self.follow(kind, *frames)
-                    self.assertEqual(len(tracks), 2)
+                    self.assertEqual((len(tracks), tracks.sources), (2, tuple(int(rows[0][0]) for rows in want)))
+                    self.assertEqual(folo.Results(frames[-1], {0: "a"}, tracks=tracks).keypoints.data, want)  # type: ignore[union-attr]
+                    # An older library does not say which detection it was, and then it is not guessed.
+                    with reporting(b""): tracks = self.follow(kind, *frames)
+                    self.assertEqual((len(tracks), tracks.sources), (2, None))
                     self.assertEqual(folo.Results(frames[-1], {0: "a"}, tracks=tracks).keypoints.data, [missing] * 2)  # type: ignore[union-attr]
+
+    def test_plain_boxes_keep_the_keypoints_of_another_result(self) -> None:
+        pose = with_points((10, 10, 60, 60, 0.875), (80, 10, 130, 60, 0.875), (10, 80, 60, 130, 0.75))
+        plain = folo.PredictionResult(pose.width, pose.height, pose.boxes, pose.timing, pose.device, pose.precision, pose.effective)
+        own, nothing = [[(float(i), 0.0, 1.0)] for i in range(3)], [(0.0, 0.0, 0.0)]
+        for end, want in ((b"", [nothing, nothing, own[2]]), (b',"sources":[0,1,2]', own), (b',"sources":[0,1,99]', [nothing] * 3), (b',"sources":null', [nothing] * 3)):
+            for given in (plain, pose, list(pose.boxes)):
+                with self.subTest(end, given=type(given)), reporting(end), folo.Tracker() as tracker:
+                    self.assertEqual(folo.Results(pose, {0: "a"}, tracks=tracker.update(given)).keypoints.data, want)  # type: ignore[union-attr]
+
+    def test_sources_are_indexes_into_what_the_tracker_got(self) -> None:
+        # Weak and unusable boxes come first, and the frames have the objects in another order each.
+        strong = [(x, 50.0, x + 30.0, 110.0, 0.9, 0) for x in (10.0, 80.0, 150.0)]
+        weak, broken = (200.0, 10.0, 230.0, 40.0, 0.05, 0), (float("nan"), 0.0, 10.0, 10.0, 0.9, 0)
+        for kind in ("bytetrack", "botsort", "ocsort"):
+            with self.subTest(kind), folo.Tracker(kind) as tracker:
+                first = tracker.update([weak, broken, *strong])
+                self.assertEqual(first.sources, (2, 3, 4))
+                again = tracker.update([strong[2], broken, strong[0], weak, strong[1]])
+                self.assertEqual(([box.track_id for box in again], again.sources), ([box.track_id for box in first], (2, 4, 0)))
+                gone = tracker.update([broken, strong[1]])
+                self.assertEqual(([box.track_id for box in gone], gone.sources), ([first[1].track_id], (1,)))
+                if kind == "bytetrack":  # A box that is too weak for a track of its own can continue one that is not lost.
+                    self.assertEqual(tracker.update([weak, (*strong[1][:4], 0.2, 0)]).sources, (1,))
+                self.assertEqual((tracker.update([]).sources, tracker.update([broken]).sources), ((), ()))
+
+    def test_a_generator_may_change_one_mapping_and_yield_it_again(self) -> None:
+        def boxes() -> Iterator[Dict[str, float]]:
+            one: Dict[str, float] = dict(y1=0, y2=20, score=0.9, class_id=0)
+            for x in (0, 50, 100):
+                one.update(x1=x, x2=x + 20)
+                yield one
+        with folo.Tracker() as tracker: self.assertEqual([round(track.x1) for track in tracker.update(boxes())], [0, 50, 100])
 
     def test_masks_and_keypoints_change_nothing_for_the_tracker(self) -> None:
         # Two equal scores just below the one that a new track needs, and two at the highest one.
@@ -241,6 +289,58 @@ class TestFoloTrackers(unittest.TestCase):
             with self.assertRaisesRegex(FoloInvalidConfigError, "reset_tracker"): model.track(frame, persist=True, tracker="ocsort")
             model.reset_tracker()
             self.assertEqual(model.track(frame, persist=True, tracker="ocsort").tracks.frame_id, 1)  # type: ignore[union-attr]
+
+    def test_one_model_follows_several_cameras(self) -> None:
+        if (models := _helpers.task_models()) is None: self.skipTest("no built folo program")
+        picture = _helpers.synthetic_rgb_bytes(96, 48)
+        def view(left: int) -> Any: return b"".join(picture[(y * 96 + left) * 3 : (y * 96 + left + 64) * 3] for y in range(48)), 64, 48
+        cameras = [[view(left) for left in lefts] for lefts in ((0, 2, 4, 6, 8), (32, 28, 24, 20, 16))]
+        # Far from the default thresholds, under which these models find nothing at all.
+        thresholds = {"high_thresh": 0.0002, "low_thresh": 0.0001, "new_track_thresh": 0.0002}
+        def rows(result: Any) -> Any: return result.boxes.id, result.boxes.data, result.keypoints.data
+        for kind, options in (("bytetrack", {}), ("botsort", {"fuse_score": False}), ("ocsort", {})):
+            low: Dict[str, Any] = {**thresholds, **options}
+            with self.subTest(kind):
+                want: List[Any] = []
+                for frames in cameras:  # A model for each camera.
+                    with folo.Folo(models["pose"], device="cpu", imgsz=64) as model:
+                        want.append([rows(model.track(frame, persist=True, tracker={"kind": kind, **low}, max_det=8)) for frame in frames])
+                self.assertTrue(all(ids for camera in want for ids, _, _ in camera))
+                self.assertNotEqual(want[0], want[1])
+                with folo.Folo(models["pose"], device="cpu", imgsz=64) as model:
+                    def follow(tracker: folo.Tracker, frames: Sequence[Any]) -> List[Any]:
+                        return [rows(model.track(frame, tracker=tracker, max_det=8)) for frame in frames]
+                    with folo.Tracker(kind, **low) as one, folo.Tracker(kind, **low) as two:
+                        turns = [(follow(one, [a])[0], follow(two, [b])[0]) for a, b in zip(*cameras)]
+                    self.assertEqual([list(camera) for camera in zip(*turns)], want)
+                    with folo.Tracker(kind, **low) as one, folo.Tracker(kind, **low) as two, ThreadPoolExecutor(2) as threads:
+                        self.assertEqual(list(threads.map(follow, (one, two), cameras)), want)
+                    # What the trackers are for: one that sees both cameras mixes them.
+                    with folo.Tracker(kind, **low) as one:
+                        mixed = [(follow(one, [a])[0], follow(one, [b])[0]) for a, b in zip(*cameras)]
+                    self.assertNotEqual([list(camera) for camera in zip(*mixed)], want)
+
+    def test_a_tracker_of_the_caller_stays_theirs(self) -> None:
+        if (run := _helpers.synthetic_run()) is None: self.skipTest("no built folo program")
+        frame = (_helpers.synthetic_rgb_bytes(64, 48), 64, 48)
+        def number(result: Any) -> int: return int(result.tracks.frame_id)
+        own = folo.Tracker(); self.addCleanup(own.close)
+        with folo.Folo(run.model, device="cpu", imgsz=64) as model:
+            self.assertEqual(number(model.track(frame, persist=True)), 1)
+            self.assertEqual([number(model.track(frame, tracker=own, persist=persist)) for persist in (False, True)], [1, 2])
+            self.assertEqual(number(model.track(frame, persist=True)), 2)  # The object's own tracker knows nothing of it.
+            results: Any = model.track([frame] * 3, tracker=own, stream=True)
+            self.assertEqual(number(next(results)), 3)
+            results.close()
+            model.reset_tracker()
+            self.assertEqual(number(model.track(frame, tracker=own)), 4)
+        self.assertFalse(own.closed)
+        with folo.Folo(run.model, device="cpu", imgsz=64) as model, mock.patch.object(folo.Detector, "predict") as predict:
+            with self.assertRaisesRegex(FoloInvalidConfigError, "decode the frames"): model.track("clip.mp4", tracker=own)
+            own.close()
+            with self.assertRaisesRegex(FoloInvalidHandleError, "tracker has been closed"): model.track(frame, tracker=own)
+            with self.assertRaisesRegex(FoloInvalidConfigError, "or a folo.Tracker, got Folo"): model.track(frame, tracker=model)  # type: ignore[arg-type]
+            predict.assert_not_called()
 
 
 if __name__ == "__main__":

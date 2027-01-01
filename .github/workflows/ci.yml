@@ -29,7 +29,9 @@ on:
     branches: [main]
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A new push cancels the run of a pull request. A push to main leaves the run alone that has started, and replaces
+  # only the one that waits (docs/CI.md, Rust workspace).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -99,7 +101,7 @@ jobs:
       # crates/folo-cli/tests/onnx.rs (apps) run exported graphs in onnxruntime through bench/parity/onnx_check.py.
       # The tests skip without a Python; on Linux both test shards get one (pinned onnx / onnxruntime / numpy / pillow) and
       # FOLO_ONNX_REQUIRED turns a missing or broken one into a failure. A self-hosted runner keeps the venv next to
-      # its target dir, one per set of pins. It also has pycocotools, for the tests of bench/rf100vl.
+      # its target dir, one per set of pins. It also has pycocotools, for the tests of bench/rf100vl and bench/fusion.
       - uses: actions/setup-python@v5
         if: matrix.os == 'linux' && matrix.shard != 'check'
         with:
@@ -138,15 +140,21 @@ jobs:
           # Without what the scorer needs, the scoring tests are skipped. This is the check they use, and it fails instead.
           PYTHONPATH=bench/rf100vl "$FOLO_ONNX_PYTHON" -c "import scoring; scoring.require()"
           bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest discover -s bench/rf100vl -p "test_*.py" -v
+      - name: test the paired AP intervals and the calibration fits
+        if: matrix.os == 'linux' && matrix.shard == 'engine'
+        shell: bash
+        run: bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest discover -s bench/fusion -p "test_*.py" -v
       # The maintainers' self-hosted Windows host has an unstable CPU that occasionally crashes rustc
       # (0xc0000005 / 0xc000001d / 0xc0000409); docs/CI.md. tools/ci-retry.sh retries a step once there, and only when
       # its output shows one of those crash codes: compile errors and failing or flaky tests are never retried.
+      # `--locked`: the first command here that resolves dependencies fails on an outdated Cargo.lock, which cargo
+      # would otherwise update unseen. To fix it, run `cargo check --workspace` and commit the file.
       - name: clippy
         if: matrix.shard == 'check'
         shell: bash
         env:
           ATTEMPTS: ${{ runner.environment == 'self-hosted' && runner.os == 'Windows' && '2' || '1' }}
-        run: bash tools/ci-retry.sh cargo clippy --workspace --all-targets -- -D warnings
+        run: bash tools/ci-retry.sh cargo clippy --locked --workspace --all-targets -- -D warnings
       # tools/test-tmp.sh points FOLO_TEST_TMP and the temp dir (TMPDIR / TMP / TEMP) at a fresh folder under
       # $RUNNER_TEMP and fails the step if the tests left a `folo-*` entry there (docs/CI.md, Test temp dirs).
       - name: test engine
@@ -190,7 +198,7 @@ jobs:
           FOLO_LIB="$target_dir/debug/libfolo_ffi.so" \
           FOLO_CLI="$target_dir/debug/folo" \
           PYTHONPATH=python:python/tests bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest -v \
-            test_unit.TestImageNormalization test_runtimes test_solutions
+            test_unit.TestImageNormalization test_runtimes test_solutions test_docs_examples
       # On Windows `test apps` has built both already, so this needs no second build: the program is in the target folder, and
       # the library in one of the folders below it.
       - uses: actions/setup-python@v5

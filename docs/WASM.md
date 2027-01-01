@@ -102,6 +102,10 @@ Options match `/api/predict` (docs/API.md), resolved centrally through `folo_vis
 - `confInclusive`: optional boolean (default `false`). When `true`, uses inclusive (`score >= conf`) thresholding
   matching `folo val`'s calibrated F1 operating points (`ThresholdCalibration`); when `false`, uses strict `score > conf`.
   Both `perClassConf` and `confInclusive` are inherited by `detectTiled` and `detectTta` on both CPU and WebGPU paths.
+  The last digits of a score can differ from native prediction. In a test on the CPU with `folo-n` and 24 photos, the
+  browser module found the same boxes, with scores at most 0.000005 apart. So a box whose native score is exactly the
+  threshold can be missing. To keep it, lower the threshold slightly, for example by 0.00001. With the `accurate`
+  preset, check that on your own images.
 - `classes`: optional array of class ids and names. Only these classes are kept, before NMS and before `maxDet` counts,
   with an `o2o` head too. A name matches exactly, or else in any letter case. A class that the model does not have
   rejects the call, and an empty array keeps nothing. `FoloOmni.detect` takes it too.
@@ -255,7 +259,7 @@ runs in f32 and `info().precisionFallback` says why.
 | option | default | meaning |
 |---|---|---|
 | `conf`, `iou`, `maxDet`, `perClassConf`, `confInclusive`, `classes`, `agnosticNms` | `0.25`, `0.7`, `300`, none, `false`, all, `false` | as for `detect`. There are no presets: box fusion, score rules and soft NMS move or re-score a box away from the anchor that its mask belongs to |
-| `rect` | `true` | pad the image only to multiples of 32. `false` pads to a square, which takes longer and gives exactly the result of `FoloSegmentModel::predict` |
+| `rect` | `true` | pad the image only to multiples of 32. `false` pads to a square, which takes longer and gives the result of `FoloSegmentModel::predict` up to float rounding |
 | `masks` | `"polygons"` | `"polygons"` or `"rle"`, see below |
 | `maskThreshold` | `0.5` | a pixel belongs to the object when its probability is above this (`0..=1`) |
 | `maskSize` | `2048` | longest side of the masks (`32..=8192`) |
@@ -351,7 +355,7 @@ semseg.free();
 
 | option | default | meaning |
 |---|---|---|
-| `rect` | `true` | pad the image only to multiples of 32. `false` pads to a square, which takes longer and gives exactly the mask of `FoloSemSegModel::predict` for images up to `maskSize` |
+| `rect` | `true` | pad the image only to multiples of 32. `false` pads to a square, which takes longer and gives the mask of `FoloSemSegModel::predict` up to float rounding, for images up to `maskSize` |
 | `maskSize` | `2048` | longest side of the mask (`32..=8192`). Larger images get a coarser mask, which has the classes at the centres of its cells |
 
 It resolves to `{ model_id, image, mask, classes, timing, device, backend }`:
@@ -400,7 +404,7 @@ estimator.free();
 
 | option | default | meaning |
 |---|---|---|
-| `rect` | `true` | pad the image only to multiples of 32. `false` pads to a square, which takes longer and gives exactly the depths of `FoloDepthModel::predict` for images up to `mapSize` |
+| `rect` | `true` | pad the image only to multiples of 32. `false` pads to a square, which takes longer and gives the depths of `FoloDepthModel::predict` up to float rounding, for images up to `mapSize` |
 | `mapSize` | `2048` | longest side of the depth map (`32..=8192`). Larger images get a coarser map, which has the depths at the centres of its cells |
 
 It resolves to `{ model_id, image, depth, timing, device, backend }`. `depth` has:
@@ -779,6 +783,20 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
 - `omni.backend() → "webgpu" | "cpu"`: returns the active backend.
 - `omni.free()`: releases wasm memory and WebGPU buffers (also implements `Symbol.dispose` via `wasm-bindgen`).
 
+### When a call crashes
+A call that returns a promise rejects with an `Error` when it fails. This includes a crash of the module while it works
+on the call, most often because it ran out of memory: the message then starts with `FOLO crashed in this call`. Every
+other open call still ends, with a result or an error. Start FOLO again after such an error: reload the page, or load
+the module in a new worker. A crashed call keeps its memory, and later calls may fail because of it.
+
+Use `await` inside `try`, not only `.catch()`: if the module crashes while a call still reads its arguments, the call
+throws the browser's own `RuntimeError` at once and returns no promise. Calls that never return a promise, such as
+`tracker.update()`, throw the same error when they crash.
+
+A call can still stay open without an end in two cases. With WebGPU, the module can crash in a callback that the browser
+makes itself, when results come back from the GPU; other calls are not affected. And if memory is used up completely,
+there may not be enough left to make the error. Use a time limit if your page has to notice these cases.
+
 ### Functions
 - `hasWebGpu()`: whether `navigator.gpu` exists. A `true` does not guarantee a usable device; `auto` checks that.
 - `version()`: the crate version.
@@ -813,16 +831,19 @@ the model's bytes once (from the page's own storage, an upload, or a URL the app
 and reuse it per image: loading parses and fuses the model and, on WebGPU, compiles pipelines.
 
 ## How it works
-- **Same engine.** folo-core, folo-nn, folo-vision, folo-world, folo-omni, and folo-gpu compile for `wasm32-unknown-unknown` with no forked
-  code paths in the math. `folo-wasm` drives `folo_vision::Predictor`'s steps (`prepare` → `forward_detector` → decode →
+- **Same engine.** folo-core, folo-nn, folo-vision, folo-world, folo-omni, and folo-gpu compile for `wasm32-unknown-unknown` from
+  the same source. Some inner loops, such as those of NMS and box decoding, also have an AVX2 version for x86.
+  `folo-wasm` drives `folo_vision::Predictor`'s steps (`prepare` → `forward_detector` → decode →
   `finish`) for both `folo-*` (v1) and `folo2-*` (v2-Iso, including `o2o` and `iou_head` score fusion), SAHI tiling (`folo_vision::tile`), TTA (`folo_vision::tta`), multi-object tracking (`folo_vision::track::MultiObjectTracker`), `folo_world::RolloutEngine` / `WorldPlanner`, and `folo_omni::OmniRolloutEngine` / `TemporalDetectEngine` / `OmniPlanner`; `crates/folo-wasm/src/detector/`, `crates/folo-wasm/src/tasks/`, `crates/folo-wasm/src/tracker/`, `crates/folo-wasm/src/world/`, and `crates/folo-wasm/src/omni/` have
-  no wasm-bindgen types and are tested natively (`cargo test -p folo-wasm`: identical boxes to `Predictor` on the
-  CPU for single-pass, tiled, and TTA across both `folo` and `folo2`, the GPU paths against the CPU/native GPU `Predictor`, `Tracker` against `MultiObjectTracker`, and `WorldRuntime` / `OmniRuntime` CPU and WebGPU parity).
+  no wasm-bindgen types and are tested natively (`cargo test -p folo-wasm`: boxes exactly equal to those of `Predictor`, in the same order, on the
+  CPU for single-pass, tiled, and TTA across both `folo` and `folo2`, the GPU paths against the CPU/native GPU `Predictor`, partly within a tolerance, `Tracker` against `MultiObjectTracker`, and `WorldRuntime` / `OmniRuntime` CPU and WebGPU parity).
+  These tests compile both sides for the same machine, so they do not show the rounding of `wasm32-unknown-unknown`.
 - **Segmentation, pose, oriented boxes, classification and depth.** `tasks/` runs the task model's forward pass, brings its
   outputs to the CPU in one awaited `download_many_async` on WebGPU, and hands them to folo-vision's own decoding:
   `segment::postprocess`, `pose::postprocess`, `ObbOutput::detections` with `obb_nms`, `semseg::class_masks`,
   `depth::depth_maps`, or the softmax of a classifier.
-  Given the same input, the results therefore equal the native ones on the CPU.
+  Given the same input, the results on the CPU therefore equal the native ones up to float rounding. Where a value lies
+  right at a cutoff or two values are nearly equal, rounding can change the outcome, such as the class of a mask pixel.
 - **WebGPU.** The browser creates adapters and devices asynchronously and never lets the page's thread block, so
   folo-gpu has async entry points used on every target: `GpuContext::new_async` / `shared_async`,
   `folo_gpu::init_async()`, `folo_gpu::download_async(ctx, tensor)`, and `folo_gpu::download_many_async(ctx, tensors)` (readbacks that resolve when WebGPU has
@@ -873,6 +894,12 @@ and reuse it per image: loading parses and fuses the model and, on WebGPU, compi
   device before parsing, so a browser without one builds the model once, for the CPU. For a pixel-space model that
   also saves the second copy of the file kept for the fallback; a latent model loaded with its VAE still copies both
   files while parsing. `FoloDetector` and `FoloOmni` each keep one idle input buffer between frames.
+  On the CPU the engine keeps freed buffers for the next picture of the same shape, at most 64 MiB in the browser
+  ([CORE.md](CORE.md#the-buffer-cache)). folo-n at 640 takes 90 MiB of wasm memory with one picture shape and 140 MiB
+  after all 39 shapes that the letterbox can give (measured in Node). All models share the cache. `free()` empties it
+  once the model's open calls have ended, so the next model can use the memory. Another model that stays loaded then has
+  to fill it again once, at its next picture. The wasm memory itself only grows: to give it back to the system, run FOLO
+  in a worker and terminate the worker.
 
 ## Performance
 folo-n at 640 (a 640 × 640 image, `rect` letterbox, conf 0.25, a small shapes model), median of 20 calls after 3

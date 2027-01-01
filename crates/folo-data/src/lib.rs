@@ -76,6 +76,7 @@ pub mod check;
 pub mod convert;
 pub mod curate;
 pub mod dataset;
+mod decoder;
 pub mod disk_cache;
 mod error;
 pub mod guard;
@@ -126,17 +127,20 @@ pub use dataset::{
     detect_format, label_path_for, open, open_coco_ground_truth, open_splits, open_voc_with, open_with,
     parse_voc_xml, read_coco_ground_truth,
 };
+pub use decoder::{Decoded, ImageDecoder};
 pub use error::{DataError, Result};
 pub use image::{
     IMAGE_EXTENSIONS, Image, ImageFormat, Sample, decode, encode, is_image_path, jpeg_exif_orientation,
-    jpeg_truncated, probe_size, read_image, write_image,
+    jpeg_truncated, probe_size, read_image, read_image_checked, write_image,
 };
 pub use letterbox::{Letterbox, LetterboxOptions, PAD_VALUE, letterbox, letterbox_sample};
 pub use loader::{
     Batch, BatchRecycler, DataLoader, EpochIter, ImageMeta, LoaderConfig, Throughput, multi_scale_bounds,
     multi_scale_imgsz, multi_scale_imgsz_at,
 };
-pub use ram_cache::{CacheMode, RAM_CACHE_SHARE, RamCache, ram_cache_bytes, ram_cache_bytes_rect};
+pub use ram_cache::{
+    CacheMode, RAM_CACHE_SHARE, RamCache, memory_limit, ram_cache_bytes, ram_cache_bytes_rect,
+};
 pub use rng::{Rng, mix_seed, splitmix64};
 // Shared with folo-ffi for raw detector frames. Keep the SIMD implementation private.
 #[doc(hidden)]

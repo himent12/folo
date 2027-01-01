@@ -226,14 +226,84 @@ fn one_to_one_detections_follow_the_detectors_rule() {
             (false, 84, 0.6),
             (true, 1, 0.0),
         ] {
-            let rule = crate::NmsConfig { conf, max_det, multi_label, ..crate::NmsConfig::default() };
-            let want: Vec<ObbDetection> = crate::nms::topk_detections(&numbered, &scores, 3, &rule)
-                .iter()
-                .map(|d| ObbDetection { bbox: boxes[d.bbox.x1 as usize], score: d.score, class: d.class })
-                .collect();
             let cfg = ObbNmsConfig { conf, max_det, multi_label, ..ObbNmsConfig::default() };
-            assert_eq!(out.detections(&cfg).unwrap()[0], want, "{cfg:?}");
-            assert!(!want.is_empty());
+            for classes in [None, Some(vec![1]), Some(vec![2, 0])] {
+                let got = out.detections_of(classes.as_deref(), &cfg).unwrap().remove(0);
+                let rule = crate::NmsConfig { conf, max_det, multi_label, classes, ..Default::default() };
+                let want: Vec<ObbDetection> = crate::nms::topk_detections(&numbered, &scores, 3, &rule)
+                    .iter()
+                    .map(|d| ObbDetection { bbox: boxes[d.bbox.x1 as usize], score: d.score, class: d.class })
+                    .collect();
+                assert_eq!(got, want, "{rule:?}");
+                assert!(!want.is_empty());
+                if rule.classes.is_none() {
+                    assert_eq!(out.detections(&cfg).unwrap()[0], want);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn other_classes_take_no_place_from_the_wanted_ones() {
+    for mode in [HeadMode::O2m, HeadMode::O2o] {
+        let (mut out, boxes, _) = random_output(mode, 8);
+        // Class 0 is better than class 1 at every anchor.
+        let ahead = Tensor::from_vec(vec![8.0f32, 0.0, 0.0], [1, 3, 1]).unwrap();
+        out.main.cls_raw = out.main.cls_raw.add(&ahead).unwrap();
+        let scores = out.decode_images().unwrap().remove(0).1;
+        let mut ones: Vec<ObbDetection> = boxes
+            .iter()
+            .zip(scores.chunks(3))
+            .map(|(&bbox, s)| ObbDetection { bbox, score: s[1], class: 1 })
+            .filter(|d| d.score >= 0.25)
+            .collect();
+        ones.sort_by(|a, b| b.score.total_cmp(&a.score));
+        assert!(ones.len() > 20);
+        for agnostic in [false, true] {
+            // Fewer places than class 0 has boxes, for the result and for the candidates.
+            let cfg = ObbNmsConfig {
+                max_det: 5,
+                max_candidates: 20,
+                agnostic,
+                multi_label: true,
+                ..ObbNmsConfig::default()
+            };
+            assert!(out.detections(&cfg).unwrap()[0].iter().all(|d| d.class == 0));
+            let want = if mode == HeadMode::O2m { obb_nms(&ones, &cfg) } else { ones[..5].to_vec() };
+            assert_eq!(want.len(), 5);
+            assert_eq!(out.detections_of(Some(&[1]), &cfg).unwrap()[0], want, "{mode:?} {agnostic}");
+            // No anchor has it as its best class.
+            let best = ObbNmsConfig { conf: 0.0, multi_label: false, ..cfg };
+            assert!(out.detections_of(Some(&[1]), &best).unwrap()[0].is_empty());
+            assert!(out.detections_of(Some(&[7]), &cfg).unwrap()[0].is_empty(), "no such class");
+        }
+    }
+}
+
+#[test]
+fn the_few_anchors_of_a_wanted_class_are_found_behind_many_others() {
+    for mode in [HeadMode::O2m, HeadMode::O2o] {
+        let mut out = random_output(mode, 8).0;
+        out.main.box_raw = Tensor::zeros([1, 64, 84]);
+        out.main.angle_raw = Tensor::zeros([1, 1, 84]);
+        // Class 1 is the best class at the last 4 anchors only, with lower scores than the others have elsewhere.
+        let row = |many: f32, few: f32| [vec![many; 80], vec![few; 4]].concat();
+        let logits = [row(2.0, -6.0), row(-3.0, -1.0), row(2.0, -6.0)].concat();
+        out.main.cls_raw = Tensor::from_vec(logits, [1, 3, 84]).unwrap();
+        for multi_label in [false, true] {
+            let cfg = ObbNmsConfig {
+                conf: 0.01,
+                iou: 1.0,
+                max_det: 4,
+                max_candidates: 4,
+                multi_label,
+                ..ObbNmsConfig::default()
+            };
+            assert!(out.detections(&cfg).unwrap()[0].iter().all(|d| d.class != 1));
+            let found = out.detections_of(Some(&[1]), &cfg).unwrap().remove(0);
+            assert_eq!(found.len(), 4, "{mode:?} {multi_label}");
+            assert!(found.iter().all(|d| d.class == 1 && d.score > 0.2), "{mode:?} {multi_label}: {found:?}");
         }
     }
 }

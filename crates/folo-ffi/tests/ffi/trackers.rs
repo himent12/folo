@@ -28,14 +28,25 @@ fn update(
     dets: &[Detection],
     frame: Option<&FoloImageView>,
 ) -> Vec<TrackedDetection> {
-    let dets: Vec<FoloDetection> = dets.iter().map(FoloDetection::from).collect();
+    update_with_sources(trk, dets, frame).0
+}
+
+/// The tracks, and the index in `dets` of the detection that each one has.
+fn update_with_sources(
+    trk: &OwnedPtr<FoloTracker>,
+    dets: &[Detection],
+    frame: Option<&FoloImageView>,
+) -> (Vec<TrackedDetection>, Vec<usize>) {
+    let input: Vec<FoloDetection> = dets.iter().map(FoloDetection::from).collect();
     let frame = frame.map_or(ptr::null(), ptr::from_ref);
     let list = output(|out| unsafe {
-        folo_tracker_update_pixels(trk.as_mut_ptr(), dets.as_ptr(), dets.len(), frame, out)
+        folo_tracker_update_pixels(trk.as_mut_ptr(), input.as_ptr(), input.len(), frame, out)
     });
     let list = OwnedPtr::<FoloTrackList>::new(list, folo_track_list_free);
     let l = list.get();
-    assert_eq!(borrow_json(l.json)["tracks"].as_array().unwrap().len(), l.count);
+    let json = borrow_json(l.json);
+    assert_eq!(json["tracks"].as_array().unwrap().len(), l.count);
+    let sources: Vec<usize> = serde_json::from_value(json["sources"].clone()).unwrap();
     let tracks = if l.count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(l.tracks, l.count) } };
     let track = |t: &folo_ffi::FoloTrackedDetection| TrackedDetection {
         track_id: t.track_id,
@@ -45,7 +56,12 @@ fn update(
         score: t.score,
         bbox: Xyxy::new(t.x1, t.y1, t.x2, t.y2),
     };
-    tracks.iter().map(track).collect()
+    let tracks: Vec<_> = tracks.iter().map(track).collect();
+    assert_eq!(sources.len(), tracks.len());
+    for (track, &source) in tracks.iter().zip(&sources) {
+        assert_eq!((track.class_id, track.score), (dets[source].class, dets[source].score));
+    }
+    (tracks, sources)
 }
 
 fn det(x: f32, y: f32) -> Detection {
@@ -113,6 +129,44 @@ fn rust_kind(kind: FoloTrackerKind) -> TrackerKind {
         FoloTrackerKind::ByteTrack => TrackerKind::ByteTrack,
         FoloTrackerKind::BotSort => TrackerKind::BotSort,
         FoloTrackerKind::OcSort => TrackerKind::OcSort,
+    }
+}
+
+#[test]
+fn sources_tell_detections_with_equal_scores_apart() {
+    let [a, b, c] = [10.0, 90.0, 170.0].map(|x| det(x, 60.0));
+    let weak = Detection { score: 0.01, ..det(200.0, 10.0) };
+    let broken = Detection { bbox: Xyxy::new(f32::NAN, 0.0, 9.0, 9.0), ..a };
+    // Every frame has the objects in another order, between detections that no tracker can use.
+    let scene: [(&[Detection], &[usize]); 6] = [
+        (&[weak, broken, a, b, c], &[2, 3, 4]),
+        (&[c, broken, a, weak, b], &[2, 4, 0]),
+        (&[broken, c, b, a], &[3, 2, 1]),
+        (&[broken, b], &[1]),
+        (&[weak, broken], &[]),
+        (&[], &[]),
+    ];
+    let img = wall(0);
+    let (_pixels, view) = caller_frame(&img, FoloPixelFormat::Bgr24, 0);
+    let context = FrameContext::new().with_image(&img).unwrap();
+    for kind in [FoloTrackerKind::ByteTrack, FoloTrackerKind::BotSort, FoloTrackerKind::OcSort] {
+        for frame in [None, Some(&view)] {
+            let trk = new_kind(kind, c"{}");
+            for run in 0..2 {
+                let mut rust = MultiObjectTracker::new(rust_kind(kind)).unwrap();
+                for (t, (dets, want)) in scene.iter().enumerate() {
+                    let tracks = match frame {
+                        Some(_) => rust.update_with(dets, &context).unwrap(),
+                        None => rust.update(dets),
+                    };
+                    let got = update_with_sources(&trk, dets, frame);
+                    let place = format!("{kind:?}, pixels: {}, run {run}, frame {t}", frame.is_some());
+                    assert_eq!(got, (tracks, rust.active_sources()), "{place}");
+                    assert_eq!(got.1, *want, "{place}");
+                }
+                assert_eq!(unsafe { folo_tracker_reset(trk.as_mut_ptr()) }, FoloStatus::Ok.code());
+            }
+        }
     }
 }
 

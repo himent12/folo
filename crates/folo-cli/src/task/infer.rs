@@ -7,11 +7,10 @@ use folo_core::Device;
 use folo_nn::Module;
 use folo_nn::io::{FileMetadata, Purpose};
 use folo_vision::export::onnx::OnnxOptions;
-use folo_vision::preset::FAST_IOU;
 use folo_vision::{NmsConfig, Precision};
 use serde_json::{Value, json};
 
-use super::{Evaluation, Measured, Task, TaskFile, check_flags};
+use super::{Evaluation, Measured, RANKED, Task, TaskFile, check_flags, given};
 use crate::bench::{rt_err, usage_err};
 use crate::cli::{
     ExportArgs, ExportFormatArg, InferRuntimeArgs, PrecisionArg, PredictArgs, SplitArg, ValArgs, bounds,
@@ -19,7 +18,7 @@ use crate::cli::{
 use crate::engine::engine_error;
 use crate::infer::{
     ExportSource, ExportTarget, Inputs, check_infer_args, check_infer_imgsz_usage, class_name,
-    fused_source_error, image_line, place, resolve_classes,
+    cut_off_warning, fused_source_error, image_line, place, problem_files, resolve_classes,
 };
 use crate::output::{CliError, Out, record_path};
 use crate::output_file::{OutputFile, write_folo_to_output};
@@ -27,15 +26,10 @@ use crate::output_file::{OutputFile, write_folo_to_output};
 const VAL_FLAGS: [&str; 9] =
     ["model", "data", "split", "batch", "imgsz", "device", "half", "precision", "tensor_cores"];
 
-const PREDICT_FLAGS: [&str; 18] = [
+const PREDICT_FLAGS: [&str; 13] = [
     "model",
     "sources",
-    "conf",
-    "iou",
-    "agnostic_nms",
-    "classes",
     "max_det",
-    "multi_label",
     "batch",
     "imgsz",
     // The input is always square.
@@ -48,6 +42,10 @@ const PREDICT_FLAGS: [&str; 18] = [
     "vid_stride",
     "max_frames",
 ];
+/// The flags of `predict` for a task that finds objects.
+const OBJECT_FLAGS: [&str; 5] = ["conf", "iou", "agnostic_nms", "classes", "multi_label"];
+/// The flags of `predict` for a task with label files.
+const LABEL_FLAGS: [&str; 2] = ["save_txt", "save_conf"];
 
 /// How many objects the line of an image lists.
 const LISTED: usize = 6;
@@ -95,7 +93,7 @@ pub(super) fn val<T: Task>(file: &TaskFile, args: &ValArgs, out: Out) -> Result<
     let imgsz = args.imgsz.unwrap_or(file.imgsz());
     let started = Instant::now();
     let on = Evaluation { data: &args.data, split: args.split, imgsz, batch: args.batch as usize };
-    let Measured { images, objects, mut metrics, columns, overall, per_class, warnings, .. } =
+    let Measured { images, objects, mut metrics, columns, overall, per_class, notes, warnings, .. } =
         T::evaluate(&model, &on)?;
     let seconds = started.elapsed().as_secs_f64();
     let split = match args.split {
@@ -109,8 +107,11 @@ pub(super) fn val<T: Task>(file: &TaskFile, args: &ValArgs, out: Out) -> Result<
     let classes = file.classes();
     let mut record = json!({
         "task": T::NAME, "model": json::path(&args.model), "data": json::path(&args.data), "split": split,
-        "imgsz": imgsz, "images": images, "boxes": objects,
+        "imgsz": imgsz, "images": images,
     });
+    if let Some(objects) = objects {
+        record["boxes"] = json!(objects);
+    }
     name_classes(&mut metrics, &classes);
     for (key, value) in metrics.as_object_mut().into_iter().flatten() {
         record[key] = value.take();
@@ -120,8 +121,9 @@ pub(super) fn val<T: Task>(file: &TaskFile, args: &ValArgs, out: Out) -> Result<
     record["seconds"] = json!(seconds);
     out.record(&record);
 
+    let objects = objects.map_or(String::new(), |n| format!(", {n} objects"));
     out.human(format!(
-        "{} on {split} ({images} images, {objects} objects) at {imgsz}px on {device} ({}) in {seconds:.1}s",
+        "{} on {split} ({images} images{objects}) at {imgsz}px on {device} ({}) in {seconds:.1}s",
         json::path(&args.model),
         precision.as_str(),
     ));
@@ -137,27 +139,31 @@ pub(super) fn val<T: Task>(file: &TaskFile, args: &ValArgs, out: Out) -> Result<
     for (class, values) in &per_class {
         line(&class_name(&classes, *class), numbers(values));
     }
+    notes.iter().for_each(|note| out.human(format!("  {note}")));
     Ok(())
 }
 
-/// Adds the class names to every `per_class` list.
+/// Adds the class names wherever the metrics have a class id.
 fn name_classes(metrics: &mut Value, classes: &[String]) {
-    for (key, value) in metrics.as_object_mut().into_iter().flatten() {
-        if key == "per_class" {
-            for entry in value.as_array_mut().into_iter().flatten() {
-                let class = entry["class"].as_u64().unwrap_or_default() as u32;
-                entry["name"] = json!(class_name(classes, class));
-            }
-        } else {
-            name_classes(value, classes);
+    for (id, name) in [("class", "name"), ("predicted", "predicted_name")] {
+        if let Some(class) = metrics.get(id).and_then(Value::as_u64) {
+            metrics[name] = json!(class_name(classes, class as u32));
         }
+    }
+    match metrics {
+        Value::Object(map) => map.values_mut().for_each(|value| name_classes(value, classes)),
+        Value::Array(list) => list.iter_mut().for_each(|value| name_classes(value, classes)),
+        _ => {}
     }
 }
 
 pub(super) fn predict<T: Task>(file: &TaskFile, mut args: PredictArgs, out: Out) -> Result<(), CliError> {
-    check_flags("predict", T::NAME, &args.explicit, &PREDICT_FLAGS)?;
-    let iou = args.iou.unwrap_or(FAST_IOU);
-    let (max_det, batch) = (args.max_det, args.batch);
+    let object_flags = if T::RANKS { &[][..] } else { &OBJECT_FLAGS };
+    let label_flags = if T::LABELS.is_some() { &LABEL_FLAGS[..] } else { &[] };
+    let used = [&PREDICT_FLAGS, object_flags, label_flags].concat();
+    check_flags("predict", T::NAME, &args.explicit, &used)?;
+    let (iou, batch) = (args.iou.unwrap_or(T::IOU), args.batch);
+    let max_det = if T::RANKS && !given(&args.explicit, "max_det") { RANKED } else { args.max_det };
     check_infer_args("predict", args.conf, iou, max_det, args.imgsz, bounds::INFER_IMGSZ, Some(batch))?;
     let classes = file.classes();
     let nms = NmsConfig {
@@ -174,36 +180,51 @@ pub(super) fn predict<T: Task>(file: &TaskFile, mut args: PredictArgs, out: Out)
     let imgsz = args.imgsz.unwrap_or(file.imgsz());
 
     let started = Instant::now();
-    let (mut total, mut times, mut failed) = (0, Vec::new(), 0);
+    let (mut total, mut times, mut failed, mut cut_off) = (0, Vec::new(), 0, 0);
     for first in (0..inputs.len()).step_by(batch as usize) {
         let (decoded, decode_ms) = inputs.decode(first..(first + batch as usize).min(inputs.len()));
         let mut images = Vec::with_capacity(decoded.len());
         // Unreadable images are reported in their place, and are not in the batch.
-        let slots: Vec<_> = decoded.into_iter().map(|r| r.map(|image| images.push(image))).collect();
+        let mut keep = |(image, cut)| {
+            images.push(image);
+            cut
+        };
+        let slots: Vec<_> = decoded.into_iter().map(|r| r.map(&mut keep)).collect();
         let t = Instant::now();
         let found = T::predict(&model, &images, imgsz, &nms).map_err(|e| engine_error("predict", e))?;
         let time = [decode_ms, t.elapsed().as_secs_f64() * 1e3].map(|ms| ms / images.len().max(1) as f64);
         let mut results = images.into_iter().zip(found);
         for (i, slot) in (first..).zip(slots) {
             let name = inputs.record_path(i);
-            if let Err(e) = slot {
-                failed += 1;
-                let error = json!({ "code": e.code, "message": e.message });
-                out.record(&json!({ "event": "error", "file": inputs.record_path(i), "error": error }));
-                out.human(format!("{name}: {}", e.message));
-                continue;
-            }
+            let cut: bool = match slot {
+                Ok(cut) => cut,
+                Err(e) => {
+                    failed += 1;
+                    let error = json!({ "code": e.code, "message": e.message });
+                    out.record(&json!({ "event": "error", "file": inputs.record_path(i), "error": error }));
+                    out.human(format!("{name}: {}", e.message));
+                    continue;
+                }
+            };
+            cut_off += usize::from(cut);
             let (image, found) = results.next().expect("every read image has its result");
             let size = json!({ "width": image.width, "height": image.height });
-            let saved = inputs.save(i, image, |canvas| T::draw(&model, canvas, &found))?;
+            let labels = T::LABELS
+                .filter(|_| args.save_txt)
+                .map(|labels| labels(&found, (image.width, image.height), args.save_conf));
+            let saved = inputs.save(i, image, labels, |canvas| T::draw(&model, canvas, &found))?;
             times.push(time);
             total += found.len();
             if out.json {
                 let mut record = json!({
                     "event": "prediction", "task": T::NAME, "file": inputs.record_path(i), "image": size,
                     "timing": timing(time), "device": device.to_string(), "dtype": precision.as_str(),
-                    "saved": saved.map(record_path),
+                    "saved": saved.as_ref().map(|saved| record_path(saved.copy())),
                 });
+                if cut {
+                    record["truncated"] = json!(true);
+                }
+                saved.iter().for_each(|saved| saved.record_labels(&mut record));
                 record[T::FOUND] = found.iter().map(|f| object::<T>(f, &classes)).collect();
                 out.record(&record);
             }
@@ -211,7 +232,15 @@ pub(super) fn predict<T: Task>(file: &TaskFile, mut args: PredictArgs, out: Out)
                 let (class, score) = T::label(f);
                 format!("{} {score:.2}", class_name(&classes, class))
             });
-            out.human(image_line(&name, found.len(), &listed.collect::<Vec<_>>(), time.iter().sum()));
+            let (listed, ms) = (listed.collect::<Vec<_>>(), time.iter().sum());
+            out.human(if T::RANKS {
+                format!("{name}: {} {ms:.1} ms", listed.join(", "))
+            } else {
+                image_line(&name, found.len(), &listed, ms)
+            });
+            if cut {
+                out.human(cut_off_warning(&name));
+            }
         }
     }
 
@@ -224,14 +253,23 @@ pub(super) fn predict<T: Task>(file: &TaskFile, mut args: PredictArgs, out: Out)
         "mean_timing": timing(mean), "seconds": started.elapsed().as_secs_f64(),
         "saved_to": args.save.as_ref().map(record_path),
     });
-    record[T::FOUND] = json!(total);
+    // A ranking is as long for every image.
+    if !T::RANKS {
+        record[T::FOUND] = json!(total);
+    }
+    if cut_off > 0 {
+        record["truncated"] = json!(cut_off);
+    }
+    Inputs::report_labels(&args, &mut record);
     out.record(&record);
-    let copies =
-        args.save.as_ref().map_or(String::new(), |d| format!("; annotated images in {}", json::path(d)));
+    let total = if T::RANKS { String::new() } else { format!(", {total} {}", T::FOUND) };
+    let copies = args.save.as_ref().map_or(String::new(), |d| {
+        format!("; annotated images in {}{}", json::path(d), Inputs::labels_note(&args))
+    });
     let warm = if done > 1 { ", the first image, with warm-up, left out" } else { "" };
     out.human(format!(
-        "{done} images, {total} {}; mean {:.1} ms (decode {:.1}, predict {:.1}{warm}){copies}",
-        T::FOUND,
+        "{done} images{total}{}; mean {:.1} ms (decode {:.1}, predict {:.1}{warm}){copies}",
+        problem_files(failed, cut_off),
         mean[0] + mean[1],
         mean[0],
         mean[1],

@@ -4,9 +4,11 @@
 //! - `resume.rs`: `--resume` and which flags a resumed run may change.
 //! - `progress.rs`: live view / JSON lines during training and final summary.
 //! - `stop.rs`: `folo stop` (stop file, marker, lock) and Ctrl+C.
+//! - `amp_note.rs`: the note when a run could use `--amp`.
 //! - `cloud.rs`: `--cloud` launch, `--max-preempt-retries`, and live preemption progress.
 //! - `tests.rs`: unit tests of `--set`, `--resume`, run-folder reservation, and `folo stop`.
 
+mod amp_note;
 mod cloud;
 mod config;
 mod progress;
@@ -22,9 +24,9 @@ use folo_data::{Dataset, Split};
 use folo_vision::{LocalSwarmTrainer, TrainConfig, TrainData, TrainOptions, Trainer};
 
 use crate::bench::{io_err, rt_err};
-use crate::cli::TrainArgs;
+use crate::cli::{CacheArg, TrainArgs};
 use crate::engine::{engine_error, open_dataset};
-use crate::output::{CliError, Out, invalid_config};
+use crate::output::{CliError, Out, invalid_config, usage_err};
 use config::{apply_sets, apply_weights_backbone, config_of};
 use progress::{finish, progress_sink};
 use resume::resume;
@@ -87,6 +89,15 @@ impl ActiveTrainer {
         }
     }
 
+    /// Whether every device of the run can train in mixed precision.
+    fn can_use_amp(&self) -> bool {
+        let can = |device| folo_vision::train::amp_available(device).is_ok();
+        match self {
+            Self::Single(t) => can(t.device()),
+            Self::Swarm(s) => s.devices().iter().all(|d| can(*d)),
+        }
+    }
+
     fn run(&mut self) -> folo_vision::Result<folo_vision::train::TrainSummary> {
         match self {
             Self::Single(t) => t.run(),
@@ -137,6 +148,9 @@ pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
     if !out.json {
         out.human(format!("Run folder: {}", json::path(&run_dir)));
     }
+    if fresh && let Some(note) = amp_note::note(trainer.config(), &args.set, || trainer.can_use_amp()) {
+        out.human(note);
+    }
     let summary = match trainer.run() {
         Ok(s) => s,
         Err(e) => {
@@ -150,6 +164,13 @@ pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
     };
     finish(&summary, &run_dir, trainer.config(), &trainer.resolved_train(), auto_batch_info.as_ref(), out);
     Ok(())
+}
+
+/// Opens the `.folo` file of a detector to start or go on from.
+fn open_detector(path: &Path) -> Result<folo_nn::io::ModelFile, CliError> {
+    folo_nn::io::ModelFile::open(path).map_err(|e| {
+        crate::task::unsupported("train", path).unwrap_or_else(|| engine_error("train", e.into()))
+    })
 }
 
 /// Whether `ckpt` belongs to a mixed-precision run (`folo.train.amp == true`).
@@ -222,6 +243,17 @@ pub(crate) fn check_run_name(raw: &str) -> Result<String, CliError> {
     Ok(raw.to_string())
 }
 
+/// The folder of `--cache disk`.
+fn image_cache_dir(cache: CacheArg) -> Result<Option<PathBuf>, CliError> {
+    match (cache, crate::cache_dir()) {
+        (CacheArg::Disk, None) => {
+            Err(usage_err("--cache disk keeps images in FOLO's cache folder, which FOLO_NO_CACHE turns off")
+                .hint("unset FOLO_NO_CACHE, and choose the folder with FOLO_CACHE_DIR"))
+        }
+        (_, dir) => Ok(dir.map(|dir| dir.join("images"))),
+    }
+}
+
 fn start(
     args: &TrainArgs,
     out: Out,
@@ -230,6 +262,7 @@ fn start(
     init_devices: Option<&[folo_core::Device]>,
 ) -> Result<(ActiveTrainer, PathBuf, RunClaim), CliError> {
     let explicit_name = args.name.as_deref().map(check_run_name).transpose()?;
+    let cache_dir = image_cache_dir(args.cache)?;
     let data_arg = args.data.as_deref().expect("clap requires --data without --resume");
     let (ds, ds_name) = open_dataset(data_arg, crate::dataset::format_of(args.format))?;
     let (mut weights, mut weights_head, mut weights_config) = (None, folo_vision::model::HeadMode::O2m, None);
@@ -239,7 +272,7 @@ fn start(
         args.weights.as_deref().or_else(|| args.model.ends_with(".folo").then_some(args.model.as_str()));
     let arch = if let Some(init) = init {
         let p = crate::weights::resolve(Path::new(init))?;
-        let file = folo_nn::io::ModelFile::open(&p).map_err(|e| engine_error("train", e.into()))?;
+        let file = open_detector(&p)?;
         weights = Some(p);
         if file.metadata().config.has_o2o() {
             weights_head = folo_vision::model::HeadMode::O2o;
@@ -288,6 +321,8 @@ fn start(
         stop,
         weights,
         cache: args.cache.into(),
+        cache_dir,
+        warnings: ds.report.left_out_warning().into_iter().collect(),
         ..TrainOptions::default()
     };
     let created = if devices.len() == 1 {

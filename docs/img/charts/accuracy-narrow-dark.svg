@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="400" height="621" viewBox="0 0 400 621" role="img" aria-labelledby="title desc" font-family="Geist, system-ui, -apple-system, 'Segoe UI', sans-serif" style="font-variant-numeric:tabular-nums;max-width:100%;height:auto">
 <title id="title">COCO detection accuracy</title>
-<desc id="desc">AP ↑  ·  5,000 images  ·  640 × 640 Nano AP for prior FOLO, v2, v2 with edges, YOLO26 end-to-end and YOLO26 NMS in order — 38.66, 40.14, 40.36, 40.28, 40.89. Small AP for prior FOLO, v2, v2 with edges, YOLO26 end-to-end and YOLO26 NMS in order — 43.56, 45.58, 45.73, 47.73, 48.50. E2E is the default YOLO26 head. Edge refinement is optional in FOLO. Training data and budgets differed.</desc>
+<desc id="desc">AP ↑  ·  5,000 images  ·  640 × 640 Nano AP for prior FOLO, current FOLO, current FOLO with edges, YOLO26 end-to-end and YOLO26 NMS in order — 38.66, 40.14, 40.36, 40.28, 40.89. Small AP for prior FOLO, current FOLO, current FOLO with edges, YOLO26 end-to-end and YOLO26 NMS in order — 43.56, 45.58, 45.73, 47.73, 48.50. E2E is the default YOLO26 head. Edge refinement is optional in FOLO. Training data and budgets differed.</desc>
 <rect x=".5" y=".5" width="399" height="620" rx="12" fill="#14171C" stroke="#FFFFFF1F"/>
 <text x="20" y="36" text-anchor="start" font-size="22" font-weight="600" fill="#F2F4F7" letter-spacing="-0.02em">COCO detection accuracy</text>
 <text x="20" y="60" text-anchor="start" font-size="14" font-weight="400" fill="#B6BDC8">AP ↑  ·  5,000 images  ·  640 × 640</text>
@@ -21,10 +21,10 @@
 <text x="20" y="129" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">Prior FOLO</text>
 <rect x="152" y="116" width="132.99" height="16" rx="2" fill="#5CC8FF" fill-opacity=".22" stroke="#5CC8FF" stroke-width="1.5"/>
 <text x="380" y="129" text-anchor="end" font-size="14" font-weight="600" fill="#F2F4F7">38.66</text>
-<text x="20" y="160" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">FOLO v2</text>
+<text x="20" y="160" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">Current FOLO</text>
 <rect x="152" y="147" width="138.08" height="16" rx="2" fill="#5CC8FF"/>
 <text x="380" y="160" text-anchor="end" font-size="14" font-weight="600" fill="#F2F4F7">40.14</text>
-<text x="20" y="191" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">v2 + edges</text>
+<text x="20" y="191" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">FOLO + edges</text>
 <rect x="152" y="178" width="138.84" height="16" rx="2" fill="url(#extra)"/>
 <text x="380" y="191" text-anchor="end" font-size="14" font-weight="600" fill="#F2F4F7">40.36</text>
 <text x="20" y="222" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">YOLO26 E2E</text>
@@ -33,7 +33,7 @@
 <text x="20" y="253" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">YOLO26 NMS</text>
 <rect x="152" y="240" width="140.66" height="16" rx="2" fill="#6B737F" fill-opacity=".22" stroke="#6B737F" stroke-width="1.5"/>
 <text x="380" y="253" text-anchor="end" font-size="14" font-weight="600" fill="#F2F4F7">40.89</text>
-<text x="20" y="290" text-anchor="start" font-size="14" font-weight="500" fill="#B6BDC8">v2 + edges vs. YOLO26 E2E   +0.08 AP</text>
+<text x="20" y="290" text-anchor="start" font-size="14" font-weight="500" fill="#B6BDC8">FOLO + edges vs. YOLO26 E2E   +0.08 AP</text>
 <text x="20" y="328" text-anchor="start" font-size="17" font-weight="600" fill="#F2F4F7">Small</text>
 <text x="152" y="328" text-anchor="middle" font-size="13" font-weight="400" fill="#939CAA">0</text>
 <path d="M152 340L152 495" fill="none" stroke="#FFFFFF2B" stroke-width="1"/>
@@ -50,10 +50,10 @@
 <text x="20" y="360" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">Prior FOLO</text>
 <rect x="152" y="347" width="149.85" height="16" rx="2" fill="#5CC8FF" fill-opacity=".22" stroke="#5CC8FF" stroke-width="1.5"/>
 <text x="380" y="360" text-anchor="end" font-size="14" font-weight="600" fill="#F2F4F7">43.56</text>
-<text x="20" y="391" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">FOLO v2</text>
+<text x="20" y="391" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">Current FOLO</text>
 <rect x="152" y="378" width="156.8" height="16" rx="2" fill="#5CC8FF"/>
 <text x="380" y="391" text-anchor="end" font-size="14" font-weight="600" fill="#F2F4F7">45.58</text>
-<text x="20" y="422" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">v2 + edges</text>
+<text x="20" y="422" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">FOLO + edges</text>
 <rect x="152" y="409" width="157.31" height="16" rx="2" fill="url(#extra)"/>
 <text x="380" y="422" text-anchor="end" font-size="14" font-weight="600" fill="#F2F4F7">45.73</text>
 <text x="20" y="453" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">YOLO26 E2E</text>
@@ -62,7 +62,7 @@
 <text x="20" y="484" text-anchor="start" font-size="13" font-weight="500" fill="#F2F4F7">YOLO26 NMS</text>
 <rect x="152" y="471" width="166.84" height="16" rx="2" fill="#6B737F" fill-opacity=".22" stroke="#6B737F" stroke-width="1.5"/>
 <text x="380" y="484" text-anchor="end" font-size="14" font-weight="600" fill="#F2F4F7">48.50</text>
-<text x="20" y="521" text-anchor="start" font-size="14" font-weight="500" fill="#B6BDC8">v2 + edges vs. YOLO26 E2E   −2.00 AP</text>
+<text x="20" y="521" text-anchor="start" font-size="14" font-weight="500" fill="#B6BDC8">FOLO + edges vs. YOLO26 E2E   −2.00 AP</text>
 <path d="M20 540L380 540" fill="none" stroke="#FFFFFF2B" stroke-width="1"/>
 <text x="20" y="564" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8">E2E is the default YOLO26 head.</text>
 <text x="20" y="582" text-anchor="start" font-size="13" font-weight="400" fill="#B6BDC8">Edge refinement is optional in FOLO.</text>

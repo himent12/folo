@@ -29,6 +29,16 @@ async fn real_capabilities_match_the_trainer() {
 
     let device = folo_vision::train::resolve_device("auto").unwrap();
     assert_eq!(c.device, device.to_string());
+    assert_eq!(folo_vision::train::resolve_devices("auto").unwrap(), [device], "training picks the same");
+    // `gpu` is the adapter in any case, `auto` a software one only when somebody asks for it.
+    if let Ok(ctx) = folo_gpu::GpuContext::shared() {
+        assert_eq!(folo_vision::train::resolve_device("gpu").unwrap().to_string(), "gpu:0");
+        let asked = folo_gpu::GpuOptions::from_env().adapter.is_some();
+        let on_cpu = ctx.summary().is_software() && !asked;
+        assert_eq!(device.is_cpu(), on_cpu, "{}", ctx.summary());
+        assert!(!on_cpu || raw["gpus"].as_array().unwrap().is_empty(), "{raw}");
+        assert_eq!(raw.get("gpu_pool").is_none(), on_cpu, "nothing ran on the software adapter: {raw}");
+    }
     match folo_vision::train::amp_support(device) {
         Ok(()) => assert_eq!(c.amp, AmpSupport { available: true, reason: None }),
         Err(e) => assert_eq!(c.amp, AmpSupport { available: false, reason: Some(e.to_string()) }),

@@ -151,6 +151,20 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
     if let Some(ref dir) = args.output {
         out.human(format!("run dir: {}", json::path(dir)));
     }
+    let schedule = trainer.schedule();
+    let (step, length) = (schedule.step(), schedule.total_iters());
+    if args.resume.is_some()
+        && step >= length
+        && (args.steps.is_some() || trainer.epochs_completed() < tcfg.epochs)
+    {
+        let message = format!(
+            "the learning-rate schedule ended at step {length}; training continues from step {step} at a \
+             constant base rate of {:.2e}. A larger --epochs makes the schedule longer",
+            tcfg.lr0 * schedule.effective_lf(step),
+        );
+        out.record(&json!({ "event": "log", "level": "info", "message": message }));
+        out.human(format!("note: {message}"));
+    }
 
     let run_res = match args.steps {
         Some(max_steps) => run_step_budget(&mut trainer, max_steps, &args.output, &stop, out),

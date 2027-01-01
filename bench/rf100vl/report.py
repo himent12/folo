@@ -14,6 +14,7 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
 from _common import cli, md_table, write_json_atomic  # noqa: E402
 from suite import Dataset, load_suite  # noqa: E402
+from variants import VARIANTS, Variant, load_variants  # noqa: E402
 
 KINDS = ("class", "loose", "both", "duplicate", "background", "missed")
 METRICS = {"AP": "ap", "AP50": "ap50", "AP75": "ap75", "AP small": "ap_small", "AP medium": "ap_medium", "AP large": "ap_large", "recall": "ar"}
@@ -63,6 +64,79 @@ def mismatches(results: Results, everything: Results, names: list[str], baseline
     return out
 
 
+def other_builds(results: Results, names: list[str]) -> list[str]:
+    """Which variants were made with which folo builds, if not all with the same."""
+    found: dict[str, list[str]] = {}
+    for part, used in (("trained", lambda row: row["folo"]["train"]), ("tested", lambda row: [row["folo"]["test"]])):
+        groups: dict[str, list[str]] = {}
+        for v, rows in results.items():
+            groups.setdefault(" and ".join(sorted({b for n in names for b in used(rows[n])})), []).append(v)
+        if len(groups) > 1:
+            found.setdefault("; ".join(f"{b} ({', '.join(vs)})" for b, vs in groups.items()), []).append(part)
+    return [f"{' and '.join(parts)} with different folo builds: {groups}" for groups, parts in found.items()]
+
+
+def undeclared(results: Results, names: list[str], variants: dict[str, Variant], file: str) -> list[str]:
+    """What results were made with, if the variants file says something else: the settings, the model that was trained from
+    scratch, and the variant whose checkpoints were tested. Differences that the file asks for are not listed.
+    It cannot tell whether the weights are the right ones: the file only has their name, a result only their hash. So
+    `weights_files` compares the hashes of variants that share a name."""
+    found: dict[tuple, list[str]] = {}
+    for v in (v for v in results if v in variants):
+        wrong: dict[str, list[str]] = {}
+        for n in names:
+            row, source = results[v][n], variants[variants[v].source or v]
+            train, test = row["identity"]["train"], row["identity"]["test"]
+            for did, used, want, start, wanted in (
+                ("trained", train, source.training(), _start(train.get("model")), _start(source.model)),
+                ("tested", test, variants[v].testing(), _checkpoints(row.get("from")), _checkpoints(variants[v].source)),
+            ):
+                other = [f"{start}, not {wanted}"] if start != wanted else []
+                if other := other + [f"{k} {_value(used.get(k))}, not {_value(x)}" for k, x in want.items() if used.get(k) != x]:
+                    wrong.setdefault(f"{did} with {'; '.join(other)}", []).append(n)
+        for what, where in wrong.items():
+            found.setdefault((what, "" if len(where) == len(names) else f" on {_some(where)}"), []).append(v)
+    out = [f"{', '.join(vs)} {what}{where} ({file} says otherwise)" for (what, where), vs in found.items()]
+    if unknown := [v for v in results if v not in variants]:
+        out.append(f"{', '.join(unknown)}: not in {file}, so the settings are not checked")
+    return out
+
+
+def weights_files(results: Results, names: list[str], variants: dict[str, Variant]) -> list[str]:
+    """Names of pretrained weights that stood for different files. Variants without such a name are left out: they start
+    from scratch or test the checkpoints of another one. So are results that tested another variant's checkpoints although
+    the file says otherwise: their hash belongs to that variant's weights."""
+    groups: dict[str, list[str]] = {}
+    for v in results:
+        if v in variants and variants[v].weights:
+            groups.setdefault(variants[v].weights, []).append(v)
+    out = []
+    for weights, vs in groups.items():
+        found: dict[str, list[str]] = {}
+        for n in names:
+            files: dict[str, list[str]] = {}
+            for v in vs:
+                r = results[v][n]
+                if not r.get("from") and (sha := r["identity"]["train"].get("weights_sha256")):
+                    files.setdefault(sha, []).append(v)
+            if len(files) > 1:
+                found.setdefault("; ".join(f"{sha[:12]} ({', '.join(which)})" for sha, which in files.items()), []).append(n)
+        out += [f"{weights} was not the same file for every variant{'' if len(where) == len(names) else f' on {_some(where)}'}: {files}" for files, where in found.items()]
+    return out
+
+
+def _start(model: str | None) -> str:
+    return f"model {model} from scratch" if model else "pretrained weights"
+
+
+def _checkpoints(source: str | None) -> str:
+    return f"checkpoints of {source}" if source else "own checkpoints"
+
+
+def _value(setting) -> str:
+    return (" ".join(setting) or "none") if isinstance(setting, list) else str(setting)
+
+
 def _some(names: list[str]) -> str:
     return ", ".join(names[:8]) + (" ..." if len(names) > 8 else "")
 
@@ -76,12 +150,21 @@ def points(value: float | None) -> float | None:
     return None if value is None else value * 100
 
 
+def interval(values: list[float]) -> tuple[float | None, float | None]:
+    """The 95% interval of a mean over datasets. It resamples datasets: it covers which data one tests on, not the seed."""
+    if len(values) < 2:
+        return None, None
+    rng = random.Random(0)
+    draws = sorted(fmean(rng.choices(values, k=len(values))) for _ in range(DRAWS))
+    return draws[int(0.025 * DRAWS)], draws[int(0.975 * DRAWS) - 1]
+
+
 def paired(base: dict[str, dict], other: dict[str, dict], names: list[str]) -> dict:
-    """AP change on the same datasets. The interval resamples datasets: it covers which data one tests on, not the seed."""
+    """AP change on the same datasets."""
     delta = {n: (other[n]["metrics"]["ap"] - base[n]["metrics"]["ap"]) * 100 for n in names}
-    values, rng = list(delta.values()), random.Random(0)
-    draws = sorted(fmean(rng.choices(values, k=len(values))) for _ in range(DRAWS)) if len(values) > 1 else []
-    return {"mean": fmean(values), "low": draws[int(0.025 * DRAWS)] if draws else None, "high": draws[int(0.975 * DRAWS) - 1] if draws else None,
+    values = list(delta.values())
+    low, high = interval(values)
+    return {"mean": fmean(values), "low": low, "high": high,
             "better": sum(d > TIE for d in values), "worse": sum(d < -TIE for d in values), "by_dataset": delta}
 
 
@@ -123,7 +206,7 @@ def _get(row: dict, keys: tuple):
     return row
 
 
-def build(results: Results, wanted: list[str], table: dict[str, Dataset], baseline: str, everything: Results) -> dict:
+def build(results: Results, wanted: list[str], table: dict[str, Dataset], baseline: str, everything: Results, variants: dict[str, Variant], file: str) -> dict:
     """Everything the report says, as data. Means only use datasets that every variant has finished."""
     if baseline not in results:
         raise SystemExit(f"the baseline {baseline!r} has no results; there are: {', '.join(results)}")
@@ -141,6 +224,7 @@ def build(results: Results, wanted: list[str], table: dict[str, Dataset], baseli
             kinds = {json.dumps({k: x for k, x in rows[n]["identity"][part].items() if k not in ("dataset", "sha256")}, sort_keys=True) for n in common}
             if len(kinds) > 1:
                 warnings.append(f"{v} mixes {len(kinds)} different {what} settings")
+    warnings += other_builds(results, common) + undeclared(results, common, variants, file) + weights_files(results, common, variants)
     return {"format": 1, "baseline": baseline, "wanted": wanted, "common": common, "mismatches": mismatches(results, everything, common, baseline), "warnings": warnings,
             "variants": {v: summarize(rows, common, table) for v, rows in results.items()},
             "paired": {v: paired(results[baseline], rows, common) for v, rows in results.items() if v != baseline}}
@@ -246,6 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     args = cli([
         ("--results", {"type": Path, "default": Path("runs-bench/rf100vl"), "help": "the --out folder of runners.py [%(default)s]"}),
         ("--variants", {"help": "comma list; default: all with results"}),
+        ("--variants-file", {"type": Path, "default": VARIANTS, "help": "the file the results were made with; other settings get a warning"}),
         ("--baseline", {"required": True, "help": "variant the others are compared with"}),
         ("--datasets", {"help": "datasets that must be there, as for runners.py; default: all with results"}),
         ("--out", {"type": Path, "help": "folder for report.md, report.json and report.csv; default: print the Markdown"}),
@@ -269,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     wanted = [d.name for d in suite.select(args.datasets)] if args.datasets else sorted({n for rows in results.values() for n in rows})
     if unknown := [n for n in wanted if n not in suite.datasets]:
         raise SystemExit(f"{args.results} has results of unknown datasets: {', '.join(unknown)}")
-    data = build(results, wanted, suite.datasets, args.baseline, everything)
+    data = build(results, wanted, suite.datasets, args.baseline, everything, load_variants(args.variants_file), args.variants_file.name)
     if not args.datasets:
         data["warnings"].append("The list of datasets comes from the results, so one that failed for every variant is not mentioned. Name them with --datasets.")
     text = markdown(data, results, suite.datasets)

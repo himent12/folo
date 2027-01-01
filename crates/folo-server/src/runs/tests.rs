@@ -638,3 +638,41 @@ fn a_run_left_training_ends_when_it_last_trained() {
     let paused = e2.run().paused_s.unwrap();
     assert!((400.0..=400.0 + (unix_now().floor() - t)).contains(&paused));
 }
+
+#[test]
+fn a_shutdown_that_ends_before_the_active_run_does_still_interrupts_it() {
+    let dir = TestDir::new("runs-shutdown-cut");
+    // Every `open` is the next start of the server: nothing reports the end of a run that was stopping.
+    let open = || Runs::open(dir.to_path_buf(), Arc::new(Throughput::in_memory(Default::default())));
+    let train = |runs: &Runs, e: &Arc<RunEntry>| {
+        *runs.active.lock().unwrap() = Some(e.clone());
+        let attempt = e.state.lock().unwrap().attempt;
+        assert!(e.claim(attempt));
+        e.on_event(&RunEvent::Status(StatusEvent::new(RunStatus::Running, None)));
+    };
+    let ended = |runs: &Runs, id: &str| {
+        let run = runs.snapshot(id).unwrap();
+        assert_eq!(run.status, RunStatus::Stopped);
+        (run.error_code, runs.logs(id, &LogsQuery::last(1)).unwrap().lines.pop().unwrap().message)
+    };
+
+    let runs = open();
+    let (client, server) = (sample_run(&runs, "client"), sample_run(&runs, "server"));
+    train(&runs, &client);
+    runs.stop(client.id()).unwrap();
+    train(&runs, &server);
+    runs.shutdown(None);
+
+    let runs = open();
+    let (code, log) = ended(&runs, client.id());
+    assert!(code.is_none() && log.contains("it is stopped now"), "{code:?} {log}");
+    let (code, log) = ended(&runs, server.id());
+    assert!(code.as_deref() == Some("interrupted") && log.contains("resume the run"), "{code:?} {log}");
+
+    // Resumed, and this time a client stops it.
+    let server = runs.get(server.id()).unwrap();
+    runs.restart(&server, server.run().config, None, None).unwrap();
+    train(&runs, &server);
+    runs.stop(server.id()).unwrap();
+    assert_eq!(ended(&open(), server.id()).0, None);
+}

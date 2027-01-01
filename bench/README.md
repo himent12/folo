@@ -42,13 +42,16 @@ category) within `1e-12` on the 0–1 scale.
   cannot be distinguished from missed detections.
 - Each draw samples as many images as the split contains, with replacement, using NumPy
   `default_rng` over sorted image IDs. Both sets of match records receive the same counts.
-  Weighting the existing matches preserves COCOeval's order for tied scores.
+  Each draw scores like COCOeval on real copies of the drawn images, ordered by original image ID.
+  Equal scores therefore keep their order: all copies of a lower image ID come first, and within one
+  image and category the tied detections repeat as a group, in results file order.
   The defaults are 300 draws and seed 2316. Draws without eligible ground truth are skipped
   and `valid_draws` reports how many contributed. The command fails if AP or the interval is undefined.
 - The interval reflects image sampling for these fixed predictions. It assumes independent images
   and does not measure training variability or correct for model selection on the same split.
-  Full COCO evaluation can require several GB of RAM. For saved `run.py --records` pickles,
-  the existing [`fusion/bootstrap.py`](fusion/bootstrap.py) command is unchanged.
+  Full COCO evaluation can require several GB of RAM. For saved `run.py --records` pickles, use
+  [`fusion/bootstrap.py`](fusion/bootstrap.py). Older pickles do not say which scores are equal.
+  The command compares them only with each other and warns that their intervals may be off.
 
 When only postprocessing changes, [replay one forward pass](../docs/notes/rank-decoder.md#replay-one-forward-pass)
 with the Rust `candidate_replay` example. It writes one COCO results file per invocation for the same
@@ -122,7 +125,7 @@ it does; the notebooks above say how they were used. `fusion/` reads the dump th
   default has one, pass your own path; where a shell script hard-codes one, the folder's README says so.
 - **Tests:** `baselines/`, `distill/`, `finetune/`, `fusion/`, `lut/`, `parity/` and `rf100vl/` have `test_*.py` files, run with
   `python -m unittest discover -s bench/<folder> -p "test_*.py"`. The [Linux engine job](../docs/CI.md#rust-workspace)
-  runs the tests of `baselines/`, including verification of the published timing records, and of `rf100vl/`.
+  runs the tests of `baselines/`, including verification of the published timing records, of `rf100vl/` and of `fusion/`.
   CI also runs `parity/onnx_check.py` through `crates/folo-vision/tests/model/onnx.rs` (`rust (linux, engine)`) and
   `crates/folo-cli/tests/onnx.rs` (`rust (linux, apps)`) in `ci.yml`.
 - **Scratch output** goes to `runs-bench/`, `runs/` and `datasets/`, which `.gitignore` excludes. Committed results

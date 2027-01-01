@@ -363,7 +363,11 @@ typedef struct FoloTrackList {
     FoloTrackedDetection* tracks;
     size_t count;
     uint64_t frame_id;
-    /** Full JSON response (owned by this FoloTrackList; do not free separately). */
+    /**
+     * Full JSON response (owned by this FoloTrackList; do not free separately).
+     * `sources[i]` is the index in `detections` of the one that `tracks[i]` was
+     * matched to in this frame. Libraries before that field do not have it.
+     */
     const char* json;
 } FoloTrackList;
 

@@ -113,6 +113,14 @@ impl TrackerConfig {
         }
     }
 
+    pub(super) fn uses_pixels(&self) -> bool {
+        match self {
+            TrackerConfig::ByteTrack(_) => false,
+            TrackerConfig::BotSort(c) => c.uses_pixels(),
+            TrackerConfig::OcSort(c) => c.uses_pixels(),
+        }
+    }
+
     /// Validate all thresholds.
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -241,6 +249,11 @@ impl MultiObjectTracker {
     /// Active confirmed tracks sorted by ascending `track_id`.
     pub fn active_tracks(&self) -> Vec<TrackedDetection> {
         each!(self, t => t.active_tracks())
+    }
+
+    /// For each of [`Self::active_tracks`], the index of its detection in the last frame's input.
+    pub fn active_sources(&self) -> Vec<usize> {
+        each!(self, t => t.active_sources())
     }
 
     /// Coasting (occluded or unmatched) confirmed tracks sorted by ascending `track_id`.

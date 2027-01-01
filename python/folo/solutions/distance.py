@@ -98,7 +98,7 @@ class DistanceCalculator(Solution):
             canvas.outline(pair.points, 0 if pair.close else 1)
         for pair in shown:  # The closest last, so that its label is on top.
             digits = 1 if self.unit == "m" else 0
-            canvas.text(middle(pair.points), f"{pair.value:.{digits}f} {self.unit}", 0 if pair.close else 1)
+            canvas.text(middle(pair.points), f"{pair.value:.{digits}f} {self.unit}", 0 if pair.close else 1, pair.points)
         return canvas.image
 
 

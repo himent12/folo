@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use folo_data::Image;
-use folo_vision::track::{AffineWarp, FrameContext, MultiObjectTracker, TrackedDetection};
+use folo_vision::obb::{ObbBox, ObbDetection};
+use folo_vision::track::{AffineWarp, FrameContext, MultiObjectTracker, ObbTracker, TrackedDetection};
 use folo_vision::{Detection, Xyxy};
 
 pub struct Random(pub u64);
@@ -274,4 +275,111 @@ pub fn follow(tracker: &mut MultiObjectTracker, scene: &[Frame]) -> Errors {
     ids.dedup();
     errors.ids = ids.len();
     errors
+}
+
+/// Rotated detections of one frame, and which object each one is.
+pub struct TurnedFrame {
+    pub detections: Vec<ObbDetection>,
+    pub ids: Vec<u32>,
+}
+
+/// The same rectangle in one of its descriptions: turned by half circles, or by a quarter with the sides swapped.
+pub fn redescribe(b: ObbBox, quarters: i32) -> ObbBox {
+    let angle = b.angle + quarters as f32 * std::f32::consts::FRAC_PI_2;
+    if quarters % 2 == 0 { ObbBox { angle, ..b } } else { ObbBox { w: b.h, h: b.w, angle, ..b } }
+}
+
+/// Ships in neighboring diagonal lanes, seen from above. The lanes are a few pixels apart and go in opposite
+/// directions, so the upright boxes of neighbors overlap and the ships do not. One in ten detections is missing, and
+/// once in 40 frames a ship is hidden for 4 to 8. The detector describes a box as it likes.
+///
+/// The ships of a lane speed up and slow down together, which no filter foresees. With `collide`, each has a steady
+/// speed of its own instead, and drives through the slower ones ahead.
+pub fn diagonal_lanes(seed: u64, frames: usize, collide: bool) -> Vec<TurnedFrame> {
+    let mut rng = Random(seed);
+    let heading = rng.between(0.6, 0.97);
+    let (s, c) = heading.sin_cos();
+    let lanes: Vec<_> = (0..6)
+        .map(|_| (rng.between(3.0, 8.0), rng.between(0.1, 0.35), rng.between(0.0, std::f32::consts::TAU)))
+        .collect();
+    let ships: Vec<_> = (0..30)
+        .map(|i| {
+            let start = 130.0 * (i % 5) as f32 + rng.between(-12.0, 12.0);
+            let (size, speed) = ((rng.between(80.0, 100.0), rng.between(16.0, 20.0)), rng.between(2.0, 5.0));
+            let hidden_from = (rng.unit() * 40.0) as usize;
+            (i / 5, start, speed, size, hidden_from, 4 + (rng.unit() * 5.0) as usize)
+        })
+        .collect();
+    let mut driven = [0.0f32; 6];
+    (0..frames)
+        .map(|t| {
+            for (d, &(top, pace, phase)) in driven.iter_mut().zip(&lanes) {
+                *d += top * (0.5 + 0.9 * (phase + pace * t as f32).sin()).clamp(0.0, 1.0);
+            }
+            let (mut detections, mut ids) = (Vec::new(), Vec::new());
+            for (id, &(lane, start, speed, (w, h), hidden_from, gap)) in ships.iter().enumerate() {
+                let way = if collide { speed * t as f32 } else { driven[lane] };
+                let along = start + if lane % 2 == 0 { way } else { -way };
+                let across = 26.0 * lane as f32;
+                let (cx, cy) = (400.0 + along * c - across * s, 400.0 + along * s + across * c);
+                let hidden = t >= 10 && (t + hidden_from) % 40 < gap;
+                if hidden || rng.unit() < 0.1 {
+                    continue;
+                }
+                let mut near = |v: f32, by: f32| v + rng.between(-by, by);
+                let b = ObbBox::new(
+                    near(cx, 1.5),
+                    near(cy, 1.5),
+                    near(w, 3.0),
+                    near(h, 1.0),
+                    near(heading, 0.03),
+                );
+                let (score, quarters) = (rng.between(0.65, 0.95), (rng.unit() * 8.0) as i32 - 4);
+                detections.push(ObbDetection { bbox: redescribe(b, quarters), score, class: 0 });
+                ids.push(id as u32);
+            }
+            TurnedFrame { detections, ids }
+        })
+        .collect()
+}
+
+/// Counts the errors of a tracker that returns, for each frame, the track IDs and the detections they were matched to.
+fn count(scene: &[TurnedFrame], mut step: impl FnMut(&TurnedFrame) -> Vec<(u64, usize)>) -> Errors {
+    let (mut errors, mut owner, mut ids) = (Errors::default(), BTreeMap::new(), Vec::new());
+    for frame in scene {
+        let matches = step(frame);
+        errors.missed += frame.ids.len() - matches.len();
+        errors.objects += frame.ids.len();
+        for (track, source) in matches {
+            let before = owner.insert(frame.ids[source], track);
+            errors.switches += before.is_some_and(|b| b != track) as usize;
+            ids.push(track);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    errors.ids = ids.len();
+    errors
+}
+
+/// Runs `tracker` over rotated detections and counts its errors.
+pub fn follow_turned(tracker: &mut ObbTracker, scene: &[TurnedFrame]) -> Errors {
+    count(scene, |frame| {
+        let tracks = tracker.update(&frame.detections);
+        tracks.iter().map(|t| t.track_id).zip(tracker.active_sources()).collect()
+    })
+}
+
+/// [`follow_turned`] for a tracker that sees only the upright box around each rotated one.
+pub fn follow_upright(tracker: &mut MultiObjectTracker, scene: &[TurnedFrame]) -> Errors {
+    count(scene, |frame| {
+        let upright = |d: &ObbDetection| Detection {
+            bbox: Xyxy::from_array(d.bbox.aabb()),
+            score: d.score,
+            class: d.class,
+        };
+        let detections: Vec<Detection> = frame.detections.iter().map(upright).collect();
+        let tracks = tracker.update(&detections);
+        tracks.iter().map(|t| t.track_id).zip(tracker.active_sources()).collect()
+    })
 }
