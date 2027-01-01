@@ -1,7 +1,7 @@
 //! Compute device enumeration, GPU backend registration (`auto`, `cpu`, `gpu:<n>`), and precision selection.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 
 use folo_core::Device;
 use folo_gpu::{AdapterSummary, GpuContext, GpuOptions};
@@ -253,6 +253,16 @@ pub(crate) struct ResolvedTarget {
     pub(crate) precision: Precision,
     pub(crate) int8: bool,
     pub(crate) precision_fallback: Option<String>,
+}
+
+/// Fits the CPU buffer cache to the memory limit of the container that the process runs in, once.
+pub(crate) fn fit_cpu_cache() {
+    static DONE: Once = Once::new();
+    DONE.call_once(|| {
+        if let Some(memory) = folo_data::memory_limit() {
+            folo_core::cpu::fit_buffer_cache(memory);
+        }
+    });
 }
 
 /// Resolves `device` (`auto`, `cpu`, `gpu`, `gpu:<n>`, `cuda`, `cuda:<n>`) and `precision` (`f32`, `f16`, `int8`).

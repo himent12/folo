@@ -33,7 +33,8 @@ pub(super) fn resume(
     if !ckpt.is_file() {
         return Err(not_found_err("path_not_found", format!("{} does not exist", json::path(ckpt))));
     }
-    let file = folo_nn::io::ModelFile::open(ckpt).map_err(|e| engine_error("train", e.into()))?;
+    let file = folo_vision::train::open_checkpoint(ckpt)
+        .map_err(|e| crate::task::unsupported("train", ckpt).unwrap_or_else(|| engine_error("train", e)))?;
     let Some(c) = file.checkpoint() else {
         return Err(invalid_config(format!(
             "{} is a weights file, not a training checkpoint",
@@ -124,7 +125,12 @@ pub(super) fn resume(
     } else {
         stored.data_format
     };
-    let (ds, _) = open_dataset(data_arg, format)?;
+    let (ds, _) = open_dataset(data_arg, format).map_err(|e| {
+        if args.data.is_none() && e.code == "dataset_not_found" {
+            return e.hint("the run used this dataset; if it has moved, pass its new path with --data");
+        }
+        e
+    })?;
     let data = train_data(&ds)?;
     let claim = match std::fs::create_dir_all(&run_dir).and_then(|()| RunClaim::take(&run_dir)) {
         Ok(Some(c)) => c,
@@ -150,6 +156,7 @@ pub(super) fn resume(
         stop,
         cache: args.cache.into(),
         cache_dir,
+        warnings: ds.report.left_out_warning().into_iter().collect(),
         ..TrainOptions::default()
     };
     let device_override = match &normalized_all {
@@ -161,6 +168,7 @@ pub(super) fn resume(
         device: device_override,
         data_format: Some(format),
         distill,
+        new_teacher: names_teacher(args),
         max_time_secs: max_time_secs(args)?,
     };
     let trainer = if devices.len() == 1 {
@@ -185,7 +193,7 @@ pub(super) fn resume_distill(
     }
     let mut base = TrainConfig { distill: stored.distill.clone(), ..TrainConfig::default() };
     let teacher_count = apply_distill_cli_flags(&mut base, args.teacher.as_deref(), args.vfm_dir.as_deref())?;
-    if base.distill.is_none() && !super::config::sets_vfm_dir(&args.set) {
+    if base.distill.is_none() && !super::config::sets_distill(&args.set, "vfm_dir") {
         return Err(invalid_config(
             "--set distill.* on a resumed run that does not distil needs --teacher or --vfm-dir",
         )
@@ -195,6 +203,11 @@ pub(super) fn resume_distill(
     let mut cfg = super::config::apply_sets(base, &args.set)?;
     finalize_distill_after_sets(&mut cfg, prev_teacher.as_deref(), teacher_count, true)?;
     Ok(Some(cfg.distill.expect("distill is set")))
+}
+
+/// Whether the command names a teacher itself. The other `distill.*` settings keep the run's.
+pub(super) fn names_teacher(args: &TrainArgs) -> bool {
+    args.teacher.is_some() || super::config::sets_distill(&args.set, "teacher")
 }
 
 /// Flags a resume may change.

@@ -296,6 +296,7 @@ jobs:
             -v "$CARGO_TARGET_DIR:$CARGO_TARGET_DIR" \
             -v "$(rustc --print sysroot):/opt/rust:ro" \
             -e CARGO_TARGET_DIR -e CARGO_TERM_COLOR -e FOLO_GIT_SHA -e FOLO_RELEASE_TAG -e TARGET \
+            -e CARGO_PROFILE_RELEASE_STRIP=debuginfo \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             "$UBUNTU_2204" bash -c '
               set -euo pipefail
@@ -374,6 +375,23 @@ jobs:
           if command -v sha256sum >/dev/null; then sum=$(sha256sum "$archive"); else sum=$(shasum -a 256 "$archive"); fi
           printf '%s  %s\n' "${sum%% *}" "$archive" > "$archive.sha256"
           cat "$archive.sha256"
+      # On Linux, debug info is inside the program: in 0.1.0 it was 324 of 447 MB. Backtraces name functions without it.
+      # The wheel and the Docker image leave it out too. A stripped program still has a tiny .debug_gdb_scripts.
+      - name: no debug info in the archive
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          packed=$RUNNER_TEMP/packed-folo
+          tar -xzOf "dist/folo-$TARGET.tar.gz" "folo-$TARGET/folo" > "$packed"
+          sections=$(objdump -h "$packed")
+          size=$(stat -c %s "$packed")
+          rm "$packed"
+          echo "folo: $((size / 1000000)) MB, archive: $(($(stat -c %s "dist/folo-$TARGET.tar.gz") / 1000000)) MB" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          if grep -E '\.debug_(info|line) ' <<<"$sections"; then
+            echo "::error::folo contains debug info, which makes the download more than twice as large"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.target }}
@@ -794,6 +812,13 @@ jobs:
           "$RUNNER_TEMP/bin/folo" --version
           "$RUNNER_TEMP/bin/folo" doctor --json | grep -q '"web_source":"embedded"'
           "$RUNNER_TEMP/bin/folo" doctor --json | grep -q '"web_folo_wasm":true'
+          # The printed PATH line, pasted in a new home folder: for zsh, and without SHELL. The folder has an apostrophe.
+          home="$RUNNER_TEMP/home" dir="$RUNNER_TEMP/it's/bin"; mkdir -p "$home"
+          for shell in SHELL=/bin/zsh "-u SHELL"; do
+            line=$(env $shell sh assets/install.sh --base-url "$PWD/assets" --dir "$dir" 2>&1 | sed -n 's/^folo-install: add .* e\.g\. //p')
+            HOME="$home" sh -c "$line"
+          done
+          for rc in .zshrc .profile; do test "$(sh -c '. "$1" && command -v folo' sh "$home/$rc")" = "$dir/folo"; done
           # A tampered archive must be refused.
           cp -r assets bad && echo junk >> bad/folo-x86_64-unknown-linux-gnu.tar.gz
           if sh assets/install.sh --base-url "$PWD/bad" --dir "$RUNNER_TEMP/bad"; then exit 1; fi

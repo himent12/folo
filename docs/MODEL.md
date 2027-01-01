@@ -540,15 +540,32 @@ operations does not predict the latency gain at any particular confidence thresh
 
 Select the head with `folo train --model folo-n --set compact_box=true`. When
 fine-tuning compact weights, `folo train --weights` inherits the head unless
-overridden. For v1 cross-dataset pretraining where `max(C_P3, min(nc, 100))`
-would change between pretraining and target class counts (such as 365-class
-Objects365 pretraining to 80-class COCO on `folo-n`, where 365-class pretraining
-defaults `c_cls` to 100 while 80-class COCO defaults to 80), `--set cls_channels=80` fixes the v1
-classification branch hidden width so every classification conv and matched
-class output row transfers cleanly into the target detector. Training with a different width uses partial transfer. The
+overridden. Training with a different width uses partial transfer. The
 [warm start](notes/compact-nano.md) fits the replacement branches on the original
 detector's features before full training. Inference and export read the
 [checkpoint field](FORMAT.md) automatically.
+
+#### Class branch width when fine-tuning
+
+On the V1 `folo-n`, where `C_P3` is 64, `c_cls` follows the class count: 64 for up to 64 classes, then the class count,
+and at most 100. The larger V1 models always use `C_P3`, and V2 does not use the class count. So a fine-tune of Nano can
+get another class branch than its weights file has. Layers of another shape cannot be loaded and start fresh. From the
+80 classes of COCO to a dataset with 10 classes, for example:
+
+| `folo train --weights folo-n` | `c_cls` | Tensors loaded | What starts fresh |
+|---|---:|---:|---|
+| default | 64 | 366 of 417 | the 6 class outputs, and 45 tensors of `pw0`, `dw1` and `pw1` in the class branch |
+| `--set cls_channels=80` | 80 | 411 of 417 | the 6 class outputs |
+
+`cls_channels` sets `c_cls` for V1 models, here to the width of the file. With 10 classes this adds 15,136 fused
+parameters (0.65%). The option is stored in the new file, and a fine-tune from that file inherits it. Use it in pretraining
+too if the class count will change: 100 or more classes would get a width of 100, and `--set cls_channels=80` makes
+every hidden layer fit a model for the 80 classes of COCO.
+
+`transfer_match_classes` copies the outputs of classes with the same name. This needs the same width too. A class is a
+row of the output weight and of its bias, so where the weight does not fit or is not in the file, the bias stays fresh
+as well. The training log reports the loaded tensors, a class branch of another width, and how many class outputs were
+copied.
 
 ### 6.2 Anchors
 Level `l` with stride `s_l ∈ {8, 16, 32}` has a grid `H_l × W_l = (H / s_l) × (W / s_l)`. Anchor points are cell centres
@@ -1293,11 +1310,12 @@ Its batches are the same whenever it starts (everything is seeded by the epoch a
 run ends (finished, stopped, stopped early or failed) a loader started for an epoch that will not train is dropped,
 joining its workers and the feeder. The epoch's checkpoint is snapshotted on the training thread (every tensor
 downloaded to the host) and its files (`weights/last.folo`, `best.folo` when it improved, the samples) are written by a
-writer thread, each to a temporary name, synced and renamed, while the next epoch trains; the `epoch` event and every
-event after it wait until the files are on disk (docs/API.md), and the next epoch's end, a stop, a failure and the
-end of the run wait for the write (one at a time; a wait at the next epoch's end counts in that epoch's
-`duration_s`). A write that fails fails the run without that epoch's event. A trainer dropped with a write in
-flight (a panic) waits for it without delivering any event.
+writer thread, each to a temporary name, synced and renamed, while the next epoch trains. That thread also computes
+the checkpoint's two [checksums](FORMAT.md#checksum-of-a-checkpoint), and a resume compares the one of the whole file.
+The `epoch` event and every event after it wait until the files are on disk (docs/API.md), and the next epoch's end, a
+stop, a failure and the end of the run wait for the write (one at a time; a wait at the next epoch's end counts in
+that epoch's `duration_s`). A write that fails fails the run without that epoch's event. A trainer dropped with a
+write in flight (a panic) waits for it without delivering any event.
 
 **On a GPU** (`--device gpu:0`, or `auto` with an adapter) the same loop runs with everything on the device: the model,
 the EMA, the optimizer state and the accumulation buffers live there; the loader delivers `u8` pixels and a feeder
@@ -1634,7 +1652,8 @@ derives the gains from its current epoch. The teacher files and feature banks mu
 file fails the run with an error naming `distill.teacher`; a resume may also turn distillation on or change it,
 `ResumeOverrides::distill`, `folo train --resume --teacher`, from the resumed epoch on, recorded in the run's config: the
 teacher holds no optimizer state, and `ResumeOverrides::distill` cleanly adds, replaces, or drops training-only
-`DistillAdapters` while preserving live model weights, EMA, and model optimizer state), fused (§9.1), eval mode, on the
+`DistillAdapters` while preserving live model weights, EMA, and model optimizer state; a teacher file whose content
+has changed fails the resume unless the teacher is named again, docs/FORMAT.md), fused (§9.1), eval mode, on the
 trainer's device, in f16 on a GPU when `amp` is on and in f32 otherwise; each teacher's one-to-many branch is used whatever
 its `head`. Any teacher with another `nc`, `reg_max`, `dfl_margin` or strides is refused (both heads must have the same
 anchors, §6.2, and channels, §6.3, so the raw outputs align element by element). Class names that differ are only warned
@@ -1886,11 +1905,13 @@ pad as §8.6. Predicted boxes map back with the per-axis ratios, `x = (x' − le
 
 The resize (`folo_data::resize`, used by training, `val`, `predict`, the server and the browser) aligns pixel
 centres (`src = (dst + 0.5) · scale − 0.5`) with 11-bit fixed-point weights, and when an axis shrinks by 2× or more
-it first averages `fx × fy` blocks, `fx = floor(w0 / nw)` and `fy = floor(h0 / nh)` (an integer box filter), then
-resamples bilinearly. So a 1920×1080 frame at 640 is an exact 3×3 block average. The average of a block is rounded to a
-whole number, halves up, before the bilinear step. Incomplete blocks at the right and bottom edge average only the
-pixels they have. The scale still comes from the original size: `w0 / (fx · nw)` across and `h0 / (fy · nh)` down, not
-from the number of blocks. A `src` position outside the image, which enlarging needs, takes the nearest edge pixel.
+it first averages `fx × fy` blocks, `fx = max(1, floor(w0 / nw))` and `fy = max(1, floor(h0 / nh))` (an integer box
+filter), then resamples bilinearly. So a 1920×1080 frame at 640 is an exact 3×3 block average. The average of a block is
+rounded to a whole number, halves up, before the bilinear step. Incomplete blocks at the right and bottom edge average
+only the pixels they have. The scale still comes from the original size: `w0 / (fx · nw)` across and `h0 / (fy · nh)`
+down, not from the number of blocks. A `src` position outside the image, which enlarging needs, takes the nearest edge
+pixel. The weights are rounded to the nearest 1/2048. The bilinear result is rounded once at the end, halves up, not
+after each direction.
 
 Another runtime fed by an ONNX export should resize the same way: PIL's antialiased `BILINEAR` gives the same boxes on
 1080p frames but scores up to 0.15 apart, and OpenCV's `INTER_LINEAR` (no prefilter) aliases on large reductions.

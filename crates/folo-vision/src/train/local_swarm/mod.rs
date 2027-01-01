@@ -87,6 +87,7 @@ fn split_rank_options(
             weights: shared_weights.clone(),
             cache,
             cache_dir: cache_dir.clone(),
+            warnings: Vec::new(),
             after_epoch: None,
         });
     }
@@ -122,11 +123,9 @@ pub(super) fn resolve_swarm_auto_batch_for_budgets(
     let mut reclaim = Vec::new();
     for (dev, budget) in budgets {
         let plan = super::auto_batch_plan(&req, budget)?;
-        config_error_if!(
-            !plan.fits,
-            "auto_batch: cannot fit training on {dev}: {}; enable --amp, lower --imgsz, or choose a smaller model scale",
-            plan.summary_line()
-        );
+        if !plan.fits {
+            return Err(plan.does_not_fit(*dev, probe_cfg.amp));
+        }
         if plan.needs_reclaim {
             reclaim.push(*dev);
         }
@@ -315,21 +314,29 @@ impl LocalSwarmTrainer {
             opts.swarm.is_some(),
             "LocalSwarmTrainer manages Swarm membership itself; leave TrainOptions::swarm unset"
         );
-        let ckpt = checkpoint.as_ref().to_path_buf();
-        let shown = folo_api::json::path(&ckpt);
-        let file = ModelFile::open(&ckpt)?;
+        let ckpt = checkpoint.as_ref();
+        let shown = folo_api::json::path(ckpt);
+        let file = super::open_checkpoint(ckpt)?;
         let c = file
             .checkpoint()
             .ok_or_else(|| Error::Config(format!("{shown} is a weights file, not a training checkpoint")))?;
         super::swarm::check_resume(&c.train, devices.len())?;
         let stored: TrainConfig = serde_json::from_value(c.train.clone())
             .map_err(|e| Error::Config(format!("{shown}: folo.train is not a TrainConfig: {e}")))?;
+        let settings = c.train.clone();
         drop(file);
         let data = view(&stored, data)?;
 
         let total_workers = overrides.workers.unwrap_or(stored.workers);
         let rank_workers = partition_workers(total_workers, devices.len());
         let shared_ram = shared_ram(&stored, &data, opts.cache)?;
+
+        // Somebody may have replaced the file by now. All workers share this one, so they start from the same tensors.
+        let file = super::open_checkpoint(ckpt)?;
+        config_error_if!(
+            file.checkpoint().is_none_or(|c| c.train != settings),
+            "{shown} changed while the run was prepared; start again"
+        );
 
         let exchanges = LocalExchange::group(devices.len())?;
         let control = exchanges[0].control();
@@ -343,13 +350,12 @@ impl LocalSwarmTrainer {
                 .copied()
                 .zip(rank_opts)
                 .map(|(dev, r_opts)| {
-                    let r_ckpt = ckpt.clone();
-                    let r_data = data.clone();
+                    let (r_file, r_data) = (&file, data.clone());
                     let mut r_ov = overrides.clone();
                     r_ov.device = Some(dev.to_string());
                     r_ov.workers = Some(rank_workers);
                     let r_ram = shared_ram.clone();
-                    move || Trainer::resume_from(&r_ckpt, Source::View(r_data, r_ram), r_opts, r_ov)
+                    move || Trainer::resume_from(ckpt, r_file, Source::View(r_data, r_ram), r_opts, r_ov)
                 })
                 .collect(),
         )?;
@@ -482,7 +488,7 @@ fn finalize_rank0(
     ));
 }
 
-fn build_ranks_parallel<F>(builders: Vec<F>) -> Result<Vec<Trainer>>
+pub(super) fn build_ranks_parallel<F>(builders: Vec<F>) -> Result<Vec<Trainer>>
 where
     F: FnOnce() -> Result<Trainer> + Send,
 {
@@ -514,6 +520,10 @@ where
             Err(()) => return Err(Error::Failed(format!("swarm worker {} panicked during setup", rank + 1))),
         }
     }
+    config_error_if!(
+        trainers.iter().any(|t| !t.same_files(&trainers[0])),
+        "the start weights or a teacher changed while the workers loaded them; start again"
+    );
     Ok(trainers)
 }
 

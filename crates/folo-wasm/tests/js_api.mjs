@@ -1,6 +1,7 @@
 // How the built module reads JS values, checked in plain Node: no browser, no model file, under a second.
 // Usage: node crates/folo-wasm/tests/js_api.mjs [package directory, default apps/studio/public/folo-wasm]
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -349,6 +350,14 @@ test("semantic segmentation returns a mask as bytes and paints it", async () => 
   assert.throws(() => model.colorize(mask, { opacity: 2 }), /opacity must be finite and in \[0, 1\], got 2/);
   assert.throws(() => model.overlayRgba(mask, image.data), { message: "overlayRgba: width and height are required" });
   model.free();
+});
+
+test("a call that runs out of memory fails, and the calls around it end too", async () => {
+  const config = { classes: ["road", "sky"], ignore_index: 255, detector: { ...detector, num_classes: 2 } };
+  const input = await zeroModel(FoloSemSeg, "semseg", config, "decoder.out.bias", 1);
+  const script = fileURLToPath(new URL("crash.mjs", import.meta.url));
+  const { status, stdout, stderr } = spawnSync(process.execPath, ["--wasm-max-mem-pages=1280", script, pkg], { input, encoding: "utf8" });
+  assert.deepEqual([status, stdout], [0, "ok"], stderr);
 });
 
 test("depth estimation returns a map of floats and paints it", async () => {

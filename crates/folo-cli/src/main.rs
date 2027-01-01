@@ -242,9 +242,8 @@ fn run(cli: Cli, out: Out) -> Result<(), CliError> {
         Command::Serve(args) => serve::serve(args, out),
         Command::Describe(args) => {
             let surface = match args.command.as_slice() {
-                [path] if path.to_ascii_lowercase().ends_with(".folo") => weights::inspect(path.as_ref())?,
                 // No command has a published name (`describe_covers_every_command`).
-                [name] if weights::find(name).is_some() => {
+                [name] if name.to_ascii_lowercase().ends_with(".folo") || weights::find(name).is_some() => {
                     weights::inspect(&weights::resolve(name.as_ref())?)?
                 }
                 _ => describe::describe(&Cli::command(), &args.command, !args.no_mcp_tools)?,
@@ -288,6 +287,9 @@ pub(crate) fn cache_dir() -> Option<PathBuf> {
 }
 
 fn init_caches() {
+    if let Some(memory) = folo_data::memory_limit() {
+        folo_core::cpu::fit_buffer_cache(memory);
+    }
     if let Some(dir) = cache_dir() {
         folo_gpu::set_pipeline_cache_dir(Some(dir.join("gpu")));
         folo_data::set_scan_cache_dir(Some(dir.join("scan")));

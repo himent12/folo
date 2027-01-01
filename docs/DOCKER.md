@@ -52,6 +52,35 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" folo \
 `docker stop` sends Ctrl+C: `folo serve` shuts down cleanly, and `folo train` stops after its current batch and keeps
 the last epoch's checkpoint. Docker kills the process after 10 seconds, so give a training run more time: `docker stop --time 120 <name>`.
 
+## Memory limits
+
+With a memory limit, such as `docker run --memory 512m` or `resources.limits.memory` in Kubernetes, FOLO keeps less
+memory for reuse. On the CPU it holds on to the buffers of finished pictures and training steps, because asking the
+system for new ones takes time. Without a limit that can be up to 1 GiB. With one it is at most a quarter of the
+limit, but never less than 64 MiB and never more than 1 GiB. `folo` reads the limit when it starts, and the Python
+package and the C library when they load or export their first model.
+
+- **Several processes** in one container share its limit, but each takes its own quarter. Four workers with a model each
+  can keep as much as the whole limit, so give such a container more memory or start fewer workers.
+- **Limits of a group above** count too where FOLO can see them, such as a systemd slice. The smallest one decides, also
+  when other programs in that group already use most of it. With cgroup v2, a container usually sees only its own group.
+  A limit set only on the Kubernetes pod then goes unnoticed, so set it on the container as well.
+- **There is no setting** for it in `folo` and in Python. A Rust program decides for itself: it keeps up to 1 GiB unless
+  it calls `folo_core::cpu::set_buffer_cache_limit`, or `fit_buffer_cache` with the result of `folo_data::memory_limit`.
+
+The smaller amount can cost time, because FOLO asks the system for new memory more often. That happens when a single
+picture needs more than FOLO may keep: in a 512 MB container (128 MiB) not at the default 640, but at 960. We measured
+60 pictures of many shapes at 960 in such a container with eight cores:
+
+- **`folo predict` with a detector** finished every time and used at most 323 MiB. When it kept up to 1 GiB, the system
+  stopped it every time.
+- **A segmentation model in Python** took 18% longer, about 8 ms per picture, and needed hardly less memory: 303 to
+  317 MiB instead of 317 to 325 MiB.
+
+That is one Nano segmentation model, one picture at a time. When we counted its requests for new memory on eight
+threads, 256 MiB, as in a container with 1 GB, avoided most of them at 960. A larger model, a larger size or more cores
+need more.
+
 ## GPUs
 
 FOLO's GPU backend is wgpu on Vulkan, not CUDA. A container needs the Vulkan loader, which the image has, and the

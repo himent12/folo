@@ -7,9 +7,9 @@ reader.
 
 Two levels are distinguished: **container parsing** (the safetensors layer: any valid safetensors file parses) and
 **model loading** (requires FOLO metadata). A plain safetensors file without `folo.*` metadata can be loaded only
-through the explicit import path (`folo import --config <json> --classes <json>` / `ModelFile::import(bytes, meta)` for
-detection, or `FoloFile::import(bytes, file_meta)` for any task), where the caller supplies what the metadata would
-have said. Loading then follows the same rules below.
+through the explicit import path in Rust (`ModelFile::import(bytes, meta)` for detection, or
+`FoloFile::import(bytes, file_meta)` for any task), where the caller supplies what the metadata would have said. Loading
+then follows the same rules below.
 
 ## Layout
 ```
@@ -64,7 +64,7 @@ All values are strings; structured values are JSON encoded into a string.
 | `folo.imgsz` | detect | training image size, e.g. `"640"`. Omitted and forbidden on non-detection files |
 | `folo.fused` | no | `"true"` if Conv+BN are fused (an inference-only tensor set) |
 | `folo.dtype` | no | `"F32"` (default) or `"F16"`: the floating dtype of parameters and buffers |
-| `folo.train` | checkpoint | A [Colab swarm](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm) adds `swarm_size` to the saved training config. Absence means one worker. A continuation must keep this count because it determines the schedule. JSON: the resolved TrainConfig (docs/API.md) with every default filled in (informational; the contracts below are authoritative for resuming; `LossConfig` and `TrainConfig` use `#[serde(default)]`, so older checkpoints deserialize cleanly to legacy defaults while checkpoints trained with opt-in fields such as `box_loss: "rpiou" \| "saeiou"`, `dfl_ot_weight > 0`, `dfl_crps_weight > 0`, `mal_gamma > 0`, `nwd_weight > 0`, `musgd.ortho: "polar3_cs9"`, or `ema_mode: "power"` must be resumed with a binary that supports those fields) |
+| `folo.train` | checkpoint | A [Colab swarm](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm) adds `swarm_size` to the saved training config. Absence means one worker. A continuation must keep this count because it determines the schedule. `source_sha256` names the [weights files the run used](#weights-files-a-run-used), and `data_crc32` and `ema_crc32` are the [checksums](#checksum-of-a-checkpoint). JSON: the resolved TrainConfig (docs/API.md) with every default filled in (informational; the contracts below are authoritative for resuming; `LossConfig` and `TrainConfig` use `#[serde(default)]`, so older checkpoints deserialize cleanly to legacy defaults while checkpoints trained with opt-in fields such as `box_loss: "rpiou" \| "saeiou"`, `dfl_ot_weight > 0`, `dfl_crps_weight > 0`, `mal_gamma > 0`, `nwd_weight > 0`, `musgd.ortho: "polar3_cs9"`, or `ema_mode: "power"` must be resumed with a binary that supports those fields) |
 | `folo.optim` | checkpoint | JSON: optimizer contract, see below |
 | `folo.sched` | checkpoint | JSON: LR / momentum schedule contract, see below |
 | `folo.ema` | checkpoint, if EMA | JSON: `{ "decay": 0.9999, "tau": 2000 }` in legacy mode (a fine-tune's shorter window has a smaller pair: docs/MODEL.md §8.5), or with an optional `"power": { "gamma_0": 6.94, "rho": 0.25, "lf_min": 0.01, "t_0": <f64> }` object for `PC-PEMA` (`EmaPowerConfig`, docs/MODEL.md §8.5). `power` uses `#[serde(default, skip_serializing_if = "Option::is_none")]`, so legacy `folo.ema` entries omit it and stay byte-identical while older checkpoints without `power` deserialize cleanly to legacy exponential ramp EMA (`decay × (1 − exp(−u / tau))`, `u = ema.__updates`). Both `EmaContract` and `EmaPowerConfig` reject unknown fields and validate all `power` parameters on open and resume |
@@ -89,6 +89,9 @@ All values are strings; structured values are JSON encoded into a string.
 
 Unknown `folo.*` keys must be preserved by tools that rewrite a file. Keys outside the `folo.` namespace are ignored.
 
+A model config in `folo.config` with a setting that the reader does not know is refused, because the network would differ.
+The message names the setting and compares `folo.version` with the reader's version.
+
 For `folo` and `folo2` detectors, `folo.config.dfl_margin` is an optional integer from 0 to 4.
 It defaults to zero and writers omit it at zero. A positive value changes the box coordinates
 decoded from the same tensor shapes. Readers must apply the inset in [MODEL.md §6.4](MODEL.md#64-decode-inference)
@@ -102,6 +105,30 @@ families or scales. Readers must recognize these shapes or reject the file.
 For `folo` (v1) detectors, `folo.config.cls_channels` is an optional integer
 in `1..=4096` (omitted when unset) overriding the classification branch hidden
 width `c_cls = max(C_P3, min(nc, 100))`; it is rejected on `folo2`.
+
+### Weights files a run used
+
+Detector training records which weights files it loaded, as `source_sha256` in `folo.train` and at the top level of the
+run folder's `config.json`, next to `train_images`:
+
+```json
+"source_sha256": { "weights": "<sha256>", "teachers": ["<sha256>", "<sha256>"] }
+```
+
+Each value is the SHA-256 in lowercase hex of the file as it was loaded, the same number `sha256sum` prints.
+
+- `weights`: the start weights (`--weights`), or `"none"` for random weights.
+- `teachers`: one value per teacher, in the order of `distill.teacher`. Empty without a teacher.
+- `earlier_teachers`: teachers of earlier epochs that a resume replaced or dropped. A teacher that stays is not listed,
+  also when its place in the list changes. Omitted when there are none.
+
+It is a record and not a setting: `--set` does not take it. A resume keeps it. If a teacher file has changed since, the
+resume stops, because the training target would change halfway; naming the teacher again with `--teacher` continues with
+the new file. A checkpoint without `source_sha256` did not record its sources: it is from an older version or from
+training of another task. Resuming it does not add the record, as its start weights are no longer known. So a teacher
+file that changed between two resumes of such a run goes unnoticed, and the log says so.
+
+Cached teacher features (`distill.vfm_dir`) and the dataset are not covered.
 
 ### Segmentation and pose metadata
 
@@ -453,7 +480,7 @@ omit state tensors (they are initialised to zero).
   "warmup_iters": 750,                // linear warmup length in iterations (0 = none; must be 0 for one_cycle)
   "warmup_bias_lr": 0.1,              // bias-group LR at iteration 0, ramping to its scheduled value
   "warmup_momentum": 0.8,             // momentum (SGD) / beta1 (AdamW) at iteration 0 (or min momentum for one_cycle)
-  "step": 1234,                       // completed iterations; equals sched.__step
+  "step": 1234,                       // completed iterations; equals sched.__step; may exceed the total length
   // Optional type-specific fields (omitted when None; rejected on mismatched `type`):
   "decay_fraction": 0.2,              // `wsd`: decay-phase fraction in (0, 1]
   "wsd_tail": "linear" | "cosine" | "sqrt", // `wsd`: tail decay shape
@@ -471,6 +498,24 @@ New detector runs with both `repeat_factor_t > 0` and `loss.pseudo_ignore_below 
 excludes ignore regions from its class counts, before sharding or batching. Resume uses the same rule and
 checks this count even when a change would leave `steps_per_epoch` unchanged. Checkpoints without the key
 keep counting all boxes on resume and subsequent saves. Use a binary that supports the key to resume new runs.
+
+### Checksum of a checkpoint
+The checkpoints of a detector run store two checksums in `folo.train`, as JSON numbers. Both are the CRC-32 of zip and
+PNG, which Python has as `zlib.crc32`:
+- `data_crc32` covers the file's data section, every byte after the header.
+- `ema_crc32` covers the bytes of all `ema.*` tensors, `ema.__updates` included, joined in the order of their offsets.
+  A checkpoint without averaged weights does not have it.
+
+Neither covers the header. Both are optional, and a missing one is no error: older versions of FOLO do not write them,
+and World and omni checkpoints do not have them. Zeros or parts of another file leave the header and the layout valid,
+so the acceptance rules above do not find them.
+- **Resume** compares `data_crc32` before the run starts, and refuses the file if it differs. If `ema_crc32` still
+  matches then, the message says how a new run starts from the averaged weights.
+- **Inference, export and a start with `--weights`** compare neither.
+- **A reader that uses only the averaged weights** can compare `ema_crc32`, if the model namespace has no non-floating
+  tensor. Such a tensor is not part of `ema.*` ([EMA](#ema)). In every other case `data_crc32` is the one to compare.
+- **A tool that changes tensor bytes or their order** must write new values or remove both keys. Otherwise an old value
+  makes a good file look damaged. A tool that changes only the metadata keeps them.
 
 ## Loading rules
 1. Parse and validate the header (acceptance rules above). Partition tensors by namespace.

@@ -94,7 +94,7 @@ mcp_args! {
     /// `audit_dataset`.
     AuditDatasetArgs {
         dataset_id: String => "Dataset id.",
-        #[serde(default = "default_true")] perceptual: bool => "Enable 64-bit dHash perceptual near-duplicate and cross-split leakage detection (default true).",
+        #[serde(default = "default_true")] perceptual: bool => "Enable 64-bit dHash perceptual near-duplicate and cross-split leakage detection (default true). Different images with the same background can match, so look at them before removing any.",
         #[serde(default)] #[schemars(range(min = 0, max = 64))] dhash_threshold: Option<u32> => "Maximum Hamming distance (0..=64) for perceptual near-duplicates (requires `perceptual: true`; default 6).",
         #[serde(default)] #[schemars(range(min = 1, max = 50))] max_groups: Option<usize> => "Maximum example groups returned per category (1..=50, default 20).",
     }

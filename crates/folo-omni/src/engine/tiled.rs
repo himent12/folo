@@ -321,17 +321,17 @@ pub(super) fn pack_view_chunk(
     target_h: u32,
     pad_value: u8,
     crop_scratch: &mut Image,
-    planar_buf: &mut Vec<f32>,
     caller: &str,
 ) -> Result<Tensor> {
     let (k, tw, th) = (chunk.len(), target_w as usize, target_h as usize);
     helpers::checked_shape_bytes(&[k, 3, th, tw], DType::F32, caller)?;
     let (plane, view_elems) = (tw * th, 3 * tw * th);
     let total_elems = k * view_elems;
-    planar_buf.resize(total_elems, 0.0);
+    // From the cache that the tensor's buffer goes to when it is dropped.
+    let mut planar = folo_core::cpu::take_buffer(total_elems);
 
     for (i, view) in chunk.iter().enumerate() {
-        let dst = &mut planar_buf[i * view_elems..(i + 1) * view_elems];
+        let dst = &mut planar[i * view_elems..(i + 1) * view_elems];
         let direct_fit = view.letterbox.resized == [target_w, target_h] && view.letterbox.pad == [0.0, 0.0];
         match view.crop {
             Some(rect) if direct_fit && rect.width == target_w && rect.height == target_h => {
@@ -347,7 +347,7 @@ pub(super) fn pack_view_chunk(
             None => pack_letterboxed_neg_one(image, &view.letterbox, pad_value, dst),
         }
     }
-    Ok(Tensor::from_slice(&planar_buf[..total_elems], [k, 3, th, tw])?)
+    Ok(Tensor::from_vec(planar, [k, 3, th, tw])?)
 }
 
 #[inline]
@@ -546,7 +546,6 @@ pub(super) fn run_views_batched<M: OmniModel + ?Sized>(
     nms: &NmsConfig,
     iou_alpha: f32,
     crop_scratch: &mut Image,
-    planar_buf: &mut Vec<f32>,
     caller: &str,
 ) -> Result<Vec<(Option<TileRect>, Vec<Detection>)>> {
     let dfl_aux = uses_dfl_aux(nms);
@@ -564,7 +563,6 @@ pub(super) fn run_views_batched<M: OmniModel + ?Sized>(
                 target_wh[1],
                 pad_value,
                 crop_scratch,
-                planar_buf,
                 caller,
             )?;
             let batch_dets = run_vision_batch(model, &batch_t, sub_views, exec, nms, iou_alpha, caller)?;
@@ -643,7 +641,6 @@ pub fn detect_image_tiled<M: OmniModel + ?Sized>(
     } else {
         with_autocast(false, || -> Result<(Vec<Detection>, bool)> {
             let mut crop_scratch = Image { width: 0, height: 0, data: Vec::new() };
-            let mut planar_buf = Vec::<f32>::new();
             let full_frame_included = tile_count > 1 && tile_cfg.tile.full_image;
             let views: Vec<ViewSpec> = if tile_count == 1 {
                 vec![ViewSpec { crop: None, letterbox: full_lb }]
@@ -669,7 +666,6 @@ pub fn detect_image_tiled<M: OmniModel + ?Sized>(
                 nms,
                 iou_alpha,
                 &mut crop_scratch,
-                &mut planar_buf,
                 CALLER,
             )?;
             let detections = if tile_count == 1 {

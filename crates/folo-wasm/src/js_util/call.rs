@@ -12,7 +12,7 @@ use wasm_bindgen::prelude::*;
 
 use super::{
     byte_view, check_attached, checked_rgba_len, copy_detached_safe_bytes, extract_rgba_source, js_err,
-    object_dim, parse_options, to_js, zeroed,
+    object_dim, parse_options, promise, to_js, zeroed,
 };
 use crate::runtime::{PooledBytes, RgbaPool};
 
@@ -80,7 +80,7 @@ impl ImageCall {
         Fut: Future<Output = Result<R, String>> + 'static,
     {
         let args = self.read::<O>(op, pool);
-        wasm_bindgen_futures::future_to_promise(async move {
+        promise(async move {
             let (rgba, w, h, opts) = args?;
             to_js(&run(rgba, w, h, opts).await.map_err(js_err)?)
         })

@@ -85,16 +85,23 @@ fn dataset_check_perceptual_detects_recompressed_split_leakage() {
     assert_match(&plain, json!({"clean": true, "counts": {"split_leakage": 0}}));
     assert!(plain.get("perceptual").is_none());
 
-    let (code, lines, _) = t.run("dataset check @. --perceptual --dhash-threshold 6");
+    let (code, lines, _) = t.run("dataset check @. --perceptual --dhash-threshold 6 --fix-dry-run");
     assert!(code == 1 && lines[1]["error"]["code"] == "dataset_issues");
     assert_match(&lines[0], json!({"clean": false, "perceptual": {"threshold": 6}}));
     assert!(
         vu(&lines[0]["counts"]["split_leakage"]) >= 1
             && vu(&lines[0]["perceptual"]["near_duplicate_leakage"]) >= 1
     );
+    // Studio labels the issue by the start of its message. A match can be a different image, so the advice is to look.
+    let leak = varr(&lines[0]["issues"])
+        .iter()
+        .find(|i| vs(&i["message"]).starts_with("perceptual split leakage ("))
+        .unwrap();
+    assert!(vs(&leak["fix"]).starts_with("compare the two images first"), "{leak}");
 
     let (code, human, _) = folo(&["dataset", "check", s(&t), "--perceptual", "--dhash-threshold", "6"]);
     assert!(code == 1 && human.contains("perceptually near-duplicate images across splits"));
+    assert!(human.contains("look at the near-duplicates, then remove duplicate copies"));
     assert!(!human.contains("identical image content across splits"));
     t.usage("dataset check @. --perceptual --headers-only");
 }

@@ -27,6 +27,12 @@ use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
 
 const TEST_SCALE: f32 = 1024.0;
 
+/// The output weight of two classes, each filled with its value. `rest` is the shape of one of them.
+fn class_rows(values: [f32; 2], rest: &[usize]) -> Tensor {
+    let rows = values.map(|v| vec![v; rest.iter().product()]).concat();
+    Tensor::from_vec(rows, [&[2][..], rest].concat()).unwrap()
+}
+
 #[test]
 fn gpu_packed_transfer_initializes_live_and_ema_after_matching_and_gauge_norm() {
     use folo_nn::io::{FileKind, FloatDType, Metadata, pack_lut1_block, safetensors};
@@ -40,11 +46,15 @@ fn gpu_packed_transfer_initializes_live_and_ema_after_matching_and_gauge_norm() 
     meta.dtype = FloatDType::F16;
     meta.extra.insert("folo.packing".into(), "lut1-init".into());
     // A small filter triggers the maximum 4x gauge correction. Only the second
-    // source bias matches a target class, despite the equal number of classes.
+    // source class matches a target class, despite the equal number of classes.
     let bytes = pack_lut1_block(&[0.05; 16 * 27], &[16, 3, 3, 3], 4).unwrap();
     let stem = "backbone.stem.conv.weight";
     let tensors = [
         (stem.into(), Tensor::from_slice(&bytes, [bytes.len()]).unwrap()),
+        (
+            "head.cls.p3.out.weight".into(),
+            class_rows([1.0 / 128.0, 1.0 / 64.0], &[64, 1, 1]).to_dtype(DType::F16).unwrap(),
+        ),
         (
             "head.cls.p3.out.bias".into(),
             Tensor::from_slice(&[2.0_f32, 3.0], [2]).unwrap().to_dtype(DType::F16).unwrap(),
@@ -67,8 +77,10 @@ fn gpu_packed_transfer_initializes_live_and_ema_after_matching_and_gauge_norm() 
         let bn = model.backbone.stem.bn.as_ref().unwrap();
         assert_eq!(bn.eps, meta.config.bn_eps);
         assert_eq!(f32s(&bn.running_var), [16.0 + 15.0 / 1024.0; 16]);
-        let bias = model.head.levels[0].cls_branch.out.bias.as_ref().unwrap();
-        assert_eq!(f32s(bias), [3.0, -4.595_12]);
+        let out = &model.head.levels[0].cls_branch.out;
+        assert_eq!(f32s(out.bias.as_ref().unwrap()), [3.0, -4.595_12]);
+        let rows = f32s(&out.weight);
+        assert!(rows[..64] == [1.0 / 64.0; 64] && rows[64..] != [1.0 / 128.0; 64]);
     }
     let weight = &live.backbone.stem.conv.weight;
     assert!(
@@ -635,7 +647,9 @@ fn gpu_vit_sparse_transfer_initializes_ema_and_resumes_bit_exact() {
     let tensors = [
         (pos_name.into(), Tensor::full([1, 1600, 192], 0.125)),
         (sta_name.into(), Tensor::full([32, 3, 3, 3], 0.05)),
+        ("head.cls.p3.out.weight".into(), class_rows([1.0 / 128.0, 1.0 / 64.0], &[64, 1, 1])),
         ("head.cls.p3.out.bias".into(), Tensor::from_slice(&[2.0_f32, 3.0], [2]).unwrap()),
+        ("head.sparse.delta_cls.weight".into(), class_rows([1.0 / 128.0, 1.0 / 64.0], &[64])),
         ("head.sparse.delta_cls.bias".into(), Tensor::from_slice(&[0.5_f32, 0.75], [2]).unwrap()),
     ];
     safetensors::write_file(&weights, Some(&meta.to_map()), &tensors).unwrap();
@@ -673,9 +687,11 @@ fn gpu_vit_sparse_transfer_initializes_ema_and_resumes_bit_exact() {
         let bn = vit.sta_stem.bn.as_ref().unwrap();
         assert_eq!(bn.eps, meta.config.bn_eps);
         assert_eq!(f32s(&bn.running_var), [16.0 + 15.0 / 1024.0; 32]);
-        let cls_b = model.head.levels[0].cls_branch.out.bias.as_ref().unwrap();
-        assert_eq!(f32s(cls_b), [3.0, -4.595_12]);
+        let out = &model.head.levels[0].cls_branch.out;
+        assert_eq!(f32s(out.bias.as_ref().unwrap()), [3.0, -4.595_12]);
+        assert_eq!(f32s(&out.weight)[..64], [1.0 / 64.0; 64]);
         let sp = model.head.sparse.as_ref().expect("inherited sparse refiner");
+        assert_eq!(f32s(&sp.delta_cls.weight), [[1.0 / 64.0; 64], [0.0; 64]].concat());
         assert_eq!(f32s(sp.delta_cls.bias.as_ref().unwrap()), [0.75, 0.0]);
     }
     let live_pe = &live.backbone.as_vit().unwrap().pos_embed;

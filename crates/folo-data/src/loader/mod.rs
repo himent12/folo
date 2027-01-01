@@ -31,6 +31,7 @@ use crate::augment::{FetchedSample, ProducedMeta, TrainTransform};
 use crate::dataset::{Dataset, Issue, IssueKind};
 use crate::disk_cache::{DiskCacheNeed, DiskImageCache, LoaderCache};
 use crate::error::{DataError, Result, bail_cfg};
+use crate::jpeg::RowStarts;
 use crate::ram_cache::{CacheMode, RamCache};
 use crate::rng::Rng;
 use crate::simd::PlanarDst;
@@ -60,6 +61,8 @@ pub(super) struct Shared {
     ram: Option<Arc<RamCache>>,
     /// With [`CacheMode::Disk`].
     disk: Option<Arc<LoaderCache>>,
+    /// Where the rows of the JPEGs start, when they are decoded in every epoch and only in part.
+    notes: Option<Arc<RowStarts>>,
     /// Reusable batch pixel buffers shared across batches and epochs of this loader.
     batch_pool: Arc<BatchBufPool>,
     /// Persistent worker + collator thread pool reused across epochs (checked out by `EpochIter`).
@@ -116,8 +119,8 @@ impl Shared {
                 (Some(c), _) => {
                     c.get(j, || self.ds.get(j)).map(|entry| FetchedSample::Shared { index: j, entry })
                 }
-                (None, Some(c)) => c.fetch(&*self.ds, j, size),
-                (None, None) => FetchedSample::load(&*self.ds, j),
+                (None, Some(c)) => c.fetch(&*self.ds, j, size, self.notes.as_ref()),
+                (None, None) => FetchedSample::load(&*self.ds, j, self.notes.as_ref()),
             };
             match got {
                 Ok(f) => return Ok(f),
@@ -356,6 +359,9 @@ impl DataLoader {
         let disk = (ram.is_none() && cfg.cache == CacheMode::Disk)
             .then(|| LoaderCache::open(&cfg, output_size, max_w.max(max_h), &*ds))
             .transpose()?;
+        // Without augmentation every sample shows its whole image.
+        let notes = (ram.is_none() && cfg.augment.is_some() && crate::jpeg::supported())
+            .then(|| Arc::new(RowStarts::new(ds.len())));
         Ok(DataLoader {
             shared: Arc::new(Shared {
                 ds,
@@ -367,6 +373,7 @@ impl DataLoader {
                 failures: Mutex::new(BTreeMap::new()),
                 ram,
                 disk,
+                notes,
                 batch_pool: Arc::new(BatchBufPool::new(reserve_cap)),
                 worker_pool: Mutex::new(None),
                 vfm_slots,

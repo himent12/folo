@@ -4,6 +4,7 @@ use super::header::{Frame, Sampling};
 use super::huffman::{Bits, Block, Stream, Table};
 use super::kernels::{idct, upsample_h, upsample_v, ycc_to_rgb};
 use super::parallel;
+use super::rows::{Rows, Start};
 use crate::buffers::scratch_u8;
 use crate::image::Image;
 use std::sync::OnceLock;
@@ -27,7 +28,12 @@ const CARRY: usize = 2;
 const SKIP_TABLE_BLOCKS: usize = 512;
 
 /// See [`Frame::decode_region`]. `None` as well when the CPU is not [`supported`].
-pub(super) fn decode(frame: &Frame, bytes: &[u8], region: [u32; 4]) -> Option<Image> {
+pub(super) fn decode(
+    frame: &Frame,
+    bytes: &[u8],
+    region: [u32; 4],
+    rows: Option<&mut Rows>,
+) -> Option<Image> {
     if !supported() {
         return None;
     }
@@ -36,7 +42,7 @@ pub(super) fn decode(frame: &Frame, bytes: &[u8], region: [u32; 4]) -> Option<Im
         // A caller that reads outside its region then fails the parity tests instead of finding zeros.
         data.fill(0xA5);
     }
-    if decode_into(frame, bytes, region, 1, &mut data).is_none() {
+    if decode_into(frame, bytes, region, rows, 1, &mut data).is_none() {
         crate::buffers::recycle(data);
         return None;
     }
@@ -44,12 +50,13 @@ pub(super) fn decode(frame: &Frame, bytes: &[u8], region: [u32; 4]) -> Option<Im
 }
 
 /// Decodes the pixels `[x0, y0, x1, y1)` into `data`, the RGB bytes of the whole image, and leaves the others as they
-/// are. A whole image may be decoded by up to `threads` threads of rayon's pool (see [`parallel`]). After `None`, for
-/// which see [`Frame::decode_region`], `data` holds anything.
+/// are. Without `rows`, a whole image may be decoded by up to `threads` threads of rayon's pool (see [`parallel`]). After
+/// `None`, for which see [`Frame::decode_region`], `data` holds anything.
 pub(super) fn decode_into(
     frame: &Frame,
     bytes: &[u8],
     region: [u32; 4],
+    rows: Option<&mut Rows>,
     threads: usize,
     data: &mut [u8],
 ) -> Option<()> {
@@ -65,10 +72,10 @@ pub(super) fn decode_into(
     // SAFETY: `supported` checked above that the CPU has the features `decode_as` is compiled for.
     let done = unsafe {
         match frame.sampling {
-            Sampling::Grey => decode_as::<1, 1, 1>(frame, bytes, &stream, region, threads, data),
-            Sampling::S444 => decode_as::<3, 1, 1>(frame, bytes, &stream, region, threads, data),
-            Sampling::S422 => decode_as::<3, 2, 1>(frame, bytes, &stream, region, threads, data),
-            Sampling::S420 => decode_as::<3, 2, 2>(frame, bytes, &stream, region, threads, data),
+            Sampling::Grey => decode_as::<1, 1, 1>(frame, bytes, &stream, region, rows, threads, data),
+            Sampling::S444 => decode_as::<3, 1, 1>(frame, bytes, &stream, region, rows, threads, data),
+            Sampling::S422 => decode_as::<3, 2, 1>(frame, bytes, &stream, region, rows, threads, data),
+            Sampling::S420 => decode_as::<3, 2, 2>(frame, bytes, &stream, region, rows, threads, data),
         }
     };
     stream.recycle();
@@ -82,10 +89,12 @@ fn decode_as<const N: usize, const H: usize, const V: usize>(
     bytes: &[u8],
     stream: &Stream,
     region: [usize; 4],
+    rows: Option<&mut Rows>,
     threads: usize,
     data: &mut [u8],
 ) -> Option<()> {
-    let whole = region == [0, 0, frame.width as usize, frame.height as usize];
+    assert!(rows.is_none() || frame.restart == 0, "rows of a scan with restart markers");
+    let whole = rows.is_none() && region == [0, 0, frame.width as usize, frame.height as usize];
     let threads = if whole { parallel::threads(frame, stream, threads) } else { 1 };
     if threads > 1 {
         let scan = Scan::<N, H, V>::new(frame, bytes, usize::MAX);
@@ -94,15 +103,10 @@ fn decode_as<const N: usize, const H: usize, const V: usize>(
         }
     }
     let part = Part::new::<H, V>(frame, region);
-    Scan::<N, H, V>::new(frame, bytes, part.skipped).run(stream, &part, None, data)
-}
-
-/// Where an MCU starts and the DC values before it: all that decoding depends on from there, without restart markers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Start<const N: usize> {
-    /// Bits of the [`Stream`] before it.
-    pub bit: usize,
-    pub pred: [i32; N],
+    let known = rows.as_ref().map_or(0, |rows| rows.last_known());
+    let from = rows.as_ref().map_or((0, Start::FIRST), |rows| rows.nearest(part.rows[0]));
+    let skipped = part.skipped(mcus::<H, V>(frame)[0], known);
+    Scan::<N, H, V>::new(frame, bytes, skipped).run(stream, &part, from, rows, data)
 }
 
 /// The MCUs that a region of the image needs.
@@ -112,8 +116,6 @@ pub(super) struct Part {
     /// MCU columns and rows to reconstruct, `[from, to)`.
     cols: [usize; 2],
     pub rows: [usize; 2],
-    /// Other MCUs up to the last row.
-    skipped: usize,
     /// Row of the image that the output starts with.
     pub top: usize,
 }
@@ -127,9 +129,15 @@ impl Part {
             [lo.saturating_sub(margin) / (8 * scale), (hi + margin).div_ceil(8 * scale).min(count)]
         };
         let [x0, y0, x1, y1] = region;
-        let (cols, rows) = (need(x0, x1, H, mcus[0]), need(y0, y1, V, mcus[1]));
-        let skipped = (rows[1] * mcus[0]).saturating_sub((rows[1] - rows[0]) * (cols[1] - cols[0]));
-        Part { region, cols, rows, skipped, top: 0 }
+        Part { region, cols: need(x0, x1, H, mcus[0]), rows: need(y0, y1, V, mcus[1]), top: 0 }
+    }
+
+    /// MCUs that are stepped over, in rows of `across`, when the starts of the rows up to `known` are known.
+    fn skipped(&self, across: usize, known: usize) -> usize {
+        let ([left, right], [top, bottom]) = (self.cols, self.rows);
+        let (above, beside) = (top.saturating_sub(known) * across, (bottom - top) * left);
+        // What lies right of the region only leads to the next row.
+        above + beside + (bottom - 1).saturating_sub(known.max(top)) * (across - right)
     }
 }
 
@@ -182,8 +190,9 @@ impl<'a, const N: usize, const H: usize, const V: usize> Scan<'a, N, H, V> {
         })
     }
 
-    /// Writes the rows of `part` into the RGB rows `out`, or returns `None` when the data is corrupt. `start` is where
-    /// the part's first MCU row starts, when that is known; the rows above are stepped over otherwise.
+    /// Writes the rows of `part` into the RGB rows `out`, or returns `None` when the data is corrupt. Begins at the MCU
+    /// row `first`, which starts at `start`, and steps over the rows from there to the part. Uses the starts that `rows`
+    /// holds and adds those it finds.
     ///
     /// # CPU features
     /// Uses the instructions that [`supported`] checks for, so a caller compiled without them has to check first.
@@ -192,7 +201,8 @@ impl<'a, const N: usize, const H: usize, const V: usize> Scan<'a, N, H, V> {
         &self,
         stream: &Stream,
         part: &Part,
-        start: Option<&Start<N>>,
+        (first, start): (usize, Start<N>),
+        mut rows: Option<&mut Rows>,
         out: &mut [u8],
     ) -> Option<()> {
         let carry = if V == 2 { CARRY } else { 0 };
@@ -211,17 +221,13 @@ impl<'a, const N: usize, const H: usize, const V: usize> Scan<'a, N, H, V> {
         });
         let mut intervals = stream.ends.iter();
         let mut end = *intervals.next()?;
-        let mut bits = Bits::new(stream, 0, end);
-        let mut pred = [0i32; N];
+        let (mut bits, mut pred) = (Bits::at_bit(stream, start.bit, end), start.pred);
         let mut until_restart = self.frame.restart;
-        let mut first = 0;
-        if let Some(start) = start {
-            (bits, pred, first) = (Bits::at_bit(stream, start.bit, end), start.pred, part.rows[0]);
-        }
         for my in first..part.rows[1] {
-            let shown = my >= part.rows[0];
-            // Nothing right of the region matters in its last row.
-            let across = if my + 1 == part.rows[1] { part.cols[1] } else { self.mcus[0] };
+            let (shown, last) = (my >= part.rows[0], my + 1 == part.rows[1]);
+            let next = rows.as_ref().filter(|_| !last).and_then(|rows| rows.start(my + 1));
+            // What lies right of the region only leads to the next row.
+            let across = if last || next.is_some() { part.cols[1] } else { self.mcus[0] };
             for mx in 0..across {
                 if self.frame.restart > 0 {
                     if until_restart == 0 {
@@ -260,6 +266,13 @@ impl<'a, const N: usize, const H: usize, const V: usize> Scan<'a, N, H, V> {
             }
             if bits.overrun() {
                 return None;
+            }
+            if let Some(next) = next {
+                (bits, pred) = (Bits::at_bit(stream, next.bit, end), next.pred);
+            } else if let Some(rows) = &mut rows
+                && !last
+            {
+                rows.note(my + 1, Start { bit: bits.bit(), pred });
             }
             if !shown {
                 continue;

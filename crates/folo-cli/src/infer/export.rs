@@ -13,11 +13,11 @@ use serde_json::json;
 
 use crate::bench::usage_err;
 use crate::cli::{ExportArgs, ExportFormatArg, bounds};
-use crate::engine::engine_error;
+use crate::engine::{engine_error, weights_error};
 use crate::output::{CliError, Out};
 use crate::output_file::OutputFile;
 
-use super::{check_infer_imgsz_usage, nn_error, weights_error};
+use super::{check_infer_imgsz_usage, nn_error};
 
 fn write_folo_export_with(
     file: &ModelFile,

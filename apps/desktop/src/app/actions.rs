@@ -138,14 +138,8 @@ impl FoloApp {
             move |api| api.resume_run(&id),
             move |this, r, cx| match r {
                 Ok(run) => {
-                    let (rid, name) = (run.id.clone(), run.name.clone());
-                    this.replace_run(run, cx);
-                    this.reset_run_stream(&rid);
-                    this.store.reset_for_resume(&rid);
-                    for what in ["metrics", "logs", "samples"] {
-                        this.history_ticket(&rid, what);
-                    }
-                    this.resubscribe(rid, cx);
+                    let name = run.name.clone();
+                    this.follow_resumed(run, cx);
                     let (title, body) = if again {
                         (format!("Starting {name} again"), "No epoch had finished, so it starts over.")
                     } else {
@@ -159,6 +153,18 @@ impl FoloApp {
                 Err(e) => this.toast_api_err(e, cx),
             },
         );
+    }
+
+    /// Shows a run that the server has just resumed. Answers that are still on their way are from before.
+    pub(super) fn follow_resumed(&mut self, run: Run, cx: &mut Cx<'_>) {
+        let rid = run.id.clone();
+        self.replace_run(run, cx);
+        self.reset_run_stream(&rid);
+        self.store.reset_for_resume(&rid);
+        for what in ["metrics", "logs", "samples"] {
+            self.history_ticket(&rid, what);
+        }
+        self.resubscribe(rid, cx);
     }
 
     /// Moves a queued run in the training queue (`queue_control`).

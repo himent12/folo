@@ -288,3 +288,104 @@ fn config_v1_v2_and_metadata_rules() {
     assert_eq!(cw.extra.get("folo.custom").map(String::as_str), Some("keep"));
     assert!(CHECKPOINT_KEYS.iter().all(|k| !cw.extra.contains_key(*k)));
 }
+
+#[test]
+fn an_unknown_setting_names_it_and_compares_the_versions() {
+    use super::super::{CustomMetadata, TaskKind, UNKNOWN_SETTING, unknown_setting};
+
+    // Reads `config` with one more setting from a file that `version` wrote, as a detector and inside a task's config.
+    let own = env!("CARGO_PKG_VERSION");
+    let meta =
+        Metadata::new(FileKind::Weights, ModelConfig::new("n", 1).unwrap(), vec!["a".into()], 64).unwrap();
+    let mut config = serde_json::to_value(&meta.config).unwrap();
+    config["light_cls"] = 80.into();
+    let read = |version: Option<&str>| {
+        let mut map = meta.to_map();
+        map.insert("folo.config".into(), config.to_string());
+        map.remove("folo.version");
+        if let Some(v) = version {
+            map.insert("folo.version".into(), v.into());
+        }
+        let detector = Metadata::from_map(&map).unwrap_err().to_string();
+
+        #[derive(Debug, serde::Deserialize)]
+        struct Task {
+            #[serde(rename = "detector")]
+            _detector: ModelConfig,
+        }
+        let task = serde_json::json!({ "family": "folo-pose", "spec": 1, "detector": config });
+        let mut task =
+            CustomMetadata::new(TaskKind::parse("pose").unwrap(), FileKind::Weights, "x", task).unwrap();
+        task.version = version.map(Into::into);
+        assert_eq!(task.parse_config::<Task>().unwrap_err().to_string(), detector);
+        detector
+    };
+    let newer = read(Some("999.0.0"));
+    assert!(
+        newer.contains(&format!("{UNKNOWN_SETTING} `light_cls`. FOLO 999.0.0 wrote this file")),
+        "{newer}"
+    );
+    assert!(newer.ends_with(&format!("this is FOLO {own}: update to 999.0.0 or newer")), "{newer}");
+    let older = read(Some("0.0.1"));
+    assert!(older.contains("`light_cls`. An older FOLO (0.0.1) wrote this file"), "{older}");
+    for version in [Some(own), None, Some("next"), Some("999.0"), Some("999.0.0\u{1b}[2J")] {
+        let text = read(version);
+        assert!(
+            text.contains("`light_cls`. The file probably comes from a newer build"),
+            "{version:?}: {text}"
+        );
+    }
+    for text in [&newer, &older] {
+        assert!(!text.contains("expected one of"), "{text}");
+    }
+
+    // In the order of SemVer, where numbers are not compared as text.
+    for (file, own, want) in [
+        ("0.2.0", "0.2.0-dev", "update to 0.2.0 or newer"),
+        ("0.10.0", "0.9.1", "update to 0.10.0 or newer"),
+        ("0.2.0-dev", "0.2.0", "An older FOLO (0.2.0-dev)"),
+        ("0.2.0-dev+abc", "0.2.0-dev", "probably comes from a newer build"),
+        ("0.2.0-rc.1", "0.2.0-dev", "update to 0.2.0-rc.1 or newer"),
+        ("0.2.0-rc.10", "0.2.0-rc.9", "update to 0.2.0-rc.10 or newer"),
+        ("0.2.0", "0.2.0-rc.2", "update to 0.2.0 or newer"),
+        ("0.2.0-dev", "0.2.0-rc.1", "An older FOLO (0.2.0-dev)"),
+        ("0.2.0-rc.1", "0.2.0-rc.1.1", "An older FOLO (0.2.0-rc.1)"),
+        ("0.2.0-1", "0.2.0-dev", "An older FOLO (0.2.0-1)"),
+        ("0.3.0+build.01", "0.2.0-dev", "update to 0.3.0+build.01 or newer"),
+    ] {
+        let text = unknown_setting("x", Some(file), own);
+        assert!(text.contains(want), "{file} read by {own}: {text}");
+    }
+    // No promise for a version that is damaged itself.
+    for file in [
+        "0.3.0+",
+        "0.3.0-",
+        "0.3.0-+a",
+        "0.3.0+a+b",
+        "0.3.0-rc..1",
+        "0.3.0-rc.01",
+        "0.3.0-rc_1",
+        "0.03.0",
+        "0.3.0.",
+        "+0.3.0",
+        "",
+    ] {
+        let text = unknown_setting("x", Some(file), "0.2.0-dev");
+        assert!(text.contains("probably comes from a newer build"), "{file:?}: {text}");
+    }
+    assert!(!unknown_setting("\u{1b}[2J", None, own).contains('\u{1b}'));
+
+    let mut map = meta.to_map();
+    config.as_object_mut().unwrap().remove("light_cls");
+    let mut odd = config.clone();
+    odd["a`b"] = 1.into();
+    map.insert("folo.config".into(), odd.to_string());
+    let text = Metadata::from_map(&map).unwrap_err().to_string();
+    assert!(text.contains(&format!("{UNKNOWN_SETTING} `a`b`. ")), "{text}");
+
+    // A wrong value in a known setting is another mistake.
+    config["spec"] = "one".into();
+    map.insert("folo.config".into(), config.to_string());
+    let text = Metadata::from_map(&map).unwrap_err().to_string();
+    assert!(text.contains("folo.config: invalid type") && !text.contains(UNKNOWN_SETTING), "{text}");
+}

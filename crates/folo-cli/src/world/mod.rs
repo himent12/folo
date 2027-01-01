@@ -300,8 +300,10 @@ pub(super) fn print_steps_after_done(out: Out, mut episodes: impl ExactSizeItera
     for text in episodes.by_ref().take(3) {
         out.human(format!("  warn  {text}"));
     }
-    if episodes.len() > 0 {
-        out.human(format!("  warn  {} more episodes go on after done", episodes.len()));
+    match episodes.len() {
+        0 => {}
+        1 => out.human("  warn  1 more episode goes on after done"),
+        n => out.human(format!("  warn  {n} more episodes go on after done")),
     }
     out.human(format!("        Training mixes what comes before and after: {}.", StepsAfterDone::ADVICE));
 }

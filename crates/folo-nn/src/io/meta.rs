@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::task::TaskKind;
-use super::{ensure_err, parse_json, to_json};
+use super::{config_error, ensure_err, parse_json, to_json};
 use crate::{Error, Result};
 
 /// `folo.format`.
@@ -692,7 +692,8 @@ impl Metadata {
         }
         let kind = parse_kind(&mut extra)?;
         let arch = take_req(&mut extra, "folo.arch")?;
-        let config = parse_json("folo.config", &take_req(&mut extra, "folo.config")?)?;
+        let config = serde_json::from_str(&take_req(&mut extra, "folo.config")?)
+            .map_err(|e| config_error(&e, map.get("folo.version").map(String::as_str)))?;
         let classes = parse_json("folo.classes", &take_req(&mut extra, "folo.classes")?)?;
         let imgsz = take_req(&mut extra, "folo.imgsz")?
             .parse()

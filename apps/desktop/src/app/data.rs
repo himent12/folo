@@ -226,11 +226,13 @@ impl FoloApp {
                 }
                 if !in_place {
                     this.store.install_run_data(&key, r.map(|m| RunData::new(m, spe)));
+                    this.drop_lost_pick(&key);
                     return;
                 }
                 match (r, this.store.run_data.get(&key)) {
                     (Ok(m), Some(Load::Ready(_) | Load::Loading)) => {
                         this.store.install_run_data(&key, Ok(RunData::new(m, spe)));
+                        this.drop_lost_pick(&key);
                         cx.notify();
                     }
                     (Err(e), Some(Load::Loading)) => {
@@ -550,12 +552,11 @@ impl FoloApp {
                 this.subscribing.remove(&id);
                 let Ok(sub) = sub else { return };
                 if this.stream_lost.remove(&id) {
-                    this.invalidate_latest_samples(&id);
+                    this.invalidate_shown_samples(&id);
                 }
+                this.provisioning.remove(&id);
                 this.subscriptions.insert(id.clone(), sub);
-                if this.store.run_data.remove(&id).is_some() {
-                    this.ensure_run_data(&id, cx);
-                }
+                this.load_run_data_again(&id, cx);
                 if this.store.logs.remove(&id).is_some() {
                     this.ensure_logs(&id, cx);
                 }
@@ -566,13 +567,20 @@ impl FoloApp {
         .detach();
     }
 
+    fn load_run_data_again(&mut self, id: &str, cx: &mut Cx<'_>) {
+        if self.store.forget_run_data(id) {
+            self.ensure_run_data(id, cx);
+        }
+    }
+
     /// Drains buffered run events into the store; returns `true` if visible UI state changed.
     pub(crate) fn drain_streams(&mut self, cx: &mut Cx<'_>) -> bool {
         let (mut changed, mut ended, mut finished) = (false, Vec::new(), Vec::new());
+        let mut went_back = Vec::new();
         let ids: Vec<String> = self.subscriptions.keys().cloned().collect();
         for id in ids {
             let before = self.step_visible_sig(&id);
-            let mut saw_step = false;
+            let (mut saw_step, mut machine_lost) = (false, false);
             let mut batch = Vec::new();
             let disconnected =
                 self.subscriptions.get(&id).is_some_and(|rx| drain_rx(rx, |ev| batch.push(ev)).1);
@@ -586,12 +594,28 @@ impl FoloApp {
                 {
                     finished.push((id.clone(), s.status));
                 }
+                // Waiting for a machine again: the last one was lost, and the server has gone back to the checkpoint.
+                // Every cost update repeats the phase.
+                if let RunEvent::Cloud(c) = &ev {
+                    if c.phase != CloudPhase::Provisioning {
+                        self.provisioning.remove(&id);
+                    } else if self.provisioning.insert(id.clone()) {
+                        machine_lost = true;
+                    }
+                }
                 self.store.apply(&id, ev);
                 if is_step { saw_step = true } else { changed = true }
             }
             if saw_step && (self.step_needs_every_tick(&id) || self.step_visible_sig(&id) != before) {
                 changed = true;
             }
+            if machine_lost {
+                went_back.push(id);
+            }
+        }
+        for id in went_back {
+            self.load_run_data_again(&id, cx);
+            self.invalidate_shown_samples(&id);
         }
         let (mut dropped, mut silent) = (Vec::new(), Vec::new());
         for id in ended.iter().filter(|id| !finished.iter().any(|(f, _)| f == *id)) {
@@ -624,26 +648,40 @@ impl FoloApp {
             self.store.logs.remove(id);
             self.ensure_logs(id, cx);
         }
-        self.invalidate_latest_samples(id);
+        self.invalidate_shown_samples(id);
     }
 
-    fn invalidate_latest_samples(&mut self, id: &str) {
-        if matches!(&self.route, Route::Run(r) if r == id) && self.sample_epoch.is_some() {
-            return;
+    /// The epoch picked for the sample pictures, if this run's page is open.
+    fn picked_epoch(&self, id: &str) -> Option<u32> {
+        self.sample_epoch.filter(|_| matches!(&self.route, Route::Run(r) if r == id))
+    }
+
+    /// Shows the newest sample pictures again if the run went back to before the picked epoch.
+    fn drop_lost_pick(&mut self, id: &str) {
+        let Some(Load::Ready(data)) = self.store.run_data.get(id) else { return };
+        let last = data.last_epoch().map_or(0, |e| e.epoch);
+        if self.picked_epoch(id).is_some_and(|e| e > last) {
+            self.sample_epoch = None;
+            self.store.samples.remove(id);
+            self.history_tickets.remove(&(id.to_string(), "samples"));
         }
+    }
+
+    /// Loads the sample pictures again: their epoch may have been trained anew. Only the newest stay until then.
+    fn invalidate_shown_samples(&mut self, id: &str) {
         self.store.samples_refreshing.remove(id);
         self.store.samples_refresh_error.remove(id);
         match self.store.samples.get(id) {
-            Some(Load::Ready(_)) => {
+            Some(Load::Ready(_)) if self.picked_epoch(id).is_none() => {
                 self.store.samples_stale.insert(id.to_string());
                 self.history_tickets.remove(&(id.to_string(), "samples"));
             }
-            Some(Load::Loading | Load::Failed(_)) => {
+            Some(_) => {
                 self.store.samples.insert(id.to_string(), Load::Idle);
                 self.store.samples_stale.remove(id);
                 self.history_tickets.remove(&(id.to_string(), "samples"));
             }
-            _ => {}
+            None => {}
         }
     }
 

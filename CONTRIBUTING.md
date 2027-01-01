@@ -76,7 +76,10 @@ Before opening a pull request:
 3. Update the matching `docs/*.md` when behaviour or an interface changes, the crate or folder `README.md` when
    adding, moving or removing a module, and `docs/ARCHITECTURE.md` when the map or change table no longer matches, then
    run `(cd site && npm run check)`.
-4. If you changed a hot path, include before/after alternated benchmark numbers in the PR description.
+4. If users of FOLO will notice the change, add an entry for the changelog as a file of its own in
+   [changelog.d/](changelog.d/README.md). Do not edit `CHANGELOG.md` for it. Tests, CI, refactoring and corrections of the
+   docs need none.
+5. If you changed a hot path, include before/after alternated benchmark numbers in the PR description.
 
 [docs/CI.md](docs/CI.md) lists what each workflow runs.
 

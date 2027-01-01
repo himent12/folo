@@ -31,7 +31,9 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   - A software adapter (llvmpipe, WARP) runs on the CPU, usually much slower than FOLO's own CPU kernels. When there is
     no other adapter, `device: auto` therefore uses the CPU. `gpu` still uses the software adapter, and so does `auto`
     when `FOLO_GPU_ADAPTER` picks it. On a machine that also has a GPU, `gpu:0` is then the software
-    adapter. `/api/system` still lists only the GPUs, so its first entry is not `gpu:0`.
+    adapter. `/api/system` still lists only the GPUs, so its first entry is not `gpu:0`. With `--device gpu`, FOLO notes
+    that it runs on a software adapter, unless `FOLO_GPU_ADAPTER` picked it. `folo serve` and `folo mcp` write this to
+    their log at the first use.
   - `FOLO_GPU_BACKEND=vulkan,dx12,metal,webgpu` restricts the backends.
   - [`FOLO_GPU_LOW_MEMORY=1`](#lower-gpu-memory-use) asks wgpu to favor lower memory use.
   - `FOLO_GPU_NO_F16=1` turns the f16 kernels off even when the adapter supports them.
@@ -1952,6 +1954,8 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   so a program that shares FOLO's `wgpu::Device` must pass `Some(false)`.
 - **Self-test, then routing.** The device is created with the experimental feature, then a probe fragment and a
   ragged GEMM (70×90×75, row bias + SiLU, f16 and f32 output) run against the CPU before `caps().coop_f16` is set.
+  Any error here, also a full GPU memory, keeps the whole process on the regular kernels. `ctx.tensor_cores_status()`
+  then has the reason, and `folo` prints it when f16 inference starts.
   After that, `gemm::gemm` sends eligible f16 problems to the tensor-core kernel — except thin-`M` (`M ≤ 4`,
   `!trans_a && trans_b`, `K ≥ 64`) projections, which run on `gemm_thin` first — while `conv::conv2d` routes
   non-depthwise f16 convs there (1×1 stride-1 convs as its GEMM, other non-depthwise convs as its implicit-GEMM conv,
@@ -2397,9 +2401,11 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
 - **Prediction** (folo-core's detector hooks): `letterbox_rgb8`, `detect_candidates` / `detect_candidates_with_iou`,
   and `peak_suppress` are the vision/detector kernels above.
   `folo_vision::predict::Predictor` on the GPU uploads the decoded images as raw `u8` (a quarter of the f32
-  bytes) in one `upload_with` (below: the pixels copied in parallel straight into reused mapped staging memory, each
-  image at a 4-byte aligned offset of one device buffer, which the letterbox kernel reads in place), letterboxes on
-  the device, runs the forward, decodes into candidates, and downloads the per-image counts
+  bytes) in one `upload_with` (below: the pixels copied straight into reused mapped staging memory, each image at a
+  4-byte aligned offset of one device buffer, which the letterbox kernel reads in place). The calling thread copies
+  up to 1.25 MiB of packed RGB itself, and the thread pool copies anything larger or in another pixel format. The pool
+  also takes over after the first 64 KiB if those took 50 µs or longer, as in slow upload memory (below). The
+  predictor then letterboxes on the device, runs the forward, decodes into candidates, and downloads the per-image counts
   plus up to `CANDIDATE_READBACK` (1024) records per image in one readback (a second one only for an image with
   more): about 28 KiB per image instead of the 2.8 MB of a decoded `[A, 4 + nc]` head. Nothing waits on the GPU
   before that readback. `src/tests` has no tests for these two; they are tested against the CPU path in
