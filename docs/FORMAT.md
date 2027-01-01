@@ -497,17 +497,17 @@ checks this count even when a change would leave `steps_per_epoch` unchanged. Ch
 keep counting all boxes on resume and subsequent saves. Use a binary that supports the key to resume new runs.
 
 ### Checksum of a checkpoint
-The checkpoints of a detector run store two checksums in `folo.train`, as JSON numbers. Both are the CRC-32 of zip and
-PNG, which Python has as `zlib.crc32`:
+The checkpoints of detector, World and omni runs store two checksums in `folo.train`, as JSON numbers. Both are the
+CRC-32 of zip and PNG, which Python has as `zlib.crc32`:
 - `data_crc32` covers the file's data section, every byte after the header.
 - `ema_crc32` covers the bytes of all `ema.*` tensors, `ema.__updates` included, joined in the order of their offsets.
   A checkpoint without averaged weights does not have it.
 
-Neither covers the header. Both are optional, and a missing one is no error: older versions of FOLO do not write them,
-and World and omni checkpoints do not have them. Zeros or parts of another file leave the header and the layout valid,
-so the acceptance rules above do not find them.
-- **Resume** compares `data_crc32` before the run starts, and refuses the file if it differs. If `ema_crc32` still
-  matches then, the message says how a new run starts from the averaged weights.
+Neither covers the header, with the epoch, the schedule and the random state in it. Both are optional, and a missing
+one is no error: older versions of FOLO do not write them. Zeros or parts of another file leave the header and the
+layout valid, so the acceptance rules above do not find them.
+- **Resume** compares `data_crc32` before the run starts, and refuses the file if it differs. If `ema_crc32` of a
+  detector still matches then, the message says how a new run starts from the averaged weights.
 - **Inference, export and a start with `--weights`** compare neither.
 - **A reader that uses only the averaged weights** can compare `ema_crc32`, if the model namespace has no non-floating
   tensor. Such a tensor is not part of `ema.*` ([EMA](#ema)). In every other case `data_crc32` is the one to compare.
