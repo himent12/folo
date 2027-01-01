@@ -507,9 +507,15 @@ fn a_class_bias_comes_from_the_head_that_its_weight_comes_from() {
         ];
         for (parts, from, want) in cases {
             let case = format!("v2 {v2}, ema {ema}, {parts:?}");
-            let prefix = if ema { "ema." } else { "" };
-            let tensors: Vec<_> =
-                parts.iter().map(|n| (format!("{prefix}{n}"), whole.tensor(n).unwrap())).collect();
+            let mut tensors: Vec<_> =
+                parts.iter().map(|n| (n.to_string(), whole.tensor(n).unwrap())).collect();
+            if ema {
+                // Each EMA tensor needs a live one. Zeros there show a read of the wrong one.
+                let live: Vec<_> =
+                    tensors.iter().map(|(n, t)| (n.clone(), t.zeros_like().unwrap())).collect();
+                tensors.iter_mut().for_each(|(n, _)| n.insert_str(0, "ema."));
+                tensors.extend(live);
+            }
             let (dst, _) = two_heads(v2, &dst_classes, 72);
             let fresh = state_f32(&dst);
             let (load, got) =
