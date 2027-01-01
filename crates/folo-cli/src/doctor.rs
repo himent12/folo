@@ -3,9 +3,10 @@
 use std::path::PathBuf;
 
 use folo_cli::VERSION;
+use folo_gpu::AdapterSummary;
 use folo_server::WebSource;
 use folo_server::system::CpuSimd;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::cli::DoctorArgs;
 use crate::output::{CliError, Out, fmt_gib, record_path};
@@ -79,6 +80,28 @@ fn resolved_home_dir() -> PathBuf {
     })
 }
 
+/// `gpu_selected`: the adapter of `--device gpu`, and of `auto` unless it is a software one that nobody asked for.
+fn selected_record(s: &AdapterSummary, tensor_cores: &str) -> Value {
+    json!({
+        "index": s.index, "name": s.name, "backend": s.backend.to_ascii_lowercase(), "software": s.is_software(),
+        "tensor_cores": tensor_cores,
+    })
+}
+
+/// What FOLO does with the selected adapter, where `auto` is the device that `--device auto` resolves to.
+fn selected_line(s: &AdapterSummary, auto: &str) -> String {
+    let (adapter, pick) =
+        (format!("[{}] {} ({})", s.index, s.name, s.backend), folo_gpu::context::ENV_ADAPTER);
+    if s.is_software() && auto == "cpu" {
+        format!(
+            "{adapter} is a software adapter, so --device auto uses the CPU; --device gpu or {pick}={} uses the adapter",
+            s.index
+        )
+    } else {
+        format!("FOLO uses {adapter}; set {pick} to pick another")
+    }
+}
+
 pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
     let host = folo_server::system::host_info();
     let simd = folo_server::system::cpu_simd();
@@ -125,9 +148,7 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
         })
         .collect();
     let selected_json = match &selected {
-        Ok((s, tc)) => {
-            json!({ "index": s.index, "name": s.name, "backend": s.backend.to_ascii_lowercase(), "tensor_cores": tc })
-        }
+        Ok((s, tc)) => selected_record(s, tc),
         Err(e) => json!({ "error": e.to_string() }),
     };
     out.record(&json!({
@@ -176,13 +197,7 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
     out.human_lines(adapters.iter().map(|a| format!("gpu       {a}")));
     match &selected {
         Ok((s, tc)) => out.human_lines([
-            format!(
-                "gpu       FOLO uses [{}] {} ({}); set {} to pick another",
-                s.index,
-                s.name,
-                s.backend,
-                folo_gpu::context::ENV_ADAPTER
-            ),
+            format!("gpu       {}", selected_line(s, &capabilities.device)),
             format!("gpu       tensor cores (f16): {tc}"),
         ]),
         Err(e) => out.human(format!("gpu       no usable adapter: {e}")),
@@ -244,6 +259,37 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_software_adapter_is_named_as_such() {
+        let mut a = AdapterSummary {
+            index: 2,
+            name: "llvmpipe".into(),
+            vendor: 0x10005,
+            device: 0,
+            device_type: "Cpu".into(),
+            backend: "Vulkan".into(),
+            driver: "llvmpipe".into(),
+            driver_info: "Mesa 26.2.4".into(),
+            shader_f16: true,
+            tensor_cores: false,
+            memory_bytes: 0,
+            max_buffer_size: 1 << 31,
+            max_storage_buffer_binding_size: 1 << 27,
+            max_compute_workgroup_storage_size: 32_768,
+            max_compute_invocations_per_workgroup: 1024,
+            subgroup_size: (8, 8),
+        };
+        let line = selected_line(&a, "cpu");
+        assert!(line.contains("software adapter") && line.contains("FOLO_GPU_ADAPTER=2"), "{line}");
+        // Somebody asked for it.
+        let used = "FOLO uses [2] llvmpipe (Vulkan); set FOLO_GPU_ADAPTER to pick another";
+        assert_eq!(selected_line(&a, "gpu:0"), used);
+        let record = |software: bool| json!({ "index": 2, "name": "llvmpipe", "backend": "vulkan", "software": software, "tensor_cores": "off" });
+        assert_eq!(selected_record(&a, "off"), record(true));
+        a.device_type = "IntegratedGpu".into();
+        assert_eq!((selected_record(&a, "off"), selected_line(&a, "gpu:0")), (record(false), used.into()));
+    }
 
     #[test]
     fn format_simd_describes_isa_and_int8_status() {

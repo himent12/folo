@@ -69,6 +69,14 @@ pub fn can_place(device: Device) -> Result<()> {
     }
 }
 
+/// The device of `auto`: the registered `gpu:0`, else the CPU. A software adapter is no reason to leave the CPU unless
+/// `FOLO_GPU_ADAPTER` asks for it ([`folo_gpu::auto_may_use`]).
+pub(crate) fn auto_device() -> Device {
+    let gpu = Device::Gpu(0);
+    let usable = folo_core::backend::backend(gpu).is_ok() && folo_gpu::auto_may_use(gpu);
+    if usable { gpu } else { Device::Cpu }
+}
+
 /// Whether `spec` asks for all discovered local hardware GPUs (`gpu:all` / `cuda:all`).
 pub fn is_all_gpus_spec(spec: &str) -> bool {
     matches!(spec.trim().to_ascii_lowercase().as_str(), "gpu:all" | "cuda:all")
@@ -237,11 +245,7 @@ pub fn parse_device_list_for(spec: &str, discovered_gpus: usize) -> Result<Vec<D
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
         "cpu" => return Ok(vec![Device::Cpu]),
-        "auto" | "" => {
-            let dev =
-                folo_core::backend::backend(Device::Gpu(0)).map(|_| Device::Gpu(0)).unwrap_or(Device::Cpu);
-            return Ok(vec![dev]);
-        }
+        "auto" | "" => return Ok(vec![auto_device()]),
         "gpu" | "cuda" => return Ok(vec![Device::Gpu(0)]),
         "gpu:all" | "cuda:all" => {
             if discovered_gpus == 0 {
