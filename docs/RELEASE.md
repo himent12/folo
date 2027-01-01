@@ -164,6 +164,11 @@ writes the chosen `runs-on` into each CLI matrix entry, and its summary lists th
   found`` on every start on older systems. Two checks hold the line: the `cli` job fails when `objdump -T` shows any
   symbol version above 2.35 (weak ones included), and `install-test` runs the installed binary in `ubuntu:22.04` and
   fails if `folo --version` writes anything to stderr.
+- **No debug info in the Linux programs.** It would be inside the program there: 324 of 447 MB in 0.1.0. So the `cli`
+  and `wheel` jobs and the `Dockerfile` build with `CARGO_PROFILE_RELEASE_STRIP=debuginfo`, and the `cli` job fails when
+  its archive still has any. A backtrace (`RUST_BACKTRACE=1`) then names functions without files and lines. To find the
+  line, build the commit that `folo --version` shows without that variable. Addresses can differ, so go by the
+  function's name.
 - **Windows retries.** The Windows `cargo build` steps run through `tools/ci-retry.sh`, which retries once on
   the maintainers' self-hosted Windows runner when rustc crashes (docs/CI.md, Unstable self-hosted Windows host).
 - **Isolation.** The CLI smoke test and the install test use a throwaway `FOLO_HOME` in `$RUNNER_TEMP`, so they

@@ -51,6 +51,8 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   the new files. Existing local checkpoints still work by path.
 - Use `folo train --weights folo-n` to fine-tune. The same name passed to
   `train --model` selects a scratch architecture, even if weights are cached.
+- The Linux download of the `folo` program is less than half as large (about 43 instead of 110 MB), because it no longer
+  contains debug info. After a crash, `RUST_BACKTRACE=1` still names the functions, but not their files and lines.
 
 ### Added
 - **LoRA fine-tuning**: `folo train --weights W --set lora_rank=8` trains low-rank adapters and the detection head and
