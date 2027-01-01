@@ -39,8 +39,9 @@ impl Task for Depth {
         let accepted =
             "a folder with pictures in images/val and a PNG of the same name for each in depths/val";
         let data = open_path(path, on.data, accepted, || open_depth_splits(path, &units, &[split]))?;
-        let files =
-            setup::pick(on.split, [&data.train, &data.val, &data.test], |split| split.entries().len())?;
+        let files = setup::pick(on, [&data.train, &data.val, &data.test], &data.report, |split| {
+            split.entries().len()
+        })?;
         let coarse: Vec<&DepthEntry> = files.entries().iter().filter(|e| e.normalized).collect();
         let mut warnings: Vec<_> = data.report.left_out_warning().into_iter().collect();
         if let Some(first) = coarse.first() {

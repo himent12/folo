@@ -61,8 +61,8 @@ impl Task for Classify {
     }
 
     fn evaluate(model: &FoloClassifier, on: &Evaluation<'_>) -> Result<Measured, CliError> {
-        let LoadedClassifyDataset { train, val, test, .. } = open(on.data)?;
-        let split = setup::pick(on.split, [train, val, test], |split| split.len())?;
+        let LoadedClassifyDataset { train, val, test, report, .. } = open(on.data)?;
+        let split = setup::pick(on, [train, val, test], &report, |split| split.len())?;
         let source = Arc::new(renumber(split, model.classes())?);
         let loader = ClassifyLoader::new(source, ClassifyLoaderConfig::val(on.batch, on.imgsz))
             .map_err(fit::data_error("val"))?;

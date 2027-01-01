@@ -288,7 +288,7 @@ fn unreadable_warning<L: TaskLabel>(
 /// `folo val` of a model of `T`.
 pub(super) fn evaluate<T: HeadTask>(model: &T::Model, on: &Evaluation<'_>) -> Result<Measured, CliError> {
     let data = open::<T>(on.data)?;
-    let split = setup::pick(on.split, [&data.train, &data.val, &data.test], |split| split.len())?;
+    let split = setup::pick(on, [&data.train, &data.val, &data.test], &data.report, |split| split.len())?;
     let report = model.validate(split, on.imgsz, on.batch).map_err(|e| engine_error("val", e))?;
     let mut measured = T::measured(report);
     measured.warnings.extend(setup::other_classes(&data.classes, model.detector().classes()));

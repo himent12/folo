@@ -39,7 +39,7 @@ use serde_json::json;
 
 use crate::bench::{rt_err, usage_err};
 use crate::cli::{InferRuntimeArgs, PrecisionArg, ScoreArg, ValArgs, bounds};
-use crate::engine::{engine_error, open_dataset_splits};
+use crate::engine::{engine_error, no_images, open_dataset_splits};
 use crate::output::{CliError, ExitCode, Out, record_path};
 
 const TC_F16_NOTE: &str =
@@ -716,12 +716,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         } else {
             "pass --split train, val or test for a split that has images".into()
         };
-        // The report can also have problems of other splits. This one names its split.
-        let missing = format!("{} path ", split.as_str());
-        let why = ds.report.issues.iter().find(|i| i.message.starts_with(&missing));
-        let why = why.map(|i| format!(": {}", i.message)).unwrap_or_default();
-        let message = format!("{} has no {} images{why}", json::path(&args.data), split.as_str());
-        return Err(rt_err("invalid_dataset", message).hint(hint));
+        return Err(no_images(&args.data, split, &ds.report).hint(hint));
     }
     if let Some(warning) = ds.report.left_out_warning() {
         out.human(format!("warning: {warning}"));

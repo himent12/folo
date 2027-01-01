@@ -333,7 +333,16 @@ fn flags_and_files_that_do_not_fit_are_refused() {
     for flags in ["--tta-hflip", "--coco", "--conf 0.1", "--precision int8"] {
         t.usage(&format!("{val} {flags}"));
     }
-    t.err(1, "invalid_dataset", "val --model @segment.folo --data @data --split test");
+    let yaml = "train: data/images/train\nval: gone\nnames: [circle, square]\n";
+    std::fs::write(t.join("gone.yaml"), yaml).unwrap();
+    for (data, split, end) in [
+        ("data", "test", "data has no test images"),
+        ("gone.yaml", "val", "gone.yaml has no val images: val path \"gone\" does not exist"),
+    ] {
+        let val = format!("val --model @segment.folo --data @{data} --split {split}");
+        let e = t.err(1, "invalid_dataset", &val);
+        assert!(vs(&e["message"]).ends_with(end), "{e}");
+    }
     t.bad(&format!("{val} --imgsz 65"));
     let predict = "predict --model @segment.folo @data/images/train";
     for flags in ["--track", "--tile 32", "--save @crops --save-crop", "--classes triangle"] {

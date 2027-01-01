@@ -51,8 +51,8 @@ impl Task for Obb {
     }
 
     fn evaluate(model: &FoloObbModel, on: &Evaluation<'_>) -> Result<Measured, CliError> {
-        let LoadedObbDataset { train, val, test, classes, .. } = open(on.data)?;
-        let split = setup::pick(on.split, [train, val, test], |split| split.len())?;
+        let LoadedObbDataset { train, val, test, classes, report, .. } = open(on.data)?;
+        let split = setup::pick(on, [train, val, test], &report, |split| split.len())?;
         let loader = ObbLoader::new(Arc::new(split), ObbLoaderConfig::val(on.batch, on.imgsz))
             .map_err(fit::data_error("val"))?;
         let report =
