@@ -326,11 +326,9 @@ class FoloLib:
             setattr(self, name, self._in_one_process(fn) if name.endswith(_USES_THREADS) else fn)
 
     def _in_one_process(self, fn: Callable[..., int]) -> Callable[..., int]:
-        library = getattr(self._cdll, "_handle", id(self._cdll))
-
         def call(*args: Any) -> int:
             here = os.getpid()
-            if _THREADS_OF.setdefault(library, here) != here:
+            if _THREADS_OF.setdefault(self._cdll._handle, here) != here:
                 raise _status_error(FoloStatus.NOT_SUPPORTED, _FORKED)
             return fn(*args)
         return call
