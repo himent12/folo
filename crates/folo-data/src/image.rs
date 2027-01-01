@@ -306,6 +306,11 @@ pub fn read_image(path: &Path) -> Result<Image> {
     crate::buffers::read_file_bytes(path, |bytes| decode_with_path(bytes, path))
 }
 
+/// [`read_image`], and whether the file is a JPEG that was cut off ([`jpeg_truncated`]). The file is read once.
+pub fn read_image_checked(path: &Path) -> Result<(Image, bool)> {
+    crate::buffers::read_file_bytes(path, |bytes| Ok((decode_with_path(bytes, path)?, jpeg_truncated(bytes))))
+}
+
 /// Size `(width, height)` after EXIF orientation, without decoding pixels. Most JPEGs need one buffer fill.
 pub fn probe_size(path: &Path) -> Result<(u32, u32)> {
     let file = crate::guard::check(path)
@@ -502,7 +507,8 @@ pub fn jpeg_truncated(bytes: &[u8]) -> bool {
         match next_jpeg_marker(bytes, &mut i) {
             JpegStep::Segment(..) => {}
             JpegStep::Sos(end) => {
-                return !bytes[end.min(bytes.len())..].windows(2).any(|w| w == [0xFF, 0xD9]);
+                // From the back: a complete file nearly always ends with the marker.
+                return !bytes[end.min(bytes.len())..].windows(2).rev().any(|w| w == [0xFF, 0xD9]);
             }
             JpegStep::Truncated => return true,
             JpegStep::Eoi | JpegStep::Invalid => return false,
@@ -760,6 +766,26 @@ mod tests {
         assert!(
             !jpeg_truncated(&encode(&grad, ImageFormat::Png).unwrap()) && !jpeg_truncated(b"not an image")
         );
+        // Only the marker itself is missing, and a thumbnail in the header has one of its own.
+        assert!(jpeg_truncated(&jpg[..jpg.len() - 2]) && jpeg_truncated(&jpg[..jpg.len() - 1]));
+        let thumbnail = [&jpg[..2], &[0xFF, 0xE1, 0, 6, 0xFF, 0xD8, 0xFF, 0xD9], &jpg[2..]].concat();
+        assert!(!jpeg_truncated(&thumbnail) && jpeg_truncated(&thumbnail[..thumbnail.len() / 2]));
+
+        let dir = folo_test_support::TestDir::new("read-checked");
+        let progressive = include_bytes!("../tests/fixtures/jpeg/progressive420.jpg").as_slice();
+        for (bytes, cut) in [
+            (jpg.as_slice(), false),
+            (&trailer, false),
+            (progressive, false),
+            (&encode(&grad, ImageFormat::Png).unwrap(), false),
+            (&jpg[..jpg.len() / 2], true),
+            (&progressive[..progressive.len() / 2], true),
+        ] {
+            let file = dir.join("picture");
+            std::fs::write(&file, bytes).unwrap();
+            assert_eq!(read_image_checked(&file).unwrap(), (read_image(&file).unwrap(), cut));
+        }
+        assert!(read_image_checked(&dir.join("missing.jpg")).is_err());
 
         for &(w, h) in &[(0u32, 0u32), (1, 1), (3, 1), (1, 3), (17, 19), (65, 33)] {
             let f = Image::new(w, h, [11, 122, 233]);
