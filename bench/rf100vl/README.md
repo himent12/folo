@@ -144,6 +144,18 @@ trained on COCO, so compare these three with each other and not with `s`.
 
 `report.csv` adds the counts of `folo val --diagnostics`.
 
+The report starts with **Check before use** if something does not fit together. Besides missing datasets and mixed runs,
+that is:
+
+- variants that were trained or tested with different `folo` builds;
+- results whose settings are not those in `variants.json`, for example 50 epochs instead of 100. If you made them with
+  your own file, pass it as `--variants-file` here too. A difference that the file asks for, such as batch 8 for `l`, is
+  not listed.
+
+These lines do not fail the check below. Three things you must compare yourself in `result.json`: the pretrained weights
+(`identity.train.weights_sha256`), the NMS IoU of the test (`test.effective`) and the epochs that were really trained
+(`training.epochs_completed`).
+
 `--fail-on-regression 0.5` exits with 1 if a variant's mean AP is more than 0.5 below the baseline, if a result is
 missing, or if results do not belong together: made from different data, or from a checkpoint that has been trained again
 since. A variant that only tests also needs the result of the one that trains. The option needs `--variants` and
@@ -213,7 +225,8 @@ GPU.
 new or changed files. Do not use it when another runner reads the same datasets. A runner that was killed can leave
 `evict-*` or `unpack-*` folders in `.downloads/`; delete them when no runner is active.
 
-A new `folo` build does not make old results invalid, but the report warns when one variant mixes builds.
+A new `folo` build does not make old results invalid, but the report warns when one variant mixes builds
+or when two variants used different ones.
 
 ## Rented GPUs
 

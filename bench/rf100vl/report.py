@@ -14,6 +14,7 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
 from _common import cli, md_table, write_json_atomic  # noqa: E402
 from suite import Dataset, load_suite  # noqa: E402
+from variants import VARIANTS, Variant, load_variants  # noqa: E402
 
 KINDS = ("class", "loose", "both", "duplicate", "background", "missed")
 METRICS = {"AP": "ap", "AP50": "ap50", "AP75": "ap75", "AP small": "ap_small", "AP medium": "ap_medium", "AP large": "ap_large", "recall": "ar"}
@@ -61,6 +62,41 @@ def mismatches(results: Results, everything: Results, names: list[str], baseline
         if old := [n for n, source in sources.items() if source and source["training"]["best_sha256"] != rows[n]["training"]["best_sha256"]]:
             out.append(f"{v} tested an older checkpoint of {rows[old[0]]['from']} on {_some(old)}; run it again")
     return out
+
+
+def other_builds(results: Results, names: list[str]) -> list[str]:
+    """Which variants were made with which folo builds, if not all with the same."""
+    found: dict[str, list[str]] = {}
+    for part, used in (("trained", lambda row: row["folo"]["train"]), ("tested", lambda row: [row["folo"]["test"]])):
+        groups: dict[str, list[str]] = {}
+        for v, rows in results.items():
+            groups.setdefault(" and ".join(sorted({b for n in names for b in used(rows[n])})), []).append(v)
+        if len(groups) > 1:
+            found.setdefault("; ".join(f"{b} ({', '.join(vs)})" for b, vs in groups.items()), []).append(part)
+    return [f"{' and '.join(parts)} with different folo builds: {groups}" for groups, parts in found.items()]
+
+
+def undeclared(results: Results, names: list[str], variants: dict[str, Variant], file: str) -> list[str]:
+    """Settings of results that are not those in the variants file. Differences that the file asks for are not listed.
+    It cannot tell whether the weights are others: the file only has their name, a result only their hash."""
+    found: dict[tuple, list[str]] = {}
+    for v in (v for v in results if v in variants):
+        wrong: dict[str, list[str]] = {}
+        for n in names:
+            identity = results[v][n]["identity"]
+            for did, used, want in (("trained", identity["train"], variants[variants[v].source or v].training()), ("tested", identity["test"], variants[v].testing())):
+                if other := [f"{k} {_value(used.get(k))}, not {_value(x)}" for k, x in want.items() if used.get(k) != x]:
+                    wrong.setdefault(f"{did} with {'; '.join(other)}", []).append(n)
+        for what, where in wrong.items():
+            found.setdefault((what, "" if len(where) == len(names) else f" on {_some(where)}"), []).append(v)
+    out = [f"{', '.join(vs)} {what}{where} ({file} says otherwise)" for (what, where), vs in found.items()]
+    if unknown := [v for v in results if v not in variants]:
+        out.append(f"{', '.join(unknown)}: not in {file}, so the settings are not checked")
+    return out
+
+
+def _value(setting) -> str:
+    return (" ".join(setting) or "none") if isinstance(setting, list) else str(setting)
 
 
 def _some(names: list[str]) -> str:
@@ -132,7 +168,7 @@ def _get(row: dict, keys: tuple):
     return row
 
 
-def build(results: Results, wanted: list[str], table: dict[str, Dataset], baseline: str, everything: Results) -> dict:
+def build(results: Results, wanted: list[str], table: dict[str, Dataset], baseline: str, everything: Results, variants: dict[str, Variant], file: str) -> dict:
     """Everything the report says, as data. Means only use datasets that every variant has finished."""
     if baseline not in results:
         raise SystemExit(f"the baseline {baseline!r} has no results; there are: {', '.join(results)}")
@@ -150,6 +186,7 @@ def build(results: Results, wanted: list[str], table: dict[str, Dataset], baseli
             kinds = {json.dumps({k: x for k, x in rows[n]["identity"][part].items() if k not in ("dataset", "sha256")}, sort_keys=True) for n in common}
             if len(kinds) > 1:
                 warnings.append(f"{v} mixes {len(kinds)} different {what} settings")
+    warnings += other_builds(results, common) + undeclared(results, common, variants, file)
     return {"format": 1, "baseline": baseline, "wanted": wanted, "common": common, "mismatches": mismatches(results, everything, common, baseline), "warnings": warnings,
             "variants": {v: summarize(rows, common, table) for v, rows in results.items()},
             "paired": {v: paired(results[baseline], rows, common) for v, rows in results.items() if v != baseline}}
@@ -255,6 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     args = cli([
         ("--results", {"type": Path, "default": Path("runs-bench/rf100vl"), "help": "the --out folder of runners.py [%(default)s]"}),
         ("--variants", {"help": "comma list; default: all with results"}),
+        ("--variants-file", {"type": Path, "default": VARIANTS, "help": "the file the results were made with; other settings get a warning"}),
         ("--baseline", {"required": True, "help": "variant the others are compared with"}),
         ("--datasets", {"help": "datasets that must be there, as for runners.py; default: all with results"}),
         ("--out", {"type": Path, "help": "folder for report.md, report.json and report.csv; default: print the Markdown"}),
@@ -278,7 +316,7 @@ def main(argv: list[str] | None = None) -> int:
     wanted = [d.name for d in suite.select(args.datasets)] if args.datasets else sorted({n for rows in results.values() for n in rows})
     if unknown := [n for n in wanted if n not in suite.datasets]:
         raise SystemExit(f"{args.results} has results of unknown datasets: {', '.join(unknown)}")
-    data = build(results, wanted, suite.datasets, args.baseline, everything)
+    data = build(results, wanted, suite.datasets, args.baseline, everything, load_variants(args.variants_file), args.variants_file.name)
     if not args.datasets:
         data["warnings"].append("The list of datasets comes from the results, so one that failed for every variant is not mentioned. Name them with --datasets.")
     text = markdown(data, results, suite.datasets)

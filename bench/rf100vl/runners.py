@@ -119,11 +119,10 @@ class Job:
         """Everything that decides the trained weights, except the folo build, which every result records."""
         v = self.source.variant
         start = {"weights_sha256": self.folo.weights(v.weights)[1]} if v.weights else {"model": v.model}
-        return {"dataset": self.dataset.name, "sha256": self.dataset.sha256, **start, "epochs": v.epochs, "imgsz": v.imgsz, "batch": v.batch, "seed": v.seed, "args": list(v.train)}
+        return {"dataset": self.dataset.name, "sha256": self.dataset.sha256, **start, **v.training()}
 
     def identity(self) -> dict:
-        v = self.variant
-        return {"train": self.train_identity(), "test": {"split": "test", "conf": CONF, "imgsz": v.imgsz, "max_det": v.max_det, "args": list(v.val)}}
+        return {"train": self.train_identity(), "test": self.variant.testing()}
 
     def labels(self) -> dict[str, str] | None:
         """Hashes of the local labels that training reads, or None when the dataset is not here. The manifest only has

@@ -40,6 +40,13 @@ class Variant:
     train: tuple[str, ...]
     val: tuple[str, ...]
 
+    def training(self) -> dict:
+        """The training settings as a result records them. A variant that only tests has those of its source."""
+        return {"epochs": self.epochs, "imgsz": self.imgsz, "batch": self.batch, "seed": self.seed, "args": list(self.train)}
+
+    def testing(self) -> dict:
+        return {"split": "test", "conf": CONF, "imgsz": self.imgsz, "max_det": self.max_det, "args": list(self.val)}
+
 
 def load_variants(path: Path = VARIANTS) -> dict[str, Variant]:
     raw = read_json(path)
