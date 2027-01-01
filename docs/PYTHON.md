@@ -297,10 +297,13 @@ yourself, for example with OpenCV, and pass each with `bgr=True`. Train these mo
 ### Track
 
 ```python
+import cv2                                       # pip install opencv-python
+
 for result in model.track("clip.mp4", stream=True):
     print(result.boxes.id, result.boxes.xyxy)
 
-while (frame := camera.read()) is not None:      # your own loop: one frame per call
+camera = cv2.VideoCapture(0)                     # your own loop, here with OpenCV: one frame per call
+while (frame := camera.read()[1]) is not None:
     result = model.track(frame, persist=True, bgr=True)
 ```
 
@@ -573,12 +576,14 @@ format, with `format`, `size_mb`, `latency_ms`, `inference_ms`, `map50`, `map50_
 These classes turn tracked boxes into answers. They need nothing but Python, and Pillow to draw. Use one object per camera.
 
 ```python
+import cv2                                       # pip install opencv-python
 from folo import Folo, solutions
 
 model = Folo("folo-n", auto_download=True)
 door = solutions.ObjectCounter([(100, 400), (900, 400)], classes=["person"])
 
-while (frame := camera.read()) is not None:
+camera = cv2.VideoCapture(0)                     # its frames are BGR, hence bgr=True below. Leave that out for RGB
+while (frame := camera.read()[1]) is not None:
     result = model.track(frame, persist=True, bgr=True)
     for crossing in door.update(result):
         print(crossing.track_id, crossing.direction)
@@ -690,6 +695,9 @@ follow weaker objects too, lower both thresholds, as in `tracker={"high_thresh":
 output before you publish it. Only `fill` surely leaves nothing of the pixels.
 
 ```python
+from pathlib import Path
+
+Path("out").mkdir(exist_ok=True)                 # apply() returns a Pillow image, whose save() needs the folder
 blurrer = solutions.ObjectBlurrer(["face", "license_plate"], hold=10)
 for i, result in enumerate(faces.track(frames, stream=True, conf=0.1)):
     blurrer.apply(result).save(f"out/{i:06}.jpg")
