@@ -113,8 +113,8 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   from the input planes, including separate parts of a concatenation. A single loop over the cached weight
   strips applies the epilogue after the last separately rounded KC block. The parallel threshold stays the
   same, with up to 12 target tasks per worker at 2¹⁸ FLOPs each to balance small maps across cores.
-  With AVX-512F it takes two panels at once through `gemm/pair.rs`. Tiles are then whole pairs of panels, so that at
-  most the last panel of a plane runs on the AVX2 kernel.
+  With AVX-512F it takes two panels at once through `gemm/pair.rs`, also in a last KC block with `kc < 32`. Tiles are
+  then whole pairs of panels, so that at most the last panel of a plane runs on the AVX2 kernel.
   Other cached projections use `gemm_ex_packed_a` with the same sequential K FMA order.
   `cargo bench -p folo-core --bench conv_infer -- pw-n` times the ordinary 1×1 + SiLU layers and bias-only
   output heads of folo-n at 640 px, including multi-input projections. Use `pw-s` for folo-s and `pw-v2`
