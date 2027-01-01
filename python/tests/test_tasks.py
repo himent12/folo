@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import copy, ctypes, json, pickle, unittest
+import copy, ctypes, dataclasses, json, pickle, unittest
 from typing import Any, List, Optional, Sequence, Set, Tuple
 from unittest import mock
 
@@ -261,6 +261,22 @@ class TestResults(unittest.TestCase):
             for clone in (lambda p: p, copy.deepcopy, lambda p: pickle.loads(pickle.dumps(p)), lambda p: (copy.copy(p[0]), p[1])):
                 mine, its = clone(pair)
                 self.assertEqual(folo.Results(its, NAMES, tracks=mine).keypoints.data, [list(POINTS[1]), list(POINTS[0])])  # type: ignore[union-attr]
+
+    def test_some_of_the_tracks_keep_their_keypoints(self) -> None:
+        pose = _with(poses(), boxes=tuple(folo.DetectionBox(*box[:4], conf, 1) for box, conf in zip(BOXES, (0.5, 0.75, 0.875))))
+        tracks = folo.TrackResult(1, 3, 0, tuple(pose.boxes[i] for i in (2, 0, 1)), {"sources": [2, 0, 1]})
+        for plain in (False, True):
+            _helpers.tracked_from(tracks, pose.boxes, plain=plain)
+            self.assertEqual(_detections_of(tracks, pose.boxes), [2, 0, 1])
+            for some, want in ((tracks.tracks[:2], [2, 0]), (tracks.tracks[1:], [0, 1]), (tracks.tracks[::-1], [1, 0, 2]), ((), [])):
+                kept = dataclasses.replace(tracks, tracks=some)
+                self.assertEqual(_detections_of(kept, pose.boxes), want)
+                self.assertEqual(folo.Results(pose, NAMES, tracks=kept).keypoints.data, [list(POINTS[i]) for i in want])  # type: ignore[union-attr]
+        # It is the rule for older libraries, which does not guess either. What the tracker itself returned has to fit.
+        same = _with(pose, boxes=(pose.boxes[0], *[dataclasses.replace(pose.boxes[2], x1=0.0)] * 2))
+        self.assertEqual(_detections_of(dataclasses.replace(tracks, tracks=tracks.tracks[:2]), same.boxes), [None, 0])
+        short = _helpers.tracked_from(folo.TrackResult(1, 2, 0, tracks.tracks[:2], {"sources": [2, 0, 1]}), pose.boxes)
+        self.assertEqual((short.sources, _detections_of(short, pose.boxes)), (None, [None, None]))
 
     def test_tracks_keep_nothing_but_boxes(self) -> None:
         given = [dict(x1=0, y1=0, x2=10, y2=10, conf=0.5, class_id=0, frame=memoryview(b"RGB"))] * 2

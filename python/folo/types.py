@@ -451,13 +451,14 @@ class TrackResult(_NativeResult[DetectionBox]):
 
         Use it to look up what else you know about that detection. It is for the tracks in the order in which the tracker
         returned them. ``None`` when an older native library does not say it, and also when what it says cannot be right, such as
-        an index that is there twice or past the last detection. :class:`folo.Results` then uses none of it.
+        an index that is there twice or past the last detection. :class:`folo.Results` then uses none of it. A copy with fewer or
+        more tracks has none either.
         """
         found = self._read_sources()
         return None if found is False else found
 
     def _read_sources(self) -> Any:
-        """:attr:`sources`, or ``False`` when the library does not report any, and ``None`` when they make no sense."""
+        """:attr:`sources`, or ``False`` when none are reported for these tracks, and ``None`` when they make no sense."""
         state = self.__dict__
         if "_sources" not in state:
             try: state["_sources"] = self._usable(self._reported_sources())
@@ -475,11 +476,14 @@ class TrackResult(_NativeResult[DetectionBox]):
                 raise KeyError("sources")
         return self.raw_json["sources"]
 
-    def _usable(self, found: Any) -> Optional[Tuple[int, ...]]:
-        if not isinstance(found, list) or len(found) != len(self.tracks) or not set(map(type, found)) <= {int}:
+    def _usable(self, found: Any) -> Any:
+        count = self.__dict__.get("_count", math.inf)  # Only what the tracker itself returned has one.
+        if not isinstance(found, list) or not set(map(type, found)) <= {int}:
             return None
-        if len(set(found)) != len(found) or min(found, default=0) < 0 or max(found, default=-1) >= self.__dict__.get("_count", math.inf):
+        if len(set(found)) != len(found) or min(found, default=0) < 0 or max(found, default=-1) >= count:
             return None
+        if len(found) != len(self.tracks):  # In a copy, someone has taken tracks out, and these are for all of them.
+            return False if count == math.inf else None
         return tuple(found)
 
     def _remember(self, given: Optional[Iterable[Any]], packed: Sequence[bytes], data: bytes) -> None:
