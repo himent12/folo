@@ -6,12 +6,23 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 ## Unreleased
 
 ### Fixed
+- Studio's run page stood still when a run went back to its last checkpoint unseen: stopped and resumed while the page was
+  disconnected, or a cloud run that lost its worker. It kept the steps of the lost attempt until training had passed them.
+  It now shows the new attempt.
 - `--device auto`, the default of the CLI and of `folo serve`, took a software GPU adapter such as llvmpipe or WARP on a
   machine without a GPU. `folo predict` with `folo-n` then took about 13 s for its first image and 0.8 s in later runs,
   instead of 0.1 s. `auto` now uses the CPU there. `--device gpu` and `FOLO_GPU_ADAPTER` still select the software
   adapter, and `folo doctor` says when there is no other ([docs/GPU.md](docs/GPU.md#device-gpucontext)).
+- Python: with `lib=` or `FOLO_LIB` set, video files, training, validation and export could start a `folo` program from
+  another, older build without a message. The program of the same build now comes first. `cli=` and `FOLO_CLI` still
+  decide when they are set ([docs/PYTHON.md](docs/PYTHON.md#native-library-discovery-order)).
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
+- A small `--max-det` / `max_det` gives the best objects. The presets `balanced` (the default) and `accurate` and every
+  `--score` rule cut the list before they computed the final scores. So `max_det=1` could give another object than the
+  first of the full list, and `max_det=10` fewer than ten although there were more. Results with the default of 300 or
+  more do not change. `folo val` with a `--max-det` under 300 can give slightly other numbers
+  ([docs/CLI.md](docs/CLI.md#class-filters-labels-and-crops)).
 - FOLO Desktop kept the steps, epochs and sample pictures of the lost attempt when a cloud run lost its machine and went
   back to its checkpoint. It now loads them again at that moment. After a resume in the app, the charts no longer leave
   out steps of the unfinished epoch.
@@ -19,10 +30,19 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
   could be wrong too ([docs/API.md](docs/API.md)).
+- Windows: `folo.exe` and `folo-desktop.exe` from the release archives start without the Visual C++ runtime, which is
+  not part of Windows. The Python wheel never needed it.
 - The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`
   ([docs/PYTHON.md](docs/PYTHON.md)).
+- A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
+  had ended, for example during a long validation. It is now `interrupted`, like the runs that were waiting, and its
+  log says how to resume it ([docs/API.md](docs/API.md)).
 
 ### Changed
+- `main` now has the development version `0.2.0-dev` (`0.2.0.dev0` in Python wheels) and no longer calls itself 0.1.0.
+  pip installs its wheels over the released one. Cloud training from such a build needs a worker download URL, because
+  a development version has no release; FOLO says so before it rents anything ([docs/CLOUD.md](docs/CLOUD.md)). Colab
+  swarms don't need one: they build the worker from the same public commit.
 - Python: `predict` reads NumPy frames given as `frame[..., ::-1]` (three channels) or `rgba[..., :3]` where they are
   and no longer copies them. With `folo-n` on a cloud CPU (AMD EPYC, 8 virtual CPUs), such a 1080p frame takes 9 to
   10 ms instead of 16 to 17 ms, with the same results. As with other arrays, do not change the frame until the call
@@ -59,6 +79,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - `folo weights list` and `folo weights pull` say when the cached `folo-n` or `folo-s` is not the published file, for
   example after an earlier release. They never replace it without `--force`, and scripts can read `official` with `--json`
   ([docs/CLI.md](docs/CLI.md#weights)).
+- `folo world import` and `folo world check` warn when an episode goes on after `done`, for example because one folder holds
+  several games. World-model training then mixes the end of one game with the start of the next. The warning says what to
+  do, and the data stays as it is ([docs/CLI.md](docs/CLI.md)).
 
 ### Added
 - **LoRA fine-tuning**: `folo train --weights W --set lora_rank=8` trains low-rank adapters and the detection head and

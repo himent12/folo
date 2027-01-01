@@ -26,7 +26,9 @@ pub use boxes::{
     FrameBox, WorldBoxSidecar, entities_to_frame_boxes, env_entity_classes, export_world_split_to_yolo,
     load_world_boxes, render_object_mask, save_world_boxes, world_boxes_path,
 };
-pub use check::{WorldCheckIssue, WorldCheckKind, WorldCheckOptions, WorldCheckReport, check_world};
+pub use check::{
+    StepsAfterDone, WorldCheckIssue, WorldCheckKind, WorldCheckOptions, WorldCheckReport, check_world,
+};
 pub use dataset::{
     EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, LoadedWorldDataset, WorldDataset,
     WorldSplitDataset, open_world,

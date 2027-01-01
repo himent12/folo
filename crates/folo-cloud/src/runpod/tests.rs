@@ -211,6 +211,12 @@ fn launch_payload_download_gate_and_refusals() {
         .launch(&values(), &LaunchSpec { worker_base_url: f.url("/v9"), ..spec("NVIDIA L4@secure") })
         .unwrap_err();
     assert_eq!((e.kind, e.code(), f.requests().len()), (ErrorKind::NoWorker, "cloud_boot_failed", 1));
+    let f = Fixture::serve(Vec::new());
+    let dev = "https://github.com/himent12/folo/releases/download/v0.2.0-dev";
+    let e = RunPod { probe: true, ..runpod(&f) }
+        .launch(&values(), &LaunchSpec { worker_base_url: dev.into(), ..spec("NVIDIA L4@secure") })
+        .unwrap_err();
+    assert_eq!((e.kind, f.requests().len()), (ErrorKind::NoWorker, 0), "no pod is asked for");
 
     let f = Fixture::serve(Vec::new());
     for offer in ["NVIDIA L4", "NVIDIA L4@spot", "@secure"] {

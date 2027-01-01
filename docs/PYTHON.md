@@ -25,8 +25,7 @@ There are three ways to use it:
 
 ## Install a release wheel
 
-Each [release](https://github.com/himent12/folo/releases) with binaries has one wheel per platform, once one is
-published as `latest` ([RELEASE.md](RELEASE.md)); until then, use a checkout as below. A wheel holds the SDK, the
+Each [release](https://github.com/himent12/folo/releases) has one wheel per platform. A wheel holds the SDK, the
 native library and the `folo` program with Studio embedded, so it needs no Rust and no other package:
 
 ```sh
@@ -42,11 +41,16 @@ folo doctor
 | Linux arm64, glibc 2.28 or newer | `manylinux_2_28_aarch64.whl` |
 | macOS 11 or newer on Apple silicon, when the release has it | `macosx_11_0_arm64.whl` |
 
+This page describes `main`. For a release's wheel, read it at the release's tag, such as
+[v0.1.0](https://github.com/himent12/folo/blob/v0.1.0/docs/PYTHON.md).
+
 The version is in the file name, so there is no `latest` link: take the address from the release page. Add extras as
 `pip install "folo[numpy] @ https://github.com/..."`. The wheels are not on PyPI, so `pip install folo` does not get
 them. Alpine Linux (musl) has no wheel.
 
 To build the wheel of your own machine from a checkout, see [scripts/README.md](../scripts/README.md#build_wheelpy).
+All builds of `main` between two releases have the same version, so pip keeps the installed one. To replace it with a
+newer build, use `pip install --force-reinstall <wheel>`.
 
 ## Setup from a checkout
 
@@ -88,8 +92,9 @@ this order and verifies `folo_abi_version() == 1` on load:
 4. `CARGO_TARGET_DIR/{release,fast,debug}/` and repository `target/{release,fast,debug}/`.
 5. Platform system library search path.
 
-The `folo` program is looked up in a similar order: the `cli=` argument of `Folo`, `FOLO_CLI`, the package (`folo/_bin/`),
-the same `target` folders, then `PATH`.
+The `folo` program is looked up in a similar order: the `cli=` argument of `Folo`, `FOLO_CLI`, the build of the library that
+`lib=` or `FOLO_LIB` names, the package (`folo/_bin/`), the same `target` folders, then `PATH`. So for a build of your own,
+`FOLO_LIB=target/debug` is enough for both.
 
 ## One object for everything: `folo.Folo`
 
@@ -325,7 +330,10 @@ model.track(frames, tracker={"kind": "botsort", "with_reid": True}, stream=True)
 model.track(frames, tracker={"track_buffer": 60}, stream=True)                       # ByteTrack with a longer memory
 ```
 
-Video files and streams are tracked with ByteTrack. For the others, decode the frames and pass them.
+Video files and streams are tracked with ByteTrack. For the others, decode the frames and pass them. The tracker
+counts the frames it gets, not the time. So with `vid_stride=N` for a video, or when you pass only every `N`th frame,
+divide `track_buffer` by `N` to remember a hidden object for about the same time. Fast objects need a small `N` to
+keep their `id` ([CLI.md](CLI.md)).
 
 ### Validate and train
 
@@ -925,10 +933,10 @@ The tests of exported models skip without NumPy, Pillow, `onnxruntime` or `openv
 Without a built library most of the suite still runs, and the tests that call native code skip. With `FOLO_LIB` set, a
 missing library is an error. [CI](CI.md) runs the suite on Linux and Windows, both with and without the library.
 
-If you also have a `target/release/` build alongside a newer `target/debug/` build, pass `FOLO_LIB` (and optionally
-`FOLO_CLI`) explicitly so discovery pins the intended binary. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing
-`folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run the published `models-v2` CPU + GPU exact parity,
-tracking, `folo.coco_fit` export, and 200-call soak tests too.
+If you also have a `target/release/` build alongside a newer `target/debug/` build, set `FOLO_LIB` to the folder of the one
+you want. The `folo` program is then taken from there too. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing
+`folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run the published `models-v2` CPU + GPU exact parity, tracking,
+`folo.coco_fit` export, and 200-call soak tests too.
 
 `python python/benchmarks/bench_sdk.py --baseline <other checkout>/python` compares the SDK's own time per frame (image
 conversion, options, results, tracking) with another checkout, taking turns in one process. It needs only the standard
