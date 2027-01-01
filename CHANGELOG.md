@@ -11,7 +11,7 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   It now shows the new attempt.
 - `--device auto`, the default of the CLI and of `folo serve`, took a software GPU adapter such as llvmpipe or WARP on a
   machine without a GPU. `folo predict` with `folo-n` then took about 13 s for its first image and 0.8 s in later runs,
-  instead of 0.1 s. `auto` now uses the CPU there. `--device gpu` and `FOLO_GPU_ADAPTER` still select the software
+  instead of 0.1 s. `auto` now uses the CPU. `--device gpu` (with a note) and `FOLO_GPU_ADAPTER` still select the software
   adapter, and `folo doctor` says when there is no other ([docs/GPU.md](docs/GPU.md#device-gpucontext)).
 - Python: a process that was forked after its parent had used a model waited forever at its first prediction, for example
   in `multiprocessing.Pool` or under gunicorn with `--preload`. It now gets a `FoloNotSupportedError` that names the ways
