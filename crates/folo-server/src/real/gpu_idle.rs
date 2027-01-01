@@ -260,5 +260,7 @@ mod tests {
         assert!(unused(70, false, 4, 4_300));
         assert!(!unused(0, false, 4, 4_301), "emptied");
         assert!(!unused(0, false, 4, 9_000));
+        assert!(!unused(70, false, 4, 9_100), "filled again");
+        assert!(unused(70, false, 4, 9_400));
     }
 }
