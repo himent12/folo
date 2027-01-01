@@ -469,9 +469,10 @@ rounds with four clients differ a lot:
 - **Live events** are sent at once: the plain HTTP listener sets `TCP_NODELAY`, as HTTPS does. Without it, the second of
   two close events, such as an epoch and its log line, waited one round trip (80 ms on a simulated link of 80 ms). In
   0.9% of the log requests there, the answer held a line whose live event came later, and Studio showed it twice. With
-  it, the second event followed in 0.3 ms and none of 1,775 requests did. On loopback, answers from 0.7 to 559 kB, a
-  20 MB file and a 20 MB upload took as long as before, within 3%. With a round trip of 20 ms the file came 10% sooner.
-  The answers took as long as before, and uploads varied by about 15% from one to the next, with no clear difference.
+  it, the second event followed in 0.3 ms and none of 1,775 requests did. Nothing got slower beyond the noise, measured
+  with equal servers side by side: on loopback, answers from 0.7 to 559 kB stayed within 2%, and a 20 MB file and a
+  20 MB upload within 5%. With a round trip of 20 ms the answers also stayed within about 2%, but the large transfers
+  varied by about 15%.
 
 ## Tests
 `crates/folo-server/tests/` holds the integration tests, grouped into seven multi-file binaries plus four focused single-file binaries:
