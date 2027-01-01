@@ -144,12 +144,13 @@ fn name_of_left_out(log: &FileLog, path: &Path) -> String {
 }
 
 /// `name`, or only its last part if it leads out of the dataset folder, up or from the root of a drive. That can start
-/// anywhere in it: for Linux, `C:\Users\a.jpg` in a list from Windows is a file in the folder of the list.
+/// anywhere in it: for Linux, `C:\Users\a.jpg` in a list from Windows is a file in the folder of the list. The last part is
+/// never a drive, since no folder follows it: `a:b.jpg` is the name of a file there.
 fn without_outside(name: &str) -> &str {
     let parts: Vec<&str> = name.split(['/', '\\']).collect();
-    let outside = parts.iter().any(|p| match p.as_bytes() {
+    let outside = parts.iter().enumerate().any(|(i, p)| match p.as_bytes() {
         [] | [b'.', b'.'] => true,
-        [letter, b':', ..] => letter.is_ascii_alphabetic(),
+        [letter, b':', ..] => letter.is_ascii_alphabetic() && i + 1 < parts.len(),
         _ => false,
     });
     if outside { parts.into_iter().rfind(|p| !p.is_empty()).unwrap_or("?") } else { name }
@@ -210,6 +211,9 @@ mod tests {
             (r"C:\Users\somebody\", "somebody"),
             ("images/run 3: cats/gone.jpg", "images/run 3: cats/gone.jpg"),
             (r"images/cats\gone.jpg", r"images/cats\gone.jpg"),
+            ("images/train/a:b.png", "images/train/a:b.png"),
+            ("a:b.png", "a:b.png"),
+            (r"lists/C:private\gone.jpg", "gone.jpg"),
             ("/", "?"),
         ] {
             assert_eq!(super::without_outside(name), want, "{name}");
