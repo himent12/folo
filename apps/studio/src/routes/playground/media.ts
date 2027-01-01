@@ -103,12 +103,17 @@ export function createFpsTracker(windowSize = 10) {
 let captureCanvas: HTMLCanvasElement | null = null;
 export function resetCaptureCanvas(): void { if (captureCanvas) { captureCanvas.width = captureCanvas.height = 0; captureCanvas = null; } }
 
-/** The camera picture that `video` shows, with the time the camera gave it. Null if the browser can't tell, or would draw it turned. */
+/**
+ * The camera picture that `video` shows, with the time the camera gave it. Null if the browser can't tell, or would draw it turned.
+ * Firefox (162) has no camera time there: it stores `currentTime` cut to whole seconds, as if they were microseconds. That is never
+ * larger than `currentTime`, and a real time always is, but for a 0 at the start. So the check below is what keeps Firefox on the clock.
+ * `currentTime` has to be read after the picture was made, as here: read before, it can still be in the second before.
+ */
 function cameraFrame(video: HTMLVideoElement): VideoFrame | null {
   if (typeof VideoFrame !== 'function') return null;
   let frame: VideoFrame & { readonly rotation?: number; readonly flip?: boolean };
   try { frame = new VideoFrame(video); } catch { return null; }
-  if (!frame.rotation && !frame.flip && frame.displayWidth === video.videoWidth && frame.displayHeight === video.videoHeight && Number.isFinite(frame.timestamp)) return frame;
+  if (!frame.rotation && !frame.flip && frame.displayWidth === video.videoWidth && frame.displayHeight === video.videoHeight && frame.timestamp > video.currentTime) return frame;
   frame.close(); return null;
 }
 
