@@ -276,10 +276,24 @@ impl<'a> Bits<'a> {
         Bits { data: &stream.data, at: start, end, buf: 0, held: 0 }
     }
 
+    /// The rest of the interval that ends at byte `end` of `stream`, from its bit `bit` on.
+    pub(super) fn at_bit(stream: &'a Stream, bit: usize, end: usize) -> Self {
+        let mut bits = Bits::new(stream, bit / 8, end);
+        bits.refill();
+        bits.consume((bit % 8) as u32);
+        bits
+    }
+
+    /// Bits of the stream before the next one.
+    #[inline(always)]
+    pub(super) fn bit(&self) -> usize {
+        self.at * 8 - self.held as usize
+    }
+
     /// Whether more bits were consumed than the interval holds.
     #[inline(always)]
     pub(super) fn overrun(&self) -> bool {
-        self.at * 8 - self.held as usize > self.end * 8
+        self.bit() > self.end * 8
     }
 
     /// Fills `buf` up to at least 56 bits.

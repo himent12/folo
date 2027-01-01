@@ -1,10 +1,11 @@
-//! Idle sweeper that releases cached GPU buffers and predictors after inference inactivity.
+//! Idle sweeper that releases cached GPU buffers, predictors and image memory after inference inactivity.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use folo_core::Device;
+use folo_data::ImageDecoder;
 
 use crate::engine::{self, Predictors};
 use crate::runs::Runs;
@@ -42,6 +43,19 @@ impl GpuIdle {
         Device::Gpu(self.gpu.load(Ordering::SeqCst))
     }
 
+    /// Frees the memory kept for the next images when no request has needed it for the release time. Returns whether it
+    /// did.
+    fn release_images(&self, images: &ImageDecoder) -> bool {
+        // `active` first: a request that ends writes the time before it leaves `active`.
+        let unused = self.active.load(Ordering::SeqCst) == 0
+            && self.now_ms().saturating_sub(self.last_ms.load(Ordering::SeqCst))
+                >= self.release_after_ms.load(Ordering::Relaxed);
+        if unused {
+            images.clear();
+        }
+        unused
+    }
+
     pub(super) fn using(self: &Arc<Self>) -> GpuUse {
         self.active.fetch_add(1, Ordering::SeqCst);
         GpuUse { idle: self.clone(), gpu: AtomicBool::new(false) }
@@ -61,6 +75,13 @@ impl GpuUse {
             self.idle.gpu_used.store(true, Ordering::SeqCst);
         }
     }
+
+    /// Most threads for decoding this request's image. Only one while a training run is active, which decodes its own
+    /// images, or while a model on the CPU, which uses every core, may run for another request.
+    pub(super) fn decode_threads(&self, device: Device, training: bool) -> usize {
+        let on_gpu = matches!(device, Device::Gpu(_));
+        if training || !on_gpu && self.idle.active.load(Ordering::SeqCst) > 1 { 1 } else { usize::MAX }
+    }
 }
 
 impl Drop for GpuUse {
@@ -73,7 +94,12 @@ impl Drop for GpuUse {
     }
 }
 
-pub(super) fn spawn_idle_sweeper(idle: Weak<GpuIdle>, predictors: Weak<Predictors>, runs: Weak<Runs>) {
+pub(super) fn spawn_idle_sweeper(
+    idle: Weak<GpuIdle>,
+    predictors: Weak<Predictors>,
+    images: Weak<ImageDecoder>,
+    runs: Weak<Runs>,
+) {
     let spawned = std::thread::Builder::new().name("folo-gpu-idle".into()).spawn(move || {
         let mut dropped = None;
         loop {
@@ -83,11 +109,12 @@ pub(super) fn spawn_idle_sweeper(idle: Weak<GpuIdle>, predictors: Weak<Predictor
                 return;
             };
             std::thread::sleep(Duration::from_millis(tick));
-            let (Some(g), Some(predictors), Some(runs)) =
-                (idle.upgrade(), predictors.upgrade(), runs.upgrade())
+            let (Some(g), Some(predictors), Some(images), Some(runs)) =
+                (idle.upgrade(), predictors.upgrade(), images.upgrade(), runs.upgrade())
             else {
                 return;
             };
+            g.release_images(&images);
             if g.active.load(Ordering::SeqCst) > 0 || runs.busy() {
                 continue;
             }
@@ -124,5 +151,37 @@ mod tests {
             idle.using().on(Device::Cpu);
             assert_eq!(idle.release_device(), Device::Gpu(n));
         }
+    }
+
+    #[test]
+    fn images_are_decoded_on_one_thread_while_others_need_the_cpu() {
+        let idle = Arc::new(GpuIdle::new());
+        let request = idle.using();
+        let threads = |training| [Device::Cpu, Device::Gpu(0)].map(|d| request.decode_threads(d, training));
+        assert_eq!((threads(false), threads(true)), ([usize::MAX; 2], [1; 2]));
+        let other = idle.using();
+        assert_eq!(threads(false), [1, usize::MAX]);
+        drop(other);
+        assert_eq!(threads(false), [usize::MAX; 2]);
+    }
+
+    #[test]
+    fn image_memory_is_freed_once_no_request_needs_it() {
+        let image = folo_data::Image::new(700, 600, [9; 3]);
+        let jpeg = folo_data::encode(&image, folo_data::ImageFormat::Jpeg(90)).unwrap();
+        let images = ImageDecoder::new(super::super::IMAGE_MEMORY);
+        drop(images.decode(&jpeg, 1).unwrap());
+        // Nothing on CPUs without `folo-data`'s own JPEG decoder.
+        let kept = images.kept();
+        let idle = Arc::new(GpuIdle::new());
+        assert!(!idle.release_images(&images), "before the release time");
+        assert_eq!(images.kept(), kept);
+        idle.release_after_ms.store(0, Ordering::Relaxed);
+        let request = idle.using();
+        assert!(!idle.release_images(&images), "while a request runs");
+        assert_eq!(images.kept(), kept);
+        drop(request);
+        assert!(idle.release_images(&images));
+        assert_eq!(images.kept(), 0);
     }
 }

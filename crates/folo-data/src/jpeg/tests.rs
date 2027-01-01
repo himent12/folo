@@ -20,11 +20,21 @@ fn ac_table() -> Vec<u8> {
             }
         }
     }
-    let mut counts = [0u8; 16];
-    counts[..11].copy_from_slice(&[0, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2]);
+    with_counts([0, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2], &symbols)
+}
+
+/// Another code for the same symbols, as encoders use for chroma.
+fn chroma_ac_table() -> Vec<u8> {
+    let mut symbols = ac_table()[16..].to_vec();
+    symbols[..9].reverse();
+    symbols[9..].rotate_left(40);
+    with_counts([0, 1, 2, 3, 1, 2, 2, 2, 2, 2, 2], &symbols)
+}
+
+/// A table with `counts` codes of 1 to 11 bits, and 16 bits for the other symbols.
+fn with_counts(counts: [u8; 11], symbols: &[u8]) -> Vec<u8> {
     let used: usize = counts.iter().map(|&n| usize::from(n)).sum();
-    counts[15] = (symbols.len() - used) as u8;
-    [&counts[..], &symbols].concat()
+    [&counts[..], &[0; 4], &[(symbols.len() - used) as u8], symbols].concat()
 }
 
 /// Codes of a table by symbol, as `(code, bits)`.
@@ -97,6 +107,11 @@ fn segment(out: &mut Vec<u8>, marker: u8, body: &[u8]) {
 }
 
 fn synth(spec: Spec, rng: &mut Rng) -> Vec<u8> {
+    synth_with(spec, rng, false)
+}
+
+/// [`synth`], with codes of their own for chroma when `chroma_codes` is set.
+fn synth_with(spec: Spec, rng: &mut Rng, chroma_codes: bool) -> Vec<u8> {
     let [w, h] = spec.size;
     let comps: &[u8] = if spec.luma == 0 { &[0x11] } else { &[spec.luma, 0x11, 0x11] };
     let mut out = vec![0xFF, 0xD8];
@@ -110,14 +125,18 @@ fn synth(spec: Spec, rng: &mut Rng) -> Vec<u8> {
     segment(&mut out, 0xC0, &sof);
     let ac = ac_table();
     segment(&mut out, 0xC4, &[&[0x00], DC_TABLE, &[0x10], &ac].concat());
+    let chroma_ac = if chroma_codes { chroma_ac_table() } else { ac.clone() };
+    if chroma_codes {
+        segment(&mut out, 0xC4, &[&[0x11], &chroma_ac[..]].concat());
+    }
     if spec.restart > 0 {
         segment(&mut out, 0xDD, &spec.restart.to_be_bytes());
     }
     let mut sos = vec![comps.len() as u8];
-    (0..comps.len()).for_each(|k| sos.extend([k as u8 + 1, 0]));
+    (0..comps.len()).for_each(|k| sos.extend([k as u8 + 1, u8::from(chroma_codes && k > 0)]));
     segment(&mut out, 0xDA, &[&sos[..], &[0, 63, 0]].concat());
 
-    let (dc, ac) = (codes(DC_TABLE), codes(&ac));
+    let (dc, ac) = (codes(DC_TABLE), [codes(&ac), codes(&chroma_ac), codes(&chroma_ac)]);
     let blocks = |s: u8| u32::from(s >> 4) * u32::from(s & 15);
     let mcu = [8 * u32::from(comps[0] >> 4), 8 * u32::from(comps[0] & 15)];
     let mcus = u32::from(w).div_ceil(mcu[0]) * u32::from(h).div_ceil(mcu[1]);
@@ -129,6 +148,7 @@ fn synth(spec: Spec, rng: &mut Rng) -> Vec<u8> {
             pred = [0; 3];
         }
         for (k, &s) in comps.iter().enumerate() {
+            let ac = &ac[k];
             for _ in 0..blocks(s) {
                 let next = (pred[k] + rng.below(401) as i32 - 200).clamp(-1023, 1023);
                 let diff = next - pred[k];
@@ -389,4 +409,96 @@ fn restart_markers_must_be_the_expected_ones() {
         let bytes = synth(spec, &mut Rng::new(4));
         assert!(Frame::parse(&bytes).is_some(), "{spec:?}");
     }
+}
+
+/// Specs whose scans are long enough for several threads, in every layout.
+#[cfg(target_arch = "x86_64")]
+fn long_specs() -> impl Iterator<Item = Spec> {
+    [0x00u8, 0x11, 0x21, 0x22].into_iter().flat_map(|luma| {
+        [([203, 1317], 40, 9), ([240, 1280], 12, 6), ([345, 1291], 9, 5)]
+            .map(|(size, values, ac_bits)| Spec { size, luma, restart: 0, step: 20, values, ac_bits })
+    })
+}
+
+/// Decodes on up to `threads` threads into memory full of `old`, and says how many bands that took.
+#[cfg(target_arch = "x86_64")]
+fn in_bands(frame: &Frame, bytes: &[u8], threads: usize, old: u8) -> Option<(usize, Vec<u8>)> {
+    fn count<const N: usize, const H: usize, const V: usize>(f: &Frame, b: &[u8], threads: usize) -> usize {
+        let stream = huffman::Stream::new(&b[f.scan.clone()]);
+        let n = parallel::threads(f, &stream, threads);
+        let scan = scan::Scan::<N, H, V>::new(f, b, usize::MAX);
+        // SAFETY: the callers checked `supported`.
+        if n == 1 { 1 } else { unsafe { parallel::bands(&scan, &stream, n) }.map_or(1, |bands| bands.len()) }
+    }
+    let bands = match frame.sampling {
+        header::Sampling::Grey => count::<1, 1, 1>(frame, bytes, threads),
+        header::Sampling::S444 => count::<3, 1, 1>(frame, bytes, threads),
+        header::Sampling::S422 => count::<3, 2, 1>(frame, bytes, threads),
+        header::Sampling::S420 => count::<3, 2, 2>(frame, bytes, threads),
+    };
+    let mut data = vec![old; frame.width as usize * frame.height as usize * 3];
+    frame.decode_into(bytes, threads, &mut data).map(|()| (bands, data))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn several_threads_give_the_pixels_of_one() {
+    if !scan::supported() {
+        return;
+    }
+    let mut rng = Rng::new(23);
+    for spec in long_specs() {
+        let bytes = synth_with(spec, &mut rng, true);
+        let want = reference(&bytes).unwrap();
+        let frame = Frame::parse(&bytes).unwrap();
+        for (threads, old) in [(1, 0xFF), (3, 0x00), (5, 0xFF), (8, 0x55), (100, 0xFF)] {
+            let (bands, data) = in_bands(&frame, &bytes, threads, old).expect("a sound file");
+            assert!(data == want.data, "{spec:?} on {threads} threads differs from image");
+            assert_eq!(bands > 1, threads > 1, "{spec:?} on {threads} threads took {bands} bands");
+            assert!(bands <= threads.min(8), "{spec:?} took {bands} bands on {threads} threads");
+        }
+    }
+    // Restart markers, a short scan, and scans where a wrong place may never show: one code for all components, and
+    // equal blocks all over.
+    let spec = Spec { size: [320, 960], luma: 0x22, restart: 0, step: 9, values: 12, ac_bits: 6 };
+    for spec in [
+        Spec { luma: 0x11, ..spec },
+        Spec { restart: 7, ..spec },
+        Spec { size: [64, 48], ..spec },
+        Spec { size: [2500, 2100], values: 0, ..spec },
+    ] {
+        let bytes = synth(spec, &mut rng);
+        let (_, data) = in_bands(&Frame::parse(&bytes).unwrap(), &bytes, 8, 0xFF).expect("a sound file");
+        assert!(data == reference(&bytes).unwrap().data, "{spec:?} differs from image");
+    }
+}
+
+/// Damage anywhere in a scan: several threads give up exactly where one does, and else give the same pixels.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn several_threads_treat_damage_as_one_does() {
+    if !scan::supported() {
+        return;
+    }
+    let mut rng = Rng::new(29);
+    let (mut same, mut given_up) = (0, 0);
+    for spec in long_specs().filter(|s| s.size[0] < 300) {
+        let clean = synth_with(spec, &mut rng, true);
+        let scan = Frame::parse(&clean).unwrap().scan;
+        for round in 0..12 {
+            let mut bytes = clean.clone();
+            let at = scan.start + rng.below(scan.len() - 200);
+            match round % 3 {
+                0 => bytes[at] ^= 1 << rng.below(8),
+                1 => bytes[at..at + 100].fill(0),
+                _ => drop(bytes.drain(at..at + 1 + rng.below(150))),
+            }
+            let Some(frame) = Frame::parse(&bytes) else { continue };
+            let one = frame.decode(&bytes).map(|img| img.data);
+            let many = in_bands(&frame, &bytes, 8, 0xFF).map(|(_, data)| data);
+            assert!(one == many, "{spec:?} round {round}: one thread and several differ");
+            *if one.is_some() { &mut same } else { &mut given_up } += 1;
+        }
+    }
+    assert!(same > 5 && given_up > 5, "{same} decoded, {given_up} given up");
 }

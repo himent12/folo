@@ -430,8 +430,9 @@ impl Store for RealStore {
         let device = engine::resolve(&self.device)?;
         _gpu.on(device);
         let (activity, idle, t0) = (self.runs.activity(), !self.runs.busy(), Instant::now());
+        let threads = _gpu.decode_threads(device, !idle);
         let decoded = match (&input.source, &path) {
-            (PredictSource::Upload(bytes), _) => folo_data::decode(bytes).map_err(|err| {
+            (PredictSource::Upload(bytes), _) => self.images.decode(bytes, threads).map_err(|err| {
                 let why = match err {
                     folo_data::DataError::Image { message, .. } => message,
                     e => e.to_string(),
@@ -443,7 +444,7 @@ impl Store for RealStore {
                 )
                 .hint("send a JPEG, PNG, BMP or WebP file")
             })?,
-            (_, Some(p)) => decode_image(p)?,
+            (_, Some(p)) => decode_image(p)?.into(),
             _ => unreachable!("dataset sources have a path"),
         };
         let decode_ms = t0.elapsed().as_secs_f64() * 1e3;
