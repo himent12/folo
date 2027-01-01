@@ -1,6 +1,8 @@
 //! Frozen dispatch lists and forward plans ([`Frozen`], [`Plan`]).
 
 mod alias;
+mod build;
+mod order;
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -8,8 +10,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use folo_core::{DType, Shape, TensorId};
 
-use self::alias::{BufferSlot, LiveInterval, alias_internal_intervals};
-use super::binds::{FxHashMap, FxMap, FxSet, id_of};
+use super::binds::{FxMap, FxSet, id_of};
 use super::{GpuContext, TracedKind, TracedOp};
 use crate::error::{GpuError, Result};
 use crate::lock_unpoison;
@@ -113,9 +114,28 @@ enum Bind {
 }
 
 enum Step {
-    Dispatch { pipeline_id: u64, pipeline: wgpu::ComputePipeline, bind: Bind, offset: u32, groups: [u32; 3] },
-    Copy { src: Buf, src_off: u64, dst: Buf, dst_off: u64, len: u64 },
-    Clear { buf: Buf, bytes: u64 },
+    Dispatch {
+        pipeline_id: u64,
+        pipeline: wgpu::ComputePipeline,
+        bind: Bind,
+        offset: u32,
+        groups: [u32; 3],
+    },
+    Copy {
+        src: Buf,
+        src_off: u64,
+        dst: Buf,
+        dst_off: u64,
+        len: u64,
+    },
+    Clear {
+        buf: Buf,
+        bytes: u64,
+    },
+    /// Announces buffers as read by the dispatches up to the next one of these, so one barrier serves them all.
+    Reads(Vec<Buf>),
+    /// Hands the steps so far to the GPU.
+    Submit,
 }
 
 struct DynamicBind {
@@ -149,24 +169,19 @@ fn storage_binding<'a>(
     }
 }
 
-enum BufRole {
-    Input(usize),
-    External,
-    Output(usize),
-    Internal(usize),
-}
-
 /// Traced operations frozen for direct replay ([`GpuContext::freeze`], [`GpuContext::replay_frozen`]).
 pub struct Frozen {
     steps: Vec<Step>,
     dynamic: Vec<DynamicBind>,
     uniform: Option<wgpu::Buffer>,
+    /// The list says itself where to submit ([`Step::Submit`]), for this [`GpuContext::flush_interval`].
+    submits: Option<u32>,
 }
 
 impl Frozen {
     /// Number of operations in the frozen list.
     pub fn len(&self) -> usize {
-        self.steps.len()
+        self.steps.iter().filter(|s| !matches!(s, Step::Reads(_) | Step::Submit)).count()
     }
 
     /// Whether the frozen list is empty.
@@ -198,7 +213,6 @@ impl DynamicBindCache {
 }
 
 type LastBinds = Vec<DynamicBindCache>;
-type BucketKey = (u64, wgpu::BufferUsages);
 
 pub(crate) struct Plan {
     pub id: u64,
@@ -449,6 +463,17 @@ impl GpuContext {
         }
     }
 
+    /// Whether new forward plans run their independent steps side by side.
+    pub fn plan_levels(&self) -> bool {
+        self.inner.plan_levels.load(Ordering::Relaxed)
+    }
+
+    /// Runs the independent steps of forward plans built from now on side by side, or one after another. Plans already
+    /// built keep their order.
+    pub fn set_plan_levels(&self, on: bool) {
+        self.inner.plan_levels.store(on, Ordering::Relaxed);
+    }
+
     /// `(count, pinned_bytes)` of plans currently kept in this context.
     pub fn plan_stats(&self) -> (usize, u64) {
         let s = self.plans();
@@ -463,6 +488,22 @@ impl GpuContext {
     #[cfg(test)]
     pub(crate) fn plan_internal_buffers(&self) -> usize {
         self.plans().entries.iter().map(|e| e.plan._internal.len()).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_plan_buffer(&self) -> bool {
+        self.inner.fail_plan_buffer.swap(true, Ordering::Relaxed)
+    }
+
+    /// Overwrites every buffer the plans keep between replays, in stream order.
+    #[cfg(test)]
+    pub(crate) fn fill_plan_buffers(&self, byte: u8) {
+        self.sync().unwrap();
+        for plan in self.plans().snapshot() {
+            for b in &plan._internal {
+                self.inner.queue.write_buffer(b, 0, &vec![byte; b.size() as usize]);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -574,7 +615,7 @@ impl GpuContext {
             // No drain: no queued batch can use a buffer made just above.
             self.inner.queue.write_buffer(u, 0, &bytes);
         }
-        Ok(Frozen { steps, dynamic, uniform })
+        Ok(Frozen { steps, dynamic, uniform, submits: None })
     }
 
     /// Retires evicted pool buffers from every cached plan's dynamic bind-group cache.
@@ -612,7 +653,20 @@ impl GpuContext {
         let every = self.inner.flush_every.load(Ordering::Relaxed);
         // Grows like an eager batch, so the GPU starts on the head of the plan while the rest is encoded. Local, so
         // the head start of the eager work after the replay stays as it was.
-        let mut limit = b.limit.min(every);
+        let mut limit = match f.submits {
+            Some(planned) if every >= planned => u32::MAX,
+            Some(_) => every,
+            None => b.limit.min(every),
+        };
+        if f.submits.is_some() {
+            // Short plans never submit by themselves, so replays in a loop would pile up in one batch.
+            if b.dispatches >= b.limit.min(every) && !self.submit_behind(b) {
+                return;
+            }
+            // The steps count on buffers that are unused in the pass, which the replay before may have left open.
+            b.pass = None;
+            b.last_pipeline = None;
+        }
         for step in &f.steps {
             match step {
                 Step::Dispatch { pipeline_id, pipeline, bind, offset, groups } => {
@@ -699,6 +753,24 @@ impl GpuContext {
                 Step::Clear { buf, bytes } => {
                     self.encoder(b).clear_buffer(resolve_buf(buf, inputs, results), 0, Some(*bytes))
                 }
+                Step::Reads(bufs) => {
+                    // The first uses in a pass share the barrier wgpu puts before it.
+                    if let Some(pass) = b.pass.as_mut() {
+                        let read = |buf| wgpu::BufferTransition {
+                            buffer: resolve_buf(buf, inputs, results),
+                            state: wgpu::BufferUses::STORAGE_READ_ONLY,
+                        };
+                        pass.transition_resources(bufs.iter().map(read), std::iter::empty());
+                    }
+                    continue;
+                }
+                Step::Submit => {
+                    // `submit_behind` also says no to an empty batch, which is no reason to stop.
+                    if b.encoder.is_some() && !self.submit_behind(b) {
+                        break;
+                    }
+                    continue;
+                }
             }
             b.dispatches += 1;
             if b.dispatches >= limit {
@@ -708,192 +780,6 @@ impl GpuContext {
                 limit = (limit * 2).min(every);
             }
         }
-    }
-
-    pub(crate) fn build_plan(
-        &self,
-        rec: Recorder,
-        inputs: &[wgpu::Buffer],
-        outputs: &[wgpu::Buffer],
-        externals: &[wgpu::Buffer],
-    ) -> std::result::Result<Plan, String> {
-        if let Some(why) = rec.tainted {
-            return Err(format!("the call made {why}"));
-        }
-        let ext: FxMap<&wgpu::Buffer> = externals.iter().map(|b| (id_of(b), b)).collect();
-        let dummy = self.dummy();
-        if inputs.iter().any(|inp| inp == dummy || ext.get(&id_of(inp)).is_some_and(|e| *e == inp)) {
-            return Err("an input shares a buffer with a listed external tensor".into());
-        }
-        if externals.iter().any(|b| rec.taken.contains_key(&id_of(b))) {
-            return Err("a listed external tensor was allocated during the call".into());
-        }
-        let classify = |buf: &wgpu::Buffer, id: u64, op_idx: usize| -> Option<BufRole> {
-            if let Some(k) = inputs.iter().position(|inp| inp == buf) {
-                return Some(BufRole::Input(k));
-            }
-            if buf == dummy || ext.get(&id).is_some_and(|e| *e == buf) {
-                return Some(BufRole::External);
-            }
-            let takes = rec.taken.get(&id)?;
-            let gen_idx = takes.partition_point(|&t| t <= op_idx).checked_sub(1)?;
-            if gen_idx + 1 == takes.len()
-                && let Some(k) = outputs.iter().position(|o| o == buf)
-            {
-                return Some(BufRole::Output(k));
-            }
-            Some(BufRole::Internal(gen_idx))
-        };
-        let mut seen_bufs: FxMap<wgpu::Buffer> = FxMap::default();
-        let mut internal_by_gen: FxHashMap<(u64, usize), usize> = FxHashMap::default();
-        let mut internal_bufs: Vec<wgpu::Buffer> = Vec::new();
-        let mut intervals: Vec<LiveInterval> = Vec::new();
-        let mut output_written = vec![false; outputs.len()];
-        let mut input_min_sizes = vec![0u64; inputs.len()];
-        let mut output_min_sizes = vec![0u64; outputs.len()];
-        for (op_idx, op) in rec.ops.iter().enumerate() {
-            let mut visit = |buf: &wgpu::Buffer, min_end: u64| -> std::result::Result<(), String> {
-                let id = id_of(buf);
-                if let Some(known) = seen_bufs.get(&id) {
-                    if known != buf {
-                        return Err("two buffers share an id".into());
-                    }
-                } else {
-                    seen_bufs.insert(id, buf.clone());
-                }
-                match classify(buf, id, op_idx) {
-                    Some(BufRole::Input(k)) => input_min_sizes[k] = input_min_sizes[k].max(min_end),
-                    Some(BufRole::External) => {}
-                    Some(BufRole::Output(k)) => {
-                        output_written[k] = true;
-                        output_min_sizes[k] = output_min_sizes[k].max(min_end);
-                    }
-                    Some(BufRole::Internal(gen_idx)) => {
-                        if let Some(&idx) = internal_by_gen.get(&(id, gen_idx)) {
-                            intervals[idx].last_use = op_idx;
-                        } else {
-                            let idx = internal_bufs.len();
-                            internal_bufs.push(buf.clone());
-                            intervals.push(LiveInterval {
-                                size: buf.size(),
-                                usage: buf.usage(),
-                                first_use: op_idx,
-                                last_use: op_idx,
-                            });
-                            internal_by_gen.insert((id, gen_idx), idx);
-                        }
-                    }
-                    None => {
-                        return Err(format!(
-                            "{} reads a buffer from outside the call that is not listed",
-                            op.name
-                        ));
-                    }
-                }
-                Ok(())
-            };
-            match &op.kind {
-                TracedKind::Dispatch { buffers, .. } => {
-                    for b in buffers {
-                        visit(b, 0)?;
-                    }
-                }
-                TracedKind::Copy { src, src_off, dst, dst_off, len } => {
-                    visit(src, src_off.saturating_add(*len))?;
-                    visit(dst, dst_off.saturating_add(*len))?;
-                }
-                TracedKind::Clear { buf, bytes } => visit(buf, *bytes)?,
-            }
-        }
-        if let Some(k) = output_written.iter().position(|&w| !w) {
-            return Err(format!("result {k} was not written by the call"));
-        }
-        let (slot_of, slots) = alias_internal_intervals(&intervals);
-        let uniform_bytes = self.uniform_bytes(&rec.ops).map_err(|e| e.to_string())?;
-        // Only internal aliased slots + the plan's uniform buffer are pinned across replays;
-        // caller inputs are caller-owned and replay allocates fresh output buffers on each call.
-        let pinned = slots.iter().map(|s| s.size).sum::<u64>().saturating_add(uniform_bytes);
-        let max_each = self.plan_byte_limits().1;
-        if pinned > max_each {
-            return Err(format!("the plan would hold {pinned} bytes, more than {max_each}"));
-        }
-        let mut bucket_cands: FxHashMap<BucketKey, Vec<usize>> = FxHashMap::default();
-        let mut seen_cand = FxSet::default();
-        for (idx, buf) in internal_bufs.iter().enumerate() {
-            if seen_cand.insert(id_of(buf)) {
-                bucket_cands.entry((buf.size(), buf.usage())).or_default().push(idx);
-            }
-        }
-        let adopted: Vec<Option<wgpu::Buffer>> = {
-            let mut pool = self.pool();
-            let mut tried = FxSet::default();
-            let mut try_adopt = |member: usize, slot: &BufferSlot| -> Option<wgpu::Buffer> {
-                let cand = &internal_bufs[member];
-                (cand.size() == slot.size
-                    && cand.usage() == slot.usage
-                    && tried.insert(id_of(cand))
-                    && pool.adopt(cand))
-                .then(|| cand.clone())
-            };
-            slots
-                .iter()
-                .map(|slot| {
-                    slot.members.iter().find_map(|&m| try_adopt(m, slot)).or_else(|| {
-                        let cands = bucket_cands.get_mut(&(slot.size, slot.usage))?;
-                        while let Some(m) = cands.pop() {
-                            if let Some(buf) = try_adopt(m, slot) {
-                                return Some(buf);
-                            }
-                        }
-                        None
-                    })
-                })
-                .collect()
-        };
-        // `pool` lock is dropped before OOM-scoped driver allocation (never call `release_memory`
-        // inside `build_plan`, which would clear plans and bump `plan_epoch`).
-        let mut internal = Vec::with_capacity(slots.len());
-        for (slot, buf) in slots.iter().zip(adopted) {
-            let b = match buf {
-                Some(b) => b,
-                None => self
-                    .try_create_buf_oom("folo-gpu plan intermediate", slot.size, slot.usage, false)
-                    .map_err(|e| e.to_string())?,
-            };
-            debug_assert!(b.size() >= slot.size && b.usage() == slot.usage);
-            internal.push(b);
-        }
-        let frozen = self
-            .freeze_mapped(&rec.ops, |op_idx, b| {
-                let id = id_of(b);
-                match classify(b, id, op_idx).expect("classified in first pass") {
-                    BufRole::Input(k) => Buf::Input(k),
-                    BufRole::External => Buf::Fixed(b.clone(), None),
-                    BufRole::Output(k) => Buf::Output(k),
-                    BufRole::Internal(gen_idx) => {
-                        let idx = internal_by_gen[&(id, gen_idx)];
-                        Buf::Fixed(internal[slot_of[idx]].clone(), wgpu::BufferSize::new(intervals[idx].size))
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        let last =
-            std::sync::Mutex::new((0..frozen.dynamic.len()).map(|_| DynamicBindCache::default()).collect());
-        Ok(Plan {
-            id: NEXT_PLAN_ID.fetch_add(1, Ordering::Relaxed),
-            frozen,
-            signature: Vec::new(),
-            input_min_sizes,
-            output_sizes: output_min_sizes,
-            results: Vec::new(),
-            state_ids: Vec::new(),
-            state_versions: Vec::new(),
-            verified_epoch: AtomicU64::new(0),
-            bytes: pinned,
-            epoch: rec.epoch,
-            last,
-            _internal: internal,
-        })
     }
 
     pub(crate) fn replay_plan(&self, plan: &Plan, inputs: &[&wgpu::Buffer], results: &[&wgpu::Buffer]) {
