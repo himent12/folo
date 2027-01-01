@@ -80,7 +80,7 @@ pub use self::vit::{
     try_vit_window_unpartition,
 };
 pub use self::ws_repconv::{try_ws_repconv_fold, ws_repconv_fold};
-use crate::context::{GpuContext, GpuOptions, WeakGpuContext};
+use crate::context::{GpuContext, WeakGpuContext, adapter_from_env};
 use crate::error::GpuError;
 use crate::kernels::strided;
 use crate::pool::GpuBuffer;
@@ -310,7 +310,7 @@ fn contexts() -> &'static std::sync::Mutex<Vec<(Device, GpuContext)>> {
 /// ([`AdapterSummary::is_software`](crate::AdapterSummary::is_software)), unless `FOLO_GPU_ADAPTER` asks for it: a
 /// machine without a GPU often has one, and FOLO's own CPU kernels are usually much faster.
 pub fn auto_may_use(device: Device) -> bool {
-    context_for(device).is_none_or(|ctx| ctx.summary().suits_auto(GpuOptions::from_env().adapter.as_deref()))
+    context_for(device).is_none_or(|ctx| ctx.summary().suits_auto(adapter_from_env))
 }
 
 /// Context serving `device`, if registered through [`init`] or [`register`].

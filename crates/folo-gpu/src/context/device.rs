@@ -83,9 +83,9 @@ impl AdapterSummary {
         self.device_type == "Cpu"
     }
 
-    /// The rule of [`crate::auto_may_use`], where `asked` is [`GpuOptions::adapter`].
-    pub(crate) fn suits_auto(&self, asked: Option<&str>) -> bool {
-        !self.is_software() || asked.is_some()
+    /// The rule of [`crate::auto_may_use`], where `asked` gives [`GpuOptions::adapter`]. Only a software adapter needs it.
+    pub(crate) fn suits_auto(&self, asked: impl FnOnce() -> Option<String>) -> bool {
+        !self.is_software() || asked().is_some()
     }
 }
 
@@ -613,8 +613,12 @@ mod tests {
         ] {
             let a = AdapterSummary { device_type: device_type.into(), ..sample() };
             assert_eq!(a.is_software(), software, "{device_type}");
-            assert_eq!(a.suits_auto(None), !software, "{device_type}");
-            assert!(a.suits_auto(Some("0")) && a.suits_auto(Some("llvmpipe")), "{device_type}");
+            if software {
+                assert!(!a.suits_auto(|| None));
+                assert!(a.suits_auto(|| Some("0".into())) && a.suits_auto(|| Some("llvmpipe".into())));
+            } else {
+                assert!(a.suits_auto(|| unreachable!("a GPU needs no permission")), "{device_type}");
+            }
         }
         // As `new` writes it.
         assert_eq!(format!("{:?}", wgpu::DeviceType::Cpu), "Cpu");
