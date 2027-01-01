@@ -53,10 +53,10 @@ api_structs! {
         @opt pub about: Option<String> => "What published weights are (the line `folo weights list` prints); absent for other models.",
         @opt pub task: Option<String> => "What the model does when it is not a plain object detector, from the file's `folo.task` (docs/FORMAT.md): `segment`, `pose`, `classify`, `obb`, `semseg` or `depth`. `POST /api/predict` runs the first four of them; to evaluate, export or train, the server needs a detector. Left out for detectors and by older servers.",
         @opt pub path: Option<String> => "The weights file on the server's machine (`/` separators): what `folo train --weights`, `val --model` and `export --model` take there. Left out by the mock server and older servers.",
-        @opt pub v2: Option<ModelV2Config> => "Structural FOLO v2 recipe from the file's `folo.config` (docs/MODEL.md §11): spec, depth tier, stem/head flags, and active frontier modules (`fdr_loops`, `mhc_neck`, `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_cls_ctx`, `fdr_edge_sample`, `sparse_refine_k`, `sparse_refine_layers`, `sparse_refine_iter`). Present for `folo2-*` models; omitted for v1 models and older servers.",
+        @opt pub v2: Option<ModelV2Config> => "Structural FOLO v2 recipe from the file's `folo.config` (docs/MODEL.md §11): spec, depth tier, stem/head flags, and active frontier modules (`fdr_loops`, `mhc_neck`, `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_cls_ctx`, `fdr_edge_sample`, `vit_backbone`, `convnext_backbone`, `sta_rich`, `sparse_refine_k`, `sparse_refine_layers`, `sparse_refine_iter`). Present for `folo2-*` models; omitted for v1 models and older servers.",
     }
     /// [`Model::v2`]: structural FOLO v2 recipe extracted from `folo.config` (docs/MODEL.md §11).
-    [Copy, Eq] ModelV2Config {
+    [Eq] ModelV2Config {
         pub spec: u32 => "FOLO v2 architecture spec (`2` legacy or `3` compact).", @def pub plus: bool => "High-capacity `v2-Plus` depth tier.",
         @def pub iou_head: bool => "Separate localization-quality (`iou_out`) branch.", @def("default_true") pub spd_stem: bool => "Lossless `SPD(2x2) + Conv1x1` stem.",
         @def("default_true") pub fullpad: bool => "Relocated `FullPAD-Lite` FiLM gates on P3/P4 head inputs.", @flag pub mal_bias_prior: bool => "MAL focal bias prior on `cls.out.bias`.",
@@ -66,6 +66,9 @@ api_structs! {
         #[serde(default, skip_serializing_if = "is_zero_u32")] pub aifi_layers: u32 => "P5 AIFI 2-D sinusoidal-PE transformer encoder layers (`0` when disabled).",
         @flag pub fdr_cls_ctx: bool => "Inject classification branch feature context into Looped-FDR refinement.",
         @flag pub fdr_edge_sample: bool => "Differentiable 4-edge bilinear feature sampling inside Looped-FDR refinement.",
+        @opt pub vit_backbone: Option<String> => "ViT hybrid backbone in place of the standard CNN, e.g. `dinov2_s_reg4`. Left out for models without one and by older servers.",
+        @opt pub convnext_backbone: Option<String> => "ConvNeXt backbone in place of the standard CNN, e.g. `convnext_t`. Left out for models without one and by older servers.",
+        @flag pub sta_rich: bool => "Rich-STA refinement blocks in the detail stream beside `vit_backbone`.",
         #[serde(default, skip_serializing_if = "is_zero_u32")] pub sparse_refine_k: u32 => "Top-K proposal count for SparseQueryRefiner (`0` when disabled).",
         #[serde(default, skip_serializing_if = "is_zero_u32")] pub sparse_refine_layers: u32 => "Geometry-biased decoder layers in SparseQueryRefiner (`0` when disabled).",
         @flag pub sparse_refine_iter: bool => "Iterative per-layer multi-scale 9-point box re-sampling in SparseQueryRefiner.",
@@ -174,6 +177,9 @@ impl ModelV2Config {
             aifi_layers: 0,
             fdr_cls_ctx: false,
             fdr_edge_sample: false,
+            vit_backbone: None,
+            convnext_backbone: None,
+            sta_rich: false,
             sparse_refine_k: 0,
             sparse_refine_layers: 0,
             sparse_refine_iter: false,

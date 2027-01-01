@@ -406,7 +406,7 @@ impl SimRun {
             about: None,
             task: None,
             path: None,
-            v2: self.v2,
+            v2: self.v2.clone(),
         };
         (model, arch_name)
     }
