@@ -10,6 +10,7 @@ use folo_core::{DType, Tensor, f16};
 use rayon::prelude::*;
 use serde::Serialize;
 
+use super::checksum::{Reads, check_weights};
 use super::export::export_contents_any;
 use super::file::{FoloFile, Source};
 use super::meta::FloatDType;
@@ -326,10 +327,13 @@ fn open_and_validate_inputs(
 ) -> Result<ValidatedInputs> {
     check_min_inputs(paths.len(), min_inputs)?;
 
+    let reads = if opts.use_ema { Reads::Averaged } else { Reads::All };
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
         let f = FoloFile::open(path).map_err(|e| e.in_file(path))?;
         check_not_packed_or_quantized(path, &f)?;
+        // A greedy soup opens its files again and again, and a run that still trains can replace them in between.
+        check_weights(&f, reads, path.display())?;
         files.push(f);
     }
 

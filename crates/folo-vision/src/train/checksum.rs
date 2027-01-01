@@ -3,50 +3,14 @@
 
 use std::path::Path;
 
-use folo_nn::io::safetensors::FileDType;
-use folo_nn::io::{DATA_CRC_KEY, EMA_CRC_KEY, FoloFile, Namespace};
+use folo_nn::io::FoloFile;
+pub use folo_nn::io::Reads;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 
-/// The part of a checkpoint that somebody reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reads {
-    /// What an export takes: the averaged weights, or the trained ones of a checkpoint without them.
-    Averaged,
-    /// Anything more, such as the trained weights of a checkpoint that has averaged ones too.
-    All,
-}
-
-/// Whether what `reads` needs of `file` is what was written. `None` if the file has no checksum.
-fn intact(file: &FoloFile, reads: Reads) -> Option<bool> {
-    let train = &file.checkpoint()?.train;
-    let written = |key: &str| train.get(key)?.as_u64();
-    // An average exists only of floating tensors, so an export takes the others from the trained weights.
-    let averaged = reads == Reads::Averaged
-        && file.has_ema()
-        && !file.tensor_infos().iter().any(|t| {
-            let floating =
-                matches!(t.dtype, FileDType::F64 | FileDType::F32 | FileDType::F16 | FileDType::BF16);
-            !floating && Namespace::of(&t.name) == Namespace::Model
-        });
-    if averaged && let Some(ema) = written(EMA_CRC_KEY) {
-        return Some(file.ema_crc32().map(u64::from) == Some(ema));
-    }
-    Some(written(DATA_CRC_KEY)? == u64::from(file.data_crc32()))
-}
-
-/// Refuses a damaged checkpoint before its weights go into a new file. The damage would go along, and nothing would show
-/// it later: a weights file has no checksum, and inference does not compare the one of a checkpoint. A file without one
-/// passes.
+/// [`folo_nn::io::check_weights`], with `path` as FOLO shows it.
 pub fn check_weights(path: &Path, file: &FoloFile, reads: Reads) -> Result<()> {
-    if intact(file, reads) != Some(false) {
-        return Ok(());
-    }
-    Err(Error::Nn(folo_nn::Error::Load(format!(
-        "{} does not match its checksum: it is damaged, or another tool changed it. Copy it again if it was copied \
-         here. A tool that changes a checkpoint has to update or remove its checksums (docs/FORMAT.md)",
-        folo_api::json::path(path)
-    ))))
+    Ok(folo_nn::io::check_weights(file, reads, folo_api::json::path(path))?)
 }
 
 #[cfg(test)]
@@ -54,7 +18,8 @@ mod tests {
     use folo_core::Tensor;
     use folo_core::rng::Rng;
     use folo_nn::io::{
-        BestState, CheckpointParts, FileKind, ModelConfig, RngState, checkpoint_contents, write_checkpoint,
+        BestState, CheckpointParts, DATA_CRC_KEY, EMA_CRC_KEY, FileKind, ModelConfig, RngState,
+        checkpoint_contents, intact, write_checkpoint,
     };
     use folo_nn::optim::{Sgd, StandardGroups};
     use folo_nn::{DecayKind, EmaState, LrSchedule, ModelEma};
@@ -114,13 +79,17 @@ mod tests {
         [Reads::Averaged, Reads::All].map(|reads| intact(&file, reads))
     }
 
+    /// The same file with the first `old` in its header replaced by `new`, which is as long.
+    fn replaced(bytes: &[u8], old: &str, new: &str) -> Vec<u8> {
+        let at = bytes.windows(old.len()).position(|w| w == old.as_bytes()).unwrap();
+        let mut bytes = bytes.to_vec();
+        bytes[at..at + old.len()].copy_from_slice(new.as_bytes());
+        bytes
+    }
+
     /// The same file without the checksum `key`.
     fn without(bytes: &[u8], key: &str) -> Vec<u8> {
-        let key = format!("{key}\\\"");
-        let at = bytes.windows(key.len()).position(|w| w == key.as_bytes()).unwrap();
-        let mut bytes = bytes.to_vec();
-        bytes[at] = b'x';
-        bytes
+        replaced(bytes, &format!("{key}\\\""), &format!("x{}\\\"", &key[1..]))
     }
 
     #[test]
@@ -143,8 +112,13 @@ mod tests {
         // An export takes the integers from the trained weights.
         let index = checkpoint(&path, true, true);
         assert_eq!(answers(index.clone()), [good, good]);
-        for name in [INDEX, TRAINED, AVERAGED] {
-            assert_eq!(flipped(&index, name), [bad, bad], "{name}");
+        // The same with floating numbers that no average holds, because training averages F32 and F16 only.
+        let kind = |kind| format!(r#""dtype":"{kind}","shape":[3]"#);
+        let wide = replaced(&index, &kind("I64"), &kind("F64"));
+        assert_eq!(FoloFile::from_bytes(wide.clone()).unwrap().info(INDEX).unwrap().dtype.as_str(), "F64");
+        assert_eq!(answers(wide.clone()), [good, good]);
+        for (name, bytes) in [INDEX, TRAINED, AVERAGED].into_iter().flat_map(|n| [(n, &index), (n, &wide)]) {
+            assert_eq!(flipped(bytes, name), [bad, bad], "{name}");
         }
 
         let no_average = checkpoint(&path, false, false);

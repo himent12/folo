@@ -93,6 +93,15 @@ fn write_net(dir: &TestDir, name: &str, meta: &Metadata, w: Vec<f32>, b: Vec<f32
     path
 }
 
+/// Flips a bit of the tensor `name`. The same call again makes the file whole.
+fn flip(path: &Path, name: &str) {
+    let at = FoloFile::open(path).unwrap().info(name).unwrap().offsets.0;
+    let mut bytes = std::fs::read(path).unwrap();
+    let data = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    bytes[data + at] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+}
+
 fn assert_net_vals(
     file: &ModelFile,
     want_w: &[f32],
@@ -528,5 +537,30 @@ fn blockwise_average_has_the_bits_of_one_pass() {
             let err = average_float("t", &[numel], numel, &inputs).unwrap_err().to_string();
             assert!(err.contains("non-finite value"), "{err}");
         }
+    }
+}
+
+#[test]
+fn every_opening_finds_a_damaged_checkpoint() {
+    let dir = TestDir::new("soup-damaged");
+    let (meta, net) = (detect_meta("n", &["cat"]), |x: f32| SimpleNet::new(vec![x; 4], vec![x; 2], 7));
+    let inputs = ["a.folo", "b.folo"].map(|name| {
+        let path = dir.join(name);
+        write_ckpt(&path, &meta, &net(1.0), Some(&net(2.0)));
+        (path, 1.0)
+    });
+    let paths = inputs.each_ref().map(|(path, _)| path.clone());
+    for (use_ema, name) in [(true, "ema.layer.weight"), (false, "layer.weight")] {
+        let opts = SoupOptions { use_ema, fuse_bn: false };
+        validate_soup_inputs(&paths, &opts).unwrap();
+        // The file changes after the first look at it.
+        flip(&paths[1], name);
+        let errors = [validate_soup_inputs(&paths, &opts).err(), soup_to_bytes(&inputs, &opts).err()];
+        for error in errors {
+            let message = error.expect("refused").to_string();
+            assert!(message.contains("b.folo does not match its checksum"), "{message}");
+        }
+        flip(&paths[1], name);
+        soup_to_bytes(&inputs, &opts).unwrap();
     }
 }

@@ -294,16 +294,25 @@ fn a_damaged_checkpoint_is_not_exported() {
     let files = |dir: &Path| std::fs::read_dir(dir).map_or(0, |files| files.count());
 
     damage(&path);
-    let errors = specs
-        .map(|spec| models.export(&m, spec).err())
-        .into_iter()
-        .chain([F16, Onnx(Default::default())].map(|format| models.derived_weights(&m, format).err()));
-    for error in errors {
-        let body = error.expect("refused").body;
-        assert_eq!(body.code, "invalid_weights", "{}", body.message);
-        assert!(body.message.contains("/last.folo does not match its checksum"), "{}", body.message);
+    let refused = |error: Option<crate::error::Error>| {
+        let error = error.expect("refused");
+        let message = &error.body.message;
+        assert_eq!((error.status.as_u16(), &*error.body.code), (422, "invalid_weights"), "{message}");
+        assert!(message.contains("/last.folo does not match its checksum"), "{message}");
+    };
+    let derived = || [F16, Onnx(Default::default())].map(|format| models.derived_weights(&m, format).err());
+    specs.map(|spec| models.export(&m, spec).err()).into_iter().chain(derived()).for_each(refused);
+    assert!(files(&models.data_dir.join("exports")) == 0 && !models.weights_cache().exists());
+
+    // What an older server made of the damaged file is not served either.
+    let fk = FileKey::of(&path).unwrap();
+    let key = format!("v2|{}|{}|{}", fk.path.display(), fk.len, file_mtime_nanos(&fk));
+    let key = crate::util::fnv1a(key.as_bytes());
+    std::fs::create_dir_all(models.weights_cache()).unwrap();
+    for variant in ["f16.folo", "onnx"] {
+        std::fs::write(models.weights_cache().join(format!("m_1.{key:016x}.{variant}")), "old").unwrap();
     }
-    assert_eq!((files(&models.data_dir.join("exports")), files(&models.weights_cache())), (0, 0));
+    derived().into_iter().for_each(refused);
 
     // The same bit again, so the file is whole.
     damage(&path);
