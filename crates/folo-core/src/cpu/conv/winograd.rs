@@ -27,10 +27,17 @@ pub(super) fn odd_lines(channels: usize, tb: usize) -> usize {
     ((channels * tb).div_ceil(16) | 1) * 16
 }
 
+/// MEASURING ONLY, not for a merge. Bit 1: blocks of two panels. Bit 2: [`odd_lines`] in the stride-1 kernels. 0 is main.
+pub static BLOCKS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+
+pub(super) fn arm(bit: u8) -> bool {
+    BLOCKS.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
+}
+
 /// Floats between two transformed planes of the stride-1 kernels: [`odd_lines`] on CPUs with the AVX-512 GEMM kernel.
 /// On the others the gain was too small to keep (under 1% of folo-n on one thread with AVX2, none measured on more).
 pub(super) fn plane_stride(channels: usize, tb: usize) -> usize {
-    if uses_avx512() { odd_lines(channels, tb) } else { channels * tb }
+    if arm(2) && uses_avx512() { odd_lines(channels, tb) } else { channels * tb }
 }
 
 /// Whether `g` has the 3x3 stride-1 dilation-1 single-group shape Winograd handles.
@@ -255,7 +262,7 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
         }
         let planes = x.planes(img, hw);
         let planes_ref = &planes;
-        let pair = pairs_panels(o, 2 * NR, c);
+        let pair = arm(1) && pairs_panels(o, 2 * NR, c);
         // For AVX-512 both narrower widths are timed with up to 8 threads. With more, blocks keep their L2-sized one.
         let timed = threads <= TIMED_THREADS || !uses_avx512();
         #[cfg(target_arch = "x86_64")]
@@ -266,7 +273,8 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
             && g.p.padding == [1, 1]
             && g.h.is_multiple_of(TILE)
             && g.w.is_multiple_of(TILE)
-            && has_avx2_fma();
+            && has_avx2_fma()
+            && (arm(1) || !crate::cpu::gemm::uses_avx512());
         #[cfg(not(target_arch = "x86_64"))]
         let narrow = false;
         let tb = block_tiles((tiles, threads), (c, o), (XI, MAX_MULT), (pair && timed, narrow));
@@ -291,7 +299,10 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
             let vall_ref = &vall[off..];
             // Every panel of every block has its own `XI` planes, all with room for `MR` rows.
             let panel_len = XI * plane_stride(MR, tb);
-            let m_total = blocks.checked_mul(pm).and_then(|v| v.checked_mul(panel_len));
+            let m_base = |b: usize, part: usize| {
+                if arm(2) { (b * pm + part) * panel_len } else { (b * o + part * MR) * XI * tb }
+            };
+            let m_total = blocks.checked_mul(if arm(2) { pm * panel_len } else { XI * o * tb });
             if blocks * pm < threads && c.saturating_mul(o) >= 8192 && m_total.is_some_and(|v| v <= (1 << 24))
             {
                 // Parallelize across the `XI` independent GEMM planes into `mall` before parallel `out_tx` over `o`.
@@ -303,7 +314,7 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
                     let (b, part) = (bp / pm, bp % pm);
                     let (o0, o1) = (part * MR, ((part + 1) * MR).min(o));
                     let (mo, v) = (o1 - o0, &vall_ref[b * vlen..(b + 1) * vlen]);
-                    let (base, vs, ms) = (bp * panel_len, plane_stride(c, tb), plane_stride(mo, tb));
+                    let (base, vs, ms) = (m_base(b, part), plane_stride(c, tb), plane_stride(mo, tb));
                     for xi in part_range(XI, xi_parts, xp) {
                         let a = &u[(xi * pm + part) * c * MR..(xi * pm + part + 1) * c * MR];
                         let bv = &v[xi * vs..][..c * tb];
@@ -318,7 +329,7 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
                     let (b, part) = (q / pm, q % pm);
                     let (o0, o1) = (part * MR, ((part + 1) * MR).min(o));
                     out_tx(
-                        &mall_ref[q * panel_len..][..XI * plane_stride(o1 - o0, tb)],
+                        &mall_ref[m_base(b, part)..][..XI * plane_stride(o1 - o0, tb)],
                         o0..o1,
                         blk(b),
                         planes_ref,

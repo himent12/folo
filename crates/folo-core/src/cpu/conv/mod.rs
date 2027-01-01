@@ -49,6 +49,7 @@ use small_c::{small_c_forward, uses_small_c};
 pub use stem_spd::try_stem_spd12_silu;
 #[cfg(not(target_arch = "wasm32"))]
 pub use up2x::try_project_up2x;
+pub use winograd::BLOCKS;
 #[cfg(test)]
 pub(crate) use winograd::calls as winograd_calls;
 pub(crate) use winograd::{transform_weights, uses_winograd, winograd_forward, winograd_forward_at};
