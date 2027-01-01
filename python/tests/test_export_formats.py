@@ -373,15 +373,21 @@ class TestConverters(_Case):
         trt.OnnxParser.return_value.parse.assert_called_with(b"onnx float16")
         trt.Builder.return_value.create_builder_config.return_value.set_flag.assert_not_called()
         wrong, unseen = layer("b", "Float", LayerType="correlation"), layer(joined, "Float", LayerType="fusion")
-        for layers, found in (([conv, wrong], "Float, Half"), ([conv, unseen], "Float, Half"), ([layer("Mul", "Half")], "no type at all"), (["Conv_0"], "no type at all")):
+        for layers, found in (
+            ([conv, wrong], "Float, Half"), ([conv, unseen], "Float, Half"), ([layer("Mul", "Half")], "no type at all"), (["Conv_0"], "no type at all"),
+            ([layer("a", "BFloat16", LayerType="correlation")], "BFloat16"), ([layer("/decode/Conv", "Half", LayerType="kgen")], "no type at all"),
+            ([conv, layer("b", LayerType="correlation")], "Half, no type at all"), ([conv, layer("__myl_conv_1", "Float")], "Float, Half"),
+        ):
             told.return_value = json.dumps({"Layers": layers})
             with self.subTest(found), self.assertRaisesRegex(folo.FoloError, f"should read FP16, but it lists {found}"): self.model.export("tensorrt", half=True)
 
     def test_tensorrt_that_does_not_tell_how_it_builds_fp16(self) -> None:
         self.assertIn("(TensorRT 11 and newer: without --fp16, from an FP16 graph): trtexec", str(self.model.export("tensorrt", half=True, dry_run=True)))
         self.assertNotIn("FP16 graph", str(self.model.export("tensorrt", dry_run=True)))
-        self.program("trtexec", "sys.exit('libcuda.so.1 is missing')")
-        with self.assertRaisesRegex(folo.FoloError, "does not list its options:\nlibcuda.so.1 is missing"): self.model.export("tensorrt", half=True)
+        for broken in ("sys.exit('libcuda.so.1 is missing')", "print('  --saveEngine=<file>'); sys.exit('libcuda.so.1 is missing')"):
+            self.program("trtexec", broken)
+            with self.subTest(broken), self.assertRaisesRegex(folo.FoloError, r"does not list its options \(exit code 1\):\n(.|\n)*libcuda.so.1 is missing"):
+                self.model.export("tensorrt", half=True)
         (self.bin / "trtexec").unlink(missing_ok=True)
         (self.bin / "trtexec.cmd").unlink(missing_ok=True)
         self.modules(tensorrt=SimpleNamespace())

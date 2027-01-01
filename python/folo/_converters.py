@@ -191,15 +191,18 @@ def reads_fp16_from_the_graph(tool: Tool) -> bool:
         except (ImportError, OSError, AttributeError) as exc:
             raise FoloError(f"cannot load TensorRT to see how it builds FP16 engines: {exc}", code="export_failed") from exc
     try:
-        text = subprocess.run(
+        done = subprocess.run(
             (program, "--help"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
             encoding="utf-8", errors="replace",
-        ).stdout
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise FoloError(f"cannot ask trtexec how it builds FP16 engines: {exc}", code="export_failed") from exc
-    if re.search(r"^\s*--saveEngine\b", text, re.MULTILINE) is None:
-        raise FoloError(f"trtexec --help does not list its options:\n{text.strip()[-3000:]}", code="export_failed")
-    return re.search(r"^\s*--fp16\b", text, re.MULTILINE) is None
+    # A list that was cut off could lack the switch of a version that has it.
+    if done.returncode != 0 or re.search(r"^\s*--saveEngine\b", done.stdout, re.MULTILINE) is None:
+        raise FoloError(
+            f"trtexec --help does not list its options (exit code {done.returncode}):\n{done.stdout.strip()[-3000:]}", code="export_failed",
+        )
+    return re.search(r"^\s*--fp16\b", done.stdout, re.MULTILINE) is None
 
 
 def _require_fp16(layers: Sequence[Any]) -> None:
@@ -207,20 +210,25 @@ def _require_fp16(layers: Sequence[Any]) -> None:
 
     Only convolutions count: the decode at the end of FOLO's FP16 graph keeps some steps in FP32.
     """
-    listed = [layer for layer in layers if isinstance(layer, dict)]
+    def is_convolution(layer: Mapping[str, Any]) -> bool:
+        kind, pattern = " ".join(str(layer[k]) for k in ("LayerType", "ParameterType") if layer.get(k)), "conv(?!ert)|corr"
+        # TensorRT 11 calls them `correlation`, or `fusion` when one is joined with the steps after it, which only its name tells.
+        # Next to another kind a name does not count, because it comes from the graph and can say anything.
+        if re.search(pattern, kind, re.IGNORECASE):
+            return True
+        return kind.lower() in ("", "fusion") and re.search(pattern, str(layer.get("Name")), re.IGNORECASE) is not None
 
-    def says(layer: Mapping[str, Any], *keys: str) -> bool:
-        return re.search("conv(?!ert)|corr", " ".join(str(layer.get(k)) for k in keys), re.IGNORECASE) is not None
+    def reads(layer: Mapping[str, Any]) -> List[str]:
+        # TensorRT 10 has the type inside the format.
+        types = [str(t.get("Datatype") or t.get("Format/Datatype") or t.get("Format")) for t in layer.get("Inputs") or ()]
+        return types or ["no type at all"]
 
-    # TensorRT 11 calls them `correlation`, or `fusion` when one is joined with the steps after it, which only its name tells.
-    # Other names do not count next to a kind, because they come from the graph and can say anything.
-    found = [x for x in listed if says(x, "LayerType", "ParameterType") or (x.get("LayerType") == "fusion" and says(x, "Name"))]
-    found = found or [x for x in listed if says(x, "Name")]
-    # TensorRT 10 has the type inside the format.
-    types = {str(t.get("Datatype") or t.get("Format/Datatype") or t.get("Format")) for layer in found for t in layer.get("Inputs", ())}
-    if not types or not all(re.search("half|fp16|float16", t, re.IGNORECASE) for t in types):
-        told = ", ".join(sorted(types)) or "no type at all"
-        raise FoloError(f"TensorRT built an engine whose convolutions should read FP16, but it lists {told}", code="export_failed")
+    found = [reads(layer) for layer in layers if isinstance(layer, dict) and is_convolution(layer)] or [reads({})]
+    types = {t for each in found for t in each}
+    if not all(re.search(r"\b(half|fp16|float16)\b", t, re.IGNORECASE) for t in types):
+        raise FoloError(
+            f"TensorRT built an engine whose convolutions should read FP16, but it lists {', '.join(sorted(types))}", code="export_failed",
+        )
 
 
 def _engine_steps(job: Job, target: Path) -> List[ExportStep]:
