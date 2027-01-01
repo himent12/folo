@@ -5,12 +5,14 @@
 //! - `export.rs`: `folo export` (`.folo` and ONNX with independent dynamic axes and `folo2-*` support).
 //! - `predict/`: `predict` (static images/folders, `--stdin-rgb24` / `--reset-tags`, HTTP/HTTPS MJPEG streams, ByteTrack `--track`, `--save`).
 //! - `profile.rs`: `profile` (device/model preset profiler and latency-budget recommender).
+//! - `tensor_cores.rs`: the note when `f16` runs without the GPU's tensor cores.
 //! - `thresholds.rs`: calibrated per-class F1 threshold persistence (`--save-thresholds`) and loading (`--thresholds`).
 
 mod diag;
 mod export;
 mod predict;
 mod profile;
+mod tensor_cores;
 mod thresholds;
 
 pub use export::export;
@@ -182,13 +184,16 @@ pub(crate) fn place(command: &str, rt: &InferRuntimeArgs) -> Result<(Device, Pre
         eprintln!("note: --half: {why}");
     }
     let precision = if half && fallback.is_none() { Precision::F16 } else { Precision::F32 };
-    if rt.tensor_cores {
-        if precision != Precision::F16 {
+    if precision != Precision::F16 {
+        if rt.tensor_cores {
             eprintln!("{TC_F16_NOTE}");
-        } else if let Some(ctx) = folo_gpu::context_for(device)
-            && !ctx.tensor_cores()
-        {
-            eprintln!("note: --tensor-cores: {}", ctx.tensor_cores_status());
+        }
+    } else if let Some(ctx) = folo_gpu::context_for(device)
+        && !ctx.tensor_cores()
+    {
+        let can_run = || folo_gpu::kernels::coop::adapter_unavailable_reason(ctx.adapter()).is_none();
+        if let Some(note) = tensor_cores::note(rt.tensor_cores, &ctx.tensor_cores_status(), can_run) {
+            eprintln!("{note}");
         }
     }
     Ok((device, precision))

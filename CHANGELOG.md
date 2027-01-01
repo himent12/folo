@@ -6,6 +6,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 ## Unreleased
 
 ### Fixed
+- `--half` ran slower without a word when the GPU's tensor cores failed to start: because its memory was full, the
+  driver refused them or their self-test gave a wrong result. `folo` now prints a note with the reason
+  ([docs/GPU.md](docs/GPU.md#tensor-cores-cooperative-matrices)).
 - Studio's run page stood still when a run went back to its last checkpoint unseen: stopped and resumed while the page was
   disconnected, or a cloud run that lost its worker. It kept the steps of the lost attempt until training had passed them.
   It now shows the new attempt.
