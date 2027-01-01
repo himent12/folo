@@ -159,7 +159,8 @@ fn gradients_of_the_casting_transpose_match_central_differences() {
         v.iter().map(|v| (v.clamp(-1.9, 1.9) * 64.0).round() / 64.0).collect()
     };
     // Whole vectors, which take the one-pass kernel, and rows and columns that are none.
-    for (shape, one_pass) in [([2usize, 8, 12], true), ([2, 5, 7], false)] {
+    let steps = ["strided_transpose", "cast_any"];
+    for (shape, kernels) in [([2usize, 8, 12], &["cast_transpose_vec4"][..]), ([2, 5, 7], &steps)] {
         let [b, rows, cols] = shape;
         let (x, g) = (coarse(&shape, 61), coarse(&[b, cols, rows], 62));
         let moved_to = |i: usize| {
@@ -174,8 +175,7 @@ fn gradients_of_the_casting_transpose_match_central_differences() {
                 ctx.trace_begin();
                 let t = f();
                 let ops: Vec<_> = ctx.trace_end().into_iter().map(|op| op.name).collect();
-                let passes = if one_pass { ops == ["cast_transpose_vec4"] } else { ops.len() == 2 };
-                assert!(passes, "{shape:?} {from:?} -> {to:?}: {ops:?}");
+                assert_eq!(ops, kernels, "{shape:?} {from:?} -> {to:?}");
                 f32v(&t)
             };
             let leaf = on_gpu(&x, shape, from).detach().requires_grad_();

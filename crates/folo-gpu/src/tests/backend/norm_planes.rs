@@ -93,8 +93,8 @@ fn coarse(shape: &[usize], seed: u64, center: f32) -> Tensor {
 
 /// The LayerNorm of a `[B, C, N]` map as `[B, N, C]` tokens, in f64 and straight from its definition. With a loss
 /// `Σ g · y`, `direct` is the part of its gradient that ignores that `x` also moves the mean and the variance.
-fn definition(x: &[f32], w: &[f32], b: &[f32], g: &[f32]) -> (Vec<f64>, Vec<f64>) {
-    let (c, n) = (w.len(), 12);
+fn definition(n: usize, x: &[f32], w: &[f32], b: &[f32], g: &[f32]) -> (Vec<f64>, Vec<f64>) {
+    let c = w.len();
     let (mut y, mut direct) = (Vec::new(), vec![0.0; x.len()]);
     for (i, image) in x.chunks(c * n).enumerate() {
         for t in 0..n {
@@ -122,6 +122,16 @@ fn central_differences(v: &[f32], picks: &[usize], h: f32, f: impl Fn(&[f32]) ->
     picks.iter().map(|&i| (at(i, v[i] + h) - at(i, v[i] - h)) / (2.0 * f64::from(h))).collect()
 }
 
+/// The largest distance between the two, relative to the largest value of `want`. It is infinite when they cannot be
+/// compared: `f64::max` skips NaN, so a gradient full of NaN would look exact.
+fn peak_error(got: &[f64], want: &[f64]) -> f64 {
+    let peak = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if got.len() != want.len() || peak == 0.0 || !got.iter().chain(want).all(|v| v.is_finite()) {
+        return f64::INFINITY;
+    }
+    got.iter().zip(want).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / peak
+}
+
 /// The backward against central differences of the forward kernel, and of the definition in f64. An error that the
 /// forward and the backward share shows in the second.
 #[test]
@@ -147,7 +157,7 @@ fn gradients_match_central_differences() {
             };
             let leaves: [Tensor; 3] = std::array::from_fn(|k| lift(&inputs[k], dev, dtypes[k]));
             let y = run(leaves.each_ref());
-            let (want_y, direct) = definition(&vals[0], &vals[1], &vals[2], &gv);
+            let (want_y, direct) = definition(n, &vals[0], &vals[1], &vals[2], &gv);
             let want_y: Vec<f32> = want_y.iter().map(|&v| v as f32).collect();
             let tol = if out == DType::F16 { 1e-3 } else { 2e-6 };
             crate::tests::assert_close(&f32_v(&f32_t(&y)), &want_y, tol, tol, "the definition");
@@ -158,8 +168,9 @@ fn gradients_match_central_differences() {
             let grads = assert_traced_ops(&ctx, ops, || y.backward_with(&seed).unwrap());
             for (k, name) in ["x", "weight", "bias"].into_iter().enumerate() {
                 let what = format!("{shape:?} {param_dt:?} -> {out:?}: gradient of {name}");
-                let picks: Vec<usize> =
-                    (0..vals[k].len()).step_by(if k == 0 { stride } else { 1 + stride / 4 }).collect();
+                // With the last element, so that the channels of the last block count for the parameters too.
+                let (len, step) = (vals[k].len(), if k == 0 { stride } else { 1 + stride / 4 });
+                let picks: Vec<usize> = (0..len).filter(|i| i % step == 0 || i + 1 == len).collect();
                 // The output is linear in the weight and the bias, so their steps can be large.
                 let h = match (k, out) {
                     (0, DType::F32) => 1.0 / 32.0,
@@ -176,22 +187,27 @@ fn gradients_match_central_differences() {
                 let exact = central_differences(&vals[k], &picks, 1.0 / 128.0, |v| {
                     let mut t = vals.each_ref().map(Vec::as_slice);
                     t[k] = v;
-                    loss(&definition(t[0], t[1], t[2], &gv).0)
+                    loss(&definition(n, t[0], t[1], t[2], &gv).0)
                 });
-                let peak = exact.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-                let error = |got: &[f64], want: &[f64]| {
-                    got.iter().zip(want).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / peak
-                };
                 let got = f32_v(&f32_t(grads.get(&leaves[k]).unwrap()));
                 let got: Vec<f64> = picks.iter().map(|&i| f64::from(got[i])).collect();
                 // Differences of F16 tokens see their rounding, the gradient of `x` itself is F16.
                 let tol = if out == DType::F16 { 2e-2 } else { 2e-3 };
-                assert!(error(&got, &kernel) < tol, "{what}: {} from the kernel", error(&got, &kernel));
-                assert!(error(&got, &exact) < 2e-3, "{what}: {} from the definition", error(&got, &exact));
+                for (want, tol, from) in [(&kernel, tol, "the kernel"), (&exact, 2e-3, "the definition")] {
+                    let error = peak_error(&got, want);
+                    assert!(error < tol, "{what}: {error} from {from}");
+                    for i in [0, got.len() - 1] {
+                        let mut broken = got.clone();
+                        broken[i] = f64::NAN;
+                        assert_eq!(peak_error(&broken, want), f64::INFINITY, "{what}: NaN passes");
+                    }
+                }
                 if k == 0 {
                     // Both comparisons are sharp enough to refuse a backward without the mean and the variance.
                     let wrong: Vec<f64> = picks.iter().map(|&i| direct[i]).collect();
-                    assert!(error(&wrong, &kernel) > 2.0 * tol && error(&wrong, &exact) > 0.05, "{what}");
+                    let errors = [&kernel, &exact].map(|want| peak_error(&wrong, want));
+                    assert!(errors[0] > 2.0 * tol && errors[1] > 0.05, "{what}: {errors:?}");
+                    assert!(errors.iter().all(|e| e.is_finite()), "{what}: {errors:?}");
                 }
             }
         }
