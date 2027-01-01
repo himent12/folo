@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import contextlib, json, os, subprocess, sys, unittest, warnings
 from itertools import product
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
 from unittest import mock
 
 import _helpers
 import folo
 from folo import _cli
+from folo._ffi import _platform_lib_name
 from folo._video import track_flags
 from folo._weights import resolve_weights
+from folo.benchmark import _measure
 from folo.model import _tracker_settings
 
 # Logs its arguments, then answers like the real program. `--name` picks what a training run does.
@@ -341,15 +343,18 @@ class TestCliBridge(unittest.TestCase):
                 for lib in (self.tmp / folder, self.tmp / folder / "libfolo_ffi.so"):  # Whether it exists is for the library to say.
                     with self.subTest(lib=lib):
                         self.assertEqual(_cli.find_cli(lib=lib), expected)
-                        self.assertEqual(folo.Folo(self.weights, lib=lib)._program, expected)
+                        self.assertEqual(_cli.find_cli(folo.Folo(self.weights, lib=lib)._cli), expected)
                         with mock.patch.dict(os.environ, {"FOLO_LIB": str(lib)}): self.assertEqual(_cli.find_cli(), expected)
             if os.name == "posix":  # Windows needs a privilege for links.
-                (self.tmp / "linked.so").symlink_to(self.tmp / "new" / "debug" / "libfolo_ffi.so")
-                self.assertEqual(_cli.find_cli(lib=self.tmp / "linked.so"), cargo)
+                program("links")
+                link = self.tmp / "links" / _platform_lib_name()
+                link.symlink_to(self.tmp / "new" / "debug" / link.name)
+                for lib in (link, link.parent):  # The library is loaded from new/debug, so the program beside the link is another.
+                    with self.subTest(lib=lib): self.assertEqual(_cli.find_cli(lib=lib), cargo)
             os.environ["FOLO_LIB"] = str(self.tmp / "package" / "_libs")
             self.assertEqual(_cli.find_cli(lib=self.tmp / "new" / "debug"), cargo)
             self.assertEqual(_cli.find_cli(self.cli, self.tmp / "new" / "debug"), str(self.cli.resolve()))
-            self.assertEqual(folo.Folo(self.weights, lib=self.tmp / "new" / "debug", cli=self.cli)._program, self.cli)
+            self.assertEqual(folo.Folo(self.weights, lib=self.tmp / "new" / "debug", cli=self.cli)._cli, self.cli)
             os.environ["FOLO_CLI"] = str(self.cli)
             self.assertEqual(_cli.find_cli(lib=self.tmp / "new" / "debug"), str(self.cli.resolve()))
 
@@ -382,11 +387,37 @@ class TestCliBridge(unittest.TestCase):
                         with contextlib.suppress(folo.FoloError, IndexError): run(**options)  # The stub has no answer to some of them.
                         calls = {path.parent.name: json.loads(path.read_text().splitlines()[-1])[0] for path in self.tmp.glob("*/calls.jsonl")}
                         self.assertEqual(calls, {named: command})
-            # An exported model looks for it later, to read the labels.
-            with mock.patch.object(folo.Folo, "detector", new_callable=mock.PropertyMock) as detector:
-                detector.return_value.validate.return_value = {}
-                with contextlib.suppress(KeyError): model(exported, lib=lib).val("data.yaml")
-                self.assertEqual(detector.return_value.validate.call_args[1]["cli"], str(programs["new"].resolve()))
+            # These two look for it later, to read the labels.
+            expected, later = str(programs["new"].resolve()), mock.Mock(side_effect=EOFError)
+            with mock.patch.object(folo.Folo, "detector", mock.Mock(validate=later, classes=["dog"])), mock.patch.object(folo.Folo, "export"):
+                with self.assertRaises(EOFError): model(exported, lib=lib).val("data.yaml")
+                self.assertEqual(os.fspath(later.call_args[1]["cli"]), expected)
+                if _helpers.optional_import("numpy"):
+                    later.reset_mock()
+                    with mock.patch("folo.runtimes.ExportedDetector") as detector, self.assertRaises(EOFError):
+                        detector.return_value.__enter__.return_value.validate = later
+                        _measure(model(lib=lib), "onnx", self.tmp, self.weights, "data.yaml", "val", 640, None, False, (), 1, False)
+                    self.assertEqual(os.fspath(later.call_args[1]["cli"]), expected)
+
+    def test_a_library_without_a_program_never_runs_the_one_of_another_library(self) -> None:
+        (self.tmp / "alone").mkdir()
+        (self.tmp / "other").mkdir()
+        program = _helpers.write_program(self.tmp / "other" / "stand-in", _STUB)
+        masks = _helpers.write_folo_header(self.tmp / "masks.folo", task="segment")
+        env = {"FOLO_CLI": "", "FOLO_LIB": str(self.tmp / "other"), "PATH": "", "FOLO_WEIGHTS_DIR": str(self.tmp / "cache")}
+        with mock.patch.dict(os.environ, env), mock.patch.object(_cli, "_candidate_paths", lambda name: []), \
+                mock.patch.object(_cli, "_exe_name", lambda: program.name):
+            # Without a program, a model still opens, and an export that needs none is still planned.
+            model, other = (folo.Folo(path, device="cpu", lib=self.tmp / "alone") for path in (self.weights, masks))
+            self.assertTrue(cast(folo.ExportPlan, model.export("onnx", dry_run=True)).ready)
+            self.assertFalse(cast(folo.ExportPlan, other.export("onnx", dry_run=True)).ready)
+            for run in (
+                lambda: model.val("data.yaml"), lambda: model.predict("clip.mp4"), lambda: model.train("data.yaml", verbose=False),
+                lambda: model.export("folo", int8=True, data="data.yaml"), lambda: other.export("onnx"),
+                lambda: folo.Folo("folo-n", auto_download=True, lib=self.tmp / "alone"),
+            ):
+                with self.assertRaises(folo.FoloCliNotFoundError): run()
+        self.assertFalse((self.tmp / "other" / "calls.jsonl").exists())
 
 
 class TestStopping(unittest.TestCase):

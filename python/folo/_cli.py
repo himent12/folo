@@ -14,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Generator, Iterator, List, Mapping, NoReturn, Optional, Sequence, Tuple, cast
 
-from ._ffi import PathLike, _candidate_paths
+from ._ffi import PathLike, _candidate_paths, _platform_lib_name
 from .errors import FoloCliError, FoloCliNotFoundError, _invalid_config
 
 Record = Dict[str, Any]
@@ -49,8 +49,9 @@ def find_cli(cli: Optional[PathLike] = None, lib: Optional[PathLike] = None) -> 
     on_path = [Path(d) / exe for d in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(d)]
     same_build: List[Path] = []
     if library := (os.fspath(lib) if lib is not None else os.environ.get("FOLO_LIB", "").strip()):
-        named = Path(library).resolve()  # As it is loaded: a link leads to its build.
-        folder = named if named.is_dir() else named.parent
+        named = Path(library)
+        # As it is loaded: a link leads to its build, also one inside a folder.
+        folder = (named / _platform_lib_name() if named.is_dir() else named).resolve().parent
         # Cargo puts both in one folder, and a copy of the library in `deps`. A package has a folder for each.
         same_build = [{"deps": folder.parent, "_libs": folder.parent / "_bin"}.get(folder.name, folder) / exe]
     for candidate in (*same_build, Path(__file__).resolve().parent / "_bin" / exe, *_candidate_paths(exe), *on_path):
@@ -60,6 +61,16 @@ def find_cli(cli: Optional[PathLike] = None, lib: Optional[PathLike] = None) -> 
         "this needs the `folo` command-line program, and none was found. Build it with "
         "`cargo build --release -p folo-cli`, or set FOLO_CLI=/path/to/folo"
     )
+
+
+class ProgramOf(os.PathLike[str]):
+    """The ``folo`` program that fits ``lib``. It is looked up, and may be missing, only where a program is run."""
+
+    def __init__(self, lib: PathLike) -> None:
+        self.lib = lib
+
+    def __fspath__(self) -> str:
+        return find_cli(lib=self.lib)
 
 
 def _text(value: Any) -> str:
