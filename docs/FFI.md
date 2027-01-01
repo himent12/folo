@@ -60,6 +60,9 @@ flags.
   row padding included, must be initialized, and no thread may write to them until the call returns: edge refinement on
   a GPU reads them again after the network has run. After that you may reuse or free the source.
   `folo_detector_profile_rgb` copies its probe once, because it predicts it many times.
+- **Memory kept for reuse**: on the CPU, the library holds on to freed buffers, up to 1 GiB. Under a memory limit on
+  Linux it is a quarter of the limit and at least 64 MiB, read once when the first model is loaded
+  ([DOCKER.md](DOCKER.md#memory-limits)).
 - **Pixel formats**: `FoloImageView.channels` takes a `FoloPixelFormat`: `FOLO_PIXEL_RGB24` (3), `FOLO_PIXEL_RGBA32`
   (4), `FOLO_PIXEL_BGR24` or `FOLO_PIXEL_BGRA32`. The plain channel counts 3 and 4 still mean RGB and RGBA. Pass
   OpenCV and Windows bitmap frames as BGR or BGRA instead of converting them: red and blue trade places while the

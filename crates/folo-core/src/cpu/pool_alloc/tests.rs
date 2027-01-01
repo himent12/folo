@@ -376,3 +376,10 @@ fn idle_tls_credit_is_reclaimed_when_tls_global_cap_is_exhausted() {
     drop((fresh, idle_slots));
     assert_drained(&RECLAIM_CACHE);
 }
+
+#[test]
+fn cache_limit_for_a_memory_limit() {
+    let mib = |memory: u64| limit_for(memory << 20) >> 20;
+    assert_eq!([0, 100, 256, 512, 2048, 4096, 1 << 20].map(mib), [64, 64, 64, 128, 512, 1024, 1024]);
+    assert_eq!(limit_for(u64::MAX), DEFAULT_LIMIT);
+}

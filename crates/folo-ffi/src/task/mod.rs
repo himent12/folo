@@ -35,7 +35,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::device::{adapter_name, resolve_target, tensor_core_info};
+use crate::device::{adapter_name, fit_cpu_cache, resolve_target, tensor_core_info};
 use crate::error::{
     FfiError, FfiResult, alloc_owned_cstring, check_non_empty_path, lock_unpoisoned, make_cstring, to_json,
     validate_imgsz,
@@ -142,6 +142,7 @@ fn open<M: TaskNet>(path: &Path, opts: &LoadOptions) -> FfiResult<TaskHandle<M>>
         let message = format!("precision `int8` is for detection, not for {} models", M::TASK);
         return Err(FfiError::new(crate::error::FoloStatus::NotSupported, message));
     }
+    fit_cpu_cache();
     // Read, not mapped: another program could truncate the file while its weights are loaded.
     let bytes =
         std::fs::read(path).map_err(|e| FfiError::io(format!("cannot read {}: {e}", path.display())))?;

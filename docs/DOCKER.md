@@ -52,6 +52,26 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" folo \
 `docker stop` sends Ctrl+C: `folo serve` shuts down cleanly, and `folo train` stops after its current batch and keeps
 the last epoch's checkpoint. Docker kills the process after 10 seconds, so give a training run more time: `docker stop --time 120 <name>`.
 
+## Memory limits
+
+With a memory limit, such as `docker run --memory 512m` or `resources.limits.memory` in Kubernetes, FOLO keeps less
+memory for reuse. On the CPU it holds on to the buffers of finished pictures and training steps, because asking the
+system for new ones takes time. Without a limit that can be up to 1 GiB. With one it is at most a quarter of the
+limit, but never less than 64 MiB. `folo` reads the limit when it starts, and the Python package and the C library
+when they load their first model.
+
+- **Several processes** in one container share its limit, but each takes its own quarter. Four workers with a model each
+  can keep as much as the whole limit, so give such a container more memory or start fewer workers.
+- **Limits of a group above** count too, such as a Kubernetes pod or a systemd slice. The smallest one decides, also
+  when other programs in that group already use most of it.
+- **There is no setting** for it in `folo` and in Python. A Rust program decides for itself: it keeps up to 1 GiB unless
+  it calls `folo_core::cpu::set_buffer_cache_limit`, or `fit_buffer_cache` with the result of `folo_data::memory_limit`.
+
+The smaller amount costs little time. With what it is in a 512 MB container (128 MiB), `folo-n` on a laptop CPU took
+about 1% longer for a photo at 960 and no longer at 640. After 24 photos of different shapes at 960 the process had used
+236 MiB instead of 345 MiB. Training steps at 320 with the amounts of a 1 GB and a 2 GB container took as long as
+without a limit.
+
 ## GPUs
 
 FOLO's GPU backend is wgpu on Vulkan, not CUDA. A container needs the Vulkan loader, which the image has, and the

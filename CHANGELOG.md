@@ -29,6 +29,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
   could be wrong too ([docs/API.md](docs/API.md)).
+- In a container with a small memory limit, the system could stop FOLO, because it keeps up to 1 GiB of freed memory on
+  the CPU. With 512 MB and pictures of many sizes at 960, that happened within 15 pictures. It now keeps at most a
+  quarter of the limit ([docs/DOCKER.md](docs/DOCKER.md#memory-limits)).
 - Windows: `folo.exe` and `folo-desktop.exe` from the release archives start without the Visual C++ runtime, which is
   not part of Windows. The Python wheel never needed it.
 - The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`

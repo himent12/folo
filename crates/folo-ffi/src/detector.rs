@@ -16,7 +16,7 @@ use folo_vision::preset::{CheckpointProfile, ResolvedInference, profile_predicto
 use folo_vision::{Detector, PredictConfig, Prediction, Predictor};
 use rayon::prelude::*;
 
-use crate::device::{adapter_name, resolve_target, tensor_core_info};
+use crate::device::{adapter_name, fit_cpu_cache, resolve_target, tensor_core_info};
 use crate::error::{FfiError, FfiResult, check_non_empty_path, lock_unpoisoned, read_model_file, to_json};
 use crate::options::{LoadOptions, MAX_MATRIX_NMS_CANDIDATES, PredictOptions, ProfileOptions};
 use crate::results::{Metadata, MetadataJson, batch_json, prediction_json};
@@ -77,6 +77,7 @@ pub(crate) fn load_detector(path: &Path, opts: &LoadOptions) -> FfiResult<Detect
     check_non_empty_path(path, "model_path")?;
     let req_precision = opts.requested_precision()?;
     let target = resolve_target(opts.device_spec(), req_precision, opts.tensor_cores)?;
+    fit_cpu_cache();
     let file = read_model_file(path)?;
 
     let model = if target.int8 {

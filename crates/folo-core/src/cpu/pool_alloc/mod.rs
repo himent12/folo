@@ -645,7 +645,10 @@ impl Cache {
     }
 }
 
-static CACHE: Cache = Cache::new(1 << 30);
+/// The cache limit of a process without a memory limit.
+const DEFAULT_LIMIT: usize = 1 << 30;
+
+static CACHE: Cache = Cache::new(DEFAULT_LIMIT);
 static POISON: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -669,6 +672,15 @@ pub(crate) fn is_poison_uninit() -> bool {
 /// Cap the bytes held by the CPU buffer cache (default 1 GiB; 0 disables caching). Shrinks immediately.
 pub fn set_buffer_cache_limit(bytes: usize) {
     CACHE.set_limit(bytes);
+}
+/// Caps the CPU buffer cache for a process that may use `memory` bytes: at a quarter of them, but at least 64 MiB and
+/// at most the default of 1 GiB. `folo` calls it at its start and the C library at the first model it loads, with the
+/// memory limit of their container (`folo_data::memory_limit`). Without a limit they leave the cache as it is.
+pub fn fit_buffer_cache(memory: u64) {
+    set_buffer_cache_limit(limit_for(memory));
+}
+fn limit_for(memory: u64) -> usize {
+    (memory / 4).clamp(64 << 20, DEFAULT_LIMIT as u64) as usize
 }
 /// Release every cached buffer.
 pub fn clear_buffer_cache() {
