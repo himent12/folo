@@ -566,9 +566,10 @@ All of them need NumPy, and Pillow for image files. The extras `onnx`, `openvino
   Linux, FOLO reads the processors that the process may use (`taskset`) and the CPU quota, which `docker run --cpus` sets
   (cgroup v2 only). `RAYON_NUM_THREADS` comes before both, and on Windows and macOS only that variable counts. Without a
   limit FOLO changes nothing.
-- FOLO only ever lowers the number of threads, as long as it knows how many cores there are. On Windows and macOS it only
-  knows the processors. With 8 cores and 16 processors, `RAYON_NUM_THREADS=12` then gives 12 threads, although ONNX Runtime
-  would start 8 by itself.
+- FOLO only ever lowers the number of threads, as long as it knows how many cores there are. On Windows and macOS, and on
+  Linux without the lists of cores in `/sys`, it only knows the processors. With 8 cores and 16 processors,
+  `RAYON_NUM_THREADS=12` then gives 12 threads, although ONNX Runtime would start 8 by itself. On such a Linux, a CPU
+  quota of 12 cores does the same.
 - A graph of a fixed size takes only its own `imgsz`, always sees the whole square canvas, and fills up a fixed batch by
   itself. `dynamic=True` leaves both open.
 - The graph of a one-to-one head gives its 300 best pairs of box and class (`max_det` in the export). With a `conf` so low
