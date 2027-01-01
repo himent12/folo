@@ -51,13 +51,15 @@ class TestTheDefault(unittest.TestCase):
         tmp = _helpers.make_temp_dir("floors")
         self.addCleanup(_helpers.remove_temp_dir, tmp)
         detector: Any = mock.Mock()
-        detector.predict = lambda source, *, preset, **_: SimpleNamespace(
+        detector.predict.side_effect = lambda source, *, preset, **_: SimpleNamespace(
             effective=SimpleNamespace(score="none" if preset is DEFAULT_PRESET else "dfl-loop", head="o2m"))
         with folo.Folo(_helpers.write_folo_header(tmp / "m.folo"), device="cpu") as model:
             item: Any = SimpleNamespace(source=None, path=None)
+            model._detector = detector  # Only the answers of the model's own detector are remembered.
             floors = [model._track_floor(detector, item, False, {"preset": preset}, 0.1) for preset in (DEFAULT_PRESET, "balanced", DEFAULT_PRESET)]
             model._detector = None
         self.assertEqual([round(floor, 4) for floor in floors], [0.1, 0.0242, 0.1])
+        self.assertEqual(detector.predict.call_count, 2)  # The third one was remembered.
 
 
 @unittest.skipIf(np is None, "NumPy is not installed")

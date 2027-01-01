@@ -124,9 +124,12 @@ pub(crate) fn postprocess(
     }
 
     let num_classes = model.classes.len();
-    // Before anything is allocated for these rows: the strides are the caller's.
-    let count =
-        model.strides.iter().try_fold(0, |sum: usize, &s| sum.checked_add(places([width, height], s)));
+    // Before anything is allocated for these rows: the strides are the caller's. NMS numbers them with 32 bits.
+    let count = model
+        .strides
+        .iter()
+        .try_fold(0, |sum: usize, &s| sum.checked_add(places([width, height], s)))
+        .filter(|&n| n <= u32::MAX as usize);
     ensure_ffi!(
         count.and_then(|n| n.checked_mul(4 + num_classes)) == Some(rows.len()),
         FfiError::invalid_config(format!(
