@@ -127,7 +127,7 @@ pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> 
     }
     if d == "auto" || d.is_empty() || matches!(d.as_str(), "gpu" | "cuda") {
         if matches!(d.as_str(), "gpu" | "cuda") {
-            init_named_gpu(device);
+            init_named_gpu();
         } else {
             let _ = folo_gpu::init();
         }
@@ -165,7 +165,7 @@ pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> 
         return None;
     }
     if ordinals.contains(&0) {
-        init_named_gpu(device);
+        init_named_gpu();
     }
     if ordinals == [0] {
         return None;
@@ -184,16 +184,14 @@ pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> 
 }
 
 /// Registers `gpu:0` for a `--device` that names it. A software adapter is used too, but not without a note.
-fn init_named_gpu(device: &str) {
+fn init_named_gpu() {
     match folo_gpu::init() {
         Err(e) => eprintln!("warning: no usable GPU: {e}"),
-        Ok(gpu) if !folo_gpu::auto_may_use(gpu) => {
-            let name = folo_gpu::context_for(gpu).map(|ctx| ctx.summary().name.clone()).unwrap_or_default();
-            eprintln!(
-                "note: --device {device} runs on {name}, a software adapter; --device cpu is usually faster"
-            );
+        Ok(gpu) => {
+            if let Some(note) = folo_gpu::software_note(gpu) {
+                eprintln!("note: {note}");
+            }
         }
-        Ok(_) => {}
     }
 }
 

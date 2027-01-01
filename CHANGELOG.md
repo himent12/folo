@@ -12,7 +12,8 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - `--device auto`, the default of the CLI and of `folo serve`, took a software GPU adapter such as llvmpipe or WARP on a
   machine without a GPU. `folo predict` with `folo-n` then took about 13 s for its first image and 0.8 s in later runs,
   instead of 0.1 s. `auto` now uses the CPU there. `--device gpu` and `FOLO_GPU_ADAPTER` still select the software
-  adapter, and `folo doctor` says when there is no other ([docs/GPU.md](docs/GPU.md#device-gpucontext)).
+  adapter, the first with a note. `folo doctor` says when there is no other adapter
+  ([docs/GPU.md](docs/GPU.md#device-gpucontext)).
 - Python: with `lib=` or `FOLO_LIB` set, video files, training, validation and export could start a `folo` program from
   another, older build without a message. The program of the same build now comes first. `cli=` and `FOLO_CLI` still
   decide when they are set ([docs/PYTHON.md](docs/PYTHON.md#native-library-discovery-order)).

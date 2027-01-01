@@ -31,7 +31,8 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   - A software adapter (llvmpipe, WARP) runs on the CPU, usually much slower than FOLO's own CPU kernels. When there is
     no other adapter, `device: auto` therefore uses the CPU. `gpu` still uses the software adapter, and so does `auto`
     when `FOLO_GPU_ADAPTER` picks it. On a machine that also has a GPU, `gpu:0` is then the software
-    adapter. `/api/system` still lists only the GPUs, so its first entry is not `gpu:0`.
+    adapter. `/api/system` still lists only the GPUs, so its first entry is not `gpu:0`. With `--device gpu`, FOLO notes
+    that it runs on a software adapter. `folo serve` and `folo mcp` write this to their log at the first use.
   - `FOLO_GPU_BACKEND=vulkan,dx12,metal,webgpu` restricts the backends.
   - [`FOLO_GPU_LOW_MEMORY=1`](#lower-gpu-memory-use) asks wgpu to favor lower memory use.
   - `FOLO_GPU_NO_F16=1` turns the f16 kernels off even when the adapter supports them.
