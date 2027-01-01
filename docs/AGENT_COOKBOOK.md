@@ -342,6 +342,7 @@ started with `--precision f16`:
         "fusion": "sebf", "score": "dfl-cgr", "iou": 0.78 }             ← custom post-processing overrides on MCP
 ```
 
-On CPUs without AVX-VNNI (including AVX-512 VNNI), `--precision int8` falls back to a portable path slower than `f32`
-and prints a `note:` on stderr. Models trained with `--head o2o` predict end-to-end without NMS by default and ignore
-`--fusion` and `--score` unless evaluated with `--head o2m`.
+On CPUs without AVX-VNNI or AVX-512 VNNI, `--precision int8` uses a slower AVX2 kernel. Without AVX2 too, as on ARM, it
+uses a portable one: expect that to be several times slower than `f32`. A `note:` on stderr names the kernel. Models
+trained with `--head o2o` predict end-to-end without NMS by default and ignore `--fusion` and `--score` unless evaluated
+with `--head o2m`.
