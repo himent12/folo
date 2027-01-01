@@ -242,17 +242,28 @@ fn resuming_from_an_unreadable_checkpoint_names_the_file() {
     // The name of this folder must not turn a file error into `gpu_out_of_memory`.
     let folder = dir.join("out of memory");
     std::fs::create_dir(&folder).unwrap();
-    let (cut, newer) = (folder.join("cut.folo"), folder.join("newer.folo"));
+    let file = |name: &str, header: &str, data: &[u8]| {
+        let path = folder.join(name);
+        std::fs::write(&path, [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), data].concat())
+            .unwrap();
+        path
+    };
     // A header of 64 bytes is announced, and the file ends there.
+    let cut = folder.join("cut.folo");
     std::fs::write(&cut, 64u64.to_le_bytes()).unwrap();
+    // The container is fine, and its packed weights are not.
+    let packed = r#"{"__metadata__":{"folo.packing":"lut1","folo.kind":"weights","folo.fused":"true","folo.dtype":"F16"},
+        "a.weight":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
+    let packed = file("packed.folo", packed, &[0]);
     // An intact file of a later FOLO: a new copy would not help.
-    let header = br#"{"__metadata__":{"folo.format":"2"}}"#;
-    std::fs::write(&newer, [&(header.len() as u64).to_le_bytes()[..], header].concat()).unwrap();
+    let newer = file("newer.folo", r#"{"__metadata__":{"folo.format":"2"}}"#, &[]);
 
     let data = synthetic_data(4, &["circle"], 1, 0.5);
-    for (path, reason, damaged) in
-        [(&cut, "past the end of the 8-byte file", true), (&newer, "folo.format `2` is not supported", false)]
-    {
+    for (path, reason, damaged) in [
+        (&cut, "past the end of the 8-byte file", true),
+        (&packed, "copy it again (invalid LUT1 weight block)", true),
+        (&newer, "folo.format `2` is not supported", false),
+    ] {
         let (opts, over, cpus) = (TrainOptions::default, ResumeOverrides::default, vec![Device::Cpu; 2]);
         let single = Trainer::resume(path, data.clone(), opts(), over());
         let swarm = LocalSwarmTrainer::resume(path, cpus, data.clone(), opts(), over());

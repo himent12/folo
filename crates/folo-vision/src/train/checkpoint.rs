@@ -23,11 +23,15 @@ use crate::loss::BoxLossKind;
 pub fn open_checkpoint(path: &Path) -> Result<ModelFile> {
     use folo_nn::Error::{Format, Load, Metadata};
     let shown = || folo_api::json::path(path);
+    let damaged = |reason: String| {
+        let file = shown();
+        Load(format!(
+            "{file} is damaged, incomplete or not a checkpoint; if it was copied here, copy it again ({reason})"
+        ))
+    };
     let file = ModelFile::open(path).map_err(|e| match e {
-        Format(_) => Load(format!(
-            "{} is damaged, incomplete or not a checkpoint; if it was copied here, copy it again ({e})",
-            shown()
-        )),
+        Format(_) => damaged(e.to_string()),
+        Load(reason) => damaged(reason),
         // An intact file of a newer format or another task also ends here, and a new copy would not help.
         Metadata(reason) => Metadata(format!("{}: {reason}", shown())),
         e => e,
