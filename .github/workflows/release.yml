@@ -789,6 +789,13 @@ jobs:
           "$RUNNER_TEMP/bin/folo" --version
           "$RUNNER_TEMP/bin/folo" doctor --json | grep -q '"web_source":"embedded"'
           "$RUNNER_TEMP/bin/folo" doctor --json | grep -q '"web_folo_wasm":true'
+          # The printed PATH line, pasted in a new home folder: for zsh, and without SHELL. The folder has an apostrophe.
+          home="$RUNNER_TEMP/home" dir="$RUNNER_TEMP/it's/bin"; mkdir -p "$home"
+          for shell in SHELL=/bin/zsh "-u SHELL"; do
+            line=$(env $shell sh assets/install.sh --base-url "$PWD/assets" --dir "$dir" 2>&1 | sed -n 's/^folo-install: add .* e\.g\. //p')
+            HOME="$home" sh -c "$line"
+          done
+          for rc in .zshrc .profile; do test "$(sh -c ". '$home/$rc' && command -v folo")" = "$dir/folo"; done
           # A tampered archive must be refused.
           cp -r assets bad && echo junk >> bad/folo-x86_64-unknown-linux-gnu.tar.gz
           if sh assets/install.sh --base-url "$PWD/bad" --dir "$RUNNER_TEMP/bad"; then exit 1; fi
