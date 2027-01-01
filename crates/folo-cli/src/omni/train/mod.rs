@@ -40,7 +40,8 @@ use config::{
     is_sota_v2_objective, read_resume_checkpoint, validate_train_args,
 };
 
-pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
+pub(super) fn train(mut args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
+    crate::train::find_checkpoint(&mut args.resume)?;
     validate_train_args(&args)?;
 
     let resume_info = args.resume.as_deref().map(read_resume_checkpoint).transpose()?;

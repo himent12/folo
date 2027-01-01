@@ -307,6 +307,8 @@ fn files_that_do_not_fit_a_task_are_refused() {
     let (meta, tensors) =
         (obb.as_custom_metadata().unwrap(), [("other.weight".into(), Tensor::zeros([2, 3]))]);
     safetensors::write_file(&f.at("bare.folo"), Some(&meta.to_map()), &tensors).unwrap();
+    std::fs::create_dir_all(f.at("depth-run/weights")).unwrap();
+    std::fs::copy(f.at("depth.folo"), f.at("depth-run/weights/last.folo")).unwrap();
     let (usage, missing, failed) = (ExitCode::Usage, ExitCode::NotFound, ExitCode::Runtime);
     let train = "train --imgsz 64 --project @runs";
     for (exit, code, needle, command) in [
@@ -342,6 +344,9 @@ fn files_that_do_not_fit_a_task_are_refused() {
         (usage, "usage", "add --task classify", format!("{train} --data @turned --model @classify.folo")),
         (usage, "usage", "add --task depth", format!("{train} --data @turned --weights @depth.folo")),
         (usage, "usage", "whose runs cannot be resumed", "train --resume @depth.folo".into()),
+        (usage, "usage", "last.folo is a depth model, whose runs", "train --resume @depth-run".into()),
+        // A folder without a checkpoint: what counts is that the task has none.
+        (usage, "usage", "not use --resume for obb", "train --task obb --resume @shapes".into()),
         (
             usage,
             "usage",

@@ -48,7 +48,7 @@ folo train --data /data/cats --model folo-s --epochs 50 --imgsz 640 --json --jso
 # {"event":"done","status":"completed","run_dir":"runs/cats-s","best":{"epoch":41,"map50_95":0.62},
 #  "weights":{"best":"runs/cats-s/weights/best.folo","last":".../last.folo"}}
 folo stop runs/cats-s                                      # from another process: stop after the current batch
-folo train --resume runs/cats-s/weights/last.folo --json   # after a stop, Ctrl+C or a killed process
+folo train --resume runs/cats-s --json   # after a stop, Ctrl+C or a killed process
 folo train --weights runs/cats-s/weights/best.folo --data /data/cats --epochs 20 --json   # after it completed
 ```
 
