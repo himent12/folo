@@ -78,11 +78,11 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   `elementwise::silu16`)
   whenever a tile has `m >= MR`, `n >= 2 * NR`, and `kc >= 32`. Each A broadcast feeds both panels
   simultaneously, halving A broadcasts for full six-row strips across `gemm_blocked` (including `gemm_continue` and
-  `gemm_ex_packed_a`), `gemm_rows`, `gemm_packed_a_strided_b_serial` (Winograd, polyphase, `up2x`), and `gemm_arows`
-  (SwiGLU FFN and conv weight gradients). Because it preserves the `MR×NR` packing layout, `KC` blocking, sequential K
-  FMA order, and `RegEpi` epilogue arithmetic, its non-NaN outputs are bitwise identical to the AVX2 micro-kernel
-  (preserving exact NaN classification, infinities, and signed zeros). In `gemm/kernel.rs`, single-row strips (`mr == 1`)
-  take a specialized path that avoids padded multi-row tail loops.
+  `gemm_ex_packed_a`), `gemm_rows`, `gemm_packed_a_strided_b_serial` (Winograd, polyphase, `up2x`), `gemm_arows`
+  (SwiGLU FFN and conv weight gradients), and the dense 1×1 path below. Because it preserves the `MR×NR` packing
+  layout, `KC` blocking, sequential K FMA order, and `RegEpi` epilogue arithmetic, its non-NaN outputs are bitwise
+  identical to the AVX2 micro-kernel (preserving exact NaN classification, infinities, and signed zeros). In
+  `gemm/kernel.rs`, single-row strips (`mr == 1`) take a specialized path that avoids padded multi-row tail loops.
 - CPUs without AVX2+FMA, 64-bit ARM and WebAssembly run the portable micro-kernels. `gemm::madd` is their one
   multiply-add: rounded once on 64-bit ARM, which always has the instruction, and twice elsewhere, where
   `f32::mul_add` may be a library call. Every portable loop that promises the bits of the GEMM goes through it: the
@@ -106,13 +106,15 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   available and both panel dimensions are at least 8, with an L1-blocked scalar fallback).
 - For fused inference 1×1 convolutions (`!is_grad_enabled()`, `O/groups >= MR`, `C/groups >= 32`), `conv_forward` caches
   MR-packed `[⌈(O/groups)/MR⌉][C/groups][MR]` weight panels on the weight storage via `View::derived` (invalidated
-  automatically on any write lock). On x86-64 with AVX2 + FMA and without the AVX-512 pair kernel, the dense
-  `gemm/pointwise.rs` path also caches plain bias-only output projections. It handles bias with optional SiLU,
+  automatically on any write lock). On x86-64 with AVX2 + FMA, the dense `gemm/pointwise.rs` path also caches plain
+  bias-only output projections. It handles bias with optional SiLU,
   at least 32 output channels per group, 32–2047 input channels per group in multiples of four, and at least
   256 pixels per plane in multiples of 16. Each task gathers up to four adjacent panels at a time directly
   from the input planes, including separate parts of a concatenation. A single loop over the cached weight
   strips applies the epilogue after the last separately rounded KC block. The parallel threshold stays the
   same, with up to 12 target tasks per worker at 2¹⁸ FLOPs each to balance small maps across cores.
+  With AVX-512F it takes two panels at once through `gemm/pair.rs`. Tiles are then whole pairs of panels, so that at
+  most the last panel of a plane runs on the AVX2 kernel.
   Other cached projections use `gemm_ex_packed_a` with the same sequential K FMA order.
   `cargo bench -p folo-core --bench conv_infer -- pw-n` times the ordinary 1×1 + SiLU layers and bias-only
   output heads of folo-n at 640 px, including multi-input projections. Use `pw-s` for folo-s and `pw-v2`

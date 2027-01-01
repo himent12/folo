@@ -248,7 +248,7 @@ pub(crate) fn pointwise_pack_count() -> usize {
 }
 
 /// Fused projections cache MR-packed weights. Dense bias-only detection heads can
-/// use the same cache on the AVX2 pointwise path, including plain conv2d calls.
+/// use the same cache on the dense pointwise path, including plain conv2d calls.
 pub(crate) fn uses_packed_pointwise_a(g: &ConvGeom, fused: bool, bias: bool) -> bool {
     !crate::is_grad_enabled()
         && g.is_pointwise()
