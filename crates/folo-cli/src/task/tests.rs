@@ -439,6 +439,16 @@ fn flags_of_depth_models_and_of_the_others_do_not_mix() {
     // A model that does not exist is not called something else than a depth model.
     let missing = "val --model @none.folo --data @rooms --depth-scale 500";
     f.refuses(ExitCode::NotFound, "model_not_found", "", missing);
+    // The same for a damaged file, which can have been one.
+    let depth = std::fs::read(f.at("depth.folo")).unwrap();
+    std::fs::write(f.at("cut.folo"), &depth[..depth.len() / 2]).unwrap();
+    for (command, flags) in [
+        ("val --data @rooms", "--depth-scale 500".to_string()),
+        ("predict", format!("{image} --save @x --save-maps")),
+    ] {
+        let command = format!("{command} --model @cut.folo {flags}");
+        f.refuses(ExitCode::Runtime, "invalid_weights", "cut.folo", &command);
+    }
 
     for flag in ["--conf 0.1", "--max-det 3", "--classes cat", "--save @x --save-txt", "--track", "--tile 32"]
     {

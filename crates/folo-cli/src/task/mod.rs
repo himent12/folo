@@ -368,21 +368,16 @@ fn given(explicit: &[String], id: &str) -> bool {
 }
 
 /// Refuses the flags of `val` and `predict` that only one of the [`TASKS`] has, for a `model` of none of them. Leaves a
-/// model that does not exist to the detector's errors.
+/// model that does not exist or cannot be read to the detector's errors.
 pub(crate) fn check_detector_flags(command: &str, model: &Path, explicit: &[String]) -> Result<(), CliError> {
-    if crate::weights::resolve(model).is_err() {
+    let flag = |task: &'static Commands| Some((task.name, task.flags.iter().find(|id| given(explicit, id))?));
+    let Some((name, id)) = TASKS.iter().find_map(flag) else { return Ok(()) };
+    if !crate::weights::resolve(model).is_ok_and(|path| FoloFile::open(path).is_ok()) {
         return Ok(());
     }
-    for task in &TASKS {
-        if let Some(id) = task.flags.iter().find(|id| given(explicit, id)) {
-            let (flag, name, model) = (id.replace('_', "-"), task.name, json::path(model));
-            return Err(usage_err(format!(
-                "`folo {command}` uses --{flag} for {name} models, not for {model}"
-            ))
-            .hint("leave it out"));
-        }
-    }
-    Ok(())
+    let (flag, model) = (id.replace('_', "-"), json::path(model));
+    Err(usage_err(format!("`folo {command}` uses --{flag} for {name} models, not for {model}"))
+        .hint("leave it out"))
 }
 
 /// Refuses flags of `folo <command>` that a task does not use, instead of ignoring them. `given` are the clap ids on the
