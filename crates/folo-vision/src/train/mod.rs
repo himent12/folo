@@ -19,6 +19,7 @@ pub mod gauge;
 mod image_cache;
 pub mod local_swarm;
 mod lora;
+mod object_size;
 mod optim;
 mod plots;
 mod run;
