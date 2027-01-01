@@ -654,13 +654,11 @@ def write_lively_weights(source: Path, target: Path, **config: Any) -> None:
             if ".box." in name: values[:] = np.tile(-0.7 * np.arange(16), 4)  # Close edges are more likely than far ones.
         else:
             values *= 0.12 if name.endswith("running_var") else 0.1 if ".box." in name else 0.05
-    if config:
-        about = header["__metadata__"]
-        about["folo.config"] = json.dumps({**json.loads(about["folo.config"]), **config})
-        text = json.dumps(header).encode()
-        text += b" " * (-len(text) % 64)
-        raw = bytearray(struct.pack("<Q", len(text)) + text) + raw[start:]
-    target.write_bytes(raw)
+    about = header["__metadata__"] = _helpers.without_checksums(header["__metadata__"])
+    about["folo.config"] = json.dumps({**json.loads(about["folo.config"]), **config})
+    text = json.dumps(header).encode()
+    text += b" " * (-len(text) % 64)
+    target.write_bytes(struct.pack("<Q", len(text)) + text + raw[start:])
 
 
 @unittest.skipIf(np is None or not HAS_LIB, "needs NumPy and a built folo program")
