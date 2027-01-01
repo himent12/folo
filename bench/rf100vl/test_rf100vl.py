@@ -274,9 +274,11 @@ class Scoring(unittest.TestCase):
 def row(variant: str, dataset: suites.Dataset, ap: float, **changes) -> dict:
     """A result file with every number the report reads."""
     v = VARIANTS[variant]
+    source = VARIANTS[v.source or variant]
+    start = {"weights_sha256": "w"} if source.weights else {"model": source.model}
     metrics = dict.fromkeys(("ap", "ap50", "ap75", "ar", "recall50", "ap_medium", "ap_large"), ap) | {"ap_small": None}
-    return {"format": 1, "variant": variant, "about": "", "dataset": dataset.name, "domain": dataset.domain, "fingerprint": "f" * 16, "images": 3, "boxes": 60,
-            "identity": {"train": {"dataset": dataset.name, "sha256": "", **VARIANTS[v.source or variant].training()}, "test": v.testing()}, "folo": {"train": ["folo 1"], "test": "folo 1"},
+    return {"format": 1, "variant": variant, "from": v.source, "about": "", "dataset": dataset.name, "domain": dataset.domain, "fingerprint": "f" * 16, "images": 3, "boxes": 60,
+            "identity": {"train": {"dataset": dataset.name, "sha256": "", **start, **source.training()}, "test": v.testing()}, "folo": {"train": ["folo 1"], "test": "folo 1"},
             "training": {"best": {"epoch": 1}, "seconds": 1.0, "best_sha256": "b"}, "test": {"diagnostics": {"summary": {"tp": 5}}},
             "metrics": metrics, "coco100": {"ap": ap}, "image100": {"ap": ap}, "covered50": ap, "ap_by_iou": [ap] * 10, "errors": {"ap50_gain": dict.fromkeys(report.KINDS, 0.0) | {"loose": 0.04}, "count": {}},
             "confusions": [{"truth": "a|b", "predicted": "c", "count": 2}], "input_sizes": [{"side": "under 16 px", "boxes": 40, "found50": 20, "found75": 10, "covered50": 30}], **changes}
@@ -396,7 +398,7 @@ class Reports(TempDirCase):
 
     def test_differences_that_the_variants_ask_for_are_not_listed(self) -> None:
         for v in VARIANTS:
-            self.write(v, dict.fromkeys(self.names, 0.5), **{"from": VARIANTS[v].source})
+            self.write(v, dict.fromkeys(self.names, 0.5))
         self.assertEqual(self.warnings(), [])
 
     def test_different_builds_are_named(self) -> None:
@@ -436,11 +438,11 @@ class Reports(TempDirCase):
 
     def test_equal_findings_share_a_line(self) -> None:
         for v in ("s", "s-fast", "n"):
-            self.write(v, dict.fromkeys(self.names, 0.5), **{"from": VARIANTS[v].source})
+            self.write(v, dict.fromkeys(self.names, 0.5))
         for v in ("s", "s-fast"):  # s-fast tests the checkpoints of s, so it was trained like s
             identity = row(v, SUITE.datasets["pill"], 0.5)["identity"]
             identity["train"].update(epochs=50, seed=3)
-            self.write(v, {"pill": 0.5}, identity=identity, **{"from": VARIANTS[v].source})
+            self.write(v, {"pill": 0.5}, identity=identity)
         self.assertEqual(self.warnings(), ["s mixes 2 different training settings", "s-fast mixes 2 different training settings",
                                            "s, s-fast trained with epochs 50, not 100; seed 3, not 0 on pill (variants.json says otherwise)"])
 
@@ -453,6 +455,43 @@ class Reports(TempDirCase):
         self.assertEqual(self.warnings("--variants-file", str(own)), ["n: not in own.json, so the settings are not checked"])
         write_json(own, {**raw, "base": {**raw["base"], "epochs": 50}})
         self.assertEqual(self.warnings("--variants-file", str(own)), ["n, s trained with epochs 100, not 50 (own.json says otherwise)"])
+
+    def variants_with(self, name: str, **changed) -> tuple[str, str]:
+        """The option for a variants file of one's own, in which one variant is another."""
+        raw = read_json(variant_file.VARIANTS)
+        write_json(self.root / "own.json", {**raw, "variants": {**raw["variants"], name: {"about": "", **changed}}})
+        return "--variants-file", str(self.root / "own.json")
+
+    def test_another_model_than_the_variants_say_is_named(self) -> None:
+        for v in ("n", "s", "s-fast", "s-scratch"):
+            self.write(v, dict.fromkeys(self.names, 0.5))
+        for name, changed, want in (
+            ("s", {"model": "folo2-s"}, "s, s-fast trained with pretrained weights, not model folo2-s from scratch"),
+            ("s-scratch", {"weights": "folo-s"}, "s-scratch trained with model folo2-s from scratch, not pretrained weights"),
+            ("s-scratch", {"model": "folo2-n"}, "s-scratch trained with model folo2-s from scratch, not model folo2-n from scratch"),
+            ("s-scratch", {"model": "folo2-n", "epochs": 50}, "s-scratch trained with model folo2-s from scratch, not model folo2-n from scratch; epochs 100, not 50"),
+        ):
+            with self.subTest(name=name, **changed):
+                self.assertEqual(self.warnings(*self.variants_with(name, **changed)), [f"{want} (own.json says otherwise)"])
+
+    def test_checkpoints_of_another_variant_than_the_variants_say_are_named(self) -> None:
+        for v in ("s", "s-transfer", "s-fast"):
+            self.write(v, dict.fromkeys(self.names, 0.5))
+        fast = ["--preset", "fast"]
+        for changed, want in (
+            ({"weights": "folo-s", "val": fast}, ["s-fast tested with checkpoints of s, not own checkpoints"]),
+            ({"from": "n", "val": fast}, ["s-fast tested with checkpoints of s, not checkpoints of n"]),
+            ({"from": "s", "val": fast}, []),
+        ):
+            with self.subTest(**changed):
+                self.assertEqual(self.warnings(*self.variants_with("s-fast", **changed)), [f"{w} (own.json says otherwise)" for w in want])
+
+    def test_a_result_without_the_declared_source_is_named(self) -> None:
+        """`s-fast` tests the checkpoints of `s`. Trained by itself with the settings of `s`, only the missing `from` shows it."""
+        for v in ("s", "s-fast"):
+            self.write(v, dict.fromkeys(self.names, 0.5))
+        self.write("s-fast", {"pill": 0.5}, **{"from": None}, training={"best": None, "seconds": 1, "best_sha256": "its own"})
+        self.assertEqual(self.warnings(), ["s-fast tested with own checkpoints, not checkpoints of s on pill (variants.json says otherwise)"])
 
     def test_unusable_input(self) -> None:
         with self.assertRaisesRegex(SystemExit, "no results"):

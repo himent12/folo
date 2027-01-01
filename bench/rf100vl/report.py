@@ -77,15 +77,21 @@ def other_builds(results: Results, names: list[str]) -> list[str]:
 
 
 def undeclared(results: Results, names: list[str], variants: dict[str, Variant], file: str) -> list[str]:
-    """Settings of results that are not those in the variants file. Differences that the file asks for are not listed.
+    """What results were made with, if the variants file says something else: the settings, the model that was trained from
+    scratch, and the variant whose checkpoints were tested. Differences that the file asks for are not listed.
     It cannot tell whether the weights are others: the file only has their name, a result only their hash."""
     found: dict[tuple, list[str]] = {}
     for v in (v for v in results if v in variants):
         wrong: dict[str, list[str]] = {}
         for n in names:
-            identity = results[v][n]["identity"]
-            for did, used, want in (("trained", identity["train"], variants[variants[v].source or v].training()), ("tested", identity["test"], variants[v].testing())):
-                if other := [f"{k} {_value(used.get(k))}, not {_value(x)}" for k, x in want.items() if used.get(k) != x]:
+            row, source = results[v][n], variants[variants[v].source or v]
+            train, test = row["identity"]["train"], row["identity"]["test"]
+            for did, used, want, start, wanted in (
+                ("trained", train, source.training(), _start(train.get("model")), _start(source.model)),
+                ("tested", test, variants[v].testing(), _checkpoints(row.get("from")), _checkpoints(variants[v].source)),
+            ):
+                other = [f"{start}, not {wanted}"] if start != wanted else []
+                if other := other + [f"{k} {_value(used.get(k))}, not {_value(x)}" for k, x in want.items() if used.get(k) != x]:
                     wrong.setdefault(f"{did} with {'; '.join(other)}", []).append(n)
         for what, where in wrong.items():
             found.setdefault((what, "" if len(where) == len(names) else f" on {_some(where)}"), []).append(v)
@@ -93,6 +99,14 @@ def undeclared(results: Results, names: list[str], variants: dict[str, Variant],
     if unknown := [v for v in results if v not in variants]:
         out.append(f"{', '.join(unknown)}: not in {file}, so the settings are not checked")
     return out
+
+
+def _start(model: str | None) -> str:
+    return f"model {model} from scratch" if model else "pretrained weights"
+
+
+def _checkpoints(source: str | None) -> str:
+    return f"checkpoints of {source}" if source else "own checkpoints"
 
 
 def _value(setting) -> str:

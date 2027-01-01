@@ -45,6 +45,7 @@ class Variant:
         return {"epochs": self.epochs, "imgsz": self.imgsz, "batch": self.batch, "seed": self.seed, "args": list(self.train)}
 
     def testing(self) -> dict:
+        """The test settings as a result records them. Split and confidence are the same for every variant; `args` are its extra options of `folo val`."""
         return {"split": "test", "conf": CONF, "imgsz": self.imgsz, "max_det": self.max_det, "args": list(self.val)}
 
 

@@ -147,10 +147,11 @@ trained on COCO, so compare these three with each other and not with `s`.
 The report starts with **Check before use** if something does not fit together. Besides missing datasets and mixed runs,
 that is:
 
-- variants that were trained or tested with different `folo` builds;
-- results whose settings are not those in `variants.json`, for example 50 epochs instead of 100. If you made them with
-  your own file, pass it as `--variants-file` here too. A difference that the file asks for, such as batch 8 for `l`, is
-  not listed.
+- variants that were trained or tested with different `folo` builds. Builds are told apart only by the text of
+  `folo --version`: version, commit and build date;
+- results that were not made as `variants.json` says, for example with 50 epochs instead of 100, from scratch instead of
+  from pretrained weights, or with own checkpoints instead of those of `s`. If you made them with your own file, pass it
+  as `--variants-file` here too. A difference that the file asks for, such as batch 8 for `l`, is not listed.
 
 These lines do not fail the check below. Three things you must compare yourself in `result.json`: the pretrained weights
 (`identity.train.weights_sha256`), the NMS IoU of the test (`test.effective`) and the epochs that were really trained
