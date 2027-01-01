@@ -39,7 +39,7 @@ pub fn uses_winograd4_3x3(c_in: usize, c_out: usize, oh: usize, ow: usize) -> bo
 
 /// Whether the inference forward of `g` takes Winograd F(4x4, 3x3) over F(2x2, 3x3) and direct conv.
 pub(crate) fn uses_winograd4(g: &ConvGeom) -> bool {
-    winograd_shape(g) && uses_winograd4_3x3(g.c, g.o, g.oh, g.ow)
+    !super::winograd::arm(4) && winograd_shape(g) && uses_winograd4_3x3(g.c, g.o, g.oh, g.ow)
 }
 
 #[cfg(test)]

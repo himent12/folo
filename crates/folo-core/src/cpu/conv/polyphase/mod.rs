@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use smallvec::SmallVec;
 
-pub(super) use super::winograd::plane_stride;
+pub(super) use super::winograd::odd_lines as plane_stride;
 use super::winograd::{TileBlock, Tiles, try_transform_weights_g};
 use crate::backend::Conv2dParams;
 use crate::cpu::elementwise::SendPtr;
