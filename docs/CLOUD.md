@@ -277,7 +277,8 @@ again (as Cloudflare's `52x` are).
 - **The download is checked before a pod is rented.** FOLO asks that place for `install.sh` and the archive's
   `.sha256` as a pod would, without credentials. When it answers that they are not there (`404` for a release
   that is not published or a private repository), the run fails with `cloud_boot_failed` before anything is
-  rented, and the connection's check says so in its `note` (Settings → Cloud, `folo cloud connections`). No
+  rented, and the connection's check says so in its `note` (Settings → Cloud, `folo cloud connections`). For a
+  development version FOLO knows this without asking. No
   answer, a server error and a refusal of the moment (`408`, `425`, `429`) are not that: the pod may reach what
   this machine cannot.
 - **The GPU.** FOLO's GPU backend is wgpu on Vulkan. The script installs the Vulkan loader and asks the NVIDIA
@@ -638,9 +639,9 @@ folo cloud check cc_9b1c               # re-verify reachability, token and worke
   home line, COCO's 20 GB would be an hour or more of a rented GPU waiting. A worker cannot fetch a public dataset
   itself yet. For the folo-s COCO weights (examples/coco, 2026-11-11) the pod was therefore set up by hand: COCO
   straight from cocodataset.org (three minutes in a datacentre) and `folo train` on the pod.
-- A RunPod worker installs the release of this server's version. When that version has no published release (a
-  development build) or comes from a private fork, give the connection a worker download URL; FOLO says so before
-  it rents anything.
+- A RunPod worker installs the release of this server's version. When that version has no published release or comes
+  from a private fork, give the connection a worker download URL; FOLO says so before it rents anything. A build of
+  `main` has a development version (`0.2.0-dev`), which never has a release, so it always needs that URL.
 
 ## Checking a provider against the real service
 The provider's tests run against a fixture of its API. Two things check it against the service itself:

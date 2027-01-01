@@ -107,6 +107,11 @@ jobs:
           # The single source of truth: [workspace.package] version in the root Cargo.toml.
           version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml)
           test -n "$version" || { echo "::error::no [workspace.package] version in Cargo.toml"; exit 1; }
+          # `main` has a development version between releases. Builds without a tag (pull requests) accept it.
+          if [ -n "$TAG" ] && [[ "$version" == *-dev ]]; then
+            echo "::error::$version is a development version and is never released; set the release's version first (docs/RELEASE.md)"
+            exit 1
+          fi
           if [ -n "$TAG" ] && [ "$TAG" != "v$version" ]; then
             echo "::error::tag $TAG does not match the workspace version $version (expected v$version)"
             exit 1

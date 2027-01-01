@@ -42,6 +42,9 @@ folo doctor
 | Linux arm64, glibc 2.28 or newer | `manylinux_2_28_aarch64.whl` |
 | macOS 11 or newer on Apple silicon, when the release has it | `macosx_11_0_arm64.whl` |
 
+This page describes `main`. For a release's wheel, read it at the release's tag, such as
+[v0.1.0](https://github.com/himent12/folo/blob/v0.1.0/docs/PYTHON.md).
+
 The version is in the file name, so there is no `latest` link: take the address from the release page. Add extras as
 `pip install "folo[numpy] @ https://github.com/..."`. The wheels are not on PyPI, so `pip install folo` does not get
 them. Alpine Linux (musl) has no wheel.

@@ -228,7 +228,7 @@ impl Provider for Colab {
     }
 }
 
-const TAGGED: bool = matches!(env!("FOLO_RELEASE_TAGGED").as_bytes(), b"true");
+pub(super) const TAGGED: bool = matches!(env!("FOLO_RELEASE_TAGGED").as_bytes(), b"true");
 
 pub(super) fn needs_source(base: &str, tagged: bool, missing: bool) -> bool {
     let official = concat!("https://github.com/himent12/folo/releases/download/v", env!("CARGO_PKG_VERSION"));
@@ -243,14 +243,16 @@ fn check_pending(cancelled: &dyn Fn() -> bool) -> Result<()> {
 }
 
 impl Colab {
+    /// Why no runtime can install the release at `base`. A swarm from a checkout is not asked: it builds the source.
+    pub(super) fn release_problem(&self, base: &str, swarm: bool) -> Option<String> {
+        let from_source = swarm && needs_source(base, TAGGED, false);
+        download_problem(self.check_download && !from_source, base)
+    }
+
     // Only a tagged build can assume the versioned installer has this worker protocol.
     // For a checkout use the exact public source. Explicit mirrors remain authoritative.
     fn worker_source(&self, base: &str, swarm: bool) -> Result<Option<&'static str>> {
-        let problem = if swarm && needs_source(base, TAGGED, false) {
-            None
-        } else {
-            download_problem(self.check_download, base)
-        };
+        let problem = self.release_problem(base, swarm);
         if swarm && needs_source(base, TAGGED, problem.is_some()) {
             let sha = env!("FOLO_SOURCE_REVISION");
             if !sha.is_empty()

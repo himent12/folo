@@ -16,8 +16,14 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
   could be wrong too ([docs/API.md](docs/API.md)).
+- Windows: `folo.exe` and `folo-desktop.exe` from the release archives start without the Visual C++ runtime, which is
+  not part of Windows. The Python wheel never needed it.
 
 ### Changed
+- `main` now has the development version `0.2.0-dev` (`0.2.0.dev0` in Python wheels) and no longer calls itself 0.1.0.
+  pip installs its wheels over the released one. Cloud training from such a build needs a worker download URL, because
+  a development version has no release; FOLO says so before it rents anything ([docs/CLOUD.md](docs/CLOUD.md)). Colab
+  swarms don't need one: they build the worker from the same public commit.
 - Python: NumPy frames given as `frame[..., ::-1]` or `rgba[..., :3]` are read where they are and no longer copied. With
   `folo-n` on the CPU, predicting such a 1080p frame takes 29 to 31% fewer instructions, with the same results. As with
   other arrays, do not change the frame until the call returns

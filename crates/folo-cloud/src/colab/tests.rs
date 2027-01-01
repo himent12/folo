@@ -63,6 +63,21 @@ fn untagged_controller_never_chooses_a_stale_release_over_its_own_revision() {
 }
 
 #[test]
+fn a_development_version_is_refused_for_one_runtime_but_not_for_a_swarm_from_a_checkout() {
+    let f = Fixture::serve(Vec::new());
+    let colab = Colab { check_download: true, ..Colab::with_urls(f.base(), f.url("/token")) };
+    let dev = "https://github.com/himent12/folo/releases/download/v0.2.0-dev";
+    let spec = LaunchSpec { worker_base_url: dev.into(), ..test_spec("folo-run-1-ab", "L4") };
+    let e = colab.launch(&adc_values(), &spec).unwrap_err();
+    assert_error(&e, ErrorKind::NoWorker, "0.2.0-dev is a development version", &[WORKER_TOKEN, REFRESH]);
+    assert_eq!(f.requests().len(), 0, "no sign-in and no runtime is asked for");
+    if !provider::TAGGED {
+        let own = crate::worker_base_url(&kv(&[]), env!("CARGO_PKG_VERSION"));
+        assert_eq!(colab.release_problem(&own, true), None, "the swarm builds this exact source");
+    }
+}
+
+#[test]
 fn swarm_bootstrap_pins_source_and_exports_the_token_only_to_serve() {
     let sha = "a".repeat(40);
     let script = |swarm, source| bootstrap_script("https://example.com", 7878, 3600, swarm, source);

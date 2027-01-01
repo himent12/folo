@@ -177,9 +177,10 @@ class BuildTest(WheelTest):
         self.assertFalse(bw.check_archive(wheel)["program"])
 
     def test_versions_and_requirements(self):
-        for cargo, python in (("0.1.0", "0.1.0"), ("1.2.3-rc.1", "1.2.3rc1"), ("1.0.0-beta.2", "1.0.0b2")):
+        for cargo, python in (("0.1.0", "0.1.0"), ("1.2.3-rc.1", "1.2.3rc1"), ("1.0.0-beta.2", "1.0.0b2"),
+                              ("0.2.0-dev", "0.2.0.dev0")):
             self.assertEqual(bw.wheel_version(cargo), python)
-        for bad in ("1.0.0-nightly", "1.0.0+cpu", ""):
+        for bad in ("1.0.0-nightly", "1.0.0+cpu", "", "1.0.0-dev.1", "1.0.0.dev", "1.0.0-rc.1-dev"):
             self.assertRaises(bw.WheelError, bw.wheel_version, bad)
         self.assertEqual(bw._requirement("a>1; python_version<'3.10' or x", "all"),
                          "a>1 ; (python_version<'3.10' or x) and extra == \"all\"")
