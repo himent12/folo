@@ -340,8 +340,8 @@ const EDGE_ADVISORY: &str = "explicit refine_edges enabled on";
 const RANK_ADVISORY: &str = "explicit score=dfl-rank enabled on";
 /// For a model that could be COCO-fitted but is not marked. Any other custom model gets the notes that name no command,
 /// because `folo weights tables --coco-fit` would refuse it.
-const UNMARKED_BALANCED: &str = "this model has the 80 COCO classes but is not marked as fitted to COCO, so the balanced preset uses SEBF box fusion without dfl-rank (if it was trained on COCO, `folo weights tables FILE -o OUT --coco-fit` marks a copy)";
-const UNMARKED_ACCURATE: &str = "this model has the 80 COCO classes but is not marked as fitted to COCO, so the accurate preset uses SEBF + dfl-loop without dfl-rank and refine_edges (if it was trained on COCO, `folo weights tables FILE -o OUT --coco-fit` marks a copy)";
+const UNMARKED_BALANCED: &str = "this model has the 80 COCO classes but is not marked as fitted to COCO, so by default the balanced preset uses SEBF box fusion without dfl-rank (if it was trained on COCO, `folo weights tables FILE -o OUT --coco-fit` marks a copy)";
+const UNMARKED_ACCURATE: &str = "this model has the 80 COCO classes but is not marked as fitted to COCO, so by default the accurate preset uses SEBF + dfl-loop without dfl-rank and refine_edges (if it was trained on COCO, `folo weights tables FILE -o OUT --coco-fit` marks a copy)";
 
 impl ResolvedInference {
     fn has_override(&self, name: &str) -> bool {

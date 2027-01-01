@@ -107,6 +107,16 @@ fn checkpoint_aware_resolution_never_applies_coco_fits_blindly_to_custom_o2o_or_
         }
     }
 
+    // The note speaks of the preset's defaults, so it stays true when the rules are switched on by hand.
+    let by_hand =
+        PresetOverrides { score: Some(ScoreRule::DflRank), refine_edges: Some(true), ..Default::default() };
+    for preset in [Balanced, Accurate] {
+        let r = resolve_inference(&fine_tuned, Some(preset), InferenceTask::Predict, &by_hand).unwrap();
+        assert_eq!((r.score, r.refine_edges), (ScoreRule::DflRank, true), "{preset:?}");
+        let note = r.notes.iter().find(|n| n.contains("--coco-fit")).unwrap();
+        assert!(note.contains(&format!("so by default the {} preset uses", preset.as_str())), "{note}");
+    }
+
     // What the rules were not fitted on is named, and such a model keeps the notes without the command.
     assert!(fine_tuned.coco_mismatches().is_empty());
     type Edit = fn(&mut CheckpointProfile);
