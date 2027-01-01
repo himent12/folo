@@ -190,6 +190,8 @@ export const streamedStatus = (id: string | undefined): RunStatus | undefined =>
 /** Track worker availability for status indicators independently of 10 Hz progress events. */
 export const streamedWorkerSilent = (id: string): boolean | undefined => findStream(id)?.workerSilent;
 
+/** Steps and epochs that may be newer than a loaded history. */
+type Tail = { readonly steps: readonly Step[]; readonly epochs: readonly Epoch[] };
 type SnapHandle = { run: Run; claim: () => boolean };
 type EndCb = (run: Run | null, terminal: { status: RunStatus; error: string | null }) => void;
 
@@ -340,20 +342,19 @@ export class LiveRun extends LiveBase {
         if (!ended) sawActive = true;
         this.#short.set((n) => (ended && heldResults(snap.run, answered, 0).pending ? n + 1 : 0));
         const final = ended && !heldResults(snap.run, answered, this.#short.get()).pending;
-        let { steps, epochs } = metrics, askAgain = false;
+        const { steps, epochs } = metrics, end = steps.at(-1)?.step ?? 0;
+        let askAgain = false, tail: Tail | undefined;
         if (check && check === this.#check) {
           // Only both together mean a rollback: `Run.step` alone can be old after a server restart, the history alone behind the stream.
-          const lower = ended ? 0 : Number(snap.run.step < check.held) + Number((steps.at(-1)?.step ?? 0) < check.held);
-          if (lower === 2) {
-            this.#replay = null;
-            [steps, epochs] = applyReplay(steps, epochs, check);
-            this.stepsLog.replace([]); this.epochsLog.replace([]);
-          }
+          const lower = ended ? 0 : Number(snap.run.step < check.held) + Number(end < check.held);
+          // Back at the checkpoint, or past all that was held: either way only what was streamed since can be newer than this answer.
+          if (!ended && lower !== 1) { this.#replay = null; tail = check; }
           askAgain = lower === 1 && !check.again;
           if (askAgain) check.again = true; else this.#check = null;
         }
-        this.#absorb(snap.claim() ? snap.run : (this.run ?? snap.run), steps, epochs, seq, queueSeq, cloudSeq, final);
-        if (this.#replay && this.run && isActiveRunStatus(this.run.status)) { clearTimeout(replayTimer); replayTimer = setTimeout(() => sync(), 3000); }
+        this.#absorb(snap.claim() ? snap.run : (this.run ?? snap.run), steps, epochs, seq, queueSeq, cloudSeq, final, tail);
+        clearTimeout(replayTimer);
+        if (this.#replay && this.run && isActiveRunStatus(this.run.status)) { replayTimer = setTimeout(() => sync(), 3000); }
         this.loading = false; this.error = undefined; sess.noteLoaded(); this.#frame.flush();
         if (askAgain) return (sync(), false);
         return this.#pending();
@@ -378,10 +379,10 @@ export class LiveRun extends LiveBase {
         connection: (s) => sess.onConnection(s, () => { if (!settledCompleted()) sync(0, { trackPostOpen: true }); }, () => sess.check()),
         status: ({ status, error, steps_per_epoch, epochs }) => {
           if (sess.closed) return;
-          const prev = this.#run.peek(), wasSettled = settledCompleted();
+          const prev = this.#run.peek(), was = (prev ?? this.#lastStatus)?.status, wasSettled = settledCompleted();
           sess.touch(); this.#statusSeq++; this.#lastStatus = { status, error };
           if (isActiveRunStatus(status)) { sawActive = true; postOpenSnap = null; }
-          if (this.run && !isActiveRunStatus(this.run.status) && isActiveRunStatus(status)) { this.#rewind(); sync(); }
+          if (was && !isActiveRunStatus(was) && isActiveRunStatus(status)) { this.#rewind(); sync(); }
           if (this.run) {
             const next = withLength({ ...this.#takePendingStep(this.run), status, error }, steps_per_epoch, epochs);
             this.run = status !== 'queued' && next.queue_position != null ? { ...next, queue_position: null } : next;
@@ -411,7 +412,7 @@ export class LiveRun extends LiveBase {
         step: (s) => {
           if (sess.closed) return;
           sawActive = true; postOpenSnap = null; sess.touch();
-          if (s.step <= this.#seen.step) { this.#repeat(); sync(); }
+          if (s.step <= this.#seen.step) { this.#repeat(s.step); sync(); }
           this.#seen.step = s.step; this.#check?.steps.push(s);
           const last = this.steps.at(-1);
           if (this.#replay) {
@@ -449,7 +450,7 @@ export class LiveRun extends LiveBase {
           sess.touch(false); this.#cloudSeq++; this.#lastCloud = c;
           if (this.run) this.run = { ...this.#takePendingStep(this.run), cloud: c };
           // A lost worker: the server has already gone back to the checkpoint. The same phase comes again with every cost update.
-          if (c.phase === 'provisioning' && phase !== 'provisioning' && this.steps.length) checkRollback();
+          if (c.phase === 'provisioning' && phase !== 'provisioning' && (this.steps.length || loadApplied < loadIssued)) checkRollback();
         },
         log: (l) => {
           if (sess.closed) return;
@@ -504,19 +505,23 @@ export class LiveRun extends LiveBase {
   }
 
   /** The stream repeats: rewinds, or, while still catching up from the last rewind, drops what the lost attempt streamed since. */
-  #repeat() {
+  #repeat(step = Infinity) {
     if (!this.#replay) return this.#rewind();
+    const lost = new Set(this.#replay.steps);
     this.#gen++; this.#check = null; this.#seen = { step: 0, epoch: 0 };
     this.#replay.steps = []; this.#replay.epochs = [];
+    this.stepsLog.replace(before(this.steps.filter((s) => !lost.has(s)), stepOf, step));
   }
 
   #pending = (): boolean => !!this.run && !isActiveRunStatus(this.run.status) && !!untrack(() => this.results?.pending);
 
-  #absorb(run: Run, steps: Step[], epochs: Epoch[], statusSeqAtStart: number, queueSeqAtStart: number, cloudSeqAtStart: number, final: boolean) {
-    if (this.#replay) [steps, epochs] = applyReplay(steps, epochs, this.#replay);
+  #absorb(run: Run, steps: Step[], epochs: Epoch[], statusSeqAtStart: number, queueSeqAtStart: number, cloudSeqAtStart: number, final: boolean, tail?: Tail) {
+    // The server goes back before it tells anyone, so an answer asked for since shows the new attempt: the stream only adds to its end.
+    if (!tail && this.#replay) { const [s, e] = applyReplay([], [], this.#replay); tail = { steps: s, epochs: e }; }
+    const newer = tail ?? this;
     const live = !final, [hs, he] = [steps[steps.length - 1]?.step ?? 0, epochs[epochs.length - 1]?.epoch ?? 0];
-    this.stepsLog.replace([...steps, ...(live ? this.steps.filter((s) => s.step > hs) : [])]);
-    this.epochsLog.replace([...epochs, ...(live ? this.epochs.filter((e) => e.epoch > he) : [])]);
+    this.stepsLog.replace([...steps, ...(live ? newer.steps.filter((s) => s.step > hs) : [])]);
+    this.epochsLog.replace([...epochs, ...(live ? newer.epochs.filter((e) => e.epoch > he) : [])]);
     let next = run;
     const last = this.steps[this.steps.length - 1];
     if (last && last.step > next.step && (next.status === 'running' || next.status === 'stopping')) next = { ...next, step: last.step, epoch: last.epoch, eta_s: last.eta_s };
@@ -524,6 +529,7 @@ export class LiveRun extends LiveBase {
     this.#pendingStep = null;
     next = keepStepsPerEpoch(next, this.run);
     if (this.#replay && live) next = { ...next, step: last?.step ?? 0, epoch: last?.epoch ?? this.epochs[this.epochs.length - 1]?.epoch ?? 0 };
+    if (this.#replay && hs >= this.#replay.until) this.#replay = null;
     for (const e of this.epochs) if (!next.best || e.val.map50_95 > next.best.map50_95) next = { ...next, best: { epoch: e.epoch, map50_95: e.val.map50_95 } };
     if (this.#statusSeq !== statusSeqAtStart && this.#lastStatus) next = { ...next, ...this.#lastStatus };
     this.run = this.#clouded(this.#placed(next, queueSeqAtStart), cloudSeqAtStart);
