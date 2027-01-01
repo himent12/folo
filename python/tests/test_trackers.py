@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import random, sys, unittest
-from typing import Any, List, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Sequence, Tuple
 from unittest import mock
 
 import _helpers
 import folo
+from folo._decode import decode_tracks
 from folo._video import track_flags
 from folo.errors import FoloInvalidConfigError, FoloInvalidHandleError, FoloInvalidImageError, FoloMissingToolError
 from folo.model import _tracker_settings
@@ -84,6 +85,13 @@ def with_points(*found: Tuple[float, float, float, float, float]) -> folo.PoseRe
     )
 
 
+def reporting(sources: bytes) -> Any:
+    """Patches the library: this is what it says about the detections of the tracks, or nothing, as an older one."""
+    def decode(address: int, count: int, frame_id: int, raw: bytes, *names: Any) -> folo.TrackResult:
+        return decode_tracks(address, count, frame_id, raw.partition(b',"sources":')[0].rstrip(b"}") + sources + b"}", *names)
+    return mock.patch("folo.tracker.decode_tracks", decode)
+
+
 @_helpers.needs_library
 class TestWhichDetectionATrackHas(unittest.TestCase):
     def follow(self, kind: str, *frames: Any, **options: Any) -> folo.TrackResult:
@@ -93,9 +101,11 @@ class TestWhichDetectionATrackHas(unittest.TestCase):
             with folo.Tracker(kind, **options, **({} if kind == "bytetrack" else {"gmc": "none"})) as tracker:
                 last.append([tracker.update(found) for found in seen][-1])
         self.assertEqual((last[0].tracks, last[0].raw_json), (last[1].tracks, last[1].raw_json))
+        mine, other = (folo.Results(frames[-1], {0: "a"}, tracks=tracks) for tracks in last)
+        self.assertEqual((mine.keypoints is None) or mine.keypoints.data, (other.keypoints is None) or other.keypoints.data)
         return last[0]
 
-    def test_equal_scores_are_not_guessed(self) -> None:
+    def test_equal_scores(self) -> None:
         start = with_points((50, 50, 150, 150, 0.875), (120, 50, 150, 150, 0.875))
         # Here the smoothed box of each track is closer to the detection of the other one.
         apart, tied = (with_points((75, 50, 160, 180, 0.875), (70, 70, 140, 190, score)) for score in (0.8125, 0.875))
@@ -104,12 +114,49 @@ class TestWhichDetectionATrackHas(unittest.TestCase):
         for kind in ("bytetrack", "botsort", "ocsort"):
             with self.subTest(kind):
                 tracks = self.follow(kind, start, start, start, apart)
-                points = folo.Results(apart, {0: "a"}, tracks=tracks).keypoints
-                self.assertEqual([apart.boxes[int(rows[0][0])].conf for rows in points.data], [track.conf for track in tracks])  # type: ignore[union-attr]
-                for frames in ((start, start, start, tied), (twice,)):
+                points = folo.Results(apart, {0: "a"}, tracks=tracks).keypoints.data  # type: ignore[union-attr]
+                self.assertEqual([apart.boxes[int(rows[0][0])].conf for rows in points], [track.conf for track in tracks])
+                for frames, want in (((start, start, start, tied), points), ((twice,), [[(0.0, 0.0, 1.0)], [(1.0, 0.0, 1.0)]])):
                     tracks = self.follow(kind, *frames)
-                    self.assertEqual(len(tracks), 2)
+                    self.assertEqual((len(tracks), tracks.sources), (2, tuple(int(rows[0][0]) for rows in want)))
+                    self.assertEqual(folo.Results(frames[-1], {0: "a"}, tracks=tracks).keypoints.data, want)  # type: ignore[union-attr]
+                    # An older library does not say which detection it was, and then it is not guessed.
+                    with reporting(b""): tracks = self.follow(kind, *frames)
+                    self.assertEqual((len(tracks), tracks.sources), (2, None))
                     self.assertEqual(folo.Results(frames[-1], {0: "a"}, tracks=tracks).keypoints.data, [missing] * 2)  # type: ignore[union-attr]
+
+    def test_plain_boxes_keep_the_keypoints_of_another_result(self) -> None:
+        pose = with_points((10, 10, 60, 60, 0.875), (80, 10, 130, 60, 0.875), (10, 80, 60, 130, 0.75))
+        plain = folo.PredictionResult(pose.width, pose.height, pose.boxes, pose.timing, pose.device, pose.precision, pose.effective)
+        own, nothing = [[(float(i), 0.0, 1.0)] for i in range(3)], [(0.0, 0.0, 0.0)]
+        for end, want in ((b"", [nothing, nothing, own[2]]), (b',"sources":[0,1,2]', own), (b',"sources":[0,1,99]', [nothing] * 3), (b',"sources":null', [nothing] * 3)):
+            for given in (plain, pose, list(pose.boxes)):
+                with self.subTest(end, given=type(given)), reporting(end), folo.Tracker() as tracker:
+                    self.assertEqual(folo.Results(pose, {0: "a"}, tracks=tracker.update(given)).keypoints.data, want)  # type: ignore[union-attr]
+
+    def test_sources_are_indexes_into_what_the_tracker_got(self) -> None:
+        # Weak and unusable boxes come first, and the frames have the objects in another order each.
+        strong = [(x, 50.0, x + 30.0, 110.0, 0.9, 0) for x in (10.0, 80.0, 150.0)]
+        weak, broken = (200.0, 10.0, 230.0, 40.0, 0.05, 0), (float("nan"), 0.0, 10.0, 10.0, 0.9, 0)
+        for kind in ("bytetrack", "botsort", "ocsort"):
+            with self.subTest(kind), folo.Tracker(kind) as tracker:
+                first = tracker.update([weak, broken, *strong])
+                self.assertEqual(first.sources, (2, 3, 4))
+                again = tracker.update([strong[2], broken, strong[0], weak, strong[1]])
+                self.assertEqual(([box.track_id for box in again], again.sources), ([box.track_id for box in first], (2, 4, 0)))
+                gone = tracker.update([broken, strong[1]])
+                self.assertEqual(([box.track_id for box in gone], gone.sources), ([first[1].track_id], (1,)))
+                if kind == "bytetrack":  # A box that is too weak for a track of its own can continue one that is not lost.
+                    self.assertEqual(tracker.update([weak, (*strong[1][:4], 0.2, 0)]).sources, (1,))
+                self.assertEqual((tracker.update([]).sources, tracker.update([broken]).sources), ((), ()))
+
+    def test_a_generator_may_change_one_mapping_and_yield_it_again(self) -> None:
+        def boxes() -> Iterator[Dict[str, float]]:
+            one: Dict[str, float] = dict(y1=0, y2=20, score=0.9, class_id=0)
+            for x in (0, 50, 100):
+                one.update(x1=x, x2=x + 20)
+                yield one
+        with folo.Tracker() as tracker: self.assertEqual([round(track.x1) for track in tracker.update(boxes())], [0, 50, 100])
 
     def test_masks_and_keypoints_change_nothing_for_the_tracker(self) -> None:
         # Two equal scores just below the one that a new track needs, and two at the highest one.

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import (
-    TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic, Iterator, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union, overload,
+    TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic, Iterable, Iterator, Mapping, Optional, Sequence, Set, Tuple, Type, TypeVar, Union,
+    overload,
 )
 
 from .errors import FoloMissingToolError
@@ -442,6 +444,73 @@ class TrackResult(_NativeResult[DetectionBox]):
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
     #: Every class that the model knows, by class id, or empty when the tracker was not told.
     class_names: Union[Sequence[str], Mapping[int, str]] = field(default=(), repr=False, compare=False)
+
+    @property
+    def sources(self) -> Optional[Tuple[int, ...]]:
+        """For each of :attr:`tracks`, the index of its detection in what :meth:`folo.Tracker.update` got for this frame.
+
+        Use it to look up what else you know about that detection. It is for the tracks in the order in which the tracker
+        returned them. ``None`` when an older native library does not say it, and also when what it says cannot be right, such as
+        an index that is there twice or past the last detection. :class:`folo.Results` then uses none of it. A copy with fewer or
+        more tracks has none either.
+        """
+        found = self._read_sources()
+        return None if found is False else found
+
+    def _read_sources(self) -> Any:
+        """:attr:`sources`, or ``False`` when none are reported for these tracks, and ``None`` when they make no sense."""
+        state = self.__dict__
+        if "_sources" not in state:
+            try: state["_sources"] = self._usable(self._reported_sources())
+            except KeyError: state["_sources"] = False
+        return state["_sources"]
+
+    def _reported_sources(self) -> Any:
+        """The sources as the library wrote them, or a ``KeyError`` when it did not."""
+        if (raw := self.__dict__.get("_raw_json")) is not None:
+            # As the library writes it, they are the end of the report, and the long list of tracks need not be parsed.
+            _, key, end = raw.rpartition(b'],"sources":[')
+            if key and end.endswith(b"]}") and not end[:-2].strip(b"0123456789,"):
+                return _JSON.decode(f"[{end[:-2].decode()}]")
+            if b'"sources"' not in raw:
+                raise KeyError("sources")
+        return self.raw_json["sources"]
+
+    def _usable(self, found: Any) -> Any:
+        count = self.__dict__.get("_count", math.inf)  # Only what the tracker itself returned has one.
+        if not isinstance(found, list) or not set(map(type, found)) <= {int}:
+            return None
+        if len(set(found)) != len(found) or min(found, default=0) < 0 or max(found, default=-1) >= count:
+            return None
+        if len(found) != len(self.tracks):  # In a copy, someone has taken tracks out, and these are for all of them.
+            return False if count == math.inf else None
+        return tuple(found)
+
+    def _remember(self, given: Optional[Iterable[Any]], packed: Sequence[bytes], data: bytes) -> None:
+        """Notes what the tracker got for this frame, for :class:`folo.Results`: its bytes, and not the boxes themselves.
+
+        Only the objects tell those apart that are equal in everything. ``_twins`` has them by index, or ``None`` for what is not a
+        box or was given twice. Without ``given``, nobody has looked for such boxes yet.
+        """
+        state = self.__dict__
+        state["_count"], state["_given"] = len(packed), data
+        if given is not None:
+            state["_twins"] = {}
+            if repeated := _repeated(packed):
+                twins = {index: item if isinstance(item, DetectionBox) else None for index, item in enumerate(given) if index in repeated}
+                times = Counter(map(id, twins.values()))
+                state["_twins"] = {index: box if times[id(box)] == 1 else None for index, box in twins.items()}
+
+
+def _repeated(keys: Sequence[Any]) -> Set[int]:
+    """The places of those that are there more than once."""
+    if len(set(keys)) == len(keys):
+        return set()
+    times = Counter(keys)
+    return {index for index, key in enumerate(keys) if times[key] > 1}
+
+
+_JSON = json.JSONDecoder()
 
 
 @dataclass(frozen=True)

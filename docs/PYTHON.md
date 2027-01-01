@@ -308,9 +308,10 @@ while (frame := camera.read()) is not None:      # your own loop: one frame per 
 and `reset_tracker()` ends them. Leave `conf` out unless you want weak boxes gone: a tracker uses them to keep a track
 through an occlusion. With `conf`, only boxes that score over it are tracked, or at least that much for
 [oriented boxes](#classification-and-oriented-boxes). A tracked frame without boxes has an empty `id` list, not `None`.
-Masks, keypoints and rotated boxes belong to the tracked boxes, one for each. When detections of one class have exactly the
-same score, it is not known which of them a track has. For that frame, such a track gets an empty mask, a rotated box of NaN,
-or keypoints with probability 0. From a model without probabilities it gets no keypoints.
+Masks, keypoints and rotated boxes belong to the tracked boxes, one for each: every track has those of the very detection that
+it was matched to. With an older native library, which one that is stays unknown when detections of one class have exactly
+the same score. For that frame, such a track gets an empty mask, a rotated box of NaN, or keypoints with probability 0. From a
+model without probabilities it gets no keypoints.
 
 `tracker=` is the name of a [tracker](#multi-object-tracking), or a dict with its options and, unless it is ByteTrack, its
 `kind`:
@@ -823,7 +824,24 @@ BoT-SORT looks at the pixels, and OC-SORT does with `gmc`. Pass them the frame t
 whether a tracker has a use for it. `Folo.track` does this for you. A file is opened with Pillow.
 
 `Tracker.update` also accepts lists of `DetectionBox`, 6-tuples `(x1, y1, x2, y2, score, class_id)`, or dicts with
-`x1/y1/x2/y2/score|conf/class_id|class`.
+`x1/y1/x2/y2/score|conf/class_id|class`. If `notes` has one entry per detection in `found`, use
+`tracks.sources` to look up each track's detection and note. Older native libraries omit the indices, so
+`tracks.sources` is `None` and the example prints just the track IDs.
+
+`tracks.sources` is also `None` when the library reports indices that cannot be right, such as one past the last detection.
+The two cases differ for `folo.Results`. With an older library, it still looks for the only detection that has the class and
+score of a track. Wrong indices say that the report cannot be trusted, so no track gets a mask, keypoints or a rotated box.
+
+```python
+tracks = trk.update(found)
+sources = tracks.sources
+for pos, track in enumerate(tracks):
+    if sources is None:
+        print(track.track_id)
+    else:
+        index = sources[pos]
+        print(track.track_id, found[index], notes[index])
+```
 
 ## Native export (`folo.coco_fit` preserved)
 

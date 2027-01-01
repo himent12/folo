@@ -112,6 +112,24 @@ class TestPredictionDecoding(unittest.TestCase):
                 folo.DetectionBox(*r[5:], r[4], r[3], f"c{r[3]}", track_id=r[0], age=r[1], hits=r[2]) for r in rows))
         self.assertEqual(asked, [1, 4] * 5)
         self.assertEqual(_decode.decode_tracks(0, 0, 1, b"{}", name_of).tracks, ())
+
+        def result(report: object) -> folo.TrackResult: return _decode.decode_tracks(ctypes.addressof(native), 3, 5, _dumps(report), name_of)
+        whole = {**counts, "tracks": tracks, "sources": [7, 0, 2]}
+        nested = {"count": 2, "a": [], "sources": [0, 1, 2]}
+        for report in (whole, {**whole, "later": nested}, {**whole, "later": [nested]}, {"sources": [7, 0, 2], "tracks": tracks, **counts}, {**counts, "tracks": [nested], "sources": [7, 0, 2]}):
+            read, first = result(report), result(report)
+            # As the library writes it, the tracks before them are not parsed.
+            with mock.patch("folo.types.json.loads", side_effect=AssertionError("parsed the tracks") if list(report)[-1] == "sources" else json.loads):
+                self.assertEqual((read.sources, read.sources, (read.active_count, read.lost_count)), ((7, 0, 2), (7, 0, 2), (2, 4)))
+            self.assertEqual((read.raw_json, first.raw_json, first.sources), (report, report, (7, 0, 2)))
+            for clone in (copy.copy, copy.deepcopy, lambda r: pickle.loads(pickle.dumps(r)), dataclasses.replace):
+                self.assertEqual((clone(result(report)), clone(result(report)).sources), (read, (7, 0, 2)))
+        # An older library does not write them. What does not fit is as good as nothing.
+        for wrong in ({}, {"sources": None}, {"sources": [0, 1]}, {"sources": [0, 1, 2, 3]}, {"sources": [0, 1, 1]}, {"sources": [0, 1, -1]},
+                      {"sources": [0, 1, True]}, {"sources": [0, 1, 2.0]}, {"sources": [0, 1, "2"]}, {"sources": [0, 1, None]}, {"sources": {"0": 1}}, {"sources": 3},
+                      {"sources": nested}, {"sources": [nested]}, {"sources": None, "later": nested}, {"later": nested}, {"sources": [[0], [1], [2]]}):
+            self.assertIsNone(result({**counts, "tracks": tracks, **wrong}).sources)
+        self.assertEqual((_decode.decode_tracks(0, 0, 1, _dumps({**counts, "tracks": [], "sources": []}), name_of).sources, folo.TrackResult(1, 0, 0, ()).sources), ((), None))
         self.assertEqual([_decode.decode_tracks(0, 0, 1, b"{}", name_of, *names).class_names for names in ((), (CLASSES,))], [(), CLASSES])
 
 

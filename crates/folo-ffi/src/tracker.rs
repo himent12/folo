@@ -52,9 +52,12 @@ fn advance(
 ) -> FfiResult<*mut FoloTrackList> {
     let mut trk = lock_unpoisoned(&handle.inner);
     let active = update(&mut trk).map_err(FfiError::from_vision)?;
+    // Under the same lock, so all of it is about this frame.
+    let sources = trk.active_sources();
     let (frame_id, active_count, lost_count) = (trk.frame_id(), trk.active_count(), trk.lost_count());
     drop(trk);
-    Ok(alloc_track_list(&active, frame_id, tracks_json(&active, frame_id, active_count, lost_count)?))
+    let json = tracks_json(&active, &sources, frame_id, active_count, lost_count)?;
+    Ok(alloc_track_list(&active, frame_id, json))
 }
 
 pub(crate) fn update_tracker_handle(

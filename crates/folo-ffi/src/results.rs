@@ -14,7 +14,7 @@ use crate::error::{FfiResult, json_error, make_cstring};
 
 /// Bytes reserved for one box and for one track. A longer record only makes the buffer grow.
 pub(crate) const BOX_BYTES: usize = 112;
-const TRACK_BYTES: usize = 192;
+const TRACK_BYTES: usize = 196;
 /// Bytes reserved for the fields around them.
 pub(crate) const ENVELOPE_BYTES: usize = 256;
 
@@ -159,8 +159,12 @@ pub(crate) fn batch_json(
 }
 
 /// The JSON of one tracker update. Its coordinates and scores are `f32` values printed as `f64`.
+///
+/// `sources` has the index of each track's detection in the caller's input. It comes last: the Python SDK reads the counts
+/// before `tracks` for every frame, and the sources only when it needs them.
 pub(crate) fn tracks_json(
     tracks: &[TrackedDetection],
+    sources: &[usize],
     frame_id: u64,
     active_count: usize,
     lost_count: usize,
@@ -183,7 +187,8 @@ pub(crate) fn tracks_json(
         out.text("}");
         Ok(())
     })?;
-    out.text("]}");
+    out.field("],\"sources\":", sources)?;
+    out.text("}");
     out.finish()
 }
 
@@ -315,8 +320,9 @@ mod tests {
                 .iter()
                 .map(|t| json!({ "track_id": t.track_id, "age": t.age, "hits": t.hits, "class": t.class_id, "score": t.score, "x1": t.bbox.x1, "y1": t.bbox.y1, "x2": t.bbox.x2, "y2": t.bbox.y2 }))
                 .collect();
-            let want = json!({ "frame_id": 9, "active_count": n, "lost_count": 2, "tracks": list });
-            assert_eq!(tracks_json(&tracks, 9, n, 2).unwrap().to_str().unwrap(), want.to_string());
+            let sources: Vec<usize> = (0..n).map(|i| (n - i) * 7).collect();
+            let want = json!({ "frame_id": 9, "active_count": n, "lost_count": 2, "tracks": list, "sources": sources });
+            assert_eq!(tracks_json(&tracks, &sources, 9, n, 2).unwrap().to_str().unwrap(), want.to_string());
         }
     }
 }
