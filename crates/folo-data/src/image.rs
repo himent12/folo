@@ -495,10 +495,11 @@ pub fn jpeg_exif_orientation(bytes: &[u8]) -> Option<u8> {
 
 /// True for a JPEG whose data ends before its end-of-image marker: the file was cut off mid-scan (a partial
 /// download or copy). Decoders accept such files and fill the missing rows with grey, so a full decode alone does
-/// not notice. A file that ends with the marker `FF D9` is complete. In any other file, the segments are walked by
-/// their lengths, before the first scan and between later ones, because a thumbnail or comment can contain `FF D9`
-/// too. The data of a scan cannot. Bytes after the end marker are allowed. Non-JPEG bytes are never truncated by
-/// this test.
+/// not notice. A file that ends with the marker `FF D9` counts as complete, so that photos need no search. This is
+/// wrong only if the cut is right behind such bytes in a comment, or if a second JPEG follows the cut one. In any
+/// other file, the segments are walked by their lengths, before the first scan and between later ones, because a
+/// thumbnail or comment can contain `FF D9` too. The data of a scan cannot. Bytes after the end marker are allowed.
+/// Non-JPEG bytes are never truncated by this test.
 pub fn jpeg_truncated(bytes: &[u8]) -> bool {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return false;
