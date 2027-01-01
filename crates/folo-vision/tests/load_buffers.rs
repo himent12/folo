@@ -32,7 +32,7 @@ fn a_loaded_model_leaves_no_weights_in_the_buffer_cache() {
     model.fuse().unwrap();
     model.save(&v2).unwrap();
 
-    // A fused task file folds the BatchNorm again before it is loaded, so this one is not fused.
+    // The branches that a task adds fold their BatchNorm before they are loaded, so this file is not fused.
     let config = ModelConfig::new("n", 2).unwrap();
     FoloSegmentModel::new(&config, &mut Rng::seed(3)).unwrap().save(&task).unwrap();
 

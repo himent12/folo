@@ -150,16 +150,16 @@ fn only_training_draws_the_weights_of_the_detector() {
     let dir = TestDir::new("task-open-purpose");
     let path = dir.join("depth.folo");
     for cfg in configs(2) {
+        depth(&cfg).save(&path).unwrap();
+        let file = FoloFile::open(&path).unwrap();
         let (mut rng, start) = (Rng::seed(3), Rng::seed(3));
-        let zeros = Detector::for_task_file(&cfg, Purpose::Inference, &mut rng).unwrap();
+        let zeros = Detector::for_task_file(&file, &cfg, Purpose::Inference, &mut rng).unwrap();
         assert!(head_is_zero(&zeros) && rng == start);
-        let drawn = Detector::for_task_file(&cfg, Purpose::Training, &mut rng).unwrap();
+        let drawn = Detector::for_task_file(&file, &cfg, Purpose::Training, &mut rng).unwrap();
         let fresh = Detector::from_model_config(&cfg, &mut Rng::seed(3)).unwrap();
         assert!(tensors(&drawn) == tensors(&fresh) && rng != start);
 
         // A depth model does not use the head of its detector, so a load leaves it as it was built.
-        depth(&cfg).save(&path).unwrap();
-        let file = FoloFile::open(&path).unwrap();
         for (purpose, zero) in [(Purpose::Inference, true), (Purpose::Training, false)] {
             let model = FoloDepthModel::from_file(&file, purpose).unwrap();
             assert_eq!(head_is_zero(model.detector()), zero);

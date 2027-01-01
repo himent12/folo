@@ -159,7 +159,9 @@ macro_rules! impl_model_io {
                 let config = $config;
                 let mut model = match purpose {
                     folo_nn::io::Purpose::Inference => {
-                        Self::build(config, &mut crate::model::init::LayerInit::Load($meta))?
+                        let (stored, fused) = (&$meta.config, $meta.fused);
+                        let mut init = crate::model::init::LayerInit::Load { config: stored, fused };
+                        Self::build(config, &mut init)?
                     }
                     folo_nn::io::Purpose::Training => Self::new(config)?,
                 };

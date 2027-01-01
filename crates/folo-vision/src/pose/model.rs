@@ -121,7 +121,7 @@ impl FoloPoseModel {
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
         let cfg = task_head::read_config::<KeypointLayout>(file, TASK)?;
         let mut rng = Rng::seed(0);
-        let detector = task_head::build_detector(&cfg, purpose, &mut rng)?;
+        let detector = task_head::build_detector(file, &cfg, purpose, &mut rng)?;
         let mut model = Self::from_detector(detector, cfg.head, &mut rng)?;
         if file.file_metadata().fused() && purpose == Purpose::Inference {
             model.fuse()?;

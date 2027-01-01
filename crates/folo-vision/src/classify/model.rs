@@ -151,7 +151,7 @@ impl FoloClassifier {
         Self::on_backbone_of(Detector::from_model_config(config, rng)?, config, head, rng)
     }
 
-    /// Puts a fresh head on the backbone of the unfused `detector` of `config`.
+    /// Puts a fresh head on the backbone of the `detector` of `config`.
     fn on_backbone_of(
         detector: Detector,
         config: &ModelConfig,
@@ -366,7 +366,7 @@ impl FoloClassifier {
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
         let config = FORMAT.config::<ClassifyHeadConfig>(file)?;
         let mut rng = Rng::seed(0);
-        let detector = Detector::for_task_file(&config.detector, purpose, &mut rng)?;
+        let detector = Detector::for_task_file(file, &config.detector, purpose, &mut rng)?;
         let mut model = Self::on_backbone_of(detector, &config.detector, config.task, &mut rng)?;
         model.set_classes(config.classes)?;
         model.set_imgsz(config.imgsz);

@@ -76,9 +76,14 @@ pub(crate) fn read_config<H: DeserializeOwned>(file: &FoloFile, task: &str) -> R
     Ok(cfg)
 }
 
-/// The detector of a config. See [`Detector::for_task_file`] for its weights.
-pub(crate) fn build_detector<H>(cfg: &TaskConfig<H>, purpose: Purpose, rng: &mut Rng) -> Result<Detector> {
-    let mut det = Detector::for_task_file(&cfg.detector, purpose, rng)?;
+/// The detector of the config `cfg` of `file`. See [`Detector::for_task_file`] for its weights.
+pub(crate) fn build_detector<H>(
+    file: &FoloFile,
+    cfg: &TaskConfig<H>,
+    purpose: Purpose,
+    rng: &mut Rng,
+) -> Result<Detector> {
+    let mut det = Detector::for_task_file(file, &cfg.detector, purpose, rng)?;
     config_error_if!(
         det.arch() != cfg.arch,
         "folo.config says arch {}, but its detector is {}",

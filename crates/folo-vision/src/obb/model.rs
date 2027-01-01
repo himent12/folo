@@ -51,7 +51,7 @@ impl FoloObbModel {
         Self::on_detector(Detector::from_model_config(config, rng)?, config, rng)
     }
 
-    /// Adds fresh angle branches to the unfused `detector` of `config`.
+    /// Adds fresh angle branches to the `detector` of `config`.
     fn on_detector(detector: Detector, config: &ModelConfig, rng: &mut Rng) -> Result<Self> {
         let refined = config.fdr_loops.unwrap_or(0) > 0 || config.sparse_refine_k.unwrap_or(0) > 0;
         for (unsupported, what) in [
@@ -253,7 +253,7 @@ impl FoloObbModel {
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
         let config = FORMAT.config::<ObbSettings>(file)?;
         let mut rng = Rng::seed(0);
-        let detector = Detector::for_task_file(&config.detector, purpose, &mut rng)?;
+        let detector = Detector::for_task_file(file, &config.detector, purpose, &mut rng)?;
         let mut model = Self::on_detector(detector, &config.detector, &mut rng)?;
         check_classes(&config.classes, model.num_classes())?;
         model.set_classes(config.classes)?;

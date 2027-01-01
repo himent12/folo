@@ -647,7 +647,7 @@ This skips allocating and folding the RepConv training branches. The loader stil
 every tensor before returning a model. Training and transfer keep the seeded initialization
 so that layers skipped during partial loading retain their starting values. The detector inside
 a model of another task (segmentation, pose, depth, classification, oriented boxes) gets the
-same placeholders. It is always built unfused, and a fused file folds it before it is loaded.
+same placeholders. The branches that the task adds still start at random values.
 
 Use `folo_vision::val::validate_rect_detector` or `folo val --rect` to evaluate the same
 canvas policy. The loader first resizes into a square. Before GPU staging or CPU inference,

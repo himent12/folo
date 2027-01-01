@@ -7,7 +7,7 @@ use std::path::Path;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
-use folo_nn::io::{LoadReport, Metadata, ModelConfig, ModelFile, Purpose};
+use folo_nn::io::{FoloFile, LoadReport, Metadata, ModelConfig, ModelFile, Purpose};
 use folo_nn::{Mode, Module, Result};
 
 use crate::boxes::Xyxy;
@@ -187,11 +187,18 @@ impl Detector {
         Self::placeholder(mc, super::LayerInit::Ema(mc))
     }
 
-    /// The detector inside a task model whose file will be loaded for `purpose`, always unfused. For inference it
-    /// holds zeros instead of weights drawn from `rng`, so load every tensor that the task model keeps.
-    pub(crate) fn for_task_file(mc: &ModelConfig, purpose: Purpose, rng: &mut Rng) -> Result<Self> {
+    /// The detector `mc` inside a task model that `file` will be loaded into. For inference it holds zeros instead of
+    /// weights drawn from `rng`, so load every tensor that the task model keeps. When the file is fused, call
+    /// [`Detector::fuse`] before the load: the layers are folded already, but not marked as such.
+    pub(crate) fn for_task_file(
+        file: &FoloFile,
+        mc: &ModelConfig,
+        purpose: Purpose,
+        rng: &mut Rng,
+    ) -> Result<Self> {
+        let fused = file.file_metadata().fused();
         match purpose {
-            Purpose::Inference => Self::placeholder(mc, super::LayerInit::LoadUnfused(mc)),
+            Purpose::Inference => Self::placeholder(mc, super::LayerInit::Load { config: mc, fused }),
             Purpose::Training => Self::from_model_config(mc, rng),
         }
     }
