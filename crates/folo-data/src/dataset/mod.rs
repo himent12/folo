@@ -248,6 +248,27 @@ impl LoadReport {
     pub fn skipped_label_images(&self) -> usize {
         self.skipped_label_images
     }
+    /// Images left out of the dataset: missing, unreadable or with a broken label.
+    pub fn left_out(&self) -> usize {
+        self.skipped_images() + self.skipped_label_images
+    }
+    /// Says how many images are [left out](Self::left_out), and why the first is. `None` if none is.
+    pub fn left_out_warning(&self) -> Option<String> {
+        let counts = [
+            (self.skipped_images(), "missing or unreadable"),
+            (self.skipped_label_images, "with a broken label"),
+        ];
+        let counts: Vec<_> = counts.iter().filter(|c| c.0 > 0).map(|(n, why)| format!("{n} {why}")).collect();
+        let left_out = |i: &&Issue| !matches!(i.kind, IssueKind::LabelWarning | IssueKind::Other);
+        let first = self.issues.iter().find(left_out).filter(|_| !counts.is_empty())?;
+        Some(format!(
+            "{} image(s) are left out ({}); the first: {}: {}",
+            self.left_out(),
+            counts.join(", "),
+            crate::paths::shown(&first.path),
+            first.message
+        ))
+    }
     pub(crate) fn push(&mut self, kind: IssueKind, path: impl Into<PathBuf>, message: impl Into<String>) {
         self.issues.push(Issue { kind, path: path.into(), message: message.into() });
     }

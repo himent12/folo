@@ -295,8 +295,9 @@ the server can detect changes.
 ### Robustness
 Nothing in a dataset panics the loader. While opening, every image header is read in parallel (`verify_images`,
 default on): missing and undecodable images are skipped and recorded in `LoadedDataset::report` with an `IssueKind`
-(`corrupt_image`, `missing_image`, `broken_label`, `label_warning`, `other`). JPEG EXIF orientation is applied on
-decode (and when probing sizes), so boxes refer to the upright image. If an image still fails to decode during
+(`corrupt_image`, `missing_image`, `broken_label`, `label_warning`, `other`). `folo train` and `folo val` warn about the
+images that are left out (`LoadReport::left_out_warning`), and `folo dataset check` lists them. JPEG EXIF orientation is
+applied on decode (and when probing sizes), so boxes refer to the upright image. If an image still fails to decode during
 training, the loader records it (`DataLoader::failures`) and uses the next readable sample in its place
 (`ImageMeta::index` names the image actually used).
 

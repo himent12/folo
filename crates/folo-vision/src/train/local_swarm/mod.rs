@@ -87,6 +87,7 @@ fn split_rank_options(
             weights: shared_weights.clone(),
             cache,
             cache_dir: cache_dir.clone(),
+            warnings: Vec::new(),
             after_epoch: None,
         });
     }

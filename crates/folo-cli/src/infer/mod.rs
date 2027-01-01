@@ -708,6 +708,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
             rt_err("invalid_dataset", format!("the dataset has no {} images", split.as_str())).hint(hint)
         );
     }
+    if let Some(warning) = ds.report.left_out_warning() {
+        out.human(format!("warning: {warning}"));
+    }
     let mut cfg = ValConfig {
         imgsz,
         samples: 0,
@@ -826,7 +829,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     }
     let mut record = json!({
         "model": json::path(&args.model), "data": json::path(&args.data), "split": split.as_str(),
-        "imgsz": imgsz, "images": r.report.num_images, "boxes": r.report.num_truths,
+        "imgsz": imgsz, "images": r.report.num_images, "skipped_images": ds.report.left_out(),
+        "boxes": r.report.num_truths,
         "map50": m.map50, "map50_95": m.map50_95, "precision": m.precision, "recall": m.recall,
         "best_f1_conf": m.best_f1_conf, "thresholds": thresholds::thresholds_json(cal, names),
         "per_class": per_class, "device": device, "dtype": precision, "head": head,

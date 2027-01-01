@@ -324,6 +324,8 @@ fn coco_cache_codec_corrupt_fallback_and_skipped_label_images() {
             (p.report.skipped_images(), p.report.broken_labels(), p.report.skipped_label_images()),
             want
         );
+        assert_eq!(p.report.left_out(), want.0 + want.2);
+        assert_eq!(p.report.left_out_warning().is_some(), want != (0, 0, 0), "{:?}", p.report);
         for _ in 0..2 {
             assert_eq!(env.load_cached().report, p.report);
         }

@@ -301,6 +301,7 @@ fn start(
         weights,
         cache: args.cache.into(),
         cache_dir,
+        warnings: ds.report.left_out_warning().into_iter().collect(),
         ..TrainOptions::default()
     };
     let created = if devices.len() == 1 {

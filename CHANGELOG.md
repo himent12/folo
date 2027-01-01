@@ -36,6 +36,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
   had ended, for example during a long validation. It is now `interrupted`, like the runs that were waiting, and its
   log says how to resume it ([docs/API.md](docs/API.md)).
+- `folo val` and the training of detectors left out images that are missing, unreadable or have a broken label without
+  saying so, which changes the score. Both now warn with the number of images and the first reason, and `folo val --json`
+  has `skipped_images` ([docs/DATA.md](docs/DATA.md#robustness)).
 
 ### Changed
 - `main` now has the development version `0.2.0-dev` (`0.2.0.dev0` in Python wheels) and no longer calls itself 0.1.0.
