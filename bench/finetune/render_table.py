@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json, sys
+import collections, json, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -23,8 +23,36 @@ def cell(stat: dict | None, want: int) -> str:
 def minutes(stat: dict | None) -> str: return "" if not stat else f"{stat['mean'] / 60:.1f}"
 
 
+SETTINGS = {
+    "image size": lambda r: r.get("imgsz"), "batch": lambda r: r.get("batch"), "epochs run": lambda r: r.get("epochs_run"),
+    "split": lambda r: r.get("eval_split"), "scored images": lambda r: (r.get("metrics") or {}).get("images"),
+    "dataset files": lambda r: ((r.get("versions") or {}).get("dataset_layout_sha256") or "")[:8] or None,
+}
+
+
+def refuse_repeats(results: list[dict]) -> None:
+    """Two files for one run would count it twice in the mean and hide a seed that is missing."""
+    runs = collections.Counter((r["model"], r["dataset"], r["variant"], r["seed"]) for r in results if r["variant"] != "holdout")
+    if twice := [f"{m}-{d}-{v}-s{s}" for (m, d, v, s), n in sorted(runs.items()) if n > 1]:
+        raise SystemExit(f"more than one result file for {', '.join(twice)}: keep one file per run")
+
+
+def unequal(results: list[dict], names: list[str], fm: str, um: str) -> list[str]:
+    """One line for each setting that is not the same in all runs of a dataset's row. Values a file does not hold are skipped."""
+    shown = {(fm, "pretrained"), (um, "pretrained"), (fm, "scratch")}
+    out = []
+    for n in names:
+        row = [r for r in results if r["dataset"] == n and (r["model"], r["variant"]) in shown]
+        for what, get in SETTINGS.items():
+            by_model = {m: sorted({v for r in row if r["model"] == m and (v := get(r)) is not None}) for m in (fm, um)}
+            if len({v for vs in by_model.values() for v in vs}) > 1:
+                out.append(f"{n}: {what} " + ", ".join(f"{m} {'/'.join(map(str, vs))}" for m, vs in by_model.items() if vs))
+    return out
+
+
 def render(results: list[dict], metas: list[dict], epochs: int, seeds: int) -> tuple[str, dict]:
     kept = [r for r in results if r.get("epochs_planned") == epochs]
+    refuse_repeats(kept)
     ignored = sum(1 for r in results if r.get("variant") != "holdout" and r.get("epochs_planned") != epochs)
     summary = {**common.summarize(kept, expected_seeds=seeds), "epochs": epochs, "ignored_other_epochs": ignored}
     groups = {(g["dataset"], g["tool"], g["model"], g["variant"]): g for g in summary["groups"] if g["variant"] != "holdout"}
@@ -41,14 +69,16 @@ def render(results: list[dict], metas: list[dict], epochs: int, seeds: int) -> t
         models = {t: sorted({g[2] for g in groups if g[1] == t and common.size_of(g[2]) == size}) for t in common.TOOLS}
         um = (models["ultralytics"] or [f"yolo26{size}"])[0]
         for fm in models["folo"] or [f"folo-{size}"]:
-            lines.extend(results_table(groups, names, fm, um, seeds, epochs, ignored if size == sizes[0] else 0))
+            lines.extend(results_table(groups, names, fm, um, seeds, epochs, ignored if size == sizes[0] else 0, unequal(kept, names, fm, um)))
     if gpus := sorted({gpu for grp in groups.values() for gpu in grp["gpus"]}):
         lines.append("Trained on: " + "; ".join(gpus) + ".")
     return "\n".join(lines).rstrip("\n") + "\n", summary
 
 
-def results_table(groups: dict, names: list[str], fm: str, um: str, seeds: int, epochs: int, ignored: int) -> list[str]:
-    n_runs, planned, title = sum(len(g["seeds"]) for k, g in groups.items() if k[2] in (fm, um)), len(names) * (2 * seeds + 1), f"{fm} against {um}"
+def results_table(groups: dict, names: list[str], fm: str, um: str, seeds: int, epochs: int, ignored: int, differ: list[str]) -> list[str]:
+    planned, title = len(names) * (2 * seeds + 1), f"{fm} against {um}"
+    shown = [(n, *k, want) for n in names for *k, want in (("folo", fm, "pretrained", seeds), ("ultralytics", um, "pretrained", seeds), ("folo", fm, "scratch", 1))]
+    n_runs = sum(min(g["ap"]["n"], want) for *k, want in shown if (g := groups.get(tuple(k))) and g["ap"])
     status = (f"**{title}: no {epochs}-epoch run has been measured yet**: the table below is empty until the matrix ({planned} runs) has run."
               if n_runs == 0 else f"**{title}, partial**: {n_runs} of the {planned} runs of the matrix have been measured."
               if n_runs < planned else f"**{title}**: all {planned} runs of the matrix measured.")
@@ -63,6 +93,7 @@ def results_table(groups: dict, names: list[str], fm: str, um: str, seeds: int, 
     head = ["dataset", f"{fm} fine-tuned AP", "AP50", f"{um} fine-tuned AP", "AP50", "FOLO − Ultralytics (AP)",
             f"{fm} from scratch AP", "AP50", f"{fm} min / run", f"{um} min / run"]
     lines.append(table(head, rows, "lllllrllrr"))
+    if differ: lines += ["", "**Not an equal comparison**: " + "; ".join(differ) + "."]
     for model in sorted({k[2] for k, gr in groups.items() if k[2] in (fm, um) and gr.get("train_wall_shared_s")}):
         alone = any(k[2] == model and gr.get("train_wall_s") for k, gr in groups.items())
         lead = "only the runs that had the GPU to themselves; the others" if alone else "blank, because every one of its runs"
