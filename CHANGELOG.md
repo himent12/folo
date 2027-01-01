@@ -20,6 +20,8 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   not part of Windows. The Python wheel never needed it.
 - The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`
   ([docs/PYTHON.md](docs/PYTHON.md)).
+- A process that loads and closes segmentation, pose, oriented box, classification, semantic segmentation or depth models
+  again and again no longer keeps about 10 MiB for each load of a Nano model, up to 1 GiB. Detectors never did.
 
 ### Changed
 - `main` now has the development version `0.2.0-dev` (`0.2.0.dev0` in Python wheels) and no longer calls itself 0.1.0.

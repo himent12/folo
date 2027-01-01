@@ -220,18 +220,18 @@ impl Tensor {
 
     /// Uniform samples in `[lo, hi)`, `F32` on the CPU.
     pub fn rand_uniform(shape: impl Into<Shape>, lo: f32, hi: f32, rng: &mut Rng) -> Tensor {
-        let shape = shape.into();
-        Self::make(
-            Storage::Cpu(CpuStorage::F32((0..shape.numel()).map(|_| rng.uniform(lo, hi)).collect())),
-            shape,
-        )
+        Self::filled_by(shape.into(), |v| v.iter_mut().for_each(|x| *x = rng.uniform(lo, hi)))
     }
 
     /// Normal samples `(mean, std)`, `F32` on the CPU.
     pub fn randn(shape: impl Into<Shape>, mean: f32, std: f32, rng: &mut Rng) -> Tensor {
-        let shape = shape.into();
-        let mut v = vec![0f32; shape.numel()];
-        rng.fill_normal(&mut v, mean, std);
+        Self::filled_by(shape.into(), |v| rng.fill_normal(v, mean, std))
+    }
+
+    /// An `F32` tensor on the CPU in a buffer from the CPU buffer cache. `fill` must write every element.
+    fn filled_by(shape: Shape, fill: impl FnOnce(&mut [f32])) -> Tensor {
+        let mut v = crate::cpu::alloc_uninit(shape.numel());
+        fill(&mut v);
         Self::make(Storage::Cpu(CpuStorage::F32(v)), shape)
     }
 
