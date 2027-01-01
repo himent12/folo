@@ -52,7 +52,7 @@ pub(super) fn load(
     }
     if kept > 0 {
         line.push_str(&format!("; the other {kept} keep their fresh initialisation"));
-        let unused = unused_by_reason(&report.skipped, sliced);
+        let unused = unused_by_reason(&report.skipped, class_report.map_or(0, |cr| cr.sources_sliced));
         if !unused.is_empty() {
             line.push_str(&format!(" (not used from the file: {unused})"));
         }
@@ -64,7 +64,9 @@ pub(super) fn load(
             || cr.tensors_incompatible > 0
             || file.metadata().classes != model.classes())
     {
-        let suffix = match (cr.tensors_sliced, cr.tensors_incompatible) {
+        // With the same class list, partial loading copies whole outputs.
+        let copied = cr.tensors_sliced + report.loaded.iter().filter(|n| is_class_output(n)).count();
+        let suffix = match (copied, cr.tensors_incompatible) {
             (0, 0) => "; classification output tensors keep their fresh initialisation".into(),
             (0, n) => format!(
                 ", but copied none of their outputs: {n} classification output tensors do not fit this model and \
@@ -85,7 +87,7 @@ pub(super) fn load(
 }
 
 /// Why tensors of the file were left out, with counts, such as `45 of another shape, 6 class outputs of another class
-/// list`. The `sliced` class outputs of which rows were copied by class name do not count.
+/// list`. The `sliced` class outputs of the file whose rows were copied by class name do not count.
 fn unused_by_reason(skipped: &[Skipped], sliced: usize) -> String {
     let count = |is: fn(&SkipReason) -> bool| skipped.iter().filter(|s| is(&s.reason)).count();
     let reasons = [
@@ -94,6 +96,7 @@ fn unused_by_reason(skipped: &[Skipped], sliced: usize) -> String {
             count(|r| matches!(r, SkipReason::ClassMismatch)).saturating_sub(sliced),
             "class outputs of another class list",
         ),
+        (count(|r| matches!(r, SkipReason::BiasWithoutWeight)), "class biases without their weight"),
         (count(|r| matches!(r, SkipReason::DTypeMismatch { .. })), "of another number type"),
         (count(|r| matches!(r, SkipReason::NotInModel)), "not part of this model"),
     ];
@@ -112,15 +115,59 @@ fn resized_class_branch(model: &Detector, file: &ModelFile, skipped: &[Skipped])
         SkipReason::ShapeMismatch { file, model }
             if s.name.starts_with("head.") && s.name.contains("cls.") && !is_class_output(&s.name) =>
         {
-            Some((&s.name, file[0], model[0]))
+            Some((&s.name, file.as_slice(), model.as_slice()))
         }
         _ => None,
     });
-    let (_, there, here) = hidden.clone().find(|(name, ..)| *name == "head.cls.p3.pw1.conv.weight")?;
+    let (_, file, model) = hidden.clone().find(|(name, ..)| *name == "head.cls.p3.pw1.conv.weight")?;
+    let ([there, _, 1, 1], [here, _, 1, 1]) = (file, model) else { return None };
     Some(format!(
         "the class branch is {here} channels wide in this model and {there} in the file, so {} tensors of its hidden \
          layers do not fit and those layers start fresh too; `--set cls_channels={there}` keeps the file's width and \
          loads them",
         hidden.count()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_nn::io::{FileKind, Metadata, ModelConfig, safetensors};
+
+    use super::*;
+    use crate::model::FoloModel;
+
+    fn skipped(name: &str, reason: SkipReason) -> Skipped {
+        Skipped { name: name.into(), reason }
+    }
+
+    #[test]
+    fn only_class_outputs_of_the_file_that_gave_rows_are_used() {
+        // The O2O head got its rows from the same six tensors as the O2M head, so the last two gave none.
+        let mut all = vec![skipped("head.cls.p3.out.weight", SkipReason::ClassMismatch); 8];
+        all.push(skipped("head.cls.p3.out.bias", SkipReason::BiasWithoutWeight));
+        assert_eq!(
+            unused_by_reason(&all, 6),
+            "2 class outputs of another class list, 1 class biases without their weight"
+        );
+    }
+
+    #[test]
+    fn the_width_of_a_malformed_layer_is_not_reported() {
+        let dir = folo_test_support::TestDir::new("malformed-class-layer");
+        let model = FoloModel::with_rng(ModelConfig::new("n", 2).unwrap(), &mut Rng::seed(1)).unwrap();
+        let (config, classes) = (model.config().clone(), model.classes().to_vec());
+        let path = dir.join("weights.folo");
+        let meta = Metadata::new(FileKind::Weights, config, classes, 64).unwrap();
+        safetensors::write_file(&path, Some(&meta.to_map()), &[]).unwrap();
+        let (file, model) = (ModelFile::open(&path).unwrap(), Detector::from(model));
+        let line = |shape: &[usize]| {
+            let reason = SkipReason::ShapeMismatch { file: shape.to_vec(), model: vec![64, 64, 1, 1] };
+            resized_class_branch(&model, &file, &[skipped("head.cls.p3.pw1.conv.weight", reason)])
+        };
+        assert!(line(&[80, 80, 1, 1]).unwrap().contains("64 channels wide in this model and 80 in the file"));
+        for shape in [&[][..], &[80], &[80, 80, 3, 3]] {
+            assert_eq!(line(shape), None, "{shape:?}");
+        }
+    }
 }

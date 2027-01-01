@@ -563,8 +563,9 @@ too if the class count will change: 100 or more classes would get a width of 100
 every hidden layer fit a model for the 80 classes of COCO.
 
 `transfer_match_classes` copies the outputs of classes with the same name. This needs the same width too. A class is a
-row of the output weight and of its bias, so where the weight does not fit, the bias stays fresh as well. The training
-log reports the loaded tensors, a class branch of another width, and how many class outputs were copied.
+row of the output weight and of its bias, so where the weight does not fit or is not in the file, the bias stays fresh
+as well. The training log reports the loaded tensors, a class branch of another width, and how many class outputs were
+copied.
 
 ### 6.2 Anchors
 Level `l` with stride `s_l ∈ {8, 16, 32}` has a grid `H_l × W_l = (H / s_l) × (W / s_l)`. Anchor points are cell centres

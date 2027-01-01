@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use folo_nn::io::{
-    BestState, CheckpointParts, Metadata, ModelFile, RngState, Source, is_class_output, save_checkpoint,
+    BestState, CheckpointParts, FileKind, Metadata, ModelFile, RngState, SkipReason, Source, is_class_output,
+    safetensors, save_checkpoint,
 };
 use folo_nn::optim::Sgd;
 use folo_nn::{DecayKind, LrSchedule, ModelEma, init};
@@ -19,6 +20,9 @@ fn s(items: &[&str]) -> Vec<String> {
 }
 
 type State = HashMap<String, (Vec<usize>, Vec<f32>)>;
+
+/// Class names, and which of them match which classes of the file.
+type ClassList<'a> = (&'a [String], &'a [(usize, usize)]);
 
 fn state_f32(m: &dyn Module) -> State {
     m.named_tensors()
@@ -156,8 +160,15 @@ fn save_live_and_ema<M: Module>(path: &Path, meta: &Metadata, live: &M, ema: &Mo
     ModelFile::open(path).unwrap()
 }
 
+/// Rows copied from as many tensors of the file.
 fn report(matched_classes: usize, target_classes: usize, tensors_sliced: usize) -> ClassTransferReport {
-    ClassTransferReport { matched_classes, target_classes, tensors_sliced, tensors_incompatible: 0 }
+    ClassTransferReport {
+        matched_classes,
+        target_classes,
+        tensors_sliced,
+        sources_sliced: tensors_sliced,
+        tensors_incompatible: 0,
+    }
 }
 
 #[test]
@@ -193,16 +204,14 @@ fn v2_semantic_class_transfer_o2m_o2o_fdr_and_ema() {
                 let fresh = state_f32(&dst);
                 let (rep, class_rep) = dst.transfer_from_with_options(&file, load_ema, true).unwrap();
                 assert_eq!(rep.source, if load_ema { Source::Ema } else { Source::Model });
-                let want_sliced = match (src_head, dst_head) {
-                    (HeadMode::O2m | HeadMode::O2o, HeadMode::O2m) => 8,
-                    (HeadMode::O2m, HeadMode::O2o) => 14,
-                    (HeadMode::O2o, HeadMode::O2o) => 17,
+                let want = match (src_head, dst_head) {
+                    (HeadMode::O2m | HeadMode::O2o, HeadMode::O2m) => report(3, 4, 8),
+                    (HeadMode::O2m, HeadMode::O2o) => {
+                        ClassTransferReport { sources_sliced: 8, ..report(3, 4, 14) }
+                    }
+                    (HeadMode::O2o, HeadMode::O2o) => report(3, 4, 17),
                 };
-                assert_eq!(
-                    class_rep,
-                    Some(report(3, 4, want_sliced)),
-                    "src={src_head} dst={dst_head} ema={load_ema}"
-                );
+                assert_eq!(class_rep, Some(want), "src={src_head} dst={dst_head} ema={load_ema}");
 
                 let got = state_f32(&dst);
                 let src_map = if load_ema { &src_ema } else { &src_live };
@@ -305,7 +314,8 @@ fn same_nc_permuted_and_identical_class_lists_and_v1_transfer() {
         dst_v1.set_classes(v1_dst_classes.clone()).unwrap();
         let fresh_v1 = state_f32(&dst_v1);
         let (_, cr_v1) = dst_v1.transfer_from_with_options(&v1_file, false, true).unwrap();
-        assert_eq!(cr_v1, Some(report(3, 4, 12)));
+        let sources_sliced = if src_head == "o2o" { 12 } else { 6 };
+        assert_eq!(cr_v1, Some(ClassTransferReport { sources_sliced, ..report(3, 4, 12) }));
         let got_v1 = state_f32(&dst_v1);
         for (name, val) in got_v1.iter().filter(|(n, _)| is_class_output(n)) {
             let src_name = if src_v1_snap.contains_key(name) {
@@ -325,7 +335,7 @@ fn v1_class_outputs_transfer_only_with_the_class_branch_width_of_the_file() {
     let dir = TestDir::new("v1-class-width");
     let src_classes = s(&["person", "Hot_Dog", "Dinning Table", "car"]);
     let (fewer, reordered) = (s(&["dining table", "new", "person"]), s(&["car", "new", "person", "hot dog"]));
-    let lists: [(&[String], &[(usize, usize)]); 3] = [
+    let lists: [ClassList<'_>; 3] = [
         (&fewer, &[(0, 2), (2, 0)]),
         (&reordered, &[(0, 3), (2, 0), (3, 1)]),
         (&src_classes, &[(0, 0), (1, 1), (2, 2), (3, 3)]),
@@ -345,7 +355,7 @@ fn v1_class_outputs_transfer_only_with_the_class_branch_width_of_the_file() {
         let path = dir.join(format!("{src_head}-{dst_head}.folo"));
         let file = save_live_and_ema(&path, &src.metadata().unwrap(), &src, &ema);
         let sources = [(false, state_f32(&src)), (true, state_f32(ema.module()))];
-        let outputs = if dst_head == "o2o" { 12 } else { 6 };
+        let [outputs, file_outputs] = [dst_head, src_head].map(|head| if head == "o2o" { 12 } else { 6 });
 
         for ((classes, pairs), (load_ema, source)) in
             lists.iter().flat_map(|l| sources.iter().map(move |s| (*l, s)))
@@ -364,18 +374,90 @@ fn v1_class_outputs_transfer_only_with_the_class_branch_width_of_the_file() {
             assert!(!load.loaded.iter().any(|n| is_class_output(n)), "{case}");
             assert_eq!(load.missing.iter().filter(|n| is_class_output(n)).count(), outputs, "{case}");
             assert_eq!(load.loaded.len() + load.missing.len(), fresh.len(), "{case}");
+            // With the same classes, loading alone copies the biases, and they are taken back.
+            let alone = load.skipped.iter().filter(|s| s.reason == SkipReason::BiasWithoutWeight);
+            let biases = if *classes != src_classes { 0 } else { file_outputs / 2 };
+            assert_eq!(alone.filter(|s| s.name.ends_with(".out.bias")).count(), biases, "{case}");
+            assert!(load.skipped.is_sorted_by_key(|s| &s.name), "{case}");
 
             let dst = model(dst_head, classes, Some(72), 42);
             let fresh = state_f32(&dst);
             let (_, done) = dst.transfer_from_with_options(&file, *load_ema, true).unwrap();
-            let copied = if *classes == src_classes { 0 } else { outputs };
-            assert_eq!(done, Some(report(pairs.len(), n, copied)), "{case}");
+            let (copied, sources) = if *classes == src_classes { (0, 0) } else { (outputs, file_outputs) };
+            let want = ClassTransferReport { sources_sliced: sources, ..report(pairs.len(), n, copied) };
+            assert_eq!(done, Some(want), "{case}");
             for (name, val) in state_f32(&dst).iter().filter(|(n, _)| is_class_output(n)) {
                 let from = name.replace("head.o2o.cls.", "head.cls.");
                 let from = source.get(name).unwrap_or_else(|| &source[&from]);
                 assert_rows_transferred(name, val, &fresh[name], from, pairs);
             }
         }
+    }
+}
+
+/// V1 and V2 name their O2O outputs differently, so the O2O head of V2 starts from the O2M head of a V1 file, also when
+/// that has an O2O head. The class rows do the same.
+#[test]
+fn a_v2_o2o_head_takes_the_class_outputs_of_a_v1_o2m_head() {
+    let dir = TestDir::new("v1-to-v2-class-transfer");
+    let (src_classes, other) = (s(&["cat", "dog"]), s(&["dog", "new"]));
+    for (width, fits) in [(64, true), (80, false)] {
+        let config = ModelConfig { cls_channels: Some(width), ..v1_head_cfg("n", 2, "o2o") };
+        let mut src = FoloModel::with_rng(config, &mut CoreRng::seed(51)).unwrap();
+        src.set_classes(src_classes.clone()).unwrap();
+        let (source, file) = save_stamped_model(&dir, &format!("v1-{width}.folo"), &src.into(), 7.0);
+        for (classes, pairs) in [(&src_classes, &[(0, 0), (1, 1)][..]), (&other, &[(0, 1)])] {
+            let case = format!("width {width}, {classes:?}");
+            let mut dst = v2_model(v2_cfg("n", 2).with_head(HeadMode::O2o), Some(52));
+            dst.set_classes(classes.clone()).unwrap();
+            let fresh = state_f32(&dst);
+            let (load, done) = dst.transfer_from_with_options(&file, false, true).unwrap();
+            let same = *classes == src_classes;
+            let want = match (fits, same) {
+                (true, true) => report(2, 2, 0),
+                (true, false) => ClassTransferReport { sources_sliced: 6, ..report(1, 2, 12) },
+                (false, _) => ClassTransferReport { tensors_incompatible: 12, ..report(pairs.len(), 2, 0) },
+            };
+            assert_eq!(done, Some(want), "{case}");
+            let got = state_f32(&dst);
+            for (name, val) in got.iter().filter(|(n, _)| n.contains(".out.") && is_class_output(n)) {
+                let from = match name.strip_prefix("head.o2o.").and_then(|rest| rest.split_once(".cls.")) {
+                    Some((level, tail)) => format!("head.cls.{level}.{tail}"),
+                    None => name.clone(),
+                };
+                let rows = if fits { pairs } else { &[] };
+                assert_rows_transferred(name, val, &fresh[name], &source[&from], rows);
+                assert_eq!(load.loaded.contains(name), fits && same, "{case}: {name}");
+                assert_eq!(load.missing.contains(name), !(fits && same), "{case}: {name}");
+            }
+        }
+    }
+}
+
+/// Each class is a row of the weight and of the bias, so a file with only the bias has nothing to copy.
+#[test]
+fn a_class_bias_stays_fresh_when_the_file_has_no_weight_for_it() {
+    let dir = TestDir::new("class-bias-alone");
+    let (bias, src_classes) = ("head.cls.p3.out.bias", s(&["cat", "dog"]));
+    let meta = Metadata::new(FileKind::Weights, v1_head_cfg("n", 2, "o2m"), src_classes.clone(), 64).unwrap();
+    let path = dir.join("bias.folo");
+    let tensors = [(bias.to_string(), Tensor::from_vec(vec![2.0f32, 3.0], [2]).unwrap())];
+    safetensors::write_file(&path, Some(&meta.to_map()), &tensors).unwrap();
+    let file = ModelFile::open(&path).unwrap();
+    for (classes, matched, reason) in
+        [(src_classes, 2, SkipReason::BiasWithoutWeight), (s(&["dog", "new"]), 1, SkipReason::ClassMismatch)]
+    {
+        let mut dst = FoloModel::with_rng(v1_head_cfg("n", 2, "o2m"), &mut CoreRng::seed(61)).unwrap();
+        dst.set_classes(classes).unwrap();
+        let fresh = state_f32(&dst);
+        let (load, done) = dst.transfer_from_with_options(&file, false, true).unwrap();
+        assert_eq!(done, Some(ClassTransferReport { tensors_incompatible: 1, ..report(matched, 2, 0) }));
+        assert_eq!(state_f32(&dst)[bias], fresh[bias]);
+        assert!(load.loaded.is_empty() && load.missing.len() == fresh.len());
+        assert_eq!(
+            load.skipped.iter().map(|s| (s.name.as_str(), &s.reason)).collect::<Vec<_>>(),
+            [(bias, &reason)]
+        );
     }
 }
 

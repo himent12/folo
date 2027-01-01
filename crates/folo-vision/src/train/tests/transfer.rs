@@ -1,10 +1,11 @@
 //! What a new run takes over from its weights file when the V1 class branch has another width, and what it logs.
 
-use folo_nn::io::ModelConfig;
+use folo_core::rng::Rng;
+use folo_nn::io::{ModelConfig, ModelFile};
 use folo_test_support::TestDir;
 
 use super::*;
-use crate::model::FoloModel;
+use crate::model::{Detector, FoloModel, FoloV2Config, FoloV2Model};
 
 /// Compact Nano has 64 class channels for up to 64 classes and 80 for the 80 classes of its COCO weights.
 #[test]
@@ -56,4 +57,52 @@ fn nano_reports_every_class_layer_that_starts_fresh() {
     assert!(log.contains("partially transferred 6 classification output tensors by class name\n"), "{log}");
     assert!(log.contains("matched 1 of 2 classes by name across 6 classification output tensors"), "{log}");
     assert!(!log.contains("channels wide") && !log.contains("start fresh"), "{log}");
+}
+
+/// The lines that a run logs about `model` when it takes over `source` and matches the classes by name.
+fn matched_log(dir: &TestDir, source: &Detector, model: &Detector) -> String {
+    let path = dir.join("source.folo");
+    match source {
+        Detector::V1(m) => m.save(&path),
+        Detector::V2(m) => m.save(&path),
+    }
+    .unwrap();
+    let cfg = TrainConfig { transfer_match_classes: true, ..small_cfg(OptimizerChoice::Sgd) };
+    let logs = crate::train::transfer::load(model, &cfg, &path, &ModelFile::open(&path).unwrap()).unwrap();
+    logs.into_iter().map(|(_, line)| line + "\n").collect()
+}
+
+#[test]
+fn every_tensor_that_is_not_used_has_its_reason() {
+    let dir = TestDir::new("transfer-log-same-classes");
+    let classes: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+    let v1 = |cls_channels| -> Detector {
+        let config = ModelConfig { compact_box: true, cls_channels, ..ModelConfig::new("n", 3).unwrap() };
+        let mut model = FoloModel::with_rng(config, &mut Rng::seed(1)).unwrap();
+        model.set_classes(classes.clone()).unwrap();
+        model.into()
+    };
+    let log = matched_log(&dir, &v1(Some(80)), &v1(None));
+    let unused = "transferred 366 of 417 tensors from ";
+    let reasons = "; the other 51 keep their fresh initialisation (not used from the file: 48 of another shape, 3 class \
+                   biases without their weight)\n";
+    assert!(log.contains(unused) && log.contains(reasons), "{log}");
+    assert!(log.contains("matched 3 of 3 classes by name, but copied none of their outputs: 6 "), "{log}");
+
+    // The suppression terms of the O2O head have one value per class and no width, so they fit every scale.
+    let v2 = |scale: &str| -> Detector {
+        let config = FoloV2Config::new(scale, 3).unwrap().with_head(crate::model::HeadMode::O2o);
+        let mut model = FoloV2Model::with_rng(config, &mut Rng::seed(2)).unwrap();
+        model.set_classes(classes.clone()).unwrap();
+        model.into()
+    };
+    let nano = v2("n");
+    let log = matched_log(&dir, &v2("m"), &nano);
+    let outputs = nano.named_tensors().iter().filter(|t| folo_nn::io::is_class_output(&t.name)).count();
+    let line = format!(
+        "matched 3 of 3 classes by name across 3 classification output tensors; {} more do not fit this model and keep \
+         their fresh initialisation\n",
+        outputs - 3
+    );
+    assert!(log.contains(&line), "{log}");
 }

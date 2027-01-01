@@ -384,7 +384,8 @@ pub(crate) fn transfer_from_with_options_impl(
         LoadOptions::partial(Purpose::Training)
     };
     let mut report = load(opts)?;
-    if has_o2o && !report.loaded.iter().any(|n| n.starts_with("head.o2o.")) {
+    let o2o_from_o2m = has_o2o && !report.loaded.iter().any(|n| n.starts_with("head.o2o."));
+    if o2o_from_o2m {
         copy_o2o_transfer(state(), &mut report, map_o2o)?;
     }
     let class_report = match_classes
@@ -392,7 +393,7 @@ pub(crate) fn transfer_from_with_options_impl(
             apply_class_row_transfer(
                 &state(),
                 dst_classes,
-                has_o2o,
+                o2o_from_o2m,
                 file,
                 &mut report,
                 fresh_snapshot.as_ref(),
