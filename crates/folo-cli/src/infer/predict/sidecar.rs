@@ -10,7 +10,7 @@ use folo_data::{Image, ImageFormat};
 use folo_vision::{Detection, TrackedDetection, Xyxy};
 use serde_json::{Value, json};
 
-use super::save::is_windows_device_name;
+use super::save::{dataset_files, is_windows_device_name};
 use super::save_error;
 use crate::bench::{io_err, usage_err};
 use crate::cli::PredictArgs;
@@ -43,7 +43,8 @@ pub(super) struct Sidecars {
     crops: Option<PathBuf>,
     /// The crop folder of each class id.
     class_folders: Vec<String>,
-    /// Resolved folders of the input images. No crop is written there.
+    /// Resolved folders of the input images, and of the labels, depth maps and masks that their datasets have for them. No
+    /// crop is written there.
     input_folders: HashSet<PathBuf>,
     /// Crop folders already compared with `input_folders`.
     checked: HashSet<PathBuf>,
@@ -93,8 +94,8 @@ impl Sidecars {
         self.labels.as_deref()
     }
 
-    /// Keeps crops apart from the input images and their annotated copies. `images` holds each path with its name
-    /// below `--save`.
+    /// Keeps crops apart from the input images, the files of their datasets and the annotated copies. `images` holds each
+    /// path with its name below `--save`.
     pub(super) fn protect_inputs(
         &mut self,
         images: &[(PathBuf, PathBuf)],
@@ -108,6 +109,8 @@ impl Sidecars {
             self.input_folders.extend(folders.into_iter().filter_map(|dir| std::fs::canonicalize(dir).ok()));
             let targets = images.iter().filter_map(|(path, _)| link_target(path));
             self.input_folders.extend(targets.filter_map(|target| target.parent().map(Path::to_path_buf)));
+            self.input_folders
+                .extend(dataset_files(images).iter().map(|(path, ..)| parent_dir(path).to_path_buf()));
         }
         Ok(())
     }
@@ -148,7 +151,8 @@ impl Sidecars {
         out
     }
 
-    /// Creates the missing folders of `files` and refuses a crop folder that leads to an input image.
+    /// Creates the missing folders of `files` and refuses a crop folder that leads to an input image or to a file of its
+    /// dataset.
     pub(super) fn prepare(&mut self, files: &ImageFiles) -> Result<(), CliError> {
         for (path, content) in &files.files {
             ensure_parent(path).map_err(|e| save_error(path, e))?;
@@ -162,7 +166,7 @@ impl Sidecars {
             let resolved = std::fs::canonicalize(folder).map_err(|e| save_error(path, e))?;
             if self.input_folders.contains(&resolved) {
                 return Err(io_err(format!(
-                    "cannot write {}: its folder holds input images",
+                    "cannot write {}: its folder holds input images, or their labels, depth maps or masks",
                     json::path(path)
                 ))
                 .hint("choose a different --save folder"));
@@ -530,5 +534,32 @@ mod tests {
             assert_eq!(e.code, "usage", "{rel}");
         }
         own.protect_inputs(&[(dir.join("crops.png"), "crops.png".into())], false).unwrap();
+    }
+
+    #[test]
+    fn crops_never_go_to_a_folder_with_maps_or_masks_of_inputs() {
+        let dir = TestDir::new("predict-crop-masks");
+        // Box 0 of `a.jpg` has the name of the mask of the second image.
+        let images = ["a.jpg", "crops/car/a_0.jpg"].map(|n| {
+            let path = dir.join("images/val").join(n);
+            std::fs::create_dir_all(parent_dir(&path)).unwrap();
+            std::fs::write(&path, b"input").unwrap();
+            let name = path.file_name().unwrap().into();
+            (path, name)
+        });
+        for folder in ["depths", "masks"] {
+            let save = dir.join(folder).join("val");
+            let prepared = |class| {
+                let mut own = sidecars(&save, &["car", "bus"]);
+                own.protect_inputs(&images, false).unwrap();
+                let files = own.image_files(Path::new("a"), (9, 9), &[found(class, [0., 0., 5., 5.])], None);
+                own.prepare(&files)
+            };
+            prepared(0).unwrap();
+            std::fs::write(save.join("crops/car/a_0.png"), b"made by hand").unwrap();
+            let e = prepared(0).unwrap_err();
+            assert!(e.code == "io_error" && e.message.contains("depth maps or masks"), "{}", e.message);
+            prepared(1).unwrap();
+        }
     }
 }

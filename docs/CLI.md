@@ -357,8 +357,8 @@ cannot be read gets none. A `--save` folder where a label file would replace an 
 
 Crops show the input without annotations. `<box>` is the index of the box in the record's `boxes`, and a box outside
 the image has no crop. Characters that are not valid in a file name become `_` in the class folder. Crops are never
-written to a folder that holds inputs. Neither option removes files of an earlier run, so use a new folder when the
-detections can change.
+written to a folder that holds inputs, or their labels, depth maps or masks: that is an `io_error`. Neither option
+removes files of an earlier run, so use a new folder when the detections can change.
 
 Each file appears only when complete, first the labels and crops and then the annotated copy. A folder that is in the
 place of one of them stops the command before anything of that image is replaced. After another write error, such as a

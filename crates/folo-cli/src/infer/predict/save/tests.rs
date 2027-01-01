@@ -295,6 +295,26 @@ fn label_files_are_numbered_and_never_replace_the_labels_of_an_input() {
             assert_eq!(planned("flat", &images(&[image])).unwrap_err().code, "usage", "{image}");
         }
     }
+
+    // Any output can lead to any file of the dataset: here the mask is a link to a file with the name of a label.
+    for name in ["masks/a.png", "old/labels/a.txt"] {
+        fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+    }
+    fs::write(root.join("old/labels/a.txt"), b"original").unwrap();
+    let image = images(&["images/a.png"]);
+    planned("old/labels", &image).unwrap();
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink("../old/labels/a.txt", root.join("masks/a.png")).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(r"..\old\labels\a.txt", root.join("masks/a.png")).is_ok();
+    if linked {
+        let e = planned("old/labels", &image).unwrap_err();
+        assert!(
+            e.message.starts_with("--save-txt would overwrite the mask of the input image"),
+            "{}",
+            e.message
+        );
+    }
 }
 
 #[test]

@@ -225,6 +225,29 @@ fn pictures_never_replace_the_depth_map_or_the_mask_of_an_input() {
 }
 
 #[test]
+fn crops_never_replace_the_mask_of_another_input() {
+    let t = fixture("cli-predict-crop-masks");
+    let mask = t.join("set/masks/crops/person/a_0.png");
+    for folder in ["set/images/crops/person", "set/masks/crops/person"] {
+        std::fs::create_dir_all(t.join(folder)).unwrap();
+    }
+    for image in ["set/images/a.png", "set/images/crops/person/a_0.png"] {
+        std::fs::copy(t.join("in/a.png"), t.join(image)).unwrap();
+    }
+    image::GrayImage::from_pixel(64, 64, image::Luma([1])).save(&mask).unwrap();
+    let before = std::fs::read(&mask).unwrap();
+    let command = "predict --model @model.folo @set/images/a.png @set/images/crops/person/a_0.png --conf 0 \
+                   --multi-label --classes person --save-crop";
+    t.ok(&format!("{command} --save @out"));
+    assert!(t.join("out/crops/person/a_0.png").is_file());
+    // The mask of an image that is skipped counts too.
+    for rest in ["", " --max-frames 1"] {
+        t.err_msg(1, "io_error", "depth maps or masks", &format!("{command} --save @set/masks{rest}"));
+        assert_eq!(std::fs::read(&mask).unwrap(), before, "{rest}");
+    }
+}
+
+#[test]
 fn labels_never_replace_the_labels_of_the_inputs() {
     let t = save_fixture("cli-predict-save-txt-protected");
     std::fs::create_dir_all(t.join("set/images")).unwrap();
