@@ -477,7 +477,7 @@ omit state tensors (they are initialised to zero).
   "warmup_iters": 750,                // linear warmup length in iterations (0 = none; must be 0 for one_cycle)
   "warmup_bias_lr": 0.1,              // bias-group LR at iteration 0, ramping to its scheduled value
   "warmup_momentum": 0.8,             // momentum (SGD) / beta1 (AdamW) at iteration 0 (or min momentum for one_cycle)
-  "step": 1234,                       // completed iterations; equals sched.__step
+  "step": 1234,                       // completed iterations; equals sched.__step; may exceed the total length
   // Optional type-specific fields (omitted when None; rejected on mismatched `type`):
   "decay_fraction": 0.2,              // `wsd`: decay-phase fraction in (0, 1]
   "wsd_tail": "linear" | "cosine" | "sqrt", // `wsd`: tail decay shape

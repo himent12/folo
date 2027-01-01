@@ -26,7 +26,7 @@ mod temporal_confidence;
 use common::{
     Cli, OmniOptions, assert_describe_words, assert_described_args, assert_files, assert_match, assert_near,
     assert_omits, assert_scores_desc, described_arg, events_of, first_event, read_json, save_tiny_omni,
-    tiny_omni, varr, vf, vu, write_rgb,
+    tiny_omni, varr, vf, vs, vu, write_rgb,
 };
 use folo_api::{OmniEvalReport, OmniRealWorldScorecard};
 use folo_core::rng::Rng;
@@ -172,6 +172,34 @@ fn omni_train_joint_resume_transfer_and_modes() {
     t.ok("dataset synth @yolo_ds --images 4 --imgsz 32 --val-frac 0.25 --seed 5");
     let vis = t.ok("omni train --dataset @yolo_ds --output @run_vis --scale tiny-test --mode vision-only --device cpu --steps 1 --batch 2 --size 64x32 --context 2 --no-ema");
     assert_match(&vis, json!({"event": "done", "mode": "vision_only", "steps_completed": 1}));
+}
+
+/// The schedule has two steps. A run that goes on past them stays resumable, and a larger `--epochs` extends it.
+#[test]
+fn omni_train_steps_resume_past_the_schedule() {
+    let t = Cli::new("cli-omni-past-schedule");
+    t.ok("omni synth --env arena --out @ds --episodes 2 --steps 4 --size 32 --val-fraction 0.0 --seed 61");
+    t.ok("omni train --dataset @ds --output @run --scale tiny-test --mode joint --device cpu --steps 2 --batch 4 --context 2 --no-ema");
+    for (extra, done, past) in [("--steps 2", 4, Some(2)), ("--steps 2", 6, Some(4)), ("--epochs 4", 8, None)]
+    {
+        let (code, lines, err) = t.run(&format!(
+            "omni train --dataset @ds --output @run --resume @run/weights/last.folo --device cpu {extra}"
+        ));
+        assert_eq!(code, 0, "{extra}: {err}");
+        assert_match(lines.last().unwrap(), json!({"event": "done", "steps_completed": done}));
+        // Said once, as text and as a log record.
+        let logs = events_of(&lines, "log");
+        assert_eq!(
+            (logs.len(), err.matches("schedule ended").count()),
+            (past.iter().len(), past.iter().len())
+        );
+        if let Some(step) = past {
+            let want = format!(
+                "ended at step 2; training continues from step {step} at a constant base rate of 3.00e-4"
+            );
+            assert!(vs(&logs[0]["message"]).contains(&want) && err.contains(&want), "{extra}: {err}");
+        }
+    }
 }
 
 #[test]
