@@ -48,7 +48,7 @@ folo train --data /data/cats --model folo-s --epochs 50 --imgsz 640 --json --jso
 # {"event":"done","status":"completed","run_dir":"runs/cats-s","best":{"epoch":41,"map50_95":0.62},
 #  "weights":{"best":"runs/cats-s/weights/best.folo","last":".../last.folo"}}
 folo stop runs/cats-s                                      # from another process: stop after the current batch
-folo train --resume runs/cats-s/weights/last.folo --json   # after a stop, Ctrl+C or a killed process
+folo train --resume runs/cats-s --json   # after a stop, Ctrl+C or a killed process
 folo train --weights runs/cats-s/weights/best.folo --data /data/cats --epochs 20 --json   # after it completed
 ```
 
@@ -342,6 +342,7 @@ started with `--precision f16`:
         "fusion": "sebf", "score": "dfl-cgr", "iou": 0.78 }             ← custom post-processing overrides on MCP
 ```
 
-On CPUs without AVX-VNNI (including AVX-512 VNNI), `--precision int8` falls back to a portable path slower than `f32`
-and prints a `note:` on stderr. Models trained with `--head o2o` predict end-to-end without NMS by default and ignore
-`--fusion` and `--score` unless evaluated with `--head o2m`.
+On CPUs without AVX-VNNI or AVX-512 VNNI, `--precision int8` uses a slower AVX2 kernel. Without AVX2 too, as on ARM, it
+uses a portable one: expect that to be several times slower than `f32`. A `note:` on stderr names the kernel. Models
+trained with `--head o2o` predict end-to-end without NMS by default and ignore `--fusion` and `--score` unless evaluated
+with `--head o2m`.

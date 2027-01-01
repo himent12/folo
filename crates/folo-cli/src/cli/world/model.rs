@@ -47,7 +47,7 @@ define_args! {
         @arg(schedule: String, [long, value_name = "SPEC", default_value = "uniform"], "ODE flow-time schedule used for validation rollouts (`uniform`, `cosine`, or `shifted:<S>` with finite `S > 0`)."),
         @def(cfg: f32 = 1.0, "Classifier-free guidance scale for validation rollouts [>= 0] (`1.0` disables CFG; pair with `--cfg-rescale` when `--cfg != 1`)."),
         @arg(cfg_rescale: f32, [long, value_name = "F32", default_value_t = 0.0], "CFG variance-rescaling strength `phi` in `[0..=1]` for validation sampling (`0` disables; active when `--cfg != 1`)."),
-        @opt_vn(resume: PathBuf, "CKPT", "Resume bit-exactly from a saved `.folo` world training checkpoint (`weights/last.folo`)."),
+        @opt_vn(resume: PathBuf, "CKPT", "Resume bit-exactly from a run folder, or from a saved `.folo` world training checkpoint in it (`weights/last.folo`)."),
         @seed,
         @opt_vn(out: PathBuf, "DIR", "Optional output run directory for saving `weights/last.folo`, `weights/best.folo`, and `folo stop` lock/marker."),
         @arg(explicit: Vec<String>, [skip], "Arguments given explicitly on the command line (populated by `main` for `--resume` compatibility checks)."),

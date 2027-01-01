@@ -698,7 +698,7 @@ pub fn write_synth_yolo(dir: &Path, images: usize, imgsz: u32, classes: &[&str],
     write_yolo(&cfg, dir, ImageFormat::Png).unwrap();
 }
 
-fn parse_folo_header(bytes: &[u8]) -> (usize, Value) {
+pub fn parse_folo_header(bytes: &[u8]) -> (usize, Value) {
     let n = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
     (8 + n, serde_json::from_slice(&bytes[8..8 + n]).unwrap())
 }

@@ -8,12 +8,16 @@ mod disk_cache;
 mod infer;
 #[path = "engine/left_out.rs"]
 mod left_out;
+#[path = "engine/predict_rect.rs"]
+mod predict_rect;
 #[path = "engine/predict_save.rs"]
 mod predict_save;
 #[path = "engine/predict_ux.rs"]
 mod predict_ux;
 #[path = "engine/presets.rs"]
 mod presets;
+#[path = "engine/resume_folder.rs"]
+mod resume_folder;
 #[path = "engine/s12_features.rs"]
 mod s12_features;
 #[path = "engine/s13_features.rs"]
@@ -497,7 +501,9 @@ fn resume_keeps_the_runs_device() {
     let ckpt = run.join("weights/last.folo");
     set_train_key(&ckpt, "device", json!("gpu:7"));
 
-    t.err(3, "device_not_found", "train --resume @runs/dev/weights/last.folo --json-events epoch");
+    for from in ["@runs/dev/weights/last.folo", "@runs/dev"] {
+        t.err(3, "device_not_found", &format!("train --resume {from} --json-events epoch"));
+    }
     let lines = train_until_stopped(&argv(&["--resume", s(&ckpt)], "--device cpu --json-events epoch"), &run);
     assert!(lines.last().unwrap()["status"] == "stopped" && lines.iter().any(|l| l["event"] == "epoch"));
 }

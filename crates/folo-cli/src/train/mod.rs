@@ -24,11 +24,12 @@ use folo_data::{Dataset, Split};
 use folo_vision::{LocalSwarmTrainer, TrainConfig, TrainData, TrainOptions, Trainer};
 
 use crate::bench::{io_err, rt_err};
-use crate::cli::{CacheArg, TrainArgs};
+use crate::cli::{CacheArg, TaskArg, TrainArgs};
 use crate::engine::{engine_error, open_dataset, open_dataset_recorded, weights_error};
 use crate::output::{CliError, Out, invalid_config, usage_err};
 use config::{apply_sets, apply_weights_backbone, config_of};
 use progress::{finish, progress_sink};
+pub(crate) use resume::find_checkpoint;
 use resume::resume;
 
 pub use stop::request_stop;
@@ -106,7 +107,11 @@ impl ActiveTrainer {
     }
 }
 
-pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
+pub fn train(mut args: TrainArgs, out: Out) -> Result<(), CliError> {
+    // The other tasks refuse `--resume`, whatever it names.
+    if args.task == TaskArg::Detect {
+        find_checkpoint(&mut args.resume)?;
+    }
     if let Some(done) = crate::task::train(&args, out) {
         return done;
     }

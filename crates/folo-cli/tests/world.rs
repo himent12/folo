@@ -83,9 +83,7 @@ fn world_train_inspect_eval_bench_rollout_export_end_to_end() {
     assert_eq!(lines.last().unwrap()["scale"], "folo-world-tiny");
     assert!(t.join("run/weights/last.folo").is_file() && t.join("run/weights/best.folo").is_file());
 
-    let res = t.ok(
-        "world train --data @arena_ds --resume @run/weights/last.folo --out @run --epochs 2 --device cpu",
-    );
+    let res = t.ok("world train --data @arena_ds --resume @run --out @run --epochs 2 --device cpu");
     assert_match(&res, json!({"event": "done", "epochs_completed": 2}));
     let insp = t.ok("world inspect @run/weights/best.folo");
     assert_match(

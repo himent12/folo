@@ -1424,7 +1424,7 @@ let trimmed = model.predict(&images, InputSize::rect(640), &cfg)?;   // oriented
 | Rust | square | `InputSize::rect(imgsz)` |
 | [C](FFI.md#instance-segmentation) | square | `"rect": true` |
 | [Python](PYTHON.md#models-of-the-other-tasks-directly) | square | `rect=True` |
-| `folo predict` | square | none |
+| [`folo predict`](CLI.md#input-of-the-other-models) | square | `--rect` |
 | [Server](API.md) and [MCP](MCP.md) (masks, keypoints, oriented boxes) | without the padding | `rect: false` |
 | [Browser](WASM.md) | without the padding | `rect: false` |
 
