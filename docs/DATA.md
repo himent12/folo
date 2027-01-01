@@ -223,8 +223,9 @@ masks/{train,val}/a.png    the same path and name, always a PNG
 
 ### Depth maps
 
-`dataset::depth::open_depth(folder, &units)` and [`folo val`](CLI.md#depth) with a depth model read images that have a
-depth map each, for the models of [VISION.md](VISION.md#monocular-depth):
+`dataset::depth::open_depth(folder, &units)`, `folo train --task depth` and `folo val` with a depth model
+([CLI.md](CLI.md#depth)) read images that have a depth map each, for the models of
+[VISION.md](VISION.md#monocular-depth):
 
 ```text
 dataset/
@@ -296,12 +297,12 @@ the server can detect changes.
 ### Robustness
 Nothing in a dataset panics the loader. While opening, every image header is read in parallel (`verify_images`,
 default on): missing and undecodable images are skipped and recorded in `LoadedDataset::report` with an `IssueKind`
-(`corrupt_image`, `missing_image`, `broken_label`, `label_warning`, `other`). `folo val` of a detector or depth model
-and the training of detectors on this computer or on your own server warn about the images that are left out
-(`LoadReport::left_out_warning`), and `folo dataset check` lists them. JPEG EXIF orientation is applied on decode (and
-when probing sizes), so boxes refer to the upright image. If an image still fails to decode during training, the loader
-records it (`DataLoader::failures`) and uses the next readable sample in its place (`ImageMeta::index` names the image
-actually used).
+(`corrupt_image`, `missing_image`, `broken_label`, `label_warning`, `other`). `folo val` of a detector or depth model,
+`folo train --task depth`, and the training of detectors on this computer or on your own server warn about the images
+that are left out (`LoadReport::left_out_warning`), and `folo dataset check` lists them. JPEG EXIF orientation is
+applied on decode (and when probing sizes), so boxes refer to the upright image. If an image still fails to decode
+during training, the loader records it (`DataLoader::failures`) and uses the next readable sample in its place
+(`ImageMeta::index` names the image actually used).
 
 ### Read guard
 `folo_data::guard::install(allow)` sets a process-wide check on every file and folder the dataset reader opens

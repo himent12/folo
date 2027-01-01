@@ -19,7 +19,6 @@ use folo_vision::classify::{
     evaluate_classifier,
 };
 use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
-use folo_vision::train::SHORT_RUN_STEPS;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -154,6 +153,8 @@ fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
     model.to_device(device).map_err(|e| eng(e.into()))?;
 
     let images = [data.train.len(), data.val.len()];
+    let (like, scratch) = (settings.as_detector(args.patience), source.is_none());
+    let warnings = setup::own_short_run_warnings("classifier", "it to guess", &like, images[0], scratch);
     let plan = setup::About {
         task: Classify::NAME,
         arch: model.arch(),
@@ -165,7 +166,7 @@ fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
         epochs: settings.fit.epochs as usize,
         settings: settings.json(),
         log,
-        warnings: warnings(&settings, args.patience, images[0], source.is_none()).map_err(eng)?,
+        warnings: warnings.map_err(eng)?,
     }
     .plan(args);
 
@@ -254,26 +255,6 @@ fn backbone_config(source: &Source) -> Result<ModelConfig, CliError> {
         .ok_or_else(|| source.refuse(Classify::NAME, "a detector or a model that `folo train --task` wrote"))
 }
 
-/// Warnings for a run too short to learn from.
-fn warnings(
-    settings: &Settings<Own>,
-    patience: u32,
-    images: usize,
-    from_scratch: bool,
-) -> folo_vision::Result<Vec<String>> {
-    let like = settings.as_detector(patience);
-    let steps = u64::from(like.epochs) * setup::steps_per_epoch(&like, images);
-    let short = (from_scratch && steps < SHORT_RUN_STEPS).then(|| {
-        format!(
-            "this run takes only {steps} optimizer steps; a classifier trained from scratch usually needs a few hundred \
-             to learn anything, so expect it to guess. Train for more epochs, add images, or start from pretrained weights"
-        )
-    });
-    // The detector's own warning about this speaks of its mAP.
-    let others = setup::short_run_warnings(&like, images, false)?;
-    Ok(short.into_iter().chain(others).collect())
-}
-
 struct Training {
     trainer: ClassifyTrainer,
     train: ClassifyLoader,
@@ -291,7 +272,7 @@ impl Epochs for Training {
         go_on: &mut dyn FnMut(usize) -> bool,
     ) -> folo_vision::Result<Option<Epoch>> {
         let Training { trainer, train, val } = self;
-        let step = |batch: &ClassifyBatch| Ok((batch.labels.len(), [trainer.train_step(batch)?]));
+        let step = |batch: ClassifyBatch| Ok((batch.labels.len(), [trainer.train_step(&batch)?]));
         let Some([loss]) = fit::mean_losses(train.epoch(epoch as u32), go_on, step)? else {
             return Ok(None);
         };
@@ -430,9 +411,12 @@ mod tests {
         let f = Files::new("task-classify-short");
         let settings = settings(&f.train_args("--task classify --data @none --epochs 2"), 0.0).unwrap();
         assert_eq!(settings.json()["optimizer"], "musgd");
-        assert!(warnings(&settings, 100, 6, false).unwrap().is_empty());
-        let short = warnings(&settings, 100, 6, true).unwrap();
-        assert!(short.len() == 1 && short[0].contains("only 2 optimizer steps"), "{short:?}");
+        let like = settings.as_detector(100);
+        let warnings =
+            |scratch| setup::own_short_run_warnings("classifier", "it to guess", &like, 6, scratch);
+        assert!(warnings(false).unwrap().is_empty());
+        let short = warnings(true).unwrap();
+        assert!(short.len() == 1 && short[0].contains("only 2 optimizer steps; a classifier"), "{short:?}");
     }
 
     #[test]

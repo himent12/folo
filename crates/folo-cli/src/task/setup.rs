@@ -10,7 +10,7 @@ use folo_data::LoadReport;
 use folo_nn::io::{FoloFile, ModelConfig, ModelFile, Purpose};
 use folo_nn::{DecayKind, LrSchedule, Module};
 use folo_vision::TrainConfig;
-use folo_vision::train::{can_place, is_all_gpus_spec, resolve_device, schedule_warnings};
+use folo_vision::train::{SHORT_RUN_STEPS, can_place, is_all_gpus_spec, resolve_device, schedule_warnings};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -91,6 +91,11 @@ pub(super) fn bad_set(message: String, example: &str) -> CliError {
     ))
 }
 
+/// Whether `--set` gives this key a value.
+pub(super) fn sets(sets: &[String], key: &str) -> bool {
+    sets.iter().filter_map(|set| set.split_once('=')).any(|(name, _)| name.trim() == key)
+}
+
 /// Applies `--set KEY=VALUE` to `settings`, the `train` object of `config.json`, and reads it back.
 pub(super) fn apply_sets<S: DeserializeOwned>(
     mut settings: Value,
@@ -135,6 +140,25 @@ pub(super) fn short_run_warnings(
         like.warmup_momentum,
     )?;
     Ok(schedule_warnings(like, &schedule, images, from_scratch))
+}
+
+/// As [`short_run_warnings`], for a `kind` of model whose records have no mAP. One that had too few steps gives `result`.
+pub(super) fn own_short_run_warnings(
+    kind: &str,
+    result: &str,
+    like: &TrainConfig,
+    images: usize,
+    from_scratch: bool,
+) -> folo_vision::Result<Vec<String>> {
+    let steps = u64::from(like.epochs) * steps_per_epoch(like, images);
+    let short = (from_scratch && steps < SHORT_RUN_STEPS).then(|| {
+        format!(
+            "this run takes only {steps} optimizer steps; a {kind} trained from scratch usually needs a few hundred to \
+             learn anything, so expect {result}. Train for more epochs, add images, or start from pretrained weights"
+        )
+    });
+    // The detector's own warning about this speaks of its mAP.
+    Ok(short.into_iter().chain(short_run_warnings(like, images, false)?).collect())
 }
 
 /// Optimizer steps per epoch on `images` images.
@@ -241,6 +265,7 @@ pub(super) struct About<'a> {
     pub(super) device: Device,
     /// The file it starts from.
     pub(super) weights: Option<String>,
+    /// None for a task without classes.
     pub(super) classes: &'a [String],
     /// Training and validation images.
     pub(super) images: [usize; 2],
@@ -261,13 +286,9 @@ impl About<'_> {
             "task": task, "arch": arch, "dataset": absolute(data), "classes": classes, "weights": weights,
             "device": device.to_string(), "patience": args.patience, "train": self.settings,
         });
-        log.push((
-            LogLevel::Info,
-            format!(
-                "{arch} on {device}: {train} training and {val} validation images, {} classes",
-                classes.len()
-            ),
-        ));
+        let classes = if classes.is_empty() { String::new() } else { format!(", {} classes", classes.len()) };
+        let images = format!("{train} training and {val} validation images");
+        log.push((LogLevel::Info, format!("{arch} on {device}: {images}{classes}")));
         let mut warn = |message| log.push((LogLevel::Warn, message));
         if let Some(first) = report.issues.first() {
             let (n, path) = (report.issues.len(), json::path(&first.path));
