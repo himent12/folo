@@ -613,8 +613,8 @@ in the short blocks, so the gain is sensitive to scheduling and workload.
   output that most taps would read padding. A weight gradient that is not finite is computed again from the taps inside
   the input only. So the padding never turns an infinity into NaN. Other strides and CPUs use non-FMA AVX2 row updates
   (`mul_add_row_avx2`, `mul_add_stride2_avx2`) and 8-lane dot products (`dot_avx2`, `dot_stride2_avx2`), or their Wasm
-  SIMD128 counterparts in `wasm.rs`. The portable loops do the same. `dot_row` adds up rows of more than 2048 outputs
-  in pieces, for the same precision.
+  SIMD128 counterparts in `wasm.rs`. The portable loops do the same. `dot_row` adds up long rows in pieces, so that
+  no running sum takes more than 256 products here either.
 
 `cargo bench -p folo-core --bench conv_train` times all 87 convs of one folo-n training step (320 px, batch 8), C2PSA's
 seven included, weighted by their call counts. The ratios below compare them with the col2im, pack-everything and

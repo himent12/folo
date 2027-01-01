@@ -31,8 +31,8 @@ not every one is tested ([Rust workspace](#rust-workspace)).
 
 A new push to a pull request cancels the run before it. A push to `main` leaves the run alone that has started, and
 replaces the one that waits behind it, so some merges are never tested on their own. A green run on `main` holds for its
-own commit, which can be some merges old: compare its SHA with the newest commit before you rely on it. The other
-workflows in the table still cancel on `main` too.
+own commit, which can be some merges old: compare its SHA with the newest commit before you rely on it. `arm.yml` does
+the same. The other workflows in the table still cancel on `main` too.
 
 `rust (linux, engine)` and `rust (linux, apps)` require ONNX export parity (docs/CLI.md, ONNX export):
 `crates/folo-vision/tests/model/onnx.rs` (in `engine`) and `crates/folo-cli/tests/onnx.rs` (in `apps`) run the
