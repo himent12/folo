@@ -84,6 +84,7 @@ All values are strings; structured values are JSON encoded into a string.
 | `folo.soup` | no | JSON provenance written by `folo weights soup` (`folo_nn::io::soup::soup_files` / `soup_to_bytes` / `soup_to_bytes_allow_single`): `{ "inputs": ["a.folo", ...], "weights": [0.5, ...], "sources": ["ema" \| "model", ...], "use_ema": true \| false, "fuse_bn": true \| false, "bn_recalibrate"?: { "layers", "batches", "images", "imgsz", "batch", "seed" }, "greedy"?: { "min_delta" \| "top_k", "imgsz", "batch", "eval_dtype", "val_images", "candidates", "trials", "selected", "selected_indices", "best_single_map50_95", "final_map50_95", "delta_map50_95" } }` |
 | `folo.condense` | no | JSON provenance written by `folo weights condense` (`folo_vision::condense::condense_file` / `condense_bytes` / `condense_model_file`): `{ "operations": ["sparse_layers:2->1", ...], "before_params": <usize>, "after_params": <usize>, "fused": true \| false, "dtype": "f32" \| "f16", "stripped_tables": ["folo.rank_table", ...] }` |
 | `folo.quant` | no | JSON: the int8 calibration `folo quantize` stores in a fused `f32` weights file (docs/MODEL.md §9.6): `{ "version": 2, "method": { "kind": "percentile", "p": 0.0001 } \| { "kind": "min_max" } \| { "kind": "mse" }, "images": <calibration images>, "ranges": { "<boundary>": [lo, hi], ... }, "channel_ranges": { "<boundary>": [[lo, hi], ...], ... }?, "u8_stem": true, "f32_convs": ["<conv>", ...], "weights": "<fingerprint>"? }`. `version` defaults to `1` when absent; `folo quantize` / `Calibrator::finish` writes `version: 2`, and readers accept `1..=2` and reject any version outside that range (including `0` and unsupported future versions). `channel_ranges` (omitted when empty) and `u8_stem` (default `false` when absent; `true` from `Calibrator::finish`) are honoured whenever present in either version (missing `channel_ranges` entries fall back to per-tensor `ranges`); only per-part concat scale decoupling is gated on `version >= 2`. A boundary is named by its layer's tensor prefix (`backbone.stem`, `backbone.stage2.cv1`, `neck.out4.cv2`, `backbone.psa.block0.attn.proj.in`, ...); `min_max` is the CLI's `--method minmax`; `f32_convs` (default `[]` when absent) lists convs kept in `f32` (`folo quantize` / `calibrate_sample` selects them via `Calibration::with_sensitivity_f32` and `SensitivityPolicy::default()`, while `calibrate` / `Calibrator::finish` leave it empty); `weights` is a 64-bit FNV-1a hex fingerprint of the fused tensors (names, shapes, dtypes, `f32` bits) the ranges were measured on, and a reader refuses the calibration for other tensors. Rewrites keep it like any unknown key, so a file whose weights a tool changes must be quantised again |
+| `folo.start_record` | no | SHA-256 (lowercase hex) of `start/record.json` of the training run that made the weights, see [Start record of a run](#start-record-of-a-run). Exporting and quantizing keep it. A file whose weights come from several runs (`folo weights soup`) or from another network (`folo weights condense`) must not have it |
 | `folo.created` | no | RFC 3339 timestamp |
 | `folo.version` | no | FOLO version that wrote the file |
 
@@ -128,7 +129,95 @@ the new file. A checkpoint without `source_sha256` did not record its sources: i
 training of another task. Resuming it does not add the record, as its start weights are no longer known. So a teacher
 file that changed between two resumes of such a run goes unnoticed, and the log says so.
 
-Cached teacher features (`distill.vfm_dir`) and the dataset are not covered.
+Cached teacher features (`distill.vfm_dir`) and the dataset are not covered. The start record below has them.
+
+### Start record of a run
+
+`folo train --set start_record=true` makes a detection run write down what it reads and what it starts from, before its
+first step. Later you can check which pictures, labels and weights went into a file. The setting is off by default, and
+then no file changes. The record is the folder `start/` of the run:
+
+| file | content |
+|---|---|
+| `inputs.sha256` | the SHA-256 of every dataset file that was read, one line each, sorted by name. `sha256sum --check` in the dataset folder reads it |
+| `train.txt`, `val.txt` | the images of the two splits, in the order of the dataset |
+| `initial.folo` | the state before the first step, as a checkpoint of epoch 0 |
+| `record.json` | the settings, the program, files from elsewhere, and the digests of the files above |
+
+Names are relative to the dataset folder, with `/`. The record has no other folders, and no user or computer name.
+Settings that name places (`dataset`, `trackers`, `distill.teacher`, `distill.vfm_dir`) are left out. The name of the
+run, the classes and the file names are in it, so look at them before you publish a record.
+
+`record.json` has `"format": "folo-start-record"`, `"version": 1` and these keys:
+
+| key | value |
+|---|---|
+| `created`, `run` | when it was written, and the name of the run |
+| `program` | `version`, and the `file` name and `sha256` of the program that ran. With the Python package that is the Python interpreter, which says nothing about FOLO |
+| `seed`, `settings`, `classes` | the seed, all settings of the run, and the class names |
+| `outside.weights`, `.teachers`, `.features` | `file` and `sha256` of the start weights, of each teacher, and of `meta.json` and `features.bin` of each feature folder. `"none"` if the run has none |
+| `data.files`, `.inputs_sha256` | the number of lines and the SHA-256 of `inputs.sha256` |
+| `data.images`, `.labels` | the number of `files` and the SHA-256 of only those lines of `inputs.sha256` that have images, or labels. So you can compare the pictures alone |
+| `data.about` | the files about the whole dataset: `data.yaml`, COCO JSON, image lists, `soft_scores.jsonl`. One outside of the dataset folder has `"outside": true` and is only here |
+| `data.train`, `.val` | the number of `images` and the SHA-256 of `train.txt` and `val.txt` |
+| `data.left_out` | pictures that were found but not used: `image`, the `file` that is the cause, and the `reason`: `unreadable_image`, `missing_image`, `broken_label` or `repeated_image_id` |
+| `start` | `epoch` (0), the SHA-256 of `initial.folo`, the number of `tensors`, and `tensors_sha256` |
+
+Every weights file of the run has the SHA-256 of `record.json` as `folo.start_record`: `last.folo`, `best.folo`, the
+files of single epochs and steps, and what `folo export` and `folo quantize` make of them. `folo describe MODEL.folo`
+shows it, and `sha256sum start/record.json` has to print the same number.
+
+**The data stays the same.** The first time the run reads a file, its SHA-256 is fixed. Every later read has to give the
+same bytes, or the run stops and names the file. The digest is taken from the bytes that go to the decoder, so nothing
+can change between the check and the use. With `--cache ram` a picture is checked when it enters the memory.
+
+**A resume keeps the record.** It reads the dataset again and compares everything with the record. It stops if a file,
+the splits, a teacher or the features are not the same, or if a file in `start/` is missing or changed. It never writes
+a new record.
+
+**The digest of the start.** `tensors_sha256` covers the tensors and not the header, which has the time. The same
+program, settings, data and seed give the same value on the same kind of machine. So you can start the run again and
+compare it. A file with trained weights that only claims to be the start has another value. To calculate it:
+
+```python
+import hashlib, json, struct
+
+def tensors_sha256(path):
+    file = open(path, "rb").read()
+    size = struct.unpack("<Q", file[:8])[0]
+    header = json.loads(file[8 : 8 + size])
+    header.pop("__metadata__", None)
+    digest = hashlib.sha256()
+    for name in sorted(header, key=str.encode):
+        tensor = header[name]
+        dims = ",".join(map(str, tensor["shape"]))
+        digest.update(f"{name}\0{tensor['dtype']}\0{dims}\0".encode())
+        start, end = tensor["data_offsets"]
+        digest.update(file[8 + size + start : 8 + size + end])
+    return digest.hexdigest()
+```
+
+**Cost.** Measured with made-up pictures of 172 KB on a cloud machine with 8 virtual CPUs. Opening 20,000 pictures and
+their labels (3.4 GB) took 2.6 to 2.9 s instead of 1.3 to 1.6 s. On a slow disk, expect the time it takes to read the
+whole dataset once. The lists of these files take 4.4 MB, and the starting state of `folo-n` 42 MB. Without `--cache`,
+the pictures are checked again in every epoch: training images took about 4% longer to load, and 13% in an earlier
+measurement on another machine. With `--cache ram` each picture is checked once.
+
+**Limits.** All images and labels have to be inside the dataset folder. `--cache disk` is refused, because it notices a
+changed picture only by its length and time. A run uses one machine, with one or more devices: `folo train --cloud`
+refuses `--set`, and the server cannot resume such a run.
+
+**What it cannot show:**
+
+- That the pictures are what their names say, or that you may use them. Compare the list with the one of the publisher.
+- That the computer was honest. The record shows that files fit together, and somebody who controls the computer can
+  write a false one.
+- What was added to a file after training, such as `folo.rank_table`, `folo.edge_table` or the calibration in
+  `folo.quant`, and which data that came from.
+- Changes of the features during the run. Their files are hashed at the start and at a resume only.
+- That every part of the run compared itself with the record. FOLO 0.1.0 does not know the setting: it continues such a
+  run without comparing anything, and keeps the entry. Its checkpoints have no `start_record` in `folo.train`. Later
+  versions notice that when they resume the run, and remove the entry.
 
 ### Segmentation and pose metadata
 

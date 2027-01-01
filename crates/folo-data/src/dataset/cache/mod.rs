@@ -49,9 +49,14 @@ thread_local! {
 
 impl Settings {
     pub fn current() -> Self {
-        OVERRIDE
+        let mut s = OVERRIDE
             .with(|o| o.borrow().clone())
-            .unwrap_or_else(|| Self::new(scan_cache_dir(), crate::guard::installed()))
+            .unwrap_or_else(|| Self::new(scan_cache_dir(), crate::guard::installed()));
+        if super::file_log::current().is_some() {
+            // A recorded dataset needs the content of every file, which a cached result does not have.
+            s.dir = None;
+        }
+        s
     }
 
     fn new(dir: Option<PathBuf>, guarded: bool) -> Self {

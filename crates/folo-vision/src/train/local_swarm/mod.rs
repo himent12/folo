@@ -88,6 +88,7 @@ fn split_rank_options(
             cache,
             cache_dir: cache_dir.clone(),
             warnings: Vec::new(),
+            program: None,
             after_epoch: None,
         });
     }
@@ -408,6 +409,10 @@ impl LocalSwarmTrainer {
     pub fn run(&mut self) -> Result<TrainSummary> {
         for trainer in &self.trainers {
             trainer.check_at_boundary()?;
+        }
+        // All workers start from the same state and share the dataset, so one record is enough.
+        if let Err(e) = self.trainers[0].keep_start_record() {
+            return self.trainers[0].report_end(Err(e));
         }
         let control = self.control.clone();
         let stop = self.stop.clone();

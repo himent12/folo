@@ -11,14 +11,14 @@ use serde_json::{Value, json};
 
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
 use crate::cli::TrainArgs;
-use crate::engine::{engine_error, open_dataset};
+use crate::engine::engine_error;
 use crate::output::{CliError, Out};
 
 use super::progress::progress_sink;
 use super::stop::RunClaim;
 use super::{
     ActiveTrainer, apply_distill_cli_flags, check_auto_batch_target, config::max_time_secs,
-    finalize_distill_after_sets, invalid_config, train_data,
+    finalize_distill_after_sets, invalid_config, open_data, train_data,
 };
 
 pub(super) fn resume(
@@ -125,7 +125,7 @@ pub(super) fn resume(
     } else {
         stored.data_format
     };
-    let (ds, _) = open_dataset(data_arg, format).map_err(|e| {
+    let (ds, _) = open_data(data_arg, format, stored.start_record, out).map_err(|e| {
         if args.data.is_none() && e.code == "dataset_not_found" {
             return e.hint("the run used this dataset; if it has moved, pass its new path with --data");
         }
@@ -157,6 +157,7 @@ pub(super) fn resume(
         cache: args.cache.into(),
         cache_dir,
         warnings: ds.report.left_out_warning().into_iter().collect(),
+        program: Some(folo_cli::VERSION.into()),
         ..TrainOptions::default()
     };
     let device_override = match &normalized_all {

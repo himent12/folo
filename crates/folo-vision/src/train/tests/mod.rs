@@ -13,6 +13,7 @@ mod plots;
 mod recipe;
 mod rect;
 mod sources;
+mod start_record;
 mod swarm;
 mod time_limit;
 mod transfer;

@@ -494,6 +494,8 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions, min_inputs: usize
             &mut c.extra
         }
     };
+    // It describes the run of one input.
+    extra.remove(crate::io::Metadata::START_RECORD);
     extra.insert("folo.soup".into(), soup_json);
     let (arch, task, was_fused) = (out_meta.arch().to_string(), out_meta.task(), out_meta.fused());
     let final_fused = was_fused || opts.fuse_bn;

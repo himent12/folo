@@ -433,3 +433,21 @@ fn soft_scores_cache_roundtrip_and_invalidation() {
     let dsc = ec.load_cached();
     assert_eq!((dsc.train.weights(0), dsc.val.weights(0)), (Some([0.65, 1.0].as_slice()), None));
 }
+
+/// The cache compares lengths and times only, so a recorded dataset must not use it.
+#[test]
+fn a_recorded_dataset_comes_from_its_files() {
+    let e = Env::new("recorded", yolo);
+    let before = e.cached();
+    rewrite_same_mtime(&e.data.join("labels/train/0.txt"), "1 0.5 0.5 0.2 0.1\n");
+    let now = e.plain();
+    assert!(now != before && e.cached() == before);
+    let recorded = std::thread::scope(|s| {
+        let reads = s.spawn(|| {
+            crate::dataset::file_log::log_this_thread(Default::default());
+            e.cached()
+        });
+        reads.join().unwrap()
+    });
+    assert_eq!(recorded, now);
+}

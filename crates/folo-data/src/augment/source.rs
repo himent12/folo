@@ -6,6 +6,7 @@ use super::pipeline::Transformed;
 use crate::bbox::BBox;
 use crate::buffers;
 use crate::dataset::Dataset;
+use crate::dataset::file_log::read_image_file;
 use crate::error::Result;
 use crate::image::{Image, Sample, decode_with_path};
 use crate::jpeg::{Deferred, RowStarts};
@@ -90,7 +91,7 @@ impl FetchedSample {
             boxes: ds.boxes(index).to_vec(),
             weights: ds.weights(index).map(<[f32]>::to_vec),
         };
-        match Deferred::new(buffers::read_file(path)?, path) {
+        match Deferred::new(read_image_file(ds, path)?, path) {
             Ok(mut jpeg) => {
                 if let Some(notes) = notes {
                     jpeg = jpeg.with_notes(notes, index);

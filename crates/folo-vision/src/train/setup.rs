@@ -83,6 +83,7 @@ fn validate_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptions, is_r
         cfg.lora_rank > 0 && !is_resume && opts.weights.is_none(),
         "lora_rank > 0 adapts a pretrained model; start from weights"
     );
+    super::start_record::check_setup(cfg, data, opts)?;
     cfg.validate()
 }
 
@@ -142,7 +143,7 @@ impl Trainer {
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), opened.is_none());
         let small = object_size::small_class_note(t.data.train.as_ref(), &t.data.classes, &t.cfg);
         t.pending_logs.extend(small.map(|note| (LogLevel::Info, note)));
-        t.record_sources(opened.as_ref().map(|(_, f)| f));
+        t.record_sources(opened.as_ref());
         Ok(t)
     }
 
@@ -657,6 +658,8 @@ impl Trainer {
             wiou_iou_mean_o2o: 1.0,
             extra_meta: BTreeMap::new(),
             sources: None,
+            weights_file: None,
+            program: opts.program,
             last_saved: None,
             scaler,
             prefetched: None,

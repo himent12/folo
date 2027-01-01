@@ -1051,8 +1051,9 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `auto_cls_weights` | 0.0 | weights from the number of training boxes to the power of minus this, in `0..=1` (§7.4); `0` is off |
 | `plots` | false | draw the plots of the run into its folder (VISION.md, "Diagnostic plots") |
 | `trackers` | all off | records for other tools: `{ "csv": false, "tensorboard": false, "jsonl": false, "webhook": null }` (VISION.md, "Experiment trackers") |
+| `start_record` | false | write down which files the run reads and what it starts from, and stop if they change ([FORMAT.md](FORMAT.md#start-record-of-a-run)) |
 
-The `lora_*` keys and those from `max_time_secs` to `trackers` are left out of the serialized config at their defaults.
+The `lora_*` keys and those from `max_time_secs` to `start_record` are left out of the serialized config at their defaults.
 
 **Layer-wise learning rates.** For example, `--set backbone_lr_scale=0.5 --set backbone_layer_decay=0.8`
 trains the final backbone stage at half the base LR and the stem at `0.5 · 0.8⁴ = 0.2048` times that LR.

@@ -18,6 +18,8 @@ crossbeam-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
+# The digests of a recorded dataset (src/dataset/file_log.rs).
+sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 walkdir.workspace = true

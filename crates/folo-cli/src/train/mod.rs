@@ -25,7 +25,7 @@ use folo_vision::{LocalSwarmTrainer, TrainConfig, TrainData, TrainOptions, Train
 
 use crate::bench::{io_err, rt_err};
 use crate::cli::{CacheArg, TrainArgs};
-use crate::engine::{engine_error, open_dataset};
+use crate::engine::{engine_error, open_dataset, open_dataset_recorded};
 use crate::output::{CliError, Out, invalid_config, usage_err};
 use config::{apply_sets, apply_weights_backbone, config_of};
 use progress::{finish, progress_sink};
@@ -264,7 +264,8 @@ fn start(
     let explicit_name = args.name.as_deref().map(check_run_name).transpose()?;
     let cache_dir = image_cache_dir(args.cache)?;
     let data_arg = args.data.as_deref().expect("clap requires --data without --resume");
-    let (ds, ds_name) = open_dataset(data_arg, crate::dataset::format_of(args.format))?;
+    let recorded = config::sets_start_record(&args.set)?;
+    let (ds, ds_name) = open_data(data_arg, crate::dataset::format_of(args.format), recorded, out)?;
     let (mut weights, mut weights_head, mut weights_config) = (None, folo_vision::model::HeadMode::O2m, None);
     // The scratch architecture and the published weights can have the same name.
     // Only --weights or an explicit .folo file opts in to transfer.
@@ -323,6 +324,7 @@ fn start(
         cache: args.cache.into(),
         cache_dir,
         warnings: ds.report.left_out_warning().into_iter().collect(),
+        program: Some(folo_cli::VERSION.into()),
         ..TrainOptions::default()
     };
     let created = if devices.len() == 1 {
@@ -454,6 +456,20 @@ pub(super) fn resolve_vfm_dir_setting(spec: &str) -> Result<String, CliError> {
         out.push(absolute(&dir.to_string_lossy()));
     }
     Ok(folo_data::VfmStore::format_spec(&out))
+}
+
+/// Opens the dataset of a run. One with a start record (`recorded`) reads every file of it first.
+fn open_data(
+    data: &str,
+    format: folo_data::Format,
+    recorded: bool,
+    out: Out,
+) -> Result<(folo_data::LoadedDataset, String), CliError> {
+    if !recorded {
+        return open_dataset(data, format);
+    }
+    out.human("start record: reading every image and label of the dataset…");
+    open_dataset_recorded(data, format)
 }
 
 fn train_data(ds: &folo_data::LoadedDataset) -> Result<TrainData, CliError> {

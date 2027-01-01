@@ -124,6 +124,8 @@ impl Shared {
             };
             match got {
                 Ok(f) => return Ok(f),
+                // Another picture in its place would hide that the dataset is not the recorded one.
+                Err(e @ DataError::Changed { .. }) => return Err(e),
                 Err(e) => {
                     self.failures
                         .lock()

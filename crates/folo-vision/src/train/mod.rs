@@ -25,6 +25,7 @@ mod plots;
 mod run;
 mod setup;
 mod sources;
+mod start_record;
 pub mod swarm;
 mod teacher;
 #[cfg(test)]
@@ -61,6 +62,7 @@ pub use local_swarm::{LocalExchange, LocalSwarmTrainer, resume_local_swarm, trai
 pub use run::{early_stopped_at, update_best};
 pub use setup::{resumed_close_mosaic, schedule_warnings};
 pub use sources::SourceFiles;
+pub use start_record::START_RECORD_DIR;
 pub use teacher::{resolve_teacher, resolve_teachers};
 pub use trackers::{TrackerConfig, TrainTracker};
 
@@ -143,6 +145,9 @@ pub struct TrainOptions {
     /// Warnings of the caller for the log of the run, such as
     /// [`LoadReport::left_out_warning`](folo_data::LoadReport::left_out_warning).
     pub warnings: Vec<String>,
+    /// The version of the program, such as `folo --version` prints, for the record of [`TrainConfig::start_record`].
+    /// `None` names the version of this crate.
+    pub program: Option<String>,
     /// Test support: pauses the run at chosen epoch boundaries.
     #[doc(hidden)]
     pub after_epoch: Option<Box<dyn EpochHook>>,
@@ -169,6 +174,7 @@ impl Default for TrainOptions {
             cache: folo_data::CacheMode::None,
             cache_dir: None,
             warnings: Vec::new(),
+            program: None,
             after_epoch: None,
         }
     }
@@ -253,6 +259,9 @@ pub struct Trainer {
     wiou_iou_mean_o2o: f32,
     extra_meta: BTreeMap<String, String>,
     sources: Option<SourceFiles>,
+    /// Where the start weights of a new run came from.
+    weights_file: Option<PathBuf>,
+    program: Option<String>,
     last_saved: Option<(PathBuf, u32)>,
     scaler: Option<GradScaler>,
     prefetched: Option<(u32, feed::TrainSource)>,
