@@ -316,6 +316,10 @@ jobs:
           fi
       # The runner has the Visual C++ runtime, so the smoke test passes even when folo.exe needs it. This is the wheel's
       # check: folo.exe may link only libraries that every Windows has.
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: "3.13"
       - name: no Visual C++ runtime
         if: runner.os == 'Windows'
         run: |

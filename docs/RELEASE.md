@@ -151,10 +151,11 @@ writes the chosen `runs-on` into each CLI matrix entry, and its summary lists th
   The cost is a full build per run (about as long as a hosted runner took).
 - **Tools.** The jobs install what they need: the Rust toolchain and targets (`dtolnay/rust-toolchain`),
   wasm-bindgen-cli at the `Cargo.lock` version (`taiki-e/install-action`, checksummed), binaryen's `wasm-opt`
-  (pinned and checksummed) and Node 22 (`actions/setup-node`). They rely on the runner for `bash`, `curl`, `tar`,
-  `sha256sum`, `jq` (Linux), `objdump` (Linux), `python` (Windows), `docker` (Linux: the Ubuntu 22.04 build and
-  check, with network access for apt and crates.io) and `gh` (Linux, the `release` job); the hosted images have them.
-  Windows zips are written with Windows' own `tar.exe` (bsdtar), so 7-Zip is not needed.
+  (pinned and checksummed), Node 22 (`actions/setup-node`) and Python (`actions/setup-python`, for the wheels and the
+  check of the Windows `folo.exe`). They rely on the runner for `bash`, `curl`, `tar`, `sha256sum`, `jq` (Linux),
+  `objdump` (Linux), `docker` (Linux: the Ubuntu 22.04 build and check, with network access for apt and crates.io) and
+  `gh` (Linux, the `release` job); the hosted images have them. Windows zips are written with Windows' own `tar.exe`
+  (bsdtar), so 7-Zip is not needed.
 - **glibc 2.35.** The Linux CLI is linked inside an `ubuntu:22.04` container (pinned by digest; `gcc` and
   `libc6-dev` from apt, the job's Rust toolchain mounted read-only, cargo running as the runner's user), so it gets
   Ubuntu 22.04's glibc whatever the runner runs. Linked on Ubuntu 24.04, std's weak `pidfd_spawnp` /
