@@ -12,17 +12,19 @@ use folo_data::dataset::seg::SegLabel;
 use folo_data::dataset::task::{TaskDataset, TaskLabel, TaskSample};
 use folo_data::dataset::{depth, semseg};
 use folo_data::{BBox, Image, Letterbox, LetterboxOptions};
-use folo_nn::Module;
+use folo_nn::{Module, init};
 
 use super::tests::{configs, randomize};
 use crate::boxes::Xyxy;
 use crate::depth::{DepthEvalConfig, DepthEvaluator, DepthRange, FoloDepthModel, depth_maps};
+use crate::model::ModelConfig;
 use crate::nms::NmsConfig;
 use crate::obb::{FoloObbModel, ObbNmsConfig};
 use crate::pose::{FoloPoseModel, PoseEvaluator, PoseTruth, TaskModel, default_sigmas};
 use crate::predict::{InputSize, letterbox_on_host, rect_canvas};
 use crate::segment::{FoloSegmentModel, SegEvaluator, SegPredictConfig, SegTruth};
 use crate::semseg::{FoloSemSegModel, IGNORE_INDEX, SemSegEvaluator, class_masks};
+use crate::test_util::f32v;
 
 const SIDE: u32 = 96;
 const TRIMMED: InputSize = InputSize::rect(SIDE);
@@ -52,6 +54,34 @@ fn pictures() -> Vec<Image> {
 fn random<M: Module>(model: M, seed: u64) -> M {
     randomize(&model, seed);
     model.eval();
+    model
+}
+
+/// A model that finds more than one class in each of our pictures. A fresh one gives every pixel the same class, the one
+/// with the largest bias, and then no input can be told from another.
+fn random_class_maps(cfg: &ModelConfig) -> FoloSemSegModel {
+    let _g = no_grad();
+    let cfg = ModelConfig { bn_momentum: 0.999, ..cfg.clone() };
+    let model = FoloSemSegModel::new(&cfg, &mut Rng::seed(5)).unwrap();
+    let input = |images: &[Image]| {
+        let boxes: Vec<_> = images.iter().map(|i| TRIMMED.letterbox(i.width, i.height)).collect();
+        letterbox_on_host(images, &boxes).unwrap()
+    };
+    // Batch norm takes the statistics of two pictures without padding, so that what they show reaches the last layer.
+    model.train();
+    model.forward(&input(&[picture([96, 96]), picture([70, 70])])).unwrap();
+    model.eval();
+    // The scores of every class get the mean 0 over our pictures, so that none of the classes wins everywhere.
+    let sizes = SIZES.map(|(size, _)| size);
+    let mut shift = [0.0; 3];
+    for size in sizes {
+        let scores = f32v(&model.forward(&input(&[picture(size)])).unwrap());
+        for (shift, class) in shift.iter_mut().zip(scores.chunks_exact(scores.len() / 3)) {
+            *shift -= class.iter().sum::<f32>() / (class.len() * sizes.len()) as f32;
+        }
+    }
+    let bias = model.decoder.out.bias.as_ref().unwrap();
+    init::copy_(bias, &bias.add(&Tensor::from_vec(shift.to_vec(), [3]).unwrap()).unwrap()).unwrap();
     model
 }
 
@@ -130,10 +160,12 @@ fn keypoints_come_from_the_trimmed_input() {
 #[test]
 fn classes_of_pixels_come_from_the_trimmed_input() {
     for cfg in &configs(3) {
-        let model = random(FoloSemSegModel::new(cfg, &mut Rng::seed(5)).unwrap(), 6);
+        let model = random_class_maps(cfg);
         check(
             |images, size| {
                 let found = model.predict(images, size).unwrap();
+                let varies = |mask: &semseg::ClassMask| mask.data().iter().any(|&c| c != mask.data()[0]);
+                assert!(found.iter().any(varies), "one class everywhere, so nothing to compare");
                 let sizes = |mask: &semseg::ClassMask| [mask.width() as u32, mask.height() as u32];
                 assert!(found.iter().zip(images).all(|(m, i)| sizes(m) == [i.width, i.height]));
                 found
@@ -160,8 +192,9 @@ fn depths_come_from_the_trimmed_input() {
 
 #[test]
 fn oriented_boxes_come_from_the_trimmed_input() {
-    for cfg in &configs(3) {
-        let mut model = random(FoloObbModel::new(cfg).unwrap(), 9);
+    // Without the IoU head of `configs`, which is for upright boxes.
+    for cfg in [ModelConfig::new("n", 3), ModelConfig::new_v2("n", 3)].map(Result::unwrap) {
+        let mut model = random(FoloObbModel::new(&cfg).unwrap(), 9);
         model.set_imgsz(SIDE);
         let nms = ObbNmsConfig { conf: 0.01, max_det: 20, ..Default::default() };
         let options = LetterboxOptions { stride: Some(32), ..Default::default() };
@@ -345,7 +378,7 @@ impl depth::DepthDataset for Mapped<depth::DepthSample> {
 #[test]
 fn validation_of_maps_stays_on_squares() {
     let cfg = &configs(3)[0];
-    let model = random(FoloSemSegModel::new(cfg, &mut Rng::seed(5)).unwrap(), 6);
+    let model = random_class_maps(cfg);
     let find =
         |image: &Image, size: InputSize| model.predict(std::slice::from_ref(image), size).unwrap().remove(0);
     let samples = pictures()
