@@ -36,7 +36,9 @@ from the individual timings and verify the published table. CI needs no detector
 It then runs `scripts/test_convert_backbone.py` ([scripts/README.md](../scripts/README.md)) with the ONNX venv: that
 test needs NumPy, so `wheels.yml` skips it. With the same venv it runs the tests of
 [`bench/rf100vl`](../bench/rf100vl/README.md): the scoring against pycocotools, and the runner, its variants and the report
-with a stand-in for `folo`. They train nothing and download nothing.
+with a stand-in for `folo`. They train nothing and download nothing. Last come the tests of `bench/fusion`, on small
+made-up data: the [paired AP intervals](../bench/README.md#paired-coco-ap-from-saved-results) against pycocotools on really
+copied images, and the scripts that fit the detector's calibration tables. Without pycocotools they fail instead of skipping.
 The Linux `apps` job similarly builds `folo-ffi` and `folo-cli` and runs the stdlib-only Python SDK test suite
 (`python -m unittest discover -s python/tests -p "test_*.py"`) through `tools/test-tmp.sh` against the freshly built
 `libfolo_ffi.so` ([PYTHON.md](PYTHON.md)). It then runs `TestImageNormalization`, `test_runtimes` and
