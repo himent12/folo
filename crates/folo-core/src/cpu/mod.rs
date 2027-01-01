@@ -269,7 +269,8 @@ pub fn take_buffer(n: usize) -> Vec<f32> {
     alloc_uninit(n)
 }
 
-/// Return an owned `Vec<f32>` to the CPU buffer cache (drops immediately if ineligible or cache is full).
+/// Return a buffer of [`take_buffer`] to the CPU buffer cache. Any other `Vec<f32>` is mostly just dropped: the cache
+/// keeps no more free buffers of a length than were once asked for and missing.
 pub fn recycle_buffer(buf: Vec<f32>) {
     recycle(buf);
 }
