@@ -164,11 +164,13 @@ pub(super) fn open_model(
 /// The device and the precision that the flags of `folo <command>` ask for: `f32` where `f16` cannot run.
 pub(crate) fn place(command: &str, rt: &InferRuntimeArgs) -> Result<(Device, Precision), CliError> {
     let half = rt.half || rt.precision == Some(PrecisionArg::F16);
-    if rt.tensor_cores {
-        folo_gpu::context::request_tensor_cores();
-    }
-    crate::engine::init_device(&rt.device);
-    let device = resolve_device(&rt.device).map_err(|e| engine_error(command, e))?;
+    let variable = std::env::var(folo_gpu::context::ENV_TENSOR_CORES).ok();
+    let need = tensor_cores::need(rt.tensor_cores, half, variable.as_deref());
+    let device = tensor_cores::open(need, tensor_cores::Need::tell, || {
+        crate::engine::init_device(&rt.device);
+        resolve_device(&rt.device)
+    })
+    .map_err(|e| engine_error(command, e))?;
     can_place(device).map_err(|e| engine_error(command, e))?;
     let fallback = half.then(|| f16_unavailable(device)).flatten();
     if let Some(why) = &fallback {

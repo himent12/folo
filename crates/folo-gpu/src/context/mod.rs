@@ -61,6 +61,9 @@ pub const TENSOR_CORES_NOT_REQUESTED: &str = "off (not requested: FOLO_GPU_TENSO
 /// [`GpuContext::tensor_cores_status`] when [`GpuOptions::tensor_cores`] is `Some(false)`.
 pub const TENSOR_CORES_TURNED_OFF: &str =
     "off (not requested: turned off, for example by FOLO_GPU_TENSOR_CORES=0)";
+/// [`GpuContext::tensor_cores_status`] after [`leave_out_tensor_cores`].
+pub const TENSOR_CORES_LEFT_OUT: &str =
+    "off (not requested: this process calculates in f32, which does not use them)";
 /// Environment variable disabling the bind-group cache (`FOLO_GPU_NO_BIND_CACHE=1`).
 pub const ENV_NO_BIND_CACHE: &str = "FOLO_GPU_NO_BIND_CACHE";
 /// Environment variable disabling forward plans (`FOLO_GPU_NO_PLAN=1`).
@@ -89,7 +92,15 @@ const STAGING_KEEP: usize = 4;
 const MAX_ANCHOR_CACHE: usize = 16;
 const UNIFORM_CHUNK: u64 = 64 * 1024;
 
-static TENSOR_CORES_CHOICE: Mutex<Option<bool>> = Mutex::new(None);
+/// What the process chose for its future contexts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TensorCores {
+    On,
+    Off,
+    LeftOut,
+}
+
+static TENSOR_CORES_CHOICE: Mutex<Option<TensorCores>> = Mutex::new(None);
 static SHARED_INIT: Mutex<()> = Mutex::new(());
 
 /// Asks for tensor cores in future [`GpuOptions::from_env`] contexts (including [`GpuContext::shared`]), also on a GPU
@@ -102,10 +113,20 @@ pub fn request_tensor_cores() -> bool {
 /// Turns tensor cores on, as [`request_tensor_cores`] does, or off in future [`GpuOptions::from_env`] contexts,
 /// whatever [`ENV_TENSOR_CORES`] says. Returns `false` if the shared context already exists and differs.
 pub fn choose_tensor_cores(on: bool) -> bool {
+    choose(if on { TensorCores::On } else { TensorCores::Off })
+}
+
+/// Keeps tensor cores off like [`choose_tensor_cores`], for a process that calculates only in `f32`. It never uses
+/// them, so their self-test would only make its start slower. The status is then [`TENSOR_CORES_LEFT_OUT`].
+pub fn leave_out_tensor_cores() -> bool {
+    choose(TensorCores::LeftOut)
+}
+
+fn choose(choice: TensorCores) -> bool {
     let _creating = lock_unpoison(&SHARED_INIT);
-    *lock_unpoison(&TENSOR_CORES_CHOICE) = Some(on);
+    *lock_unpoison(&TENSOR_CORES_CHOICE) = Some(choice);
     match SHARED.get() {
-        Some(Ok(c)) => c.caps().coop_f16 == on,
+        Some(Ok(c)) => c.caps().coop_f16 == (choice == TensorCores::On),
         Some(Err(_)) => false,
         None => true,
     }
@@ -126,6 +147,8 @@ pub struct GpuOptions {
     /// was tested on, `Some(true)` on every adapter that has what they need, `Some(false)` never. In each case they
     /// must pass a self-test first.
     pub tensor_cores: Option<bool>,
+    /// Whether [`GpuOptions::tensor_cores`] is `Some(false)` because of [`leave_out_tensor_cores`], for the status.
+    pub tensor_cores_left_out: bool,
     /// Enable per-kernel timestamp profiling ([`crate::profile`]).
     pub profile: bool,
     /// Persistent pipeline cache folder (`None` disables it).
@@ -140,6 +163,7 @@ impl Default for GpuOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             enable_f16: true,
             tensor_cores: None,
+            tensor_cores_left_out: false,
             profile: false,
             pipeline_cache_dir: crate::pipeline_cache::pipeline_cache_dir(),
         }
@@ -157,8 +181,10 @@ impl GpuOptions {
             o.enable_f16 = false;
         }
         let chosen = *lock_unpoison(&TENSOR_CORES_CHOICE);
-        o.tensor_cores =
-            chosen.or_else(|| std::env::var(ENV_TENSOR_CORES).ok().and_then(|v| parse_switch(&v)));
+        o.tensor_cores = chosen
+            .map(|c| c == TensorCores::On)
+            .or_else(|| std::env::var(ENV_TENSOR_CORES).ok().and_then(|v| parse_switch(&v)));
+        o.tensor_cores_left_out = chosen == Some(TensorCores::LeftOut);
         o.profile = env_flag(crate::profile::ENV_PROFILE);
         o
     }

@@ -9,7 +9,8 @@ use super::NO_BLOCKING;
 use super::SHARED_INIT;
 use super::{
     Capabilities, DEFAULT_FLUSH_INTERVAL, ENV_ADAPTER, ENV_FLUSH_EVERY, GpuContext, GpuOptions, Inner,
-    MAX_DISPATCHES_PER_BATCH, SHARED, TENSOR_CORES_NOT_REQUESTED, TENSOR_CORES_TURNED_OFF, env_flag,
+    MAX_DISPATCHES_PER_BATCH, SHARED, TENSOR_CORES_LEFT_OUT, TENSOR_CORES_NOT_REQUESTED,
+    TENSOR_CORES_TURNED_OFF, env_flag,
 };
 use crate::error::{GpuError, Result};
 #[cfg(not(target_arch = "wasm32"))]
@@ -367,7 +368,9 @@ impl GpuContext {
             features |= Profiler::features();
         }
         let refusal = if options.tensor_cores == Some(false) {
-            Some(TENSOR_CORES_TURNED_OFF.to_string())
+            let why =
+                if options.tensor_cores_left_out { TENSOR_CORES_LEFT_OUT } else { TENSOR_CORES_TURNED_OFF };
+            Some(why.to_string())
         } else if let Some(why) = crate::kernels::coop::unavailable_reason(&adapter, features) {
             Some(format!("off: {why}"))
         } else {
