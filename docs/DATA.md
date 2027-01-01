@@ -751,8 +751,8 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   part stay encoded, blocks beside or above it are stepped over without an inverse transform, and a mosaic tile outside
   the crop is not decoded at all. While it trains, a loader also notes where the rows of blocks start in each file, as
   far as it has decoded it. The next time it needs the file, in a later epoch or for another mosaic of the same one, it
-  jumps over the rows above the visible part and over what lies right of it (`src/jpeg/rows.rs`). That saves 13% of the
-  loader's CPU instructions for `folo-n` at 640 with the default mosaic, and next to nothing without mosaic. A 640 × 480
+  jumps over the rows above the visible part and over what lies right of it (`src/jpeg/rows.rs`). That saves about 13%
+  of the loader's CPU work for `folo-n` at 640 with the default mosaic, and next to nothing without mosaic. A 640 × 480
   photo takes 0.4 to 0.7 kB for the notes, and a loader at most 256 MiB, after which further photos are stepped through
   each time. A file that changes is noticed by a hash of its bytes. **The batches are the same bit for bit**, and so are
   the substitutes for unreadable images: decoding is put off only for files whose headers and markers guarantee that it
