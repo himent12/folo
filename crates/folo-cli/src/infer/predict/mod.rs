@@ -39,6 +39,7 @@ use crate::engine::engine_error;
 use crate::output::{CliError, Out, record_path};
 use crate::output_file::StagedFile;
 
+use super::full_card::FullCard;
 use super::profile::{check_budget_ms, print_profile_human};
 use super::thresholds::LoadedThresholds;
 use super::{
@@ -694,7 +695,12 @@ fn setup_session(
     })
 }
 
-pub fn predict(mut args: PredictArgs, out: Out) -> Result<(), CliError> {
+pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
+    let card = FullCard::new(&args.runtime, args.batch);
+    run(args, out).map_err(|e| card.explain(e))
+}
+
+fn run(mut args: PredictArgs, out: Out) -> Result<(), CliError> {
     if let Some(file) = crate::task::open(&args.model) {
         return file.predict(args, out);
     }
