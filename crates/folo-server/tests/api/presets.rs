@@ -7,26 +7,31 @@ use std::sync::Arc;
 
 use folo_api::{
     Dataset, ExportResult, FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE, Health, InferencePreset,
-    InferenceProfileReport, InferenceTask, PredictResponse, ValReport,
+    InferenceProfileReport, InferenceTask, PredictResponse, ScoredBox, ValReport,
 };
+use folo_core::rng::Rng;
+use folo_core::{Tensor, no_grad};
+use folo_data::{Image, ImageFormat};
 use folo_nn::Module;
 use folo_nn::io::{FloatDType, ModelConfig, ModelFile};
 use folo_server::{RealStore, Store};
 use folo_test_support::TestDir;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::preset::{
-    COCO_CLASSES, MultiViewMode, PresetOverrides, metadata_coco_fit, resolve_inference,
+    COCO_CLASSES, PresetOverrides, metadata_coco_fit, resolve_inference, synthetic_probe_image,
 };
 use folo_vision::{Detector, FoloModel, Predictor};
 use serde_json::{Value, json};
 
-use crate::common::{Http, make_confident, merge, multipart, png_bytes, save_model, write_shapes};
+use crate::common::{Http, make_confident, merge, multipart, png_bytes, write_shapes};
 
-fn save_coco_model(home: &Path, name: &str, seed: u64, v2: bool, coco_fit: bool) -> PathBuf {
-    let classes: Vec<String> = COCO_CLASSES.iter().map(|s| (*s).to_string()).collect();
+/// Saves a detector for images of 64 px. The boxes of a v1 model depend on the image: the signal of a new model fades out
+/// before its head, so here batch norm gets the statistics of one batch.
+fn save_detector(home: &Path, name: &str, classes: &[&str], seed: u64, v2: bool, coco_fit: bool) -> PathBuf {
+    let classes: Vec<String> = classes.iter().map(|s| (*s).to_string()).collect();
     let path = home.join("models").join(format!("{name}.folo"));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut rng = folo_core::rng::Rng::seed(seed);
+    let mut rng = Rng::seed(seed);
     if v2 {
         let mut m = FoloV2Model::with_rng(FoloV2Config::new("n", 80).unwrap(), &mut rng).unwrap();
         m.set_classes(classes).unwrap();
@@ -35,7 +40,13 @@ fn save_coco_model(home: &Path, name: &str, seed: u64, v2: bool, coco_fit: bool)
         m.eval();
         m.save(&path).unwrap();
     } else {
-        let mut m = FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut rng).unwrap();
+        let mut cfg = ModelConfig::new("n", classes.len()).unwrap();
+        cfg.bn_momentum = 0.999;
+        let mut m = FoloModel::with_rng(cfg, &mut rng).unwrap();
+        {
+            let _guard = no_grad();
+            m.forward(&Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(5))).unwrap();
+        }
         m.set_classes(classes).unwrap();
         m.set_imgsz(64);
         m.set_coco_fit(coco_fit);
@@ -44,6 +55,39 @@ fn save_coco_model(home: &Path, name: &str, seed: u64, v2: bool, coco_fit: bool)
         m.save(&path).unwrap();
     }
     path
+}
+
+fn save_coco_model(home: &Path, name: &str, seed: u64, v2: bool, coco_fit: bool) -> PathBuf {
+    save_detector(home, name, &COCO_CLASSES, seed, v2, coco_fit)
+}
+
+/// The boxes of the Rust API at a confidence of 0.01. Checks first that a wrong image or shape gives others, because a
+/// comparison with them would otherwise pass on anything.
+fn native_boxes(weights: &Path, img: &Image, preset: InferencePreset) -> Vec<ScoredBox> {
+    let predictor = |rect| {
+        let det = Detector::open(weights).unwrap();
+        let ov = PresetOverrides { conf: Some(0.01), rect, ..Default::default() };
+        let resolved =
+            resolve_inference(&det.checkpoint_profile(), Some(preset), InferenceTask::Predict, &ov).unwrap();
+        Predictor::from_resolved(det, &resolved).unwrap()
+    };
+    let find = |p: &Predictor, img: &Image| p.predict(img).unwrap().scored_boxes(p.classes());
+    let changed = |change: fn(&mut [u8; 3])| {
+        let mut img = img.clone();
+        img.data.as_chunks_mut::<3>().0.iter_mut().for_each(change);
+        img
+    };
+    let (default, square) = (predictor(None), predictor(Some(false)));
+    let want = find(&default, img);
+    assert!(!want.is_empty(), "{preset:?} finds nothing");
+    for (what, other) in [
+        ("the negative", find(&default, &changed(|px| *px = px.map(|v| !v)))),
+        ("red and blue swapped", find(&default, &changed(|px| px.swap(0, 2)))),
+        ("a square canvas", find(&square, img)),
+    ] {
+        assert_ne!(other, want, "{preset:?} gives the same boxes for {what}");
+    }
+    want
 }
 
 #[track_caller]
@@ -205,7 +249,13 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
     let dir = TestDir::new("real-presets-http");
     let ds_dir = dir.join("shapes_ds");
     write_shapes(&ds_dir, 6, 17);
-    let custom_path = save_model(dir.path(), "custom", &["circle", "square", "triangle"], 64, 7, true);
+    // The image of every prediction here, also of those from the dataset. Its canvas is 32x64, or 64x64 when it is square.
+    let probe_img = synthetic_probe_image(128, 256);
+    let probe_png = folo_data::encode(&probe_img, ImageFormat::Png).unwrap();
+    for entry in std::fs::read_dir(ds_dir.join("images/val")).unwrap() {
+        std::fs::write(entry.unwrap().path(), &probe_png).unwrap();
+    }
+    let custom_path = save_detector(dir.path(), "custom", &["circle", "square", "triangle"], 7, false, false);
     let coco_fit_path = save_coco_model(dir.path(), "coco80_fit", 9, false, true);
     let _coco_unmarked_path = save_coco_model(dir.path(), "coco80_custom", 11, false, false);
     let _v2_fit_path = save_coco_model(dir.path(), "v2_coco_fit", 13, true, true);
@@ -226,7 +276,6 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
 
     // 1. Verified COCO (`folo.coco_fit = "true"`) resolves `coco_o2m` across fast/balanced/accurate
     //    and matches native `Predictor::from_resolved` box-for-box.
-    let probe_png = png_bytes(2, 80, 64);
     let probe = async |fields: &[(&str, &str)]| {
         let file = ("image", "probe.png", Some("image/png"), probe_png.as_slice());
         c.ok::<PredictResponse>(multipart("/api/predict", fields, &[file])).await
@@ -251,19 +300,8 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
             "coco preset {preset}"
         );
 
-        let det = Detector::open(&coco_fit_path).unwrap();
-        let ov = PresetOverrides { conf: Some(0.01), ..Default::default() };
-        let resolved = resolve_inference(
-            &det.checkpoint_profile(),
-            Some(preset.parse().unwrap()),
-            InferenceTask::Predict,
-            &ov,
-        )
-        .unwrap();
-        let predictor = Predictor::from_resolved(det, &resolved).unwrap();
-        let decoded = folo_data::decode(&probe_png).unwrap();
-        let native = predictor.predict(&decoded).unwrap();
-        assert_eq!(resp.boxes, native.scored_boxes(predictor.classes()), "native parity for coco {preset}");
+        let native = native_boxes(&coco_fit_path, &probe_img, preset.parse().unwrap());
+        assert_eq!(resp.boxes, native, "native parity for coco {preset}");
     }
 
     // 2. Unmarked 80-class custom checkpoint MUST stay on `custom_o2m` (never inherit COCO fits).
@@ -392,19 +430,9 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
         (ceff.checkpoint_profile.as_str(), ceff.fusion.as_str(), ceff.score.as_str(), ceff.refine_edges),
         ("custom_o2m", "sebf", "dfl-loop", false)
     );
-    let custom_det = Detector::open(&custom_path).unwrap();
-    let custom_res = resolve_inference(
-        &custom_det.checkpoint_profile(),
-        Some(InferencePreset::Accurate),
-        InferenceTask::Predict,
-        &PresetOverrides { conf: Some(0.01), multi_view: MultiViewMode::SinglePass, ..Default::default() },
-    )
-    .unwrap();
-    let custom_pred = Predictor::from_resolved(custom_det, &custom_res).unwrap();
     let img_bytes = store.image(&ds.id, &img_id, None).unwrap().bytes;
     let decoded = folo_data::decode(&img_bytes).unwrap();
-    let native_custom = custom_pred.predict(&decoded).unwrap();
-    assert_eq!(custom_acc.boxes, native_custom.scored_boxes(custom_pred.classes()));
+    assert_eq!(custom_acc.boxes, native_boxes(&custom_path, &decoded, InferencePreset::Accurate));
 
     // 8. `POST /api/models/{id}/profile` executes real profiling on CPU and recommends accurately.
     let prof: InferenceProfileReport = c

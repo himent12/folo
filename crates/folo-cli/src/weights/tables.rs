@@ -116,7 +116,7 @@ pub(super) fn run(args: WeightsTablesArgs, out: Out) -> Result<(), CliError> {
                 }
             }
         })
-        .map_err(|e| eng(e.into()))
+        .map_err(|e| eng(e.in_file(output).into()))
     })?;
     out.record(&json!({
         "input": record_path(&input), "output": record_path(output), "arch": meta.arch,

@@ -1085,6 +1085,28 @@ for frame in &frames {
 `Predictor::predict_sequence_with` runs detection and any tracker over a slice of frames, and
 `Predictor::predict_sequence` does it with ByteTrack.
 
+**Skipped frames.** A tracker takes every update for the next camera frame. When your program does not look at all of
+them, for example because a live camera is faster than the detector, say so before the next update:
+
+```rust
+tracker.skip_frames(14); // 14 camera frames passed without a detection
+let tracks = tracker.update(&detections);
+```
+
+- Every track then moves and ages by 15 frames instead of one. So somebody who walked on by more than their own width
+  can keep their ID. `track_buffer`, `age` and `frame_id` count camera frames, and `track_velocity` and `forecast` stay
+  per camera frame. Without a call nothing changes.
+- An active track ends up where updates without detections would have taken it: from the second frame on it coasts like
+  a hidden one. OC-SORT fills the gap of an active track too, as its re-update does for a hidden one.
+- Such updates would also say that all objects are gone, and `skip_frames` does not. Tracks that are not confirmed yet
+  stay, and ByteTrack and BoT-SORT can still match an active track to a low score.
+- After a pause longer than `track_buffer`, an active track that is not found at once has one more update to be found,
+  unless `track_buffer` is 0. One that was lost before the pause has only the first update.
+- Several calls add up until the next update, and `reset` clears them. An update that returns an error does not use them
+  up. A pause moves the boxes by 1,000 frames at most, however long it was. The counters have no such limit. After a
+  longer pause, the speed that OC-SORT takes from it is too high until new boxes correct it.
+- A camera warp that you pass yourself has to span the whole pause. The one that is found in the pixels does.
+
 **Masks and keypoints** go through any of the three with `update_segments` and `update_poses`:
 
 ```rust
@@ -1166,7 +1188,7 @@ track, and uses its filter over `[cx, cy, area, aspect ratio]` only to predict:
 exhaustive search gives one shift for the whole picture. Block matching of textured patches refines it on two levels,
 and Lucas-Kanade steps find the fraction of a pixel. A seeded RANSAC and least squares then fit the affine warp.
 Detected objects are left out, and a change of exposure does not look like motion. If too few patches agree, as after a
-cut, the warp is the identity. A warp always spans one frame: after a frame without pixels, the next one is not
+cut, the warp is the identity. A warp always spans one update: after one without pixels, the next one is not
 compensated. Known limits:
 - **Objects.** One that covers a large part of the picture and is *not* among the detections can be mistaken for the
   camera. So can one that fills nearly all of it, detected or not: when detections leave too little background, as in a
@@ -1291,12 +1313,12 @@ do not cover all tasks yet:
 | [Image classification](#image-classification-classify) | `classify` | yes | yes | yes | yes | `draw_classify_grid` |
 | [Oriented boxes](#oriented-boxes-obb) | `obb` | yes | yes | yes | yes | `draw_obb_mosaic` |
 | [Semantic segmentation](#semantic-segmentation) | `semseg` | no | yes | yes | yes | no |
-| [Monocular depth](#monocular-depth) | `depth` | no | yes | yes | yes | no |
+| [Monocular depth](#monocular-depth) | `depth` | yes, but not `folo train` | yes | yes | yes | no |
 
 - **`folo` commands and Python** train, validate and export detectors, instance segmentation models and pose models.
   The CLI also trains, validates and exports [classifiers and oriented-box detectors](CLI.md#classification-and-oriented-boxes).
-  Of semantic segmentation and depth models, it only shows the settings (`folo describe`); the other commands say what can
-  run the file.
+  It validates, runs and exports [depth models](CLI.md#depth) too, but does not train them yet. Of semantic segmentation
+  models, it only shows the settings (`folo describe`); the other commands say what can run the file.
   Python can run inference on all seven tasks. C and the browser run all seven, and C also exports detectors.
 - **Server, Studio and Desktop** list the files of every task. The server and [`folo mcp`](MCP.md) predict with all
   but semantic segmentation and depth ([API.md](API.md#inference)). Studio and Desktop run only detectors.
@@ -1527,9 +1549,11 @@ model. It does not run, does not learn and is not saved.
 - **Prediction.** `predict` letterboxes each image and returns a `DepthMap` at its original size, interpolated between
   the predicted cells. Padding never leaks into it. `depth_maps` does that last step alone, for code that runs `forward`
   itself. `colorize` paints a map with `Colormap::Turbo` or `Inferno`, near pixels in the last colour. In the browser,
-  `FoloDepth` does all of this ([WASM.md](WASM.md#folodepth-monocular-depth)), and
-  [`folo.Folo`](PYTHON.md#semantic-segmentation-and-depth) in Python.
+  `FoloDepth` does all of this ([WASM.md](WASM.md#folodepth-monocular-depth)),
+  [`folo.Folo`](PYTHON.md#semantic-segmentation-and-depth) in Python, and [`folo predict`](CLI.md#depth) on the command
+  line.
 - **Metrics.** `DepthEvaluator` ([METRICS.md](METRICS.md#depth-metrics)) compares at the resolution of the measured maps.
+  [`folo val`](CLI.md#depth) prints the same metrics.
 - **Files.** `.folo` with `folo.task` `depth` ([FORMAT.md](FORMAT.md#depth-metadata)). `to_onnx` writes a graph with one
   output, `depth`, which is what `forward` returns.
 
@@ -1653,5 +1677,5 @@ The integration tests in `crates/folo-vision/tests/` are grouped into four binar
 `onnx_tasks.rs`), `train/` (`main.rs`,
 `assign_loss.rs`, `distill.rs`, `distill_weights.rs`, `wave7.rs`, `auto_batch.rs`, `harden.rs`, `normuon_frontier.rs`), `detect/`
 (`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `plot_inputs.rs`, `plots.rs`, `presets/` (`mod.rs`, `profile.rs`),
-`tile_tta.rs`, `track_advanced.rs`, `track_scenes.rs`, `track_tasks.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
+`tile_tta.rs`, `track_advanced.rs`, `track_scenes.rs`, `track_skip.rs`, `track_tasks.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
 `distill.rs`, `train_amp.rs`).

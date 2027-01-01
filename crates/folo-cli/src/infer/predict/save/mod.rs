@@ -1,4 +1,4 @@
-//! Destinations of annotated copies and label files. Plan all names before decoding, while skipped inputs are still available.
+//! Destinations of annotated copies, label files and depth maps. Plan all names before decoding, while skipped inputs are still available.
 
 mod resolve;
 #[cfg(test)]
@@ -47,24 +47,41 @@ fn is_png(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
 }
 
-/// What to name for each input: its annotated copy or its label file.
+/// What to name for each input: its annotated copy, the picture of its depths, its label file or its depth map.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Copy,
+    DepthPicture,
     Label,
+    Map,
 }
 
 impl Kind {
     fn extension(self, input: &Path) -> &'static str {
         match self {
             Self::Label => ".txt",
-            Self::Copy if is_png(input) => ".png",
-            Self::Copy => ".jpg",
+            Self::Map => ".png",
+            Self::Copy | Self::DepthPicture if is_png(input) => ".png",
+            Self::Copy | Self::DepthPicture => ".jpg",
         }
     }
 
     fn flag(self) -> &'static str {
-        if self == Self::Copy { "--save" } else { "--save-txt" }
+        match self {
+            Self::Copy | Self::DepthPicture => "--save",
+            Self::Label => "--save-txt",
+            Self::Map => "--save-maps",
+        }
+    }
+
+    /// What a dataset has for each image that these files must not replace: its folder next to `images`, the extension and
+    /// the name for people.
+    fn of_dataset(self) -> Option<(&'static str, &'static str, &'static str)> {
+        match self {
+            Self::Copy => None,
+            Self::Label => Some(("labels", "txt", "label file")),
+            Self::DepthPicture | Self::Map => Some(("depths", "png", "depth map")),
+        }
     }
 }
 
@@ -98,16 +115,16 @@ impl Destination {
 }
 
 /// The existing folders that can hold the labels of the images in `folder`: the folder itself, and its `labels`
-/// counterparts when it is below `images`. The name typed for a folder may lack that part or differ from the stored
-/// one, so both count, in any letter case.
-fn label_folders(folder: &Path) -> Vec<PathBuf> {
+/// counterparts when it is below `images`. `name` is `labels`, or `depths` for depth maps. The name typed for a folder
+/// may lack that part or differ from the stored one, so both count, in any letter case.
+fn label_folders(folder: &Path, name: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for spelled in [std::path::absolute(folder), fs::canonicalize(folder)].into_iter().flatten() {
         let parts: Vec<_> = spelled.components().map(Component::as_os_str).collect();
         let images = (0..parts.len()).filter(|&i| parts[i].eq_ignore_ascii_case("images"));
         let mirrors = images.map(|i| {
             let mut dir: PathBuf = parts[..i].iter().collect();
-            dir.push("labels");
+            dir.push(name);
             dir.extend(&parts[i + 1..]);
             dir
         });
@@ -120,8 +137,8 @@ fn label_folders(folder: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn label_in(dir: &Path, image: &Path) -> Option<PathBuf> {
-    Some(dir.join(image.file_name()?).with_extension("txt"))
+fn label_in(dir: &Path, image: &Path, extension: &str) -> Option<PathBuf> {
+    Some(dir.join(image.file_name()?).with_extension(extension))
 }
 
 /// Names that Windows gives to devices, with or without an extension.
@@ -303,17 +320,19 @@ impl<'a> Checked<'a> {
         checked
     }
 
-    /// Predictions must not replace the labels an input was trained with, next to it or in its dataset.
-    fn protect_labels(&mut self, images: &'a [(PathBuf, PathBuf)]) {
+    /// Predictions must not replace the labels or the depth map an input was trained with, next to it or in its dataset.
+    fn protect_labels(&mut self, images: &'a [(PathBuf, PathBuf)], folder: &str, extension: &str) {
         let mut folders: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
         for (src, _) in images.iter().filter(|(src, _)| image_url(src).is_none()) {
-            let dirs = folders.entry(parent_dir(src)).or_insert_with(|| label_folders(parent_dir(src)));
-            let mut labels: Vec<_> = dirs.iter().filter_map(|dir| label_in(dir, src)).collect();
+            let dirs =
+                folders.entry(parent_dir(src)).or_insert_with(|| label_folders(parent_dir(src), folder));
+            let mut labels: Vec<_> = dirs.iter().filter_map(|dir| label_in(dir, src, extension)).collect();
             // The labels of a linked image can also belong to its target.
             if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink())
                 && let Ok(real) = fs::canonicalize(src)
             {
-                labels.extend(label_folders(parent_dir(&real)).iter().filter_map(|dir| label_in(dir, &real)));
+                let dirs = label_folders(parent_dir(&real), folder);
+                labels.extend(dirs.iter().filter_map(|dir| label_in(dir, &real, extension)));
             }
             for label in labels {
                 if fs::symlink_metadata(&label).is_err() {
@@ -589,6 +608,17 @@ pub(super) fn plan(
     plan_kind(Kind::Copy, dir, images, stride, limit, may_have_dangling_links)
 }
 
+/// [`plan`] for the pictures of a depth model. The depth maps of the inputs are protected as well.
+pub(super) fn plan_depth_pictures(
+    dir: &Path,
+    images: &[(PathBuf, PathBuf)],
+    stride: usize,
+    limit: usize,
+    may_have_dangling_links: bool,
+) -> Result<Vec<Destination>, CliError> {
+    plan_kind(Kind::DepthPicture, dir, images, stride, limit, may_have_dangling_links)
+}
+
 /// [`plan`] for the `--save-txt` files in `dir`. The labels of the inputs are protected as well.
 pub(super) fn plan_labels(
     dir: &Path,
@@ -598,6 +628,39 @@ pub(super) fn plan_labels(
     may_have_dangling_links: bool,
 ) -> Result<Vec<Destination>, CliError> {
     plan_kind(Kind::Label, dir, images, stride, limit, may_have_dangling_links)
+}
+
+/// [`plan`] for the `--save-maps` files in `dir`. The depth maps of the inputs are protected as well.
+pub(super) fn plan_maps(
+    dir: &Path,
+    images: &[(PathBuf, PathBuf)],
+    stride: usize,
+    limit: usize,
+    may_have_dangling_links: bool,
+) -> Result<Vec<Destination>, CliError> {
+    plan_kind(Kind::Map, dir, images, stride, limit, may_have_dangling_links)
+}
+
+/// Refuses a depth map and a picture that would be the same file. Each plan only knows its own files, and a link inside the
+/// `--save` folder can lead the maps to the pictures.
+pub(super) fn check_apart(pictures: &[Destination], maps: &[Destination]) -> Result<(), CliError> {
+    let mut checked = Checked::default();
+    // A folder that cannot be resolved already has its error in the plan.
+    let mut place = |file: &Destination| {
+        let (folder, _) = checked.parent_entry(parent_dir(&file.path)).ok()?;
+        Some(folder.join(file.path.file_name()?).to_string_lossy().to_lowercase())
+    };
+    let taken: HashMap<_, _> = pictures.iter().filter_map(|file| Some((place(file)?, file.path()))).collect();
+    let Some((map, picture)) = maps.iter().find_map(|map| Some((map.path(), *taken.get(&place(map)?)?)))
+    else {
+        return Ok(());
+    };
+    Err(usage_err(format!(
+        "the depth map {} and the picture {} would be the same file",
+        json::path(map),
+        json::path(picture)
+    ))
+    .hint("remove the link in the --save folder, or pass a different one"))
 }
 
 fn plan_kind(
@@ -618,8 +681,8 @@ fn plan_kind(
                 && rel.components().all(|c| matches!(c, Component::Normal(s) if ordinary(s)))
         });
     let mut checked = (!fresh).then(|| Checked::new(images));
-    if let Some(checked) = checked.as_mut().filter(|_| kind == Kind::Label) {
-        checked.protect_labels(images);
+    if let (Some(checked), Some((folder, extension, _))) = (checked.as_mut(), kind.of_dataset()) {
+        checked.protect_labels(images, folder, extension);
     }
     let mut used = HashSet::with_capacity(selected.len());
     let mut out = Vec::with_capacity(selected.len());
@@ -643,7 +706,8 @@ fn plan_kind(
                 None => Ok(Check::Ready),
                 Some(Ok(Reservation::Taken)) => continue,
                 Some(Ok(Reservation::Input(src))) => {
-                    let what = if kind == Kind::Copy { "" } else { " or its label file" };
+                    let what =
+                        kind.of_dataset().map_or(String::new(), |(_, _, file)| format!(" or its {file}"));
                     return Err(usage_err(format!(
                         "{flag} would overwrite the input image {}{what}",
                         json::path(src)

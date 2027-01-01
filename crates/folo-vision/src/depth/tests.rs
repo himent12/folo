@@ -361,6 +361,8 @@ fn metrics_match_values_worked_out_by_hand() {
     eval.add_image(&line(&[5.0, 5.0]), &line(&[5.0, 5.0])).unwrap();
     let report = eval.compute();
     assert_eq!((report.images, report.skipped), (2, 1));
+    // Of the 7 depths above 0 that were measured, only the 40 is out of range.
+    assert!((report.in_range_share - 6.0 / 7.0).abs() < 1e-12);
     assert!((report.metrics.abs_rel - want.abs_rel / 2.0).abs() < 1e-12);
     assert_eq!((report.metrics.delta1, report.metrics.delta3), (0.75, 0.875));
     assert!(error(eval.add_image(&line(&[1.0]), &truth)).contains("1x1"));

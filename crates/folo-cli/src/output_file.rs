@@ -201,8 +201,8 @@ impl OutputFile {
             OutputFile { command, given, has_model, model, suffix, ext, tmp: PathBuf::new(), file: None };
         let first = out.name(1);
         let first_name = first.file_name().map(|n| n.to_string_lossy().to_lowercase());
-        let (tmp, handle) =
-            create_temp_file(parent_dir(&first), first_name.as_deref()).map_err(|e| io_error(&first, e))?;
+        let (tmp, handle) = create_temp_file(parent_dir(&first), first_name.as_deref())
+            .map_err(|e| cannot_create(&out.place(), e))?;
         out.tmp = tmp;
         out.file = Some(handle);
         Ok(out)
@@ -218,20 +218,35 @@ impl OutputFile {
         &mut self,
         write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
-        let target = self.name(1);
         let f = self.file.take().ok_or_else(|| {
             CliError::new(ExitCode::Runtime, "internal", "temporary output file handle was already consumed")
         })?;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
         write(&mut w)?;
-        let f = w.into_inner().map_err(|e| io_error(&target, e.into_error()))?;
-        f.sync_all().map_err(|e| io_error(&target, e))
+        let f = w.into_inner().map_err(|e| cannot_create(&self.place(), e.into_error()))?;
+        f.sync_all().map_err(|e| cannot_create(&self.place(), e))
+    }
+
+    /// [`OutputFile::write_with`] for a `.folo` writer. That does not know the file, so a failed write gets its name here.
+    /// `other` is for the rest.
+    pub(crate) fn write_folo(
+        &mut self,
+        write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> folo_nn::Result<()>,
+        other: impl FnOnce(folo_nn::Error) -> CliError,
+    ) -> Result<(), CliError> {
+        let place = self.place();
+        self.write_with(|w| {
+            write(w).map_err(|e| match e {
+                folo_nn::Error::Io { source, .. } => cannot_create(&place, source),
+                e => other(e),
+            })
+        })
     }
 
     /// Writes `bytes` directly to the temporary file handle, syncs, and closes it.
     pub(crate) fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CliError> {
-        let target = self.name(1);
-        self.write_with(|w| w.write_all(bytes).map_err(|e| io_error(&target, e)))
+        let place = self.place();
+        self.write_with(|w| w.write_all(bytes).map_err(|e| cannot_create(&place, e)))
     }
 
     /// Atomically publishes the temporary file under its final name.
@@ -245,8 +260,17 @@ impl OutputFile {
             Some(o) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 exists(self.command, o, self.has_model)
             }
-            _ => io_error(&self.name(1), e),
+            _ => cannot_create(&self.place(), e),
         })
+    }
+
+    /// What a message calls the file. Without a given path it gets the first free name, which is open until it is
+    /// published, and the usual name can be that of an older, intact file. So this names the folder then.
+    fn place(&self) -> String {
+        match &self.given {
+            Some(o) => folo_api::json::path(o),
+            None => format!("a new file in {}", folo_api::json::path(parent_dir(&self.model))),
+        }
     }
 
     fn name(&self, n: u32) -> PathBuf {
@@ -293,7 +317,11 @@ fn exists(command: &str, o: &Path, has_model: bool) -> CliError {
 }
 
 fn io_error(o: &Path, e: std::io::Error) -> CliError {
-    CliError::new(ExitCode::Runtime, "io_error", format!("cannot create {}: {e}", folo_api::json::path(o)))
+    cannot_create(&folo_api::json::path(o), e)
+}
+
+fn cannot_create(place: &str, e: std::io::Error) -> CliError {
+    CliError::new(ExitCode::Runtime, "io_error", format!("cannot create {place}: {e}"))
 }
 
 /// Shared header fields extracted by `world inspect` and `omni export --info`.
@@ -339,10 +367,10 @@ pub(crate) fn write_folo_to_output(
     dtype: folo_nn::io::FloatDType,
 ) -> Result<(PathBuf, u64), CliError> {
     let tensors: Vec<_> = model.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();
-    output.write_with(|w| {
-        folo_nn::io::write_export_any(w, fm, tensors, dtype, false)
-            .map_err(|e| crate::engine::engine_error(command, e.into()))
-    })?;
+    output.write_folo(
+        |w| folo_nn::io::write_export_any(w, fm, tensors, dtype, false),
+        |e| crate::engine::engine_error(command, e.into()),
+    )?;
     let published = output.publish()?;
     let bytes = std::fs::metadata(&published).map(|m| m.len()).unwrap_or(0);
     Ok((published, bytes))

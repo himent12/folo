@@ -266,7 +266,7 @@ fn write_with_propagate(
     meta.extra.remove(Metadata::EDGE_TABLE);
     cal.store(&mut meta).map_err(nn_error)?;
     let tensors = model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
-    output.write_with(|w| write_export(w, &meta, tensors, FloatDType::F32).map_err(nn_error))?;
+    output.write_folo(|w| write_export(w, &meta, tensors, FloatDType::F32), nn_error)?;
     let back = ModelFile::open(output.tmp()).map_err(nn_error)?;
     let mut m = open_cpu(&back)?;
     m.set_int8(Calibration::from_metadata(back.metadata()).map_err(nn_error)?).map_err(nn_error)?;

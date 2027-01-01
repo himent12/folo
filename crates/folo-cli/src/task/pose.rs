@@ -13,7 +13,7 @@ use folo_vision::{Detector, NmsConfig};
 use serde_json::{Value, json};
 
 use super::heads::{self, HeadTask, Names, measured};
-use super::{Evaluation, Measured, Task, draw};
+use super::{Evaluation, FindTask, Measured, Task, draw};
 use crate::cli::TrainArgs;
 use crate::draw::annotate;
 use crate::output::{CliError, Out};
@@ -49,11 +49,6 @@ pub(super) struct Pose;
 impl Task for Pose {
     const NAME: &'static str = TASK;
     type Model = FoloPoseModel;
-    type Found = PoseDetection;
-
-    fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
-        heads::train::<Self>(args, out)
-    }
 
     fn load(file: &FoloFile, purpose: Purpose) -> folo_vision::Result<Self::Model> {
         FoloPoseModel::from_file(file, purpose)
@@ -65,6 +60,22 @@ impl Task for Pose {
 
     fn evaluate(model: &Self::Model, on: &Evaluation<'_>) -> Result<Measured, CliError> {
         heads::evaluate::<Self>(model, on)
+    }
+
+    fn to_onnx(
+        model: &Self::Model,
+        opts: &OnnxOptions,
+        axes: DynamicAxes,
+    ) -> folo_vision::Result<OnnxExport> {
+        model.to_onnx_with_axes(opts, axes)
+    }
+}
+
+impl FindTask for Pose {
+    type Found = PoseDetection;
+
+    fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
+        heads::train::<Self>(args, out)
     }
 
     fn predict(
@@ -93,14 +104,6 @@ impl Task for Pose {
             let shown = f.keypoints.iter().map(|k| (k.score >= DRAWN_SCORE).then_some([k.x, k.y]));
             draw::skeleton(canvas, &shown.collect::<Vec<_>>(), limbs);
         }
-    }
-
-    fn to_onnx(
-        model: &Self::Model,
-        opts: &OnnxOptions,
-        axes: DynamicAxes,
-    ) -> folo_vision::Result<OnnxExport> {
-        model.to_onnx_with_axes(opts, axes)
     }
 }
 

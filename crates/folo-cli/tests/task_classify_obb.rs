@@ -149,7 +149,7 @@ fn exported(t: &Cli, task: &str, output: &str) {
     assert_files(t, &["model.onnx"]);
     let wide = format!("export --model {best} --format onnx --decode --output @wide.onnx --frame 1280x480");
     if task == "classify" {
-        t.err_msg(2, "usage", "--frame is for models that find objects", &wide);
+        t.err_msg(2, "usage", "--frame does not apply: a classify model", &wide);
         assert!(!t.join("wide.onnx").exists());
     } else {
         let wide = t.ok(&wide);

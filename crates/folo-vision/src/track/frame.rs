@@ -70,7 +70,7 @@ impl<'a> FrameContext<'a> {
         self
     }
 
-    /// Adds the known camera motion from the previous frame to this one, for example from a gimbal or an IMU.
+    /// Adds the known camera motion from the frame of the last update to this one, for example from a gimbal or an IMU.
     /// It takes the place of the motion estimated from the pixels. A warp that mirrors, flattens, changes a length more
     /// than 100 times or shifts by more than a million pixels is refused.
     pub fn with_warp(mut self, warp: AffineWarp) -> Result<Self> {

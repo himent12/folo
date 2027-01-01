@@ -175,10 +175,22 @@ pub struct SequenceFrame {
     pub timing: Timing,
 }
 
-/// The read-only methods of a tracker whose [`TrackStore`] is at the given field.
+/// What a tracker lets callers do with its [`TrackStore`], which is at the given field.
 macro_rules! tracker_accessors {
     ($($store:ident).+) => {
-        /// Number of frames processed since creation or the last `reset`.
+        /// Notes that `frames` camera frames passed without a detection, such as frames of a live camera that had to be
+        /// dropped. The next update counts them: tracks move and age by every camera frame, and `track_buffer` counts
+        /// them too. Several calls add up, and without one nothing changes.
+        ///
+        /// Call it instead of an update without detections, which would say that the objects are gone: tentative
+        /// tracks stay, and low scores can still match. An active track that is not found right after the pause has one
+        /// more update to be found, even if the pause was longer than a `track_buffer` above 0. One that was lost
+        /// before does not.
+        pub fn skip_frames(&mut self, frames: u32) {
+            self.$($store).+.skip(frames);
+        }
+
+        /// Number of camera frames since creation or the last `reset`, with those of [`Self::skip_frames`].
         pub fn frame_id(&self) -> u64 {
             self.$($store).+.frame_id
         }
@@ -208,13 +220,13 @@ macro_rules! tracker_accessors {
             self.$($store).+.coasting_tracks()
         }
 
-        /// Current Kalman center velocity `(vx, vy)` in pixels per frame for an active or coasting track.
+        /// Current Kalman center velocity `(vx, vy)` in pixels per camera frame for an active or coasting track.
         pub fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> {
             self.$($store).+.track_velocity(track_id)
         }
 
-        /// Non-mutating `steps`-ahead constant-velocity forecast for all active tracks (and optionally
-        /// coasting lost tracks), sorted by ascending `track_id`.
+        /// Non-mutating constant-velocity forecast `steps` camera frames ahead for all active tracks (and
+        /// optionally coasting lost tracks), sorted by ascending `track_id`.
         pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> {
             self.$($store).+.forecast(steps, include_lost)
         }
@@ -291,18 +303,16 @@ impl ByteTracker {
         detections: &[Detection],
         priors: &[TrackPriorBox],
     ) -> Vec<TrackedDetection> {
-        self.store.frame_id += 1;
-
+        let frames = self.store.begin();
         let found = detections.iter().enumerate().map(Candidate::<Xyxy>::new);
         let valid = canonical(found, self.cfg.low_thresh);
         for t in self.store.iter_mut() {
             let prev_center = (!priors.is_empty()).then(|| t.kalman.center());
-            t.age += 1;
-            t.kalman.predict(t.time_since_update > 0);
+            t.advance(frames);
             if let Some(prev) = prev_center
                 && let Some(prior) = priors.iter().rfind(|p| p.track_id == t.id)
             {
-                t.kalman.blend_with_prior(prior.predicted_bbox, prev, prior.trust);
+                t.kalman.blend_with_prior(prior.predicted_bbox, prev, frames, prior.trust);
             }
         }
         self.store.two_stage(&self.cfg, valid, &self.cfg);

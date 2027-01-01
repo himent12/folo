@@ -226,12 +226,17 @@ impl MultiObjectTracker {
         }
     }
 
+    /// Notes that `frames` camera frames passed without a detection. See [`ByteTracker::skip_frames`].
+    pub fn skip_frames(&mut self, frames: u32) {
+        each!(self, t => t.skip_frames(frames))
+    }
+
     /// Clear all tracks and reset the frame and track ID counters.
     pub fn reset(&mut self) {
         each!(self, t => t.reset())
     }
 
-    /// Number of frames processed since creation or the last [`Self::reset`].
+    /// Number of camera frames since creation or the last [`Self::reset`], with those of [`Self::skip_frames`].
     pub fn frame_id(&self) -> u64 {
         each!(self, t => t.frame_id())
     }
@@ -261,12 +266,12 @@ impl MultiObjectTracker {
         each!(self, t => t.coasting_tracks())
     }
 
-    /// Center velocity `(vx, vy)` in pixels per frame of an active or coasting track.
+    /// Center velocity `(vx, vy)` in pixels per camera frame of an active or coasting track.
     pub fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> {
         each!(self, t => t.track_velocity(track_id))
     }
 
-    /// Constant-velocity boxes `steps` frames ahead, sorted by ascending `track_id`. The tracker does not change.
+    /// Constant-velocity boxes `steps` camera frames ahead, sorted by ascending `track_id`. The tracker does not change.
     pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> {
         each!(self, t => t.forecast(steps, include_lost))
     }

@@ -67,6 +67,8 @@ pub struct DepthReport {
     pub images: usize,
     /// Images without a usable measured depth.
     pub skipped: usize,
+    /// Fraction of all measured depths that are in the range, so that count. Few of them make the metrics say little.
+    pub in_range_share: f64,
     /// Images that could not be read.
     pub unreadable: Vec<Unreadable>,
 }
@@ -78,6 +80,8 @@ pub struct DepthEvaluator {
     sums: [f64; 8],
     images: usize,
     skipped: usize,
+    /// Measured depths, and those of them in the range.
+    measured: [u64; 2],
 }
 
 /// The median, or the mean of the middle two of an even number of values.
@@ -95,7 +99,7 @@ impl DepthEvaluator {
     /// An evaluator without images.
     pub fn new(cfg: DepthEvalConfig) -> Result<Self> {
         cfg.range.check()?;
-        Ok(DepthEvaluator { cfg, sums: [0.0; 8], images: 0, skipped: 0 })
+        Ok(DepthEvaluator { cfg, sums: [0.0; 8], images: 0, skipped: 0, measured: [0; 2] })
     }
 
     /// Adds an image and returns its metrics, or `None` when none of its measured depths is usable. Both maps must have
@@ -112,7 +116,9 @@ impl DepthEvaluator {
             truth.height
         );
         let pairs = pred.data.iter().zip(&truth.data).filter(|&(_, &t)| self.cfg.range.contains(t));
+        self.measured[0] += truth.num_valid() as u64;
         let (pred, truth): (Vec<f32>, Vec<f32>) = pairs.map(|(&p, &t)| (p, t)).unzip();
+        self.measured[1] += truth.len() as u64;
         if truth.is_empty() {
             self.skipped += 1;
             return Ok(None);
@@ -160,6 +166,7 @@ impl DepthEvaluator {
             metrics: DepthMetrics::from_array(self.sums.map(|s| s / n)),
             images: self.images,
             skipped: self.skipped,
+            in_range_share: self.measured[1] as f64 / self.measured[0].max(1) as f64,
             unreadable: Vec::new(),
         }
     }

@@ -1,5 +1,5 @@
-//! The files `folo predict` writes next to its annotated copies: YOLO labels (`--save-txt`) and cropped detections
-//! (`--save-crop`).
+//! The files `folo predict` writes next to its annotated copies: YOLO labels (`--save-txt`), cropped detections
+//! (`--save-crop`) and depth maps (`--save-maps`).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -49,17 +49,20 @@ pub(super) struct Sidecars {
     checked: HashSet<PathBuf>,
 }
 
-/// The labels and crops of one image.
+/// The labels and crops of one image, or its depth map.
 #[derive(Default)]
 pub(super) struct ImageFiles {
     files: Vec<(PathBuf, Content)>,
     label: Option<String>,
     crops: Option<Vec<String>>,
+    map: Option<String>,
 }
 
 enum Content {
     Label(String),
     Crop([u32; 4]),
+    /// An encoded PNG.
+    Map(Vec<u8>),
 }
 
 /// Files written and synced under temporary names.
@@ -68,7 +71,7 @@ pub(super) struct StagedFiles(Vec<(StagedFile, PathBuf)>);
 impl Sidecars {
     /// `None` without `--save-txt` and `--save-crop`. Both require `--save`.
     pub(super) fn from_args(args: &PredictArgs, classes: &[String]) -> Option<Self> {
-        let [labels, crops] = folders(args);
+        let [labels, crops, _] = folders(args);
         if labels.is_none() && crops.is_none() {
             return None;
         }
@@ -98,19 +101,7 @@ impl Sidecars {
         may_have_dangling_links: bool,
     ) -> Result<(), CliError> {
         let Some(crops) = &self.crops else { return Ok(()) };
-        let in_crops = |rel: &Path| {
-            let mut parts = rel.components();
-            matches!(parts.next(), Some(Component::Normal(first)) if parts.next().is_some()
-                && first.to_string_lossy().trim_end_matches(['.', ' ']).eq_ignore_ascii_case("crops"))
-        };
-        if let Some((path, _)) = images.iter().find(|(_, rel)| in_crops(rel)) {
-            return Err(usage_err(format!(
-                "--save-crop would mix crops with the annotated copy of {}, which also goes to {}",
-                json::path(path),
-                json::path(crops)
-            ))
-            .hint("predict the input's `crops` folder as a source of its own"));
-        }
+        mixes_with(images, crops, "--save-crop", "crops")?;
         // Without an old folder and without broken links, no path can lead from it to an input.
         if may_have_dangling_links || std::fs::symlink_metadata(crops).is_ok() {
             let folders: HashSet<&Path> = images.iter().map(|(path, _)| parent_dir(path)).collect();
@@ -162,7 +153,7 @@ impl Sidecars {
         for (path, content) in &files.files {
             ensure_parent(path).map_err(|e| save_error(path, e))?;
             let folder = parent_dir(path);
-            if matches!(content, Content::Label(_))
+            if !matches!(content, Content::Crop(_))
                 || self.input_folders.is_empty()
                 || self.checked.contains(folder)
             {
@@ -182,15 +173,39 @@ impl Sidecars {
     }
 }
 
-/// The folder of `--save-txt` and that of `--save-crop`.
-pub(super) fn folders(args: &PredictArgs) -> [Option<PathBuf>; 2] {
-    [("labels", args.save_txt), ("crops", args.save_crop)]
+/// Refuses inputs whose annotated copies would go to `folder`, which `flag` fills with `files`. `images` holds each path
+/// with its name below `--save`.
+pub(super) fn mixes_with(
+    images: &[(PathBuf, PathBuf)],
+    folder: &Path,
+    flag: &str,
+    files: &str,
+) -> Result<(), CliError> {
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    let inside = |rel: &Path| {
+        let mut parts = rel.components();
+        matches!(parts.next(), Some(Component::Normal(first)) if parts.next().is_some()
+            && first.to_string_lossy().trim_end_matches(['.', ' ']).eq_ignore_ascii_case(&name))
+    };
+    let Some((path, _)) = images.iter().find(|(_, rel)| inside(rel)) else { return Ok(()) };
+    Err(usage_err(format!(
+        "{flag} would mix {files} with the annotated copy of {}, which also goes to {}",
+        json::path(path),
+        json::path(folder)
+    ))
+    .hint(format!("predict the input's `{name}` folder as a source of its own")))
+}
+
+/// The folders of `--save-txt`, `--save-crop` and `--save-maps`.
+pub(super) fn folders(args: &PredictArgs) -> [Option<PathBuf>; 3] {
+    [("labels", args.save_txt), ("crops", args.save_crop), ("depths", args.save_maps)]
         .map(|(name, on)| args.save.as_deref().filter(|_| on).map(|dir| dir.join(name)))
 }
 
 /// Adds the output folders to the final record.
 pub(super) fn report_folders(args: &PredictArgs, record: &mut Value) {
-    for (key, dir) in ["labels_saved_to", "crops_saved_to"].into_iter().zip(folders(args)) {
+    let keys = ["labels_saved_to", "crops_saved_to", "depths_saved_to"];
+    for (key, dir) in keys.into_iter().zip(folders(args)) {
         if let Some(dir) = dir {
             record[key] = json!(record_path(dir));
         }
@@ -199,7 +214,7 @@ pub(super) fn report_folders(args: &PredictArgs, record: &mut Value) {
 
 /// The end of the closing line, such as `, labels in out/labels`.
 pub(super) fn folders_note(args: &PredictArgs) -> String {
-    let named = ["labels", "crops"].into_iter().zip(folders(args));
+    let named = ["labels", "crops", "depth maps"].into_iter().zip(folders(args));
     named.filter_map(|(what, dir)| Some(format!(", {what} in {}", json::path(dir?)))).collect()
 }
 
@@ -207,7 +222,13 @@ impl ImageFiles {
     /// Only a label file, for a model whose labels are not upright boxes.
     pub(super) fn label(path: &Path, text: String) -> Self {
         let files = vec![(path.to_path_buf(), Content::Label(text))];
-        Self { files, label: Some(record_path(path)), crops: None }
+        Self { files, label: Some(record_path(path)), ..Self::default() }
+    }
+
+    /// Only a depth map, as an encoded PNG.
+    pub(super) fn map(path: &Path, png: Vec<u8>) -> Self {
+        let files = vec![(path.to_path_buf(), Content::Map(png))];
+        Self { files, map: Some(record_path(path)), ..Self::default() }
     }
 
     pub(super) fn record(&self, record: &mut Value) {
@@ -216,6 +237,9 @@ impl ImageFiles {
         }
         if let Some(crops) = &self.crops {
             record["crops"] = json!(crops);
+        }
+        if let Some(map) = &self.map {
+            record["depth_map"] = json!(map);
         }
     }
 
@@ -229,6 +253,7 @@ impl ImageFiles {
         let stage = |(path, content): &(PathBuf, Content)| {
             let staged = match content {
                 Content::Label(text) => StagedFile::write(path, text.as_bytes()),
+                Content::Map(png) => StagedFile::write(path, png),
                 Content::Crop(rect) => {
                     let png = folo_data::encode(&crop(canvas, *rect), ImageFormat::Png)
                         .map_err(|e| save_error(path, e))?;
@@ -242,7 +267,7 @@ impl ImageFiles {
 }
 
 impl StagedFiles {
-    /// Gives the labels and crops their names, then the annotated copy at `dst`. A folder in the place of any file
+    /// Gives the files their names, then the annotated copy at `dst`. A folder in the place of any file
     /// is found before the first one is replaced.
     pub(super) fn publish(self, copy: StagedFile, dst: &Path) -> Result<(), CliError> {
         let all = || self.0.iter().map(|(_, path)| path.as_path()).chain([dst]);

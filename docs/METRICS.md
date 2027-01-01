@@ -255,7 +255,8 @@ depth `p`, measured depth `t` and `d = ln(p) - ln(t)` (Eigen et al. 2014):
 | `delta1`, `delta2`, `delta3` | fraction of pixels with `max(p / t, t / p)` below `1.25`, `1.25²` and `1.25³` |
 
 - A pixel is usable when its depth was measured (above 0 and finite) and lies in `[min_depth, max_depth]`. Predictions are
-  clipped to that range.
+  clipped to that range. `in_range_share` is the fraction of the measured pixels that are usable. When it is low, the
+  metrics say little about the rest of the scene.
 - The metrics are computed per image and then averaged over the images, as in the usual evaluation code for NYU and
   KITTI. Images without a usable pixel are counted in `skipped`. `FoloDepthModel::validate` fails when that is all of
   them, for example because of a wrong `depth_scale`.

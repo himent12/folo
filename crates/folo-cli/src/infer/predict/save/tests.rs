@@ -298,6 +298,33 @@ fn label_files_are_numbered_and_never_replace_the_labels_of_an_input() {
 }
 
 #[test]
+fn depth_maps_are_numbered_and_no_output_replaces_the_map_of_an_input() {
+    let t = TestDir::new("predict-save-maps");
+    let root = test_root(&t);
+    for name in ["images/val/a.jpg", "images/val/a.png", "depths/val/a.png", "labels/val/a.txt"] {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"original").unwrap();
+    }
+    let images = ["a.jpg", "a.png"].map(|n| (root.join("images/val").join(n), PathBuf::from("val").join(n)));
+    let planned = |dir: &str| plan_maps(&root.join(dir), &images, 1, 9, false);
+    let paths: Vec<_> = planned("out/depths").unwrap().iter().map(|d| d.path().to_owned()).collect();
+    assert_eq!(paths, ["a.png", "a_2.png"].map(|n| root.join("out/depths/val").join(n)));
+    let pictures = |dir: &str| plan_depth_pictures(&root.join(dir), &images, 1, 9, false);
+    let paths: Vec<_> = pictures("out").unwrap().iter().map(|d| d.path().to_owned()).collect();
+    assert_eq!(paths, ["a.jpg", "a.png"].map(|n| root.join("out/val").join(n)));
+    for (flag, planned) in [("--save-maps", planned("depths")), ("--save", pictures("depths"))] {
+        let e = planned.unwrap_err();
+        assert!(
+            e.message.starts_with(&format!("{flag} would overwrite"))
+                && e.message.ends_with("or its depth map"),
+            "{}",
+            e.message
+        );
+    }
+}
+
+#[test]
 fn windows_device_names_are_recognized_with_any_extension() {
     for name in ["con", "NUL.txt", "Aux .png", "COM1", "lpt9.a.b", "COM²"] {
         assert!(is_windows_device_name(name), "{name}");

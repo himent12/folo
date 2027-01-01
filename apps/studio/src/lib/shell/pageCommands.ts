@@ -37,8 +37,8 @@ export const dialogKey = (e: KeyboardEvent, dialog: Element | null | undefined):
   !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !isTyping(e) &&
   dialog instanceof HTMLDialogElement && dialog.open && e.target instanceof Node && dialog.contains(e.target);
 
-/** Copies `text` to the clipboard and shows a success or error toast. */
-export const copyText = (text: string, what: string) => copyWithFeedback(toast, text, `Copied ${what}`, `Could not copy the ${what}`, text);
+/** Copies `text` to the clipboard and shows a success or error toast. Success shows `detail`, normally the text itself. */
+export const copyText = (text: string, what: string, detail = text) => copyWithFeedback(toast, text, `Copied ${what}`, `Could not copy the ${what}`, detail);
 
 const RECENT_KEY = 'folo.palette.recent', RECENT_MAX = 5;
 
