@@ -231,6 +231,10 @@ export class LiveRun extends LiveBase {
   #cloudSeq = 0; #lastCloud: RunCloud | null = null;
   #gen = 0; #attempt = 0;
   #replay: { until: number; steps: Step[]; epochs: Epoch[] } | null = null;
+  /** The last step and epoch streamed on this connection. One at or below it is a repeat: the run went back to its checkpoint. */
+  #seen = { step: 0, epoch: 0 };
+  /** Open while asking whether the run went back unseen: the step held when asking, and what was streamed since. */
+  #check: { held: number; again: boolean; steps: Step[]; epochs: Epoch[] } | null = null;
   #onEnded: EndCb | undefined;
   #currentId: string | null = null;
   #endedId: string | null = null;
@@ -251,7 +255,7 @@ export class LiveRun extends LiveBase {
 
   #resetState(loading: boolean, error: unknown, immediate: boolean, clearEvents: boolean) {
     this.#endedId = null;
-    if (clearEvents) { this.#lastStatus = null; this.#lastQueue = null; this.#lastCloud = null; this.#replay = null; }
+    if (clearEvents) { this.#lastStatus = null; this.#lastQueue = null; this.#lastCloud = null; this.#replay = null; this.#check = null; this.#seen = { step: 0, epoch: 0 }; }
     this.#frame.cancel(); this.#pendingStep = null;
     untrack(() => {
       // Clear `this.run` first so resetting `lost`/`loading` cannot re-trigger `onEnded` for a previous run.
@@ -301,7 +305,7 @@ export class LiveRun extends LiveBase {
       const settledCompleted = () => !sawActive && !this.#replay && this.#run.peek()?.status === 'completed' && !untrack(() => this.#pending()) && loadApplied > 0;
 
       const load = async (loadOpts?: { onSnap?: (snap: SnapHandle) => void; trackPostOpen?: boolean }): Promise<boolean> => {
-        const [seq, queueSeq, cloudSeq, gen, my, asked] = [this.#statusSeq, this.#queueSeq, this.#cloudSeq, this.#gen, ++loadIssued, this.#streamedLogs];
+        const [seq, queueSeq, cloudSeq, gen, my, asked, check] = [this.#statusSeq, this.#queueSeq, this.#cloudSeq, this.#gen, ++loadIssued, this.#streamedLogs, this.#check];
         if (withLogs) {
           api.runLogs(runId, MAX_LOGS, sess.signal).then((l: RunLogs) => {
             if (sess.closed || my < logsApplied || gen !== this.#gen) return;
@@ -336,9 +340,22 @@ export class LiveRun extends LiveBase {
         if (!ended) sawActive = true;
         this.#short.set((n) => (ended && heldResults(snap.run, answered, 0).pending ? n + 1 : 0));
         const final = ended && !heldResults(snap.run, answered, this.#short.get()).pending;
-        this.#absorb(snap.claim() ? snap.run : (this.run ?? snap.run), metrics.steps, metrics.epochs, seq, queueSeq, cloudSeq, final);
+        let { steps, epochs } = metrics, askAgain = false;
+        if (check && check === this.#check) {
+          // Only both together mean a rollback: `Run.step` alone can be old after a server restart, the history alone behind the stream.
+          const lower = ended ? 0 : Number(snap.run.step < check.held) + Number((steps.at(-1)?.step ?? 0) < check.held);
+          if (lower === 2) {
+            this.#replay = null;
+            [steps, epochs] = applyReplay(steps, epochs, check);
+            this.stepsLog.replace([]); this.epochsLog.replace([]);
+          }
+          askAgain = lower === 1 && !check.again;
+          if (askAgain) check.again = true; else this.#check = null;
+        }
+        this.#absorb(snap.claim() ? snap.run : (this.run ?? snap.run), steps, epochs, seq, queueSeq, cloudSeq, final);
         if (this.#replay && this.run && isActiveRunStatus(this.run.status)) { clearTimeout(replayTimer); replayTimer = setTimeout(() => sync(), 3000); }
         this.loading = false; this.error = undefined; sess.noteLoaded(); this.#frame.flush();
+        if (askAgain) return (sync(), false);
         return this.#pending();
       };
 
@@ -349,6 +366,12 @@ export class LiveRun extends LiveBase {
           (owed) => { if (owed && !sess.closed) later(true); },
           (e) => { if (sess.closed || sess.gone(e)) return; if (this.loading || this.#pending()) { this.error = e; this.loading = false; } later(); },
         );
+      };
+
+      const checkRollback = (syncOpts?: { trackPostOpen?: boolean }) => {
+        this.#seen = { step: 0, epoch: 0 };
+        this.#check = { held: this.steps.at(-1)?.step ?? 0, again: false, steps: [], epochs: [] };
+        sync(0, syncOpts);
       };
 
       sess.setUnsub(api.runEvents(runId, {
@@ -388,6 +411,8 @@ export class LiveRun extends LiveBase {
         step: (s) => {
           if (sess.closed) return;
           sawActive = true; postOpenSnap = null; sess.touch();
+          if (s.step <= this.#seen.step) { this.#repeat(); sync(); }
+          this.#seen.step = s.step; this.#check?.steps.push(s);
           const last = this.steps.at(-1);
           if (this.#replay) {
             this.#replay.steps.push(s);
@@ -404,6 +429,8 @@ export class LiveRun extends LiveBase {
         epoch: (e) => {
           if (sess.closed) return;
           sawActive = true; postOpenSnap = null; sess.touch(false);
+          if (e.epoch <= this.#seen.epoch) { this.#repeat(); sync(); }
+          this.#seen.epoch = e.epoch; this.#check?.epochs.push(e);
           const last = this.epochs.at(-1);
           if (this.#replay) { this.#replay.epochs.push(e); this.epochsLog.replace(before(this.epochs, epochOf, e.epoch)); this.epochs.push(e); }
           else { if (last && e.epoch <= last.epoch) return; this.epochs.push(e); }
@@ -416,7 +443,14 @@ export class LiveRun extends LiveBase {
           sess.touch(false); this.#queueSeq++; this.#lastQueue = position; this.#waiting.set(waiting);
           if (this.run?.status === 'queued') this.run = { ...this.#takePendingStep(this.run), queue_position: position };
         },
-        cloud: (c) => { if (!sess.closed) { sess.touch(false); this.#cloudSeq++; this.#lastCloud = c; if (this.run) this.run = { ...this.#takePendingStep(this.run), cloud: c }; } },
+        cloud: (c) => {
+          if (sess.closed) return;
+          const phase = (this.run?.cloud ?? this.#lastCloud)?.phase;
+          sess.touch(false); this.#cloudSeq++; this.#lastCloud = c;
+          if (this.run) this.run = { ...this.#takePendingStep(this.run), cloud: c };
+          // A lost worker: the server has already gone back to the checkpoint. The same phase comes again with every cost update.
+          if (c.phase === 'provisioning' && phase !== 'provisioning' && this.steps.length) checkRollback();
+        },
         log: (l) => {
           if (sess.closed) return;
           sess.touch(false);
@@ -425,7 +459,7 @@ export class LiveRun extends LiveBase {
           if (this.#streamedTail.length >= MAX_LOGS + LOG_TRIM_BATCH) this.#streamedTail.splice(0, this.#streamedTail.length - MAX_LOGS);
           this.logs.push(l); this.logsEarlier += this.logsLog.trimTo(MAX_LOGS, LOG_TRIM_BATCH); this.#frame.bump();
         },
-        reconnect: () => { if (!sess.closed) sync(0, { trackPostOpen: !sawActive && !this.#replay }); },
+        reconnect: () => { if (!sess.closed) checkRollback({ trackPostOpen: !sawActive && !this.#replay }); },
       }));
 
       load().then(
@@ -461,12 +495,19 @@ export class LiveRun extends LiveBase {
   }
 
   #rewind() {
-    this.#gen++; this.#attempt++; this.#pendingStep = null;
+    this.#gen++; this.#attempt++; this.#pendingStep = null; this.#check = null; this.#seen = { step: 0, epoch: 0 };
     this.#replay = { until: this.steps[this.steps.length - 1]?.step ?? 0, steps: [], epochs: [] };
     const done = this.epochs[this.epochs.length - 1]?.epoch ?? 0;
     this.stepsLog.replace(this.steps.filter((s) => s.epoch <= done));
     if (this.run) this.run = { ...this.run, step: this.steps[this.steps.length - 1]?.step ?? 0, epoch: done };
     this.#frame.bump();
+  }
+
+  /** The stream repeats: rewinds, or, while still catching up from the last rewind, drops what the lost attempt streamed since. */
+  #repeat() {
+    if (!this.#replay) return this.#rewind();
+    this.#gen++; this.#check = null; this.#seen = { step: 0, epoch: 0 };
+    this.#replay.steps = []; this.#replay.epochs = [];
   }
 
   #pending = (): boolean => !!this.run && !isActiveRunStatus(this.run.status) && !!untrack(() => this.results?.pending);

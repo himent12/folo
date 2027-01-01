@@ -6,6 +6,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 ## Unreleased
 
 ### Fixed
+- Studio's run page stood still when a run went back to its last checkpoint unseen: stopped and resumed while the page was
+  disconnected, or a cloud run that lost its worker. It kept the steps of the lost attempt until training had passed them.
+  It now shows the new attempt.
 - `--device auto`, the default of the CLI and of `folo serve`, took a software GPU adapter such as llvmpipe or WARP on a
   machine without a GPU. `folo predict` with `folo-n` then took about 13 s for its first image and 0.8 s in later runs,
   instead of 0.1 s. `auto` now uses the CPU there. `--device gpu` and `FOLO_GPU_ADAPTER` still select the software
