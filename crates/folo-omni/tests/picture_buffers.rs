@@ -16,7 +16,7 @@ fn picture(white: bool) -> Image {
 }
 
 /// Calls `f` with 23 pictures, in turn black and white, and checks that the last 20 left less than 10 of them
-/// in the cache. Kernels on several threads may still add some buffers of their own.
+/// in the cache.
 #[track_caller]
 fn stays_flat(what: &str, mut f: impl FnMut(&Image, bool)) {
     clear_buffer_cache();
@@ -39,8 +39,13 @@ fn all_are(t: &Tensor, white: bool) {
     assert!(t.to_vec::<f32>().unwrap().iter().all(|v| (v - want).abs() < 1e-6));
 }
 
+/// On one thread, because every thread keeps free buffers of its own, and with several their sum varies.
 #[test]
 fn the_buffer_cache_does_not_grow_with_every_picture() {
+    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(check_all);
+}
+
+fn check_all() {
     stays_flat("one picture", |img, white| {
         all_are(&image_to_neg_one_tensor(img, Device::Cpu, DType::F32).unwrap(), white);
     });
