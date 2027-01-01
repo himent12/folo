@@ -8,6 +8,8 @@ mod branch;
 pub(crate) mod encoder;
 mod eval;
 mod io;
+#[cfg(test)]
+mod open_tests;
 mod positives;
 mod select;
 mod step;

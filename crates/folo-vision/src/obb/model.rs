@@ -48,6 +48,12 @@ impl FoloObbModel {
 
     /// Builds the model of `config`, with initial weights drawn from `rng`.
     pub fn with_rng(config: &ModelConfig, rng: &mut Rng) -> Result<Self> {
+        Self::check_config(config)?;
+        Self::on_detector(Detector::from_model_config(config, rng)?, config, rng)
+    }
+
+    /// Refuses the settings of a detector that assume upright boxes.
+    fn check_config(config: &ModelConfig) -> Result<()> {
         let refined = config.fdr_loops.unwrap_or(0) > 0 || config.sparse_refine_k.unwrap_or(0) > 0;
         for (unsupported, what) in [
             (config.dfl_margin != 0, "dfl_margin"),
@@ -60,7 +66,11 @@ impl FoloObbModel {
                 )));
             }
         }
-        let detector = Detector::from_model_config(config, rng)?;
+        Ok(())
+    }
+
+    /// Adds fresh angle branches to the `detector` of `config`, which [`FoloObbModel::check_config`] accepts.
+    fn on_detector(detector: Detector, config: &ModelConfig, rng: &mut Rng) -> Result<Self> {
         let channels = detector.neck_channels();
         let mut init = Init { rng, bn_eps: config.bn_eps, bn_momentum: config.bn_momentum };
         let angle = AngleHead::new(channels, &mut init)?;
@@ -224,9 +234,10 @@ impl FoloObbModel {
         export_module_any(path, &fused.metadata()?, &fused, dtype, false)
     }
 
-    /// A new model of the same shape, with its own initial weights.
+    /// An unfused `F32` model of the same shape on the CPU. Its weights do not matter.
     pub(super) fn twin(&self) -> Result<Self> {
-        let mut twin = Self::new(&self.config()?)?;
+        let config = self.config()?;
+        let mut twin = Self::on_detector(Detector::for_ema(&config)?, &config, &mut Rng::seed(0))?;
         twin.set_classes(self.classes().to_vec())?;
         twin.set_imgsz(self.imgsz());
         twin.set_head_mode(self.head_mode())?;
@@ -247,7 +258,10 @@ impl FoloObbModel {
     /// Builds the model an OBB `.folo` file describes and loads its weights.
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
         let config = FORMAT.config::<ObbSettings>(file)?;
-        let mut model = Self::new(&config.detector)?;
+        Self::check_config(&config.detector)?;
+        let mut rng = Rng::seed(0);
+        let detector = Detector::for_task_file(file, &config.detector, purpose, &mut rng)?;
+        let mut model = Self::on_detector(detector, &config.detector, &mut rng)?;
         check_classes(&config.classes, model.num_classes())?;
         model.set_classes(config.classes)?;
         model.set_imgsz(config.imgsz);
