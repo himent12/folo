@@ -591,6 +591,28 @@ fn partition_workers_and_heterogeneous_swarm_auto_batch_preserve_limits_and_wd_e
     assert_eq!(plan.chosen_batch, single_small.chosen_batch);
     assert_eq!(cfg.batch, plan.chosen_batch);
 
+    // Where not even one image fits, the error proposes `--amp` only to a run without it.
+    let tiny = MemoryBudget { limits: MemoryLimits { dedicated_bytes: Some(64 << 20), ..big.limits }, ..big };
+    for amp in [false, true] {
+        let mut cfg = TrainConfig { arch: "folo-n".into(), auto_batch: true, amp, ..TrainConfig::default() };
+        let gpus = [(Device::Gpu(0), big), (Device::Gpu(1), tiny)];
+        let mut probe = cfg.clone();
+        let error = resolve_swarm_auto_batch_for_budgets(
+            &mut cfg,
+            &mut probe,
+            &mconf,
+            256,
+            2,
+            None,
+            Device::Gpu(0),
+            &gpus,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cannot fit training on gpu:1: batch 1 does not fit"), "{error}");
+        assert_eq!(error.contains("try --amp if `folo doctor` shows tensor cores"), !amp, "{error}");
+    }
+
     // When rank 0 has the smaller VRAM and gpu:1 is larger, rank 0 caps val_batch explicitly.
     let mut cfg_r0_small = TrainConfig {
         arch: "folo-n".into(),

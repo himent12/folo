@@ -232,6 +232,11 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             return Err(bad(format!("--set {s}: expected KEY=VALUE")));
         };
         let key_trimmed = key.trim();
+        // This changes nothing in a run without `--amp`, but turns off the note about it (`amp_note.rs`).
+        if key_trimmed == "amp" && raw.trim() == "false" {
+            invalid_if!(cfg.amp, "--set amp=false contradicts --amp; leave one of them out");
+            continue;
+        }
         if let Some((k, flag)) = FLAG_ONLY_KEYS.iter().find(|(k, _)| *k == key_trimmed) {
             return Err(invalid_config(format!(
                 "--set {k}: use {flag} (it does more than set the key: --set cannot change `{k}`)"
