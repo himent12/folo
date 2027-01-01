@@ -36,11 +36,6 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
   had ended, for example during a long validation. It is now `interrupted`, like the runs that were waiting, and its
   log says how to resume it ([docs/API.md](docs/API.md)).
-- `folo` commands called a valid depth or semantic segmentation model "not a .folo weights file". They now name the task
-  and say what can run the model, also for world and omni models. `folo describe` shows the settings of depth and semantic
-  segmentation models ([docs/VISION.md](docs/VISION.md#vision-tasks)). For a model file that does not exist, it ends with
-  exit code 3 and `model_not_found`, as the other commands do.
-- `folo predict` and `folo val` name the folder that has no images or does not exist.
 
 ### Changed
 - `main` now has the development version `0.2.0-dev` (`0.2.0.dev0` in Python wheels) and no longer calls itself 0.1.0.
