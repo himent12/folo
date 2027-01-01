@@ -274,7 +274,7 @@ impl Runs {
         let r = &mut file.run;
         (r.config.device, r.config.compute, r.cloud) = (wanted.device, wanted.compute, cloud);
         (r.status, r.finished, r.error, r.error_code) = (RunStatus::Queued, None, None, None);
-        (st.outcome, st.interrupted) = (None, false);
+        (st.outcome, st.file.interrupted) = (None, false);
         let attempt = st.attempt;
         e.stop.store(false, Ordering::Relaxed);
         e.persist(&st);

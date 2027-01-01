@@ -80,7 +80,8 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 4. `CARGO_TARGET_DIR/{release,fast,debug}/` and repo checkout `target/{release,fast,debug}/`.
 5. System library search path.
 
-`Folo` finds the `folo` program in a similar order: `cli=`, `FOLO_CLI`, `folo/_bin/`, the same `target` folders, `PATH`.
+`Folo` finds the `folo` program in a similar order: `cli=`, `FOLO_CLI`, the build of the library that `lib=` or `FOLO_LIB`
+names, `folo/_bin/`, the same `target` folders, `PATH`.
 
 ## Running the test suite
 
@@ -89,7 +90,7 @@ cargo build -p folo-ffi -p folo-cli
 PYTHONPATH=python python -m unittest discover -s python/tests -p "test_*.py" -v
 ```
 
-Pass `FOLO_LIB` (and optionally `FOLO_CLI`) if you want to pin a specific `debug/` or `release/` build directory.
+Set `FOLO_LIB` to a `debug/` or `release/` build directory to pin that build, both its library and its `folo` program.
 
 ## Layout and benchmark
 

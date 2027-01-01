@@ -2117,9 +2117,10 @@ mostly shown) for the others.
   applying any unterminated trailing line only to the current snapshot, and a resumed run's repeated steps replace the
   earlier ones), `weights/last.folo` and `weights/best.folo`
   (full checkpoints, docs/FORMAT.md) and `samples/epoch_NNN.json`. On start every run is listed again; runs a
-  previous process left `queued`, `running` or `stopping` become `stopped` (with a `warn` log line; the ones that
-  were not stopping get `error_code: "interrupted"`) and can be resumed with `resume_run_id`. On a graceful shutdown
-  the active run stops after its current batch, and it and the queued runs end `stopped` with `interrupted` too.
+  previous process left `queued`, `running` or `stopping` become `stopped` (with a `warn` log line; all but those that
+  a client was stopping get `error_code: "interrupted"`) and can be resumed with `resume_run_id`. On a graceful
+  shutdown the active run stops after its current batch, and it and the queued runs end `stopped` with `interrupted`
+  too, also when the server exits before that batch is over.
 - `models/`: `.folo` files listed as models (scanned on every listing; metadata read once per file version).
 - `exports/`: exported models. `cache/eval/`: cached `/eval` results. `cache/weights/<model id>.<hash>.<variant>`:
   the exports of `/weights?format=…`: `f16.folo`, and `onnx` / `decode.onnx` / `decode-dynamic-half.onnx` / … (the

@@ -10,6 +10,10 @@ inherits it (`version.workspace = true`), `folo --version` and `folo-desktop --v
 `python/pyproject.toml` or `apps/desktop/Cargo.toml` (its own cargo workspace, so it cannot inherit) disagree. The release workflow refuses a tag that is not `v<version>`; a version
 with a pre-release suffix (`0.2.0-rc.1`) makes a pre-release.
 
+Between releases, `main` has a development version: the next release's number with `-dev` (`0.2.0-dev`; `0.2.0.dev0`
+in a wheel's name). So a build of `main` is not taken for the last release, and pip installs it over that release. It
+is never released: the workflow refuses its tag. Builds without a tag, such as a pull request's, accept it.
+
 ## Cutting a release
 1. **Bump the version** on a branch (`release/v0.2.0`):
    - `Cargo.toml`: `[workspace.package] version = "0.2.0"`
@@ -65,6 +69,10 @@ with a pre-release suffix (`0.2.0-rc.1`) makes a pre-release.
    (Linux) or `irm https://github.com/himent12/folo/releases/latest/download/install.ps1 | iex` (Windows
    PowerShell); no account is needed. The scripts' token path (`GH_TOKEN`, `GITHUB_TOKEN`, else a logged-in `gh`)
    is for private forks and mirrors.
+
+6. **Open the next version**: a PR that sets the next development version (`0.3.0-dev`) in the same files as step 1,
+   without a CHANGELOG section. Merge it while nobody measures speed: the version is part of the GPU shader cache's
+   key, so the first run after it compiles the shaders again.
 
 Re-running the workflow for a tag whose draft already exists replaces that draft's assets (and removes any asset
 the run did not build, so a draft never mixes commits); it refuses to touch a release that is already published. To abandon a draft, delete it and the tag

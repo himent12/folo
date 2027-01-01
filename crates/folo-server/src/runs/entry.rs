@@ -36,7 +36,6 @@ impl RunEntry {
                 claimed: false,
                 outcome: None,
                 deleted: false,
-                interrupted: false,
                 alive_written: None,
             }),
             metrics_cache: Mutex::default(),
@@ -232,8 +231,11 @@ impl RunEntry {
             }
         };
         st.claimed = false;
-        let code =
-            if status == RunStatus::Stopped && st.interrupted { Some(INTERRUPTED.to_string()) } else { code };
+        let code = if status == RunStatus::Stopped && st.file.interrupted {
+            Some(INTERRUPTED.to_string())
+        } else {
+            code
+        };
         self.finish_with_code(&mut st, status, error, code);
     }
 

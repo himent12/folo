@@ -265,7 +265,7 @@ impl Runs {
                 Ok(run)
             }
             RunStatus::Queued | RunStatus::Running => {
-                st.interrupted |= interrupted;
+                st.file.interrupted |= interrupted;
                 e.stop.store(true, Ordering::Relaxed);
                 st.file.run.status = RunStatus::Stopping;
                 e.persist(&st);
