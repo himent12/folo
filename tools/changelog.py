@@ -14,11 +14,11 @@ SECTIONS = ("Fixed", "Changed", "Added")  # in the order of CHANGELOG.md
 # What Markdown reads as a heading of level 2 or 3: its level and its text.
 HEADING = re.compile(r" {0,3}(#{2,3})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*")
 # What can hide such a line or make a heading without #: a code block, HTML, and a line that underlines the one above.
-BLOCK = re.compile(r"[ \t]*(?:[-*+>][ \t]+)*(?:```|~~~|<(?!https?:)|(?:=+|-+)[ \t]*$)")
+BLOCK = re.compile(r"[ \t]*(?:[-*+>][ \t]+)*(?:```|~~~|<(?=[a-zA-Z/!?])(?!https?:)|(?:=+|-+)[ \t]*$)")
 NO_BLOCK = "code blocks, HTML and underlined headings are not possible here, but `code` is"
 CODE = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\n\s*(?:\n|[-*+] )).)*?(?<!`)\1(?!`)", re.S)  # within one point of a list
-# The target of a link, in one of its two forms: [text](target) and [name]: target.
-LINK = re.compile(r"(?:\]\(|^[ \t]*\[[^\]\n]+\]:)\s*<?([^)#\s>]+)", re.M)
+# The target of a link, in one of its two forms: [text](target) and [name]: target, which only a title may follow.
+LINK = re.compile(r"""(?:\]\(|^[ \t]*\[[^\]\n]+\]:(?=\s*(?:<[^>\n]*>|\S+)[ \t]*(?:["'(]|$)))\s*<?([^)#\s>]+)""", re.M)
 Entry = Tuple[Path, str, List[str]]  # the file, its section and the lines below it
 
 
