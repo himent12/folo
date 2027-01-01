@@ -103,25 +103,30 @@ fn a_run_with_the_disk_cache_trains_the_same_model() {
     let cache = dir.join("cache");
     // On a drive that is almost full the cache stores nothing, and the runs still agree.
     let roomy = free_space(&dir).is_none_or(|free| free > DISK_CACHE_SPARE + (1 << 30));
-    let first = "holds 0 of 9 training images at up to 64 px; this run adds the rest (0 MiB)";
-    let filled = "holds all 9 training images at up to 64 px (0 MiB)";
-    for (rect_train, workers, says) in [(false, 1, first), (false, 2, filled), (true, 1, filled)] {
+    // All that the log says when `cache` holds `stored` images at the start.
+    let line = |cache: &Path, stored| {
+        let holds = match stored {
+            9 => "holds all 9 training images at up to 64 px (0 MiB)".into(),
+            n => format!("holds {n} of 9 training images at up to 64 px; this run adds the rest (0 MiB)"),
+        };
+        [(LogLevel::Info, format!("disk cache {}: {holds}", cache.display()))]
+    };
+    for (rect_train, workers, stored) in [(false, 1, 0), (false, 2, 9), (true, 1, 9)] {
         let cfg = TrainConfig { rect_train, ..cfg() };
         let (want, silent) = run(cfg.clone(), &data, None, workers);
         let (got, logs) = run(cfg, &data, Some(&cache), workers);
         assert!(got == want && silent.is_empty(), "rect {rect_train}, {workers} workers");
         if roomy {
-            assert_eq!(logs, [(LogLevel::Info, format!("disk cache {}: {says}", cache.display()))]);
+            assert_eq!(logs, line(&cache, stored));
         }
     }
     // Two workers that fill it together. One may have stored any number of images before the other logs what is there.
     let other = dir.join("other");
     let (want, _) = run(cfg(), &data, None, 2);
     let (got, logs) = run(cfg(), &data, Some(&other), 2);
-    let says = |text| logs.len() == 1 && logs[0].1.contains(text);
-    assert!(got == want && (!roomy || says("9 training images at up to 64 px")), "{logs:?}");
+    assert!(got == want && (!roomy || (0..=9).any(|stored| logs == line(&other, stored))), "{logs:?}");
     let (_, logs) = run(cfg(), &data, Some(&other), 2);
-    assert!(!roomy || (logs.len() == 1 && logs[0].1.contains("holds all 9 training images")), "{logs:?}");
+    assert!(!roomy || logs == line(&other, 9), "{logs:?}");
     let full = TrainConfig { multi_scale: 0.5, ..cfg() };
     let (want, _) = run(full.clone(), &data, None, 1);
     let (got, logs) = run(full, &data, Some(&cache), 1);
@@ -177,11 +182,13 @@ fn a_run_waits_for_its_last_write_to_fail() {
         return;
     }
     let data = data(&dir);
-    let large = file(dir.join("large.png"), &Image::new(4096, 4096, [114; 3]));
-    let names = dir.join("names");
+    // An entry is named after the path of its image, so a small image there tells the name.
+    let (path, names) = (dir.join("large.png"), dir.join("names"));
+    file(path.clone(), &Image::new(8, 8, [114; 3]));
     let other = DiskImageCache::open(&names, DiskCacheOptions::default()).unwrap();
-    other.get_or_decode(&large.image).unwrap();
+    other.get_or_decode(&path).unwrap();
     let name = std::fs::read_dir(&names).unwrap().next().unwrap().unwrap().file_name();
+    let large = file(path, &Image::new(2048, 2048, [114; 3]));
     let large: Arc<dyn Dataset> = Arc::new(FileDataset::new(Split::Train, data.classes.clone(), vec![large]));
     for workers in [1, 2] {
         let cache = dir.join(format!("cache-{workers}"));
