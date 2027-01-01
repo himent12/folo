@@ -268,6 +268,13 @@ class Render(unittest.TestCase):
                       [result("ultralytics", "bccd", "scratch", 0, 0.1)], [{**self.full()[0], "metrics": None}]):
             self.assertIn("partial**: 6 of the 7 runs", render_table.render(rs + extra, self.META, epochs=100, seeds=3)[0])
 
+    def test_another_seed_does_not_stand_in_for_a_missing_one(self):
+        for at, seed in ((1, 3), (4, 9), (6, 7)):
+            rs = self.full(); rs[at] = {**rs[at], "seed": seed, "metrics": {**rs[at]["metrics"], "ap": 0.9}}
+            text, summary = render_table.render(rs, self.META, epochs=100, seeds=3)
+            self.assertIn("partial**: 6 of the 7 runs", text); self.assertIn(f"the seed is not planned: {render_table.run_name(rs[at])}.)", text)
+            self.assertNotIn("0.9", text, "nor in the mean"); self.assertEqual(summary["ignored_other_seeds"], [render_table.run_name(rs[at])])
+
     def test_unequal_settings_are_named(self):
         text = lambda **other: render_table.render(self.full(**other), self.META, epochs=100, seeds=3)[0]
         plain = text()
@@ -277,8 +284,12 @@ class Render(unittest.TestCase):
                             ({"eval_split": "val"}, "split folo-n test, yolo26n val"), ({"epochs_run": 40}, "epochs run folo-n 100, yolo26n 40"),
                             ({"versions": {"dataset_layout_sha256": "b" * 64}}, "dataset files folo-n aaaaaaaa, yolo26n bbbbbbbb")):
             self.assertIn(want, text(**other))
+        self.assertIn("batch folo-n 16, yolo26n auto", text(batch="auto"))
+        self.assertIn("dataset files", text(versions={"dataset_layout_sha256": "a" * 63 + "b"}), "all of it is compared")
         unseen = {**self.full()[3], "variant": "scratch", "seed": 0, "batch": 8}
         self.assertEqual(render_table.render(self.full() + [unseen], self.META, epochs=100, seeds=3)[0], plain, "the table has no such run")
+        rs = self.full(); rs[0] = {**rs[0], "metrics": None, "train_wall_s": None, "batch": 3}
+        self.assertNotIn("Not an equal comparison", render_table.render(rs, self.META, epochs=100, seeds=3)[0], "a run without a score")
 
     def test_the_published_tables_come_from_the_committed_results(self):
         doc = (HERE.parent.parent / "docs" / "BENCHMARKS.md").read_text(encoding="utf-8")
