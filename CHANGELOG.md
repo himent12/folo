@@ -35,6 +35,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   first of the full list, and `max_det=10` fewer than ten although there were more. Results with the default of 300 or
   more do not change. `folo val` with a `--max-det` under 300 can give slightly other numbers
   ([docs/CLI.md](docs/CLI.md#class-filters-labels-and-crops)).
+- FOLO Desktop kept the steps, epochs and sample pictures of the lost attempt when a cloud run lost its machine and went
+  back to its checkpoint. It now loads them again at that moment. After a resume in the app, the charts no longer leave
+  out steps of the unfinished epoch.
 - The command that Studio and the server show to repeat a run (`GET /api/runs/{id}/cli`) left out many recorded
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
