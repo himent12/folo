@@ -5,6 +5,7 @@ mod borrowed;
 #[path = "../common/mod.rs"]
 mod common;
 mod distill;
+mod eval_clone;
 mod lazy_head;
 mod loss;
 mod loss_math;

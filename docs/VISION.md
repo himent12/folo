@@ -533,7 +533,8 @@ Resuming requires the saved group size. Using the model as starting weights perm
   per-batch snapshot tensor allocations or module-tree walks.
 - **After every epoch:** validation runs on a pre-folded eval clone (`FoloModel::fused_eval_clone()`, with GPU
   `ForwardPlans` enabled) of the EMA model (or live model when `ema = false`) so Conv+BN is folded once per epoch
-  instead of per batch while leaving the live and EMA models untouched, scored with `metrics::Evaluator` (fitness
+  instead of per batch while leaving the live and EMA models untouched (on a GPU, all layers to fold are read back
+  together, because folding runs on the CPU), scored with `metrics::Evaluator` (fitness
   mAP@0.5:0.95), followed by `last.folo` / `best.folo` checkpoints (complete FORMAT.md state, atomic — `best.folo` uses
   an O(1) same-filesystem hardlink + atomic rename on non-Windows with atomic-copy fallback, and an independent atomic
   copy on Windows so open readers on `best.folo` cannot block future `last.folo` writes) and early stopping. Resume from
