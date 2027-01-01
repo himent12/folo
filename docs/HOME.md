@@ -193,7 +193,7 @@ git clone https://github.com/himent12/folo
 cd folo
 npm --prefix apps/studio ci
 npm --prefix apps/studio run build
-cargo install --path crates/folo-cli --features embed-web
+cargo install --locked --path crates/folo-cli --features embed-web
 folo doctor
 ```
 
