@@ -854,7 +854,9 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
 - `tests/golden.rs` pins the digests of the first batches for each path of the transform (mosaic, rotation and
   shear, mixup — with runtime-dispatched AVX2 blending on x86-64 CPUs with AVX2 — and up-down flips, letterbox +
   affine, validation), from memory and from JPEG and PNG files (EXIF reorientation is pinned separately in `image.rs`
-  and `tests/formats.rs`): a change that alters a batch's bytes fails there.
+  and `tests/formats.rs`). From memory it also pins perspective, CutMix, copy-paste, blur, gray, erasing and the channel
+  swap, each alone and all together with mixup, so another order of their random draws shows too. A change that alters
+  a batch's bytes fails there.
 
 ### Disk cache of decoded images
 `folo train --cache disk` decodes each training image once and keeps its pixels in a file, for a dataset that does not fit in
