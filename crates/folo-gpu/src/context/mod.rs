@@ -149,10 +149,8 @@ impl GpuOptions {
     /// Defaults overridden by `FOLO_GPU_*` environment variables and [`choose_tensor_cores`].
     pub fn from_env() -> Self {
         let mut o = Self::default();
-        if let Ok(a) = std::env::var(ENV_ADAPTER)
-            && !a.trim().is_empty()
-        {
-            o.adapter = Some(a.trim().to_string());
+        if let Ok(a) = std::env::var(ENV_ADAPTER) {
+            o.adapter = asked_adapter(&a);
         }
         if let Ok(b) = std::env::var(ENV_BACKEND) {
             o.backends = parse_backends(&b);
@@ -166,6 +164,11 @@ impl GpuOptions {
         o.profile = env_flag(crate::profile::ENV_PROFILE);
         o
     }
+}
+
+/// The adapter that a value of [`ENV_ADAPTER`] asks for: none when it is blank.
+pub(crate) fn asked_adapter(value: &str) -> Option<String> {
+    Some(value.trim()).filter(|a| !a.is_empty()).map(String::from)
 }
 
 /// Whether the value of [`ENV_TENSOR_CORES`] means on, in the words the CLI takes for a boolean variable. `None`, the

@@ -114,6 +114,8 @@ pub fn init_device(device: &str) {
 /// Every spec numbers the cards alike, as `folo serve` and `folo-ffi` do:
 /// - `gpu:0` (also `auto`, `gpu` and `cuda`) is the adapter [`folo_gpu::init`] opens: the one
 ///   `FOLO_GPU_ADAPTER` picks, else the best one. Alone it needs no adapter enumeration here.
+/// - `auto` then resolves to the CPU when that is a software adapter nobody asked for
+///   ([`folo_gpu::auto_may_use`]).
 /// - `gpu:<n>` from 1 on indexes [`folo_vision::train::discover_hardware_adapters`], whose ordinal 0
 ///   is that same adapter.
 /// - `gpu:all` / `cuda:all` registers the top-tier hardware adapters of that list under their ordinals,
@@ -124,11 +126,10 @@ pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> 
         return None;
     }
     if d == "auto" || d.is_empty() || matches!(d.as_str(), "gpu" | "cuda") {
-        let explicit = d.starts_with("gpu") || d.starts_with("cuda");
-        if let Err(e) = folo_gpu::init()
-            && explicit
-        {
-            eprintln!("warning: no usable GPU: {e}");
+        if matches!(d.as_str(), "gpu" | "cuda") {
+            init_named_gpu(device);
+        } else {
+            let _ = folo_gpu::init();
         }
         return None;
     }
@@ -163,10 +164,8 @@ pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> 
     if ordinals.is_empty() {
         return None;
     }
-    if ordinals.contains(&0)
-        && let Err(e) = folo_gpu::init()
-    {
-        eprintln!("warning: no usable GPU: {e}");
+    if ordinals.contains(&0) {
+        init_named_gpu(device);
     }
     if ordinals == [0] {
         return None;
@@ -182,6 +181,20 @@ pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> 
         }
     }
     None
+}
+
+/// Registers `gpu:0` for a `--device` that names it. A software adapter is used too, but not without a note.
+fn init_named_gpu(device: &str) {
+    match folo_gpu::init() {
+        Err(e) => eprintln!("warning: no usable GPU: {e}"),
+        Ok(gpu) if !folo_gpu::auto_may_use(gpu) => {
+            let name = folo_gpu::context_for(gpu).map(|ctx| ctx.summary().name.clone()).unwrap_or_default();
+            eprintln!(
+                "note: --device {device} runs on {name}, a software adapter; --device cpu is usually faster"
+            );
+        }
+        Ok(_) => {}
+    }
 }
 
 fn register_gpu_ordinal(ordinal: usize, summary: &folo_gpu::AdapterSummary) -> bool {

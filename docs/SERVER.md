@@ -181,8 +181,8 @@ the optional services through `Store::labeler`, `Store::benches`, `Store::worlds
   `mask_size` cells per side, one bit per cell, and `max_det` of them may take at most 512 MiB. The run lengths
   or outlines made from them may have at most 16 Mi numbers in one response. These calls are no throughput samples,
   because `GET /api/system/throughput` is about detectors.
-- Devices go through folo-vision's `resolve_device` / `can_place` (`auto` is the GPU when folo-gpu finds an adapter,
-  else the CPU) and GPU info comes from folo-gpu.
+- Devices go through folo-vision's `resolve_device` / `can_place` (`auto` is the GPU when folo-gpu finds one, else the
+  CPU, also with [only a software adapter](GPU.md#device-gpucontext)) and GPU info comes from folo-gpu.
 - The request and response types live in `folo-api`, a dependency-light crate (serde and serde_json; schemars behind
   its `schema` feature) that the CLI, folo-mcp and FOLO Desktop reuse.
 

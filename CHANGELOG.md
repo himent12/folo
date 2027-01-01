@@ -6,6 +6,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 ## Unreleased
 
 ### Fixed
+- `--device auto`, the default of the CLI and of `folo serve`, took a software GPU adapter such as llvmpipe or WARP on a
+  machine without a GPU. One image with `folo-n` then took 13 s or more instead of 0.14 s. `auto` now uses the CPU there.
+  `--device gpu` and `FOLO_GPU_ADAPTER` still select the software adapter, and `folo doctor` says when there is no other
+  ([docs/GPU.md](docs/GPU.md#device-gpucontext)).
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
 - The command that Studio and the server show to repeat a run (`GET /api/runs/{id}/cli`) left out many recorded
