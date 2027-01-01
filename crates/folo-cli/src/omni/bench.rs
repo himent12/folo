@@ -205,7 +205,7 @@ fn load_external_detector(
     iou: f32,
 ) -> Result<(String, PredictorFrameDetector), CliError> {
     let resolved = crate::weights::resolve(path)?;
-    let file = ModelFile::open(&resolved).map_err(|e| crate::infer::weights_error("omni bench", path, e))?;
+    let file = ModelFile::open(&resolved).map_err(|e| crate::engine::weights_error("omni bench", path, e))?;
     let det_model = Detector::from_file_for_inference(&file, device, DType::F32)
         .map_err(|e| crate::engine::engine_error("omni bench", e.into()))?;
     let remap =
