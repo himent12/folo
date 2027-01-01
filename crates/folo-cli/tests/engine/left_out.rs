@@ -14,7 +14,7 @@ fn images_left_out_are_counted_and_named() {
     let val = || t.run("val --model @m.folo --data @shapes --imgsz 32 --workers 1");
     let train = |name: &str| {
         t.run(&format!(
-            "train --data @shapes --project @runs --name {name} --imgsz 32 --epochs 1 --workers 1"
+            "train --data @shapes --project @runs --name {name} --imgsz 64 --epochs 1 --workers 1"
         ))
     };
 
