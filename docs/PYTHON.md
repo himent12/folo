@@ -630,6 +630,11 @@ return within `patience` seconds. When the tracker gives somebody a new id, thei
 `peak`, those who were gone for too long and lost their place in this frame (`finished`), and `visits`, `mean_wait` and
 `longest_wait` over all of them.
 
+Where people are often hidden, such as behind a pillar, raise `patience` and the memory of the tracker together. The tracker
+counts in frames: at 30 fps, `patience=3` needs `model.track(..., tracker={"track_buffer": 90})`. For vehicles, one that the
+model calls a car in one frame and a truck in the next gets two ids, and waits twice. With
+`tracker={"class_aware": False}` it keeps one.
+
 **Speed.** Say how large things are in one of two ways:
 
 ```python

@@ -175,6 +175,17 @@ class TestDistanceCalculator(unittest.TestCase):
             self.assertEqual([near == RED, near != (255, 255, 255), far != (255, 255, 255)], want)
         self.assertEqual(image.getcolors(), [(20000, (255, 255, 255))])
 
+    @unittest.skipIf(pillow is None, "Pillow is not installed")
+    def test_a_label_does_not_hide_a_short_line(self) -> None:
+        image, white = pillow.new("RGB", (200, 100), "white"), (255, 255, 255)
+        for y, label_side in ((5, 1), (50, 1), (95, -1)):  # Below the line, and above it at the bottom of the image.
+            gaps = DistanceCalculator(min_distance=50)
+            gaps.update([box(100, y, 1), box(112, y, 2)])
+            out = gaps.draw(image)
+            self.assertEqual([out.getpixel((106, y + d)) for d in (-3, 0, 3)], [white, RED, white])
+            self.assertEqual([any(out.getpixel((x, y + side * d)) == RED for x in range(90, 125) for d in range(5, 15) if 0 <= y + side * d < 100)
+                              for side in (label_side, -label_side)], [True, False])
+
 
 Person = Tuple[int, Optional[float]]
 
