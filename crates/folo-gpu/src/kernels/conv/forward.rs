@@ -6,7 +6,9 @@ use super::{Conv2dDesc, dw_rows, split};
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::{self, TileConfig, check_dtype};
-use crate::kernels::gemm_cat::{CAT_STORAGE_BUFFERS, CatPart, MAX_CAT_PARTS, conv_part_table, gemm_cat};
+use crate::kernels::gemm_cat::{
+    CAT_STORAGE_BUFFERS, CatPart, MAX_CAT_PARTS, conv_part_table, gemm_cat_for_conv,
+};
 use crate::kernels::{check_buf, coop, prod, push_uz};
 use crate::pipeline::Params;
 use crate::{DType, UnaryOp};
@@ -330,7 +332,8 @@ pub fn conv2d_cat(
             .iter()
             .map(|p| CatPart { buf: p.buf, rows: p.channels, offset: p.at.offset, outer: p.at.n_stride })
             .collect();
-        gemm_cat(ctx, &d.gemm_view(oh, ow, bias.is_some()), weight, &cat, bias, y, None)?;
+        let exp_short = coop::experimental_short_conv_eligible(ctx, d);
+        gemm_cat_for_conv(ctx, &d.gemm_view(oh, ow, bias.is_some()), weight, &cat, bias, y, exp_short)?;
         return Ok((oh, ow));
     }
     let out_elems = prod(&[d.n, d.c_out, oh, ow])?;

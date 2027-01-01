@@ -132,6 +132,35 @@ pub fn gemm_cat(
     c: &wgpu::Buffer,
     cfg: Option<TileConfig>,
 ) -> Result<()> {
+    gemm_cat_inner(ctx, d, a, parts, bias, c, cfg, false)
+}
+
+/// Internal `1×1` `conv2d_cat` entry point that may opt eligible batch-1 ungrouped inference convs into
+/// experimental shorter tensor-core tiles without affecting standalone [`gemm_cat`] calls.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_cat_for_conv(
+    ctx: &GpuContext,
+    d: &GemmDesc,
+    a: &wgpu::Buffer,
+    parts: &[CatPart<'_>],
+    bias: Option<&wgpu::Buffer>,
+    c: &wgpu::Buffer,
+    experimental_short: bool,
+) -> Result<()> {
+    gemm_cat_inner(ctx, d, a, parts, bias, c, None, experimental_short)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_cat_inner(
+    ctx: &GpuContext,
+    d: &GemmDesc,
+    a: &wgpu::Buffer,
+    parts: &[CatPart<'_>],
+    bias: Option<&wgpu::Buffer>,
+    c: &wgpu::Buffer,
+    cfg: Option<TileConfig>,
+    experimental_short: bool,
+) -> Result<()> {
     check_dtype(ctx, d.dtype, "gemm_cat")?;
     if ctx.caps().max_storage_buffers < CAT_STORAGE_BUFFERS {
         return Err(GpuError::Unsupported("gemm_cat: 7 storage buffers per shader stage"));
@@ -166,7 +195,19 @@ pub fn gemm_cat(
     if cfg.is_none()
         && d.dtype == DType::F16
         && ctx.tensor_cores()
-        && coop::encode_gemm_cat(ctx, d, a, parts[0].buf, bias_buf, c, &bufs, &p, parts.len() as u32, vec_b)?
+        && coop::encode_gemm_cat(
+            ctx,
+            d,
+            a,
+            parts[0].buf,
+            bias_buf,
+            c,
+            &bufs,
+            &p,
+            parts.len() as u32,
+            vec_b,
+            experimental_short,
+        )?
     {
         return Ok(());
     }

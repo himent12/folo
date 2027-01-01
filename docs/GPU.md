@@ -2037,8 +2037,9 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   otherwise 64×64 or a 128-thread 128-long tile as below. An experimental opt-in
   (`FOLO_GPU_EXPERIMENTAL_SHORT_CONV_TILES=1`, or `ctx.set_experimental_short_conv_tiles(true)`, off by default and
   not yet benchmarked end to end) lets batch-1, ungrouped, no-grad inference `1×1` and stride-1 `3×3` (`pad = 1`)
-  forward convs (excluding gradient paths including `conv2d_up2x_backward_input`, sparse `conv2d_sites`,
-  `conv2d_up2x`, and explicit `ConvPlan` overrides) try `coop::pick_config_forward_experimental` when `1 ≤ M ≤ 32`,
+  forward convs (excluding gradient paths including `conv2d_up2x_backward_input`, standalone `gemm_cat`, sparse
+  `conv2d_sites`, `conv2d_up2x`, and explicit `ConvPlan` overrides) try `coop::pick_config_forward_experimental` when
+  `1 ≤ M ≤ 32`,
   `N > 400`, and the wide tile yields fewer than 64 workgroups. That delegates to `pick_config(M, N, 1)`, which
   selects 32- or 64-column tiles only while they stay within 128 workgroups (so wider shapes such as `M ≤ 16, N > 8192`,
   and any multi-image or grouped call such as `16×6400` at batch 2, stay on the wide tile), and for `3×3` convs keeps

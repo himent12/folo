@@ -2,8 +2,10 @@
 //! `dx` weight loading on a private Tensor Core `GpuContext`.
 
 use folo_core::rng::Rng;
-use folo_gpu::kernels::conv::{self, Conv2dDesc, Up2xDesc};
+use folo_gpu::kernels::conv::{self, Conv2dDesc, ConvInput, ConvPart, Up2xDesc};
 use folo_gpu::kernels::coop::{self, CoopConfig};
+use folo_gpu::kernels::gemm::{GemmBias, GemmDesc};
+use folo_gpu::kernels::gemm_cat::{CAT_STORAGE_BUFFERS, CatPart, gemm_cat};
 use folo_gpu::kernels::pooling::Window2d;
 use folo_gpu::{DType, GpuContext, GpuTensor, UnaryOp};
 
@@ -392,5 +394,147 @@ fn coop_experimental_short_conv_tiles_opt_in_guards_and_parity() {
         if let Some(sw) = want_split {
             check_spec(&ops, "conv_split_finish", &[sw], label);
         }
+    }
+
+    // Standalone gemm_cat vs conv2d_cat separation (M=32, N=1600, K=64, B=1 and 3x3 split-K preservation).
+    if ctx.caps().max_storage_buffers >= CAT_STORAGE_BUFFERS {
+        // Standalone gemm_cat (M=32, N=1600, K=64, B=1) stays on wide 32x128 tiles even under opt-in + no_grad().
+        let mut rng = Rng::seed(9700);
+        let (m, n, k) = (32usize, 1600usize, 64usize);
+        let a_v = rand_vec_dt(m * k, -0.25, 0.25, DType::F16, &mut rng);
+        let b0_v = rand_vec_dt(32 * n, -0.25, 0.25, DType::F16, &mut rng);
+        let b1_v = rand_vec_dt(32 * n, -0.25, 0.25, DType::F16, &mut rng);
+        let bias_v = rand_vec_dt(m, -0.25, 0.25, DType::F16, &mut rng);
+        let ga = upload_dt(&ctx, &a_v, DType::F16);
+        let gb0 = upload_dt(&ctx, &b0_v, DType::F16);
+        let gb1 = upload_dt(&ctx, &b1_v, DType::F16);
+        let gbias = upload_dt(&ctx, &bias_v, DType::F16);
+        let gc = upload_dt(&ctx, &vec![f32::NAN; m * n], DType::F16);
+        let mut gd = GemmDesc::new(m, n, k, false, false, 1);
+        gd.dtype = DType::F16;
+        gd.bias = GemmBias::Row;
+        gd.act = si;
+        let gemm_parts = [
+            CatPart { buf: gb0.raw(), rows: 32, offset: 0, outer: 0 },
+            CatPart { buf: gb1.raw(), rows: 32, offset: 0, outer: 0 },
+        ];
+        // Opt-in ON + no_grad() (currently active)
+        let (_, ops) = trace_ops(&ctx, || {
+            gemm_cat(&ctx, &gd, ga.raw(), &gemm_parts, Some(gbias.raw()), gc.raw(), None).unwrap()
+        });
+        check_spec(&ops, "coop_gemm_cat", &["BM=32", "BN=128"], "standalone gemm_cat opt-in no_grad");
+        // Verify standalone gemm_cat parity vs CPU (same math as 1x1 conv2d_cat on concatenated inputs).
+        let mut cat_b = Vec::with_capacity(k * n);
+        cat_b.extend_from_slice(&b0_v);
+        cat_b.extend_from_slice(&b1_v);
+        let d_pw_cat = cdesc([1, 64, 40, 40, 32, 1], p1, si, DType::F16);
+        let (mut want_pw, _, _) = cpu_conv_ref(&d_pw_cat, &cat_b, &a_v, &bias_v, &vec![0.0f32; m * n]);
+        want_pw.iter_mut().for_each(|v| *v /= 1.0 + (-*v).exp());
+        assert_slice_close(&gc.to_vec().unwrap(), &want_pw, 2e-2, 2e-2, "standalone gemm_cat parity");
+
+        // Standalone gemm_cat under opt-in OFF + no_grad() and opt-in ON + with_grad() also stays wide.
+        ctx.set_experimental_short_conv_tiles(false);
+        let (_, ops) = trace_ops(&ctx, || {
+            gemm_cat(&ctx, &gd, ga.raw(), &gemm_parts, Some(gbias.raw()), gc.raw(), None).unwrap()
+        });
+        check_spec(&ops, "coop_gemm_cat", &["BM=32", "BN=128"], "standalone gemm_cat default");
+        ctx.set_experimental_short_conv_tiles(true);
+        folo_core::with_grad(|| {
+            let (_, ops) = trace_ops(&ctx, || {
+                gemm_cat(&ctx, &gd, ga.raw(), &gemm_parts, Some(gbias.raw()), gc.raw(), None).unwrap()
+            });
+            check_spec(&ops, "coop_gemm_cat", &["BM=32", "BN=128"], "standalone gemm_cat grad-enabled");
+        });
+
+        // conv2d_cat 1x1 (M=32, N=1600, K=64, B=1): wide under default or grad-enabled, short 32x32 under opt-in + no_grad().
+        let conv_pw_parts = [
+            ConvPart { buf: gb0.raw(), channels: 32, at: ConvInput { offset: 0, n_stride: 32 * 40 * 40 } },
+            ConvPart { buf: gb1.raw(), channels: 32, at: ConvInput { offset: 0, n_stride: 32 * 40 * 40 } },
+        ];
+        ctx.set_experimental_short_conv_tiles(false);
+        let (_, ops) = trace_ops(&ctx, || {
+            conv::conv2d_cat(&ctx, &d_pw_cat, &conv_pw_parts, ga.raw(), Some(gbias.raw()), gc.raw()).unwrap()
+        });
+        check_spec(&ops, "coop_gemm_cat", &["BM=32", "BN=128"], "conv2d_cat 1x1 default");
+        ctx.set_experimental_short_conv_tiles(true);
+        folo_core::with_grad(|| {
+            let (_, ops) = trace_ops(&ctx, || {
+                conv::conv2d_cat(&ctx, &d_pw_cat, &conv_pw_parts, ga.raw(), Some(gbias.raw()), gc.raw())
+                    .unwrap()
+            });
+            check_spec(&ops, "coop_gemm_cat", &["BM=32", "BN=128"], "conv2d_cat 1x1 grad-enabled");
+        });
+        let gc_short = upload_dt(&ctx, &vec![f32::NAN; m * n], DType::F16);
+        let (_, ops) = trace_ops(&ctx, || {
+            conv::conv2d_cat(&ctx, &d_pw_cat, &conv_pw_parts, ga.raw(), Some(gbias.raw()), gc_short.raw())
+                .unwrap()
+        });
+        check_spec(&ops, "coop_gemm_cat", &["BM=32", "BN=32"], "conv2d_cat 1x1 opt-in no_grad");
+        assert_slice_close(&gc_short.to_vec().unwrap(), &want_pw, 2e-2, 2e-2, "conv2d_cat 1x1 parity");
+
+        // conv2d_cat 1x1 at batch 2 stays wide under opt-in + no_grad().
+        let d_pw_cat_b2 = cdesc([2, 64, 40, 40, 32, 1], p1, si, DType::F16);
+        let [p0_b2, p1_b2, y_b2] = [2 * 32 * 40 * 40, 2 * 32 * 40 * 40, 2 * 32 * 40 * 40]
+            .map(|l| GpuTensor::zeros(&ctx, &[l], DType::F16).unwrap());
+        let parts_b2 = [
+            ConvPart { buf: p0_b2.raw(), channels: 32, at: ConvInput { offset: 0, n_stride: 32 * 40 * 40 } },
+            ConvPart { buf: p1_b2.raw(), channels: 32, at: ConvInput { offset: 0, n_stride: 32 * 40 * 40 } },
+        ];
+        let (_, ops) = trace_ops(&ctx, || {
+            conv::conv2d_cat(&ctx, &d_pw_cat_b2, &parts_b2, ga.raw(), Some(gbias.raw()), y_b2.raw()).unwrap()
+        });
+        check_spec(&ops, "coop_gemm_cat", &["BM=32", "BN=128"], "conv2d_cat 1x1 batch2");
+
+        // conv2d_cat 3x3 s1 p1 (B=1, Cin=32 [16+16], 40x40, Cout=32): wide under default/training, short 32x32 + parity under opt-in + no_grad().
+        let d_s1_cat = cdesc([1, 32, 40, 40, 32, 1], s1, si, DType::F16);
+        let c0_v = rand_vec_dt(16 * 40 * 40, -0.25, 0.25, DType::F16, &mut rng);
+        let c1_v = rand_vec_dt(16 * 40 * 40, -0.25, 0.25, DType::F16, &mut rng);
+        let w3_v = rand_vec_dt(32 * 32 * 9, -0.25, 0.25, DType::F16, &mut rng);
+        let mut cat_x3 = Vec::with_capacity(32 * 40 * 40);
+        cat_x3.extend_from_slice(&c0_v);
+        cat_x3.extend_from_slice(&c1_v);
+        let (mut want_s1, _, _) =
+            cpu_conv_ref(&d_s1_cat, &cat_x3, &w3_v, &bias_v, &vec![0.0f32; 32 * 40 * 40]);
+        want_s1.iter_mut().for_each(|v| *v /= 1.0 + (-*v).exp());
+        let [gc0, gc1, gw3, gy3] =
+            [&c0_v[..], &c1_v, &w3_v, &vec![f32::NAN; 32 * 40 * 40]].map(|v| upload_dt(&ctx, v, DType::F16));
+        let parts_s1 = [
+            ConvPart { buf: gc0.raw(), channels: 16, at: ConvInput { offset: 0, n_stride: 16 * 40 * 40 } },
+            ConvPart { buf: gc1.raw(), channels: 16, at: ConvInput { offset: 0, n_stride: 16 * 40 * 40 } },
+        ];
+        ctx.set_experimental_short_conv_tiles(false);
+        let (_, ops) = trace_ops(&ctx, || {
+            conv::conv2d_cat(&ctx, &d_s1_cat, &parts_s1, gw3.raw(), Some(gbias.raw()), gy3.raw()).unwrap()
+        });
+        check_spec(&ops, "coop_gemm_cat", &["BM=32", "BN=128"], "conv2d_cat 3x3 default");
+        ctx.set_experimental_short_conv_tiles(true);
+        folo_core::with_grad(|| {
+            let (_, ops) = trace_ops(&ctx, || {
+                conv::conv2d_cat(&ctx, &d_s1_cat, &parts_s1, gw3.raw(), Some(gbias.raw()), gy3.raw()).unwrap()
+            });
+            check_spec(&ops, "coop_gemm_cat", &["BM=32", "BN=128"], "conv2d_cat 3x3 grad-enabled");
+        });
+        let gy3_short = upload_dt(&ctx, &vec![f32::NAN; 32 * 40 * 40], DType::F16);
+        let (_, ops) = trace_ops(&ctx, || {
+            conv::conv2d_cat(&ctx, &d_s1_cat, &parts_s1, gw3.raw(), Some(gbias.raw()), gy3_short.raw())
+                .unwrap()
+        });
+        check_spec(&ops, "coop_gemm_cat", &["BM=32", "BN=32"], "conv2d_cat 3x3 opt-in no_grad");
+        assert_slice_close(&gy3_short.to_vec().unwrap(), &want_s1, 2e-2, 2e-2, "conv2d_cat 3x3 parity");
+
+        // conv2d_cat 3x3 split-K boundary mismatch (B=1, Cin=256 [128+128], 80x80, Cout=32) stays wide with S=8.
+        let d_s1_split = cdesc([1, 256, 80, 80, 32, 1], s1, si, DType::F16);
+        let [sp0, sp1, spw, spy] = [128 * 80 * 80, 128 * 80 * 80, 32 * 256 * 9, 32 * 80 * 80]
+            .map(|l| GpuTensor::zeros(&ctx, &[l], DType::F16).unwrap());
+        let parts_split = [
+            ConvPart { buf: sp0.raw(), channels: 128, at: ConvInput { offset: 0, n_stride: 128 * 80 * 80 } },
+            ConvPart { buf: sp1.raw(), channels: 128, at: ConvInput { offset: 0, n_stride: 128 * 80 * 80 } },
+        ];
+        let (_, ops) = trace_ops(&ctx, || {
+            conv::conv2d_cat(&ctx, &d_s1_split, &parts_split, spw.raw(), Some(gbias.raw()), spy.raw())
+                .unwrap()
+        });
+        check_spec(&ops, "coop_gemm_cat", &["BM=32", "BN=128", "SPLIT=1"], "conv2d_cat 3x3 split-k mismatch");
+        check_spec(&ops, "conv_split_finish", &["S=8"], "conv2d_cat 3x3 split-k mismatch");
     }
 }

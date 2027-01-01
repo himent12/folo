@@ -183,8 +183,12 @@ pub(crate) fn encode_gemm_cat(
     p: &Params,
     parts: u32,
     vec_b: bool,
+    experimental_short: bool,
 ) -> Result<bool> {
-    let exp_short = ctx.experimental_short_conv_tiles() && !folo_core::is_grad_enabled() && d.batch == (1, 1);
+    let exp_short = experimental_short
+        && ctx.experimental_short_conv_tiles()
+        && !folo_core::is_grad_enabled()
+        && d.batch == (1, 1);
     let Some(cfg) = conv_config_batched(ctx, d.m, d.n, d.k, d.batch.0, exp_short) else { return Ok(false) };
     let (va, _, vc) = vec_flags(d);
     let double_buf = double_buffered(cfg, d.k, cfg.groups(d.m, d.n, d.batch.0));
