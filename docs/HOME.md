@@ -187,6 +187,25 @@ a 256×256 image with `WorldVae`.
 
 ### Install
 
+On Linux (glibc 2.35 or newer) and Windows, both x86_64, install the
+[latest release](https://github.com/himent12/folo/releases/latest). Studio is built in.
+
+```sh
+# Linux (~/.local/bin)
+curl -fsSL https://github.com/himent12/folo/releases/latest/download/install.sh | sh
+```
+
+```powershell
+# Windows (adds to PATH; save and pass -Desktop to also install FOLO Desktop)
+irm https://github.com/himent12/folo/releases/latest/download/install.ps1 | iex
+```
+
+[Python wheels](PYTHON.md#install-a-release-wheel) include the same program. If something does not work after the
+installation, see [the quickstart](QUICKSTART.md#1-get-folo).
+
+<details>
+<summary>Build from source (macOS, or the newest features)</summary>
+
 Build with stable Rust on Linux, Windows or macOS. For Studio, install Node.js and npm too.
 
 ```sh
@@ -200,23 +219,6 @@ folo doctor
 
 For just the CLI and API, skip both npm commands and omit `--features embed-web`.
 For [in-browser inference](WASM.md), build `folo-wasm` before running the Studio build.
-
-<details>
-<summary>Prebuilt release installers (when a binary release is published on Releases)</summary>
-
-Once a tagged binary release is published as `latest` on [Releases](https://github.com/himent12/folo/releases)
-([docs/RELEASE.md](RELEASE.md)), prebuilt `x86_64` binaries for Linux (glibc 2.35+) and Windows embed Studio out
-of the box:
-
-```sh
-# Linux (~/.local/bin)
-curl -fsSL https://github.com/himent12/folo/releases/latest/download/install.sh | sh
-```
-
-```powershell
-# Windows (adds to PATH; save and pass -Desktop to also install FOLO Desktop)
-irm https://github.com/himent12/folo/releases/latest/download/install.ps1 | iex
-```
 
 </details>
 

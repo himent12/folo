@@ -27,7 +27,8 @@ FOLO-Omni gets four frames and an estimate of how the camera car moves over the 
 
 ## Quickstart
 
-[Try your own image in the browser](https://getfolo.net/#detector) or install the CLI with [stable Rust](https://rustup.rs/) on Linux, macOS or Windows.
+[Try your own image in the browser](https://getfolo.net/#detector) or install the CLI.
+On Linux and Windows, [use an installer](docs/QUICKSTART.md#1-get-folo). On macOS, or for the newest features, build it with [stable Rust](https://rustup.rs/):
 
 ```sh
 git clone https://github.com/himent12/folo
@@ -43,6 +44,7 @@ folo predict --model folo-n docs/img/omni-dashcam/rollout-strip.webp --save runs
 ```
 
 Open `runs/demo/rollout-strip.jpg` to see the boxes. To try your own photo, replace the `.webp` path with yours.
+If you used an installer, start with your own photo: the dashcam image is only in the repository.
 
 ## Choose a detector
 

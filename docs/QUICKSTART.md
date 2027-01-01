@@ -1,15 +1,36 @@
 # FOLO quickstart
 
-This walkthrough takes you from a fresh checkout to a trained detector: on synthetic data first, then on your own
+This walkthrough takes you from installing FOLO to a trained detector: on synthetic data first, then on your own
 YOLO or COCO folder. After that it covers fine-tuning, evaluation, export, FOLO Studio, and running the model in a
 browser. Every command here was run on our test machine (Windows 11, RTX 4080 SUPER, i7-14700KF); the timings come
 from it. For the full flag lists, see [CLI.md](CLI.md) or `folo describe --json`.
 
 ## 1. Get `folo`
 
-You need Rust stable and, for training at speed, a GPU with Vulkan, DX12 or Metal. The GPU kernels are FOLO's own
-WGSL on wgpu, so there is no CUDA or PyTorch to install (`folo doctor` shows whether your adapter qualifies). Without a usable GPU, `--device auto` falls back to the
-CPU, which is about 25× slower to train.
+On Linux and Windows (x86_64), install the [latest release](https://github.com/himent12/folo/releases/latest). It includes
+FOLO Studio and needs neither Rust nor CUDA nor PyTorch.
+
+```sh
+# Linux with glibc 2.35 or newer, such as Ubuntu 22.04: installs ~/.local/bin/folo
+curl -fsSL https://github.com/himent12/folo/releases/latest/download/install.sh | sh
+```
+
+```powershell
+# Windows: also adds folo to your PATH
+irm https://github.com/himent12/folo/releases/latest/download/install.ps1 | iex
+```
+
+- On Linux, the installer tells you if `~/.local/bin` is not on your `PATH` yet, and how to add it.
+- If Windows says that `VCRUNTIME140.dll` was not found, install Microsoft's
+  [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe). Release 0.1.0 needs it, later ones will not.
+- For FOLO Desktop too, download
+  [`install.ps1`](https://github.com/himent12/folo/releases/latest/download/install.ps1) and run
+  `powershell -ExecutionPolicy Bypass -File install.ps1 -Desktop`.
+
+This guide describes the current source, which can be ahead of the release. If `folo` does not know an option shown here,
+look for it under [Unreleased](../CHANGELOG.md#unreleased): what is listed there needs a build from source.
+
+**Build from source** on macOS, or for the newest features. You need Rust stable:
 
 ```sh
 git clone https://github.com/himent12/folo && cd folo
@@ -18,19 +39,14 @@ cargo folo doctor        # builds the CLI on first use (a few minutes), then pri
 
 `cargo folo ...` is an alias for `cargo run --release -p folo-cli -- ...` (`.cargo/config.toml`). Every `folo`
 command below works as `cargo folo` from the checkout. You can also put the built binary on your `PATH`
-(`target/release/folo`, or `cargo install --locked --path crates/folo-cli`).
+(`target/release/folo`, or `cargo install --locked --path crates/folo-cli`). See
+[how to build with Studio](HOME.md#install).
 
+**Check your GPU** with `folo doctor`. Training at speed needs a GPU with Vulkan, DX12 or Metal. The GPU kernels are
+FOLO's own WGSL on wgpu. Without a usable GPU, `--device auto` falls back to the CPU, which is about 25× slower to train.
 `folo doctor` lists your GPU adapters and the one FOLO picks (`FOLO uses [0] NVIDIA GeForce RTX 4080 SUPER
 (Vulkan)`). To choose a different one, set `FOLO_GPU_ADAPTER=<index or name substring>`, or limit the backends with
 `FOLO_GPU_BACKEND=vulkan,dx12,metal` ([GPU.md](GPU.md)).
-
-Once a tagged binary release is published as `latest` on Releases ([RELEASE.md](RELEASE.md)), prebuilt `x86_64`
-installers will also ship `folo` for Windows and Linux with Studio embedded (and FOLO Desktop for Windows); until then,
-build from source above. On Linux:
-`curl -fsSL https://github.com/himent12/folo/releases/latest/download/install.sh | sh`. In PowerShell on Windows:
-`irm https://github.com/himent12/folo/releases/latest/download/install.ps1 | iex`. For FOLO Desktop too, download
-`install.ps1` and run `powershell -ExecutionPolicy Bypass -File install.ps1 -Desktop`. The commands below then work
-as plain `folo`. See [how to build with Studio](HOME.md#install) and [RELEASE.md](RELEASE.md).
 
 ## 2. A first model on synthetic data
 
