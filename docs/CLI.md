@@ -775,15 +775,19 @@ has the smallest, mean and largest depth of the image, `"depth":{"min":1.92,"mea
   for the nearest.
 - `--save-maps`, with `--save`, also writes the depths to `DIR/depths/<image>.png`. That is a grayscale PNG with 16 bits
   and `--depth-scale` steps per metre, 1000 by default, so a map reaches 65.5 metres. For a model that predicts more, the
-  command asks for a smaller scale before it starts. The record has the file in `depth_map`, and the `done` record has
-  `depths_saved_to` and `depth_scale`. A `--save` folder where a map would replace the one an image was measured with is a
-  `usage` error.
+  command asks for a smaller scale before it starts. Each depth is rounded to the nearest step, and to step 1 if that
+  would be 0, because 0 means not measured. The record has the file in `depth_map`, and the `done` record has
+  `depths_saved_to` and `depth_scale`.
+
+A `--save` folder where a picture or a map would replace the depth map an image was measured with is a `usage` error.
+So is one where a link leads the maps to the pictures. A model whose depths are not finite numbers ends `val` and
+`predict` with an `internal` error: its weights are damaged, or too large for `f16`.
 
 The maps are files of a depth dataset, and `DepthMap.save` in [Python](PYTHON.md#semantic-segmentation-and-depth) writes
 the same pixels.
 
 **`folo export`** writes the same formats as for a detector. The ONNX graph has one output, `depth`, at a quarter of the
-input size. `--decode`, `--head` and `--project-neck` do not apply.
+input size. `--decode`, `--max-det`, `--head` and `--project-neck` are `usage` errors.
 
 ## Datasets
 

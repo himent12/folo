@@ -11,7 +11,7 @@ use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use serde_json::{Value, json};
 
 use super::{Evaluation, MapTask, Measured, Task, setup};
-use crate::bench::usage_err;
+use crate::bench::{rt_err, usage_err};
 use crate::cli::{PredictArgs, bounds};
 use crate::engine::{engine_error, open_path};
 use crate::infer::invalid_config;
@@ -73,6 +73,10 @@ impl Task for Depth {
         if let Some(first) = report.unreadable.first() {
             let n = report.unreadable.len();
             warnings.push(format!("{n} image(s) could not be read and are left out: {}", first.reason));
+        }
+        // One such depth makes every metric NaN.
+        if !report.metrics.abs_rel.is_finite() {
+            return Err(not_finite(model));
         }
         let (m, skipped) = (report.metrics, data.report.left_out() + report.unreadable.len());
         let DepthRange { min_depth, max_depth } = range;
@@ -144,6 +148,10 @@ impl MapTask for Depth {
         model.predict(images, imgsz)
     }
 
+    fn check_map(model: &FoloDepthModel, map: &DepthMap) -> Result<(), CliError> {
+        if map.data.iter().all(|d| d.is_finite()) { Ok(()) } else { Err(not_finite(model)) }
+    }
+
     fn summary(map: &DepthMap) -> (Value, String) {
         let depths = || map.data.iter().copied();
         let (min, max) = (depths().fold(f32::INFINITY, f32::min), depths().fold(0.0, f32::max));
@@ -163,6 +171,12 @@ impl MapTask for Depth {
     fn report_files(args: &PredictArgs, record: &mut Value) {
         record["depth_scale"] = json!(args.depth_scale.unwrap_or(DepthUnits::default().depth_scale));
     }
+}
+
+/// The error of a model whose depths are no answer.
+fn not_finite(model: &FoloDepthModel) -> CliError {
+    let message = "the depths of the model are not finite numbers: its weights are damaged, or too large for";
+    rt_err("internal", format!("{message} {}", model.dtype()))
 }
 
 /// How to read and write 16-bit maps with this `--depth-scale`.

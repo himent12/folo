@@ -131,6 +131,7 @@ pub(super) fn maps<T: MapTask>(file: &TaskFile, args: PredictArgs, out: Out) -> 
     let tally = run.images(
         |run, images| T::predict(&run.model, images, run.imgsz),
         |run, shot, image, map: T::Map| {
+            T::check_map(&run.model, &map)?;
             let encoded = run.args.save_maps.then(|| T::encode(&map, &run.args)).transpose()?;
             let draw = |canvas: &mut Image| *canvas = T::picture(&map);
             let saved = run.inputs.save(shot.i, image, encoded.map(SideFile::Map), draw)?;
@@ -165,7 +166,7 @@ struct Run<T: Task> {
 
 impl<T: Task> Run<T> {
     fn open(file: &TaskFile, mut args: PredictArgs, out: Out) -> Result<Self, CliError> {
-        let inputs = Inputs::open(&mut args, T::NAME)?;
+        let inputs = Inputs::open(&mut args, T::NAME, T::FLAGS.contains(&"save_maps"))?;
         let (model, device, precision) = load::<T>("predict", file, &args.runtime)?;
         let imgsz = args.imgsz.unwrap_or(file.imgsz());
         Ok(Run { args, inputs, model, device, precision, imgsz, out, started: Instant::now() })

@@ -397,7 +397,8 @@ pub fn open_depth(path: impl AsRef<Path>, units: &DepthUnits) -> Result<LoadedDe
     open_depth_splits(path, units, &Split::ALL)
 }
 
-/// [`open_depth`] for some of the splits. The others stay empty, and the report does not count their images.
+/// [`open_depth`] for some of the splits. The others stay empty, and the report does not count their images. Their folders
+/// are still listed, but none of their files is opened.
 pub fn open_depth_splits(
     path: impl AsRef<Path>,
     units: &DepthUnits,

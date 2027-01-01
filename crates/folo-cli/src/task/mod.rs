@@ -59,7 +59,7 @@ trait Task: 'static {
     const NAME: &'static str;
     /// The flags of `val` and `predict` that no other task has.
     const FLAGS: &'static [&'static str] = &[];
-    /// Whether an ONNX graph can decode what was found (`--decode`, `--max-det`).
+    /// Whether an ONNX graph can decode what was found. Without it, `export` refuses `--decode` and `--max-det`.
     const DECODES: bool = true;
     type Model: Module;
 
@@ -111,6 +111,8 @@ trait MapTask: Task {
     fn check_files(model: &Self::Model, args: &PredictArgs) -> Result<(), CliError>;
     /// The map of each image, in its size.
     fn predict(model: &Self::Model, images: &[Image], imgsz: u32) -> folo_vision::Result<Vec<Self::Map>>;
+    /// Fails if a map is no answer, like that of a model with damaged weights.
+    fn check_map(model: &Self::Model, map: &Self::Map) -> Result<(), CliError>;
     /// What a map holds in short: the object that `predict --json` gives under [`Task::NAME`], and the same for people.
     fn summary(map: &Self::Map) -> (Value, String);
     /// The picture of a map for `predict --save`.

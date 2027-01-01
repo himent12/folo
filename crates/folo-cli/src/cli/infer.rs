@@ -271,7 +271,7 @@ pub struct ExportArgs {
     @flag(half, "F16 weights, input, activations and outputs (ONNX only; use `--format folo-f16` for `.folo`)."),
     @arg(project_neck: bool, [long, conflicts_with = "half"], "Project the coarse features before each 2× resize (F32 ONNX only). This reduces pointwise\nwork and can change rounding. Benchmark the result on your inference runtime."),
     @flag(decode, "Decode in the graph (ONNX only): one `detections` output `[B, A, 4 + nc]` (x1 y1 x2 y2 in input pixels,\nthen sigmoid class scores; NMS not included) instead of the raw `box_raw` / `cls_raw` head outputs. A model\ntrained with --head o2o exports end-to-end detections instead: `[B, K, 6]` (x1 y1 x2 y2 score class, by\nscore, no NMS needed), K = min(--max-det, anchors)."),
-    @def(max_det: usize = 300, "With --decode on an o2o model (ONNX only): detections per image [>= 1]."),
+    @opt(max_det: usize, "With --decode on an o2o model (ONNX only): detections per image [>= 1] [default: 300]."),
     @enum_opt(head: HeadArg, "Head to export (ONNX only) [default: the model's]; `o2m` exports an o2o model's one-to-many branch\n(raw, or decoded for NMS) instead of its one-to-one branch."),
 }
 }

@@ -458,12 +458,14 @@ fn flags_of_depth_models_and_of_the_others_do_not_mix() {
         f.refuses(usage, "usage", "required", &format!("predict --model @depth.folo {image} {flags}"));
     }
     let export = "export --model @depth.folo --format onnx --output @no.onnx";
-    for flag in ["--decode", "--head o2m", "--project-neck"] {
+    for flag in ["--decode", "--head o2m", "--project-neck", "--max-det 3", "--max-det 300"] {
         f.refuses(usage, "usage", flag.split(' ').next().unwrap(), &format!("{export} {flag}"));
     }
+    let export = "export --model @depth.folo --output @no.folo --max-det 300";
+    f.refuses(usage, "usage", "--max-det is for models that find objects", export);
     f.refuses(ExitCode::Runtime, "invalid_dataset", "no test images", &format!("{val} --split test"));
     f.refuses(ExitCode::NotFound, "dataset_not_found", "none", "val --model @depth.folo --data @none");
-    assert!(!f.at("x").exists() && !f.at("no.onnx").exists());
+    assert!(["x", "no.onnx", "no.folo"].iter().all(|name| !f.at(name).exists()));
 }
 
 #[test]
@@ -481,11 +483,44 @@ fn depth_maps_never_replace_a_file_that_is_needed() {
     // The copy of an image in a folder `depths` has the place of a map.
     refuses("--save-maps would mix depth maps", "@rooms --save @out --depth-scale 500");
     assert!(!f.at("out").exists() && !f.at("rooms/val").exists());
+    // A picture has the name of its map, and a link can bring both to one folder.
+    #[cfg(unix)]
+    {
+        std::fs::create_dir(f.at("linked")).unwrap();
+        std::os::unix::fs::symlink(".", f.at("linked/depths")).unwrap();
+        refuses("would be the same file", "@rooms/images/val --save @linked --depth-scale 500");
+        assert_eq!(std::fs::read_dir(f.at("linked")).unwrap().count(), 1, "only the link");
+    }
 
     f.run(&predict("@rooms/images/val --save @out --depth-scale 655")).unwrap();
     let units = folo_data::dataset::depth::DepthUnits { depth_scale: 655.0, ..Default::default() };
     let saved = folo_data::dataset::depth::read_depth(&f.at("out/depths/000000.png"), &units).unwrap();
     assert_eq!((saved.num_valid(), saved.width), (32 * 32, 32));
+}
+
+#[test]
+fn depths_that_are_not_finite_numbers_are_an_error() {
+    let f = Files::new("task-depth-damaged").rooms();
+    let range = DepthRange { min_depth: 0.5, max_depth: 20.0 };
+    let mut model =
+        FoloDepthModel::new(&ModelConfig::new("n", 2).unwrap(), range, &mut Rng::seed(1)).unwrap();
+    model.set_imgsz(32);
+    let parameters = model.named_parameters();
+    let (_, bias) = parameters.iter().find(|(name, _)| name == "depth.out.bias").unwrap();
+    {
+        let _guard = folo_core::no_grad();
+        bias.copy_from(&Tensor::from_vec(vec![f32::NAN; bias.numel()], bias.dims()).unwrap()).unwrap();
+    }
+    model.save(f.at("depth.folo")).unwrap();
+    for command in [
+        "val --data @rooms",
+        "predict @rooms/images/val",
+        "predict @rooms/images/val --save @out --save-maps",
+    ] {
+        let needle = "its weights are damaged, or too large for f32";
+        f.refuses(ExitCode::Runtime, "internal", needle, &format!("{command} --model @depth.folo"));
+    }
+    assert!(!f.at("out").exists());
 }
 
 #[test]

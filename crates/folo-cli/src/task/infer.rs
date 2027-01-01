@@ -150,11 +150,13 @@ pub(super) fn export<T: Task>(
     for (flag, given) in [("--head", args.head.is_some()), ("--project-neck", args.project_neck)] {
         usage_if!(given, "{flag} is for detectors: `folo export` does not use it for {} models", T::NAME);
     }
-    usage_if!(
-        args.decode && !T::DECODES,
-        "--decode is for models that find objects: the graph of a {} model already gives its final values",
-        T::NAME
-    );
+    for (flag, given) in [("--decode", args.decode), ("--max-det", args.max_det.is_some())] {
+        usage_if!(
+            given && !T::DECODES,
+            "{flag} is for models that find objects: the graph of a {} model already gives its final values",
+            T::NAME
+        );
+    }
     let meta = file.meta();
     let fused = args.format != ExportFormatArg::Weights;
     if !fused && meta.fused {
@@ -181,7 +183,7 @@ pub(super) fn export<T: Task>(
             dynamic: target.axes.batch && target.axes.hw,
             half: args.half,
             decode: args.decode,
-            max_det: args.max_det,
+            max_det: args.max_det.unwrap_or(bounds::EXPORT_MAX_DET),
             head: None,
             metadata: meta.to_map(),
         };

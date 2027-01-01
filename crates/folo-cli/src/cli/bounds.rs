@@ -726,6 +726,9 @@ pub const ARG_REQUIRES_ANY: &[(&str, &str, &[&str])] = cmd_table! {
     },
 };
 
+/// `--max-det` of `folo export` without the flag, which is optional so that models without objects can refuse it.
+pub const EXPORT_MAX_DET: usize = 300;
+
 /// Effective defaults for conditional `Option<T>` arguments that cannot carry clap `default_value_t`.
 pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = cmd_table! {
     "folo train" => { ["auto_batch_target"]: "0.80", ["swarm_size"]: "1", ["max_preempt_retries"]: "3" },
@@ -736,6 +739,7 @@ pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = cmd_table! {
     "folo val" => { ["fusion_iou"]: "0.75", ["depth_scale"]: "1000" },
     "folo predict" => { ["fusion_iou"]: "0.75", ["depth_scale"]: "1000" },
     "folo profile" => { ["max_det"]: "300" },
+    "folo export" => { ["max_det"]: "300" },
     "folo bench compare" => { ["min_delta"]: "0.0" },
     "folo world train" => { ["self_forcing"]: "0.2", ["terminal_oversample"]: "4" },
     "folo world eval" => { ["split"]: "val" },
@@ -777,6 +781,8 @@ mod tests {
             let parsed: f32 = s.parse().expect("f32");
             assert!((parsed - folo_vision::fusion::FUSION_IOU).abs() < 1e-6, "{cmd}: {s}");
         }
+        let export = EXPORT_MAX_DET.to_string();
+        assert_eq!(effective_default("folo export", "max_det"), Some(export.as_str()));
         assert_eq!(effective_default("folo profile", "max_det"), Some("300"));
     }
 

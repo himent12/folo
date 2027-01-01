@@ -150,6 +150,16 @@ fn the_scores_are_those_of_the_maps_that_predict_saves() {
     assert_omits(&lines[0], &["depth_map"]);
     assert_omits(lines.last().unwrap(), &["depths_saved_to", "depth_scale"]);
     assert!(!t.join("pictures/depths").exists());
+
+    // The pictures have the names of the measured maps, and must not replace them.
+    let bytes = || measured(&t).iter().map(|p| (p.clone(), std::fs::read(p).unwrap())).collect::<Vec<_>>();
+    let before = bytes();
+    for flags in ["", " --save-maps"] {
+        let e =
+            t.usage(&format!("predict --model @depth.folo @data/images/val --save @data/depths/val{flags}"));
+        assert!(vs(&e["message"]).contains("or its depth map"), "{e}");
+        assert_eq!(bytes(), before, "{flags}");
+    }
 }
 
 #[test]

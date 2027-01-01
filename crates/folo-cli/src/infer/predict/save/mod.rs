@@ -47,10 +47,11 @@ fn is_png(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
 }
 
-/// What to name for each input: its annotated copy, its label file or its depth map.
+/// What to name for each input: its annotated copy, the picture of its depths, its label file or its depth map.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Copy,
+    DepthPicture,
     Label,
     Map,
 }
@@ -60,26 +61,26 @@ impl Kind {
         match self {
             Self::Label => ".txt",
             Self::Map => ".png",
-            Self::Copy if is_png(input) => ".png",
-            Self::Copy => ".jpg",
+            Self::Copy | Self::DepthPicture if is_png(input) => ".png",
+            Self::Copy | Self::DepthPicture => ".jpg",
         }
     }
 
     fn flag(self) -> &'static str {
         match self {
-            Self::Copy => "--save",
+            Self::Copy | Self::DepthPicture => "--save",
             Self::Label => "--save-txt",
             Self::Map => "--save-maps",
         }
     }
 
-    /// What a dataset has for each image in the place of these files: its folder next to `images`, the extension and the
-    /// name for people.
+    /// What a dataset has for each image that these files must not replace: its folder next to `images`, the extension and
+    /// the name for people.
     fn of_dataset(self) -> Option<(&'static str, &'static str, &'static str)> {
         match self {
             Self::Copy => None,
             Self::Label => Some(("labels", "txt", "label file")),
-            Self::Map => Some(("depths", "png", "depth map")),
+            Self::DepthPicture | Self::Map => Some(("depths", "png", "depth map")),
         }
     }
 }
@@ -607,6 +608,17 @@ pub(super) fn plan(
     plan_kind(Kind::Copy, dir, images, stride, limit, may_have_dangling_links)
 }
 
+/// [`plan`] for the pictures of a depth model. The depth maps of the inputs are protected as well.
+pub(super) fn plan_depth_pictures(
+    dir: &Path,
+    images: &[(PathBuf, PathBuf)],
+    stride: usize,
+    limit: usize,
+    may_have_dangling_links: bool,
+) -> Result<Vec<Destination>, CliError> {
+    plan_kind(Kind::DepthPicture, dir, images, stride, limit, may_have_dangling_links)
+}
+
 /// [`plan`] for the `--save-txt` files in `dir`. The labels of the inputs are protected as well.
 pub(super) fn plan_labels(
     dir: &Path,
@@ -627,6 +639,28 @@ pub(super) fn plan_maps(
     may_have_dangling_links: bool,
 ) -> Result<Vec<Destination>, CliError> {
     plan_kind(Kind::Map, dir, images, stride, limit, may_have_dangling_links)
+}
+
+/// Refuses a depth map and a picture that would be the same file. Each plan only knows its own files, and a link inside the
+/// `--save` folder can lead the maps to the pictures.
+pub(super) fn check_apart(pictures: &[Destination], maps: &[Destination]) -> Result<(), CliError> {
+    let mut checked = Checked::default();
+    // A folder that cannot be resolved already has its error in the plan.
+    let mut place = |file: &Destination| {
+        let (folder, _) = checked.parent_entry(parent_dir(&file.path)).ok()?;
+        Some(folder.join(file.path.file_name()?).to_string_lossy().to_lowercase())
+    };
+    let taken: HashMap<_, _> = pictures.iter().filter_map(|file| Some((place(file)?, file.path()))).collect();
+    let Some((map, picture)) = maps.iter().find_map(|map| Some((map.path(), *taken.get(&place(map)?)?)))
+    else {
+        return Ok(());
+    };
+    Err(usage_err(format!(
+        "the depth map {} and the picture {} would be the same file",
+        json::path(map),
+        json::path(picture)
+    ))
+    .hint("remove the link in the --save folder, or pass a different one"))
 }
 
 fn plan_kind(
