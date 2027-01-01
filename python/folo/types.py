@@ -709,6 +709,9 @@ class ExportResult:
     validated: bool = True
     #: What the model does: ``detect``, ``segment`` or ``pose``.
     task: str = "detect"
+    #: The size of the graph's input. None for weights and for a graph that leaves it open. ``imgsz`` is the longer side.
+    height: Optional[int] = None
+    width: Optional[int] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> ExportResult:
@@ -716,6 +719,7 @@ class ExportResult:
             "path": (str, ""), "bytes": (int, 0), "format": (str, ""), "dtype": (str, ""),
             "fused": (bool, False), "source": (str, ""), "arch": (str, ""), "classes": (_str_tuple, ()),
             "coco_fit": (bool, False), "seconds": (float, 0.0), "opset": (None, None), "imgsz": (None, None), "task": (str, "detect"),
+            "height": (None, None), "width": (None, None),
         }, raw_json=data)
 
 

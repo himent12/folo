@@ -5,6 +5,7 @@ use folo_nn::io::ModelFile;
 use folo_test_support::TestDir;
 use folo_vision::preset::{COCO_CLASSES, metadata_coco_fit};
 use folo_vision::{ByteTracker, Detection, TrackConfig, Xyxy};
+use serde_json::json;
 
 use crate::{
     borrow_json, cstr, export, info_json, load, output, save_tiny, take_json, tracker_new, tracker_update,
@@ -133,5 +134,21 @@ fn export_v1_and_v2_formats_preserve_coco_fit_and_validate_options() {
             )
         }));
         assert!(dec_json["dtype"] == "f16" && dec_json["decode"] == true);
+
+        // The shape of a camera's pictures instead of a square.
+        let wide = cr#"{"imgsz":64,"frame":[1280,480]}"#;
+        let wide = take_json(output(|out| export(&stamped_src, "onnx", &onnx_dst, Some(wide), Some(out))));
+        assert_eq!((&wide["imgsz"], &wide["height"], &wide["width"]), (&json!(64), &json!(32), &json!(64)));
+        assert_eq!(wide["inputs"][0]["shape"], json!([1, 3, 32, 64]));
+        for (format, options) in [
+            ("onnx", cr#"{"frame":[1280,480],"dynamic":true}"#),
+            ("onnx", cr#"{"frame":[1280,480],"dynamic_hw":true}"#),
+            ("onnx", cr#"{"frame":[1280,0]}"#),
+            ("onnx", cr#"{"frame":[1280]}"#),
+            ("folo", cr#"{"frame":[1280,480]}"#),
+        ] {
+            let status = export(&stamped_src, format, &onnx_dst, Some(options), None);
+            assert_eq!(status, FoloStatus::InvalidConfig.code(), "{options:?}");
+        }
     }
 }

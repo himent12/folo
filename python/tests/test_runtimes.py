@@ -397,6 +397,16 @@ class TestExportedDetector(unittest.TestCase):
         detector.predict(np.zeros((32, 64, 3), np.uint8), rect=False, imgsz=128)
         self.assertEqual([batch.shape for batch in self.runtime.seen[1:]], [(1, 3, 32, 64), (1, 3, 128, 128)])
 
+    def test_a_graph_in_the_shape_of_a_camera(self) -> None:
+        detector = self.open(shape=(1, 3, 32, 64), metadata={**METADATA, "folo.onnx.imgsz": "[32, 64]"})
+        result = detector.predict(np.zeros((240, 640, 3), np.uint8))  # Ten times as large as its 64x24 on the canvas.
+        self.assertEqual((self.runtime.seen[-1].shape, result.effective.imgsz), ((1, 3, 32, 64), 64))
+        self.assertEqual(result.boxes[0].xyxy, (80, 40, 400, 240))  # Without the 4 rows of padding above, and cut at the bottom.
+        detector.predict(np.zeros((640, 240, 3), np.uint8))  # Upright: it fits, but small.
+        self.assertEqual(self.runtime.seen[-1].shape, (1, 3, 32, 64))
+        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "exported for 64x32 pixels: .* imgsz=128 and your camera's frame=, or with dynamic=True"):
+            detector.predict(np.zeros((64, 64, 3), np.uint8), imgsz=128)
+
     def test_final_rows_of_a_one_to_one_head(self) -> None:
         rows = ((8, 8, 40, 40, 0.9, 0), (9, 9, 41, 41, 0.8, 0), (8, 8, 40, 40, 0.6, 1), (0, 0, 9, 9, 0.1, 1))
         detector = self.open(rows, metadata={**METADATA, "folo.onnx.head": "o2o"})
@@ -698,17 +708,25 @@ class TestRealRuntimes(unittest.TestCase):
         if not path.exists(): write_lively_weights(self.model.weights, path, dfl_margin=2)
         return path
 
-    def compare_export(self, path: Path, rect: bool, model: Any = None) -> None:
+    def compare_frames(self, kind: str) -> None:
+        """A graph in the shape of a camera gives its pictures the canvas that FOLO gives them, here 64x32 or 32x64."""
+        for name, (width, height) in (("wide", (96, 40)), ("upright", (40, 96)), ("uneven", (201, 77))):
+            path = self.exported(kind, name, frame=(width, height))
+            # The last one is twice as large, so it has the same shape.
+            pictures = [picture(7, width, height), picture(8, width, height), picture(9, 2 * width, 2 * height)]
+            with self.subTest(name): self.compare_export(path, rect=True, images=pictures)
+
+    def compare_export(self, path: Path, rect: bool, model: Any = None, images: Any = None) -> None:
         model = model or self.model
         with folo.Folo(path, device="cpu") as exported:
             self.assertEqual(exported.names, self.model.names)
             self.assertEqual(exported.info.imgsz, 64)
-            for image in self.images:
+            for image in images or self.images:
                 # Every place that the network looks at, and what is left with the usual thresholds.
                 for settings in ({"conf": 1e-5, "iou": 1.0, "multi_label": True}, {"conf": 0.001}):
                     want = model.detector.predict(image, preset="fast", rect=rect, **settings)
                     got = exported.predict(image, **settings)
-                    self.assertGreater(len(want.boxes), 60 if "iou" in settings else 10)
+                    self.assertGreater(len(want.boxes), (60 if "iou" in settings else 10) // (2 if images else 1))  # Half a square has half the places.
                     # Each box has its twin on the other side. Those with nearly the same score may come in another order.
                     self.assertEqual(len(got.boxes), len(want.boxes))
                     ours, theirs = (np.array([(*b.xyxy, 100 * b.conf, 1000 * b.class_id) for b in boxes]) for boxes in (got.boxes, want.boxes))
@@ -731,6 +749,7 @@ class TestRealRuntimes(unittest.TestCase):
     def test_onnx_finds_the_same_boxes(self) -> None:
         self.compare_boxes("onnx")
         self.compare_margin("onnx")
+        self.compare_frames("onnx")
 
     @unittest.skipUnless(installed("onnxruntime") and pillow, "onnxruntime or Pillow is not installed")
     def test_files_look_the_same_to_both(self) -> None:
@@ -747,11 +766,17 @@ class TestRealRuntimes(unittest.TestCase):
     @unittest.skipUnless(installed("onnxruntime") and pillow, "onnxruntime or Pillow is not installed")
     def test_onnx_has_the_same_accuracy(self) -> None:
         self.compare_accuracy(self.exported("onnx", "fixed"))
+        # A graph in the shape of a camera says that its accuracy is not that of a square one.
+        path = self.exported("onnx", "wide", frame=(96, 40))
+        with folo.Folo(path, device="cpu") as exported, self.assertWarnsRegex(UserWarning, "takes 64x32 pixels.*do not compare this accuracy") as told:
+            self.assertGreater(exported.val(self.data).map50, 0.1)
+        self.assertEqual(len([w for w in told.warnings if "do not compare" in str(w.message)]), 1)
 
     @unittest.skipUnless(installed("openvino"), "OpenVINO is not installed")
     def test_openvino_finds_the_same_boxes(self) -> None:
         self.compare_boxes("openvino")
         self.compare_margin("openvino")
+        self.compare_frames("openvino")
 
     @unittest.skipUnless(installed("openvino") and pillow, "OpenVINO or Pillow is not installed")
     def test_openvino_has_the_same_accuracy(self) -> None:

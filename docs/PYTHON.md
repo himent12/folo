@@ -462,8 +462,8 @@ Four loggers are ready to use. Each package is only imported when you make the o
 
 ### Deployment formats
 
-`model.export(format, output=None, half=False, int8=False, dynamic=False, imgsz=None, batch=None, ...)` writes any format
-in `folo.SUPPORTED_EXPORT_FORMATS`:
+`model.export(format, output=None, half=False, int8=False, dynamic=False, imgsz=None, frame=None, batch=None, ...)` writes
+any format in `folo.SUPPORTED_EXPORT_FORMATS`:
 
 | Format | Output | Needs | `int8` | Validated |
 |---|---|---|---|---|
@@ -486,10 +486,19 @@ and TensorRT, [`benchmark`](#compare-formats-before-you-deploy) does it on a who
 
 ```python
 print(model.export("tensorrt", half=True, dry_run=True))  # the plan: every command, and what is not installed
+model.export("onnx", frame=(1280, 720))                   # for a 1280x720 camera: 640x384 instead of a square
 model.export("triton", "repo", name="shapes", max_batch_size=8)
 model.export("deepstream", "ds", batch=4, conf=0.3)       # then run `make` in ds/ on the DeepStream machine
 ```
 
+- **For a camera, pass `frame=(width, height)` of its pictures.** A graph is a square by default, and a wide picture leaves
+  almost half of it empty: 1280x720 fills 640x360 of 640x640 pixels. With `frame=(1280, 720)` the input is 640x384, which
+  is 40% less to compute. `imgsz` stays the longer side. It works for every format but `folo`, whose weights have no fixed
+  size, and for every model but a classifier. Pictures of another shape still fit but get smaller, and an upright one in a
+  wide graph gets very small.
+- `dynamic=True` is for pictures of different shapes. Only `onnx` and `openvino` then leave the height and width open, so
+  `frame` is an error there. In `tensorrt` and `triton` only the batch stays open, and both fit together.
+  [CLI.md](CLI.md#onnx-export) says more about the choice.
 - TensorRT 11 no longer has a switch for FP16 and takes the types from the graph. With `half=True` it therefore gets FOLO's
   FP16 graph, and TensorRT 8 to 10 get the FP32 graph and the switch, as before. An engine that TensorRT 11 builds with
   `half=True` takes and gives `float16`, for Triton with `backend="tensorrt"` too, so your own code has to send and read that
@@ -561,7 +570,8 @@ All of them need NumPy, and Pillow for image files. The extras `onnx`, `openvino
 
 - **An exported model gives what `preset="fast"` gives.** `balanced` and `accurate` refine boxes with outputs that a
   decoded graph does not have. So `balanced`, the default, runs as `fast` here and says so in `effective.notes`, and
-  `accurate` is an error. Compare with `model(..., preset="fast", rect=False)`.
+  `accurate` is an error. Compare with `model(..., preset="fast", rect=False)`, or with `model(..., preset="fast")` if you
+  exported with `frame=` and the picture has that shape.
 - Resizing, box selection and scoring follow FOLO's own code. FOLO's tests compare the boxes and the accuracy of ONNX
   Runtime and OpenVINO with the weights. TensorRT has only been tested with a stand-in, not on a GPU, so run `benchmark`
   before you rely on it.
@@ -577,8 +587,10 @@ All of them need NumPy, and Pillow for image files. The extras `onnx`, `openvino
   Linux without the lists of cores in `/sys`, it only knows the processors. With 8 cores and 16 processors,
   `RAYON_NUM_THREADS=12` then gives 12 threads, although ONNX Runtime would start 8 by itself. On such a Linux, a CPU
   quota of 12 cores does the same.
-- A graph of a fixed size takes only its own `imgsz`, always sees the whole square canvas, and fills up a fixed batch by
-  itself. `dynamic=True` leaves both open.
+- A graph of a fixed size takes only its own `imgsz`, always sees its whole canvas, and fills up a fixed batch by itself.
+  `dynamic=True` leaves both open.
+- `val` works on a graph with `frame=` too, and warns: photos of other shapes get smaller on it than on a square, so do not
+  compare its accuracy with that of a square graph.
 - The graph of a one-to-one head gives its 300 best pairs of box and class (`max_det` in the export). With a `conf` so low
   that boxes have several classes each, there can be fewer different boxes than the weights give.
 - An engine does not say what its outputs are, so `export("tensorrt")` writes `folo-n.metadata.json` next to
@@ -935,7 +947,7 @@ print(onnx_exp.opset, onnx_exp.bytes)
 ```
 
 Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights"` (unfused `f32`), and `"onnx"`
-(opset 17, with optional `imgsz`, `batch`, `dynamic`, `dynamic_batch`, `dynamic_hw`, `half`, `project_neck`,
+(opset 17, with optional `imgsz`, `frame`, `batch`, `dynamic`, `dynamic_batch`, `dynamic_hw`, `half`, `project_neck`,
 `decode`, `max_det`, and `head`).
 
 ## Resource management, types, and errors

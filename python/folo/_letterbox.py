@@ -6,21 +6,17 @@ more, then bilinear sampling with 11-bit weights, centred on a gray canvas.
 
 from __future__ import annotations
 
-import math
 from functools import lru_cache
 from typing import Any, NamedTuple, Tuple
 
 import numpy as np
 
+from . import _canvas
+from ._canvas import STRIDE
+
 PAD_VALUE = 114
-STRIDE = 32
 _BITS = 11
 _ONE = 1 << _BITS
-
-
-def _round(value: float) -> int:
-    """Rounds halves up, as Rust does for positive numbers. Python's ``round`` goes to the even one."""
-    return math.floor(value + 0.5)
 
 
 class Letterbox(NamedTuple):
@@ -34,10 +30,7 @@ class Letterbox(NamedTuple):
     @classmethod
     def fit(cls, width: int, height: int, target: Tuple[int, int], *, rect: bool = False) -> Letterbox:
         """The geometry for ``target``. ``rect`` trims the padding to the next multiple of 32."""
-        scale = min(target[0] / width, target[1] / height)
-        w = min(max(_round(width * scale), 1), target[0])
-        h = min(max(_round(height * scale), 1), target[1])
-        out = (-(-w // STRIDE) * STRIDE, -(-h // STRIDE) * STRIDE) if rect else target
+        (w, h), out = _canvas.fit(width, height, target, rect=rect)
         return cls((width, height), (w, h), out, ((out[0] - w) // 2, (out[1] - h) // 2))
 
     @property
