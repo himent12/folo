@@ -552,12 +552,12 @@ mod tests {
 
     #[test]
     fn stem_spd12_scalar_path_rounds_like_the_portable_gemm() {
-        // `(-2^46) + (2^23 + 1) * (2^23 - 1)` is -1, and 0 if the product is rounded first (see `madd`).
+        // `(-2^46) + (2^23 + 1) * (2^23 - 1)` is -1, and 0 if the product is rounded first (see `madd`). SiLU follows.
         let (mut x, mut wt, mut out) = (vec![0.0f32; 12], vec![0.0f32; 12], vec![f32::NAN; 1]);
         (x[0], x[4], wt[0], wt[1]) =
             (-((1u64 << 46) as f32), ((1u32 << 23) - 1) as f32, 1.0, ((1u32 << 23) + 1) as f32);
         run_band(&x, &wt, None, out.as_mut_ptr(), 0..1, 1, 1, 4, 2, 1, 1, false);
-        let want: f32 = if cfg!(target_arch = "aarch64") { -1.0 } else { 0.0 };
+        let want = silu_epilogue_scalar(if cfg!(target_arch = "aarch64") { -1.0 } else { 0.0 });
         assert_eq!(out[0].to_bits(), want.to_bits(), "expected {want}, got {}", out[0]);
 
         let (mut rng, o, oh, ow) = (Rng::seed(777), 5, 2, 530);
