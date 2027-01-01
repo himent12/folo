@@ -328,6 +328,8 @@ from those of a full run, because it compares a box with its neighbors of other 
 `--agnostic-nms` lets a box suppress overlapping boxes of every class. It also applies when views, tiles or scales
 are merged. The default suppresses within a class only. The `done` record adds `agnostic_nms: true`.
 
+`--max-det N` keeps the N best boxes by their final score, so after the score rule of the preset or of `--score`.
+
 | option (each needs `--save DIR`) | file | record field |
 |---|---|---|
 | `--save-txt` | `DIR/labels/<image>.txt` | `labels`: the path |

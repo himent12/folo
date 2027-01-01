@@ -108,7 +108,7 @@ pub struct NmsConfig {
     pub conf: f32,
     /// Suppress a box when its IoU with a kept box is `> iou` (`Standard`, `Diou`, `SoftLinear`).
     pub iou: f32,
-    /// Maximum detections returned per image.
+    /// Maximum detections returned per image: the best ones by their final score, so after [`NmsConfig::score`].
     pub max_det: usize,
     /// Only the `max_candidates` highest-scoring candidates enter NMS.
     pub max_candidates: usize,

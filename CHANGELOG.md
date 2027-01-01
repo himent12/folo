@@ -6,6 +6,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 ## Unreleased
 
 ### Fixed
+- A small `--max-det` / `max_det` gives the best objects. The presets `balanced` (the default) and `accurate` and every
+  `--score` rule cut the list before they computed the final scores. So `max_det=1` could give another object than the
+  first of the full list, and `max_det=10` fewer than ten although there were more. Results with the default of 300 or
+  more do not change ([docs/CLI.md](docs/CLI.md#class-filters-labels-and-crops)).
 - `--device auto`, the default of the CLI and of `folo serve`, took a software GPU adapter such as llvmpipe or WARP on a
   machine without a GPU. `folo predict` with `folo-n` then took about 13 s for its first image and 0.8 s in later runs,
   instead of 0.1 s. `auto` now uses the CPU there. `--device gpu` and `FOLO_GPU_ADAPTER` still select the software
