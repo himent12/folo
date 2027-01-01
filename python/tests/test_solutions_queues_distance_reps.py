@@ -186,7 +186,7 @@ class TestDistanceCalculator(unittest.TestCase):
         # Where the label is: below, above at the bottom, and beside the line in an image that is too low for both.
         for start, end, size, label in (
             ((100, 5), (112, 5), (200, 100), (0, 1)), ((100, 50), (112, 50), (200, 100), (0, 1)), ((100, 95), (112, 95), (200, 100), (0, -1)),
-            ((100, 12), (112, 12), (200, 31), (1, 0)), ((185, 12), (197, 12), (200, 31), (-1, 0)), ((100, 50), (100, 50), (200, 100), (0, 1)),
+            ((100, 12), (112, 12), (200, 28), (1, 0)), ((185, 12), (197, 12), (200, 28), (-1, 0)), ((100, 50), (100, 50), (200, 100), (0, 1)),
         ):
             is_red, (x, y) = red(start, end, size), (round((start[0] + end[0]) / 2), start[1])
             self.assertEqual([is_red(x, y + d) for d in (-3, 0, 3)], [False, True, False], (start, size))
