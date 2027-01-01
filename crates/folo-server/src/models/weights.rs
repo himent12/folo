@@ -5,6 +5,8 @@ use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
+use folo_vision::train::{Reads, check_weights};
+
 use crate::engine::{self, FileKey, engine_error};
 use crate::error::{Error, Result};
 use crate::store::{WeightsFormat, weights_io};
@@ -96,6 +98,7 @@ impl Models {
                 .map_err(|e| Error::internal(format!("creating {}: {e}", dir.display())))?;
             let file = engine::read_model_file(&m.path)
                 .map_err(|e| if m.path.exists() { e } else { Error::not_found("model", id) })?;
+            check_weights(&m.path, file.as_folo_file(), Reads::Averaged).map_err(engine_error)?;
             match format {
                 WeightsFormat::Onnx(switches) => {
                     onnx_export(&file, switches)?.write_to(&out).map_err(engine_error)?

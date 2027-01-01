@@ -36,6 +36,7 @@ depend on it. The box maths, decode, NMS, metrics and assigner work on plain sli
 | `src/train/object_size.rs` (tests: `tests/object_size.rs`) | How large the training objects are at the run's image size: the start value of `tiny_box_prior`, and the note about classes of a few pixels |
 | `src/train/view.rs`, `class_weights.rs`, `time_limit.rs` | Opt-in training controls: the part of the dataset a run sees (`classes`, `single_cls`, `fraction`), the weight of each class in the classification loss, and the time limit |
 | `src/train/tests/calibration.rs` | That neither a fine-tune nor a resumed run keeps the COCO mark or the tables of the file it starts from |
+| `src/train/checksum.rs` | Whether a checkpoint still has the tensors that were written, for its averaged weights alone or for all of it. Every command that writes weights to a new file calls `check_weights` |
 | `src/train/tests/checksum.rs` | Which damaged checkpoints a resume refuses, and what it says then |
 | `src/train/plots.rs` | The plots of a run (`TrainConfig::plots`), drawn with `src/plots/`: at the start, and after each epoch on a thread |
 | `src/train/trackers/` | Records of a run for other tools ([VISION.md](../../docs/VISION.md#experiment-trackers)): `mod.rs` (`TrackerConfig`, the `TrainTracker` trait), `csv.rs`, `tensorboard.rs`, `jsonl.rs`, `webhook.rs` |

@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use folo_nn::io::ModelFile;
 use folo_vision::condense::{CondenseOptions, condense_model_file, validate_model_file};
+use folo_vision::train::{Reads, check_weights};
 use serde_json::json;
 
 use crate::bench::io_err;
@@ -43,6 +44,7 @@ pub(super) fn run(args: WeightsCondenseArgs, out: Out) -> Result<(), CliError> {
 
     let input = super::resolve(&args.model)?;
     let file = ModelFile::open(&input).map_err(|e| weights_error(COMMAND, &input, e))?;
+    check_weights(&input, file.as_folo_file(), Reads::Averaged).map_err(|e| engine_error(COMMAND, e))?;
     validate_model_file(&file, &opts).map_err(|e| engine_error(COMMAND, e))?;
     let started = Instant::now();
 

@@ -11,6 +11,7 @@ use folo_vision::Detector;
 use folo_vision::export::onnx::{self, DynamicAxes, OnnxOptions, OnnxValue, proto::Dim};
 use folo_vision::model::v2::FoloV2Model;
 use folo_vision::preset::{file_has_coco_fit, propagate_coco_fit};
+use folo_vision::train::{Reads, check_weights};
 use serde_json::json;
 
 use crate::error::{
@@ -178,6 +179,7 @@ pub(crate) fn export_model(
     }
 
     let file = read_model_file(model_path)?;
+    check_weights(model_path, file.as_folo_file(), Reads::Averaged).map_err(FfiError::from_vision)?;
     let meta = file.metadata();
     let source = if file.has_ema() { "ema" } else { "model" };
     let coco_fit = file_has_coco_fit(&file);

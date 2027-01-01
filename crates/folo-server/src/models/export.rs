@@ -6,6 +6,7 @@ use folo_api::{ExportFormat, ExportResult, ExportSpec};
 use folo_nn::io::{FloatDType, ModelFile, Purpose};
 use folo_vision::export::onnx::{self, DynamicAxes, OnnxOptions};
 use folo_vision::model::v2::FoloV2Model;
+use folo_vision::train::{Reads, check_weights};
 
 use crate::engine::{self, engine_error, nn_error};
 use crate::error::{Error, Result};
@@ -28,6 +29,7 @@ impl Models {
         axes: DynamicAxes,
     ) -> Result<ExportResult> {
         let file = engine::read_model_file(&m.path)?;
+        check_weights(&m.path, file.as_folo_file(), Reads::Averaged).map_err(engine_error)?;
         let dir = self.data_dir.join("exports");
         std::fs::create_dir_all(&dir)
             .map_err(|e| Error::internal(format!("creating {}: {e}", dir.display())))?;
