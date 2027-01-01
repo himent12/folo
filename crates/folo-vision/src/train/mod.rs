@@ -62,7 +62,7 @@ pub use local_swarm::{LocalExchange, LocalSwarmTrainer, resume_local_swarm, trai
 pub use run::{early_stopped_at, update_best};
 pub use setup::{resumed_close_mosaic, schedule_warnings};
 pub use sources::SourceFiles;
-pub use start_record::START_RECORD_DIR;
+pub use start_record::{START_RECORD_DIR, check_start_record_cache};
 pub use teacher::{resolve_teacher, resolve_teachers};
 pub use trackers::{TrackerConfig, TrainTracker};
 

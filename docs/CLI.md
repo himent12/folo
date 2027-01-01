@@ -285,8 +285,8 @@ and the precision-recall curve, F1 curve and confusion matrices of the best epoc
 
 To be able to show later what a model was trained on, use `--set start_record=true`. Before the first step, the run
 writes the SHA-256 of every image, label and weights file it uses into `start/`, and every weights file of the run names
-that record. If one of these files changes, the run stops. [FORMAT.md](FORMAT.md#start-record-of-a-run) describes the
-files, what they cost and what they cannot show.
+that record. If an image changes during the run, or an image or label before a resume, the run stops.
+[FORMAT.md](FORMAT.md#start-record-of-a-run) describes the files, what they cost and what they cannot show.
 
 For pretrained detectors, `--set backbone_lr_scale=0.5 --set backbone_layer_decay=0.8` uses half the
 base LR in the last backbone stage and multiplies it by 0.8 for each stage toward the input.

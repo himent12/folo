@@ -47,6 +47,7 @@ thread_local! {
 /// always of the bytes that are parsed or decoded, so nothing can change between a check and its use.
 #[derive(Default)]
 pub struct FileLog {
+    /// By [normalized](crate::paths::normalize) path, since a list can spell one file in several ways.
     files: RwLock<HashMap<PathBuf, (FileRole, [u8; 32])>>,
     left_out: Mutex<Vec<LeftOut>>,
     changed: OnceLock<PathBuf>,
@@ -75,7 +76,11 @@ impl FileLog {
 
     /// The SHA-256 of `path`, if it was read.
     pub fn sha256(&self, path: &Path) -> Option<[u8; 32]> {
-        self.files.read().unwrap_or_else(|p| p.into_inner()).get(path).map(|f| f.1)
+        self.sha256_of(&crate::paths::normalize(path))
+    }
+
+    fn sha256_of(&self, normalized: &Path) -> Option<[u8; 32]> {
+        self.files.read().unwrap_or_else(|p| p.into_inner()).get(normalized).map(|f| f.1)
     }
 
     /// The pictures that are not part of the dataset, sorted by path.
@@ -102,11 +107,11 @@ impl FileLog {
 
     /// Records `bytes` as the content of `path`, or compares them with what was recorded.
     fn see(&self, path: &Path, role: FileRole, bytes: &[u8]) -> Result<()> {
-        let sha256: [u8; 32] = Sha256::digest(bytes).into();
-        let seen = self.sha256(path).or_else(|| {
+        let (sha256, key): ([u8; 32], _) = (Sha256::digest(bytes).into(), crate::paths::normalize(path));
+        let seen = self.sha256_of(&key).or_else(|| {
             (self.root.get().is_none()).then(|| {
                 let mut files = self.files.write().unwrap_or_else(|p| p.into_inner());
-                files.entry(path.to_path_buf()).or_insert((role, sha256)).1
+                files.entry(key).or_insert((role, sha256)).1
             })
         });
         match seen {
@@ -174,8 +179,9 @@ pub(crate) fn read_image_file(ds: &dyn Dataset, path: &Path) -> Result<Vec<u8>> 
     Ok(bytes)
 }
 
-/// [`open_splits`](super::open_splits) for a run that has to show what it was trained on. Every file is read once, whole,
-/// and its SHA-256 goes into the [`FileLog`] of the splits ([`Dataset::file_log`]). Later reads of a picture have to give
+/// [`open_splits`](super::open_splits) for a run that has to show what it was trained on. Every file that the dataset is
+/// made from is read whole, and its SHA-256 goes into the [`FileLog`] of the splits ([`Dataset::file_log`]). A file that is
+/// only looked at to find out the format is not in the log. Later reads of a picture have to give
 /// the same bytes. The scan cache, which only compares lengths and times, is not used, and pictures are always checked.
 ///
 /// This reads all pictures, so it takes as long as reading the whole dataset does.

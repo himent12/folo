@@ -232,3 +232,14 @@ fn the_first_read_of_a_file_fixes_its_content() {
     assert!(matches!(log.see(Path::new("c.txt"), FileRole::Label, b"3"), Err(DataError::Changed { .. })));
     assert_eq!(log.files().len(), 2);
 }
+
+#[test]
+fn a_file_has_one_digest_however_its_path_is_spelled() {
+    let (log, dir) = (FileLog::default(), TestDir::new("recorded-spelling"));
+    let see = |path: &str, bytes: &[u8]| log.see(&dir.join(path), FileRole::Image, bytes);
+    see("images/a.png", b"one").unwrap();
+    see("labels/../images/a.png", b"one").unwrap();
+    assert!(matches!(see("labels/../images/a.png", b"two"), Err(DataError::Changed { .. })));
+    assert_eq!(log.files().len(), 1);
+    assert!(log.sha256(&dir.join("images/../images/a.png")).is_some());
+}

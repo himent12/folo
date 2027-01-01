@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use folo_data::{CacheMode, VfmStore};
+use folo_data::CacheMode;
 use folo_nn::io::Metadata;
 use folo_nn::io::safetensors::Container;
 use serde::Serialize;
@@ -58,9 +58,20 @@ fn hex(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The last part of `path`.
+/// The last part of `path`. Only `/` and paths that end in `..` have none.
 fn file_name(path: &Path) -> String {
-    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+    path.file_name().map_or("?".into(), |name| name.to_string_lossy().into_owned())
+}
+
+/// Refuses an image cache that a run with [`TrainConfig::start_record`] cannot use. The trainer does that too. A program
+/// can ask before it reads a whole dataset for the record.
+pub fn check_start_record_cache(cache: CacheMode) -> Result<()> {
+    config_error_if!(
+        cache == CacheMode::Disk,
+        "start_record does not work with --cache disk, which notices a changed image only by its length and time; use \
+         --cache ram or none"
+    );
+    Ok(())
 }
 
 /// Checks early what a run with [`TrainConfig::start_record`] needs.
@@ -71,11 +82,7 @@ pub(super) fn check_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptio
     // The other workers of a local swarm have no run folder.
     let leads = opts.swarm.as_ref().is_none_or(|s| s.rank() == 0);
     config_error_if!(leads && opts.run_dir.is_none(), "start_record needs a run folder");
-    config_error_if!(
-        opts.cache == CacheMode::Disk,
-        "start_record does not work with --cache disk, which notices a changed image only by its length and time; use \
-         --cache ram or none"
-    );
+    check_start_record_cache(opts.cache)?;
     let together = match (data.train.file_log(), data.val.file_log()) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
         (Some(_), None) => data.val.is_empty(),
@@ -212,6 +219,7 @@ impl Trainer {
                 "weights": weights,
                 "teachers": or_none(&self.teacher_files()?),
                 "features": or_none(&self.feature_files()?),
+                "matched_features": self.matched_features(),
             },
             "data": inputs.summary(),
             "start": {
@@ -310,6 +318,13 @@ impl Trainer {
                 folo_api::json::path(dir.join(RECORD))
             );
         }
+        config_error_if!(
+            outside["matched_features"] != self.matched_features(),
+            "the training images get other cached features than at the start of this run ({}), although no file has \
+             changed. An image finds its features by the end of its path, so put the dataset back into a folder of the \
+             same name",
+            folo_api::json::path(dir.join(RECORD))
+        );
         if record["program"]["sha256"] != program()?.sha256 {
             self.pending_logs.push((
                 LogLevel::Warn,
@@ -340,10 +355,25 @@ impl Trainer {
             .collect())
     }
 
+    /// The files of the cached features, as the loader has them open.
     fn feature_files(&self) -> Result<Vec<Named>> {
-        let spec = self.cfg.distill.as_ref().filter(|d| d.has_vfm()).and_then(|d| d.vfm_dir.as_deref());
-        let dirs = spec.map(VfmStore::parse_spec).transpose()?.unwrap_or_default();
-        let files = dirs.iter().flat_map(|dir| ["meta.json", "features.bin"].map(|f| (dir, f)));
-        files.map(|(dir, f)| Named::read(format!("{}/{f}", file_name(dir)), &dir.join(f))).collect()
+        let Some(store) = &self.loader.config().vfm else { return Ok(Vec::new()) };
+        let banks = store.dirs().into_iter().zip(store.sha256()?);
+        let files = banks.flat_map(|(dir, [meta, features])| {
+            [("meta.json", meta), ("features.bin", features)]
+                .map(|(f, sha)| Named { file: format!("{}/{f}", file_name(dir)), sha256: hex(&sha) })
+        });
+        Ok(files.collect())
+    }
+
+    /// Which cached features each training image has. That can depend on the folders above the dataset, which are not in
+    /// the record.
+    fn matched_features(&self) -> Value {
+        let Some(slots) = self.loader.vfm_slots() else { return json!(NONE) };
+        let line = |slot: &Option<folo_data::VfmLoc>| {
+            slot.map_or("-\n".into(), |at| format!("{} {}\n", at.bank, at.slot))
+        };
+        let lines: String = slots.iter().map(line).collect();
+        json!({ "images": slots.iter().flatten().count(), "sha256": sha256_hex(lines.as_bytes()) })
     }
 }

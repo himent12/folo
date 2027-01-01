@@ -263,7 +263,8 @@ fn start(
     let cache_dir = image_cache_dir(args.cache)?;
     let data_arg = args.data.as_deref().expect("clap requires --data without --resume");
     let recorded = config::sets_start_record(&args.set)?;
-    let (ds, ds_name) = open_data(data_arg, crate::dataset::format_of(args.format), recorded, out)?;
+    let (ds, ds_name) =
+        open_data(data_arg, crate::dataset::format_of(args.format), recorded, args.cache, out)?;
     let (mut weights, mut weights_head, mut weights_config) = (None, folo_vision::model::HeadMode::O2m, None);
     // The scratch architecture and the published weights can have the same name.
     // Only --weights or an explicit .folo file opts in to transfer.
@@ -456,16 +457,19 @@ pub(super) fn resolve_vfm_dir_setting(spec: &str) -> Result<String, CliError> {
     Ok(folo_data::VfmStore::format_spec(&out))
 }
 
-/// Opens the dataset of a run. One with a start record (`recorded`) reads every file of it first.
+/// Opens the dataset of a run. One with a start record (`recorded`) reads every image and label of it first, so a
+/// `cache` that it cannot use is refused before that.
 fn open_data(
     data: &str,
     format: folo_data::Format,
     recorded: bool,
+    cache: CacheArg,
     out: Out,
 ) -> Result<(folo_data::LoadedDataset, String), CliError> {
     if !recorded {
         return open_dataset(data, format);
     }
+    folo_vision::train::check_start_record_cache(cache.into()).map_err(|e| engine_error("train", e))?;
     out.human("start record: reading every image and label of the dataset…");
     open_dataset_recorded(data, format)
 }

@@ -68,11 +68,21 @@ fn the_start_record_follows_the_weights_into_exported_files_and_a_resume() {
 
 #[test]
 fn a_resume_stops_while_a_picture_is_another_and_keeps_the_record() {
-    let t = Cli::new("cli-start-record-resume").cpu();
+    let t = Cli::new("cli-start-record-resume").cpu().env("FOLO_NO_CACHE", "0");
+    let cache = s(&t.join("cache")).to_string();
+    let t = t.env("FOLO_CACHE_DIR", cache);
     let data = t.join("shapes");
     write_synth_yolo(&data, 8, 64, &["circle", "square"], 3, 0.25);
     // The time limit ends the run after its first epoch.
     t.ok("train --data @shapes --project @runs --name demo --model n --imgsz 64 --batch 4 --workers 1 --epochs 3 --max-hours 0.0000001 --set start_record=true");
+    // A cache that cannot be used is refused before anything looks at the dataset.
+    let none = "--data @no-such-dataset --cache disk";
+    for run in [
+        format!("train {none} --model n --set start_record=true"),
+        format!("train {none} --resume @runs/demo/weights/last.folo"),
+    ] {
+        t.err_msg(2, "invalid_config", "start_record does not work with --cache disk", &run);
+    }
     let (run, record) = (t.join("runs/demo"), t.join("runs/demo/start/record.json"));
     let first = std::fs::read(&record).unwrap();
     let digest = entry(&run.join("weights/last.folo"));
@@ -89,4 +99,35 @@ fn a_resume_stops_while_a_picture_is_another_and_keeps_the_record() {
     assert_eq!(done["epochs_completed"], 3);
     assert!(std::fs::read(&record).unwrap() == first && digest.is_some());
     assert_eq!(entry(&run.join("weights/last.folo")), digest);
+}
+
+/// With relative paths, as somebody types them, the record names no folder next to the dataset either.
+#[test]
+fn a_missing_picture_from_another_folder_is_recorded_by_its_name_only() {
+    let t = Cli::new("cli-start-record-relative");
+    let data = t.join("shapes");
+    write_synth_yolo(&data, 6, 64, &["circle", "square"], 3, 0.34);
+    let yaml = std::fs::read_to_string(data.join("data.yaml")).unwrap();
+    let listed = yaml.replace("train: images/train", "train: train.txt");
+    assert_ne!(listed, yaml);
+    let mut names: Vec<String> = std::fs::read_dir(data.join("images/train"))
+        .unwrap()
+        .map(|f| format!("images/train/{}\n", f.unwrap().file_name().to_str().unwrap()))
+        .collect();
+    names.sort();
+    let list = names.concat() + "../other/private-folder/gone.jpg\n";
+    common::write_files(&data, &[("data.yaml", listed.as_bytes()), ("train.txt", list.as_bytes())]);
+
+    let args = "train --data shapes --project runs --name demo --model n --imgsz 64 --batch 2 --workers 1 --epochs 1 \
+                --device cpu --set start_record=true --json";
+    let (code, lines, stderr) =
+        common::run_cmd_json(folo_cmd().current_dir(t.join(".")).args(args.split_whitespace()));
+    assert_eq!(code, 0, "{stderr} {:?}", lines.last());
+    let text = std::fs::read_to_string(t.join("runs/demo/start/record.json")).unwrap();
+    let json: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        json["data"]["left_out"],
+        json!([{"image": "gone.jpg", "file": "gone.jpg", "reason": "missing_image"}])
+    );
+    assert!(!text.contains("private-folder") && !text.contains("other/"), "{text}");
 }

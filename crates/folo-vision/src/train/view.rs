@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use folo_data::{ClassMap, DatasetView, RamCache};
+use folo_data::{ClassMap, DatasetView, RamCache, VfmStore};
 
 use super::{TrainConfig, TrainData};
 use crate::error::Result;
@@ -12,15 +12,23 @@ use crate::error::Result;
 pub(super) enum Source {
     /// The dataset as the caller has it.
     Whole(TrainData),
-    /// [`view`] made it, once for all workers of a local swarm, which may also share a RAM cache.
-    View(TrainData, Option<Arc<RamCache>>),
+    /// [`view`] made it, once for all workers of a local swarm, which share the rest too.
+    View(TrainData, Shared),
+}
+
+/// What all workers of a local swarm read together. A single trainer makes its own.
+#[derive(Clone, Default)]
+pub(super) struct Shared {
+    pub(super) ram: Option<Arc<RamCache>>,
+    /// The cached features, so every worker learns from the same files.
+    pub(super) features: Option<Arc<VfmStore>>,
 }
 
 impl Source {
-    pub(super) fn resolve(self, cfg: &TrainConfig) -> Result<(TrainData, Option<Arc<RamCache>>)> {
+    pub(super) fn resolve(self, cfg: &TrainConfig) -> Result<(TrainData, Shared)> {
         match self {
-            Source::Whole(data) => Ok((view(cfg, data)?, None)),
-            Source::View(data, ram) => Ok((data, ram)),
+            Source::Whole(data) => Ok((view(cfg, data)?, Shared::default())),
+            Source::View(data, shared) => Ok((data, shared)),
         }
     }
 }

@@ -27,6 +27,7 @@ pub(crate) use warp::{
 pub use warp::{VFM_P3_STRIDE, VFM_P4_STRIDE, VFM_P5_STRIDE, VfmSample};
 
 use crate::error::{DataError, Result, bail_cfg, bail_fmt};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
@@ -59,6 +60,8 @@ crate::data_structs! {
 struct VfmBank {
     dir: PathBuf,
     meta: VfmMeta,
+    /// SHA-256 of the `meta.json` that `meta` was parsed from.
+    meta_sha256: [u8; 32],
     #[cfg(any(unix, windows))]
     file: File,
     #[cfg(not(any(unix, windows)))]
@@ -96,6 +99,7 @@ impl VfmBank {
         Ok(Self {
             dir: dir.to_path_buf(),
             meta,
+            meta_sha256: Sha256::digest(raw_meta.as_bytes()).into(),
             #[cfg(any(unix, windows))]
             file,
             #[cfg(not(any(unix, windows)))]
@@ -125,6 +129,19 @@ impl VfmBank {
             );
         }
         Ok(scale)
+    }
+
+    /// SHA-256 of all records, read through the open handle.
+    fn features_sha256(&self) -> Result<[u8; 32]> {
+        let len = self.meta.count as u64 * self.meta.record_bytes as u64;
+        let (mut sha, mut buf, mut at) = (Sha256::new(), vec![0; 1 << 20], 0);
+        while at < len {
+            let part = &mut buf[..(len - at).min(1 << 20) as usize];
+            self.read_exact_at(part, at).map_err(|e| DataError::io(self.dir.join("features.bin"), e))?;
+            sha.update(&*part);
+            at += part.len() as u64;
+        }
+        Ok(sha.finalize().into())
     }
 
     #[cfg(unix)]
@@ -373,6 +390,13 @@ impl VfmStore {
     /// Parsed `meta.json` of each opened bank.
     pub fn banks_meta(&self) -> Vec<&VfmMeta> {
         self.banks.iter().map(|b| &b.meta).collect()
+    }
+
+    /// SHA-256 of `meta.json` and of `features.bin` of each bank in open order. They are those of the metadata that was
+    /// parsed and of the file that the records come from, also when other files are in their place by now. This reads
+    /// every `features.bin` completely.
+    pub fn sha256(&self) -> Result<Vec<[[u8; 32]; 2]>> {
+        self.banks.iter().map(|b| Ok([b.meta_sha256, b.features_sha256()?])).collect()
     }
 
     /// Look up an image path by exact normalized path, longest matching relative suffix, or unique basename.

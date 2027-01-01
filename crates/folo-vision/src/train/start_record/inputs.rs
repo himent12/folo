@@ -45,8 +45,6 @@ impl Inputs {
             lines.push((name, f.role, line));
         }
         lines.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        // A list can spell the path of one picture in two ways.
-        lines.dedup_by(|a, b| a.2 == b.2);
         about.sort_by(|a, b| (&a.0.file, &a.0.sha256).cmp(&(&b.0.file, &b.0.sha256)));
         let all = |role: Option<FileRole>| -> (usize, String) {
             let of_role = lines.iter().filter(|l| role.is_none_or(|r| l.1 == r));
@@ -61,7 +59,11 @@ impl Inputs {
             paths.map(|p| Ok(name_of(log, p?)? + "\n")).collect()
         };
         let left_out = log.left_out().into_iter().map(|l| {
-            json!({ "image": shown(log, &l.image), "file": shown(log, &l.file), "reason": reason(l.kind) })
+            // A COCO file and a list of Pascal VOC give names and not paths.
+            let name = || without_outside(&folo_api::json::path(&l.image)).to_string();
+            let image = log.relative(&l.image).unwrap_or_else(name);
+            let file = log.relative(&l.file).unwrap_or_else(|| file_name(&l.file));
+            json!({ "image": image, "file": file, "reason": reason(l.kind) })
         });
         Ok(Self {
             splits: [members(&*data.train)?, members(&*data.val)?],
@@ -137,12 +139,12 @@ fn name_of(log: &FileLog, path: &Path) -> Result<String> {
     Ok(name)
 }
 
-/// The name of something that is not in the lists, without folders outside of the dataset.
-fn shown(log: &FileLog, path: &Path) -> String {
-    log.relative(path).unwrap_or_else(|| {
-        // A COCO file and a list of Pascal VOC give names and not paths.
-        if path.is_absolute() { file_name(path) } else { folo_api::json::path(path) }
-    })
+/// The name of an image that is not part of the dataset, as a list or a COCO file has it. Only its last part if it leads
+/// out of the dataset folder, up or from the root of a drive, also one of another computer.
+fn without_outside(name: &str) -> &str {
+    let parts: Vec<&str> = name.split(['/', '\\']).collect();
+    let outside = parts[0].is_empty() || parts[0].contains(':') || parts.contains(&"..");
+    if outside { parts[parts.len() - 1] } else { name }
 }
 
 fn reason(kind: IssueKind) -> &'static str {
@@ -175,4 +177,25 @@ pub(super) fn first_difference(hashed: bool, then: &str, now: &str) -> String {
     other
         .or_else(|| now.keys().find(|name| !then.contains_key(*name)).map(|name| format!("{name} is new")))
         .unwrap_or_else(|| "its files are in another order".into())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_name_that_leads_out_of_the_dataset_loses_its_folders() {
+        for (name, want) in [
+            ("gone.jpg", "gone.jpg"),
+            ("train2017/sub/gone.jpg", "train2017/sub/gone.jpg"),
+            ("entry 3 of `images`", "entry 3 of `images`"),
+            ("../other/private/gone.jpg", "gone.jpg"),
+            ("train/../../private/gone.jpg", "gone.jpg"),
+            (r"..\private\gone.jpg", "gone.jpg"),
+            ("/home/somebody/gone.jpg", "gone.jpg"),
+            ("C:/Users/somebody/gone.jpg", "gone.jpg"),
+            (r"C:\Users\somebody\gone.jpg", "gone.jpg"),
+            (r"\\server\private\gone.jpg", "gone.jpg"),
+        ] {
+            assert_eq!(super::without_outside(name), want, "{name}");
+        }
+    }
 }

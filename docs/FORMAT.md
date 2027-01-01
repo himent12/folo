@@ -139,12 +139,14 @@ then no file changes. The record is the folder `start/` of the run:
 
 | file | content |
 |---|---|
-| `inputs.sha256` | the SHA-256 of every dataset file that was read, one line each, sorted by name. `sha256sum --check` in the dataset folder reads it |
+| `inputs.sha256` | the SHA-256 of every file that the dataset is made from, one line each, sorted by name. `sha256sum --check` in the dataset folder reads it |
 | `train.txt`, `val.txt` | the images of the two splits, in the order of the dataset |
 | `initial.folo` | the state before the first step, as a checkpoint of epoch 0 |
 | `record.json` | the settings, the program, files from elsewhere, and the digests of the files above |
 
-Names are relative to the dataset folder, with `/`. The record has no other folders, and no user or computer name.
+Names are relative to the dataset folder, with `/`. Of anything outside of it, the record has only the last part of the
+path, and no user or computer name. Files that FOLO only looks at to find out what kind of dataset a folder has are not
+in the list.
 Settings that name places (`dataset`, `trackers`, `distill.teacher`, `distill.vfm_dir`) are left out. The name of the
 run, the classes and the file names are in it, so look at them before you publish a record.
 
@@ -156,6 +158,7 @@ run, the classes and the file names are in it, so look at them before you publis
 | `program` | `version`, and the `file` name and `sha256` of the program that ran. With the Python package that is the Python interpreter, which says nothing about FOLO |
 | `seed`, `settings`, `classes` | the seed, all settings of the run, and the class names |
 | `outside.weights`, `.teachers`, `.features` | `file` and `sha256` of the start weights, of each teacher, and of `meta.json` and `features.bin` of each feature folder. `"none"` if the run has none |
+| `outside.matched_features` | how many training `images` have cached features, and the `sha256` of a text with one line for each image of `train.txt`: the number of the feature folder and of the record in it, both from 0, such as `0 17`, or `-` for an image without features. `"none"` if the run has none |
 | `data.files`, `.inputs_sha256` | the number of lines and the SHA-256 of `inputs.sha256` |
 | `data.images`, `.labels` | the number of `files` and the SHA-256 of only those lines of `inputs.sha256` that have images, or labels. So you can compare the pictures alone |
 | `data.about` | the files about the whole dataset: `data.yaml`, COCO JSON, image lists, `soft_scores.jsonl`. One outside of the dataset folder has `"outside": true` and is only here |
@@ -169,11 +172,14 @@ shows it, and `sha256sum start/record.json` has to print the same number.
 
 **The data stays the same.** The first time the run reads a file, its SHA-256 is fixed. Every later read has to give the
 same bytes, or the run stops and names the file. The digest is taken from the bytes that go to the decoder, so nothing
-can change between the check and the use. With `--cache ram` a picture is checked when it enters the memory.
+can change between the check and the use. With `--cache ram` a picture is checked when it enters the memory. Labels, start
+weights and teachers are read once and stay in memory. The digests of the features are those of the files that the run
+has open, also when others have taken their place.
 
 **A resume keeps the record.** It reads the dataset again and compares everything with the record. It stops if a file,
-the splits, a teacher or the features are not the same, or if a file in `start/` is missing or changed. It never writes
-a new record.
+the splits, a teacher or the features are not the same, or if a file in `start/` is missing or changed. It also stops if
+an image gets other cached features than before. An image finds them by the end of its path, so that can happen when the
+dataset is in another folder. It never writes a new record.
 
 **The digest of the start.** `tensors_sha256` covers the tensors and not the header, which has the time. The same
 program, settings, data and seed give the same value on the same kind of machine. So you can start the run again and
@@ -214,7 +220,7 @@ refuses `--set`, and the server cannot resume such a run.
   write a false one.
 - What was added to a file after training, such as `folo.rank_table`, `folo.edge_table` or the calibration in
   `folo.quant`, and which data that came from.
-- Changes of the features during the run. Their files are hashed at the start and at a resume only.
+- Changes inside the feature files during the run. They are hashed at the start and at a resume only.
 - That every part of the run compared itself with the record. FOLO 0.1.0 does not know the setting: it continues such a
   run without comparing anything, and keeps the entry. Its checkpoints have no `start_record` in `folo.train`. Later
   versions notice that when they resume the run, and remove the entry.

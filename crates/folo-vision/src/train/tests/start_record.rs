@@ -73,6 +73,33 @@ impl Home {
         serde_json::from_slice(&std::fs::read(self.file("record.json")).unwrap()).unwrap()
     }
 
+    /// Cached features in `somebody/features` with one record for each of `files`, which differ by `value`.
+    fn features(&self, files: &[String], value: u8) -> PathBuf {
+        let (bank, bytes) = (self.dir.join("somebody/features"), 4 + 4 * 4 * 8);
+        std::fs::create_dir_all(&bank).unwrap();
+        let meta = json!({
+            "version": 1, "model": "made-up", "license": "Apache-2.0", "grid_h": 4, "grid_w": 4, "channels": 8,
+            "dtype": "i8", "layout": "hwc", "count": files.len(), "record_bytes": bytes, "files": files,
+        });
+        // Under the old names is what an open bank still reads.
+        for f in ["meta.json", "features.bin"] {
+            if bank.join(f).exists() {
+                std::fs::rename(bank.join(f), bank.join(format!("{f}.old"))).unwrap();
+            }
+        }
+        std::fs::write(bank.join("meta.json"), meta.to_string()).unwrap();
+        let one = [&0.5f32.to_le_bytes()[..], &[value; 4 * 4 * 8]].concat();
+        std::fs::write(bank.join("features.bin"), one.repeat(files.len())).unwrap();
+        bank
+    }
+
+    /// The names of the training pictures, in order.
+    fn names(&self) -> Vec<String> {
+        let data = self.data();
+        let name = |i| data.train.image_path(i).unwrap().file_name().unwrap().to_str().unwrap().to_string();
+        (0..data.train.len()).map(name).collect()
+    }
+
     /// Any picture of a split.
     fn picture(&self, split: &str) -> PathBuf {
         let mut files: Vec<_> = std::fs::read_dir(self.ds.join("images").join(split))
@@ -157,7 +184,10 @@ fn a_run_records_what_it_read_and_every_weights_file_names_the_record() {
         ("run", json!("demo")),
         ("seed", json!(0)),
         ("classes", json!(["circle", "square"])),
-        ("outside", json!({"weights": "none", "teachers": "none", "features": "none"})),
+        (
+            "outside",
+            json!({"weights": "none", "teachers": "none", "features": "none", "matched_features": "none"}),
+        ),
     ] {
         assert_eq!(record[key], want, "{key}");
     }
@@ -397,20 +427,7 @@ fn files_outside_of_the_dataset_are_named_with_their_digest() {
         path
     };
     let (start, teacher) = (model("start.folo", 1), model("teacher.folo", 2));
-    let bank = home.dir.join("somebody/features");
-    std::fs::create_dir_all(&bank).unwrap();
-    let data = home.data();
-    let files: Vec<String> = (0..data.train.len())
-        .map(|i| data.train.image_path(i).unwrap().file_name().unwrap().to_str().unwrap().into())
-        .collect();
-    let (channels, bytes) = (8, 4 + 4 * 4 * 8);
-    let meta = json!({
-        "version": 1, "model": "made-up", "license": "Apache-2.0", "grid_h": 4, "grid_w": 4, "channels": channels,
-        "dtype": "i8", "layout": "hwc", "count": files.len(), "record_bytes": bytes, "files": files,
-    });
-    std::fs::write(bank.join("meta.json"), meta.to_string()).unwrap();
-    let one = [&0.5f32.to_le_bytes()[..], &[3; 4 * 4 * 8]].concat();
-    std::fs::write(bank.join("features.bin"), one.repeat(files.len())).unwrap();
+    let bank = home.features(&home.names(), 3);
 
     let distill = DistillConfig {
         vfm_dir: Some(bank.display().to_string()),
@@ -434,6 +451,7 @@ fn files_outside_of_the_dataset_are_named_with_their_digest() {
                 named("features/meta.json", &bank.join("meta.json")),
                 named("features/features.bin", &bank.join("features.bin")),
             ],
+            "matched_features": {"images": 6, "sha256": sha256_hex(b"0 0\n0 1\n0 2\n0 3\n0 4\n0 5\n")},
         })
     );
     let text = std::fs::read_to_string(home.file("record.json")).unwrap();
@@ -459,6 +477,76 @@ fn files_outside_of_the_dataset_are_named_with_their_digest() {
     t.cfg.transfer = false;
     assert!(error(t.keep_start_record()).contains("transfer=false"));
     assert!(!home.file("record.json").exists());
+}
+
+/// The record is about the features that the run reads, not about what is in their folder later.
+#[test]
+fn the_record_has_the_features_that_are_open_and_which_picture_got_which() {
+    let mut home = Home::new();
+    let names = home.names();
+    // Both folders have records for the pictures, except for the last one. Which fit depends on the dataset's folder.
+    let of = |ds: &str| names[..5].iter().map(|n| format!("{ds}/images/train/{n}")).collect::<Vec<_>>();
+    let files = [of("shapes"), of("moved")].concat();
+    let bank = home.features(&files, 3);
+    let distill = DistillConfig::new_vfm(bank.display().to_string(), 1.0);
+    let cfg = TrainConfig { distill: Some(distill), ..cfg() };
+    let shas = || ["meta.json", "features.bin"].map(|f| sha_of(&bank.join(f)));
+    let recorded = |home: &Home| {
+        let record = home.record();
+        [0usize, 1].map(|i| record["outside"]["features"][i]["sha256"].as_str().unwrap().to_string())
+    };
+    let first = shas();
+
+    // Other files take their place before the first step.
+    let other = [of("moved"), of("shapes")].concat();
+    let mut t = home.start(cfg.clone()).unwrap();
+    home.features(&other, 4);
+    assert!(shas().iter().zip(&first).all(|(a, b)| a != b));
+    t.keep_start_record().unwrap();
+    assert_eq!(recorded(&home), first);
+    drop(t);
+
+    std::fs::remove_dir_all(&home.run).unwrap();
+    home.features(&files, 3);
+    home.start(cfg.clone()).unwrap().run().unwrap();
+    assert_eq!(recorded(&home), first);
+    assert_eq!(
+        home.record()["outside"]["matched_features"],
+        json!({"images": 5, "sha256": sha256_hex(b"0 0\n0 1\n0 2\n0 3\n0 4\n-\n")})
+    );
+    home.resume().unwrap().keep_start_record().unwrap();
+    // A resume that opened others is refused, although the right ones are back when it compares.
+    home.features(&files, 4);
+    let mut t = home.resume().unwrap();
+    home.features(&files, 3);
+    assert!(error(t.keep_start_record()).contains("cached features (distill.vfm_dir)"));
+    drop(t);
+
+    // In another folder the same pictures get the other records.
+    let moved = home.ds.with_file_name("moved");
+    let back = std::mem::replace(&mut home.ds, moved);
+    std::fs::rename(&back, &home.ds).unwrap();
+    let e = error(home.resume().unwrap().keep_start_record());
+    assert!(e.contains("other cached features than at the start"), "{e}");
+    std::fs::rename(&home.ds, &back).unwrap();
+    home.ds = back;
+    home.resume().unwrap().keep_start_record().unwrap();
+
+    // All workers read one bank, so the record is about every one of them.
+    std::fs::remove_dir_all(&home.run).unwrap();
+    let devices = || vec![Device::Cpu, Device::Cpu];
+    let one_bank = |t: &LocalSwarmTrainer| {
+        let bank = |t: &Trainer| t.loader.config().vfm.clone().unwrap();
+        Arc::ptr_eq(&bank(&t.trainers[0]), &bank(&t.trainers[1]))
+    };
+    let mut t = LocalSwarmTrainer::new(cfg, devices(), home.data(), home.until(1)).unwrap();
+    assert!(one_bank(&t));
+    t.run().unwrap();
+    assert_eq!(recorded(&home), first);
+    let last = home.run.join("weights/last.folo");
+    let t =
+        LocalSwarmTrainer::resume(last, devices(), home.data(), home.until(2), ResumeOverrides::default());
+    assert!(one_bank(&t.unwrap()));
 }
 
 #[test]

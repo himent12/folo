@@ -391,6 +391,11 @@ impl DataLoader {
         &self.shared.cfg
     }
 
+    /// The record in [`LoaderConfig::vfm`] of each image of the dataset, `None` for an image without one.
+    pub fn vfm_slots(&self) -> Option<&[Option<VfmLoc>]> {
+        self.shared.vfm_slots.as_deref()
+    }
+
     /// Nominal output `[width, height]` in pixels (`[cfg.imgsz, cfg.imgsz]` for square loaders).
     pub fn output_size(&self) -> [u32; 2] {
         self.shared.output_size

@@ -125,7 +125,7 @@ pub(super) fn resume(
     } else {
         stored.data_format
     };
-    let (ds, _) = open_data(data_arg, format, stored.start_record, out).map_err(|e| {
+    let (ds, _) = open_data(data_arg, format, stored.start_record, args.cache, out).map_err(|e| {
         if args.data.is_none() && e.code == "dataset_not_found" {
             return e.hint("the run used this dataset; if it has moved, pass its new path with --data");
         }
