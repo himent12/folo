@@ -534,7 +534,7 @@ impl GpuContext {
 
 #[cfg(test)]
 mod tests {
-    use super::AdapterSummary;
+    use super::*;
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
