@@ -1,13 +1,11 @@
-//! Idle sweeper that releases cached GPU and CPU buffers, predictors and image memory after inference inactivity.
-//!
-//! Predictions, evaluations, profiles, benchmarks and training runs count as activity. Reinforcement learning and world
-//! runs do not: a release can fall into one of them. It frees only buffers that are not in use, so no result changes.
+//! Idle sweeper that releases cached GPU and CPU buffers, predictors and image memory after inactivity.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use folo_core::Device;
+use folo_core::cpu::{buffer_cache_bytes, clear_buffer_cache};
 use folo_data::ImageDecoder;
 
 use crate::engine::{self, Predictors};
@@ -21,10 +19,6 @@ pub(super) struct GpuIdle {
     active: AtomicUsize,
     gpu_used: AtomicBool,
     gpu: AtomicUsize,
-    /// Whether requests, runs or dropped models may have left CPU buffers in the engine's cache since it was emptied.
-    cpu_used: AtomicBool,
-    /// When a training run was last seen. Runs do not go through [`GpuIdle::using`].
-    run_ms: AtomicU64,
     pub(super) release_after_ms: AtomicU64,
     pub(super) predictors_after_ms: AtomicU64,
 }
@@ -37,8 +31,6 @@ impl GpuIdle {
             active: AtomicUsize::new(0),
             gpu_used: AtomicBool::new(false),
             gpu: AtomicUsize::new(0),
-            cpu_used: AtomicBool::new(false),
-            run_ms: AtomicU64::new(0),
             release_after_ms: AtomicU64::new(GPU_IDLE_RELEASE.as_millis() as u64),
             predictors_after_ms: AtomicU64::new(PREDICTOR_IDLE.as_millis() as u64),
         }
@@ -52,42 +44,17 @@ impl GpuIdle {
         Device::Gpu(self.gpu.load(Ordering::SeqCst))
     }
 
-    /// Whether no request has run for `ms` milliseconds.
-    fn unused(&self, ms: &AtomicU64) -> bool {
-        // `active` first: a request that ends writes the time before it leaves `active`.
-        self.active.load(Ordering::SeqCst) == 0
-            && self.now_ms().saturating_sub(self.last_ms.load(Ordering::SeqCst)) >= ms.load(Ordering::Relaxed)
-    }
-
     /// Frees the memory kept for the next images when no request has needed it for the release time. Returns whether it
     /// did.
     fn release_images(&self, images: &ImageDecoder) -> bool {
-        let unused = self.unused(&self.release_after_ms);
+        // `active` first: a request that ends writes the time before it leaves `active`.
+        let unused = self.active.load(Ordering::SeqCst) == 0
+            && self.now_ms().saturating_sub(self.last_ms.load(Ordering::SeqCst))
+                >= self.release_after_ms.load(Ordering::Relaxed);
         if unused {
             images.clear();
         }
         unused
-    }
-
-    /// Notes that a training run is queued or active, or has just ended.
-    fn run_seen(&self) {
-        self.run_ms.store(self.now_ms(), Ordering::SeqCst);
-        self.cpu_used.store(true, Ordering::SeqCst);
-    }
-
-    /// Gives the system back the CPU buffers that the engine keeps for reuse (up to 1 GiB), once after each use and only
-    /// when no request or run has needed them for as long as cached predictors are kept. Before that, the next picture
-    /// would have to get them from the system again. Afterwards it has to load its model anyway. Returns whether it did.
-    fn release_cpu_buffers(&self) -> bool {
-        let release = self.unused(&self.predictors_after_ms)
-            && self.now_ms().saturating_sub(self.run_ms.load(Ordering::SeqCst))
-                >= self.predictors_after_ms.load(Ordering::Relaxed)
-            && self.cpu_used.swap(false, Ordering::SeqCst);
-        if release {
-            folo_core::cpu::clear_buffer_cache();
-            trim_heap();
-        }
-        release
     }
 
     pub(super) fn using(self: &Arc<Self>) -> GpuUse {
@@ -96,9 +63,30 @@ impl GpuIdle {
     }
 }
 
-/// Gives freed memory back to the system. glibc keeps freed blocks of up to 32 MiB for itself, and most buffers of a
-/// model are smaller: without this, more than half of an emptied buffer cache stays with the process. The C libraries of
-/// other systems have no such call.
+/// What the sweeper knows about the CPU buffers that the engine keeps for reuse (up to 1 GiB). Everything that
+/// calculates on the CPU changes how many bytes that are, also exports and training runs, which do not go through
+/// [`GpuIdle::using`]. So a size that stays the same means that nobody needs them. If it stays the same by chance,
+/// freeing them costs a little time but changes no result: buffers in use are not in the cache.
+#[derive(Default)]
+struct CpuCache {
+    bytes: usize,
+    /// When `bytes` last changed, or when the cache was last emptied.
+    since_ms: u64,
+}
+
+impl CpuCache {
+    /// Notes the size at `now_ms`. Returns whether the cache holds something and has not changed for `quiet_ms`.
+    fn unused(&mut self, bytes: usize, now_ms: u64, quiet_ms: u64) -> bool {
+        if bytes != self.bytes {
+            *self = CpuCache { bytes, since_ms: now_ms };
+        }
+        bytes > 0 && now_ms.saturating_sub(self.since_ms) >= quiet_ms
+    }
+}
+
+/// Gives freed memory back to the system, as far as the C library can. glibc keeps freed blocks of up to 32 MiB for
+/// itself, and most buffers of a model are smaller: without this, more than half of an emptied buffer cache stays with
+/// the process. The C libraries of other systems have no such call and may keep some of it.
 fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: `malloc_trim` takes no pointers, locks the heap itself and may be called from any thread.
@@ -134,7 +122,6 @@ impl Drop for GpuUse {
         if self.gpu.load(Ordering::SeqCst) {
             self.idle.gpu_used.store(true, Ordering::SeqCst);
         }
-        self.idle.cpu_used.store(true, Ordering::SeqCst);
         self.idle.last_ms.store(self.idle.now_ms(), Ordering::SeqCst);
         self.idle.active.fetch_sub(1, Ordering::SeqCst);
     }
@@ -147,7 +134,7 @@ pub(super) fn spawn_idle_sweeper(
     runs: Weak<Runs>,
 ) {
     let spawned = std::thread::Builder::new().name("folo-gpu-idle".into()).spawn(move || {
-        let (mut dropped, mut runs_seen) = (None, 0);
+        let (mut dropped, mut cpu) = (None, CpuCache::default());
         loop {
             let Some(tick) =
                 idle.upgrade().map(|g| g.release_after_ms.load(Ordering::Relaxed).clamp(50, 10_000) / 2)
@@ -161,26 +148,31 @@ pub(super) fn spawn_idle_sweeper(
                 return;
             };
             g.release_images(&images);
-            // The counter also shows a run that started and ended since the last look.
-            let (busy, count) = (runs.busy(), runs.activity());
-            if busy || count != runs_seen {
-                runs_seen = count;
-                g.run_seen();
-            }
-            if busy || g.active.load(Ordering::SeqCst) > 0 {
+            if g.active.load(Ordering::SeqCst) > 0 || runs.busy() {
                 continue;
             }
             let last = g.last_ms.load(Ordering::SeqCst);
-            let since = g.now_ms().saturating_sub(last);
-            if since >= g.predictors_after_ms.load(Ordering::Relaxed) && dropped != Some(last) {
-                dropped = Some(last);
-                if predictors.clear() {
-                    g.gpu_used.store(true, Ordering::SeqCst);
+            let now = g.now_ms();
+            let since = now.saturating_sub(last);
+            let keep = g.predictors_after_ms.load(Ordering::Relaxed);
+            let cpu_unused = cpu.unused(buffer_cache_bytes(), now, keep);
+            if since >= keep {
+                if dropped != Some(last) {
+                    dropped = Some(last);
+                    if predictors.clear() {
+                        g.gpu_used.store(true, Ordering::SeqCst);
+                    }
+                    // The weights of a model on the CPU go into the cache. That does not count as use.
+                    cpu.bytes = buffer_cache_bytes();
                 }
-                // The weights of a dropped model on the CPU go into the buffer cache.
-                g.cpu_used.store(true, Ordering::SeqCst);
+                // Not earlier: the next picture would have to get its buffers from the system again. Now it has to load
+                // its model anyway.
+                if cpu_unused {
+                    clear_buffer_cache();
+                    trim_heap();
+                    cpu = CpuCache { bytes: buffer_cache_bytes(), since_ms: now };
+                }
             }
-            g.release_cpu_buffers();
             if since >= g.release_after_ms.load(Ordering::Relaxed) && g.gpu_used.swap(false, Ordering::SeqCst)
             {
                 engine::release_gpu_memory(g.release_device());
@@ -241,24 +233,16 @@ mod tests {
     }
 
     #[test]
-    fn cpu_buffers_are_freed_once_after_the_last_request_or_run() {
-        let idle = Arc::new(GpuIdle::new());
-        drop(idle.using());
-        idle.release_after_ms.store(0, Ordering::Relaxed);
-        assert!(!idle.release_cpu_buffers(), "while the models are kept");
-        idle.predictors_after_ms.store(0, Ordering::Relaxed);
-        let request = idle.using();
-        assert!(!idle.release_cpu_buffers(), "while a request runs");
-        drop(request);
-        assert!(idle.release_cpu_buffers());
-        assert!(!idle.release_cpu_buffers(), "nothing has used the CPU since");
-        drop(idle.using());
-        assert!(idle.release_cpu_buffers());
-
-        idle.run_seen();
-        idle.predictors_after_ms.store(60_000, Ordering::Relaxed);
-        assert!(!idle.release_cpu_buffers(), "right after a run");
-        idle.predictors_after_ms.store(0, Ordering::Relaxed);
-        assert!(idle.release_cpu_buffers(), "no request has to follow");
+    fn cpu_buffers_are_unused_once_their_size_stays_the_same() {
+        let mut cpu = CpuCache::default();
+        assert!(!cpu.unused(0, 1_000, 300), "nothing to free");
+        assert!(!cpu.unused(70, 2_000, 300), "just used");
+        assert!(!cpu.unused(70, 2_299, 300));
+        assert!(cpu.unused(70, 2_300, 300));
+        assert!(!cpu.unused(50, 2_301, 300), "used again");
+        assert!(!cpu.unused(70, 2_600, 300), "and again");
+        assert!(cpu.unused(70, 2_900, 300));
+        assert!(!cpu.unused(0, 2_901, 300), "emptied");
+        assert!(!cpu.unused(0, 9_000, 300));
     }
 }

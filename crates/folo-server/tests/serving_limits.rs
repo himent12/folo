@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use common::{Http, wait_async};
+use folo_core::Tensor;
 use folo_core::cpu::buffer_cache_bytes;
 use folo_server::api::{Run, RunStatus};
 use folo_server::{Fingerprint, MockStore, Options, RealStore, Server};
@@ -136,9 +137,9 @@ fn dataset_checks_do_not_wait_for_the_global_rayon_pool() {
     assert_eq!(got.expect("the check waited for the global pool").files, files);
 }
 
-/// A training run on the CPU leaves its buffers in the engine's cache. They go even if no request follows.
+/// Training runs and exports leave buffers in the engine's cache without a request. They go too, each time.
 #[test]
-fn an_idle_server_keeps_no_cpu_buffers_of_a_finished_run() {
+fn an_idle_server_keeps_no_cpu_buffers() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TestDir::new("serving-limits-idle");
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -158,8 +159,11 @@ fn an_idle_server_keeps_no_cpu_buffers_of_a_finished_run() {
             .await;
         assert_eq!(done.status, RunStatus::Completed);
         assert!(most.get() > 0, "the run never used the cache, so this test shows nothing");
-        wait_async("the buffers are freed", PATIENCE, || async { (buffer_cache_bytes() == 0).then_some(()) })
-            .await;
+        let freed = || async { (buffer_cache_bytes() == 0).then_some(()) };
+        wait_async("the buffers of the run are freed", PATIENCE, freed).await;
+        drop(Tensor::zeros([1 << 20]));
+        assert!(buffer_cache_bytes() > 0, "the tensor never used the cache, so this test shows nothing");
+        wait_async("the buffers of a later use are freed", PATIENCE, freed).await;
     });
     rt.shutdown_timeout(Duration::from_secs(10));
 }
