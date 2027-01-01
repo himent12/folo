@@ -559,13 +559,11 @@ impl GpuContext {
         usage: wgpu::BufferUsages,
     ) -> Result<wgpu::Buffer> {
         #[cfg(test)]
-        if self
-            .inner
-            .plan_room
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |room| room.checked_sub(size))
-            .is_err()
         {
-            return Err(GpuError::OutOfMemory("asked for by a test".into()));
+            let Some(left) = self.inner.plan_room.load(Ordering::Relaxed).checked_sub(size) else {
+                return Err(GpuError::OutOfMemory("asked for by a test".into()));
+            };
+            self.inner.plan_room.store(left, Ordering::Relaxed);
         }
         self.try_create_buf_oom(label, size, usage, false)
     }
