@@ -18,7 +18,7 @@ cargo folo doctor        # builds the CLI on first use (a few minutes), then pri
 
 `cargo folo ...` is an alias for `cargo run --release -p folo-cli -- ...` (`.cargo/config.toml`). Every `folo`
 command below works as `cargo folo` from the checkout. You can also put the built binary on your `PATH`
-(`target/release/folo`, or `cargo install --path crates/folo-cli`).
+(`target/release/folo`, or `cargo install --locked --path crates/folo-cli`).
 
 `folo doctor` lists your GPU adapters and the one FOLO picks (`FOLO uses [0] NVIDIA GeForce RTX 4080 SUPER
 (Vulkan)`). To choose a different one, set `FOLO_GPU_ADAPTER=<index or name substring>`, or limit the backends with
