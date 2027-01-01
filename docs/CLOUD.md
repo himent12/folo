@@ -110,7 +110,14 @@ stopped run shows exactly where it stopped):
   copy runs on its own thread (`folo-cloud-copy-<id>`), so the live view, a stop and the collection at the end never
   wait for it (a large checkpoint takes minutes on a slow link). It fetches into a staging file that only the run's
   own thread moves into place, so a copy that outlives its run cannot put an old checkpoint over a newer one. One
-  that fails is tried again at least a minute later, not at every epoch.
+  that fails is tried again at least a minute later, not at every epoch. Every copy is opened, and its checksum
+  compared, before it replaces the one before it; `last.folo` must also have a training state. A damaged copy is
+  thrown away and the earlier one stays; the log says so once, and after three early retries the file is fetched only
+  as often as a good one. A copy that this version of FOLO cannot read, but whose checksum is right, is kept; as
+  `last.folo` only if it is marked as a checkpoint. At the end of the run a damaged copy is not fetched again, so it
+  does not keep the instance: the run fails with `cloud_sync_failed`. It can be resumed if an incomplete `last.folo`
+  remains. If only `best.folo` was damaged, the finished `weights/last.folo` stays in the run's folder and can be used
+  by its path, for example with `--weights`.
 - **Stopping.** `POST /api/runs/{id}/stop` stops the worker's run, collects its checkpoint and releases the
   instance; before `training` it releases at once. `Run.model_id` is set as for a local run, and a stop after the
   worker's last batch changes nothing, as for a local run: the run ends `completed` with all its results.
@@ -154,10 +161,13 @@ stopped run shows exactly where it stopped):
   terminate`), a user stop request (`POST /api/runs/{id}/stop` — a stop requested during recovery backoff cancels
   recovery immediately and ends the run `stopped` without launching a replacement), an expired `max_hours` deadline, on
   `remote` servers, or before any checkpoint has been synced. Once the retry budget is exhausted, the run fails with
-  `cloud_instance_lost` and keeps `weights/last.folo` on disk so it can still be resumed manually.
+  `cloud_instance_lost` and keeps `weights/last.folo` on disk so it can still be resumed manually. If that file is
+  damaged, nothing is rented: the run fails with `cloud_instance_lost`, and `Run.error` names the damaged file.
 - **Resuming.** `POST /api/runs` with `resume_run_id` resumes a stopped or failed cloud run on a new instance of
   its `compute` (which may change, like `device`), with a new `Run.cloud`: the copied `weights/last.folo` is
-  uploaded and the worker continues it (`checkpoint`, docs/API.md), so the step numbers go on. With `"compute":
+  uploaded and the worker continues it (`checkpoint`, docs/API.md), so the step numbers go on. The file is opened and
+  checked first: a damaged checkpoint (`422 invalid_weights`) or a finished one (`409 run_not_resumable`) is refused
+  before anything is rented, and the run stays as it was. With `"compute":
   null` the run resumes on this machine instead and is a local run from then on (no `Run.cloud`; what its
   instances cost stays in its log).
 - **Restarts.** Once it trains, a cloud run does not need this server: close the laptop and it keeps training. A

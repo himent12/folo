@@ -447,4 +447,4 @@ impl folo_vision::train::EpochHook for HoldHook {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -115,6 +115,20 @@ impl Container {
         &bytes[self.data_start..]
     }
 
+    /// CRC-32 of the data section of `path`, the file whose header this is. For a file with metadata that this version
+    /// cannot read. An open one has [`ModelFile::data_crc32`](super::ModelFile::data_crc32).
+    pub fn read_data_crc32(&self, path: &Path) -> Result<u32> {
+        let mut f = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
+        f.seek(SeekFrom::Start(self.data_start as u64)).map_err(|e| Error::io(path, e))?;
+        let (mut crc, mut part) = (crc32fast::Hasher::new(), vec![0; 1 << 20]);
+        loop {
+            match f.read(&mut part).map_err(|e| Error::io(path, e))? {
+                0 => return Ok(crc.finalize()),
+                n => crc.update(&part[..n]),
+            }
+        }
+    }
+
     /// Read and validate only the header of `path` (`8 + N` bytes) without reading tensor payloads.
     pub fn read_header(path: &Path) -> Result<Self> {
         let f = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
@@ -544,6 +558,7 @@ mod tests {
             &[0; 8],
         );
         let (whole, header) = (Container::parse(&ok).unwrap(), read(&ok).unwrap());
+        assert_eq!(header.read_data_crc32(&path).unwrap(), crc32fast::hash(&[0; 8]));
         assert_eq!((header.metadata, header.tensors), (whole.metadata, whole.tensors));
         let long = [ok.as_slice(), &[0]].concat();
         for bad in [&long[..], &ok[..ok.len() - 1]] {
