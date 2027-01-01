@@ -460,9 +460,9 @@ With `--track`, the tracker counts processed frames and does not know the time b
 a lost track waits `N` times as long for its object: divide `--track-buffer` by `N` (but keep at least 1) for about
 the same time. Objects also move farther from one processed frame to the next. Until a track knows its object's speed,
 the next box has to overlap the last one (`--track-match-iou`), so with the default settings an object that moves more
-than about two thirds of its own width in between gets a new ID. At 30 frames per second, that is 20 widths per second
-for `N = 1` and 4 for `N = 5`. A box that scores under `--track-high-thresh` needs an overlap of a half, so there it
-is only a third of the width. An object that suddenly turns back can lose its ID at about half that speed.
+than about two thirds of its own width in between can lose its ID. At 30 frames per second, that is 20 widths per
+second for `N = 1` and 4 for `N = 5`. A box that scores under `--track-high-thresh` needs an overlap of a half, so
+there it is only a third of the width. An object that suddenly turns back can lose its ID at about half that speed.
 
 With `--json`, each processed frame is flushed immediately as one compact JSON line:
 `{"event":"prediction","frame":0,"source_frame":0,"timestamp_ms":...,"source":"...","width":W,"height":H,"image":{"width":W,"height":H},"boxes":[...],"timing":{...},"device":"...","dtype":"...","saved":...}`
@@ -994,8 +994,10 @@ writes the resulting `weights` file atomically to `-o` / `--output`:
   an empty `trials` list.
 - **Fusion & provenance.** Unfused inputs produce unfused `weights` files by default (ready for `folo val`,
   `folo predict`, `folo train --weights`, or LUT packing); pass `--fuse-bn` to fold Conv+BN pairs on export (`folo.fused
-  = "true"`). Provenance (input file names, normalized weights, sources, flags, `bn_recalibrate` summary when
-  recalibrated, and `greedy` candidate/trial/selection summary when `--greedy-data` is used) is recorded in `folo.soup`.
+  = "true"`). Unfused `folo2-*` inputs take `--fuse-bn` only with `--recalibrate-data` or `--greedy-data`; without them,
+  average first and fuse the result with `folo export`. Provenance (input file names, normalized weights, sources,
+  flags, `bn_recalibrate` summary when recalibrated, and `greedy` candidate/trial/selection summary when
+  `--greedy-data` is used) is recorded in `folo.soup`.
 - **`--json`.** Emits one record: `{"event":"done","path","inputs","weights","sources","arch","task","tensors",
   "float_tensors","non_float_tensors","use_ema","fused","bytes","seconds"}`, plus `"recalibrated_layers"`,
   `"recalibrated_batches"`, `"recalibrated_images"`, and `"device"` when `--recalibrate-data` is used, and `"greedy"`
@@ -1027,7 +1029,7 @@ Structurally slims a trained `.folo` detector (or training checkpoint, preferrin
 - **`--json`.** Emits one record: `{"event":"done","input","output","arch","before_params","after_params","before_bytes","after_bytes","fused","dtype","operations","stripped_tables","seconds"}`.
 
 ```sh
-# Slim an inflated FOLO v2 checkpoint for short recovery fine-tuning (unfused f32)
+# Slim a FOLO v2 model trained with --recipe frontier --head o2o for short recovery fine-tuning (unfused f32)
 folo weights condense runs/v2/weights/best.folo -o condensed-ft.folo --sparse-layers 1 --fdr-loops 1 --drop-o2o --dtype f32
 folo train --data ./dataset --weights condensed-ft.folo --epochs 10
 
