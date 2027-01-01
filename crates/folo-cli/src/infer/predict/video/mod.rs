@@ -500,7 +500,7 @@ fn output_fps(
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
         target.transport(&mut cmd, timeout);
         cmd.arg("-i").arg(input_arg).args(["-map", "0:V:0", "-an", "-sn", "-dn", mode, "cfr"]);
-        cmd.args(["-frames:v", "1", "-f", "framecrc", "-"]);
+        cmd.args(["-frames:v", "1", "-f", "framecrc", "pipe:"]);
         match run_command_with_cancel(cmd, cancel_slot.clone(), timeout) {
             Ok((status, stdout, _)) if status.success() => return Ok(parse_framecrc_fps(&stdout)),
             Err(e) if e.kind() == ErrorKind::Interrupted => {
