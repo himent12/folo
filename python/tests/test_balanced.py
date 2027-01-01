@@ -136,7 +136,7 @@ class TestBalanced(unittest.TestCase):
             ({}, (True, False, "coco_o2m")), ({"coco_fit": "false"}, (False, False, "custom_o2m")), ({"classes": cat}, (True, False, "custom_o2m")),
             ({"onnx.reg_max": "8"}, (True, False, "custom_o2m")),
             ({"onnx.reg_max": "1"}, (True, False, "non_standard")), ({"config": '{"iou_head": true}'}, (True, True, "iou_head")),
-            ({"config": '{"iou_head": null}'}, (True, False, "coco_o2m")),
+            ({"config": '{"iou_head": null}'}, (True, False, "coco_o2m")), ({"onnx.iou_head": "true"}, (True, True, "iou_head")),
         ):
             about = {**coco(), **{f"folo.{key}": value for key, value in changes.items()}}
             with self.subTest(changes):

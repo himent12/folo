@@ -550,12 +550,12 @@ int32_t folo_detector_predict_batch_rgb(
  * pixels of the `width` x `height` canvas, then a score in 0..1 for every class.
  * Places go stride by stride, each from left to right and top to bottom, as in a
  * FOLO export. Pass all of them, not only those over `conf`. Both sides of the
- * canvas are multiples of 32. The boxes come back in pixels of the canvas.
+ * canvas are multiples of 32 in 32..=8192. The boxes come back in its pixels.
  *
  * `model_json` says what the model is. Required: `classes` (their names),
- * `strides` (such as `[8,16,32]`) and `reg_max`. Optional: `coco_fit` (the
- * `folo.coco_fit` mark, default false), `iou_head` (default false),
- * `in_channels` (default 3) and `arch`.
+ * `strides` (such as `[8,16,32]`, each in 1..=8192) and `reg_max`. Optional:
+ * `coco_fit` (the `folo.coco_fit` mark, default false), `iou_head` (default
+ * false), `in_channels` (default 3) and `arch`.
  *
  * `options_json` may be NULL or empty. Supported fields: `preset`
  * (`"fast"|"balanced"`, default `"balanced"`), `task` (`"predict"|"val"`, for the

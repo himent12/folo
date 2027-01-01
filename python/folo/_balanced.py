@@ -44,7 +44,8 @@ class Fit(NamedTuple):
         """From the metadata of an ONNX file, which OpenVINO copies. Raises ``ValueError`` or ``TypeError`` for a broken one."""
         config = json.loads(metadata.get("folo.config", "null")) or {}
         bins = metadata.get("folo.onnx.reg_max", config.get("reg_max"))
-        return cls(int(bins) if bins is not None else None, metadata.get("folo.coco_fit") == "true", bool(config.get("iou_head")))
+        iou_head = bool(config.get("iou_head")) or metadata.get("folo.onnx.iou_head") == "true"
+        return cls(int(bins) if bins is not None else None, metadata.get("folo.coco_fit") == "true", iou_head)
 
     def profile(self, head: str, classes: Sequence[str], strides: Sequence[int]) -> str:
         """The ``checkpoint_profile`` of weights like these, or ``exported`` when the file does not say enough."""

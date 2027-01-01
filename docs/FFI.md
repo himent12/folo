@@ -186,10 +186,10 @@ from `folo export --format onnx --decode` and a one-to-many head. A one-to-one h
 - **`rows`** is the output `detections` of one picture: for every place `x1, y1, x2, y2` in pixels of the canvas, then the
   score of every class from 0 to 1. Pass all rows in the order of the graph, also those with low scores: boxes are fused
   before `conf` counts. `rows` is only read during the call.
-- **`width` and `height`** are those of the graph's input, both multiples of 32. The boxes come back in pixels of that
-  canvas, so map them to your picture yourself.
-- **`model_json`** needs `classes` (names), `strides` (`[8, 16, 32]`) and `reg_max`. Optional: `coco_fit` (`false`),
-  `iou_head` (`false`), `in_channels` (3) and `arch`. An exported ONNX file has them in its
+- **`width` and `height`** are those of the graph's input, both multiples of 32 from 32 to 8192. The boxes come back in
+  pixels of that canvas, so map them to your picture yourself.
+- **`model_json`** needs `classes` (names), `strides` (`[8, 16, 32]`, each from 1 to 8192) and `reg_max`. Optional:
+  `coco_fit` (`false`), `iou_head` (`false`), `in_channels` (3) and `arch`. An exported ONNX file has them in its
   [metadata](CLI.md#onnx-export).
 - **`options_json`** takes `preset` (`"balanced"` or `"fast"`), `task` (`"predict"` or `"val"`, which sets the defaults of
   `conf` and `multi_label`), `conf`, `iou`, `max_det`, `multi_label`, `fusion`, `fusion_iou`, `score`, `per_class_conf` and

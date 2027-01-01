@@ -293,7 +293,7 @@ def _network(folder: Path) -> Path:
 def _openvino_fit(graph: Any) -> Fit:
     """From the metadata of the ONNX file that the network was converted from, for folders whose card is from an earlier export."""
     found = {}
-    for name in ("folo.config", "folo.onnx.reg_max", "folo.coco_fit"):
+    for name in ("folo.config", "folo.onnx.reg_max", "folo.onnx.iou_head", "folo.coco_fit"):
         if graph.has_rt_info(["framework", name]):
             found[name] = str(graph.get_rt_info(["framework", name]).value)
     return Fit.read(found)
@@ -490,7 +490,7 @@ class ExportedDetector:
             task="detect", device=session.device, adapter=None, precision=precision, precision_fallback=None,
             tensor_cores=False, tensor_cores_status=None, imgsz=self._imgsz, model_imgsz=card.imgsz or self._imgsz,
             in_channels=3, num_classes=len(self._classes), classes=self._classes,
-            head_mode=self._head, has_o2o=self._head == "o2o", has_iou_head=fit.iou_head or card.quality_alpha > 0,
+            head_mode=self._head, has_o2o=self._head == "o2o", has_iou_head=fit.iou_head,
             coco_fit=fit.coco_fit, checkpoint_profile=profile,
             is_int8=False, raw_json={"runtime": session.runtime, "format": self.format, **card.metadata},
         )
