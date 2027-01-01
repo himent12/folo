@@ -101,14 +101,13 @@ pub struct AdaptiveCropOutput {
 
 /// Stateful batched runner for motion-guided adaptive high-resolution cropping over any [`OmniModel`].
 ///
-/// Reuses scratch buffers (`crop_scratch`, `planar_buf`) and [`AdaptiveCropProposer`]'s temporal
+/// Reuses a scratch buffer (`crop_scratch`) and [`AdaptiveCropProposer`]'s temporal
 /// buffers across frames, and supports an optional `class_remap` table when running a dedicated
 /// subset/reordered crop detector alongside a primary detector.
 #[derive(Clone, Debug)]
 pub struct AdaptiveCropRunner {
     proposer: AdaptiveCropProposer,
     crop_scratch: Image,
-    planar_buf: Vec<f32>,
     class_remap: Option<Vec<Option<u32>>>,
 }
 
@@ -118,7 +117,6 @@ impl AdaptiveCropRunner {
         Ok(Self {
             proposer: AdaptiveCropProposer::new(cfg)?,
             crop_scratch: Image { width: 0, height: 0, data: Vec::new() },
-            planar_buf: Vec::new(),
             class_remap: None,
         })
     }
@@ -224,7 +222,6 @@ impl AdaptiveCropRunner {
                 &effective_crop_nms,
                 iou_alpha,
                 &mut self.crop_scratch,
-                &mut self.planar_buf,
                 CALLER,
             )
         })?;

@@ -442,7 +442,9 @@ pub fn image_to_neg_one_tensor(img: &Image, device: Device, dtype: DType) -> Res
         w,
         h
     );
-    let mut planar = vec![0.0f32; 3 * plane];
+    // Dropping the tensor puts its buffer into the cache. It has to come from there, or the cache grows with
+    // every picture.
+    let mut planar = folo_core::cpu::take_buffer(3 * plane);
     pack_rgb_neg_one(&img.data, &mut planar, plane);
     to_device_dtype(Tensor::from_vec(planar, [1, 3, h, w])?, device, dtype)
 }
@@ -517,7 +519,7 @@ fn pack_context_episodes(
     )?;
     let total_elems =
         checked_dims_prod(&[b, ep_elems], label, &format!("[{b}, {}, {h}, {w}]", 3 * context_len))?;
-    let mut buf = vec![0.0f32; total_elems];
+    let mut buf = folo_core::cpu::take_buffer(total_elems); // as in image_to_neg_one_tensor
     for (ep_idx, frames) in episodes.iter().enumerate() {
         let ep_dst = &mut buf[ep_idx * ep_elems..(ep_idx + 1) * ep_elems];
         pack_episode_context(frames, context_len, expected_size, batched.then_some(ep_idx), ep_dst)?;
