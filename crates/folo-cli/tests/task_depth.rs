@@ -157,7 +157,7 @@ fn the_scores_are_those_of_the_maps_that_predict_saves() {
     for flags in ["", " --save-maps"] {
         let e =
             t.usage(&format!("predict --model @depth.folo @data/images/val --save @data/depths/val{flags}"));
-        assert!(vs(&e["message"]).contains("or its depth map"), "{e}");
+        assert!(vs(&e["message"]).contains("would overwrite the depth map of"), "{e}");
         assert_eq!(bytes(), before, "{flags}");
     }
 }

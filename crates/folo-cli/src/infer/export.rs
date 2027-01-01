@@ -78,7 +78,7 @@ impl ExportTarget {
         self.dtype.as_str().to_ascii_lowercase()
     }
 
-    /// Writes an ONNX graph made with `opts` and reports it.
+    /// Writes an ONNX graph made with `opts` and reports it. `--max-det` is refused for a graph that does not select.
     pub(crate) fn publish_onnx(
         &self,
         args: &ExportArgs,
@@ -88,6 +88,10 @@ impl ExportTarget {
         mut output: OutputFile,
         out: Out,
     ) -> Result<(), CliError> {
+        if args.max_det.is_some() && !x.metadata.contains_key("folo.onnx.max_det") {
+            return Err(usage_err("--max-det does not apply: this graph gives every box, not the best ones")
+                .hint("only --decode with the one-to-one head of an o2o model selects boxes in the graph"));
+        }
         output.write_bytes(&x.bytes)?;
         let (out_path, axes) = (output.publish()?, self.axes);
         let val = |v: &OnnxValue| {
@@ -185,6 +189,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
             ("--half", args.half),
             ("--project-neck", args.project_neck),
             ("--decode", args.decode),
+            ("--max-det", args.max_det.is_some()),
             ("--head", args.head.is_some()),
         ];
         if let Some((flag, _)) = onnx_only.into_iter().find(|&(_, on)| on) {

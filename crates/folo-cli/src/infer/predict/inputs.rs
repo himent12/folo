@@ -52,8 +52,8 @@ impl Saved<'_> {
 
 impl Inputs {
     /// Finds the images of `args.sources`, and names their copies for `--save`, and their label files for `--save-txt` or
-    /// their maps for `--save-maps`. `task` is the model's, and `depths` says whether it predicts them.
-    pub(crate) fn open(args: &mut PredictArgs, task: &str, depths: bool) -> Result<Inputs, CliError> {
+    /// their maps for `--save-maps`. `task` is the model's.
+    pub(crate) fn open(args: &mut PredictArgs, task: &str) -> Result<Inputs, CliError> {
         check_pos("predict", "--vid-stride", args.vid_stride as u64)?;
         let limit = args.max_frames.unwrap_or(usize::MAX);
         check_pos("predict", "--max-frames", limit as u64)?;
@@ -68,8 +68,7 @@ impl Inputs {
         check_save_outside(args.save.as_deref(), &args.sources)?;
         let found = collect_images(&args.sources)?;
         let (stride, dangling) = (args.vid_stride, found.may_have_dangling_links);
-        let plan = if depths { save::plan_depth_pictures } else { save::plan };
-        let copies = args.save.as_deref().map(|dir| plan(dir, &found.paths, stride, limit, dangling));
+        let copies = args.save.as_deref().map(|dir| save::plan(dir, &found.paths, stride, limit, dangling));
         let [labels, _, maps] = folders(args);
         if let Some(maps) = &maps {
             mixes_with(&found.paths, maps, "--save-maps", "depth maps")?;

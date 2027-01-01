@@ -47,11 +47,10 @@ fn is_png(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
 }
 
-/// What to name for each input: its annotated copy, the picture of its depths, its label file or its depth map.
+/// What to name for each input: its annotated copy, its label file or its depth map.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Copy,
-    DepthPicture,
     Label,
     Map,
 }
@@ -61,14 +60,14 @@ impl Kind {
         match self {
             Self::Label => ".txt",
             Self::Map => ".png",
-            Self::Copy | Self::DepthPicture if is_png(input) => ".png",
-            Self::Copy | Self::DepthPicture => ".jpg",
+            Self::Copy if is_png(input) => ".png",
+            Self::Copy => ".jpg",
         }
     }
 
     fn flag(self) -> &'static str {
         match self {
-            Self::Copy | Self::DepthPicture => "--save",
+            Self::Copy => "--save",
             Self::Label => "--save-txt",
             Self::Map => "--save-maps",
         }
@@ -76,11 +75,11 @@ impl Kind {
 
     /// What a dataset has for each image that these files must not replace: its folder next to `images`, the extension and
     /// the name for people.
-    fn of_dataset(self) -> Option<(&'static str, &'static str, &'static str)> {
+    fn of_dataset(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Copy => None,
-            Self::Label => Some(("labels", "txt", "label file")),
-            Self::DepthPicture | Self::Map => Some(("depths", "png", "depth map")),
+            Self::Label => ("labels", "txt", "label file"),
+            // The copy of a PNG has the name of its depth map.
+            Self::Copy | Self::Map => ("depths", "png", "depth map"),
         }
     }
 }
@@ -198,7 +197,8 @@ fn empty_tree(dir: &Path) -> bool {
 
 enum Reservation<'a> {
     Taken,
-    Input(&'a Path),
+    /// An input image, or what the dataset has for it.
+    Input(&'a Path, Option<&'static str>),
     LinkTarget(&'a Path),
     DirectoryLink,
     Free(Check),
@@ -206,7 +206,7 @@ enum Reservation<'a> {
 
 #[derive(Default)]
 struct Checked<'a> {
-    inputs: HashMap<PathBuf, &'a Path>,
+    inputs: HashMap<PathBuf, (&'a Path, Option<&'static str>)>,
     missing_targets: MissingSet<&'a Path>,
     missing_barriers: MissingSet<&'a Path>,
     created_dirs: MissingSet<()>,
@@ -295,7 +295,7 @@ impl<'a> Checked<'a> {
                     match fs::symlink_metadata(dir) {
                         Ok(meta) if redirected(&meta) => {
                             let key = checked.existing(dir);
-                            checked.protect(key, src);
+                            checked.protect(key, src, None);
                         }
                         Err(_) => {
                             checked.unknown.get_or_insert(src);
@@ -312,7 +312,7 @@ impl<'a> Checked<'a> {
             let key = checked.existing(target.as_deref().unwrap_or(src));
             #[cfg(not(unix))]
             let key = target.or_else(|_| link_key(src));
-            checked.protect(key, src);
+            checked.protect(key, src, None);
             if missing && checked.protect_missing_target(src).is_err() {
                 checked.unknown.get_or_insert(src);
             }
@@ -321,7 +321,8 @@ impl<'a> Checked<'a> {
     }
 
     /// Predictions must not replace the labels or the depth map an input was trained with, next to it or in its dataset.
-    fn protect_labels(&mut self, images: &'a [(PathBuf, PathBuf)], folder: &str, extension: &str) {
+    fn protect_labels(&mut self, images: &'a [(PathBuf, PathBuf)], kind: Kind) {
+        let (folder, extension, file) = kind.of_dataset();
         let mut folders: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
         for (src, _) in images.iter().filter(|(src, _)| image_url(src).is_none()) {
             let dirs =
@@ -341,16 +342,16 @@ impl<'a> Checked<'a> {
                 // A label can be a link. Keep the link, even one without a target, and the file behind it.
                 for path in [fs::canonicalize(&label).ok(), Some(label)].into_iter().flatten() {
                     let key = self.existing(&path);
-                    self.protect(key, src);
+                    self.protect(key, src, Some(file));
                 }
             }
         }
     }
 
-    fn protect(&mut self, key: io::Result<PathBuf>, src: &'a Path) {
+    fn protect(&mut self, key: io::Result<PathBuf>, src: &'a Path, file: Option<&'static str>) {
         match key {
             Ok(key) => {
-                self.inputs.entry(key).or_insert(src);
+                self.inputs.entry(key).or_insert((src, file));
             }
             Err(_) => {
                 self.unknown.get_or_insert(src);
@@ -410,7 +411,7 @@ impl<'a> Checked<'a> {
                     if !seen.insert(entry.clone()) {
                         return Ok(());
                     }
-                    self.inputs.entry(entry).or_insert(src);
+                    self.inputs.entry(entry).or_insert((src, None));
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     self.missing_targets.insert(path, src);
@@ -419,7 +420,7 @@ impl<'a> Checked<'a> {
                 Err(e) => return Err(e),
                 Ok(_) if !chain_barriers.is_empty() => {
                     let entry = self.existing(&path)?;
-                    self.inputs.entry(entry).or_insert(src);
+                    self.inputs.entry(entry).or_insert((src, None));
                     for barrier in chain_barriers {
                         self.missing_barriers.insert(barrier, src);
                     }
@@ -559,8 +560,8 @@ impl<'a> Checked<'a> {
             }
             return Ok(res);
         };
-        if let Some(src) = self.inputs.get(entry) {
-            return Ok(Reservation::Input(src));
+        if let Some(&(src, file)) = self.inputs.get(entry) {
+            return Ok(Reservation::Input(src, file));
         }
         match fs::canonicalize(lookup) {
             Ok(path) => {
@@ -571,8 +572,8 @@ impl<'a> Checked<'a> {
                 }
                 #[cfg(unix)]
                 let path = self.existing(&path)?;
-                if let Some(src) = self.inputs.get(&path) {
-                    return Ok(Reservation::Input(src));
+                if let Some(&(src, file)) = self.inputs.get(&path) {
+                    return Ok(Reservation::Input(src, file));
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -597,7 +598,7 @@ impl<'a> Checked<'a> {
     }
 }
 
-/// Plan the selected names in order, retaining all original inputs for overwrite checks.
+/// Plan the selected names in order, retaining all original inputs and their depth maps for overwrite checks.
 pub(super) fn plan(
     dir: &Path,
     images: &[(PathBuf, PathBuf)],
@@ -606,17 +607,6 @@ pub(super) fn plan(
     may_have_dangling_links: bool,
 ) -> Result<Vec<Destination>, CliError> {
     plan_kind(Kind::Copy, dir, images, stride, limit, may_have_dangling_links)
-}
-
-/// [`plan`] for the pictures of a depth model. The depth maps of the inputs are protected as well.
-pub(super) fn plan_depth_pictures(
-    dir: &Path,
-    images: &[(PathBuf, PathBuf)],
-    stride: usize,
-    limit: usize,
-    may_have_dangling_links: bool,
-) -> Result<Vec<Destination>, CliError> {
-    plan_kind(Kind::DepthPicture, dir, images, stride, limit, may_have_dangling_links)
 }
 
 /// [`plan`] for the `--save-txt` files in `dir`. The labels of the inputs are protected as well.
@@ -681,8 +671,8 @@ fn plan_kind(
                 && rel.components().all(|c| matches!(c, Component::Normal(s) if ordinary(s)))
         });
     let mut checked = (!fresh).then(|| Checked::new(images));
-    if let (Some(checked), Some((folder, extension, _))) = (checked.as_mut(), kind.of_dataset()) {
-        checked.protect_labels(images, folder, extension);
+    if let Some(checked) = &mut checked {
+        checked.protect_labels(images, kind);
     }
     let mut used = HashSet::with_capacity(selected.len());
     let mut out = Vec::with_capacity(selected.len());
@@ -705,11 +695,10 @@ fn plan_kind(
             let check = match checked.as_mut().map(|c| c.reserve(&dst)) {
                 None => Ok(Check::Ready),
                 Some(Ok(Reservation::Taken)) => continue,
-                Some(Ok(Reservation::Input(src))) => {
-                    let what =
-                        kind.of_dataset().map_or(String::new(), |(_, _, file)| format!(" or its {file}"));
+                Some(Ok(Reservation::Input(src, file))) => {
+                    let what = file.map_or(String::new(), |file| format!("the {file} of "));
                     return Err(usage_err(format!(
-                        "{flag} would overwrite the input image {}{what}",
+                        "{flag} would overwrite {what}the input image {}",
                         json::path(src)
                     ))
                     .hint("pass a --save folder outside the source folders"));

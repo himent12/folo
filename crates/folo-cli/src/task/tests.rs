@@ -462,7 +462,7 @@ fn flags_of_depth_models_and_of_the_others_do_not_mix() {
         f.refuses(usage, "usage", flag.split(' ').next().unwrap(), &format!("{export} {flag}"));
     }
     let export = "export --model @depth.folo --output @no.folo --max-det 300";
-    f.refuses(usage, "usage", "--max-det is for models that find objects", export);
+    f.refuses(usage, "usage", "--max-det only applies to --format onnx", export);
     f.refuses(ExitCode::Runtime, "invalid_dataset", "no test images", &format!("{val} --split test"));
     f.refuses(ExitCode::NotFound, "dataset_not_found", "none", "val --model @depth.folo --data @none");
     assert!(["x", "no.onnx", "no.folo"].iter().all(|name| !f.at(name).exists()));

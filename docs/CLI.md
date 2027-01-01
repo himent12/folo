@@ -307,8 +307,9 @@ including images skipped by either flag. Copies may go through linked folders, b
 replace a directory link itself. FOLO also protects input entries and the targets that dangling
 input links could reach after output folders are created. These conflicts produce a `usage` error
 naming the threatened input or directory link before any copies are written.
-Existing unrelated output files can still be replaced. If an I/O error prevents checking a write,
-the affected write fails with `io_error`. An image that fails to decode never attempts a write.
+The [depth map](DATA.md#depth-maps) of an input is protected too, because the copy of `images/val/a.png` has the same
+name as `depths/val/a.png`. Existing unrelated output files can still be replaced. If an I/O error prevents checking a
+write, the affected write fails with `io_error`. An image that fails to decode never attempts a write.
 
 ### Class filters, labels and crops
 
@@ -516,7 +517,7 @@ never writes a partial file. No FOLO v1 model has such a part.
 | `--half` | off | f16 weights, input, activations and outputs (default name `<name>-f16.onnx`) |
 | `--project-neck` | off | [Project before upsampling](VISION.md#project-before-upsampling) at two joins in the neck. F32 graphs only. The default filename ends in `-projected.onnx` or `-decoded-projected.onnx`. |
 | `--decode` | off | decode in the graph (below) instead of the raw head outputs (default name `<name>-decoded.onnx`) |
-| `--max-det N` | 300 | `--decode` of an `o2o` model: detections per image, `K = min(N, A)` |
+| `--max-det N` | 300 | `--decode` of an `o2o` model: detections per image, `K = min(N, A)`. A `usage` error for every other graph |
 | `--head o2m\|o2o` | the model's | the head branch to export: an `o2o` model (trained with `--head o2o`) exports its one-to-one branch, or with `--head o2m` its one-to-many branch; the other branch's tensors are left out |
 
 **A graph in the shape of your camera (`--frame`).** A graph is a square by default. A 1280x720 picture fills only 640x360
