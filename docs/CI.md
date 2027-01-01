@@ -92,6 +92,8 @@ kernels use AVX2 or AVX-512. An ARM machine runs the portable kernels instead, a
 program ship them (docs/RELEASE.md).
 
 - It tests results, not speed. The times of a shared runner say nothing about an ARM machine.
+- The finished ARM wheel predicts only in `release.yml`, where it has to find the boxes of the x86 build
+  (docs/RELEASE.md, Python wheels).
 - It runs only when `folo-core` or what builds it changes, on `main` too: hosted jobs share one limit, and `folo-core`
   depends on no other crate of this repository.
 - `--no-fail-fast` shows every failure of a run, not only those of the first test program.

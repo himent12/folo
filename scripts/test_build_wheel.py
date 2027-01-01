@@ -338,6 +338,44 @@ class VerifyTest(WheelTest):
             self.assertEqual(folo.communicate(timeout=20)[0].strip(), b"late")
 
 
+class BoxesTest(WheelTest):
+    """`--boxes`: the installed wheel has to find the recorded boxes, and a check without boxes is no check."""
+
+    WANT = [{"class": 1, "name": "c1", "score": 0.8, "x1": 10.0, "y1": 20.0, "x2": 30.0, "y2": 40.0},
+            {"class": 1, "name": "c1", "score": 0.6, "x1": 11.0, "y1": 20.0, "x2": 31.0, "y2": 40.0},
+            {"class": 2, "name": "c2", "score": 0.5, "x1": 0.0, "y1": 0.0, "x2": 50.0, "y2": 60.0}]
+
+    def found(self, **change):
+        """The recorded boxes in another order, the first one with `change`."""
+        return [self.WANT[2], self.WANT[1], {**self.WANT[0], **change}]
+
+    def test_rounding_passes_and_is_reported(self):
+        score, px = bw.compare_boxes("run", self.WANT, self.found(score=0.80005, x2=30.04))
+        self.assertAlmostEqual(score, 0.00005)
+        self.assertAlmostEqual(px, 0.04)
+
+    def test_other_boxes_fail(self):
+        nan = float("nan")
+        for reason, found in (("moved", self.found(y1=20.06)), ("score", self.found(score=0.8002)),
+                              ("class", self.found(**{"class": 2})), ("name", self.found(name="c2")),
+                              ("no number", self.found(x1=nan)), ("no score", self.found(score=nan)),
+                              ("missing", self.found()[1:]), ("one too many", self.found() + [self.WANT[0]]),
+                              ("one twice, one missing", [self.WANT[2], self.WANT[1], self.WANT[1]]), ("none", [])):
+            with self.subTest(reason):
+                self.assertRaisesRegex(bw.WheelError, "run: the wheel", bw.compare_boxes, "run", self.WANT, found)
+
+    def test_nothing_to_compare_fails(self):
+        runs = [{"name": "a", "rect": True, "boxes": self.WANT}, {"name": "b", "rect": False, "boxes": []}]
+        empty = self.write("empty/x", b"").parent
+        for name, text in (("no runs", '{"runs": []}'), ("a run without boxes", json.dumps({"runs": runs})),
+                           ("other content", "[]"), ("damaged", "{")):
+            self.write(f"{name}/boxes.json", text.encode())
+        others = (self.tmp / name for name in ("missing", "no runs", "a run without boxes", "other content", "damaged"))
+        for folder in (empty, *others):
+            with self.subTest(folder.name):
+                self.assertRaisesRegex(bw.WheelError, "recorded boxes", bw.recorded_boxes, folder)
+
+
 class CommandTest(WheelTest):
     def run_main(self, *args):
         out, err = io.StringIO(), io.StringIO()
@@ -357,11 +395,35 @@ class CommandTest(WheelTest):
         wheel = self.tmp / "o" / report["wheel"]
         self.assertEqual(json.loads(self.run_main("--verify", wheel, "--no-install")[1]), report)
 
+    def test_boxes_are_part_of_the_check(self):
+        wheel, want = self.build(), BoxesTest.WANT
+        version, package = wheel.name.split("-")[1].replace(".dev0", "-dev"), os.path.join(os.sep, "venv", "folo")
+        smoke = {"lib": os.path.join(package, "x"), "package": package, "python": version, "library": version,
+                 "devices": ["cpu"]}
+        recorded = {"runs": [{"name": "a", "rect": True, "boxes": want}]}
+        folder = self.write("files/boxes.json", json.dumps(recorded).encode()).parent
+        # The install check runs in a folder of its own, so a path from here has to become an absolute one.
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(self.tmp)
+        for found, code in ((want, 0), (want[1:], 1)):
+            answers = ["", "", json.dumps(smoke), f"folo {version}", '{"web_source": "embedded"}', json.dumps([found])]
+            with self.subTest(code), mock.patch.object(bw, "_run", side_effect=answers) as run:
+                got, out, err = self.run_main("--verify", wheel, "--boxes", "files")
+                self.assertEqual(got, code, err)
+                self.assertEqual(run.call_args.args[0][-1], str(folder.resolve()))
+                if code == 0:
+                    self.assertEqual(json.loads(out)["prediction"]["boxes"], 3)
+                else:
+                    self.assertIn("2 boxes instead of 3", err)
+
     def test_mistakes_say_what_to_do(self):
         code, _, err = self.run_main("--platform", LINUX, "--bin-dir", self.tmp)
         self.assertEqual(code, 1)
         self.assertIn("cargo build --release -p folo-ffi -p folo-cli", err)
-        for args in ((), ("--platform", LINUX), ("--platform", LINUX, "--lib", "x"), ("--platform", LINUX, "--verify", "w")):
+        for args in ((), ("--platform", LINUX), ("--platform", LINUX, "--lib", "x"), ("--platform", LINUX, "--verify", "w"),
+                     ("--verify", "w", "--no-install", "--boxes", "b"),
+                     ("--platform", LINUX, "--bin-dir", "x", "--boxes", "b")):
             self.assertEqual(self.run_main(*args)[0], 2, args)
 
 

@@ -39,6 +39,9 @@ is never released: the workflow refuses its tag. Builds without a tag, such as a
    notes and what would happen to the draft. The assets are uploaded as the run's `release-<version>` artifact.
    Download it (`gh run download <run id> -n release-0.2.0 -D dist`) to try the binaries before tagging (see
    [Checking a build](#checking-a-build)).
+   A green run is not enough for the optional wheels (Linux on arm64, macOS): look in its summary for `this release has
+   no … wheel`. That wheel failed to build, or it did not find the [recorded boxes](#python-wheels). A wheel that a
+   repository variable switches off ([Runners](#runners)) is not named there.
 3. **Check that no changelog entry came in late.** An entry that was merged after step 1 would appear under the next
    version, although its change is in this one. Look at the very commit that you release:
    ```sh
@@ -93,7 +96,7 @@ rebuilt.
 ## Dry runs
 | how | what runs | creates a release |
 |---|---|---|
-| a PR touching the workflow, the install scripts, `scripts/build-wasm.sh`, `scripts/build_wheel.py`, `python/pyproject.toml`, the `Dockerfile` or `.dockerignore`, or the build scripts behind `--version` and `embed-web` | everything except macOS | no |
+| a PR touching the workflow, the install scripts, `scripts/build-wasm.sh`, `scripts/build_wheel.py`, the recorded boxes (`native_model.mjs` and `native_boxes.json` in `crates/folo-wasm/tests/`), `python/pyproject.toml`, the `Dockerfile` or `.dockerignore`, or the build scripts behind `--version` and `embed-web` | everything except macOS | no |
 | `gh workflow run release.yml --ref <branch or tag>` (Actions → release → Run workflow) | everything; `macos` (default on) adds the macOS build unless `FOLO_RELEASE_MACOS` is `false` | no |
 | the same with `-f tag=vX.Y.Z` | also the tag check and the notes preview | no |
 | the same with `-f tag=vX.Y.Z -f draft=true` | everything | a draft (the tag is created on publish) |
@@ -112,7 +115,7 @@ git push origin :refs/tags/dryrun-0.2.0 && git tag -d dryrun-0.2.0     # once th
 | job | runner | output |
 |---|---|---|
 | `plan` | Linux | the version, the tag check (tag builds, and dispatches with `tag`) and the build matrix |
-| `web` | Linux | `apps/studio/dist`: folo-wasm first (`scripts/build-wasm.sh` with SIMD128, wasm-bindgen-cli at the `Cargo.lock` version, binaryen's `wasm-opt` pinned by version and checksum), then `npm ci && npm run build`; fails unless `dist/folo-wasm/` has the module. Shared with every CLI build. Also `folo-wasm.tar.gz`: a `folo-wasm/` folder with the ES module, the `.wasm`, the TypeScript declarations, docs/WASM.md as `README.md` and the licenses |
+| `web` | Linux | `apps/studio/dist`: folo-wasm first (`scripts/build-wasm.sh` with SIMD128, wasm-bindgen-cli at the `Cargo.lock` version, binaryen's `wasm-opt` pinned by version and checksum), then `npm ci && npm run build`; fails unless `dist/folo-wasm/` has the module. Shared with every CLI build. Also the recorded boxes for the check of the [Python wheels](#python-wheels), and `folo-wasm.tar.gz`: a `folo-wasm/` folder with the ES module, the `.wasm`, the TypeScript declarations, docs/WASM.md as `README.md` and the licenses |
 | `cli` | Windows, Linux (built in an `ubuntu:22.04` container), macOS (hosted `macos-latest`) | `folo-<target>.zip` (Windows) / `.tar.gz`: a `folo-<target>/` folder with the binary (built with `--features embed-web`), `README.md`, the licenses and `NOTICE-IJG.md` ([folo-bench's](../crates/folo-bench/NOTICE.md)) |
 | `desktop` | Windows | `folo-desktop-x86_64-pc-windows-msvc.zip` with `folo-desktop.exe`, the licenses and `NOTICE-IJG.md`; built with `--profile dist` (thin LTO, one codegen unit; apps/desktop's plain `release` profile is the faster-building development one) |
 | `wheel` | Windows, Linux x86_64 and arm64 (built in `manylinux_2_28` containers), macOS | `folo-<version>-py3-none-<platform>.whl`: the [Python wheels](#python-wheels) |
@@ -141,6 +144,14 @@ library and the `folo` program (with Studio) into one wheel per platform:
 
 "Installed and run" is `--verify`: pip installs the wheel offline into a fresh venv, `import folo` has to load the
 wheel's own library, `folo.devices()` has to list the CPU, and `folo --version` has to print the release's version.
+
+With `--boxes`, as in every wheel job, the installed wheel also predicts on the CPU and has to find the 23 boxes that the
+native x86 build finds, up to rounding (0.0001 in a score, 0.05 px). The model and the picture come from formulas
+(`crates/folo-wasm/tests/native_model.mjs`), so the check needs no download. It is an untrained folo-n in F32 on two
+canvases. It does not cover F16, int8, the GPU or the other tasks. The job's summary shows the number of boxes, the
+largest differences and the seconds. A change of `folo-core` alone does not start this workflow, so a wrong kernel in a
+wheel shows up in the rehearsal, not in its own pull request.
+
 The packager also reads the binaries and refuses a wheel whose tag promises an older glibc or macOS than they need, or
 that needs the Visual C++ runtime, which Windows does not come with (the job links it in, `+crt-static`).
 glibc 2.28 (RHEL 8, Debian 10, Ubuntu 20.04) is as old as it gets: the `folo` program calls `renameat2`, which is not in
