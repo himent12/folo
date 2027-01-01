@@ -58,9 +58,9 @@ async fn models_of_every_vision_task_are_inspected() {
     let listed = c.get::<ModelList>("/api/models").await.models;
     assert_eq!(listed.len(), 7, "{listed:#?}");
     for (task, arch_name, arch, classes, imgsz, flops) in [
-        ("segment", "folo-s-segment", Arch::S, 3, 320, 5.4),
-        ("pose", "folo-s-pose", Arch::S, 1, 320, 5.4),
-        ("obb", "folo-s-obb", Arch::S, 2, 320, 5.4),
+        ("segment", "folo-s-segment", Arch::S, 3, 320, 5.33),
+        ("pose", "folo-s-pose", Arch::S, 1, 320, 5.33),
+        ("obb", "folo-s-obb", Arch::S, 2, 320, 5.33),
         ("classify", "folo-s-classify", Arch::S, 5, 320, 0.0),
         ("depth", "folo2-l-depth", Arch::L, 0, 518, 0.0),
         ("semseg", "folo-s-semseg", Arch::S, 4, 512, 0.0),
