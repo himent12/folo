@@ -6,7 +6,7 @@ pub(crate) mod download;
 mod soup;
 mod tables;
 
-pub(crate) use tables::inspect;
+pub(crate) use tables::{Epochs, inspect};
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
