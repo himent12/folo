@@ -52,7 +52,7 @@ impl Files {
         Files(TestDir::new(tag))
     }
 
-    fn at(&self, name: &str) -> PathBuf {
+    pub(super) fn at(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }
 
@@ -141,8 +141,24 @@ impl Files {
         self
     }
 
+    /// `@depth.folo`, a depth model with a weight that is no number.
+    pub(super) fn damaged(self) -> Self {
+        let range = DepthRange { min_depth: 0.5, max_depth: 20.0 };
+        let config = ModelConfig::new("n", 2).unwrap();
+        let mut model = FoloDepthModel::new(&config, range, &mut Rng::seed(1)).unwrap();
+        model.set_imgsz(32);
+        let parameters = model.named_parameters();
+        let (_, bias) = parameters.iter().find(|(name, _)| name == "depth.out.bias").unwrap();
+        {
+            let _guard = folo_core::no_grad();
+            bias.copy_from(&Tensor::from_vec(vec![f32::NAN; bias.numel()], bias.dims()).unwrap()).unwrap();
+        }
+        model.save(self.at("depth.folo")).unwrap();
+        self
+    }
+
     /// `@rooms`, an image with its depth map to validate on.
-    fn rooms(self) -> Self {
+    pub(super) fn rooms(self) -> Self {
         let cfg = SyntheticDepthConfig {
             images: 1,
             width: 32,
@@ -535,18 +551,7 @@ fn depth_maps_never_replace_a_file_that_is_needed() {
 
 #[test]
 fn depths_that_are_not_finite_numbers_are_an_error() {
-    let f = Files::new("task-depth-damaged").rooms();
-    let range = DepthRange { min_depth: 0.5, max_depth: 20.0 };
-    let mut model =
-        FoloDepthModel::new(&ModelConfig::new("n", 2).unwrap(), range, &mut Rng::seed(1)).unwrap();
-    model.set_imgsz(32);
-    let parameters = model.named_parameters();
-    let (_, bias) = parameters.iter().find(|(name, _)| name == "depth.out.bias").unwrap();
-    {
-        let _guard = folo_core::no_grad();
-        bias.copy_from(&Tensor::from_vec(vec![f32::NAN; bias.numel()], bias.dims()).unwrap()).unwrap();
-    }
-    model.save(f.at("depth.folo")).unwrap();
+    let f = Files::new("task-depth-damaged").rooms().damaged();
     for command in [
         "val --data @rooms",
         "predict @rooms/images/val",

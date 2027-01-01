@@ -47,11 +47,7 @@ impl Task for Depth {
         })?;
         let normalized = normalized_maps(files, on.depth_scale)?;
         let scale = units("val", on.depth_scale)?.depth_scale;
-        // A set of 8-bit maps has no scale.
-        let depth_scale = files.entries().iter().any(|e| !e.normalized).then_some(scale);
-
-        let (range, median_scaling) = (model.range(), on.median_scaling);
-        let cfg = DepthEvalConfig { range, median_scaling };
+        let cfg = DepthEvalConfig { range: model.range(), median_scaling: on.median_scaling };
         let report = model.validate(files, on.imgsz, on.batch, &cfg).map_err(|e| {
             let unusable = matches!(e, folo_vision::Error::Dataset(_));
             let e = engine_error("val", e);
@@ -64,19 +60,9 @@ impl Task for Depth {
         if !report.metrics.abs_rel.is_finite() {
             return Err(not_finite(model));
         }
-        let mut all = measured(&report, range);
+        let mut all = measured(&report, files, &cfg, scale);
         all.warnings.splice(..0, data.report.left_out_warning().into_iter().chain(normalized));
-        if let Some(scale) = depth_scale {
-            all.notes.push(format!("16-bit depth maps read with {scale} steps per unit (--depth-scale)"));
-        }
-        if median_scaling {
-            all.notes.push(
-                "each prediction scaled to the median of its measured depths (--median-scaling)".into(),
-            );
-        }
         all.metrics["skipped_images"] = json!(data.report.left_out() + report.unreadable.len());
-        all.metrics["depth_scale"] = json!(depth_scale);
-        all.metrics["median_scaling"] = json!(median_scaling);
         Ok(all)
     }
 
@@ -179,15 +165,24 @@ fn normalized_maps(files: &DepthFiles, depth_scale: Option<f32>) -> Result<Optio
     )))
 }
 
-/// The scores of a model in the order of the records.
-fn measured(report: &DepthReport, range: DepthRange) -> Measured {
-    let (m, DepthRange { min_depth, max_depth }) = (report.metrics, range);
+/// The scores of a model on `files`, whose 16-bit maps have `scale` steps per unit, in the order of the records.
+fn measured(report: &DepthReport, files: &DepthFiles, cfg: &DepthEvalConfig, scale: f32) -> Measured {
+    let (m, &DepthEvalConfig { range, median_scaling }) = (report.metrics, cfg);
+    let DepthRange { min_depth, max_depth } = range;
+    // A set of 8-bit maps has no scale.
+    let depth_scale = files.entries().iter().any(|e| !e.normalized).then_some(scale);
     let mut notes = vec![format!(
         "{:.1}% of the measured pixels count: those from {min_depth} to {max_depth}, the range of the model",
         100.0 * report.in_range_share
     )];
     if report.skipped > 0 {
         notes.push(format!("{} more images have no measured depth in that range", report.skipped));
+    }
+    if let Some(scale) = depth_scale {
+        notes.push(format!("16-bit depth maps read with {scale} steps per unit (--depth-scale)"));
+    }
+    if median_scaling {
+        notes.push("each prediction scaled to the median of its measured depths (--median-scaling)".into());
     }
     let unreadable = report.unreadable.first().map(|first| {
         let n = report.unreadable.len();
@@ -197,10 +192,11 @@ fn measured(report: &DepthReport, range: DepthRange) -> Measured {
         images: report.images as u64,
         objects: None,
         metrics: json!({
-            "images_without_depth": report.skipped, "skipped_images": report.unreadable.len(),
+            "images_without_depth": report.skipped,
             "abs_rel": m.abs_rel, "sq_rel": m.sq_rel, "rmse": m.rmse, "rmse_log": m.rmse_log,
             "silog": m.silog, "delta1": m.delta1, "delta2": m.delta2, "delta3": m.delta3,
             "min_depth": min_depth, "max_depth": max_depth, "in_range_share": report.in_range_share,
+            "depth_scale": depth_scale, "median_scaling": median_scaling,
         }),
         fitness: ("delta1", m.delta1),
         columns: vec!["AbsRel", "SqRel", "RMSE", "RMSElog", "SILog", "<1.25", "<1.25^2", "<1.25^3"],

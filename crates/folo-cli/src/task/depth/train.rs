@@ -48,8 +48,10 @@ pub(super) fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
     }
     let images = [data.train.len(), data.val.len()];
     let mut warnings = Vec::new();
+    let scale = settings.depth_scale;
+    let asked = args.depth_scale.or(setup::sets(&args.set, "depth_scale").then_some(scale));
     for files in [&data.train, &data.val] {
-        warnings.extend(normalized_maps(files, args.depth_scale)?);
+        warnings.extend(normalized_maps(files, asked)?);
     }
     warnings.extend(far_depths(&data.train, settings.range));
     let device = setup::device(args)?;
@@ -57,7 +59,8 @@ pub(super) fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
     let (mut model, log) = build(start, &args.model, settings.range, settings.fit.seed)?;
     model.to_device(device).map_err(|e| eng(e.into()))?;
     let like = as_detector(&settings.fit, args.patience);
-    warnings.extend(setup::short_run_warnings(&like, images[0], scratch).map_err(eng)?);
+    let short = setup::own_short_run_warnings("depth model", "wrong depths", &like, images[0], scratch);
+    warnings.extend(short.map_err(eng)?);
 
     let plan = setup::About {
         task: Depth::NAME,
@@ -75,7 +78,7 @@ pub(super) fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
     .plan(args);
     let Settings { fit: cfg, loss, .. } = settings;
     let trainer = DepthTrainer::new(model, loss, cfg.clone(), images[0]).map_err(eng)?;
-    run::train(args, plan, Training { data, trainer, cfg, skipped: 0 }, out)
+    run::train(args, plan, Training { data, trainer, cfg, scale, skipped: 0 }, out)
 }
 
 /// The settings of a run, as in the `train` object of its `config.json`.
@@ -126,14 +129,19 @@ impl Settings {
             depth_scale: units("train", args.depth_scale)?.depth_scale,
         };
         // A flag that is not finite would not survive the JSON of `--set`.
-        settings.checked(args.patience)?.with(&args.set)?.checked(args.patience)
+        settings.checked(args.patience, false)?.with(&args.set)?.checked(args.patience, true)
     }
 
-    fn checked(self, patience: u32) -> Result<Self, CliError> {
+    /// Checks each setting. Until all are `complete`, one end of the range can still change, so that the two ends need not
+    /// fit together.
+    fn checked(self, patience: u32, complete: bool) -> Result<Self, CliError> {
         let eng = |e| engine_error("train", e);
         // The detection trainer knows the range of each setting.
         as_detector(&self.fit, patience).validate().map_err(eng)?;
-        self.range.check().map_err(eng)?;
+        let DepthRange { min_depth, max_depth } = self.range;
+        if complete || !(min_depth.is_finite() && max_depth.is_finite()) {
+            self.range.check().map_err(eng)?;
+        }
         self.loss.check().map_err(eng)?;
         units("train", Some(self.depth_scale))?;
         Ok(self)
@@ -259,6 +267,8 @@ struct Training {
     data: LoadedDepth,
     trainer: DepthTrainer,
     cfg: DepthTrainConfig,
+    /// The steps per unit of 16-bit maps.
+    scale: f32,
     /// How many unreadable training images were reported.
     skipped: usize,
 }
@@ -273,7 +283,7 @@ impl Epochs for Training {
         epoch: usize,
         go_on: &mut dyn FnMut(usize) -> bool,
     ) -> folo_vision::Result<Option<Epoch>> {
-        let Training { data, trainer, cfg, skipped } = self;
+        let Training { data, trainer, cfg, scale, skipped } = self;
         let DepthTrainConfig { batch, imgsz, seed, flip_lr, median_scaling, .. } = *cfg;
         let loader = DepthLoaderConfig {
             batch_size: batch,
@@ -305,8 +315,8 @@ impl Epochs for Training {
         let model = trainer.model();
         model.eval();
         let on = if data.val.is_empty() { &data.train } else { &data.val };
-        let report = model.validate(on, imgsz, batch, &DepthEvalConfig { range, median_scaling })?;
-        let mut val: Measured = measured(&report, range);
+        let eval = DepthEvalConfig { range, median_scaling };
+        let mut val = score(model, on, batch, &eval, *scale)?;
         // A table of epochs has no room for all of them.
         let shown = ["AbsRel", "RMSE", "<1.25"];
         let all = val.columns.iter().copied().zip(val.overall.iter().copied());
@@ -330,9 +340,25 @@ impl Epochs for Training {
     }
 }
 
+/// The scores of `model` after an epoch. It has none if its depths are not finite numbers, and then must not be saved.
+fn score(
+    model: &FoloDepthModel,
+    on: &DepthFiles,
+    batch: usize,
+    cfg: &DepthEvalConfig,
+    scale: f32,
+) -> folo_vision::Result<Measured> {
+    let report = model.validate(on, model.imgsz(), batch, cfg)?;
+    if !report.metrics.abs_rel.is_finite() {
+        let message = "the depths of the model are not finite numbers: lower lr0";
+        return Err(folo_vision::Error::Failed(message.into()));
+    }
+    Ok(measured(&report, on, cfg, scale))
+}
+
 #[cfg(test)]
 mod tests {
-    use folo_nn::io::ModelConfig;
+    use folo_nn::io::{FoloFile, ModelConfig, Purpose};
 
     use super::super::super::tests::{Files, weights};
     use super::*;
@@ -365,6 +391,10 @@ mod tests {
         let sets = "--set epochs=3 --set adamw=false --set max_depth=80 --set depth_scale=256";
         assert_eq!(depth(sets, &Start::Scratch), ["3", "0.0005", "1.0", "false", "0.1", "80.0", "256.0"]);
 
+        // The flag alone does not fit the default of the other end.
+        let sets = "--min-depth 20 --set max_depth=80";
+        assert_eq!(depth(sets, &Start::Scratch)[4..6], ["20.0", "80.0"]);
+
         // A depth model keeps its range.
         let start = Start::Task("depth.folo".into(), Box::new(model()));
         assert_eq!(depth("", &start)[4..6], ["0.5", "20.0"]);
@@ -373,6 +403,17 @@ mod tests {
         let all = settings("--set loss.grad_gain=0.25 --set ema=false --fliplr 0 --seed 7", &Start::Scratch);
         assert_eq!((&all["loss"]["grad_gain"], &all["ema"]), (&json!(0.25), &json!(false)));
         assert_eq!((&all["flip_lr"], &all["seed"]), (&json!(0.0), &json!(7)));
+    }
+
+    #[test]
+    fn a_model_without_finite_depths_has_no_scores() {
+        let f = Files::new("task-depth-nan").rooms().damaged();
+        let file = FoloFile::open(f.at("depth.folo")).unwrap();
+        let model = FoloDepthModel::from_file(&file, Purpose::Inference).unwrap();
+        let data = open("train", f.at("rooms").to_str().unwrap(), None, &[Split::Val]).unwrap();
+        let cfg = DepthEvalConfig { range: model.range(), median_scaling: false };
+        let e = score(&model, &data.val, 1, &cfg, 1000.0).err().expect("no scores").to_string();
+        assert!(e.contains("not finite numbers"), "{e}");
     }
 
     #[test]

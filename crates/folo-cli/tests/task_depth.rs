@@ -262,13 +262,17 @@ fn training_writes_the_model_that_it_measured() {
         let all = said.join("\n");
         assert!(all.contains("folo-n-depth on cpu: 2 training and 3 validation images\n"), "{all}");
         assert_eq!(said[0].contains("tensors come from"), name == "mean", "{all}");
+        // Two steps are too few for a model from scratch. Its records have no mAP.
+        let short = "a depth model trained from scratch usually needs a few hundred";
+        assert!(all.contains(short) == (name == "last") && !all.contains("mAP"), "{all}");
         let epochs = events_of(&lines, "epoch");
         assert_eq!(epochs.iter().map(|e| vu(&e["epoch"])).collect::<Vec<_>>(), [1, 2]);
         for epoch in &epochs {
             let loss = &epoch["train_loss"];
             let [silog, grad, total] = ["silog", "grad", "total"].map(|key| vf(&loss[key]));
             assert!(silog > 0.0 && grad > 0.0 && (silog + grad - total).abs() < 1e-3 * total, "{loss}");
-            assert_match(&epoch["val"], json!({ "images_without_depth": 0, "skipped_images": 0 }));
+            let val = json!({ "images_without_depth": 0, "depth_scale": 1000.0, "median_scaling": false });
+            assert_match(&epoch["val"], val);
         }
         let done = lines.last().unwrap();
         assert_match(
@@ -327,17 +331,26 @@ fn training_says_what_is_wrong_with_the_depths() {
     assert_match(failed, json!({ "status": "failed" }));
     assert!(vs(&failed["error"]).contains("no training image has a measured depth between"), "{failed}");
 
-    // 8-bit maps have no scale, and a broken image is replaced.
-    for entry in std::fs::read_dir(t.join("data/depths/train")).unwrap() {
-        let gray = image::GrayImage::from_fn(64, 48, |x, _| image::Luma([if x < 16 { 51 } else { 204 }]));
-        gray.save(entry.unwrap().path()).unwrap();
+    // 8-bit maps have no scale, in whichever split they are and however it is given.
+    for (split, scale) in [("val", "--set depth_scale=1000"), ("train", "--depth-scale 1000")] {
+        for entry in std::fs::read_dir(t.join("data/depths").join(split)).unwrap() {
+            let gray = image::GrayImage::from_fn(64, 48, |x, _| image::Luma([if x < 16 { 51 } else { 204 }]));
+            gray.save(entry.unwrap().path()).unwrap();
+        }
+        let e = t.usage(&format!("{TRAIN} --epochs 1 {scale}"));
+        let message = vs(&e["message"]);
+        assert!(message.contains("has 8 bits") && message.contains(&format!("depths/{split}")), "{e}");
     }
-    let e = t.usage(&format!("{TRAIN} --epochs 1 --depth-scale 1000"));
-    assert!(vs(&e["message"]).contains("has 8 bits"), "{e}");
-    std::fs::write(t.join("data/images/train/000001.png"), "no image").unwrap();
+
+    // An image whose file ends in its pixels can be opened, but not read. Another one takes its place.
+    let image = t.join("data/images/train/000001.png");
+    let bytes = std::fs::read(&image).unwrap();
+    std::fs::write(&image, &bytes[..bytes.len() / 2]).unwrap();
     std::fs::remove_dir_all(t.join("data/depths/val")).unwrap();
     std::fs::remove_dir_all(t.join("data/images/val")).unwrap();
-    let lines = t.lines(&format!("{TRAIN} --epochs 1 --name near --max-depth 1"));
+    let lines = t.lines(&format!("{TRAIN} --epochs 1 --name near --max-depth 1 --set median_scaling=true"));
+    let val = json!({ "depth_scale": null, "median_scaling": true });
+    assert_match(&events_of(&lines, "epoch")[0]["val"], val);
     let all = said(&lines).join("\n");
     for needle in ["2 of 2 depth maps have 8 bits", "validating on the training split", "1 training image(s)"]
     {

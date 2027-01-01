@@ -765,8 +765,8 @@ holds here too.
 folo train --task depth --data kitti --weights folo-n --min-depth 0.001 --max-depth 80 --depth-scale 256 --name street
 # How close the model comes to measured depths. KITTI stores 256 steps per metre
 folo val --model runs/street/weights/best.folo --data kitti --depth-scale 256
-# A colour picture of each photo, and its depths in millimetres
-folo predict --model runs/street/weights/best.folo photos/ --save out --save-maps
+# A colour picture of each photo, and its depths with 256 steps per metre. Millimetres, the default, end at 65 metres
+folo predict --model runs/street/weights/best.folo photos/ --save out --save-maps --depth-scale 256
 folo export --model runs/street/weights/best.folo --format onnx
 ```
 
@@ -789,7 +789,8 @@ as `--model`. Otherwise, `--model` names the architecture to train from scratch.
 - `--set` takes the keys of `DepthTrainConfig`, such as `weight_decay`, `nbs`, `ema` or `median_scaling`, those of the
   loss, such as `loss.grad_gain`, and `min_depth`, `max_depth` and `depth_scale`.
 - `train_loss` has `silog` and `grad`. `best.folo` is from the epoch with the highest `delta1`, the share of pixels within
-  a factor of 1.25 of the measured depth. `val` in an `epoch` record has the metrics of `folo val` below.
+  a factor of 1.25 of the measured depth. `val` in an `epoch` record has the metrics of `folo val` below without
+  `skipped_images`: a warning at the start of the run covers the images that are left out.
 
 `val` and `predict` run the model on a square of its own input size, with the image padded to fit, in `f32`. `--imgsz` and
 `--half` change that. Depths are in the unit of the training data, which is metres for metric data.
