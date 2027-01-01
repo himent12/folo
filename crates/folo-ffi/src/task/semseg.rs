@@ -118,7 +118,11 @@ pub(crate) fn predict_semseg(
             Ok(())
         })?;
         out.text("]");
-        let json = handle.close(out, &found.timing, &json!({ "imgsz": found.imgsz }))?;
+        let json = handle.close(
+            out,
+            &found.timing,
+            &json!({ "imgsz": found.input.imgsz, "rect": found.input.rect }),
+        )?;
         Ok(alloc_semseg_result(found.size, map, shares, found.timing, json))
     })
 }

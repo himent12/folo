@@ -159,7 +159,7 @@ pub(crate) fn predict_segment(
             Ok(())
         })?;
         out.text("]");
-        let settings = BoxSettings::new(found.imgsz, &cfg.nms, Some(cfg.mask_threshold));
+        let settings = BoxSettings::new(found.input, &cfg.nms, Some(cfg.mask_threshold));
         let json = handle.close(out, &found.timing, &settings)?;
         let detections = objects.iter().map(|d| FoloDetection::from(&d.detection)).collect();
         Ok(alloc_segment_result(found.size, detections, staged, found.timing, json))

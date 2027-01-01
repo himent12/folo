@@ -17,6 +17,7 @@ use folo_vision::classify::{ClassifyHeadConfig, FoloClassifier};
 use folo_vision::nms::NmsConfig;
 use folo_vision::obb::{FoloObbModel, ObbNmsConfig};
 use folo_vision::pose::FoloPoseModel;
+use folo_vision::predict::InputSize;
 use folo_vision::segment::{FoloSegmentModel, SegPredictConfig, mask_polygons};
 use serde_json::{Value, json};
 
@@ -194,7 +195,13 @@ async fn a_segmentation_model_returns_masks() {
 
     // The default input is not padded to a square.
     let rect = predict(&c, &square[..3]).await;
-    assert!(!rect.boxes.is_empty() && rect.boxes.len() == rect.masks.len() && rect.boxes != rle.boxes);
+    assert!(!rect.boxes.is_empty() && rect.boxes != rle.boxes);
+    let want = model.predict(&[picture()], InputSize::rect(IMGSZ), &cfg).unwrap().remove(0);
+    assert_eq!([rect.boxes.len(), rect.masks.len()], [want.len(); 2]);
+    for ((b, m), w) in rect.boxes.iter().zip(&rect.masks).zip(&want) {
+        assert_box(b, &w.detection);
+        assert_eq!(mask_of(m), w.mask);
+    }
     let only = predict(&c, &[&square[..], &[("classes", "dog"), ("agnostic_nms", "true")]].concat()).await;
     assert!(!only.boxes.is_empty() && only.boxes.iter().all(|b| b.name == "Dog"), "{:?}", only.boxes);
 }
@@ -206,15 +213,17 @@ async fn a_pose_model_returns_keypoints() {
     let mut model = FoloPoseModel::from_file(&file, Purpose::Inference).unwrap();
     model.fuse().unwrap();
     let nms = NmsConfig { conf: 0.4, iou: 0.6, max_det: 20, ..Default::default() };
-    let want = model.predict(&[picture()], IMGSZ, &nms).unwrap().remove(0);
-    assert!(want.len() > 3, "needs objects");
     let fields = [("conf", "0.4"), ("iou", "0.6"), ("max_det", "20"), ("rect", "false")];
-    let r = predict(&c, &fields).await;
-    check_common(&r, "pose", "keypoints");
-    assert_eq!([r.boxes.len(), r.keypoints.len()], [want.len(); 2]);
-    for ((b, points), w) in r.boxes.iter().zip(&r.keypoints).zip(&want) {
-        assert_box(b, &w.detection);
-        assert_eq!(points, &w.keypoints.iter().map(|k| [k.x, k.y, k.score]).collect::<Vec<_>>());
+    for (fields, size) in [(&fields[..], IMGSZ.into()), (&fields[..3], InputSize::rect(IMGSZ))] {
+        let want = model.predict(&[picture()], size, &nms).unwrap().remove(0);
+        assert!(want.len() > 3, "needs objects");
+        let r = predict(&c, fields).await;
+        check_common(&r, "pose", "keypoints");
+        assert_eq!([r.boxes.len(), r.keypoints.len()], [want.len(); 2]);
+        for ((b, points), w) in r.boxes.iter().zip(&r.keypoints).zip(&want) {
+            assert_box(b, &w.detection);
+            assert_eq!(points, &w.keypoints.iter().map(|k| [k.x, k.y, k.score]).collect::<Vec<_>>());
+        }
     }
 
     // The same from a dataset image as JSON, with per-class thresholds and a class selection.
@@ -248,16 +257,25 @@ async fn an_oriented_box_model_returns_turned_boxes() {
     model.fuse().unwrap();
     let close =
         |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
-    for (nms, fields) in [
-        (ObbNmsConfig { conf: 0.4, ..Default::default() }, vec![("conf", "0.4")]),
+    let plain = ObbNmsConfig { conf: 0.4, ..Default::default() };
+    for (nms, size, fields) in [
+        (plain, IMGSZ.into(), vec![("conf", "0.4"), ("rect", "false")]),
+        (plain, InputSize::rect(IMGSZ), vec![("conf", "0.4")]),
         (
             ObbNmsConfig { conf: 0.3, iou: 0.2, max_det: 7, agnostic: true, ..Default::default() },
-            vec![("conf", "0.3"), ("iou", "0.2"), ("max_det", "7"), ("agnostic_nms", "true")],
+            IMGSZ.into(),
+            vec![
+                ("conf", "0.3"),
+                ("iou", "0.2"),
+                ("max_det", "7"),
+                ("agnostic_nms", "true"),
+                ("rect", "false"),
+            ],
         ),
     ] {
-        let want = model.predict(&picture(), &nms).unwrap();
+        let want = model.predict_at(&picture(), size, &nms).unwrap();
         assert!(want.iter().any(|d| d.bbox.angle > 0.05), "needs turned boxes: {want:?}");
-        let r = predict(&c, &[&fields[..], &[("rect", "false")]].concat()).await;
+        let r = predict(&c, &fields).await;
         check_common(&r, "obb", "obb");
         assert_eq!([r.boxes.len(), r.obb.len()], [want.len(); 2]);
         for ((b, o), w) in r.boxes.iter().zip(&r.obb).zip(&want) {

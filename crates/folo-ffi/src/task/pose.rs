@@ -77,7 +77,7 @@ pub(crate) fn predict_pose(
             Ok(())
         })?;
         out.field("],\"kpt_count\":", &kpt_count)?;
-        let json = handle.close(out, &found.timing, &BoxSettings::new(found.imgsz, &nms, None))?;
+        let json = handle.close(out, &found.timing, &BoxSettings::new(found.input, &nms, None))?;
         Ok(alloc_pose_result(found.size, objects, kpt_count, found.timing, json))
     })
 }

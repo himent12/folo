@@ -101,7 +101,11 @@ pub(crate) fn predict_depth(
         out.field(",\"max\":", &depths.max)?;
         out.field(",\"mean\":", &depths.mean)?;
         out.text("}");
-        let json = handle.close(out, &found.timing, &json!({ "imgsz": found.imgsz }))?;
+        let json = handle.close(
+            out,
+            &found.timing,
+            &json!({ "imgsz": found.input.imgsz, "rect": found.input.rect }),
+        )?;
         Ok(alloc_depth_result(found.size, depths, found.timing, json))
     })
 }

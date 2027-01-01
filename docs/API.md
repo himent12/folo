@@ -897,8 +897,9 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   and, except for `obb`, `nms_kind: "diou"`; a `classify` model takes only `top_k`. An option that says nothing to the
   model's task (`preset`, `tile` or `tta` for a pose model, `top_k` for a detector) is `400 invalid_body` rather than
   ignored. The response has no `effective`. With `rect: false` the results are those of the model's own `predict` in the
-  library and of `folo predict`, which pad the image to a square. One difference: an `obb` box whose score is exactly
-  `conf` is kept there, and here only with `conf_inclusive: true`, as for every other model.
+  library and of `folo predict`, which pad the image to a square by default. The default here, `rect: true`, gives those
+  of the library with `rect` switched on ([VISION.md](VISION.md#shape-of-the-input)). One difference: an `obb` box
+  whose score is exactly `conf` is kept there, and here only with `conf_inclusive: true`, as for every other model.
   `cold` (absent when false) marks the model's first prediction since the server loaded it: its `timing` includes the
   warm-up (GPU kernels compiled, buffers allocated), so it is not what the next call takes. Such a call is never a
   throughput sample (`GET /api/system/throughput` measures warm calls only).

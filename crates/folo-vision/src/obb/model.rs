@@ -2,7 +2,8 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, is_grad_enabled, no_grad};
-use folo_data::dataset::obb::{ObbSample, unletterbox};
+use folo_data::LetterboxOptions;
+use folo_data::dataset::obb::unletterbox;
 use folo_nn::io::{
     FileMetadata, FloatDType, FoloFile, LoadOptions, LoadReport, ModelConfig, ModelFile, Purpose,
 };
@@ -15,6 +16,7 @@ use super::head::{AngleHead, ObbBranch, ObbOutput};
 use super::{ObbDetection, ObbNmsConfig};
 use crate::model::blocks::{Fuse, Init};
 use crate::model::{Detector, HeadMode, copy_named_tensors};
+use crate::predict::InputSize;
 use crate::tasks::io::{TaskFormat, check_classes};
 
 /// How OBB files are marked: `folo.task = "obb"`.
@@ -202,14 +204,23 @@ impl FoloObbModel {
         self.forward(x)?.detections(nms)
     }
 
-    /// Detects rotated boxes in one image of any size: fits it into [`FoloObbModel::imgsz`] and maps the boxes back to
-    /// the image's pixels.
+    /// Detects rotated boxes in one image of any size: fits it into the square of [`FoloObbModel::imgsz`] and maps the
+    /// boxes back to the image's pixels.
     pub fn predict(&self, image: &folo_data::Image, nms: &ObbNmsConfig) -> crate::Result<Vec<ObbDetection>> {
-        let size = self.imgsz();
-        let sample = ObbSample { image: image.clone(), boxes: Vec::new() };
-        let (fitted, lb) = sample.letterbox(size);
-        let side = size as usize;
-        let x = Tensor::from_vec(folo_data::dataset::image_to_chw(&fitted.image), [1, 3, side, side])?
+        self.predict_at(image, self.imgsz(), nms)
+    }
+
+    /// [`FoloObbModel::predict`] with another network input: a number for the square of this side, or an [`InputSize`].
+    pub fn predict_at(
+        &self,
+        image: &folo_data::Image,
+        size: impl Into<InputSize>,
+        nms: &ObbNmsConfig,
+    ) -> crate::Result<Vec<ObbDetection>> {
+        let lb = size.into().letterbox(image.width, image.height);
+        let [w, h] = lb.out.map(|v| v as usize);
+        let fitted = lb.apply(image, LetterboxOptions::default().pad_value);
+        let x = Tensor::from_vec(folo_data::dataset::image_to_chw(&fitted), [1, 3, h, w])?
             .to_device(self.device())?;
         let mut dets = self.detect(&x, nms)?.pop().unwrap_or_default();
         dets.retain_mut(|d| unletterbox(&d.bbox, &lb).map(|b| d.bbox = b).is_some());

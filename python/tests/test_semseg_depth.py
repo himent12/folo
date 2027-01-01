@@ -464,6 +464,9 @@ class TestRealModels(unittest.TestCase):
             self.assertGreater(len(result), 1, "a map with one class proves little")
             self.assertEqual([(row["class"], row["name"], row["pixels"]) for row in result.raw_json["classes"]], [(one.class_id, one.class_name, one.pixels) for one in result])
             self.check_native(model, CFoloSemsegResult, "class_map", result.class_map)
+            trimmed = model.predict(self.frame, imgsz=96, rect=True)
+            self.assertEqual((trimmed.class_map.shape, trimmed.effective.rect, result.effective.rect), ((self.HEIGHT, self.WIDTH), True, False))
+            self.assertNotEqual(trimmed.class_map, result.class_map)
             for name, source, bgr in self.sources:
                 with self.subTest(name): self.assertEqual(model(source, bgr=bgr, imgsz=96).class_map, result.class_map)
             # The checks above would prove nothing with a model that answers the same to every picture.
@@ -483,6 +486,9 @@ class TestRealModels(unittest.TestCase):
             self.assertTrue(0.5 <= result.depth.min < result.depth.max - 1.0 and result.depth.max <= 20.0, result.depth)
             native = self.check_native(model, CFoloDepthResult, "depth", result.depth)
             self.assertEqual((native.min_depth, native.max_depth, native.mean_depth), (result.depth.min, result.depth.max, result.depth.mean))
+            trimmed = model.predict(self.frame, imgsz=96, rect=True)
+            self.assertEqual((trimmed.depth.shape, trimmed.effective.rect, result.effective.rect), ((self.HEIGHT, self.WIDTH), True, False))
+            self.assertNotEqual(trimmed.depth, result.depth)
             for name, source, bgr in self.sources:
                 with self.subTest(name): self.assertEqual(model(source, bgr=bgr, imgsz=96).depth, result.depth)
             for source, bgr in ((self.frame, True), ((bytes(len(self.rgb)), *self.frame[1:]), False)):
@@ -491,7 +497,7 @@ class TestRealModels(unittest.TestCase):
         with self.assertRaises(FoloInvalidHandleError): model.predict(self.frame)
 
     def test_bad_input_is_refused(self) -> None:
-        options: Tuple[Dict[str, Any], ...] = ({"imgsz": 33}, {"imgsz": 0}, {"imgsz": -64}, {"imgsz": "64"}, {"imgsz": 64.5}, {"imgsz": True}, {"bgr": "yes"}, {"detailed_timing": 1})
+        options: Tuple[Dict[str, Any], ...] = ({"imgsz": 33}, {"imgsz": 0}, {"imgsz": -64}, {"imgsz": "64"}, {"imgsz": 64.5}, {"imgsz": True}, {"bgr": "yes"}, {"detailed_timing": 1}, {"rect": 1})
         for kind, task in ((folo.SemanticSegmenter, "semseg"), (folo.DepthEstimator, "depth")):
             with kind(self.models[task], device="cpu") as model:
                 for bad in options:

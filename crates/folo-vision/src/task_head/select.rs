@@ -2,7 +2,7 @@
 //! its mask or keypoints can be looked up.
 
 use folo_core::Tensor;
-use folo_data::{Image, Letterbox, LetterboxOptions};
+use folo_data::{Image, Letterbox};
 use folo_nn::Module;
 
 use crate::boxes::Xyxy;
@@ -10,8 +10,7 @@ use crate::error::{Error, Result};
 use crate::fusion::{BoxFusion, ScoreRule};
 use crate::model::{Detector, DetectorOutput};
 use crate::nms::{Detection, NmsConfig, batched_nms_with_kind, class_allowed};
-use crate::predict::letterbox_on_host;
-use crate::tile::check_image;
+use crate::predict::{InputSize, letterbox_on_host};
 
 /// A detection in network-input pixels and the anchor that predicted it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,23 +84,20 @@ pub(crate) fn select(out: &DetectorOutput, nms: &NmsConfig) -> Result<Vec<Vec<Se
     Ok(decoded.into_iter().map(pick).collect())
 }
 
-/// Letterboxes images into one `imgsz` square batch on the model's device.
+/// Letterboxes images into one batch of this size on the model's device.
 pub(crate) fn network_input(
     images: &[Image],
-    imgsz: u32,
+    size: InputSize,
     det: &Detector,
 ) -> Result<(Tensor, Vec<Letterbox>)> {
+    let imgsz = size.imgsz;
     let stride = *det.strides().iter().max().expect("three strides");
     config_error_if!(
         imgsz == 0 || !imgsz.is_multiple_of(stride),
         "imgsz {imgsz} must be a positive multiple of {stride}"
     );
     config_error_if!(det.is_training(), "the model is in training mode: call eval() or fuse() first");
-    images.iter().try_for_each(check_image)?;
-    let boxes: Vec<_> = images
-        .iter()
-        .map(|i| Letterbox::compute(i.width, i.height, imgsz, imgsz, &LetterboxOptions::default()))
-        .collect();
+    let boxes = size.letterboxes(images)?;
     let input = letterbox_on_host(images, &boxes)?.to_device(det.device())?.to_dtype(det.dtype())?;
     Ok((input, boxes))
 }

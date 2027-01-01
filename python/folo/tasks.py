@@ -37,9 +37,9 @@ def inspect_task(weights: PathLike, *, lib: Optional[PathLike] = None) -> str:
 
 
 @lru_cache(maxsize=64, typed=True)
-def _encode_task_options(*, detailed_timing: bool, agnostic_nms: bool = False, **options: Any) -> Optional[bytes]:
+def _encode_task_options(*, detailed_timing: bool, rect: bool = False, agnostic_nms: bool = False, **options: Any) -> Optional[bytes]:
     """The options JSON of a call. A loop repeats its settings on every frame, so they are encoded once."""
-    flags = _enabled_flags(detailed_timing=detailed_timing, agnostic_nms=agnostic_nms)
+    flags = _enabled_flags(rect=rect, detailed_timing=detailed_timing, agnostic_nms=agnostic_nms)
     return encode_options_json({**_options(**options), **flags})
 
 
@@ -50,7 +50,7 @@ def _task_options(**options: Any) -> Optional[bytes]:
 
 
 class _TaskModel(LoadedModel):
-    """A model with a head of its own. It takes one image at a time, in a square of ``imgsz`` pixels."""
+    """A model with a head of its own. It takes one image at a time, by default in a square of ``imgsz`` pixels."""
 
     _struct: ClassVar[Type[ctypes.Structure]]
     _layout: ClassVar[struct.Struct]
@@ -80,7 +80,7 @@ class Segmenter(_TaskModel):
 
     def predict(
         self, source: Any, *, conf: Optional[float] = None, iou: Optional[float] = None, imgsz: Optional[int] = None,
-        max_det: Optional[int] = None, nms_kind: Optional[str] = None, multi_label: Optional[bool] = None,
+        rect: bool = False, max_det: Optional[int] = None, nms_kind: Optional[str] = None, multi_label: Optional[bool] = None,
         per_class_conf: Optional[Mapping[Union[int, str], float]] = None, conf_inclusive: bool = False,
         detailed_timing: bool = False, mask_threshold: Optional[float] = None, polygons: bool = False, bgr: bool = False,
     ) -> SegmentResult:
@@ -88,10 +88,15 @@ class Segmenter(_TaskModel):
 
         A pixel belongs to an object when its probability is over ``mask_threshold``, by default 0.5. ``polygons=True`` also
         traces the outlines of the masks. ``nms_kind`` is ``"standard"`` or ``"diou"``.
+
+        The network sees the image in a square of ``imgsz`` pixels, with padding around it. ``rect=True`` leaves out the
+        padding that the image does not need: 1280x720 then runs at 640x384 instead of 640x640, which is 40% less work.
+        Results differ slightly. How the accuracy compares has not been measured.
         """
         options = _build_predict_options(
-            conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, nms_kind=nms_kind, multi_label=multi_label,
-            per_class_conf=per_class_conf, conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
+            conf=conf, iou=iou, imgsz=imgsz, rect=_require_bool(rect, name="rect") or None, max_det=max_det,
+            nms_kind=nms_kind, multi_label=multi_label, per_class_conf=per_class_conf,
+            conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
             mask_threshold=mask_threshold, polygons=_require_bool(polygons, name="polygons"),
         )
         classes = self._info.classes
@@ -109,17 +114,19 @@ class PoseEstimator(_TaskModel):
 
     def predict(
         self, source: Any, *, conf: Optional[float] = None, iou: Optional[float] = None, imgsz: Optional[int] = None,
-        max_det: Optional[int] = None, nms_kind: Optional[str] = None, multi_label: Optional[bool] = None,
+        rect: bool = False, max_det: Optional[int] = None, nms_kind: Optional[str] = None, multi_label: Optional[bool] = None,
         per_class_conf: Optional[Mapping[Union[int, str], float]] = None, conf_inclusive: bool = False,
         detailed_timing: bool = False, bgr: bool = False,
     ) -> PoseResult:
         """Finds the objects in one image and their keypoints. ``source`` is what :meth:`folo.Detector.predict` takes.
 
-        ``info.kpt_shape`` tells how many keypoints an object has. ``nms_kind`` is ``"standard"`` or ``"diou"``.
+        ``info.kpt_shape`` tells how many keypoints an object has. ``nms_kind`` is ``"standard"`` or ``"diou"``. ``rect=True``
+        runs images that are not square faster, as in :meth:`Segmenter.predict`.
         """
         options = _build_predict_options(
-            conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, nms_kind=nms_kind, multi_label=multi_label,
-            per_class_conf=per_class_conf, conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
+            conf=conf, iou=iou, imgsz=imgsz, rect=_require_bool(rect, name="rect") or None, max_det=max_det,
+            nms_kind=nms_kind, multi_label=multi_label, per_class_conf=per_class_conf,
+            conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
         )
         classes, shape = self._info.classes, self._info.kpt_shape or (0, 3)
         return self._run(source, options, bgr, lambda found, _: decode_poses(found, classes, shape))
@@ -158,7 +165,7 @@ class ObbDetector(_TaskModel):
 
     def predict(
         self, source: Any, *, conf: Optional[float] = None, iou: Optional[float] = None, imgsz: Optional[int] = None,
-        max_det: Optional[int] = None, classes: Optional[Union[int, str, Iterable[Union[int, str]]]] = None,
+        rect: bool = False, max_det: Optional[int] = None, classes: Optional[Union[int, str, Iterable[Union[int, str]]]] = None,
         agnostic_nms: bool = False, detailed_timing: bool = False, bgr: bool = False,
     ) -> ObbResult:
         """Finds the objects in one image and their rotated boxes. ``source`` is what :meth:`folo.Detector.predict` takes.
@@ -168,10 +175,11 @@ class ObbDetector(_TaskModel):
         different classes. A model whose ``info.head_mode`` is ``"o2o"`` needs neither.
 
         ``classes`` are the ids or names of the only classes to look for. The others then do not count for ``max_det``.
+        ``rect=True`` runs images that are not square faster, as in :meth:`Segmenter.predict`.
         """
         options = _task_options(
-            conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, classes=_wanted_classes(classes), agnostic_nms=agnostic_nms,
-            detailed_timing=detailed_timing,
+            conf=conf, iou=iou, imgsz=imgsz, rect=rect, max_det=max_det, classes=_wanted_classes(classes),
+            agnostic_nms=agnostic_nms, detailed_timing=detailed_timing,
         )
         known = self._info.classes
         return self._run(source, options, bgr, lambda found, _: decode_obb(found, known))
@@ -186,12 +194,15 @@ class SemanticSegmenter(_TaskModel):
         """Shorthand for :meth:`predict`."""
         return self.predict(source, **options)
 
-    def predict(self, source: Any, *, imgsz: Optional[int] = None, detailed_timing: bool = False, bgr: bool = False) -> SemsegResult:
+    def predict(
+        self, source: Any, *, imgsz: Optional[int] = None, rect: bool = False, detailed_timing: bool = False, bgr: bool = False,
+    ) -> SemsegResult:
         """The class of every pixel of one image, and how much of it each class covers.
 
         ``source`` is what :meth:`folo.Detector.predict` takes. The map has the size of the image, whatever ``imgsz`` is.
+        ``rect=True`` runs images that are not square faster, as in :meth:`Segmenter.predict`.
         """
-        options, classes = _task_options(imgsz=imgsz, detailed_timing=detailed_timing), self._info.classes
+        options, classes = _task_options(imgsz=imgsz, rect=rect, detailed_timing=detailed_timing), self._info.classes
         return self._run(source, options, bgr, lambda found, owner: decode_class_map(found, classes, owner))
 
 
@@ -204,12 +215,15 @@ class DepthEstimator(_TaskModel):
         """Shorthand for :meth:`predict`."""
         return self.predict(source, **options)
 
-    def predict(self, source: Any, *, imgsz: Optional[int] = None, detailed_timing: bool = False, bgr: bool = False) -> DepthResult:
+    def predict(
+        self, source: Any, *, imgsz: Optional[int] = None, rect: bool = False, detailed_timing: bool = False, bgr: bool = False,
+    ) -> DepthResult:
         """The depth of every pixel of one image, from ``info.min_depth`` to ``info.max_depth``.
 
         ``source`` is what :meth:`folo.Detector.predict` takes. The map has the size of the image, whatever ``imgsz`` is.
+        ``rect=True`` runs images that are not square faster, as in :meth:`Segmenter.predict`.
         """
-        return self._run(source, _task_options(imgsz=imgsz, detailed_timing=detailed_timing), bgr, decode_depth)
+        return self._run(source, _task_options(imgsz=imgsz, rect=rect, detailed_timing=detailed_timing), bgr, decode_depth)
 
 
 def _wanted_classes(classes: Any) -> Optional[Tuple[Union[int, str], ...]]:

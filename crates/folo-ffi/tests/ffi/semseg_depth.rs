@@ -70,7 +70,7 @@ fn pictures() -> Vec<Image> {
     test_images().into_iter().chain(more).collect()
 }
 
-fn open_semseg(path: &Path, opts: &CStr) -> OwnedPtr<FoloSemsegModel> {
+pub(crate) fn open_semseg(path: &Path, opts: &CStr) -> OwnedPtr<FoloSemsegModel> {
     let path = path_cstr(path);
     OwnedPtr::new(
         output(|out| unsafe { folo_semseg_load(path.as_ptr(), opts.as_ptr(), out) }),
@@ -78,7 +78,7 @@ fn open_semseg(path: &Path, opts: &CStr) -> OwnedPtr<FoloSemsegModel> {
     )
 }
 
-fn open_depth(path: &Path, opts: &CStr) -> OwnedPtr<FoloDepthModel> {
+pub(crate) fn open_depth(path: &Path, opts: &CStr) -> OwnedPtr<FoloDepthModel> {
     let path = path_cstr(path);
     OwnedPtr::new(
         output(|out| unsafe { folo_depth_load(path.as_ptr(), opts.as_ptr(), out) }),
@@ -87,7 +87,7 @@ fn open_depth(path: &Path, opts: &CStr) -> OwnedPtr<FoloDepthModel> {
 }
 
 #[track_caller]
-fn segment(
+pub(crate) fn segment(
     model: &OwnedPtr<FoloSemsegModel>,
     view: &FoloImageView,
     opts: &CStr,
@@ -99,7 +99,11 @@ fn segment(
 }
 
 #[track_caller]
-fn measure(model: &OwnedPtr<FoloDepthModel>, view: &FoloImageView, opts: &CStr) -> OwnedPtr<FoloDepthResult> {
+pub(crate) fn measure(
+    model: &OwnedPtr<FoloDepthModel>,
+    view: &FoloImageView,
+    opts: &CStr,
+) -> OwnedPtr<FoloDepthResult> {
     OwnedPtr::new(
         output(|out| unsafe { folo_depth_predict_image(model.as_ptr(), view, opts.as_ptr(), out) }),
         folo_depth_result_free,
@@ -125,7 +129,7 @@ fn assert_same_depths(got: &[f32], want: &[f32]) {
 }
 
 #[track_caller]
-fn assert_classes(result: &FoloSemsegResult, want: &ClassMask) -> serde_json::Value {
+pub(crate) fn assert_classes(result: &FoloSemsegResult, want: &ClassMask) -> serde_json::Value {
     let size = [result.width, result.height].map(|v| v as usize);
     assert_eq!((size, result.class_map_len), ([want.width(), want.height()], want.data().len()));
     assert!(class_map(result) == want.data(), "another class map");
@@ -149,7 +153,7 @@ fn assert_classes(result: &FoloSemsegResult, want: &ClassMask) -> serde_json::Va
 }
 
 #[track_caller]
-fn assert_depths(result: &FoloDepthResult, want: &DepthMap) -> serde_json::Value {
+pub(crate) fn assert_depths(result: &FoloDepthResult, want: &DepthMap) -> serde_json::Value {
     assert_eq!((result.width, result.height), (want.width, want.height));
     assert_same_depths(depths(result), &want.data);
 
@@ -187,7 +191,7 @@ fn class_maps_match_the_engine_in_every_pixel_format() {
                 let result = segment(&model, &view, c"");
                 let json = assert_classes(result.get(), &want);
                 most = most.max(result.get().num_shares);
-                assert_fields!(json; "device" => "cpu", "precision" => "f32", "effective" => serde_json::json!({ "imgsz": IMGSZ }));
+                assert_fields!(json; "device" => "cpu", "precision" => "f32", "effective" => serde_json::json!({ "imgsz": IMGSZ, "rect": false }));
                 assert_fields!(json["image"]; "width" => img.width, "height" => img.height);
                 let t = result.get().timing;
                 assert!(t.inference_ms > 0.0 && t.total_ms >= t.inference_ms);
@@ -234,7 +238,7 @@ fn depths_match_the_engine_in_every_pixel_format() {
                 let (_pixels, view) = caller_frame(&img, format, pad);
                 let result = measure(&model, &view, c"");
                 let json = assert_depths(result.get(), &want);
-                assert_fields!(json; "device" => "cpu", "precision" => "f32", "effective" => serde_json::json!({ "imgsz": IMGSZ }));
+                assert_fields!(json; "device" => "cpu", "precision" => "f32", "effective" => serde_json::json!({ "imgsz": IMGSZ, "rect": false }));
                 assert_fields!(json["image"]; "width" => img.width, "height" => img.height);
                 let t = result.get().timing;
                 assert!(t.inference_ms > 0.0 && t.total_ms >= t.inference_ms);

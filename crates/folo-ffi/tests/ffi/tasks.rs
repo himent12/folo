@@ -63,7 +63,7 @@ pub(crate) fn save_pose(path: &Path, is_v2: bool, layout: KeypointLayout) {
     model.save(path).unwrap();
 }
 
-fn open_segment(path: &Path) -> OwnedPtr<FoloSegmentModel> {
+pub(crate) fn open_segment(path: &Path) -> OwnedPtr<FoloSegmentModel> {
     let path = path_cstr(path);
     OwnedPtr::new(
         output(|out| unsafe { folo_segment_load(path.as_ptr(), CPU.as_ptr(), out) }),
@@ -71,12 +71,12 @@ fn open_segment(path: &Path) -> OwnedPtr<FoloSegmentModel> {
     )
 }
 
-fn open_pose(path: &Path) -> OwnedPtr<FoloPoseModel> {
+pub(crate) fn open_pose(path: &Path) -> OwnedPtr<FoloPoseModel> {
     let path = path_cstr(path);
     OwnedPtr::new(output(|out| unsafe { folo_pose_load(path.as_ptr(), CPU.as_ptr(), out) }), folo_pose_free)
 }
 
-fn segment_pixels(
+pub(crate) fn segment_pixels(
     model: &OwnedPtr<FoloSegmentModel>,
     view: &FoloImageView,
     opts: &CStr,
@@ -87,7 +87,7 @@ fn segment_pixels(
     )
 }
 
-fn pose_pixels(
+pub(crate) fn pose_pixels(
     model: &OwnedPtr<FoloPoseModel>,
     view: &FoloImageView,
     opts: &CStr,
@@ -133,7 +133,7 @@ fn assert_boxes<'a>(
 }
 
 #[track_caller]
-fn assert_segments(
+pub(crate) fn assert_segments(
     result: &FoloSegmentResult,
     want: &[SegDetection],
     format: FoloMaskFormat,
@@ -256,7 +256,11 @@ fn segments_match_the_engine_in_every_pixel_and_mask_format() {
 }
 
 #[track_caller]
-fn assert_poses(result: &FoloPoseResult, want: &[PoseDetection], kpt_count: usize) -> serde_json::Value {
+pub(crate) fn assert_poses(
+    result: &FoloPoseResult,
+    want: &[PoseDetection],
+    kpt_count: usize,
+) -> serde_json::Value {
     let json = borrow_json(result.json);
     let (n, k, stride) = (result.num_detections, result.kpt_count as usize, result.kpt_stride as usize);
     // SAFETY: The result owns these arrays until it is freed.

@@ -7,7 +7,7 @@ use folo_data::dataset::depth::{
     DepthBatch, DepthDataset, DepthLoaderConfig, DepthMap, DepthSample, SyntheticDepth, SyntheticDepthConfig,
     epoch_batches,
 };
-use folo_data::{Image, Letterbox, LetterboxOptions, Split};
+use folo_data::{Image, Letterbox, Split};
 use folo_nn::io::{FoloFile, ModelConfig, Purpose};
 use folo_nn::{Module, RunningStats};
 use folo_test_support::TestDir;
@@ -396,21 +396,27 @@ fn median_scaling_removes_an_unknown_scale() {
 fn predictions_map_back_onto_the_picture() {
     // The cells hold a ramp that is linear in the input, and padding holds a value that must not leak.
     let ramp = |x: f32, y: f32| 1.0 + x / 64.0 + y / 32.0;
-    for (w, h) in [(64, 48), (50, 130), (200, 100), (64, 64), (7, 5), (300, 2)] {
-        let lb = Letterbox::compute(w, h, 64, 64, &LetterboxOptions::default());
+    let sizes = [(64, 48), (50, 130), (200, 100), (64, 64), (7, 5), (300, 2), (201, 77), (33, 129)];
+    let mut trimmed = 0;
+    // In the square, and in an input without the padding that the picture does not need.
+    for ((w, h), size) in sizes.into_iter().flat_map(|s| [(s, 64.into()), (s, InputSize::rect(64))]) {
+        let lb = size.letterbox(w, h);
+        trimmed += usize::from(lb.out != [64, 64]);
+        let cells = lb.out.map(|side| side as usize / 4);
         // The centres of the cells that count on each axis, in pixels of the resized picture. When a thin picture lies
         // between two centres, it is the cell with the middle of the picture.
         let centres = [0, 1].map(|k| {
-            let (all, size) = ((0..16).map(|i| (i as f32 + 0.5) * 4.0 - lb.pad[k]), lb.resized[k] as f32);
+            let all = (0..cells[k]).map(|i| (i as f32 + 0.5) * 4.0 - lb.pad[k]);
+            let size = lb.resized[k] as f32;
             let on: Vec<f32> = all.clone().filter(|c| (0.0..size).contains(c)).collect();
             if on.is_empty() { all.filter(|c| (c - size / 2.0).abs() <= 2.0).take(1).collect() } else { on }
         });
         let cell = |i: usize| {
-            let [x, y] = [0, 1].map(|k| ([i % 16, i / 16][k] as f32 + 0.5) * 4.0 - lb.pad[k]);
+            let [x, y] = [0, 1].map(|k| ([i % cells[0], i / cells[0]][k] as f32 + 0.5) * 4.0 - lb.pad[k]);
             if centres[0].contains(&x) && centres[1].contains(&y) { ramp(x, y) } else { 1e6 }
         };
-        let pred: Vec<f32> = (0..256).map(cell).collect();
-        let map = unletterbox(&pred, [16, 16], &lb, [w, h]).unwrap();
+        let pred: Vec<f32> = (0..cells[0] * cells[1]).map(cell).collect();
+        let map = unletterbox(&pred, cells, &lb, [w, h]).unwrap();
         assert_eq!((map.width, map.height, map.data.len() as u32), (w, h, w * h));
         for (i, &d) in map.data.iter().enumerate() {
             let at = [i as u32 % w, i as u32 / w].map(|v| v as f32 + 0.5);
@@ -422,6 +428,7 @@ fn predictions_map_back_onto_the_picture() {
             assert!((d - ramp(x, y)).abs() < 1e-4, "{w}x{h} at {at:?}: {d}, not {}", ramp(x, y));
         }
     }
+    assert_eq!(trimmed, 5, "pictures whose input is not the square");
 }
 
 #[test]
@@ -429,7 +436,7 @@ fn the_output_of_the_network_becomes_a_map_per_letterbox() {
     let mut m = model(&configs(1)[0], 6);
     m.fuse().unwrap();
     let images = [Image::new(80, 60, [90; 3]), Image::new(33, 70, [200, 10, 60])];
-    let (input, mut letterboxes) = network_input(&images, 64, m.detector()).unwrap();
+    let (input, mut letterboxes) = network_input(&images, 64.into(), m.detector()).unwrap();
     // Like `predict`: with gradients, activations round differently.
     let _g = no_grad();
     let out = m.forward(&input).unwrap();
