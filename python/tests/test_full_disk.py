@@ -36,7 +36,7 @@ class TestFailedExport(unittest.TestCase):
             size = folo.export(self.model, kind, output).bytes
             self.assertGreater(size, 1 << 20)  # A smaller file fits into the buffer, and fails in only one of two ways.
             output.write_text("old")
-            for limit in (1 << 16, size - 100):  # In the middle, and in the last bytes, which the buffer holds until the end.
+            for limit in (1 << 16, size - 100):  # In the middle, and in the last bytes, which a buffer may hold until the end.
                 with self.subTest(kind=kind, limit=limit):
                     done = subprocess.run([sys.executable, "-c", SCRIPT, self.model, kind, output, str(limit)], env=env, capture_output=True, text=True, timeout=120)
                     self.assertEqual(done.returncode, 0, done.stderr)
