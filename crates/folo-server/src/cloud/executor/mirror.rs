@@ -16,7 +16,7 @@ use folo_nn::io::{FORMAT_VERSION, FileKind};
 
 use crate::cloud::state::Outcome;
 use crate::cloud::worker;
-use crate::runs::run_model_id;
+use crate::runs::{best_from_ckpt, run_model_id};
 use crate::util::{rfc3339, unix_now};
 
 use super::{
@@ -131,7 +131,8 @@ impl Exec {
         let copy = move || {
             std::fs::create_dir_all(&weights).map_err(TransferError::Io)?;
             let stop = || cancelled.load(Ordering::SeqCst) || core.halt.is_on() || entry.stop_requested();
-            let mut ctl = Control { progress: &mut |_| {}, stop: &stop, backoff: transfer::FIRST_BACKOFF };
+            let backoff = transfer::FIRST_BACKOFF.min(core.tuning.poll);
+            let mut ctl = Control { progress: &mut |_| {}, stop: &stop, backoff };
             let fetched =
                 transfer::download(&client, &path, &dest, &mut ctl).and_then(|_| check_copy(&dest, true));
             if cancelled.load(Ordering::SeqCst) {
@@ -253,7 +254,8 @@ impl Exec {
         let bounded = deadline.map(|limit| client.until(limit));
         let timed_out = || deadline.is_some_and(|limit| Instant::now() >= limit);
         let stop = || self.core.halt.is_on() || timed_out();
-        let mut ctl = Control { progress: &mut progress, stop: &stop, backoff: transfer::FIRST_BACKOFF };
+        let backoff = transfer::FIRST_BACKOFF.min(self.core.tuning.poll);
+        let mut ctl = Control { progress: &mut progress, stop: &stop, backoff };
         let (staged, dest) = (weights.join(format!(".{file}.final.download")), weights.join(file));
         match transfer::download(bounded.as_ref().unwrap_or(client), &path, &staged, &mut ctl)
             .and_then(|_| check_copy(&staged, last))
@@ -305,28 +307,46 @@ impl Exec {
         }
         // This is our last chance to recover each checkpoint before releasing the
         // runtime. A failed transfer or local rename must not skip the other file.
-        let mut errors = Vec::new();
+        let (mut errors, mut copied_last) = (Vec::new(), false);
+        // The worker's run names its best model if it has one. After a resume without a better epoch it has none, and
+        // then a missing best.folo is no loss.
+        let model = end.as_ref().and_then(|r| r.model_id.as_deref());
         for last in [true, false] {
+            let file = if last { "last.folo" } else { "best.folo" };
+            let had = model.is_some_and(|m| last || m == run_model_id(run_id, false));
             match self.copy(client, run_id, last) {
-                Ok(_) => {}
-                Err(TransferError::Stopped) => return Err(Halt::LetGo),
-                Err(e) => {
-                    let file = if last { "last.folo" } else { "best.folo" };
-                    errors.push(format!("copying weights/{file}: {e}"));
+                Ok(true) => copied_last |= last,
+                Ok(false) if had => {
+                    errors.push(format!("copying weights/{file}: the worker no longer offers it"));
                 }
+                Ok(false) => {}
+                Err(TransferError::Stopped) => return Err(Halt::LetGo),
+                Err(e) => errors.push(format!("copying weights/{file}: {e}")),
             }
+        }
+        let completed = end.as_ref().filter(|r| r.status == RunStatus::Completed);
+        if completed.is_some() && copied_last {
+            // A swarm is collected even if its last metrics did not arrive. Without this, the run and its last weights
+            // would show the epoch and the metrics that came before.
+            self.entry.recover_completed_checkpoint();
         }
         if !errors.is_empty() {
             let message = errors.join("; ");
-            if self.instance_state().is_some_and(|s| s.is_lost()) {
-                let allow = !time_up && end.as_ref().is_some_and(|r| r.status == RunStatus::Completed);
+            // Before asking for the instance's state: the training is complete, so a lost instance changes nothing.
+            let instead = completed
+                .filter(|_| copied_last)
+                .and_then(|r| last_instead_of_best(&self.dir.join("weights"), r.epoch));
+            if let Some(instead) = instead {
+                self.warn(format!("{message}. {instead}"));
+            } else if self.instance_state().is_some_and(|s| s.is_lost()) {
                 return Err(self.preempt_or_lost(
-                    allow,
+                    !time_up && completed.is_some(),
                     format!("{message}; its instance disappeared before final weights were collected"),
                     format!("{message}; its instance is gone, so the weights copied so far stay (resume the run to continue from them)"),
                 ));
+            } else {
+                return Err(failed("cloud_sync_failed", message));
             }
-            return Err(failed("cloud_sync_failed", message));
         }
         let outcome = match end {
             Some(r) => Outcome { status: r.status, error: r.error, error_code: r.error_code },
@@ -337,6 +357,27 @@ impl Exec {
         }
         Ok(outcome)
     }
+}
+
+/// What the log of a completed run says when only `best.folo` was lost and `last.folo` becomes its model. `None` if
+/// `last.folo` is not from `epoch`, the run's last one, or if a `best.folo` from before a resume is there: that one
+/// would be the model, although it can be older than the lost one.
+fn last_instead_of_best(weights: &Path, epoch: u32) -> Option<String> {
+    if weights.join("best.folo").is_file() {
+        return None;
+    }
+    let file = folo_vision::train::open_checkpoint(&weights.join("last.folo")).ok()?;
+    let state = file.checkpoint().filter(|c| c.epoch == u64::from(epoch))?;
+    let best = match best_from_ckpt(state.best, Some(epoch)) {
+        Some(best) if best.epoch == epoch => ", which was also the best one".into(),
+        Some(best) => {
+            format!(". The best epoch was {}, so the lost weights may have been better", best.epoch)
+        }
+        None => String::new(),
+    };
+    Some(format!(
+        "The run has no best.folo, so its model is weights/last.folo from its last epoch, {epoch}{best}"
+    ))
 }
 
 /// Opens a weights file copied from a worker, so that a damaged one never replaces an earlier good copy, and nothing but
@@ -407,7 +448,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use super::{check_copy, is_damaged, publish, retry_after};
+    use super::{check_copy, is_damaged, last_instead_of_best, publish, retry_after};
     use crate::runs::tests::write_valid_checkpoint;
 
     fn staged_pair(name: &str) -> (TestDir, PathBuf, PathBuf) {
@@ -515,6 +556,25 @@ mod tests {
             check_copy(&staged, false).unwrap();
             assert!(is_damaged(&check_copy(&staged, true).unwrap_err()));
         }
+    }
+
+    #[test]
+    fn last_replaces_a_lost_best_only_from_the_last_epoch_and_without_an_older_best() {
+        let dir = TestDir::new("cloud-without-best");
+        let (last, best) = (dir.join("last.folo"), dir.join("best.folo"));
+        let said = |epoch| last_instead_of_best(dir.path(), epoch);
+        assert_eq!(said(3), None);
+        write_valid_checkpoint(&last, 3, 0, 0.4);
+        let text = said(3).unwrap();
+        assert!(text.contains("last epoch, 3. The best epoch was 1, so the lost weights may"), "{text}");
+        assert_eq!((said(2), said(4)), (None, None));
+        std::fs::write(&best, b"older").unwrap();
+        assert_eq!(said(3), None);
+        std::fs::remove_file(&best).unwrap();
+        write_valid_checkpoint(&last, 3, 2, 0.4);
+        assert!(said(3).unwrap().ends_with("last epoch, 3, which was also the best one"));
+        write_valid_checkpoint(&last, 3, 2, f64::NAN);
+        assert!(said(3).unwrap().ends_with("last epoch, 3"));
     }
 
     #[test]

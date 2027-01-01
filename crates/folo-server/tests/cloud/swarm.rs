@@ -8,6 +8,7 @@ use folo_server::Store;
 use folo_server::api::{CloudPhase, RunStatus, SyntheticDataset, TrainConfig};
 use folo_server::store::RunOptions;
 
+use super::damaged::{assert_last_is_the_model, damage_best};
 use super::harness::{Call, Env, Fault, cloud_run, epochs, log_of, phase, until};
 
 fn config(e: &Env, size: u32) -> TrainConfig {
@@ -334,6 +335,19 @@ fn swarm_retries_a_balance_blip_and_drains_checkpoints_if_balance_runs_out() {
         assert_eq!(e.cloud.live(), 0);
         assert!(e.weights(&id).join("best.folo").is_file() && e.weights(&id).join("last.folo").is_file());
     }
+}
+
+#[test]
+fn a_swarm_that_loses_its_best_weights_and_last_metrics_shows_the_epoch_of_its_last_weights() {
+    let e = Env::new("cloud-swarm-lost-best");
+    let id = held_pair(&e);
+    damage_best(&e);
+    e.cloud.gates.metrics_down.store(true, Ordering::SeqCst);
+    e.cloud.hold_epochs(false);
+    let (run, model) = assert_last_is_the_model(&e, &id, "the copy arrived damaged");
+    assert!(e.logged(&id, "final metrics or logs were unavailable"));
+    assert_eq!((run.epoch, epochs(&e.metrics(&id))), (2, vec![1]));
+    assert!(model.metrics.is_none(), "these are the metrics of epoch 1: {:?}", model.metrics);
 }
 
 #[test]
