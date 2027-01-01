@@ -110,7 +110,6 @@ fn io(s: &Spec, types: &[(&str, &str, Option<&str>, &str)]) -> String {
 }
 
 fn gen_norm_planes_fwd(s: &Spec) -> String {
-    let warps = s.get_u32("WARPS", FWD_WARPS);
     let body = repeat(
         "fn planes_fwd(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {\n\
          \x20 let quad = (wid.y * nwg.x + wid.x) * WARPS + min(sgid, WARPS - 1u);\n\
@@ -132,7 +131,7 @@ fn gen_norm_planes_fwd(s: &Spec) -> String {
         s.get_u32("COLS", 1),
     );
     format!(
-        "const WARPS: u32 = {warps}u;\n{}{}\
+        "const WARPS: u32 = {FWD_WARPS}u;\n{}{}\
          fn planes_out(x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec4<f32>, mean: vec4<f32>, rstd: vec4<f32>, u: u32, at: u32, units: u32) {{\n\
          \x20 var w = vec4<f32>(1.0); if (HAS_W) {{ w = VW(W[u]); }} var b = vec4<f32>(0.0); if (HAS_B) {{ b = VB(B[u]); }}\n\
          \x20 let y0 = (x0 - mean) * rstd * w.x + b.x; let y1 = (x1 - mean) * rstd * w.y + b.y;\n\
@@ -141,7 +140,7 @@ fn gen_norm_planes_fwd(s: &Spec) -> String {
         io(s, &[("EY", "VY", Some("YOUT"), "Y_F16")])
             + &emit_binds(&[("X", "EX"), ("W", "EW"), ("B", "EB")], &[("Y", "EY"), ("ST", "vec4<f32>")]),
         repeat("  Y[at + @u * units] = YOUT(vec4<f32>(y0[@], y1[@], y2[@], y3[@]));\n", 1),
-        wg_entry(warps * 32, "planes_fwd", true),
+        wg_entry(FWD_WARPS * 32, "planes_fwd", true),
     )
 }
 

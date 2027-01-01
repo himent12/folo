@@ -249,7 +249,9 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         }
         "norm_planes_fwd" | "norm_planes_bwd" => {
             let fwd = name == "norm_planes_fwd";
+            // The shader of the forward declares `WARPS` itself.
             u32_in("COLS", 1, super::layer_norm::PLANES_MAX_COLS as u32)
+                && spec.get("WARPS").is_none()
                 && req_bools(if fwd { &["HAS_W", "HAS_B", "STATS"] } else { &["HAS_W"] })
                 && spec.get_bool("X_F16")
                 && spec.is_subgroups()

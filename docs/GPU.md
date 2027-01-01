@@ -903,8 +903,9 @@ slower in one pass (86 against 58 µs).
 
 A ConvNeXt block normalizes the `[B, C, H, W]` output of its 7×7 convolution over the channels and passes it to a
 linear layer as `[B, H·W, C]` tokens. As separate steps that is a transpose, a cast to F32, the LayerNorm and a cast to
-F16, and each of them writes the whole feature map. `folo_gpu::try_layer_norm_planes` does all of it in one dispatch,
-and so does its backward (`kernels/layer_norm/planes.rs`).
+F16, and each of them writes the whole feature map. `folo_gpu::try_layer_norm_planes` does all of it in one dispatch.
+Its backward goes over the map once as well, and `split_col_sum_finish` then adds up the gradients of the weight and
+bias (`kernels/layer_norm/planes.rs`).
 
 - **Forward (`norm_planes_fwd`).** A 32-wide subgroup takes four neighbouring positions of all channels. In a plane
   those are one stored `vec4`, so one `subgroupAdd` of a `vec4` sums four tokens. The 4×4 blocks are transposed in

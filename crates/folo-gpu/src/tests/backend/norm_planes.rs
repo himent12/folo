@@ -120,7 +120,6 @@ fn constant_nan_and_huge_tokens_do_not_touch_their_neighbours() {
     if !use_subgroups(&crate::GpuContext::shared().unwrap()) {
         return;
     }
-    let _ng = no_grad();
     // Most GPUs divide exactly by 384, but not by 1000. Tokens 0..4 share their vectors.
     for c in [384usize, 1000] {
         let value = |token: usize, ch: usize| match token {
@@ -131,14 +130,32 @@ fn constant_nan_and_huge_tokens_do_not_touch_their_neighbours() {
             _ => (token * 31 + ch * 17 % 101) as f32 / 50.0 - 1.0,
         };
         let map: Vec<f32> = (0..c).flat_map(|ch| (0..8).map(move |t| value(t, ch))).collect();
-        let x = f16_round(&Tensor::from_vec(map, [1, c, 8]).unwrap());
-        let got = f32_v(&planes(&to_dev(&x, dev, DType::F16), None, None, 1e-6, DType::F32));
-        let want = f32_v(&steps(&x, None, None, 1e-6));
+        let x = f16_round(&Tensor::from_vec(map, [1, c, 8]).unwrap()).requires_grad_();
+        let xg = lift(&x, dev, DType::F16);
+        let (got, want) = (planes(&xg, None, None, 1e-6, DType::F32), steps(&x, None, None, 1e-6));
+        let g = randn(&[1, 8, c], 9);
+        let dx = got.backward_with(&to_dev(&g, dev, DType::F32)).unwrap().get(&xg).unwrap().clone();
+        let want_dx = want.backward_with(&g).unwrap().get(&x).unwrap().clone();
+        let (got, want) = (f32_v(&got), f32_v(&want));
         for (t, (got, want)) in got.chunks(c).zip(want.chunks(c)).enumerate() {
             match t {
                 0 => assert!(got.iter().all(|&v| v == 0.0), "a constant token gives exactly 0"),
                 1 | 4 => assert!(got.iter().all(|v| v.is_nan()), "token {t}"),
                 _ => crate::tests::assert_close(got, want, 1e-5, 1e-5, &format!("C={c} token {t}")),
+            }
+        }
+        // The same for the gradient, whose planes hold the channels of a token 8 values apart.
+        let (dx, want_dx) = (f32_v(&f32_t(&dx)), f32_v(&want_dx));
+        for t in 0..8 {
+            let [got, want] =
+                [&dx, &want_dx].map(|v| v[t..].iter().step_by(8).copied().collect::<Vec<f32>>());
+            match t {
+                1 | 4 => assert!(got.iter().all(|v| v.is_nan()), "gradient of token {t}"),
+                // The huge token has a tiny gradient, down to the smallest F16 values.
+                _ => {
+                    let atol = if t == 2 { 1e-7 } else { 1e-4 };
+                    crate::tests::assert_close(&got, &want, atol, 2e-3, &format!("C={c} gradient {t}"));
+                }
             }
         }
     }

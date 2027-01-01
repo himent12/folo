@@ -669,6 +669,7 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 9, X_F16 = true, f16, sg),
             sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 1, X_F16 = true, f16),
             sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 1, sg),
+            sp!(HAS_W = true, HAS_B = true, STATS = true, COLS = 1, X_F16 = true, WARPS = 8, f16, sg),
         ],
         ["norm_planes_bwd"] => [
             sp!(),
