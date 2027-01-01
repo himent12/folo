@@ -61,7 +61,7 @@ pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(60);
 const IMAGE_MEMORY: usize = 64 << 20;
 /// Idle time before releasing that memory and the GPU buffer pool's after inference.
 pub const GPU_IDLE_RELEASE: Duration = Duration::from_secs(30);
-/// Idle time before dropping cached predictors.
+/// Idle time before dropping cached predictors and releasing the engine's CPU buffers.
 pub const PREDICTOR_IDLE: Duration = Duration::from_secs(300);
 
 pub(super) use crate::util::{lock_m, read_rw, write_rw};

@@ -56,6 +56,10 @@ rayon.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
+# An idle server gives freed memory back to the system (src/real/gpu_idle.rs).
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 folo-test-support.workspace = true
 rcgen.workspace = true
