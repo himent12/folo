@@ -33,6 +33,7 @@ fn sum_term<const MODE: u8>(v: f32, mean: f32) -> f32 {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline]
 pub(super) fn finish_sum16<const MODE: u8>(mut acc: [f32; 16], rest: &[f32], mean: f32) -> f32 {
     for (i, &v) in rest.iter().enumerate() {

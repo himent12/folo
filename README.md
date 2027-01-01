@@ -36,6 +36,8 @@ cd folo
 cargo install --locked --path crates/folo-cli
 ```
 
+On a computer with few cores, add `--profile fast`. On a Mac with 3 cores the build then took 18 minutes instead of 33.
+
 Download the pretrained Nano detector and run it on the dashcam image above.
 If you used an installer, replace the `.webp` path with your own photo: the dashcam image is only in the repository.
 
