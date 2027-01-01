@@ -10,7 +10,8 @@ use folo_data::ImageFormat;
 use folo_data::dataset::classify::{SyntheticClassifyConfig, write_synthetic_image_folder};
 use folo_data::dataset::depth::{SyntheticDepthConfig, write_depth};
 use folo_data::dataset::obb::{SyntheticObbConfig, write_synthetic_obb};
-use folo_nn::io::{FileKind, ModelConfig, TaskKind, safetensors};
+use folo_nn::io::safetensors::{self, TensorInfo};
+use folo_nn::io::{FileKind, ModelConfig, TaskKind};
 use folo_test_support::TestDir;
 use folo_vision::classify::{ClassifyHeadConfig, FoloClassifier};
 use folo_vision::depth::{DepthRange, FoloDepthModel};
@@ -417,6 +418,21 @@ fn flags_of_detectors_are_refused_for_the_other_commands() {
     assert!(!f.at("x").exists());
     refused("export --model @obb.folo --format onnx --output @no.onnx", &["--head o2m"]);
     refused("export --model @classify.folo --format onnx --output @no.onnx", &["--project-neck"]);
+    // These graphs do not select boxes, whatever the header of the file says.
+    for model in ["classify.folo", "obb.folo"] {
+        let file = FoloFile::open(f.at(model)).unwrap();
+        let mut header = file.as_custom_metadata().unwrap().to_map();
+        header.insert("folo.onnx.max_det".into(), "9".into());
+        let tensor = |info: &TensorInfo| (info.name.clone(), file.tensor(&info.name).unwrap());
+        let tensors: Vec<_> = file.tensor_infos().iter().map(tensor).collect();
+        let path = f.at(&format!("old-{model}"));
+        safetensors::write_file(&path, Some(&header), &tensors).unwrap();
+        for decode in ["", " --decode"] {
+            let export =
+                format!("export --model @old-{model} --format onnx --output @no.onnx --max-det 5{decode}");
+            f.refuses(ExitCode::Usage, "usage", "this graph does not select boxes", &export);
+        }
+    }
     assert!(!f.at("no.onnx").exists());
 }
 

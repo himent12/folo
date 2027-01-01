@@ -210,7 +210,7 @@ fn labels_never_replace_the_labels_of_the_inputs() {
     // The dataset folder holds the input itself. A link leads to its labels alone.
     t.usage(&format!("{command} @set --save-txt"));
     let _link = DirLink::new(&t.join("set/labels"), t.join("out/labels"));
-    t.err_msg(2, "usage", "or its label file", &format!("{command} @out --save-txt"));
+    t.err_msg(2, "usage", "would overwrite the label file of", &format!("{command} @out --save-txt"));
     assert_eq!(std::fs::read(t.join("set/labels/x.txt")).unwrap(), b"0 0.5 0.5 1 1\n");
     // However the image is named: from inside its folder, and in another letter case where the disk ignores it.
     let from = |folder: &str, source: &str| {

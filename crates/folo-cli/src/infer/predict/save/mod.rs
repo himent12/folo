@@ -115,7 +115,8 @@ impl Destination {
 
 /// The existing folders that can hold the labels of the images in `folder`: the folder itself, and its `labels`
 /// counterparts when it is below `images`. `name` is `labels`, or `depths` for depth maps. The name typed for a folder
-/// may lack that part or differ from the stored one, so both count, in any letter case.
+/// may lack that part or differ from the stored one, so both count, in any letter case. Every `images` folder of the path
+/// counts, although a dataset replaces only the last one: refusing a write is the safe side.
 fn label_folders(folder: &Path, name: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for spelled in [std::path::absolute(folder), fs::canonicalize(folder)].into_iter().flatten() {

@@ -88,8 +88,10 @@ impl ExportTarget {
         mut output: OutputFile,
         out: Out,
     ) -> Result<(), CliError> {
-        if args.max_det.is_some() && !x.metadata.contains_key("folo.onnx.max_det") {
-            return Err(usage_err("--max-det does not apply: this graph gives every box, not the best ones")
+        // Not `folo.onnx.max_det`: a graph that does not select can have that key from the header of the model.
+        if args.max_det.is_some() && x.metadata.get("folo.onnx.outputs").is_none_or(|kind| kind != "end2end")
+        {
+            return Err(usage_err("--max-det does not apply: this graph does not select boxes")
                 .hint("only --decode with the one-to-one head of an o2o model selects boxes in the graph"));
         }
         output.write_bytes(&x.bytes)?;
