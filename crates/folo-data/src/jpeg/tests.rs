@@ -215,15 +215,21 @@ fn every_layout_and_region_matches_image() {
         };
         assert!(got == want, "{spec:?} differs from image");
         for _ in 0..6 {
-            let mut side = |n: u32| {
-                let a = rng.below(n as usize) as u32;
-                (a, a + 1 + rng.below((n - a) as usize) as u32)
-            };
-            let ((x0, x1), (y0, y1)) = (side(want.width), side(want.height));
-            let part = frame.decode_region(&bytes, [x0, y0, x1, y1]).expect("decoded in full");
-            assert_region(&part, &want, [x0, y0, x1, y1], &spec);
+            let region = any_region(&mut rng, [want.width, want.height]);
+            let part = frame.decode_region(&bytes, region, None).expect("decoded in full");
+            assert_region(&part, &want, region, &spec);
         }
     }
+}
+
+/// A region `[x0, y0, x1, y1)` inside `size`.
+fn any_region(rng: &mut Rng, size: [u32; 2]) -> [u32; 4] {
+    let mut side = |n: u32| {
+        let a = rng.below(n as usize) as u32;
+        (a, a + 1 + rng.below((n - a) as usize) as u32)
+    };
+    let ((x0, x1), (y0, y1)) = (side(size[0]), side(size[1]));
+    [x0, y0, x1, y1]
 }
 
 /// Checks the pixels `[x0, y0, x1, y1)` of `part` against those of `want`.
@@ -249,7 +255,7 @@ fn far_corners_match_image() {
             let want = reference(&bytes).unwrap();
             let frame = Frame::parse(&bytes).unwrap();
             for region in [[180, 180, 203, 197], [202, 196, 203, 197]] {
-                match frame.decode_region(&bytes, region) {
+                match frame.decode_region(&bytes, region, None) {
                     Some(part) => assert_region(&part, &want, region, &spec),
                     #[cfg(target_arch = "x86_64")]
                     None => assert!(!scan::supported(), "{spec:?} given up"),
@@ -501,4 +507,114 @@ fn several_threads_treat_damage_as_one_does() {
         }
     }
     assert!(same > 5 && given_up > 5, "{same} decoded, {given_up} given up");
+}
+
+/// Checks that decoding `region` of `bytes` with `notes` about image 0 does what it does without them.
+#[cfg(target_arch = "x86_64")]
+#[track_caller]
+fn assert_same_with_notes(
+    notes: &RowStarts,
+    frame: &Frame,
+    bytes: &[u8],
+    region: [u32; 4],
+    spec: &Spec,
+) -> bool {
+    let want = frame.decode_region(bytes, region, None);
+    let got = notes.decode(0, bytes, |rows| frame.decode_region(bytes, region, Some(rows)));
+    assert_eq!(got.is_some(), want.is_some(), "{spec:?} region {region:?}");
+    if let (Some(got), Some(want)) = (&got, &want) {
+        assert_region(got, want, region, spec);
+    }
+    want.is_some()
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn known_rows_change_no_pixel() {
+    if !scan::supported() {
+        return;
+    }
+    let mut rng = Rng::new(29);
+    let specs = specs().chain([0x00, 0x11, 0x21, 0x22].map(|luma| Spec {
+        size: [203, 197],
+        luma,
+        restart: 0,
+        step: 12,
+        values: 9,
+        ac_bits: 6,
+    }));
+    for spec in specs.filter(|spec| spec.restart == 0) {
+        let bytes = synth(spec, &mut rng);
+        let frame = Frame::parse(&bytes).unwrap();
+        let (notes, size) = (RowStarts::new(1), [frame.width, frame.height]);
+        let mcu_rows = frame.height.div_ceil(if spec.luma == 0x22 { 16 } else { 8 }) as usize;
+        let mut noted = 0;
+        for _ in 0..12 {
+            let region = any_region(&mut rng, size);
+            assert!(assert_same_with_notes(&notes, &frame, &bytes, region, &spec));
+            assert!(notes.rows(0) >= noted, "{spec:?} forgot rows");
+            noted = notes.rows(0);
+        }
+        assert!(assert_same_with_notes(&notes, &frame, &bytes, [0, 0, size[0], size[1]], &spec));
+        assert_eq!(notes.rows(0), mcu_rows - 1, "{spec:?}");
+        let corner = [size[0] - 1, size[1] - 1, size[0], size[1]];
+        assert!(assert_same_with_notes(&notes, &frame, &bytes, corner, &spec));
+    }
+}
+
+/// Corrupt data is found with notes where it is found without them, and a file that changes is not read with the notes
+/// of the old one.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn known_rows_hide_no_damage_and_no_change() {
+    if !scan::supported() {
+        return;
+    }
+    let mut rng = Rng::new(31);
+    let (mut decoded, mut given_up) = (0, 0);
+    for luma in [0x00, 0x11, 0x21, 0x22] {
+        let spec = Spec { size: [130, 150], luma, restart: 0, step: 9, values: 12, ac_bits: 6 };
+        let clean = synth(spec, &mut rng);
+        let scan = Frame::parse(&clean).unwrap().scan;
+        // One slot for all of them, as if the file changed between two epochs.
+        let notes = RowStarts::new(1);
+        for round in 0..60 {
+            let mut bytes = clean.clone();
+            if round % 4 > 0 {
+                let at = scan.start + rng.below(scan.len());
+                bytes[at] = rng.below(255) as u8;
+            }
+            let Some(frame) = Frame::parse(&bytes) else { continue };
+            for _ in 0..5 {
+                let region = any_region(&mut rng, [frame.width, frame.height]);
+                match assert_same_with_notes(&notes, &frame, &bytes, region, &spec) {
+                    true => decoded += 1,
+                    false => given_up += 1,
+                }
+            }
+        }
+    }
+    assert!(decoded > 300 && given_up > 30, "{decoded} decoded, {given_up} given up");
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn notes_stay_within_their_limit() {
+    if !scan::supported() {
+        return;
+    }
+    let mut rng = Rng::new(37);
+    let spec = Spec { size: [16, 800], luma: 0x11, restart: 0, step: 9, values: 2, ac_bits: 4 };
+    let bytes = synth(spec, &mut rng);
+    let frame = Frame::parse(&bytes).unwrap();
+    // Each image has 99 rows after the first, in 10 bytes each: two fit, and the third only in part.
+    let notes = RowStarts::with_limit(4, 3000);
+    let mut note = |image: usize, rows: u32| {
+        let region = [0, 0, 16, rows * 8];
+        let whole = notes.decode(image, &bytes, |rows| frame.decode_region(&bytes, region, Some(rows)));
+        assert_region(&whole.unwrap(), &reference(&bytes).unwrap(), region, &spec);
+        notes.rows(image)
+    };
+    assert_eq!([note(0, 50), note(0, 100), note(1, 100)], [49, 99, 99]);
+    assert_eq!([note(2, 100), note(2, 40), note(2, 100), note(3, 100)], [0, 39, 39, 0]);
 }
