@@ -322,9 +322,10 @@ model.track(frames, tracker={"kind": "botsort", "with_reid": True}, stream=True)
 model.track(frames, tracker={"track_buffer": 60}, stream=True)                       # ByteTrack with a longer memory
 ```
 
-Video files and streams are tracked with ByteTrack. For the others, decode the frames and pass them. With
-`vid_stride=N`, divide `track_buffer` by `N` to remember a hidden object for the same time, since it counts processed
-frames. Fast objects need a small stride to keep their `id` ([CLI.md](CLI.md)).
+Video files and streams are tracked with ByteTrack. For the others, decode the frames and pass them. The tracker
+counts the frames it gets, not the time. So with `vid_stride=N` for a video, or when you pass only every `N`th frame,
+divide `track_buffer` by `N` to remember a hidden object for about the same time. Fast objects need a small `N` to
+keep their `id` ([CLI.md](CLI.md)).
 
 ### Validate and train
 

@@ -447,12 +447,12 @@ Pressing Ctrl+C (or Ctrl+Break on Windows) finishes the current frame, finalizes
 summary with `"stopped_early": true, "stop_reason": "interrupted"`; a second interrupt exits immediately (code 130).
 
 With `--track`, the tracker counts processed frames and does not know the time between them. So with `--vid-stride N`,
-a lost track waits `N` times as long for its object: divide `--track-buffer` by `N` to keep the same time. Objects
-also move farther from one processed frame to the next. Until a track knows its object's speed, the next box has to
-overlap the last one (`--track-match-iou`), so an object that moves more than about two thirds of its own width in
-between gets a new ID. At 30 frames per second, that is 20 widths per second for `N = 1` and 4 for `N = 5`. A box that
-scores under `--track-high-thresh` needs an overlap of a half, so there it is only a third of the width. An object
-that suddenly turns back can lose its ID at about half that speed.
+a lost track waits `N` times as long for its object: divide `--track-buffer` by `N` (but keep at least 1) for about
+the same time. Objects also move farther from one processed frame to the next. Until a track knows its object's speed,
+the next box has to overlap the last one (`--track-match-iou`), so with the default settings an object that moves more
+than about two thirds of its own width in between gets a new ID. At 30 frames per second, that is 20 widths per second
+for `N = 1` and 4 for `N = 5`. A box that scores under `--track-high-thresh` needs an overlap of a half, so there it
+is only a third of the width. An object that suddenly turns back can lose its ID at about half that speed.
 
 With `--json`, each processed frame is flushed immediately as one compact JSON line:
 `{"event":"prediction","frame":0,"source_frame":0,"timestamp_ms":...,"source":"...","width":W,"height":H,"image":{"width":W,"height":H},"boxes":[...],"timing":{...},"device":"...","dtype":"...","saved":...}`
