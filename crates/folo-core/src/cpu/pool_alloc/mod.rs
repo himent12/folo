@@ -9,7 +9,7 @@
 //! window execute with **zero** global atomic RMWs (only read-only shared loads of `epoch` and `limit`, plus
 //! a thread-private `live_bytes` store on its own cache line). When the shared pool is full, lengths unused
 //! for `max(STALE_LIMITS * limit, 2 * max_idle)` bytes of returned traffic are evicted; empty records unused
-//! for `FORGET_LIMITS * limit` are forgotten.
+//! for `FORGET_LIMITS * limit` are forgotten, or for `LENT_LIMITS * limit` while buffers of them are still lent.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -27,6 +27,8 @@ const TLS_MAX_BYTES: usize = 16 << 20;
 const CREDIT_CHUNK: usize = 1 << 20;
 const STALE_LIMITS: u64 = 2;
 const FORGET_LIMITS: u64 = 16;
+/// Ends the records of buffers that never come back. A buffer that does come back later is missing once more.
+const LENT_LIMITS: u64 = 1024;
 
 #[inline]
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -57,8 +59,8 @@ struct Class {
     used: u64,
     /// The longest time without use. `None` until the first buffer comes back: the time that it was in use is not idle.
     idle: Option<u64>,
-    /// Requests that found no free buffer, minus the buffers that were evicted or had no room since. A buffer that
-    /// never comes back stays counted: one moved out as a `Vec`, or lost with the magazine of a thread that ended.
+    /// Requests that found no free buffer, minus the buffers that the cache dropped since. A buffer that never comes
+    /// back stays counted: one moved out as a `Vec`, or lost with the magazine of a thread that ended.
     lacked: usize,
 }
 
@@ -74,6 +76,11 @@ impl Class {
 
     fn stale_at(&self, age: u64) -> u64 {
         self.used.saturating_add(age.max(self.idle.unwrap_or(0).saturating_mul(2)))
+    }
+
+    /// Whether the pool has to keep a buffer that comes back now.
+    fn wants(&self) -> bool {
+        self.bufs.len() < self.lacked
     }
 }
 
@@ -105,6 +112,19 @@ impl Pool {
         self.put_with_budget(v, limit, None)
     }
 
+    fn accepts(&self, n: usize, limit: usize) -> bool {
+        n * 4 <= limit && self.free.get(&n).is_some_and(Class::wants)
+    }
+
+    /// Count buffers that the magazines lost. They don't come back.
+    fn lost(&mut self, bufs: &[Vec<f32>]) {
+        for v in bufs {
+            if let Some(c) = self.free.get_mut(&v.len()).filter(|c| c.wants()) {
+                c.lacked -= 1;
+            }
+        }
+    }
+
     /// Keep `v` if its length was missing and it fits under `limit` bytes (optionally reserving against shared
     /// `total_credit`), evicting stale lengths if needed; returns buffers leaving the cache for the caller to drop
     /// outside the lock.
@@ -115,7 +135,7 @@ impl Pool {
         total_credit: Option<&AtomicUsize>,
     ) -> Vec<Vec<f32>> {
         let (n, bytes) = (v.len(), v.len() * 4);
-        let Some(c) = self.free.get_mut(&n).filter(|c| bytes <= limit && c.bufs.len() < c.lacked) else {
+        let Some(c) = self.free.get_mut(&n).filter(|c| bytes <= limit && c.wants()) else {
             return vec![v];
         };
         self.traffic += bytes as u64;
@@ -180,10 +200,14 @@ impl Pool {
     }
 
     fn forget(&mut self, limit: usize) {
-        let (traffic, age, forget) =
-            (self.traffic, limits(STALE_LIMITS, limit), limits(FORGET_LIMITS, limit));
+        let (traffic, age) = (self.traffic, limits(STALE_LIMITS, limit));
+        let unused = |c: &Class, k| c.used.saturating_add(limits(k, limit)) <= traffic;
         self.free.retain(|_, c| {
-            !c.bufs.is_empty() || c.used.saturating_add(forget) > traffic || c.stale_at(age) > traffic
+            if !c.bufs.is_empty() || !unused(c, FORGET_LIMITS) || c.stale_at(age) > traffic {
+                return true;
+            }
+            c.idle = None;
+            c.lacked > 0 && !unused(c, LENT_LIMITS)
         });
         self.next_forget = traffic.saturating_add(limit as u64);
     }
@@ -490,6 +514,7 @@ impl Cache {
                         self.pool_bytes.fetch_sub(freed, Ordering::AcqRel);
                         self.total_credit.fetch_sub(freed, Ordering::AcqRel);
                     }
+                    p.lost(&gone);
                     map
                 });
                 (stale, evicted)
@@ -572,18 +597,24 @@ impl Cache {
         if pending.is_empty() || limit == 0 || self.epoch.load(Ordering::Acquire) != expected_epoch {
             return;
         }
-        let max_bytes = pending.iter().map(|v| v.len() * 4).max().unwrap_or(0);
-        if max_bytes <= limit
-            && self.tls_credit.load(Ordering::Acquire) > 0
-            && self.total_credit.load(Ordering::Acquire) > limit - max_bytes
-        {
-            self.reclaim_idle_credit();
-        }
-        let drained = if max_bytes <= limit && self.tls_credit.load(Ordering::Acquire) > limit - max_bytes {
-            self.drain_all_slots_if_epoch(expected_epoch)
-        } else {
-            Vec::new()
+        let tight = |used: &AtomicUsize, pending: &[Vec<f32>]| {
+            let max_bytes = pending.iter().map(|v| v.len() * 4).max().unwrap_or(0);
+            used.load(Ordering::Acquire) > limit.saturating_sub(max_bytes)
         };
+        let (mut refused, mut drained) = (Vec::new(), Vec::new());
+        if self.tls_credit.load(Ordering::Acquire) > 0 && tight(&self.total_credit, &pending) {
+            // The magazines only make room for buffers that the pool will keep.
+            let g = lock(&self.pool);
+            let accepts = |v: &Vec<f32>| g.pool.as_ref().is_some_and(|p| p.accepts(v.len(), limit));
+            (pending, refused) = pending.into_iter().partition(accepts);
+            drop(g);
+            if tight(&self.total_credit, &pending) {
+                self.reclaim_idle_credit();
+            }
+            if tight(&self.tls_credit, &pending) {
+                drained = self.drain_all_slots_if_epoch(expected_epoch);
+            }
+        }
         let (stale_pool, gone) = {
             let mut g = lock(&self.pool);
             let cur_epoch = self.epoch.load(Ordering::Acquire);
@@ -598,6 +629,7 @@ impl Cache {
                     .drain(..)
                     .flat_map(|v| p.put_with_budget(v, cur_limit, Some(&self.total_credit)))
                     .collect();
+                p.lost(&drained);
                 let after = p.bytes;
                 if after >= before {
                     self.pool_bytes.fetch_add(after - before, Ordering::AcqRel);
@@ -607,7 +639,7 @@ impl Cache {
                 (stale, evicted)
             }
         };
-        drop((drained, stale_pool, gone));
+        drop((refused, drained, stale_pool, gone));
     }
 
     fn recycle_with_slot(&self, entry: Option<&SlotEntry>, v: Vec<f32>) {

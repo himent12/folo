@@ -138,8 +138,9 @@ fn buffers_that_nobody_asked_for_are_not_kept() {
     assert_eq!(p.put(vec![0.0; N], limit).len(), 1, "both buffers were evicted");
     assert_eq!(workload(&mut p, 2 * N, 1, 8, limit)[7], 0, "a new length finds room");
 
-    // The time that a new buffer is in use is not idle time, and a record that was forgotten meanwhile costs one miss.
-    for (limits_of_traffic, misses) in [(8, 0), (40, 1)] {
+    // The time that a new buffer is in use is not idle time. Only after very long use its record is gone, and it is
+    // missing once more.
+    for (limits_of_traffic, misses) in [(8, 0), (40, 0), (LENT_LIMITS + 40, 1)] {
         let mut p = Pool::default();
         assert!(p.take(N).is_none());
         while p.traffic < limits_of_traffic * limit as u64 {
@@ -180,6 +181,53 @@ fn buffers_that_nobody_asked_for_are_not_kept() {
         assert_eq!(PICTURES.bytes(), 3 * N * 4);
     }
     PICTURES.clear();
+}
+
+#[test]
+fn counts_follow_what_the_cache_drops_and_lends_for_long() {
+    // A buffer that is held for longer than an unused record lasts, again and again, is missing once.
+    let (limit, mut p) = (4 * N * 4, Pool::default());
+    let missing = (0..6).filter(|_| {
+        let held = p.take(N);
+        workload(&mut p, 2 * N, 1, 40, limit);
+        let missed = held.is_none();
+        p.put(held.unwrap_or_else(|| vec![0.0; N]), limit);
+        missed
+    });
+    assert_eq!(missing.count(), 1);
+    // And the time that it was held does not protect it once others need the room.
+    let last = p.traffic;
+    while cached(&p) != [4 * N] {
+        put(&mut p, 4 * N, limit);
+        assert!(p.traffic <= last + 4 * limit as u64);
+    }
+
+    // A buffer that the pool turns away does not push work buffers out of the magazines.
+    static WORK: Cache = Cache::new(8 << 20);
+    let (slot, work, large) = (WORK.register_slot(), 1 << 18, 15 << 17);
+    let missing = (0..12).filter(|_| {
+        let buf = take(&WORK, &slot, work);
+        let missed = buf.is_none();
+        WORK.recycle_with_slot(Some(&slot), buf.unwrap_or_else(|| vec![0.0; work]));
+        WORK.recycle_with_slot(Some(&slot), vec![0.0; large]);
+        missed
+    });
+    assert_eq!(missing.count(), 1);
+
+    // Work buffers that the magazines lose to a large one or to a lower limit no longer count as lent, so nothing from
+    // outside can take their place.
+    let lacked = |n| lock(&WORK.pool).pool.as_ref().and_then(|p| p.free.get(&n)).map(|c| c.lacked);
+    assert_eq!(lacked(work), Some(1));
+    assert!(take(&WORK, &slot, large).is_none());
+    WORK.recycle_with_slot(Some(&slot), vec![0.0; large]);
+    assert_eq!((WORK.bytes(), lacked(work), lacked(large)), (large * 4, Some(0), Some(1)));
+    WORK.clear();
+    WORK.set_limit(16 << 20);
+    assert!(take(&WORK, &slot, 4 * work).is_none());
+    WORK.recycle_with_slot(Some(&slot), vec![0.0; 4 * work]);
+    WORK.set_limit(6 << 20);
+    WORK.recycle_with_slot(None, vec![0.0; 4 * work]);
+    assert_eq!((WORK.bytes(), lacked(4 * work)), (0, Some(0)));
 }
 
 #[test]
