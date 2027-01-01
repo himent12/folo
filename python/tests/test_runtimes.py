@@ -521,7 +521,8 @@ class TestRealRuntimes(unittest.TestCase):
         write_lively_weights(run.model, cls.tmp / "lively.folo")
         cls.model = folo.Folo(cls.tmp / "lively.folo", device="cpu")
         cls.addClassCleanup(cls.model.close)
-        cls.images = [picture(i, *size) for i, size in enumerate(((64, 64), (96, 64), (50, 81), (200, 133)))]
+        # As large as the input, a little larger, upright and smaller (so it is enlarged), and more than twice as large.
+        cls.images = [picture(i, *size) for i, size in enumerate(((64, 64), (96, 64), (31, 50), (200, 133)))]
         cls.data = cls.tmp / "data"
         for name in ("images/val", "labels/val"): (cls.data / name).mkdir(parents=True)
         names = ", ".join(cls.model.names.values())
