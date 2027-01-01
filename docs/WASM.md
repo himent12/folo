@@ -783,6 +783,17 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
 - `omni.backend() → "webgpu" | "cpu"`: returns the active backend.
 - `omni.free()`: releases wasm memory and WebGPU buffers (also implements `Symbol.dispose` via `wasm-bindgen`).
 
+### When a call crashes
+A call that returns a promise rejects with an `Error` when it fails. This includes a crash of the module itself, most
+often because it ran out of memory: the message then starts with `FOLO crashed in this call`. Every other open call
+still ends, with a result or an error. Start FOLO again after such an error: reload the page, or load the module in a
+new worker. A crashed call keeps its memory, and later calls may fail because of it. Calls without a promise, such as
+`tracker.update()`, throw the browser's own `RuntimeError` when they crash.
+
+One gap remains with WebGPU: if the module crashes in a callback that the browser makes itself, when results come back
+from the GPU, the promise of that one call never settles. Other calls are not affected. Use a time limit if your page
+has to notice this.
+
 ### Functions
 - `hasWebGpu()`: whether `navigator.gpu` exists. A `true` does not guarantee a usable device; `auto` checks that.
 - `version()`: the crate version.
@@ -882,9 +893,10 @@ and reuse it per image: loading parses and fuses the model and, on WebGPU, compi
   files while parsing. `FoloDetector` and `FoloOmni` each keep one idle input buffer between frames.
   On the CPU the engine keeps freed buffers for the next picture of the same shape, at most 64 MiB in the browser
   ([CORE.md](CORE.md#the-buffer-cache)). folo-n at 640 takes 90 MiB of wasm memory with one picture shape and 140 MiB
-  after all 39 shapes that the letterbox can give. `free()` empties the cache once the model's open calls have ended, so
-  the next model can use the memory. The wasm memory itself only grows: to give it back to the system, run FOLO in a
-  worker and terminate the worker.
+  after all 39 shapes that the letterbox can give (measured in Node). All models share the cache. `free()` empties it
+  once the model's open calls have ended, so the next model can use the memory. Another model that stays loaded then has
+  to fill it again once, at its next picture. The wasm memory itself only grows: to give it back to the system, run FOLO
+  in a worker and terminate the worker.
 
 ## Performance
 folo-n at 640 (a 640 × 640 image, `rect` letterbox, conf 0.25, a small shapes model), median of 20 calls after 3
