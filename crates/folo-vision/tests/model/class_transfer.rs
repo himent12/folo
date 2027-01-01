@@ -461,6 +461,100 @@ fn a_class_bias_stays_fresh_when_the_file_has_no_weight_for_it() {
     }
 }
 
+/// A weights file with the metadata of `whole` and only these tensors.
+fn partial_file(whole: &ModelFile, tensors: &[(String, Tensor)]) -> ModelFile {
+    let mut bytes = Vec::new();
+    safetensors::write(&mut bytes, Some(&whole.metadata().to_map()), tensors).unwrap();
+    ModelFile::from_bytes(bytes).unwrap()
+}
+
+/// V1 or V2 Nano with both heads, and the names of a class output of its O2M and its O2O head.
+fn two_heads(v2: bool, classes: &[String], seed: u64) -> (Detector, [&'static str; 2]) {
+    let mut m: Detector = if v2 {
+        v2_model(v2_cfg("n", classes.len()).with_head(HeadMode::O2o), Some(seed)).into()
+    } else {
+        let config = v1_head_cfg("n", classes.len(), "o2o");
+        FoloModel::with_rng(config, &mut CoreRng::seed(seed)).unwrap().into()
+    };
+    m.set_classes(classes.to_vec()).unwrap();
+    (m, ["head.cls.p3.out", if v2 { "head.o2o.p3.cls.out" } else { "head.o2o.cls.p3.out" }])
+}
+
+/// In a file with parts of both heads, a bias never joins the weight of the other head.
+#[test]
+fn a_class_bias_comes_from_the_head_that_its_weight_comes_from() {
+    let dir = TestDir::new("class-bias-of-another-head");
+    let (src_classes, dst_classes) = (s(&["cat", "dog"]), s(&["dog", "new"]));
+    for (v2, ema) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (src, heads) = two_heads(v2, &src_classes, 71);
+        let (source, whole) = save_stamped_model(&dir, &format!("{v2}-{ema}.folo"), &src, 7.0);
+        let [o2m_w, o2o_w] = heads.map(|h| format!("{h}.weight"));
+        let [o2m_b, o2o_b] = heads.map(|h| format!("{h}.bias"));
+        let done = |sliced, sources_sliced, tensors_incompatible| ClassTransferReport {
+            sources_sliced,
+            tensors_incompatible,
+            ..report(1, 2, sliced)
+        };
+        // What the file has, and where the weight and bias of the O2M and of the O2O head come from.
+        let cases = [
+            (vec![&o2m_b, &o2o_w], [None, None, Some(&o2o_w), None], done(1, 1, 2)),
+            (vec![&o2m_w, &o2o_b], [Some(&o2m_w), None, Some(&o2m_w), None], done(2, 1, 1)),
+            (
+                vec![&o2m_w, &o2m_b, &o2o_b],
+                [Some(&o2m_w), Some(&o2m_b), Some(&o2m_w), Some(&o2m_b)],
+                done(4, 2, 0),
+            ),
+        ];
+        for (parts, from, want) in cases {
+            let case = format!("v2 {v2}, ema {ema}, {parts:?}");
+            let prefix = if ema { "ema." } else { "" };
+            let tensors: Vec<_> =
+                parts.iter().map(|n| (format!("{prefix}{n}"), whole.tensor(n).unwrap())).collect();
+            let (dst, _) = two_heads(v2, &dst_classes, 72);
+            let fresh = state_f32(&dst);
+            let (load, got) =
+                dst.transfer_from_with_options(&partial_file(&whole, &tensors), ema, true).unwrap();
+            assert_eq!(got, Some(want), "{case}");
+            assert_eq!(load.source, if ema { Source::Ema } else { Source::Model }, "{case}");
+            let state = state_f32(&dst);
+            for (name, from) in [&o2m_w, &o2m_b, &o2o_w, &o2o_b].into_iter().zip(from) {
+                match from {
+                    Some(from) => {
+                        assert_rows_transferred(name, &state[name], &fresh[name], &source[from], &[(0, 1)])
+                    }
+                    None => assert_eq!(state[name], fresh[name], "{case}: {name}"),
+                }
+            }
+        }
+    }
+}
+
+/// An O2O bias of another shape was skipped already. Its O2M bias goes back too, and each keeps one reason.
+#[test]
+fn every_class_bias_without_its_weight_is_skipped_once() {
+    let dir = TestDir::new("class-bias-skipped-once");
+    let classes = s(&["cat", "dog"]);
+    for v2 in [false, true] {
+        let (src, heads) = two_heads(v2, &classes, 73);
+        let (_, whole) = save_stamped_model(&dir, &format!("{v2}.folo"), &src, 7.0);
+        let [o2m, o2o] = heads.map(|h| format!("{h}.bias"));
+        let bias = |n: usize| Tensor::from_vec(vec![2.0f32; n], [n]).unwrap();
+        let file = partial_file(&whole, &[(o2m.clone(), bias(2)), (o2o.clone(), bias(3))]);
+        let (dst, _) = two_heads(v2, &classes, 74);
+        let fresh = state_f32(&dst);
+        let (load, done) = dst.transfer_from_with_options(&file, false, true).unwrap();
+        assert_eq!(done, Some(ClassTransferReport { tensors_incompatible: 2, ..report(2, 2, 0) }));
+        let state = state_f32(&dst);
+        assert!(state[&o2m] == fresh[&o2m] && state[&o2o] == fresh[&o2o]);
+        assert!(load.loaded.is_empty() && load.missing.len() == fresh.len());
+        let other_shape = SkipReason::ShapeMismatch { file: vec![3], model: vec![2] };
+        assert_eq!(
+            load.skipped.iter().map(|s| (&s.name, &s.reason)).collect::<Vec<_>>(),
+            [(&o2m, &SkipReason::BiasWithoutWeight), (&o2o, &other_shape)]
+        );
+    }
+}
+
 #[test]
 fn f16_source_to_f32_target_and_same_nc_zero_match_restore() {
     let dir = TestDir::new("class-transfer-f16-and-zero-match");

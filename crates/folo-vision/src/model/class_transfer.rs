@@ -28,7 +28,8 @@ pub struct ClassTransferReport {
     /// takes the rows of the O2M head too.
     pub sources_sliced: usize,
     /// Number of classification output tensors that are in both models but stayed fresh although classes matched:
-    /// their rows have another width or type in the source, or the weight a bias belongs to was not copied.
+    /// their rows have another width or type in the source, or the weight a bias belongs to was not copied from the
+    /// same head.
     pub tensors_incompatible: usize,
 }
 
@@ -184,8 +185,8 @@ pub(crate) fn restore_class_outputs(
 ///
 /// `o2o_from_o2m` says that the O2O head started from the O2M head of the file, which then has its class rows too.
 ///
-/// A bias is copied only together with its weight: where that has another width or is not in the file, both stay fresh.
-/// Class outputs that stand alone are copied on their own.
+/// A bias is copied only together with its weight, from the same head of the file: where that weight has another width or
+/// is not in the file, both stay fresh. Class outputs that stand alone are copied on their own.
 ///
 /// When `src_classes == dst_classes`, partial loading already copied every tensor that fits. Only a bias without its
 /// weight goes back to `fresh_snapshot`, and `report` lists it as skipped.
@@ -241,10 +242,14 @@ pub(crate) fn apply_class_row_transfer(
             let loaded: HashSet<&str> = report.loaded.iter().map(String::as_str).collect();
             let missing = state.iter().map(|(n, _)| n).filter(|n| !loaded.contains(n.as_str()));
             report.missing = missing.cloned().collect();
-            // A bias that came from the O2M head is no tensor of the file under its own name.
-            let in_file = alone.into_iter().filter(|n| file_key(n).is_some_and(|key| key.ends_with(n)));
+            // A bias that came from the O2M head is no tensor of the file under its own name, or one that was skipped.
+            let was_loaded = |name: &str| {
+                file_key(name).is_some_and(|key| key.ends_with(name))
+                    && report.skipped.iter().all(|s| s.name != name)
+            };
             let skip = |name: &str| Skipped { name: name.into(), reason: SkipReason::BiasWithoutWeight };
-            report.skipped.extend(in_file.map(skip));
+            let skipped: Vec<_> = alone.into_iter().filter(|n| was_loaded(n)).map(skip).collect();
+            report.skipped.extend(skipped);
             report.skipped.sort_by(|a, b| a.name.cmp(&b.name));
         }
         return Ok(done);
@@ -277,17 +282,21 @@ pub(crate) fn apply_class_row_transfer(
             continue;
         }
         let fresh = fresh_snapshot.and_then(|s| s.get(name));
-        let src_key = file_key(name);
-        let weight_fits =
-            weight_of(name).is_none_or(|(n, w)| file_key(n).is_some_and(|key| rows_fit(&key, w)));
-        let Some(src_key) = src_key.as_ref().filter(|key| weight_fits && rows_fit(key, dst)) else {
+        // The weight says which head of the file a bias comes from.
+        let src_key = match weight_of(name) {
+            Some((n, weight)) => file_key(n)
+                .filter(|key| rows_fit(key, weight))
+                .and_then(|key| key.strip_suffix(".weight").map(|stem| format!("{stem}.bias"))),
+            None => file_key(name),
+        };
+        let Some(src_key) = src_key.filter(|key| rows_fit(key, dst)) else {
             if let Some(buf) = fresh {
                 restore_one(dst, buf.clone())?;
             }
-            done.tensors_incompatible += usize::from(src_key.is_some());
+            done.tensors_incompatible += usize::from(file_key(name).is_some());
             continue;
         };
-        let src_tensor = file.tensor(src_key)?;
+        let src_tensor = file.tensor(&src_key)?;
         let src_buf =
             (if src_tensor.dtype() == dst_dtype { src_tensor } else { src_tensor.to_dtype(dst_dtype)? })
                 .to_cpu_storage()?;
@@ -298,7 +307,7 @@ pub(crate) fn apply_class_row_transfer(
         copy_matched_rows(&mut dst_buf, &src_buf, dst_dims[1..].iter().product(), &pairs);
         restore_one(dst, dst_buf)?;
         done.tensors_sliced += 1;
-        used.insert(src_key.clone());
+        used.insert(src_key);
     }
     done.sources_sliced = used.len();
     Ok(done)
