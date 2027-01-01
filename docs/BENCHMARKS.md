@@ -179,7 +179,7 @@ differences inside the round ranges with care.
 
 #### Later CPU changes
 
-The table above is from one day, with the builds named there. We have not repeated it since.
+The table above is from one day, with the versions named above. We have not repeated it since.
 Later versions of FOLO were faster in two tests. Each test timed the same `folo-n` weights with the build
 before and after one change, on an i7-14700KF with one thread and 16 COCO val2017 photos at 640×640:
 

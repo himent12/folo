@@ -87,7 +87,7 @@ expand in memory. [See all model costs](BENCHMARKS.md#download-size-and-computat
 ### Prediction latency
 
 On December 22, 2026, we ran both predictors on the same decoded photos, one thread at a time on the
-same Intel Core i7-14700KF performance core. FOLO was build `fcef92dbc`. Each bar shows the median
+same Intel Core i7-14700KF performance core. FOLO had the engine code of `fcef92dbc`. Each bar shows the median
 time to resize an image, run the detector and return boxes. The line extends to the 90th percentile (p90).
 
 <p align="center">
