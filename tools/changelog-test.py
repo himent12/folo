@@ -147,7 +147,7 @@ class Changelog(unittest.TestCase):
     def test_right_entries_are_not_refused(self) -> None:
         self.write("changelog.d/a.md", (
             "\ufeffFixed\n- `arr[0](arg)` and ``a`[b](c)`` with [`x`](docs/CLI.md), [how](changelog.d/README.md), [us](mailto:a@b.c),\n"
-            "  [source](docs/CLI.md?plain=1#L2), [site](HTTPS://example.org), [all](changelog.d/).\n"
+            "  [source](docs/CLI.md?plain=1#L2), [site](HTTPS://example.org), [all](changelog.d/), [next](\n  docs/CLI.md), [space]( docs/CLI.md \"t\" ).\n"
             "- <https://example.org>, see changelog.d/, **bold** -- and `<pre>`\n  - or --- and a <b>tag</b>.\n"
         ))
         self.write("changelog.d/b.md", "Fixed\n- Issue\n  #12 and ##13, and\n  #### a small heading.\n")
@@ -165,7 +165,7 @@ class Changelog(unittest.TestCase):
             ("## 0.1.0 (2026-11)", "## 0.1.0 (2026-11) ##", "line 14: write"), ("## Unreleased", "## Unreleased ", "line 5: write '## Unreleased'"),
             ("## Unreleased", "## unreleased", "line 5: write '## Unreleased'"), ("## Unreleased", "### Unreleased", "line 5: write '## Unreleased'"),
             ("### Added", "   ### Added", "line 11: write '### Added'"), ("### Added", "## Added", "line 11: write '### Added'"),
-            *(("### Added", line + "\n### Added", "line 11: code blocks, HTML and") for line in ("```md", "  ~~~", "<!--", "<pre>")),
+            *(("### Added", line + "\n### Added", "line 11: code blocks, HTML and") for line in ("```md", "````", "  ~~~", "<!--", "<pre>")),
             ("## 0.1.0 (2026-11)", "0.1.0\n-----", "line 15: code blocks, HTML and"), ("## 0.1.0 (2026-11)", "0.1.0\n  -", "line 15: code blocks, HTML and"),
             ("### Added", "### Fixed", "line 11: '### Fixed' is there twice"), ("## 0.1.0 (2026-11)", "## Unreleased", "line 14: '## Unreleased' is there twice"),
         ):

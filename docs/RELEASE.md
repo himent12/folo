@@ -39,9 +39,14 @@ is never released: the workflow refuses its tag. Builds without a tag, such as a
    notes and what would happen to the draft. The assets are uploaded as the run's `release-<version>` artifact.
    Download it (`gh run download <run id> -n release-0.2.0 -D dist`) to try the binaries before tagging (see
    [Checking a build](#checking-a-build)).
-3. **Check that no changelog entry came in late.** `git ls-tree --name-only origin/main changelog.d/` must list only
-   `README.md` at the commit you release. An entry that was merged after step 1 would appear under the next version, although
-   its change is in this one. Then run the script again, and move its entries from Unreleased into the version's section.
+3. **Check that no changelog entry came in late.** An entry that was merged after step 1 would appear under the next
+   version, although its change is in this one. Look at the very commit that you release:
+   ```sh
+   git fetch origin && git ls-tree --name-only origin/main changelog.d/    # must print only changelog.d/README.md
+   git rev-parse origin/main                                              # the commit to tag or to dispatch
+   ```
+   With another entry, run the script again, and move its entries from Unreleased into the version's section. If `main`
+   moves on before the next step, check again: the tag, or the commit that the dispatched run shows, must be this one.
 4. **Create the draft**, either way:
    - **Tag `main`** and push the tag:
      ```sh
