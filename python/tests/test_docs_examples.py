@@ -193,8 +193,7 @@ class TestDocsExamples(unittest.TestCase):
         import folo
         from PIL import Image
 
-        cls.tmp = _helpers.make_temp_dir("docs")
-        cls.addClassCleanup(_helpers.remove_temp_dir, cls.tmp)
+        cls.tmp = _helpers.class_temp_dir(cls, "docs")
         cls.user, home, cli = cls.tmp / "user", cls.tmp / "home", str(_helpers.find_folo_cli())
         cls.env = {**surroundings(home, cli), "FOLO_FFMPEG": str(_helpers.write_program(cls.tmp / "ffmpeg", FFMPEG))}
         synth = [cli, "dataset", "synth", str(cls.user), "--images", "4", "--imgsz", "64", "--classes", ",".join(CLASSES)]
@@ -316,8 +315,7 @@ class TestNames(unittest.TestCase):
 
     def test_an_example_finds_a_library_with_a_relative_path(self) -> None:
         """As on GitHub's machines. A runner of one's own has an absolute path, which would hide a mistake here."""
-        tmp = _helpers.make_temp_dir("docs-lib").resolve()
-        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "docs-lib").resolve()
         (tmp / "target").mkdir()
         (tmp / "target" / "folo_ffi").touch()
         (tmp / "example").mkdir()

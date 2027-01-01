@@ -22,17 +22,16 @@ BOXES = [(1.5, 2.0, 30.25, 40.0, 0.875, 1), (3.0, 4.0, 5.0, 6.0, 0.5, 7), (0.0, 
 def _report(boxes=BOXES, **changes: object) -> dict[str, object]:
     names = {7: 'extra "}', 9: "ninth"}
     wire = [dict(zip(("x1", "y1", "x2", "y2", "score", "class"), b), name=names.get(b[5]) or CLASSES[b[5]]) for b in boxes]
-    timing = {"preprocess_ms": 1.0, "inference_ms": 2.0, "postprocess_ms": 0.5, "total_ms": 3.5}
-    return {"image": "a],\"timing\":{.png", "boxes": wire, "timing": timing, **META, **changes}
+    return {"image": "a],\"timing\":{.png", "boxes": wire, "timing": _helpers.TIMING, **META, **changes}
 
 
 def _decode_native(text, boxes=BOXES) -> folo.PredictionResult:
     dets = (CFoloDetection * max(1, len(boxes)))(*(CFoloDetection(*b) for b in boxes))
-    native = CFoloPrediction(64, 48, dets, len(boxes), CFoloTiming(1.0, 2.0, 0.5, 3.5), text)
+    native = CFoloPrediction(64, 48, dets, len(boxes), _helpers.c_timing(), text)
     return _decode.decode_prediction(_decode.PREDICTION.unpack_from(native), CLASSES)
 
 
-def _dumps(report: object) -> bytes: return json.dumps(report, separators=(",", ":"), ensure_ascii=False).encode()
+_dumps = _helpers.json_bytes
 
 
 class TestPredictionDecoding(unittest.TestCase):

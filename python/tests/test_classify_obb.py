@@ -10,13 +10,12 @@ from unittest import mock
 import _helpers
 import folo
 from folo import _decode
-from folo._ffi import CFoloClassifyResult, CFoloClassScore, CFoloObbDetection, CFoloObbResult, CFoloTiming
+from folo._ffi import CFoloClassifyResult, CFoloClassScore, CFoloObbDetection, CFoloObbResult
 from folo.errors import FoloInvalidConfigError, FoloInvalidHandleError, FoloInvalidImageError, FoloInvalidWeightsError
 from folo.tasks import _task_options
 
 CLASSES = ("ship", 'a"],"timing":{b', "plane")
 NAMES = dict(enumerate(CLASSES))
-TIMING = {"preprocess_ms": 1.0, "inference_ms": 2.0, "postprocess_ms": 0.5, "total_ms": 3.5}
 # A 3-4-5 triangle turns the first box, so that its corners are round numbers. The second is upright, the third at the edge.
 TURNED = math.atan2(3, 4)
 BOXES = ((20.0, 15.0, 20.0, 10.0, TURNED, 0.875, 0), (30.0, 10.0, 8.0, 4.0, 0.0, 0.5, 2), (0.0, 0.0, 10.0, 5.0, TURNED, 0.25, 0))
@@ -26,9 +25,8 @@ PROBS = (0.125, 0.25, 0.625)
 
 
 def _report(**fields: object) -> bytes:
-    head = {"image": {"width": 40, "height": 30}, **fields, "timing": TIMING, "device": "cpu", "precision": "f32"}
-    head["effective"] = {"imgsz": 64, "top_k": 2} if "top" in fields else {"imgsz": 64, "conf": 0.25, "iou": 0.45, "max_det": 300, "agnostic_nms": True, "classes": [0, 2]}
-    return json.dumps(head, separators=(",", ":")).encode()
+    effective = {"imgsz": 64, "top_k": 2} if "top" in fields else {"imgsz": 64, "conf": 0.25, "iou": 0.45, "max_det": 300, "agnostic_nms": True, "classes": [0, 2]}
+    return _helpers.report_bytes(40, 30, effective, **fields)
 
 
 def classified() -> folo.ClassifyResult:
@@ -36,7 +34,7 @@ def classified() -> folo.ClassifyResult:
     order = (2, 1)
     table = (CFoloClassScore * 2)(*(CFoloClassScore(i, PROBS[i], CLASSES[i].encode()) for i in order))
     text = _report(top=[{"class": i, "name": CLASSES[i], "score": PROBS[i]} for i in order])
-    native = CFoloClassifyResult(40, 30, table, 2, (ctypes.c_float * 3)(*PROBS), 3, CFoloTiming(1.0, 2.0, 0.5, 3.5), text)
+    native = CFoloClassifyResult(40, 30, table, 2, (ctypes.c_float * 3)(*PROBS), 3, _helpers.c_timing(), text)
     return _decode.decode_classes(_decode.CLASSIFY_RESULT.unpack_from(native), CLASSES)
 
 
@@ -44,7 +42,7 @@ def oriented(count: int = 3) -> folo.ObbResult:
     """What the native library would return for the first ``count`` of ``BOXES``, decoded."""
     found = [CFoloObbDetection(*box[:5], (ctypes.c_float * 8)(*(v for corner in corners for v in corner)), *box[5:]) for box, corners in zip(BOXES, CORNERS)]
     text = _report(boxes=[{"class": box[6], "name": CLASSES[box[6]], "score": box[5]} for box in BOXES[:count]])
-    native = CFoloObbResult(40, 30, (CFoloObbDetection * 3)(*found), count, CFoloTiming(1.0, 2.0, 0.5, 3.5), text)
+    native = CFoloObbResult(40, 30, (CFoloObbDetection * 3)(*found), count, _helpers.c_timing(), text)
     return _decode.decode_obb(_decode.OBB_RESULT.unpack_from(native), CLASSES)
 
 
@@ -56,7 +54,6 @@ def tracked(*boxes: Tuple[int, float, int]) -> folo.TrackResult:
 
 class NearlyEqual(unittest.TestCase):
     def assertNear(self, got: Any, want: Any, delta: float = 1e-4) -> None:
-        """Compares numbers in tuples and lists of the same shape."""
         if isinstance(want, (tuple, list)):
             self.assertEqual(len(got), len(want))
             for a, b in zip(got, want): self.assertNear(a, b, delta)
@@ -215,12 +212,11 @@ class TestResults(NearlyEqual):
                 self.assertLessEqual(set(options["columns"]), set(rows[0]))
 
     def test_labels(self) -> None:
-        tmp = _helpers.make_temp_dir("labels"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "labels")
         def lines(result: Any, **options: Any) -> List[str]:
             with open(folo.Results(result, NAMES, **options.pop("results", {})).save_txt(tmp / "new" / "a.txt", **options), encoding="utf-8") as file: return file.read().splitlines()
         self.assertEqual(lines(classified()), ["0.625000 plane", f"0.250000 {CLASSES[1]}"])
-        broken = copy.copy(classified())
-        broken.__dict__["top"] = tuple(folo.ClassScore(i, 0.5, name) for i, name in enumerate(("cat\ndog", "a\r\nb \u2028c", "two  spaces")))
+        broken = _helpers.with_fields(classified(), top=tuple(folo.ClassScore(i, 0.5, name) for i, name in enumerate(("cat\ndog", "a\r\nb \u2028c", "two  spaces"))))
         self.assertEqual(lines(broken), ["0.500000 cat dog", "0.500000 a b  c", "0.500000 two  spaces"])
         rows = lines(oriented(), save_conf=True)
         self.assertEqual(rows[0], "0 0.625000 0.833333 0.775000 0.566667 0.375000 0.166667 0.225000 0.433333 0.875000")
@@ -230,9 +226,8 @@ class TestResults(NearlyEqual):
     def test_labels_of_rotated_boxes_at_the_edge(self) -> None:
         """What reads these labels refuses corners outside the image."""
         def label(cx: float, cy: float, w: float, h: float, angle: float) -> List[Tuple[float, float]]:
-            result = copy.copy(oriented(1))
-            result.__dict__["boxes"] = (folo.OrientedBox(-99.0, -99.0, 99.0, 99.0, 0.5, 0, "ship", cx=cx, cy=cy, w=w, h=h, angle=angle),)
-            tmp = _helpers.make_temp_dir("labels"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+            result = _helpers.with_fields(oriented(1), boxes=(folo.OrientedBox(-99.0, -99.0, 99.0, 99.0, 0.5, 0, "ship", cx=cx, cy=cy, w=w, h=h, angle=angle),))
+            tmp = _helpers.temp_dir(self, "labels")
             with open(folo.Results(result, NAMES).save_txt(tmp / "a.txt"), encoding="utf-8") as file: values = file.read().split()[1:]
             return [(float(x) * 40, float(y) * 30) for x, y in zip(values[::2], values[1::2])]
 
@@ -282,8 +277,7 @@ class TestResults(NearlyEqual):
         # The label starts at the highest corner, and at the edge of the image when that one is above it.
         wide = Image.new("RGB", (400, 60), gray)
         for top in (-60.0, 0.0):
-            high = copy.copy(oriented(1))
-            high.__dict__["boxes"] = (folo.OrientedBox(100.0, top, 300.0, 50.0, 0.5, 0, "ship", cx=200.0, cy=(top + 50.0) / 2, w=200.0, h=50.0 - top),)
+            high = _helpers.with_fields(oriented(1), boxes=(folo.OrientedBox(100.0, top, 300.0, 50.0, 0.5, 0, "ship", cx=200.0, cy=(top + 50.0) / 2, w=200.0, h=50.0 - top),))
             row = [x for x in range(400) if folo.Results(high, NAMES, orig_img=wide).plot(line_width=1).getpixel((x, 1)) == red]
             self.assertTrue(row[0] == 100 and row[20] < 140, (top, row[:21]))  # Its letters are not red.
 
@@ -295,7 +289,7 @@ class TestResults(NearlyEqual):
 
     def test_crops(self) -> None:
         if (Image := _helpers.optional_import("PIL.Image")) is None: self.skipTest("Pillow not installed")
-        tmp = _helpers.make_temp_dir("crops"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "crops")
         image = Image.new("RGB", (40, 30))
         (path,) = folo.Results(oriented(1), NAMES, orig_img=image).save_crop(tmp)
         with Image.open(path) as crop: self.assertEqual(crop.size, (22, 20))
@@ -307,31 +301,15 @@ class TestFoloOnTaskModels(unittest.TestCase):
 
     FRAME = (bytes(40 * 30 * 3), 40, 30)
 
-    def model(self, task: str) -> folo.Folo:
-        tmp = _helpers.make_temp_dir("task-model"); self.addCleanup(_helpers.remove_temp_dir, tmp)
-        model = folo.Folo(_helpers.write_folo_header(tmp / "m.folo", task=task), device="cpu")
-        self.addCleanup(model.close)
-        return model
-
-    def scripted(self, kind: Any, task: str, result: Any) -> Tuple[folo.Folo, mock.Mock]:
-        network = object.__new__(kind)
-        folo._ffi._NativeHandle.__init__(network, None, kind.__name__, lambda handle: None)  # type: ignore[arg-type,attr-defined]
-        network._handle, network._info = ctypes.c_void_p(1), folo.DetectorInfo.from_dict({"task": task, "classes": list(CLASSES)})
-        model = self.model(task)
-        model._detector = network
-        patch = mock.patch.object(kind, "predict", return_value=result)
-        self.addCleanup(patch.stop)
-        return model, patch.start()
-
     def test_predictions(self) -> None:
-        model, predict = self.scripted(folo.Classifier, "classify", classified())
+        model, predict = _helpers.scripted_task(self, folo.Classifier, "classify", classified(), CLASSES)
         results: Any = model([self.FRAME] * 3, batch=2, top_k=2, bgr=True)
         self.assertEqual([call.args for call in predict.call_args_list], [(self.FRAME,)] * 3)
         self.assertEqual(predict.call_args.kwargs, {"bgr": True, "top_k": 2})
         self.assertEqual([(r.task, r.probs.top1) for r in results], [("classify", 2)] * 3)
         for options, name in (({"conf": 0.5}, "conf"), ({"preset": "fast", "iou": 0.5}, "iou`, `preset"), ({"polygons": True}, "polygons")):
             with self.subTest(name), self.assertRaisesRegex(FoloInvalidConfigError, f"`{name}` is not an option of `classify` models"): model(self.FRAME, **options)
-        model, predict = self.scripted(folo.ObbDetector, "obb", oriented())
+        model, predict = _helpers.scripted_task(self, folo.ObbDetector, "obb", oriented(), CLASSES)
         self.assertEqual(model(self.FRAME, conf=0.5, classes=["ship"], agnostic_nms=True).obb.cls, (0, 2, 0))  # type: ignore[union-attr]
         self.assertEqual(predict.call_args.kwargs, {"bgr": False, "conf": 0.5, "classes": ("ship",), "agnostic_nms": True})
         # An iterator holds for every image, not only for the first.
@@ -343,7 +321,7 @@ class TestFoloOnTaskModels(unittest.TestCase):
         with self.assertRaisesRegex(FoloInvalidConfigError, "`conf_inclusive` is not an option of `obb` models"): model(self.FRAME, conf_inclusive=True)
 
     def test_tracking_asks_for_weak_boxes_and_keeps_the_exact_conf(self) -> None:
-        model, predict = self.scripted(folo.ObbDetector, "obb", oriented())
+        model, predict = _helpers.scripted_task(self, folo.ObbDetector, "obb", oriented(), CLASSES)
         with mock.patch("folo.model.Tracker") as tracker:
             tracker.return_value.update.return_value = tracked((2, 0.5, 7))
             tracker.return_value.uses_frames = False
@@ -364,7 +342,7 @@ class TestFoloOnTaskModels(unittest.TestCase):
         # The tracker does not get the boxes that `conf` drops, and its sources count without them.
         same = oriented()
         for box, conf in zip(same.boxes, (0.25, 0.5, 0.5)): box.__dict__.update(conf=conf, class_id=2)
-        model, predict = self.scripted(folo.ObbDetector, "obb", same)
+        model, predict = _helpers.scripted_task(self, folo.ObbDetector, "obb", same, CLASSES)
         with mock.patch("folo.model.Tracker") as tracker:
             tracker.return_value.uses_frames = False
             for sources, want in (([1, 0], [2, 1]), ([0, 1], [1, 2]), ([1, 2], [None, None]), ([1], [None, None])):
@@ -372,11 +350,11 @@ class TestFoloOnTaskModels(unittest.TestCase):
                 tracker.return_value.update.side_effect = lambda boxes, tracks=made, **_: _helpers.tracked_from(tracks, boxes)
                 turned: Any = model.track(self.FRAME, conf=0.5).obb  # type: ignore[union-attr]
                 self.assertEqual([next((i for i, box in enumerate(same.boxes) if box.xywhr == row), None) for row in turned.xywhr], want)
-        with self.assertRaisesRegex(FoloInvalidConfigError, r"track\(\) follows boxes.*`classify` model"): self.model("classify").track(self.FRAME, stream=True)
+        with self.assertRaisesRegex(FoloInvalidConfigError, r"track\(\) follows boxes.*`classify` model"): _helpers.task_folo(self, "classify").track(self.FRAME, stream=True)
 
     def test_what_these_models_cannot_do(self) -> None:
         for task in ("classify", "obb"):
-            model = self.model(task)
+            model = _helpers.task_folo(self, task)
             for call, error in ((lambda: model("clip.mp4"), "videos are for detection models"), (model.profile, r"profile\(\)"),
                                 (lambda: model.benchmark("d"), r"benchmark\(\)"), (lambda: model.val("d"), r"val\(\) is for detection, instance segmentation and pose models"),
                                 (lambda: model.train("d"), r"train\(\) is for detection, instance segmentation and pose models"), (model.export, "")):
@@ -384,19 +362,10 @@ class TestFoloOnTaskModels(unittest.TestCase):
 
 
 @_helpers.needs_library
-class TestRealModels(NearlyEqual):
+class TestRealModels(_helpers.RealTaskTestBase, NearlyEqual):
     """Models with random heads on the tiny detector of the end-to-end tests: what they find is arbitrary, but not trivial."""
 
-    WIDTH, HEIGHT = 96, 64
     OPTIONS: Dict[str, Any] = {"conf": 0.0005, "imgsz": 192}
-
-    def setUp(self) -> None:
-        if (models := _helpers.task_models()) is None: self.skipTest("no built folo program")
-        self.models, self.detector = models, _helpers.synthetic_run().model  # type: ignore[union-attr]
-        self.rgb = _helpers.synthetic_rgb_bytes(self.WIDTH, self.HEIGHT)
-        self.frame = (self.rgb, self.WIDTH, self.HEIGHT)
-        tmp = _helpers.make_temp_dir("task-image"); self.addCleanup(_helpers.remove_temp_dir, tmp)
-        self.sources = _helpers.same_picture(tmp, self.rgb, self.WIDTH, self.HEIGHT)
 
     def test_classifier(self) -> None:
         with folo.Classifier(self.models["classify"], device="cpu") as model:
@@ -408,8 +377,7 @@ class TestRealModels(NearlyEqual):
             self.assertEqual([(row["class"], row["name"]) for row in result.raw_json["top"]], [(one.class_id, one.class_name) for one in result])
             self.assertEqual((result.width, result.height, result.effective.imgsz, result.effective.top_k), (self.WIDTH, self.HEIGHT, 96, 3))
             self.assertGreater(max(result.probs) - min(result.probs), 0.01, "a model that cannot decide proves little")
-            for name, source, bgr in self.sources:
-                with self.subTest(name): self.assertEqual(model(source, bgr=bgr, imgsz=96).probs, result.probs)
+            self.check_sources(model, result.probs, lambda r: r.probs, imgsz=96)
             # The checks above and below would prove nothing with a model that answers the same to every picture.
             others = [model(source, bgr=bgr, imgsz=96).probs for source, bgr in ((self.frame, True), ((bytes(len(self.rgb)), *self.frame[1:]), False))]
             for other in others: self.assertGreater(max(abs(a - b) for a, b in zip(other, result.probs)), 1e-4)
@@ -439,8 +407,7 @@ class TestRealModels(NearlyEqual):
                 self.assertEqual((box.class_id, box.class_name), (row["class"], row["name"]))
                 self.assertTrue(0.0 <= box.angle < math.pi / 2)
             self.assertNear(folo.Results(result, NAMES).obb.xyxyxyxy, [box.corners for box in result], 1e-3)
-            for name, source, bgr in self.sources:
-                with self.subTest(name): self.assertEqual(model(source, bgr=bgr, **self.OPTIONS).boxes, result.boxes)
+            self.check_sources(model, result.boxes, lambda r: r.boxes, **self.OPTIONS)
             self.assertNotEqual(model(self.frame, bgr=True, **self.OPTIONS).boxes, result.boxes)
             trimmed = model(self.frame, rect=True, **self.OPTIONS)
             self.assertEqual((trimmed.effective.rect, result.effective.rect, len(trimmed) > 3), (True, False, True))

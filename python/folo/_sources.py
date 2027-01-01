@@ -10,8 +10,7 @@ from itertools import count
 from pathlib import Path, PurePath
 from typing import Any, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple
 
-from ._images import _is_pil_image, _normalize_array_interface, _pack_view, _validate_dims
-from .errors import FoloInvalidImageError, FoloStatus
+from ._images import _invalid_image, _is_pil_image, _normalize_array_interface, _pack_view, _validate_dims
 from .types import ImageInput
 
 # The same files as `folo predict FOLDER` (folo_data::IMAGE_EXTENSIONS).
@@ -34,10 +33,6 @@ class Sources(NamedTuple):
     single: bool
     #: The items come from the caller's iterator, which may reuse one image for every frame.
     lazy: bool = False
-
-
-def _bad(message: str) -> FoloInvalidImageError:
-    return FoloInvalidImageError(message, status=FoloStatus.INVALID_IMAGE, code="invalid_image")
 
 
 def _is_buffer_tuple(source: Any) -> bool:
@@ -65,11 +60,11 @@ def _from_path(source: Any) -> List[Item]:
     path = Path(text)
     if "://" in text or (path.suffix.lower() in VIDEO_SUFFIXES and not path.is_dir()):
         # The text is left out: a stream URL may hold a password.
-        raise _bad("a video or stream cannot be mixed with images: pass it as the only source")
+        raise _invalid_image("a video or stream cannot be mixed with images: pass it as the only source")
     if not path.is_dir():
         return [Item(text, text, PurePath(path.name))]
     if not (found := list(_walk(path, path, {os.path.realpath(path)}))):
-        raise _bad(f"no images found in {text} (supported: {', '.join(sorted(IMAGE_SUFFIXES))})")
+        raise _invalid_image(f"no images found in {text} (supported: {', '.join(sorted(IMAGE_SUFFIXES))})")
     return found
 
 

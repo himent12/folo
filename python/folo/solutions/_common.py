@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
-from .._ffi import _is_strict_int
+from .._ffi import _is_strict_int, _require_int
 from ..errors import _invalid_config
 from ..results import Results
 from ..types import DetectionBox, PredictionResult, TrackResult
@@ -31,9 +31,16 @@ def number(value: Any, name: str, *, above: float = -math.inf, least: float = -m
 
 def count(value: Any, name: str, *, least: int = 1) -> int:
     """``value`` as an integer of at least ``least``, or a clear error."""
-    if not _is_strict_int(value) or value < least:
-        raise _invalid_config(f"{name} must be an integer of at least {least}, got {value!r}")
-    return int(value)
+    return _require_int(value, name, least=least)
+
+
+def frame_size(result: Source) -> Optional[Tuple[int, int]]:
+    """``(width, height)`` of ``result`` when it carries image dimensions, else ``None``."""
+    if isinstance(result, Results):
+        return result.orig_shape[1], result.orig_shape[0]
+    if isinstance(result, PredictionResult):
+        return result.width, result.height
+    return None
 
 
 def choice(value: Any, name: str, allowed: Iterable[str]) -> str:
@@ -203,12 +210,12 @@ class Canvas:
     """A copy of an image to draw on, with lines and text that fit its size."""
 
     def __init__(self, image: Any, bgr: bool) -> None:
-        from .._draw import _font, _pillow, open_rgb
+        from .._draw import _font, _line_width, _pillow, open_rgb
 
         _, ImageDraw, ImageFont, _ = _pillow()
         self.image = open_rgb(image, bgr=bgr)
         self._draw = ImageDraw.Draw(self.image)
-        self.width = max(2, round(sum(self.image.size) / 2 * 0.003))
+        self.width = _line_width(self.image, None)
         self._font = _font(ImageFont, max(12, self.width * 6))
 
     def outline(self, corners: Sequence[Point], index: int = 0) -> None:
@@ -224,25 +231,19 @@ class Canvas:
         When the label would hide a ``line``, or all but the tips of it, it goes next to that line: below it, above it, or to
         the right or left of it, where the image has room first. Without any room it stays on the line.
         """
-        from .._draw import _color
+        from .._draw import _color, _write
 
-        fill, ink = _color(index)
-        try:
-            left, top, right, bottom = self._draw.textbbox((0, 0), text, font=self._font)
-        except UnicodeEncodeError:  # The old built-in font knows only Latin-1.
-            text = text.encode("ascii", "replace").decode("ascii")
-            left, top, right, bottom = self._draw.textbbox((0, 0), text, font=self._font)
-        w, h = right - left + 2 * self.width, bottom - top + 2 * self.width
-        x = max(0.0, min(at[0] - w / 2, self.image.width - w))
-        y = max(0.0, min(at[1] - h / 2, self.image.height - h))
-        gap = 2 * self.width  # Pillow rounds to whole pixels, and a shorter tip is hard to see.
-        if line and all(x - gap < px < x + w + gap and y - gap < py < y + h + gap for px, py in line):
-            xs, ys = [px for px, _ in line], [py for _, py in line]
-            spots = (x, max(ys) + gap), (x, min(ys) - gap - h), (max(xs) + gap, y), (min(xs) - gap - w, y)
-            fits = (spot for spot in spots if 0 <= spot[0] <= self.image.width - w and 0 <= spot[1] <= self.image.height - h)
-            x, y = next(fits, (x, y))
-        self._draw.rectangle((x, y, x + w, y + h), fill=fill)
-        self._draw.text((x + self.width - left, y + self.width - top), text, fill=ink, font=self._font)
+        def place(w: float, h: float) -> Tuple[float, float]:
+            x = max(0.0, min(at[0] - w / 2, self.image.width - w))
+            y = max(0.0, min(at[1] - h / 2, self.image.height - h))
+            gap = 2 * self.width  # Pillow rounds to whole pixels, and a shorter tip is hard to see.
+            if line and all(x - gap < px < x + w + gap and y - gap < py < y + h + gap for px, py in line):
+                xs, ys = [px for px, _ in line], [py for _, py in line]
+                spots = (x, max(ys) + gap), (x, min(ys) - gap - h), (max(xs) + gap, y), (min(xs) - gap - w, y)
+                return next((s for s in spots if 0 <= s[0] <= self.image.width - w and 0 <= s[1] <= self.image.height - h), (x, y))
+            return x, y
+
+        _write(self._draw, self._font, text, _color(index), self.width, place)
 
 
 def middle(corners: Sequence[Point]) -> Point:

@@ -85,8 +85,7 @@ class TestWithoutARuntime(unittest.TestCase):
     """What needs no optional package."""
 
     def setUp(self) -> None:
-        self.tmp = _helpers.make_temp_dir("runtimes")
-        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.tmp = _helpers.temp_dir(self, "runtimes")
 
     def test_exported_models_are_told_apart_by_their_files(self) -> None:
         (self.tmp / "ir").mkdir()
@@ -139,8 +138,7 @@ class TestThreads(unittest.TestCase):
     """How many threads a runtime may start. Rust's standard library and Rayon have the same rules."""
 
     def setUp(self) -> None:
-        self.tmp = _helpers.make_temp_dir("threads")
-        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.tmp = _helpers.temp_dir(self, "threads")
 
     def quota(self, group: str, **limits: str) -> Any:
         """The quota in a tree with the groups a and a/b. ``limits`` are their files, and ``top`` is that of the root."""
@@ -289,8 +287,7 @@ class TestSelection(unittest.TestCase):
         from folo._draw import open_rgb
         from folo._images import normalize_source
 
-        tmp = _helpers.make_temp_dir("gray")
-        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "gray")
         values = np.arange(65536, dtype="<u2").reshape(256, 256)
         want = np.repeat(((values.astype(np.uint32) + 128) // 257).astype(np.uint8)[..., None], 3, axis=2)
         image = pillow.frombytes("I;16", (256, 256), values.tobytes())
@@ -346,8 +343,7 @@ class TestExportedDetector(unittest.TestCase):
     ROWS = ((8, 8, 40, 40, 0.9, 0.1), (9, 9, 41, 41, 0.8, 0.0), (40, 40, 60, 60, 0.0, 0.7), (0, 0, 9, 9, 0.1, 0.0))
 
     def setUp(self) -> None:
-        self.tmp = _helpers.make_temp_dir("exported")
-        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.tmp = _helpers.temp_dir(self, "exported")
         self.path = self.tmp / "m.onnx"
         self.path.touch()
 
@@ -355,9 +351,7 @@ class TestExportedDetector(unittest.TestCase):
         from folo.runtimes import ExportedDetector
 
         self.runtime = fake_onnxruntime(rows, **options)
-        patch = mock.patch.dict(sys.modules, {"onnxruntime": self.runtime})
-        patch.start()
-        self.addCleanup(patch.stop)
+        _helpers.start_patch(self, mock.patch.dict(sys.modules, {"onnxruntime": self.runtime}))
         return ExportedDetector(self.path)
 
     def test_boxes_come_back_in_image_pixels(self) -> None:
@@ -540,9 +534,7 @@ class TestExportedDetector(unittest.TestCase):
     def engine(self, answer: Any, card: Any = None, **options: Any) -> Any:
         """An engine that gives ``answer(batch)``, with or without the card that an export writes. Returns the class of its runner."""
         modules, runner = fake_tensorrt(answer, **options)
-        patch = mock.patch.dict(sys.modules, modules)
-        patch.start()
-        self.addCleanup(patch.stop)
+        _helpers.start_patch(self, mock.patch.dict(sys.modules, modules))
         self.path = self.tmp / "m.engine"
         self.path.write_bytes(b"engine")
         about = self.tmp / "m.metadata.json"
@@ -680,8 +672,7 @@ class TestRealRuntimes(unittest.TestCase):
     def setUpClass(cls) -> None:
         run = _helpers.synthetic_run()
         assert run is not None
-        cls.tmp = _helpers.make_temp_dir("real-runtimes")
-        cls.addClassCleanup(_helpers.remove_temp_dir, cls.tmp)
+        cls.tmp = _helpers.class_temp_dir(cls, "real-runtimes")
         write_lively_weights(run.model, cls.tmp / "lively.folo")
         cls.model = folo.Folo(cls.tmp / "lively.folo", device="cpu")
         cls.addClassCleanup(cls.model.close)
@@ -850,8 +841,7 @@ class TestBenchmarkErrors(unittest.TestCase):
         assert run is not None
         self.data, self.model = run.dataset, folo.Folo(run.model, device="cpu")
         self.addCleanup(self.model.close)
-        self.tmp = _helpers.make_temp_dir("benchmark")
-        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.tmp = _helpers.temp_dir(self, "benchmark")
 
     def test_what_is_missing_fails_before_anything_runs(self) -> None:
         for name in ("images", "labels"): (self.tmp / name / "val").mkdir(parents=True)
@@ -886,16 +876,14 @@ class TestBenchmarkErrors(unittest.TestCase):
         self.assertRegex(report["onnx"].error, "cannot be opened by ONNX Runtime: no memory")
 
     def test_a_format_that_fails_does_not_stop_the_others(self) -> None:
-        run = _helpers.synthetic_run()
-        assert run is not None
-        with folo.Folo(run.model, device="cpu") as model, mock.patch.dict(sys.modules, {"onnxruntime": None}):
-            report = model.benchmark(run.dataset, formats=["onnx", "folo"], runs=1, imgsz=64)
+        with mock.patch.dict(sys.modules, {"onnxruntime": None}):
+            report = self.model.benchmark(self.data, formats=["onnx", "folo"], runs=1, imgsz=64)
             self.assertEqual([row.format for row in report], ["folo", "onnx"])
             self.assertIn("pip install onnxruntime", report["onnx"].error)
             self.assertFalse(report.passed or report["onnx"].validated)
             self.assertIn("pip install onnxruntime", str(report))
             for options, why in (({"formats": "onnx"}, "must be a list"), ({"formats": ["ncnn"]}, "ncnn cannot run"), ({"runs": 0}, "runs must be"), ({"tolerance": 2}, "tolerance must be")):
-                with self.subTest(options), self.assertRaisesRegex(folo.FoloInvalidConfigError, why): model.benchmark(run.dataset, **options)
+                with self.subTest(options), self.assertRaisesRegex(folo.FoloInvalidConfigError, why): self.model.benchmark(self.data, **options)
 
 
 if __name__ == "__main__":

@@ -6,30 +6,20 @@ import ctypes
 import os
 from functools import lru_cache
 from itertools import groupby
-from typing import Any, Callable, ClassVar, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union, cast
+from typing import Any, Callable, ClassVar, Dict, Generic, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar, Union, cast
 
 from ._canvas import check_frame, check_side
 from ._decode import PREDICTION, decode_prediction
 from ._ffi import (
     DEFAULT_PRESET, CFoloBatchPrediction, CFoloImageView, CFoloPrediction, PathLike,
-    _NativeHandle, _is_strict_int, _options, _require_bool,
+    _NativeHandle, _decode_fspath, _is_strict_int, _options, _require_bool,
     encode_cstr, encode_options_json, get_lib,
 )
 from ._images import FileImageSource, MemoryImageSource, NormalizedSource, normalize_source, runs_no_user_code
-from .errors import FoloStatus, _invalid_config, _status_error
+from .errors import _invalid_config
 from .types import DetectorInfo, DevicesReport, ExportResult, PredictionResult, ProfileReport
 
-
-def _fspath_str(path: PathLike, *, name: str) -> str:
-    if not isinstance(path, (str, os.PathLike)):
-        raise _invalid_config(f"{name} must be a str or PathLike, got {type(path).__name__}")
-    raw = os.fspath(path)
-    if isinstance(raw, bytes):
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise _status_error(FoloStatus.INVALID_UTF8, f"{name} bytes are not valid UTF-8: {exc}") from exc
-    return raw
+_R = TypeVar("_R")
 
 
 def _enabled_flags(**flags: bool) -> Dict[str, bool]:
@@ -71,7 +61,7 @@ def _build_predict_options(**opts: Any) -> Optional[bytes]:
     return _encode_predict_options(**opts)
 
 
-class LoadedModel(_NativeHandle):
+class LoadedModel(_NativeHandle, Generic[_R]):
     """A ``.folo`` network in the native library: what :class:`Detector` and the models of :mod:`folo.tasks` share."""
 
     #: Its functions in the C ABI are called ``folo_<this>_*``.
@@ -83,7 +73,7 @@ class LoadedModel(_NativeHandle):
     ) -> None:
         native = get_lib(lib)
         super().__init__(native, type(self).__name__, self._function(native, "free"))
-        weights_bytes = encode_cstr(_fspath_str(weights, name="weights"), name="weights")
+        weights_bytes = encode_cstr(_decode_fspath(weights, name="weights"), name="weights")
         load_opts = {**_options(device=device, precision=precision, imgsz=imgsz), **_enabled_flags(tensor_cores=tensor_cores)}
         self._open(self._function(native, "load"), weights_bytes, encode_options_json(load_opts))
         try:
@@ -91,6 +81,10 @@ class LoadedModel(_NativeHandle):
         except BaseException:
             self.close()
             raise
+
+    def __call__(self, source: Any, **options: Any) -> _R:
+        """Shorthand for :meth:`predict`."""
+        return self.predict(source, **options)  # type: ignore[attr-defined,no-any-return]
 
     def _function(self, lib: Any, name: str) -> Callable[..., Any]:
         return getattr(lib, f"folo_{self._symbols}_{name}")
@@ -108,14 +102,10 @@ class LoadedModel(_NativeHandle):
         return self.info.classes
 
 
-class Detector(LoadedModel):
+class Detector(LoadedModel[PredictionResult]):
     """Loaded native FOLO v1 (``folo-*``) or v2 (``folo2-*``) object detector."""
 
     _symbols = "detector"
-
-    def __call__(self, source: Any, **kwargs: Any) -> PredictionResult:
-        """Shorthand alias for :meth:`predict`."""
-        return self.predict(source, **kwargs)
 
     def predict(
         self, source: Any, *, preset: Optional[str] = DEFAULT_PRESET, conf: Optional[float] = None,
@@ -274,9 +264,9 @@ def export(
     }
     data = native._call_json(
         native.folo_export,
-        encode_cstr(_fspath_str(model_path, name="model_path"), name="model_path"),
+        encode_cstr(_decode_fspath(model_path, name="model_path"), name="model_path"),
         encode_cstr(format, name="format"),
-        encode_cstr(_fspath_str(output_path, name="output_path"), name="output_path"),
+        encode_cstr(_decode_fspath(output_path, name="output_path"), name="output_path"),
         encode_options_json(opts),
     )
     return ExportResult.from_dict(data)

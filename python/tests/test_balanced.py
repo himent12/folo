@@ -48,8 +48,7 @@ class TestTheDefault(unittest.TestCase):
 
     def test_the_tracker_asks_for_each_of_them(self) -> None:
         # An exported model scores boxes again only for a caller who asks, and then the detector needs a lower threshold.
-        tmp = _helpers.make_temp_dir("floors")
-        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "floors")
         detector: Any = mock.Mock()
         detector.predict.side_effect = lambda source, *, preset, **_: SimpleNamespace(
             effective=SimpleNamespace(score="none" if preset is DEFAULT_PRESET else "dfl-loop", head="o2m"))
@@ -70,25 +69,20 @@ class TestBalanced(unittest.TestCase):
     IMAGE = np.zeros((64, 64, 3), np.uint8) if np is not None else None
 
     def setUp(self) -> None:
-        self.tmp = _helpers.make_temp_dir("balanced")
-        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.tmp = _helpers.temp_dir(self, "balanced")
         self.path = self.tmp / "m.onnx"
         self.path.touch()
-
-    def patch(self, patch: Any) -> Any:
-        self.addCleanup(patch.stop)
-        return patch.start()
 
     def open(self, about: Dict[str, str], rows: Any = ROWS, **options: Any) -> Any:
         from folo.runtimes import ExportedDetector
 
-        self.patch(mock.patch.dict(sys.modules, {"onnxruntime": fake_onnxruntime(rows, metadata=about)}))
+        _helpers.start_patch(self, mock.patch.dict(sys.modules, {"onnxruntime": fake_onnxruntime(rows, metadata=about)}))
         return ExportedDetector(self.path, **options)
 
     def without_library(self, error: Any = folo.FoloLibraryNotFoundError) -> Any:
         from folo import runtimes
 
-        return self.patch(mock.patch.object(runtimes, "get_lib", side_effect=error("the library is older than this SDK")))
+        return _helpers.start_patch(self, mock.patch.object(runtimes, "get_lib", side_effect=error("the library is older than this SDK")))
 
     def test_it_runs_only_when_the_caller_asks(self) -> None:
         load = self.without_library()
@@ -130,9 +124,9 @@ class TestBalanced(unittest.TestCase):
 
         with mock.patch.object(ctypes, "CDLL", Older):
             lib = _ffi.FoloLib(get_lib().path)
-        self.patch(mock.patch.dict(_ffi._LIB_CACHE, {lib.path: lib}))
+        _helpers.start_patch(self, mock.patch.dict(_ffi._LIB_CACHE, {lib.path: lib}))
         self.assertIs(get_lib(), lib)
-        self.patch(mock.patch.dict(sys.modules, {"onnxruntime": fake_onnxruntime(self.ROWS, metadata=metadata())}))
+        _helpers.start_patch(self, mock.patch.dict(sys.modules, {"onnxruntime": fake_onnxruntime(self.ROWS, metadata=metadata())}))
         with folo.Folo(self.path) as model:
             for preset in ("fast", "balanced"):
                 result = model.track(self.IMAGE, preset=preset)
@@ -212,8 +206,8 @@ class TestBalanced(unittest.TestCase):
         from folo import runtimes
 
         given: List[Dict[str, Any]] = []
-        self.patch(mock.patch.object(runtimes, "get_lib"))
-        self.patch(mock.patch.object(runtimes, "Balanced", side_effect=lambda *args, **options: given.append(json.loads(json.dumps(options)))))
+        _helpers.start_patch(self, mock.patch.object(runtimes, "get_lib"))
+        _helpers.start_patch(self, mock.patch.object(runtimes, "Balanced", side_effect=lambda *args, **options: given.append(json.loads(json.dumps(options)))))
         detector = self.open(metadata())
         detector.predict(self.IMAGE, preset="balanced", conf=np.float32(0.5), iou=np.float32(0.75), per_class_conf={"1": np.float32(0.25)})
         self.record(detector, conf=np.float32(0.125), iou=np.float64(0.5))

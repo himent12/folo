@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Type, Union
 
 from ._cli import EventHook, ProgramOf, Record, build_flags, find_cli, run_cli
-from ._ffi import DEFAULT_PRESET, PathLike, _is_strict_int, _require_bool, lock_of
+from ._ffi import DEFAULT_PRESET, PathLike, _require_bool, _require_bools, _require_int, lock_of
 from ._sources import Item, SaveNames, Sources, expand_sources, fresh_dir, input_keys, own_frame
 from ._training import public_settings, read_overrides, training_keys
 from ._video import is_live, is_video, predict_flags, score_floor, track_flags, video_command, video_results, video_target
@@ -78,8 +78,7 @@ class Folo:
         With ``pretrained=False`` it is an architecture such as ``folo2-n``, which :meth:`train` starts from scratch.
         For an exported model it is the file or folder. ``names`` are its class names, which only an engine from another tool needs.
         """
-        for name, value in (("pretrained", pretrained), ("auto_download", auto_download), ("tensor_cores", tensor_cores)):
-            _require_bool(value, name=name)
+        _require_bools(pretrained=pretrained, auto_download=auto_download, tensor_cores=tensor_cores)
         self.device, self.precision = device, precision
         self._imgsz, self._tensor_cores, self._lib = imgsz, tensor_cores, lib
         self._cli = ProgramOf(lib) if cli is None and lib is not None else cli
@@ -362,10 +361,8 @@ class Folo:
 
     def _check_call(self, batch: int, stream: bool, save: bool) -> None:
         self._require_open()
-        for name, value in (("stream", stream), ("save", save)):
-            _require_bool(value, name=name)
-        if not _is_strict_int(batch) or batch < 1:
-            raise _invalid_config(f"batch must be an integer of at least 1, got {batch!r}")
+        _require_bools(stream=stream, save=save)
+        _require_int(batch, "batch")
 
     def _sources(self, source: Any, batch: int, stream: bool, save: bool) -> Sources:
         self._check_call(batch, stream, save)

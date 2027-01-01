@@ -11,7 +11,7 @@ from typing import (
     overload,
 )
 
-from .errors import FoloMissingToolError
+from .errors import _require_extra
 from .maps import ClassMap, DepthMap
 
 _T = TypeVar("_T")
@@ -36,6 +36,10 @@ def _str_tuple(val: Any) -> Tuple[str, ...]:
     return tuple(str(x) for x in (val or ()))
 
 
+def _spec(*groups: Tuple[Optional[Callable[[Any], Any]], Any, str]) -> Dict[str, Tuple[Optional[Callable[[Any], Any]], Any]]:
+    return {key: (conv, default) for conv, default, keys in groups for key in keys.split()}
+
+
 def _from_spec(
     cls: Type[_T],
     data: Dict[str, Any],
@@ -48,6 +52,38 @@ def _from_spec(
         kw[key] = conv(raw) if conv is not None else raw
     kw.update(extra)
     return cls(**kw)
+
+
+_EFFECTIVE_SPEC = _spec(
+    (None, None, "preset top_k"), (str, "predict", "task"), (str, "", "checkpoint_profile head fusion score nms_kind"),
+    (int, 0, "imgsz max_det"), (bool, False, "rect multi_label refine_edges agnostic_nms"),
+    (float, 0.0, "conf iou fusion_iou iou_alpha"), (_opt_float, None, "nms_sigma mask_threshold"),
+    (_str_tuple, (), "overrides notes"), (_opt_ints, None, "classes"),
+)
+_DEVICE_INFO_SPEC = _spec(
+    (str, ..., "id kind name backend"), (None, None, "ordinal device_type memory_bytes int8_kernel int8_fast"),
+    (bool, False, "shader_f16 tensor_cores"),
+)
+_DETECTOR_INFO_SPEC = _spec(
+    (str, "", "arch family scale task device precision head_mode checkpoint_profile"),
+    (None, None, "adapter precision_fallback tensor_cores_status num_protos embed ignore_index"),
+    (bool, False, "tensor_cores has_o2o has_iou_head coco_fit is_int8"),
+    (int, 0, "imgsz model_imgsz num_classes"), (int, 3, "in_channels"),
+    (_str_tuple, (), "classes"), (_opt_ints, None, "kpt_shape flip_idx"), (_opt_float, None, "min_depth max_depth"),
+)
+_PRESET_PROFILE_SPEC = _spec(
+    (str, "", "preset"), (None, None, "meets_budget"),
+    (float, 0.0, "median_ms p90_ms p95_ms min_ms max_ms preprocess_ms inference_ms postprocess_ms mean_detections"),
+)
+_PROFILE_REPORT_SPEC = _spec(
+    (str, "", "arch device precision probe_source recommended selected reason"), (str, "predict", "task"),
+    (None, None, "model_id meets_budget budget_ms"), (int, 0, "warmup repeats"), (bool, False, "overridden"),
+)
+_EXPORT_RESULT_SPEC = _spec(
+    (str, "", "path format dtype source arch"), (str, "detect", "task"),
+    (int, 0, "bytes"), (bool, False, "fused coco_fit"), (float, 0.0, "seconds"),
+    (_str_tuple, (), "classes"), (None, None, "opset imgsz height width"),
+)
 
 
 _R = TypeVar("_R", bound="_NativeReport")
@@ -255,15 +291,7 @@ class EffectiveInference:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> EffectiveInference:
-        return _from_spec(cls, data, {
-            "preset": (None, None), "task": (str, "predict"), "checkpoint_profile": (str, ""),
-            "imgsz": (int, 0), "rect": (bool, False), "conf": (float, 0.0), "iou": (float, 0.0),
-            "max_det": (int, 0), "multi_label": (bool, False), "head": (str, ""), "fusion": (str, ""),
-            "fusion_iou": (float, 0.0), "score": (str, ""), "nms_kind": (str, ""),
-            "nms_sigma": (_opt_float, None), "iou_alpha": (float, 0.0), "refine_edges": (bool, False),
-            "overrides": (_str_tuple, ()), "notes": (_str_tuple, ()), "mask_threshold": (_opt_float, None),
-            "top_k": (None, None), "classes": (_opt_ints, None), "agnostic_nms": (bool, False),
-        })
+        return _from_spec(cls, data, _EFFECTIVE_SPEC)
 
 
 @dataclass(frozen=True)
@@ -312,10 +340,7 @@ class InstanceMask:
 
     def numpy(self) -> Any:
         """The window as a ``(height, width)`` array of ``bool``. Needs NumPy."""
-        try:
-            import numpy as np
-        except ImportError as exc:
-            raise FoloMissingToolError("InstanceMask.numpy() needs NumPy: pip install numpy") from exc
+        np = _require_extra("numpy", "NumPy", "InstanceMask.numpy()")
         rows = np.frombuffer(self.bits, np.uint8).reshape(self.height, self.stride_bytes)
         return np.unpackbits(rows, axis=1, count=self.width).view(np.bool_)
 
@@ -531,12 +556,7 @@ class DeviceInfo:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> DeviceInfo:
-        return _from_spec(cls, data, {
-            "id": (str, ...), "kind": (str, ...), "name": (str, ...), "backend": (str, ...),
-            "ordinal": (None, None), "device_type": (None, None), "memory_bytes": (None, None),
-            "shader_f16": (bool, False), "tensor_cores": (bool, False),
-            "int8_kernel": (None, None), "int8_fast": (None, None),
-        })
+        return _from_spec(cls, data, _DEVICE_INFO_SPEC)
 
 
 @dataclass(frozen=True)
@@ -598,17 +618,7 @@ class DetectorInfo:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> DetectorInfo:
-        return _from_spec(cls, data, {
-            "arch": (str, ""), "family": (str, ""), "scale": (str, ""), "task": (str, ""),
-            "device": (str, ""), "adapter": (None, None), "precision": (str, ""),
-            "precision_fallback": (None, None), "tensor_cores": (bool, False),
-            "tensor_cores_status": (None, None), "imgsz": (int, 0), "model_imgsz": (int, 0),
-            "in_channels": (int, 3), "num_classes": (int, 0), "classes": (_str_tuple, ()),
-            "head_mode": (str, ""), "has_o2o": (bool, False), "has_iou_head": (bool, False),
-            "coco_fit": (bool, False), "checkpoint_profile": (str, ""), "is_int8": (bool, False),
-            "num_protos": (None, None), "kpt_shape": (_opt_ints, None), "flip_idx": (_opt_ints, None),
-            "embed": (None, None), "ignore_index": (None, None), "min_depth": (_opt_float, None), "max_depth": (_opt_float, None),
-        }, raw_json=data)
+        return _from_spec(cls, data, _DETECTOR_INFO_SPEC, raw_json=data)
 
 
 @dataclass(frozen=True)
@@ -635,13 +645,8 @@ class PresetProfileEntry:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> PresetProfileEntry:
-        floats = (
-            "median_ms", "p90_ms", "p95_ms", "min_ms", "max_ms",
-            "preprocess_ms", "inference_ms", "postprocess_ms", "mean_detections",
-        )
         return _from_spec(
-            cls, data,
-            {"preset": (str, ""), **{k: (float, 0.0) for k in floats}, "meets_budget": (None, None)},
+            cls, data, _PRESET_PROFILE_SPEC,
             effective=EffectiveInference.from_dict(data.get("effective") or {}),
         )
 
@@ -675,13 +680,10 @@ class ProfileReport:
         probe = data.get("probe_size") or {}
         presets = tuple(PresetProfileEntry.from_dict(p) for p in data.get("presets", ()))
         cp = str(data.get("checkpoint_profile") or (presets[0].effective.checkpoint_profile if presets else ""))
-        return _from_spec(cls, data, {
-            "arch": (str, ""), "model_id": (None, None), "device": (str, ""), "precision": (str, ""),
-            "task": (str, "predict"), "probe_source": (str, ""), "warmup": (int, 0), "repeats": (int, 0),
-            "recommended": (str, ""), "selected": (str, ""), "overridden": (bool, False),
-            "meets_budget": (None, None), "budget_ms": (None, None), "reason": (str, ""),
-        }, checkpoint_profile=cp, probe_width=int(probe.get("width", 0)),
-           probe_height=int(probe.get("height", 0)), presets=presets, raw_json=data)
+        return _from_spec(
+            cls, data, _PROFILE_REPORT_SPEC, checkpoint_profile=cp, probe_width=int(probe.get("width", 0)),
+            probe_height=int(probe.get("height", 0)), presets=presets, raw_json=data,
+        )
 
 
 @dataclass(frozen=True)
@@ -715,12 +717,7 @@ class ExportResult:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> ExportResult:
-        return _from_spec(cls, data, {
-            "path": (str, ""), "bytes": (int, 0), "format": (str, ""), "dtype": (str, ""),
-            "fused": (bool, False), "source": (str, ""), "arch": (str, ""), "classes": (_str_tuple, ()),
-            "coco_fit": (bool, False), "seconds": (float, 0.0), "opset": (None, None), "imgsz": (None, None), "task": (str, "detect"),
-            "height": (None, None), "width": (None, None),
-        }, raw_json=data)
+        return _from_spec(cls, data, _EXPORT_RESULT_SPEC, raw_json=data)
 
 
 @dataclass(frozen=True)

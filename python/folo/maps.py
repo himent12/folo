@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, ClassVar, Dict, Optional, Tuple, Union
 
 from ._ffi import PathLike
-from .errors import FoloMissingToolError
+from .errors import _require_extra
 
 
 class NativeResult(tzinfo):
@@ -144,10 +144,7 @@ class _PixelMap:
 
     def numpy(self) -> Any:
         """The values as a ``(height, width)`` array. Read-only, and not a copy: take ``.copy()`` to change it. Needs NumPy."""
-        try:
-            import numpy
-        except ImportError as exc:
-            raise FoloMissingToolError(f"{type(self).__name__}.numpy() needs NumPy: pip install numpy") from exc
+        numpy = _require_extra("numpy", "NumPy", f"{type(self).__name__}.numpy()")
         data = self._data
         values = numpy.asarray(data).view(self._format) if isinstance(data, NativeValues) else numpy.frombuffer(data, self._format)
         return values.reshape(self.shape)

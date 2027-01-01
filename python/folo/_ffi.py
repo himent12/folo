@@ -44,6 +44,17 @@ def _require_bool(val: Any, *, name: str) -> bool:
     return val
 
 
+def _require_bools(**flags: Any) -> None:
+    for name, value in flags.items():
+        _require_bool(value, name=name)
+
+
+def _require_int(value: Any, name: str, *, least: int = 1) -> int:
+    if not _is_strict_int(value) or value < least:
+        raise _invalid_config(f"{name} must be an integer of at least {least}, got {value!r}")
+    return int(value)
+
+
 class CFoloDetection(ctypes.Structure):
     """Matches ``struct FoloDetection`` in ``crates/folo-ffi/include/folo.h``."""
     _fields_ = [("x1", _c_f32), ("y1", _c_f32), ("x2", _c_f32), ("y2", _c_f32), ("score", _c_f32), ("class_id", _c_u32)]
@@ -246,8 +257,8 @@ def resolve_library_path(lib_path: Optional[PathLike] = None) -> Tuple[str, Opti
     )
 
 
-# Libraries from before this function still do everything else, and its only caller does without it.
-_OPTIONAL = ("folo_postprocess",)
+# Libraries from before these functions still do everything else; callers handle None.
+_OPTIONAL = ("folo_postprocess", "folo_tracker_skip_frames")
 
 # The functions that compute with the library's worker threads. A fork does not copy threads, so in a child process they would
 # wait for them forever. The others, such as those that free something, work there too.
@@ -280,14 +291,8 @@ class FoloLib:
         p_pred, p_batch, p_trk = (
             ctypes.POINTER(CFoloPrediction), ctypes.POINTER(CFoloBatchPrediction), ctypes.POINTER(CFoloTrackList),
         )
-        p_seg, p_pose = ctypes.POINTER(CFoloSegmentResult), ctypes.POINTER(CFoloPoseResult)
-        p_cls, p_obb = ctypes.POINTER(CFoloClassifyResult), ctypes.POINTER(CFoloObbResult)
-        p_sem, p_dep = ctypes.POINTER(CFoloSemsegResult), ctypes.POINTER(CFoloDepthResult)
         pp_pred, pp_batch, pp_trk = ctypes.POINTER(p_pred), ctypes.POINTER(p_batch), ctypes.POINTER(p_trk)
-        pp_seg, pp_pose = ctypes.POINTER(p_seg), ctypes.POINTER(p_pose)
-        pp_cls, pp_obb = ctypes.POINTER(p_cls), ctypes.POINTER(p_obb)
-        pp_sem, pp_dep = ctypes.POINTER(p_sem), ctypes.POINTER(p_dep)
-        specs = (
+        specs: List[Tuple[str, List[Any], Any]] = [
             ("folo_abi_version", [], u32), ("folo_version", [], cp),
             ("folo_last_error", [], cp), ("folo_last_error_code", [], cp),
             ("folo_clear_error", [], None), ("folo_string_free", [vp], None),
@@ -307,27 +312,21 @@ class FoloLib:
             ("folo_tracker_reset", [vp], i32), ("folo_tracker_free", [vp], None),
             ("folo_track_list_free", [p_trk], None), ("folo_export", [cp, cp, cp, cp, p_vp], i32),
             ("folo_model_inspect_task", [cp, p_vp], i32),
-            ("folo_segment_load", [cp, cp, p_vp], i32), ("folo_segment_info_json", [vp, p_vp], i32),
-            ("folo_segment_free", [vp], None), ("folo_segment_predict_image", [vp, p_img, cp, pp_seg], i32),
-            ("folo_segment_predict_file", [vp, cp, cp, pp_seg], i32), ("folo_segment_result_free", [p_seg], None),
-            ("folo_pose_load", [cp, cp, p_vp], i32), ("folo_pose_info_json", [vp, p_vp], i32),
-            ("folo_pose_free", [vp], None), ("folo_pose_predict_image", [vp, p_img, cp, pp_pose], i32),
-            ("folo_pose_predict_file", [vp, cp, cp, pp_pose], i32), ("folo_pose_result_free", [p_pose], None),
-            ("folo_classify_load", [cp, cp, p_vp], i32), ("folo_classify_info_json", [vp, p_vp], i32),
-            ("folo_classify_free", [vp], None), ("folo_classify_predict_image", [vp, p_img, cp, pp_cls], i32),
-            ("folo_classify_predict_file", [vp, cp, cp, pp_cls], i32), ("folo_classify_result_free", [p_cls], None),
-            ("folo_obb_load", [cp, cp, p_vp], i32), ("folo_obb_info_json", [vp, p_vp], i32),
-            ("folo_obb_free", [vp], None), ("folo_obb_predict_image", [vp, p_img, cp, pp_obb], i32),
-            ("folo_obb_predict_file", [vp, cp, cp, pp_obb], i32), ("folo_obb_result_free", [p_obb], None),
-            ("folo_semseg_load", [cp, cp, p_vp], i32), ("folo_semseg_info_json", [vp, p_vp], i32),
-            ("folo_semseg_free", [vp], None), ("folo_semseg_predict_image", [vp, p_img, cp, pp_sem], i32),
-            ("folo_semseg_predict_file", [vp, cp, cp, pp_sem], i32), ("folo_semseg_result_free", [p_sem], None),
-            ("folo_depth_load", [cp, cp, p_vp], i32), ("folo_depth_info_json", [vp, p_vp], i32),
-            ("folo_depth_free", [vp], None), ("folo_depth_predict_image", [vp, p_img, cp, pp_dep], i32),
-            ("folo_depth_predict_file", [vp, cp, cp, pp_dep], i32), ("folo_depth_result_free", [p_dep], None),
             ("folo_tracker_new_kind", [i32, cp, p_vp], i32),
             ("folo_tracker_update_pixels", [vp, p_det, sz, p_img, pp_trk], i32),
-        )
+            ("folo_tracker_skip_frames", [vp, i32], i32),
+        ]
+        for task, struct_cls in (
+            ("segment", CFoloSegmentResult), ("pose", CFoloPoseResult), ("classify", CFoloClassifyResult),
+            ("obb", CFoloObbResult), ("semseg", CFoloSemsegResult), ("depth", CFoloDepthResult),
+        ):
+            p_res = ctypes.POINTER(struct_cls)
+            pp_res = ctypes.POINTER(p_res)
+            specs.extend((
+                (f"folo_{task}_load", [cp, cp, p_vp], i32), (f"folo_{task}_info_json", [vp, p_vp], i32),
+                (f"folo_{task}_free", [vp], None), (f"folo_{task}_predict_image", [vp, p_img, cp, pp_res], i32),
+                (f"folo_{task}_predict_file", [vp, cp, cp, pp_res], i32), (f"folo_{task}_result_free", [p_res], None),
+            ))
         for name, argtypes, restype in specs:
             try: fn = getattr(self._cdll, name)
             except AttributeError as exc:
@@ -339,9 +338,6 @@ class FoloLib:
                 ) from exc
             fn.argtypes, fn.restype = argtypes, restype
             setattr(self, name, self._in_one_process(fn) if name.endswith(_USES_THREADS) else fn)
-        # None in a library from before this function, which still does everything else.
-        self.folo_tracker_skip_frames: Any = getattr(self._cdll, "folo_tracker_skip_frames", None)
-        if (skip := self.folo_tracker_skip_frames) is not None: skip.argtypes, skip.restype = [vp, i32], i32
 
     def _in_one_process(self, fn: Callable[..., int]) -> Callable[..., int]:
         def call(*args: Any) -> int:

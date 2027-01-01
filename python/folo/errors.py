@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from enum import IntEnum
-from typing import Dict, Optional, Type
+from importlib import import_module
+from typing import Any, Dict, Optional, Type
 
 
 class FoloStatus(IntEnum):
@@ -129,3 +130,11 @@ def _status_error(status: FoloStatus, message: str) -> FoloError:
 
 def _invalid_config(message: str) -> FoloInvalidConfigError:
     return FoloInvalidConfigError(message, status=FoloStatus.INVALID_CONFIG, code="invalid_config")
+
+
+def _require_extra(module: str, label: str, what: str, package: Optional[str] = None, *, code: Optional[str] = None) -> Any:
+    """Imports an optional extra or raises :class:`FoloMissingToolError` with install guidance."""
+    try:
+        return import_module(module)
+    except ImportError as exc:
+        raise FoloMissingToolError(f"{what} needs {label}: pip install {package or module}", code=code) from exc

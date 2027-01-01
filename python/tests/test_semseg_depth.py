@@ -11,7 +11,7 @@ from unittest import mock
 import _helpers
 import folo
 from folo import _decode
-from folo._ffi import CFoloClassShare, CFoloDepthResult, CFoloSemsegResult, CFoloTiming
+from folo._ffi import CFoloClassShare, CFoloDepthResult, CFoloSemsegResult
 from folo.errors import (
     FoloInternalError, FoloInvalidConfigError, FoloInvalidHandleError, FoloInvalidImageError, FoloInvalidWeightsError, FoloIoError,
     FoloMissingToolError,
@@ -20,7 +20,6 @@ from folo.maps import NativeResult, NativeValues, own
 
 CLASSES = ("road", 'a"],"timing":{b', "sky")
 NAMES = dict(enumerate(CLASSES))
-TIMING = {"preprocess_ms": 1.0, "inference_ms": 2.0, "postprocess_ms": 0.5, "total_ms": 3.5}
 # An image of 4x3 pixels. No row or column is like another, so a map that is turned or mirrored does not pass.
 CLASS_IDS = (2, 2, 2, 0,
              2, 2, 0, 0,
@@ -32,8 +31,7 @@ WIDTH, HEIGHT = 4, 3
 
 
 def _report(**fields: object) -> bytes:
-    text = {"image": {"width": WIDTH, "height": HEIGHT}, **fields, "timing": TIMING, "device": "cpu", "precision": "f32", "effective": {"imgsz": 64}}
-    return json.dumps(text, separators=(",", ":")).encode()
+    return _helpers.report_bytes(WIDTH, HEIGHT, {"imgsz": 64}, **fields)
 
 
 def segmented(free: Callable[[Any], None] = lambda result: None) -> folo.SemsegResult:
@@ -41,14 +39,14 @@ def segmented(free: Callable[[Any], None] = lambda result: None) -> folo.SemsegR
     shares = [(i, CLASS_IDS.count(i), CLASS_IDS.count(i) / 12) for i in (2, 0, 1)]
     table = (CFoloClassShare * 3)(*(CFoloClassShare(*share, CLASSES[share[0]].encode()) for share in shares))
     text = _report(classes=[{"class": i, "name": CLASSES[i], "pixels": n, "fraction": part} for i, n, part in shares])
-    native = CFoloSemsegResult(WIDTH, HEIGHT, (ctypes.c_uint8 * 12)(*CLASS_IDS), 12, table, 3, CFoloTiming(1.0, 2.0, 0.5, 3.5), text)
+    native = CFoloSemsegResult(WIDTH, HEIGHT, (ctypes.c_uint8 * 12)(*CLASS_IDS), 12, table, 3, _helpers.c_timing(), text)
     return _decode.decode_class_map(_decode.SEMSEG_RESULT.unpack_from(native), CLASSES, own(native, free))
 
 
 def measured(free: Callable[[Any], None] = lambda result: None) -> folo.DepthResult:
     """What the native library would return for ``DEPTHS``, decoded. ``free`` gets the native result at the end of its life."""
     mean = sum(DEPTHS) / 12
-    native = CFoloDepthResult(WIDTH, HEIGHT, (ctypes.c_float * 12)(*DEPTHS), 12, 0.25, 8.0, mean, CFoloTiming(1.0, 2.0, 0.5, 3.5), _report(depth={"min": 0.25, "max": 8.0, "mean": mean}))
+    native = CFoloDepthResult(WIDTH, HEIGHT, (ctypes.c_float * 12)(*DEPTHS), 12, 0.25, 8.0, mean, _helpers.c_timing(), _report(depth={"min": 0.25, "max": 8.0, "mean": mean}))
     return _decode.decode_depth(_decode.DEPTH_RESULT.unpack_from(native), own(native, free))
 
 
@@ -296,7 +294,7 @@ class TestMaps(unittest.TestCase):
 
     def test_saved_maps_are_labels(self) -> None:
         if _helpers.optional_import("PIL.Image") is None: self.skipTest("Pillow not installed")
-        tmp = _helpers.make_temp_dir("maps"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "maps")
         self.assertEqual(read_gray_png(segmented().class_map.save(tmp / "masks" / "a.png")), (4, 3, 8, list(CLASS_IDS)))
         depth = measured().depth
         self.assertEqual(read_gray_png(depth.save(tmp / "a.PNG")), (4, 3, 16, [round(d * 1000) for d in DEPTHS]))
@@ -336,8 +334,7 @@ class TestResults(unittest.TestCase):
         rows = [{"name": "sky", "class": 2, "pixels": 6, "fraction": 0.5}, {"name": "road", "class": 0, "pixels": 5, "fraction": 0.41667},
                 {"name": CLASSES[1], "class": 1, "pixels": 1, "fraction": 0.08333}]
         self.assertEqual((result.summary(), result.summary(normalize=True), json.loads(result.to_json())), (rows, rows, rows))
-        many = copy.copy(segmented())
-        many.__dict__["shares"] = tuple(folo.ClassShare(i, 1, part, f"c{i}") for i, part in enumerate((0.9, 0.05, 0.02, 0.01, 0.005, 0.002, 0.001)))
+        many = _helpers.with_fields(segmented(), shares=tuple(folo.ClassShare(i, 1, part, f"c{i}") for i, part in enumerate((0.9, 0.05, 0.02, 0.01, 0.005, 0.002, 0.001))))
         self.assertEqual(folo.Results(many, NAMES).verbose(), "c0 90%, c1 5%, c2 2%, c3 1%, c4 <1%, 2 more, 3.5 ms")
         result = folo.Results(measured(), {}, task="depth")
         self.assertEqual((result.verbose(), result.summary(decimals=2)), ("0.25 to 8, mean 3.71, 3.5 ms", [{"min": 0.25, "max": 8.0, "mean": 3.71}]))
@@ -365,7 +362,7 @@ class TestResults(unittest.TestCase):
         # Every class that a map can hold has a colour of its own.
         self.assertEqual(len({folo._draw._map_color(i) for i in range(256)}), 256)
         large = Image.new("RGB", (400, 300))
-        found = copy.copy(segmented()); found.__dict__.update(width=400, height=300, class_map=folo.ClassMap(400, 300, bytes(120000)))
+        found = _helpers.with_fields(segmented(), width=400, height=300, class_map=folo.ClassMap(400, 300, bytes(120000)))
         texts = [folo.Results(found, NAMES, orig_img=large).plot(**options).tobytes() for options in ({}, {"conf": False}, {"labels": False})]
         self.assertEqual(len(set(texts)), 3)
 
@@ -382,11 +379,11 @@ class TestResults(unittest.TestCase):
         other = result.plot(labels=False, depth_range=(0.5, 4.0))
         self.assertEqual([other.getpixel(at) for at in ((0, 0), (0, 1), (2, 2), (3, 2))], [far, far, near, near])
         self.assertEqual(result.plot(depth=False).tobytes(), image.tobytes())
-        flat = copy.copy(measured()); flat.__dict__["depth"] = folo.DepthMap(4, 3, array.array("f", [2.0] * 12).tobytes(), min=2.0, max=2.0, mean=2.0)
+        flat = _helpers.with_fields(measured(), depth=folo.DepthMap(4, 3, array.array("f", [2.0] * 12).tobytes(), min=2.0, max=2.0, mean=2.0))
         self.assertEqual(folo.Results(flat, {}, orig_img=image).plot(labels=False).getcolors(), [(12, near)])
         for bad in ((4.0, 0.5), (0.0, float("nan")), (float("-inf"), 1.0), (-1e308, 1e308), (0.0, 1e-308)):
             with self.subTest(bad), self.assertRaisesRegex(ValueError, "the nearest and the farthest depth"): result.plot(depth_range=bad)
-        tmp = _helpers.make_temp_dir("depth"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "depth")
         with Image.open(result.save(tmp / "a.png", labels=False)) as saved: self.assertEqual(saved.convert("RGB").tobytes(), drawn.tobytes())
         self.assertEqual(result.save_crop(tmp / "crops"), [])
 
@@ -396,20 +393,10 @@ class TestFoloOnTaskModels(unittest.TestCase):
 
     FRAME = (bytes(4 * 3 * 3), 4, 3)
 
-    def model(self, task: str) -> folo.Folo:
-        tmp = _helpers.make_temp_dir("task-model"); self.addCleanup(_helpers.remove_temp_dir, tmp)
-        model = folo.Folo(_helpers.write_folo_header(tmp / "m.folo", task=task), device="cpu")
-        self.addCleanup(model.close)
-        return model
-
     def test_predictions(self) -> None:
         for kind, task, result in ((folo.SemanticSegmenter, "semseg", segmented()), (folo.DepthEstimator, "depth", measured())):
-            network = object.__new__(kind)
-            folo._ffi._NativeHandle.__init__(network, None, kind.__name__, lambda handle: None)  # type: ignore[arg-type,attr-defined]
-            network._handle, network._info = ctypes.c_void_p(1), folo.DetectorInfo.from_dict({"task": task, "classes": list(CLASSES) if task == "semseg" else []})
-            model = self.model(task)
-            model._detector = network
-            with self.subTest(task), mock.patch.object(kind, "predict", return_value=result) as predict:
+            model, predict = _helpers.scripted_task(self, kind, task, result, CLASSES if task == "semseg" else ())
+            with self.subTest(task):
                 results: Any = model([self.FRAME] * 3, batch=2, imgsz=64, bgr=True)
                 self.assertEqual([call.args for call in predict.call_args_list], [(self.FRAME,)] * 3)
                 self.assertEqual(predict.call_args.kwargs, {"bgr": True, "imgsz": 64})
@@ -419,7 +406,7 @@ class TestFoloOnTaskModels(unittest.TestCase):
 
     def test_what_these_models_cannot_do(self) -> None:
         for task in ("semseg", "depth"):
-            model = self.model(task)
+            model = _helpers.task_folo(self, task)
             for call, error in ((lambda: model.track(self.FRAME), r"track\(\) follows boxes"), (lambda: model("clip.mp4"), "videos are for detection models"),
                                 (model.profile, r"profile\(\)"), (lambda: model.benchmark("d"), r"benchmark\(\)"),
                                 (lambda: model.val("d"), r"val\(\) is for detection, instance segmentation and pose models"),
@@ -428,18 +415,8 @@ class TestFoloOnTaskModels(unittest.TestCase):
 
 
 @_helpers.needs_library
-class TestRealModels(unittest.TestCase):
+class TestRealModels(_helpers.RealTaskTestBase):
     """Models with random decoders on the tiny detector of the end-to-end tests: what they find is arbitrary, but not trivial."""
-
-    WIDTH, HEIGHT = 96, 64
-
-    def setUp(self) -> None:
-        if (models := _helpers.task_models()) is None: self.skipTest("no built folo program")
-        self.models = models
-        self.rgb = _helpers.synthetic_rgb_bytes(self.WIDTH, self.HEIGHT)
-        self.frame = (self.rgb, self.WIDTH, self.HEIGHT)
-        self.tmp = _helpers.make_temp_dir("task-image"); self.addCleanup(_helpers.remove_temp_dir, self.tmp)
-        self.sources = _helpers.same_picture(self.tmp, self.rgb, self.WIDTH, self.HEIGHT)
 
     def check_native(self, model: Any, kind: Any, values: str, result: Any) -> Any:
         """Calls the library once more without the SDK's decoder, and compares every pixel. Returns the struct."""
@@ -467,8 +444,7 @@ class TestRealModels(unittest.TestCase):
             trimmed = model.predict(self.frame, imgsz=96, rect=True)
             self.assertEqual((trimmed.class_map.shape, trimmed.effective.rect, result.effective.rect), ((self.HEIGHT, self.WIDTH), True, False))
             self.assertNotEqual(trimmed.class_map, result.class_map)
-            for name, source, bgr in self.sources:
-                with self.subTest(name): self.assertEqual(model(source, bgr=bgr, imgsz=96).class_map, result.class_map)
+            self.check_sources(model, result.class_map, lambda r: r.class_map, imgsz=96)
             # The checks above would prove nothing with a model that answers the same to every picture.
             for source, bgr in ((self.frame, True), ((bytes(len(self.rgb)), *self.frame[1:]), False)):
                 other = [i for row in model(source, bgr=bgr, imgsz=96).class_map.pixels.tolist() for i in row]
@@ -489,21 +465,22 @@ class TestRealModels(unittest.TestCase):
             trimmed = model.predict(self.frame, imgsz=96, rect=True)
             self.assertEqual((trimmed.depth.shape, trimmed.effective.rect, result.effective.rect), ((self.HEIGHT, self.WIDTH), True, False))
             self.assertNotEqual(trimmed.depth, result.depth)
-            for name, source, bgr in self.sources:
-                with self.subTest(name): self.assertEqual(model(source, bgr=bgr, imgsz=96).depth, result.depth)
+            self.check_sources(model, result.depth, lambda r: r.depth, imgsz=96)
             for source, bgr in ((self.frame, True), ((bytes(len(self.rgb)), *self.frame[1:]), False)):
                 other = [d for row in model(source, bgr=bgr, imgsz=96).depth.pixels.tolist() for d in row]
                 self.assertGreater(sum(abs(a - b) for a, b in zip(depths, other)) / len(depths), 0.05)
         with self.assertRaises(FoloInvalidHandleError): model.predict(self.frame)
 
+    def _save_maps_cli(self, task: str, *extra: str) -> List[Dict[str, Any]]:
+        cli = _helpers.find_folo_cli()
+        assert cli is not None, "setUp needs the program too"
+        cmd = [str(cli), "predict", "--model", str(self.models[task]), str(self.tmp / "a.png"), "--imgsz", "96", "--device", "cpu", "--json", "--save", str(self.tmp / "out"), "--save-maps", *extra]
+        return [json.loads(line) for line in subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.splitlines()]
+
     def test_depth_maps_of_the_program(self) -> None:
         """``folo predict --save-maps`` writes the depths of Python, and the same pixels as ``DepthMap.save``."""
-        cli, model = _helpers.find_folo_cli(), str(self.models["depth"])
-        assert cli is not None, "setUp needs the program too"
-        command = [str(cli), "predict", "--model", model, str(self.tmp / "a.png"), "--imgsz", "96", "--device", "cpu", "--json",
-                   "--save", str(self.tmp / "out"), "--save-maps", "--depth-scale", "256"]
-        lines = [json.loads(line) for line in subprocess.run(command, check=True, capture_output=True, text=True).stdout.splitlines()]
-        with folo.DepthEstimator(model, device="cpu") as estimator:
+        lines = self._save_maps_cli("depth", "--depth-scale", "256")
+        with folo.DepthEstimator(self.models["depth"], device="cpu") as estimator:
             depth = estimator.predict(self.tmp / "a.png", imgsz=96).depth
         # Times 256 is exact, and halves are rounded up.
         steps = [max(int(d * 256 + 0.5), 1) for row in depth.pixels.tolist() for d in row]
@@ -517,12 +494,8 @@ class TestRealModels(unittest.TestCase):
 
     def test_masks_of_the_program(self) -> None:
         """``folo predict --save-maps`` writes the classes of Python, and the same pixels as ``ClassMap.save``."""
-        cli, model = _helpers.find_folo_cli(), str(self.models["semseg"])
-        assert cli is not None, "setUp needs the program too"
-        command = [str(cli), "predict", "--model", model, str(self.tmp / "a.png"), "--imgsz", "96", "--device", "cpu", "--json",
-                   "--save", str(self.tmp / "out"), "--save-maps"]
-        lines = [json.loads(line) for line in subprocess.run(command, check=True, capture_output=True, text=True).stdout.splitlines()]
-        with folo.SemanticSegmenter(model, device="cpu") as segmenter:
+        lines = self._save_maps_cli("semseg")
+        with folo.SemanticSegmenter(self.models["semseg"], device="cpu") as segmenter:
             result = segmenter.predict(self.tmp / "a.png", imgsz=96)
         written = read_gray_png(str(self.tmp / "out" / "masks" / "a.png"))
         self.assertEqual(written, (self.WIDTH, self.HEIGHT, 8, [i for row in result.class_map.pixels.tolist() for i in row]))
