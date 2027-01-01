@@ -196,6 +196,7 @@ class PlatformTest(WheelTest):
         self.refused(LINUX, elf(needed=("libc.so.6", "libssl.so.3")), r"links libssl\.so\.3")
         self.refused(LINUX, elf(("GLIBC_2.4", "GLIBC_2.17", "GLIBC_ABI_DT_RELR")), r"needs glibc 2\.36")
         self.refused(WINDOWS, pe(needed=("KERNEL32.dll", "VCRUNTIME140.dll")), r"links VCRUNTIME140\.dll.*crt-static")
+        bw.check_binary("x", pe(needed=("dwrite.dll", "imm32.dll", "uiautomationcore.dll")), bw.parse_platform(WINDOWS))
         self.refused(WINDOWS, pe(needed=("libstdc++-6.dll", "ucrtbased.dll")), r"libstdc\+\+-6\.dll, ucrtbased\.dll.*have$")
         self.refused(MACOS, macho((14, 2, 0)), r"needs macOS 14\.2, newer than the 11\.0")
         self.refused(MACOS, macho((12, 0, 0), legacy=True), r"needs macOS 12\.0")

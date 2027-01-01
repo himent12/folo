@@ -102,8 +102,9 @@ git push origin :refs/tags/dryrun-0.2.0 && git tag -d dryrun-0.2.0     # once th
 | `install-test` | Linux, Windows | runs the `install.sh` / `install.ps1` assets against those assets (`--base-url`), checks the installed `folo` (and `folo-desktop`), checks that a tampered archive is refused, and runs the installed Linux `folo` in an `ubuntu:22.04` container, where it must start without loader warnings |
 
 Targets: `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu` (runs on glibc 2.35 and newer, see below) and
-`aarch64-apple-darwin` (macOS 11+). The Windows `folo.exe` has the C runtime linked in (`+crt-static`), and the job
-fails if it links anything that a clean Windows does not have (the wheels' check, below).
+`aarch64-apple-darwin` (macOS 11+). The Windows programs, `folo.exe` and `folo-desktop.exe`, have the C runtime linked
+in (`+crt-static`), and their jobs fail if they link anything that a clean Windows does not have (the wheels' check,
+below).
 The macOS build is optional: it can fail without blocking the release, and tag builds and dispatches skip it when
 the repository variable `FOLO_RELEASE_MACOS` is `false`. The desktop and wheel jobs are separate for the same reason;
 the release goes out with whatever desktop build and wheels succeeded.
@@ -152,7 +153,7 @@ writes the chosen `runs-on` into each CLI matrix entry, and its summary lists th
 - **Tools.** The jobs install what they need: the Rust toolchain and targets (`dtolnay/rust-toolchain`),
   wasm-bindgen-cli at the `Cargo.lock` version (`taiki-e/install-action`, checksummed), binaryen's `wasm-opt`
   (pinned and checksummed), Node 22 (`actions/setup-node`) and Python (`actions/setup-python`, for the wheels and the
-  check of the Windows `folo.exe`). They rely on the runner for `bash`, `curl`, `tar`, `sha256sum`, `jq` (Linux),
+  check of the Windows programs). They rely on the runner for `bash`, `curl`, `tar`, `sha256sum`, `jq` (Linux),
   `objdump` (Linux), `docker` (Linux: the Ubuntu 22.04 build and check, with network access for apt and crates.io) and
   `gh` (Linux, the `release` job); the hosted images have them. Windows zips are written with Windows' own `tar.exe`
   (bsdtar), so 7-Zip is not needed.
