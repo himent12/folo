@@ -80,6 +80,9 @@ fn set_overrides_and_object_merging() {
         assert_eq!((e.code.as_str(), e.exit), ("invalid_config", ExitCode::Usage), "{key}");
         assert!(e.message.contains(flag), "{key}: {}", e.message);
     }
+    let e = apply(TrainConfig { amp: true, ..def() }, &["amp=false"]).unwrap_err();
+    assert_eq!((e.code.as_str(), e.exit), ("invalid_config", ExitCode::Usage));
+    assert!(e.message.contains("contradicts --amp"), "{}", e.message);
 }
 
 #[test]

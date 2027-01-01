@@ -945,11 +945,9 @@ fn apply_auto_batch(
     let orig_wd = cfg.resolved_wd_mode(cfg.resolve_optimizer(n_train, nc).kind, cfg.accumulate()).2;
     let req = build_auto_batch_request(cfg, mconf, n_train, nc, vfm_channels)?;
     let plan = super::auto_batch_plan(&req, &ctx.memory_budget())?;
-    config_error_if!(
-        !plan.fits,
-        "auto_batch: cannot fit training on {device}: {}; enable --amp, lower --imgsz, or choose a smaller model scale",
-        plan.summary_line()
-    );
+    if !plan.fits {
+        return Err(plan.does_not_fit(device, cfg.amp));
+    }
     if plan.needs_reclaim {
         ctx.release_memory().map_err(|e| Error::Core(e.into()))?;
     }

@@ -57,7 +57,7 @@ elif args[0] == "predict":
 elif args[0] == "train":
     mode, run = flags.get("name"), here / "run"
     if mode == "crash":
-        print("out of memory", file=sys.stderr)
+        print("note: some advice\nout of memory", file=sys.stderr)
         sys.exit(1)
     if mode == "silent": sys.exit(0)
     stopped = []

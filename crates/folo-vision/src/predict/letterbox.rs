@@ -2,13 +2,24 @@
 
 use folo_core::{DType, Device, LetterboxImage, Tensor, no_grad};
 use folo_data::{Image, Letterbox};
+use folo_gpu::WriteOnly;
 use rayon::prelude::*;
+use std::time::Duration;
 
 use super::ImageView;
+use crate::Instant;
 use crate::error::{Error, Result};
 
 const TAPS_NS: u8 = 2;
 const TAPS_CACHE_CAP: usize = 32;
+/// Uploads of packed RGB up to this size are copied on the calling thread. Waking the pool and waiting for it would
+/// take longer than its threads save. A 640x640 image fits.
+const COPY_HERE_MAX: usize = 1280 << 10;
+/// Bytes that one thread copies at a time.
+const CHUNK: usize = 64 << 10;
+/// A chunk that takes this long (1.3 GB/s) lies in upload memory that the CPU writes slowly (docs/GPU.md, "Uploads on a
+/// shared GPU"). It normally takes a few microseconds.
+const SLOW_CHUNK: Duration = Duration::from_micros(50);
 /// `u8` pixel → network input (product, not `/ 255`, matching the device letterbox bit for bit).
 pub(super) const INV_255: f32 = 1.0 / 255.0;
 
@@ -227,14 +238,46 @@ fn upload_images(imgs: &[ImageView<'_>], device: Device) -> Result<Vec<Tensor>> 
     Ok(out)
 }
 
+/// Whether an upload of `total` bytes is copied on the calling thread. Pixels that are converted on the way cost more
+/// per byte, so they go to the pool.
+fn copies_here(total: usize, imgs: &[ImageView<'_>]) -> bool {
+    total <= COPY_HERE_MAX && imgs.iter().all(ImageView::is_packed_rgb)
+}
+
+/// Calls `fill` with every part of `dst` and its offset: `here` on the calling thread, otherwise in chunks on the pool.
+/// If the first chunk takes `slow` or longer, the pool gets the rest, because more threads may write faster.
+fn fill_parts(
+    mut dst: WriteOnly<'_, [u8]>,
+    here: bool,
+    slow: Duration,
+    fill: impl Fn(usize, WriteOnly<'_, [u8]>) + Sync,
+) {
+    let mut start = 0;
+    if here {
+        start = CHUNK.min(dst.len());
+        let (first, rest) = dst.split_at(start);
+        let began = Instant::now();
+        fill(0, first);
+        if began.elapsed() < slow {
+            return fill(start, rest);
+        }
+        dst = rest;
+    }
+    let body = dst.len() / CHUNK * CHUNK;
+    let (chunks, tail) = dst.split_at(body);
+    let (chunks, _) = chunks.into_chunks::<CHUNK>();
+    let chunks: Vec<_> = chunks.into_iter().enumerate().collect();
+    chunks.into_par_iter().for_each(|(i, c)| fill(start + i * CHUNK, c.into()));
+    fill(start + body, tail);
+}
+
 fn upload_run(ctx: &folo_gpu::GpuContext, imgs: &[ImageView<'_>], device: Device) -> Result<Vec<Tensor>> {
     let (mut offsets, mut total) = (Vec::with_capacity(imgs.len()), 0usize);
     for im in imgs {
         offsets.push(total);
         total += im.rgb_len().next_multiple_of(4);
     }
-    const CHUNK: usize = 64 * 1024;
-    let fill = |start: usize, mut dst: folo_gpu::WriteOnly<'_, [u8]>| {
+    let fill = |start: usize, mut dst: WriteOnly<'_, [u8]>| {
         let end = start + dst.len();
         for (im, &off) in imgs.iter().zip(&offsets) {
             let (a, b) = (start.max(off), end.min(off + im.rgb_len()));
@@ -244,14 +287,7 @@ fn upload_run(ctx: &folo_gpu::GpuContext, imgs: &[ImageView<'_>], device: Device
         }
     };
     let (buf, ()) = ctx
-        .upload_with(total as u64, |dst| {
-            let body = dst.len() / CHUNK * CHUNK;
-            let (chunks, tail) = dst.split_at(body);
-            let (chunks, _) = chunks.into_chunks::<CHUNK>();
-            let chunks: Vec<_> = chunks.into_iter().enumerate().collect();
-            chunks.into_par_iter().for_each(|(i, c)| fill(i * CHUNK, c.into()));
-            fill(body, tail);
-        })
+        .upload_with(total as u64, |dst| fill_parts(dst, copies_here(total, imgs), SLOW_CHUNK, fill))
         .map_err(folo_core::Error::from)?;
     let all = folo_gpu::tensor_from_buffer(device, DType::U8, [total], buf)?;
     Ok(imgs
@@ -288,6 +324,81 @@ mod tests {
     use super::*;
     use crate::decode::make_anchors;
     use crate::model::lazy_gpu::{device_bins, device_decode_consts};
+
+    #[test]
+    fn only_small_uploads_of_packed_rgb_are_copied_on_the_calling_thread() {
+        let data = vec![0; 4 * 640 * 640];
+        let rgb = |w: u32, h: u32| ImageView::rgb(w, h, &data[..(3 * w * h) as usize]).unwrap();
+        let here = |imgs: &[ImageView<'_>]| copies_here(imgs.iter().map(ImageView::rgb_len).sum(), imgs);
+        assert!(here(&[rgb(640, 640)]) && here(&[rgb(640, 320); 2]));
+        assert!(!here(&[rgb(640, 480); 2]), "the limit holds for all images together");
+        assert!(copies_here(COPY_HERE_MAX, &[]) && !copies_here(COPY_HERE_MAX + 1, &[]));
+        let rgba = ImageView::rgba(64, 64, &data[..4 * 64 * 64]).unwrap();
+        let gaps = ImageView::rgb_with_stride(64, 64, &data[..200 * 64], 200).unwrap();
+        assert!(!here(&[rgba]) && !here(&[gaps]) && !here(&[rgb(64, 64), rgba]));
+    }
+
+    #[test]
+    fn slow_upload_memory_gets_the_pool_after_the_first_chunk() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+        use std::thread::{ThreadId, current};
+
+        let caller = current().id();
+        for len in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 5 * CHUNK + 7] {
+            let src: Vec<u8> = (0..len).map(|i| (i * 31 + i / 251) as u8 | 1).collect();
+            for (here, slow) in [(true, Duration::MAX), (true, Duration::ZERO), (false, Duration::MAX)] {
+                let mut out = vec![0; len];
+                let parts = Mutex::new(BTreeMap::<usize, (usize, ThreadId)>::new());
+                let fill = |start: usize, mut dst: WriteOnly<'_, [u8]>| {
+                    if !dst.is_empty() {
+                        let part = (dst.len(), current().id());
+                        assert!(parts.lock().unwrap().insert(start, part).is_none(), "{start} twice");
+                        dst.copy_from_slice(&src[start..start + dst.len()]);
+                    }
+                };
+                fill_parts(WriteOnly::from_mut(&mut out[..]), here, slow, fill);
+                assert!(out == src, "{len} {here} {slow:?}");
+                let parts = parts.into_inner().unwrap();
+                let on_caller = |start: usize| parts.get(&start).is_none_or(|p| p.1 == caller);
+                if here && slow == Duration::MAX {
+                    assert!(parts.keys().all(|&start| on_caller(start)) && parts.len() <= 2, "{parts:?}");
+                } else {
+                    assert!(parts.values().all(|p| p.0 <= CHUNK), "{parts:?}");
+                    assert!(len < 5 * CHUNK || on_caller(0) == here && !on_caller(CHUNK), "{parts:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uploads_on_either_side_of_the_limit_hold_the_bytes_of_their_images() {
+        let Ok(dev) = folo_gpu::init() else { return };
+        let Some(ctx) = folo_gpu::context_for(dev) else { return };
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            return;
+        }
+        let make = |w: u32, h: u32| {
+            let data = (0..w * h * 3).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+            Image::from_raw(w, h, data).unwrap()
+        };
+        // The widest row that is padded to exactly the limit, then one pixel more, and two images that only pass it
+        // together. Most byte counts are no multiple of 4.
+        let most = (COPY_HERE_MAX / 3) as u32;
+        for sizes in [
+            &[(most, 1)][..],
+            &[(most + 1, 1)],
+            &[(201, 131), (17, 9), (333, 77)],
+            &[(501, 601), (17, 9), (499, 603)],
+        ] {
+            let imgs: Vec<Image> = sizes.iter().map(|&(w, h)| make(w, h)).collect();
+            let views: Vec<ImageView<'_>> = imgs.iter().map(Into::into).collect();
+            for (got, img) in upload_images(&views, dev).unwrap().iter().zip(&imgs) {
+                let got = got.to_device(Device::Cpu).unwrap().to_vec::<u8>().unwrap();
+                assert!(got == img.data, "{}x{} of {sizes:?}", img.width, img.height);
+            }
+        }
+    }
 
     #[test]
     fn mirrored_sampling_matches_a_finished_canvas_in_both_cache_orders() {
