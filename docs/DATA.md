@@ -223,8 +223,8 @@ masks/{train,val}/a.png    the same path and name, always a PNG
 
 ### Depth maps
 
-`dataset::depth::open_depth(folder, &units)` reads images that have a depth map each, for the models of
-[VISION.md](VISION.md#monocular-depth):
+`dataset::depth::open_depth(folder, &units)` and [`folo val`](CLI.md#depth) with a depth model read images that have a
+depth map each, for the models of [VISION.md](VISION.md#monocular-depth):
 
 ```text
 dataset/
@@ -234,12 +234,13 @@ dataset/
 
 - A depth map is a grayscale PNG. With 16 bits per pixel, a value is `depth_scale` steps per metre: 1000 by default
   (millimetres, as in NYU and ScanNet), 256 for KITTI, 5000 for TUM RGB-D. With 8 bits, 255 stands for `normalized_max`,
-  1 by default. Colour PNGs and those with fewer than 8 bits are an error.
+  1 by default, and `DepthEntry::normalized` is true. Colour PNGs and those with fewer than 8 bits are an error.
 - 0 means that nothing was measured. `DepthMap::is_valid` is false for everything that is not finite and above 0, and the
   loss and the metrics skip such pixels.
 - A map can have another resolution than its image, but must have the same aspect ratio up to one pixel. JPEG rotation
   (EXIF) applies to the image only, so rotate such images before use.
-- `open_depth` reads the header of every file. Images without a usable map are left out and listed in the report.
+- `open_depth` reads the header of every file, and `open_depth_splits` those of some splits. Images without a usable map are
+  left out and listed in the report.
 - `epoch_batches` mirrors and letterboxes both, and gives one depth per `stride` (4) input pixels. A cell takes the depth
   at its centre, or else the measured one closest to it, so sparse LiDAR maps keep their points. Depths are never
   averaged: the mean of a person and the wall behind is a distance where nothing is. Padding is 0.

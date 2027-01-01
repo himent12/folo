@@ -49,7 +49,7 @@ pub(crate) use classes::resolve_classes;
 use images::{collect_images, run_images};
 pub(crate) use images::{cut_off_warning, problem_files};
 use input::{PredictInput, StreamTarget, classify_input, expand_globs, image_url};
-pub(crate) use inputs::Inputs;
+pub(crate) use inputs::{Inputs, Saved, SideFile};
 use rgb24::Rgb24StdinSource;
 pub(crate) use rgb24::read_rgb24_record;
 use sidecar::ImageFiles;
@@ -698,6 +698,7 @@ pub fn predict(mut args: PredictArgs, out: Out) -> Result<(), CliError> {
     if let Some(file) = crate::task::open(&args.model) {
         return file.predict(args, out);
     }
+    crate::task::check_detector_flags("predict", &args.model, &args.explicit)?;
     let (input, prepared) = validate_upfront(&mut args)?;
     let ffmpeg_bin = resolve_ffmpeg_bin(args.ffmpeg.as_deref());
     match input {

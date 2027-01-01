@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import array, copy, ctypes, dataclasses, gc, json, pickle, struct, sys, threading, unittest, zlib
+import array, copy, ctypes, dataclasses, gc, json, pickle, struct, subprocess, sys, threading, unittest, zlib
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Tuple
@@ -489,6 +489,19 @@ class TestRealModels(unittest.TestCase):
                 other = [d for row in model(source, bgr=bgr, imgsz=96).depth.pixels.tolist() for d in row]
                 self.assertGreater(sum(abs(a - b) for a, b in zip(depths, other)) / len(depths), 0.05)
         with self.assertRaises(FoloInvalidHandleError): model.predict(self.frame)
+
+    def test_depth_maps_of_the_program(self) -> None:
+        """``folo predict --save-maps`` and ``DepthMap.save`` write the same pixels."""
+        cli, model = _helpers.find_folo_cli(), str(self.models["depth"])
+        assert cli is not None, "setUp needs the program too"
+        command = [str(cli), "predict", "--model", model, str(self.tmp / "a.png"), "--imgsz", "96", "--device", "cpu", "--json",
+                   "--save", str(self.tmp / "out"), "--save-maps", "--depth-scale", "256"]
+        lines = [json.loads(line) for line in subprocess.run(command, check=True, capture_output=True, text=True).stdout.splitlines()]
+        with folo.DepthEstimator(model, device="cpu") as estimator:
+            depth = estimator.predict(self.tmp / "a.png", imgsz=96).depth
+        want = read_gray_png(depth.save(str(self.tmp / "python.png"), scale=256))
+        self.assertEqual(read_gray_png(str(self.tmp / "out" / "depths" / "a.png")), want)
+        self.assertEqual((lines[0]["depth"]["min"], lines[0]["depth"]["max"], lines[1]["depth_scale"]), (depth.min, depth.max, 256))
 
     def test_bad_input_is_refused(self) -> None:
         options: Tuple[Dict[str, Any], ...] = ({"imgsz": 33}, {"imgsz": 0}, {"imgsz": -64}, {"imgsz": "64"}, {"imgsz": 64.5}, {"imgsz": True}, {"bgr": "yes"}, {"detailed_timing": 1})

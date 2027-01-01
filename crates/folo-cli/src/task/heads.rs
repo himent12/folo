@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::run::{Epoch, Epochs, LogLines, save_weights};
 use super::setup::{self, Start, scratch_config};
-use super::{Evaluation, Measured, Task, check_flags, run};
+use super::{Evaluation, FindTask, Measured, Task, check_flags, run};
 use crate::bench::usage_err;
 use crate::cli::{OptimizerArg, TrainArgs};
 use crate::engine::{engine_error, open_path};
@@ -31,7 +31,7 @@ type Loss<T> = <<T as Task>::Model as TaskModel>::LossConfig;
 
 /// What training and evaluation need to know about such a task.
 pub(super) trait HeadTask:
-    Task<Model: TaskModel<LossConfig: Default + Serialize + DeserializeOwned>>
+    FindTask<Model: TaskModel<LossConfig: Default + Serialize + DeserializeOwned>>
 {
     fn open(path: &Path) -> folo_data::Result<LoadedTask<Label<Self>>>;
     /// Adds a fresh head to a detector, for labels of `layout`. `source` is the model that its weights will come from.

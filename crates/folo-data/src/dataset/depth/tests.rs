@@ -240,6 +240,22 @@ fn written_datasets_read_back() {
 }
 
 #[test]
+fn maps_with_8_bits_are_marked() {
+    let dir = TestDir::new("depth-bits");
+    let cfg = SyntheticDepthConfig { val_fraction: 0.0, ..small(2) };
+    write_depth(&cfg, dir.path(), ImageFormat::Png).unwrap();
+    let marks = || -> Vec<bool> {
+        let ds = open_depth(dir.path(), &DepthUnits::default()).unwrap();
+        ds.train.entries().iter().map(|e| e.normalized).collect()
+    };
+    assert_eq!(marks(), [false, false]);
+    let second = open_depth(dir.path(), &DepthUnits::default()).unwrap().train.entries()[1].clone();
+    let size = crate::image::probe_size(&second.image).unwrap();
+    image::GrayImage::from_pixel(size.0, size.1, image::Luma([7])).save(&second.depth).unwrap();
+    assert_eq!(marks(), [false, true]);
+}
+
+#[test]
 fn unusable_files_are_left_out_and_reported() {
     let dir = TestDir::new("depth-broken");
     let units = DepthUnits::default();
@@ -282,6 +298,14 @@ fn unusable_files_are_left_out_and_reported() {
     for part in ["no depth map", "aspect ratio", "grayscale"] {
         assert!(ds.report.issues.iter().any(|i| i.message.contains(part)), "{part}: {:?}", ds.report.issues);
     }
+    // One split alone: the report says nothing about the other, and a split without images is no error.
+    let train = open_depth_splits(dir.path(), &units, &[Split::Train]).unwrap();
+    assert_eq!(
+        (names(&train.train), train.val.len(), train.report.left_out()),
+        (vec!["good.png".into()], 0, 1)
+    );
+    assert_eq!(open_depth_splits(dir.path(), &units, &[Split::Val]).unwrap().report.left_out(), 3);
+    assert!(open_depth_splits(dir.path(), &units, &[Split::Test]).unwrap().test.is_empty());
     // A file that changes after opening gives an error, not a wrong pair.
     depth("val/half.png", 3, 4);
     assert!(ds.val.get(0).unwrap_err().to_string().contains("aspect ratio"));

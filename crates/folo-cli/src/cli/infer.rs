@@ -122,7 +122,7 @@ define_args! {
     /// `folo val`.
 pub struct ValArgs {
     @arg(model: PathBuf, [long], "Weights (.folo for `folo-*` or `folo2-*`, or a published name such as folo-n) to evaluate (EMA weights when the file has them)."),
-    @arg(data: String, [long], "Dataset: a folder (YOLO or COCO) or a data.yaml."),
+    @arg(data: String, [long], "Dataset: a folder (YOLO or COCO) or a data.yaml. For a depth model it is a folder with images in\n`images/val/` and a PNG of the same name for each in `depths/val/`."),
     @enum_def(split: SplitArg = SplitArg::Val, "Split to evaluate."),
     @arg(batch: u32, [long, default_value_t = 32, default_value_if("auto_size", clap::builder::ArgPredicate::IsPresent, "1")], "Batch size [>= 1]. With --auto-size this defaults to 1 and must stay at 1."),
     @opt(imgsz: u32, "Square input size in pixels [>= 32, multiple of 32] [default: the model's training size]."),
@@ -153,6 +153,8 @@ pub struct ValArgs {
     @opt_f32(diag_conf, "SCORE", "With --diagnostics / --worst: minimum prediction confidence score included in error diagnosis [0..=1] [default: 0.25]."),
     @opt_f32(diag_tp_iou, "IOU", "With --diagnostics / --worst: IoU threshold for true-positive matching in error diagnosis [0..=1] [default: 0.5]."),
     @opt_f32(diag_bg_iou, "IOU", "With --diagnostics / --worst: background IoU threshold in error diagnosis [0..=1] (`<= --diag-tp-iou`) [default: 0.1]."),
+    @opt_f32(depth_scale, "STEPS", "Depth models: steps per metre of the dataset's 16-bit depth maps [> 0] [default: 1000, millimetres]. KITTI has\n256 and TUM RGB-D 5000."),
+    @flag(median_scaling, "Depth models: scale each prediction to the median of its measured depths first, for a model that only knows\nwhich pixel is closer."),
     @infer_explicit,
 }
 /// `folo predict`.
@@ -214,6 +216,8 @@ pub struct PredictArgs {
     @arg(save_txt: bool, [long, requires = "save"], "With --save: write one YOLO label file per image or frame to `labels/` in that folder, with a\n`class cx cy w h` line per box in fractions of the image size. For an oriented-box model it is\n`class x1 y1 x2 y2 x3 y3 x4 y4`, the four corners. An image without boxes gets an empty file."),
     @arg(save_conf: bool, [long, requires = "save_txt"], "With --save-txt: add the confidence at the end of each line."),
     @arg(save_crop: bool, [long, requires = "save"], "With --save: write each detection's pixels, without annotations, to `crops/<class>/<image>_<box>.png` in that\nfolder. `<box>` is the index in the record's `boxes`."),
+    @arg(save_maps: bool, [long, requires = "save"], "With --save and a depth model: write the depth of every pixel as a 16-bit grayscale PNG to `depths/` in that\nfolder."),
+    @arg(depth_scale: Option<f32>, [long, value_name = "STEPS", requires = "save_maps"], "With --save-maps: steps per metre in the PNG files [> 0] [default: 1000, millimetres]."),
     @opt_vn(save_video: PathBuf, "PATH", "Write annotated frames (with class id, score, and `#<track_id>` when `--track` is active) to an `.mp4`,\n`.mkv`, or `.webm` video file via `ffmpeg` (written atomically via a temporary file and rename)."),
     @arg(ffmpeg: Option<PathBuf>, [long, value_name = "PATH", env = "FOLO_FFMPEG"], "Path to the `ffmpeg` executable used for video file / webcam / RTSP decoding and `--save-video` encoding\n[default: `ffmpeg` on PATH]."),
     @infer_explicit,

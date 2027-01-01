@@ -19,7 +19,7 @@ pub use export::export;
 pub(crate) use export::{ExportSource, ExportTarget, fused_source_error};
 pub use predict::predict;
 pub(crate) use predict::{
-    Inputs, cut_off_warning, image_line, problem_files, read_rgb24_record, resolve_classes,
+    Inputs, Saved, SideFile, cut_off_warning, image_line, problem_files, read_rgb24_record, resolve_classes,
 };
 pub use profile::profile;
 
@@ -72,7 +72,7 @@ pub(crate) fn class_name(classes: &[String], class: u32) -> String {
     classes.get(class as usize).cloned().unwrap_or_else(|| class.to_string())
 }
 
-pub(super) fn invalid_config(command: &str, message: impl Into<String>) -> CliError {
+pub(crate) fn invalid_config(command: &str, message: impl Into<String>) -> CliError {
     CliError::new(ExitCode::Usage, "invalid_config", message)
         .hint(format!("see `folo describe {command} --json` for the accepted ranges"))
 }
@@ -668,6 +668,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     if let Some(file) = crate::task::open(&args.model) {
         return file.val(&args, out);
     }
+    crate::task::check_detector_flags("val", &args.model, &args.explicit)?;
     let eng = |e| engine_error("val", e);
     let imgsz_bounds = if args.fit_area { bounds::INFER_IMGSZ } else { bounds::VAL_IMGSZ };
     let (views, ov) =

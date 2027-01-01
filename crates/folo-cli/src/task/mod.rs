@@ -4,23 +4,26 @@
 //! - `mod.rs`: the [`Task`] trait, the table of tasks, and which flags they take.
 //! - `setup.rs`: the start of a training run: its flags, `--set`, and the weights it starts from.
 //! - `run.rs`: a training run: its folder, records, progress and weights files.
-//! - `infer.rs`: `val`, `predict` and `export` of any task.
+//! - `infer.rs` and `predict.rs`: `val`, `export` and `predict` of any task.
+//! - `depth.rs`: models that give every pixel a depth. They have no training here yet.
 //! - `heads.rs`: training and evaluation of tasks that are a detector with an extra head: `segment.rs` and `pose.rs`.
 //! - `fit.rs`: training of tasks with a trainer of their own: `classify.rs` and `obb.rs`.
 //! - `draw.rs`: masks, skeletons, rotated boxes and rankings on images.
 //! - `visible.rs`: the part of a rotated box inside its image, for label files.
 //!
-//! A new task is a file with a type that implements [`Task`], its line in [`TASKS`], and its value in
-//! `cli/task.rs`. The detector commands ask [`open`] about every model first, so they need no change. What they say about
-//! files of any other task is in [`unsupported`].
+//! A new task is a file with a type that implements [`Task`] and either [`FindTask`] or [`MapTask`], its line in
+//! [`TASKS`], and its value in `cli/task.rs`. The detector commands ask [`open`] about every model first, so they need no
+//! change. What they say about files of any other task is in [`unsupported`].
 
 mod classify;
+mod depth;
 mod draw;
 mod fit;
 mod heads;
 mod infer;
 mod obb;
 mod pose;
+mod predict;
 mod run;
 mod segment;
 mod setup;
@@ -38,7 +41,7 @@ use folo_nn::io::{CustomMetadata, FoloFile, Purpose};
 use folo_vision::NmsConfig;
 use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use folo_vision::preset::FAST_IOU;
-use folo_vision::{depth, semseg};
+use folo_vision::semseg;
 use serde_json::{Value, json};
 
 use crate::bench::{rt_err, usage_err};
@@ -49,10 +52,27 @@ use crate::output::{CliError, Out, record_path};
 /// Writes the label file of an image of a width and height, with or without the scores.
 type Labels<Found> = fn(&[Found], (u32, u32), bool) -> String;
 
-/// A kind of model besides the detector: what `train`, `val`, `predict` and `export` need to know about it.
+/// A kind of model besides the detector: what `val` and `export` need to know about it. `predict` also needs a
+/// [`FindTask`] or a [`MapTask`].
 trait Task: 'static {
     /// `folo.task` of its files and its `--task` value.
     const NAME: &'static str;
+    /// The flags of `val` and `predict` that no other task has.
+    const FLAGS: &'static [&'static str] = &[];
+    /// Whether an ONNX graph can decode what was found (`--decode`, `--max-det`).
+    const DECODES: bool = true;
+    type Model: Module;
+
+    fn load(file: &FoloFile, purpose: Purpose) -> folo_vision::Result<Self::Model>;
+    fn fuse(model: &mut Self::Model) -> folo_vision::Result<()>;
+    fn evaluate(model: &Self::Model, on: &Evaluation<'_>) -> Result<Measured, CliError>;
+    /// Exports a fused model.
+    fn to_onnx(model: &Self::Model, opts: &OnnxOptions, axes: DynamicAxes)
+    -> folo_vision::Result<OnnxExport>;
+}
+
+/// A [`Task`] that finds objects in an image, or ranks the classes of it.
+trait FindTask: Task {
     /// The key of what was found in the records of `predict`.
     const FOUND: &'static str = "boxes";
     /// Whether the model ranks the classes of a whole image, and finds no objects in it. `predict` then has no flags for
@@ -62,15 +82,11 @@ trait Task: 'static {
     const IOU: f32 = FAST_IOU;
     /// Writes the label files of `predict --save-txt`, for a task that has them.
     const LABELS: Option<Labels<Self::Found>> = None;
-    type Model: Module;
     /// One object found in an image.
     type Found;
 
     /// `folo train --task <NAME>`.
     fn train(args: &TrainArgs, out: Out) -> Result<(), CliError>;
-    fn load(file: &FoloFile, purpose: Purpose) -> folo_vision::Result<Self::Model>;
-    fn fuse(model: &mut Self::Model) -> folo_vision::Result<()>;
-    fn evaluate(model: &Self::Model, on: &Evaluation<'_>) -> Result<Measured, CliError>;
     /// The objects in each image, best first.
     fn predict(
         model: &Self::Model,
@@ -84,9 +100,25 @@ trait Task: 'static {
     fn place(found: &Self::Found) -> Value;
     /// Draws the objects of an image for `predict --save`.
     fn draw(model: &Self::Model, canvas: &mut Image, found: &[Self::Found]);
-    /// Exports a fused model.
-    fn to_onnx(model: &Self::Model, opts: &OnnxOptions, axes: DynamicAxes)
-    -> folo_vision::Result<OnnxExport>;
+}
+
+/// A [`Task`] that gives every pixel of an image a value.
+trait MapTask: Task {
+    /// The values of an image.
+    type Map;
+
+    /// Fails before the first image if `--save-maps` cannot write what the model predicts.
+    fn check_files(model: &Self::Model, args: &PredictArgs) -> Result<(), CliError>;
+    /// The map of each image, in its size.
+    fn predict(model: &Self::Model, images: &[Image], imgsz: u32) -> folo_vision::Result<Vec<Self::Map>>;
+    /// What a map holds in short: the object that `predict --json` gives under [`Task::NAME`], and the same for people.
+    fn summary(map: &Self::Map) -> (Value, String);
+    /// The picture of a map for `predict --save`.
+    fn picture(map: &Self::Map) -> Image;
+    /// The PNG file of a map for `predict --save-maps`.
+    fn encode(map: &Self::Map, args: &PredictArgs) -> Result<Vec<u8>, CliError>;
+    /// Adds to the last record how the files are to be read.
+    fn report_files(args: &PredictArgs, record: &mut Value);
 }
 
 /// How many classes of a ranking `predict` gives without `--max-det`.
@@ -98,6 +130,9 @@ struct Evaluation<'a> {
     split: SplitArg,
     imgsz: u32,
     batch: usize,
+    /// `--depth-scale` and `--median-scaling`, for depth.
+    depth_scale: Option<f32>,
+    median_scaling: bool,
 }
 
 /// The result of an evaluation.
@@ -121,41 +156,58 @@ struct Measured {
     warnings: Vec<String>,
 }
 
+/// `folo train --task <NAME>`.
+type Train = fn(&TrainArgs, Out) -> Result<(), CliError>;
+
 /// The commands of a [`Task`], for the table.
 pub(crate) struct Commands {
     name: &'static str,
-    train: fn(&TrainArgs, Out) -> Result<(), CliError>,
+    /// `None` if `folo train` does not support the task yet.
+    train: Option<Train>,
     val: fn(&TaskFile, &ValArgs, Out) -> Result<(), CliError>,
     predict: fn(&TaskFile, PredictArgs, Out) -> Result<(), CliError>,
     export: fn(&TaskFile, &ExportArgs, ExportTarget, Out) -> Result<(), CliError>,
-    /// [`Task::RANKS`].
-    ranks: bool,
+    /// Whether the files have the detection head of a detector.
+    head: bool,
+    /// [`Task::FLAGS`].
+    flags: &'static [&'static str],
 }
 
-const fn commands<T: Task>() -> Commands {
+const fn finds<T: FindTask>() -> Commands {
     Commands {
         name: T::NAME,
-        train: T::train,
+        train: Some(T::train),
         val: infer::val::<T>,
-        predict: infer::predict::<T>,
+        predict: predict::objects::<T>,
         export: infer::export::<T>,
-        ranks: T::RANKS,
+        head: !T::RANKS,
+        flags: T::FLAGS,
     }
 }
 
-static TASKS: [Commands; 4] = [
-    commands::<segment::Segment>(),
-    commands::<pose::Pose>(),
-    commands::<classify::Classify>(),
-    commands::<obb::Obb>(),
+const fn maps<T: MapTask>() -> Commands {
+    Commands {
+        name: T::NAME,
+        train: None,
+        val: infer::val::<T>,
+        predict: predict::maps::<T>,
+        export: infer::export::<T>,
+        head: false,
+        flags: T::FLAGS,
+    }
+}
+
+static TASKS: [Commands; 5] = [
+    finds::<segment::Segment>(),
+    finds::<pose::Pose>(),
+    finds::<classify::Classify>(),
+    finds::<obb::Obb>(),
+    maps::<depth::Depth>(),
 ];
 
 fn find(name: &str) -> Option<&'static Commands> {
     TASKS.iter().find(|t| t.name == name)
 }
-
-/// Tasks that give every pixel a value. The commands only [`describe`] their files so far.
-const MAPS: [&str; 2] = [semseg::TASK, depth::TASK];
 
 /// What `folo <command>` says about a valid `.folo` file of a task that it does not support. `None` for the file of a
 /// detector, and for one that cannot be read.
@@ -164,21 +216,23 @@ pub(crate) fn unsupported(command: &str, path: &Path) -> Option<CliError> {
     if task.is_detect() {
         return None;
     }
-    let task = task.as_str();
+    let (task, found) = (task.as_str(), find(task.as_str()));
     let kind = a(if task == semseg::TASK { "semantic segmentation" } else { task });
-    let yet = if MAPS.contains(&task) { " yet" } else { "" };
-    let python = |found: &str, anchor: &str| {
-        format!(
-            "Python runs it: folo.Folo(\"model.folo\")(\"photo.jpg\").{found}; the Rust API also trains, validates and \
-             exports it (docs/VISION.md#{anchor})"
-        )
-    };
+    let untrained = command == "train" && found.is_some_and(|t| t.train.is_none());
+    let yet = if untrained || task == semseg::TASK { " yet" } else { "" };
     let hint = match task {
-        semseg::TASK => python("class_map", "semantic-segmentation"),
-        depth::TASK => python("depth", "monocular-depth"),
+        semseg::TASK => {
+            "Python runs it: folo.Folo(\"model.folo\")(\"photo.jpg\").class_map; the Rust API also trains, \
+                         validates and exports it (docs/VISION.md#semantic-segmentation)"
+                .into()
+        }
+        _ if untrained => format!(
+            "the Rust API trains it (docs/VISION.md#vision-tasks); `folo predict`, `folo val` and `folo export` take \
+             {task} models"
+        ),
         "world" | "world-vae" => "see `folo world --help` for its commands".into(),
         "omni" | "omni-rl" => "see `folo omni --help` for its commands".into(),
-        _ if find(task).is_some() => {
+        _ if found.is_some() => {
             format!("`folo predict`, `folo val`, `folo export` and `folo describe` take {task} models")
         }
         _ => format!("`folo {command}` takes detectors, such as runs/<name>/weights/best.folo"),
@@ -189,13 +243,13 @@ pub(crate) fn unsupported(command: &str, path: &Path) -> Option<CliError> {
 }
 
 /// `folo describe MODEL.folo`: the keys of a detector's summary that apply, the task, and the settings of its head. `None`
-/// leaves every file but those of the [`TASKS`] and [`MAPS`] to the detector's code.
+/// leaves every file but those of the [`TASKS`] and of semantic segmentation to the detector's code.
 pub(crate) fn describe(path: &Path) -> Option<Value> {
     let file = FoloFile::open(path).ok()?;
     let meta = file.as_custom_metadata()?;
     let task = meta.task.as_str();
     let commands = find(task);
-    if commands.is_none() && !MAPS.contains(&task) {
+    if commands.is_none() && task != semseg::TASK {
         return None;
     }
     let mut summary = json!({
@@ -204,7 +258,7 @@ pub(crate) fn describe(path: &Path) -> Option<Value> {
         "packed": file.is_packed(), "ema": file.has_ema(), "metrics": meta.metrics,
     });
     // The others have only the backbone, or the backbone and the neck, of their detector.
-    if commands.is_some_and(|t| !t.ranks) {
+    if commands.is_some_and(|t| t.head) {
         summary["head"] = meta.config["detector"]["head"].clone();
     }
     for (key, value) in meta.config.as_object().into_iter().flatten() {
@@ -269,13 +323,17 @@ pub(crate) fn train(args: &TrainArgs, out: Out) -> Option<Result<(), CliError>> 
         return other_task(args).map(Err);
     }
     let value = args.task.to_possible_value().expect("no --task value is hidden");
-    Some((find(value.get_name()).expect("every --task value has its commands").train)(args, out))
+    let train = find(value.get_name()).and_then(|t| t.train).expect("every --task value has its training");
+    Some(train(args, out))
 }
 
-/// Says how to train on from the file of a [`TASKS`] model that was given without its `--task`.
+/// Says how to train on from the file of a [`TASKS`] model that was given without its `--task`. `None` if it is no such
+/// file, or if its task has no training here.
 fn other_task(args: &TrainArgs) -> Option<CliError> {
+    let trained =
+        |model: &Path| open(model).map(|file| file.task).filter(|t| t.train.is_some()).map(|t| t.name);
     if let Some(checkpoint) = &args.resume {
-        let name = open(checkpoint)?.task.name;
+        let name = trained(checkpoint)?;
         let start = "train on from its weights: folo train --task {task} --weights {model} --data <dataset>";
         return Some(
             usage_err(format!(
@@ -287,7 +345,7 @@ fn other_task(args: &TrainArgs) -> Option<CliError> {
         );
     }
     let start = args.weights.as_deref().or_else(|| args.model.ends_with(".folo").then_some(&args.model))?;
-    let name = open(Path::new(start))?.task.name;
+    let name = trained(Path::new(start))?;
     Some(
         usage_err(format!("{start} is {} model", a(name)))
             .hint(format!("add --task {name} to train it further")),
@@ -303,6 +361,24 @@ fn a(name: &str) -> String {
 /// Whether the flag with this clap id is on the command line.
 fn given(explicit: &[String], id: &str) -> bool {
     explicit.iter().any(|given| given == id)
+}
+
+/// Refuses the flags of `val` and `predict` that only one of the [`TASKS`] has, for a `model` of none of them. Leaves a
+/// model that does not exist to the detector's errors.
+pub(crate) fn check_detector_flags(command: &str, model: &Path, explicit: &[String]) -> Result<(), CliError> {
+    if crate::weights::resolve(model).is_err() {
+        return Ok(());
+    }
+    for task in &TASKS {
+        if let Some(id) = task.flags.iter().find(|id| given(explicit, id)) {
+            let (flag, name, model) = (id.replace('_', "-"), task.name, json::path(model));
+            return Err(usage_err(format!(
+                "`folo {command}` uses --{flag} for {name} models, not for {model}"
+            ))
+            .hint("leave it out"));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses flags of `folo <command>` that a task does not use, instead of ignoring them. `given` are the clap ids on the

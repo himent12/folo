@@ -309,6 +309,8 @@ pub struct DepthEntry {
     pub image: PathBuf,
     /// Depth PNG.
     pub depth: PathBuf,
+    /// Whether the PNG has 8 bits, so it holds a normalised map ([`DepthUnits::normalized_max`]).
+    pub normalized: bool,
 }
 
 /// One split of an on-disk dataset. Files are read on [`DepthDataset::get`].
@@ -368,8 +370,8 @@ pub fn depth_path_for(image: &Path) -> PathBuf {
     out
 }
 
-/// Checks the headers of an image and its depth map.
-fn probe(image: &Path, depth: &Path) -> Result<(), (IssueKind, PathBuf, String)> {
+/// Checks the headers of an image and its depth map, and returns whether the map has 8 bits.
+fn probe(image: &Path, depth: &Path) -> Result<bool, (IssueKind, PathBuf, String)> {
     let not_found = |e: &DataError| matches!(e, DataError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound);
     let size = probe_size(image).map_err(|e| {
         let kind = if not_found(&e) { IssueKind::MissingImage } else { IssueKind::CorruptImage };
@@ -378,19 +380,29 @@ fn probe(image: &Path, depth: &Path) -> Result<(), (IssueKind, PathBuf, String)>
     let open = || {
         let file = crate::guard::check(depth).and_then(|()| std::fs::File::open(depth));
         let dec = depth_decoder(BufReader::new(file.map_err(|e| DataError::io(depth, e))?), depth)?;
-        Ok(dec.dimensions())
+        Ok((dec.dimensions(), dec.color_type() == ColorType::L8))
     };
     let broken = |message| (IssueKind::BrokenLabel, depth.to_path_buf(), message);
-    let map = open().map_err(|e: DataError| {
+    let (map, normalized) = open().map_err(|e: DataError| {
         broken(if not_found(&e) { "the image has no depth map".into() } else { e.to_string() })
     })?;
-    check_sizes(size, map).map_err(broken)
+    check_sizes(size, map).map_err(broken)?;
+    Ok(normalized)
 }
 
 /// Opens a folder with `images/{train,val,test}/` and `depths/{train,val,test}/` ([`depth_path_for`]).
 ///
 /// It reads the header of every file. Images without a depth map of the same shape are left out and reported.
 pub fn open_depth(path: impl AsRef<Path>, units: &DepthUnits) -> Result<LoadedDepth> {
+    open_depth_splits(path, units, &Split::ALL)
+}
+
+/// [`open_depth`] for some of the splits. The others stay empty, and the report does not count their images.
+pub fn open_depth_splits(
+    path: impl AsRef<Path>,
+    units: &DepthUnits,
+    wanted: &[Split],
+) -> Result<LoadedDepth> {
     let root = path.as_ref();
     units.check()?;
     if !root.is_dir() {
@@ -402,13 +414,15 @@ pub fn open_depth(path: impl AsRef<Path>, units: &DepthUnits) -> Result<LoadedDe
     if splits.values().all(Vec::is_empty) {
         bail_fmt!("{}: no images in images/train or images/val", crate::paths::shown(root));
     }
+    splits.retain(|split, images| wanted.contains(split) && !images.is_empty());
+    let found = !splits.is_empty();
     let [train, val, test] = Split::ALL.map(|split| {
         let images = splits.remove(&split).unwrap_or_default();
         let probed: Vec<_> = images
             .into_par_iter()
             .map(|image| {
                 let depth = depth_path_for(&image);
-                probe(&image, &depth).map(|()| DepthEntry { image, depth })
+                probe(&image, &depth).map(|normalized| DepthEntry { image, depth, normalized })
             })
             .collect();
         let mut entries = Vec::with_capacity(probed.len());
@@ -425,7 +439,7 @@ pub fn open_depth(path: impl AsRef<Path>, units: &DepthUnits) -> Result<LoadedDe
         }
         DepthFiles { units: *units, entries }
     });
-    if [&train, &val, &test].iter().all(|s| s.is_empty()) {
+    if found && [&train, &val, &test].iter().all(|s| s.is_empty()) {
         let first =
             report.issues.first().map(|i| format!(": {}: {}", crate::paths::shown(&i.path), i.message));
         let shown = crate::paths::shown(root);

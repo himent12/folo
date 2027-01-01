@@ -26,7 +26,7 @@ use super::fit::{self, Settings};
 use super::run::{Epoch, Epochs, LogLines, save_weights};
 use super::setup::{self, Start, scratch_config};
 use super::visible::visible;
-use super::{Evaluation, Labels, Measured, Task, check_flags, draw, run};
+use super::{Evaluation, FindTask, Labels, Measured, Task, check_flags, draw, run};
 use crate::cli::TrainArgs;
 use crate::draw::class_color;
 use crate::engine::{engine_error, open_path};
@@ -40,14 +40,7 @@ pub(super) struct Obb;
 
 impl Task for Obb {
     const NAME: &'static str = "obb";
-    const IOU: f32 = 0.45;
-    const LABELS: Option<Labels<ObbDetection>> = Some(labels);
     type Model = FoloObbModel;
-    type Found = ObbDetection;
-
-    fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
-        train(args, out)
-    }
 
     fn load(file: &FoloFile, purpose: Purpose) -> folo_vision::Result<FoloObbModel> {
         Ok(FoloObbModel::from_file(file, purpose)?)
@@ -67,6 +60,24 @@ impl Task for Obb {
         let mut measured = measured(&report);
         measured.warnings.extend(setup::other_classes(&classes, model.classes()));
         Ok(measured)
+    }
+
+    fn to_onnx(
+        model: &FoloObbModel,
+        opts: &OnnxOptions,
+        axes: DynamicAxes,
+    ) -> folo_vision::Result<OnnxExport> {
+        model.to_onnx_with_axes(opts, axes)
+    }
+}
+
+impl FindTask for Obb {
+    const IOU: f32 = 0.45;
+    const LABELS: Option<Labels<ObbDetection>> = Some(labels);
+    type Found = ObbDetection;
+
+    fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
+        train(args, out)
     }
 
     fn predict(
@@ -111,14 +122,6 @@ impl Task for Obb {
                 class_color(f.class),
             );
         }
-    }
-
-    fn to_onnx(
-        model: &FoloObbModel,
-        opts: &OnnxOptions,
-        axes: DynamicAxes,
-    ) -> folo_vision::Result<OnnxExport> {
-        model.to_onnx_with_axes(opts, axes)
     }
 }
 

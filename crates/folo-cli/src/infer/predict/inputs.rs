@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::images::{DecodedChunk, collect_images, decode_chunk};
 use super::input::{PredictInput, classify_input, expand_globs, image_record_path};
 use super::save::{self, Destination, copy_format};
-use super::sidecar::{ImageFiles, folders, folders_note, report_folders};
+use super::sidecar::{ImageFiles, folders, folders_note, mixes_with, report_folders};
 use super::{check_pos, check_save_dir, check_save_outside, save_error, save_frame};
 use crate::bench::usage_err;
 use crate::cli::PredictArgs;
@@ -20,7 +20,16 @@ use crate::output_file::ensure_parent;
 pub(crate) struct Inputs {
     images: Vec<(PathBuf, PathBuf)>,
     copies: Option<Vec<Destination>>,
-    labels: Option<Vec<Destination>>,
+    /// The label files or the maps. No model has both.
+    sides: Option<Vec<Destination>>,
+}
+
+/// The content of the file that goes with the annotated copy of an image.
+pub(crate) enum SideFile {
+    /// The text for `--save-txt`.
+    Labels(String),
+    /// The PNG for `--save-maps`.
+    Map(Vec<u8>),
 }
 
 /// The files written for an image.
@@ -35,15 +44,15 @@ impl Saved<'_> {
         self.copy
     }
 
-    /// Adds the path of the label file to the record of the image.
-    pub(crate) fn record_labels(&self, record: &mut Value) {
+    /// Adds the path of the label file or the map to the record of the image.
+    pub(crate) fn record_files(&self, record: &mut Value) {
         self.files.record(record);
     }
 }
 
 impl Inputs {
-    /// Finds the images of `args.sources`, and names their copies for `--save` and their label files for `--save-txt`.
-    /// `task` is the model's.
+    /// Finds the images of `args.sources`, and names their copies for `--save`, and their label files for `--save-txt` or
+    /// their maps for `--save-maps`. `task` is the model's.
     pub(crate) fn open(args: &mut PredictArgs, task: &str) -> Result<Inputs, CliError> {
         check_pos("predict", "--vid-stride", args.vid_stride as u64)?;
         let limit = args.max_frames.unwrap_or(usize::MAX);
@@ -60,11 +69,15 @@ impl Inputs {
         let found = collect_images(&args.sources)?;
         let (stride, dangling) = (args.vid_stride, found.may_have_dangling_links);
         let copies = args.save.as_deref().map(|dir| save::plan(dir, &found.paths, stride, limit, dangling));
-        let [labels, _] = folders(args);
+        let [labels, _, maps] = folders(args);
+        if let Some(maps) = &maps {
+            mixes_with(&found.paths, maps, "--save-maps", "depth maps")?;
+        }
         let labels = labels.map(|dir| save::plan_labels(&dir, &found.paths, stride, limit, dangling));
-        let (copies, labels) = (copies.transpose()?, labels.transpose()?);
+        let maps = maps.map(|dir| save::plan_maps(&dir, &found.paths, stride, limit, dangling));
+        let (copies, sides) = (copies.transpose()?, labels.or(maps).transpose()?);
         let images = found.paths.into_iter().step_by(stride).take(limit).collect();
-        Ok(Inputs { images, copies, labels })
+        Ok(Inputs { images, copies, sides })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -81,21 +94,24 @@ impl Inputs {
         image_record_path(&self.images[i].0)
     }
 
-    /// With `--save`: draws on image `i` and writes the copy, and with `--save-txt` a label file with `labels`.
+    /// With `--save`: draws on image `i` and writes the copy, and `side` with `--save-txt` or `--save-maps`.
     pub(crate) fn save(
         &self,
         i: usize,
         mut image: Image,
-        labels: Option<String>,
+        side: Option<SideFile>,
         draw: impl FnOnce(&mut Image),
     ) -> Result<Option<Saved<'_>>, CliError> {
         let Some(copies) = &self.copies else { return Ok(None) };
         let copy = copies[i].output()?;
-        let files = match (&self.labels, labels) {
-            (Some(paths), Some(text)) => {
+        let files = match (&self.sides, side) {
+            (Some(paths), Some(side)) => {
                 let path = paths[i].output()?;
                 ensure_parent(path).map_err(|e| save_error(path, e))?;
-                ImageFiles::label(path, text)
+                match side {
+                    SideFile::Labels(text) => ImageFiles::label(path, text),
+                    SideFile::Map(png) => ImageFiles::map(path, png),
+                }
             }
             _ => ImageFiles::default(),
         };
@@ -104,13 +120,13 @@ impl Inputs {
         Ok(Some(Saved { copy, files }))
     }
 
-    /// Adds the folder of the label files to the last record.
-    pub(crate) fn report_labels(args: &PredictArgs, record: &mut Value) {
+    /// Adds the folder of the label files or the maps to the last record.
+    pub(crate) fn report_folders(args: &PredictArgs, record: &mut Value) {
         report_folders(args, record);
     }
 
     /// The end of the closing line for people that names this folder.
-    pub(crate) fn labels_note(args: &PredictArgs) -> String {
+    pub(crate) fn folders_note(args: &PredictArgs) -> String {
         folders_note(args)
     }
 }

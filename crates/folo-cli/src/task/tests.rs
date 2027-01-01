@@ -8,6 +8,7 @@ use folo_core::Tensor;
 use folo_core::rng::Rng;
 use folo_data::ImageFormat;
 use folo_data::dataset::classify::{SyntheticClassifyConfig, write_synthetic_image_folder};
+use folo_data::dataset::depth::{SyntheticDepthConfig, write_depth};
 use folo_data::dataset::obb::{SyntheticObbConfig, write_synthetic_obb};
 use folo_nn::io::{FileKind, ModelConfig, TaskKind, safetensors};
 use folo_test_support::TestDir;
@@ -18,6 +19,7 @@ use folo_vision::semseg::FoloSemSegModel;
 use folo_vision::{FoloModel, FoloV2Config, FoloV2Model};
 
 use super::classify::Classify;
+use super::depth::Depth;
 use super::obb::Obb;
 use super::*;
 use crate::cli::Command;
@@ -124,10 +126,31 @@ impl Files {
 
     /// `@depth.folo` and `@semseg.folo`, models that give every pixel a value.
     fn maps(self) -> Self {
-        let (config, mut rng) = (ModelConfig::new("n", 2).unwrap(), Rng::seed(1));
-        let range = DepthRange { min_depth: 0.5, max_depth: 20.0 };
-        FoloDepthModel::new(&config, range, &mut rng).unwrap().save(self.at("depth.folo")).unwrap();
-        FoloSemSegModel::new(&config, &mut rng).unwrap().save(self.at("semseg.folo")).unwrap();
+        let config = ModelConfig::new("n", 2).unwrap();
+        FoloSemSegModel::new(&config, &mut Rng::seed(1)).unwrap().save(self.at("semseg.folo")).unwrap();
+        self.depth_model(20.0)
+    }
+
+    /// `@depth.folo`, a model that predicts depths up to `max_depth`.
+    fn depth_model(self, max_depth: f32) -> Self {
+        let range = DepthRange { min_depth: 0.5, max_depth };
+        let config = ModelConfig::new("n", 2).unwrap();
+        let mut model = FoloDepthModel::new(&config, range, &mut Rng::seed(1)).unwrap();
+        model.set_imgsz(32);
+        model.save(self.at("depth.folo")).unwrap();
+        self
+    }
+
+    /// `@rooms`, an image with its depth map to validate on.
+    fn rooms(self) -> Self {
+        let cfg = SyntheticDepthConfig {
+            images: 1,
+            width: 32,
+            height: 32,
+            val_fraction: 1.0,
+            ..Default::default()
+        };
+        write_depth(&cfg, &self.at("rooms"), ImageFormat::Png).unwrap();
         self
     }
 
@@ -181,13 +204,14 @@ impl Files {
 }
 
 #[test]
-fn every_task_value_but_detect_has_its_commands() {
+fn every_task_value_but_detect_has_its_training() {
     let names: Vec<_> = TaskArg::value_variants()
         .iter()
         .filter(|t| **t != TaskArg::Detect)
         .map(|t| t.to_possible_value().unwrap().get_name().to_string())
         .collect();
-    assert_eq!(names, TASKS.iter().map(|t| t.name).collect::<Vec<_>>());
+    let trained = TASKS.iter().filter(|t| t.train.is_some()).map(|t| t.name);
+    assert_eq!(names, trained.collect::<Vec<_>>());
 }
 
 #[test]
@@ -312,23 +336,17 @@ fn a_model_of_a_task_that_a_command_does_not_support_is_named() {
         ("profile", "--device cpu"),
         ("quantize", "--data @turned --output @no.folo"),
     ] {
-        for (task, kind, python) in [
-            ("depth", "a depth model", ").depth;"),
-            ("semseg", "a semantic segmentation model", ").class_map;"),
-        ] {
-            let (message, hint) = error(&format!("{name} --model @{task}.folo {rest}"));
-            assert!(
-                message
-                    .ends_with(&format!("{task}.folo is {kind}, which `folo {name}` does not support yet")),
-                "{message}"
-            );
-            assert!(hint.contains(python) && hint.contains("docs/VISION.md#"), "{hint}");
-        }
+        let (message, hint) = error(&format!("{name} --model @semseg.folo {rest}"));
+        let end =
+            format!("semseg.folo is a semantic segmentation model, which `folo {name}` does not support yet");
+        assert!(message.ends_with(&end), "{message}");
+        assert!(hint.contains(").class_map;") && hint.contains("docs/VISION.md#"), "{hint}");
     }
     for start in ["--weights", "--model", "--resume"] {
         let data = if start == "--resume" { "" } else { "--data @turned --project @runs" };
-        let (message, _) = error(&format!("train {start} @depth.folo {data}"));
+        let (message, hint) = error(&format!("train {start} @depth.folo {data}"));
         assert!(message.ends_with("is a depth model, which `folo train` does not support yet"), "{message}");
+        assert!(hint.contains("`folo predict`, `folo val`") && hint.contains("docs/VISION.md#"), "{hint}");
     }
     for (command, kind, needle) in [
         ("predict --model @world.folo", "a world model, which `folo predict` does", "folo world --help"),
@@ -337,6 +355,11 @@ fn a_model_of_a_task_that_a_command_does_not_support_is_named() {
         (
             "profile --model @obb.folo --device cpu",
             "an obb model, which `folo profile` does",
+            "`folo predict`, `folo val`",
+        ),
+        (
+            "profile --model @depth.folo --device cpu",
+            "a depth model, which `folo profile` does",
             "`folo predict`, `folo val`",
         ),
         ("describe @world.folo", "a world model, which `folo describe` does", "folo world --help"),
@@ -398,6 +421,89 @@ fn flags_of_detectors_are_refused_for_the_other_commands() {
 }
 
 #[test]
+fn flags_of_depth_models_and_of_the_others_do_not_mix() {
+    let f = Files::new("task-depth-flags").rooms().maps().detector().obb("o2m");
+    let image = "@rooms/images/val/000000.png";
+    let (usage, config) = (ExitCode::Usage, "invalid_config");
+    for model in ["detector", "obb", "semseg"] {
+        for (command, flag) in [
+            ("val --data @rooms", "--depth-scale 500"),
+            ("val --data @rooms", "--median-scaling"),
+            ("predict", "--save @x --save-maps"),
+        ] {
+            let name = flag.split(' ').find(|word| !["--save", "@x"].contains(word)).unwrap();
+            let place = if command == "predict" { image } else { "" };
+            f.refuses(usage, "usage", name, &format!("{command} --model @{model}.folo {place} {flag}"));
+        }
+    }
+    // A model that does not exist is not called something else than a depth model.
+    let missing = "val --model @none.folo --data @rooms --depth-scale 500";
+    f.refuses(ExitCode::NotFound, "model_not_found", "", missing);
+
+    for flag in ["--conf 0.1", "--max-det 3", "--classes cat", "--save @x --save-txt", "--track", "--tile 32"]
+    {
+        let command = format!("predict --model @depth.folo {image} {flag}");
+        f.refuses(usage, "usage", "for depth models", &command);
+    }
+    let val = "val --model @depth.folo --data @rooms";
+    for flag in ["--conf 0.1", "--max-det 3", "--coco", "--tta-hflip"] {
+        f.refuses(usage, "usage", "for depth models", &format!("{val} {flag}"));
+    }
+    f.refuses(usage, "usage", "--precision int8", &format!("{val} --precision int8"));
+    for scale in ["0", "nan", "inf"] {
+        f.refuses(usage, config, "--depth-scale", &format!("{val} --depth-scale {scale}"));
+    }
+    // `--save-maps` needs a folder, and `--depth-scale` the maps.
+    for flags in ["--save-maps", "--save @x --depth-scale 256"] {
+        f.refuses(usage, "usage", "required", &format!("predict --model @depth.folo {image} {flags}"));
+    }
+    let export = "export --model @depth.folo --format onnx --output @no.onnx";
+    for flag in ["--decode", "--head o2m", "--project-neck"] {
+        f.refuses(usage, "usage", flag.split(' ').next().unwrap(), &format!("{export} {flag}"));
+    }
+    f.refuses(ExitCode::Runtime, "invalid_dataset", "no test images", &format!("{val} --split test"));
+    f.refuses(ExitCode::NotFound, "dataset_not_found", "none", "val --model @depth.folo --data @none");
+    assert!(!f.at("x").exists() && !f.at("no.onnx").exists());
+}
+
+#[test]
+fn depth_maps_never_replace_a_file_that_is_needed() {
+    let f = Files::new("task-depth-save").rooms().depth_model(100.0);
+    let predict = |flags: &str| format!("predict --model @depth.folo --save-maps {flags}");
+    // 100 m are 100,000 mm, which 16 bits cannot hold.
+    let refuses = |needle: &str, flags: &str| f.refuses(ExitCode::Usage, "usage", needle, &predict(flags));
+    refuses("pass --depth-scale 655 or less", "@rooms/images/val --save @out");
+    // The folder of the dataset holds the image and the map it was measured with.
+    let map = f.at("rooms/depths/val/000000.png");
+    let before = std::fs::read(&map).unwrap();
+    refuses("the copies could replace it", "@rooms/images --save @rooms --depth-scale 500");
+    assert_eq!(std::fs::read(&map).unwrap(), before);
+    // The copy of an image in a folder `depths` has the place of a map.
+    refuses("--save-maps would mix depth maps", "@rooms --save @out --depth-scale 500");
+    assert!(!f.at("out").exists() && !f.at("rooms/val").exists());
+
+    f.run(&predict("@rooms/images/val --save @out --depth-scale 655")).unwrap();
+    let units = folo_data::dataset::depth::DepthUnits { depth_scale: 655.0, ..Default::default() };
+    let saved = folo_data::dataset::depth::read_depth(&f.at("out/depths/000000.png"), &units).unwrap();
+    assert_eq!((saved.num_valid(), saved.width), (32 * 32, 32));
+}
+
+#[test]
+fn a_depth_model_is_exported_in_every_format() {
+    let f = Files::new("task-export-depth").depth_model(20.0);
+    let mut model = Depth::load(&FoloFile::open(f.at("depth.folo")).unwrap(), Purpose::Inference).unwrap();
+    Depth::fuse(&mut model).unwrap();
+    let axes = DynamicAxes { batch: true, hw: false };
+    let graph = Depth::to_onnx(&model, &OnnxOptions::new(32), axes).unwrap();
+    assert_eq!(graph.outputs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["depth"]);
+    for format in ["folo", "folo-f16", "weights"] {
+        f.run(&format!("export --model @depth.folo --format {format} --output @{format}.folo")).unwrap();
+        let made = crate::weights::inspect(&f.at(&format!("{format}.folo"))).unwrap();
+        assert_eq!((&made["task"], &made["max_depth"]), (&json!("depth"), &json!(20.0)));
+    }
+}
+
+#[test]
 fn a_classifier_is_measured_on_the_classes_that_a_dataset_has() {
     let f = Files::new("task-some-classes")
         .shapes("some", &["ring", "square"])
@@ -406,7 +512,14 @@ fn a_classifier_is_measured_on_the_classes_that_a_dataset_has() {
     let file = FoloFile::open(f.at("classify.folo")).unwrap();
     let model = Classify::load(&file, Purpose::Inference).unwrap();
     let data = f.at("some");
-    let on = Evaluation { data: data.to_str().unwrap(), split: SplitArg::Val, imgsz: 32, batch: 1 };
+    let on = Evaluation {
+        data: data.to_str().unwrap(),
+        split: SplitArg::Val,
+        imgsz: 32,
+        batch: 1,
+        depth_scale: None,
+        median_scaling: false,
+    };
     let found = Classify::evaluate(&model, &on).unwrap();
     let tested: Vec<_> = found.per_class.iter().map(|(class, _)| *class).collect();
     assert_eq!((found.images, tested), (2, vec![1, 2]));
@@ -417,7 +530,7 @@ fn a_classifier_is_measured_on_the_classes_that_a_dataset_has() {
 
 /// Exports `@<task>.folo` as every kind of `.folo` file and as both kinds of ONNX graph, whose outputs have the names
 /// `raw` and `decoded`.
-fn exports<T: Task>(f: &Files, raw: &[&str], decoded: &str) {
+fn exports<T: FindTask>(f: &Files, raw: &[&str], decoded: &str) {
     let source = f.at(&format!("{}.folo", T::NAME));
     for (format, fused, dtype) in
         [("folo", true, "F32"), ("folo-f16", true, "F16"), ("weights", false, "F32")]
