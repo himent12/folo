@@ -354,16 +354,14 @@ pub(super) fn write_header(w: &mut dyn Write, mut header: String) -> Result<()> 
     w.write_all(header.as_bytes()).map_err(Error::write)
 }
 
-/// Create a uniquely named temp file next to `path` (`<path>.<pid>.<n>.tmp`, `create_new`).
+/// Create a uniquely named temp file next to `path` (`<path>.<pid>.<n>.tmp`, `create_new`). An error names `path`.
 pub fn create_temp_beside(path: &Path) -> Result<(PathBuf, std::fs::File)> {
-    let mut last = PathBuf::new();
     super::create_unique_temp(|n| {
         let mut name = path.as_os_str().to_owned();
         name.push(format!(".{}.{n}.tmp", std::process::id()));
-        last = PathBuf::from(name);
-        last.clone()
+        PathBuf::from(name)
     })
-    .map_err(|e| Error::io(&last, e))
+    .map_err(|e| Error::io(path, e))
 }
 
 /// [`write()`] to `path` atomically via [`create_temp_beside`] and [`rename_over`](super::rename_over).
@@ -556,5 +554,13 @@ mod tests {
                 .contains("limit")
         );
         assert!(Container::read_header(&dir.join("missing")).is_err());
+    }
+
+    #[test]
+    fn a_write_that_cannot_start_names_the_file_and_not_the_temporary_one() {
+        let dir = TestDir::new("nn-write-start");
+        let path = dir.join("missing").join("m.folo");
+        let e = write_file(&path, None, &[]).unwrap_err().to_string();
+        assert!(e.starts_with(&format!("{}: ", path.display())), "{e}");
     }
 }

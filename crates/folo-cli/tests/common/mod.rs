@@ -213,7 +213,13 @@ impl Cli {
         let mut sh = Command::new("sh");
         // The shell counts in blocks of 512 bytes. Without the trap the limit would end the program.
         sh.arg("-c").arg(format!(r#"trap "" XFSZ; ulimit -f {}; exec "$0" "$@""#, bytes / 512));
-        sh.arg(folo.get_program()).env("FOLO_NO_CACHE", "1");
+        sh.arg(folo.get_program());
+        for (k, v) in folo.get_envs() {
+            match v {
+                Some(v) => sh.env(k, v),
+                None => sh.env_remove(k),
+            };
+        }
         self.run_as(sh, spec)
     }
     fn run_as(&self, mut cmd: Command, spec: &str) -> (i32, Vec<Value>, String) {

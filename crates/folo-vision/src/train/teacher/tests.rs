@@ -329,7 +329,13 @@ fn weighted_multi_teacher_ensemble_parity_mixed_iou_single_teacher_and_fast_fail
     let at = whole.windows(version.len()).position(|w| w == version).unwrap();
     let mut newer = whole.clone();
     newer[at + version.len() - 2] = b'2';
-    for (content, damaged) in [(&whole[..whole.len() / 2], true), (&newer[..], false)] {
+    // The file is whole, but one of its tensors has a name that the model doesn't know.
+    let weight = br#".weight":{"#;
+    let at = whole.windows(weight.len()).position(|w| w == weight).unwrap();
+    let mut renamed = whole.clone();
+    renamed[at + 1] = b'W';
+    let half = &whole[..whole.len() / 2];
+    for (content, damaged) in [(half, true), (&newer[..], false), (&renamed[..], false)] {
         std::fs::write(&broken, content).unwrap();
         let both = DistillConfig::new(format!("{},{}", p1.display(), broken.display()));
         let err = load_cpu(&both, &student).err().expect("a broken second teacher");

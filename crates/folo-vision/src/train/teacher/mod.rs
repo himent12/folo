@@ -156,7 +156,8 @@ impl Teacher {
             }
             let shown = folo_api::json::path(path);
             let file = super::checkpoint::open_named(path, "a .folo file")?;
-            let model = Detector::from_file_for_inference(&file, device, dtype)?;
+            let model = Detector::from_file_for_inference(&file, device, dtype)
+                .map_err(|e| e.in_file(Path::new(&shown)))?;
             for (what, t, s) in [
                 ("nc", model.num_classes().to_string(), student.num_classes().to_string()),
                 ("reg_max", model.reg_max().to_string(), student.reg_max().to_string()),
