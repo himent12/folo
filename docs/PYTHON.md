@@ -25,8 +25,7 @@ There are three ways to use it:
 
 ## Install a release wheel
 
-Each [release](https://github.com/himent12/folo/releases) with binaries has one wheel per platform, once one is
-published as `latest` ([RELEASE.md](RELEASE.md)); until then, use a checkout as below. A wheel holds the SDK, the
+Each [release](https://github.com/himent12/folo/releases) has one wheel per platform. A wheel holds the SDK, the
 native library and the `folo` program with Studio embedded, so it needs no Rust and no other package:
 
 ```sh
@@ -50,6 +49,8 @@ The version is in the file name, so there is no `latest` link: take the address 
 them. Alpine Linux (musl) has no wheel.
 
 To build the wheel of your own machine from a checkout, see [scripts/README.md](../scripts/README.md#build_wheelpy).
+All builds of `main` between two releases have the same version, so pip keeps the installed one. To replace it with a
+newer build, use `pip install --force-reinstall <wheel>`.
 
 ## Setup from a checkout
 
