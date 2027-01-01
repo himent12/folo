@@ -7,9 +7,9 @@ reader.
 
 Two levels are distinguished: **container parsing** (the safetensors layer: any valid safetensors file parses) and
 **model loading** (requires FOLO metadata). A plain safetensors file without `folo.*` metadata can be loaded only
-through the explicit import path (`folo import --config <json> --classes <json>` / `ModelFile::import(bytes, meta)` for
-detection, or `FoloFile::import(bytes, file_meta)` for any task), where the caller supplies what the metadata would
-have said. Loading then follows the same rules below.
+through the explicit import path in Rust (`ModelFile::import(bytes, meta)` for detection, or
+`FoloFile::import(bytes, file_meta)` for any task), where the caller supplies what the metadata would have said. Loading
+then follows the same rules below.
 
 ## Layout
 ```

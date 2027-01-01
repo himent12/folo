@@ -988,8 +988,10 @@ writes the resulting `weights` file atomically to `-o` / `--output`:
   an empty `trials` list.
 - **Fusion & provenance.** Unfused inputs produce unfused `weights` files by default (ready for `folo val`,
   `folo predict`, `folo train --weights`, or LUT packing); pass `--fuse-bn` to fold Conv+BN pairs on export (`folo.fused
-  = "true"`). Provenance (input file names, normalized weights, sources, flags, `bn_recalibrate` summary when
-  recalibrated, and `greedy` candidate/trial/selection summary when `--greedy-data` is used) is recorded in `folo.soup`.
+  = "true"`). Unfused `folo2-*` inputs take `--fuse-bn` only with `--recalibrate-data` or `--greedy-data`; without them,
+  average first and fuse the result with `folo export`. Provenance (input file names, normalized weights, sources,
+  flags, `bn_recalibrate` summary when recalibrated, and `greedy` candidate/trial/selection summary when
+  `--greedy-data` is used) is recorded in `folo.soup`.
 - **`--json`.** Emits one record: `{"event":"done","path","inputs","weights","sources","arch","task","tensors",
   "float_tensors","non_float_tensors","use_ema","fused","bytes","seconds"}`, plus `"recalibrated_layers"`,
   `"recalibrated_batches"`, `"recalibrated_images"`, and `"device"` when `--recalibrate-data` is used, and `"greedy"`
@@ -1021,7 +1023,7 @@ Structurally slims a trained `.folo` detector (or training checkpoint, preferrin
 - **`--json`.** Emits one record: `{"event":"done","input","output","arch","before_params","after_params","before_bytes","after_bytes","fused","dtype","operations","stripped_tables","seconds"}`.
 
 ```sh
-# Slim an inflated FOLO v2 checkpoint for short recovery fine-tuning (unfused f32)
+# Slim a FOLO v2 model trained with --recipe frontier --head o2o for short recovery fine-tuning (unfused f32)
 folo weights condense runs/v2/weights/best.folo -o condensed-ft.folo --sparse-layers 1 --fdr-loops 1 --drop-o2o --dtype f32
 folo train --data ./dataset --weights condensed-ft.folo --epochs 10
 
