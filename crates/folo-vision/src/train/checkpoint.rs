@@ -22,13 +22,6 @@ use crate::loss::BoxLossKind;
 /// or not what was written, the error names the file, and says what to do about a damaged one. That is part of the
 /// message because the server shows a failed run's message only.
 pub fn open_checkpoint(path: &Path) -> Result<ModelFile> {
-    let file = open_unchecked(path)?;
-    check_data(path, &file)?;
-    Ok(file)
-}
-
-/// [`open_checkpoint`] without the checksum, for the workers of a local swarm, which has compared it before.
-pub(super) fn open_unchecked(path: &Path) -> Result<ModelFile> {
     use folo_nn::Error::{Format, Load, Metadata};
     let shown = || folo_api::json::path(path);
     let damaged = |reason: String| {
@@ -44,6 +37,7 @@ pub(super) fn open_unchecked(path: &Path) -> Result<ModelFile> {
         Metadata(reason) => Metadata(format!("{}: {reason}", shown())),
         e => e,
     })?;
+    check_data(path, &file)?;
     Ok(file)
 }
 
@@ -75,7 +69,9 @@ fn check_data(path: &Path, file: &ModelFile) -> Result<()> {
     // A hard link to the damaged file fails in the same way, so this names only another, whole file.
     let best = ModelFile::open(path.with_file_name("best.folo")).ok().filter(|f| intact(f) == Some(true));
     let best = best.and_then(|f| Some(f.checkpoint()?.epoch)).map_or_else(String::new, |epoch| {
-        format!(", or resume from best.folo next to it, which is intact and ends with epoch {epoch}")
+        format!(
+            ", or resume from best.folo next to it if that is from the same run. It is intact and ends with epoch {epoch}"
+        )
     });
     let ema = file.checkpoint().and_then(|c| c.train.get(EMA_CRC_KEY)?.as_u64());
     // --weights alone would take the trained weights, which may be the damaged part.

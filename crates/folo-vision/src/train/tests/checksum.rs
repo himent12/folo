@@ -1,5 +1,8 @@
 //! The checksum in a checkpoint: what a resume refuses because of it, and what it says then.
 
+use std::sync::Mutex;
+
+use folo_data::{BBox, CacheMode, Sample, Split};
 use folo_nn::io::ModelFile;
 use folo_test_support::TestDir;
 
@@ -86,10 +89,84 @@ fn a_checkpoint_with_other_tensors_than_it_was_written_with_is_refused() {
     for (content, named) in [(&first, true), (&one_bit, false), (&without, false)] {
         std::fs::write(&best, content).unwrap();
         let message = refused(&last);
-        assert_eq!(message.contains("best.folo next to it, which is intact and ends with epoch 1"), named);
+        assert_eq!(
+            message.contains(
+                "best.folo next to it if that is from the same run. It is intact and ends with epoch 1"
+            ),
+            named
+        );
     }
 
     // A file of an older FOLO has no checksum, so nothing is checked.
     std::fs::write(&last, &without).unwrap();
     Trainer::resume(&last, data(), TrainOptions::default(), ResumeOverrides::default()).unwrap();
+}
+
+/// Training images whose first size lookup puts the file `from` in the place of `to`.
+struct Replaces {
+    images: Arc<dyn Dataset>,
+    files: Mutex<Option<(PathBuf, PathBuf)>>,
+}
+
+impl Dataset for Replaces {
+    fn len(&self) -> usize {
+        self.images.len()
+    }
+    fn get(&self, index: usize) -> folo_data::Result<Sample> {
+        self.images.get(index)
+    }
+    fn boxes(&self, index: usize) -> &[BBox] {
+        self.images.boxes(index)
+    }
+    fn class_names(&self) -> &[String] {
+        self.images.class_names()
+    }
+    fn split(&self) -> Split {
+        self.images.split()
+    }
+    fn image_size(&self, index: usize) -> Option<(u32, u32)> {
+        if let Some((from, to)) = self.files.lock().unwrap().take() {
+            std::fs::rename(from, to).unwrap();
+        }
+        self.images.image_size(index)
+    }
+}
+
+/// A local swarm reads the checkpoint, prepares the RAM cache, and builds its workers only then.
+#[test]
+fn a_checkpoint_replaced_before_the_workers_load_it_is_refused() {
+    let dir = TestDir::new("train-checksum-replaced");
+    let (last, new) = (dir.join("last.folo"), dir.join("new.folo"));
+    let workers = || vec![Device::Cpu; 2];
+    let cfg = TrainConfig { epochs: 3, max_time_secs: Some(1e-9), ..small_cfg(OptimizerChoice::Adamw) };
+    let mut swarm = LocalSwarmTrainer::new(cfg, workers(), data(), TrainOptions::default()).unwrap();
+    swarm.trainers()[0].save_checkpoint(&last).unwrap();
+    let start = std::fs::read(&last).unwrap();
+    swarm.run().unwrap();
+    swarm.trainers()[0].save_checkpoint(&last).unwrap();
+    let first = std::fs::read(&last).unwrap();
+    let mut zeros = first.clone();
+    zeros[first.len() / 2..].fill(0);
+
+    for (content, says) in [
+        (&zeros, Some("does not match its checksum")),
+        (&start, Some("changed while the run was prepared")),
+        (&first, None),
+    ] {
+        std::fs::write(&last, &first).unwrap();
+        std::fs::write(&new, content).unwrap();
+        let data = data();
+        let files = Mutex::new(Some((new.clone(), last.clone())));
+        let data = TrainData { train: Arc::new(Replaces { images: data.train, files }), ..data };
+        let opts = TrainOptions { cache: CacheMode::Ram, ..TrainOptions::default() };
+        let resumed = LocalSwarmTrainer::resume(&last, workers(), data, opts, ResumeOverrides::default());
+        assert!(!new.exists(), "the file was not replaced");
+        match says {
+            Some(why) => {
+                let message = resumed.err().expect("refused").summary();
+                assert!(message.contains(why), "{message}");
+            }
+            None => assert!(resumed.unwrap().trainers().iter().all(|t| t.epochs_completed() == 1)),
+        }
+    }
 }
