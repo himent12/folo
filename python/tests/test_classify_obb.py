@@ -159,6 +159,14 @@ class TestContainers(NearlyEqual):
             self.assertEqual((obb.numpy().shape, folo.Results(oriented(0), NAMES).obb.numpy().shape), ((3, 7), (0, 7)))
             self.assertEqual(folo.Results(oriented(), NAMES, tracks=tracked()).obb.numpy().shape, (0, 8))
 
+    def test_equal_scores_keep_their_rotated_boxes(self) -> None:
+        result = oriented()
+        for box in result.boxes: box.__dict__.update(conf=0.5, class_id=1)
+        tracks = folo.TrackResult(1, 2, 0, tracked((1, 0.5, 7), (1, 0.5, 8)).tracks, {"sources": [2, 0]})
+        self.assertEqual([math.isnan(box[0]) for box in folo.Results(result, NAMES, tracks=tracks).obb.xywhr], [True, True])  # type: ignore[union-attr]
+        tracks._match(result.boxes)
+        self.assertEqual(folo.Results(result, NAMES, tracks=tracks).obb.xywhr, (result.boxes[2].xywhr, result.boxes[0].xywhr))  # type: ignore[union-attr]
+
     def test_a_track_has_the_box_of_its_detection(self) -> None:
         result = folo.Results(oriented(), NAMES, tracks=tracked((2, 0.5, 7), (0, 0.75, 8)))
         self.assertEqual((result.obb.id, result.obb.conf, result.obb.cls), ((7, 8), (0.5, 0.75), (2, 0)))
@@ -344,6 +352,16 @@ class TestFoloOnTaskModels(unittest.TestCase):
             for change in (lambda: _helpers.write_folo_header(path, task="classify"), path.unlink):
                 change(); predict.reset_mock(); model.track(self.FRAME, conf=0.5)
                 self.assertEqual(predict.call_args.kwargs, {"bgr": False, "conf": 0.5})
+        # The tracker does not get the boxes that `conf` drops, and its sources count without them.
+        same = oriented()
+        for box, conf in zip(same.boxes, (0.25, 0.5, 0.5)): box.__dict__.update(conf=conf, class_id=2)
+        model, predict = self.scripted(folo.ObbDetector, "obb", same)
+        with mock.patch("folo.model.Tracker") as tracker:
+            tracker.return_value.uses_frames = False
+            for sources, want in (([1, 0], [2, 1]), ([0, 1], [1, 2]), ([1, 2], [2, None]), ([1], [None, None])):
+                tracker.return_value.update.return_value = folo.TrackResult(1, 2, 0, tracked((2, 0.5, 7), (2, 0.5, 8)).tracks, {"sources": sources})
+                turned: Any = model.track(self.FRAME, conf=0.5).obb  # type: ignore[union-attr]
+                self.assertEqual([next((i for i, box in enumerate(same.boxes) if box.xywhr == row), None) for row in turned.xywhr], want)
         with self.assertRaisesRegex(FoloInvalidConfigError, r"track\(\) follows boxes.*`classify` model"): self.model("classify").track(self.FRAME, stream=True)
 
     def test_what_these_models_cannot_do(self) -> None:
@@ -445,9 +463,8 @@ class TestRealModels(NearlyEqual):
             self.assertGreater(len(frames[1].obb), 3)
             self.assertEqual((frames[1].obb.id, frames[1].boxes.id), (tuple(frames[0].boxes.id), frames[0].boxes.id))
             # The picture stands still, so every track is still where its detection is.
-            sure = [(box, turned) for box, turned in zip(frames[1].boxes, frames[1].obb.xyxy) if turned[0] == turned[0]]
-            self.assertGreater(len(sure), 3)
-            for box, turned in sure: self.assertNear(turned, box.xyxy, 0.5)
+            for box, turned in zip(frames[1].boxes, frames[1].obb.xyxy): self.assertNear(turned, box.xyxy, 0.5)
+            self.assertEqual(frames[1].obb.xywhr, tuple(result.prediction.boxes[i].xywhr for i in frames[1].tracks.sources))
 
 
 if __name__ == "__main__":

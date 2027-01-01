@@ -28,7 +28,8 @@ from .tasks import (
 )
 from .tracker import Tracker, tracker_kind
 from .types import (
-    ClassifyResult, DepthResult, DetectorInfo, ExportResult, PredictionResult, ProfileReport, SemsegResult, TrainResult, ValMetrics,
+    ClassifyResult, DepthResult, DetectorInfo, ExportResult, ObbResult, PoseResult, PredictionResult, ProfileReport, SegmentResult,
+    SemsegResult, TrainResult, ValMetrics,
 )
 
 if TYPE_CHECKING:
@@ -382,6 +383,8 @@ class Folo:
                         boxes = prediction.boxes if over is None else [box for box in prediction.boxes if box.conf >= over]
                         frame = item.source if tracker.uses_frames else None
                         tracks = tracker.update(boxes, class_names=detector.classes, frame=frame, bgr=bgr and item.path is None)
+                        if isinstance(prediction, (SegmentResult, PoseResult, ObbResult)):
+                            tracks._match(boxes)
                     result = Results(
                         prediction, names, orig_img=item.source, path=item.path, bgr=bgr and item.path is None,
                         tracks=tracks, task=task,

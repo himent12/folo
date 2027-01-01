@@ -96,6 +96,7 @@ def stub_tracker(sdk: SimpleNamespace, count: int) -> Any:
     report = {
         "frame_id": 9, "active_count": count, "lost_count": 1,
         "tracks": [dict(zip(("x1", "y1", "x2", "y2", "score", "class_id"), b), track_id=i + 1, age=9, hits=8) for i, b in enumerate(boxes(count))],
+        "sources": list(range(count)),
     }
     found = ffi.CFoloTrackList(
         tracks=ctypes.cast(tracks, ctypes.POINTER(ffi.CFoloTrackedDetection)), count=count, frame_id=9,

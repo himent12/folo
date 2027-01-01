@@ -72,6 +72,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   give the class or the distance of every pixel, as a NumPy array that is not a copy or without NumPy. `plot` paints both,
   and `save` writes them as PNG labels to train on. Python now runs models of all seven vision tasks
   ([docs/PYTHON.md](docs/PYTHON.md#semantic-segmentation-and-depth)).
+- **Which detection a track has**: `folo_tracker_update*` reports the index of every track's detection in this frame
+  (`sources` in its JSON), and Python has it as `TrackResult.sources`. `Folo.track` uses it, so tracks keep their masks,
+  keypoints and rotated boxes when detections have exactly the same score ([docs/FFI.md](docs/FFI.md),
+  [docs/PYTHON.md](docs/PYTHON.md#track)).
 - **Queues, distances and repetitions in Python**: `folo.solutions` gets `QueueManager` (who is waiting, for how long, and an
   alert when that is too much), `DistanceCalculator` (pixels or metres between objects, and one alert when two come too close)
   and `RepCounter` (repetitions per person from the keypoints of a pose model)

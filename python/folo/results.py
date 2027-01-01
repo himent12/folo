@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import json
 import math
 import os
@@ -15,7 +14,7 @@ from .errors import FoloMissingToolError
 from .maps import ClassMap, DepthMap
 from .types import (
     ClassifyResult, ClassShare, DepthResult, DetectionBox, InstanceMask, ObbResult, Outline, PoseResult, PredictionResult, SegmentResult,
-    SemsegResult, TrackResult,
+    SemsegResult, TrackResult, _class_and_score,
 )
 
 Point = Tuple[float, float]
@@ -353,15 +352,19 @@ class Keypoints:
 def _detections_of(tracks: TrackResult, found: Sequence[DetectionBox]) -> List[Optional[int]]:
     """The index in ``found`` of the detection that each track was matched to in this frame, or ``None`` when that is not sure.
 
-    The library does not say which one it is. A track repeats the class and the exact score of its detection, but its box is
-    smoothed and can be closer to that of another one. So detections with the same class and score cannot be told apart.
+    An older library does not say which one it is, and neither do tracks made from other boxes than those in ``found``. A track
+    repeats the class and the exact score of its detection, but its box is smoothed and can be closer to that of another one.
+    So detections with the same class and score cannot be told apart then.
     """
-    def key(box: DetectionBox) -> Tuple[int, float]: return box.class_id, ctypes.c_float(box.conf).value  # As the library has it.
-
+    matched: Optional[Tuple[Optional[DetectionBox], ...]] = tracks.__dict__.get("_matched")
+    if matched is not None and len(matched) == len(tracks.tracks):
+        places = {id(box): index for index, box in enumerate(found)}
+        if len(places) == len(found) and all(box is None or id(box) in places for box in matched):
+            return [places[id(box)] if box is not None else None for box in matched]
     alike: Dict[Tuple[int, float], List[int]] = {}
     for index, box in enumerate(found):
-        alike.setdefault(key(box), []).append(index)
-    rows = [alike.get(key(track), ()) for track in tracks.tracks]
+        alike.setdefault(_class_and_score(box), []).append(index)
+    rows = [alike.get(_class_and_score(track), ()) for track in tracks.tracks]
     return [row[0] if len(row) == 1 else None for row in rows]
 
 

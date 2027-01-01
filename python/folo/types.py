@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 from dataclasses import dataclass, field
@@ -442,6 +443,47 @@ class TrackResult(_NativeResult[DetectionBox]):
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
     #: Every class that the model knows, by class id, or empty when the tracker was not told.
     class_names: Union[Sequence[str], Mapping[int, str]] = field(default=(), repr=False, compare=False)
+
+    @property
+    def sources(self) -> Optional[Tuple[int, ...]]:
+        """For each of :attr:`tracks`, the index of its detection in what :meth:`folo.Tracker.update` got for this frame.
+
+        Use it to look up what else you know about that detection. ``None`` when an older native library does not say it.
+        """
+        state = self.__dict__
+        if "_sources" not in state:
+            found = self._reported_sources()
+            fits = isinstance(found, list) and len(found) == len(self.tracks) == len(set(map(repr, found)))
+            state["_sources"] = tuple(found) if fits and all(type(i) is int and i >= 0 for i in found) else None
+        return state["_sources"]
+
+    def _reported_sources(self) -> Any:
+        """The sources as the library wrote them, or ``None`` when it did not. The tracks before them are not parsed."""
+        if (raw := self.__dict__.get("_raw_json")) is None:
+            return self.raw_json.get("sources")
+        head, key, tail = raw.rpartition(b',"sources":')  # The tracks have only numbers, so this is not inside one of them.
+        return _JSON.raw_decode(tail.decode())[0] if key else None
+
+    def _match(self, given: Sequence[DetectionBox]) -> None:
+        """Remembers the very detection of each track, for :class:`folo.Results`. ``given`` is what the tracker got.
+
+        A track repeats the class and the score of its detection. If they differ, or the sources make no sense, the track has
+        none. An older library does not report any, and then nothing is remembered.
+        """
+        if self._reported_sources() is None:
+            return
+        rows = self.sources if self.sources is not None else (len(given),) * len(self.tracks)
+        boxes = [given[row] if row < len(given) else None for row in rows]
+        self.__dict__["_matched"] = tuple(
+            box if box is not None and _class_and_score(box) == _class_and_score(track) else None for box, track in zip(boxes, self.tracks)
+        )
+
+
+_JSON = json.JSONDecoder()
+
+
+def _class_and_score(box: DetectionBox) -> Tuple[int, float]:
+    return box.class_id, ctypes.c_float(box.conf).value  # As the library has it.
 
 
 @dataclass(frozen=True)

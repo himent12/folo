@@ -194,6 +194,42 @@ class TestResults(unittest.TestCase):
         # Two detections have this class and score, and no detection has the other: better no mask than one of another object.
         self.assertEqual(rows(box(0.0), box(0.0, 0.75)), [None, None])
 
+    def test_sources_say_which_detection_a_track_has(self) -> None:
+        def box(x: float, conf: float = 0.5, class_id: int = 0) -> folo.DetectionBox: return folo.DetectionBox(x, 0.0, x + 10, 10.0, conf, class_id)
+        found = [box(0.0), box(0.0), box(4.0), box(30.0, 0.25), box(30.0, 0.6), box(0.0, class_id=1)]
+        both = (box(1.0), box(1.0))
+
+        def rows(tracks: Sequence[folo.DetectionBox], sources: Any, given: Sequence[folo.DetectionBox] = found, among: Any = found) -> List[Optional[int]]:
+            result = folo.TrackResult(1, len(tracks), 0, tuple(tracks), {} if sources == "old library" else {"sources": sources})
+            result._match(given)
+            return _detections_of(result, among)
+        self.assertEqual(rows(both, [2, 0]), [2, 0])
+        self.assertEqual(rows((box(9.0, 0.6000000238418579), *both), [4, 1, 0]), [4, 1, 0])  # The library has 32 bits for a score.
+        self.assertEqual(rows((), []), [])
+        # The tracker got them in another order, and not all.
+        self.assertEqual(rows((*both, box(30.0, 0.25)), [1, 0, 2], given=[found[2], found[1], found[3]]), [1, 2, 3])
+        # Nothing is guessed when a source is out of range or has another class or score, or when the list makes no sense.
+        self.assertEqual(rows((*both, box(30.0, 0.25)), [2, 6, 4]), [2, None, None])
+        self.assertEqual(rows((box(1.0), box(30.0, 0.25)), [5, 3]), [None, 3])
+        for wrong in ([0], [0, 0], [0, -1], [0, "1"], [], {}, "0"):
+            with self.subTest(wrong): self.assertEqual(rows((box(1.0), box(30.0, 0.25)), wrong), [None, None])
+        # Without sources, or with other detections than those of the tracker, only a class and score that are unique count.
+        copies = [copy.copy(one) for one in found]
+        for tracks in (both, (box(30.0, 0.25), box(1.0))):
+            want = [None, None] if tracks is both else [3, None]
+            self.assertEqual((rows(tracks, "old library"), rows(tracks, [3, 0] if want[0] else [2, 0], among=copies)), (want, want))
+        self.assertEqual(rows(both, [2, 0], [found[0]] * 3, [found[0]] * 3), [None, None])
+
+    def test_equal_scores_keep_their_masks_and_keypoints(self) -> None:
+        same = tuple(folo.DetectionBox(*box[:4], 0.5, 1, CLASSES[1]) for box in BOXES)
+        for made in (segments(), poses()):
+            result = _with(made, boxes=same)
+            tracks = folo.TrackResult(1, 2, 0, tuple(folo.DetectionBox(0.0, 0.0, 1.0, 1.0, 0.5, 1, CLASSES[1], i, 1, 1) for i in (4, 5)), {"sources": [2, 0]})
+            tracks._match(result.boxes)
+            drawn = folo.Results(result, NAMES, tracks=tracks)
+            if isinstance(made, folo.SegmentResult): self.assertEqual(drawn.masks.data, (made.masks[2], made.masks[0]))  # type: ignore[union-attr]
+            else: self.assertEqual(drawn.keypoints.data, [list(POINTS[2]), list(POINTS[0])])  # type: ignore[union-attr]
+
     def test_a_track_that_no_detection_explains(self) -> None:
         tracks = tracked((0, 1, 0.0), (1, 2, 0.0))
         tracks.tracks[1].__dict__["conf"] = 0.75
@@ -435,7 +471,8 @@ class TestRealTaskModels(unittest.TestCase):
                                 self.assertEqual(mine, part(result).data[alike[0]])
                                 for a, b in zip(result.prediction.boxes[alike[0]].xyxy, box.xyxy): self.assertAlmostEqual(a, b, delta=0.5)
                             else:  # This model has seen so little that some of its scores are equal.
-                                self.assertFalse(mine.area if name == "segment" else any(map(any, mine)))
+                                self.assertEqual(mine, part(result).data[frames[1].tracks.sources[i]])
+                                self.assertIn(frames[1].tracks.sources[i], alike)
                         self.assertGreater(sure, 3)
                 if _helpers.optional_import("PIL.Image") is not None:
                     self.assertNotEqual(result.plot(boxes=False).tobytes(), self.rgb)

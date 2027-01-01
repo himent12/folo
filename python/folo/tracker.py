@@ -13,7 +13,7 @@ from ._ffi import (
 )
 from ._images import FileImageSource, MemoryImageSource, normalize_source
 from .errors import _invalid_config
-from .types import DetectionBox, PredictionResult, TrackResult
+from .types import DetectionBox, ObbResult, PoseResult, PredictionResult, SegmentResult, TrackResult
 
 #: The trackers by name, with their ``FoloTrackerKind``.
 _KINDS = {"bytetrack": 0, "botsort": 1, "ocsort": 2}
@@ -177,13 +177,16 @@ class Tracker(_NativeHandle):
                 rc = self._lib.folo_tracker_update_pixels(handle, arr, count, ctypes.byref(image.to_c_view()), ctypes.byref(tracks_ptr))
             try:
                 tl = self._lib._checked_result(rc, tracks_ptr, "tracker update")
-                return decode_tracks(
+                tracks = decode_tracks(
                     ctypes.cast(tl.tracks, ctypes.c_void_p).value or 0, tl.count, tl.frame_id, tl.json or b"{}",
                     lambda class_id: self._resolve_class_name(class_id, class_names), known,
                 )
             finally:
                 if tracks_ptr:
                     self._lib.folo_track_list_free(tracks_ptr)
+        if isinstance(detections, (SegmentResult, PoseResult, ObbResult)):  # Those have more than a box for each object.
+            tracks._match(detections.boxes)
+        return tracks
 
     def _resolve_class_name(
         self, class_id: int, class_names: Optional[Union[Sequence[str], Mapping[int, str]]],
