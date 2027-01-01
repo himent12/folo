@@ -200,7 +200,7 @@ mod tests {
         sizes.dedup();
         assert_eq!(sizes.len(), 29, "quarter steps from 1 to 128 MiB");
         // All ways to place up to four of them, as many as are kept, in one block.
-        for block in (2..=7).map(|n| KIB * KIB << n) {
+        for block in (2..=7).map(|n| (KIB * KIB) << n) {
             let mut used = vec![0];
             for _ in 0..4 {
                 used = used
