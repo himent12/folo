@@ -94,7 +94,7 @@ pub(crate) trait Warp {
 
 /// `[cx, cy, w, h]` of an upright box.
 #[inline]
-fn center_size(b: Xyxy) -> [f64; 4] {
+pub(super) fn center_size(b: Xyxy) -> [f64; 4] {
     let w = (b.x2 as f64 - b.x1 as f64).max(1e-3);
     let h = (b.y2 as f64 - b.y1 as f64).max(1e-3);
     [b.x1 as f64 + 0.5 * w, b.y1 as f64 + 0.5 * h, w, h]
@@ -217,6 +217,11 @@ impl KalmanBox {
     #[inline]
     pub(crate) fn center(&self) -> (f64, f64) {
         (self.dims[0].pos, self.dims[1].pos)
+    }
+
+    /// Replaces the velocity of the center, in pixels per camera frame.
+    pub(super) fn set_velocity(&mut self, [vx, vy]: [f64; 2]) {
+        (self.dims[0].vel, self.dims[1].vel) = (vx, vy);
     }
 
     /// Smoothly blend the post-predict state toward an external prior box by `trust` in `(0, 1]`.

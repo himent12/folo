@@ -254,3 +254,132 @@ fn a_prior_gives_the_speed_per_camera_frame() {
     let (vx, vy) = tracker.track_velocity(1).unwrap();
     assert!((vx - 10.0).abs() < 1e-3 && vy.abs() < 1e-3, "{vx} {vy}");
 }
+
+/// Somebody who stands, 40 by 100 pixels, with the left side at `x`.
+fn person(x: f32) -> Detection {
+    det(x, 100.0, x + 40.0, 200.0, 0.9, 0)
+}
+
+/// The ID of each found box, from left to right.
+fn ids(tracker: &mut ByteTracker, skipped: u32, found: &[Detection]) -> Vec<u64> {
+    tracker.skip_frames(skipped);
+    let mut tracks = tracker.update(found);
+    tracks.sort_by(|a, b| a.bbox.x1.total_cmp(&b.bbox.x1));
+    tracks.iter().map(|t| t.track_id).collect()
+}
+
+/// At about three results per second, the boxes of somebody who walks hardly overlap.
+#[test]
+fn bytetrack_follows_a_walker_from_the_second_result_on() {
+    let mut tracker = ByteTracker::default();
+    assert_eq!(ids(&mut tracker, 0, &[person(20.0)]), [1]);
+    for k in 1..6 {
+        assert_eq!(ids(&mut tracker, 10, &[person(20.0 + 38.5 * k as f32)]), [1]);
+        let (vx, vy) = tracker.track_velocity(1).unwrap();
+        assert!((vx - 3.5).abs() < 0.01 && vy.abs() < 0.01, "{k}: {vx} {vy}");
+    }
+}
+
+#[test]
+fn a_track_seen_once_only_takes_a_box_that_can_be_its_own() {
+    let follows = |cfg: TrackConfig, skipped: u32, next: Detection| {
+        let mut tracker = ByteTracker::new(cfg).unwrap();
+        tracker.update(&[person(200.0)]);
+        ids(&mut tracker, skipped, &[next]) == [1]
+    };
+    let moved = |dx: f32, dy: f32| det(200.0 + dx, 100.0 + dy, 240.0 + dx, 200.0 + dy, 0.9, 0);
+    let high = |height: f32| det(250.0, 150.0 - height / 2.0, 290.0, 150.0 + height / 2.0, 0.9, 0);
+    // In 11 frames a center can move by 0.55 of the height, in any direction.
+    for (next, follow) in [
+        (moved(54.0, 0.0), true),
+        (moved(56.0, 0.0), false),
+        (moved(-54.0, 0.0), true),
+        (moved(-43.0, 33.0), true),
+        (moved(-45.0, 34.0), false),
+        (high(71.0), true),
+        (high(69.0), false),
+        (high(142.0), true),
+        (high(144.0), false),
+        (Detection { score: 0.4, ..moved(50.0, 0.0) }, false),
+    ] {
+        assert_eq!(follows(TrackConfig::default(), 10, next), follow, "{next:?}");
+    }
+    for class_aware in [true, false] {
+        let other = Detection { class: 1, ..moved(50.0, 0.0) };
+        let cfg = TrackConfig { class_aware, ..Default::default() };
+        assert_eq!(follows(cfg, 10, other), !class_aware);
+    }
+    // The nearer box is something else.
+    let mut tracker = ByteTracker::default();
+    tracker.update(&[person(200.0)]);
+    let found = [person(150.0), Detection { class: 1, ..person(245.0) }];
+    assert_eq!(ids(&mut tracker, 10, &found), [1, 2]);
+    // Without skipped frames nothing changes, also for a box so narrow that one frame takes it out of its own.
+    for (skipped, follow) in [(0, false), (1, true)] {
+        let mut tracker = ByteTracker::default();
+        let narrow = |x: f32| [det(x, 100.0, x + 4.0, 200.0, 0.9, 0)];
+        tracker.update(&narrow(200.0));
+        assert_eq!(ids(&mut tracker, skipped, &narrow(204.5)) == [1], follow);
+    }
+    // After a longer pause the nearest box is only a guess. One at the same place is still found.
+    for (skipped, dx, follow) in [(90, 200.0, true), (91, 200.0, false), (91, 50.0, false), (91, 5.0, true)] {
+        assert_eq!(follows(TrackConfig::default(), skipped, moved(dx, 0.0)), follow, "{skipped} {dx}");
+    }
+}
+
+#[test]
+fn a_track_that_waits_for_its_second_detection_takes_the_next_box_too() {
+    let mut tracker = ByteTracker::new(TrackConfig { min_hits: 2, ..Default::default() }).unwrap();
+    assert!(ids(&mut tracker, 0, &[person(200.0)]).is_empty());
+    assert_eq!(ids(&mut tracker, 10, &[person(250.0)]), [1]);
+    // But not one that was missed in between.
+    let mut tracker = ByteTracker::default();
+    tracker.update(&[person(200.0)]);
+    tracker.update(&[]);
+    assert_eq!(ids(&mut tracker, 10, &[person(250.0)]), [2]);
+}
+
+/// Somebody walks past a person who was seen once and is covered when the walker is beside them.
+#[test]
+fn an_older_track_keeps_its_box_beside_a_track_seen_once() {
+    for hidden in [false, true] {
+        let mut tracker = ByteTracker::default();
+        for (k, x) in [0.0, 35.0, 70.0].into_iter().enumerate() {
+            assert_eq!(ids(&mut tracker, if k == 0 { 0 } else { 10 }, &[person(x)]), [1]);
+        }
+        let (walker, other) = (person(105.0), person(170.0));
+        if hidden {
+            assert_eq!(ids(&mut tracker, 10, &[other]), [2]);
+        } else {
+            assert_eq!(ids(&mut tracker, 10, &[walker, other]), [1, 2]);
+        }
+        // The walker is 5 pixels ahead. The other track would fit this box exactly.
+        assert_eq!(ids(&mut tracker, 10, &[person(145.0)]), [1], "hidden: {hidden}");
+    }
+    // Somebody who stands still was also seen only once, but not in the last result.
+    let mut tracker = ByteTracker::default();
+    for (x, id) in [(200.0, 1), (260.0, 2), (207.0, 1)] {
+        assert_eq!(ids(&mut tracker, 10, &[person(x)]), [id]);
+    }
+}
+
+#[test]
+fn tracks_seen_once_share_the_boxes_from_the_nearest_pair_on_in_any_input_order() {
+    let first = [(0.0, 0.9), (100.0, 0.8), (300.0, 0.7), (400.0, 0.65)];
+    let first = first.map(|(x, score)| Detection { score, ..person(x) });
+    // The second track is nearer to both of the first two boxes, but it is nearest to the box on its right. The third
+    // and the fourth can both reach the last box, and the fourth is nearer.
+    let second = [person(52.0), person(145.0), person(352.0)];
+    for turn in 0..12 {
+        let (mut a, mut b) = (first, second);
+        a.rotate_left(turn % 4);
+        b.rotate_left(turn % 3);
+        if turn % 2 == 1 {
+            b.reverse();
+        }
+        let mut tracker = ByteTracker::default();
+        assert_eq!(ids(&mut tracker, 0, &a), [1, 2, 3, 4]);
+        assert_eq!(ids(&mut tracker, 10, &b), [1, 2, 4], "{turn}");
+        assert_eq!(tracker.coasting_tracks()[0].track.track_id, 3);
+    }
+}
