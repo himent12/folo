@@ -18,6 +18,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   could be wrong too ([docs/API.md](docs/API.md)).
 - The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`
   ([docs/PYTHON.md](docs/PYTHON.md)).
+- A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
+  had ended, for example during a long validation. It is now `interrupted`, like the runs that were waiting, and its
+  log says how to resume it ([docs/API.md](docs/API.md)).
 
 ### Changed
 - Python: `predict` reads NumPy frames given as `frame[..., ::-1]` (three channels) or `rgba[..., :3]` where they are

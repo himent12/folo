@@ -71,8 +71,9 @@ impl Runs {
                     let mut st = e.state.lock().unwrap();
                     if st.file.run.status.is_active() && st.file.run.config.compute.is_none() {
                         let was = st.file.run.status;
+                        let by_client = was == RunStatus::Stopping && !st.file.interrupted;
                         reconcile(&mut st.file, &e.dir);
-                        let code = (was != RunStatus::Stopping).then(|| INTERRUPTED.to_string());
+                        let code = (!by_client).then(|| INTERRUPTED.to_string());
                         e.finish_with_code(&mut st, RunStatus::Stopped, None, code);
                         drop(st);
                         e.log(
@@ -81,7 +82,7 @@ impl Runs {
                                 RunStatus::Queued => {
                                     "the server stopped while the run waited in the queue; start it from its page in Studio"
                                 }
-                                RunStatus::Stopping => "the server stopped while the run was stopping; it is stopped now",
+                                _ if by_client => "the server stopped while the run was stopping; it is stopped now",
                                 _ => {
                                     "the server stopped during training; resume the run from its page in Studio \
                                      (it continues from its last checkpoint)"
