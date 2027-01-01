@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::RunClaim;
 use super::config::{apply_sets, config_of};
-use super::resume::{check_resume_flags, resume_distill, same};
+use super::resume::{check_resume_flags, names_teacher, resume_distill, same};
 use crate::cli::{Cli, Command, TrainArgs};
 use crate::output::{ExitCode, Out};
 
@@ -251,6 +251,16 @@ fn resume_overrides_the_teacher() {
     let distilled = TrainConfig { distill: Some(tuned), ..Default::default() };
 
     assert_eq!(resume_distill(&resume_args(&[]), &distilled).unwrap(), None);
+    for (extra, names) in [
+        (&[][..], false),
+        (&["--vfm-dir", "d"], false),
+        (&["--set", "distill.teacher_weights=[1.0]", "--set", "distill.cls_gain=2"], false),
+        (&["--teacher", "folo-s"], true),
+        (&["--set", "distill.teacher=folo-s"], true),
+        (&["--set", r#"distill={"teacher": "folo-s"}"#], true),
+    ] {
+        assert_eq!(names_teacher(&resume_args(extra)), names, "{extra:?}");
+    }
     let a = resume_args(&["--teacher", &file]);
     assert!(check_resume_flags(&a, &plain).is_ok());
     assert_eq!(resume_distill(&a, &plain).unwrap(), Some(folo_vision::DistillConfig::new(file.clone())));

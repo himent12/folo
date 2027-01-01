@@ -64,7 +64,7 @@ All values are strings; structured values are JSON encoded into a string.
 | `folo.imgsz` | detect | training image size, e.g. `"640"`. Omitted and forbidden on non-detection files |
 | `folo.fused` | no | `"true"` if Conv+BN are fused (an inference-only tensor set) |
 | `folo.dtype` | no | `"F32"` (default) or `"F16"`: the floating dtype of parameters and buffers |
-| `folo.train` | checkpoint | A [Colab swarm](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm) adds `swarm_size` to the saved training config. Absence means one worker. A continuation must keep this count because it determines the schedule. JSON: the resolved TrainConfig (docs/API.md) with every default filled in (informational; the contracts below are authoritative for resuming; `LossConfig` and `TrainConfig` use `#[serde(default)]`, so older checkpoints deserialize cleanly to legacy defaults while checkpoints trained with opt-in fields such as `box_loss: "rpiou" \| "saeiou"`, `dfl_ot_weight > 0`, `dfl_crps_weight > 0`, `mal_gamma > 0`, `nwd_weight > 0`, `musgd.ortho: "polar3_cs9"`, or `ema_mode: "power"` must be resumed with a binary that supports those fields) |
+| `folo.train` | checkpoint | A [Colab swarm](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm) adds `swarm_size` to the saved training config. Absence means one worker. A continuation must keep this count because it determines the schedule. `source_sha256` names the [weights files the run used](#weights-files-a-run-used). JSON: the resolved TrainConfig (docs/API.md) with every default filled in (informational; the contracts below are authoritative for resuming; `LossConfig` and `TrainConfig` use `#[serde(default)]`, so older checkpoints deserialize cleanly to legacy defaults while checkpoints trained with opt-in fields such as `box_loss: "rpiou" \| "saeiou"`, `dfl_ot_weight > 0`, `dfl_crps_weight > 0`, `mal_gamma > 0`, `nwd_weight > 0`, `musgd.ortho: "polar3_cs9"`, or `ema_mode: "power"` must be resumed with a binary that supports those fields) |
 | `folo.optim` | checkpoint | JSON: optimizer contract, see below |
 | `folo.sched` | checkpoint | JSON: LR / momentum schedule contract, see below |
 | `folo.ema` | checkpoint, if EMA | JSON: `{ "decay": 0.9999, "tau": 2000 }` in legacy mode (a fine-tune's shorter window has a smaller pair: docs/MODEL.md §8.5), or with an optional `"power": { "gamma_0": 6.94, "rho": 0.25, "lf_min": 0.01, "t_0": <f64> }` object for `PC-PEMA` (`EmaPowerConfig`, docs/MODEL.md §8.5). `power` uses `#[serde(default, skip_serializing_if = "Option::is_none")]`, so legacy `folo.ema` entries omit it and stay byte-identical while older checkpoints without `power` deserialize cleanly to legacy exponential ramp EMA (`decay × (1 − exp(−u / tau))`, `u = ema.__updates`). Both `EmaContract` and `EmaPowerConfig` reject unknown fields and validate all `power` parameters on open and resume |
@@ -102,6 +102,28 @@ families or scales. Readers must recognize these shapes or reject the file.
 For `folo` (v1) detectors, `folo.config.cls_channels` is an optional integer
 in `1..=4096` (omitted when unset) overriding the classification branch hidden
 width `c_cls = max(C_P3, min(nc, 100))`; it is rejected on `folo2`.
+
+### Weights files a run used
+
+Detector training records which weights files it loaded, as `source_sha256` in `folo.train` and at the top level of the
+run folder's `config.json`, next to `train_images`:
+
+```json
+"source_sha256": { "weights": "<sha256>", "teachers": ["<sha256>", "<sha256>"] }
+```
+
+Each value is the SHA-256 in lowercase hex of the file as it was loaded, the same number `sha256sum` prints.
+
+- `weights`: the start weights (`--weights`), or `"none"` for random weights.
+- `teachers`: one value per teacher, in the order of `distill.teacher`. Empty without distillation.
+- `earlier_teachers`: teachers of earlier epochs that a resume replaced or dropped. Omitted when there are none.
+
+It is a record and not a setting: `--set` does not take it. A resume keeps it. If a teacher file has changed since, the
+resume stops, because the training target would change halfway; naming the teacher again with `--teacher` continues with
+the new file. A checkpoint without `source_sha256` did not record its sources: it is from an older version or from
+training of another task. Resuming it does not add the record, as its start weights are no longer known.
+
+Cached teacher features (`distill.vfm_dir`) and the dataset are not covered.
 
 ### Segmentation and pose metadata
 

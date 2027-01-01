@@ -127,6 +127,7 @@ pub(super) struct Teacher {
     iou_teachers: usize,
     dtype: DType,
     cfg: DistillConfig,
+    sha256: Vec<String>,
 }
 
 /// Maximum cached GPU forward plans kept by a frozen teacher during multi-scale training so varying
@@ -148,6 +149,7 @@ impl Teacher {
         let dtype = if amp && !device.is_cpu() { DType::F16 } else { DType::F32 };
         let mut models = Vec::with_capacity(paths.len());
         let mut showns = Vec::with_capacity(paths.len());
+        let mut sha256 = Vec::with_capacity(paths.len());
         let mut class_warnings = Vec::new();
         for path in &paths {
             if let Some(dir) = run_dir {
@@ -181,6 +183,7 @@ impl Teacher {
                     ),
                 ));
             }
+            sha256.push(super::sources::digest(&file));
             models.push(model);
             showns.push(shown);
         }
@@ -296,7 +299,12 @@ impl Teacher {
             ));
         }
         logs.extend(class_warnings);
-        Ok((Self { models, weights, iou_weights, iou_teachers, dtype, cfg: cfg.clone() }, logs))
+        Ok((Self { models, weights, iou_weights, iou_teachers, dtype, cfg: cfg.clone(), sha256 }, logs))
+    }
+
+    /// SHA-256 of every teacher file, in order.
+    pub(super) fn sha256(&self) -> &[String] {
+        &self.sha256
     }
 
     /// Number of frozen teacher models in this teacher or ensemble (`>= 1`).
