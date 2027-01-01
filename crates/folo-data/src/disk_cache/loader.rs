@@ -18,6 +18,7 @@ use crate::buffers;
 use crate::dataset::Dataset;
 use crate::error::{DataError, Result, bail_cfg};
 use crate::image::{Image, Sample};
+use crate::jpeg::RowStarts;
 use crate::loader::LoaderConfig;
 use crossbeam_channel::{Sender, bounded, unbounded};
 use std::path::{Path, PathBuf};
@@ -216,9 +217,15 @@ impl LoaderCache {
     }
 
     /// Sample `index` of `ds` for an output of `size`: once it is resized to that, the same as from
-    /// [`FetchedSample::load`].
-    pub fn fetch(&self, ds: &dyn Dataset, index: usize, size: [u32; 2]) -> Result<FetchedSample> {
-        let Some((path, len)) = self.keeps(ds, index) else { return FetchedSample::load(ds, index) };
+    /// [`FetchedSample::load`], which gets the `notes`.
+    pub fn fetch(
+        &self,
+        ds: &dyn Dataset,
+        index: usize,
+        size: [u32; 2],
+        notes: Option<&Arc<RowStarts>>,
+    ) -> Result<FetchedSample> {
+        let Some((path, len)) = self.keeps(ds, index) else { return FetchedSample::load(ds, index, notes) };
         let CachedImage { image, orig_size } = match self.cache.look(path)? {
             Found::Hit(found) => found,
             // Only an image that will be stored is worth decoding as a whole.
@@ -227,13 +234,13 @@ impl LoaderCache {
                 self.store(tag, &decoded);
                 decoded
             }
-            Found::Miss(_) => return FetchedSample::load(ds, index),
+            Found::Miss(_) => return FetchedSample::load(ds, index, notes),
         };
         let stored = [image.width, image.height];
         let fitted = fit_rect_dims(orig_size[0], orig_size[1], size[0], size[1]);
         if stored != orig_size && stored != <[u32; 2]>::from(fitted) {
             buffers::recycle(image.data);
-            return FetchedSample::load(ds, index);
+            return FetchedSample::load(ds, index, notes);
         }
         let (boxes, weights) = (ds.boxes(index).to_vec(), ds.weights(index).map(<[f32]>::to_vec));
         Ok(FetchedSample::Owned(Fetched { index, sample: Sample { image, boxes, weights }, orig_size }))
@@ -384,9 +391,9 @@ mod tests {
 
     /// Loads image `i`, which must be right, and says whether it was read or decoded as a whole.
     fn load(cache: &LoaderCache, ds: &dyn Dataset, i: usize) -> bool {
-        let got = cache.fetch(ds, i, [SIDE; 2]).unwrap();
+        let got = cache.fetch(ds, i, [SIDE; 2], None).unwrap();
         let whole = matches!(got, FetchedSample::Owned(_));
-        let want = FetchedSample::load(ds, i).unwrap().into_fit_rect([SIDE; 2]).unwrap();
+        let want = FetchedSample::load(ds, i, None).unwrap().into_fit_rect([SIDE; 2]).unwrap();
         assert!(*got.into_fit_rect([SIDE; 2]).unwrap().image() == *want.image());
         whole
     }
@@ -458,17 +465,19 @@ mod tests {
                 let stored = cache.cache.stored_size([w, h]);
                 assert_eq!(stored == [w, h], w.max(h) <= SIDE);
                 assert_eq!(stored[0].max(stored[1]), w.max(h).min(SIDE));
-                let FetchedSample::Owned(got) = cache.fetch(&*ds, i, [SIDE; 2]).unwrap() else { panic!() };
+                let FetchedSample::Owned(got) = cache.fetch(&*ds, i, [SIDE; 2], None).unwrap() else {
+                    panic!()
+                };
                 assert_eq!(
                     ([got.sample.image.width, got.sample.image.height], got.orig_size),
                     (stored, [w, h])
                 );
-                let whole = FetchedSample::load(&*ds, i).unwrap().into_fit_rect([SIDE; 2]).unwrap();
+                let whole = FetchedSample::load(&*ds, i, None).unwrap().into_fit_rect([SIDE; 2]).unwrap();
                 assert!(
                     *whole.image() == *FetchedSample::Owned(got).into_fit_rect([SIDE; 2]).unwrap().image()
                 );
                 cache.flush();
-                let other = pixels(cache.fetch(&*ds, i, [SIDE, 32]).unwrap());
+                let other = pixels(cache.fetch(&*ds, i, [SIDE, 32], None).unwrap());
                 let exact = stored == <[u32; 2]>::from(fit_rect_dims(w, h, SIDE, 32));
                 assert_eq!([other.width, other.height], if exact { stored } else { [w, h] });
             }

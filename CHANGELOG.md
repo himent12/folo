@@ -51,6 +51,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   instead of 9 ms at 1080p, and 14 ms instead of 33 ms at 4K. With the model on the CPU, it helps while there is one
   request at a time. The server keeps up to 64 MiB of image memory until 30 s after the last request
   ([docs/SERVER.md](docs/SERVER.md#serving-latency)).
+- Training does less work on the CPU for JPEG files: with the default mosaic, the loader needs about 13% fewer
+  instructions and clock cycles per sample (`folo-n` at 640, COCO photos). The batches are the same bit for bit. This
+  helps when loading images slows training down. `--cache ram` and runs without mosaic gain nothing
+  ([docs/DATA.md](docs/DATA.md#dataloader-and-determinism)).
 - On the GPU, `f32` training steps take 8–9% less time and detector inference in `f32` 6–10% less (measured on an RTX
   4080 SUPER). Browsers use the same kernels. Training with `amp` on tensor cores is as fast as before
   ([docs/GPU.md](docs/GPU.md#choosing-a-tile)).
