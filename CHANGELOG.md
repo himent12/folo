@@ -51,6 +51,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   the new files. Existing local checkpoints still work by path.
 - Use `folo train --weights folo-n` to fine-tune. The same name passed to
   `train --model` selects a scratch architecture, even if weights are cached.
+- `folo weights list` and `folo weights pull` say when the cached `folo-n` or `folo-s` is not the published file, for
+  example after an earlier release. They never replace it without `--force`, and scripts can read `official` with `--json`
+  ([docs/CLI.md](docs/CLI.md#weights)).
 
 ### Added
 - **LoRA fine-tuning**: `folo train --weights W --set lora_rank=8` trains low-rank adapters and the detection head and
