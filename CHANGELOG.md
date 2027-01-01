@@ -36,8 +36,8 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
   had ended, for example during a long validation. It is now `interrupted`, like the runs that were waiting, and its
   log says how to resume it ([docs/API.md](docs/API.md)).
-- `folo serve` kept the CPU memory of earlier predictions, up to 1 GiB, until it ended, also after it had dropped its idle
-  models. It now gives that memory back after 30 seconds without a request, like GPU memory
+- `folo serve` kept the CPU memory of earlier predictions and training runs, up to 1 GiB, until it ended, also after it had
+  dropped its idle models. It now gives that memory back after 30 seconds without a request or run, like GPU memory
   ([docs/SERVER.md](docs/SERVER.md)).
 
 ### Changed
