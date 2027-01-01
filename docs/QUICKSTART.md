@@ -205,7 +205,8 @@ near 0 at that point.
 
 With the `folo-n` download, more than the class outputs starts fresh: its class branch is 80 channels wide for COCO, but
 64 for a dataset with up to 64 classes, so its hidden class layers do not fit. To keep them, add
-`--set cls_channels=80` ([details](MODEL.md#class-branch-width-when-fine-tuning)). `folo-s` keeps them anyway.
+`--set cls_channels=80`. In our measurement this made no clear difference after 100 epochs
+([details](MODEL.md#class-branch-width-when-fine-tuning)). `folo-s` keeps them anyway.
 
 ### Fine-tune from pretrained weights
 
@@ -217,8 +218,11 @@ the release checksum and caches the file under `~/.folo/weights/` by default.
 folo weights list
 folo weights pull folo-n
 folo predict --model folo-n photo.jpg
-folo train --data my-data --weights folo-n --epochs 20
+folo train --data my-data --weights folo-n
 ```
+
+This trains for the default 100 epochs. For a quick first try, for example without a graphics card, add `--epochs 20`.
+We have not measured how that changes the accuracy.
 
 Use `--weights` to inherit the downloaded model's architecture. In a training
 command, `--model folo-n` and `--model folo-s` start from scratch with the V1
