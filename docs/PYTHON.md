@@ -365,8 +365,10 @@ Then an object that moved on in the meantime can keep its `id`:
 ```python
 tracker, last = folo.Tracker(), None
 for number, frame in numbered_frames:            # your own loop: each frame with the number that the camera gave it
-    if last is not None:                         # the frames in between, without this one. 0 if it is the same one again
-        tracker.skip_frames(max(0, number - last - 1))
+    if number == last:                           # the same frame again: leave it out, since every update counts as a frame
+        continue
+    if last is not None:
+        tracker.skip_frames(number - last - 1)   # the frames in between, without this one
     last = number
     result = model.track(frame, tracker=tracker, bgr=True)
 ```

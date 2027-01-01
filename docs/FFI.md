@@ -372,9 +372,10 @@ change which one is in the result.
   detection, for example because your program had to drop them. Every track then moves and ages by them too, so an
   object that moved on can keep its ID ([VISION.md](VISION.md#multi-object-tracking)). From then on `frame_id`, `age`
   and `track_buffer` count camera frames, so do not use `frame_id` as an index of your results. The frame of the update
-  itself does not count: with numbered frames, pass `number - last - 1`, or 0 if the same frame comes twice. Calls add
-  up, an update that returns an error does not use them up, and a reset clears them. The number is signed: a negative
-  one is `FOLO_ERR_INVALID_CONFIG` and changes nothing. Without a call every result stays as it is.
+  itself does not count: with numbered frames, pass `number - last - 1`. If the same frame comes twice, leave the second
+  one out, since every update counts as a frame. Calls add up, an update that returns an error does not use them up, and
+  a reset clears them. The number is signed: a negative one is `FOLO_ERR_INVALID_CONFIG` and changes nothing. Without a
+  call every result stays as it is.
 - `folo_tracker_reset(tracker)` / `folo_tracker_free(tracker)` / `folo_track_list_free(list)`.
 - `folo_export(model_path, format, output_path, options_json, out_json)` — `format` is `"folo"`, `"folo-f16"`,
   `"weights"`, or `"onnx"`. Writes atomically via a sibling temporary file and overwrites `output_path` if it already
