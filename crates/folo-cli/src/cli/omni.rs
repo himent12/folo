@@ -198,7 +198,7 @@ define_args! {
         @flag(no_ema, "Disable `PC-PEMA` exponential moving average shadow weights."),
         @flag(no_val, "Disable in-loop validation even when a validation split is present."),
         @def(val_every: u32 = 5, "Run validation every N epochs (`0` disables in-loop validation)."),
-        @arg(resume: Option<PathBuf>, [long, value_name = "CKPT", conflicts_with = "transfer_from"], "Resume bit-exactly from a saved `.folo` (`folo.task = \"omni\"`) training checkpoint (`weights/last.folo`)."),
+        @arg(resume: Option<PathBuf>, [long, value_name = "CKPT", conflicts_with = "transfer_from"], "Resume bit-exactly from a run folder, or from a saved `.folo` (`folo.task = \"omni\"`) training checkpoint in it (`weights/last.folo`)."),
         @arg(transfer_from: Option<PathBuf>, [long, value_name = "PATH", conflicts_with = "resume"], "Warm-start shape-compatible weights from a standalone `folo-vision`, `folo-world`, or `folo-omni` `.folo` file."),
         @seed,
         @amp,

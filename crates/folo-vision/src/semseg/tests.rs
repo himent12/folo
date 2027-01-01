@@ -221,11 +221,9 @@ fn class_masks_match_a_pixel_by_pixel_reference() {
     let sizes = [[60, 40], [31, 77], [200, 90], [7, 5]];
     let boxes = sizes.map(|[w, h]| Letterbox::compute(w, h, 96, 64, &LetterboxOptions::default()));
     let logits = check_class_masks(&boxes);
-    // The first of equal classes, and class 0 where nothing is a number.
-    for value in [0.0, f32::NAN] {
-        let flat = Tensor::full([1, 3, 2, 2], value);
-        assert!(class_masks(&flat, &boxes[..1]).unwrap()[0].data().iter().all(|c| *c == 0));
-    }
+    // The first of equal classes.
+    let flat = Tensor::zeros([1, 3, 2, 2]);
+    assert!(class_masks(&flat, &boxes[..1]).unwrap()[0].data().iter().all(|c| *c == 0));
     for (logits, boxes) in [
         (&logits, &boxes[..3]),
         (&Tensor::zeros([1, 0, 4, 4]), &boxes[..1]),
@@ -597,6 +595,26 @@ fn a_run_averages_reports_and_skips_what_it_cannot_read() {
     let (averaged, last) = (run(true), run(false));
     assert!(averaged != last, "the average is not the last weights");
     assert!(averaged == run(true), "a run is reproducible");
+}
+
+/// Otherwise every pixel would get class 0, and the report would look like that of a bad model.
+#[test]
+fn damaged_weights_are_an_error_and_not_class_0() {
+    let data = data(1, 64);
+    let model = random_model(&configs(3)[0], 7);
+    let images = [data.get(0).unwrap().image];
+    model.predict(&images, 64).unwrap();
+    model.validate(&data, 64, 1).unwrap();
+    {
+        let _g = no_grad();
+        let weight = &model.decoder.out.weight;
+        let mut values = f32v(weight);
+        values[0] = f32::NAN;
+        weight.copy_from(&Tensor::from_vec(values, weight.dims()).unwrap()).unwrap();
+    }
+    for e in [model.predict(&images, 64).unwrap_err(), model.validate(&data, 64, 1).unwrap_err()] {
+        assert!(e.to_string().ends_with("its weights are damaged, or too large for f32"), "{e}");
+    }
 }
 
 #[test]

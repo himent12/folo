@@ -47,6 +47,11 @@ fn is_png(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
 }
 
+/// What a dataset can have for each image: the folder next to `images`, the extension and the name for people. The copy of
+/// `images/a.png` has the name of its depth map and of its mask.
+const OF_DATASET: [(&str, &str, &str); 3] =
+    [("labels", "txt", "label file"), ("depths", "png", "depth map"), ("masks", "png", "mask")];
+
 /// What to name for each input: its annotated copy, its label file or its depth map.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -65,21 +70,22 @@ impl Kind {
         }
     }
 
+    /// Whether an output of this kind can have the name of `path`.
+    fn writes(self, path: &Path) -> bool {
+        let extension = path.extension().unwrap_or_default();
+        let names: &[&str] = match self {
+            Self::Copy => &["png", "jpg"],
+            Self::Label => &["txt"],
+            Self::Map => &["png"],
+        };
+        names.iter().any(|name| extension.eq_ignore_ascii_case(name))
+    }
+
     fn flag(self) -> &'static str {
         match self {
             Self::Copy => "--save",
             Self::Label => "--save-txt",
             Self::Map => "--save-maps",
-        }
-    }
-
-    /// What a dataset has for each image that these files must not replace: its folder next to `images`, the extension and
-    /// the name for people.
-    fn of_dataset(self) -> (&'static str, &'static str, &'static str) {
-        match self {
-            Self::Label => ("labels", "txt", "label file"),
-            // The copy of a PNG has the name of its depth map.
-            Self::Copy | Self::Map => ("depths", "png", "depth map"),
         }
     }
 }
@@ -114,9 +120,9 @@ impl Destination {
 }
 
 /// The existing folders that can hold the labels of the images in `folder`: the folder itself, and its `labels`
-/// counterparts when it is below `images`. `name` is `labels`, or `depths` for depth maps. The name typed for a folder
-/// may lack that part or differ from the stored one, so both count, in any letter case. Every `images` folder of the path
-/// counts, although a dataset replaces only the last one: refusing a write is the safe side.
+/// counterparts when it is below `images`. `name` is `labels` or another folder of [`OF_DATASET`]. The name typed for
+/// a folder may lack that part or differ from the stored one, so both count, in any letter case. Every `images` folder of
+/// the path counts, although a dataset replaces only the last one: refusing a write is the safe side.
 fn label_folders(folder: &Path, name: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for spelled in [std::path::absolute(folder), fs::canonicalize(folder)].into_iter().flatten() {
@@ -137,8 +143,44 @@ fn label_folders(folder: &Path, name: &str) -> Vec<PathBuf> {
     found
 }
 
-fn label_in(dir: &Path, image: &Path, extension: &str) -> Option<PathBuf> {
-    Some(dir.join(image.file_name()?).with_extension(extension))
+/// A file that a dataset has for an input.
+pub(super) struct DatasetFile<'a> {
+    /// Its folder is resolved.
+    pub(super) path: PathBuf,
+    image: &'a Path,
+    /// What people call it.
+    what: &'static str,
+    /// Whether a link leads to it. Then it can have any name.
+    linked: bool,
+}
+
+/// The existing files of [`OF_DATASET`] for `images`, next to an image or in its dataset.
+pub(super) fn dataset_files(images: &[(PathBuf, PathBuf)]) -> Vec<DatasetFile<'_>> {
+    let mut files = Vec::new();
+    let mut folders: HashMap<PathBuf, [Vec<PathBuf>; 3]> = HashMap::new();
+    for (src, _) in images.iter().filter(|(src, _)| image_url(src).is_none()) {
+        // The labels of a linked image can also belong to its target.
+        let linked = fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink());
+        let target = linked.then(|| fs::canonicalize(src).ok()).flatten();
+        for image in [Some(src.as_path()), target.as_deref()].into_iter().flatten() {
+            let (parent, Some(name)) = (parent_dir(image), image.file_name()) else { continue };
+            if !folders.contains_key(parent) {
+                let found = OF_DATASET.map(|(folder, ..)| label_folders(parent, folder));
+                folders.insert(parent.to_owned(), found);
+            }
+            for (dirs, (_, extension, what)) in folders[parent].iter().zip(OF_DATASET) {
+                for path in dirs.iter().map(|dir| dir.join(name).with_extension(extension)) {
+                    let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+                    // A label can be a link. Keep the link, even one without a target, and the file behind it.
+                    let real = redirected(&meta).then(|| fs::canonicalize(&path).ok()).flatten();
+                    let both = [real.map(|end| (end, true)), Some((path, false))];
+                    let file = |(path, linked)| DatasetFile { path, image: src, what, linked };
+                    files.extend(both.into_iter().flatten().map(file));
+                }
+            }
+        }
+    }
+    files
 }
 
 /// Names that Windows gives to devices, with or without an extension.
@@ -321,30 +363,14 @@ impl<'a> Checked<'a> {
         checked
     }
 
-    /// Predictions must not replace the labels or the depth map an input was trained with, next to it or in its dataset.
-    fn protect_labels(&mut self, images: &'a [(PathBuf, PathBuf)], kind: Kind) {
-        let (folder, extension, file) = kind.of_dataset();
-        let mut folders: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
-        for (src, _) in images.iter().filter(|(src, _)| image_url(src).is_none()) {
-            let dirs =
-                folders.entry(parent_dir(src)).or_insert_with(|| label_folders(parent_dir(src), folder));
-            let mut labels: Vec<_> = dirs.iter().filter_map(|dir| label_in(dir, src, extension)).collect();
-            // The labels of a linked image can also belong to its target.
-            if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink())
-                && let Ok(real) = fs::canonicalize(src)
-            {
-                let dirs = label_folders(parent_dir(&real), folder);
-                labels.extend(dirs.iter().filter_map(|dir| label_in(dir, &real, extension)));
-            }
-            for label in labels {
-                if fs::symlink_metadata(&label).is_err() {
-                    continue;
-                }
-                // A label can be a link. Keep the link, even one without a target, and the file behind it.
-                for path in [fs::canonicalize(&label).ok(), Some(label)].into_iter().flatten() {
-                    let key = self.existing(&path);
-                    self.protect(key, src, Some(file));
-                }
+    /// Predictions must not replace what a dataset has for an input. All of it counts for every kind of output, because the
+    /// file behind a link can have any name, a mask also that of a label. It is kept whatever its name is: an output can also
+    /// replace a second link on the way to it.
+    fn protect_dataset(&mut self, images: &'a [(PathBuf, PathBuf)], kind: Kind) {
+        for DatasetFile { path, image, what, linked } in dataset_files(images) {
+            if linked || kind.writes(&path) {
+                let key = self.existing(&path);
+                self.protect(key, image, Some(what));
             }
         }
     }
@@ -599,7 +625,8 @@ impl<'a> Checked<'a> {
     }
 }
 
-/// Plan the selected names in order, retaining all original inputs and their depth maps for overwrite checks.
+/// Plan the selected names in order, retaining all original inputs and what their datasets have for them for
+/// overwrite checks.
 pub(super) fn plan(
     dir: &Path,
     images: &[(PathBuf, PathBuf)],
@@ -610,7 +637,7 @@ pub(super) fn plan(
     plan_kind(Kind::Copy, dir, images, stride, limit, may_have_dangling_links)
 }
 
-/// [`plan`] for the `--save-txt` files in `dir`. The labels of the inputs are protected as well.
+/// [`plan`] for the `--save-txt` files in `dir`.
 pub(super) fn plan_labels(
     dir: &Path,
     images: &[(PathBuf, PathBuf)],
@@ -621,7 +648,7 @@ pub(super) fn plan_labels(
     plan_kind(Kind::Label, dir, images, stride, limit, may_have_dangling_links)
 }
 
-/// [`plan`] for the `--save-maps` files in `dir`. The depth maps of the inputs are protected as well.
+/// [`plan`] for the `--save-maps` files in `dir`.
 pub(super) fn plan_maps(
     dir: &Path,
     images: &[(PathBuf, PathBuf)],
@@ -673,7 +700,7 @@ fn plan_kind(
         });
     let mut checked = (!fresh).then(|| Checked::new(images));
     if let Some(checked) = &mut checked {
-        checked.protect_labels(images, kind);
+        checked.protect_dataset(images, kind);
     }
     let mut used = HashSet::with_capacity(selected.len());
     let mut out = Vec::with_capacity(selected.len());

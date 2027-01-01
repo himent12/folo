@@ -373,8 +373,8 @@ of the command works as a keyword with underscores: `patience=20` is `--patience
   `masks` and a pose model `keypoints`, each with `map50`, `map50_95`, `map_per_iou` and `recall`. That `recall` is COCO's
   average over the thresholds from 0.50 to 0.95, not the recall at one confidence that the boxes have.
 - `train(data, epochs=, imgsz=, batch=, recipe=, project=, name=, resume=, overrides=)` starts from the object's weights
-  and returns `TrainResult`: `best_weights`, `last_weights`, `metrics`, `run_dir`, `history`. `overrides` sets any other
-  training key (`--set KEY=VALUE`). `on_event` gets every progress record while it runs (`status`, `step`, `epoch`, `log`,
+  and returns `TrainResult`: `best_weights`, `last_weights`, `metrics`, `run_dir`, `history`. `resume` takes the folder
+  of a run or a checkpoint in it. `overrides` sets any other training key (`--set KEY=VALUE`). `on_event` gets every progress record while it runs (`status`, `step`, `epoch`, `log`,
   `done`), and [callbacks](#training-callbacks) get them as objects. An exception from either, or Ctrl+C, stops the run
   after its current batch. The call returns when the run has ended. A run that needs over a minute for that is ended by
   force, and so is any run when you press Ctrl+C again.

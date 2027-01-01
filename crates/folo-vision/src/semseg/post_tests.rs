@@ -47,8 +47,9 @@ fn logits(kind: usize, [nc, h, w]: [usize; 3], rng: &mut Rng) -> Vec<f32> {
             5 => (below(7) as f32 - 3.0) * 1e-44,
             6 => (below(7) as f32 - 3.0) * 1e36,
             7 => (below(7) as f32 - 3.0) * 1e38,
-            8 => [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3e38, -3e38, 1.0, 2.0][below(7)],
-            _ => [f32::NAN, f32::INFINITY, -3e38].get(below(300)).copied().unwrap_or(below(9) as f32),
+            // Interpolating between them gives infinity and NaN.
+            8 => [3e38, -3e38, 1.0, 2.0][below(4)],
+            _ => [3e38, -3e38].get(below(300)).copied().unwrap_or(below(9) as f32),
         }
     };
     (0..nc * plane).map(value).collect()
@@ -74,6 +75,27 @@ fn shortcuts_change_no_pixel() {
                 let tensor = Tensor::from_vec(values, [1, dims[0], dims[1], dims[2]]).unwrap();
                 let found = class_masks(&tensor, &[lb]).unwrap();
                 assert!(found[0].data() == want, "kind {kind}, logits {dims:?}, {lb:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_logit_that_is_not_finite_is_an_error() {
+    let dims = [2, 3, 5, 6];
+    let len = dims.iter().product();
+    // More and fewer pixels than logits, and none at all. The first image is fine in every case but one.
+    for orig in [[37, 22], [3, 2], [0, 4]] {
+        let lb = Letterbox { orig, ratio: [1.0; 2], pad: [0.0; 2], out: [48, 40], resized: [48, 40] };
+        let masks = |values| class_masks(&Tensor::from_vec(values, dims).unwrap(), &[lb; 2]);
+        assert_eq!(masks(vec![1.0; len]).unwrap().len(), 2);
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for at in [0, len / 2, len - 1] {
+                let mut values = vec![1.0; len];
+                values[at] = value;
+                let e = masks(values).unwrap_err();
+                assert!(e.to_string().contains("not finite numbers"), "{value} at {at}, {orig:?}: {e}");
+                assert_eq!(e.code(), "internal");
             }
         }
     }

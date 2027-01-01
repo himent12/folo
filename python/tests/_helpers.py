@@ -309,11 +309,13 @@ def same_picture(folder: Path, rgb: bytes, width: int, height: int) -> List[Tupl
     return found
 
 
-def write_folo_header(path: Path, classes: Sequence[str] = ("cat", "dog"), imgsz: int = 64, task: Optional[str] = None) -> Path:
+def write_folo_header(path: Path, classes: Sequence[str] = ("cat", "dog"), imgsz: int = 64, task: Optional[str] = None, arch: Optional[str] = None) -> Path:
     """Writes a ``.folo`` file with metadata and no tensors: enough for whatever only plans or passes the file on."""
     metadata = {"folo.format": "1", "folo.classes": json.dumps(list(classes)), "folo.imgsz": str(imgsz)}
     if task is not None:  # Other tasks keep these in their config.
         metadata = {"folo.format": "1", "folo.task": task, "folo.config": json.dumps({"classes": list(classes), "imgsz": imgsz})}
+    if arch is not None:
+        metadata["folo.arch"] = arch
     header = json.dumps({"__metadata__": metadata}).encode()
     path.write_bytes(struct.pack("<Q", len(header)) + header)
     return path

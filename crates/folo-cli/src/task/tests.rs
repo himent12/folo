@@ -307,6 +307,8 @@ fn files_that_do_not_fit_a_task_are_refused() {
     let (meta, tensors) =
         (obb.as_custom_metadata().unwrap(), [("other.weight".into(), Tensor::zeros([2, 3]))]);
     safetensors::write_file(&f.at("bare.folo"), Some(&meta.to_map()), &tensors).unwrap();
+    std::fs::create_dir_all(f.at("depth-run/weights")).unwrap();
+    std::fs::copy(f.at("depth.folo"), f.at("depth-run/weights/last.folo")).unwrap();
     let (usage, missing, failed) = (ExitCode::Usage, ExitCode::NotFound, ExitCode::Runtime);
     let train = "train --imgsz 64 --project @runs";
     for (exit, code, needle, command) in [
@@ -342,6 +344,9 @@ fn files_that_do_not_fit_a_task_are_refused() {
         (usage, "usage", "add --task classify", format!("{train} --data @turned --model @classify.folo")),
         (usage, "usage", "add --task depth", format!("{train} --data @turned --weights @depth.folo")),
         (usage, "usage", "whose runs cannot be resumed", "train --resume @depth.folo".into()),
+        (usage, "usage", "last.folo is a depth model, whose runs", "train --resume @depth-run".into()),
+        // A folder without a checkpoint: what counts is that the task has none.
+        (usage, "usage", "not use --resume for obb", "train --task obb --resume @shapes".into()),
         (
             usage,
             "usage",
@@ -460,11 +465,19 @@ fn flags_of_detectors_are_refused_for_the_other_commands() {
     let image = "@shapes/val/ring";
     refused(
         &format!("predict --model @classify.folo {image}"),
-        &["--conf 0.1", "--classes ring", "--agnostic-nms", "--save @x --save-txt", "--track", "--tile 32"],
+        &[
+            "--conf 0.1",
+            "--classes ring",
+            "--agnostic-nms",
+            "--save @x --save-txt",
+            "--track",
+            "--tile 32",
+            "--rect",
+        ],
     );
     refused(
         &format!("predict --model @obb.folo {image}"),
-        &["--track", "--tile 32", "--save @x --save-crop", "--save-txt", "--classes ring"],
+        &["--track", "--tile 32", "--save @x --save-crop", "--save-txt", "--classes ring", "--rect --square"],
     );
     assert!(!f.at("x").exists());
     refused("export --model @obb.folo --format onnx --output @no.onnx", &["--head o2m"]);
@@ -653,7 +666,7 @@ fn exports<T: FindTask>(f: &Files, raw: &[&str], decoded: &str) {
     let image = [Image::from_raw(48, 32, pixels).unwrap()];
     let nms = NmsConfig { conf: 1e-4, max_det: 3, ..Default::default() };
     let found = |model: &T::Model| {
-        let found = T::predict(model, &image, 32, &nms).unwrap().remove(0);
+        let found = T::predict(model, &image, 32.into(), &nms).unwrap().remove(0);
         found.iter().map(|f| (T::label(f), T::place(f))).collect::<Vec<_>>()
     };
     let want = found(&model);

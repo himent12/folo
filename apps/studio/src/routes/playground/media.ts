@@ -103,16 +103,29 @@ export function createFpsTracker(windowSize = 10) {
 let captureCanvas: HTMLCanvasElement | null = null;
 export function resetCaptureCanvas(): void { if (captureCanvas) { captureCanvas.width = captureCanvas.height = 0; captureCanvas = null; } }
 
-export async function captureVideoFrame(video: HTMLVideoElement, opts: { mime?: 'image/jpeg' | 'image/png'; quality?: number } = {}): Promise<{ blob: Blob; width: number; height: number }> {
+/** The camera picture that `video` shows, with the time the camera gave it. Null if the browser can't tell, or would draw it turned. */
+function cameraFrame(video: HTMLVideoElement): VideoFrame | null {
+  if (typeof VideoFrame !== 'function') return null;
+  let frame: VideoFrame & { readonly rotation?: number; readonly flip?: boolean };
+  try { frame = new VideoFrame(video); } catch { return null; }
+  if (!frame.rotation && !frame.flip && frame.displayWidth === video.videoWidth && frame.displayHeight === video.videoHeight && Number.isFinite(frame.timestamp)) return frame;
+  frame.close(); return null;
+}
+
+/** With `camera`, the picture and its `cameraMs` come from one object, so they belong together. Otherwise `cameraMs` is null. */
+export async function captureVideoFrame(video: HTMLVideoElement, opts: { mime?: 'image/jpeg' | 'image/png'; quality?: number; camera?: boolean } = {}): Promise<{ blob: Blob; width: number; height: number; cameraMs: number | null }> {
   const { videoWidth: width, videoHeight: height } = video;
   if (!width || !height || video.readyState < 2) throw new Error('Video frame is not ready yet.');
   captureCanvas ??= document.createElement('canvas');
   if (captureCanvas.width !== width || captureCanvas.height !== height) { captureCanvas.width = width; captureCanvas.height = height; }
   const ctx = captureCanvas.getContext('2d');
   if (!ctx) throw new Error('2D canvas is unavailable in this browser.');
-  ctx.drawImage(video, 0, 0, width, height);
+  let cameraMs: number | null = null;
+  const frame = opts.camera ? cameraFrame(video) : null;
+  if (frame) try { ctx.drawImage(frame, 0, 0, width, height); cameraMs = frame.timestamp / 1000; } catch {} finally { frame.close(); }
+  if (cameraMs === null) ctx.drawImage(video, 0, 0, width, height);
   return new Promise((resolve, reject) =>
-    captureCanvas!.toBlob((b) => (b ? resolve({ blob: b, width, height }) : reject(new Error('Could not encode video frame.'))), opts.mime ?? 'image/jpeg', opts.quality ?? 0.92),
+    captureCanvas!.toBlob((b) => (b ? resolve({ blob: b, width, height, cameraMs }) : reject(new Error('Could not encode video frame.'))), opts.mime ?? 'image/jpeg', opts.quality ?? 0.92),
   );
 }
 
@@ -324,6 +337,8 @@ type VideoWithFrameCallback = HTMLVideoElement & {
 };
 
 export type MediaMode = 'none' | 'video' | 'webcam';
+/** `timestampMs` is the time in the video, or since the camera's start when the picture was taken. `cameraMs` has the camera's own zero. */
+export interface FrameMeta { frame: number; timestampMs: number; cameraMs?: number | null }
 interface UseMediaSessionInput {
   onFrame: (frame: { blob: Blob; name: string; width: number; height: number }) => void; isPredicting: () => boolean;
   isInferenceBlocked: () => boolean; hasValidResult: () => boolean; lastLatencyMs: () => number | null;
@@ -339,7 +354,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
   const frameSynced = signal(false), previewTick = signal(0);
   const camActive = signal(false), camStarting = signal(false), camPaused = signal(false), camErr = signal<string | null>(null);
   const camDims = signal<{ width: number; height: number } | null>(null), fps = signal(0), latencyMs = signal(0);
-  const sessionSeq = signal(0), frameSeq = signal(0), lastFrameMeta = signal<{ frame: number; timestampMs: number } | null>(null);
+  const sessionSeq = signal(0), frameSeq = signal(0), lastFrameMeta = signal<FrameMeta | null>(null);
   const canCamera = computed(() => typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia);
   const isLiveNow = () => (mode.peek() === 'webcam' && camActive.peek() && !camPaused.peek()) || (mode.peek() === 'video' && playing.peek() && autoDetect.peek());
   const liveStreaming = computed(() => (mode.get() === 'webcam' && camActive.get() && !camPaused.get()) || (mode.get() === 'video' && playing.get() && autoDetect.get()));
@@ -399,7 +414,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
     if (m === 'video' && !live) awaitingCapture.set(true);
     scrubThrottle.beginFlight();
     try {
-      const frame = await captureVideoFrame(el, { mime: 'image/jpeg', quality: live ? 0.88 : 0.94 });
+      const frame = await captureVideoFrame(el, { mime: 'image/jpeg', quality: live ? 0.88 : 0.94, camera: m === 'webcam' });
       if (!alive || seq !== captureSeq || mode.peek() !== m) return false;
       if (m === 'video') {
         if (el.paused && !sameTime(capturedTime, el.currentTime)) { cancelCapture(); discardStaleVideoFrame(); return false; }
@@ -407,7 +422,7 @@ export function useMediaSession(input: UseMediaSessionInput) {
         if (!sameTime(capturedTime, lastEmittedVideoTime)) { lastEmittedVideoTime = capturedTime; frameSeq.set((n) => n + 1); lastFrameMeta.set({ frame: ++videoFrameCount, timestampMs: Math.max(0, Math.round(capturedTime * 1000)) }); }
       } else {
         camDims.set({ width: frame.width, height: frame.height }); frameSeq.set((n) => n + 1);
-        lastFrameMeta.set({ frame: ++camFrameCount, timestampMs: camStartMs > 0 ? Math.max(0, Math.round(capturedPerfMs - camStartMs)) : 0 });
+        lastFrameMeta.set({ frame: ++camFrameCount, timestampMs: camStartMs > 0 ? Math.max(0, Math.round(capturedPerfMs - camStartMs)) : 0, cameraMs: frame.cameraMs });
       }
       frameSentAt = performance.now(); waitingForInference = true;
       input.onFrame({ blob: frame.blob, name: m === 'video' ? videoFrameName(videoName.peek(), capturedTime) : 'webcam-live.jpg', width: frame.width, height: frame.height });

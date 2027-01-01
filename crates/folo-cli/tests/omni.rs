@@ -182,9 +182,8 @@ fn omni_train_steps_resume_past_the_schedule() {
     t.ok("omni train --dataset @ds --output @run --scale tiny-test --mode joint --device cpu --steps 2 --batch 4 --context 2 --no-ema");
     for (extra, done, past) in [("--steps 2", 4, Some(2)), ("--steps 2", 6, Some(4)), ("--epochs 4", 8, None)]
     {
-        let (code, lines, err) = t.run(&format!(
-            "omni train --dataset @ds --output @run --resume @run/weights/last.folo --device cpu {extra}"
-        ));
+        let (code, lines, err) =
+            t.run(&format!("omni train --dataset @ds --output @run --resume @run --device cpu {extra}"));
         assert_eq!(code, 0, "{extra}: {err}");
         assert_match(lines.last().unwrap(), json!({"event": "done", "steps_completed": done}));
         // Said once, as text and as a log record.

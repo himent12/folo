@@ -2,7 +2,6 @@
 
 use folo_core::Tensor;
 use folo_core::rng::Rng;
-use rayon::prelude::*;
 
 use super::kernels::*;
 use super::{Plan, Planes, train_cpu};
@@ -20,6 +19,8 @@ fn bits(v: &[f32]) -> Vec<u32> {
 /// without checking anything on a CPU without AVX2 and FMA.
 #[cfg(target_arch = "x86_64")]
 mod vector {
+    use rayon::prelude::*;
+
     use super::super::avx2;
     use super::*;
 

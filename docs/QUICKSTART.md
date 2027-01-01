@@ -93,7 +93,7 @@ On Windows, a copy or ZIP of a run that is still training must leave out `train.
 open.
 
 If you stop a run with Ctrl+C, it stops after the current batch and keeps the last finished epoch. Continue it,
-bit-exactly, with `folo train --resume runs/shapes-n/weights/last.folo`.
+bit-exactly, with `folo train --resume runs/shapes-n`.
 
 ## 3. Predict and evaluate
 
