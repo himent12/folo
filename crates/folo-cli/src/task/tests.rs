@@ -345,6 +345,8 @@ fn files_that_do_not_fit_a_task_are_refused() {
         (usage, "usage", "add --task depth", format!("{train} --data @turned --weights @depth.folo")),
         (usage, "usage", "whose runs cannot be resumed", "train --resume @depth.folo".into()),
         (usage, "usage", "last.folo is a depth model, whose runs", "train --resume @depth-run".into()),
+        // A folder without a checkpoint: what counts is that the task has none.
+        (usage, "usage", "not use --resume for obb", "train --task obb --resume @shapes".into()),
         (
             usage,
             "usage",
