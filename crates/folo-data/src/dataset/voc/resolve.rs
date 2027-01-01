@@ -162,7 +162,7 @@ fn read_imageset_file(
     xml_index: &HashMap<String, PathBuf>,
     report: &mut LoadReport,
 ) -> Vec<VocItem> {
-    let text = match crate::guard::check(txt).and_then(|_| std::fs::read_to_string(txt)) {
+    let text = match crate::dataset::file_log::read_text(txt) {
         Ok(t) => t,
         Err(e) => {
             report.push(IssueKind::Other, txt, format!("cannot read ImageSets split file: {e}"));

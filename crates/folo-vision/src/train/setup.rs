@@ -7,7 +7,7 @@ use std::sync::Arc;
 use folo_api::LogLevel;
 use folo_core::Device;
 use folo_core::rng::Rng;
-use folo_data::{DataLoader, LoaderConfig, RamCache, VfmStore};
+use folo_data::{DataLoader, LoaderConfig, VfmStore};
 use folo_nn::io::{BestState, Metadata, ModelConfig, ModelFile};
 use folo_nn::optim::{GradAccumulator, OptimKind};
 use folo_nn::{
@@ -18,7 +18,7 @@ use folo_nn::{
 use super::events::Emitter;
 use super::optim::is_cls_head_param;
 use super::teacher::Teacher;
-use super::view::Source;
+use super::view::{Shared, Source};
 use super::{
     AMP_KEY, AutoBatchPlan, CLOSE_MOSAIC_KEY, LrScheduleKind, NONFINITE_STREAK_KEY, ResolvedOptim,
     ResumeOverrides, SHORT_RUN_STEPS, TRAIN_IMAGES_KEY, TrainConfig, TrainData, TrainOptions, Trainer,
@@ -83,6 +83,7 @@ fn validate_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptions, is_r
         cfg.lora_rank > 0 && !is_resume && opts.weights.is_none(),
         "lora_rank > 0 adapts a pretrained model; start from weights"
     );
+    super::start_record::check_setup(cfg, data, opts)?;
     cfg.validate()
 }
 
@@ -133,16 +134,16 @@ impl Trainer {
 
     pub(super) fn new_from(cfg: TrainConfig, source: Source, mut opts: TrainOptions) -> Result<Self> {
         let mut cfg = TrainConfig { transfer: opts.weights.is_some(), ..cfg };
-        let (data, shared_ram) = source.resolve(&cfg)?;
+        let (data, shared) = source.resolve(&cfg)?;
         validate_setup(&cfg, &data, &opts, false)?;
         let opened =
             opts.weights.take().map(|path| ModelFile::open(&path).map(|file| (path, file))).transpose()?;
         let transfer_mc = resolve_transfer_config(&mut cfg, &data, opened.as_ref().map(|(_, f)| f))?;
-        let mut t = Self::build(cfg, data, opts, None, transfer_mc.as_ref(), opened.as_ref(), shared_ram)?;
+        let mut t = Self::build(cfg, data, opts, None, transfer_mc.as_ref(), opened.as_ref(), shared)?;
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), opened.is_none());
         let small = object_size::small_class_note(t.data.train.as_ref(), &t.data.classes, &t.cfg);
         t.pending_logs.extend(small.map(|note| (LogLevel::Info, note)));
-        t.record_sources(opened.as_ref().map(|(_, f)| f));
+        t.record_sources(opened.as_ref());
         Ok(t)
     }
 
@@ -173,7 +174,7 @@ impl Trainer {
         let mut cfg: TrainConfig = serde_json::from_value(c.train.clone())
             .map_err(|e| Error::Config(format!("{shown}: folo.train is not a TrainConfig: {e}")))?;
         super::swarm::check_resume(&c.train, opts.swarm.as_ref().map_or(1, |s| s.size()))?;
-        let (data, shared_ram) = source.resolve(&cfg)?;
+        let (data, shared) = source.resolve(&cfg)?;
         cfg.workers = overrides.workers.unwrap_or(cfg.workers);
         cfg.device = overrides.device.unwrap_or(cfg.device);
         cfg.data_format = overrides.data_format.unwrap_or(cfg.data_format);
@@ -198,7 +199,7 @@ impl Trainer {
         }
         validate_setup(&cfg, &data, &opts, true)?;
         let mut t =
-            Self::build(cfg, data, opts, Some(&c.train), Some(&file.metadata().config), None, shared_ram)?;
+            Self::build(cfg, data, opts, Some(&c.train), Some(&file.metadata().config), None, shared)?;
         let ema = t.ema.as_mut().map(|e| e as &mut dyn EmaState);
         let r = file.resume_with_extras(
             &t.model,
@@ -290,7 +291,7 @@ impl Trainer {
         resume_train: Option<&serde_json::Value>,
         initial_config: Option<&ModelConfig>,
         pretrained: Option<&(PathBuf, ModelFile)>,
-        shared_ram: Option<Arc<RamCache>>,
+        shared: Shared,
     ) -> Result<Self> {
         let is_resume = resume_train.is_some();
         let (n_train, nc) = (data.train.len(), data.classes.len());
@@ -356,7 +357,10 @@ impl Trainer {
             .filter(|d| d.has_vfm())
             .map(|d| -> Result<_> {
                 let spec = d.vfm_dir.as_deref().expect("validated vfm_dir");
-                let store = std::sync::Arc::new(VfmStore::open_spec(spec)?);
+                let store = match shared.features {
+                    Some(store) => store,
+                    None => Arc::new(VfmStore::open_spec(spec)?),
+                };
                 let matched = (0..n_train)
                     .filter(|&i| data.train.image_path(i).and_then(|p| store.lookup_path(p)).is_some())
                     .count();
@@ -441,7 +445,7 @@ impl Trainer {
             vfm_p4,
         };
         let ignore_below = if rfs_positives_only { cfg.loss.pseudo_ignore_below } else { 0.0 };
-        let loader = match shared_ram {
+        let loader = match shared.ram {
             Some(ram) => DataLoader::new_with_shared_ram(data.train.clone(), loader_cfg, ignore_below, ram)?,
             None => DataLoader::new_with_rfs_ignore_below(data.train.clone(), loader_cfg, ignore_below)?,
         };
@@ -657,6 +661,8 @@ impl Trainer {
             wiou_iou_mean_o2o: 1.0,
             extra_meta: BTreeMap::new(),
             sources: None,
+            weights_file: None,
+            program: opts.program,
             last_saved: None,
             scaler,
             prefetched: None,

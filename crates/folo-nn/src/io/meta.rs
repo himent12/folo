@@ -627,6 +627,9 @@ impl Metadata {
     pub const RANK_TABLE: &str = "folo.rank_table";
     /// Optional compact JSON for a Box-Edges v1 table.
     pub const EDGE_TABLE: &str = "folo.edge_table";
+    /// SHA-256 of the start record of the training run that made the weights (docs/FORMAT.md). A file whose weights come
+    /// from several runs or were changed afterwards must not have it.
+    pub const START_RECORD: &str = "folo.start_record";
 
     /// Raw DFL-Rank JSON. Only the inference consumer validates the table schema.
     pub fn rank_table_json(&self) -> Option<&str> {

@@ -39,6 +39,8 @@ pub fn open_dataset_splits_path(
     open_dataset_splits_inner(path, &display, format, splits)
 }
 
+const ACCEPTED: &str = "a YOLO, COCO or Pascal VOC dataset folder, data.yaml, COCO .json or VOC .xml";
+
 fn open_dataset_splits_inner(
     path: &Path,
     display: &str,
@@ -46,8 +48,18 @@ fn open_dataset_splits_inner(
     splits: &[folo_data::Split],
 ) -> Result<(folo_data::LoadedDataset, String), CliError> {
     let opts = folo_data::OpenOptions { format, ..folo_data::OpenOptions::default() };
-    let accepted = "a YOLO, COCO or Pascal VOC dataset folder, data.yaml, COCO .json or VOC .xml";
-    let ds = open_path(path, display, accepted, || folo_data::open_splits(path, &opts, splits))?;
+    let ds = open_path(path, display, ACCEPTED, || folo_data::open_splits(path, &opts, splits))?;
+    Ok((ds, dataset_name(path)))
+}
+
+/// The training and validation images of a run with a start record, read completely ([`folo_data::open_recorded`]).
+pub fn open_dataset_recorded(
+    arg: &str,
+    format: folo_data::Format,
+) -> Result<(folo_data::LoadedDataset, String), CliError> {
+    let (path, splits) = (Path::new(arg), [folo_data::Split::Train, folo_data::Split::Val]);
+    let opts = folo_data::OpenOptions { format, ..folo_data::OpenOptions::default() };
+    let ds = open_path(path, arg, ACCEPTED, || folo_data::open_recorded(path, &opts, &splits))?;
     Ok((ds, dataset_name(path)))
 }
 

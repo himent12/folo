@@ -1,5 +1,7 @@
 //! Which files a run took weights from: the SHA-256 of its start weights and of its teachers.
 
+use std::path::PathBuf;
+
 use folo_nn::io::ModelFile;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::preset::coco::sha256_hex;
 
 /// [`SourceFiles::weights`] of a run that started from random weights.
-const NONE: &str = "none";
+pub(super) const NONE: &str = "none";
 
 /// The weights files a run used, each as the SHA-256 (lowercase hex) of the bytes that were loaded.
 ///
@@ -72,7 +74,7 @@ impl SourceFiles {
 }
 
 impl Trainer {
-    fn teacher_sha256(&self) -> Vec<String> {
+    pub(super) fn teacher_sha256(&self) -> Vec<String> {
         self.teacher.as_ref().map_or_else(Vec::new, |t| t.sha256().to_vec())
     }
 
@@ -82,8 +84,9 @@ impl Trainer {
     }
 
     /// Records the files of a new run.
-    pub(super) fn record_sources(&mut self, weights: Option<&ModelFile>) {
-        self.sources = Some(SourceFiles::new(weights, self.teacher_sha256()));
+    pub(super) fn record_sources(&mut self, weights: Option<&(PathBuf, ModelFile)>) {
+        self.sources = Some(SourceFiles::new(weights.map(|(_, file)| file), self.teacher_sha256()));
+        self.weights_file = weights.map(|(path, _)| path.clone());
     }
 
     /// Takes over the record of the checkpoint `shown` with the settings `train`, and compares the teachers with it.

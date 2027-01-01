@@ -129,6 +129,13 @@ pub(super) fn sets_distill(sets: &[String], key: &str) -> bool {
     })
 }
 
+/// Whether `--set` turns the start record on. The dataset is opened for it, before the other settings are known.
+pub(super) fn sets_start_record(sets: &[String]) -> Result<bool, CliError> {
+    let of_it = |s: &&String| s.split_once('=').is_some_and(|(key, _)| key.trim() == "start_record");
+    let sets: Vec<String> = sets.iter().filter(of_it).cloned().collect();
+    Ok(apply_sets(TrainConfig::default(), &sets)?.start_record)
+}
+
 fn seed_defaults(dst: &mut serde_json::Value, src: serde_json::Value) {
     if let (serde_json::Value::Object(d), serde_json::Value::Object(s)) = (dst, src) {
         for (k, val) in s {
@@ -171,6 +178,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "max_time_secs": null, "classes": null, "single_cls": false, "fraction": 1.0,
             "rect_train": false, "cls_weights": null, "auto_cls_weights": 0.0, "plots": false,
             "trackers": { "csv": false, "tensorboard": false, "jsonl": false, "webhook": null },
+            "start_record": false,
         }),
     );
     seed_defaults(

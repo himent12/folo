@@ -148,6 +148,7 @@ impl Trainer {
         }
         meta.created = Some(rfc3339_now());
         meta.extra.insert("folo.epoch".into(), (epoch + 1).to_string());
+        self.name_start_record(&mut meta.extra);
         let mut map = meta.to_map();
         map.insert("folo.fused".into(), "false".into());
         Ok(map)
@@ -165,6 +166,7 @@ impl Trainer {
         meta.created = Some(rfc3339_now());
         meta.extra.insert("folo.epoch".into(), (epoch + 1).to_string());
         meta.extra.insert(STEP_KEY.into(), step.to_string());
+        self.name_start_record(&mut meta.extra);
         let map = meta.to_map();
         let mut tensors: Vec<(String, folo_core::Tensor)> =
             self.model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();

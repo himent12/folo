@@ -261,6 +261,7 @@ fn condense_checkpoint_strips_ema_and_optim_and_supports_recovery_finetune() {
     ckpt_meta.extra.insert(crate::train::WIOU_IOU_MEAN_KEY.into(), "0.512".into());
     ckpt_meta.extra.insert(crate::train::WIOU_IOU_MEAN_O2O_KEY.into(), "0.487".into());
     ckpt_meta.extra.insert(crate::train::NONFINITE_STREAK_KEY.into(), "3".into());
+    ckpt_meta.extra.insert(Metadata::START_RECORD.into(), "ab".repeat(32));
     ckpt_meta.extra.insert(quant::META_KEY.into(), r#"{"version":1}"#.into());
     let ckpt_path = dir.join("last.folo");
     let rng_state = RngState::default();
@@ -309,6 +310,7 @@ fn condense_checkpoint_strips_ema_and_optim_and_supports_recovery_finetune() {
         "folo.optim",
         Metadata::RANK_TABLE,
         Metadata::EDGE_TABLE,
+        Metadata::START_RECORD,
         quant::META_KEY,
         crate::train::NONFINITE_STREAK_KEY,
         crate::train::WIOU_IOU_MEAN_KEY,

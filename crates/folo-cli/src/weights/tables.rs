@@ -58,6 +58,9 @@ pub(crate) fn inspect(path: &Path) -> Result<Value, CliError> {
         "rank_table": meta.rank_table_json().is_some(), "edge_table": meta.edge_table_json().is_some(),
         "coco_fit": file_has_coco_fit(&file),
     });
+    if let Some(sha256) = meta.extra.get(Metadata::START_RECORD) {
+        summary["start_record"] = json!(sha256);
+    }
     Epochs::report(Epochs::of(&file).as_ref(), &mut summary);
     Ok(summary)
 }

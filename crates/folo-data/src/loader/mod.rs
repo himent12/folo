@@ -124,6 +124,8 @@ impl Shared {
             };
             match got {
                 Ok(f) => return Ok(f),
+                // Another picture in its place would hide that the dataset is not the recorded one.
+                Err(e @ DataError::Changed { .. }) => return Err(e),
                 Err(e) => {
                     self.failures
                         .lock()
@@ -387,6 +389,11 @@ impl DataLoader {
     /// The configuration.
     pub fn config(&self) -> &LoaderConfig {
         &self.shared.cfg
+    }
+
+    /// The record in [`LoaderConfig::vfm`] of each image of the dataset, `None` for an image without one.
+    pub fn vfm_slots(&self) -> Option<&[Option<VfmLoc>]> {
+        self.shared.vfm_slots.as_deref()
     }
 
     /// Nominal output `[width, height]` in pixels (`[cfg.imgsz, cfg.imgsz]` for square loaders).

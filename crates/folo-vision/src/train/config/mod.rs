@@ -414,6 +414,10 @@ pub struct TrainConfig {
     /// Extra records of the run for other tools (`results.csv`, TensorBoard, JSON lines, a webhook), all off.
     #[serde(skip_serializing_if = "is_zero")]
     pub trackers: TrackerConfig,
+    /// Write what the run reads and starts from into [`START_RECORD_DIR`](super::START_RECORD_DIR) of its folder before
+    /// the first step, and compare a resumed run with it (docs/FORMAT.md). Needs [`folo_data::open_recorded`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_record: bool,
 }
 
 const DEFAULT_LORA_ALPHA: f32 = 16.0;
@@ -569,6 +573,7 @@ impl Default for TrainConfig {
             auto_cls_weights: 0.0,
             plots: false,
             trackers: TrackerConfig::default(),
+            start_record: false,
         }
     }
 }
