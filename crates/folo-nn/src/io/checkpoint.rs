@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::file::{FoloFile, LoadOptions, LoadReport, ModelFile, Namespace, Purpose};
 use super::meta::{FileKind, Metadata};
 use super::task::FileMetadata;
-use super::{ensure_err, parse_json, req_meta, safetensors, to_json};
+use super::{ensure_err, parse_json, req_meta, to_json};
 use crate::ema::{EmaContract, EmaState};
 use crate::module::Module;
 use crate::optim::{OptimContract, OptimKind, Optimizer};
@@ -483,14 +483,14 @@ pub fn save_checkpoint(path: impl AsRef<Path>, meta: &Metadata, parts: &Checkpoi
     save_checkpoint_any(path, &FileMetadata::Detect(meta.clone()), parts)
 }
 
-/// Write a checkpoint for any task atomically to `path`.
+/// Write a checkpoint for any task atomically to `path`, with its checksums.
 pub fn save_checkpoint_any(
     path: impl AsRef<Path>,
     meta: &FileMetadata,
     parts: &CheckpointParts<'_>,
 ) -> Result<()> {
     let (map, tensors) = checkpoint_contents_any(meta, parts)?;
-    safetensors::write_file(path.as_ref(), Some(&map), &tensors)
+    super::write_checkpoint(path.as_ref(), &map, &tensors)
 }
 
 /// Non-tensor state restored by [`ModelFile::resume`] or [`FoloFile::resume`].
@@ -520,7 +520,8 @@ fn optim_state_keys(kind: OptimKind) -> &'static [&'static str] {
 
 impl FoloFile {
     /// Resume training for any task without class-list checking: strictly load model, restore optimizer,
-    /// rebuild schedule, and restore EMA.
+    /// rebuild schedule, and restore EMA. It does not compare the checksum, so call
+    /// [`check_checkpoint`](super::check_checkpoint) first.
     pub fn resume(
         &self,
         model: &dyn Module,
@@ -814,6 +815,7 @@ impl FoloFile {
 
 impl ModelFile {
     /// Resume training: strictly load model, restore optimizer, rebuild schedule, and restore EMA.
+    /// As [`FoloFile::resume`], it does not compare the checksum.
     pub fn resume(
         &self,
         model: &dyn Module,

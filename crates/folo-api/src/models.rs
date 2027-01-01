@@ -42,7 +42,7 @@ api_structs! {
     Model {
         pub id: String => "Opaque id, e.g. `m_31aa`.", pub name: String => "Display name.", pub arch: Arch => "Architecture.",
         pub imgsz: u32 => "Training / inference image size.", pub classes: Vec<String> => "Class names.", pub params: u64 => "Parameter count.",
-        pub flops_g: f64 => "GFLOPs per image at `imgsz`. For a model with a `task`: of the detector inside it, or 0 without one.", pub bytes: u64 => "File size in bytes.", pub created: String => "RFC 3339 creation time.",
+        pub flops_g: f64 => "GFLOPs per image at `imgsz`, counted from the model's settings, two per multiply-add. For a model with a `task`: of the detector inside it, or 0 without one.", pub bytes: u64 => "File size in bytes.", pub created: String => "RFC 3339 creation time.",
         pub run_id: Option<String> => "The run that produced it, if any.", pub metrics: Option<ModelMetrics> => "Validation metrics of these weights, if known.",
         @def pub head: Head => "Detection head (docs/MODEL.md §6.6), from the file's `folo.config`: `o2o` models predict with the NMS-free one-to-one branch. Additive: older servers leave it out, which reads as `o2m`.",
         @def pub trained_with: Option<TrainedWith> => "How the weights were trained, from the file's `folo.train` (training checkpoints have it); `null` for files without it (exports, imported weights). Additive: missing reads as `null`.",

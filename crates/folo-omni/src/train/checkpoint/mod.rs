@@ -15,7 +15,8 @@ use folo_data::Dataset;
 use folo_data::world::{ActionSpace, WorldDataset};
 use folo_nn::amp::GradScaler;
 use folo_nn::io::{
-    BestState, CheckpointParts, FileKind, FileMetadata, FoloFile, Resumed, RngState, save_checkpoint_any,
+    BestState, CheckpointParts, FileKind, FileMetadata, FoloFile, Resumed, RngState, check_checkpoint,
+    save_checkpoint_any,
 };
 use folo_nn::optim::Optimizer;
 use folo_nn::{EmaState, LrSchedule, Module};
@@ -276,14 +277,16 @@ pub fn inspect_omni_checkpoint(path: impl AsRef<Path>) -> Result<(OmniWeightsMet
 }
 
 /// Open an omni checkpoint and restore `model`, `optimizer`, optional `ema`, `schedule`, `rng`, and
-/// optional `GradScaler` in place for bit-exact continuation.
+/// optional `GradScaler` in place for bit-exact continuation. A file that does not match its checksum is refused.
 pub fn resume_omni_checkpoint(
     path: impl AsRef<Path>,
     model: &FoloOmniModel,
     optimizer: &mut dyn Optimizer,
     ema: Option<&mut dyn EmaState>,
 ) -> Result<OmniResumed> {
+    let path = path.as_ref();
     let (file, meta) = open_omni_ckpt_header(path)?;
+    check_checkpoint(&file, path, &folo_api::json::path(path))?;
     let cm = file.as_custom_metadata().expect("checked");
     ensure_omni!(
         meta.model.same_architecture(model.config()),

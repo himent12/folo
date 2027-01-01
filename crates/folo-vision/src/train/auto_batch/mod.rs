@@ -11,8 +11,8 @@ use folo_gpu::{AllocationKind, HeadroomBlocker, HeadroomEstimate, MemoryBudget};
 use folo_nn::optim::{OptimKind, accumulate_steps};
 use serde::{Deserialize, Serialize};
 
-pub use footprint::MemoryFootprint;
 use footprint::{FIXED_WORKSPACE_BYTES, FootprintDetails, estimate_footprint_details};
+pub use footprint::{MemoryFootprint, forward_gflops};
 use wgrad::max_wgrad_scratch_bytes;
 
 use super::TrainConfig;
