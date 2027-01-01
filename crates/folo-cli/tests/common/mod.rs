@@ -715,6 +715,17 @@ pub fn edit_folo_meta(path: &Path, f: impl FnOnce(&mut serde_json::Map<String, V
     out.extend_from_slice(&bytes[end..]);
     std::fs::write(path, out).unwrap();
 }
+/// Flips one bit in the first tensor whose name starts with `tensor`, as a broken copy would.
+pub fn damage(path: &Path, tensor: &str) {
+    let at = {
+        let file = folo_nn::io::FoloFile::open(path).unwrap();
+        file.tensor_infos().iter().find(|t| t.name.starts_with(tensor)).unwrap().offsets.0
+    };
+    let mut bytes = std::fs::read(path).unwrap();
+    let data = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    bytes[data + at] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+}
 /// Insert or replace string metadata entries in a test checkpoint.
 pub fn insert_meta_keys(path: &Path, pairs: &[(&str, &str)]) {
     edit_folo_meta(path, |m| {

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use folo_api::json;
 use folo_nn::io::{FileKind, FileMetadata};
-use folo_omni::{inspect_omni_meta, load_omni_weights, omni_task_kind};
+use folo_omni::{inspect_omni_meta, load_omni_weights_from_file, omni_task_kind};
 use serde_json::json;
 
 use crate::bench::rt_err;
@@ -41,7 +41,7 @@ pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
         .hint("pass another --output path, or delete the existing file first"));
     }
     let t0 = Instant::now();
-    let (source, opened_cm) = open_folo_for_export(
+    let (file, source, opened_cm) = open_folo_for_export(
         &args.model,
         omni_task_kind(),
         "omni",
@@ -56,7 +56,8 @@ pub(super) fn export(args: OmniExportArgs, out: Out) -> Result<(), CliError> {
         (cm.metrics, extra)
     });
 
-    let (model, meta) = load_omni_weights(&args.model).map_err(|e| omni_weights_error(&args.model, e))?;
+    let (model, meta) = load_omni_weights_from_file(&file).map_err(|e| omni_weights_error(&args.model, e))?;
+    drop(file);
     let (dtype, _, format_name, dtype_str) = export_dtype_info(matches!(args.dtype, OmniExportDtypeArg::F16));
     let mut cm =
         meta.to_custom_metadata(FileKind::Weights, metrics).map_err(|e| omni_error("omni export", e))?;

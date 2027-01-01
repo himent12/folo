@@ -511,10 +511,10 @@ one is no error: older versions of FOLO do not write them. Zeros or parts of ano
 layout valid, so the acceptance rules above do not find them.
 - **Resume** compares `data_crc32` before the run starts, and refuses the file if it differs. If `ema_crc32` of a
   detector still matches then, the message says how a new run starts from the averaged weights.
-- **A command that writes the weights of a detector to a new file** compares before it starts, and refuses the file if
-  the value differs. The new file would have the damage too, and nothing would show it there. `export`, `quantize`,
-  `weights condense` and `weights soup` read only the averaged weights, so they follow the next rule. `weights tables`
-  and `weights soup --no-ema` compare `data_crc32`.
+- **A command that writes weights to a new file** compares before it starts, and refuses the file if the value differs.
+  The new file would have the damage too, and nothing would show it there. `export`, `world export`, `omni export`,
+  `quantize`, `weights condense` and `weights soup` read only the averaged weights, so they follow the next rule.
+  `weights tables` and `weights soup --no-ema` compare `data_crc32`.
 - **A new run** compares the files that it starts from, before it prepares anything. `--weights` reads the trained
   weights, so `data_crc32` counts. With `transfer_load_ema`, as a teacher, and as the start of an omni model, a file is
   read for its averaged weights, so the next rule counts. If only the trained weights are damaged, the message says how
@@ -525,7 +525,8 @@ layout valid, so the acceptance rules above do not find them.
 - **A tool that changes tensor bytes or their order** must write new values or remove both keys. Otherwise an old value
   makes a good file look damaged, and a run does not start from it. A tool that changes only the metadata keeps them.
 
-`step.folo` and the snapshots of single epochs are weights files. They have no checksum, so damage in them stays unseen.
+`step.folo`, the snapshots of single epochs and the `best.folo` of World and Omni runs are weights files. They have no
+checksum, so damage in them stays unseen.
 
 This gives a checkpoint that you changed on purpose new values. Do not use it on a file that was damaged, because the
 damage stays in it:

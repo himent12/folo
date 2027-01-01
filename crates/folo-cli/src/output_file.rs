@@ -7,6 +7,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use folo_vision::train::{Reads, check_weights};
+
 use crate::output::{CliError, ExitCode};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -334,14 +336,16 @@ pub(crate) struct InspectSummary {
     pub(crate) cm: folo_nn::io::CustomMetadata,
 }
 
-/// Open a `.folo` file and verify its `TaskKind`, returning `(source, custom_metadata)`.
+/// Open a `.folo` file, verify its `TaskKind` and refuse a damaged checkpoint, returning
+/// `(file, source, custom_metadata)`. The caller loads the weights from `file`, so they are the
+/// ones that were compared.
 pub(crate) fn open_folo_for_export(
     model_path: &Path,
     expected_task: folo_nn::io::TaskKind,
     expected_label: &str,
     wrong_task_hint: &str,
     map_err: impl FnOnce(folo_nn::Error) -> CliError,
-) -> Result<(&'static str, Option<folo_nn::io::CustomMetadata>), CliError> {
+) -> Result<(folo_nn::io::FoloFile, &'static str, Option<folo_nn::io::CustomMetadata>), CliError> {
     let opened = folo_nn::io::FoloFile::open(model_path).map_err(map_err)?;
     if opened.task() != expected_task {
         return Err(CliError::new(
@@ -355,7 +359,11 @@ pub(crate) fn open_folo_for_export(
         )
         .hint(wrong_task_hint));
     }
-    Ok((if opened.has_ema() { "ema" } else { "model" }, opened.as_custom_metadata().cloned()))
+    check_weights(model_path, &opened, Reads::Averaged)
+        .map_err(|e| crate::engine::engine_error("export", e))?;
+    let (source, metadata) =
+        (if opened.has_ema() { "ema" } else { "model" }, opened.as_custom_metadata().cloned());
+    Ok((opened, source, metadata))
 }
 
 /// Write exported tensors to an already-staged [`OutputFile`], returning `(published_path, file_bytes)`.

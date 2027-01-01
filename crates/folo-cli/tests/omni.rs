@@ -25,8 +25,8 @@ mod temporal_confidence;
 
 use common::{
     Cli, OmniOptions, assert_describe_words, assert_described_args, assert_files, assert_match, assert_near,
-    assert_omits, assert_scores_desc, described_arg, events_of, first_event, read_json, save_tiny_omni,
-    tiny_omni, varr, vf, vs, vu, write_rgb,
+    assert_omits, assert_scores_desc, damage, described_arg, events_of, first_event, read_json,
+    save_tiny_omni, tiny_omni, varr, vf, vs, vu, write_rgb,
 };
 use folo_api::{OmniEvalReport, OmniRealWorldScorecard};
 use folo_core::rng::Rng;
@@ -160,6 +160,13 @@ fn omni_train_joint_resume_transfer_and_modes() {
     assert_match(first_event(&res, "step"), json!({"step": 1, "target_steps": 1, "total_step": 3}));
     assert_match(res.last().unwrap(), json!({"event": "done", "steps_completed": 3}));
     assert_eq!(std::fs::read(&best_w).unwrap(), best_before);
+
+    std::fs::copy(&last_ckpt, t.join("bad.folo")).unwrap();
+    t.ok("omni export --model @bad.folo --output @from-whole.folo");
+    damage(&t.join("bad.folo"), "detect_head.");
+    let says = "bad.folo does not match its checksum: it is damaged";
+    t.err_msg(1, "invalid_weights", says, "omni export --model @bad.folo --output @from-bad.folo");
+    assert!(!t.join("from-bad.folo").exists());
 
     t.ok("omni synth --env arena --out @short_arena --episodes 2 --steps 2 --size 32 --val-fraction 0.5 --seed 12");
     t.bad("omni train --dataset @short_arena --output @should_not_exist --scale tiny-test --mode joint --device cpu --epochs 1 --batch 2 --context 2 --val-every 1 --no-ema");

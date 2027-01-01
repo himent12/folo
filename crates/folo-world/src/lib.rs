@@ -128,7 +128,7 @@ pub use eval::{DEFAULT_EVAL_BATCH_SIZE, WorldEvalConfig, WorldEvalResult, WorldE
 pub use flow::{FlowLoss, FlowObjective, FlowObjectiveConfig, apply_context_noise, split_meanflow_target};
 pub use io::{
     WORLD_FAMILY, WORLD_FORMAT_SPEC, WORLD_FORMAT_SPEC_V1, WORLD_FORMAT_SPEC_V2, WorldWeightsMeta,
-    load_world_weights_from_bytes, write_world_weights_to_bytes,
+    load_world_weights_from_bytes, load_world_weights_from_file, write_world_weights_to_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use io::{
@@ -164,7 +164,7 @@ pub use vae::{
     VaeAugmentConfig, VaeDomainShiftMetrics, VaeLoss, VaeLossConfig, WORLD_VAE_FAMILY, WORLD_VAE_FORMAT_SPEC,
     WORLD_VAE_TASK, WorldVae, WorldVaeConfig, WorldVaeMeta, augment_vae_batch, augment_vae_pair,
     evaluate_vae_domain_shift, evaluate_vae_domain_shift_async, load_world_vae_from_bytes,
-    world_vae_task_kind, write_world_vae_to_bytes,
+    load_world_vae_from_file, world_vae_task_kind, write_world_vae_to_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use vae::{

@@ -10,7 +10,7 @@ use folo_data::world::WorldDataset;
 use folo_nn::io::{FileKind, FileMetadata, rename_over};
 use folo_world::{
     WORLD_VAE_TASK, WorldError, WorldVae, WorldVaeConfig, WorldVaeMeta, WorldVaeTrainConfig, WorldVaeTrainer,
-    inspect_world_vae_meta, load_world_vae, world_vae_task_kind,
+    inspect_world_vae_meta, load_world_vae, load_world_vae_from_file, world_vae_task_kind,
 };
 use serde_json::json;
 
@@ -197,7 +197,7 @@ fn export(args: WorldVaeExportArgs, out: Out) -> Result<(), CliError> {
     )?;
 
     let t0 = Instant::now();
-    let (_, opened_cm) = open_folo_for_export(
+    let (file, _, opened_cm) = open_folo_for_export(
         &args.model,
         world_vae_task_kind(),
         WORLD_VAE_TASK,
@@ -206,7 +206,9 @@ fn export(args: WorldVaeExportArgs, out: Out) -> Result<(), CliError> {
     )?;
     let metrics = opened_cm.and_then(|cm| cm.metrics);
 
-    let (model, meta) = load_world_vae(&args.model).map_err(|e| world_vae_weights_error(&args.model, e))?;
+    let (model, meta) =
+        load_world_vae_from_file(&file).map_err(|e| world_vae_weights_error(&args.model, e))?;
+    drop(file);
     let (dtype, _, format_name, dtype_str) =
         export_dtype_info(matches!(args.dtype, WorldExportDtypeArg::F16));
     let fm = FileMetadata::from(

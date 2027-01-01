@@ -66,8 +66,8 @@ pub use engine::{
 };
 pub use error::{OmniError, Result};
 pub use io::{
-    OMNI_FAMILY, OMNI_FORMAT_SPEC, OMNI_TASK, OmniWeightsMeta, load_omni_weights_from_bytes, omni_task_kind,
-    validate_omni_header_tensors, write_omni_weights_to_bytes,
+    OMNI_FAMILY, OMNI_FORMAT_SPEC, OMNI_TASK, OmniWeightsMeta, load_omni_weights_from_bytes,
+    load_omni_weights_from_file, omni_task_kind, validate_omni_header_tensors, write_omni_weights_to_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use io::{

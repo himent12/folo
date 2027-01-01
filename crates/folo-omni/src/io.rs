@@ -157,7 +157,7 @@ pub fn write_omni_weights_to_bytes(
 /// [`FoloOmniModel`] (`wasm32`-safe).
 pub fn load_omni_weights_from_bytes(bytes: Vec<u8>) -> Result<(FoloOmniModel, OmniWeightsMeta)> {
     let file = FoloFile::from_bytes(bytes)?;
-    load_from_opened_file(&file)
+    load_omni_weights_from_file(&file)
 }
 
 fn parse_meta_from_file(file: &FoloFile) -> Result<OmniWeightsMeta> {
@@ -253,7 +253,9 @@ pub fn validate_omni_header_tensors(container: &Container, meta: &OmniWeightsMet
     validate_omni_sentinels(meta, |name| container.tensors.iter().find(|t| t.name == name))
 }
 
-fn load_from_opened_file(file: &FoloFile) -> Result<(FoloOmniModel, OmniWeightsMeta)> {
+/// As [`load_omni_weights_from_bytes`], from a file that is already open. So a caller can compare its checksum
+/// first and load the same bytes.
+pub fn load_omni_weights_from_file(file: &FoloFile) -> Result<(FoloOmniModel, OmniWeightsMeta)> {
     let meta = parse_meta_from_file(file)?;
     validate_omni_sentinels(&meta, |name| file.info(name))?;
 
@@ -269,7 +271,9 @@ mod native {
 
     use folo_nn::io::{FileKind, FileMetadata, FloatDType, FoloFile, export_module_any, save_weights_any};
 
-    use super::{OmniWeightsMeta, check_meta_matches_model, load_from_opened_file, parse_meta_from_file};
+    use super::{
+        OmniWeightsMeta, check_meta_matches_model, load_omni_weights_from_file, parse_meta_from_file,
+    };
     use crate::error::Result;
     use crate::model::FoloOmniModel;
 
@@ -316,7 +320,7 @@ mod native {
     ) -> Result<(FoloOmniModel, OmniWeightsMeta, std::collections::BTreeMap<String, String>)> {
         let file = FoloFile::open(path)?;
         let extra = file.as_custom_metadata().map(|cm| cm.extra.clone()).unwrap_or_default();
-        let (model, meta) = load_from_opened_file(&file)?;
+        let (model, meta) = load_omni_weights_from_file(&file)?;
         Ok((model, meta, extra))
     }
 

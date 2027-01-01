@@ -104,6 +104,7 @@ mod tests {
 
     const TRAINED: &str = "backbone.stem.conv.weight";
     const AVERAGED: &str = "ema.backbone.stem.conv.weight";
+    const OPTIMIZER: &str = "optim.backbone.stem.conv.weight.momentum_buffer";
     /// Integers, which no average holds.
     const INDEX: &str = "backbone.index";
 
@@ -138,13 +139,18 @@ mod tests {
         std::fs::read(path).unwrap()
     }
 
-    /// What [`intact`] says about `bytes` with one bit of the tensor `name` flipped, for the averaged weights and for all.
-    fn flipped(bytes: &[u8], name: &str) -> [Option<bool>; 2] {
+    /// `bytes` with one bit of the tensor `name` flipped.
+    fn flip(bytes: &[u8], name: &str) -> Vec<u8> {
         let at = FoloFile::from_bytes(bytes.to_vec()).unwrap().info(name).unwrap().offsets.0;
         let data = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
         let mut bytes = bytes.to_vec();
         bytes[data + at] ^= 1;
-        answers(bytes)
+        bytes
+    }
+
+    /// What [`intact`] says about such bytes, for the averaged weights and for all.
+    fn flipped(bytes: &[u8], name: &str) -> [Option<bool>; 2] {
+        answers(flip(bytes, name))
     }
 
     fn answers(bytes: Vec<u8>) -> [Option<bool>; 2] {
@@ -170,6 +176,7 @@ mod tests {
         let plain = checkpoint(&path, true, false);
         assert_eq!(answers(plain.clone()), [good, good]);
         assert_eq!(flipped(&plain, TRAINED), [good, bad]);
+        assert_eq!(flipped(&plain, OPTIMIZER), [good, bad]);
         assert_eq!(flipped(&plain, AVERAGED), [bad, bad]);
         // Without the value of the averaged weights the one of the whole file answers, and without that nothing does.
         let old = without(&plain, EMA_CRC_KEY);
@@ -188,6 +195,10 @@ mod tests {
         let no_average = checkpoint(&path, false, false);
         assert_eq!(answers(no_average.clone()), [good, good]);
         assert_eq!(flipped(&no_average, TRAINED), [bad, bad]);
+        // The checksum of the whole file is the only one then. The message names the file, as the weights can be good.
+        let damaged = FoloFile::from_bytes(flip(&no_average, OPTIMIZER)).unwrap();
+        let error = check_weights(&path, &damaged, Reads::Averaged).unwrap_err().to_string();
+        assert!(error.contains("last.folo does not match its checksum: it is damaged, or"), "{error}");
     }
 
     #[test]

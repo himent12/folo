@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use folo_api::json;
 use folo_nn::io::{FileKind, FileMetadata, TaskKind};
-use folo_world::{inspect_world_meta, load_world_weights};
+use folo_world::{inspect_world_meta, load_world_weights_from_file};
 use serde_json::json;
 
 use crate::cli::{WorldExportArgs, WorldExportDtypeArg, WorldInspectArgs};
@@ -24,7 +24,7 @@ pub(super) fn export(args: WorldExportArgs, out: Out) -> Result<(), CliError> {
         "pass a `.folo` world weights or checkpoint file written by `folo world train`",
     )?;
     let t0 = Instant::now();
-    let (source, opened_cm) = open_folo_for_export(
+    let (file, source, opened_cm) = open_folo_for_export(
         &args.model,
         TaskKind::World,
         "world",
@@ -33,7 +33,9 @@ pub(super) fn export(args: WorldExportArgs, out: Out) -> Result<(), CliError> {
     )?;
     let metrics = opened_cm.and_then(|cm| cm.metrics);
 
-    let (model, meta) = load_world_weights(&args.model).map_err(|e| world_weights_error(&args.model, e))?;
+    let (model, meta) =
+        load_world_weights_from_file(&file).map_err(|e| world_weights_error(&args.model, e))?;
+    drop(file);
     let (dtype, suffix, format_name, dtype_str) =
         export_dtype_info(matches!(args.dtype, WorldExportDtypeArg::F16));
     let fm = FileMetadata::from(

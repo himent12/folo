@@ -132,14 +132,16 @@ pub fn write_world_vae_to_bytes(
 /// Parse an in-memory `.folo` (`folo.task = "world-vae"`) buffer into an eval-mode [`WorldVae`]
 /// (`wasm32`-safe).
 pub fn load_world_vae_from_bytes(bytes: Vec<u8>) -> Result<(WorldVae, WorldVaeMeta)> {
-    load_vae_from_opened_file(&FoloFile::from_bytes(bytes)?)
+    load_world_vae_from_file(&FoloFile::from_bytes(bytes)?)
 }
 
 fn parse_vae_meta(file: &FoloFile) -> Result<WorldVaeMeta> {
     Ok(parse_folo_meta(file, world_vae_task_kind(), WORLD_VAE_TASK, WorldVaeMeta::validate)?.1)
 }
 
-fn load_vae_from_opened_file(file: &FoloFile) -> Result<(WorldVae, WorldVaeMeta)> {
+/// As [`load_world_vae_from_bytes`], from a file that is already open. So a caller can compare its checksum
+/// first and load the same bytes.
+pub fn load_world_vae_from_file(file: &FoloFile) -> Result<(WorldVae, WorldVaeMeta)> {
     load_folo_module(file, parse_vae_meta, |f, meta| {
         validate_vae_header_shapes(f, &meta.vae)?;
         WorldVae::new(meta.vae.clone(), &mut Rng::seed(0))
@@ -152,7 +154,7 @@ mod native {
 
     use folo_nn::io::{FloatDType, FoloFile, export_module_any, save_weights_any};
 
-    use super::{WorldVaeMeta, checked_vae_metadata, load_vae_from_opened_file, parse_vae_meta};
+    use super::{WorldVaeMeta, checked_vae_metadata, load_world_vae_from_file, parse_vae_meta};
     use crate::error::Result;
     use crate::vae::WorldVae;
 
@@ -170,7 +172,7 @@ mod native {
 
     /// Open a `.folo` (`folo.task = "world-vae"`) weights file from disk into an eval-mode [`WorldVae`].
     pub fn load_world_vae(path: impl AsRef<Path>) -> Result<(WorldVae, WorldVaeMeta)> {
-        load_vae_from_opened_file(&FoloFile::open(path)?)
+        load_world_vae_from_file(&FoloFile::open(path)?)
     }
 
     /// Export unfused `F16` [`WorldVae`] inference weights (`folo.dtype = "F16"`, `folo.task = "world-vae"`)

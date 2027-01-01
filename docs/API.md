@@ -1842,7 +1842,9 @@ servers can ignore the parameter, so always use the returned ID when the start r
   → `WorldEvalReport` (`psnr_1step`, `ssim_1step`, `copy_last_delta_psnr`, `acs_acc`, `acs_div`, `rollout`,
   `step_ms`, `fps`, `reward_mae`, `done_f1`).
 - `POST /api/world/models/{id}/export` body `WorldExportSpec` (`{ "format"?: "folo-f16|folo-f32|onnx", "dynamic"?: false }`)
-  → `WorldExportResult` (`{ "path", "bytes", "format" }`). `onnx` answers `501 not_implemented`.
+  → `WorldExportResult` (`{ "path", "bytes", "format" }`). `onnx` answers `501 not_implemented`. A checkpoint whose
+  averaged weights do not match their [checksum](FORMAT.md#checksum-of-a-checkpoint) is `422 invalid_weights`. Only the
+  `last.folo` of a run has one (`{id}-last`).
 - `GET /api/world/models/{id}/weights` → raw `.folo` weights (`application/octet-stream` with `ETag`, `Last-Modified`,
   `Content-Disposition`, and `Range` support); `404 world_model_not_found`.
 - `DELETE /api/world/models/{id}` → `204`; `409 world_run_active` if its owning training run is still active.

@@ -19,7 +19,7 @@ pub use augment::{
 pub use config::{VaeUpsample, WorldVaeConfig};
 pub use io::{
     WORLD_VAE_FAMILY, WORLD_VAE_FORMAT_SPEC, WORLD_VAE_TASK, WorldVaeMeta, load_world_vae_from_bytes,
-    world_vae_task_kind, write_world_vae_to_bytes,
+    load_world_vae_from_file, world_vae_task_kind, write_world_vae_to_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use io::{export_world_vae_f16, inspect_world_vae_meta, load_world_vae, save_world_vae};

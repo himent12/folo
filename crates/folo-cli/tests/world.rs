@@ -8,7 +8,7 @@ mod world_plan;
 mod world_ux;
 
 use common::{
-    Cli, assert_describe_words, assert_match, events_of, save_tiny_model, varr, vf, vmap_str, vs, vu,
+    Cli, assert_describe_words, assert_match, damage, events_of, save_tiny_model, varr, vf, vmap_str, vs, vu,
 };
 use serde_json::json;
 
@@ -139,6 +139,16 @@ fn world_train_inspect_eval_bench_rollout_export_end_to_end() {
         let inf = t.ok(&format!("world inspect @{dst}"));
         assert_match(&inf, json!({"precision": dt, "kind": "weights", "scale": "folo-world-tiny"}));
     }
+
+    // An export reads the averaged weights, so only damage in those stops it.
+    let (last, bad) = (t.join("run/weights/last.folo"), t.join("bad.folo"));
+    std::fs::copy(&last, &bad).unwrap();
+    damage(&bad, "cond_embed.action.emb.weight");
+    t.ok("world export --model @bad.folo --output @from-averaged.folo");
+    damage(&bad, "ema.cond_embed.action.emb.weight");
+    let says = "bad.folo does not match its checksum: it is damaged";
+    t.err_msg(1, "invalid_weights", says, "world export --model @bad.folo --output @from-bad.folo");
+    assert!(!t.join("from-bad.folo").exists());
 }
 
 #[test]

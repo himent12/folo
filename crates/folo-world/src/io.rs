@@ -289,14 +289,16 @@ pub fn write_world_weights_to_bytes(
 ///
 /// Automatically loads EMA weights when present in a checkpoint file, matching `docs/FORMAT.md` rules.
 pub fn load_world_weights_from_bytes(bytes: Vec<u8>) -> Result<(FlowWorldModel, WorldWeightsMeta)> {
-    load_from_opened_file(&FoloFile::from_bytes(bytes)?)
+    load_world_weights_from_file(&FoloFile::from_bytes(bytes)?)
 }
 
 fn parse_world_meta(file: &FoloFile) -> Result<(&CustomMetadata, WorldWeightsMeta)> {
     parse_folo_meta(file, TaskKind::World, "world", WorldWeightsMeta::validate)
 }
 
-fn load_from_opened_file(file: &FoloFile) -> Result<(FlowWorldModel, WorldWeightsMeta)> {
+/// As [`load_world_weights_from_bytes`], from a file that is already open. So a caller can compare its checksum
+/// first and load the same bytes.
+pub fn load_world_weights_from_file(file: &FoloFile) -> Result<(FlowWorldModel, WorldWeightsMeta)> {
     load_folo_module(
         file,
         |f| Ok(parse_world_meta(f)?.1),
@@ -335,7 +337,7 @@ mod native {
     use folo_nn::{EmaState, LrSchedule};
 
     use super::{
-        WorldWeightsMeta, check_meta_matches_model, checked_weights_metadata, load_from_opened_file,
+        WorldWeightsMeta, check_meta_matches_model, checked_weights_metadata, load_world_weights_from_file,
         parse_world_meta,
     };
     use crate::error::{Result, WorldError};
@@ -355,7 +357,7 @@ mod native {
     /// Open a `.folo` (`TaskKind::World`) weights or checkpoint file from disk into an eval-mode
     /// [`FlowWorldModel`].
     pub fn load_world_weights(path: impl AsRef<Path>) -> Result<(FlowWorldModel, WorldWeightsMeta)> {
-        load_from_opened_file(&FoloFile::open(path)?)
+        load_world_weights_from_file(&FoloFile::open(path)?)
     }
 
     /// Export unfused `F16` inference weights (`folo.dtype = "F16"`, `folo.task = "world"`) atomically to `path`.

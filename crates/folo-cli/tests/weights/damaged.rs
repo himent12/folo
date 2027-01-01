@@ -7,7 +7,7 @@ use folo_data::synthetic::polygons::write_seg_yolo;
 use folo_data::{ImageFormat, synthetic::SyntheticConfig};
 use folo_nn::io::{DATA_CRC_KEY, EMA_CRC_KEY, ModelFile};
 
-use crate::common::{Cli, assert_no_temp_files, insert_meta_keys, tiny_model, write_synth_yolo};
+use crate::common::{Cli, assert_no_temp_files, damage, insert_meta_keys, tiny_model, write_synth_yolo};
 use crate::soup::save_with_ema;
 
 const BOTH: [&str; 2] = [DATA_CRC_KEY, EMA_CRC_KEY];
@@ -34,19 +34,16 @@ const READ_MORE: [&str; 2] = [
 fn checkpoint(path: &Path, keys: &[&str], damaged: Option<&str>) {
     let model = |seed| tiny_model(&["circle", "square"], Some(64), seed);
     save_with_ema(path, &model(1), &model(2), model(2));
-    let (train, at) = {
+    let train = {
         let file = ModelFile::open(path).unwrap();
         let mut train = file.checkpoint().unwrap().train.clone();
         assert!(BOTH.iter().all(|&key| train[key].is_u64()));
         train.as_object_mut().unwrap().retain(|key, _| !BOTH.contains(&&**key) || keys.contains(&&**key));
-        (train.to_string(), damaged.map(|name| file.info(name).unwrap().offsets.0))
+        train.to_string()
     };
     insert_meta_keys(path, &[("folo.train", train.as_str())]);
-    if let Some(at) = at {
-        let mut bytes = std::fs::read(path).unwrap();
-        let data = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-        bytes[data + at] ^= 1;
-        std::fs::write(path, bytes).unwrap();
+    if let Some(tensor) = damaged {
+        damage(path, tensor);
     }
 }
 

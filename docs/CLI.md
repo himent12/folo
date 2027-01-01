@@ -943,6 +943,10 @@ for example after a broken copy. Damage outside the averaged weights, such as in
 `weights tables`, which copies everything, `weights soup --no-ema`, and any of them if the checkpoint has no averaged
 weights. Weights files and checkpoints of older versions have no checksum, and are accepted as before.
 
+`world export` and `omni export` compare too. They read the averaged weights, or the trained ones if there are none. In
+these runs only `last.folo` is a checkpoint. `best.folo` is a weights file without a checksum, so nobody can see damage
+in it.
+
 Training compares the files that it reads, before it prepares the run:
 - `train --resume` needs the whole file.
 - `train --weights` starts from the trained weights, and refuses a checkpoint if anything in it is damaged. If its

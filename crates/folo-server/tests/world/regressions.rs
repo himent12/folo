@@ -288,6 +288,24 @@ async fn model_delete_active_and_completed_default_val_eval_export_collision_and
     let wdir = dir.join("world/runs").join(&run.id).join("weights");
     assert!(wdir.join("best.folo").is_file() && wdir.join("last.folo").is_file());
     let _: WorldModel = c.get(&format!("/api/world/models/{last_id}")).await;
+
+    // A checkpoint whose averaged weights do not match their checksum is not exported.
+    let (export, last) = (format!("/api/world/models/{last_id}/export"), wdir.join("last.folo"));
+    let _: WorldExportResult = c.post_ok(&export, json!({ "format": "folo-f32" })).await;
+    let exported = || std::fs::read_dir(dir.join("world/models")).unwrap().count();
+    let before = exported();
+    let at = {
+        let file = folo_nn::io::FoloFile::open(&last).unwrap();
+        file.tensor_infos().iter().find(|t| t.name.starts_with("ema.")).unwrap().offsets.0
+    };
+    let mut bytes = std::fs::read(&last).unwrap();
+    let data = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    bytes[data + at] ^= 1;
+    std::fs::write(&last, bytes).unwrap();
+    let error = c.err_post(&export, json!({ "format": "folo-f16" }), 422, "invalid_weights").await;
+    assert!(error.message.contains("last.folo does not match its checksum"), "{}", error.message);
+    assert_eq!(exported(), before);
+
     c.del(&format!("/api/world/models/{last_id}")).await;
     assert!(!wdir.join("last.folo").exists() && wdir.join("best.folo").is_file());
     c.err_get(&format!("/api/world/models/{last_id}"), 404, "world_model_not_found").await;

@@ -14,13 +14,14 @@ use folo_api::{
 };
 use folo_data::world::{ENV_NAMES, EnvConfig, WorldDataset as DataWorldDataset, create_env};
 use folo_nn::Module;
-use folo_nn::io::Namespace;
 use folo_nn::io::safetensors::Container;
+use folo_nn::io::{FoloFile, Namespace};
+use folo_vision::train::{Reads, check_weights};
 use folo_world::{
     LatentFlowWorldModel, RolloutEngine, SampleConfig, WORLD_VAE_TASK, WorldActionConfig, WorldEvalConfig,
     WorldEvaluator, WorldModel as _, WorldVaeMeta, WorldWeightsMeta, export_world_f16, export_world_vae_f16,
-    inspect_world_meta, inspect_world_vae_meta, load_world_vae, load_world_vae_from_bytes,
-    load_world_weights_from_bytes, save_world_vae, save_world_weights,
+    inspect_world_meta, inspect_world_vae_meta, load_world_vae, load_world_vae_from_file,
+    load_world_weights_from_bytes, load_world_weights_from_file, save_world_vae, save_world_weights,
 };
 use serde::{Deserialize, Serialize};
 
@@ -297,11 +298,12 @@ impl WorldModels {
         let creating = |e: std::io::Error| Error::io_at("creating", &name(1), e);
         let tmp = folo_nn::io::temp_path(&self.models_dir).map_err(creating)?;
         let out_path = (|| -> Result<PathBuf> {
-            let bytes = read_model_bytes(&mref.path, id)?;
+            let file = FoloFile::from_bytes(read_model_bytes(&mref.path, id)?).map_err(engine::nn_error)?;
+            check_weights(&mref.path, &file, Reads::Averaged).map_err(engine::engine_error)?;
             let f16 = spec.format == WorldExportFormat::FoloF16;
             match &mref.kind {
                 WorldWeightsKind::Flow(_) => {
-                    let (m, meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
+                    let (m, meta) = load_world_weights_from_file(&file).map_err(world_error)?;
                     if f16 {
                         export_world_f16(&tmp, &m, &meta, None)
                     } else {
@@ -310,7 +312,7 @@ impl WorldModels {
                     .map_err(world_error)?;
                 }
                 WorldWeightsKind::Vae => {
-                    let (v, meta) = load_world_vae_from_bytes(bytes).map_err(world_error)?;
+                    let (v, meta) = load_world_vae_from_file(&file).map_err(world_error)?;
                     if f16 {
                         export_world_vae_f16(&tmp, &v, &meta, None)
                     } else {
