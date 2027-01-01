@@ -1,4 +1,4 @@
-//! Idle sweeper that releases cached GPU buffers, predictors and image memory after inference inactivity.
+//! Idle sweeper that releases cached GPU and CPU buffers, predictors and image memory after inference inactivity.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -18,6 +18,8 @@ pub(super) struct GpuIdle {
     active: AtomicUsize,
     gpu_used: AtomicBool,
     gpu: AtomicUsize,
+    /// Whether requests, runs or dropped models may have left CPU buffers in the engine's cache since it was emptied.
+    cpu_used: AtomicBool,
     pub(super) release_after_ms: AtomicU64,
     pub(super) predictors_after_ms: AtomicU64,
 }
@@ -30,6 +32,7 @@ impl GpuIdle {
             active: AtomicUsize::new(0),
             gpu_used: AtomicBool::new(false),
             gpu: AtomicUsize::new(0),
+            cpu_used: AtomicBool::new(false),
             release_after_ms: AtomicU64::new(GPU_IDLE_RELEASE.as_millis() as u64),
             predictors_after_ms: AtomicU64::new(PREDICTOR_IDLE.as_millis() as u64),
         }
@@ -43,17 +46,32 @@ impl GpuIdle {
         Device::Gpu(self.gpu.load(Ordering::SeqCst))
     }
 
+    /// Whether no request has run for the release time.
+    fn unused(&self) -> bool {
+        // `active` first: a request that ends writes the time before it leaves `active`.
+        self.active.load(Ordering::SeqCst) == 0
+            && self.now_ms().saturating_sub(self.last_ms.load(Ordering::SeqCst))
+                >= self.release_after_ms.load(Ordering::Relaxed)
+    }
+
     /// Frees the memory kept for the next images when no request has needed it for the release time. Returns whether it
     /// did.
     fn release_images(&self, images: &ImageDecoder) -> bool {
-        // `active` first: a request that ends writes the time before it leaves `active`.
-        let unused = self.active.load(Ordering::SeqCst) == 0
-            && self.now_ms().saturating_sub(self.last_ms.load(Ordering::SeqCst))
-                >= self.release_after_ms.load(Ordering::Relaxed);
+        let unused = self.unused();
         if unused {
             images.clear();
         }
         unused
+    }
+
+    /// Frees the CPU buffers that the engine keeps for reuse (up to 1 GiB), once after each use and only when no request
+    /// has needed them for the release time. Returns whether it did.
+    fn release_cpu_buffers(&self) -> bool {
+        let release = self.unused() && self.cpu_used.swap(false, Ordering::SeqCst);
+        if release {
+            folo_core::cpu::clear_buffer_cache();
+        }
+        release
     }
 
     pub(super) fn using(self: &Arc<Self>) -> GpuUse {
@@ -89,6 +107,7 @@ impl Drop for GpuUse {
         if self.gpu.load(Ordering::SeqCst) {
             self.idle.gpu_used.store(true, Ordering::SeqCst);
         }
+        self.idle.cpu_used.store(true, Ordering::SeqCst);
         self.idle.last_ms.store(self.idle.now_ms(), Ordering::SeqCst);
         self.idle.active.fetch_sub(1, Ordering::SeqCst);
     }
@@ -116,6 +135,7 @@ pub(super) fn spawn_idle_sweeper(
             };
             g.release_images(&images);
             if g.active.load(Ordering::SeqCst) > 0 || runs.busy() {
+                g.cpu_used.store(true, Ordering::SeqCst);
                 continue;
             }
             let last = g.last_ms.load(Ordering::SeqCst);
@@ -125,7 +145,10 @@ pub(super) fn spawn_idle_sweeper(
                 if predictors.clear() {
                     g.gpu_used.store(true, Ordering::SeqCst);
                 }
+                // The weights of a dropped model on the CPU go into the buffer cache.
+                g.cpu_used.store(true, Ordering::SeqCst);
             }
+            g.release_cpu_buffers();
             if since >= g.release_after_ms.load(Ordering::Relaxed) && g.gpu_used.swap(false, Ordering::SeqCst)
             {
                 engine::release_gpu_memory(g.release_device());
@@ -183,5 +206,20 @@ mod tests {
         drop(request);
         assert!(idle.release_images(&images));
         assert_eq!(images.kept(), 0);
+    }
+
+    #[test]
+    fn cpu_buffers_are_freed_once_after_the_last_request() {
+        let idle = Arc::new(GpuIdle::new());
+        drop(idle.using());
+        assert!(!idle.release_cpu_buffers(), "before the release time");
+        idle.release_after_ms.store(0, Ordering::Relaxed);
+        let request = idle.using();
+        assert!(!idle.release_cpu_buffers(), "while a request runs");
+        drop(request);
+        assert!(idle.release_cpu_buffers());
+        assert!(!idle.release_cpu_buffers(), "nothing has used the CPU since");
+        drop(idle.using());
+        assert!(idle.release_cpu_buffers());
     }
 }

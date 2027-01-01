@@ -59,7 +59,7 @@ pub const MAX_SYNTHETIC_IMAGES: u64 = 100_000;
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(60);
 /// Memory of uploaded images kept for the next ones, enough for two 4K photos.
 const IMAGE_MEMORY: usize = 64 << 20;
-/// Idle time before releasing that memory and the GPU buffer pool's after inference.
+/// Idle time before releasing that memory, the GPU buffer pool's and the engine's CPU buffers after inference.
 pub const GPU_IDLE_RELEASE: Duration = Duration::from_secs(30);
 /// Idle time before dropping cached predictors.
 pub const PREDICTOR_IDLE: Duration = Duration::from_secs(300);
