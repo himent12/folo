@@ -277,7 +277,7 @@ define_args! {
 define_subcommands! {
     /// `folo weights`.
     pub enum WeightsCommand {
-        Tables(WeightsTablesArgs) => "Attach or strip detector calibration tables without changing tensor data.",
+        Tables(WeightsTablesArgs) => "Attach or strip detector calibration tables and the COCO mark without changing tensor data.",
         List => "Published weights, whether each is downloaded, and its cache path ($FOLO_WEIGHTS_DIR or\n<FOLO_HOME or ~/.folo>/weights).",
         Pull(WeightsPullArgs) => "Download published weights from the repository's GitHub release (over HTTPS; the GitHub CLI `gh`\nonly as a fallback when that is refused) and verify their SHA-256 against the release's SHA256SUMS.",
         #[command(allow_negative_numbers = true)] Soup(Box<WeightsSoupArgs>) => "Average two or more compatible `.folo` checkpoints or weights files into one model soup.",
@@ -298,7 +298,7 @@ define_subcommands! {
 
 define_args! {
     /// `folo weights tables`.
-    #[command(group(clap::ArgGroup::new("edits").args(["rank_table", "edge_table", "clear_rank_table", "clear_edge_table"]).required(true).multiple(true)))]
+    #[command(group(clap::ArgGroup::new("edits").args(["rank_table", "edge_table", "coco_fit", "clear_rank_table", "clear_edge_table", "clear_coco_fit"]).required(true).multiple(true)))]
     pub struct WeightsTablesArgs {
         @pos(input: PathBuf, "Detection .folo weights or checkpoint."),
         @arg(output: PathBuf, [short = 'o', long, value_name = "PATH"], "Write the updated .folo file atomically."),
@@ -306,6 +306,8 @@ define_args! {
         @arg(edge_table: Option<PathBuf>, [long, value_name = "JSON", conflicts_with = "clear_edge_table"], "Attach a Box-Edges v1 table."),
         @flag(clear_rank_table, "Remove the embedded DFL-Rank table."),
         @flag(clear_edge_table, "Remove the embedded Box-Edges table."),
+        @arg(coco_fit: bool, [long, conflicts_with = "clear_coco_fit"], "Mark a model trained on COCO, so `--preset balanced` and `accurate` use the score and edge rules fitted on COCO.\nIf a model with the 80 COCO classes was fine-tuned on other images, compare both ways on your own validation images first."),
+        @flag(clear_coco_fit, "Remove the mark, also from a published model."),
         @flag(overwrite, "Replace an existing output. The input and JSON files are protected."),
     }
     /// `folo weights pull`.

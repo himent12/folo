@@ -8,7 +8,7 @@ use folo_api::LogLevel;
 use folo_core::Device;
 use folo_core::rng::Rng;
 use folo_data::{DataLoader, Letterbox, LetterboxOptions, LoaderConfig, RamCache, VfmStore};
-use folo_nn::io::{BestState, ModelConfig, ModelFile};
+use folo_nn::io::{BestState, Metadata, ModelConfig, ModelFile};
 use folo_nn::optim::{GradAccumulator, OptimKind};
 use folo_nn::{
     DEFAULT_ONE_CYCLE_DIV_FACTOR, DEFAULT_ONE_CYCLE_PCT_START, EmaMode, EmaPowerConfig, EmaState, GradScaler,
@@ -27,6 +27,7 @@ use super::{
 use crate::error::{Error, Result};
 use crate::loss::LossConfig;
 use crate::model::{Detector, HeadMode};
+use crate::preset::COCO_FIT_META_KEY;
 
 /// The closing epochs a resumed run keeps: [`CLOSE_MOSAIC_KEY`] of its `folo.train`, or `min(close_mosaic, epochs)`.
 pub fn resumed_close_mosaic(train: &serde_json::Value, cfg: &TrainConfig) -> u32 {
@@ -262,6 +263,10 @@ impl Trainer {
         t.best = r.best;
         t.extra_meta = extra.clone();
         [AMP_KEY, WIOU_IOU_MEAN_KEY, WIOU_IOU_MEAN_O2O_KEY].into_iter().for_each(|k| {
+            t.extra_meta.remove(k);
+        });
+        // A calibration that was attached to the checkpoint belongs to its weights, not to those of later epochs.
+        [COCO_FIT_META_KEY, Metadata::RANK_TABLE, Metadata::EDGE_TABLE].into_iter().for_each(|k| {
             t.extra_meta.remove(k);
         });
         let parse_pos = |k: &str, def: f32| -> Result<f32> {
