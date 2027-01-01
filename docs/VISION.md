@@ -1094,16 +1094,16 @@ let tracks = tracker.update(&detections);
 ```
 
 - Every track then moves and ages by 15 frames instead of one. So somebody who walked on by more than their own width
-  keeps their ID. `track_buffer`, `age` and `frame_id` count camera frames, and `track_velocity` and `forecast` stay per
-  camera frame. Without a call nothing changes.
+  can keep their ID. `track_buffer`, `age` and `frame_id` count camera frames, and `track_velocity` and `forecast` stay
+  per camera frame. Without a call nothing changes.
 - An active track ends up where updates without detections would have taken it: from the second frame on it coasts like
   a hidden one. OC-SORT fills the gap of an active track too, as its re-update does for a hidden one.
 - Such updates would also say that all objects are gone, and `skip_frames` does not. Tracks that are not confirmed yet
   stay, and ByteTrack and BoT-SORT can still match an active track to a low score.
-- After a pause longer than `track_buffer`, an active track that is not found at once has one more update to be found.
-  One that was lost before the pause keeps its ID if it is found in the first update, and is gone otherwise.
+- After a pause longer than `track_buffer`, an active track that is not found at once has one more update to be found,
+  unless `track_buffer` is 0. One that was lost before the pause has only the first update.
 - Several calls add up until the next update, and `reset` clears them. An update that returns an error does not use them
-  up. A pause moves the boxes by 1,000 frames at most, however long it was.
+  up. A pause moves the boxes by 1,000 frames at most, however long it was. The counters have no such limit.
 - A camera warp that you pass yourself has to span the whole pause. The one that is found in the pixels does.
 
 **Masks and keypoints** go through any of the three with `update_segments` and `update_poses`:
@@ -1674,5 +1674,5 @@ The integration tests in `crates/folo-vision/tests/` are grouped into four binar
 `onnx_tasks.rs`), `train/` (`main.rs`,
 `assign_loss.rs`, `distill.rs`, `distill_weights.rs`, `wave7.rs`, `auto_batch.rs`, `harden.rs`, `normuon_frontier.rs`), `detect/`
 (`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `plot_inputs.rs`, `plots.rs`, `presets/` (`mod.rs`, `profile.rs`),
-`tile_tta.rs`, `track_advanced.rs`, `track_scenes.rs`, `track_tasks.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
+`tile_tta.rs`, `track_advanced.rs`, `track_scenes.rs`, `track_skip.rs`, `track_tasks.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
 `distill.rs`, `train_amp.rs`).

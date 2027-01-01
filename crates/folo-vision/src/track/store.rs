@@ -7,7 +7,12 @@ use super::shape::{Candidate, Shape};
 use super::{CoastingTrack, TrackConfig, TrackedDetection};
 
 /// The most steps that one pause moves a filter. So a stream that stood still for hours costs next to nothing.
-pub(super) const MOST_STEPS: u32 = 1000;
+pub(super) const MOST_STEPS: u64 = 1000;
+
+/// `count` and `frames` more, at most `u32::MAX`.
+fn plus(count: u32, frames: u64) -> u32 {
+    u32::try_from(frames.saturating_add(count.into())).unwrap_or(u32::MAX)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrackState {
@@ -50,12 +55,20 @@ pub(crate) struct Track<F = KalmanBox, M = ()> {
 impl<F: BoxFilter, M: Memory<F>> Track<F, M> {
     /// Lets the track age and move by `frames` camera frames. Nobody has looked for its object in any but the last, so
     /// from the second step on it coasts.
-    pub(super) fn advance(&mut self, frames: u32) {
-        self.age = self.age.saturating_add(frames);
+    pub(super) fn advance(&mut self, frames: u64) {
+        self.age = plus(self.age, frames);
         let coasting = self.time_since_update > 0;
         for step in 0..frames.min(MOST_STEPS) {
             self.kalman.predict(coasting || step > 0);
         }
+    }
+
+    /// Counts an update without a match. False if the track has now been missed for more than `track_buffer` frames.
+    pub(super) fn miss(&mut self, frames: u64, track_buffer: u32) -> bool {
+        // Not by the counter, which stops at its limit and would never pass a buffer of that length.
+        let missed = frames.saturating_add(self.time_since_update.into());
+        self.time_since_update = plus(self.time_since_update, frames);
+        missed <= track_buffer.into()
     }
 
     /// Counts a match. The caller updates the filter.
@@ -125,9 +138,9 @@ pub(crate) struct TrackStore<F = KalmanBox, M = ()> {
     pub(crate) frame_id: u64,
     pub(crate) next_id: u64,
     /// Camera frames without detections that the next update counts.
-    skipped: u32,
+    skipped: u64,
     /// Camera frames that the current update stands for: its own and the skipped ones.
-    pub(super) frames: u32,
+    pub(super) frames: u64,
     pub(crate) tracked: Vec<Track<F, M>>,
     pub(crate) tentative: Vec<Track<F, M>>,
     pub(crate) lost: Vec<Track<F, M>>,
@@ -159,13 +172,13 @@ impl<F: BoxFilter, M: Memory<F>> TrackStore<F, M> {
 
     /// Notes `frames` camera frames without detections for the next update.
     pub(super) fn skip(&mut self, frames: u32) {
-        self.skipped = self.skipped.saturating_add(frames);
+        self.skipped = self.skipped.saturating_add(frames.into());
     }
 
     /// Starts an update and returns how many camera frames it stands for. The tracks do not move yet.
-    pub(super) fn begin(&mut self) -> u32 {
+    pub(super) fn begin(&mut self) -> u64 {
         self.frames = std::mem::take(&mut self.skipped).saturating_add(1);
-        self.frame_id = self.frame_id.saturating_add(u64::from(self.frames));
+        self.frame_id = self.frame_id.saturating_add(self.frames);
         self.frames
     }
 
@@ -265,11 +278,8 @@ impl<F: BoxFilter, M: Memory<F>> TrackStore<F, M> {
                 self.tracked.push(tr);
             } else if tr.state == TrackState::Tracked {
                 remain_active.push(tr);
-            } else {
-                tr.time_since_update = tr.time_since_update.saturating_add(self.frames);
-                if tr.time_since_update <= cfg.track_buffer {
-                    self.lost.push(tr);
-                }
+            } else if tr.miss(self.frames, cfg.track_buffer) {
+                self.lost.push(tr);
             }
         }
 
@@ -283,7 +293,8 @@ impl<F: BoxFilter, M: Memory<F>> TrackStore<F, M> {
                 self.tracked.push(tr);
             } else if cfg.track_buffer > 0 {
                 // However long the pause was, the next update can still find it.
-                (tr.state, tr.time_since_update) = (TrackState::Lost, self.frames);
+                tr.state = TrackState::Lost;
+                tr.miss(self.frames, cfg.track_buffer);
                 self.lost.push(tr);
             }
         }

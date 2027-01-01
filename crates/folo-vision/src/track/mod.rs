@@ -183,8 +183,9 @@ macro_rules! tracker_accessors {
         /// them too. Several calls add up, and without one nothing changes.
         ///
         /// Call it instead of an update without detections, which would say that the objects are gone: tentative
-        /// tracks stay, and low scores can still match. A track that is not found right after the pause has one more
-        /// update to be found, even if the pause was longer than `track_buffer`. One that was lost before does not.
+        /// tracks stay, and low scores can still match. An active track that is not found right after the pause has one
+        /// more update to be found, even if the pause was longer than a `track_buffer` above 0. One that was lost
+        /// before does not.
         pub fn skip_frames(&mut self, frames: u32) {
             self.$($store).+.skip(frames);
         }

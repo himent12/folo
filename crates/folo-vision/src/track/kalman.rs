@@ -225,7 +225,7 @@ impl KalmanBox {
     /// displacement `prior_center - prev_center` so nonlinear turns/bounces steer both association
     /// and subsequent coasting frames.
     /// `prev_center` is the center `frames` camera frames ago.
-    pub(crate) fn blend_with_prior(&mut self, prior: Xyxy, prev_center: (f64, f64), frames: u32, trust: f32) {
+    pub(crate) fn blend_with_prior(&mut self, prior: Xyxy, prev_center: (f64, f64), frames: u64, trust: f32) {
         let valid = trust.is_finite()
             && trust > 0.0
             && prior.is_finite()
@@ -243,7 +243,7 @@ impl KalmanBox {
             let v = inv * self.dims[i].pos + alpha * p[i];
             self.dims[i].pos = if i >= 2 { v.max(1e-3) } else { v };
         }
-        let frames = f64::from(frames.max(1));
+        let frames = frames.max(1) as f64;
         let (ivx, ivy) = ((p[0] - prev_center.0) / frames, (p[1] - prev_center.1) / frames);
         if ivx.is_finite() && ivy.is_finite() {
             self.dims[0].vel = inv * self.dims[0].vel + alpha * ivx;

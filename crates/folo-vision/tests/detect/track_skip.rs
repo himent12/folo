@@ -128,13 +128,16 @@ fn a_pause_costs_no_identity_if_the_tracker_knows_of_it() {
 
 #[test]
 fn a_track_has_one_more_update_after_a_pause_longer_than_the_buffer() {
-    for (track_buffer, misses, id) in [(5, 1, 1), (5, 2, 2), (0, 1, 2)] {
+    let longest = u32::MAX;
+    for (track_buffer, pause, misses, id) in
+        [(5, 20, 1, 1), (5, 20, 2, 2), (0, 20, 1, 2), (longest, longest, 1, 1), (longest, longest, 2, 2)]
+    {
         for cfg in configs(TrackConfig { track_buffer, ..Default::default() }) {
             let mut tracker = MultiObjectTracker::new(cfg).unwrap();
             for _ in 0..3 {
                 tracker.update(&still());
             }
-            tracker.skip_frames(20);
+            tracker.skip_frames(pause);
             for _ in 0..misses {
                 assert!(tracker.update(&[]).is_empty());
             }
@@ -206,25 +209,35 @@ fn skipped_frames_wait_for_the_next_update_or_reset() {
 
 #[test]
 fn an_endless_pause_ends() {
-    for kind in KINDS {
-        let mut tracker = MultiObjectTracker::new(kind).unwrap();
-        for _ in 0..3 {
-            tracker.update(&still());
-        }
-        // One frame below the limit of the counters, then past it.
-        tracker.skip_frames(u32::MAX - 5);
-        assert_eq!(tracker.update(&still())[0].age, u32::MAX - 1);
-        for miss in [false, true] {
-            tracker.skip_frames(u32::MAX);
-            tracker.skip_frames(u32::MAX);
-            if miss {
-                assert!(tracker.update(&[]).is_empty());
+    for cfg in [30, u32::MAX].map(|track_buffer| configs(TrackConfig { track_buffer, ..Default::default() }))
+    {
+        for cfg in cfg {
+            let mut tracker = MultiObjectTracker::new(cfg).unwrap();
+            for _ in 0..3 {
+                tracker.update(&still());
             }
-            for _ in 0..2 {
-                let tracks = tracker.update(&still());
-                assert_eq!((tracks[0].track_id, tracks[0].age), (1, u32::MAX), "{kind:?} {miss}");
-                assert!(box_iou(&tracks[0].bbox, &still()[0].bbox) > 0.9);
+            // One frame below the limit of the counters, then past it.
+            tracker.skip_frames(u32::MAX - 5);
+            assert_eq!(tracker.update(&still())[0].age, u32::MAX - 1);
+            for miss in [false, true] {
+                tracker.skip_frames(u32::MAX);
+                tracker.skip_frames(u32::MAX);
+                if miss {
+                    assert!(tracker.update(&[]).is_empty());
+                }
+                for _ in 0..2 {
+                    let tracks = tracker.update(&still());
+                    assert_eq!(
+                        (tracks[0].track_id, tracks[0].age),
+                        (1, u32::MAX),
+                        "{:?} {miss}",
+                        tracker.kind()
+                    );
+                    assert!(box_iou(&tracks[0].bbox, &still()[0].bbox) > 0.9);
+                }
             }
+            // `frame_id` has room for all of them.
+            assert_eq!(tracker.frame_id(), 5 * u64::from(u32::MAX) + 4);
         }
     }
 }
