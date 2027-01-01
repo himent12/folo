@@ -86,9 +86,9 @@ expand in memory. [See all model costs](BENCHMARKS.md#download-size-and-computat
 
 ### Prediction latency
 
-We ran both predictors on the same decoded photos, one thread at a time on the
-same Intel Core i7-14700KF performance core. Each bar shows the median time to resize an image, run the detector and
-return boxes. The line extends to the 90th percentile (p90).
+On December 22, 2026, we ran both predictors on the same decoded photos, one thread at a time on the
+same Intel Core i7-14700KF performance core. FOLO was build `fcef92dbc`. Each bar shows the median
+time to resize an image, run the detector and return boxes. The line extends to the 90th percentile (p90).
 
 <p align="center">
   <picture>
@@ -105,7 +105,8 @@ NMS and end-to-end (E2E). The [round-by-round results](BENCHMARKS.md#prediction-
 
 On an [RTX PRO 6000 Blackwell](BENCHMARKS.md#gpu-results), Nano processed all
 5,000 COCO validation images in **3.37 s** and Small in **6.61 s**. This separate test
-used batches of 32 in FP32 with edge refinement off.
+used batches of 32 in FP32 with edge refinement off. Its record does not say which steps
+the timer covered, so do not divide these times into a time per image.
 
 [Single-thread CPU results](BENCHMARKS.md#prediction-latency) ·
 [Reproduce the run](../bench/baselines/README.md#matched-prediction-latency) ·

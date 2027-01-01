@@ -177,11 +177,40 @@ differences inside the round ranges with care.
 [Run the benchmark](../bench/baselines/README.md#matched-prediction-latency) ·
 [Individual calls and CPU load](../bench/baselines/results-matched-cpu1.json)
 
+#### Later CPU changes
+
+The table above is from one day, with the builds named there. We have not repeated it since.
+Later versions of FOLO were faster in two tests. Each test timed the same `folo-n` weights with the build
+before and after one change, on an i7-14700KF with one thread and 16 COCO val2017 photos at 640×640:
+
+| Change, both merged on December 23, 2026 | Before | After | Difference |
+|---|---:|---:|---:|
+| [Matrix multiplication and Winograd convolutions](https://github.com/himent12/folo/pull/1231) | 83.24 ms | 76.29 ms | −8.3% |
+| [Convolutions with stride 2 and photo resizing](https://github.com/himent12/folo/pull/1235) | 104.98 ms | 90.84 ms | −13.5% |
+
+The PC was also busy with other work, and the tests started from different times. Only compare the two
+times in a row. They do not belong in the table above, and the two differences cannot be added up.
+
+#### Time your own computer
+
+[`folo profile`](VISION.md#inference-presets-and-device-profiling-preset) times the same steps, from a decoded photo to boxes.
+`folo bench` also prints a time per photo, but that time includes decoding and comes from batches,
+so it does not compare with this table. These options of `folo profile` match the table:
+
+```sh
+RAYON_NUM_THREADS=1 folo profile --model folo-n --device cpu --square \
+  --image photo.jpg --repeats 100
+```
+
+The `balanced` row is DFL-Rank and the `accurate` row adds edges. Without these options,
+`folo profile` takes an artificial 640×480 picture, trims the padding and uses all threads.
+Our table also pinned the process to one performance core and used 64 photos.
+
 #### GPU results
 
 The [Blackwell campaign](notes/coco-superkd-campaign.md#blackwell-single-image-latency-and-throughput)
 measured the time to process **all 5,000 COCO validation photos** on an RTX PRO 6000.
-These are FP32 wall times at batch 32 for the square 640×640 scoring runs.
+These are FP32 wall times at batch 32 for the square 640×640 scoring runs in December 2026.
 
 | Detector | NMS at IoU 0.70 | SEBF + DFL-Rank | SEBF + DFL-Rank + edges |
 |---|---:|---:|---:|
@@ -190,6 +219,12 @@ These are FP32 wall times at batch 32 for the square 640×640 scoring runs.
 
 The [campaign record](../bench/baselines/results-blackwell.json) identifies the released
 files by digest under `folo_n_lean` and `folo2_s_default`. It also lists a larger Nano candidate.
+
+The record holds one time per run and does not say what was timed. Not recorded are the command,
+the number of loader threads and whether the time includes reading the photos, loading the model or scoring.
+The campaign notes name build `6212388ec` and a 48-thread AMD EPYC 9B45. Do not divide these times by 5,000
+to get a time per photo. The [FOLO targets](#folo-targets) have times for single photos on an RTX 4080 SUPER,
+with the original November networks.
 
 The campaign’s separate batch-one test timed `folo predict` on 120 images after eight
 warm-ups. It included JPEG decoding and edge refinement, used rectangular letterboxing

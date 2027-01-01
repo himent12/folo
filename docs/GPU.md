@@ -2507,11 +2507,14 @@ of batch-1 inference.
 
 `cargo bench -p folo-vision --bench gpu` runs the real detector (fused inference forward, end-to-end predict,
 training step, peak memory); its numbers and the comparison with Ultralytics are in
-[BENCHMARKS.md](BENCHMARKS.md#folo-on-the-gpu). In short, folo-n at 640 on `main` after the second optimization round
-(2026-11-12, BENCHMARKS.md, Hill-climb 2): 1.14 ms batch-1 forward and 2081 img/s at batch 16 in f32 (0.95 ms / 4159
-img/s in f16 on tensor cores), 1.75 ms / 1469 img/s end to end through the predictor at batch 1 / 16 in f32 (1.56 ms
-/ 2155 img/s on tensor cores), a 380 img/s training step at batch 16 with a 3.4 GiB peak, and 594 img/s with mixed
-precision (`--amp`) at 2.0 GiB. The fused kernels' effect on the training step:
+[BENCHMARKS.md](BENCHMARKS.md#folo-on-the-gpu). The current numbers are in the
+[FOLO targets](BENCHMARKS.md#folo-targets). In short, the original folo-n at 640 on the RTX 4080 SUPER after the third
+optimization round (2026-11-13, build ffa0f8cb, [record](notes/hill/r3-fold-in.md)): a batch-1 forward takes 1.09 ms in
+f32 and 0.85 ms in f16 on tensor cores. End to end through the predictor, with trained weights, batch 1 takes 1.60 ms in
+f32 and 1.33 ms on tensor cores, and batch 16 reaches 1281 and 2428 img/s. The rest is from the round before
+(2026-11-12), and the third round did not move it: a batch-16 forward at 2081 img/s in f32 and 4159 img/s on tensor
+cores, a 380 img/s training step at batch 16 with a 3.4 GiB peak, and 594 img/s with mixed precision (`--amp`) at
+2.0 GiB. The fused kernels' effect on the training step:
 the SGD update went from 62 ms (about ten elementwise dispatches and copies per parameter) to 5 ms with the fused
 update kernel, and to about 2 ms with the multi-tensor one. On the RTX 4080 SUPER with `FOLO_GPU_TENSOR_CORES=1`
 (`f16tc`, `musgd`, release `folo-vision --bench gpu`): `folo-n` predict `b1` `1.17 ms` (`857 img/s`), `b16` `6.23 ms`
