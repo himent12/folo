@@ -9,10 +9,10 @@
 //! over corrupt data, and the notes are tied to the file's content: a file that has changed since is read as a new one.
 #![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-/// Most memory for the rows of one dataset: enough for about 400,000 photos of 640 x 480 pixels at 4:4:4, or 700,000 at
-/// 4:2:0.
+/// Most memory to keep for the rows of one dataset, with the list of its images: enough for about 380,000 photos of
+/// 640 x 480 pixels at 4:4:4, or 660,000 at 4:2:0. What a worker holds only while it decodes is not counted.
 const MAX_BYTES: usize = 256 << 20;
 
 /// Where an MCU starts and the DC values before it: all that decoding depends on from there, without restart markers.
@@ -92,10 +92,23 @@ struct Known {
     rows: Box<[Row]>,
 }
 
+impl Known {
+    /// Memory for an image with `rows` rows: the two pieces, 16 bytes of counters in the [`Arc`], and up to 48 that
+    /// allocators add.
+    const fn bytes(rows: usize) -> usize {
+        size_of::<Known>() + rows * size_of::<Row>() + 64
+    }
+}
+
+/// The place for what is known about one image.
+type Slot = Mutex<Option<Arc<Known>>>;
+
 /// The rows noted for the images of a dataset.
 pub(crate) struct RowStarts {
-    images: Box<[Mutex<Option<Arc<Known>>>]>,
-    /// Bytes that may still be taken.
+    /// One for each of the first `count` images. They are made for the first JPEG, so other datasets take no memory.
+    slots: OnceLock<Box<[Slot]>>,
+    count: usize,
+    /// Bytes that may still be taken, after the slots.
     left: Mutex<usize>,
 }
 
@@ -105,8 +118,10 @@ impl RowStarts {
         Self::with_limit(images, MAX_BYTES)
     }
 
+    /// Keeps at most `bytes`. That never holds rows for more than `count` images, so later ones get no slot.
     pub(super) fn with_limit(images: usize, bytes: usize) -> Self {
-        RowStarts { images: (0..images).map(|_| Mutex::new(None)).collect(), left: Mutex::new(bytes) }
+        let count = images.min(bytes / (size_of::<Slot>() + Known::bytes(1)));
+        RowStarts { slots: OnceLock::new(), count, left: Mutex::new(bytes - count * size_of::<Slot>()) }
     }
 
     /// Calls `decode` with the rows known of image `index`, whose file holds `bytes`, and keeps those it notes when it
@@ -117,7 +132,10 @@ impl RowStarts {
         bytes: &[u8],
         decode: impl FnOnce(&mut Rows) -> Option<T>,
     ) -> Option<T> {
-        let image = &self.images[index];
+        let slots = self.slots.get_or_init(|| (0..self.count).map(|_| Mutex::new(None)).collect());
+        let Some(image) = slots.get(index) else {
+            return decode(&mut Rows { known: &[], new: Vec::new() });
+        };
         // Workers may decode the same image at once, so nothing is locked while they do.
         let held = image.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let content = crate::audit::hash128(bytes);
@@ -131,9 +149,8 @@ impl RowStarts {
     }
 
     /// Stores `new` when it says more than what is there, and while there is room.
-    fn keep(&self, image: &Mutex<Option<Arc<Known>>>, new: Known) {
-        // With about what the allocator adds to the two pieces.
-        let size = |known: &Known| size_of::<Known>() + size_of_val(&*known.rows) + 32;
+    fn keep(&self, image: &Slot, new: Known) {
+        let size = |known: &Known| Known::bytes(known.rows.len());
         let mut held = image.lock().unwrap_or_else(PoisonError::into_inner);
         let old = held.as_deref();
         if old.is_some_and(|old| old.content == new.content && old.rows.len() >= new.rows.len()) {
@@ -147,6 +164,16 @@ impl RowStarts {
 
     #[cfg(test)]
     pub(super) fn rows(&self, index: usize) -> usize {
-        self.images[index].lock().unwrap().as_ref().map_or(0, |known| known.rows.len())
+        let slot = self.slots.get().and_then(|slots| slots.get(index));
+        slot.map_or(0, |slot| slot.lock().unwrap().as_ref().map_or(0, |known| known.rows.len()))
+    }
+
+    /// Bytes of the slots and of what they hold, without what the allocator adds.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        let slots = self.slots.get().map_or(&[][..], |slots| slots);
+        let known = |slot: &Slot| slot.lock().unwrap().as_ref().map(|known| size_of_val(&*known.rows));
+        let images = slots.iter().filter_map(known).map(|rows| rows + size_of::<Known>() + 16);
+        size_of_val(slots) + images.sum::<usize>()
     }
 }

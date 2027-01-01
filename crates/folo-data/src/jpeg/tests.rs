@@ -618,3 +618,28 @@ fn notes_stay_within_their_limit() {
     assert_eq!([note(0, 50), note(0, 100), note(1, 100)], [49, 99, 99]);
     assert_eq!([note(2, 100), note(2, 40), note(2, 100), note(3, 100)], [0, 39, 39, 0]);
 }
+
+/// The limit holds for the list of images too, however long the dataset is.
+#[test]
+fn notes_of_many_images_stay_within_their_limit() {
+    let note = |notes: &RowStarts, image: usize| {
+        let bytes = image.to_le_bytes();
+        let done = notes.decode(image, &bytes, |rows| {
+            (1..30).for_each(|row| rows.note(row, rows::Start { bit: row * 1000, pred: [0; 3] }));
+            Some(image)
+        });
+        assert_eq!(done, Some(image));
+        notes.rows(image)
+    };
+    // An image takes about 400 bytes here. The list has no more places than the limit could fill.
+    for (images, limit, least) in
+        [(4000, 354_000, 700), (1_000_000, 20_000, 40), (4096, 200, 0), (4096, 0, 0), (10, 1 << 20, 10)]
+    {
+        let notes = RowStarts::with_limit(images, limit);
+        assert_eq!(notes.held(), 0, "nothing before the first JPEG");
+        let noted = (0..images.min(4000)).filter(|&image| note(&notes, image) == 29).count();
+        assert!(noted >= least, "{images} images in {limit} bytes: only {noted} noted");
+        assert!(notes.held() <= limit, "{images} images hold {} of {limit} bytes", notes.held());
+        assert_eq!(note(&notes, images - 1), if least == images { 29 } else { 0 });
+    }
+}
