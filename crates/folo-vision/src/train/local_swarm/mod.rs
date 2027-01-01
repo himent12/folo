@@ -406,7 +406,7 @@ impl LocalSwarmTrainer {
         let control = self.control.clone();
         let stop = self.stop.clone();
         let mut outcomes: Vec<RankOutcome> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(self.trainers.len());
+            let (mut handles, mut not_spawned) = (Vec::with_capacity(self.trainers.len()), None);
             for (rank, trainer) in self.trainers.iter_mut().enumerate() {
                 let ctrl = control.clone();
                 let rank_stop = stop.clone();
@@ -433,14 +433,12 @@ impl LocalSwarmTrainer {
                     Err(e) => {
                         let msg = format!("cannot spawn swarm worker thread {rank}: {e}");
                         control.shared.abort_from(Some(rank), msg.clone());
-                        for h in handles {
-                            let _ = h.join();
-                        }
-                        return vec![Ok(Err(Error::Failed(msg)))];
+                        not_spawned = Some(Ok(Err(Error::Failed(msg))));
+                        break;
                     }
                 }
             }
-            handles.into_iter().map(|h| h.join().map_err(|_| ())).collect()
+            handles.into_iter().map(|h| h.join().map_err(|_| ())).chain(not_spawned).collect()
         });
 
         let first_abort_rank = self.control.shared.lock().first_abort_rank;

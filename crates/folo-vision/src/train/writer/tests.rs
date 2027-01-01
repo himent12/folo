@@ -21,7 +21,7 @@ static INLINE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static GATES: Mutex<Vec<(PathBuf, u32, Arc<Gate>)>> = Mutex::new(Vec::new());
 const GATE_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(super) struct Gate {
+pub(in crate::train) struct Gate {
     polls: u32,
     state: Mutex<(u32, bool, bool)>,
     cv: Condvar,
@@ -48,12 +48,14 @@ impl Gate {
             s = self.cv.wait_timeout(s, left).unwrap().0;
         }
     }
-    fn state(&self) -> (u32, bool, bool) {
+    /// How often the trainer asked for the writer, and whether the writer was dropped and gave up waiting.
+    pub(in crate::train) fn state(&self) -> (u32, bool, bool) {
         *self.state.lock().unwrap()
     }
 }
 
-fn gate(dir: &Path, epoch: u32, polls: u32) -> Arc<Gate> {
+/// Holds the checkpoint of `epoch` in `dir` back until the trainer has asked for it `polls` times.
+pub(in crate::train) fn gate(dir: &Path, epoch: u32, polls: u32) -> Arc<Gate> {
     let g = Arc::new(Gate { polls, state: Mutex::default(), cv: Condvar::new() });
     GATES.lock().unwrap().push((dir.to_path_buf(), epoch, g.clone()));
     g

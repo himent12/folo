@@ -77,6 +77,9 @@ impl Trainer {
     }
 
     pub(super) fn report_end(&mut self, r: Result<TrainSummary>) -> Result<TrainSummary> {
+        // Not when this trainer's epochs end: other ranks of a local swarm and an epoch fed ahead may still load images
+        // then. By now all of them have ended.
+        self.finish_disk_cache();
         match r {
             Ok(s) => {
                 self.emitter.ended(s.status, s.time_limit.then_some("time_limit"));
@@ -206,7 +209,6 @@ impl Trainer {
                 stopped = true;
                 break;
             };
-            self.check_disk_cache();
             if self.swarm.is_some() {
                 self.average_swarm(e, 0, Some(&mut train_loss))?;
                 if self.stopping() {
@@ -266,6 +268,8 @@ impl Trainer {
             }
             (self.epoch, self.at_boundary) = (e + 1, true);
             let files = self.epoch_files(e, improved, &metrics, &val.samples)?;
+            // Only now that the last checkpoint is written: a warning held back with it is lost if it fails.
+            self.check_disk_cache();
             let duration_s = t0.elapsed().as_secs_f64();
             if let Some(s) = &self.swarm {
                 let epoch_images = self.loader.epoch_len();
@@ -316,7 +320,6 @@ impl Trainer {
         if let Some(w) = plots.and_then(super::plots::RunPlots::finish) {
             self.log_warn(w);
         }
-        self.finish_disk_cache();
         // A stop inside an epoch comes before the averaged weights are brought up to date.
         if let Some(lora) = &self.lora {
             lora.sync_ema(self.ema.as_ref())?;

@@ -683,8 +683,10 @@ fn root_error_is_the_first_aborting_rank_then_any_failing_rank() {
     assert_eq!(code(None, vec![ok(), oom(), peer()]).unwrap().0, "gpu_out_of_memory");
     assert_eq!(code(Some(0), vec![ok(), peer()]).unwrap().0, "training_failed");
     assert!(code(Some(1), vec![peer(), Err(())]).unwrap().1.contains("swarm worker 2 panicked"));
-    // A failed thread spawn leaves a single outcome for the rank that never ran.
-    assert_eq!(code(Some(3), vec![peer()]).unwrap().0, "training_failed");
+    // A rank whose thread cannot be spawned comes last, after those that ran. An earlier panic stays the cause.
+    let not_spawned = || Ok(Err(Error::Failed("cannot spawn".into())));
+    assert!(code(Some(2), vec![peer(), peer(), not_spawned()]).unwrap().1.contains("cannot spawn"));
+    assert!(code(Some(0), vec![Err(()), not_spawned()]).unwrap().1.contains("swarm worker 1 panicked"));
     assert_eq!(code(None, vec![ok(), ok()]), None);
 }
 
