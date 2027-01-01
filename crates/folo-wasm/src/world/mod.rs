@@ -17,8 +17,8 @@ use self::engine::WorldEngine;
 use self::planner::CachedPlanner;
 use crate::detector::{FrameFitMode, err};
 use crate::runtime::{
-    HasInFlightGen, RgbaFrame, RuntimeMeta, RuntimeState, available_threads, create_validated_shadow_env,
-    impl_runtime_accessors,
+    ClearBufferCache, HasInFlightGen, RgbaFrame, RuntimeMeta, RuntimeState, available_threads,
+    create_validated_shadow_env, impl_runtime_accessors,
 };
 use crate::simd::{RgbaScratch, rgb_to_rgba};
 
@@ -50,6 +50,7 @@ impl HasInFlightGen for WorldInner {
 pub struct WorldRuntime {
     inner: RefCell<WorldInner>,
     meta: RuntimeMeta,
+    _clear_cache: ClearBufferCache,
 }
 
 impl_runtime_accessors!(WorldRuntime, CachedPlanner::reset_warm_start);
@@ -63,6 +64,7 @@ impl WorldRuntime {
                 rt: RuntimeState::new(MAX_WORLD_SNAPSHOTS),
             }),
             meta,
+            _clear_cache: ClearBufferCache,
         }
     }
 

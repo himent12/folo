@@ -1886,11 +1886,13 @@ pad as §8.6. Predicted boxes map back with the per-axis ratios, `x = (x' − le
 
 The resize (`folo_data::resize`, used by training, `val`, `predict`, the server and the browser) aligns pixel
 centres (`src = (dst + 0.5) · scale − 0.5`) with 11-bit fixed-point weights, and when an axis shrinks by 2× or more
-it first averages `fx × fy` blocks, `fx = floor(w0 / nw)` and `fy = floor(h0 / nh)` (an integer box filter), then
-resamples bilinearly. So a 1920×1080 frame at 640 is an exact 3×3 block average. The average of a block is rounded to a
-whole number, halves up, before the bilinear step. Incomplete blocks at the right and bottom edge average only the
-pixels they have. The scale still comes from the original size: `w0 / (fx · nw)` across and `h0 / (fy · nh)` down, not
-from the number of blocks. A `src` position outside the image, which enlarging needs, takes the nearest edge pixel.
+it first averages `fx × fy` blocks, `fx = max(1, floor(w0 / nw))` and `fy = max(1, floor(h0 / nh))` (an integer box
+filter), then resamples bilinearly. So a 1920×1080 frame at 640 is an exact 3×3 block average. The average of a block is
+rounded to a whole number, halves up, before the bilinear step. Incomplete blocks at the right and bottom edge average
+only the pixels they have. The scale still comes from the original size: `w0 / (fx · nw)` across and `h0 / (fy · nh)`
+down, not from the number of blocks. A `src` position outside the image, which enlarging needs, takes the nearest edge
+pixel. The weights are rounded to the nearest 1/2048. The bilinear result is rounded once at the end, halves up, not
+after each direction.
 
 Another runtime fed by an ONNX export should resize the same way: PIL's antialiased `BILINEAR` gives the same boxes on
 1080p frames but scores up to 0.15 apart, and OpenCV's `INTER_LINEAR` (no prefilter) aliases on large reductions.

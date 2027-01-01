@@ -47,6 +47,7 @@ use super::{
 };
 pub(crate) use classes::resolve_classes;
 use images::{collect_images, run_images};
+pub(crate) use images::{cut_off_warning, problem_files};
 use input::{PredictInput, StreamTarget, classify_input, expand_globs, image_url};
 pub(crate) use inputs::Inputs;
 use rgb24::Rgb24StdinSource;
@@ -750,7 +751,7 @@ fn setup_images_session(
     }
     let _ = crate::weights::resolve(&args.model)?;
     let images = collect_images(&args.sources)?;
-    let probe = images.paths.iter().find_map(|(p, _)| images::read_input(p).ok());
+    let probe = images.paths.iter().find_map(|(p, _)| images::read_input(p).ok().map(|(image, _)| image));
     let session = setup_session(args, prepared, probe, out)?;
     Ok((session, images))
 }

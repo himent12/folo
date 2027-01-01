@@ -313,6 +313,11 @@ pub fn auto_may_use(device: Device) -> bool {
     context_for(device).is_none_or(|ctx| ctx.summary().suits_auto(adapter_from_env))
 }
 
+/// What to tell a user who named the GPU `device`, when it is a software adapter that [`auto_may_use`] refuses.
+pub fn software_note(device: Device) -> Option<String> {
+    context_for(device)?.summary().software_note(device, adapter_from_env)
+}
+
 /// Context serving `device`, if registered through [`init`] or [`register`].
 pub fn context_for(device: Device) -> Option<GpuContext> {
     if device.is_cpu() {

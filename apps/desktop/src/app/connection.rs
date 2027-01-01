@@ -93,6 +93,7 @@ impl FoloApp {
         self.subscriptions.clear();
         self.subscribing.clear();
         self.stream_lost.clear();
+        self.provisioning.clear();
         self.history_retry.clear();
         self.store.clear_pending();
         self.system_out = false;

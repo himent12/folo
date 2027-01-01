@@ -18,7 +18,7 @@ use crate::cli::{
 use crate::engine::engine_error;
 use crate::infer::{
     ExportSource, ExportTarget, Inputs, check_infer_args, check_infer_imgsz_usage, class_name,
-    fused_source_error, image_line, place, resolve_classes,
+    cut_off_warning, fused_source_error, image_line, place, problem_files, resolve_classes,
 };
 use crate::output::{CliError, Out, record_path};
 use crate::output_file::{OutputFile, write_folo_to_output};
@@ -180,25 +180,33 @@ pub(super) fn predict<T: Task>(file: &TaskFile, mut args: PredictArgs, out: Out)
     let imgsz = args.imgsz.unwrap_or(file.imgsz());
 
     let started = Instant::now();
-    let (mut total, mut times, mut failed) = (0, Vec::new(), 0);
+    let (mut total, mut times, mut failed, mut cut_off) = (0, Vec::new(), 0, 0);
     for first in (0..inputs.len()).step_by(batch as usize) {
         let (decoded, decode_ms) = inputs.decode(first..(first + batch as usize).min(inputs.len()));
         let mut images = Vec::with_capacity(decoded.len());
         // Unreadable images are reported in their place, and are not in the batch.
-        let slots: Vec<_> = decoded.into_iter().map(|r| r.map(|image| images.push(image))).collect();
+        let mut keep = |(image, cut)| {
+            images.push(image);
+            cut
+        };
+        let slots: Vec<_> = decoded.into_iter().map(|r| r.map(&mut keep)).collect();
         let t = Instant::now();
         let found = T::predict(&model, &images, imgsz, &nms).map_err(|e| engine_error("predict", e))?;
         let time = [decode_ms, t.elapsed().as_secs_f64() * 1e3].map(|ms| ms / images.len().max(1) as f64);
         let mut results = images.into_iter().zip(found);
         for (i, slot) in (first..).zip(slots) {
             let name = inputs.record_path(i);
-            if let Err(e) = slot {
-                failed += 1;
-                let error = json!({ "code": e.code, "message": e.message });
-                out.record(&json!({ "event": "error", "file": inputs.record_path(i), "error": error }));
-                out.human(format!("{name}: {}", e.message));
-                continue;
-            }
+            let cut: bool = match slot {
+                Ok(cut) => cut,
+                Err(e) => {
+                    failed += 1;
+                    let error = json!({ "code": e.code, "message": e.message });
+                    out.record(&json!({ "event": "error", "file": inputs.record_path(i), "error": error }));
+                    out.human(format!("{name}: {}", e.message));
+                    continue;
+                }
+            };
+            cut_off += usize::from(cut);
             let (image, found) = results.next().expect("every read image has its result");
             let size = json!({ "width": image.width, "height": image.height });
             let labels = T::LABELS
@@ -213,6 +221,9 @@ pub(super) fn predict<T: Task>(file: &TaskFile, mut args: PredictArgs, out: Out)
                     "timing": timing(time), "device": device.to_string(), "dtype": precision.as_str(),
                     "saved": saved.as_ref().map(|saved| record_path(saved.copy())),
                 });
+                if cut {
+                    record["truncated"] = json!(true);
+                }
                 saved.iter().for_each(|saved| saved.record_labels(&mut record));
                 record[T::FOUND] = found.iter().map(|f| object::<T>(f, &classes)).collect();
                 out.record(&record);
@@ -227,6 +238,9 @@ pub(super) fn predict<T: Task>(file: &TaskFile, mut args: PredictArgs, out: Out)
             } else {
                 image_line(&name, found.len(), &listed, ms)
             });
+            if cut {
+                out.human(cut_off_warning(&name));
+            }
         }
     }
 
@@ -243,6 +257,9 @@ pub(super) fn predict<T: Task>(file: &TaskFile, mut args: PredictArgs, out: Out)
     if !T::RANKS {
         record[T::FOUND] = json!(total);
     }
+    if cut_off > 0 {
+        record["truncated"] = json!(cut_off);
+    }
     Inputs::report_labels(&args, &mut record);
     out.record(&record);
     let total = if T::RANKS { String::new() } else { format!(", {total} {}", T::FOUND) };
@@ -251,7 +268,8 @@ pub(super) fn predict<T: Task>(file: &TaskFile, mut args: PredictArgs, out: Out)
     });
     let warm = if done > 1 { ", the first image, with warm-up, left out" } else { "" };
     out.human(format!(
-        "{done} images{total}; mean {:.1} ms (decode {:.1}, predict {:.1}{warm}){copies}",
+        "{done} images{total}{}; mean {:.1} ms (decode {:.1}, predict {:.1}{warm}){copies}",
+        problem_files(failed, cut_off),
         mean[0] + mean[1],
         mean[0],
         mean[1],
