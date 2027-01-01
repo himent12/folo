@@ -196,7 +196,7 @@ jobs:
           FOLO_LIB="$target_dir/debug/libfolo_ffi.so" \
           FOLO_CLI="$target_dir/debug/folo" \
           PYTHONPATH=python:python/tests bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest -v \
-            test_unit.TestImageNormalization test_runtimes test_solutions
+            test_unit.TestImageNormalization test_runtimes test_solutions test_docs_examples
       # On Windows `test apps` has built both already, so this needs no second build: the program is in the target folder, and
       # the library in one of the folders below it.
       - uses: actions/setup-python@v5

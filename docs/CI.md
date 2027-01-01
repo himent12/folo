@@ -41,9 +41,16 @@ made-up data: the [paired AP intervals](../bench/README.md#paired-coco-ap-from-s
 copied images, and the scripts that fit the detector's calibration tables. Without pycocotools they fail instead of skipping.
 The Linux `apps` job similarly builds `folo-ffi` and `folo-cli` and runs the stdlib-only Python SDK test suite
 (`python -m unittest discover -s python/tests -p "test_*.py"`) through `tools/test-tmp.sh` against the freshly built
-`libfolo_ffi.so` ([PYTHON.md](PYTHON.md)). It then runs `TestImageNormalization`, `test_runtimes` and
-`test_solutions` with the pinned ONNX interpreter, requiring its packages so that the array tests and the parity of
+`libfolo_ffi.so` ([PYTHON.md](PYTHON.md)). It then runs `TestImageNormalization`, `test_runtimes`, `test_solutions` and
+`test_docs_examples` with the pinned ONNX interpreter, requiring its packages so that the array tests and the parity of
 exported models with the weights run even on a clean runner.
+
+`test_docs_examples` runs every Python example of [PYTHON.md](PYTHON.md), [QUICKSTART.md](QUICKSTART.md) and
+[python/README.md](../python/README.md) in a folder of its own, with tiny models, without a network, and with stand-ins for
+OpenCV and ffmpeg. An example fails when it stops with an error, or when it uses a name that neither it nor an earlier one
+on the page defines. The message names the file and the line. The lists at the top of the test hold the names that the text
+leaves to the reader (`LEFT_OPEN`) and what is not run as written, such as 100 epochs (`SHORTER`). The test does not
+check whether a comment in an example is true.
 
 The Windows `apps` job runs the same suite with Python 3.12. It uses the `folo.exe` and `folo_ffi.dll` that `test apps`
 has just built, so it only costs the time of the tests. `FOLO_LIB` names the library in both jobs: then a missing one fails the tests
