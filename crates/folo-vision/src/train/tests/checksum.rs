@@ -69,7 +69,9 @@ fn a_checkpoint_with_other_tensors_than_it_was_written_with_is_refused() {
         std::fs::write(&last, bad).unwrap();
         let message = refused(&last);
         assert_eq!(message.contains(averaged), ema_whole, "{message}");
-        for part in [shown.as_str(), "Copy it again if it was copied here. ", "with --weights"] {
+        let on_purpose = "If it was changed on purpose, update or remove its checksums (docs/FORMAT.md)";
+        assert_eq!(message.contains(on_purpose), !ema_whole, "{message}");
+        for part in [shown.as_str(), "Copy it again if it was copied here. "] {
             assert!(message.contains(part), "{message}");
         }
     }

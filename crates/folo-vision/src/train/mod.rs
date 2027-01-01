@@ -46,7 +46,7 @@ pub use aux_head::{AuxBackboneHead, AuxBackboneLevel, AuxBranch};
 pub use bn_recal::{BnRecalReport, recalibrate_bn_stats};
 pub use checkpoint::open_checkpoint;
 pub(crate) use checkpoint::{DOWNLOAD_CHUNK, download_all};
-pub use checksum::{Reads, check_weights};
+pub use checksum::{Reads, check_start, check_weights};
 pub use config::{
     DEFAULT_DFL_OT_WEIGHT, FOLO2_CAUTIOUS_WEIGHT_DECAY, FOLO2_RPIOU_BOX_GAIN, LrScheduleKind, MuSgdConfig,
     OptimizerChoice, ResolvedOptim, TrainConfig, TrainRecipe, WsdTailKind, default_workers, f32_decimal,

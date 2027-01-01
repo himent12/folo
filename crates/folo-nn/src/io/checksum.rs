@@ -112,7 +112,7 @@ impl Write for Checksums<'_> {
 /// The part of a checkpoint that somebody reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reads {
-    /// What an export takes: the averaged weights, or the trained ones of a checkpoint without them.
+    /// What an export or a teacher takes: the averaged weights, or the trained ones of a checkpoint without them.
     Averaged,
     /// Anything more, such as the trained weights of a checkpoint that has averaged ones too.
     All,
@@ -132,17 +132,34 @@ pub fn intact(file: &FoloFile, reads: Reads) -> Option<bool> {
     Some(written(DATA_CRC_KEY)? == u64::from(file.data_crc32()))
 }
 
-/// Refuses a damaged checkpoint before its weights go into a new file. The damage would go along, and nothing would show
-/// it later: a weights file has no checksum, and inference does not compare the one of a checkpoint. A file without one
-/// passes. The message calls the file `shown`.
+/// Refuses a damaged checkpoint before its weights go into a new file or another model. The damage would go along, and
+/// nothing would show it later: a weights file has no checksum, and inference does not compare the one of a checkpoint. A
+/// file without one passes. The message calls the file `shown`.
 pub fn check_weights(file: &FoloFile, reads: Reads, shown: impl Display) -> Result<()> {
-    if intact(file, reads) != Some(false) {
+    if intact(file, reads) == Some(false) { Err(damaged(shown, "")) } else { Ok(()) }
+}
+
+/// Refuses a damaged checkpoint before a run starts from its trained weights. Such a start looks like a good one: every
+/// tensor has the right name and shape. If the averaged weights are whole, the message has `averaged` too, which says how
+/// to start from those. A file without a checksum passes. The message calls the file `shown`.
+pub fn check_start(file: &FoloFile, shown: impl Display, averaged: &str) -> Result<()> {
+    if intact(file, Reads::All) != Some(false) {
         return Ok(());
     }
-    Err(Error::Load(format!(
+    let way_out = if intact(file, Reads::Averaged) == Some(true) {
+        format!("Its averaged weights are whole: {averaged}. ")
+    } else {
+        String::new()
+    };
+    Err(damaged(shown, &way_out))
+}
+
+fn damaged(shown: impl Display, way_out: &str) -> Error {
+    // The CLI cuts off the end if the path is long, so the way out comes before the note about other tools.
+    Error::Load(format!(
         "{shown} does not match its checksum: it is damaged, or another tool changed it. Copy it again if it was copied \
-         here. A tool that changes a checkpoint has to update or remove its checksums (docs/FORMAT.md)"
-    )))
+         here. {way_out}A tool that changes a checkpoint has to update or remove its checksums (docs/FORMAT.md)"
+    ))
 }
 
 /// Refuses `file`, opened from `path` to continue its run, if its tensors are not the ones that were written. Zeros or
@@ -158,15 +175,14 @@ pub fn check_checkpoint(file: &FoloFile, path: &Path, shown: &str) -> Result<()>
     let best = best.and_then(|f| Some(f.checkpoint()?.epoch)).map_or_else(String::new, |epoch| {
         format!(", or resume from best.folo next to it if that is from the same run (whole, epoch {epoch})")
     });
-    let ema = file.checkpoint().and_then(|c| c.train.get(EMA_CRC_KEY)?.as_u64());
-    // --weights alone would take the trained weights, which may be the damaged part. So it comes last, because a long
-    // path cuts off the end of the message.
+    // --weights alone is refused too, because it takes the trained weights. So it comes last: a long path cuts off the
+    // end of the message.
     let fresh = if file.task() != TaskKind::Detect {
         "Otherwise start a new run"
-    } else if ema.is_some() && ema == file.ema_crc32().map(u64::from) {
+    } else if intact(file, Reads::Averaged) == Some(true) {
         "The averaged weights of the refused file are whole: --set transfer_load_ema=true with --weights starts a new run"
     } else {
-        "If it was changed on purpose, start a new run from it with --weights"
+        "If it was changed on purpose, update or remove its checksums (docs/FORMAT.md)"
     };
     Err(Error::Load(format!(
         "{shown} does not match its checksum: it is damaged, or another tool changed it. Copy it again if it was copied \
