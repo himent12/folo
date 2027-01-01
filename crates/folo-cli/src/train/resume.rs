@@ -161,6 +161,7 @@ pub(super) fn resume(
         device: device_override,
         data_format: Some(format),
         distill,
+        new_teacher: names_teacher(args),
         max_time_secs: max_time_secs(args)?,
     };
     let trainer = if devices.len() == 1 {
@@ -185,7 +186,7 @@ pub(super) fn resume_distill(
     }
     let mut base = TrainConfig { distill: stored.distill.clone(), ..TrainConfig::default() };
     let teacher_count = apply_distill_cli_flags(&mut base, args.teacher.as_deref(), args.vfm_dir.as_deref())?;
-    if base.distill.is_none() && !super::config::sets_vfm_dir(&args.set) {
+    if base.distill.is_none() && !super::config::sets_distill(&args.set, "vfm_dir") {
         return Err(invalid_config(
             "--set distill.* on a resumed run that does not distil needs --teacher or --vfm-dir",
         )
@@ -195,6 +196,11 @@ pub(super) fn resume_distill(
     let mut cfg = super::config::apply_sets(base, &args.set)?;
     finalize_distill_after_sets(&mut cfg, prev_teacher.as_deref(), teacher_count, true)?;
     Ok(Some(cfg.distill.expect("distill is set")))
+}
+
+/// Whether the command names a teacher itself. The other `distill.*` settings keep the run's.
+pub(super) fn names_teacher(args: &TrainArgs) -> bool {
+    args.teacher.is_some() || super::config::sets_distill(&args.set, "teacher")
 }
 
 /// Flags a resume may change.
