@@ -99,7 +99,7 @@ jobs:
       # crates/folo-cli/tests/onnx.rs (apps) run exported graphs in onnxruntime through bench/parity/onnx_check.py.
       # The tests skip without a Python; on Linux both test shards get one (pinned onnx / onnxruntime / numpy / pillow) and
       # FOLO_ONNX_REQUIRED turns a missing or broken one into a failure. A self-hosted runner keeps the venv next to
-      # its target dir, one per set of pins. It also has pycocotools, for the tests of bench/rf100vl.
+      # its target dir, one per set of pins. It also has pycocotools, for the tests of bench/rf100vl and bench/fusion.
       - uses: actions/setup-python@v5
         if: matrix.os == 'linux' && matrix.shard != 'check'
         with:
@@ -138,6 +138,10 @@ jobs:
           # Without what the scorer needs, the scoring tests are skipped. This is the check they use, and it fails instead.
           PYTHONPATH=bench/rf100vl "$FOLO_ONNX_PYTHON" -c "import scoring; scoring.require()"
           bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest discover -s bench/rf100vl -p "test_*.py" -v
+      - name: test the paired AP intervals and the calibration fits
+        if: matrix.os == 'linux' && matrix.shard == 'engine'
+        shell: bash
+        run: bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest discover -s bench/fusion -p "test_*.py" -v
       # The maintainers' self-hosted Windows host has an unstable CPU that occasionally crashes rustc
       # (0xc0000005 / 0xc000001d / 0xc0000409); docs/CI.md. tools/ci-retry.sh retries a step once there, and only when
       # its output shows one of those crash codes: compile errors and failing or flaky tests are never retried.
