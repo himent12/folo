@@ -425,8 +425,11 @@ fn a_v2_o2o_head_takes_the_class_outputs_of_a_v1_o2m_head() {
                     Some((level, tail)) => format!("head.cls.{level}.{tail}"),
                     None => name.clone(),
                 };
-                let rows = if fits { pairs } else { &[] };
-                assert_rows_transferred(name, val, &fresh[name], &source[&from], rows);
+                if fits {
+                    assert_rows_transferred(name, val, &fresh[name], &source[&from], pairs);
+                } else {
+                    assert_eq!(val, &fresh[name], "{case}: {name}: expected fresh init");
+                }
                 assert_eq!(load.loaded.contains(name), fits && same, "{case}: {name}");
                 assert_eq!(load.missing.contains(name), !(fits && same), "{case}: {name}");
             }
