@@ -582,7 +582,7 @@ from folo import Folo, solutions
 model = Folo("folo-n", auto_download=True)
 door = solutions.ObjectCounter([(100, 400), (900, 400)], classes=["person"])
 
-camera = cv2.VideoCapture(0)                     # OpenCV, or any other source of frames
+camera = cv2.VideoCapture(0)                     # its frames are BGR, hence bgr=True below. Leave that out for RGB
 while (frame := camera.read()[1]) is not None:
     result = model.track(frame, persist=True, bgr=True)
     for crossing in door.update(result):
