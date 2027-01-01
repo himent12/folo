@@ -812,8 +812,9 @@ has the smallest, mean and largest depth of the image, `"depth":{"min":1.92,"mea
   `depths_saved_to` and `depth_scale`.
 
 A `--save` folder where a picture or a map would replace the depth map an image was measured with is a `usage` error.
-So is one where a link leads the maps to the pictures. A model whose depths are not finite numbers ends `val` and
-`predict` with an `internal` error: its weights are damaged, or too large for `f16`.
+So is one where a link leads the maps to the pictures. Depths that are not finite numbers are an `internal` error: the
+weights of the model are damaged, or too large for `f16`. `predict` checks every pixel, and `val` those it compares with a
+measured depth.
 
 The maps are files of a depth dataset, and `DepthMap.save` in [Python](PYTHON.md#semantic-segmentation-and-depth) writes
 the same pixels.
