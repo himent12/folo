@@ -1524,7 +1524,8 @@ P2 -> 1x1 --------------------+-> 3x3 -> 1x1 -> logits [B, classes, H/s, W/s]
   padding has no class and does not count. Crops, scaling and color changes are not available yet, and neither
   `folo train` nor Studio offers this task.
 - **Prediction.** `predict` returns one `ClassMask` per image, at the image's own size. It goes from the logits to the
-  image in one bilinear step and takes the class with the largest logit. [`FoloSemSeg`](WASM.md#folosemseg-semantic-segmentation)
+  image in one bilinear step and takes the class with the largest logit. Logits that are not finite numbers, as from
+  damaged weights, are an error, also in `validate` and after an epoch of training. [`FoloSemSeg`](WASM.md#folosemseg-semantic-segmentation)
   runs these models in the browser, and [`folo.Folo`](PYTHON.md#semantic-segmentation-and-depth) in Python.
 - **Metric.** `validate` and `SemSegEvaluator` give mean, frequency-weighted and per-class IoU and pixel accuracy
   ([METRICS.md](METRICS.md#mean-iou)).
