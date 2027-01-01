@@ -18,7 +18,7 @@ import Run from './Run';
 import Runs from './Runs';
 import {
   btn, click, deferred, expectDisabledToolbar, findByText, loadBaseCss, looseHeaders, mountView, openRoute, q, qa, readSource,
-  resetSubcase, settle, setViewportWidth, stubAnimationFrames, stubMatchMedia, tableColumns, teardownRoute, textOf, tickFake, typeIn, until,
+  resetSubcase, settle, setViewportWidth, stubAnimationFrames, stubClipboard, stubMatchMedia, tableColumns, teardownRoute, textOf, tickFake, typeIn, until,
 } from './routeTestHarness.testing';
 
 beforeAll(loadBaseCss);
@@ -207,6 +207,17 @@ describe('Run route lifecycle, failures, and dataset removal', () => {
     expect(resumeSpy).toHaveBeenCalledTimes(1);
     gate.resolve({ ...stopped, status: 'running' });
     await Promise.resolve(); await Promise.resolve();
+  });
+
+  it.each([
+    ['the command itself', undefined, 'folo train --data d'],
+    ['that it does not repeat the run', 'folo-n is not the file this run used.', 'This command does not repeat the run exactly. The Config panel says why.'],
+  ])('copies the command from the palette and shows %s', async (_, warning, said) => {
+    const write = stubClipboard(), ok = vi.spyOn(toast, 'success');
+    await openRun((rs) => rs.find((r) => r.status === 'completed')!, { prep: (api) => { api.runCli = async () => ({ cli: 'folo train --data d', argv: ['folo', 'train', '--data', 'd'], warning }); } });
+    (await until(() => pageCommandList.items.find((c) => c.id === 'run-copy-cli'), 'copy command')).run();
+    await vi.waitFor(() => expect(ok).toHaveBeenLastCalledWith('Copied CLI command', said));
+    expect(write).toHaveBeenLastCalledWith('folo train --data d');
   });
 
   it('isolates Stop dialog and finished-epoch toast across navigation', async () => {

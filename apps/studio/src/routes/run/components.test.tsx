@@ -493,6 +493,11 @@ describe('ConfigPanel, PerClass, Outcome callouts, DeleteRun & queueState', () =
     expect([header.querySelector('.run-id')?.textContent, buttons.length, Boolean(svgs[0]), Boolean(svgs[1]), svgs[0] !== svgs[1], tCli.querySelector('.cli .shell')?.textContent]).toEqual(['run_7d1e', 2, true, true, true, "In PowerShell (for the server's machine):"]);
     const ok = vi.spyOn(toast, 'success'); findControl(header, 'Copy command').click();
     await vi.waitFor(() => expect(ok).toHaveBeenCalledWith('PowerShell command copied', "The run's folo train command, for the server's machine.")); expect(writeCli).toHaveBeenCalledWith(line);
+    const warning = 'D:/a--b/n.folo is not the file this run started from. Name that one with --weights.', tWarn = mountCfg({ cli: line, cliWarning: warning });
+    expect([tCli.querySelector('.cli .callout'), textOf(tWarn.querySelector('.cli .callout .c-msg'))]).toEqual([null, warning]);
+    expect(qa('.cli .callout .nowrap', tWarn).map(textOf)).toEqual(['--weights']);
+    findControl(tWarn.querySelector('#config header')!, 'Copy command').click();
+    await vi.waitFor(() => expect(ok).toHaveBeenLastCalledWith('PowerShell command copied', 'This command does not repeat the run exactly. The Config panel says why.'));
     const tNoCli = mountCfg({ cli: null, runId: 'run_7d1e' });
     expect([tNoCli.querySelector('.cli'), qa('#config header button', tNoCli).map((b) => b.getAttribute('aria-label') ?? b.textContent?.trim())]).toEqual([null, ['Copy JSON']]);
     const tPhone = mountCfg({ essential: true, resolved: null }), lists = qa('dl', tPhone).map((dl) => ({ fold: dl.closest('details')?.querySelector('summary')?.textContent ?? null, group: dl.querySelector('.group')?.textContent ?? null, keys: qa('dt', dl).map((dt) => dt.firstChild?.textContent?.trim()) }));

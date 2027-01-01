@@ -93,6 +93,10 @@ export function buildCheckpointCli(run: Run, model: Model | undefined, dataset: 
   };
 }
 
+/** Of a run whose command has a warning: the title in the Config panel, and the message after copying. */
+export const NOT_EXACT = 'This command does not repeat the run exactly';
+export const COPIED_NOT_EXACT = `${NOT_EXACT}. The Config panel says why.`;
+
 function exportActions(
   getRun: () => Run | undefined, getEpochs: () => readonly Epoch[], getClasses: () => readonly string[], getDatasetName: () => string | undefined, hasPerClass: boolean,
 ): PageCommand[] {

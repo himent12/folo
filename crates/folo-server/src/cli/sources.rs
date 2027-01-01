@@ -99,7 +99,8 @@ pub(crate) fn files_warning(
     }
     let teacher = train["distill"]["teacher"].as_str().unwrap_or_default();
     if !teacher.is_empty() {
-        let names: Vec<&str> = if Path::new(teacher).is_file() {
+        // As `folo train` reads it: one name keeps its spaces.
+        let names: Vec<&str> = if Path::new(teacher).is_file() || !teacher.contains(',') {
             vec![teacher]
         } else {
             teacher.split(',').map(str::trim).collect()
@@ -195,17 +196,23 @@ mod tests {
         let (one, first) = (dir.join("a.folo,folo-n"), dir.join("a.folo"));
         std::fs::write(&one, "teacher").unwrap();
         let teacher = folo_api::json::path(&one);
-        let run = || {
+        let run = |teacher: &str| {
             let used = json!({ "weights": "none", "teachers": [sha256_bytes(b"teacher")] });
-            warning(dir.path(), None, &teacher, used)
+            warning(dir.path(), None, teacher, used)
         };
-        assert_eq!(run(), None);
+        assert_eq!(run(&teacher), None);
         // The first file of the new list even has the content of the one teacher.
         std::fs::rename(&one, &first).unwrap();
         let want =
             format!("--teacher {teacher} names 2 files now, and this run used 1, so the result will differ.");
-        assert_eq!(run(), Some(want));
+        assert_eq!(run(&teacher), Some(want));
         std::fs::remove_file(&first).unwrap();
-        assert_eq!(run(), None, "the command stops");
+        assert_eq!(run(&teacher), None, "the command stops");
+        // One name keeps its spaces, and no file has this one. Windows leaves the last space out.
+        #[cfg(unix)]
+        {
+            std::fs::write(&first, "another").unwrap();
+            assert_eq!(run(&format!("{} ", folo_api::json::path(&first))), None);
+        }
     }
 }
