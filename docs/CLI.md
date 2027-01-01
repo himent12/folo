@@ -379,6 +379,12 @@ and starts after model setup and file selection. Per-image
 `preprocess_ms` and `total_ms` include decode time even when it overlaps the previous prediction.
 As a result, the sum of `total_ms` across images can exceed elapsed time.
 
+A file that cannot be read gets an `error` record, and the other images still run. `failed` in the `done` record counts
+these files. A JPEG that ends too early, for example after an interrupted copy or download, is still predicted: a
+warning names it, its record has `"truncated": true`, and `truncated` in the `done` record counts such files. The
+missing part of the picture is grey, or blurred in a progressive JPEG, so objects there can be missed. Without such a
+file, the records have no `truncated` field.
+
 ## Globs, image URLs and webcams
 
 ```sh

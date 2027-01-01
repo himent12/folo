@@ -33,6 +33,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
   could be wrong too ([docs/API.md](docs/API.md)).
+- `folo predict` gave no warning when a JPEG was cut off, for example by an interrupted download, and missed the objects
+  in the lost part. It still predicts such a file, but now a warning names it and its record has `"truncated": true`.
+  The last line also counts these files and the ones that could not be read
+  ([docs/CLI.md](docs/CLI.md#image-folders-in-folo-predict)).
 - Windows: `folo.exe` and `folo-desktop.exe` from the release archives start without the Visual C++ runtime, which is
   not part of Windows. The Python wheel never needed it.
 - The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`

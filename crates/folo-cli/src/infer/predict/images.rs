@@ -90,7 +90,10 @@ pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Images, CliError> {
     Ok(out)
 }
 
-pub(super) type DecodedChunk = (Vec<Result<folo_data::Image, CliError>>, f64);
+/// An image, and whether its JPEG was cut off. Decoders fill the missing rows with grey and report no error.
+pub(super) type ReadImage = (folo_data::Image, bool);
+/// What was read for each path, and the milliseconds it took.
+pub(super) type DecodedChunk = (Vec<Result<ReadImage, CliError>>, f64);
 
 /// What [`for_each_chunk`] tells its caller, in order.
 enum Step<'a> {
@@ -101,12 +104,26 @@ enum Step<'a> {
 }
 
 /// Reads a file, or downloads an image URL.
-pub(super) fn read_input(path: &Path) -> Result<folo_data::Image, CliError> {
+pub(super) fn read_input(path: &Path) -> Result<ReadImage, CliError> {
     let decoded = match image_url(path) {
-        Some(url) => folo_data::decode(&fetch_image(url)?),
-        None => folo_data::read_image(path),
+        Some(url) => {
+            let bytes = fetch_image(url)?;
+            folo_data::decode(&bytes).map(|image| (image, folo_data::jpeg_truncated(&bytes)))
+        }
+        None => folo_data::read_image_checked(path),
     };
     decoded.map_err(|e| rt_err("image_decode_failed", e.to_string()))
+}
+
+/// The line below the result of an image whose JPEG was cut off. A progressive one can also be whole but blurred.
+pub(crate) fn cut_off_warning(name: &str) -> String {
+    format!("warning: {name} ends too early, so its lower part may be missing. Copy or download it again")
+}
+
+/// The part of the closing line about files that could not be read or were cut off.
+pub(crate) fn problem_files(unreadable: usize, cut_off: usize) -> String {
+    let part = |n: usize, what: &str| if n > 0 { format!(", {n} {what}") } else { String::new() };
+    part(unreadable, "unreadable") + &part(cut_off, "cut off")
 }
 
 /// Decodes a chunk of image paths in parallel (capped at 8 threads) while preserving input order.
@@ -218,7 +235,7 @@ pub(super) fn run_images(
             images.shrink_to_fit();
         }
     }
-    let (mut boxes, mut failed, mut frame_index) = (0usize, 0usize, 0usize);
+    let (mut boxes, mut failed, mut cut_off, mut frame_index) = (0usize, 0usize, 0usize, 0usize);
     let mut unique_tracks: BTreeSet<u64> = BTreeSet::new();
     let t_all = Instant::now();
     let batch_size = args.batch as usize;
@@ -235,7 +252,11 @@ pub(super) fn run_images(
         };
         let mut ok_imgs = Vec::with_capacity(decoded.len());
         // Keep decode errors in input order even though only successful images enter the batch.
-        let slots = decoded.into_iter().map(|result| result.map(|img| ok_imgs.push(img))).collect::<Vec<_>>();
+        let mut keep = |(image, cut): ReadImage| {
+            ok_imgs.push(image);
+            cut
+        };
+        let slots = decoded.into_iter().map(|result| result.map(&mut keep)).collect::<Vec<_>>();
         let decode_ms = if ok_imgs.is_empty() { 0.0 } else { chunk_decode_ms / ok_imgs.len() as f64 };
         let predictions = match session.run_batch(&ok_imgs) {
             Ok(predictions) => predictions,
@@ -249,14 +270,18 @@ pub(super) fn run_images(
         for (offset, slot) in slots.into_iter().enumerate() {
             let i = base_i + offset;
             let (path, _) = &images[i];
-            if let Err(e) = slot {
-                failed += 1;
-                let line = format!("{}: {}", image_record_path(path), e.message);
-                let record = json!({ "event": "error", "file": image_record_path(path), "error": { "code": e.code, "message": e.message } });
-                failure.get_or_insert(e);
-                saver.report(Report { record: Some(record), line })?;
-                continue;
-            }
+            let cut = match slot {
+                Ok(cut) => cut,
+                Err(e) => {
+                    failed += 1;
+                    let line = format!("{}: {}", image_record_path(path), e.message);
+                    let record = json!({ "event": "error", "file": image_record_path(path), "error": { "code": e.code, "message": e.message } });
+                    failure.get_or_insert(e);
+                    saver.report(Report { record: Some(record), line })?;
+                    continue;
+                }
+            };
+            cut_off += usize::from(cut);
             let (canvas, (mut p, view)) = ok_iter.next().expect("decoded image matches prediction");
             let tracks = session.track_frame(&mut p, decode_ms, |_, active| {
                 unique_tracks.extend(active.iter().map(|tr| tr.track_id));
@@ -278,6 +303,9 @@ pub(super) fn run_images(
                 });
                 // Move the array into its original field position. json! would serialize it again.
                 rec["boxes"] = boxes_json(&p, tracks.as_deref(), classes);
+                if cut {
+                    rec["truncated"] = json!(true);
+                }
                 files.record(&mut rec);
                 view.record(&mut rec);
                 if tracks.is_some() {
@@ -287,8 +315,12 @@ pub(super) fn run_images(
                 rec
             });
             let summary = box_summary(&p, tracks.as_deref(), classes);
-            let report =
-                Report { record, line: image_line(&image_record_path(path), count, &summary, ti.total_ms) };
+            let name = image_record_path(path);
+            let mut line = image_line(&name, count, &summary, ti.total_ms);
+            if cut {
+                line = format!("{line}\n{}", cut_off_warning(&name));
+            }
+            let report = Report { record, line };
             let frame = Frame { canvas, detections: p.detections, tracks };
             match destination {
                 Some(copy) => {
@@ -304,12 +336,16 @@ pub(super) fn run_images(
     let saved_video = saver.finish_video()?;
     let done = images.len() - failed;
     let mean = session.timing.mean(done);
+    let mut counts = json!({ "images": done, "failed": failed, "boxes": boxes });
+    if cut_off > 0 {
+        counts["truncated"] = json!(cut_off);
+    }
     let done_rec = session.build_done_record(
         args,
         mean,
         t_all.elapsed().as_secs_f64(),
         saved_video.as_deref(),
-        json!({ "images": done, "failed": failed, "boxes": boxes }),
+        counts,
         Some(out),
         unique_tracks.len(),
     );
@@ -319,8 +355,8 @@ pub(super) fn run_images(
         session.footer_notes(args, unique_tracks.len(), "images", saved_video.as_deref());
     let warm = if done > 1 { "; the first image, with warm-up, left out" } else { "" };
     out.human(format!(
-        "{done} images, {boxes} boxes{track_note}; mean {:.1} ms (pre {:.1}, inference {:.1}, post {:.1}{warm}){tail}",
-        mean[3], mean[0], mean[1], mean[2]
+        "{done} images, {boxes} boxes{track_note}{}; mean {:.1} ms (pre {:.1}, inference {:.1}, post {:.1}{warm}){tail}",
+        problem_files(failed, cut_off), mean[3], mean[0], mean[1], mean[2]
     ));
     if failed == images.len() {
         return Err(match failure {
@@ -468,7 +504,7 @@ mod tests {
                     panic!("the worker opens regular files")
                 };
                 assert_eq!(decoded.len(), 1);
-                visits.push((base, decoded[0].as_ref().ok().map(|img| img.width)));
+                visits.push((base, decoded[0].as_ref().ok().map(|(img, _)| img.width)));
                 Ok(())
             },
         )
