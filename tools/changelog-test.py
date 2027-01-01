@@ -116,7 +116,13 @@ class Changelog(unittest.TestCase):
             ("x.md", "Fixed\n- X.\n\n## 0.2.0\n", "x.md, line 4: must start"), ("x.md", "Fixed\n- X.\n  ## 0.2.0\n", "x.md, line 3: an entry cannot have a heading"), ("x.md", "Fixed\n- [X](../docs/CLI.md)\n", "the link ../docs/CLI.md leads nowhere"),
             ("x.md", "Fixed\n- [X](docs/CLL.md#x)\n", "the link docs/CLL.md leads nowhere"), ("x.md", "Fixed\n- [X](docs/../../CLI.md)\n", "leads nowhere"),
             ("x.md", "Fixed\n- An old fix\n  on two lines.\n", "x.md: is in CHANGELOG.md already"),
-            ("x.md", "Fixed\n- [X](changelog.d/good.md)\n", "the files in changelog.d are deleted"), ("x.md", "Fixed\n- [X](docs/../changelog.d/good.md#a)\n", "are deleted"), ("x.txt", "Fixed\n- X.\n", "x.txt: only files that end in .md belong here"),
+            *(("x.md", f"Fixed\n- {link}\n", "changelog.d/good.md will lead nowhere") for link in (
+                "[X](changelog.d/good.md)", "[X](docs/../changelog.d/good.md#a)", "[X]( changelog.d/good.md )", "[X](\n  changelog.d/good.md)", "[X](<changelog.d/good.md>)",
+                "[X][1]\n\n  [1]: changelog.d/good.md", "[X](https://github.com/o/r/blob/main/changelog.d/good.md)", "A ` here.\n- [X](changelog.d/good.md) and ` there.",
+            )),
+            ("x.md", "Fixed\n- [X](\n  docs/CLL.md)\n", "the link docs/CLL.md leads nowhere"), ("x.md", "Fixed\n- [X][1]\n\n  [1]: docs/CLL.md\n", "the link docs/CLL.md leads nowhere"),
+            *(("x.md", f"Fixed\n- X.\n\n  {line}\n", "x.md, line 4: code blocks, HTML and") for line in ("```sh", "~~~", "<!-- X", "<pre>", "---", "- ```")),
+            ("x.txt", "Fixed\n- X.\n", "x.txt: only files that end in .md belong here"),
         ):
             for check in (True, False):
                 with self.subTest(text=text, check=check):
@@ -139,7 +145,11 @@ class Changelog(unittest.TestCase):
         self.assertEqual((self.text(), self.files()), (BEFORE, ["README.md", "good.md"]))
 
     def test_right_entries_are_not_refused(self) -> None:
-        self.write("changelog.d/a.md", "\ufeffFixed\n- `arr[0](arg)` and ``a`[b](c)`` with [`x`](docs/CLI.md), [how](changelog.d/README.md), [us](mailto:a@b.c), [source](docs/CLI.md?plain=1#L2), [site](HTTPS://example.org), [all](changelog.d/).\n")
+        self.write("changelog.d/a.md", (
+            "\ufeffFixed\n- `arr[0](arg)` and ``a`[b](c)`` with [`x`](docs/CLI.md), [how](changelog.d/README.md), [us](mailto:a@b.c),\n"
+            "  [source](docs/CLI.md?plain=1#L2), [site](HTTPS://example.org), [all](changelog.d/).\n"
+            "- <https://example.org>, see changelog.d/, **bold** -- and `<pre>`\n  - or --- and a <b>tag</b>.\n"
+        ))
         self.write("changelog.d/b.md", "Fixed\n- Issue\n  #12 and ##13, and\n  #### a small heading.\n")
         self.write("changelog.d/c.md", "Fixed\n- Released.\n")  # the same words as in an older version
         self.write("changelog.d/d.md", "Fixed\n- An old fix\n")  # only the start of an older one
@@ -155,6 +165,8 @@ class Changelog(unittest.TestCase):
             ("## 0.1.0 (2026-11)", "## 0.1.0 (2026-11) ##", "line 14: write"), ("## Unreleased", "## Unreleased ", "line 5: write '## Unreleased'"),
             ("## Unreleased", "## unreleased", "line 5: write '## Unreleased'"), ("## Unreleased", "### Unreleased", "line 5: write '## Unreleased'"),
             ("### Added", "   ### Added", "line 11: write '### Added'"), ("### Added", "## Added", "line 11: write '### Added'"),
+            *(("### Added", line + "\n### Added", "line 11: code blocks, HTML and") for line in ("```md", "  ~~~", "<!--", "<pre>")),
+            ("## 0.1.0 (2026-11)", "0.1.0\n-----", "line 15: code blocks, HTML and"), ("## 0.1.0 (2026-11)", "0.1.0\n  -", "line 15: code blocks, HTML and"),
             ("### Added", "### Fixed", "line 11: '### Fixed' is there twice"), ("## 0.1.0 (2026-11)", "## Unreleased", "line 14: '## Unreleased' is there twice"),
         ):
             before = BEFORE.replace(old, new, 1)

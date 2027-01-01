@@ -13,7 +13,12 @@ from typing import List, Tuple
 SECTIONS = ("Fixed", "Changed", "Added")  # in the order of CHANGELOG.md
 # What Markdown reads as a heading of level 2 or 3: its level and its text.
 HEADING = re.compile(r" {0,3}(#{2,3})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*")
-CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.S)
+# What can hide such a line or make a heading without #: a code block, HTML, and a line that underlines the one above.
+BLOCK = re.compile(r"[ \t]*(?:[-*+>][ \t]+)*(?:```|~~~|<(?!https?:)|(?:=+|-+)[ \t]*$)")
+NO_BLOCK = "code blocks, HTML and underlined headings are not possible here, but `code` is"
+CODE = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\n\s*(?:\n|[-*+] )).)*?(?<!`)\1(?!`)", re.S)  # within one point of a list
+# The target of a link, in one of its two forms: [text](target) and [name]: target.
+LINK = re.compile(r"(?:\]\(|^[ \t]*\[[^\]\n]+\]:)\s*<?([^)#\s>]+)", re.M)
 Entry = Tuple[Path, str, List[str]]  # the file, its section and the lines below it
 
 
@@ -42,23 +47,21 @@ def read(root: Path) -> Tuple[List[Entry], List[str]]:
                 wrong.append(f"{name}, line {i}: must start with '- ' or two spaces")
             elif HEADING.fullmatch(line):
                 wrong.append(f"{name}, line {i}: an entry cannot have a heading")
-        for link in re.findall(r"\]\(([^)#\s]+)", CODE.sub("", "\n".join(lines))):
-            if problem := _problem(root, link):
-                wrong.append(f"{name}: the link {link} {problem}")
+        wrong += [f"{name}, line {i}: {NO_BLOCK}" for i, line in enumerate(lines, 2) if BLOCK.match(line)]
+        text = CODE.sub("", "\n".join(lines))
+        if other := re.search(r"changelog\.d/+(?!README\.md)\w[^\s)>#]*", text):
+            wrong.append(f"{name}: {other[0]} will lead nowhere, because the entries are deleted at the release")
+        for link in LINK.findall(text):
+            if not _exists(root, link):
+                wrong.append(f"{name}: the link {link} leads nowhere. Links start at the root of the repository, like docs/CLI.md")
         found.append((path, section, lines))
     return found, wrong
 
 
-def _problem(root: Path, link: str) -> str:
-    """What is wrong with a link. People read an entry in CHANGELOG.md, so its links start at the root of the repository."""
-    if re.match(r"[a-z][a-z0-9+.-]*:", link, re.I):
-        return ""
+def _exists(root: Path, link: str) -> bool:
+    """Whether a link leads somewhere. People read an entry in CHANGELOG.md, so its links start at the root of the repository."""
     place = posixpath.normpath(link.split("?")[0])
-    if place.startswith("changelog.d/") and place != "changelog.d/README.md":
-        return "will lead nowhere: the files in changelog.d are deleted at the release"
-    if place.startswith(("../", "/")) or not (root / place).exists():
-        return "leads nowhere. Links start at the root of the repository, like docs/CLI.md"
-    return ""
+    return bool(re.match(r"[a-z][a-z0-9+.-]*:", link, re.I)) or (not place.startswith(("../", "/")) and (root / place).exists())
 
 
 def headings(changelog: str) -> List[str]:
@@ -66,6 +69,8 @@ def headings(changelog: str) -> List[str]:
     wrong, seen, unreleased = [], set(), False
     forms = {"unreleased": "## Unreleased", **{name.lower(): f"### {name}" for name in SECTIONS}}
     for i, line in enumerate(changelog.split("\n"), 1):
+        if BLOCK.match(line):
+            wrong.append(f"CHANGELOG.md, line {i}: {NO_BLOCK}")
         if not (found := HEADING.fullmatch(line)):
             continue
         level, text = found[1], found[2] or ""

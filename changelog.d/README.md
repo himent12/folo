@@ -14,10 +14,11 @@ Fixed
 
 - The first line is the section: `Fixed`, `Changed` or `Added`. For two sections, add two files.
 - The second line starts the entry with `- `. A file can hold several entries.
+- Use `code` inside a line. Headings, code blocks and HTML are refused, because they can hide a heading from the script.
 - Links start at the root of the repository, as `CHANGELOG.md` needs them. They do not work when you open the file here.
   Do not link to another entry, because its file is deleted at the release.
 - Write for the reader of a release: what they see, and what they have to do. Leave out tests, CI and refactoring.
 
-`python3 tools/changelog.py --check` names mistakes, and CI runs it on every pull request. It also checks the headings of
-`CHANGELOG.md`, because the script only finds them in their exact form. To correct an entry that is already in
+`python3 tools/changelog.py --check` names mistakes, and CI runs it on every pull request. It also checks
+`CHANGELOG.md`, because the script only finds headings in their exact form. To correct an entry that is already in
 `CHANGELOG.md`, edit it there.
