@@ -260,7 +260,7 @@ fn training_writes_the_model_that_it_measured() {
         let run = t.join("runs").join(name);
         let said = said(&lines);
         let all = said.join("\n");
-        assert!(all.contains("folo-n-depth on cpu: 2 training and 3 validation images\n"), "{all}");
+        assert!(said.iter().any(|l| l == "folo-n-depth on cpu: 2 training and 3 validation images"), "{all}");
         assert_eq!(said[0].contains("tensors come from"), name == "mean", "{all}");
         // Two steps are too few for a model from scratch. Its records have no mAP.
         let short = "a depth model trained from scratch usually needs a few hundred";
