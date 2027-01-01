@@ -228,8 +228,8 @@ impl Tensor {
     /// Note: IEEE-754 addition is bitwise commutative for all non-NaN operands (including signed
     /// zeros and infinities), so call sites that reorder `residual + conv_out` into
     /// `conv_out.add_into_unique(&residual)` stay bit-exact on every non-NaN value; if both
-    /// operands carry distinct NaN payloads at the same element, the first operand's (`self`'s)
-    /// payload is preserved.
+    /// operands carry distinct NaN payloads at the same element, x86-64 preserves the first
+    /// operand's (`self`'s) payload, and other machines either of them.
     pub fn add_into_unique(mut self, rhs: &Tensor) -> Result<Tensor> {
         if self.try_add_into_unique_in_place(rhs) {
             return Ok(self);
@@ -341,7 +341,9 @@ mod tests {
                 "n={n}"
             );
             let got = out.to_vec::<f32>()?;
-            assert_bits_eq(&got, &want_yx, &format!("n={n} y+x"));
+            // Which of two NaNs a sum keeps is up to the compiler, except in the x86-64 kernels.
+            let same = if cfg!(target_arch = "x86_64") { assert_bits_eq } else { assert_same_slice };
+            same(&got, &want_yx, &format!("n={n} y+x"));
             assert_same_slice(&got, &want_xy, &format!("n={n} x+y"));
             let cached_after = out.derived_f32(42, |s| s.first().copied().unwrap_or(0.0))?;
             assert!(

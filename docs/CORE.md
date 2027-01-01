@@ -1404,11 +1404,11 @@ them. The autograd version can advance while a writer is still waiting for the l
 
 `Tensor::add_into_unique(self, rhs)` computes `self + rhs` bit-for-bit identically to `Tensor::add` (exact on all
 non-NaN values — including signed zeros and infinities — when model call sites reorder `residual + conv_out` into
-`conv_out.add_into_unique(&residual)`; distinct NaN payloads at the same element follow `self`). It reuses `self`'s
-buffer in place via the serial SIMD CPU kernel (`cpu::elementwise::inplace_simd`: AVX-512F / AVX2 / Wasm SIMD128 /
-scalar, holding no storage locks across Rayon joins and acquiring `self`'s write lock to clear caches before reading
-`rhs`) whenever `no_grad` is active, neither operand requires gradients, both are non-aliasing contiguous CPU `F32`
-tensors of identical shape (non-zero `rhs` storage offsets are supported), `self` has `offset() == 0`, tight
+`conv_out.add_into_unique(&residual)`; distinct NaN payloads at the same element follow `self` on x86-64). It reuses
+`self`'s buffer in place via the serial SIMD CPU kernel (`cpu::elementwise::inplace_simd`: AVX-512F / AVX2 / Wasm
+SIMD128 / scalar, holding no storage locks across Rayon joins and acquiring `self`'s write lock to clear caches before
+reading `rhs`) whenever `no_grad` is active, neither operand requires gradients, both are non-aliasing contiguous CPU
+`F32` tensors of identical shape (non-zero `rhs` storage offsets are supported), `self` has `offset() == 0`, tight
 backing storage (`storage.len() == numel()`), and exclusive ownership of its handle and storage cell (bumping the
 storage version and write generation and invalidating derived and `F16` caches), and either `numel() <= 131_072` or
 `rayon::current_num_threads() <= 1` (so larger L3/DRAM feature maps on multi-threaded pools retain parallel
