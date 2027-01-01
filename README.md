@@ -63,7 +63,7 @@ On a GPU, add `--half` to ask for FP16. On supported NVIDIA cards with NVIDIA's 
 ## What to try next
 
 - **Track objects.** Use [`folo predict --track`](docs/CLI.md#live-streaming-in-folo-predict) to follow the same car across video frames with ByteTrack. [Python](docs/PYTHON.md#multi-object-tracking) also has BoT-SORT and OC-SORT.
-- **Find masks and keypoints.** Train with [`folo train --task segment` or `--task pose`](docs/CLI.md#segmentation-and-pose). From Rust, you can also train image classification, oriented boxes, semantic segmentation and depth. [See where each task runs](docs/VISION.md#vision-tasks).
+- **Find masks and keypoints.** Train with [`folo train --task segment` or `--task pose`](docs/CLI.md#segmentation-and-pose). [`--task classify` and `--task obb`](docs/CLI.md#classification-and-oriented-boxes) train image classifiers and oriented boxes. From Rust, you can also train semantic segmentation and depth. [See where each task runs](docs/VISION.md#vision-tasks).
 - **Try another backbone.** Train a `folo2-*` model, such as `--model folo2-n`, with [`--recipe vit` or `--recipe convnext`](docs/QUICKSTART.md#4-train-on-your-own-data) for a vision transformer or a ConvNeXt.
 - **Simulate a turn.** Pause a [world model](docs/HOME.md#world-models) in Studio and compare turning left with driving straight from the same point.
 - **Train a controller.** [FOLO-Omni](docs/OMNI.md#cli-quickstart-folo-omni) predicts frames and bounding boxes together. Use simulator rewards to [learn a steering policy](docs/OMNI.md#learning-to-steer-from-simulator-rewards).

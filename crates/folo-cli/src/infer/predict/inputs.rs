@@ -5,23 +5,45 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use folo_data::Image;
+use serde_json::Value;
 
 use super::images::{DecodedChunk, collect_images, decode_chunk};
 use super::input::{PredictInput, classify_input, expand_globs, image_record_path};
 use super::save::{self, Destination, copy_format};
-use super::sidecar::ImageFiles;
-use super::{check_pos, check_save_dir, check_save_outside, save_frame};
+use super::sidecar::{ImageFiles, folders, folders_note, report_folders};
+use super::{check_pos, check_save_dir, check_save_outside, save_error, save_frame};
 use crate::bench::usage_err;
 use crate::cli::PredictArgs;
 use crate::output::CliError;
+use crate::output_file::ensure_parent;
 
 pub(crate) struct Inputs {
     images: Vec<(PathBuf, PathBuf)>,
     copies: Option<Vec<Destination>>,
+    labels: Option<Vec<Destination>>,
+}
+
+/// The files written for an image.
+pub(crate) struct Saved<'a> {
+    copy: &'a Path,
+    files: ImageFiles,
+}
+
+impl Saved<'_> {
+    /// The annotated copy.
+    pub(crate) fn copy(&self) -> &Path {
+        self.copy
+    }
+
+    /// Adds the path of the label file to the record of the image.
+    pub(crate) fn record_labels(&self, record: &mut Value) {
+        self.files.record(record);
+    }
 }
 
 impl Inputs {
-    /// Finds the images of `args.sources`, and names their copies for `--save`. `task` is the model's.
+    /// Finds the images of `args.sources`, and names their copies for `--save` and their label files for `--save-txt`.
+    /// `task` is the model's.
     pub(crate) fn open(args: &mut PredictArgs, task: &str) -> Result<Inputs, CliError> {
         check_pos("predict", "--vid-stride", args.vid_stride as u64)?;
         let limit = args.max_frames.unwrap_or(usize::MAX);
@@ -36,10 +58,13 @@ impl Inputs {
         }
         check_save_outside(args.save.as_deref(), &args.sources)?;
         let found = collect_images(&args.sources)?;
-        let plan = |dir| save::plan(dir, &found.paths, args.vid_stride, limit, found.may_have_dangling_links);
-        let copies = args.save.as_deref().map(plan).transpose()?;
-        let images = found.paths.into_iter().step_by(args.vid_stride).take(limit).collect();
-        Ok(Inputs { images, copies })
+        let (stride, dangling) = (args.vid_stride, found.may_have_dangling_links);
+        let copies = args.save.as_deref().map(|dir| save::plan(dir, &found.paths, stride, limit, dangling));
+        let [labels, _] = folders(args);
+        let labels = labels.map(|dir| save::plan_labels(&dir, &found.paths, stride, limit, dangling));
+        let (copies, labels) = (copies.transpose()?, labels.transpose()?);
+        let images = found.paths.into_iter().step_by(stride).take(limit).collect();
+        Ok(Inputs { images, copies, labels })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -56,17 +81,36 @@ impl Inputs {
         image_record_path(&self.images[i].0)
     }
 
-    /// With `--save`: draws on image `i`, writes the copy, and returns its path.
+    /// With `--save`: draws on image `i` and writes the copy, and with `--save-txt` a label file with `labels`.
     pub(crate) fn save(
         &self,
         i: usize,
         mut image: Image,
+        labels: Option<String>,
         draw: impl FnOnce(&mut Image),
-    ) -> Result<Option<&Path>, CliError> {
+    ) -> Result<Option<Saved<'_>>, CliError> {
         let Some(copies) = &self.copies else { return Ok(None) };
-        let path = copies[i].output()?;
+        let copy = copies[i].output()?;
+        let files = match (&self.labels, labels) {
+            (Some(paths), Some(text)) => {
+                let path = paths[i].output()?;
+                ensure_parent(path).map_err(|e| save_error(path, e))?;
+                ImageFiles::label(path, text)
+            }
+            _ => ImageFiles::default(),
+        };
         draw(&mut image);
-        save_frame(&mut image, None, &[], Some((path, copy_format(path))), &ImageFiles::default(), None)?;
-        Ok(Some(path))
+        save_frame(&mut image, None, &[], Some((copy, copy_format(copy))), &files, None)?;
+        Ok(Some(Saved { copy, files }))
+    }
+
+    /// Adds the folder of the label files to the last record.
+    pub(crate) fn report_labels(args: &PredictArgs, record: &mut Value) {
+        report_folders(args, record);
+    }
+
+    /// The end of the closing line for people that names this folder.
+    pub(crate) fn labels_note(args: &PredictArgs) -> String {
+        folders_note(args)
     }
 }

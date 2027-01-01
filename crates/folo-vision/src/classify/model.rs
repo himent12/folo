@@ -334,7 +334,8 @@ impl FoloClassifier {
         Ok(self.classify(&x.to_device(self.device())?)?.remove(0))
     }
 
-    pub(crate) fn metadata(&self) -> Result<FileMetadata> {
+    /// The metadata of a file with these weights (`folo.task = "classify"`), without metrics and a creation time.
+    pub fn metadata(&self) -> Result<FileMetadata> {
         let (classes, imgsz) = (self.classes.to_vec(), self.imgsz);
         let config = FORMAT.task_config(self.config.clone(), classes, imgsz, self.head_config);
         FORMAT.metadata(&config, self.fused)
