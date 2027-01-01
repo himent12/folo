@@ -536,7 +536,8 @@ Training recipe highlights:
   On a resume, `--steps N` runs up to N more steps from the checkpoint. `--epochs N` is the length of the whole run,
   finished epochs included, and cannot be smaller than before. `--steps` alone does not make the learning-rate schedule
   longer, and an epoch that it cut short starts again, so a run can take more steps than its schedule has. It then
-  goes on at a constant rate, and the command says so. Pass a larger `--epochs` as well to make the schedule longer.
+  goes on at a constant rate. A resume that starts at or past the end of the schedule says so and prints the base rate,
+  before `--encoder-lr-scale` and `--dynamics-lr-scale`. Pass a larger `--epochs` as well to make the schedule longer.
   `transfer_from_world_or_vision(model, path)` transactionally stages, preflight-checks, and transfers
   shape-compatible weights (preferring `ema.*` when present, rolling back all writes on any error) from:
   - standalone `folo-vision` detectors (`folo.task = "detect"`, `FoloModel` v1 / `FoloV2Model` v2 — both unfused

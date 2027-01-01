@@ -194,8 +194,9 @@ fn omni_train_steps_resume_past_the_schedule() {
             (past.iter().len(), past.iter().len())
         );
         if let Some(step) = past {
-            let want =
-                format!("ended at step 2; training continues from step {step} at a constant rate of 3.00e-4");
+            let want = format!(
+                "ended at step 2; training continues from step {step} at a constant base rate of 3.00e-4"
+            );
             assert!(vs(&logs[0]["message"]).contains(&want) && err.contains(&want), "{extra}: {err}");
         }
     }

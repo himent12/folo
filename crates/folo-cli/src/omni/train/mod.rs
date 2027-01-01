@@ -159,7 +159,7 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
     {
         let message = format!(
             "the learning-rate schedule ended at step {length}; training continues from step {step} at a \
-             constant rate of {:.2e}. A larger --epochs makes the schedule longer",
+             constant base rate of {:.2e}. A larger --epochs makes the schedule longer",
             tcfg.lr0 * schedule.effective_lf(step),
         );
         out.record(&json!({ "event": "log", "level": "info", "message": message }));
