@@ -474,12 +474,13 @@ than about two thirds of its own width in between can lose its ID. At 30 frames 
 second for `N = 1` and 4 for `N = 5`. A box that scores under `--track-high-thresh` needs an overlap of a half, so
 there it is only a third of the width. An object that suddenly turns back can lose its ID at about half that speed.
 
-With `--track`, an object is in the output only once its track has started. That takes a score of 0.6 in one frame
-(`--track-new-thresh`), and with `--track-min-hits` above 1 also a match in the frames after it. An object that stays
-below 0.6 is missing, although the same command shows it without `--track`. Small objects are affected most. To start
-tracks at 0.4, set `--track-high-thresh 0.4 --track-new-thresh 0.4`: more wrong boxes then get a track too. A higher
-`--conf` does not remove weak boxes with `--track`, because the tracker needs them to follow an object that is partly
-covered. Without `--thresholds`, only the `--track-...-thresh` options decide.
+With `--track`, an object is in the output only once its track has started. That takes a score of 0.6 in one frame, or
+of `--track-high-thresh` if that is higher (`--track-new-thresh` changes it). With `--track-min-hits N`, the object has
+to be found in `N` frames in a row, the first included. An object that never reaches the score is missing, even if it is
+above `--conf` and the same command shows it without `--track`. Small objects are affected most. To start tracks at 0.4,
+set `--track-high-thresh 0.4 --track-new-thresh 0.4`: more wrong boxes then get a track too. A higher `--conf` does not
+remove weak boxes with `--track`, because the tracker needs them to follow an object that is partly covered. Without
+`--thresholds`, only the `--track-...-thresh` options decide.
 
 With `--json`, each processed frame is flushed immediately as one compact JSON line:
 `{"event":"prediction","frame":0,"source_frame":0,"timestamp_ms":...,"source":"...","width":W,"height":H,"image":{"width":W,"height":H},"boxes":[...],"timing":{...},"device":"...","dtype":"...","saved":...}`
