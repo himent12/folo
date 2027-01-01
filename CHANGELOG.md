@@ -12,6 +12,8 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
   could be wrong too ([docs/API.md](docs/API.md)).
+- FOLO Desktop could not open a model or run that had left the server's list and come back, for example because the
+  model's file was moved away and back. It said that the model was deleted until the app was restarted.
 
 ### Changed
 - Python: NumPy frames given as `frame[..., ::-1]` or `rgba[..., :3]` are read where they are and no longer copied. With

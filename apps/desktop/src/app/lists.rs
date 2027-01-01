@@ -277,6 +277,9 @@ impl FoloApp {
             for (id, name) in gone_from(self.store.models.ready(), &models, |m| (&m.id, &m.name)) {
                 self.removed_elsewhere(&id, name, cx);
             }
+            for m in &models {
+                self.deleted.remove(&m.id);
+            }
             // A resumed run or an overwritten file can publish new weights under the same id.
             // Drop cached reports and ignore outstanding reads for that checkpoint.
             let old = self.store.models.ready();
@@ -508,6 +511,9 @@ impl FoloApp {
         for (id, name) in gone_from(self.store.runs.ready(), &runs, |r| (&r.id, &r.name)) {
             self.removed_elsewhere(&id, name, cx);
         }
+        for r in &runs {
+            self.deleted.remove(&r.id);
+        }
         runs.sort_by(|a, b| b.created.cmp(&a.created));
         self.store.runs = Load::Ready(runs);
         self.store.sync_run_list();
@@ -605,6 +611,8 @@ fn gone_from<T>(
 #[cfg(test)]
 mod tests {
     use super::{ArchProbe, List, ListTickets, gone_from};
+    use crate::app::Route;
+    use crate::app::test_helpers::AppHarness;
 
     #[test]
     fn refresh_keeps_deletions_in_old_order_and_ignores_renames() {
@@ -671,5 +679,47 @@ mod tests {
         assert!(t.refresh_if_idle(List::Models).is_some());
         t.answered(List::Datasets, first);
         assert!(t.refresh_if_idle(List::Datasets).is_some());
+    }
+
+    /// The id of a model file comes from its path, so a file moved away and back returns with the same id.
+    #[test]
+    fn models_and_runs_that_come_back_open_again() {
+        let mut h = AppHarness::open();
+        let (id, other) = h.stage_play_image();
+        let (all, title) = h
+            .read(|t| (t.model_list().to_vec(), format!("{} was deleted", t.store.model(&id).unwrap().name)));
+        let without: Vec<_> = all.iter().filter(|m| m.id != id).cloned().collect();
+        let page = Route::Model(id.clone());
+        h.nav(page.clone());
+
+        // What the poll every 5 s installs once the file is gone.
+        h.act_settle(|t, cx| t.install_models(without, cx));
+        h.check(|t| t.route == Route::Models && t.toast_count(&title) >= 1);
+        h.check(|t| !t.play_model_is(&id) && t.play_ready());
+        let used = h.read(|t| t.play_model.clone());
+        assert!(used.is_some());
+        h.mutate(|t| t.toasts.clear());
+
+        // The file is back: the selection stays, and the model can be opened and chosen like any other.
+        h.act_settle(|t, cx| t.install_models(all, cx));
+        h.check(|t| t.has_model(&id) && t.play_model == used);
+        h.nav(page.clone());
+        h.assert_route(page.clone());
+        h.nav(Route::Model(other));
+        h.back();
+        h.assert_route(page);
+        h.check(|t| t.toast_count(&title) == 0);
+        h.pick_play_model(&id);
+        h.check(|t| t.play_model_is(&id) && t.play_ready());
+
+        // A run returns when the server was started with another data folder in between.
+        let all = h.read(|t| t.run_list().to_vec());
+        let page = Route::Run(all.iter().find(|r| !r.status.is_active()).unwrap().id.clone());
+        h.nav(page.clone());
+        h.act_settle(|t, cx| t.install_runs(Vec::new(), cx));
+        h.assert_route(Route::Runs);
+        h.act_settle(|t, cx| t.install_runs(all, cx));
+        h.nav(page.clone());
+        h.assert_route(page);
     }
 }
