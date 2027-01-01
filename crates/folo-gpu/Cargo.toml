@@ -47,6 +47,10 @@ name = "conv_model"
 harness = false
 
 [[bench]]
+name = "small_layers"
+harness = false
+
+[[bench]]
 name = "project"
 harness = false
 
