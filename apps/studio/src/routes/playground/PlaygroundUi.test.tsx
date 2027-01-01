@@ -353,14 +353,16 @@ it('draws the camera picture that it has the time of, and the video when the bro
   const capture = async (camera = true) => { draw.mockClear(); const { cameraMs } = await captureVideoFrame(video, { camera }); return [draw.mock.lastCall![0] === video ? 'video' : 'frame', draw.mock.calls.length, cameraMs]; };
   vi.stubGlobal('VideoFrame', undefined); expect(await capture()).toEqual(['video', 1, null]);
   let shot = (): Shot => ({ timestamp: 0 }); const count = stubVideoFrame(() => shot());
-  expect(await capture()).toEqual(['frame', 1, 0]); // 0 is a time like any other.
+  expect(await capture()).toEqual(['video', 1, null]); // No time yet, or Firefox in the first second.
   shot = () => ({ timestamp: 5_033_333, rotation: 0, flip: false }); expect(await capture()).toEqual(['frame', 1, 5033.333]);
   expect([await capture(false), count]).toEqual([['video', 1, null], { opened: 2, closed: 2 }]); // A video file has its own time.
+  video.currentTime = 3.7; shot = () => ({ timestamp: 3 }); expect(await capture()).toEqual(['video', 1, null]); // Firefox gives whole seconds as microseconds.
+  shot = () => ({ timestamp: 4 }); expect(await capture()).toEqual(['frame', 1, 0.004]); video.currentTime = 0;
   for (const odd of [{ rotation: 90 }, { flip: true }, { displayWidth: 180, displayHeight: 320 }, { timestamp: NaN }]) { shot = () => ({ timestamp: 1, ...odd }); expect([odd, await capture()]).toEqual([odd, ['video', 1, null]]); }
-  expect(count).toEqual({ opened: 6, closed: 6 });
+  expect(count).toEqual({ opened: 8, closed: 8 });
   shot = () => { throw new Error('no picture yet'); }; expect(await capture()).toEqual(['video', 1, null]);
   shot = () => ({ timestamp: 1 }); draw.mockImplementationOnce(() => { throw new Error('closed'); }); expect(await capture()).toEqual(['video', 2, null]);
-  expect(count).toEqual({ opened: 7, closed: 7 });
+  expect(count).toEqual({ opened: 9, closed: 9 });
 });
 
 /** A camera with Track IDs on and its first picture tracked. `shoot` takes the next one, so many ms later by the clock and by the camera, and returns the skipped pictures. */
