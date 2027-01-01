@@ -97,20 +97,21 @@ function TrackControl(props: { tracking: TrackingController; uid: string }) {
 }
 
 function TrackSummaryBar(props: { tracking: TrackingController }) {
-  const tr = props.tracking, s = () => tr.summary.get(), topClasses = () => s().by_class.slice(0, 4);
-  const extraClasses = () => Math.max(0, s().by_class.length - 4), hasObs = () => s().observations_recorded > 0;
+  const tr = props.tracking, s = () => tr.summary.get();
+  const classes = () => s().by_class.filter((c) => c.lasting_tracks > 0).sort((a, b) => b.lasting_tracks - a.lasting_tracks), topClasses = () => classes().slice(0, 4);
+  const extraClasses = () => Math.max(0, classes().length - 4), hasObs = () => s().observations_recorded > 0;
   const canClear = () => hasObs() || s().active_tracks > 0 || s().frames_recorded > 0;
 
   return (
     <div class="track-strip" data-track-summary>
       <div class="track-stats num">
-        <span class="track-metric" data-track-unique>
-          {s().active_tracks} active · {s().unique_tracks} unique {s().unique_tracks === 1 ? 'ID' : 'IDs'}
+        <span class="track-metric" title="Unique IDs are those seen for at least one second. One object can get several." data-track-unique>
+          {s().active_tracks} active · {s().lasting_tracks} unique {s().lasting_tracks === 1 ? 'ID' : 'IDs'}
           {hasObs() ? <span class="faint"> · {s().observations_recorded} obs{s().truncated ? ' (recent cap)' : ''}</span> : null}
         </span>
         {topClasses().length > 0 ? (
-          <span class="track-classes" title={s().by_class.map((c) => `${c.class_name}: ${c.unique_tracks} unique (${c.observations} obs)`).join(' · ')} data-track-classes>
-            <For each={topClasses()} key={(c) => c.class_id}>{(c) => <span class="track-pill"><span class="truncate">{c().class_name}</span> <b>{c().unique_tracks}</b></span>}</For>
+          <span class="track-classes" title={s().by_class.map((c) => `${c.class_name}: ${c.lasting_tracks} unique (${c.observations} obs)`).join(' · ')} data-track-classes>
+            <For each={topClasses()} key={(c) => c.class_id}>{(c) => <span class="track-pill"><span class="truncate">{c().class_name}</span> <b>{c().lasting_tracks}</b></span>}</For>
             {extraClasses() > 0 ? <span class="track-pill faint">+{extraClasses()} more</span> : null}
           </span>
         ) : null}
