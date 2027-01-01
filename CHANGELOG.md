@@ -13,6 +13,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - Python: with `lib=` or `FOLO_LIB` set, video files, training, validation and export could start a `folo` program from
   another, older build without a message. The program of the same build now comes first. `cli=` and `FOLO_CLI` still
   decide when they are set ([docs/PYTHON.md](docs/PYTHON.md#native-library-discovery-order)).
+- Python: a process that was forked after its parent had used a model waited forever at its first prediction, for example
+  in `multiprocessing.Pool` or under gunicorn with `--preload`. It now gets a `FoloNotSupportedError` that names the ways
+  out. A child of a process that had only followed a camera with BoT-SORT gets it too, although its predictions worked
+  ([docs/PYTHON.md](docs/PYTHON.md#resource-management-types-and-errors)).
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
 - The command that Studio and the server show to repeat a run (`GET /api/runs/{id}/cli`) left out many recorded

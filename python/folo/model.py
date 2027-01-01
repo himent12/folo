@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import os
-import threading
 from dataclasses import replace
 from inspect import signature
 from itertools import islice
@@ -12,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Type, Union
 
 from ._cli import EventHook, ProgramOf, Record, build_flags, find_cli, run_cli
-from ._ffi import PathLike, _is_strict_int, _require_bool
+from ._ffi import PathLike, _is_strict_int, _require_bool, lock_of
 from ._sources import Item, SaveNames, Sources, expand_sources, fresh_dir, input_keys, own_frame
 from ._training import public_settings, read_overrides, training_keys
 from ._video import is_live, is_video, predict_flags, score_floor, track_flags, video_command, video_results, video_target
@@ -84,7 +83,7 @@ class Folo:
         self.device, self.precision = device, precision
         self._imgsz, self._tensor_cores, self._lib = imgsz, tensor_cores, lib
         self._cli = ProgramOf(lib) if cli is None and lib is not None else cli
-        self._lock = threading.RLock()
+        self._lock = lock_of(self)
         self._detector: Optional[AnyDetector] = None
         self._tracker: Optional[Tracker] = None
         self._tracker_options: Dict[str, Any] = {}

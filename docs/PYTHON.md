@@ -904,6 +904,14 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
   `.close()` explicitly (idempotent). Finalizers (`__del__`) also release native handles on GC. Every per-call
   native prediction/JSON buffer is freed before the call returns, except a class or depth map: that is freed when
   nothing uses it any more, also after `.close()`.
+- **Several processes**: use a model for the first time in the process that needs it. A fork does not copy FOLO's worker
+  threads. So if the parent process has loaded a model (reading `model.names` is enough), exported one or followed a
+  camera with BoT-SORT, models raise `FoloNotSupportedError` in a child that was forked afterwards. Creating
+  `folo.Folo("folo-n.folo")` before the fork is fine, since that loads nothing. Or start the processes with
+  `multiprocessing.get_context("spawn")`. On Linux these fork: `multiprocessing.Pool`, `ProcessPoolExecutor` and the
+  workers of PyTorch's `DataLoader`, all up to Python 3.13, and gunicorn with `--preload`. Tried with gunicorn 27.0.1: a
+  model that the preloaded app only creates answers in every worker, one that it has loaded or used raises the error, and
+  without `--preload` both answer.
 - **Typed results** (`folo/py.typed`): `DetectionBox` (`.xyxy`, `.xywh`, `.tlwh`, `.area`, `.conf`/`.score`,
   `.class_id`, `.class_name`, `.track_id`, `.age`, `.hits`), `Timing`, `EffectiveInference`, `PredictionResult`,
   `SegmentResult`, `InstanceMask`, `PoseResult`, `ClassifyResult`, `ClassScore`, `ObbResult`, `OrientedBox`, `SemsegResult`,
