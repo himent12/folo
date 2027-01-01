@@ -143,7 +143,7 @@ fn mark(header: &mut BTreeMap<String, String>, fit: bool, known_by_digest: bool)
 /// What a marked model does that its owner may not expect.
 fn mark_notes(profile: &CheckpointProfile, has_rank: bool, has_edge: bool) -> Vec<&'static str> {
     [
-        (has_rank && !has_edge, "the accurate preset refines boxes with the built-in COCO edge table, because the model has a score table but no edge table of its own"),
+        (has_rank && !has_edge, "with the o2m head, the accurate preset refines boxes with the built-in COCO edge table, because the model has a score table but no edge table of its own"),
         (profile.default_head == HeadMode::O2o, "the model runs its NMS-free o2o head by default, where the mark has no effect; it counts with --head o2m"),
     ]
     .into_iter()

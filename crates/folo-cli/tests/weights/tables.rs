@@ -159,4 +159,9 @@ fn the_mark_is_refused_where_the_coco_rules_do_not_fit() {
     save_coco_model(&t.join("o2o.folo"), HeadMode::O2o, 64, 7, false, false);
     let o2o = t.ok(&mark("o2o.folo"));
     assert!(o2o["notes"][0].as_str().unwrap().contains("--head o2m"), "{o2o}");
+    // With a score table as well, the note about the edge rules says that they belong to the o2m head.
+    std::fs::write(t.join("rank.json"), rank_table().to_json_string().unwrap()).unwrap();
+    let both = t.ok("weights tables @out.folo -o @rank.folo --rank-table @rank.json");
+    let notes = both["notes"].as_array().unwrap();
+    assert!(notes.len() == 2 && notes[0].as_str().unwrap().starts_with("with the o2m head, "), "{both}");
 }
