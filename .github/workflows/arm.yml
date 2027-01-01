@@ -1,0 +1,49 @@
+name: arm
+# The tests of folo-core on 64-bit ARM. The other workflows run on x86-64, where the kernels use AVX2 and AVX-512, so
+# nothing else runs the portable kernels as an ARM machine does, although the ARM Linux wheel and the macOS program ship
+# them (docs/RELEASE.md). For correct results only: the times of a shared runner say nothing about speed.
+# Runs when folo-core or what it is built with changes, on pull requests and on main (docs/CI.md).
+on:
+  pull_request:
+    paths:
+      - crates/folo-core/**
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/**
+      - rust-toolchain.toml
+      - tools/test-tmp.sh
+      - .github/workflows/arm.yml
+  push:
+    branches: [main]
+    paths:
+      - crates/folo-core/**
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/**
+      - rust-toolchain.toml
+      - tools/test-tmp.sh
+      - .github/workflows/arm.yml
+concurrency:
+  group: arm-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+jobs:
+  core:
+    name: folo-core (linux, arm64)
+    # GitHub-hosted only: there is no self-hosted ARM runner, so RUNS_ON_LINUX does not apply (docs/CI.md, Runners).
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # No Rust cache: folo-core needs few other crates, and a cache would push out a larger one (10 GB per repository).
+      - uses: dtolnay/rust-toolchain@stable
+      # .cargo/config.toml sets jobs = 8, more than this runner has CPUs (ci.yml).
+      - name: match Cargo jobs to the runner's CPUs
+        run: echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      # `--no-fail-fast`: one run shows every failure on ARM, not only those of the first test program.
+      - name: test folo-core
+        run: bash tools/test-tmp.sh cargo test --locked -p folo-core --no-fail-fast

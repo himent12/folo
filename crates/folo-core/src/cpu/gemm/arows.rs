@@ -225,7 +225,7 @@ mod tests {
             let mut random = |len: usize| (0..len).map(|_| rng.uniform(-3.0, 3.0)).collect::<Vec<f32>>();
             let (a, b) = (random(m * k), random(k * n));
             let rows: Vec<_> = a.chunks_exact(k).map(|row| row.as_ptr()).collect();
-            for simd in [false, crate::cpu::has_avx2_fma()] {
+            for simd in [false, crate::cpu::gemm::uses_avx2()] {
                 let mut c = vec![f32::NAN; m * n];
                 gemm_arows_as(m, n, k, &rows, 0, &b, k * NR, &mut c, n, Sum::InOrder, simd);
                 for (i, &got) in c.iter().enumerate() {

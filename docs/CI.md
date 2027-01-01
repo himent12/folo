@@ -1,8 +1,8 @@
 # CI
 
-Seven workflows check the code, one per part of the repo (an eighth, `release.yml`, builds releases: docs/RELEASE.md).
-A pull request runs only the ones whose files it touches (`paths` filters); a push to `main` runs all of them, so a
-filter that misses a dependency shows up there. During a series of merges not every one is tested
+Eight workflows check the code, one per part of the repo (a ninth, `release.yml`, builds releases: docs/RELEASE.md).
+A pull request runs only the ones whose files it touches (`paths` filters); a push to `main` runs all of them but
+`arm.yml`, so a filter that misses a dependency shows up there. During a series of merges not every one is tested
 ([Rust workspace](#rust-workspace)).
 
 | workflow | runs for | what it does |
@@ -11,6 +11,7 @@ filter that misses a dependency shows up there. During a series of merges not ev
 | `web.yml` | `apps/studio/`, `design/`, the shared leaderboard exporter in `tools/charts/`, `tools/ci-retry*.sh` and `.github/workflows/web.yml` | `check`: `npm ci`, `tools/ci-retry-test.sh`, `npm run check`, `npm test` and `node --test ../../tools/charts/leaderboard.test.mjs` (from `apps/studio/`). `qa (1/3)` to `qa (3/3)`: `npm run qa`, the layout checks on the production build (blank sections, overflow, covered controls and cut selects at tablet and phone sizes, and Overview at 1280 px, apps/studio/DESIGN_DIRECTION.md §6; the runner's Chrome, else Playwright's headless Chromium), a third of the states each (`FOLO_QA_SHARD`); the first shard also runs `scripts/load-faults.mjs` (Studio recovers from a stylesheet or the mock module that failed to load) and the second `scripts/leaks.mjs` (the labeling pages are freed when they are left) |
 | `site.yml` | every pull request (the Markdown links to files all over the repo) | `bash tools/file-size.sh` (no source file of 1000 lines or more, AGENTS.md), `python3 tools/changelog.py --check` and its test (the entries in [changelog.d](../changelog.d/README.md)), `node tools/charts/render.mjs --check` (the committed charts match their data, docs/BENCHMARKS.md, Charts), then the docs site: `npm ci && npm run check && npm run build` in `site/`, which fails on a broken link, anchor or image in the Markdown (site/README.md). Chrome checks figure layouts, interactive settings and downloads with `npm run check:charts` and `npm run check:detectors`. Runners without Chrome use Playwright’s headless Chromium for both checks. Successful pushes to `main` also package the [offline detector chart](../site/README.md#compare-detectors-offline) as the `folo-detectors` artifact |
 | `wasm.yml` | `crates/folo-wasm/` and the crates it depends on, `Cargo.toml`, `Cargo.lock`, `.cargo/**`, `rust-toolchain.toml`, `scripts/build-wasm.sh` and `.github/workflows/wasm.yml` | the browser build: `cargo clippy --locked --target wasm32-unknown-unknown -p folo-wasm -- -D warnings`, `scripts/build-wasm.sh` with the wasm-bindgen CLI matching `Cargo.lock` (docs/WASM.md), `node crates/folo-wasm/tests/js_api.mjs` (Node 22) to check how the built module reads JS values, and `tsc -p crates/folo-wasm/demo/tsconfig.json` to type-check the documented JS API against the generated declarations |
+| `arm.yml` | `crates/folo-core/`, `Cargo.toml`, `Cargo.lock`, `.cargo/**`, `rust-toolchain.toml`, `tools/test-tmp.sh` and `.github/workflows/arm.yml`, on `main` too | `cargo test --locked -p folo-core` on 64-bit ARM Linux ([ARM](#arm)) |
 | `desktop.yml` | `apps/desktop/` (the app and folo-ui), `design/`, the crates the app builds, root `Cargo.toml`, `.cargo/**`, `tools/ci-retry.sh`, `tools/test-tmp.sh` and `.github/workflows/desktop.yml` | FOLO Desktop and folo-ui (below). `desktop (windows)`: fmt, clippy and the tests of both, again for folo-ui with its portable-text and winit features, and the temp-dir hygiene test. `desktop (linux)`: clippy and the tests, a headless screenshot, and folo-ui type-checked for macOS |
 | `python.yml` | `python/`, `tools/test-tmp.sh` and `.github/workflows/python.yml` | the Python SDK's tests without its native library and without a Rust build: `sdk (linux, 3.9)` on the oldest Python that it supports, and `sdk (windows, 3.12)`. Both run them with no package installed, and again with NumPy and Pillow. Tests of native code skip here and run in `ci.yml` |
 | `wheels.yml` | `scripts/*.py`, `python/folo/`, `python/pyproject.toml`, `python/README.md`, the license files and `.github/workflows/wheels.yml` | `python -m unittest discover -s scripts` on Linux and Windows: the packager of the Python wheels (`scripts/build_wheel.py`) on synthetic binaries, with Python 3.11, in seconds and without a Rust build. `release.yml` builds the real wheels, installs them and runs them (docs/RELEASE.md, Python wheels) |
@@ -84,6 +85,20 @@ Rust tests, local builds and releases unchanged.
 On Windows, `ci.yml` sets `CARGO_PROFILE_DEV_DEBUG=0` and adds `-C link-arg=/DEBUG:NONE` to `RUSTFLAGS` so
 rust-lld skips merging and writing a PDB for each test binary. Failures still report the test name and panic
 location (`file:line`). Local builds keep `debug = "line-tables-only"` for backtraces.
+
+## ARM
+`arm.yml` runs the tests of `folo-core` on GitHub's `ubuntu-24.04-arm`. All other jobs run on x86-64, where the CPU
+kernels use AVX2 or AVX-512. An ARM machine runs the portable kernels instead, and the arm64 Linux wheel and the macOS
+program ship them (docs/RELEASE.md).
+
+- It tests results, not speed. The times of a shared runner say nothing about an ARM machine.
+- It runs only when `folo-core` or what builds it changes, on `main` too: hosted jobs share one limit, and `folo-core`
+  depends on no other crate of this repository.
+- `--no-fail-fast` shows every failure of a run, not only those of the first test program.
+- A test that cannot pass on ARM yet carries `#[cfg_attr(target_arch = "aarch64", ignore = "reason")]`, so the output
+  lists it as ignored. Tests of AVX2 and AVX-512 code do nothing there.
+- There is no Rust cache. `folo-core` needs few other crates, and a cache would push a larger one out of the 10 GB that
+  the repository has.
 
 ## FOLO Desktop
 `desktop.yml` checks the desktop workspace (`apps/desktop`: the app and `ui/`, folo-ui) with `--workspace`, since a
@@ -173,7 +188,7 @@ variables move a platform to a self-hosted runner, each a JSON `runs-on` value:
 
 | variable | example | effect |
 |---|---|---|
-| `RUNS_ON_LINUX` | `["self-hosted","linux"]` | the Linux jobs of every workflow run on that runner, except `sdk (linux, 3.9)`, which needs GitHub's Ubuntu 24.04 for its Python |
+| `RUNS_ON_LINUX` | `["self-hosted","linux"]` | the Linux jobs of every workflow run on that runner, except `sdk (linux, 3.9)`, which needs GitHub's Ubuntu 24.04 for its Python, and `arm.yml` |
 | `RUNS_ON_WINDOWS` | `["self-hosted","folo-win"]` | the Windows jobs run on that runner; with a GPU there, the GPU tests run in CI |
 
 The maintainers ran the Windows jobs this way, on a machine with an RTX 4080 SUPER, while the repository was private:
