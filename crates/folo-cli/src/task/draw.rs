@@ -1,10 +1,11 @@
-//! Masks, skeletons, rotated boxes and rankings of classes on the images of `folo predict --save`.
+//! Masks, skeletons, rotated boxes, maps of classes and lists of them on the images of `folo predict --save`.
 
 use folo_data::Image;
 use folo_data::dataset::seg::BitMask;
+use folo_data::dataset::semseg::ClassMask;
 use folo_vision::plots::{Align, Canvas, Font, Rect, TextStyle};
 
-use crate::draw::class_color;
+use crate::draw::{COLORS, class_color};
 
 /// The font of labels, which are enlarged for large images.
 const FONT: Font = Font::Small;
@@ -89,34 +90,57 @@ pub(super) fn rotated_box(img: &mut Image, corners: &[[f32; 2]; 4], label: &str,
     stamp(img, at, &tag, scale);
 }
 
-/// A class in the ranking of an image.
+/// The colour of a class in a map: that of its boxes, but no two of the 256 classes that a map can hold share one.
+pub(super) fn map_color(class: u32) -> [u8; 3] {
+    let Some(step) = class.checked_sub(COLORS) else { return class_color(class) };
+    // Steps of the golden ratio keep the hues of following classes apart. They start where the first classes are far away.
+    let hue = (0.66 + f64::from(step) * 0.618_034) % 1.0 * 6.0;
+    let (saturation, value) = [(0.8, 0.95), (0.9, 0.6), (0.45, 1.0)][step as usize % 3];
+    [5.0, 3.0, 1.0].map(|shift| {
+        let k: f64 = (shift + hue) % 6.0;
+        (255.0 * value * (1.0 - saturation * k.min(4.0 - k).clamp(0.0, 1.0))).round() as u8
+    })
+}
+
+/// Tints every pixel in the colour of its class. `map` has the size of the image.
+pub(super) fn classes(img: &mut Image, map: &ClassMask) {
+    let colors: Vec<_> = (0..256).map(map_color).collect();
+    for (pixel, &class) in img.data.as_chunks_mut::<3>().0.iter_mut().zip(map.data()) {
+        for (p, c) in pixel.iter_mut().zip(colors[usize::from(class)]) {
+            *p = p.midpoint(c);
+        }
+    }
+}
+
+/// A class in the list of an image.
 pub(super) struct Row {
     pub(super) name: String,
-    pub(super) score: f32,
+    /// What stands at the end of the line.
+    pub(super) value: String,
+    /// How much of the line has the colour, from 0 to 1.
+    pub(super) bar: f32,
     pub(super) color: [u8; 3],
 }
 
-/// Lists classes in the top left corner, each with a bar as long as its score. Rows without room are left out, but not
-/// the first.
-pub(super) fn ranking(img: &mut Image, rows: &[Row]) {
+/// Lists classes in the top left corner, each with its bar. Rows without room are left out, but not the first.
+pub(super) fn list(img: &mut Image, rows: &[Row]) {
     let scale = enlarged(img);
     let (width, height) = (img.width as i32 / scale, img.height as i32 / scale);
     let line = FONT.line_height() + 2 * PAD;
     let rows = &rows[..rows.len().min((height / line).max(1) as usize)];
-    let score = |row: &Row| format!("{:.2}", row.score);
-    // Name, gap and score.
+    // Name, gap and value.
     let wanted =
-        rows.iter().map(|r| FONT.width(&r.name, false) + 6 * PAD + FONT.width(&score(r), false)).max();
+        rows.iter().map(|r| FONT.width(&r.name, false) + 6 * PAD + FONT.width(&r.value, false)).max();
     let Some(w) = wanted.map(|w| w.min(width).max(1)) else { return };
     let mut panel = Canvas::new(w as u32, line as u32 * rows.len() as u32, PANEL);
     for (row, top) in rows.iter().zip((0..).step_by(line as usize)) {
-        let bar = (w as f32 * row.score.clamp(0.0, 1.0)).round() as i32;
+        let bar = (w as f32 * row.bar.clamp(0.0, 1.0)).round() as i32;
         // Half as bright, so that white text is easy to read on every colour.
         panel.fill_rect(Rect::new(0, top, bar, top + line), row.color.map(|v| v / 2));
-        let (style, score) = (TextStyle::new(FONT, [255; 3]), score(row));
-        let room = w - 4 * PAD - FONT.width(&score, false);
+        let style = TextStyle::new(FONT, [255; 3]);
+        let room = w - 4 * PAD - FONT.width(&row.value, false);
         panel.text(PAD, top + PAD, &FONT.fit(&row.name, false, room), style);
-        panel.text(w - PAD, top + PAD, &score, style.align(Align::End));
+        panel.text(w - PAD, top + PAD, &row.value, style.align(Align::End));
     }
     stamp(img, [0, 0], &panel.into_image(), scale);
 }
@@ -203,27 +227,45 @@ mod tests {
         for side in [1, 8] {
             let mut img = Image::new(side, side, [0; 3]);
             rotated_box(&mut img, &far, "a long name 0.90", color);
-            ranking(&mut img, &[Row { name: "long name".into(), score: f32::NAN, color }]);
+            list(&mut img, &[row("long name", f32::NAN, color)]);
         }
     }
 
+    fn row(name: &str, bar: f32, color: [u8; 3]) -> Row {
+        Row { name: name.into(), value: format!("{bar:.2}"), bar, color }
+    }
+
     #[test]
-    fn a_ranking_has_a_bar_as_long_as_each_score() {
+    fn a_list_has_a_bar_as_long_as_each_score() {
         let mut img = Image::new(60, 30, [9; 3]);
-        let row = |score: f32, color| Row { name: "a class with a long name".into(), score, color };
-        ranking(&mut img, &[row(0.9, [200, 0, 0]), row(0.1, [0, 200, 0]), row(0.0, [0, 0, 200])]);
+        let row = |bar: f32, color| row("a class with a long name", bar, color);
+        list(&mut img, &[row(0.9, [200, 0, 0]), row(0.1, [0, 200, 0]), row(0.0, [0, 0, 200])]);
         assert_eq!(
             [pixel(&img, 0, 0), pixel(&img, 50, 0), pixel(&img, 59, 0)],
             [[100, 0, 0], [100, 0, 0], PANEL]
         );
         assert_eq!([pixel(&img, 0, 13), pixel(&img, 10, 13)], [[0, 100, 0], PANEL]);
         assert_eq!(pixel(&img, 0, 27), [9; 3], "the third row has no room");
-        ranking(&mut img, &[]);
+        list(&mut img, &[]);
 
         // Text and bars grow with the image.
         let mut img = Image::new(800, 1000, [9; 3]);
-        ranking(&mut img, &[Row { name: "x".into(), score: 1.0, color: [200, 0, 0] }]);
+        list(&mut img, &[self::row("x", 1.0, [200, 0, 0])]);
         assert_eq!([pixel(&img, 0, 25), pixel(&img, 0, 26)], [[100, 0, 0], [9; 3]]);
+    }
+
+    #[test]
+    fn a_map_shows_each_class_in_a_colour_of_its_own() {
+        let mut img = Image::new(3, 1, [100, 100, 100]);
+        classes(&mut img, &ClassMask::from_raw(3, 1, vec![0, 10, 255]).unwrap());
+        // Half of the image and half of the colour.
+        let [first, eleventh] = [[255, 56, 56], [48, 56, 242]];
+        assert_eq!([map_color(0), map_color(10)], [first, eleventh]);
+        for (x, color) in [(0, first), (1, eleventh), (2, map_color(255))] {
+            assert_eq!(pixel(&img, x, 0), color.map(|c: u8| 100u8.midpoint(c)), "pixel {x}");
+        }
+        let all: std::collections::HashSet<_> = (0..256).map(map_color).collect();
+        assert_eq!(all.len(), 256);
     }
 
     #[test]

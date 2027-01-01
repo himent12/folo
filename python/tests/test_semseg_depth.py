@@ -515,6 +515,22 @@ class TestRealModels(unittest.TestCase):
         limits = struct.unpack("<2f", struct.pack("<2f", lines[0]["depth"]["min"], lines[0]["depth"]["max"]))
         self.assertEqual((limits, lines[1]["depth_scale"]), ((depth.min, depth.max), 256))
 
+    def test_masks_of_the_program(self) -> None:
+        """``folo predict --save-maps`` writes the classes of Python, and the same pixels as ``ClassMap.save``."""
+        cli, model = _helpers.find_folo_cli(), str(self.models["semseg"])
+        assert cli is not None, "setUp needs the program too"
+        command = [str(cli), "predict", "--model", model, str(self.tmp / "a.png"), "--imgsz", "96", "--device", "cpu", "--json",
+                   "--save", str(self.tmp / "out"), "--save-maps"]
+        lines = [json.loads(line) for line in subprocess.run(command, check=True, capture_output=True, text=True).stdout.splitlines()]
+        with folo.SemanticSegmenter(model, device="cpu") as segmenter:
+            result = segmenter.predict(self.tmp / "a.png", imgsz=96)
+        written = read_gray_png(str(self.tmp / "out" / "masks" / "a.png"))
+        self.assertEqual(written, (self.WIDTH, self.HEIGHT, 8, [i for row in result.class_map.pixels.tolist() for i in row]))
+        if _helpers.optional_import("PIL.Image") is not None:
+            self.assertEqual(read_gray_png(result.class_map.save(str(self.tmp / "python.png"))), written)
+        shares = [(one["class"], one["name"], one["pixels"], one["fraction"]) for one in lines[0]["semseg"]["classes"]]
+        self.assertEqual(shares, [(one.class_id, one.class_name, one.pixels, one.fraction) for one in result.shares])
+
     def test_bad_input_is_refused(self) -> None:
         options: Tuple[Dict[str, Any], ...] = ({"imgsz": 33}, {"imgsz": 0}, {"imgsz": -64}, {"imgsz": "64"}, {"imgsz": 64.5}, {"imgsz": True}, {"bgr": "yes"}, {"detailed_timing": 1}, {"rect": 1})
         for kind, task in ((folo.SemanticSegmenter, "semseg"), (folo.DepthEstimator, "depth")):

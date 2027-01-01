@@ -1,4 +1,4 @@
-//! Destinations of annotated copies, label files and depth maps. Plan all names before decoding, while skipped inputs are still available.
+//! Destinations of annotated copies, label files and maps. Plan all names before decoding, while skipped inputs are still available.
 
 mod resolve;
 #[cfg(test)]
@@ -52,7 +52,7 @@ fn is_png(path: &Path) -> bool {
 const OF_DATASET: [(&str, &str, &str); 3] =
     [("labels", "txt", "label file"), ("depths", "png", "depth map"), ("masks", "png", "mask")];
 
-/// What to name for each input: its annotated copy, its label file or its depth map.
+/// What to name for each input: its annotated copy, its label file or its map.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Copy,
@@ -659,9 +659,13 @@ pub(super) fn plan_maps(
     plan_kind(Kind::Map, dir, images, stride, limit, may_have_dangling_links)
 }
 
-/// Refuses a depth map and a picture that would be the same file. Each plan only knows its own files, and a link inside the
-/// `--save` folder can lead the maps to the pictures.
-pub(super) fn check_apart(pictures: &[Destination], maps: &[Destination]) -> Result<(), CliError> {
+/// Refuses a map, which people call `name`, and a picture that would be the same file. Each plan only knows its own files,
+/// and a link inside the `--save` folder can lead the maps to the pictures.
+pub(super) fn check_apart(
+    pictures: &[Destination],
+    maps: &[Destination],
+    name: &str,
+) -> Result<(), CliError> {
     let mut checked = Checked::default();
     // A folder that cannot be resolved already has its error in the plan.
     let mut place = |file: &Destination| {
@@ -674,7 +678,7 @@ pub(super) fn check_apart(pictures: &[Destination], maps: &[Destination]) -> Res
         return Ok(());
     };
     Err(usage_err(format!(
-        "the depth map {} and the picture {} would be the same file",
+        "the {name} {} and the picture {} would be the same file",
         json::path(map),
         json::path(picture)
     ))

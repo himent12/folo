@@ -19,7 +19,8 @@ pub use export::export;
 pub(crate) use export::{ExportSource, ExportTarget, fused_source_error};
 pub use predict::predict;
 pub(crate) use predict::{
-    Inputs, Saved, SideFile, cut_off_warning, image_line, problem_files, read_rgb24_record, resolve_classes,
+    Inputs, MapFiles, Saved, SideFile, cut_off_warning, image_line, problem_files, read_rgb24_record,
+    resolve_classes,
 };
 pub use profile::profile;
 
