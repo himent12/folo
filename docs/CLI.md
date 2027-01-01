@@ -1055,9 +1055,6 @@ folo describe marked.folo --json                            # "coco_fit": true
 folo weights tables marked.folo -o plain.folo --clear-coco-fit
 ```
 
-On one FOLO-n and 885 COCO images that it was not trained on, the mark raised the AP of `balanced`
-from 43.3 to 43.9.
-
 - FOLO refuses the mark for a model that the tables do not fit: other classes than the 80 of COCO in
   their order, an `iou_head`, or another `reg_max`, other strides or another number of channels.
 - FOLO cannot see what a model was trained on. If you fine-tuned a model with the 80 COCO classes on
