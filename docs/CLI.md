@@ -1067,6 +1067,17 @@ first fine-tune is two commands ([QUICKSTART](QUICKSTART.md#fine-tune-from-pretr
 `gh release download models-v2 --repo himent12/folo --pattern 'folo-n.folo' --pattern SHA256SUMS` (or the
 release URLs) then `sha256sum -c --ignore-missing SHA256SUMS` does the same by hand.
 
+### Damaged checkpoints
+
+A checkpoint of a detector run has [checksums](FORMAT.md#checksum-of-a-checkpoint). `export`, `quantize`,
+`weights condense`, `weights soup` and `weights tables` compare them before they start, because the new file would have
+the damage too. They stop with `invalid_weights` (exit 1) if the weights they need are not the ones that training wrote,
+for example after a broken copy. Damage outside the averaged weights, such as in the state of the optimizer, stops only
+`weights tables`, which copies everything, and `weights soup --no-ema`. It stops the others too if the checkpoint has no
+averaged weights, no checksum for them alone, or tensors without an average, because then the whole file is compared.
+`train --resume` needs the whole file. `predict`, `val` and `train --weights` do not compare. Weights files and
+checkpoints of older versions have no checksum, and are accepted as before.
+
 ### Detector calibration tables
 
 Attach model-specific readouts to detection weights or a checkpoint to use the same calibration

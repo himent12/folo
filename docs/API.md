@@ -479,6 +479,8 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   ? *`) become `-`, and it is cut to 200 bytes. Names get `-2`, `-3`, ... when taken (exports never
   overwrite): the file is written in `exports/` as `.folo-<pid>-<n>.tmp` and moved to the first free name in one
   step once complete, as `folo export` does (docs/CLI.md), so a stopped server leaves the name absent or complete.
+  A checkpoint whose averaged weights do not match their [checksum](FORMAT.md#checksum-of-a-checkpoint) is `422
+  invalid_weights`, here and for `format=f16|onnx` below.
   A failed export removes its temporary files (best effort); a stopped server can leave `.folo-<pid>-<n>.tmp`
   (empty, partial or complete) and the writer's own `.folo-<pid>-<n>.tmp.<pid>.<m>.tmp` there, which nothing reads
   and which are safe to delete. Where the move is a hard link (macOS, Linux file systems without

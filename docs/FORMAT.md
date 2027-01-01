@@ -606,9 +606,14 @@ one is no error: older versions of FOLO do not write them. Zeros or parts of ano
 layout valid, so the acceptance rules above do not find them.
 - **Resume** compares `data_crc32` before the run starts, and refuses the file if it differs. If `ema_crc32` of a
   detector still matches then, the message says how a new run starts from the averaged weights.
-- **Inference, export and a start with `--weights`** compare neither.
-- **A reader that uses only the averaged weights** can compare `ema_crc32`, if the model namespace has no non-floating
-  tensor. Such a tensor is not part of `ema.*` ([EMA](#ema)). In every other case `data_crc32` is the one to compare.
+- **A command that writes the weights of a detector to a new file** compares before it starts, and refuses the file if
+  the value differs. The new file would have the damage too, and nothing would show it there. `export`, `quantize`,
+  `weights condense` and `weights soup` read only the averaged weights, so they follow the next rule. `weights tables`
+  and `weights soup --no-ema` compare `data_crc32`.
+- **A reader that uses only the averaged weights** compares `ema_crc32`, if every tensor that it reads is in `ema.*`. A
+  tensor that is not `F32` or `F16`, such as one of integers, can be missing there ([EMA](#ema)) and comes from the model
+  namespace then. In every other case `data_crc32` is the one to compare.
+- **Inference and a start with `--weights`** compare neither.
 - **A tool that changes tensor bytes or their order** must write new values or remove both keys. Otherwise an old value
   makes a good file look damaged. A tool that changes only the metadata keeps them.
 

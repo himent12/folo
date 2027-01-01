@@ -17,7 +17,9 @@ use folo_nn::io::{
     soup_to_bytes, soup_to_bytes_allow_single,
 };
 use folo_vision::Detector;
-use folo_vision::train::{BnRecalReport, can_place, default_workers, recalibrate_bn_stats, resolve_device};
+use folo_vision::train::{
+    BnRecalReport, Reads, can_place, check_weights, default_workers, recalibrate_bn_stats, resolve_device,
+};
 use serde_json::{Value, json};
 
 use crate::bench::{io_err, rt_err, usage_err};
@@ -456,8 +458,15 @@ fn validate_eval_common(args: &WeightsSoupArgs) -> Result<(Option<GreedyRecalCon
     Ok((recal_cfg, batch, device_spec))
 }
 
-fn resolve_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, CliError> {
-    inputs.iter().map(|p| super::resolve(p)).collect()
+/// The paths of the input files. A damaged checkpoint among them ends the command here, before the work starts.
+fn resolve_inputs(inputs: &[PathBuf], use_ema: bool) -> Result<Vec<PathBuf>, CliError> {
+    let paths = inputs.iter().map(|p| super::resolve(p)).collect::<Result<Vec<_>, _>>()?;
+    let reads = if use_ema { Reads::Averaged } else { Reads::All };
+    for path in &paths {
+        let file = FoloFile::open(path).map_err(|e| soup_nn_err(e.in_file(path)))?;
+        check_weights(path, &file, reads).map_err(|e| engine_error("weights soup", e))?;
+    }
+    Ok(paths)
 }
 
 pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
@@ -491,7 +500,7 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
             "--greedy-min-delta must be finite in 0..=1, got {min_delta}"
         );
         let (recal_cfg, batch, device_spec) = validate_eval_common(&args)?;
-        let resolved = resolve_inputs(&args.inputs)?;
+        let resolved = resolve_inputs(&args.inputs, use_ema)?;
         let cfg = GreedyConfig {
             output: &args.output,
             use_ema,
@@ -516,7 +525,7 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
     if args.recalibrate_data.is_some() {
         let (recal_cfg, batch, device_spec) = validate_eval_common(&args)?;
         let rc = recal_cfg.expect("recalibrate_data present");
-        let resolved = resolve_inputs(&args.inputs)?;
+        let resolved = resolve_inputs(&args.inputs, use_ema)?;
         precheck_detectors(&resolved, true, "--recalibrate-data")?;
         let device = resolve_soup_device(device_spec)?;
         let weighted: Vec<(PathBuf, f32)> = resolved.iter().cloned().zip(raw_weights).collect();
@@ -525,7 +534,7 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
         return Ok(());
     }
 
-    let resolved = resolve_inputs(&args.inputs)?;
+    let resolved = resolve_inputs(&args.inputs, use_ema)?;
     let weighted: Vec<(PathBuf, f32)> = resolved.iter().cloned().zip(raw_weights).collect();
     let opts = SoupOptions { use_ema, fuse_bn: args.fuse_bn };
     let started = Instant::now();

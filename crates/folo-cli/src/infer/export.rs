@@ -9,6 +9,7 @@ use folo_nn::io::{FloatDType, ModelFile, Purpose};
 use folo_vision::Detector;
 use folo_vision::export::onnx::{self, DynamicAxes, OnnxExport, OnnxOptions, OnnxValue, proto::Dim};
 use folo_vision::model::v2::FoloV2Model;
+use folo_vision::train::{Reads, check_weights};
 use serde_json::json;
 
 use crate::bench::usage_err;
@@ -237,6 +238,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
     }
 
     let file = ModelFile::open(&args.model).map_err(|e| weights_error("export", &args.model, e))?;
+    check_weights(&args.model, file.as_folo_file(), Reads::Averaged).map_err(eng)?;
     let meta = file.metadata();
     if args.format == ExportFormatArg::Weights && meta.fused {
         return Err(fused_source_error(&args.model));

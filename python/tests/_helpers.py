@@ -175,6 +175,13 @@ def read_folo(path: Path) -> Tuple[Dict[str, str], Dict[str, Any], bytes]:
     return header.pop("__metadata__"), header, raw[8 + length :]
 
 
+def without_checksums(meta: Dict[str, str]) -> Dict[str, str]:
+    """The metadata for a checkpoint whose weights a test changes. With the old checksums it would count as damaged."""
+    if "folo.train" not in meta: return meta
+    train = json.loads(meta["folo.train"])
+    return {**meta, "folo.train": json.dumps({key: value for key, value in train.items() if key not in ("data_crc32", "ema_crc32")})}
+
+
 def write_task_model(detector: Path, path: Path, task: str, kpt_shape: Sequence[int] = (13, 3), seed: int = 0) -> Path:
     """Adds the head of a model of another task, with random weights, to an unfused detector's file.
 

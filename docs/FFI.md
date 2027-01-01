@@ -376,7 +376,8 @@ change which one is in the result.
   square; not with `dynamic` or `dynamic_hw`), `batch`, `dynamic`, `dynamic_batch`, `dynamic_hw`, `half`,
   `project_neck`, `decode`, `max_det`, `head`. `out_json` may be `NULL`; when non-`NULL`, returns summary JSON (`path`,
   `bytes`, `format`, `dtype`, `fused`, `source`, `arch`, `classes`, `coco_fit`, `seconds`, plus ONNX fields such as
-  `opset`, `imgsz` (the longer side), `height`, `width`, `inputs` and `outputs`).
+  `opset`, `imgsz` (the longer side), `height`, `width`, `inputs` and `outputs`). A checkpoint whose averaged weights do
+  not match their [checksum](FORMAT.md#checksum-of-a-checkpoint) is refused (`invalid_weights`).
 
 ## Minimal C example
 

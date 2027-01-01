@@ -5,6 +5,8 @@ use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
+use folo_vision::train::{Reads, check_weights};
+
 use crate::engine::{self, FileKey, engine_error};
 use crate::error::{Error, Result};
 use crate::store::{WeightsFormat, weights_io};
@@ -13,7 +15,8 @@ use crate::util::fnv1a;
 use super::export::{export_folo_f16, onnx_export};
 use super::{ModelRef, Models, file_mtime_nanos, lock_m};
 
-const DERIVED_CACHE_VERSION: &str = "v2";
+/// A new number leaves the files behind that an older server made. Before v3, it did not compare the checksum.
+const DERIVED_CACHE_VERSION: &str = "v3";
 
 #[derive(Default)]
 pub(super) struct DerivedLocks {
@@ -92,10 +95,11 @@ impl Models {
             if attempt < 2 && FileKey::of(&m.path).ok().as_ref() != Some(&fk) {
                 continue;
             }
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| Error::internal(format!("creating {}: {e}", dir.display())))?;
             let file = engine::read_model_file(&m.path)
                 .map_err(|e| if m.path.exists() { e } else { Error::not_found("model", id) })?;
+            check_weights(&m.path, file.as_folo_file(), Reads::Averaged).map_err(engine_error)?;
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| Error::internal(format!("creating {}: {e}", dir.display())))?;
             match format {
                 WeightsFormat::Onnx(switches) => {
                     onnx_export(&file, switches)?.write_to(&out).map_err(engine_error)?

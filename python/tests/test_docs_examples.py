@@ -171,7 +171,7 @@ def finds_something(model: Path) -> None:
             bias = array.array("f", raw[start:end])
             for i, value in enumerate((2.0, 1.0, 1.5)): bias[i] = value
             raw[start:end] = bias.tobytes()
-    header = json.dumps({"__metadata__": meta, **table}).encode()
+    header = json.dumps({"__metadata__": _helpers.without_checksums(meta), **table}).encode()
     header += b" " * (-len(header) % 8)
     model.write_bytes(struct.pack("<Q", len(header)) + header + raw)
 

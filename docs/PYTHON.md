@@ -951,7 +951,8 @@ print(onnx_exp.opset, onnx_exp.bytes)
 
 Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights"` (unfused `f32`), and `"onnx"`
 (opset 17, with optional `imgsz`, `frame`, `batch`, `dynamic`, `dynamic_batch`, `dynamic_hw`, `half`, `project_neck`,
-`decode`, `max_det`, and `head`).
+`decode`, `max_det`, and `head`). A checkpoint whose averaged weights do not match their
+[checksum](FORMAT.md#checksum-of-a-checkpoint), for example after a broken copy, raises `FoloInvalidWeightsError`.
 
 ## Resource management, types, and errors
 
