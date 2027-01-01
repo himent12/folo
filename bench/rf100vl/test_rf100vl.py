@@ -493,6 +493,62 @@ class Reports(TempDirCase):
         self.write("s-fast", {"pill": 0.5}, **{"from": None}, training={"best": None, "seconds": 1, "best_sha256": "its own"})
         self.assertEqual(self.warnings(), ["s-fast tested with own checkpoints, not checkpoints of s on pill (variants.json says otherwise)"])
 
+    def write_from(self, variant: str, sha: str, *datasets: str) -> None:
+        """Results that started from another file of the same weights."""
+        for name in datasets:
+            identity = row(variant, SUITE.datasets[name], 0.5)["identity"]
+            identity["train"]["weights_sha256"] = sha
+            self.write(variant, {name: 0.5}, identity=identity)
+
+    def test_one_weights_name_for_two_files_is_named(self) -> None:
+        for v in ("n", "n-transfer", "s", "s-lora16", "s-transfer"):
+            self.write(v, dict.fromkeys(self.names, 0.5))
+        self.write_from("s-transfer", "0123456789abcdef", *self.names)
+        self.assertEqual(self.warnings(), ["folo-s was not the same file for every variant: w (s, s-lora16); 0123456789ab (s-transfer)"])
+        code, _ = self.call("--variants", "s,s-transfer", "--datasets", ",".join(self.names), "--fail-on-regression", "1")
+        self.assertEqual(code, 0, "nobody can say which file was meant, so this is only a warning")
+
+    def test_weights_that_differ_on_some_datasets_are_named_with_them(self) -> None:
+        for v in ("s", "s-transfer"):
+            self.write(v, dict.fromkeys(self.names, 0.5))
+            self.write_from(v, "new", "ball")
+        self.assertEqual(self.warnings(), [f"{v} mixes 2 different training settings" for v in ("s", "s-transfer")], "both changed on the same dataset")
+        self.write_from("s-transfer", "new", "pill")
+        mixed = [f"{v} mixes 2 different training settings" for v in ("s", "s-transfer")]
+        self.assertEqual(self.warnings(), [*mixed, "folo-s was not the same file for every variant on pill: w (s); new (s-transfer)"])
+        self.assertEqual(self.warnings("--datasets", "actions"), [], "pill is not in the table")
+
+    def test_variants_without_a_weights_name_are_not_compared(self) -> None:
+        """`s-scratch` has no weights. `s-flip` and here `s-fast` test the checkpoints of two variants with different ones."""
+        scores = dict.fromkeys(self.names, 0.5)
+        for v in ("s", "s-flip", "s-scratch"):
+            self.write(v, scores)
+        self.write_from("n", "of folo-n", *self.names)
+        identity = row("s-fast", SUITE.datasets["pill"], 0.5)["identity"]
+        identity["train"]["weights_sha256"] = "of folo-n"
+        self.write("s-fast", scores, identity=identity, **{"from": "n"})
+        self.assertEqual(self.warnings(*self.variants_with("s-fast", **{"from": "n", "val": ["--preset", "fast"]})), [])
+
+    def test_results_of_another_variants_checkpoints_do_not_count_for_the_weights_name(self) -> None:
+        """An old `s` that tested the checkpoints of `n`: its hash is the one of `folo-n`, not of `folo-s`."""
+        def reuse(*datasets: str) -> None:
+            for name in datasets:
+                identity = row("s", SUITE.datasets[name], 0.5)["identity"]
+                identity["train"]["weights_sha256"] = "of folo-n"
+                self.write("s", {name: 0.5}, identity=identity, **{"from": "n"})
+
+        for v in ("s", "s-transfer"):
+            self.write(v, dict.fromkeys(self.names, 0.5))
+        self.write_from("n", "of folo-n", *self.names)
+        reuse("pill")
+        self.assertFalse([w for w in self.warnings() if "same file" in w], "one dataset")
+        self.write_from("s-transfer", "other", "ball")
+        self.assertEqual([w for w in self.warnings() if "same file" in w], ["folo-s was not the same file for every variant on ball: w (s); other (s-transfer)"])
+        reuse(*self.names)
+        found = self.warnings()
+        self.assertFalse([w for w in found if "same file" in w], "all datasets")
+        self.assertTrue([w for w in found if w.startswith("s tested with checkpoints of n")], "undeclared() still names it")
+
     def test_unusable_input(self) -> None:
         with self.assertRaisesRegex(SystemExit, "no results"):
             self.call()
