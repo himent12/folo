@@ -16,6 +16,8 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
   could be wrong too ([docs/API.md](docs/API.md)).
+- The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`
+  ([docs/PYTHON.md](docs/PYTHON.md)).
 
 ### Changed
 - Python: NumPy frames given as `frame[..., ::-1]` or `rgba[..., :3]` are read where they are and no longer copied. With
