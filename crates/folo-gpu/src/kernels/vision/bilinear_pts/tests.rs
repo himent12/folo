@@ -1,5 +1,5 @@
 use super::*;
-use crate::kernels::{assert_close_slice, assert_no_const_nonfinite};
+use crate::kernels::{assert_clean_portable_wgsl, assert_close_slice, assert_no_const_nonfinite};
 use crate::pipeline::portable_wgsl;
 use crate::tests::{ctx, f16_round, read_pod, upload_dtype, upload_pod};
 use folo_core::rng::Rng;
@@ -7,12 +7,12 @@ use folo_core::rng::Rng;
 #[test]
 fn bilinear_pts_wgsl_is_portable_and_clean() {
     for ff in [false, true] {
-        let s = spec_f16_flags(Spec::new(), &[("FEAT_F16", ff)]);
-        let wgsl = portable_wgsl(&BILINEAR_PTS_FWD, s);
-        assert!(!wgsl.contains("workgroupBarrier"), "unexpected barrier:\n{wgsl}");
-        assert!(!wgsl.contains("atomic"), "unexpected atomic:\n{wgsl}");
-        assert_eq!(wgsl.contains("enable f16"), ff);
-        assert_no_const_nonfinite(&wgsl, "bilinear_pts_fwd");
+        assert_clean_portable_wgsl(
+            &BILINEAR_PTS_FWD,
+            spec_f16_flags(Spec::new(), &[("FEAT_F16", ff)]),
+            ff,
+            &["workgroupBarrier"],
+        );
     }
     for (npx, npy) in [(true, false), (false, true), (true, true)] {
         for (ff, gf) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -20,18 +20,16 @@ fn bilinear_pts_wgsl_is_portable_and_clean() {
                 Spec::new().bool("NEED_PX", npx).bool("NEED_PY", npy),
                 &[("FEAT_F16", ff), ("GRAD_F16", gf)],
             );
-            let wgsl = portable_wgsl(&BILINEAR_PTS_BWD_COORDS, s);
-            assert!(!wgsl.contains("workgroupBarrier"), "unexpected barrier:\n{wgsl}");
-            assert!(!wgsl.contains("atomic"), "unexpected atomic:\n{wgsl}");
-            assert_eq!(wgsl.contains("enable f16"), ff || gf);
-            assert_no_const_nonfinite(&wgsl, "bilinear_pts_bwd_coords");
+            assert_clean_portable_wgsl(&BILINEAR_PTS_BWD_COORDS, s, ff || gf, &["workgroupBarrier"]);
         }
     }
     for direct in [false, true] {
         let sm = portable_wgsl(&BILINEAR_PTS_BWD_MARK, Spec::new().bool("DIRECT", direct));
-        assert!(!sm.contains("workgroupBarrier"));
-        assert!(sm.contains("atomicOr"));
-        assert!(!sm.contains("atomicCompareExchangeWeak"));
+        assert!(
+            !sm.contains("workgroupBarrier")
+                && sm.contains("atomicOr")
+                && !sm.contains("atomicCompareExchangeWeak")
+        );
         assert_no_const_nonfinite(&sm, "bilinear_pts_bwd_mark");
         for c4 in [false, true] {
             if c4 && !direct {
@@ -40,12 +38,9 @@ fn bilinear_pts_wgsl_is_portable_and_clean() {
             for gf in [false, true] {
                 let s =
                     spec_f16_flags(Spec::new().bool("DIRECT", direct).bool("C4", c4), &[("GRAD_F16", gf)]);
-                let sa = portable_wgsl(&BILINEAR_PTS_BWD_ACCUM, s);
-                assert!(!sa.contains("workgroupBarrier"));
+                let sa = portable_wgsl(&BILINEAR_PTS_BWD_ACCUM, s.clone());
                 assert!(sa.contains("countTrailingZeros"));
-                assert!(!sa.contains("atomic"));
-                assert_eq!(sa.contains("enable f16"), gf);
-                assert_no_const_nonfinite(&sa, "bilinear_pts_bwd_accum");
+                assert_clean_portable_wgsl(&BILINEAR_PTS_BWD_ACCUM, s, gf, &["workgroupBarrier"]);
             }
         }
     }
@@ -137,69 +132,28 @@ fn bilinear_pts_raw_kernels_match_cpu_f32_and_f16() {
         let px: Vec<f32> = (0..b * m).map(|_| rng.uniform(-4.0, (w as f32 + 1.0) * stride)).collect();
         let py: Vec<f32> = (0..b * m).map(|_| rng.uniform(-4.0, (h as f32 + 1.0) * stride)).collect();
         let grad: Vec<f32> = (0..b * k * c * pts).map(|_| rng.uniform(-1.0, 1.0)).collect();
-        let (w_out, w_df, w_dpx, w_dpy) = cpu_ref(&feat, &px, &py, &grad, [b, c, h, w], k, pts, stride);
-
-        let (fb, pxb, pyb, gb) =
-            (upload_pod(&ctx, &feat), upload_pod(&ctx, &px), upload_pod(&ctx, &py), upload_pod(&ctx, &grad));
-        let out_b = ctx.alloc(DType::F32.bytes(w_out.len())).unwrap();
+        let (pxb, pyb) = (upload_pod(&ctx, &px), upload_pod(&ctx, &py));
+        let out_b = ctx.alloc(DType::F32.bytes(b * k * c * pts)).unwrap();
         let df_b = ctx.alloc(DType::F32.bytes(feat.len())).unwrap();
         let dpx_b = ctx.alloc(DType::F32.bytes(px.len())).unwrap();
         let dpy_b = ctx.alloc(DType::F32.bytes(py.len())).unwrap();
 
-        bilinear_pts_fwd(
-            &ctx,
-            fb.raw(),
-            pxb.raw(),
-            pyb.raw(),
-            out_b.raw(),
-            [b, c, h, w],
-            k,
-            pts,
-            stride,
-            DType::F32,
-        )
-        .unwrap();
-        bilinear_pts_bwd_coords(
-            &ctx,
-            fb.raw(),
-            pxb.raw(),
-            pyb.raw(),
-            gb.raw(),
-            Some(dpx_b.raw()),
-            Some(dpy_b.raw()),
-            [b, c, h, w],
-            k,
-            pts,
-            stride,
-            [DType::F32, DType::F32],
-        )
-        .unwrap();
-        bilinear_pts_bwd_feat(
-            &ctx,
-            pxb.raw(),
-            pyb.raw(),
-            gb.raw(),
-            df_b.raw(),
-            [b, c, h, w],
-            k,
-            pts,
-            stride,
-            DType::F32,
-        )
-        .unwrap();
-        assert_close_slice(&read_pod(&ctx, out_b.raw(), w_out.len()), &w_out, ..=1e-5, "bpts fwd");
-        assert_close_slice(&read_pod(&ctx, df_b.raw(), feat.len()), &w_df, ..=5e-5, "bpts d_feat");
-        assert_close_slice(&read_pod(&ctx, dpx_b.raw(), px.len()), &w_dpx, ..=3e-5, "bpts d_px");
-        assert_close_slice(&read_pod(&ctx, dpy_b.raw(), py.len()), &w_dpy, ..=3e-5, "bpts d_py");
-
-        if ctx.caps().shader_f16 && h > 1 && hw <= 1600 {
-            let (f16, g16) = (f16_round(&feat), f16_round(&grad));
-            let (w16_out, w16_df, w16_dpx, w16_dpy) =
-                cpu_ref(&f16, &px, &py, &g16, [b, c, h, w], k, pts, stride);
-            let (fb16, gb16) = (upload_dtype(&ctx, &feat, DType::F16), upload_dtype(&ctx, &grad, DType::F16));
+        let dts: &[DType] = if ctx.caps().shader_f16 && h > 1 && hw <= 1600 {
+            &[DType::F32, DType::F16]
+        } else {
+            &[DType::F32]
+        };
+        for &dt in dts {
+            let (f_ref, g_ref) = if dt == DType::F16 {
+                (f16_round(&feat), f16_round(&grad))
+            } else {
+                (feat.clone(), grad.clone())
+            };
+            let (w_out, w_df, w_dpx, w_dpy) = cpu_ref(&f_ref, &px, &py, &g_ref, [b, c, h, w], k, pts, stride);
+            let (fb, gb) = (upload_dtype(&ctx, &feat, dt), upload_dtype(&ctx, &grad, dt));
             bilinear_pts_fwd(
                 &ctx,
-                fb16.raw(),
+                fb.raw(),
                 pxb.raw(),
                 pyb.raw(),
                 out_b.raw(),
@@ -207,41 +161,42 @@ fn bilinear_pts_raw_kernels_match_cpu_f32_and_f16() {
                 k,
                 pts,
                 stride,
-                DType::F16,
+                dt,
             )
             .unwrap();
             bilinear_pts_bwd_coords(
                 &ctx,
-                fb16.raw(),
+                fb.raw(),
                 pxb.raw(),
                 pyb.raw(),
-                gb16.raw(),
+                gb.raw(),
                 Some(dpx_b.raw()),
                 Some(dpy_b.raw()),
                 [b, c, h, w],
                 k,
                 pts,
                 stride,
-                [DType::F16, DType::F16],
+                [dt, dt],
             )
             .unwrap();
             bilinear_pts_bwd_feat(
                 &ctx,
                 pxb.raw(),
                 pyb.raw(),
-                gb16.raw(),
+                gb.raw(),
                 df_b.raw(),
                 [b, c, h, w],
                 k,
                 pts,
                 stride,
-                DType::F16,
+                dt,
             )
             .unwrap();
-            assert_close_slice(&read_pod(&ctx, out_b.raw(), w_out.len()), &w16_out, ..=2e-5, "bpts f16 fwd");
-            assert_close_slice(&read_pod(&ctx, df_b.raw(), feat.len()), &w16_df, ..=1e-4, "bpts f16 df");
-            assert_close_slice(&read_pod(&ctx, dpx_b.raw(), px.len()), &w16_dpx, ..=1e-4, "bpts f16 dpx");
-            assert_close_slice(&read_pod(&ctx, dpy_b.raw(), py.len()), &w16_dpy, ..=1e-4, "bpts f16 dpy");
+            let (ft, dft, dct) = if dt == DType::F16 { (2e-5, 1e-4, 1e-4) } else { (1e-5, 5e-5, 3e-5) };
+            assert_close_slice(&read_pod(&ctx, out_b.raw(), w_out.len()), &w_out, ..=ft, "bpts fwd");
+            assert_close_slice(&read_pod(&ctx, df_b.raw(), feat.len()), &w_df, ..=dft, "bpts d_feat");
+            assert_close_slice(&read_pod(&ctx, dpx_b.raw(), px.len()), &w_dpx, ..=dct, "bpts d_px");
+            assert_close_slice(&read_pod(&ctx, dpy_b.raw(), py.len()), &w_dpy, ..=dct, "bpts d_py");
         }
     }
 }
@@ -253,66 +208,23 @@ fn bilinear_pts_raw_kernels_reject_aliasing_and_match_forced_bucket_collisions()
         return;
     }
     // 1. Writable output aliasing checks reject before clearing or dispatching.
-    let b1 = ctx.alloc(256).unwrap();
-    let b2 = ctx.alloc(256).unwrap();
-    let b3 = ctx.alloc(256).unwrap();
-    let b4 = ctx.alloc(256).unwrap();
+    let [b1, b2, b3, b4, d_out] = [(); 5].map(|()| ctx.alloc(256).unwrap());
+    let (b1, b2, b3, b4, d_out) = (b1.raw(), b2.raw(), b3.raw(), b4.raw(), d_out.raw());
+    let d1 = [1, 2, 2, 2];
+    for out in [b1, b2] {
+        assert!(matches!(
+            bilinear_pts_fwd(&ctx, b1, b2, b3, out, d1, 1, 1, 1.0, DType::F32),
+            Err(GpuError::Shape(_))
+        ));
+    }
+    for (ox, oy) in [(Some(b1), None), (Some(d_out), Some(d_out))] {
+        assert!(matches!(
+            bilinear_pts_bwd_coords(&ctx, b1, b2, b3, b4, ox, oy, d1, 1, 1, 1.0, [DType::F32; 2]),
+            Err(GpuError::Shape(_))
+        ));
+    }
     assert!(matches!(
-        bilinear_pts_fwd(&ctx, b1.raw(), b2.raw(), b3.raw(), b1.raw(), [1, 2, 2, 2], 1, 1, 1.0, DType::F32),
-        Err(GpuError::Shape(_))
-    ));
-    assert!(matches!(
-        bilinear_pts_fwd(&ctx, b1.raw(), b2.raw(), b3.raw(), b2.raw(), [1, 2, 2, 2], 1, 1, 1.0, DType::F32),
-        Err(GpuError::Shape(_))
-    ));
-    assert!(matches!(
-        bilinear_pts_bwd_coords(
-            &ctx,
-            b1.raw(),
-            b2.raw(),
-            b3.raw(),
-            b4.raw(),
-            Some(b1.raw()),
-            None,
-            [1, 2, 2, 2],
-            1,
-            1,
-            1.0,
-            [DType::F32, DType::F32],
-        ),
-        Err(GpuError::Shape(_))
-    ));
-    let d_out = ctx.alloc(256).unwrap();
-    assert!(matches!(
-        bilinear_pts_bwd_coords(
-            &ctx,
-            b1.raw(),
-            b2.raw(),
-            b3.raw(),
-            b4.raw(),
-            Some(d_out.raw()),
-            Some(d_out.raw()),
-            [1, 2, 2, 2],
-            1,
-            1,
-            1.0,
-            [DType::F32, DType::F32],
-        ),
-        Err(GpuError::Shape(_))
-    ));
-    assert!(matches!(
-        bilinear_pts_bwd_feat(
-            &ctx,
-            b1.raw(),
-            b2.raw(),
-            b3.raw(),
-            b3.raw(),
-            [1, 2, 2, 2],
-            1,
-            1,
-            1.0,
-            DType::F32
-        ),
+        bilinear_pts_bwd_feat(&ctx, b1, b2, b3, b3, d1, 1, 1, 1.0, DType::F32),
         Err(GpuError::Shape(_))
     ));
 

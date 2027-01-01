@@ -7,16 +7,27 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, no_grad};
 use folo_gpu::{
-    set_storage_slots_cap, try_gated_residual_add, try_gated_residual_add_nchw, try_norm_residual_adaln,
-    try_norm_residual_affine,
+    try_gated_residual_add, try_gated_residual_add_nchw, try_norm_residual_adaln, try_norm_residual_affine,
 };
 
 use crate::{
-    PoisonGuard, TEST_LOCK, assert_all_finite, assert_all_zero, assert_close, assert_modified_in_place,
-    assert_ops, assert_registered, check_grad, check_unscaled_grads, f32_bits, gpu_finite_diff_sampled, leaf,
-    measure_vram_delta, op_names, private_dev, private_no_f16_dev, randn, rounded, rounded_leaf,
+    PoisonGuard, SlotsCapGuard, TEST_LOCK, assert_all_finite, assert_all_zero, assert_close,
+    assert_deterministic, assert_modified_in_place, assert_ops, assert_registered, assert_vram_less,
+    check_grad, check_named_grads, check_unscaled_grads, f32_bits, gpu_finite_diff_sampled, leaf, maybe_leaf,
+    maybe_leaf_cpu, op_names, private_dev, private_no_f16_dev, randn, randn_s, rounded, rounded_leaf,
     shared_gpu_locked, to_dev, to_f32_t, trace_ops, zeros_on,
 };
+
+fn nr_affine_full(
+    [x, dl, db, gt, w, b]: [&Tensor; 6],
+    eps: f32,
+    write_x: bool,
+    y_dt: DType,
+) -> (Option<Tensor>, Tensor) {
+    try_norm_residual_affine(x, dl, Some(db), Some(gt), Some(w), Some(b), eps, write_x, y_dt)
+        .unwrap()
+        .expect("fused norm_res_affine")
+}
 
 fn unfused_gated_res(
     x: &Tensor,
@@ -111,23 +122,13 @@ fn norm_residual_and_gated_add_poison_guard_and_no_f16_fallback() {
                     )
                     .unwrap()
                     .expect("norm_res_fwd poison");
-                    assert_all_finite(&y.to_dtype(DType::F32).unwrap(), &format!("y {label} {dt}"));
-                    assert_close(
-                        &y.to_dtype(DType::F32).unwrap(),
-                        &y_ref,
-                        tol,
-                        tol,
-                        &format!("adaln y {label} {dt} wx={write_x}"),
-                    );
+                    let yf = to_f32_t(&y);
+                    assert_all_finite(&yf, &format!("y {label} {dt}"));
+                    assert_close(&yf, &y_ref, tol, tol, &format!("adaln y {label} {dt} wx={write_x}"));
                     if let Some(xo) = xo {
-                        assert_all_finite(&xo.to_dtype(DType::F32).unwrap(), &format!("xo {label} {dt}"));
-                        assert_close(
-                            &xo.to_dtype(DType::F32).unwrap(),
-                            &x_ref,
-                            tol,
-                            tol,
-                            &format!("adaln xo {label} {dt}"),
-                        );
+                        let xof = to_f32_t(&xo);
+                        assert_all_finite(&xof, &format!("xo {label} {dt}"));
+                        assert_close(&xof, &x_ref, tol, tol, &format!("adaln xo {label} {dt}"));
                     }
                 }
             }
@@ -135,14 +136,9 @@ fn norm_residual_and_gated_add_poison_guard_and_no_f16_fallback() {
             let y_add = try_gated_residual_add(&xg, &dg, Some(&dbg), Some(&gg), dt)
                 .unwrap()
                 .expect("gated_res_add poison");
-            assert_all_finite(&y_add.to_dtype(DType::F32).unwrap(), &format!("add {label} {dt}"));
-            assert_close(
-                &y_add.to_dtype(DType::F32).unwrap(),
-                &x_ref,
-                tol,
-                tol,
-                &format!("add {label} {dt}"),
-            );
+            let yaf = to_f32_t(&y_add);
+            assert_all_finite(&yaf, &format!("add {label} {dt}"));
+            assert_close(&yaf, &x_ref, tol, tol, &format!("add {label} {dt}"));
         }
 
         // Affine mixed & NCHW poisoned outputs.
@@ -213,21 +209,17 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
 
     for (si, &(label, [b, s, d])) in shapes.iter().enumerate() {
         let seed = 14000 + si as u64 * 23;
-        let x_c = randn(&[b, s, d], seed).mul_scalar(0.5).unwrap();
-        let dl_c = randn(&[b, s, d], seed + 1).mul_scalar(0.5).unwrap();
-        let db_c = randn(&[d], seed + 2).mul_scalar(0.2).unwrap();
-        let gt_c = randn(&[d], seed + 3).mul_scalar(0.25).unwrap();
-        let w_c = randn(&[d], seed + 4).mul_scalar(0.2).unwrap().add_scalar(1.0).unwrap();
-        let b_c = randn(&[d], seed + 5).mul_scalar(0.2).unwrap();
-        let g1_c = randn(&[b, s, d], seed + 6).mul_scalar(0.3).unwrap();
-        let g2_c = randn(&[b, s, d], seed + 7).mul_scalar(0.3).unwrap();
+        let (x_c, dl_c) = (randn_s(&[b, s, d], seed, 0.5), randn_s(&[b, s, d], seed + 1, 0.5));
+        let (db_c, gt_c) = (randn_s(&[d], seed + 2, 0.2), randn_s(&[d], seed + 3, 0.25));
+        let (w_c, b_c) =
+            (randn_s(&[d], seed + 4, 0.2).add_scalar(1.0).unwrap(), randn_s(&[d], seed + 5, 0.2));
+        let (g1_c, g2_c) = (randn_s(&[b, s, d], seed + 6, 0.3), randn_s(&[b, s, d], seed + 7, 0.3));
 
         for &(mlbl, x_dt, d_dt, p_dt, y_dt) in &modes {
             if (d > 1000 || s > 100) && mlbl == "pure F16" {
                 continue;
             }
-            let is_half =
-                x_dt == DType::F16 || d_dt == DType::F16 || p_dt == DType::F16 || y_dt == DType::F16;
+            let is_half = [x_dt, d_dt, p_dt, y_dt].contains(&DType::F16);
             let (atol, rtol) = if is_half {
                 (4e-2, 4e-2)
             } else if d > 1000 || s > 100 {
@@ -247,14 +239,8 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
             let (g1r, g2r) = (rounded(&g1_c, x_dt), rounded(&g2_c, y_dt));
             let (t1r, n2r) =
                 unfused_norm_res_affine(&xr, &dlr, Some(&dbr), Some(&gtr), Some(&wr), Some(&br), 1e-6, y_dt);
-            let loss_r = to_f32_t(&t1r)
-                .mul(&to_f32_t(&g1r))
-                .unwrap()
-                .sum_all()
-                .unwrap()
-                .add(&to_f32_t(&n2r).mul(&to_f32_t(&g2r)).unwrap().sum_all().unwrap())
-                .unwrap();
-            let gr = loss_r.backward().unwrap();
+            let dot = |a: &Tensor, b: &Tensor| to_f32_t(a).mul(&to_f32_t(b)).unwrap().sum_all().unwrap();
+            let gr = dot(&t1r, &g1r).add(&dot(&n2r, &g2r)).unwrap().backward().unwrap();
 
             let (xg, dlg, dbg, gtg, wg, bg) = (
                 leaf(&x_c, dev, x_dt),
@@ -265,19 +251,7 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
                 leaf(&b_c, dev, p_dt),
             );
             let (g1g, g2g) = (to_dev(&g1_c, dev, x_dt), to_dev(&g2_c, dev, y_dt));
-            let (t1g_opt, n2g) = try_norm_residual_affine(
-                &xg,
-                &dlg,
-                Some(&dbg),
-                Some(&gtg),
-                Some(&wg),
-                Some(&bg),
-                1e-6,
-                true,
-                y_dt,
-            )
-            .unwrap()
-            .expect("fused norm_res_train_fwd");
+            let (t1g_opt, n2g) = nr_affine_full([&xg, &dlg, &dbg, &gtg, &wg, &bg], 1e-6, true, y_dt);
             let t1g = t1g_opt.unwrap();
             assert_eq!((t1g.dtype(), n2g.dtype()), (x_dt, y_dt));
             assert_close(&t1g, &t1r, atol, rtol, &format!("nr t1 {label} {mlbl}"));
@@ -292,17 +266,18 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
                 .add(&n2g.mul(&g2g).unwrap().to_dtype(DType::F32).unwrap().sum_all().unwrap())
                 .unwrap();
             let gg = loss_g.backward().unwrap();
-            for (tag, g_leaf, r_leaf) in [
+            let nr_pairs = [
                 ("dx", &xg, &xr),
                 ("ddelta", &dlg, &dlr),
                 ("ddb", &dbg, &dbr),
                 ("dgate", &gtg, &gtr),
                 ("dw", &wg, &wr),
                 ("db", &bg, &br),
-            ] {
+            ];
+            for &(tag, g_leaf, _) in &nr_pairs {
                 assert_eq!(gg.get(g_leaf).unwrap().dtype(), g_leaf.dtype(), "{tag} dtype");
-                check_grad(&gg, &gr, g_leaf, r_leaf, atol, rtol, &format!("nr {tag} {label} {mlbl}"));
             }
+            check_named_grads(&gg, &gr, &nr_pairs, atol, rtol, &format!("nr {label} {mlbl}"));
 
             let (xg2, dlg2, dbg2, gtg2) = (
                 leaf(&x_c, dev, x_dt),
@@ -315,32 +290,30 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
                 .expect("fused gated_res_add");
             let y_add_r = unfused_gated_res(&xr, &dlr, Some(&dbr), Some(&gtr), x_dt);
             assert_close(&y_add, &y_add_r, atol, rtol, &format!("add fwd {label} {mlbl}"));
-            let ga_r = y_add_r.backward_with(&g1r).unwrap();
-            let ga_g = y_add.backward_with(&g1g).unwrap();
-            for (tag, g_leaf, r_leaf) in
-                [("dx", &xg2, &xr), ("ddelta", &dlg2, &dlr), ("ddb", &dbg2, &dbr), ("dgate", &gtg2, &gtr)]
-            {
-                check_grad(&ga_g, &ga_r, g_leaf, r_leaf, atol, rtol, &format!("add {tag} {label} {mlbl}"));
-            }
+            let (ga_r, ga_g) = (y_add_r.backward_with(&g1r).unwrap(), y_add.backward_with(&g1g).unwrap());
+            check_named_grads(
+                &ga_g,
+                &ga_r,
+                &[("dx", &xg2, &xr), ("ddelta", &dlg2, &dlr), ("ddb", &dbg2, &dbr), ("dgate", &gtg2, &gtr)],
+                atol,
+                rtol,
+                &format!("add {label} {mlbl}"),
+            );
         }
     }
 
     // 2. Partial-grad subsets + `write_x = false` + optional `None` operands + zero-copy `d_x`/`d_delta`.
     {
         let (b, s, d) = (2usize, 6usize, 32usize);
-        let x_c = randn(&[b, s, d], 14501).mul_scalar(0.5).unwrap();
-        let dl_c = randn(&[b, s, d], 14502).mul_scalar(0.5).unwrap();
-        let db_c = randn(&[d], 14503).mul_scalar(0.2).unwrap();
-        let gt_c = randn(&[d], 14504).mul_scalar(0.25).unwrap();
-        let w_c = randn(&[d], 14505).mul_scalar(0.2).unwrap().add_scalar(1.0).unwrap();
-        let b_c = randn(&[d], 14506).mul_scalar(0.2).unwrap();
-        let g_c = randn(&[b, s, d], 14507).mul_scalar(0.3).unwrap();
+        let (x_c, dl_c, g_c) = (
+            randn_s(&[b, s, d], 14501, 0.5),
+            randn_s(&[b, s, d], 14502, 0.5),
+            randn_s(&[b, s, d], 14507, 0.3),
+        );
+        let (db_c, gt_c) = (randn_s(&[d], 14503, 0.2), randn_s(&[d], 14504, 0.25));
+        let (w_c, b_c) = (randn_s(&[d], 14505, 0.2).add_scalar(1.0).unwrap(), randn_s(&[d], 14506, 0.2));
         let g_g = to_dev(&g_c, dev, DType::F32);
-        let mk_g = |t: &Tensor, req: bool| {
-            let g = to_dev(t, dev, DType::F32);
-            if req { g.requires_grad_() } else { g }
-        };
-        let mk_c = |t: &Tensor, req: bool| if req { t.detach().requires_grad_() } else { t.detach() };
+        let mk_g = |t: &Tensor, req: bool| maybe_leaf(t, dev, DType::F32, req);
 
         for (rx, rd, rdb, rgt, has_db, has_gt) in [
             (true, false, false, false, true, true),
@@ -354,8 +327,9 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
         ] {
             let (xg, dlg) = (mk_g(&x_c, rx), mk_g(&dl_c, rd));
             let (dbg, gtg) = (has_db.then(|| mk_g(&db_c, rdb)), has_gt.then(|| mk_g(&gt_c, rgt)));
-            let (xr, dlr) = (mk_c(&x_c, rx), mk_c(&dl_c, rd));
-            let (dbr, gtr) = (has_db.then(|| mk_c(&db_c, rdb)), has_gt.then(|| mk_c(&gt_c, rgt)));
+            let (xr, dlr) = (maybe_leaf_cpu(&x_c, rx), maybe_leaf_cpu(&dl_c, rd));
+            let (dbr, gtr) =
+                (has_db.then(|| maybe_leaf_cpu(&db_c, rdb)), has_gt.then(|| maybe_leaf_cpu(&gt_c, rgt)));
 
             let gr = unfused_gated_res(&xr, &dlr, dbr.as_ref(), gtr.as_ref(), DType::F32)
                 .backward_with(&g_c)
@@ -373,17 +347,15 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
             if !rdb && !rgt && !has_gt {
                 assert!(names.is_empty(), "no-gate F32 backward should be zero-copy alias, got {names:?}");
             }
-            if rx {
-                check_grad(&gg, &gr, &xg, &xr, 1e-4, 1e-4, "sub add dx");
-            }
-            if rd {
-                check_grad(&gg, &gr, &dlg, &dlr, 1e-4, 1e-4, "sub add dd");
-            }
-            if rdb {
-                check_grad(&gg, &gr, dbg.as_ref().unwrap(), dbr.as_ref().unwrap(), 1e-4, 1e-4, "sub add ddb");
-            }
-            if rgt {
-                check_grad(&gg, &gr, gtg.as_ref().unwrap(), gtr.as_ref().unwrap(), 1e-4, 1e-4, "sub add dgt");
+            for (on, tag, gl, rl) in [
+                (rx, "dx", Some(&xg), Some(&xr)),
+                (rd, "dd", Some(&dlg), Some(&dlr)),
+                (rdb, "ddb", dbg.as_ref(), dbr.as_ref()),
+                (rgt, "dgt", gtg.as_ref(), gtr.as_ref()),
+            ] {
+                if on {
+                    check_grad(&gg, &gr, gl.unwrap(), rl.unwrap(), 1e-4, 1e-4, &format!("sub add {tag}"));
+                }
             }
         }
 
@@ -394,12 +366,11 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
             (true, false, true, false, true, false, true),
             (true, true, true, true, false, false, false),
         ] {
-            let (xg, dlg, dbg, gtg) =
-                (mk_g(&x_c, r_res), mk_g(&dl_c, r_res), mk_g(&db_c, r_res), mk_g(&gt_c, r_res));
+            let [xg, dlg, dbg, gtg] = [&x_c, &dl_c, &db_c, &gt_c].map(|t| mk_g(t, r_res));
             let (wg, bg) = (has_wb.then(|| mk_g(&w_c, r_w)), has_wb.then(|| mk_g(&b_c, r_b)));
-            let (xr, dlr, dbr, gtr) =
-                (mk_c(&x_c, r_res), mk_c(&dl_c, r_res), mk_c(&db_c, r_res), mk_c(&gt_c, r_res));
-            let (wr, br) = (has_wb.then(|| mk_c(&w_c, r_w)), has_wb.then(|| mk_c(&b_c, r_b)));
+            let [xr, dlr, dbr, gtr] = [&x_c, &dl_c, &db_c, &gt_c].map(|t| maybe_leaf_cpu(t, r_res));
+            let (wr, br) =
+                (has_wb.then(|| maybe_leaf_cpu(&w_c, r_w)), has_wb.then(|| maybe_leaf_cpu(&b_c, r_b)));
 
             let (t1r, n2r) = unfused_norm_res_affine(
                 &xr,
@@ -441,10 +412,14 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
             let gr = build_loss(Some(&t1r), &n2r, &g_c).backward().unwrap();
             let gg = build_loss(t1g.as_ref(), &n2g, &g_g).backward().unwrap();
             if r_res {
-                check_grad(&gg, &gr, &xg, &xr, 5e-4, 5e-4, "sub nr dx");
-                check_grad(&gg, &gr, &dlg, &dlr, 5e-4, 5e-4, "sub nr dd");
-                check_grad(&gg, &gr, &dbg, &dbr, 5e-4, 5e-4, "sub nr ddb");
-                check_grad(&gg, &gr, &gtg, &gtr, 5e-4, 5e-4, "sub nr dgt");
+                check_named_grads(
+                    &gg,
+                    &gr,
+                    &[("dx", &xg, &xr), ("dd", &dlg, &dlr), ("ddb", &dbg, &dbr), ("dgt", &gtg, &gtr)],
+                    5e-4,
+                    5e-4,
+                    "sub nr",
+                );
             }
             if r_w && use_n2 {
                 check_grad(&gg, &gr, wg.as_ref().unwrap(), wr.as_ref().unwrap(), 5e-4, 5e-4, "sub nr dw");
@@ -461,11 +436,13 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
         let ins: Vec<Tensor> = (0..6)
             .map(|i| {
                 let sh: &[usize] = if i < 2 { &[b, s, d] } else { &[d] };
-                to_dev(&randn(sh, 14600 + i).mul_scalar(0.4).unwrap(), dev, DType::F32)
+                to_dev(&randn_s(sh, 14600 + i, 0.4), dev, DType::F32)
             })
             .collect();
-        let w1 = to_dev(&randn(&[b, s, d], 14610).mul_scalar(0.5).unwrap(), dev, DType::F32);
-        let w2 = to_dev(&randn(&[b, s, d], 14611).mul_scalar(0.5).unwrap(), dev, DType::F32);
+        let (w1, w2) = (
+            to_dev(&randn_s(&[b, s, d], 14610, 0.5), dev, DType::F32),
+            to_dev(&randn_s(&[b, s, d], 14611, 0.5), dev, DType::F32),
+        );
         gpu_finite_diff_sampled(
             &ins[..4],
             |xs| {
@@ -482,19 +459,8 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
         gpu_finite_diff_sampled(
             &ins,
             |xs| {
-                let (t1, n2) = try_norm_residual_affine(
-                    &xs[0],
-                    &xs[1],
-                    Some(&xs[2]),
-                    Some(&xs[3]),
-                    Some(&xs[4]),
-                    Some(&xs[5]),
-                    1e-5,
-                    true,
-                    DType::F32,
-                )
-                .unwrap()
-                .unwrap();
+                let (t1, n2) =
+                    nr_affine_full([&xs[0], &xs[1], &xs[2], &xs[3], &xs[4], &xs[5]], 1e-5, true, DType::F32);
                 t1.unwrap().mul(&w1).unwrap().add(&n2.mul(&w2).unwrap()).unwrap()
             },
             Some(40),
@@ -508,13 +474,13 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
     if has_f16 {
         let loss_scale = 65536.0f32;
         let (b, s, d) = (2usize, 16usize, 64usize);
-        let x_c = randn(&[b, s, d], 14701).mul_scalar(0.3).unwrap();
-        let dl_c = randn(&[b, s, d], 14702).mul_scalar(0.3).unwrap();
-        let db_c = randn(&[d], 14703).mul_scalar(0.2).unwrap();
-        let gt_c = randn(&[d], 14704).mul_scalar(0.2).unwrap();
-        let w_c = randn(&[d], 14705).mul_scalar(0.1).unwrap().add_scalar(1.0).unwrap();
-        let b_c = randn(&[d], 14706).mul_scalar(0.1).unwrap();
-        let g2_c = randn(&[b, s, d], 14707).mul_scalar(0.2).unwrap();
+        let (x_c, dl_c, g2_c) = (
+            randn_s(&[b, s, d], 14701, 0.3),
+            randn_s(&[b, s, d], 14702, 0.3),
+            randn_s(&[b, s, d], 14707, 0.2),
+        );
+        let (db_c, gt_c) = (randn_s(&[d], 14703, 0.2), randn_s(&[d], 14704, 0.2));
+        let (w_c, b_c) = (randn_s(&[d], 14705, 0.1).add_scalar(1.0).unwrap(), randn_s(&[d], 14706, 0.1));
 
         let (xr, dlr, dbr, gtr, wr, br) = (
             rounded_leaf(&x_c, DType::F32),
@@ -544,19 +510,7 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
             leaf(&w_c, dev, DType::F32),
             leaf(&b_c, dev, DType::F32),
         );
-        let (_, n2g) = try_norm_residual_affine(
-            &xg,
-            &dlg,
-            Some(&dbg),
-            Some(&gtg),
-            Some(&wg),
-            Some(&bg),
-            1e-6,
-            true,
-            DType::F16,
-        )
-        .unwrap()
-        .unwrap();
+        let (_, n2g) = nr_affine_full([&xg, &dlg, &dbg, &gtg, &wg, &bg], 1e-6, true, DType::F16);
         let gg = n2g.backward_with(&to_dev(&g2_c.mul_scalar(loss_scale).unwrap(), dev, DType::F16)).unwrap();
         check_unscaled_grads(
             &gg,
@@ -586,27 +540,17 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
         );
         let y_a = try_gated_residual_add(&x, &dl, Some(&db), Some(&gt), DType::F32).unwrap().unwrap();
         assert_modified_in_place(&dl, &y_a.sum_all().unwrap());
-        let (t1, n2) = try_norm_residual_affine(
-            &x,
-            &dl,
-            Some(&db),
-            Some(&gt),
-            Some(&w),
-            Some(&b),
-            1e-6,
-            true,
-            DType::F32,
-        )
-        .unwrap()
-        .unwrap();
+        let (t1, n2) = nr_affine_full([&x, &dl, &db, &gt, &w, &b], 1e-6, true, DType::F32);
         assert_modified_in_place(&t1.unwrap(), &n2.sum_all().unwrap());
 
-        let x32 = leaf(&randn(&[1, 4, 16], 14810), dev_nof16, DType::F32);
-        let d32 = leaf(&randn(&[1, 4, 16], 14811), dev_nof16, DType::F32);
-        let g32 = leaf(&randn(&[16], 14812), dev_nof16, DType::F32);
+        let (x32, d32, g32) = (
+            leaf(&randn(&[1, 4, 16], 14810), dev_nof16, DType::F32),
+            leaf(&randn(&[1, 4, 16], 14811), dev_nof16, DType::F32),
+            leaf(&randn(&[16], 14812), dev_nof16, DType::F32),
+        );
         let y32 = try_gated_residual_add(&x32, &d32, None, Some(&g32), DType::F32).unwrap().unwrap();
         assert_all_finite(y32.sum_all().unwrap().backward().unwrap().get(&g32).unwrap(), "!f16 gated bwd");
-        let d16 = to_dev(&randn(&[1, 4, 16], 14811), dev_nof16, DType::F16).requires_grad_();
+        let d16 = leaf(&randn(&[1, 4, 16], 14811), dev_nof16, DType::F16);
         assert!(try_gated_residual_add(&x32, &d16, None, Some(&g32), DType::F32).unwrap().is_none());
         assert!(
             try_norm_residual_affine(&x32, &d16, None, Some(&g32), None, None, 1e-6, true, DType::F32)
@@ -619,56 +563,33 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
     {
         let (b, s, d) = (1usize, 1604usize, 384usize);
         let y_dt = if has_f16 { DType::F16 } else { DType::F32 };
-        let x_b = to_dev(&randn(&[b, s, d], 14901).mul_scalar(0.4).unwrap(), dev, DType::F32);
-        let dl_b = to_dev(&randn(&[b, s, d], 14902).mul_scalar(0.4).unwrap(), dev, y_dt);
-        let db_b = to_dev(&randn(&[d], 14903).mul_scalar(0.2).unwrap(), dev, DType::F32);
-        let gt_b = to_dev(&randn(&[d], 14904).mul_scalar(0.2).unwrap(), dev, DType::F32);
-        let w_b =
-            to_dev(&randn(&[d], 14905).mul_scalar(0.1).unwrap().add_scalar(1.0).unwrap(), dev, DType::F32);
-        let b_b = to_dev(&randn(&[d], 14906).mul_scalar(0.1).unwrap(), dev, DType::F32);
-        let g2 = to_dev(&randn(&[b, s, d], 14907).mul_scalar(0.3).unwrap(), dev, y_dt);
+        let (x_b, dl_b) = (
+            to_dev(&randn_s(&[b, s, d], 14901, 0.4), dev, DType::F32),
+            to_dev(&randn_s(&[b, s, d], 14902, 0.4), dev, y_dt),
+        );
+        let (db_b, gt_b) = (
+            to_dev(&randn_s(&[d], 14903, 0.2), dev, DType::F32),
+            to_dev(&randn_s(&[d], 14904, 0.2), dev, DType::F32),
+        );
+        let (w_b, b_b) = (
+            to_dev(&randn_s(&[d], 14905, 0.1).add_scalar(1.0).unwrap(), dev, DType::F32),
+            to_dev(&randn_s(&[d], 14906, 0.1), dev, DType::F32),
+        );
+        let g2 = to_dev(&randn_s(&[b, s, d], 14907, 0.3), dev, y_dt);
+        let make_leaves = || [&x_b, &dl_b, &db_b, &gt_b, &w_b, &b_b].map(|t| t.detach().requires_grad_());
 
-        let make_leaves = || {
-            (
-                x_b.detach().requires_grad_(),
-                dl_b.detach().requires_grad_(),
-                db_b.detach().requires_grad_(),
-                gt_b.detach().requires_grad_(),
-                w_b.detach().requires_grad_(),
-                b_b.detach().requires_grad_(),
-            )
-        };
-        let run_step = || {
-            let (x, dl, db, gt, w, bi) = make_leaves();
-            let (_, n2) = try_norm_residual_affine(
-                &x,
-                &dl,
-                Some(&db),
-                Some(&gt),
-                Some(&w),
-                Some(&bi),
-                1e-6,
-                true,
-                y_dt,
-            )
-            .unwrap()
-            .unwrap();
+        assert_deterministic(16, "norm_res split-K determinism", || {
+            let [x, dl, db, gt, w, bi] = make_leaves();
+            let (_, n2) = nr_affine_full([&x, &dl, &db, &gt, &w, &bi], 1e-6, true, y_dt);
             let gs = n2.backward_with(&g2).unwrap();
             [&x, &dl, &db, &gt, &w, &bi].map(|t| f32_bits(gs.get(t).unwrap()))
-        };
-        let ref_bits = run_step();
-        for rep in 1..16 {
-            assert_eq!(run_step(), ref_bits, "norm_res split-K determinism rep {rep}");
-        }
+        });
 
-        let (x, dl, db, gt, w, bi) = make_leaves();
+        let [x, dl, db, gt, w, bi] = make_leaves();
         let (_, n2) = assert_ops(&ctx, &["norm_res_train_fwd"], "norm_res_train_fwd single dispatch", || {
-            try_norm_residual_affine(&x, &dl, Some(&db), Some(&gt), Some(&w), Some(&bi), 1e-6, true, y_dt)
-                .unwrap()
-                .unwrap()
+            nr_affine_full([&x, &dl, &db, &gt, &w, &bi], 1e-6, true, y_dt)
         });
         let (_, bwd_ops) = trace_ops(&ctx, || n2.backward_with(&g2).unwrap());
-        // One pass with 32-wide subgroups, `dx` and then the parameters without.
         let caps = ctx.caps();
         let norm_ops: &[&str] = if caps.subgroups && caps.subgroup_size == (32, 32) {
             &["norm_bwd_one_pass"]
@@ -680,19 +601,18 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
             [norm_ops, &["split_col_sum_finish", "gated_res_bwd", "split_col_sum_finish"]].concat()
         );
 
-        let vram_unfused = measure_vram_delta(&ctx, || {
-            let (x, dl, db, gt, w, bi) = make_leaves();
-            unfused_norm_res_affine(&x, &dl, Some(&db), Some(&gt), Some(&w), Some(&bi), 1e-6, y_dt)
-        });
-        let vram_fused = measure_vram_delta(&ctx, || {
-            let (x, dl, db, gt, w, bi) = make_leaves();
-            try_norm_residual_affine(&x, &dl, Some(&db), Some(&gt), Some(&w), Some(&bi), 1e-6, true, y_dt)
-                .unwrap()
-                .unwrap()
-        });
-        assert!(
-            vram_fused < vram_unfused,
-            "fused norm_res_affine tape VRAM ({vram_fused}) must be < unfused ({vram_unfused})"
+        assert_vram_less(
+            &ctx,
+            1,
+            "fused norm_res_affine tape VRAM",
+            || {
+                let [x, dl, db, gt, w, bi] = make_leaves();
+                nr_affine_full([&x, &dl, &db, &gt, &w, &bi], 1e-6, true, y_dt)
+            },
+            || {
+                let [x, dl, db, gt, w, bi] = make_leaves();
+                unfused_norm_res_affine(&x, &dl, Some(&db), Some(&gt), Some(&w), Some(&bi), 1e-6, y_dt)
+            },
         );
     }
 
@@ -709,29 +629,9 @@ fn norm_residual_train_poison_guard_and_zero_dim() {
     }
 
     for shape in [[0usize, 4, 16], [2, 0, 16]] {
-        let (x, dl) = (
-            zeros_on(shape, DType::F32, dev).requires_grad_(),
-            zeros_on(shape, DType::F32, dev).requires_grad_(),
-        );
-        let (db, gt, w, bi) = (
-            to_dev(&randn(&[16], 15001), dev, DType::F32).requires_grad_(),
-            to_dev(&randn(&[16], 15002), dev, DType::F32).requires_grad_(),
-            to_dev(&randn(&[16], 15003), dev, DType::F32).requires_grad_(),
-            to_dev(&randn(&[16], 15004), dev, DType::F32).requires_grad_(),
-        );
-        let (t1, n2) = try_norm_residual_affine(
-            &x,
-            &dl,
-            Some(&db),
-            Some(&gt),
-            Some(&w),
-            Some(&bi),
-            1e-6,
-            true,
-            DType::F32,
-        )
-        .unwrap()
-        .unwrap();
+        let [x, dl] = [0, 1].map(|_| zeros_on(shape, DType::F32, dev).requires_grad_());
+        let [db, gt, w, bi] = [15001, 15002, 15003, 15004].map(|s| leaf(&randn(&[16], s), dev, DType::F32));
+        let (t1, n2) = nr_affine_full([&x, &dl, &db, &gt, &w, &bi], 1e-6, true, DType::F32);
         let g0 = zeros_on(shape, DType::F32, dev);
         let gs = n2.backward_with(&g0).unwrap();
         assert_eq!(t1.unwrap().dims(), &shape);
@@ -745,18 +645,9 @@ fn norm_residual_train_poison_guard_and_zero_dim() {
         assert_all_zero(gsa.get(&gt).unwrap(), &format!("zero-dim add {shape:?} dgate"));
     }
 
-    let (x, dl, db, gt, w, bi) = (
-        leaf(&randn(&[2, 9, 19], 15103), dev, DType::F32),
-        leaf(&randn(&[2, 9, 19], 15104), dev, DType::F32),
-        leaf(&randn(&[19], 15105), dev, DType::F32),
-        leaf(&randn(&[19], 15106), dev, DType::F32),
-        leaf(&randn(&[19], 15107), dev, DType::F32),
-        leaf(&randn(&[19], 15108), dev, DType::F32),
-    );
-    let (t1, n2) =
-        try_norm_residual_affine(&x, &dl, Some(&db), Some(&gt), Some(&w), Some(&bi), 1e-6, true, DType::F32)
-            .unwrap()
-            .unwrap();
+    let [x, dl] = [15103, 15104].map(|s| leaf(&randn(&[2, 9, 19], s), dev, DType::F32));
+    let [db, gt, w, bi] = [15105, 15106, 15107, 15108].map(|s| leaf(&randn(&[19], s), dev, DType::F32));
+    let (t1, n2) = nr_affine_full([&x, &dl, &db, &gt, &w, &bi], 1e-6, true, DType::F32);
     assert_all_finite(t1.as_ref().unwrap(), "poison norm_res_train t1");
     assert_all_finite(&n2, "poison norm_res_train n2");
     let gs = n2.backward_with(&to_dev(&randn(&[2, 9, 19], 15109), dev, DType::F32)).unwrap();
@@ -764,13 +655,6 @@ fn norm_residual_train_poison_guard_and_zero_dim() {
         assert_all_finite(gs.get(p).unwrap(), &format!("poison norm_res {tag}"));
     }
     assert_registered(&ctx, "norm_residual train poison");
-}
-
-struct SlotsCap(Option<u32>);
-impl Drop for SlotsCap {
-    fn drop(&mut self) {
-        set_storage_slots_cap(self.0);
-    }
 }
 
 /// Below the 8 storage slots of `norm_bwd_one_pass`, LayerNorm and RMSNorm keep the two-pass backward and its
@@ -785,7 +669,7 @@ fn norm_backward_honours_the_storage_slot_cap() {
     let (x, w) = (randn(&[n, d], 9981), randn(&[d], 9982));
     let (b, g) = (randn(&[d], 9983), to_dev(&randn(&[n, d], 9984), dev, DType::F32));
     let run = |rms: bool, cap: Option<u32>| {
-        let _cap = SlotsCap(set_storage_slots_cap(cap));
+        let _cap = SlotsCapGuard::set(cap);
         let [x, w, b] = [&x, &w, &b].map(|t| leaf(t, dev, DType::F32));
         let y =
             if rms { x.rms_norm(Some(&w), 1e-5) } else { x.layer_norm(Some(&w), Some(&b), 1e-5) }.unwrap();

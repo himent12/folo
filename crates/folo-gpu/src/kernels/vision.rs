@@ -63,20 +63,7 @@ use crate::pool::GpuBuffer;
 
 use Access::{Read as R, ReadWrite as RW};
 
-/// Fails when a written buffer is also read, or written twice, by the same dispatch.
-fn check_no_rw_alias(
-    reads: &[Option<&wgpu::Buffer>],
-    writes: &[Option<&wgpu::Buffer>],
-    op: &'static str,
-) -> Result<()> {
-    for (i, w) in writes.iter().enumerate().filter(|(_, w)| w.is_some()) {
-        shape_error_if!(
-            reads.contains(w) || writes[i + 1..].contains(w),
-            format!("{op}: an output buffer must not alias another operand")
-        );
-    }
-    Ok(())
-}
+use super::check_no_rw_alias_opt as check_no_rw_alias;
 
 static LETTERBOX_PREFILTER: KernelDef =
     KernelDef::fixed("letterbox_prefilter", &[R, RW], include_str!("../shaders/letterbox_prefilter.wgsl"));

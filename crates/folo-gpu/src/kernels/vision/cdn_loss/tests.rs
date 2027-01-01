@@ -1,7 +1,6 @@
 use super::*;
 use crate::error::GpuError;
-use crate::kernels::assert_no_const_nonfinite;
-use crate::pipeline::portable_wgsl;
+use crate::kernels::assert_clean_portable_wgsl;
 use crate::pool::GpuBuffer;
 use crate::tests::{ctx, raw_buf, read_pod, upload_pod};
 use folo_core::rng::Rng;
@@ -11,71 +10,38 @@ fn cdn_loss_wgsl_is_portable_and_clean() {
     for r in [0u32, 4, 8, 16, 32] {
         for has_margin in [false, true] {
             let sd = Spec::new().u32("R", r).bool("HAS_MARGIN", has_margin);
-            for (def, tag) in [
-                (&SPARSE_CDN_DECODE_FWD, "sparse_cdn_decode_fwd"),
-                (&SPARSE_CDN_DECODE_BWD, "sparse_cdn_decode_bwd"),
-            ] {
-                let wgsl = portable_wgsl(def, sd.clone());
-                assert!(!wgsl.contains("atomic"), "{tag}: unexpected atomic:\n{wgsl}");
-                assert!(!wgsl.contains("subgroup"), "{tag}: unexpected subgroup:\n{wgsl}");
-                assert!(!wgsl.contains("enable f16"), "{tag}: unexpected f16:\n{wgsl}");
-                assert_no_const_nonfinite(&wgsl, tag);
+            for def in [&SPARSE_CDN_DECODE_FWD, &SPARSE_CDN_DECODE_BWD] {
+                assert_clean_portable_wgsl(def, sd.clone(), false, &[]);
             }
             for has_iou in [false, true] {
-                let sf = Spec::new().u32("R", r).bool("HAS_MARGIN", has_margin).bool("HAS_IOU", has_iou);
-                let fw = portable_wgsl(&SPARSE_CDN_BOX_FWD, sf);
-                assert!(!fw.contains("atomic") && !fw.contains("subgroup") && !fw.contains("enable f16"));
-                assert_no_const_nonfinite(&fw, "sparse_cdn_box_fwd");
-
+                let sf = sd.clone().bool("HAS_IOU", has_iou);
+                assert_clean_portable_wgsl(&SPARSE_CDN_BOX_FWD, sf.clone(), false, &[]);
                 for (need_box, need_iou) in [(true, false), (true, true), (false, true)] {
-                    if need_iou && !has_iou {
-                        continue;
+                    if !need_iou || has_iou {
+                        let sb = sf.clone().bool("NEED_BOX", need_box).bool("NEED_IOU", need_iou);
+                        assert_clean_portable_wgsl(&SPARSE_CDN_BOX_BWD, sb, false, &[]);
                     }
-                    let sb = Spec::new()
-                        .u32("R", r)
-                        .bool("HAS_MARGIN", has_margin)
-                        .bool("HAS_IOU", has_iou)
-                        .bool("NEED_BOX", need_box)
-                        .bool("NEED_IOU", need_iou);
-                    let bw = portable_wgsl(&SPARSE_CDN_BOX_BWD, sb);
-                    assert!(!bw.contains("atomic") && !bw.contains("subgroup") && !bw.contains("enable f16"));
-                    assert_no_const_nonfinite(&bw, "sparse_cdn_box_bwd");
                 }
             }
         }
     }
-
     for cls_kind in 0u32..=2 {
         for neg_mode in 0u32..=3 {
-            let qfl_modes: &[u32] = if cls_kind == 2 { &[0, 1, 2, 3] } else { &[0] };
-            for &qfl_mode in qfl_modes {
+            for &qfl_mode in if cls_kind == 2 { &[0u32, 1, 2, 3][..] } else { &[0] } {
                 for uses_quality in [false, true] {
                     let sc = Spec::new()
                         .u32("CLS_KIND", cls_kind)
                         .u32("NEG_MODE", neg_mode)
                         .u32("QFL_MODE", qfl_mode)
                         .bool("USES_QUALITY", uses_quality);
-                    for (def, tag) in [
-                        (&SPARSE_CDN_CLS_FWD, "sparse_cdn_cls_fwd"),
-                        (&SPARSE_CDN_CLS_BWD, "sparse_cdn_cls_bwd"),
-                    ] {
-                        let wgsl = portable_wgsl(def, sc.clone());
-                        assert!(
-                            !wgsl.contains("atomic")
-                                && !wgsl.contains("subgroup")
-                                && !wgsl.contains("enable f16"),
-                            "{tag}:\n{wgsl}"
-                        );
-                        assert_no_const_nonfinite(&wgsl, tag);
+                    for def in [&SPARSE_CDN_CLS_FWD, &SPARSE_CDN_CLS_BWD] {
+                        assert_clean_portable_wgsl(def, sc.clone(), false, &[]);
                     }
                 }
             }
         }
     }
-
-    let rw = portable_wgsl(&SPARSE_CDN_REDUCE_SUM, Spec::new());
-    assert!(!rw.contains("atomic") && !rw.contains("subgroup") && !rw.contains("enable f16"));
-    assert_no_const_nonfinite(&rw, "sparse_cdn_reduce_sum");
+    assert_clean_portable_wgsl(&SPARSE_CDN_REDUCE_SUM, Spec::new(), false, &[]);
 }
 
 const EPS: f64 = 1e-7;
@@ -481,37 +447,13 @@ fn cdn_loss_raw_kernels_validate_aliasing_bounds_and_empty() {
         cls_scale: 1.0,
     };
 
-    // Invalid reg_max / img dims / negative scales rejected.
-    assert!(matches!(
-        sparse_cdn_box_fwd(
-            &ctx,
-            s(0),
-            s(1),
-            s(2),
-            s(3),
-            None,
-            &bufs[5],
-            &bufs[6],
-            &bufs[7],
-            &CdnBoxParams { reg_max: 1, ..ok_box }
-        ),
-        Err(GpuError::Shape(_))
-    ));
-    assert!(matches!(
-        sparse_cdn_box_fwd(
-            &ctx,
-            s(0),
-            s(1),
-            s(2),
-            s(3),
-            None,
-            &bufs[5],
-            &bufs[6],
-            &bufs[7],
-            &CdnBoxParams { img_w: 0.0, ..ok_box }
-        ),
-        Err(GpuError::Shape(_))
-    ));
+    // Invalid reg_max / img dims / negative scales and writable output aliasing rejected.
+    for bad in [CdnBoxParams { reg_max: 1, ..ok_box }, CdnBoxParams { img_w: 0.0, ..ok_box }] {
+        assert!(matches!(
+            sparse_cdn_box_fwd(&ctx, s(0), s(1), s(2), s(3), None, &bufs[5], &bufs[6], &bufs[7], &bad),
+            Err(GpuError::Shape(_))
+        ));
+    }
     assert!(matches!(
         sparse_cdn_cls_fwd(
             &ctx,
@@ -526,8 +468,6 @@ fn cdn_loss_raw_kernels_validate_aliasing_bounds_and_empty() {
         ),
         Err(GpuError::Shape(_))
     ));
-
-    // Writable output aliasing rejected.
     assert!(matches!(
         sparse_cdn_box_fwd(&ctx, s(0), s(1), s(2), s(3), Some(s(4)), &bufs[0], &bufs[6], &bufs[7], &ok_box),
         Err(GpuError::Shape(_))

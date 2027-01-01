@@ -21,8 +21,8 @@ use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
 use crate::kernels::layer_norm::{DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER};
 use crate::kernels::{
-    WGSL_MAIN_1D, check_storage_buf, check_storage_slots, check_u32_span, emit_binds, prod, push_uz,
-    spec_opt_flags, split_k_plan, split_sum, strided, typed_io, wgsl_sum8_col,
+    WGSL_MAIN_1D, check_no_rw_alias, check_storage_buf, check_storage_slots, check_u32_span, emit_binds,
+    prod, push_uz, spec_opt_flags, split_k_plan, split_sum, strided, typed_io, wgsl_sum8_col,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -87,18 +87,6 @@ static BIAS_ACT_BWD: KernelDef = KernelDef::generated("bias_act_bwd", &[R, R, R,
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] = &[&BIAS_ACT_FWD, &BIAS_ACT_BWD_DX, &BIAS_ACT_BWD];
-
-fn check_no_rw_alias(reads: &[&wgpu::Buffer], writes: &[&wgpu::Buffer], op: &'static str) -> Result<()> {
-    for (i, w) in writes.iter().enumerate() {
-        if writes[i + 1..].contains(w) {
-            return Err(GpuError::Shape(format!("{op}: writable output buffers must not alias each other")));
-        }
-        if reads.contains(w) {
-            return Err(GpuError::Shape(format!("{op}: output buffer must not alias an input buffer")));
-        }
-    }
-    Ok(())
-}
 
 fn vec_types_prelude(vec: bool) -> &'static str {
     if vec {

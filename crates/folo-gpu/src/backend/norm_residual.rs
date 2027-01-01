@@ -7,72 +7,23 @@
 //!   operands via [`Tensor::custom_op_only_saved`]).
 //! - [`try_norm_residual_adaln`] and [`try_gated_residual_add_nchw`] remain inference-only.
 
-use folo_core::{DType as CoreDType, Device, Error, Result, Shape, Tensor, no_grad};
+use folo_core::{DType as CoreDType, Device, Result, Shape, Tensor, no_grad};
 
 use super::convert::{Core, kdt};
 use super::storage::{OwnedDense, alloc_poison_min4, owned_dense_tensor, strided_row_layout};
-use super::validate::{check_device_eq, check_layout_fits, check_shape_eq, ctx_ready, storage_bytes_fit};
+use super::validate::{
+    all_storage_fit, check_layout_fits, ctx_ready, is_gpu_float, prep_bwd_grad, split_part_fits,
+    storage_bytes_fit, wrap_param_grad,
+};
 use super::{raw_storage_buf, tensor_from_buffer};
 use crate::context::GpuContext;
 use crate::kernels::layer_norm::{
-    AdalnBuf, DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER, GatedResAddConfig, GatedResBwdConfig, NormResConfig,
-    NormResLnBwdConfig, gated_residual_add, gated_residual_add_backward, norm_residual_forward,
-    norm_residual_ln_backward, norm_residual_train_forward,
+    AdalnBuf, GatedResAddConfig, GatedResBwdConfig, NormResConfig, NormResLnBwdConfig, gated_residual_add,
+    gated_residual_add_backward, norm_residual_forward, norm_residual_ln_backward,
+    norm_residual_train_forward,
 };
-use crate::kernels::split_k_plan;
 use crate::pool::GpuBuffer;
 use crate::profile;
-
-fn is_gpu_float(dt: CoreDType) -> bool {
-    matches!(dt, CoreDType::F32 | CoreDType::F16)
-}
-
-fn prep_bwd_grad(
-    ctx: &GpuContext,
-    g: &Tensor,
-    dev: Device,
-    expected: &[usize],
-    op: &'static str,
-) -> Result<Tensor> {
-    check_device_eq(op, dev, g.device())?;
-    check_shape_eq(op, expected, g.shape())?;
-    match g.dtype() {
-        CoreDType::F32 => Ok(g.detach()),
-        CoreDType::F16 if ctx.caps().shader_f16 => Ok(g.detach()),
-        CoreDType::F16 => {
-            let _ng = no_grad();
-            g.detach().to_dtype(CoreDType::F32)
-        }
-        dtype => Err(Error::UnsupportedDType { op, dtype }),
-    }
-}
-
-fn wrap_param_grad(dev: Device, d: usize, target_dt: CoreDType, buf: GpuBuffer) -> Result<Tensor> {
-    let t = tensor_from_buffer(dev, CoreDType::F32, [d], buf)?;
-    if target_dt == CoreDType::F32 {
-        Ok(t)
-    } else {
-        let _ng = no_grad();
-        t.to_dtype(target_dt)
-    }
-}
-
-fn split_part_fits(ctx: &GpuContext, outer: usize, d: usize, vec4: bool) -> bool {
-    if outer == 0 || d == 0 {
-        return true;
-    }
-    let units = if vec4 { d / 4 } else { d };
-    let col_groups = units.div_ceil(32);
-    let (splits, chunk) = split_k_plan(col_groups, outer, DWB_SPLIT_MIN_OUTER, DWB_MIN_CHUNK, usize::MAX);
-    let Some(groups) = splits.checked_mul(col_groups) else { return false };
-    let Some(su) = splits.checked_mul(units) else { return false };
-    let Some(sc) = splits.checked_mul(chunk) else { return false };
-    let Some(part_elems) = splits.checked_mul(d) else { return false };
-    groups <= u32::MAX as usize
-        && su <= u32::MAX as usize
-        && sc <= u32::MAX as usize
-        && storage_bytes_fit(ctx, CoreDType::F32, part_elems).is_some()
-}
 
 fn is_token_param_shape(p_dims: &[usize], x_dims: &[usize]) -> Option<bool> {
     let (b, d) = (x_dims[0], x_dims[x_dims.len() - 1]);
@@ -487,9 +438,7 @@ fn try_norm_residual_impl(
             return Ok(None);
         }
     }
-    if storage_bytes_fit(&ctx, x_dt, total).is_none()
-        || storage_bytes_fit(&ctx, d_dt, total).is_none()
-        || storage_bytes_fit(&ctx, y_dtype, total).is_none()
+    if !all_storage_fit(&ctx, &[(x_dt, total), (d_dt, total), (y_dtype, total)])
         || (track_ln && storage_bytes_fit(&ctx, CoreDType::F32, stats_len).is_none())
     {
         return Ok(None);
@@ -708,10 +657,7 @@ fn try_gated_res_add_impl(
     if outer.checked_mul(units).is_none_or(|n| n > u32::MAX as usize) {
         return Ok(None);
     }
-    if storage_bytes_fit(&ctx, x_dt, total).is_none()
-        || storage_bytes_fit(&ctx, d_dt, total).is_none()
-        || storage_bytes_fit(&ctx, out_dtype, total).is_none()
-    {
+    if !all_storage_fit(&ctx, &[(x_dt, total), (d_dt, total), (out_dtype, total)]) {
         return Ok(None);
     }
     if need_param_bwd && !split_part_fits(&ctx, outer, inner, vec4) {

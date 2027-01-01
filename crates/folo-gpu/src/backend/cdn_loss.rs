@@ -5,14 +5,15 @@
 //! - [`try_sparse_cdn_cls_loss`]: fused CDN classification loss forward and analytical backward
 //!   supporting Plain BCE, MAL, VFL, and QFL.
 
-use folo_core::{DType as CoreDType, Device, Error, Result, Tensor, no_grad};
+use folo_core::{DType as CoreDType, Result, Tensor};
 
 use super::bilinear_pts::try_with_views_bounded;
 use super::convert::Core;
-use super::storage::{alloc_poison_min4, contiguous_raw_view};
+use super::storage::{Dense, alloc_poison_min4, contiguous_raw_view};
 use super::tensor_from_buffer;
 use super::validate::{
-    check_device_eq, check_layout_fits, check_shape_eq, ctx_ready, inv_arg, not_supported, storage_bytes_fit,
+    all_storage_fit, check_device_eq, check_gen, check_gens, check_layout_fits, check_views_f32, ctx_ready,
+    inv_arg, not_supported, prep_f32_grad,
 };
 use super::vision::storage_fits;
 use crate::context::GpuContext;
@@ -87,29 +88,10 @@ fn checked_leading_and_total(dims: &[usize], last: usize) -> Option<(usize, usiz
     (total == rev).then_some((lead, total))
 }
 
-fn check_gen(op_node: &'static str, t: &Tensor, recorded: u64) -> Result<()> {
-    let current = t.storage_write_generation();
-    if current != recorded {
-        return Err(Error::ModifiedInPlace { op: op_node, recorded, current });
-    }
-    Ok(())
+fn slice_of<'a>((d, off): &'a (Dense<'a>, usize)) -> BufSlice<'a> {
+    BufSlice::new(d.raw(), *off)
 }
 
-/// Validate upstream gradient shape/device and promote `F16` -> `F32` on device under `no_grad`.
-fn prep_f32_grad(g: &Tensor, dev: Device, expected: &[usize], op: &'static str) -> Result<Tensor> {
-    check_device_eq(op, dev, g.device())?;
-    check_shape_eq(op, expected, g.shape())?;
-    match g.dtype() {
-        CoreDType::F32 => Ok(g.detach()),
-        CoreDType::F16 => {
-            let _ng = no_grad();
-            g.detach().to_dtype(CoreDType::F32)
-        }
-        dtype => Err(Error::UnsupportedDType { op, dtype }),
-    }
-}
-
-/// Check that every view's backing GPU buffer fits `ctx`'s effective storage limit when non-empty.
 fn backing_bufs_fit(
     ctx: &GpuContext,
     views: &[folo_core::backend::View<'_>],
@@ -167,32 +149,24 @@ pub fn try_sparse_cdn_decode(
         return Ok(None);
     }
     let Some(ctx) = ctx_ready(dev, 3, false) else { return Ok(None) };
-    if storage_bytes_fit(&ctx, CoreDType::F32, box_elems).is_none()
-        || storage_bytes_fit(&ctx, CoreDType::F32, anc_elems).is_none()
-    {
+    if !all_storage_fit(&ctx, &[(CoreDType::F32, box_elems), (CoreDType::F32, anc_elems)]) {
         return Ok(None);
     }
 
     let _p = profile::scope(|| format!("sparse_cdn_decode_fwd n={n} r={reg_max} m={dfl_margin}"));
     let out_buf = alloc_poison_min4(&ctx, CoreDType::F32, anc_elems)?;
     let ran = try_with_views_bounded(OP, &[box_logits, anchors_and_weight], |views| -> Result<bool> {
-        let (bv, av) = (&views[0], &views[1]);
-        for v in [bv, av] {
-            check_device_eq(OP, dev, v.storage.device())?;
-            if v.storage.dtype() != CoreDType::F32 {
-                return Err(Error::UnsupportedDType { op: OP, dtype: v.storage.dtype() });
-            }
-        }
+        check_views_f32(OP, dev, views)?;
         if !backing_bufs_fit(&ctx, views, OP)? {
             return Ok(false);
         }
         if n > 0 {
-            let (bd, boff) = contiguous_raw_view(&ctx, bv, OP)?;
-            let (ad, aoff) = contiguous_raw_view(&ctx, av, OP)?;
+            let b = contiguous_raw_view(&ctx, &views[0], OP)?;
+            let a = contiguous_raw_view(&ctx, &views[1], OP)?;
             vision::sparse_cdn_decode_fwd(
                 &ctx,
-                BufSlice::new(bd.raw(), boff),
-                BufSlice::new(ad.raw(), aoff),
+                slice_of(&b),
+                slice_of(&a),
                 out_buf.raw(),
                 n,
                 reg_max,
@@ -302,11 +276,15 @@ pub fn try_sparse_cdn_box_loss(
     }
 
     let Some(ctx) = ctx_ready(dev, 8, false) else { return Ok(None) };
-    if storage_bytes_fit(&ctx, CoreDType::F32, box_elems).is_none()
-        || storage_bytes_fit(&ctx, CoreDType::F32, box4_elems).is_none()
-        || storage_bytes_fit(&ctx, CoreDType::F32, n.max(1)).is_none()
-        || storage_bytes_fit(&ctx, CoreDType::F32, 256).is_none()
-    {
+    if !all_storage_fit(
+        &ctx,
+        &[
+            (CoreDType::F32, box_elems),
+            (CoreDType::F32, box4_elems),
+            (CoreDType::F32, n.max(1)),
+            (CoreDType::F32, 256),
+        ],
+    ) {
         return Ok(None);
     }
 
@@ -339,12 +317,7 @@ pub fn try_sparse_cdn_box_loss(
         lock_list.push(di);
     }
     let gens_opt = try_with_views_bounded(OP, &lock_list, |views| -> Result<Option<[u64; 5]>> {
-        for v in views {
-            check_device_eq(OP, dev, v.storage.device())?;
-            if v.storage.dtype() != CoreDType::F32 {
-                return Err(Error::UnsupportedDType { op: OP, dtype: v.storage.dtype() });
-            }
-        }
+        check_views_f32(OP, dev, views)?;
         if !backing_bufs_fit(&ctx, views, OP)? {
             return Ok(None);
         }
@@ -358,18 +331,14 @@ pub fn try_sparse_cdn_box_loss(
         if n == 0 {
             ctx.clear(loss_buf.raw(), 4);
         } else {
-            let (bb, boff) = contiguous_raw_view(&ctx, &views[0], OP)?;
-            let (db, doff) = contiguous_raw_view(&ctx, &views[1], OP)?;
-            let (ab, aoff) = contiguous_raw_view(&ctx, &views[2], OP)?;
-            let (gb, goff) = contiguous_raw_view(&ctx, &views[3], OP)?;
-            let di_view = has_iou.then(|| contiguous_raw_view(&ctx, &views[4], OP)).transpose()?;
+            let s: Vec<_> = views.iter().map(|v| contiguous_raw_view(&ctx, v, OP)).collect::<Result<_>>()?;
             vision::sparse_cdn_box_fwd(
                 &ctx,
-                BufSlice::new(bb.raw(), boff),
-                BufSlice::new(db.raw(), doff),
-                BufSlice::new(ab.raw(), aoff),
-                BufSlice::new(gb.raw(), goff),
-                di_view.as_ref().map(|(b, o)| BufSlice::new(b.raw(), *o)),
+                slice_of(&s[0]),
+                slice_of(&s[1]),
+                slice_of(&s[2]),
+                slice_of(&s[3]),
+                has_iou.then(|| slice_of(&s[4])),
                 pd_buf.raw(),
                 iou_buf.raw(),
                 loss_buf.raw(),
@@ -401,45 +370,27 @@ pub fn try_sparse_cdn_box_loss(
             let gb_buf =
                 need_box.then(|| alloc_poison_min4(&ctx_bwd, CoreDType::F32, box_elems)).transpose()?;
             let gi_buf = need_iou.then(|| alloc_poison_min4(&ctx_bwd, CoreDType::F32, n)).transpose()?;
-            if n == 0 {
-                check_gen(OP_NODE, &bs, gens[0])?;
-                check_gen(OP_NODE, &ds, gens[1])?;
-                check_gen(OP_NODE, &ans, gens[2])?;
-                check_gen(OP_NODE, &gts, gens[3])?;
+            let verify_gens = || -> Result<()> {
+                check_gens(OP_NODE, &[(&bs, gens[0]), (&ds, gens[1]), (&ans, gens[2]), (&gts, gens[3])])?;
                 if let Some(di) = &dis {
                     check_gen(OP_NODE, di, gens[4])?;
                 }
+                Ok(())
+            };
+            if n == 0 {
+                verify_gens()?;
             } else {
-                let mut locks = Vec::with_capacity(6);
-                locks.push(&g_f32);
-                locks.push(&bs);
-                locks.push(&ds);
-                locks.push(&ans);
-                locks.push(&gts);
+                let mut locks = vec![&g_f32, &bs, &ds, &ans, &gts];
                 if let Some(di) = &dis {
                     locks.push(di);
                 }
                 try_with_views_bounded(OP_BWD, &locks, |views| -> Result<()> {
-                    for v in views {
-                        check_device_eq(OP_BWD, dev, v.storage.device())?;
-                        if v.storage.dtype() != CoreDType::F32 {
-                            return Err(Error::UnsupportedDType { op: OP_BWD, dtype: v.storage.dtype() });
-                        }
-                    }
-                    check_gen(OP_NODE, &bs, gens[0])?;
-                    check_gen(OP_NODE, &ds, gens[1])?;
-                    check_gen(OP_NODE, &ans, gens[2])?;
-                    check_gen(OP_NODE, &gts, gens[3])?;
-                    if let Some(di) = &dis {
-                        check_gen(OP_NODE, di, gens[4])?;
-                    }
-                    let (gv, goff) = contiguous_raw_view(&ctx_bwd, &views[0], OP_BWD)?;
-                    let (bb, boff) = contiguous_raw_view(&ctx_bwd, &views[1], OP_BWD)?;
-                    let (db, doff) = contiguous_raw_view(&ctx_bwd, &views[2], OP_BWD)?;
-                    let (ab, aoff) = contiguous_raw_view(&ctx_bwd, &views[3], OP_BWD)?;
-                    let (gtb, gtoff) = contiguous_raw_view(&ctx_bwd, &views[4], OP_BWD)?;
-                    let di_view =
-                        has_iou.then(|| contiguous_raw_view(&ctx_bwd, &views[5], OP_BWD)).transpose()?;
+                    check_views_f32(OP_BWD, dev, views)?;
+                    verify_gens()?;
+                    let s: Vec<_> = views
+                        .iter()
+                        .map(|v| contiguous_raw_view(&ctx_bwd, v, OP_BWD))
+                        .collect::<Result<_>>()?;
                     let _p = profile::scope(|| {
                         format!(
                             "sparse_cdn_box_bwd n={n} r={} m={} box={need_box} iou={need_iou}",
@@ -448,12 +399,12 @@ pub fn try_sparse_cdn_box_loss(
                     });
                     vision::sparse_cdn_box_bwd(
                         &ctx_bwd,
-                        BufSlice::new(bb.raw(), boff),
-                        BufSlice::new(db.raw(), doff),
-                        BufSlice::new(ab.raw(), aoff),
-                        BufSlice::new(gtb.raw(), gtoff),
-                        di_view.as_ref().map(|(b, o)| BufSlice::new(b.raw(), *o)),
-                        BufSlice::new(gv.raw(), goff),
+                        slice_of(&s[1]),
+                        slice_of(&s[2]),
+                        slice_of(&s[3]),
+                        slice_of(&s[4]),
+                        has_iou.then(|| slice_of(&s[5])),
+                        slice_of(&s[0]),
                         gb_buf.as_ref().map(GpuBuffer::raw),
                         gi_buf.as_ref().map(GpuBuffer::raw),
                         &params,
@@ -490,31 +441,20 @@ pub fn try_sparse_cdn_box_loss(
         pd_boxes = Tensor::custom_op_only_saved(OP_DEC_NODE, &[d_box], &saved, pd_boxes, move |g| {
             let g_f32 = prep_f32_grad(g, dev, &[n, 4], OP_DEC_BWD)?;
             let gb_buf = alloc_poison_min4(&ctx_dec, CoreDType::F32, box_elems)?;
+            let dec_gens = [(&base_saved, gens[0]), (&dbox_saved, gens[1]), (&anc_saved, gens[2])];
             if n == 0 {
-                check_gen(OP_DEC_NODE, &base_saved, gens[0])?;
-                check_gen(OP_DEC_NODE, &dbox_saved, gens[1])?;
-                check_gen(OP_DEC_NODE, &anc_saved, gens[2])?;
+                check_gens(OP_DEC_NODE, &dec_gens)?;
             } else {
                 try_with_views_bounded(
                     OP_DEC_BWD,
                     &[&g_f32, &base_saved, &dbox_saved, &anc_saved],
                     |views| -> Result<()> {
-                        for v in views {
-                            check_device_eq(OP_DEC_BWD, dev, v.storage.device())?;
-                            if v.storage.dtype() != CoreDType::F32 {
-                                return Err(Error::UnsupportedDType {
-                                    op: OP_DEC_BWD,
-                                    dtype: v.storage.dtype(),
-                                });
-                            }
-                        }
-                        check_gen(OP_DEC_NODE, &base_saved, gens[0])?;
-                        check_gen(OP_DEC_NODE, &dbox_saved, gens[1])?;
-                        check_gen(OP_DEC_NODE, &anc_saved, gens[2])?;
-                        let (gv, goff) = contiguous_raw_view(&ctx_dec, &views[0], OP_DEC_BWD)?;
-                        let (bb, boff) = contiguous_raw_view(&ctx_dec, &views[1], OP_DEC_BWD)?;
-                        let (db, doff) = contiguous_raw_view(&ctx_dec, &views[2], OP_DEC_BWD)?;
-                        let (ab, aoff) = contiguous_raw_view(&ctx_dec, &views[3], OP_DEC_BWD)?;
+                        check_views_f32(OP_DEC_BWD, dev, views)?;
+                        check_gens(OP_DEC_NODE, &dec_gens)?;
+                        let s: Vec<_> = views
+                            .iter()
+                            .map(|v| contiguous_raw_view(&ctx_dec, v, OP_DEC_BWD))
+                            .collect::<Result<_>>()?;
                         let _p = profile::scope(|| {
                             format!(
                                 "sparse_cdn_decode_bwd n={n} r={} m={}",
@@ -523,10 +463,10 @@ pub fn try_sparse_cdn_box_loss(
                         });
                         vision::sparse_cdn_decode_bwd(
                             &ctx_dec,
-                            BufSlice::new(bb.raw(), boff),
-                            BufSlice::new(db.raw(), doff),
-                            BufSlice::new(ab.raw(), aoff),
-                            BufSlice::new(gv.raw(), goff),
+                            slice_of(&s[1]),
+                            slice_of(&s[2]),
+                            slice_of(&s[3]),
+                            slice_of(&s[0]),
                             gb_buf.raw(),
                             n,
                             params.reg_max,
@@ -631,10 +571,7 @@ pub fn try_sparse_cdn_cls_loss(
     let track = grad_on && d_cls.requires_grad();
     let min_slots = if track { 8 } else { 7 };
     let Some(ctx) = ctx_ready(dev, min_slots, false) else { return Ok(None) };
-    if storage_bytes_fit(&ctx, CoreDType::F32, total).is_none()
-        || storage_bytes_fit(&ctx, CoreDType::F32, n.max(1)).is_none()
-        || storage_bytes_fit(&ctx, CoreDType::F32, 256).is_none()
-    {
+    if !all_storage_fit(&ctx, &[(CoreDType::F32, total), (CoreDType::F32, n.max(1)), (CoreDType::F32, 256)]) {
         return Ok(None);
     }
 
@@ -663,12 +600,7 @@ pub fn try_sparse_cdn_cls_loss(
         OP,
         &[&cb_saved, &dc_saved, &oh_saved, &pw_saved, &am_saved, &iou_saved],
         |views| -> Result<Option<[u64; 6]>> {
-            for v in views {
-                check_device_eq(OP, dev, v.storage.device())?;
-                if v.storage.dtype() != CoreDType::F32 {
-                    return Err(Error::UnsupportedDType { op: OP, dtype: v.storage.dtype() });
-                }
-            }
+            check_views_f32(OP, dev, views)?;
             if !backing_bufs_fit(&ctx, views, OP)? {
                 return Ok(None);
             }
@@ -683,20 +615,16 @@ pub fn try_sparse_cdn_cls_loss(
             if total == 0 {
                 ctx.clear(loss_buf.raw(), 4);
             } else {
-                let (cb, cb_o) = contiguous_raw_view(&ctx, &views[0], OP)?;
-                let (dc, dc_o) = contiguous_raw_view(&ctx, &views[1], OP)?;
-                let (oh, oh_o) = contiguous_raw_view(&ctx, &views[2], OP)?;
-                let (pw, pw_o) = contiguous_raw_view(&ctx, &views[3], OP)?;
-                let (am, am_o) = contiguous_raw_view(&ctx, &views[4], OP)?;
-                let (io, io_o) = contiguous_raw_view(&ctx, &views[5], OP)?;
+                let s: Vec<_> =
+                    views.iter().map(|v| contiguous_raw_view(&ctx, v, OP)).collect::<Result<_>>()?;
                 vision::sparse_cdn_cls_fwd(
                     &ctx,
-                    BufSlice::new(cb.raw(), cb_o),
-                    BufSlice::new(dc.raw(), dc_o),
-                    BufSlice::new(oh.raw(), oh_o),
-                    BufSlice::new(pw.raw(), pw_o),
-                    BufSlice::new(am.raw(), am_o),
-                    BufSlice::new(io.raw(), io_o),
+                    slice_of(&s[0]),
+                    slice_of(&s[1]),
+                    slice_of(&s[2]),
+                    slice_of(&s[3]),
+                    slice_of(&s[4]),
+                    slice_of(&s[5]),
                     loss_buf.raw(),
                     &params,
                 )
@@ -718,56 +646,38 @@ pub fn try_sparse_cdn_cls_loss(
     Tensor::custom_op_only_saved(OP_NODE, &[d_cls], &saved, loss, move |g| {
         let g_f32 = prep_f32_grad(g, dev, &[], OP_BWD)?;
         let gc_buf = alloc_poison_min4(&ctx_bwd, CoreDType::F32, total)?;
+        let cls_gens = [
+            (&cb_saved, gens[0]),
+            (&dc_saved, gens[1]),
+            (&oh_saved, gens[2]),
+            (&pw_saved, gens[3]),
+            (&am_saved, gens[4]),
+            (&iou_saved, gens[5]),
+        ];
         if total == 0 {
-            for (t, rec) in [
-                (&cb_saved, gens[0]),
-                (&dc_saved, gens[1]),
-                (&oh_saved, gens[2]),
-                (&pw_saved, gens[3]),
-                (&am_saved, gens[4]),
-                (&iou_saved, gens[5]),
-            ] {
-                check_gen(OP_NODE, t, rec)?;
-            }
+            check_gens(OP_NODE, &cls_gens)?;
         } else {
             try_with_views_bounded(
                 OP_BWD,
                 &[&g_f32, &cb_saved, &dc_saved, &oh_saved, &pw_saved, &am_saved, &iou_saved],
                 |views| -> Result<()> {
-                    for v in views {
-                        check_device_eq(OP_BWD, dev, v.storage.device())?;
-                        if v.storage.dtype() != CoreDType::F32 {
-                            return Err(Error::UnsupportedDType { op: OP_BWD, dtype: v.storage.dtype() });
-                        }
-                    }
-                    for (t, rec) in [
-                        (&cb_saved, gens[0]),
-                        (&dc_saved, gens[1]),
-                        (&oh_saved, gens[2]),
-                        (&pw_saved, gens[3]),
-                        (&am_saved, gens[4]),
-                        (&iou_saved, gens[5]),
-                    ] {
-                        check_gen(OP_NODE, t, rec)?;
-                    }
-                    let (gv, gv_o) = contiguous_raw_view(&ctx_bwd, &views[0], OP_BWD)?;
-                    let (cb, cb_o) = contiguous_raw_view(&ctx_bwd, &views[1], OP_BWD)?;
-                    let (dc, dc_o) = contiguous_raw_view(&ctx_bwd, &views[2], OP_BWD)?;
-                    let (oh, oh_o) = contiguous_raw_view(&ctx_bwd, &views[3], OP_BWD)?;
-                    let (pw, pw_o) = contiguous_raw_view(&ctx_bwd, &views[4], OP_BWD)?;
-                    let (am, am_o) = contiguous_raw_view(&ctx_bwd, &views[5], OP_BWD)?;
-                    let (io, io_o) = contiguous_raw_view(&ctx_bwd, &views[6], OP_BWD)?;
+                    check_views_f32(OP_BWD, dev, views)?;
+                    check_gens(OP_NODE, &cls_gens)?;
+                    let s: Vec<_> = views
+                        .iter()
+                        .map(|v| contiguous_raw_view(&ctx_bwd, v, OP_BWD))
+                        .collect::<Result<_>>()?;
                     let _p =
                         profile::scope(|| format!("sparse_cdn_cls_bwd n={n} nc={nc} {:?}", params.cls_loss));
                     vision::sparse_cdn_cls_bwd(
                         &ctx_bwd,
-                        BufSlice::new(cb.raw(), cb_o),
-                        BufSlice::new(dc.raw(), dc_o),
-                        BufSlice::new(oh.raw(), oh_o),
-                        BufSlice::new(pw.raw(), pw_o),
-                        BufSlice::new(am.raw(), am_o),
-                        BufSlice::new(io.raw(), io_o),
-                        BufSlice::new(gv.raw(), gv_o),
+                        slice_of(&s[1]),
+                        slice_of(&s[2]),
+                        slice_of(&s[3]),
+                        slice_of(&s[4]),
+                        slice_of(&s[5]),
+                        slice_of(&s[6]),
+                        slice_of(&s[0]),
                         gc_buf.raw(),
                         &params,
                     )

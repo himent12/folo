@@ -16,7 +16,7 @@
 //! when `d % 4 != 0`), from 256 rows on, with every gradient wanted.
 
 use super::one_pass_bwd::{OnePassBwd, RowStats, norm_backward_one_pass, one_pass_fits};
-use super::residual::{check_no_rw_alias, check_warp_row_grid, vec4_io};
+use super::residual::{check_warp_row_grid, vec4_io};
 use super::shader::{LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, param_f32_prelude};
 use super::{DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER, NORM_ROW_CACHE_MAX, NORM_WARP_CACHE_MAX};
 use crate::DType;
@@ -24,9 +24,9 @@ use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
 use crate::kernels::{
-    WGSL_LANE_SUM, WGSL_MAIN_1D, check_storage_buf, check_storage_slots, check_u32_span, emit_binds, prod,
-    push_uz, spec_opt_flags, split_k_plan, split_sum, strided, use_subgroups, wg_entry, wg256_entry,
-    wg256_reduce_sum_fn, wgsl_sh_decls, wgsl_sum8_col,
+    WGSL_LANE_SUM, WGSL_MAIN_1D, check_no_rw_alias, check_storage_buf, check_storage_slots, check_u32_span,
+    emit_binds, prod, push_uz, spec_opt_flags, split_k_plan, split_sum, strided, use_subgroups, wg_entry,
+    wg256_entry, wg256_reduce_sum_fn, wgsl_sh_decls, wgsl_sum8_col,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -164,6 +164,23 @@ fn gen_norm_res_bwd_dx(s: &Spec) -> String {
     ]
     .concat();
     let binds = emit_binds(&[("X", "EX"), ("G", "EG"), ("W", "EW"), ("STATS", "f32")], &[("DX", "EX")]);
+    let dx_slots = |ind: &str, store: bool| -> String {
+        (0..4)
+            .map(|k| {
+                if store {
+                    format!("{ind}if (u{k} < units) {{ DX[base + u{k}] = XOUT(rstd * (gw{k} - (vec4<f32>(c1_adj) + xh{k} * c2_d))); }}\n")
+                } else {
+                    format!(
+                        "{ind}if (u{k} < units) {{\n\
+                         {ind}  xh{k} = norm_xh(VX(X[base + u{k}]), mean, rstd);\n\
+                         {ind}  gw{k} = VG_IN(G[base + u{k}]); if (HAS_W) {{ gw{k} *= VW(W[u{k}]); }}\n\
+                         {ind}  s1 += lane_sum(gw{k}); s2 += lane_sum(gw{k} * xh{k}); s3 += lane_sum(xh{k});\n\
+                         {ind}}}\n"
+                    )
+                }
+            })
+            .collect()
+    };
     if warp {
         format!(
             "{vec_const}{io_pre}const RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}{binds}\
@@ -178,36 +195,13 @@ fn gen_norm_res_bwd_dx(s: &Spec) -> String {
              \x20 var xh0 = vec4<f32>(0.0); var xh1 = vec4<f32>(0.0); var xh2 = vec4<f32>(0.0); var xh3 = vec4<f32>(0.0);\n\
              \x20 var gw0 = vec4<f32>(0.0); var gw1 = vec4<f32>(0.0); var gw2 = vec4<f32>(0.0); var gw3 = vec4<f32>(0.0);\n\
              \x20 var s1 = 0.0; var s2 = 0.0; var s3 = 0.0;\n\
-             \x20 if (valid) {{\n\
-             \x20   if (u0 < units) {{\n\
-             \x20     xh0 = norm_xh(VX(X[base + u0]), mean, rstd);\n\
-             \x20     gw0 = VG_IN(G[base + u0]); if (HAS_W) {{ gw0 *= VW(W[u0]); }}\n\
-             \x20     s1 += lane_sum(gw0); s2 += lane_sum(gw0 * xh0); s3 += lane_sum(xh0);\n\
-             \x20   }}\n\
-             \x20   if (u1 < units) {{\n\
-             \x20     xh1 = norm_xh(VX(X[base + u1]), mean, rstd);\n\
-             \x20     gw1 = VG_IN(G[base + u1]); if (HAS_W) {{ gw1 *= VW(W[u1]); }}\n\
-             \x20     s1 += lane_sum(gw1); s2 += lane_sum(gw1 * xh1); s3 += lane_sum(xh1);\n\
-             \x20   }}\n\
-             \x20   if (u2 < units) {{\n\
-             \x20     xh2 = norm_xh(VX(X[base + u2]), mean, rstd);\n\
-             \x20     gw2 = VG_IN(G[base + u2]); if (HAS_W) {{ gw2 *= VW(W[u2]); }}\n\
-             \x20     s1 += lane_sum(gw2); s2 += lane_sum(gw2 * xh2); s3 += lane_sum(xh2);\n\
-             \x20   }}\n\
-             \x20   if (u3 < units) {{\n\
-             \x20     xh3 = norm_xh(VX(X[base + u3]), mean, rstd);\n\
-             \x20     gw3 = VG_IN(G[base + u3]); if (HAS_W) {{ gw3 *= VW(W[u3]); }}\n\
-             \x20     s1 += lane_sum(gw3); s2 += lane_sum(gw3 * xh3); s3 += lane_sum(xh3);\n\
-             \x20   }}\n\
-             \x20 }}\n\
+             \x20 if (valid) {{\n{}\x20 }}\n\
              \x20 let sum1 = subgroupAdd(s1); let sum2 = subgroupAdd(s2); let sum3 = subgroupAdd(s3);\n\
              \x20 let c2_d = sum2 * inv_m; let c1_adj = sum1 * inv_m - (sum3 * inv_m) * c2_d;\n\
-             \x20 if (!valid) {{ return; }}\n\
-             \x20 if (u0 < units) {{ DX[base + u0] = XOUT(rstd * (gw0 - (vec4<f32>(c1_adj) + xh0 * c2_d))); }}\n\
-             \x20 if (u1 < units) {{ DX[base + u1] = XOUT(rstd * (gw1 - (vec4<f32>(c1_adj) + xh1 * c2_d))); }}\n\
-             \x20 if (u2 < units) {{ DX[base + u2] = XOUT(rstd * (gw2 - (vec4<f32>(c1_adj) + xh2 * c2_d))); }}\n\
-             \x20 if (u3 < units) {{ DX[base + u3] = XOUT(rstd * (gw3 - (vec4<f32>(c1_adj) + xh3 * c2_d))); }}\n\
+             \x20 if (!valid) {{ return; }}\n{}\
              }}\n{}",
+            dx_slots("    ", false),
+            dx_slots("  ", true),
             wg_entry(64, "norm_warp_bwd_dx_run", true),
         )
     } else {
@@ -226,27 +220,7 @@ fn gen_norm_res_bwd_dx(s: &Spec) -> String {
              \x20 var xh0 = vec4<f32>(0.0); var xh1 = vec4<f32>(0.0); var xh2 = vec4<f32>(0.0); var xh3 = vec4<f32>(0.0);\n\
              \x20 var gw0 = vec4<f32>(0.0); var gw1 = vec4<f32>(0.0); var gw2 = vec4<f32>(0.0); var gw3 = vec4<f32>(0.0);\n\
              \x20 var s1 = 0.0; var s2 = 0.0; var s3 = 0.0;\n\
-             \x20 if (CACHE_ROW && valid) {{\n\
-             \x20   if (u0 < units) {{\n\
-             \x20     xh0 = norm_xh(VX(X[base + u0]), mean, rstd);\n\
-             \x20     gw0 = VG_IN(G[base + u0]); if (HAS_W) {{ gw0 *= VW(W[u0]); }}\n\
-             \x20     s1 += lane_sum(gw0); s2 += lane_sum(gw0 * xh0); s3 += lane_sum(xh0);\n\
-             \x20   }}\n\
-             \x20   if (u1 < units) {{\n\
-             \x20     xh1 = norm_xh(VX(X[base + u1]), mean, rstd);\n\
-             \x20     gw1 = VG_IN(G[base + u1]); if (HAS_W) {{ gw1 *= VW(W[u1]); }}\n\
-             \x20     s1 += lane_sum(gw1); s2 += lane_sum(gw1 * xh1); s3 += lane_sum(xh1);\n\
-             \x20   }}\n\
-             \x20   if (u2 < units) {{\n\
-             \x20     xh2 = norm_xh(VX(X[base + u2]), mean, rstd);\n\
-             \x20     gw2 = VG_IN(G[base + u2]); if (HAS_W) {{ gw2 *= VW(W[u2]); }}\n\
-             \x20     s1 += lane_sum(gw2); s2 += lane_sum(gw2 * xh2); s3 += lane_sum(xh2);\n\
-             \x20   }}\n\
-             \x20   if (u3 < units) {{\n\
-             \x20     xh3 = norm_xh(VX(X[base + u3]), mean, rstd);\n\
-             \x20     gw3 = VG_IN(G[base + u3]); if (HAS_W) {{ gw3 *= VW(W[u3]); }}\n\
-             \x20     s1 += lane_sum(gw3); s2 += lane_sum(gw3 * xh3); s3 += lane_sum(xh3);\n\
-             \x20   }}\n\
+             \x20 if (CACHE_ROW && valid) {{\n{}\
              \x20 }} else if (!CACHE_ROW && valid) {{\n\
              \x20   for (var i = lid; i < units; i += 256u) {{\n\
              \x20     let xh = norm_xh(VX(X[base + i]), mean, rstd);\n\
@@ -257,11 +231,7 @@ fn gen_norm_res_bwd_dx(s: &Spec) -> String {
              \x20 let sums = reduce_sum3(lid, sgid, lane, s1, s2, s3);\n\
              \x20 let c2_d = sums.y * inv_m; let c1_adj = sums.x * inv_m - (sums.z * inv_m) * c2_d;\n\
              \x20 if (!valid) {{ return; }}\n\
-             \x20 if (CACHE_ROW) {{\n\
-             \x20   if (u0 < units) {{ DX[base + u0] = XOUT(rstd * (gw0 - (vec4<f32>(c1_adj) + xh0 * c2_d))); }}\n\
-             \x20   if (u1 < units) {{ DX[base + u1] = XOUT(rstd * (gw1 - (vec4<f32>(c1_adj) + xh1 * c2_d))); }}\n\
-             \x20   if (u2 < units) {{ DX[base + u2] = XOUT(rstd * (gw2 - (vec4<f32>(c1_adj) + xh2 * c2_d))); }}\n\
-             \x20   if (u3 < units) {{ DX[base + u3] = XOUT(rstd * (gw3 - (vec4<f32>(c1_adj) + xh3 * c2_d))); }}\n\
+             \x20 if (CACHE_ROW) {{\n{}\
              \x20 }} else {{\n\
              \x20   for (var i = lid; i < units; i += 256u) {{\n\
              \x20     let xh = norm_xh(VX(X[base + i]), mean, rstd);\n\
@@ -273,6 +243,8 @@ fn gen_norm_res_bwd_dx(s: &Spec) -> String {
             s.get_bool("CACHE"),
             wgsl_sh_decls(&["sh_a", "sh_b", "sh_c"], "f32", n),
             wg256_reduce_sum_fn("reduce_sum1", "sh_a", sg, true),
+            dx_slots("    ", false),
+            dx_slots("    ", true),
             wg256_entry("norm_res_bwd_dx_run", sg),
         )
     }
@@ -712,183 +684,29 @@ mod tests {
         let stats = ctx.alloc(4 * 2 * 4).unwrap();
 
         let gr_cfg = GatedResBwdConfig { outer: 4, d, g_dtype: DType::F32, delta_dtype: DType::F32 };
-        // Missing `delta` when `d_gate` requested.
-        assert!(
-            gated_residual_add_backward(
-                &ctx,
-                big.raw(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(out_a.raw()),
-                gr_cfg
-            )
-            .is_err()
-        );
-        // Undersized `gate` or `delta_bias` rejected both when used and when unused by active outputs.
-        assert!(
-            gated_residual_add_backward(
-                &ctx,
-                big.raw(),
-                Some(big.raw()),
-                None,
-                Some((tiny.raw(), DType::F32)),
-                Some(out_a.raw()),
-                None,
-                None,
-                gr_cfg,
-            )
-            .is_err()
-        );
-        assert!(
-            gated_residual_add_backward(
-                &ctx,
-                big.raw(),
-                Some(big.raw()),
-                None,
-                Some((tiny.raw(), DType::F32)),
-                None,
-                None,
-                Some(out_a.raw()),
-                gr_cfg,
-            )
-            .is_err()
-        );
-        assert!(
-            gated_residual_add_backward(
-                &ctx,
-                big.raw(),
-                Some(big.raw()),
-                Some((tiny.raw(), DType::F32)),
-                None,
-                Some(out_a.raw()),
-                None,
-                None,
-                gr_cfg,
-            )
-            .is_err()
-        );
-        assert!(
-            gated_residual_add_backward(
-                &ctx,
-                big.raw(),
-                Some(big.raw()),
-                Some((tiny.raw(), DType::F32)),
-                None,
-                None,
-                None,
-                Some(out_a.raw()),
-                gr_cfg,
-            )
-            .is_err()
-        );
-        // Output aliasing read buffer rejected.
-        assert!(
-            gated_residual_add_backward(
-                &ctx,
-                big.raw(),
-                None,
-                None,
-                None,
-                Some(big.raw()),
-                None,
-                None,
-                gr_cfg,
-            )
-            .is_err()
-        );
-        // Output-output aliasing rejected.
-        assert!(
-            gated_residual_add_backward(
-                &ctx,
-                big.raw(),
-                Some(big.raw()),
-                None,
-                None,
-                None,
-                Some(out_a.raw()),
-                Some(out_a.raw()),
-                gr_cfg,
-            )
-            .is_err()
-        );
+        let (b, t, oa, ob, st) = (big.raw(), tiny.raw(), out_a.raw(), out_b.raw(), stats.raw());
+        let tf = Some((t, DType::F32));
+        for (delta, db, gate, dd, ddb, dgt) in [
+            (None, None, None, None, None, Some(oa)), // missing delta when d_gate requested
+            (Some(b), None, tf, Some(oa), None, None), // undersized gate (used)
+            (Some(b), None, tf, None, None, Some(oa)), // undersized gate (unused)
+            (Some(b), tf, None, Some(oa), None, None), // undersized delta_bias (unused)
+            (Some(b), tf, None, None, None, Some(oa)), // undersized delta_bias (used)
+            (None, None, None, Some(b), None, None),  // output aliases read
+            (Some(b), None, None, None, Some(oa), Some(oa)), // output-output alias
+        ] {
+            assert!(gated_residual_add_backward(&ctx, b, delta, db, gate, dd, ddb, dgt, gr_cfg).is_err());
+        }
 
         let ln_cfg = NormResLnBwdConfig { outer: 4, d, x_dtype: DType::F32, g_dtype: DType::F32 };
-        // Missing `x` or `stats` when `dx` or `dweight` requested.
-        assert!(
-            norm_residual_ln_backward(
-                &ctx,
-                None,
-                big.raw(),
-                None,
-                Some(stats.raw()),
-                Some(out_a.raw()),
-                None,
-                None,
-                ln_cfg
-            )
-            .is_err()
-        );
-        assert!(
-            norm_residual_ln_backward(
-                &ctx,
-                Some(big.raw()),
-                big.raw(),
-                None,
-                None,
-                None,
-                Some(out_a.raw()),
-                None,
-                ln_cfg
-            )
-            .is_err()
-        );
-        // Undersized `weight` buffer rejected.
-        assert!(
-            norm_residual_ln_backward(
-                &ctx,
-                Some(big.raw()),
-                big.raw(),
-                Some((tiny.raw(), DType::F32)),
-                Some(stats.raw()),
-                Some(out_a.raw()),
-                None,
-                None,
-                ln_cfg,
-            )
-            .is_err()
-        );
-        // `d == 0` rejected.
-        assert!(
-            norm_residual_ln_backward(
-                &ctx,
-                Some(big.raw()),
-                big.raw(),
-                None,
-                Some(stats.raw()),
-                Some(out_a.raw()),
-                None,
-                None,
-                NormResLnBwdConfig { d: 0, ..ln_cfg },
-            )
-            .is_err()
-        );
-        // Output-output aliasing (`dweight == dbias`) rejected.
-        assert!(
-            norm_residual_ln_backward(
-                &ctx,
-                Some(big.raw()),
-                big.raw(),
-                None,
-                Some(stats.raw()),
-                None,
-                Some(out_b.raw()),
-                Some(out_b.raw()),
-                ln_cfg,
-            )
-            .is_err()
-        );
+        for (x, w, s, dx, dw, db, cfg) in [
+            (None, None, Some(st), Some(oa), None, None, ln_cfg), // missing x
+            (Some(b), None, None, None, Some(oa), None, ln_cfg),  // missing stats
+            (Some(b), tf, Some(st), Some(oa), None, None, ln_cfg), // undersized weight
+            (Some(b), None, Some(st), Some(oa), None, None, NormResLnBwdConfig { d: 0, ..ln_cfg }),
+            (Some(b), None, Some(st), None, Some(ob), Some(ob), ln_cfg), // dweight == dbias alias
+        ] {
+            assert!(norm_residual_ln_backward(&ctx, x, b, w, s, dx, dw, db, cfg).is_err());
+        }
     }
 }

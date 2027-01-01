@@ -78,6 +78,36 @@ fn cpu_norm_res_ref(
     (x_out, y)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn nr_adaln(
+    x: &Tensor,
+    d: &Tensor,
+    db: Option<&Tensor>,
+    g: Option<&Tensor>,
+    sc: Option<&Tensor>,
+    sh: Option<&Tensor>,
+    eps: f32,
+    wx: bool,
+    dt: DType,
+) -> (Option<Tensor>, Tensor) {
+    try_norm_residual_adaln(x, d, db, g, sc, sh, eps, wx, dt).unwrap().expect("fused adaln")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nr_affine(
+    x: &Tensor,
+    d: &Tensor,
+    db: Option<&Tensor>,
+    g: Option<&Tensor>,
+    w: Option<&Tensor>,
+    b: Option<&Tensor>,
+    eps: f32,
+    wx: bool,
+    dt: DType,
+) -> (Option<Tensor>, Tensor) {
+    try_norm_residual_affine(x, d, db, g, w, b, eps, wx, dt).unwrap().expect("fused affine")
+}
+
 #[test]
 fn norm_residual_and_gated_add_match_cpu_all_paths() {
     let dev = dev!();
@@ -127,7 +157,7 @@ fn norm_residual_and_gated_add_match_cpu_all_paths() {
         for portable in [false, true] {
             let _fg = force_no_subgroups(portable);
             for write_x in [true, false] {
-                let (xo, y) = try_norm_residual_adaln(
+                let (xo, y) = nr_adaln(
                     &x_g,
                     &d_g,
                     Some(&db_g),
@@ -137,9 +167,7 @@ fn norm_residual_and_gated_add_match_cpu_all_paths() {
                     1e-5,
                     write_x,
                     DType::F32,
-                )
-                .unwrap()
-                .expect("fused adaln");
+                );
                 assert_eq!(xo.is_some(), write_x);
                 if let Some(xo) = xo {
                     assert_close_t(&xo, &want_x_ad, 1e-5, 1e-5, &format!("adaln x_out {label} p={portable}"));
@@ -152,7 +180,7 @@ fn norm_residual_and_gated_add_match_cpu_all_paths() {
                     &format!("adaln y {label} w={write_x} p={portable}"),
                 );
             }
-            let (xo, y) = try_norm_residual_affine(
+            let (xo, y) = nr_affine(
                 &x_g,
                 &d_g,
                 Some(&db_g),
@@ -162,9 +190,7 @@ fn norm_residual_and_gated_add_match_cpu_all_paths() {
                 1e-6,
                 true,
                 DType::F32,
-            )
-            .unwrap()
-            .expect("fused affine");
+            );
             assert_close_t(
                 xo.as_ref().unwrap(),
                 &want_x_af,
@@ -195,25 +221,35 @@ fn norm_residual_and_gated_add_match_cpu_all_paths() {
         [&x_c, &d_c, &proj6_c, &unaligned_c, &g_t_c, &g_1d_c].map(|t| to_dev(t, dev, DType::F32));
 
     let sl = |p: &Tensor, off: usize| p.narrow(1, off, d).unwrap().reshape([b, 1, d]).unwrap();
+    let check_adaln_case = |g_c: Option<&Tensor>,
+                            sc_c: Option<&Tensor>,
+                            sh_c: Option<&Tensor>,
+                            g_g: Option<&Tensor>,
+                            sc_g: Option<&Tensor>,
+                            sh_g: Option<&Tensor>,
+                            adaln: bool,
+                            tag: &str| {
+        let (wx, wy) = cpu_norm_res_ref(&x_c, &d_c, None, g_c, sc_c, sh_c, 1e-5, adaln);
+        let (xo, y) = if adaln {
+            nr_adaln(&x_g, &d_g, None, g_g, sc_g, sh_g, 1e-5, true, DType::F32)
+        } else {
+            nr_affine(&x_g, &d_g, None, g_g, sc_g, sh_g, 1e-5, true, DType::F32)
+        };
+        assert_close_t(xo.as_ref().unwrap(), &wx, 1e-5, 1e-5, &format!("{tag} x"));
+        assert_close_t(&y, &wy, 3e-4, 3e-4, &format!("{tag} y"));
+    };
     let (g_c, sc_c, sh_c) = (sl(&proj6_c, 2 * d), sl(&proj6_c, 4 * d), sl(&proj6_c, 3 * d));
     let (g_v, sc_v, sh_v) = (sl(&proj6_g, 2 * d), sl(&proj6_g, 4 * d), sl(&proj6_g, 3 * d));
-    let (want_x, want_y) =
-        cpu_norm_res_ref(&x_c, &d_c, None, Some(&g_c), Some(&sc_c), Some(&sh_c), 1e-5, true);
-    let (xo, y) = try_norm_residual_adaln(
-        &x_g,
-        &d_g,
-        None,
+    check_adaln_case(
+        Some(&g_c),
+        Some(&sc_c),
+        Some(&sh_c),
         Some(&g_v),
         Some(&sc_v),
         Some(&sh_v),
-        1e-5,
         true,
-        DType::F32,
-    )
-    .unwrap()
-    .unwrap();
-    assert_close_t(xo.as_ref().unwrap(), &want_x, 1e-5, 1e-5, "strided [B,6D] x_out");
-    assert_close_t(&y, &want_y, 3e-4, 3e-4, "strided [B,6D] y");
+        "strided [B,6D]",
+    );
 
     // Unaligned narrow slices (`offset = 1, 3`) and transposed `[D, B] -> [B, D]` view.
     let (ug_c, usc_c, ush_c) = (
@@ -226,39 +262,20 @@ fn norm_residual_and_gated_add_match_cpu_all_paths() {
         unaligned_g.narrow(1, 1, d).unwrap(),
         unaligned_g.narrow(1, 3, d).unwrap(),
     );
-    let (wx_u, wy_u) =
-        cpu_norm_res_ref(&x_c, &d_c, None, Some(&ug_c), Some(&usc_c), Some(&ush_c), 1e-5, true);
-    let (xo_u, y_u) = try_norm_residual_adaln(
-        &x_g,
-        &d_g,
-        None,
+    check_adaln_case(
+        Some(&ug_c),
+        Some(&usc_c),
+        Some(&ush_c),
         Some(&ug_g),
         Some(&usc_g),
         Some(&ush_g),
-        1e-5,
         true,
-        DType::F32,
-    )
-    .unwrap()
-    .unwrap();
-    assert_close_t(xo_u.as_ref().unwrap(), &wx_u, 1e-5, 1e-5, "unaligned+transposed x");
-    assert_close_t(&y_u, &wy_u, 3e-4, 3e-4, "unaligned+transposed y");
+        "unaligned+transposed",
+    );
 
     // Broadcast `[D]` gate + all-None optionals.
-    let (wx_b, wy_b) = cpu_norm_res_ref(&x_c, &d_c, None, Some(&g_1d_c), None, None, 1e-5, true);
-    let (xo_b, y_b) =
-        try_norm_residual_adaln(&x_g, &d_g, None, Some(&g_1d_g), None, None, 1e-5, true, DType::F32)
-            .unwrap()
-            .unwrap();
-    assert_close_t(xo_b.as_ref().unwrap(), &wx_b, 1e-5, 1e-5, "bcast [D] gate x");
-    assert_close_t(&y_b, &wy_b, 3e-4, 3e-4, "bcast [D] gate y");
-
-    let (wx_n, wy_n) = cpu_norm_res_ref(&x_c, &d_c, None, None, None, None, 1e-5, false);
-    let (xo_n, y_n) = try_norm_residual_affine(&x_g, &d_g, None, None, None, None, 1e-5, true, DType::F32)
-        .unwrap()
-        .unwrap();
-    assert_close_t(xo_n.as_ref().unwrap(), &wx_n, 1e-5, 1e-5, "all-none x");
-    assert_close_t(&y_n, &wy_n, 3e-4, 3e-4, "all-none y");
+    check_adaln_case(Some(&g_1d_c), None, None, Some(&g_1d_g), None, None, true, "bcast [D] gate");
+    check_adaln_case(None, None, None, None, None, None, false, "all-none");
 
     // 3. NCHW `try_gated_residual_add_nchw` across vec4, odd scalar hw, hw=1, broadcast & per-batch gates.
     for (idx, &([nb, nc, nh, nw], label)) in [
@@ -304,11 +321,10 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
         let (xg, dg) = (g_full([2, 4, 8], 1.0, dev), g_full([2, 4, 8], 0.5, dev));
         let (xg_r, gb_r) = (xg.detach().requires_grad_(), g_full([2, 8], 0.25, dev).requires_grad_());
         let nchw_g = g_full([2, 4, 2, 2], 1.0, dev);
-        assert!(
-            try_norm_residual_adaln(&xg, &dg, None, None, None, None, 1e-5, true, DType::F32)
-                .unwrap()
-                .is_none()
-        );
+        let adaln_none = |x: &Tensor, d: &Tensor, eps: f32| {
+            try_norm_residual_adaln(x, d, None, None, None, None, eps, true, DType::F32).unwrap().is_none()
+        };
+        assert!(adaln_none(&xg, &dg, 1e-5));
         assert!(try_gated_residual_add_nchw(&nchw_g, &nchw_g, None, None, DType::F32).unwrap().is_none());
         // Differentiable affine/token ops fall back cleanly on per-batch `[B, D]` gates.
         assert!(
@@ -319,40 +335,14 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
         assert!(try_gated_residual_add(&xg_r, &dg, None, Some(&gb_r), DType::F32).unwrap().is_none());
         let _ng = no_grad();
         for bad_eps in [-1e-5f32, f32::NAN, f32::INFINITY] {
-            assert!(
-                try_norm_residual_adaln(&xg, &dg, None, None, None, None, bad_eps, true, DType::F32)
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(adaln_none(&xg, &dg, bad_eps));
         }
         let (xc, dc) = (Tensor::ones([2, 4, 8]), Tensor::ones([2, 4, 8]));
-        assert!(
-            try_norm_residual_adaln(&xc, &dc, None, None, None, None, 1e-5, true, DType::F32)
-                .unwrap()
-                .is_none()
-        );
+        assert!(adaln_none(&xc, &dc, 1e-5));
         assert!(try_gated_residual_add(&xc, &dc, None, None, DType::F32).unwrap().is_none());
         let d0 = g_full([2, 4, 0], 0.0, dev);
-        assert!(
-            try_norm_residual_adaln(&d0, &d0, None, None, None, None, 1e-5, true, DType::F32)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            try_norm_residual_adaln(
-                &xg,
-                &g_full([2, 3, 8], 0.5, dev),
-                None,
-                None,
-                None,
-                None,
-                1e-5,
-                true,
-                DType::F32
-            )
-            .unwrap()
-            .is_none()
-        );
+        assert!(adaln_none(&d0, &d0, 1e-5));
+        assert!(adaln_none(&xg, &g_full([2, 3, 8], 0.5, dev), 1e-5));
     }
 
     let _ng = no_grad();
@@ -362,26 +352,10 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
     // 2. Zero-dim shapes (F32 & F16) return valid empty tensors without dispatching.
     for &dt in f16_dtypes(dev) {
         for (xs, ps) in [([0usize, 4, 16], [0, 16]), ([2, 0, 16], [2, 16])] {
-            let (xe, de) = (to_dev(&Tensor::zeros(xs), dev, dt), to_dev(&Tensor::zeros(xs), dev, dt));
-            let (ge, sce, she) = (
-                to_dev(&Tensor::zeros(ps), dev, dt),
-                to_dev(&Tensor::zeros(ps), dev, dt),
-                to_dev(&Tensor::zeros(ps), dev, dt),
-            );
+            let [xe, de] = [0, 1].map(|_| to_dev(&Tensor::zeros(xs), dev, dt));
+            let [ge, sce, she] = [0, 1, 2].map(|_| to_dev(&Tensor::zeros(ps), dev, dt));
             if has_8 {
-                let (xo, y) = try_norm_residual_adaln(
-                    &xe,
-                    &de,
-                    None,
-                    Some(&ge),
-                    Some(&sce),
-                    Some(&she),
-                    1e-5,
-                    true,
-                    dt,
-                )
-                .unwrap()
-                .unwrap();
+                let (xo, y) = nr_adaln(&xe, &de, None, Some(&ge), Some(&sce), Some(&she), 1e-5, true, dt);
                 assert_eq!((xo.unwrap().dims(), y.dims(), y.dtype()), (&xs[..], &xs[..], dt));
             }
             let ya = try_gated_residual_add(&xe, &de, None, Some(&ge), dt).unwrap().unwrap();
@@ -464,19 +438,8 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
             cpu_norm_res_ref(&x_q, &d_q, Some(&db_q), Some(&g_q), Some(&sc_q), Some(&sh_q), 1e-5, true);
         let [xf, df, dbf, gf, scf, shf] =
             [&x_q, &d_q, &db_q, &g_q, &sc_q, &sh_q].map(|t| to_dev(t, dev, DType::F16));
-        let (xo16, y16) = try_norm_residual_adaln(
-            &xf,
-            &df,
-            Some(&dbf),
-            Some(&gf),
-            Some(&scf),
-            Some(&shf),
-            1e-5,
-            true,
-            DType::F16,
-        )
-        .unwrap()
-        .unwrap();
+        let (xo16, y16) =
+            nr_adaln(&xf, &df, Some(&dbf), Some(&gf), Some(&scf), Some(&shf), 1e-5, true, DType::F16);
         assert_eq!((xo16.as_ref().unwrap().dtype(), y16.dtype()), (DType::F16, DType::F16));
         assert_close_t(&f32_t(xo16.as_ref().unwrap()), &wx, 6e-3, 6e-3, "f16 pure adaln x_out");
         assert_close_t(&f32_t(&y16), &wy, 1e-2, 1e-2, "f16 pure adaln y");
@@ -485,25 +448,9 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
         let (g1_c, w_c, b_c) = (randn_s(&[64], 7710, 0.3), randn_w(&[64], 7711), randn_s(&[64], 7712, 0.25));
         let (wx_m, wy_m) =
             cpu_norm_res_ref(&x_q, &d_q, Some(&db_q), Some(&g1_c), Some(&w_c), Some(&b_c), 1e-6, false);
-        let (x32, g32, w32, b32) = (
-            to_dev(&x_q, dev, DType::F32),
-            to_dev(&g1_c, dev, DType::F32),
-            to_dev(&w_c, dev, DType::F32),
-            to_dev(&b_c, dev, DType::F32),
-        );
-        let (xo_m, y_m) = try_norm_residual_affine(
-            &x32,
-            &df,
-            Some(&dbf),
-            Some(&g32),
-            Some(&w32),
-            Some(&b32),
-            1e-6,
-            true,
-            DType::F16,
-        )
-        .unwrap()
-        .unwrap();
+        let [x32, g32, w32, b32] = [&x_q, &g1_c, &w_c, &b_c].map(|t| to_dev(t, dev, DType::F32));
+        let (xo_m, y_m) =
+            nr_affine(&x32, &df, Some(&dbf), Some(&g32), Some(&w32), Some(&b32), 1e-6, true, DType::F16);
         assert_eq!((xo_m.as_ref().unwrap().dtype(), y_m.dtype()), (DType::F32, DType::F16));
         assert_close_t(xo_m.as_ref().unwrap(), &wx_m, 2e-5, 2e-5, "mixed affine x_out F32");
         assert_close_t(&f32_t(&y_m), &wy_m, 8e-3, 8e-3, "mixed affine y F16");
@@ -518,26 +465,10 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
         );
         let (wax, way) =
             cpu_norm_res_ref(&ax_c, &ad_c, None, Some(&ag_c), Some(&aw_c), Some(&ab_c), 1e-6, false);
-        let (ax_g, ad_g, ag_g, aw_g, ab_g) = (
-            to_dev(&ax_c, dev, DType::F32),
-            to_dev(&ad_c, dev, DType::F16),
-            to_dev(&ag_c, dev, DType::F32),
-            to_dev(&aw_c, dev, DType::F32),
-            to_dev(&ab_c, dev, DType::F32),
-        );
-        let (axo, ay) = try_norm_residual_affine(
-            &ax_g,
-            &ad_g,
-            None,
-            Some(&ag_g),
-            Some(&aw_g),
-            Some(&ab_g),
-            1e-6,
-            true,
-            DType::F32,
-        )
-        .unwrap()
-        .unwrap();
+        let [ax_g, ag_g, aw_g, ab_g] = [&ax_c, &ag_c, &aw_c, &ab_c].map(|t| to_dev(t, dev, DType::F32));
+        let ad_g = to_dev(&ad_c, dev, DType::F16);
+        let (axo, ay) =
+            nr_affine(&ax_g, &ad_g, None, Some(&ag_g), Some(&aw_g), Some(&ab_g), 1e-6, true, DType::F32);
         assert_eq!((axo.as_ref().unwrap().dtype(), ay.dtype()), (DType::F32, DType::F32));
         assert_close_t(axo.as_ref().unwrap(), &wax, 1e-5, 1e-5, "mixed amp x_out F32");
         assert_close_t(&ay, &way, 2e-4, 2e-4, "mixed amp y F32");
@@ -739,66 +670,12 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
                 delta_dtype: crate::DType::F32,
                 y_dtype: crate::DType::F32,
             };
-            assert!(
-                norm_residual_forward(
-                    &ctx,
-                    bx.raw(),
-                    bd.raw(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(bx.raw()),
-                    by.raw(),
-                    nr_cfg
-                )
-                .is_err()
-            );
-            assert!(
-                norm_residual_forward(
-                    &ctx,
-                    bx.raw(),
-                    bd.raw(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(bxo.raw()),
-                    bxo.raw(),
-                    nr_cfg
-                )
-                .is_err()
-            );
-            assert!(
-                norm_residual_forward(
-                    &ctx,
-                    bx.raw(),
-                    bd.raw(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    bd.raw(),
-                    nr_cfg
-                )
-                .is_err()
-            );
-            assert!(
-                norm_residual_forward(
-                    &ctx,
-                    bx.raw(),
-                    bx.raw(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(bxo.raw()),
-                    by.raw(),
-                    nr_cfg
-                )
-                .is_ok()
-            );
+            let run_nr =
+                |d, xo, y| norm_residual_forward(&ctx, bx.raw(), d, None, None, None, None, xo, y, nr_cfg);
+            assert!(run_nr(bd.raw(), Some(bx.raw()), by.raw()).is_err());
+            assert!(run_nr(bd.raw(), Some(bxo.raw()), bxo.raw()).is_err());
+            assert!(run_nr(bd.raw(), None, bd.raw()).is_err());
+            assert!(run_nr(bx.raw(), Some(bxo.raw()), by.raw()).is_ok());
         }
     }
 
@@ -812,7 +689,7 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
 
     if has_8 {
         ctx.trace_begin();
-        let _ = try_norm_residual_adaln(
+        let _ = nr_adaln(
             &x_tr,
             &d_tr,
             None,
@@ -822,12 +699,9 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
             1e-5,
             true,
             DType::F32,
-        )
-        .unwrap()
-        .unwrap();
+        );
         let ops = ctx.trace_end();
-        assert_eq!(ops.len(), 1);
-        assert_eq!(ops[0].name, "norm_res_fwd");
+        assert_eq!((ops.len(), ops[0].name), (1, "norm_res_fwd"));
         if has_sg {
             assert!(ops[0].spec.contains("WARP_ROW=1"), "expected WARP_ROW=1 in {}", ops[0].spec);
         }

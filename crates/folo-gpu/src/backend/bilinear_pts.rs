@@ -2,14 +2,14 @@
 //! ([`try_bilinear_pts_sample`]) for `SparseQueryRefiner` and general point sampling.
 
 use folo_core::backend::View;
-use folo_core::{DType as CoreDType, Error, Result, Tensor, no_grad};
+use folo_core::{DType as CoreDType, Error, Result, Tensor};
 
 use super::convert::{Core, kdt};
-use super::fdr_mhc::prep_grad_tensor;
 use super::storage::{alloc_poison_min4, dense_raw_view};
 use super::tensor_from_buffer;
 use super::validate::{
-    check_device_eq, check_layout_fits, ctx_ready, inv_arg, not_supported, storage_bytes_fit,
+    align_grad, all_storage_fit, check_device_eq, check_empty_views, check_gen, check_gens,
+    check_views_dev_dt, clear_opt_buf, ctx_ready, inv_arg, is_gpu_float, prep_bwd_grad, storage_bytes_fit,
 };
 use crate::DType;
 use crate::kernels::vision;
@@ -130,10 +130,7 @@ pub fn try_bilinear_pts_sample(
         return Ok(None);
     }
     let feat_dt = feat.dtype();
-    if !matches!(feat_dt, CoreDType::F32 | CoreDType::F16)
-        || px.dtype() != CoreDType::F32
-        || py.dtype() != CoreDType::F32
-    {
+    if !is_gpu_float(feat_dt) || px.dtype() != CoreDType::F32 || py.dtype() != CoreDType::F32 {
         return Ok(None);
     }
     let (Ok((b, c, h, w)), Ok((pb, m)), Ok((qb, qm))) = (feat.dims4(), px.dims2(), py.dims2()) else {
@@ -186,10 +183,10 @@ pub fn try_bilinear_pts_sample(
     let has_f16 = ctx.caps().shader_f16;
     let work_feat_dt = if feat_dt == CoreDType::F16 && !has_f16 { CoreDType::F32 } else { feat_dt };
 
-    if storage_bytes_fit(&ctx, work_feat_dt, feat_elems).is_none()
-        || storage_bytes_fit(&ctx, CoreDType::F32, coord_elems).is_none()
-        || storage_bytes_fit(&ctx, CoreDType::F32, out_elems).is_none()
-    {
+    if !all_storage_fit(
+        &ctx,
+        &[(work_feat_dt, feat_elems), (CoreDType::F32, coord_elems), (CoreDType::F32, out_elems)],
+    ) {
         return Ok(None);
     }
     if need_feat {
@@ -211,33 +208,18 @@ pub fn try_bilinear_pts_sample(
     let out_buf = alloc_poison_min4(&ctx, CoreDType::F32, out_elems)?;
     let (feat_gen, px_gen, py_gen) =
         try_with_views_bounded(OP, &[feat_ref, &px_saved, &py_saved], |views| -> Result<(u64, u64, u64)> {
-            let (fv, pxv, pyv) = (&views[0], &views[1], &views[2]);
-            check_device_eq(OP, dev, fv.storage.device())?;
-            check_device_eq(OP, dev, pxv.storage.device())?;
-            check_device_eq(OP, dev, pyv.storage.device())?;
-            if fv.storage.dtype() != work_feat_dt {
-                return Err(Error::UnsupportedDType { op: OP, dtype: fv.storage.dtype() });
-            }
-            if pxv.storage.dtype() != CoreDType::F32 {
-                return Err(Error::UnsupportedDType { op: OP, dtype: pxv.storage.dtype() });
-            }
-            if pyv.storage.dtype() != CoreDType::F32 {
-                return Err(Error::UnsupportedDType { op: OP, dtype: pyv.storage.dtype() });
-            }
+            check_views_dev_dt(OP, dev, views, &[work_feat_dt, CoreDType::F32, CoreDType::F32])?;
             let gens = (
                 feat_ref.storage_write_generation(),
                 px_saved.storage_write_generation(),
                 py_saved.storage_write_generation(),
             );
             if out_elems == 0 {
-                for v in [fv, pxv, pyv] {
-                    check_layout_fits(v.layout, v.storage.len(), OP)?;
-                    super::raw_storage_buf(v.storage).ok_or_else(|| not_supported(OP))?;
-                }
+                check_empty_views(OP, views)?;
             } else {
-                let fd = dense_raw_view(&ctx, fv, OP)?;
-                let pxd = dense_raw_view(&ctx, pxv, OP)?;
-                let pyd = dense_raw_view(&ctx, pyv, OP)?;
+                let fd = dense_raw_view(&ctx, &views[0], OP)?;
+                let pxd = dense_raw_view(&ctx, &views[1], OP)?;
+                let pyd = dense_raw_view(&ctx, &views[2], OP)?;
                 vision::bilinear_pts_fwd(
                     &ctx,
                     fd.raw(),
@@ -261,19 +243,12 @@ pub fn try_bilinear_pts_sample(
     }
 
     let ctx_bwd = ctx.clone();
-    let check_gen = |t: &Tensor, recorded: u64| -> Result<()> {
-        let current = t.storage_write_generation();
-        if current != recorded {
-            return Err(Error::ModifiedInPlace { op: OP_NODE, recorded, current });
-        }
-        Ok(())
-    };
     let saved_arr_3 = [feat_ref, px, py];
     let saved_arr_2 = [px, py];
     let saved_slice: &[&Tensor] = if need_coords { &saved_arr_3 } else { &saved_arr_2 };
 
     Tensor::custom_op_only_saved(OP_NODE, &[feat_ref, px, py], saved_slice, out, move |g| {
-        let g_work = prep_grad_tensor(&ctx_bwd, g, dev, &[b, k, c_pts], OP_BWD)?;
+        let g_work = prep_bwd_grad(&ctx_bwd, g, dev, &[b, k, c_pts], OP_BWD)?;
         let g_dt = g_work.dtype();
 
         let df_f32 =
@@ -284,26 +259,13 @@ pub fn try_bilinear_pts_sample(
             need_py.then(|| alloc_poison_min4(&ctx_bwd, CoreDType::F32, coord_elems)).transpose()?;
 
         if out_elems == 0 {
-            check_gen(&px_saved, px_gen)?;
-            check_gen(&py_saved, py_gen)?;
+            check_gens(OP_NODE, &[(&px_saved, px_gen), (&py_saved, py_gen)])?;
             if let Some(fs) = &feat_saved {
-                check_gen(fs, feat_gen)?;
+                check_gen(OP_NODE, fs, feat_gen)?;
             }
-            if let Some(buf) = &df_f32
-                && feat_elems > 0
-            {
-                ctx_bwd.clear(buf.raw(), DType::F32.bytes(feat_elems));
-            }
-            if let Some(buf) = &dpx_buf
-                && coord_elems > 0
-            {
-                ctx_bwd.clear(buf.raw(), DType::F32.bytes(coord_elems));
-            }
-            if let Some(buf) = &dpy_buf
-                && coord_elems > 0
-            {
-                ctx_bwd.clear(buf.raw(), DType::F32.bytes(coord_elems));
-            }
+            clear_opt_buf(&ctx_bwd, &df_f32, DType::F32, feat_elems);
+            clear_opt_buf(&ctx_bwd, &dpx_buf, DType::F32, coord_elems);
+            clear_opt_buf(&ctx_bwd, &dpy_buf, DType::F32, coord_elems);
         } else {
             let mut lock_list = Vec::with_capacity(4);
             lock_list.push(&g_work);
@@ -313,36 +275,20 @@ pub fn try_bilinear_pts_sample(
                 lock_list.push(fs);
             }
             try_with_views_bounded(OP_BWD, &lock_list, |views| -> Result<()> {
-                let (gv, pxv, pyv) = (&views[0], &views[1], &views[2]);
-                check_device_eq(OP_BWD, dev, gv.storage.device())?;
-                check_device_eq(OP_BWD, dev, pxv.storage.device())?;
-                check_device_eq(OP_BWD, dev, pyv.storage.device())?;
-                if gv.storage.dtype() != g_dt {
-                    return Err(Error::UnsupportedDType { op: OP_BWD, dtype: gv.storage.dtype() });
-                }
-                if pxv.storage.dtype() != CoreDType::F32 {
-                    return Err(Error::UnsupportedDType { op: OP_BWD, dtype: pxv.storage.dtype() });
-                }
-                if pyv.storage.dtype() != CoreDType::F32 {
-                    return Err(Error::UnsupportedDType { op: OP_BWD, dtype: pyv.storage.dtype() });
-                }
-                check_gen(&px_saved, px_gen)?;
-                check_gen(&py_saved, py_gen)?;
-                let fd = if let Some(fs) = &feat_saved {
-                    let fv = &views[3];
-                    check_device_eq(OP_BWD, dev, fv.storage.device())?;
-                    if fv.storage.dtype() != work_feat_dt {
-                        return Err(Error::UnsupportedDType { op: OP_BWD, dtype: fv.storage.dtype() });
-                    }
-                    check_gen(fs, feat_gen)?;
-                    Some(dense_raw_view(&ctx_bwd, fv, OP_BWD)?)
-                } else {
-                    None
-                };
+                let dts = [g_dt, CoreDType::F32, CoreDType::F32, work_feat_dt];
+                check_views_dev_dt(OP_BWD, dev, views, &dts[..views.len()])?;
+                check_gens(OP_NODE, &[(&px_saved, px_gen), (&py_saved, py_gen)])?;
+                let fd = feat_saved
+                    .as_ref()
+                    .map(|fs| {
+                        check_gen(OP_NODE, fs, feat_gen)?;
+                        dense_raw_view(&ctx_bwd, &views[3], OP_BWD)
+                    })
+                    .transpose()?;
 
-                let gd = dense_raw_view(&ctx_bwd, gv, OP_BWD)?;
-                let pxd = dense_raw_view(&ctx_bwd, pxv, OP_BWD)?;
-                let pyd = dense_raw_view(&ctx_bwd, pyv, OP_BWD)?;
+                let gd = dense_raw_view(&ctx_bwd, &views[0], OP_BWD)?;
+                let pxd = dense_raw_view(&ctx_bwd, &views[1], OP_BWD)?;
+                let pyd = dense_raw_view(&ctx_bwd, &views[2], OP_BWD)?;
                 let _p = profile::scope(|| {
                     format!("bilinear_pts_bwd {b}x{c}x{h}x{w} k={k} pts={pts} {work_feat_dt:?}<-{g_dt:?}")
                 });
@@ -383,15 +329,7 @@ pub fn try_bilinear_pts_sample(
         }
 
         let d_feat = df_f32
-            .map(|buf| -> Result<Tensor> {
-                let t = tensor_from_buffer(dev, CoreDType::F32, [b, c, h, w], buf)?;
-                if work_feat_dt == CoreDType::F32 {
-                    Ok(t)
-                } else {
-                    let _ng = no_grad();
-                    t.to_dtype(work_feat_dt)
-                }
-            })
+            .map(|buf| align_grad(&tensor_from_buffer(dev, CoreDType::F32, [b, c, h, w], buf)?, work_feat_dt))
             .transpose()?;
         let d_px = dpx_buf.map(|buf| tensor_from_buffer(dev, CoreDType::F32, [b, m], buf)).transpose()?;
         let d_py = dpy_buf.map(|buf| tensor_from_buffer(dev, CoreDType::F32, [b, m], buf)).transpose()?;

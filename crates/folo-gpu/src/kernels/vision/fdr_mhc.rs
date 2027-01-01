@@ -303,10 +303,7 @@ fn gen_conv1x1_sites_add(spec: &Spec) -> String {
 }
 
 /// Check that a kernel's logical length fits the FDR shader's u32 index space.
-pub(super) fn check_u32_len(n: usize, op: &'static str) -> Result<()> {
-    limit_error_if!(n > u32::MAX as usize, format!("{op}: size {n} exceeds u32"));
-    Ok(())
-}
+pub(super) use super::super::check_u32_span as check_u32_len;
 
 /// Validate storage binding limit, logical element byte size, and packed-`u32` F16 alignment/size.
 pub(super) fn check_storage_buf_fit(

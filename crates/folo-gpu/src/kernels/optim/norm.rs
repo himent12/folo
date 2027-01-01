@@ -698,6 +698,27 @@ pub fn unscale_check_and_norm_many(
     Ok(())
 }
 
+fn dispatch_scaled_norm_stage1(
+    ctx: &GpuContext,
+    part: &wgpu::Buffer,
+    n_partials: usize,
+    sg: bool,
+) -> Result<Option<(crate::pool::GpuBuffer, usize)>> {
+    if n_partials <= 1024 {
+        return Ok(None);
+    }
+    let stage1_wgs = n_partials.div_ceil(1024).min(256);
+    let tmp = ctx.alloc(DType::F32.bytes(stage1_wgs * 2))?;
+    let k_part = ctx.kernel(&NORM_SCALED_PART, Spec::new().subgroups(sg))?;
+    ctx.dispatch(
+        &k_part,
+        &[part, tmp.raw()],
+        &Params::new().uz(n_partials)?.uz(stage1_wgs)?,
+        [stage1_wgs as u32, 1, 1],
+    )?;
+    Ok(Some((tmp, stage1_wgs)))
+}
+
 /// Reduces `n_partials` `vec2<f32>(scale, sum_sq)` entries produced by [`unscale_check_and_norm_many`] into a
 /// single `vec2<f32>(scale, sum_sq)` pair in `out_scale_sq` (2 `f32`s) in at most two dispatches.
 pub fn reduce_scaled_norm(
@@ -709,19 +730,11 @@ pub fn reduce_scaled_norm(
     check_buf(part, n_partials.max(1) * 2, DType::F32, "reduce_scaled_norm part")?;
     check_buf(out_scale_sq, 2, DType::F32, "reduce_scaled_norm out")?;
     check_no_rw_alias([out_scale_sq], [part], "reduce_scaled_norm")?;
-    let k = ctx.kernel(&NORM_SCALED_PART, Spec::new().subgroups(use_subgroups(ctx)))?;
-    if n_partials <= 1024 {
-        return ctx.dispatch(&k, &[part, out_scale_sq], &Params::new().uz(n_partials)?.u(1), [1, 1, 1]);
-    }
-    let stage1_wgs = n_partials.div_ceil(1024).min(256);
-    let tmp = ctx.alloc(DType::F32.bytes(stage1_wgs * 2))?;
-    ctx.dispatch(
-        &k,
-        &[part, tmp.raw()],
-        &Params::new().uz(n_partials)?.uz(stage1_wgs)?,
-        [stage1_wgs as u32, 1, 1],
-    )?;
-    ctx.dispatch(&k, &[tmp.raw(), out_scale_sq], &Params::new().uz(stage1_wgs)?.u(1), [1, 1, 1])
+    let sg = use_subgroups(ctx);
+    let stage1 = dispatch_scaled_norm_stage1(ctx, part, n_partials, sg)?;
+    let (src, count) = stage1.as_ref().map_or((part, n_partials), |(t, w)| (t.raw(), *w));
+    let k = ctx.kernel(&NORM_SCALED_PART, Spec::new().subgroups(sg))?;
+    ctx.dispatch(&k, &[src, out_scale_sq], &Params::new().uz(count)?.u(1), [1, 1, 1])
 }
 
 /// Reduces `n_partials` `vec2<f32>(scale, sum_sq)` entries into `(out_finite, out_f1, out_f2)` (one `f32` each)
@@ -745,28 +758,13 @@ pub fn reduce_scaled_norm_clip(
     }
     check_no_rw_alias([out_finite, out_f1, out_f2], [part], "reduce_scaled_norm_clip")?;
     let sg = use_subgroups(ctx);
+    let stage1 = dispatch_scaled_norm_stage1(ctx, part, n_partials, sg)?;
+    let (src, count) = stage1.as_ref().map_or((part, n_partials), |(t, w)| (t.raw(), *w));
     let k_clip = ctx.kernel(&NORM_SCALED_CLIP, Spec::new().subgroups(sg))?;
-    if n_partials <= 1024 {
-        return ctx.dispatch(
-            &k_clip,
-            &[part, out_finite, out_f1, out_f2],
-            &Params::new().uz(n_partials)?.f(max_norm),
-            [1, 1, 1],
-        );
-    }
-    let stage1_wgs = n_partials.div_ceil(1024).min(256);
-    let tmp = ctx.alloc(DType::F32.bytes(stage1_wgs * 2))?;
-    let k_part = ctx.kernel(&NORM_SCALED_PART, Spec::new().subgroups(sg))?;
-    ctx.dispatch(
-        &k_part,
-        &[part, tmp.raw()],
-        &Params::new().uz(n_partials)?.uz(stage1_wgs)?,
-        [stage1_wgs as u32, 1, 1],
-    )?;
     ctx.dispatch(
         &k_clip,
-        &[tmp.raw(), out_finite, out_f1, out_f2],
-        &Params::new().uz(stage1_wgs)?.f(max_norm),
+        &[src, out_finite, out_f1, out_f2],
+        &Params::new().uz(count)?.f(max_norm),
         [1, 1, 1],
     )
 }

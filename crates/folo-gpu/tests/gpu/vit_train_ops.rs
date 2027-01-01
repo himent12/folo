@@ -11,10 +11,10 @@ use folo_gpu::{
 };
 
 use crate::{
-    PoisonGuard, TEST_LOCK, TcDevs, assert_all_finite, assert_close, assert_modified_in_place,
-    assert_nan_pattern_matches, assert_plan_replays, assert_registered, check_grad, check_unscaled_grads,
-    f32_bits, f32s, gpu_finite_diff_sampled, leaf, measure_vram_delta, op_names, private_dev,
-    private_no_f16_dev, randn, rounded, rounded_leaf, to_dev, trace_ops, zeros_on,
+    PoisonGuard, TEST_LOCK, TcDevs, assert_all_finite, assert_close, assert_deterministic,
+    assert_modified_in_place, assert_nan_pattern_matches, assert_plan_replays, assert_registered, check_grad,
+    check_unscaled_grads, f32_bits, f32s, gpu_finite_diff_sampled, leaf, measure_vram_delta, op_names,
+    private_dev, private_no_f16_dev, randn, randn_s, rounded, rounded_leaf, to_dev, trace_ops, zeros_on,
 };
 
 fn unfused_qkv_split(qkv: &Tensor, heads: usize) -> (Tensor, Tensor, Tensor) {
@@ -153,8 +153,8 @@ fn vit_qkv_split_window_and_flash_attn_parity_and_edges() {
         let c = heads * hd;
         let scale = (hd as f32).powf(-0.5);
         let win = win_hw.map(|(wh, ww)| (gh, gw, wh, ww, num_reg));
-        let qkv_c = randn(&[b, n, 3 * c], 12000 + ci as u64 * 17).mul_scalar(0.4).unwrap();
-        let go_c = randn(&[b, n, c], 12001 + ci as u64 * 17).mul_scalar(0.4).unwrap();
+        let qkv_c = randn_s(&[b, n, 3 * c], 12000 + ci as u64 * 17, 0.4);
+        let go_c = randn_s(&[b, n, c], 12001 + ci as u64 * 17, 0.4);
 
         for (mode_name, dev, dt, _, _) in tc.parity_targets(1e-3, 3e-2) {
             let (atol, rtol) = if dt == DType::F16 { (3e-2, 3e-2) } else { (1e-3, 1e-3) };
@@ -190,24 +190,22 @@ fn vit_qkv_split_window_and_flash_attn_parity_and_edges() {
             assert_close(&kg, &kr, split_tol, split_tol, &format!("k {label} {mode_name}"));
             assert_close(&vg, &vr, split_tol, split_tol, &format!("v {label} {mode_name}"));
 
-            let wg_c = randn(qg.dims(), 12500 + ci as u64).mul_scalar(0.3).unwrap();
+            let wg_c = randn_s(qg.dims(), 12500 + ci as u64, 0.3);
             let (wg_r, wg_g) = (rounded(&wg_c, dt), to_dev(&wg_c, dev, dt));
             for mask in [1u8, 2, 4, 3, 7] {
-                let comb = |q: &Tensor, k: &Tensor, v: &Tensor, w: &Tensor| {
-                    let mut acc: Option<Tensor> = None;
-                    for (bit, t) in [(1u8, q), (2, k), (4, v)] {
-                        if (mask & bit) != 0 {
-                            let term = t.mul(w).unwrap().sum_all().unwrap();
-                            acc = Some(match acc {
-                                Some(prev) => prev.add(&term).unwrap(),
-                                None => term,
-                            });
-                        }
-                    }
-                    acc.unwrap()
+                let comb = |ts: [&Tensor; 3], w: &Tensor| {
+                    [1u8, 2, 4]
+                        .into_iter()
+                        .zip(ts)
+                        .filter(|&(bit, _)| (mask & bit) != 0)
+                        .map(|(_, t)| t.mul(w).unwrap().sum_all().unwrap())
+                        .reduce(|a, b| a.add(&b).unwrap())
+                        .unwrap()
                 };
-                let gr = comb(&qr, &kr, &vr, &wg_r).backward().unwrap();
-                let gg = comb(&qg, &kg, &vg, &wg_g).backward().unwrap();
+                let (gr, gg) = (
+                    comb([&qr, &kr, &vr], &wg_r).backward().unwrap(),
+                    comb([&qg, &kg, &vg], &wg_g).backward().unwrap(),
+                );
                 check_grad(
                     &gg,
                     &gr,
@@ -219,15 +217,12 @@ fn vit_qkv_split_window_and_flash_attn_parity_and_edges() {
                 );
             }
             if let Some((gh, gw, wh, ww, nr)) = win {
-                let bw = b * (gh / wh) * (gw / ww);
-                let seq_w = nr + wh * ww;
-                let ow_c = randn(&[bw, seq_w, c], 12700 + ci as u64).mul_scalar(0.4).unwrap();
+                let ow_c = randn_s(&[b * (gh / wh) * (gw / ww), nr + wh * ww, c], 12700 + ci as u64, 0.4);
                 let (ow_r, ow_g) = (rounded_leaf(&ow_c, dt), leaf(&ow_c, dev, dt));
                 let ur = unfused_win_unpartition(&ow_r, b, gh, gw, wh, ww, nr);
                 let ug = try_vit_window_unpartition(&ow_g, b, gh, gw, wh, ww, nr).unwrap().unwrap();
                 assert_close(&ug, &ur, split_tol, split_tol, &format!("unpart fwd {label} {mode_name}"));
-                let gr = ur.backward_with(&go_ref).unwrap();
-                let gg = ug.backward_with(&go_g).unwrap();
+                let (gr, gg) = (ur.backward_with(&go_ref).unwrap(), ug.backward_with(&go_g).unwrap());
                 check_grad(
                     &gg,
                     &gr,
@@ -346,21 +341,15 @@ fn vit_qkv_split_window_and_flash_attn_parity_and_edges() {
         let c = heads * hd;
         let scale = (hd as f32).powf(-0.5);
         let win = Some((gh, gw, wh, ww, nr));
-        let qkv_base = to_dev(&randn(&[b, n, 3 * c], 13401).mul_scalar(0.3).unwrap(), dev, DType::F32);
-        let go = to_dev(&randn(&[b, n, c], 13402).mul_scalar(0.3).unwrap(), dev, DType::F32);
+        let qkv_base = to_dev(&randn_s(&[b, n, 3 * c], 13401, 0.3), dev, DType::F32);
+        let go = to_dev(&randn_s(&[b, n, c], 13402, 0.3), dev, DType::F32);
 
-        let run_once = || {
+        assert_deterministic(16, "win fwd/bwd determinism", || {
             let q = qkv_base.detach().requires_grad_();
             let y = try_vit_qkv_flash_attn(&q, heads, scale, win).unwrap().unwrap();
             let g = y.backward_with(&go).unwrap().get(&q).unwrap().clone();
             (f32_bits(&y), f32_bits(&g))
-        };
-        let (ref_y, ref_g) = run_once();
-        for rep in 1..16 {
-            let (yy, gg) = run_once();
-            assert_eq!(yy, ref_y, "win fwd determinism rep {rep}");
-            assert_eq!(gg, ref_g, "win bwd determinism rep {rep}");
-        }
+        });
 
         // Dispatch counts: 3 fwd dispatches for windowed (2 for global), single `vit_qkv_pack_bwd` in bwd!
         let q_tr = qkv_base.detach().requires_grad_();

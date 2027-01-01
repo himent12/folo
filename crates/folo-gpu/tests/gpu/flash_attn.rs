@@ -9,8 +9,8 @@ use folo_nn::{Module, MultiHeadAttention, MultiHeadAttentionConfig, RoPE2d};
 use super::{
     TEST_LOCK, TcDevs, assert_bwd_coop_ops, assert_close, assert_plan_replays, assert_registered,
     call_flash_bwd, check_grad, check_grads, check_unscaled_grads, close, copy_module_tensors, dev_randn,
-    flash_params, from_storage_t, full_on, gpu_finite_diff_check, gpu_vec, leaf, op_names, peaked_qkv_vecs,
-    private_dev, private_dev_opts, to_dev, trace_ops,
+    flash_params, from_storage_t, full_on, gpu_finite_diff_check, gpu_vec, leaf, maybe_leaf, op_names,
+    peaked_qkv_vecs, private_dev, private_dev_opts, to_dev, trace_ops,
 };
 
 fn unfused_attn_ref(
@@ -152,10 +152,11 @@ fn flash_attn_gpu_parity_f32_f16_tc_nontc_and_grad_check() {
             if hd == 64 && causal && past == 0 {
                 let (qd, kd, vd) = (q_c.detach(), k_c.detach(), v_c.detach());
                 for mode in 0..3u8 {
-                    let mk = |t: &Tensor, on: bool| {
-                        if on { leaf(t, dev, DType::F16) } else { to_dev(t, dev, DType::F16) }
-                    };
-                    let (q0, k0, v0) = (mk(&qd, mode == 0), mk(&kd, mode == 1), mk(&vd, mode == 2));
+                    let (q0, k0, v0) = (
+                        maybe_leaf(&qd, dev, DType::F16, mode == 0),
+                        maybe_leaf(&kd, dev, DType::F16, mode == 1),
+                        maybe_leaf(&vd, dev, DType::F16, mode == 2),
+                    );
                     let o0 = Tensor::flash_attn_with(&q0, &k0, &v0, scale, causal, 0, bnhd).unwrap();
                     let (g0, pops) = trace_ops(ctx, || bwd_weighted(&o0, &gog));
                     assert_eq!(
