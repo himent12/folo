@@ -291,7 +291,7 @@ impl Epochs for Training {
         go_on: &mut dyn FnMut(usize) -> bool,
     ) -> folo_vision::Result<Option<Epoch>> {
         let Training { trainer, train, val } = self;
-        let step = |batch: &ClassifyBatch| Ok((batch.labels.len(), [trainer.train_step(batch)?]));
+        let step = |batch: ClassifyBatch| Ok((batch.labels.len(), [trainer.train_step(&batch)?]));
         let Some([loss]) = fit::mean_losses(train.epoch(epoch as u32), go_on, step)? else {
             return Ok(None);
         };

@@ -1,5 +1,5 @@
 //! What classification and oriented boxes share: the settings of `folo_vision`'s trainers that take a [`FitConfig`],
-//! their loop over the batches of an epoch, and the input of their models.
+//! their loop over the batches of an epoch, which depth uses too, and the input of their models.
 
 use folo_core::{Device, Tensor};
 use folo_data::dataset::image_to_chw;
@@ -114,11 +114,11 @@ pub(super) fn data_error(command: &str) -> impl Fn(DataError) -> CliError + '_ {
 pub(super) fn mean_losses<B, const N: usize>(
     batches: impl Iterator<Item = folo_data::Result<B>>,
     go_on: &mut dyn FnMut(usize) -> bool,
-    mut step: impl FnMut(&B) -> folo_vision::Result<(usize, [f32; N])>,
+    mut step: impl FnMut(B) -> folo_vision::Result<(usize, [f32; N])>,
 ) -> folo_vision::Result<Option<[f32; N]>> {
     let (mut sums, mut images) = ([0.0; N], 0);
     for (i, batch) in batches.enumerate() {
-        let (n, terms) = step(&batch?)?;
+        let (n, terms) = step(batch?)?;
         sums.iter_mut().zip(terms).for_each(|(sum, term)| *sum += n as f64 * f64::from(term));
         images += n;
         if !go_on(i + 1) {
@@ -144,7 +144,7 @@ mod tests {
         let mean = |stop: usize| {
             let batches = [(3, 1.0), (1, 5.0)].into_iter().map(Ok);
             let mut go_on = |done: usize| done != stop;
-            mean_losses(batches, &mut go_on, |&(n, loss)| Ok((n, [loss, 2.0 * loss]))).unwrap()
+            mean_losses(batches, &mut go_on, |(n, loss)| Ok((n, [loss, 2.0 * loss]))).unwrap()
         };
         assert_eq!(mean(9), Some([2.0, 4.0]));
         assert_eq!(mean(1), None);

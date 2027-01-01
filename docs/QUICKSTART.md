@@ -189,7 +189,8 @@ Things to know:
   `val`, `predict` and `export` find the task in the file ([CLI.md](CLI.md#segmentation-and-pose)).
 - **Classes and rotated boxes**: `--task classify` trains on a folder of images per class, and `--task obb` a detector
   whose boxes turn with their objects ([CLI.md](CLI.md#classification-and-oriented-boxes)).
-  [Two more tasks](VISION.md#vision-tasks), semantic segmentation and depth, train through the Rust API.
+- **Distances**: `--task depth` trains a model that says how far away each pixel is, on images with measured depth maps
+  ([CLI.md](CLI.md#depth)). [One more task](VISION.md#vision-tasks), semantic segmentation, trains through the Rust API.
 - **Watching a run**: add `--json` and read stdout line by line (`--json-events epoch` omits per-batch `step`
   records). Each `epoch` record carries the validation metrics, and the run ends with a `done` record that names the
   weights.

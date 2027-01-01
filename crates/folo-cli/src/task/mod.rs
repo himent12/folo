@@ -5,7 +5,7 @@
 //! - `setup.rs`: the start of a training run: its flags, `--set`, and the weights it starts from.
 //! - `run.rs`: a training run: its folder, records, progress and weights files.
 //! - `infer.rs` and `predict.rs`: `val`, `export` and `predict` of any task.
-//! - `depth.rs`: models that give every pixel a depth. They have no training here yet.
+//! - `depth.rs`: models that give every pixel a depth, and `depth/train.rs`: their training.
 //! - `heads.rs`: training and evaluation of tasks that are a detector with an extra head: `segment.rs` and `pose.rs`.
 //! - `fit.rs`: training of tasks with a trainer of their own: `classify.rs` and `obb.rs`.
 //! - `draw.rs`: masks, skeletons, rotated boxes and rankings on images.
@@ -59,6 +59,8 @@ trait Task: 'static {
     const NAME: &'static str;
     /// The flags of `val` and `predict` that no other task has.
     const FLAGS: &'static [&'static str] = &[];
+    /// The flags of `folo train` that no other task has.
+    const TRAIN_FLAGS: &'static [&'static str] = &[];
     /// Whether an ONNX graph can decode what was found. Without it, `export` refuses `--decode` and `--max-det`.
     const DECODES: bool = true;
     /// Whether the model sees only a square part of the image, so that its graph cannot get the image's shape (`--frame`).
@@ -109,6 +111,8 @@ trait MapTask: Task {
     /// The values of an image.
     type Map;
 
+    /// `folo train --task <NAME>`.
+    fn train(args: &TrainArgs, out: Out) -> Result<(), CliError>;
     /// Fails before the first image if `--save-maps` cannot write what the model predicts.
     fn check_files(model: &Self::Model, args: &PredictArgs) -> Result<(), CliError>;
     /// The map of each image, in its size.
@@ -160,14 +164,10 @@ struct Measured {
     warnings: Vec<String>,
 }
 
-/// `folo train --task <NAME>`.
-type Train = fn(&TrainArgs, Out) -> Result<(), CliError>;
-
 /// The commands of a [`Task`], for the table.
 pub(crate) struct Commands {
     name: &'static str,
-    /// `None` if `folo train` does not support the task yet.
-    train: Option<Train>,
+    train: fn(&TrainArgs, Out) -> Result<(), CliError>,
     val: fn(&TaskFile, &ValArgs, Out) -> Result<(), CliError>,
     predict: fn(&TaskFile, PredictArgs, Out) -> Result<(), CliError>,
     export: fn(&TaskFile, &ExportArgs, ExportTarget, Out) -> Result<(), CliError>,
@@ -175,29 +175,33 @@ pub(crate) struct Commands {
     head: bool,
     /// [`Task::FLAGS`].
     flags: &'static [&'static str],
+    /// [`Task::TRAIN_FLAGS`].
+    train_flags: &'static [&'static str],
 }
 
 const fn finds<T: FindTask>() -> Commands {
     Commands {
         name: T::NAME,
-        train: Some(T::train),
+        train: T::train,
         val: infer::val::<T>,
         predict: predict::objects::<T>,
         export: infer::export::<T>,
         head: !T::RANKS,
         flags: T::FLAGS,
+        train_flags: T::TRAIN_FLAGS,
     }
 }
 
 const fn maps<T: MapTask>() -> Commands {
     Commands {
         name: T::NAME,
-        train: None,
+        train: T::train,
         val: infer::val::<T>,
         predict: predict::maps::<T>,
         export: infer::export::<T>,
         head: false,
         flags: T::FLAGS,
+        train_flags: T::TRAIN_FLAGS,
     }
 }
 
@@ -222,18 +226,13 @@ pub(crate) fn unsupported(command: &str, path: &Path) -> Option<CliError> {
     }
     let (task, found) = (task.as_str(), find(task.as_str()));
     let kind = a(if task == semseg::TASK { "semantic segmentation" } else { task });
-    let untrained = command == "train" && found.is_some_and(|t| t.train.is_none());
-    let yet = if untrained || task == semseg::TASK { " yet" } else { "" };
+    let yet = if task == semseg::TASK { " yet" } else { "" };
     let hint = match task {
         semseg::TASK => {
             "Python runs it: folo.Folo(\"model.folo\")(\"photo.jpg\").class_map; the Rust API also trains, \
                          validates and exports it (docs/VISION.md#semantic-segmentation)"
                 .into()
         }
-        _ if untrained => format!(
-            "the Rust API trains it (docs/VISION.md#vision-tasks); `folo predict`, `folo val` and `folo export` take \
-             {task} models"
-        ),
         "world" | "world-vae" => "see `folo world --help` for its commands".into(),
         "omni" | "omni-rl" => "see `folo omni --help` for its commands".into(),
         _ if found.is_some() => {
@@ -324,18 +323,27 @@ impl TaskFile {
 /// Runs `folo train` for `--task` other than `detect`. `None` is a detector's run.
 pub(crate) fn train(args: &TrainArgs, out: Out) -> Option<Result<(), CliError>> {
     if args.task == TaskArg::Detect {
-        return other_task(args).map(Err);
+        return other_task(args).or_else(|| other_flag(args)).map(Err);
     }
     let value = args.task.to_possible_value().expect("no --task value is hidden");
-    let train = find(value.get_name()).and_then(|t| t.train).expect("every --task value has its training");
-    Some(train(args, out))
+    let task = find(value.get_name()).expect("every other --task value is in the table");
+    Some((task.train)(args, out))
+}
+
+/// Refuses a flag of `folo train` that only one of the [`TASKS`] has, for a detector's run.
+fn other_flag(args: &TrainArgs) -> Option<CliError> {
+    let (flag, task) = TASKS.iter().find_map(|task| {
+        let id = task.train_flags.iter().find(|id| given(&args.explicit, id))?;
+        Some((id.replace('_', "-"), task.name))
+    })?;
+    let hint = format!("leave it out, or add --task {task} to train {} model", a(task));
+    Some(usage_err(format!("`folo train` uses --{flag} for {task} models, not for detectors")).hint(hint))
 }
 
 /// Says how to train on from the file of a [`TASKS`] model that was given without its `--task`. `None` if it is no such
-/// file, or if its task has no training here.
+/// file.
 fn other_task(args: &TrainArgs) -> Option<CliError> {
-    let trained =
-        |model: &Path| open(model).map(|file| file.task).filter(|t| t.train.is_some()).map(|t| t.name);
+    let trained = |model: &Path| open(model).map(|file| file.task.name);
     if let Some(checkpoint) = &args.resume {
         let name = trained(checkpoint)?;
         let start = "train on from its weights: folo train --task {task} --weights {model} --data <dataset>";

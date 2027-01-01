@@ -1,11 +1,14 @@
-//! `folo val` and `predict` of depth models on small generated datasets, with the scores checked against the depth maps
-//! that `predict --save-maps` writes. What does not need the program is in `src/task/tests.rs`.
+//! `folo train`, `val` and `predict` of depth models on small generated datasets, with the scores checked against the
+//! depth maps that `predict --save-maps` writes. What does not need the program is in `src/task/`.
 
 mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{Cli, assert_match, assert_omits, events_of, varr, vf, vs, vu};
+use common::{
+    Cli, assert_files, assert_match, assert_no_temp_files, assert_omits, events_of, read_json,
+    save_tiny_model, varr, vf, vs, vu,
+};
 use folo_core::Tensor;
 use folo_core::rng::Rng;
 use folo_data::ImageFormat;
@@ -235,4 +238,109 @@ fn a_depth_model_is_exported_and_runs_on() {
     assert_match(&wide, json!({ "task": "depth", "imgsz": 64, "height": 32, "width": 64 }));
     assert_eq!(wide["inputs"][0]["shape"], json!([1, 3, 32, 64]));
     assert_eq!(wide["outputs"][0]["shape"], json!([1, 1, 8, 16]));
+}
+
+/// The messages of the log lines of a run.
+fn said(lines: &[Value]) -> Vec<String> {
+    events_of(lines, "log").iter().map(|l| vs(&l["message"]).to_string()).collect()
+}
+
+/// The smallest size, so that a run is short.
+const TRAIN: &str = "train --task depth --data @data --imgsz 64 --batch 2 --seed 3 --project @runs";
+
+#[test]
+fn training_writes_the_model_that_it_measured() {
+    let t = Cli::new("task-depth-train").cpu();
+    files(&t);
+    save_tiny_model(&t.join("detector.folo"), &["cat", "dog"], Some(64), 1);
+    // With averaged weights, which is the default, and without.
+    for (name, flags) in [("mean", "--weights @detector.folo"), ("last", "--set ema=false")] {
+        let train = format!("{TRAIN} --epochs 2 --max-depth 20 --name {name} {flags}");
+        let lines = t.lines(&train);
+        let run = t.join("runs").join(name);
+        let said = said(&lines);
+        let all = said.join("\n");
+        assert!(all.contains("folo-n-depth on cpu: 2 training and 3 validation images\n"), "{all}");
+        assert_eq!(said[0].contains("tensors come from"), name == "mean", "{all}");
+        let epochs = events_of(&lines, "epoch");
+        assert_eq!(epochs.iter().map(|e| vu(&e["epoch"])).collect::<Vec<_>>(), [1, 2]);
+        for epoch in &epochs {
+            let loss = &epoch["train_loss"];
+            let [silog, grad, total] = ["silog", "grad", "total"].map(|key| vf(&loss[key]));
+            assert!(silog > 0.0 && grad > 0.0 && (silog + grad - total).abs() < 1e-3 * total, "{loss}");
+            assert_match(&epoch["val"], json!({ "images_without_depth": 0, "skipped_images": 0 }));
+        }
+        let done = lines.last().unwrap();
+        assert_match(
+            done,
+            json!({ "event": "done", "task": "depth", "status": "completed", "epochs_completed": 2 }),
+        );
+        let best = &done["best"];
+        let deltas: Vec<_> = epochs.iter().map(|e| vf(&e["val"]["delta1"])).collect();
+        assert_eq!((vs(&best["metric"]), vf(&best["delta1"])), ("delta1", deltas[0].max(deltas[1])));
+        assert_files(&run, &["config.json", "metrics.jsonl", "weights/best.folo", "weights/last.folo"]);
+        assert_no_temp_files(&run.join("weights"));
+        let config: Value = read_json(&run.join("config.json"));
+        let want = json!({ "epochs": 2, "imgsz": 64, "batch": 2, "adamw": true, "lr0": 5e-4, "ema": name == "mean",
+                           "min_depth": 0.1, "max_depth": 20.0, "depth_scale": 1000.0 });
+        assert_match(&config, json!({ "task": "depth", "arch": "folo-n-depth", "train": want }));
+
+        // The files hold the weights that were measured, and say what they can predict.
+        for (file, metrics) in [("last", &epochs[1]["val"]), ("best", &done["best_metrics"])] {
+            let model = format!("@runs/{name}/weights/{file}.folo");
+            let val = t.ok(&format!("val --model {model} --data @data --batch 2"));
+            assert_match(&val, json!({ "task": "depth", "imgsz": 64, "images": 3, "max_depth": 20.0 }));
+            for key in ["abs_rel", "rmse", "silog", "delta1", "in_range_share"] {
+                let (got, want) = (vf(&val[key]), vf(&metrics[key]));
+                assert!(
+                    (got - want).abs() <= 1e-5 * want.abs().max(1.0),
+                    "{name} {file} {key}: {got} {want}"
+                );
+            }
+            assert_match(
+                &t.ok(&format!("describe {model}")),
+                json!({ "task": "depth", "imgsz": 64, "min_depth": 0.1, "max_depth": 20.0, "metrics": metrics }),
+            );
+        }
+    }
+
+    // A depth model is trained further, here for other depths.
+    let last = "@runs/last/weights/last.folo";
+    let (_, text) =
+        both(&t, &format!("{TRAIN} --epochs 1 --name far --weights {last} --max-depth 40 --optimizer sgd"));
+    for needle in ["depths from 0.1 to 40 now, and 0.1 to 20 in", "AbsRel", "silog", "delta1"] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    let model = t.ok("describe @runs/far/weights/best.folo");
+    assert_eq!((vf(&model["min_depth"]), vf(&model["max_depth"])), (0.1, 40.0));
+}
+
+#[test]
+fn training_says_what_is_wrong_with_the_depths() {
+    let t = Cli::new("task-depth-wrong").cpu();
+    files(&t);
+    // Every depth is a thousand times too far for the model.
+    let (code, lines, text) = t.run(&format!("{TRAIN} --epochs 1 --name far --depth-scale 1"));
+    assert_eq!(code, 1, "{text}");
+    assert!(said(&lines).iter().any(|l| l.starts_with("only 0% of the measured depths")), "{lines:?}");
+    let failed = events_of(&lines, "status").pop().unwrap();
+    assert_match(failed, json!({ "status": "failed" }));
+    assert!(vs(&failed["error"]).contains("no training image has a measured depth between"), "{failed}");
+
+    // 8-bit maps have no scale, and a broken image is replaced.
+    for entry in std::fs::read_dir(t.join("data/depths/train")).unwrap() {
+        let gray = image::GrayImage::from_fn(64, 48, |x, _| image::Luma([if x < 16 { 51 } else { 204 }]));
+        gray.save(entry.unwrap().path()).unwrap();
+    }
+    let e = t.usage(&format!("{TRAIN} --epochs 1 --depth-scale 1000"));
+    assert!(vs(&e["message"]).contains("has 8 bits"), "{e}");
+    std::fs::write(t.join("data/images/train/000001.png"), "no image").unwrap();
+    std::fs::remove_dir_all(t.join("data/depths/val")).unwrap();
+    std::fs::remove_dir_all(t.join("data/images/val")).unwrap();
+    let lines = t.lines(&format!("{TRAIN} --epochs 1 --name near --max-depth 1"));
+    let all = said(&lines).join("\n");
+    for needle in ["2 of 2 depth maps have 8 bits", "validating on the training split", "1 training image(s)"]
+    {
+        assert!(all.contains(needle), "{needle}: {all}");
+    }
 }

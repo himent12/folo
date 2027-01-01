@@ -1313,12 +1313,12 @@ do not cover all tasks yet:
 | [Image classification](#image-classification-classify) | `classify` | yes | yes | yes | yes | `draw_classify_grid` |
 | [Oriented boxes](#oriented-boxes-obb) | `obb` | yes | yes | yes | yes | `draw_obb_mosaic` |
 | [Semantic segmentation](#semantic-segmentation) | `semseg` | no | yes | yes | yes | no |
-| [Monocular depth](#monocular-depth) | `depth` | yes, but not `folo train` | yes | yes | yes | no |
+| [Monocular depth](#monocular-depth) | `depth` | yes | yes | yes | yes | no |
 
 - **`folo` commands and Python** train, validate and export detectors, instance segmentation models and pose models.
-  The CLI also trains, validates and exports [classifiers and oriented-box detectors](CLI.md#classification-and-oriented-boxes).
-  It validates, runs and exports [depth models](CLI.md#depth) too, but does not train them yet. Of semantic segmentation
-  models, it only shows the settings (`folo describe`); the other commands say what can run the file.
+  The CLI also trains, validates and exports [classifiers and oriented-box detectors](CLI.md#classification-and-oriented-boxes)
+  and [depth models](CLI.md#depth). Of semantic segmentation models, it only shows the settings (`folo describe`); the
+  other commands say what can run the file.
   Python can run inference on all seven tasks. C and the browser run all seven, and C also exports detectors.
 - **Server, Studio and Desktop** list the files of every task. The server and [`folo mcp`](MCP.md) predict with all
   but semantic segmentation and depth ([API.md](API.md#inference)). Studio and Desktop run only detectors.
@@ -1532,7 +1532,8 @@ model. It does not run, does not learn and is not saved.
 | output | `min_depth + (max_depth - min_depth) * sigmoid(z)`, `[B, 1, H / 4, W / 4]`, always `f32` |
 
 - **Range.** `DepthRange` is part of the model and of its file. The default, 0.1 to 10, suits indoor data in metres. Use
-  0.001 to 80 for KITTI. Measured depths outside the range are ignored in training and evaluation.
+  0.001 to 80 for KITTI. Measured depths outside the range are ignored in training and evaluation. `set_range` changes it
+  for a model that goes on to learn from other depths.
 - **Loss.** `depth_loss` adds two terms over the measured pixels, with `d = ln(prediction) - ln(truth)`. The
   scale-invariant log loss `sqrt(mean(d²) - 0.85 mean(d)²)` (Eigen et al. 2014) forgives most of a wrong overall scale.
   Gradient matching (MegaDepth, MiDaS) compares the differences between neighbours at 4 scales with gain 0.5, for sharp
@@ -1542,7 +1543,8 @@ model. It does not run, does not learn and is not saved.
   clipping, mirroring and an average of the weights, in `f32` on one device. When the loss, a gradient or a running
   statistic of BatchNorm is not finite, it stops with an error and leaves the model as it was after the last update. An
   image that cannot be read is replaced by the next one. Mixed precision, colour augmentation and resumable checkpoints
-  are not part of it, and neither `folo train` nor Studio offers this task yet.
+  are not part of it. [`folo train --task depth`](CLI.md#depth) is the same training on the command line. Studio does not
+  offer this task yet.
 - **Short runs.** The running statistics of BatchNorm follow the weights slowly (`bn_momentum` 0.03). After a few hundred
   steps or less, validation is therefore much worse than the training loss suggests. Raise `bn_momentum` in the
   `ModelConfig`, for example to 0.3, for such a run.

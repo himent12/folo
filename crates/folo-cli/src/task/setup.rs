@@ -241,6 +241,7 @@ pub(super) struct About<'a> {
     pub(super) device: Device,
     /// The file it starts from.
     pub(super) weights: Option<String>,
+    /// None for a task without classes.
     pub(super) classes: &'a [String],
     /// Training and validation images.
     pub(super) images: [usize; 2],
@@ -261,13 +262,9 @@ impl About<'_> {
             "task": task, "arch": arch, "dataset": absolute(data), "classes": classes, "weights": weights,
             "device": device.to_string(), "patience": args.patience, "train": self.settings,
         });
-        log.push((
-            LogLevel::Info,
-            format!(
-                "{arch} on {device}: {train} training and {val} validation images, {} classes",
-                classes.len()
-            ),
-        ));
+        let classes = if classes.is_empty() { String::new() } else { format!(", {} classes", classes.len()) };
+        let images = format!("{train} training and {val} validation images");
+        log.push((LogLevel::Info, format!("{arch} on {device}: {images}{classes}")));
         let mut warn = |message| log.push((LogLevel::Warn, message));
         if let Some(first) = report.issues.first() {
             let (n, path) = (report.issues.len(), json::path(&first.path));
