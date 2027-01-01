@@ -495,25 +495,43 @@ pub fn jpeg_exif_orientation(bytes: &[u8]) -> Option<u8> {
 
 /// True for a JPEG whose data ends before its end-of-image marker: the file was cut off mid-scan (a partial
 /// download or copy). Decoders accept such files and fill the missing rows with grey, so a full decode alone does
-/// not notice. The markers before the first scan are walked by their lengths (an EXIF thumbnail carries its own
-/// EOI), then the rest must contain `FF D9`, which never occurs inside entropy-coded data (`FF` is stuffed as
-/// `FF 00` there, restart markers are `FF D0`..`FF D7`). Non-JPEG bytes are never truncated by this test.
+/// not notice. A file that ends with the marker `FF D9` is complete. In any other file, the segments are walked by
+/// their lengths, before the first scan and between later ones, because a thumbnail or comment can contain `FF D9`
+/// too. The data of a scan cannot. Bytes after the end marker are allowed. Non-JPEG bytes are never truncated by
+/// this test.
 pub fn jpeg_truncated(bytes: &[u8]) -> bool {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return false;
     }
     let mut i = 2;
+    let mut in_scans = false;
     loop {
         match next_jpeg_marker(bytes, &mut i) {
             JpegStep::Segment(..) => {}
-            JpegStep::Sos(end) => {
-                // From the back: a complete file nearly always ends with the marker.
-                return !bytes[end.min(bytes.len())..].windows(2).rev().any(|w| w == [0xFF, 0xD9]);
+            // Nearly every complete file is done here, without a search through its picture data.
+            JpegStep::Sos(_) if !in_scans && bytes.ends_with(&[0xFF, 0xD9]) => return false,
+            JpegStep::Sos(data) => {
+                in_scans = true;
+                i = scan_end(bytes, data);
             }
             JpegStep::Truncated => return true,
             JpegStep::Eoi | JpegStep::Invalid => return false,
         }
     }
+}
+
+/// Where the scan data from `i` on ends: at the next marker, or at the end of the bytes. In scan data, `FF` is
+/// followed by `00` (a data byte `FF`), by `D0`..`D7` (a restart) or by another `FF` (fill).
+fn scan_end(bytes: &[u8], mut i: usize) -> usize {
+    while let Some(n) = bytes.get(i..).and_then(|rest| rest.iter().position(|&b| b == 0xFF)) {
+        i += n;
+        match bytes.get(i + 1) {
+            Some(0x00 | 0xD0..=0xD7) => i += 2,
+            Some(0xFF) => i += 1,
+            _ => return i,
+        }
+    }
+    bytes.len()
 }
 
 fn tiff_orientation(t: &[u8]) -> Option<u8> {
@@ -771,8 +789,19 @@ mod tests {
         let thumbnail = [&jpg[..2], &[0xFF, 0xE1, 0, 6, 0xFF, 0xD8, 0xFF, 0xD9], &jpg[2..]].concat();
         assert!(!jpeg_truncated(&thumbnail) && jpeg_truncated(&thumbnail[..thumbnail.len() / 2]));
 
-        let dir = folo_test_support::TestDir::new("read-checked");
         let progressive = include_bytes!("../tests/fixtures/jpeg/progressive420.jpg").as_slice();
+        // A comment between two scans that contains the end marker, as a thumbnail or note can.
+        let second =
+            (2..progressive.len()).filter(|&i| progressive[i..].starts_with(&[0xFF, 0xDA])).nth(1).unwrap();
+        let comment = [0xFF, 0xFE, 0, 6, b'h', b'i', 0xFF, 0xD9];
+        let noted = [&progressive[..second], &comment, &progressive[second..]].concat();
+        let noted_trailer = [&noted, b"trailer".as_slice()].concat();
+        assert_eq!(decode(&noted).unwrap(), decode(progressive).unwrap());
+        // Scan data ends at a marker, but not at a data byte FF, a restart or a fill byte.
+        assert_eq!(scan_end(&[1, 0xFF, 0, 2, 0xFF, 0xD3, 3, 0xFF, 0xFF, 0xD9, 4], 0), 8);
+        assert_eq!((scan_end(&[1, 0xFF], 0), scan_end(&[1, 0xFF, 0], 0), scan_end(&[1], 5)), (1, 3, 1));
+
+        let dir = folo_test_support::TestDir::new("read-checked");
         for (bytes, cut) in [
             (jpg.as_slice(), false),
             (&trailer, false),
@@ -780,6 +809,10 @@ mod tests {
             (&encode(&grad, ImageFormat::Png).unwrap(), false),
             (&jpg[..jpg.len() / 2], true),
             (&progressive[..progressive.len() / 2], true),
+            (&noted, false),
+            (&noted_trailer, false),
+            (&noted[..noted.len() - 2], true),
+            (&noted[..(second + comment.len() + noted.len()) / 2], true),
         ] {
             let file = dir.join("picture");
             std::fs::write(&file, bytes).unwrap();
