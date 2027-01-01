@@ -6,8 +6,20 @@ use crate::DType;
 use crate::pipeline::{KernelDef, Params, Spec};
 use crate::tests::{private_gpu, read_pod, upload_pod};
 
+/// Writes `exp(X[i])` three times: from `fexp`, and from the first and the last lane of `fexp_v`.
+const EXP_SRC: &str = r"@group(0) @binding(1) var<storage, read> X: array<f32>;
+@group(0) @binding(2) var<storage, read_write> OUT: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let i = linear_id(wid, nwg, lid, 64u);
+    if (i >= pu(0u)) { return; }
+    let lanes = fexp_v(VF(X[i]));
+    OUT[3u * i] = fexp(X[i]); OUT[3u * i + 1u] = LANE(lanes, 0u); OUT[3u * i + 2u] = LANE(lanes, LANES - 1u);
+}
+";
+
 static EXP: KernelDef = KernelDef::generated("test_fexp", &[R, RW], |s| {
-    format!("{}{}", lanes_prelude(s, "L", "L_LOAD", None, false), include_str!("rounding.wgsl"))
+    format!("{}{}", lanes_prelude(s, "L", "L_LOAD", None, false), EXP_SRC)
 });
 
 /// `exp(x)` from `fexp` and from the first and the last lane of `fexp_v`, for every `x`.
