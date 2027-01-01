@@ -10,8 +10,8 @@ use folo_nn::io::{CheckpointParts, FileContents, FileKind, FileMetadata, Metrics
 use folo_nn::{EmaState, Module};
 
 use super::{
-    AMP_KEY, CLOSE_MOSAIC_KEY, NONFINITE_STREAK_KEY, STEP_KEY, TRAIN_IMAGES_KEY, Trainer, WIOU_IOU_MEAN_KEY,
-    WIOU_IOU_MEAN_O2O_KEY, f32_decimal, rfc3339_now,
+    AMP_KEY, CLOSE_MOSAIC_KEY, NONFINITE_STREAK_KEY, SOURCES_KEY, STEP_KEY, TRAIN_IMAGES_KEY, Trainer,
+    WIOU_IOU_MEAN_KEY, WIOU_IOU_MEAN_O2O_KEY, f32_decimal, rfc3339_now,
 };
 use crate::error::{Error, Result};
 use crate::loss::BoxLossKind;
@@ -55,6 +55,9 @@ impl Trainer {
         };
         let mut train = serde_json::to_value(&self.cfg).expect("config serialises");
         train[TRAIN_IMAGES_KEY] = serde_json::json!(self.data.train.len());
+        if let Some(s) = &self.sources {
+            train[SOURCES_KEY] = serde_json::json!(s);
+        }
         if self.rfs_positives_only {
             train[super::RFS_POSITIVE_EPOCH_LEN] = serde_json::json!(self.loader.epoch_len());
         }
