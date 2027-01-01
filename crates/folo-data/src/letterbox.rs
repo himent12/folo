@@ -285,6 +285,32 @@ impl Letterbox {
         }
     }
 
+    /// Experiment: [`Letterbox::apply_rgb0_u8`] without padding for memory that must only be written. Every few rows are
+    /// finished in a small buffer and then copied.
+    pub fn apply_rgb0_in_bands(&self, img: &Image, dst: &mut [u32]) {
+        const ROWS: usize = 4;
+        let (_, _, rw, rh) = self.checked_window_for(img);
+        assert_eq!(self.out, self.resized, "only without padding");
+        assert_eq!(dst.len(), rw * rh);
+        let rows = RowResizer::new(img, rw as u32, rh as u32);
+        let band = |y0: usize, out: &mut [u32]| {
+            let (mut scratch, mut small) = (rows.band_scratch(), vec![0; ROWS * rw]);
+            for (k, part) in out.chunks_mut(ROWS * rw).enumerate() {
+                let small = &mut small[..part.len()];
+                for (i, row) in small.chunks_exact_mut(rw).enumerate() {
+                    rows.row_rgb0_u32(y0 + k * ROWS + i, row, &mut scratch);
+                }
+                part.copy_from_slice(small);
+            }
+        };
+        if crate::par::is_serial() || rayon::current_num_threads() <= 1 {
+            band(0, dst);
+        } else {
+            let band_rows = crate::par::band_rows(rh, 4 * rw, 64 * 1024);
+            dst.par_chunks_mut(band_rows * rw).enumerate().for_each(|(t, out)| band(t * band_rows, out));
+        }
+    }
+
     /// Maps original pixel corners `[x1, y1, x2, y2]` to output pixels.
     pub fn map_xyxy(&self, [x1, y1, x2, y2]: [f32; 4]) -> [f32; 4] {
         let ([rx, ry], [px, py]) = (self.ratio, self.pad);
