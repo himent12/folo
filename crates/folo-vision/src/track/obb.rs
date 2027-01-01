@@ -136,6 +136,15 @@ impl ObbTracker {
         self.active_tracks()
     }
 
+    /// Notes that `frames` camera frames passed without a detection. See [`ByteTracker::skip_frames`](super::ByteTracker::skip_frames).
+    pub fn skip_frames(&mut self, frames: u32) {
+        match &mut self.core {
+            Core::Byte(store) => store.skip(frames),
+            Core::Bot(core) => core.store.skip(frames),
+            Core::Oc(core) => core.store.skip(frames),
+        }
+    }
+
     /// Clear all tracks and the last frame, and reset the frame and track ID counters.
     pub fn reset(&mut self) {
         match &mut self.core {
@@ -145,7 +154,7 @@ impl ObbTracker {
         }
     }
 
-    /// Number of frames processed since creation or the last [`Self::reset`].
+    /// Number of camera frames since creation or the last [`Self::reset`], with those of [`Self::skip_frames`].
     pub fn frame_id(&self) -> u64 {
         with_store!(&self.core, s => s.frame_id)
     }
@@ -175,12 +184,12 @@ impl ObbTracker {
         with_store!(&self.core, s => s.coasting_tracks())
     }
 
-    /// Center velocity `(vx, vy)` in pixels per frame of an active or coasting track.
+    /// Center velocity `(vx, vy)` in pixels per camera frame of an active or coasting track.
     pub fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> {
         with_store!(&self.core, s => s.track_velocity(track_id))
     }
 
-    /// Boxes `steps` frames ahead at a constant velocity and rate of turn, sorted by ascending `track_id`. The tracker
+    /// Boxes `steps` camera frames ahead at a constant velocity and rate of turn, sorted by ascending `track_id`. The tracker
     /// does not change.
     pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedObb> {
         with_store!(&self.core, s => s.forecast(steps, include_lost))

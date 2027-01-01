@@ -6,6 +6,9 @@ use super::kalman::{BoxFilter, KalmanBox};
 use super::shape::{Candidate, Shape};
 use super::{CoastingTrack, TrackConfig, TrackedDetection};
 
+/// The most steps that one pause moves a filter. So a stream that stood still for hours costs next to nothing.
+pub(super) const MOST_STEPS: u32 = 1000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrackState {
     Tentative,
@@ -45,6 +48,16 @@ pub(crate) struct Track<F = KalmanBox, M = ()> {
 }
 
 impl<F: BoxFilter, M: Memory<F>> Track<F, M> {
+    /// Lets the track age and move by `frames` camera frames. Nobody has looked for its object in any but the last, so
+    /// from the second step on it coasts.
+    pub(super) fn advance(&mut self, frames: u32) {
+        self.age = self.age.saturating_add(frames);
+        let coasting = self.time_since_update > 0;
+        for step in 0..frames.min(MOST_STEPS) {
+            self.kalman.predict(coasting || step > 0);
+        }
+    }
+
     /// Counts a match. The caller updates the filter.
     pub(super) fn count_match(&mut self, det: &Candidate<F::Shape>, class_aware: bool) {
         self.hits += 1;
@@ -111,6 +124,10 @@ pub(super) trait TwoStagePolicy<F: BoxFilter, M> {
 pub(crate) struct TrackStore<F = KalmanBox, M = ()> {
     pub(crate) frame_id: u64,
     pub(crate) next_id: u64,
+    /// Camera frames without detections that the next update counts.
+    skipped: u32,
+    /// Camera frames that the current update stands for: its own and the skipped ones.
+    pub(super) frames: u32,
     pub(crate) tracked: Vec<Track<F, M>>,
     pub(crate) tentative: Vec<Track<F, M>>,
     pub(crate) lost: Vec<Track<F, M>>,
@@ -118,11 +135,19 @@ pub(crate) struct TrackStore<F = KalmanBox, M = ()> {
 
 impl<F: BoxFilter, M: Memory<F>> TrackStore<F, M> {
     pub(super) fn new() -> Self {
-        TrackStore { frame_id: 0, next_id: 1, tracked: Vec::new(), tentative: Vec::new(), lost: Vec::new() }
+        TrackStore {
+            frame_id: 0,
+            next_id: 1,
+            skipped: 0,
+            frames: 1,
+            tracked: Vec::new(),
+            tentative: Vec::new(),
+            lost: Vec::new(),
+        }
     }
 
     pub(super) fn reset(&mut self) {
-        (self.frame_id, self.next_id) = (0, 1);
+        (self.frame_id, self.next_id, self.skipped, self.frames) = (0, 1, 0, 1);
         self.tracked.clear();
         self.tentative.clear();
         self.lost.clear();
@@ -132,12 +157,23 @@ impl<F: BoxFilter, M: Memory<F>> TrackStore<F, M> {
         self.tracked.iter_mut().chain(&mut self.tentative).chain(&mut self.lost)
     }
 
-    /// Starts a frame: every track ages and moves one step ahead.
+    /// Notes `frames` camera frames without detections for the next update.
+    pub(super) fn skip(&mut self, frames: u32) {
+        self.skipped = self.skipped.saturating_add(frames);
+    }
+
+    /// Starts an update and returns how many camera frames it stands for. The tracks do not move yet.
+    pub(super) fn begin(&mut self) -> u32 {
+        self.frames = std::mem::take(&mut self.skipped).saturating_add(1);
+        self.frame_id = self.frame_id.saturating_add(u64::from(self.frames));
+        self.frames
+    }
+
+    /// Starts an update: every track ages and moves ahead.
     pub(super) fn advance(&mut self) {
-        self.frame_id += 1;
+        let frames = self.begin();
         for t in self.iter_mut() {
-            t.age += 1;
-            t.kalman.predict(t.time_since_update > 0);
+            t.advance(frames);
         }
     }
 
@@ -230,7 +266,7 @@ impl<F: BoxFilter, M: Memory<F>> TrackStore<F, M> {
             } else if tr.state == TrackState::Tracked {
                 remain_active.push(tr);
             } else {
-                tr.time_since_update += 1;
+                tr.time_since_update = tr.time_since_update.saturating_add(self.frames);
                 if tr.time_since_update <= cfg.track_buffer {
                     self.lost.push(tr);
                 }
@@ -246,7 +282,8 @@ impl<F: BoxFilter, M: Memory<F>> TrackStore<F, M> {
                 policy.remember(&mut tr.memory, split + di);
                 self.tracked.push(tr);
             } else if cfg.track_buffer > 0 {
-                (tr.state, tr.time_since_update) = (TrackState::Lost, 1);
+                // However long the pause was, the next update can still find it.
+                (tr.state, tr.time_since_update) = (TrackState::Lost, self.frames);
                 self.lost.push(tr);
             }
         }

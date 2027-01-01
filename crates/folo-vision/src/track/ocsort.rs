@@ -20,7 +20,7 @@ use super::frame::FrameContext;
 use super::gmc::{AffineWarp, CameraMotion, GmcMethod, warp_tracks};
 use super::kalman::{BoxFilter, KalmanSort, Warp};
 use super::shape::{Candidate, Shape, canonical};
-use super::store::{Memory, Track, TrackState, TrackStore};
+use super::store::{MOST_STEPS, Memory, Track, TrackState, TrackStore};
 use super::{CoastingTrack, TrackConfig, TrackedDetection};
 
 /// Settings for [`OcSortTracker`].
@@ -119,18 +119,26 @@ impl<F: BoxFilter> Observations<F> {
 
     /// The oldest box seen at most `delta_t` frames before `age`, or else the last one.
     fn before(&self, age: u32, delta_t: u32) -> &F::Shape {
-        self.recent.iter().find(|(a, _)| a + delta_t >= age).map_or(&self.last, |(_, b)| b)
+        self.recent.iter().find(|(a, _)| a.saturating_add(delta_t) >= age).map_or(&self.last, |(_, b)| b)
     }
 }
 
 type OcTrack<F> = Track<F, Observations<F>>;
 
-fn matched<F: BoxFilter + Warp>(t: &mut OcTrack<F>, det: &Candidate<F::Shape>, cfg: &OcSortConfig) {
+/// `frames` is how many camera frames this update stands for.
+fn matched<F: BoxFilter + Warp>(
+    t: &mut OcTrack<F>,
+    det: &Candidate<F::Shape>,
+    cfg: &OcSortConfig,
+    frames: u32,
+) {
     let seen = &mut t.memory;
     let bbox = det.bbox.described_like(&t.kalman.bbox());
-    if t.time_since_update > 0 {
-        // Re-update: replay the gap from the last observation along the line to this one.
-        let steps = t.time_since_update + 1;
+    let gap = t.time_since_update.saturating_add(frames);
+    if gap > 1 {
+        // Re-update: replay the gap from the last observation along the line to this one. Without skipped frames it is
+        // never longer than the buffer.
+        let steps = gap.min(MOST_STEPS.max(cfg.track.track_buffer.saturating_add(1)));
         t.kalman = seen.filter.clone();
         for i in 1..=steps {
             t.kalman.predict(false);
@@ -142,7 +150,7 @@ fn matched<F: BoxFilter + Warp>(t: &mut OcTrack<F>, det: &Candidate<F::Shape>, c
     seen.direction = heading(seen.before(t.age, cfg.delta_t), &bbox);
     seen.last = bbox;
     seen.recent.push_back((t.age, bbox));
-    while seen.recent.front().is_some_and(|(a, _)| a + cfg.delta_t <= t.age) {
+    while seen.recent.front().is_some_and(|(a, _)| a.saturating_add(cfg.delta_t) <= t.age) {
         seen.recent.pop_front();
     }
     seen.filter = t.kalman.clone();
@@ -266,13 +274,15 @@ impl<F: BoxFilter + Warp> OcCore<F> {
 
         for (mut t, det) in pool.into_iter().zip(found) {
             if let Some(det) = det {
-                matched(&mut t, det, cfg);
+                matched(&mut t, det, cfg, self.store.frames);
             } else if t.state == TrackState::Tentative {
                 continue;
             } else {
+                // However long a pause was, the next update can still find a track that was active before it.
+                let was_active = t.time_since_update == 0 && shared.track_buffer > 0;
                 t.state = TrackState::Lost;
-                t.time_since_update += 1;
-                if t.time_since_update > shared.track_buffer {
+                t.time_since_update = t.time_since_update.saturating_add(self.store.frames);
+                if t.time_since_update > shared.track_buffer && !was_active {
                     continue;
                 }
             }
