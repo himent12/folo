@@ -21,9 +21,6 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   could be wrong too ([docs/API.md](docs/API.md)).
 - Windows: `folo.exe` and `folo-desktop.exe` from the release archives start without the Visual C++ runtime, which is
   not part of Windows. The Python wheel never needed it.
-- On the CPU, every picture given to an Omni model and every reset of a world or Omni session kept its memory for
-  later use, up to 1 GiB. At 256×256 that is 768 KiB per picture, and a browser tab never gives memory back. These
-  pictures now share their memory.
 - The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`
   ([docs/PYTHON.md](docs/PYTHON.md)).
 
