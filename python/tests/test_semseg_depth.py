@@ -528,8 +528,10 @@ class TestRealModels(unittest.TestCase):
         self.assertEqual(written, (self.WIDTH, self.HEIGHT, 8, [i for row in result.class_map.pixels.tolist() for i in row]))
         if _helpers.optional_import("PIL.Image") is not None:
             self.assertEqual(read_gray_png(result.class_map.save(str(self.tmp / "python.png"))), written)
-        shares = [(one["class"], one["name"], one["pixels"], one["fraction"]) for one in lines[0]["semseg"]["classes"]]
-        self.assertEqual(shares, [(one.class_id, one.class_name, one.pixels, one.fraction) for one in result.shares])
+        # JSON shortens any number that fits in 32 bits (`clean_floats`), Python keeps the exact 64-bit value.
+        def f32(value: float) -> float: return struct.unpack("<f", struct.pack("<f", value))[0]
+        shares = [(one["class"], one["name"], one["pixels"], f32(one["fraction"])) for one in lines[0]["semseg"]["classes"]]
+        self.assertEqual(shares, [(one.class_id, one.class_name, one.pixels, f32(one.fraction)) for one in result.shares])
 
     def test_bad_input_is_refused(self) -> None:
         options: Tuple[Dict[str, Any], ...] = ({"imgsz": 33}, {"imgsz": 0}, {"imgsz": -64}, {"imgsz": "64"}, {"imgsz": 64.5}, {"imgsz": True}, {"bgr": "yes"}, {"detailed_timing": 1}, {"rect": 1})
