@@ -118,7 +118,7 @@ git push origin :refs/tags/dryrun-0.2.0 && git tag -d dryrun-0.2.0     # once th
 | `wheel` | Windows, Linux x86_64 and arm64 (built in `manylinux_2_28` containers), macOS | `folo-<version>-py3-none-<platform>.whl`: the [Python wheels](#python-wheels) |
 | `docker` | Linux | nothing: builds the [`Dockerfile`](DOCKER.md) and checks the image (its user, `folo doctor` with the embedded Studio, `folo serve` on a published port, a clean `docker stop`). No registry gets the image |
 | `release` | Linux | adds `install.sh` and `install.ps1` from `scripts/`, checks every `.sha256`, writes `SHA256SUMS`, uploads everything as the `release-<version>` artifact, creates or refreshes the draft release (tags, and dispatches with `tag` and `draft`) or previews it (dispatches with `tag` only) |
-| `install-test` | Linux, Windows | runs the `install.sh` / `install.ps1` assets against those assets (`--base-url`), checks the installed `folo` (and `folo-desktop`), checks that a tampered archive is refused, and runs the installed Linux `folo` in an `ubuntu:22.04` container, where it must start without loader warnings |
+| `install-test` | Linux, Windows | runs the `install.sh` / `install.ps1` assets against those assets (`--base-url`), checks the installed `folo` (and `folo-desktop`), runs the `PATH` line that `install.sh` prints, checks that a tampered archive is refused, and runs the installed Linux `folo` in an `ubuntu:22.04` container, where it must start without loader warnings |
 
 Targets: `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu` (runs on glibc 2.35 and newer, see below) and
 `aarch64-apple-darwin` (macOS 11+). The Windows programs, `folo.exe` and `folo-desktop.exe`, have the C runtime linked

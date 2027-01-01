@@ -103,5 +103,10 @@ say "installed $dir/folo"
 
 case ":$PATH:" in
   *":$dir:"*) ;;
-  *) say "add $dir to your PATH, e.g. echo 'export PATH=\"$dir:\$PATH\"' >> ~/.profile" ;;
+  *)
+    # zsh, the default shell on macOS, does not read ~/.profile. The folder is quoted twice: for the file and for echo.
+    case "${SHELL:-}" in */zsh) rc=.zshrc ;; *) rc=.profile ;; esac
+    quoted=$(printf '%s' "$dir" | sed -e 's/[\\"$`]/\\&/g' -e "s/'/'\\\\''/g")
+    say "add $dir to your PATH, e.g. echo 'export PATH=\"$quoted:\$PATH\"' >> ~/$rc"
+    ;;
 esac

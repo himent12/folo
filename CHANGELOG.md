@@ -54,6 +54,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   on the cores that `taskset` allows ([docs/PYTHON.md](docs/PYTHON.md#exported-models-onnx-openvino-tensorrt)).
 - The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`
   ([docs/PYTHON.md](docs/PYTHON.md)).
+- The line that `install.sh` prints for `PATH` works in zsh, the default shell on macOS: it names `~/.zshrc` there. zsh
+  does not read `~/.profile`, so `folo` was not found. The line also works when the folder name has an apostrophe, a
+  dollar sign, a backtick or a double quote ([scripts/README.md](scripts/README.md)).
 - A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
   had ended, for example during a long validation. It is now `interrupted`, like the runs that were waiting, and its
   log says how to resume it ([docs/API.md](docs/API.md)).
