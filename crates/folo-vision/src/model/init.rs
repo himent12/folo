@@ -1,7 +1,7 @@
 //! Shared layer construction for v1 and v2 detectors.
 
-use folo_core::Tensor;
 use folo_core::rng::Rng;
+use folo_core::{Shape, Tensor};
 use folo_nn::io::{Metadata, ModelConfig};
 use folo_nn::{
     Activation, BN_EPS, BN_MOMENTUM, BatchNorm2d, Conv2d, Conv2dConfig, ConvBnAct, Linear, Result, init,
@@ -55,6 +55,21 @@ pub(super) enum LayerInit<'a> {
 }
 
 impl LayerInit<'_> {
+    /// A tensor of zeros that a file or a copy overwrites.
+    fn empty(&self, shape: impl Into<Shape>) -> Tensor {
+        let shape = shape.into();
+        match self {
+            // Ordinary memory. A buffer of the engine's cache goes back there when the model moves to a GPU, and the
+            // cache keeps it, because it was once missing.
+            Self::Load(_) => {
+                let zeros = vec![0f32; shape.numel()];
+                Tensor::from_vec(zeros, shape).expect("a zero for each element")
+            }
+            // A training run asks the cache for them again.
+            Self::Ema(_) | Self::Seeded(_) => Tensor::zeros(shape),
+        }
+    }
+
     /// Whether the tensors come from a fused file, which holds folded scales inside its convolutions.
     pub(super) fn is_fused_load(&self) -> bool {
         matches!(self, Self::Load(m) if m.fused)
@@ -84,7 +99,7 @@ impl LayerInit<'_> {
             Self::Load(_) | Self::Ema(_) => {
                 // A fused file already contains the bias. Folded parameters have gradients off.
                 let fused = self.is_fused_load();
-                let conv = Self::zero_conv(cfg.bias(fused), !fused);
+                let conv = self.empty_conv(cfg.bias(fused), !fused);
                 ConvBnAct { conv, bn: (!fused).then(|| self.batch_norm(c2)), act }
             }
         }
@@ -94,21 +109,21 @@ impl LayerInit<'_> {
         self.conv_with(c1, c2, k, s, 1, Activation::Silu)
     }
 
-    fn zero_conv(cfg: Conv2dConfig, requires_grad: bool) -> Conv2d {
-        let zeros = |shape: &[usize]| {
-            let t = Tensor::zeros(shape);
+    fn empty_conv(&self, cfg: Conv2dConfig, requires_grad: bool) -> Conv2d {
+        let empty = |shape: &[usize]| {
+            let t = self.empty(shape);
             t.set_requires_grad(requires_grad);
             t
         };
-        let weight = zeros(&cfg.weight_shape());
-        let bias = cfg.bias.then(|| zeros(&[cfg.out_channels]));
+        let weight = empty(&cfg.weight_shape());
+        let bias = cfg.bias.then(|| empty(&[cfg.out_channels]));
         Conv2d::from_tensors(cfg, weight, bias).expect("validated detector convolution")
     }
 
     pub(super) fn conv2d(&mut self, cfg: Conv2dConfig) -> Conv2d {
         match self {
             Self::Seeded(i) => Conv2d::new(cfg, i.rng),
-            Self::Load(_) | Self::Ema(_) => Self::zero_conv(cfg, true),
+            Self::Load(_) | Self::Ema(_) => self.empty_conv(cfg, true),
         }
     }
 
@@ -124,8 +139,8 @@ impl LayerInit<'_> {
         match self {
             Self::Seeded(i) => Linear::new(inputs, outputs, bias, i.rng),
             Self::Load(_) | Self::Ema(_) => Linear {
-                weight: Tensor::zeros([outputs, inputs]).requires_grad_(),
-                bias: bias.then(|| Tensor::zeros([outputs]).requires_grad_()),
+                weight: self.empty([outputs, inputs]).requires_grad_(),
+                bias: bias.then(|| self.empty([outputs]).requires_grad_()),
             },
         }
     }
@@ -143,15 +158,15 @@ impl LayerInit<'_> {
     pub(super) fn uniform(&mut self, shape: [usize; 4], bound: f64) -> Tensor {
         match self {
             Self::Seeded(i) => init::uniform(shape, bound, i.rng),
-            Self::Load(_) | Self::Ema(_) => Tensor::zeros(shape),
+            Self::Load(_) | Self::Ema(_) => self.empty(shape),
         }
     }
 
-    pub(super) fn randn(&mut self, shape: impl Into<folo_core::Shape>, std: f32) -> Tensor {
+    pub(super) fn randn(&mut self, shape: impl Into<Shape>, std: f32) -> Tensor {
         let shape = shape.into();
         match self {
             Self::Seeded(i) => Tensor::randn(shape, 0.0, std, i.rng),
-            Self::Load(_) | Self::Ema(_) => Tensor::zeros(shape),
+            Self::Load(_) | Self::Ema(_) => self.empty(shape),
         }
     }
 }
