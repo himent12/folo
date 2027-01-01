@@ -200,6 +200,54 @@ fn labels_and_crops_match_the_records_of_an_image_folder() {
 }
 
 #[test]
+fn pictures_never_replace_the_depth_map_or_the_mask_of_an_input() {
+    let t = save_fixture("cli-predict-save-masks-protected");
+    std::fs::create_dir_all(t.join("set/images")).unwrap();
+    std::fs::copy(t.join("in/a/same.png"), t.join("set/images/x.png")).unwrap();
+    for (folder, file) in [("depths", "depth map"), ("masks", "mask")] {
+        let kept = t.join("set").join(folder).join("x.png");
+        std::fs::create_dir(kept.parent().unwrap()).unwrap();
+        image::GrayImage::from_pixel(32, 32, image::Luma([1])).save(&kept).unwrap();
+        let before = std::fs::read(&kept).unwrap();
+        let text = format!("would overwrite the {file} of");
+        let _link = DirLink::new(kept.parent().unwrap(), t.join(format!("to-{folder}")));
+        for save in [format!("@set/{folder}"), format!("@to-{folder}")] {
+            t.err_msg(2, "usage", &text, &format!("predict --model @model.folo @set/images --save {save}"));
+            assert_eq!(std::fs::read(&kept).unwrap(), before, "{save}");
+        }
+        let mut cmd = folo_cmd();
+        cmd.current_dir(t.join("set/images")).args(["predict", "--json", "--device", "cpu", "x.png"]);
+        cmd.args(["--model", s(&t.join("model.folo")), "--save", &format!("../{folder}")]);
+        let (code, lines, human) = run_cmd_json(&mut cmd);
+        assert!(code == 2 && vs(&lines[0]["error"]["message"]).contains(&text), "{human}");
+        assert_eq!(std::fs::read(&kept).unwrap(), before);
+    }
+}
+
+#[test]
+fn crops_never_replace_the_mask_of_another_input() {
+    let t = fixture("cli-predict-crop-masks");
+    let mask = t.join("set/masks/crops/person/a_0.png");
+    for folder in ["set/images/crops/person", "set/masks/crops/person"] {
+        std::fs::create_dir_all(t.join(folder)).unwrap();
+    }
+    for image in ["set/images/a.png", "set/images/crops/person/a_0.png"] {
+        std::fs::copy(t.join("in/a.png"), t.join(image)).unwrap();
+    }
+    image::GrayImage::from_pixel(64, 64, image::Luma([1])).save(&mask).unwrap();
+    let before = std::fs::read(&mask).unwrap();
+    let command = "predict --model @model.folo @set/images/a.png @set/images/crops/person/a_0.png --conf 0 \
+                   --multi-label --classes person --save-crop";
+    t.ok(&format!("{command} --save @out"));
+    assert!(t.join("out/crops/person/a_0.png").is_file());
+    // The mask of an image that is skipped counts too, and so does one that no path finds before `missing` is created.
+    for save in ["@set/masks", "@set/masks --max-frames 1", "@set/masks/missing/.. --max-frames 1"] {
+        t.err_msg(1, "io_error", "depth maps or masks", &format!("{command} --save {save}"));
+        assert_eq!(std::fs::read(&mask).unwrap(), before, "{save}");
+    }
+}
+
+#[test]
 fn labels_never_replace_the_labels_of_the_inputs() {
     let t = save_fixture("cli-predict-save-txt-protected");
     std::fs::create_dir_all(t.join("set/images")).unwrap();

@@ -284,24 +284,53 @@ fn label_files_are_numbered_and_never_replace_the_labels_of_an_input() {
 
     // The same for a label that is a link to a file elsewhere, which does not have to exist.
     for (image, target) in [("flat/c.jpg", "b.txt"), ("flat/d.jpg", "missing.txt")] {
-        let link = root.join(image).with_extension("txt");
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(target, &link).is_ok();
-        // Windows allows this only with a privilege.
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_file(target, &link).is_ok();
-        if linked {
+        if link_file(target, &root.join(image).with_extension("txt")) {
             fs::write(root.join(image), b"original").unwrap();
             assert_eq!(planned("flat", &images(&[image])).unwrap_err().code, "usage", "{image}");
         }
     }
+
+    // Any output can lead to any file of the dataset: here the mask is a link to a file with the name of a label, and then
+    // that file is a link too. To replace it would change the mask.
+    for name in ["masks/a.png", "old/labels/a.txt"] {
+        fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+    }
+    let label = root.join("old/labels/a.txt");
+    fs::write(&label, b"original").unwrap();
+    let image = images(&["images/a.png"]);
+    planned("old/labels", &image).unwrap();
+    let keeps_mask = || {
+        let e = planned("old/labels", &image).unwrap_err();
+        assert!(
+            e.message.starts_with("--save-txt would overwrite the mask of the input image"),
+            "{}",
+            e.message
+        );
+    };
+    if link_file(&label, &root.join("masks/a.png")) {
+        keeps_mask();
+        fs::rename(&label, root.join("old/labels/original.png")).unwrap();
+        assert!(link_file("original.png", &label));
+        keeps_mask();
+    }
+}
+
+/// Makes `link` lead to the file `target`. `false` on Windows without the privilege for it.
+fn link_file(target: impl AsRef<Path>, link: &Path) -> bool {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as symlink_file;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file;
+    symlink_file(target, link).is_ok()
 }
 
 #[test]
-fn depth_maps_are_numbered_and_no_output_replaces_the_map_of_an_input() {
+fn depth_maps_are_numbered_and_no_output_replaces_the_map_or_mask_of_an_input() {
     let t = TestDir::new("predict-save-maps");
     let root = test_root(&t);
-    for name in ["images/val/a.jpg", "images/val/a.png", "depths/val/a.png", "labels/val/a.txt"] {
+    let files =
+        ["images/val/a.jpg", "images/val/a.png", "depths/val/a.png", "masks/val/a.png", "labels/val/a.txt"];
+    for name in files {
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, b"original").unwrap();
@@ -313,13 +342,15 @@ fn depth_maps_are_numbered_and_no_output_replaces_the_map_of_an_input() {
     let pictures = |dir: &str| plan(&root.join(dir), &images, 1, 9, false);
     let paths: Vec<_> = pictures("out").unwrap().iter().map(|d| d.path().to_owned()).collect();
     assert_eq!(paths, ["a.jpg", "a.png"].map(|n| root.join("out/val").join(n)));
-    for (flag, planned) in [("--save-maps", planned("depths")), ("--save", pictures("depths"))] {
-        let e = planned.unwrap_err();
-        assert!(
-            e.message.starts_with(&format!("{flag} would overwrite the depth map of the input image")),
-            "{}",
-            e.message
-        );
+    for (dir, file) in [("depths", "depth map"), ("masks", "mask")] {
+        for (flag, planned) in [("--save-maps", planned(dir)), ("--save", pictures(dir))] {
+            let e = planned.unwrap_err();
+            assert!(
+                e.message.starts_with(&format!("{flag} would overwrite the {file} of the input image")),
+                "{}",
+                e.message
+            );
+        }
     }
 }
 

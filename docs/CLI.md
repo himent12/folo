@@ -313,9 +313,11 @@ including images skipped by either flag. Copies may go through linked folders, b
 replace a directory link itself. FOLO also protects input entries and the targets that dangling
 input links could reach after output folders are created. These conflicts produce a `usage` error
 naming the threatened input or directory link before any copies are written.
-The [depth map](DATA.md#depth-maps) of an input is protected too, because the copy of `images/val/a.png` has the same
-name as `depths/val/a.png`. Existing unrelated output files can still be replaced. If an I/O error prevents checking a
-write, the affected write fails with `io_error`. An image that fails to decode never attempts a write.
+The [depth map](DATA.md#depth-maps) and the [mask](DATA.md#semantic-segmentation-masks) of an input are protected too,
+because the copy of `images/val/a.png` has the same name as `depths/val/a.png` and `masks/val/a.png`. `predict` does not
+read `data.yaml`, so it does not know another `masks_dir`. Existing unrelated output files can still be replaced. If an
+I/O error prevents checking a write, the affected write fails with `io_error`. An image that fails to decode never
+attempts a write.
 
 ### Class filters, labels and crops
 
@@ -361,8 +363,8 @@ cannot be read gets none. A `--save` folder where a label file would replace an 
 
 Crops show the input without annotations. `<box>` is the index of the box in the record's `boxes`, and a box outside
 the image has no crop. Characters that are not valid in a file name become `_` in the class folder. Crops are never
-written to a folder that holds inputs. Neither option removes files of an earlier run, so use a new folder when the
-detections can change.
+written to a folder that holds inputs, or their labels, depth maps or masks: that is an `io_error`. Neither option
+removes files of an earlier run, so use a new folder when the detections can change.
 
 Each file appears only when complete, first the labels and crops and then the annotated copy. A folder that is in the
 place of one of them stops the command before anything of that image is replaced. After another write error, such as a
