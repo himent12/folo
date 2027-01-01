@@ -9,7 +9,7 @@ import type { BrowserEngine, FoloTrackedBox, FoloTrackOptions, Tracker } from '$
 import type { CsvCell } from '$lib/tableExport';
 import { toast } from '$lib/ui/toast';
 import { exportTracksCsv as downloadTracksCsv, exportTracksJson as downloadTracksJson } from './export';
-import type { MediaMode } from './media';
+import type { FrameMeta, MediaMode } from './media';
 import { perClassConfKey, type PerClassConfMap } from './perClassConf';
 import { filterIouFor, predPresetKey, score } from './predict';
 
@@ -45,6 +45,36 @@ export function trackerOptionsForConf(conf: number, countsSkipped = false): Folo
 export function skippedFrames(previousMs: number | null, currentMs: number | null): number {
   const steps = previousMs === null || currentMs === null ? 0 : Math.round((currentMs - previousMs) * TRACK_FPS / 1000);
   return Number.isFinite(steps) ? Math.max(0, steps - 1) : 0;
+}
+
+/** How much longer than the shortest delay a camera picture can take, in ms. Then the camera's time has stopped or jumped. */
+const CAMERA_TOLERANCE_MS = 100;
+
+/**
+ * Counts the pictures of a 30 fps camera to skip before each tracked picture. Every picture gets one time on the clock: the
+ * camera's own time plus the shortest delay so far, or the time when it was copied if the camera gave none. The tracker has its
+ * own time, which each result moves by at least one step. When a slow camera shows a picture to several results, that time gets
+ * ahead, and the next difference is shorter.
+ */
+class PictureClock {
+  #delay = Infinity; #time: number | null = null;
+
+  /** Pictures to skip before this one. 0 for the first one and without a time. */
+  next(meta: FrameMeta | null): number {
+    if (!meta) { this.clear(); return 0; }
+    const { timestampMs: clock, cameraMs: camera = null } = meta; let time = clock;
+    if (camera !== null) {
+      const delay = clock - camera;
+      if (delay < this.#delay || delay > this.#delay + CAMERA_TOLERANCE_MS) this.#delay = delay;
+      time = camera + this.#delay;
+    }
+    const skipped = skippedFrames(this.#time, time);
+    // Rounding puts the tracker at most half a step ahead of the clock. Repeats must not put it further.
+    this.#time = camera === null || this.#time === null ? time : Math.min(this.#time + (skipped + 1) * 1000 / TRACK_FPS, clock + 500 / TRACK_FPS);
+    return skipped;
+  }
+
+  clear(): void { this.#delay = Infinity; this.#time = null; }
 }
 
 export function formatBoxChipText(box: Pick<ViewBox, 'class' | 'score' | 'track_id'>, classes: readonly string[], showScore: boolean): string {
@@ -122,7 +152,7 @@ export const buildTrackExportCsvRows = (observations: readonly TrackObservation[
 
 export interface UseTrackingInput {
   engine: BrowserEngine; browserOff: () => string | null; mediaMode: () => MediaMode; mediaKey: () => string | null;
-  frameKey?: () => string | null; frameMeta?: () => { frame: number; timestampMs: number } | null;
+  frameKey?: () => string | null; frameMeta?: () => FrameMeta | null;
   predMatchesFrame?: () => boolean; sourceName?: () => string; modelId: () => string | null; modelName?: () => string | null;
   classes: () => readonly string[]; pred: () => Prediction | null; conf: () => number; perClassConf?: () => PerClassConfMap;
   iou: () => number; maxDet: () => number; o2o: () => boolean; maxObservations?: number;
@@ -137,8 +167,8 @@ export function useTracking(input: UseTrackingInput) {
   const activeCount = signal(0), trails = signal<TrackTrail[]>([]), summary = signal<TrackSessionSummary>(EMPTY_TRACK_SUMMARY);
   const trackedFrame = signal<{ pred: Prediction; frameKey: string | null; threshKey: string; boxes: PredictBox[] } | null>(null), trackerReadyTick = signal(0);
   let tracker: Tracker | null = null, trackerConf: number | null = null, trackerThreshKey = '', trackerSeq = 0;
-  let alive = true, lastProcessedPred: Prediction | null = null, lastProcessedFrameKey: string | null = null, lastTrackedMs: number | null = null, fallbackFrame = 0;
-  const activeTrackedClasses = new Set<number>(), trailHistory = new TrackTrailHistory();
+  let alive = true, lastProcessedPred: Prediction | null = null, lastProcessedFrameKey: string | null = null, fallbackFrame = 0;
+  const activeTrackedClasses = new Set<number>(), trailHistory = new TrackTrailHistory(), pictures = new PictureClock();
   const trackHistory = new TrackHistoryRecorder(input.maxObservations ?? MAX_TRACK_OBSERVATIONS, MAX_TRACK_SUMMARIES);
 
   const curThreshKey = () => `${input.conf()}|${perClassConfKey(input.perClassConf?.())}`;
@@ -146,7 +176,7 @@ export function useTracking(input: UseTrackingInput) {
   const disabledReason = computed(() => input.browserOff() ? NO_WASM_TIP : (loadError.get() ?? (input.engine.capabilities.tracker === false ? NO_TRACKER_TIP : null)));
 
   function clearOutputs(ignorePred: Prediction | null = null) {
-    trailHistory.clear(); trackHistory.clear(); activeTrackedClasses.clear(); fallbackFrame = 0; lastTrackedMs = null;
+    trailHistory.clear(); trackHistory.clear(); activeTrackedClasses.clear(); fallbackFrame = 0; pictures.clear();
     trails.set([]); activeCount.set(0); summary.set(EMPTY_TRACK_SUMMARY); trackedFrame.set(null);
     lastProcessedPred = ignorePred; lastProcessedFrameKey = null;
   }
@@ -215,10 +245,9 @@ export function useTracking(input: UseTrackingInput) {
       lastProcessedPred = p; lastProcessedFrameKey = fk;
       const c = input.conf(), pcc = input.perClassConf?.(), eff = effectiveMinConf(c, pcc), cls = input.classes();
       const eligible = p.boxes.filter((b) => { const t = thresholdForClass(b.class, c, pcc); return b.score >= t || (b.score >= Math.min(0.1, t) && b.score < eff && activeTrackedClasses.has(b.class)); });
-      const meta = input.frameMeta?.(), trackedMs = meta?.timestampMs ?? null, skipped = skippedFrames(lastTrackedMs, trackedMs);
-      if (skipped > 0) tracker.skipFrames?.(skipped);
       // After a reset, the picture on screen can be tracked again. The new tracker has then seen it, so its time counts.
-      lastTrackedMs = trackedMs;
+      const meta = input.frameMeta?.() ?? null, skipped = pictures.next(meta);
+      if (skipped > 0) tracker.skipFrames?.(skipped);
       const tracked = tracker.update(filterDetections(eligible, { conf: Math.min(0.1, eff), iou: filterIouFor(p, input.iou(), input.o2o()), maxDet: input.maxDet() }));
       for (const t of tracked) activeTrackedClasses.add(t.class);
       const boxes: PredictBox[] = tracked.map((t) => ({ class: t.class, name: cls[t.class] ?? t.name, score: t.score, x1: t.x1, y1: t.y1, x2: t.x2, y2: t.y2, track_id: t.track_id }));

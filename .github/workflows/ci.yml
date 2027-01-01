@@ -156,14 +156,15 @@ jobs:
         env:
           ATTEMPTS: ${{ runner.environment == 'self-hosted' && runner.os == 'Windows' && '2' || '1' }}
         run: bash tools/ci-retry.sh cargo clippy --locked --workspace --all-targets -- -D warnings
-      # A type check only: nothing is linked or run on macOS. folo-ffi brings in the engine crates and needs no C
-      # compiler for macOS, unlike folo-cli and folo-server (docs/CI.md, Rust workspace).
+      # A type check only, with the tests: nothing is linked or run on macOS. Except for folo-core (arm.yml), no other
+      # job notices when the tests of these crates do not compile for ARM. They need no C compiler for macOS, unlike
+      # folo-cli and folo-server (docs/CI.md, Rust workspace). A new engine crate belongs in the list.
       - name: macOS check (library crates)
         if: matrix.os == 'linux' && matrix.shard == 'check'
         shell: bash
         run: |
           rustup target add aarch64-apple-darwin
-          cargo check --locked -p folo-ffi --target aarch64-apple-darwin
+          cargo check --locked --all-targets --target aarch64-apple-darwin -p folo-core -p folo-gpu -p folo-nn -p folo-data -p folo-vision -p folo-world -p folo-omni -p folo-ffi
       # tools/test-tmp.sh points FOLO_TEST_TMP and the temp dir (TMPDIR / TMP / TEMP) at a fresh folder under
       # $RUNNER_TEMP and fails the step if the tests left a `folo-*` entry there (docs/CI.md, Test temp dirs).
       - name: test engine

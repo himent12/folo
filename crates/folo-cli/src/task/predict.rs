@@ -6,7 +6,7 @@ use std::time::Instant;
 use folo_api::json;
 use folo_core::Device;
 use folo_data::Image;
-use folo_vision::{NmsConfig, Precision};
+use folo_vision::{InputSize, NmsConfig, Precision};
 use serde_json::{Value, json};
 
 use super::infer::load;
@@ -26,7 +26,7 @@ const FLAGS: [&str; 12] = [
     "sources",
     "batch",
     "imgsz",
-    // The input is always square.
+    // What every task does without `--rect`.
     "square",
     "device",
     "half",
@@ -36,8 +36,10 @@ const FLAGS: [&str; 12] = [
     "vid_stride",
     "max_frames",
 ];
+/// The flag of a task that sees the whole image, with padding around it.
+const RECT_FLAG: &str = "rect";
 /// The flags of a task that finds objects.
-const OBJECT_FLAGS: [&str; 5] = ["conf", "iou", "agnostic_nms", "classes", "multi_label"];
+const OBJECT_FLAGS: [&str; 6] = [RECT_FLAG, "conf", "iou", "agnostic_nms", "classes", "multi_label"];
 /// The flags of a task with label files.
 const LABEL_FLAGS: [&str; 2] = ["save_txt", "save_conf"];
 
@@ -85,7 +87,7 @@ pub(super) fn objects<T: FindTask>(file: &TaskFile, args: PredictArgs, out: Out)
 
     let mut total = 0;
     let tally = run.images(
-        |run, images| T::predict(&run.model, images, run.imgsz, &nms),
+        |run, images| T::predict(&run.model, images, run.size, &nms),
         |run, shot, image, found: Vec<T::Found>| {
             let labels = T::LABELS.filter(|_| run.args.save_txt);
             let labels = labels.map(|labels| SideFile::Labels(labels(&found, shot.size, run.args.save_conf)));
@@ -112,11 +114,15 @@ pub(super) fn objects<T: FindTask>(file: &TaskFile, args: PredictArgs, out: Out)
         },
     )?;
     // A ranking is as long for every image.
-    run.finish(&tally, (!T::RANKS).then_some((T::FOUND, total)), |_| {})
+    run.finish(&tally, (!T::RANKS).then_some((T::FOUND, total)), |record| {
+        if !T::RANKS {
+            record[RECT_FLAG] = json!(run.size.rect);
+        }
+    })
 }
 
 pub(super) fn maps<T: MapTask>(file: &TaskFile, args: PredictArgs, out: Out) -> Result<(), CliError> {
-    check_flags("predict", T::NAME, &args.explicit, &[&FLAGS[..], T::FLAGS].concat())?;
+    check_flags("predict", T::NAME, &args.explicit, &[&FLAGS, &[RECT_FLAG][..], T::FLAGS].concat())?;
     let nms = NmsConfig::default();
     let batch = Some(args.batch);
     check_infer_args("predict", nms.conf, nms.iou, args.max_det, args.imgsz, bounds::INFER_IMGSZ, batch)?;
@@ -126,7 +132,7 @@ pub(super) fn maps<T: MapTask>(file: &TaskFile, args: PredictArgs, out: Out) -> 
     }
 
     let tally = run.images(
-        |run, images| T::predict(&run.model, images, run.imgsz),
+        |run, images| T::predict(&run.model, images, run.size),
         |run, shot, image, map: T::Map| {
             T::check_map(&run.model, &map)?;
             let encoded = run.args.save_maps.then(|| T::encode(&map, &run.args)).transpose()?;
@@ -144,6 +150,7 @@ pub(super) fn maps<T: MapTask>(file: &TaskFile, args: PredictArgs, out: Out) -> 
     )?;
     let maps = run.args.save_maps;
     run.finish(&tally, None, |record| {
+        record[RECT_FLAG] = json!(run.size.rect);
         if maps {
             T::report_files(&run.args, record);
         }
@@ -157,7 +164,7 @@ struct Run<T: Task> {
     model: T::Model,
     device: Device,
     precision: Precision,
-    imgsz: u32,
+    size: InputSize,
     out: Out,
     started: Instant,
 }
@@ -172,8 +179,8 @@ impl<T: Task> Run<T> {
     ) -> Result<Self, CliError> {
         let inputs = Inputs::open(&mut args, T::NAME, maps)?;
         let (model, device, precision) = load::<T>("predict", file, &args.runtime)?;
-        let imgsz = args.imgsz.unwrap_or(file.imgsz());
-        Ok(Run { args, inputs, model, device, precision, imgsz, out, started: Instant::now() })
+        let size = InputSize { imgsz: args.imgsz.unwrap_or(file.imgsz()), rect: args.rect };
+        Ok(Run { args, inputs, model, device, precision, size, out, started: Instant::now() })
     }
 
     /// Predicts the images batch by batch, and gives each that could be read to `done` with its result.
@@ -253,7 +260,7 @@ impl<T: Task> Run<T> {
         let mean = [0, 1].map(|k| counted.iter().map(|t| t[k]).sum::<f64>() / counted.len().max(1) as f64);
         let (args, done) = (&self.args, times.len());
         let mut record = json!({
-            "event": "done", "task": T::NAME, "images": done, "failed": unreadable, "imgsz": self.imgsz,
+            "event": "done", "task": T::NAME, "images": done, "failed": unreadable, "imgsz": self.size.imgsz,
             "mean_timing": timing(mean), "seconds": self.started.elapsed().as_secs_f64(),
             "saved_to": args.save.as_ref().map(record_path),
         });

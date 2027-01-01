@@ -40,9 +40,9 @@ use folo_api::json;
 use folo_data::Image;
 use folo_nn::Module;
 use folo_nn::io::{CustomMetadata, FoloFile, Purpose};
-use folo_vision::NmsConfig;
 use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use folo_vision::preset::FAST_IOU;
+use folo_vision::{InputSize, NmsConfig};
 use serde_json::{Value, json};
 
 use crate::bench::{rt_err, usage_err};
@@ -99,7 +99,7 @@ trait FindTask: Task {
     fn predict(
         model: &Self::Model,
         images: &[Image],
-        imgsz: u32,
+        size: InputSize,
         nms: &NmsConfig,
     ) -> folo_vision::Result<Vec<Vec<Self::Found>>>;
     /// Class and score of an object.
@@ -124,7 +124,8 @@ trait MapTask: Task {
         Ok(())
     }
     /// The map of each image, in its size.
-    fn predict(model: &Self::Model, images: &[Image], imgsz: u32) -> folo_vision::Result<Vec<Self::Map>>;
+    fn predict(model: &Self::Model, images: &[Image], size: InputSize)
+    -> folo_vision::Result<Vec<Self::Map>>;
     /// Fails if a map is no answer, like that of a model with damaged weights, and [`MapTask::predict`] does not.
     fn check_map(_model: &Self::Model, _map: &Self::Map) -> Result<(), CliError> {
         Ok(())
