@@ -35,13 +35,13 @@ fn write_folo_export_with(
         let (mut model, _) = FoloV2Model::from_file(file, Purpose::Inference).map_err(nn)?;
         model.fuse().map_err(nn)?;
         out_meta.fused = true;
-        output.write_with(|w| folo_nn::io::write_export(w, &out_meta, model.state(), dtype).map_err(nn))
+        output.write_folo(|w| folo_nn::io::write_export(w, &out_meta, model.state(), dtype), nn)
     } else if fused {
         let tensors = file.inference_tensors().map_err(nn)?;
-        output.write_with(|w| folo_nn::io::write_export(w, &out_meta, tensors, dtype).map_err(nn))
+        output.write_folo(|w| folo_nn::io::write_export(w, &out_meta, tensors, dtype), nn)
     } else {
         let (model, _) = Detector::from_file(file, Purpose::Inference).map_err(nn)?;
-        output.write_with(|w| folo_nn::io::write_weights(w, &out_meta, &model).map_err(nn))
+        output.write_folo(|w| folo_nn::io::write_weights(w, &out_meta, &model), nn)
     }
 }
 
