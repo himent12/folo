@@ -1,15 +1,22 @@
-//! What one client or one busy pool may cost the others. A test binary of its own: it counts the process's allocations
-//! and fills the global rayon pool.
+//! What one client or one busy pool may cost the others, and what a server keeps when nobody uses it. A test binary of
+//! its own: it counts the process's allocations, fills the global rayon pool and reads the engine's buffer cache.
+
+mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use folo_server::{Fingerprint, MockStore, Options, Server};
+use common::{Http, wait_async};
+use folo_core::cpu::buffer_cache_bytes;
+use folo_server::api::{Run, RunStatus};
+use folo_server::{Fingerprint, MockStore, Options, RealStore, Server};
 use folo_test_support::TestDir;
+use serde_json::json;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -127,4 +134,33 @@ fn dataset_checks_do_not_wait_for_the_global_rayon_pool() {
     drop(release);
     check.join().unwrap().unwrap();
     assert_eq!(got.expect("the check waited for the global pool").files, files);
+}
+
+/// A training run on the CPU leaves its buffers in the engine's cache. They go even if no request follows.
+#[test]
+fn an_idle_server_keeps_no_cpu_buffers_of_a_finished_run() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TestDir::new("serving-limits-idle");
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    rt.block_on(async {
+        // The models are kept for longer than the test, so that only the release of buffers can empty the cache.
+        let store =
+            RealStore::open(dir.join("home")).gpu_idle_release(Duration::from_millis(500), 10 * PATIENCE);
+        let app = Http::from_store(Arc::new(store));
+        let ds = app.synth_ds("idle", 6).await;
+        let train = json!({ "dataset_id": ds.id, "epochs": 1, "batch": 4, "imgsz": 64, "device": "cpu" });
+        let run: Run = app.post("/api/runs", train).await;
+        let most = Cell::new(0);
+        let done = app
+            .wait_run(&run.id, 5 * PATIENCE, |r| {
+                most.set(most.get().max(buffer_cache_bytes()));
+                !r.status.is_active()
+            })
+            .await;
+        assert_eq!(done.status, RunStatus::Completed);
+        assert!(most.get() > 0, "the run never used the cache, so this test shows nothing");
+        wait_async("the buffers are freed", PATIENCE, || async { (buffer_cache_bytes() == 0).then_some(()) })
+            .await;
+    });
+    rt.shutdown_timeout(Duration::from_secs(10));
 }

@@ -1,4 +1,7 @@
 //! Idle sweeper that releases cached GPU and CPU buffers, predictors and image memory after inference inactivity.
+//!
+//! Predictions, evaluations, profiles, benchmarks and training runs count as activity. Reinforcement learning and world
+//! runs do not: a release can fall into one of them. It frees only buffers that are not in use, so no result changes.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -20,6 +23,8 @@ pub(super) struct GpuIdle {
     gpu: AtomicUsize,
     /// Whether requests, runs or dropped models may have left CPU buffers in the engine's cache since it was emptied.
     cpu_used: AtomicBool,
+    /// When a training run was last seen. Runs do not go through [`GpuIdle::using`].
+    run_ms: AtomicU64,
     pub(super) release_after_ms: AtomicU64,
     pub(super) predictors_after_ms: AtomicU64,
 }
@@ -33,6 +38,7 @@ impl GpuIdle {
             gpu_used: AtomicBool::new(false),
             gpu: AtomicUsize::new(0),
             cpu_used: AtomicBool::new(false),
+            run_ms: AtomicU64::new(0),
             release_after_ms: AtomicU64::new(GPU_IDLE_RELEASE.as_millis() as u64),
             predictors_after_ms: AtomicU64::new(PREDICTOR_IDLE.as_millis() as u64),
         }
@@ -64,10 +70,19 @@ impl GpuIdle {
         unused
     }
 
+    /// Notes that a training run is queued or active, or has just ended.
+    fn run_seen(&self) {
+        self.run_ms.store(self.now_ms(), Ordering::SeqCst);
+        self.cpu_used.store(true, Ordering::SeqCst);
+    }
+
     /// Frees the CPU buffers that the engine keeps for reuse (up to 1 GiB), once after each use and only when no request
-    /// has needed them for the release time. Returns whether it did.
+    /// or run has needed them for the release time. Returns whether it did.
     fn release_cpu_buffers(&self) -> bool {
-        let release = self.unused() && self.cpu_used.swap(false, Ordering::SeqCst);
+        let release = self.unused()
+            && self.now_ms().saturating_sub(self.run_ms.load(Ordering::SeqCst))
+                >= self.release_after_ms.load(Ordering::Relaxed)
+            && self.cpu_used.swap(false, Ordering::SeqCst);
         if release {
             folo_core::cpu::clear_buffer_cache();
         }
@@ -120,7 +135,7 @@ pub(super) fn spawn_idle_sweeper(
     runs: Weak<Runs>,
 ) {
     let spawned = std::thread::Builder::new().name("folo-gpu-idle".into()).spawn(move || {
-        let mut dropped = None;
+        let (mut dropped, mut runs_seen) = (None, 0);
         loop {
             let Some(tick) =
                 idle.upgrade().map(|g| g.release_after_ms.load(Ordering::Relaxed).clamp(50, 10_000) / 2)
@@ -134,8 +149,13 @@ pub(super) fn spawn_idle_sweeper(
                 return;
             };
             g.release_images(&images);
-            if g.active.load(Ordering::SeqCst) > 0 || runs.busy() {
-                g.cpu_used.store(true, Ordering::SeqCst);
+            // The counter also shows a run that started and ended since the last look.
+            let (busy, count) = (runs.busy(), runs.activity());
+            if busy || count != runs_seen {
+                runs_seen = count;
+                g.run_seen();
+            }
+            if busy || g.active.load(Ordering::SeqCst) > 0 {
                 continue;
             }
             let last = g.last_ms.load(Ordering::SeqCst);
@@ -209,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_buffers_are_freed_once_after_the_last_request() {
+    fn cpu_buffers_are_freed_once_after_the_last_request_or_run() {
         let idle = Arc::new(GpuIdle::new());
         drop(idle.using());
         assert!(!idle.release_cpu_buffers(), "before the release time");
@@ -221,5 +241,11 @@ mod tests {
         assert!(!idle.release_cpu_buffers(), "nothing has used the CPU since");
         drop(idle.using());
         assert!(idle.release_cpu_buffers());
+
+        idle.run_seen();
+        idle.release_after_ms.store(60_000, Ordering::Relaxed);
+        assert!(!idle.release_cpu_buffers(), "right after a run");
+        idle.release_after_ms.store(0, Ordering::Relaxed);
+        assert!(idle.release_cpu_buffers(), "no request has to follow");
     }
 }
