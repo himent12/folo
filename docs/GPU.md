@@ -392,6 +392,25 @@ against new in one process with the submission threads off (folo-n at 640, 40 ro
 f16 on tensor cores): `predict` b1 2.54 → 1.89 / 2.07 → 1.64 ms (−26 / −21%), planned forward b1 1.80 → 1.37 / 1.58 → 1.24 ms
 (−24 / −22%), planned forward b16 8.39 → 7.68 / 7.23 → 6.89 ms (−9 / −5%).
 
+**Independent steps side by side** (`context/plan/order.rs`, off by default: `ctx.set_plan_levels(true)` or
+`FOLO_GPU_PLAN_LEVELS=1`, for plans built afterwards). wgpu puts a barrier before a dispatch whose buffer the compute
+pass has already used in another way, and on Vulkan that barrier waits for all earlier dispatches. Plans reuse their
+buffers, so in the recorded order nearly every step waits for the one before it, needed or not. With levels, a step's
+level is one more than the highest level it depends on, by the declared access of every kernel (read after write, write
+after read, write after write; a buffer counts as one unit). A replay runs level after level: one
+`transition_resources` call announces what the level reads, and its second and later steps write buffers that the pass
+has not used yet. So a level needs one barrier. wgpu still tracks every buffer and adds any barrier that is missing.
+The results keep their bits. How much time it saves has not been measured reliably yet, so it stays off.
+
+- The plan holds more memory, because those buffers can't be reused within the pass: in f16 at 640 and batch 1 about
+  10 MB more for a Nano model and 5 MB more for a Small one. When that passes the limit per plan or can't be allocated,
+  the plan keeps the recorded order.
+- Every order is checked when its plan is built, in release builds too. No step may touch a buffer that another step of
+  its level writes, and every step must find the values it found in the recording. Otherwise the recorded order stays.
+- A replay starts its own compute pass. Plans shorter than a batch submit the open batch before they start, once it holds
+  a full batch.
+- `transition_resources` does nothing in a browser, so levels bring nothing there.
+
 Plans are keyed by the owner, the caller's key, the input's dims, dtype and logical byte size (checking that each
 replayed input buffer satisfies the recorded minimum extent, so 1-bucket-up pooled buffers hit the same plan), and
 the tensor-core switch; a key is recorded at its second sighting and replayed from the third. Before each replay the owner's

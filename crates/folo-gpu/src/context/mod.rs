@@ -64,6 +64,8 @@ pub const TENSOR_CORES_TURNED_OFF: &str =
 pub const ENV_NO_BIND_CACHE: &str = "FOLO_GPU_NO_BIND_CACHE";
 /// Environment variable disabling forward plans (`FOLO_GPU_NO_PLAN=1`).
 pub const ENV_NO_PLAN: &str = "FOLO_GPU_NO_PLAN";
+/// Environment variable running the independent steps of new forward plans side by side (`FOLO_GPU_PLAN_LEVELS=1`).
+pub const ENV_PLAN_LEVELS: &str = "FOLO_GPU_PLAN_LEVELS";
 /// Environment variable keeping every queue submission on the calling thread (`FOLO_GPU_NO_SUBMIT_THREADS=1`).
 pub const ENV_NO_SUBMIT_THREADS: &str = "FOLO_GPU_NO_SUBMIT_THREADS";
 /// Environment variable overriding [`GpuContext::set_flush_interval`].
@@ -349,6 +351,7 @@ struct Inner {
     static_cache: Mutex<StaticCache>,
     plan_epoch: AtomicU64,
     plans_on: AtomicBool,
+    plan_levels: AtomicBool,
     #[cfg(not(target_arch = "wasm32"))]
     submit_behind: AtomicBool,
     /// Started by the first full batch; `None` when no thread could be started.
@@ -356,6 +359,9 @@ struct Inner {
     submitter: OnceLock<Option<submit::Submitter>>,
     #[cfg(test)]
     pipeline_sets: AtomicU64,
+    /// The next buffer a plan asks for fails, once.
+    #[cfg(test)]
+    pub(crate) fail_plan_buffer: AtomicBool,
 }
 
 #[derive(Default)]
