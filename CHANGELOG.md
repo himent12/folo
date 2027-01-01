@@ -29,6 +29,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
   had ended, for example during a long validation. It is now `interrupted`, like the runs that were waiting, and its
   log says how to resume it ([docs/API.md](docs/API.md)).
+- `--half` ran slower without a word when the GPU's tensor cores failed to start: because its memory was full, the
+  driver refused them or their self-test gave a wrong result. `folo` now prints a note with the reason
+  ([docs/GPU.md](docs/GPU.md#tensor-cores-cooperative-matrices)).
 
 ### Changed
 - `main` now has the development version `0.2.0-dev` (`0.2.0.dev0` in Python wheels) and no longer calls itself 0.1.0.
