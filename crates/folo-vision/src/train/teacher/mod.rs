@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_nn::Module;
-use folo_nn::io::ModelFile;
 
 use crate::error::{Error, Result};
 use crate::loss::DistillAssignment;
