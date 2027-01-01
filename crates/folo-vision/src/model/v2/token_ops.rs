@@ -64,6 +64,8 @@ pub(super) struct TokenFusion {
     pub norm_res: bool,
     /// Fused LayerScale residual (7 slots).
     pub add: bool,
+    /// Fused transpose + LayerNorm + cast of an F16 map (7 slots).
+    pub norm_planes: bool,
     /// Fused bias + GELU (5 slots).
     pub act: bool,
 }
@@ -72,7 +74,7 @@ impl TokenFusion {
     pub(super) fn of(dev: folo_core::Device, in_checkpoint: bool) -> Self {
         let slots = folo_gpu::effective_storage_slots(dev).unwrap_or(0);
         let fits = |need| !in_checkpoint || slots >= need;
-        Self { attn: fits(8), norm_res: fits(9), add: fits(7), act: fits(5) }
+        Self { attn: fits(8), norm_res: fits(9), add: fits(7), norm_planes: fits(7), act: fits(5) }
     }
 }
 

@@ -38,7 +38,7 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   `SUBGROUP` (plus `SUBGROUP_BARRIER` for tensor cores) when supported. When `kernels::use_subgroups(ctx)` is true
   (native adapters with `SUBGROUP` and reported subgroup width `(32, 32)`; always `false` on `wasm32` / browser
   WebGPU), row reductions (`reduce_rows`, `arg_reduce_rows`), softmax (`softmax`, `softmax_backward`), normalization
-  (`layer_norm`, `norm_res_fwd`, `norm_res_train_fwd`, `norm_res_bwd_dx`, `norm_bwd_one_pass`, `group_norm`, `adagn_act`, BatchNorm), depthwise weight gradients (`conv2d_depthwise_grad`), partial
+  (`layer_norm`, `norm_res_fwd`, `norm_res_train_fwd`, `norm_res_bwd_dx`, `norm_bwd_one_pass`, `norm_planes_{fwd,bwd}`, `group_norm`, `adagn_act`, BatchNorm), depthwise weight gradients (`conv2d_depthwise_grad`), partial
   weight-gradient slab reductions (`conv2d_wgrad_reduce`), detection loss and suppression reductions (`det_bce_fwd`,
   `det_combine`, `det_aux_reduce`, `peak_suppress`), and gradient-norm reductions (`norm_partials_many`,
   `norm_scaled_{part,clip}`) use 1-barrier 32-wide subgroup reductions (`unscale_check_and_norm_many` uses 2-barrier
@@ -591,6 +591,7 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | softmax / log_softmax / fused bias+mask+softmax | `kernels::reduce::softmax`, `softmax_rows`, `softmax_bias_mask_forward` (`folo_gpu::try_bias_mask_softmax`) | f32, f16 (`softmax_bias_mask_fwd`: f32) | last dim, one workgroup per row, single-pass online softmax (Milakov–Gimelshein) caching up to 4 elements per thread in registers when `n ≤ 1024` (1 global read of `X`, 2-pass online for longer rows), using 1-barrier 32-wide `subgroupShuffleDown` + `subgroupShuffleXor` butterfly reductions with a portable shared-memory fallback; `softmax_bias_mask_fwd` (4 storage buffers, WebGPU baseline) fuses `scores + bias + optional mask -> softmax(-1)` in 1 dispatch with `vec4` 2-row 64-thread zero-barrier warp-per-row execution (`units ≤ 128`, `N ≤ 512`) and aliases `d_scores`/`d_bias` zero-copy in backward via `softmax_bwd_rows` |
 | [Fused Differentiable Bias + GELU/SiLU + Cast (`bias_act_fwd`, `bias_act_bwd_dx`, `bias_act_bwd`)](#differentiable-vit-block-training-fusions) | `kernels::bias_act::{bias_act_forward, bias_act_backward}` (`folo_gpu::try_bias_act`, `BiasAct::{Gelu, Silu}`) | independent f32/f16 per operand (`f32` arithmetic & IEEE-754-safe `f16` stores; `f32` `d_bias` accumulation) | 100% WebGPU-portable (`≤ 5` storage buffers, zero subgroups, zero floating-point atomics, `ForwardPlans`-compatible): single-dispatch `y = cast(act(f32(x) + f32(bias)))` saving only native-dtype `x` (and optional `bias`) via `custom_op_only_saved` (zero intermediate `x + bias` buffer), with single-read coalesced `(32, 8)` split-K `bias_act_bwd` + deterministic `split_col_sum_finish` (or 1-D `bias_act_bwd_dx` when `d_bias` is not needed), wired into `VitBlock::fc1` (`GELU`) and `SparseRefineLayer::ffn1` (`SiLU`) |
 | LayerNorm (+ AdaLN) / RMSNorm | `kernels::layer_norm::*` (`layer_norm/{mod,adaln,shader}.rs`) | f32, f16 activations; f32 or f16 params & per-batch AdaLN scale/shift; f32 stats & param grads | last dim (`[outer, d]` / `[B, S, d]`), 2-row 64-thread warp-per-row forward (`layer_norm_warp_fwd.wgsl`, or `layer_norm_warp_f16_fwd.wgsl` for f16 rows, zero barriers, zero shared memory) when 32-wide subgroups are active and `units ≤ 128` (`d ≤ 512` with `VEC4`), or from 512 rows on `units ≤ 256` (192 for f32 RMSNorm), falling back to one 256-thread workgroup per row (`units ≤ 1024` register-cached or streaming above, 1-barrier 32-wide subgroup or 8-barrier portable shared-memory tree), `vec4` loads/stores when `d % 4 == 0`, extreme-scale `ldexp` normalization guard, zero-copy strided `(offset, row_stride)` per-batch AdaLN `(1 + scale) * y + shift` (`norm_adaln_fwd` / `norm_adaln_bwd_dx`), and coalesced split-K `(32, 8)` column/sequence reductions (`norm_bwd_*` / `norm_adaln_bwd_*`) |
+| [LayerNorm from planes to tokens (`norm_planes_fwd`, `norm_planes_bwd`)](#layernorm-from-planes-to-tokens) | `kernels::layer_norm::{norm_planes_forward, norm_planes_backward}` (`folo_gpu::try_layer_norm_planes`) | f16 maps; f32 or f16 tokens & params; f32 stats & param grads | `[B, C, N]` planes → `[B, N, C]` tokens over `C ≤ 1024` channels in one dispatch, 32-wide subgroups; 5 bindings forward, 7 backward + `split_col_sum_finish` (ConvNeXt backbones) |
 | [Fused Gated-Residual + LayerNorm/AdaLN & Gated-Residual Add (`norm_res_fwd`, `norm_res_train_fwd`, `norm_res_bwd_{dx,dwb}`, `norm_bwd_one_pass`, `gated_res_add`, `gated_res_bwd[_dd]`, `split_col_sum_finish`)](#warp-per-row-normalization-and-fused-gated-residual-layernormadaln) | `kernels::layer_norm::{norm_residual_forward, norm_residual_train_forward, norm_residual_ln_backward, gated_residual_add, gated_residual_add_backward}` (`folo_gpu::{try_norm_residual_affine, try_gated_residual_add}` for training + inference; `folo_gpu::{try_norm_residual_adaln, try_gated_residual_add_nchw}` for inference) | independent f32/f16 per operand (`f32` arithmetic & IEEE-754-safe `f16` stores; `f32` stats & param grads) | Single-dispatch forward (`ForwardPlans`-compatible): `norm_res_fwd` (8 bindings, WebGPU baseline, stats-free) and `norm_res_train_fwd` (9 bindings, writes `x_out` and interleaved `[outer, 2]` `(mean, rstd)` stats) fuse `x_out = x + gate * (delta + delta_bias)` with AdaLN or affine LayerNorm using 2-row 64-thread barrier-free warp-per-row (`units ≤ 128`, or from 512 rows on `units ≤ 192`, 256 when `x` is f16) or 256-thread cached/streaming/portable execution; `gated_res_add` (5 bindings, 100% WebGPU portable) fuses standalone token and NCHW gated residuals. Differentiable backward (`custom_op_only_saved`, zero extra intermediate `[B, N, C]` F32 copies on tape, zero-copy `d_x` alias) runs 2-row warp-per-row / 256-thread mixed-dtype `norm_res_bwd_dx` + split-K `norm_res_bwd_dwb` (or [`norm_bwd_one_pass`](#single-pass-layernorm-backward), `layer_norm/one_pass_bwd.rs`) + single-read `gated_res_bwd[_dd]` + deterministic `split_col_sum_finish` (wired into `DiTWorldModel`, `AifiBlock`, `VitBlock` inference/training/checkpointing, and `AreaAttentionBlock`) |
 | [ViT QKV Split/Pack & Divisible Window Partition/Unpartition (`vit_qkv_split[_bias]`, `vit_qkv_pack[_bias]_bwd`, `vit_win_unpart_{fwd,bwd}`)](#differentiable-vit-block-training-fusions) | `kernels::vit::{vit_qkv_split_fwd, vit_qkv_split_bias_fwd, vit_qkv_pack_bwd, vit_qkv_pack_bias_bwd, vit_win_unpart_fwd, vit_win_unpart_bwd}` (`folo_gpu::{try_qkv_split_heads, try_vit_window_qkv_split, try_vit_window_unpartition, try_vit_qkv_flash_attn, try_vit_qkv_bias_flash_attn, try_vit_qkv_bias_flash_attn_key_mask}`) | f32, f16 (`f32` register-token reductions) | 100% WebGPU-portable (`≤ 5` storage buffers, zero subgroups, zero atomics, `vec4` when `hd % 4 == 0` / `C % 4 == 0`): `vit_qkv_split` maps `[B, N, 3*C]` (global or divisible windowed with on-the-fly register broadcast) directly into `(Q, K, V)` `[B*num_win, H, seq_w, hd]` in 1 dispatch; `vit_win_unpart_fwd` unpartitions `[B*num_win, num_reg + wh*ww, C] -> [B, num_reg + gh*gw, C]` with deterministic register-token mean; `vit_win_unpart_bwd` broadcasts `1 / num_win` to registers; `vit_qkv_pack_bwd` packs any subset of `(dQ, dK, dV)` directly into `dQKV` in 1 dispatch with deterministic ascending-window register-token reduction (`custom_op_no_saved` standalone; `try_vit_qkv_flash_attn` saves only `(Q, K, V, O_w, LSE)`) |
 | SwiGLU / SwiGLU-split | `kernels::swiglu::*` | f32, f16 (f32 register arithmetic) | fused `silu(gate) * up` (`swiglu_fwd`/`swiglu_bwd`, flat or zero-copy row-strided views) and packed `[..., 2*H] -> [..., H]` (`swiglu_split_fwd`/`swiglu_split_bwd`, 2–3 bindings), `vec4` when aligned, recomputing `sigmoid(gate)` in backward registers without saving `silu(gate)` |
@@ -897,6 +898,54 @@ In a `folo2-l` AMP step at batch 8 and 640 px (RTX 4080 SUPER, tensor cores), th
 fused residual LayerNorms fell from 3.2 to 2.1 ms with DINOv2-S and from 7.5 to 4.1 ms with DINOv2-B. Operands that
 are still in the cache make the second read cheap: called alone in a loop, the residual form at `[8, 1604, 384]` is
 slower in one pass (86 against 58 µs).
+
+### LayerNorm from planes to tokens
+
+A ConvNeXt block normalizes the `[B, C, H, W]` output of its 7×7 convolution over the channels and passes it to a
+linear layer as `[B, H·W, C]` tokens. As separate steps that is a transpose, a cast to F32, the LayerNorm and a cast to
+F16, and each of them writes the whole feature map. `folo_gpu::try_layer_norm_planes` does all of it in one dispatch.
+Its backward goes over the map once as well, and `split_col_sum_finish` then adds up the gradients of the weight and
+bias (`kernels/layer_norm/planes.rs`).
+
+- **Forward (`norm_planes_fwd`).** A 32-wide subgroup takes four neighbouring positions of all channels. In a plane
+  those are one stored `vec4`, so one `subgroupAdd` of a `vec4` sums four tokens. The 4×4 blocks are transposed in
+  registers, without shared memory or barriers. The result matches the separate steps, but the tokens can differ in the
+  last bit because the sums run in another order.
+- **Backward (`norm_planes_bwd`).** It reads the map and the gradient once, writes the gradient of the map, and sums the
+  gradients of the weight and bias as in the [single-pass backward](#single-pass-layernorm-backward). Four neighbouring
+  lanes exchange values before they write. Without that, each lane wrote 8 bytes at a time into planes that are far
+  apart, and that took longer than the rest of the kernel (last table below).
+- **When it runs.** F16 maps with `C ≤ 1024`, `C` and `H·W` multiples of 4, 32-wide subgroups, and `eps ≥ 1e-30`. F32
+  maps keep the separate steps, because their sums need [rescaling](#normalizing-f16-rows). So do browsers, where
+  FOLO does not use subgroups, and training on adapters with fewer than 7 storage buffers (inference needs 5).
+
+A dense transpose that also casts between F32 and F16 is one pass too now (`cast_transpose_vec4`, no subgroups needed).
+The ConvNeXt block uses it to turn its tokens back into a map. It used to write the map twice.
+
+`folo2-s` with a ConvNeXt-T backbone at 640 px (RTX 4080 SUPER, Vulkan). Wall times are medians of 3 or 4 alternating
+pairs of processes; the ranges are the changes of the single pairs. Memory is the most the process held:
+
+| Workload | Wall time | Pairs | GPU time | Dispatches | GPU memory |
+|---|---:|---:|---:|---:|---:|
+| AMP training step, B8, tensor cores | 78.1 → 69.2 ms (−11.4%) | −11.2 to −13.4% | 65.7 → 58.7 ms | 1049 → 904 | 6545 → 6374 MiB |
+| F16 inference, B8, tensor cores | 26.9 → 21.7 ms (−19.5%) | −18.2 to −20.4% | 21.7 → 17.7 ms | 340 → 221 | 1353 → 1097 MiB |
+| F16 inference, B1, tensor cores | 3.68 → 3.16 ms (−14.3%) | −0.8 to −20.2% | 3.58 → 2.89 ms | 351 → 232 | |
+| F16 inference, B8, no tensor cores | 45.1 → 39.6 ms (−12.1%) | −9.7 to −12.7% | 36.6 → 31.9 ms | 338 → 219 | 1353 → 1097 MiB |
+| F16 inference, B1, no tensor cores | 7.07 → 6.53 ms (−7.6%) | −0.4 to −17.3% | 6.00 → 5.32 ms | 357 → 238 | |
+| F32 training step, B8 | 151 → 152 ms (same kernels) | −0.2 to +0.7% | 129 → 128 ms | 944 | 11149 → 11151 MiB |
+
+In the AMP step the transposes and casts fell from 7.8 to 2.7 ms, the LayerNorm forwards from 2.0 to 1.1 ms and the
+backwards from 3.8 to 2.9 ms.
+
+The exchange between lanes changes the backward kernel alone as follows (F16, batch 8, median GPU time):
+
+| Map | 96 × 160² | 192 × 80² | 384 × 40² | 512 × 40² | 768 × 20² | 1024 × 20² |
+|---|---:|---:|---:|---:|---:|---:|
+| Each lane writes its own 8 bytes | 468 µs | 214 µs | 57 µs | 79 µs | 39 µs | 57 µs |
+| Four lanes write 32 bytes | 273 µs | 82 µs | 42 µs | 71 µs | 58 µs | 90 µs |
+
+It loses on small maps with many channels, probably because a lane then holds too many values at once. ConvNeXt-T has
+three such blocks, which cost it 0.06 ms in a step.
 
 ### Differentiable ViT block training fusions
 
@@ -2509,7 +2558,7 @@ differently; gradients do not depend on it.
 - Backend: no automatic compiler-level DAG fusion for arbitrary elementwise chains. Hand-fused kernels cover the hot
   detector, world, and training paths — including Conv + bias + activation (`conv2d_act`, `conv2d_act_cat`), fused
   residual convs (`conv2d_add`, `conv_halo_res`), 2× upsample convs (`conv2d_up2x`), `FlashAttention` (unmasked and key-padding masked),
-  `qkv_qk_norm_rope2d`, `qk_rmsnorm_rope2d`, `vit_qkv_{split,split_bias,pack_bwd,pack_bias_bwd}`, `vit_win_unpart_{fwd,bwd}`, `bias_act_{fwd,bwd_dx,bwd}`, `softmax_bias_mask_fwd`, `layer_norm_adaln`, `norm_res_fwd`, `norm_res_train_fwd`, `norm_res_bwd_{dx,dwb}`, `norm_bwd_one_pass`, `split_col_sum_finish`, `gated_res_add`, `gated_res_bwd[_dd]`, `adagn_act` (GroupNorm + FiLM + activation), `swiglu`,
+  `qkv_qk_norm_rope2d`, `qk_rmsnorm_rope2d`, `vit_qkv_{split,split_bias,pack_bwd,pack_bias_bwd}`, `vit_win_unpart_{fwd,bwd}`, `bias_act_{fwd,bwd_dx,bwd}`, `softmax_bias_mask_fwd`, `layer_norm_adaln`, `norm_res_fwd`, `norm_res_train_fwd`, `norm_res_bwd_{dx,dwb}`, `norm_bwd_one_pass`, `norm_planes_{fwd,bwd}`, `cast_transpose_vec4`, `split_col_sum_finish`, `gated_res_add`, `gated_res_bwd[_dd]`, `adagn_act` (GroupNorm + FiLM + activation), `swiglu`,
   BatchNorm + activation, `sppf_maxpool3`, `project_upcat2x`, `peak_suppress`, `fdr_summary`, `fdr_film_silu`, `fdr_edge_summary`, `fdr_dwfilm`, `fdr_half_sum`, `channel_scale_f32_gate`, `conv1x1_sites_add`,
   `ws_repconv_fold`, `sparse_cdn_{decode,box,cls}`, detection loss (`folo_gpu::detect`), single-pass AMP unscale+clip (`unscale_check_and_norm_many`, `norm_scaled_{part,clip}`, `scale_many`), and
   multi-tensor optimizer & EMA updates (`optimizer_step_many`, `optimizer_step_many_hetero`, `ema_update_many`, `muon_step_many`); arbitrary un-specialised elementwise

@@ -14,6 +14,7 @@ mod fdr_mhc;
 mod fdr_refine;
 mod flash_attn;
 mod norm;
+mod norm_planes;
 mod norm_residual;
 mod ops;
 mod plan;
@@ -58,6 +59,7 @@ pub use self::fdr_refine::{
 pub use self::flash_attn::{
     try_flash_attn_key_mask, try_vit_qkv_bias_flash_attn_key_mask, try_vit_qkv_flash_attn_key_mask,
 };
+pub use self::norm_planes::try_layer_norm_planes;
 pub use self::norm_residual::{
     try_gated_residual_add, try_gated_residual_add_nchw, try_norm_residual_adaln, try_norm_residual_affine,
 };

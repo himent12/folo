@@ -448,7 +448,7 @@ pub fn gather_strided(
         }
     }
     if fast::try_gather_vec4(ctx, elem, src, &dims, st, view.offset, dst, n)?
-        || fast::try_tiled_transpose(ctx, elem, src, view, &dims, st, dst, n)?
+        || fast::try_tiled_transpose(ctx, elem, src, view, &dims, st, dst)?
     {
         return Ok(());
     }
@@ -558,6 +558,26 @@ pub fn cast(
     let k = ctx.kernel(&CAST, Spec::new().u32("SRC", from.code()).u32("DST", to.code()))?;
     let p = Params::new().uz(n)?.uz(offset)?;
     ctx.dispatch(&k, &[src, dst], &p, ctx.grid_1d(threads(to, n), 256)?)
+}
+
+/// Attempts to cast a transposed view between F32 and F16 in one dispatch, with the values of [`gather_strided`] and
+/// [`cast`]. Returns `Ok(true)` if dispatched.
+pub fn try_cast_transposed(
+    ctx: &GpuContext,
+    src: &wgpu::Buffer,
+    from: Elem,
+    view: &Strided,
+    dst: &wgpu::Buffer,
+    to: Elem,
+) -> Result<bool> {
+    let n = shape_numel(&view.dims)?;
+    if n == 0 || from == to {
+        return Ok(false);
+    }
+    check_buf_elems(src, view.extent()?, from, "cast input")?;
+    check_buf_elems(dst, n, to, "cast output")?;
+    let (dims, st) = coalesce(&view.dims, &[&view.strides]);
+    fast::try_cast_transpose_vec4(ctx, (from, to), src, view, &dims, &st[0], dst)
 }
 
 /// Index tensor operand: a dense buffer of `I64` (two words per index) or `U32` indices.

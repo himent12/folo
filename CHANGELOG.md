@@ -21,6 +21,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - On the GPU, `f32` training steps take 8–9% less time and detector inference in `f32` 6–10% less (measured on an RTX
   4080 SUPER). Browsers use the same kernels. Training with `amp` on tensor cores is as fast as before
   ([docs/GPU.md](docs/GPU.md#choosing-a-tile)).
+- Detectors with a ConvNeXt backbone run faster in `amp` and `f16` on GPUs with 32-wide subgroups, such as NVIDIA's.
+  With `folo2-s` and ConvNeXt-T on an RTX 4080 SUPER, an `amp` training step takes 11% less time and the model's `f16`
+  inference 14 to 20% less. `f32` is as fast as before ([docs/GPU.md](docs/GPU.md#layernorm-from-planes-to-tokens)).
 - `f16` inference and `folo serve` / `folo mcp` runs with `amp` use the GPU's tensor cores by default on NVIDIA
   GPUs that have them (such as RTX), with Vulkan driver 580 or newer. If such a run crashes or misbehaves,
   `FOLO_GPU_TENSOR_CORES=0` turns them off. Rust programs: `GpuOptions::tensor_cores` is now an `Option<bool>`, and

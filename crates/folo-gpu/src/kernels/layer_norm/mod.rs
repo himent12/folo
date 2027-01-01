@@ -29,12 +29,15 @@
 
 mod adaln;
 mod one_pass_bwd;
+mod planes;
 mod residual;
 mod residual_bwd;
 mod shader;
 
 pub use adaln::{AdalnBuf, layer_norm_adaln_backward, layer_norm_adaln_forward};
 pub(crate) use one_pass_bwd::MAX_COLS as ONE_PASS_MAX_COLS;
+pub(crate) use planes::MAX_COLS as PLANES_MAX_COLS;
+pub use planes::{Planes, norm_planes_backward, norm_planes_forward, planes_split_values};
 pub use residual::{
     GatedResAddConfig, NormResConfig, gated_residual_add, norm_residual_forward, norm_residual_train_forward,
 };
@@ -95,6 +98,7 @@ pub(super) static DEFS: &[super::KernelGroup] = &[
     residual::RESIDUAL_DEFS,
     residual_bwd::RESIDUAL_BWD_DEFS,
     one_pass_bwd::ONE_PASS_DEFS,
+    planes::PLANES_DEFS,
 ];
 
 /// How a forward runs one row per 32-lane subgroup, two rows per workgroup (`WARP_ROW`).

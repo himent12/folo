@@ -58,11 +58,11 @@ pub use backend::{
     try_bias_mask_softmax, try_bilinear_pts_sample, try_channel_scale_f32_gate, try_conv1x1_sites_add,
     try_fdr_edge_sample, try_fdr_film_silu, try_fdr_half_sum, try_fdr_summary, try_flash_attn_key_mask,
     try_forecast_midpoint, try_gated_residual_add, try_gated_residual_add_nchw, try_gather_last_shared,
-    try_norm_residual_adaln, try_norm_residual_affine, try_project_upcat2x, try_qkv_split_heads,
-    try_sparse_cdn_box_loss, try_sparse_cdn_cls_loss, try_sparse_cdn_decode, try_sparse_geo_bias,
-    try_sppf_maxpool3, try_vit_qkv_bias_flash_attn, try_vit_qkv_bias_flash_attn_key_mask,
-    try_vit_qkv_flash_attn, try_vit_qkv_flash_attn_key_mask, try_vit_window_qkv_split,
-    try_vit_window_unpartition, try_ws_repconv_fold, ws_repconv_fold,
+    try_layer_norm_planes, try_norm_residual_adaln, try_norm_residual_affine, try_project_upcat2x,
+    try_qkv_split_heads, try_sparse_cdn_box_loss, try_sparse_cdn_cls_loss, try_sparse_cdn_decode,
+    try_sparse_geo_bias, try_sppf_maxpool3, try_vit_qkv_bias_flash_attn,
+    try_vit_qkv_bias_flash_attn_key_mask, try_vit_qkv_flash_attn, try_vit_qkv_flash_attn_key_mask,
+    try_vit_window_qkv_split, try_vit_window_unpartition, try_ws_repconv_fold, ws_repconv_fold,
 };
 pub use context::{
     AdapterSummary, Capabilities, Frozen, GpuContext, GpuOptions, MAX_PLAN_BYTES, MAX_PLAN_BYTES_EACH,

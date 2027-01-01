@@ -6,14 +6,14 @@
 //! The layout and the parameter shapes match the published ConvNeXt checkpoints; `scripts/convert_backbone.py`
 //! turns one into a `.folo` file for `--weights`.
 
-use folo_core::Tensor;
+use folo_core::{DType, Tensor};
 use folo_nn::{ConvBnAct, Error, Forward, LayerNorm, Module, ModuleList, Result, TensorKind};
 
 mod block;
 mod spec;
 
 pub use block::{ConvNeXtBlock, PatchConv};
-use block::{nchw_to_tokens, tokens_to_nchw};
+use block::{nchw_to_tokens, norm_to_tokens, tokens_to_nchw};
 pub use spec::ConvNeXtSpec;
 
 use super::active_attn_dtype;
@@ -131,7 +131,7 @@ impl ConvNeXtBackbone {
         let ckpt = self.grad_checkpoint && folo_core::is_grad_enabled();
 
         let patches = self.stem.conv.forward(&align_input_dtype(x, self.stem.conv.weight.dtype())?)?;
-        let mut t = layer_norm_f32(&self.stem.norm, &nchw_to_tokens(&patches)?)?;
+        let mut t = norm_to_tokens(&self.stem.norm, &patches, DType::F32, true)?;
         drop(patches);
         let mut hw = (h / 4, w / 4);
         let mut pyramid = Vec::with_capacity(4);
