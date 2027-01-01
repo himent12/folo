@@ -55,24 +55,25 @@ fn try_reserve_atomic(counter: &AtomicUsize, add: usize, cap: usize) -> bool {
 struct Class {
     bufs: Vec<Vec<f32>>,
     used: u64,
-    idle: u64,
-    /// Requests that found no free buffer, minus the buffers that were evicted or had no room since. The cache
-    /// never needs more free ones at once.
+    /// The longest time without use. `None` until the first buffer comes back: the time that it was in use is not idle.
+    idle: Option<u64>,
+    /// Requests that found no free buffer, minus the buffers that were evicted or had no room since. A buffer that
+    /// never comes back stays counted: one moved out as a `Vec`, or lost with the magazine of a thread that ended.
     lacked: usize,
 }
 
 impl Class {
     fn new(traffic: u64) -> Self {
-        Class { bufs: Vec::new(), used: traffic, idle: 0, lacked: 0 }
+        Class { bufs: Vec::new(), used: traffic, idle: None, lacked: 0 }
     }
 
     fn touch(&mut self, traffic: u64) {
-        self.idle = self.idle.max(traffic - self.used);
+        self.idle = self.idle.map(|idle| idle.max(traffic - self.used));
         self.used = traffic;
     }
 
     fn stale_at(&self, age: u64) -> u64 {
-        self.used.saturating_add(age.max(self.idle.saturating_mul(2)))
+        self.used.saturating_add(age.max(self.idle.unwrap_or(0).saturating_mul(2)))
     }
 }
 
@@ -120,6 +121,7 @@ impl Pool {
         self.traffic += bytes as u64;
         let traffic = self.traffic;
         c.touch(traffic);
+        c.idle.get_or_insert(0);
         if traffic >= self.next_forget {
             self.forget(limit);
         }
@@ -530,11 +532,9 @@ impl Cache {
             let mut g = lock(&self.pool);
             let stale =
                 g.sync_epoch(self.epoch.load(Ordering::Acquire), &self.pool_bytes, &self.total_credit);
-            let found = if self.limit.load(Ordering::Acquire) == 0 {
-                None
-            } else {
-                g.pool.get_or_insert_with(Pool::default).take(n)
-            };
+            // A length above the limit never comes back, so it gets no record either.
+            let fits = n <= self.limit.load(Ordering::Acquire) / 4;
+            let found = fits.then(|| g.pool.get_or_insert_with(Pool::default).take(n)).flatten();
             if found.is_some() {
                 self.pool_bytes.fetch_sub(n * 4, Ordering::AcqRel);
                 self.total_credit.fetch_sub(n * 4, Ordering::AcqRel);

@@ -128,7 +128,7 @@ fn pool_eviction_working_set_oversized_and_forget_invariants() {
 fn buffers_that_nobody_asked_for_are_not_kept() {
     // The pool: as many free buffers of a length as were missing, also after an eviction.
     let (limit, mut p) = (4 * N * 4, Pool::default());
-    assert_eq!((p.put(vec![0.0; N], limit).len(), p.bytes, p.free.len()), (1, 0, 0));
+    assert_eq!((p.put(vec![0.0; N], limit).len(), p.bytes, p.free.len(), p.traffic), (1, 0, 0, 0));
     assert!(p.take(N).is_none() && p.take(N).is_none());
     let left: Vec<_> = (0..3).map(|_| p.put(vec![0.0; N], limit).len()).collect();
     assert_eq!((left, p.bytes), (vec![0, 0, 1], 2 * N * 4));
@@ -137,6 +137,18 @@ fn buffers_that_nobody_asked_for_are_not_kept() {
     }
     assert_eq!(p.put(vec![0.0; N], limit).len(), 1, "both buffers were evicted");
     assert_eq!(workload(&mut p, 2 * N, 1, 8, limit)[7], 0, "a new length finds room");
+
+    // The time that a new buffer is in use is not idle time, and a record that was forgotten meanwhile costs one miss.
+    for (limits_of_traffic, misses) in [(8, 0), (40, 1)] {
+        let mut p = Pool::default();
+        assert!(p.take(N).is_none());
+        while p.traffic < limits_of_traffic * limit as u64 {
+            workload(&mut p, 2 * N, 1, 1, limit);
+        }
+        p.put(vec![0.0; N], limit);
+        assert_eq!(p.free.get(&N).map(|c| c.idle), (misses == 0).then_some(Some(0)));
+        assert_eq!(workload(&mut p, N, 1, 4, limit), [misses, 0, 0, 0]);
+    }
 
     // Both levels: pictures from outside leave nothing but what one magazine holds, and the work buffer stays.
     static PICTURES: Cache = Cache::new(1 << 30);
@@ -152,6 +164,21 @@ fn buffers_that_nobody_asked_for_are_not_kept() {
     }
     assert_eq!((misses, PICTURES.pool_bytes.load(Ordering::Acquire)), (1, big * 4));
     assert!(PICTURES.tls_bytes() <= TLS_MAX_BYTES);
+
+    // A lower limit starts the counts anew, and lengths above it leave no record.
+    PICTURES.set_limit(4 * N * 4);
+    assert_eq!(PICTURES.pool_bytes.load(Ordering::Acquire), 0);
+    (1..100).for_each(|i| assert!(PICTURES.take_with_slot(None, 4 * N + i).is_none()));
+    assert_eq!(lock(&PICTURES.pool).pool.as_ref().map_or(0, |p| p.free.len()), 0);
+    for misses in [3, 0] {
+        let held: Vec<_> = (0..3).map(|_| PICTURES.take_with_slot(None, N)).collect();
+        assert_eq!(held.iter().filter(|b| b.is_none()).count(), misses);
+        for b in held {
+            PICTURES.recycle_with_slot(None, b.unwrap_or_else(|| vec![0.0; N]));
+        }
+        PICTURES.recycle_with_slot(None, vec![0.0; N]);
+        assert_eq!(PICTURES.bytes(), 3 * N * 4);
+    }
     PICTURES.clear();
 }
 
