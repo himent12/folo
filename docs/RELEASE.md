@@ -39,7 +39,10 @@ is never released: the workflow refuses its tag. Builds without a tag, such as a
    notes and what would happen to the draft. The assets are uploaded as the run's `release-<version>` artifact.
    Download it (`gh run download <run id> -n release-0.2.0 -D dist`) to try the binaries before tagging (see
    [Checking a build](#checking-a-build)).
-3. **Create the draft**, either way:
+3. **Check that no changelog entry came in late.** `git ls-tree --name-only origin/main changelog.d/` must list only
+   `README.md` at the commit you release. An entry that was merged after step 1 would appear under the next version, although
+   its change is in this one. Then run the script again, and move its entries from Unreleased into the version's section.
+4. **Create the draft**, either way:
    - **Tag `main`** and push the tag:
      ```sh
      git switch main && git pull --ff-only
@@ -56,7 +59,7 @@ is never released: the workflow refuses its tag. Builds without a tag, such as a
      merged `main` before publishing, so the draft (and the tag publishing creates) points at `main`'s commit. A
      re-run for an existing draft moves its target to the new commit and replaces its assets. It refuses when the
      tag already exists at another commit.
-4. **Review the draft** (`gh release view v0.2.0`, or Releases on GitHub):
+5. **Review the draft** (`gh release view v0.2.0`, or Releases on GitHub):
    - the assets: three CLI archives (macOS may be missing if its optional build failed or was skipped, see
      [Runners](#runners); the run's summary says so), `folo-desktop-x86_64-pc-windows-msvc.zip`,
      `folo-wasm.tar.gz`, `install.sh` and `install.ps1`, the [Python wheels](#python-wheels) (up to four), a `.sha256`
@@ -64,7 +67,7 @@ is never released: the workflow refuses its tag. Builds without a tag, such as a
    - the notes: edit them into the release notes (highlights, benchmarks, known issues; from the CHANGELOG section),
      `gh release edit v0.2.0 --notes-file notes.md`. A re-run of the workflow for the draft keeps them;
    - optionally download an archive and run the [checks below](#checking-a-build).
-5. **Publish**: `gh release edit v0.2.0 --draft=false --latest` (or "Publish release" on GitHub, with "Set as the
+6. **Publish**: `gh release edit v0.2.0 --draft=false --latest` (or "Publish release" on GitHub, with "Set as the
    latest release" ticked; [Weights releases](#weights-releases) says why the flag matters). Only now do
    `releases/latest/download/...` and the install scripts (`scripts/install.sh`, `scripts/install.ps1`) see it.
    Check with a fresh install: `sh scripts/install.sh --dir /tmp/folo-check && /tmp/folo-check/folo --version`.
@@ -73,7 +76,7 @@ is never released: the workflow refuses its tag. Builds without a tag, such as a
    PowerShell); no account is needed. The scripts' token path (`GH_TOKEN`, `GITHUB_TOKEN`, else a logged-in `gh`)
    is for private forks and mirrors.
 
-6. **Open the next version**: a PR that sets the next development version (`0.3.0-dev`) in the same files as step 1,
+7. **Open the next version**: a PR that sets the next development version (`0.3.0-dev`) in the same files as step 1,
    without a CHANGELOG section. Merge it while nobody measures speed: the version is part of the GPU shader cache's
    key, so the first run after it compiles the shaders again.
 

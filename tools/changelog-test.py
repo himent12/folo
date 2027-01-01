@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -131,10 +132,17 @@ class Changelog(unittest.TestCase):
         code, said = self.run_it(check=True)
         self.assertEqual((code, said), (1, "changelog.d/x.md: is not UTF-8\n"))
 
+    def test_an_error_while_merging_leaves_the_changelog(self) -> None:
+        self.write("changelog.d/good.md", "Changed\n- Good.\n")
+        with mock.patch.object(changelog, "merge", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_it()
+        self.assertEqual((self.text(), self.files()), (BEFORE, ["README.md", "good.md"]))
+
     def test_right_entries_are_not_refused(self) -> None:
-        self.write("changelog.d/a.md", "\ufeffFixed\n- `arr[0](arg)` and ``a`[b](c)`` with [`x`](docs/CLI.md), [how](changelog.d/README.md), [us](mailto:a@b.c), [source](docs/CLI.md?plain=1#L2).\n")
+        self.write("changelog.d/a.md", "\ufeffFixed\n- `arr[0](arg)` and ``a`[b](c)`` with [`x`](docs/CLI.md), [how](changelog.d/README.md), [us](mailto:a@b.c), [source](docs/CLI.md?plain=1#L2), [site](HTTPS://example.org), [all](changelog.d/).\n")
         self.write("changelog.d/b.md", "Fixed\n- Issue\n  #12 and ##13, and\n  #### a small heading.\n")
         self.write("changelog.d/c.md", "Fixed\n- Released.\n")  # the same words as in an older version
+        self.write("changelog.d/d.md", "Fixed\n- An old fix\n")  # only the start of an older one
         self.assertEqual(self.run_it(), (0, ""))
         self.assertIn("  on two lines.\n- `arr[0](arg)` and", self.text())
         self.assertEqual(self.run_it(check=True), (0, ""), "the result passes the check too")

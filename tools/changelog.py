@@ -51,10 +51,10 @@ def read(root: Path) -> Tuple[List[Entry], List[str]]:
 
 def _problem(root: Path, link: str) -> str:
     """What is wrong with a link. People read an entry in CHANGELOG.md, so its links start at the root of the repository."""
-    if re.match(r"[a-z][a-z0-9+.-]*:", link):
+    if re.match(r"[a-z][a-z0-9+.-]*:", link, re.I):
         return ""
     place = posixpath.normpath(link.split("?")[0])
-    if place.split("/")[0] == "changelog.d" and place != "changelog.d/README.md":
+    if place.startswith("changelog.d/") and place != "changelog.d/README.md":
         return "will lead nowhere: the files in changelog.d are deleted at the release"
     if place.startswith(("../", "/")) or not (root / place).exists():
         return "leads nowhere. Links start at the root of the repository, like docs/CLI.md"
@@ -111,7 +111,8 @@ def main(root: Path, check: bool) -> int:
     # Such as after a run that was cut off before it had deleted every file.
     unreleased = text.partition("\n## Unreleased\n")[2].partition("\n## ")[0]
     for path, _, lines in entries:
-        if lines and "\n" + "\n".join(lines) + "\n" in f"\n{unreleased}\n":
+        entry = re.escape("\n".join(lines))
+        if lines and re.search(rf"^{entry}$(?!\n  )", unreleased, re.M):  # not only the start of a longer one
             wrong.append(f"changelog.d/{path.name}: is in CHANGELOG.md already, so delete this file")
     if wrong:
         print("\n".join(wrong), file=sys.stderr)
@@ -119,8 +120,9 @@ def main(root: Path, check: bool) -> int:
     if check or not entries:
         print(f"changelog.d: no mistakes (entries: {len(entries)})")
         return 0
+    text = merge(text, entries)  # before the file is opened, which empties it
     with open(target, "w", encoding="utf-8", newline="\n") as file:
-        file.write(merge(text, entries))
+        file.write(text)
     for path, _, _ in entries:
         path.unlink()
     print(f"CHANGELOG.md: done (entries: {len(entries)}), and their files are deleted")
