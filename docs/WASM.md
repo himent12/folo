@@ -784,15 +784,18 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
 - `omni.free()`: releases wasm memory and WebGPU buffers (also implements `Symbol.dispose` via `wasm-bindgen`).
 
 ### When a call crashes
-A call that returns a promise rejects with an `Error` when it fails. This includes a crash of the module itself, most
-often because it ran out of memory: the message then starts with `FOLO crashed in this call`. Every other open call
-still ends, with a result or an error. Start FOLO again after such an error: reload the page, or load the module in a
-new worker. A crashed call keeps its memory, and later calls may fail because of it. Calls without a promise, such as
-`tracker.update()`, throw the browser's own `RuntimeError` when they crash.
+A call that returns a promise rejects with an `Error` when it fails. This includes a crash of the module while it works
+on the call, most often because it ran out of memory: the message then starts with `FOLO crashed in this call`. Every
+other open call still ends, with a result or an error. Start FOLO again after such an error: reload the page, or load
+the module in a new worker. A crashed call keeps its memory, and later calls may fail because of it.
 
-One gap remains with WebGPU: if the module crashes in a callback that the browser makes itself, when results come back
-from the GPU, the promise of that one call never settles. Other calls are not affected. Use a time limit if your page
-has to notice this.
+Use `await` inside `try`, not only `.catch()`: if the module crashes while a call still reads its arguments, the call
+throws the browser's own `RuntimeError` at once and returns no promise. Calls that never return a promise, such as
+`tracker.update()`, throw the same error when they crash.
+
+A call can still stay open without an end in two cases. With WebGPU, the module can crash in a callback that the browser
+makes itself, when results come back from the GPU; other calls are not affected. And if memory is used up completely,
+there may not be enough left to make the error. Use a time limit if your page has to notice these cases.
 
 ### Functions
 - `hasWebGpu()`: whether `navigator.gpu` exists. A `true` does not guarantee a usable device; `auto` checks that.
