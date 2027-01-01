@@ -340,58 +340,62 @@ impl TiledBoxes {
     }
 
     /// Merge the boxes that are not cut with [`merge_tiled_detections`], then add the cut ones that are still needed.
-    /// The best box comes first, and the order in which the tiles were added does not matter. The merge metric and
-    /// threshold of `cfg` do not apply to cut boxes.
+    /// The best box comes first. With equal scores, a cut box comes after the others. The order in which the tiles were
+    /// added does not matter. The merge metric and threshold of `cfg` do not apply to cut boxes.
     pub fn merge(self, cfg: &TileConfig) -> Result<Vec<Detection>> {
+        Ok(self.merge_with_limit(cfg)?.0)
+    }
+
+    /// [`Self::merge`], and the `max_det` that the boxes that are not cut needed for it.
+    fn merge_with_limit(self, cfg: &TileConfig) -> Result<(Vec<Detection>, usize)> {
         let [w, h] = self.size;
         let cut = clean_sorted(self.cut, w as f32, h as f32);
-        if cut.is_empty() {
-            return merge_tiled_detections(self.whole, w, h, cfg);
-        }
-        // A cut box can remove several others, so `max_det` of those may be too few.
         let mut limit = cfg.max_det;
+        if cut.is_empty() {
+            return Ok((merge_tiled_detections(self.whole, w, h, cfg)?, limit));
+        }
         loop {
-            let whole = merge_tiled_detections(
-                self.whole.clone(),
-                w,
-                h,
-                &TileConfig { max_det: limit, ..cfg.clone() },
-            )?;
+            let opts = TileConfig { max_det: limit, ..cfg.clone() };
+            let whole = merge_tiled_detections(self.whole.clone(), w, h, &opts)?;
+            // The boxes left out score at most `lowest`. They matter only if there is room for more boxes, because the
+            // cut ones removed some, or if one of them could cover a cut box.
             let lowest = (whole.len() == limit).then(|| whole[limit - 1].score);
-            let mut out = add_cut(whole, &cut, cfg);
-            // The boxes left out score at most `lowest`. Below this limit they cannot change the best `max_det`.
-            let last = out.get(cfg.max_det - 1).map_or(0.0, |d| d.score);
-            if lowest.is_none_or(|s| s < CUT_SCORE * last) {
-                out.truncate(cfg.max_det);
-                return Ok(out);
+            let (out, last_cut) = add_cut(whole, &cut, cfg);
+            let settled = |s| out.len() == cfg.max_det && last_cut.is_none_or(|c| s < CUT_SCORE * c);
+            if lowest.is_none_or(settled) {
+                return Ok((out, limit));
             }
             limit = limit.saturating_mul(2);
         }
     }
 }
 
-/// `out` with the boxes of `cut` that no other box covers, or only much weaker ones. Both are sorted, the best first.
-fn add_cut(mut out: Vec<Detection>, cut: &[Detection], cfg: &TileConfig) -> Vec<Detection> {
-    let mut added = 0;
+/// The best `max_det` of `whole` and of the boxes of `cut` that no other box covers, or only much weaker ones, and the
+/// lowest score of a cut box among them. Both lists are sorted, the best first.
+fn add_cut(mut whole: Vec<Detection>, cut: &[Detection], cfg: &TileConfig) -> (Vec<Detection>, Option<f32>) {
+    let mut added: Vec<Detection> = Vec::new();
     for c in cut {
+        // Neither this box nor the next ones can be among the best, or change them.
+        if whole.partition_point(|d| d.score.total_cmp(&c.score).is_ge()) + added.len() >= cfg.max_det {
+            break;
+        }
         let same_class = |d: &Detection| cfg.class_agnostic || d.class == c.class;
         let weak = |d: &Detection| d.score < CUT_SCORE * c.score;
         let area = c.bbox.area() as f64;
         let covers = |d: &Detection| intersection(&d.bbox, &c.bbox) > CUT_COVER as f64 * area;
-        if out.iter().any(|d| same_class(d) && !weak(d) && covers(d)) {
+        if whole.iter().chain(&added).any(|d| same_class(d) && !weak(d) && covers(d)) {
             continue;
         }
         let overlaps = |d: &Detection| box_overlap(&d.bbox, &c.bbox, TileMergeMetric::Ios) > CUT_OVERLAP;
-        out.retain(|d| !(same_class(d) && weak(d) && overlaps(d)));
-        out.push(*c);
-        added += 1;
-        // The next ones have lower scores, so none of them can be among the best `max_det`.
-        if added == cfg.max_det {
-            break;
-        }
+        whole.retain(|d| !(same_class(d) && weak(d) && overlaps(d)));
+        added.push(*c);
     }
-    out.sort_unstable_by(Detection::cmp_desc);
-    out
+    let last_cut = added.last().map(|d| d.score);
+    whole.append(&mut added);
+    // Boxes with equal scores keep their order, so that more boxes at the end of `whole` cannot move the others.
+    whole.sort_by(|a, b| b.score.total_cmp(&a.score));
+    whole.truncate(cfg.max_det);
+    (whole, last_cut)
 }
 
 /// The finite boxes, clipped to the image, the best first.
@@ -824,7 +828,7 @@ mod tests {
         let mut rng = folo_core::rng::Rng::seed(7);
         for case in 0..60 {
             let cfg = TileConfig {
-                merge_fusion: [BoxFusion::Vote, BoxFusion::None][case % 2],
+                merge_fusion: [BoxFusion::Vote, BoxFusion::None, BoxFusion::Sebf, BoxFusion::W2][case % 4],
                 max_det: usize::MAX,
                 ..TileConfig::new(100)
             };
@@ -832,8 +836,11 @@ mod tests {
             for tile in compute_tiles(260, 100, &cfg).unwrap().into_iter().map(Some).chain([None]) {
                 let (x, w) = tile.map_or((0., 260.), |t| (t.x as f32, 100.));
                 for _ in 0..30 {
-                    let (a, y, score) =
+                    let (a, y, mut score) =
                         (rng.uniform(-10., w - 5.), rng.uniform(0., 80.), rng.uniform(0., 1.).powi(4));
+                    if case % 3 == 0 {
+                        score = (score * 8.).round() / 8.; // many equal scores
+                    }
                     let (x2, y2) = ((a + rng.uniform(5., 40.)).min(w), y + rng.uniform(5., 20.));
                     let d = det(x + a.max(0.), y, x + x2, y2, score, rng.uniform(0., 2.) as u32);
                     boxes.add(tile, [d]);
@@ -843,6 +850,36 @@ mod tests {
             for max_det in [1, 2, 3, 5, 8, 13, 40, 200] {
                 let got = boxes.clone().merge(&TileConfig { max_det, ..cfg.clone() }).unwrap();
                 assert_eq!(got, all[..max_det.min(all.len())], "case {case}, max_det {max_det}");
+            }
+        }
+    }
+
+    /// More boxes than `max_det` are merged only if they can change the result.
+    #[test]
+    fn merging_stops_when_the_best_boxes_are_settled() {
+        let tiles = compute_tiles(115, 64, &TileConfig::new(64)).unwrap();
+        let cfg = TileConfig { max_det: 5, ..TileConfig::new(64) };
+        // 200 small boxes, and a cut one that is too weak to matter, that one of them could cover, or that none could.
+        for (score, cut, first, limit) in [(0.6, 0.3, 0.6, 5), (0.6, 0.9, 0.9, 320), (0.2, 0.9, 0.9, 5)] {
+            let mut boxes = TiledBoxes::new(115, 64);
+            for i in 0..200 {
+                let (x, y) = ((i % 20 * 5) as f32, (i / 20 * 5) as f32);
+                boxes.add(None, [det(x, y, x + 2., y + 2., score, 0)]);
+            }
+            boxes.add(Some(tiles[0]), [det(50., 20., 64., 28., cut, 0)]);
+            let (out, used) = boxes.merge_with_limit(&cfg).unwrap();
+            assert_eq!((out.len(), out[0].score, used), (5, first, limit), "{score} {cut}");
+        }
+
+        // The box that is not cut wins a tie. A score of 0 is above one of -0.
+        for (score, cut, cut_wins) in [(0.5, 0.5, false), (-0.0, 0.0, true), (0.0, -0.0, false)] {
+            let (a, b) = (det(90., 20., 98., 28., score, 1), det(50., 20., 64., 28., cut, 0));
+            let mut boxes = TiledBoxes::new(115, 64);
+            boxes.add(None, [a]);
+            boxes.add(Some(tiles[0]), [b]);
+            for max_det in [1, 2] {
+                let best = boxes.clone().merge(&TileConfig { max_det, ..cfg.clone() }).unwrap()[0];
+                assert_eq!(best, if cut_wins { b } else { a }, "{score} {cut}, max_det {max_det}");
             }
         }
     }

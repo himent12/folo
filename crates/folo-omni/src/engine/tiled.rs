@@ -655,9 +655,9 @@ pub fn detect_image_tiled<M: OmniModel + ?Sized>(
 
 #[cfg(test)]
 mod tests {
-    use folo_core::{DType, Device};
+    use folo_core::DType;
     use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
-    use folo_vision::boxes::Xyxy;
+    use folo_vision::boxes::{Xyxy, box_iou};
     use folo_vision::fusion::{BoxFusion, ScoreRule};
     use folo_vision::nms::{Detection, NmsConfig, postprocess};
     use folo_vision::tile::{TileRect, TiledBoxes, compute_tiles, crop_tile, merge_tiled_detections};
@@ -773,21 +773,25 @@ mod tests {
         nms: &NmsConfig,
         batch: usize,
     ) -> Vec<Vec<Detection>> {
-        let exec = VisionExecSpec { device: Device::Cpu, dtype: DType::F32 };
+        let exec = VisionExecSpec { device: model.device(), dtype: model.weight_dtype() };
         let (size, crop, buf) = ([64, 64], &mut Image::new(1, 1, [0; 3]), &mut Vec::new());
         let out =
             run_views_batched(model, img, views, exec, size, PAD_VALUE, batch, nms, 0.5, crop, buf, "test");
         out.unwrap().into_iter().map(|(_, dets)| dets).collect()
     }
 
+    /// An image, and views of it with and without padding.
+    fn mixed_views() -> (Image, [ViewSpec; 5]) {
+        let mut img = Image::new(160, 96, [40, 50, 60]);
+        img.fill_rect(8, 12, 60, 44, [200, 90, 30]);
+        let parts = [[0, 0, 64, 64], [4, 0, 24, 64], [50, 20, 64, 64], [0, 10, 90, 30], [96, 32, 64, 64]];
+        (img, parts.map(view))
+    }
+
     /// Boxes on the padding of a view take no place of `max_det` and change no other box, whatever is in the batch.
     #[test]
     fn boxes_on_padding_have_no_effect() {
-        let model = o2m_model();
-        let mut img = Image::new(160, 96, [40, 50, 60]);
-        img.fill_rect(8, 12, 60, 44, [200, 90, 30]);
-        let views =
-            [[0, 0, 64, 64], [4, 0, 24, 64], [50, 20, 64, 64], [0, 10, 90, 30], [96, 32, 64, 64]].map(view);
+        let (model, (img, views)) = (o2m_model(), mixed_views());
         for (score, fusion) in [
             (ScoreRule::None, BoxFusion::None),
             (ScoreRule::Consensus, BoxFusion::Vote),
@@ -822,6 +826,26 @@ mod tests {
         }
     }
 
+    /// On a GPU these boxes get a very low logit instead of NaN. The boxes found are those of the CPU.
+    #[test]
+    fn boxes_on_padding_have_no_effect_on_a_gpu() {
+        let Some((gpu, ctx)) = crate::test_util::gpu_ctx() else { return };
+        let (mut model, (img, views)) = (o2m_model(), mixed_views());
+        let nms = NmsConfig { conf: 0.001, iou: 0.5, max_det: 4, ..NmsConfig::default() };
+        let cpu = detect_views(&model, &img, &views, &nms, 1);
+        let same = |(a, b): (&Detection, &Detection)| a.class == b.class && box_iou(&a.bbox, &b.bbox) > 0.95;
+        model.to_device(gpu).unwrap();
+        let half = ctx.caps().shader_f16.then_some(DType::F16);
+        for dtype in [DType::F32].into_iter().chain(half) {
+            model.to_dtype(dtype).unwrap();
+            for batch in [1, 5] {
+                for (a, b) in cpu.iter().zip(detect_views(&model, &img, &views, &nms, batch)) {
+                    assert!(a.len() == b.len() && a.iter().zip(&b).all(same), "{dtype:?}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+
     /// A score of zero passes an inclusive cutoff of zero. Boxes on the padding must not win such a tie either.
     #[test]
     fn padding_never_wins_a_tie_at_zero() {
@@ -834,14 +858,9 @@ mod tests {
                     folo_nn::init::constant_(&p, -200.0).unwrap();
                 }
             }
-            for (conf, per_class_conf) in [(0.0, None), (0.5, Some([(0, 0.0)].into()))] {
-                let nms = NmsConfig {
-                    conf,
-                    per_class_conf,
-                    conf_inclusive: true,
-                    max_det: 1,
-                    ..Default::default()
-                };
+            for (conf, per_class) in [(0.0, None), (0.5, Some([(0, 0.0)].into()))] {
+                let mut nms = NmsConfig { conf, conf_inclusive: true, max_det: 1, ..Default::default() };
+                nms.per_class_conf = per_class;
                 for batch in [1, 3] {
                     let out = detect_views(&model, &img, &views, &nms, batch);
                     assert!(
