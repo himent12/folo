@@ -6,14 +6,16 @@ differ only by what the other runtime computes. This module needs NumPy, and a r
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from ._converters import load_package
 from ._ffi import PathLike, _is_strict_int, _require_bool
@@ -188,6 +190,53 @@ def _only_input(path: Path, inputs: Sequence[Any]) -> Any:
     return inputs[0]
 
 
+def _allowed_cpus() -> Set[int]:
+    """The processors that this process may use. Only Linux can say that it is not all of them."""
+    return os.sched_getaffinity(0) if sys.platform == "linux" else set(range(os.cpu_count() or 1))
+
+
+def _quota(listing: Path = Path("/proc/self/cgroup"), mount: Path = Path("/sys/fs/cgroup")) -> Optional[int]:
+    """How many cores the CPU quota of a container leaves (cgroup v2), or None without one. As in Rust's standard library,
+    the quotas of the groups above count too, and a part of a core is not counted."""
+    found = []
+    with contextlib.suppress(OSError, StopIteration):
+        group = next(line[3:] for line in listing.read_text().splitlines() if line.startswith("0::"))
+        folder = mount / group.lstrip("/")
+        for folder in (folder, *folder.parents) if (folder / "cgroup.controllers").exists() else ():
+            if folder != mount and mount not in folder.parents:
+                break
+            with contextlib.suppress(OSError, ValueError, ZeroDivisionError):  # Without a limit the file says "max".
+                limit, period = (folder / "cpu.max").read_text().split()[:2]
+                found.append(int(limit) // int(period))
+    return min(found, default=None)
+
+
+def _own_threads() -> int:
+    """How many threads FOLO's own engine uses here."""
+    if re.fullmatch(r"\+?[0-9]+", given := os.environ.get("RAYON_NUM_THREADS", "")) and int(given):
+        return int(given)
+    cpus, quota = len(_allowed_cpus()), _quota()
+    return max(1, cpus if quota is None else min(cpus, quota))
+
+
+def _cores(cpus: Iterable[int], folder: Path = Path("/sys/devices/system/cpu")) -> int:
+    """How many cores these processors belong to. Two of them can share one."""
+    cpus = list(cpus)
+    try:
+        return len({(folder / f"cpu{i}" / "topology" / "thread_siblings_list").read_text() for i in cpus})
+    except OSError:  # Not Linux. With two processors per core, a number below this one is never more than the cores.
+        return len(cpus) // 2 + 1
+
+
+def _thread_limit(cpus: Iterable[int]) -> Optional[int]:
+    """The number of threads for a runtime that starts one for each core of ``cpus``, or None if that is right already.
+
+    A runtime does not see a quota, and ONNX Runtime not even which processors it may use. Threads that outnumber the
+    cores of the process wait for each other, which makes a model several times slower.
+    """
+    return own if (own := _own_threads()) < _cores(cpus) else None
+
+
 def _open_onnx(path: Path, device: str) -> Session:
     ort = _runtime("onnxruntime", "pip install onnxruntime", "an ONNX model")
     number, wanted = _gpu_number(device), device.strip().lower()
@@ -197,6 +246,9 @@ def _open_onnx(path: Path, device: str) -> Session:
     providers: List[Any] = [(able[0], {"device_id": str(number or 0)})] if able else []
     options = ort.SessionOptions()
     options.log_severity_level = 3
+    # Also for a GPU: without the vendor's libraries the session falls back to the processor.
+    if threads := _thread_limit(range(os.cpu_count() or 1)):
+        options.intra_op_num_threads = threads
     session = ort.InferenceSession(str(path), options, providers=[*providers, "CPUExecutionProvider"])
     # Without the vendor's libraries it falls back to the processor and only logs that.
     on_gpu = session.get_providers()[0] != "CPUExecutionProvider"
@@ -235,7 +287,9 @@ def _open_openvino(path: Path, device: str) -> Session:
         raise _no_device(device, f"OpenVINO found {len(gpus)} GPUs")
     on_gpu = bool(gpus) and device.strip().lower() != "cpu"
     # A processor with bfloat16 would use it, which moves scores.
-    config = {"PERFORMANCE_HINT": "LATENCY", **({} if on_gpu else {"INFERENCE_PRECISION_HINT": "f32"})}
+    config: Dict[str, Any] = {"PERFORMANCE_HINT": "LATENCY", **({} if on_gpu else {"INFERENCE_PRECISION_HINT": "f32"})}
+    if not on_gpu and (threads := _thread_limit(_allowed_cpus())):
+        config["INFERENCE_NUM_THREADS"] = threads
     compiled = core.compile_model(core.read_model(str(network)), gpus[number or 0] if on_gpu else "CPU", config)
     image = _only_input(network, compiled.inputs)
     names = [output.get_any_name() for output in compiled.outputs]

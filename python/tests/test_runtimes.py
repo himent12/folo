@@ -37,13 +37,14 @@ def fill(rows: Any, batch: Any) -> Any:
 
 def fake_onnxruntime(
     rows: Any, *, shape: Sequence[Any] = (1, 3, 64, 64), metadata: Dict[str, str] = METADATA, name: str = "detections", inputs: int = 1,
-    answer: Any = fill, opens: Any = None,
+    answer: Any = fill, opens: Any = None, able: Sequence[str] = ("CPUExecutionProvider",),
 ) -> Any:
-    """A module like onnxruntime whose graph gives ``answer(rows, batch)``. ``seen`` has the batches it got."""
+    """A module like onnxruntime whose graph gives ``answer(rows, batch)``. ``seen`` has the batches it got, ``given`` the options."""
     seen: List[Any] = []
+    given: List[Any] = []
 
     class Session:
-        def __init__(self, path: str, options: Any, providers: Any) -> None: pass
+        def __init__(self, path: str, options: Any, providers: Any) -> None: given.append(options)
         def get_providers(self) -> List[str]: return ["CPUExecutionProvider"]
         def get_modelmeta(self) -> Any: return SimpleNamespace(custom_metadata_map=metadata)
         def get_inputs(self) -> Any: return [SimpleNamespace(name="images", shape=list(shape), type="tensor(float)")] * inputs
@@ -57,8 +58,8 @@ def fake_onnxruntime(
         return SimpleNamespace()
 
     module: Any = ModuleType("onnxruntime")
-    module.InferenceSession, module.SessionOptions, module.seen = Session, options, seen
-    module.get_available_providers = lambda: ["CPUExecutionProvider"]
+    module.InferenceSession, module.SessionOptions, module.seen, module.given = Session, options, seen, given
+    module.get_available_providers = lambda: list(able)
     return module
 
 
@@ -131,6 +132,65 @@ class TestWithoutARuntime(unittest.TestCase):
                 if already: sys.modules["onnxruntime"] = ModuleType("onnxruntime")
                 self.assertEqual((_converters.load_package("onnxruntime").variable, quieted.call_count), want)
                 _converters.load_package("openvino")
+
+
+@unittest.skipIf(np is None, "NumPy is not installed")
+class TestThreads(unittest.TestCase):
+    """How many threads a runtime may start. Rust's standard library and Rayon have the same rules."""
+
+    def setUp(self) -> None:
+        self.tmp = _helpers.make_temp_dir("threads")
+        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+
+    def quota(self, group: str, **limits: str) -> Any:
+        """The quota in a tree with the groups a and a/b. ``limits`` are their files, and ``top`` is that of the root."""
+        from folo.runtimes import _quota
+
+        mount = self.tmp / "cgroup"
+        (mount / "a" / "b").mkdir(parents=True, exist_ok=True)
+        for name, folder in (("top", mount), ("a", mount / "a"), ("b", mount / "a" / "b")):
+            (folder / "cgroup.controllers").write_text("cpu\n")
+            (folder / "cpu.max").unlink() if (folder / "cpu.max").exists() else None
+            if name in limits: (folder / "cpu.max").write_text(limits[name])
+        (self.tmp / "self").write_text(group)
+        return _quota(self.tmp / "self", mount)
+
+    def test_the_quota_of_a_container(self) -> None:
+        for limits, want in (
+            ({}, None), ({"b": "max 100000\n"}, None), ({"b": "200000 100000\n"}, 2), ({"b": "350000 100000\n"}, 3), ({"b": "50000 100000\n"}, 0),
+            ({"a": "300000 100000\n", "b": "max 100000\n"}, 3), ({"a": "300000 100000\n", "b": "800000 100000\n"}, 3), ({"top": "100000 50000\n"}, 2),
+            ({"b": ""}, None), ({"b": "many 100000\n"}, None), ({"b": "100000 0\n"}, None),
+        ):
+            with self.subTest(limits): self.assertEqual(self.quota("0::/a/b\n", **limits), want)
+        self.assertEqual(self.quota("0::/\n", top="400000 100000\n", a="100000 100000\n"), 4, "only the groups above count")
+        self.assertIsNone(self.quota("0::/elsewhere\n", top="100000 100000\n"), "this group is not in the tree")
+        self.assertIsNone(self.quota("4:cpu,cpuacct:/a/b\n", b="100000 100000\n"), "cgroup v1")
+        from folo.runtimes import _quota
+        self.assertIsNone(_quota(self.tmp / "missing", self.tmp))
+
+    def test_the_number_of_the_own_engine(self) -> None:
+        from folo import runtimes
+
+        for given, cpus, quota, want in (
+            (None, 8, None, 8), (None, 8, 3, 3), (None, 2, 3, 2), (None, 8, 0, 1), ("5", 8, 3, 5), ("+5", 8, None, 5), ("20", 8, None, 20),
+            ("0", 8, 3, 3), ("", 8, 3, 3), ("-1", 8, 3, 3), ("two", 8, 3, 3), (" 2", 8, 3, 3), ("2.5", 8, None, 8),
+        ):
+            with self.subTest(given=given, cpus=cpus, quota=quota), mock.patch.dict(os.environ), \
+                    mock.patch.multiple(runtimes, _allowed_cpus=lambda: set(range(cpus)), _quota=lambda: quota):
+                os.environ.pop("RAYON_NUM_THREADS", None)
+                if given is not None: os.environ["RAYON_NUM_THREADS"] = given
+                self.assertEqual(runtimes._own_threads(), want)
+
+    def test_two_processors_of_one_core_count_once(self) -> None:
+        from folo.runtimes import _cores
+
+        for i, siblings in enumerate(("0-1", "0-1", "2-3", "2-3", "4")):
+            folder = self.tmp / f"cpu{i}" / "topology"
+            folder.mkdir(parents=True)
+            (folder / "thread_siblings_list").write_text(siblings + "\n")
+        self.assertEqual([_cores(cpus, self.tmp) for cpus in (range(5), {0, 1}, {1, 2}, {4})], [3, 1, 2, 1])
+        # Without these files nobody knows, and then half of them is the most that is never too many.
+        self.assertEqual([_cores(range(n), self.tmp / "none") for n in (1, 2, 8)], [1, 2, 5])
 
 
 @unittest.skipIf(np is None, "NumPy is not installed")
@@ -354,6 +414,38 @@ class TestExportedDetector(unittest.TestCase):
         def crash(rows: Any, batch: Any) -> Any: raise RuntimeError("device lost")
         answers["now"] = crash
         with self.assertRaisesRegex(folo.FoloInternalError, "onnxruntime could not run .*device lost"): detector.predict_batch(images)
+
+    def limited(self, own: int, cores: int = 12) -> Any:
+        """FOLO's own engine would use ``own`` threads, on a computer with ``cores`` cores."""
+        from folo import runtimes
+
+        return mock.patch.multiple(runtimes, _own_threads=lambda: own, _cores=lambda cpus: cores)
+
+    def test_onnx_runtime_gets_a_number_only_when_it_is_lower(self) -> None:
+        # FOLO counts both processors of a core, so its number can be higher than that of the cores.
+        for own, want in ((1, 1), (11, 11), (12, None), (20, None)):
+            for able in (("CPUExecutionProvider",), ("CUDAExecutionProvider", "CPUExecutionProvider")):  # The fake GPU falls back to the processor.
+                with self.subTest(own=own, able=able), self.limited(own):
+                    self.open(able=able)
+                    self.assertEqual([getattr(options, "intra_op_num_threads", None) for options in self.runtime.given], [want])
+
+    def test_openvino_gets_a_number_only_when_it_is_lower(self) -> None:
+        from folo.runtimes import _open_openvino
+
+        folder = self.tmp / "ir"
+        folder.mkdir()
+        (folder / "model.xml").touch()
+        (folder / "metadata.json").write_text(json.dumps({"names": {"0": "cat"}, "shape": [1, 3, 64, 64], "outputs": [{"name": "detections", "tensor": "detections"}], "end_to_end": False}))
+        size = SimpleNamespace(is_dynamic=False, get_length=lambda: 64)
+        image = SimpleNamespace(get_partial_shape=lambda: [size] * 4, get_element_type=lambda: SimpleNamespace(to_dtype=lambda: np.float32))
+        compiled = SimpleNamespace(inputs=[image], outputs=[], create_infer_request=lambda: None)
+        for own, devices, want in ((2, ["CPU"], 2), (12, ["CPU"], None), (2, ["CPU", "GPU"], None)):
+            compile_model = mock.Mock(return_value=compiled)
+            module: Any = ModuleType("openvino")
+            module.Core = lambda: SimpleNamespace(available_devices=devices, read_model=lambda path: path, compile_model=compile_model)
+            with self.subTest(own=own, devices=devices), self.limited(own), mock.patch.dict(sys.modules, {"openvino": module}):
+                _open_openvino(folder, "auto")
+                self.assertEqual(compile_model.call_args.args[2].get("INFERENCE_NUM_THREADS"), want)
 
     def test_an_openvino_folder_with_other_files(self) -> None:
         from folo.runtimes import _file_card, _network
