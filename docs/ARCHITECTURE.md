@@ -139,7 +139,8 @@ Each step names the file and the function or type that does it. Paths are under 
    rank per GPU over in-process `LocalExchange` (`train/local_swarm/exchange.rs`) with partitioned CPU loader
    workers, a single shared `folo_data::RamCache` under `--cache ram`, and shared per-GPU `auto_batch` probing.
    Epochs run in `train/epoch/` and rank 0 writes `config.json`, `metrics.jsonl`, `weights/{last,best}.folo` and
-   `samples/` (`train/writer/`).
+   `samples/` (`train/writer/`). With `start_record`, the dataset is opened with `folo_data::open_recorded`, and
+   `train/start_record/` writes `start/` before the first step or compares a resumed run with it.
 4. Every `RunEvent` reaches `progress_sink` (`folo-cli/src/train/progress.rs`): a progress view, or JSON lines with
    `--json`; `finish` prints the summary.
 

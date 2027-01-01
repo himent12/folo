@@ -319,6 +319,11 @@ pub fn probe_size(path: &Path) -> Result<(u32, u32)> {
     probe_reader(path, BufReader::new(file))
 }
 
+/// [`probe_size`] of a file whose content `bytes` is in memory.
+pub(crate) fn probe_size_of(path: &Path, bytes: &[u8]) -> Result<(u32, u32)> {
+    probe_reader(path, BufReader::new(Cursor::new(bytes)))
+}
+
 fn probe_reader(path: &Path, mut reader: BufReader<impl Read + Seek>) -> Result<(u32, u32)> {
     // image's JPEG decoder reads its input to EOF even for dimensions. Limit it to the complete
     // header when possible. fill_buf consumes nothing, so every miss can retry from the start.

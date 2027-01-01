@@ -228,3 +228,33 @@ fn vfm_pyramid_reuses_donor_reads_across_levels() {
     let p4 = s_dual.p4.as_ref().expect("P4 sample populated");
     assert!((p4.channels, p4.gh, p4.gw) == (c, 8, 8) && p4.mask.iter().all(|&v| v == 1.0));
 }
+
+#[test]
+fn the_digests_are_those_of_the_files_that_the_store_has_open() {
+    let root = TestDir::new("vfm-digests");
+    let (a, b, n) = (root.join("a"), root.join("b"), 4 * 4 * 8);
+    // More than the 1 MiB that is read at a time.
+    let names: Vec<String> = (0..9000).map(|i| format!("{i}.jpg")).collect();
+    let records: Vec<_> =
+        names.iter().enumerate().map(|(i, f)| (f.as_str(), 0.5, vec![(i % 100) as i8; n])).collect();
+    write_bank(&a, 4, 4, 8, &records);
+    write_bank(&b, 4, 4, 8, &[("x.jpg", 0.5, vec![7; n])]);
+    let on_disk = || {
+        [&a, &b].map(|dir| {
+            ["meta.json", "features.bin"]
+                .map(|f| -> [u8; 32] { Sha256::digest(std::fs::read(dir.join(f)).unwrap()).into() })
+        })
+    };
+    let (store, opened) = (VfmStore::open_dirs(&[&a, &b]).unwrap(), on_disk());
+    assert!(std::fs::metadata(a.join("features.bin")).unwrap().len() > 1 << 20);
+    assert_eq!(store.sha256().unwrap(), opened);
+
+    // Another bank in the same place, as a program leaves it that writes new files and renames them.
+    for f in ["meta.json", "features.bin"] {
+        std::fs::rename(b.join(f), root.join(f)).unwrap();
+    }
+    write_bank(&b, 4, 4, 8, &[("y.jpg", 0.5, vec![9; n])]);
+    assert_ne!(on_disk(), opened);
+    assert_eq!(store.sha256().unwrap(), opened);
+    assert_eq!(store.read_record_f32(VfmLoc { bank: 1, slot: 0 }).unwrap(), vec![3.5; n]);
+}

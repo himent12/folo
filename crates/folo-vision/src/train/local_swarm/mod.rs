@@ -25,9 +25,10 @@ use self::exchange::{GroupControl, PanicAbortGuard};
 use super::device::{can_place, format_device_list};
 use super::setup::{build_auto_batch_request, build_model_config, resolve_transfer_config};
 use super::swarm::{Exchange, Swarm};
-use super::view::{Source, view};
+use super::view::{Shared, Source, view};
 use super::{AutoBatchPlan, ResumeOverrides, TrainConfig, TrainData, TrainOptions, TrainSummary, Trainer};
 use crate::error::{Error, Result};
+use crate::loss::DistillConfig;
 
 /// Partitions a run's CPU data-loader worker budget across `world_size` ranks (`0` stays `0`,
 /// positive counts give each rank `(total_workers / world_size).max(1)`).
@@ -88,6 +89,7 @@ fn split_rank_options(
             cache,
             cache_dir: cache_dir.clone(),
             warnings: Vec::new(),
+            program: None,
             after_epoch: None,
         });
     }
@@ -158,6 +160,7 @@ fn resolve_swarm_auto_batch(
     devices: &[Device],
     data: &TrainData,
     weights: Option<&Path>,
+    vfm_channels: Option<usize>,
 ) -> Result<Option<(AutoBatchPlan, String)>> {
     let (n_train, nc) = (data.train.len(), data.classes.len());
     if nc == 0 || n_train == 0 {
@@ -167,12 +170,6 @@ fn resolve_swarm_auto_batch(
     let opened = weights.map(ModelFile::open).transpose()?;
     let transfer_mc = resolve_transfer_config(&mut probe_cfg, data, opened.as_ref())?;
     let mconf = build_model_config(&probe_cfg, nc, false, transfer_mc.as_ref())?;
-    let vfm_channels = probe_cfg
-        .distill
-        .as_ref()
-        .filter(|d| d.has_vfm())
-        .map(|d| VfmStore::open_spec(d.vfm_dir.as_deref().expect("validated vfm_dir")).map(|s| s.channels()))
-        .transpose()?;
     let largest_shard = n_train.div_ceil(devices.len());
     let budgets: Vec<(Device, folo_gpu::MemoryBudget)> = devices
         .iter()
@@ -243,6 +240,12 @@ fn shared_ram(cfg: &TrainConfig, data: &TrainData, cache: CacheMode) -> Result<O
     })
 }
 
+/// The cached features of a run that learns from them, opened once, so that all workers read the same files.
+fn shared_features(distill: Option<&DistillConfig>) -> Result<Option<Arc<VfmStore>>> {
+    let spec = distill.filter(|d| d.has_vfm()).and_then(|d| d.vfm_dir.as_deref());
+    Ok(spec.map(VfmStore::open_spec).transpose()?.map(Arc::new))
+}
+
 impl LocalSwarmTrainer {
     /// Builds a fresh local multi-device swarm across `devices` (`devices.len() >= 2`).
     pub fn new(
@@ -264,14 +267,16 @@ impl LocalSwarmTrainer {
             return Err(Error::Dataset("a swarm needs at least one training image per worker".into()));
         }
 
+        let features = shared_features(cfg.distill.as_ref())?;
         let requested_auto_batch = cfg.auto_batch;
         let auto_batch_resolved = if cfg.auto_batch {
-            resolve_swarm_auto_batch(&mut cfg, &devices, &data, opts.weights.as_deref())?
+            let channels = features.as_ref().map(|s| s.channels());
+            resolve_swarm_auto_batch(&mut cfg, &devices, &data, opts.weights.as_deref(), channels)?
         } else {
             None
         };
         let total_workers = cfg.workers;
-        let shared_ram = shared_ram(&cfg, &data, opts.cache)?;
+        let shared = Shared { ram: shared_ram(&cfg, &data, opts.cache)?, features };
         let mut per_rank_base = cfg.clone();
         per_rank_base.auto_batch = false;
         per_rank_base.workers = partition_workers(total_workers, devices.len());
@@ -291,8 +296,8 @@ impl LocalSwarmTrainer {
                     let mut r_cfg = per_rank_base.clone();
                     r_cfg.device = dev.to_string();
                     let r_data = data.clone();
-                    let r_ram = shared_ram.clone();
-                    move || Trainer::new_from(r_cfg, Source::View(r_data, r_ram), r_opts)
+                    let r_shared = shared.clone();
+                    move || Trainer::new_from(r_cfg, Source::View(r_data, r_shared), r_opts)
                 })
                 .collect(),
         )?;
@@ -329,7 +334,8 @@ impl LocalSwarmTrainer {
 
         let total_workers = overrides.workers.unwrap_or(stored.workers);
         let rank_workers = partition_workers(total_workers, devices.len());
-        let shared_ram = shared_ram(&stored, &data, opts.cache)?;
+        let features = shared_features(overrides.distill.as_ref().or(stored.distill.as_ref()))?;
+        let shared = Shared { ram: shared_ram(&stored, &data, opts.cache)?, features };
 
         // Somebody may have replaced the file by now. All workers share this one, so they start from the same tensors.
         let file = super::open_checkpoint(ckpt)?;
@@ -354,8 +360,8 @@ impl LocalSwarmTrainer {
                     let mut r_ov = overrides.clone();
                     r_ov.device = Some(dev.to_string());
                     r_ov.workers = Some(rank_workers);
-                    let r_ram = shared_ram.clone();
-                    move || Trainer::resume_from(ckpt, r_file, Source::View(r_data, r_ram), r_opts, r_ov)
+                    let r_shared = shared.clone();
+                    move || Trainer::resume_from(ckpt, r_file, Source::View(r_data, r_shared), r_opts, r_ov)
                 })
                 .collect(),
         )?;
@@ -408,6 +414,10 @@ impl LocalSwarmTrainer {
     pub fn run(&mut self) -> Result<TrainSummary> {
         for trainer in &self.trainers {
             trainer.check_at_boundary()?;
+        }
+        // All workers start from the same state and share the dataset, so one record is enough.
+        if let Err(e) = self.trainers[0].keep_start_record() {
+            return self.trainers[0].report_end(Err(e));
         }
         let control = self.control.clone();
         let stop = self.stop.clone();

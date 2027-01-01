@@ -24,6 +24,8 @@ mod s14_folo2;
 mod s15_thresholds;
 #[path = "engine/score.rs"]
 mod score;
+#[path = "engine/start_record.rs"]
+mod start_record;
 #[path = "engine/step_weights.rs"]
 mod step_weights;
 #[path = "engine/stream.rs"]

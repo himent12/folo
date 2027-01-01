@@ -5,6 +5,7 @@ pub(crate) mod cache;
 pub mod classify;
 mod coco;
 pub mod depth;
+pub(crate) mod file_log;
 mod files;
 pub(crate) mod labels;
 pub mod obb;
@@ -22,6 +23,7 @@ pub use coco::{
     CocoAnnotation, CocoGroundTruth, CocoImage, coco_annotation_files, open_coco_ground_truth,
     read_coco_ground_truth,
 };
+pub use file_log::{FileLog, FileRole, LeftOut, LoggedFile, open_recorded};
 pub use view::{ClassMap, DatasetView, SINGLE_CLASS_NAME};
 pub use voc::{VocAnnotation, VocCoordMode, VocObject, VocOptions, open_voc_with, parse_voc_xml};
 pub use yolo::label_path_for;
@@ -30,11 +32,12 @@ pub(crate) use files::{files_with_ext, guarded_is_dir, guarded_is_file, is_plain
 
 use crate::bbox::BBox;
 use crate::error::{DataError, Result};
-use crate::image::{Sample, probe_size, read_image};
+use crate::image::{Sample, decode_with_path, probe_size, read_image};
 use crate::stats::DatasetStats;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 crate::data_enums! {
     /// A dataset split.
@@ -110,6 +113,11 @@ pub trait Dataset: Send + Sync {
     fn encoded_image(&self, _index: usize) -> Option<&Path> {
         None
     }
+    /// The files the dataset was read from, when it was opened with [`open_recorded`]. [`Dataset::get`] then fails for a
+    /// picture with other content than recorded.
+    fn file_log(&self) -> Option<&Arc<FileLog>> {
+        None
+    }
     /// Statistics over all samples (labels only; no image decoding).
     fn stats(&self) -> DatasetStats {
         DatasetStats::compute(self.class_names().len(), (0..self.len()).map(|i| self.boxes(i)), 0)
@@ -133,12 +141,13 @@ pub struct FileDataset {
     split: Split,
     classes: Vec<String>,
     entries: Vec<ImageEntry>,
+    log: Option<Arc<FileLog>>,
 }
 
 impl FileDataset {
     /// Builds a dataset from entries.
     pub fn new(split: Split, classes: Vec<String>, entries: Vec<ImageEntry>) -> Self {
-        FileDataset { split, classes, entries }
+        FileDataset { split, classes, entries, log: None }
     }
     /// The images and their labels.
     pub fn entries(&self) -> &[ImageEntry] {
@@ -170,7 +179,15 @@ impl Dataset for FileDataset {
     impl_vec_dataset_core!(entries);
     fn get(&self, index: usize) -> Result<Sample> {
         let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?;
-        Ok(Sample { image: read_image(&e.image)?, boxes: e.boxes.clone(), weights: e.weights.clone() })
+        let image = if self.log.is_some() {
+            let bytes = file_log::read_image_file(self, &e.image)?;
+            let image = decode_with_path(&bytes, &e.image);
+            crate::buffers::recycle_file(bytes);
+            image?
+        } else {
+            read_image(&e.image)?
+        };
+        Ok(Sample { image, boxes: e.boxes.clone(), weights: e.weights.clone() })
     }
     fn image_size(&self, index: usize) -> Option<(u32, u32)> {
         self.entries.get(index).and_then(|e| e.size)
@@ -180,6 +197,9 @@ impl Dataset for FileDataset {
     }
     fn encoded_image(&self, index: usize) -> Option<&Path> {
         self.image_path(index)
+    }
+    fn file_log(&self) -> Option<&Arc<FileLog>> {
+        self.log.as_ref()
     }
 }
 
@@ -601,7 +621,7 @@ fn probe_image(
             ImageProbe::Corrupt(m) => Err((IssueKind::CorruptImage, DataError::image(image, m).to_string())),
         };
     }
-    let probed = probe_size(image);
+    let probed = file_log::current().map_or_else(|| probe_size(image), |log| log.probe_size(image));
     if let Some(s) = probes.cacheable(image, stamp) {
         if let Ok((w, h)) = probed {
             fresh.push(Fresh::Image(image.to_path_buf(), s, ImageProbe::Size(w, h)));
@@ -657,7 +677,7 @@ fn parse_label(
             LabelParse::Broken(m) => Ok(Err(m.clone())),
         };
     }
-    let bytes = match crate::guard::check(label).and_then(|_| std::fs::read(label)) {
+    let bytes = match file_log::read_label(label) {
         Ok(b) => b,
         Err(e) => return Ok(Err(e.to_string())),
     };
@@ -701,6 +721,7 @@ fn check_candidate(
     probes: &cache::probe::Probes,
 ) -> Result<Checked> {
     let (mut issues, mut fresh) = (Vec::new(), Vec::new());
+    let log = file_log::current().map(|log| (log, c.image.clone()));
     let run = (|| -> Result<std::result::Result<ImageEntry, Issue>> {
         let err = |kind, path: &Path, message: String| Issue { kind, path: path.to_path_buf(), message };
         if let Err(e) = crate::guard::check(&c.image) {
@@ -800,6 +821,9 @@ fn check_candidate(
     Ok(match run {
         Ok(entry) => (Some(entry), issues, fresh),
         Err(fatal) => {
+            if let Some((log, image)) = log {
+                log.leave_out(crate::paths::normalize(&image), &fatal.path, fatal.kind);
+            }
             issues.push(fatal);
             (None, issues, fresh)
         }
@@ -814,7 +838,7 @@ pub(crate) fn read_classes_file(
     report: &mut LoadReport,
     report_io_err: bool,
 ) -> Option<Vec<String>> {
-    match crate::guard::check(p).and_then(|_| std::fs::read_to_string(p)) {
+    match file_log::read_text(p) {
         Ok(text) => Some(
             labels::strip_bom(&text)
                 .lines()
