@@ -22,7 +22,7 @@ pub use self::exchange::LocalExchange;
 #[cfg(test)]
 pub(super) use self::exchange::PARALLEL_REDUCE_THRESHOLD;
 use self::exchange::{GroupControl, PanicAbortGuard};
-use super::checksum::open_start;
+use super::checksum::{check_teachers, open_start};
 use super::device::{can_place, format_device_list};
 use super::setup::{build_auto_batch_request, build_model_config, resolve_transfer_config};
 use super::swarm::{Exchange, Swarm};
@@ -267,8 +267,9 @@ impl LocalSwarmTrainer {
             return Err(Error::Dataset("a swarm needs at least one training image per worker".into()));
         }
 
-        // A damaged file is refused here, before the RAM cache is filled. Each worker opens and compares it again.
+        // A damaged file is refused here, before the RAM cache is made. Each worker opens and compares it again.
         let start = opts.weights.as_deref().map(|p| open_start(p, cfg.transfer_load_ema)).transpose()?;
+        check_teachers(cfg.distill.as_ref())?;
         let features = shared_features(cfg.distill.as_ref())?;
         let requested_auto_batch = cfg.auto_batch;
         let auto_batch_resolved = if cfg.auto_batch {
@@ -337,7 +338,9 @@ impl LocalSwarmTrainer {
 
         let total_workers = overrides.workers.unwrap_or(stored.workers);
         let rank_workers = partition_workers(total_workers, devices.len());
-        let features = shared_features(overrides.distill.as_ref().or(stored.distill.as_ref()))?;
+        let distill = overrides.distill.as_ref().or(stored.distill.as_ref());
+        check_teachers(distill)?;
+        let features = shared_features(distill)?;
         let shared = Shared { ram: shared_ram(&stored, &data, opts.cache)?, features };
 
         // Somebody may have replaced the file by now. All workers share this one, so they start from the same tensors.

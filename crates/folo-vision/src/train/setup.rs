@@ -15,7 +15,7 @@ use folo_nn::{
     LrSchedule, ModelEma, Module,
 };
 
-use super::checksum::{open_start, open_teacher};
+use super::checksum::{check_teachers, open_start, open_teacher};
 use super::events::Emitter;
 use super::optim::is_cls_head_param;
 use super::teacher::Teacher;
@@ -308,6 +308,7 @@ impl Trainer {
                 )
             }));
         }
+        check_teachers(cfg.distill.as_ref())?;
         let mut pending_logs: Vec<_> = opts.warnings.iter().map(|w| (LogLevel::Warn, w.clone())).collect();
         let (close, close_eff) = (cfg.augment.close_mosaic, cfg.augment.close_mosaic_epochs(cfg.epochs));
         if cfg.augment.mosaic > 0.0 && cfg.augment.close_mosaic_fixed.is_none() && close > close_eff {

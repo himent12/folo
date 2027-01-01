@@ -8,6 +8,7 @@ use folo_nn::io::{FoloFile, ModelFile};
 
 use super::checkpoint::open_named;
 use crate::error::Result;
+use crate::loss::DistillConfig;
 
 /// [`folo_nn::io::check_weights`], with `path` as FOLO shows it.
 pub fn check_weights(path: &Path, file: &FoloFile, reads: Reads) -> Result<()> {
@@ -37,6 +38,13 @@ pub(super) fn open_teacher(path: &Path) -> Result<ModelFile> {
     let file = open_named(path, "a .folo file")?;
     check_weights(path, file.as_folo_file(), Reads::Averaged)?;
     Ok(file)
+}
+
+/// Refuses a run with a damaged teacher before its images are cached. The teacher is opened and compared again when its
+/// model is made.
+pub(super) fn check_teachers(distill: Option<&DistillConfig>) -> Result<()> {
+    let Some(distill) = distill.filter(|d| d.has_teacher()) else { return Ok(()) };
+    super::resolve_teachers(&distill.teacher)?.iter().try_for_each(|path| open_teacher(path).map(drop))
 }
 
 #[cfg(test)]

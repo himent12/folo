@@ -1077,7 +1077,8 @@ for example after a broken copy. Damage outside the averaged weights, such as in
 averaged weights, no checksum for them alone, or tensors without an average, because then the whole file is compared.
 Weights files and checkpoints of older versions have no checksum, and are accepted as before.
 
-Training compares the files that it reads, before it prepares the run:
+Training compares the files that it reads before its first step. A detector run does that before it caches images and
+builds its model:
 - `train --resume` needs the whole file.
 - `train --weights` starts from the trained weights, and refuses a checkpoint if anything in it is damaged. If its
   averaged weights are whole, the message says how to start from those: with `--set transfer_load_ema=true`, or for

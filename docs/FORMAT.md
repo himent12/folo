@@ -610,7 +610,8 @@ layout valid, so the acceptance rules above do not find them.
   the value differs. The new file would have the damage too, and nothing would show it there. `export`, `quantize`,
   `weights condense` and `weights soup` read only the averaged weights, so they follow the next rule. `weights tables`
   and `weights soup --no-ema` compare `data_crc32`.
-- **A new run** compares the files that it starts from, before it prepares anything. `--weights` reads the trained
+- **A new run** compares the files that it starts from before its first step. A detector run does that before it caches
+  images and builds its model, and a resumed one compares its teacher at the same point. `--weights` reads the trained
   weights, so `data_crc32` counts. With `transfer_load_ema`, as a teacher, and as the start of an omni model, a file is
   read for its averaged weights, so the next rule counts. If only the trained weights are damaged, the message says how
   to start from the averaged ones.
@@ -637,6 +638,7 @@ averaged = sorted(tensor["data_offsets"] for name, tensor in header.items() if n
 
 train = json.loads(header["__metadata__"]["folo.train"])
 train["data_crc32"] = zlib.crc32(data)
+train.pop("ema_crc32", None)
 if averaged:
     train["ema_crc32"] = zlib.crc32(b"".join(data[start:end] for start, end in averaged))
 header["__metadata__"]["folo.train"] = json.dumps(train)
