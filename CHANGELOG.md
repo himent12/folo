@@ -19,10 +19,6 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
   could be wrong too ([docs/API.md](docs/API.md)).
-- `folo dataset check --perceptual` advised to remove every near-duplicate it reports, although different images with the
-  same background, such as frames of a fixed camera, can match. It now advises to compare them first. Its help no longer
-  promises to find cropped copies, and the docs say what it finds
-  ([docs/DATA.md](docs/DATA.md#what-the-near-duplicate-check-finds)).
 - Windows: `folo.exe` and `folo-desktop.exe` from the release archives start without the Visual C++ runtime, which is
   not part of Windows. The Python wheel never needed it.
 - The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`
