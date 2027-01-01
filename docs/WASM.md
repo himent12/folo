@@ -838,6 +838,7 @@ and reuse it per image: loading parses and fuses the model and, on WebGPU, compi
   no wasm-bindgen types and are tested natively (`cargo test -p folo-wasm`: boxes exactly equal to those of `Predictor`, in the same order, on the
   CPU for single-pass, tiled, and TTA across both `folo` and `folo2`, the GPU paths against the CPU/native GPU `Predictor`, partly within a tolerance, `Tracker` against `MultiObjectTracker`, and `WorldRuntime` / `OmniRuntime` CPU and WebGPU parity).
   These tests compile both sides for the same machine, so they do not show the rounding of `wasm32-unknown-unknown`.
+  `tests/native_boxes.mjs` does: it runs a detector on the CPU of the built module and compares the boxes with recorded ones of the native build.
 - **Segmentation, pose, oriented boxes, classification and depth.** `tasks/` runs the task model's forward pass, brings its
   outputs to the CPU in one awaited `download_many_async` on WebGPU, and hands them to folo-vision's own decoding:
   `segment::postprocess`, `pose::postprocess`, `ObbOutput::detections` with `obb_nms`, `semseg::class_masks`,
