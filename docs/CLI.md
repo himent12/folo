@@ -85,7 +85,8 @@ exit 2), `--json` preserves clap's suggestions (`did you mean ...?` for mistyped
 The codes are one vocabulary with the HTTP API and `folo mcp`: `folo_api::codes` lists each with its HTTP status and
 exit code, and the same failure has the same code everywhere (a bad `--model` arch is `invalid_config`, an empty split
 `invalid_dataset`, a `--device gpu:7` this machine lacks `device_not_found` with the devices it has in the hint, a GPU
-out of memory `gpu_out_of_memory` with "lower --batch or --imgsz, or use a smaller --model").
+out of memory `gpu_out_of_memory` with "lower --batch or --imgsz, or use a smaller --model"). `predict` and `val`
+suggest `--half` too if they ran in f32 on a GPU that can calculate in f16. Then they name `--batch` only if it was above 1.
 
 ### Exit codes
 | code | name | meaning |

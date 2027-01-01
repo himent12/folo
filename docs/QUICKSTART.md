@@ -524,7 +524,7 @@ out server addresses, paths, device names, credentials and raw error messages.
 | training is on the CPU | `folo doctor`: is a GPU listed, and not only a software adapter such as llvmpipe? Try `FOLO_GPU_BACKEND=dx12` or `vulkan`, or `FOLO_GPU_ADAPTER=<index or substring>` |
 | `--amp` fails with `not_supported` (exit 4) | mixed-precision training requires GPU tensor cores (`folo doctor` shows whether your adapter supports them); drop `--amp` for f32, or start `folo serve --tensor-cores` / `folo mcp --tensor-cores` when running through Studio or MCP |
 | `weights_not_found` (exit 3) on `--weights` | `train` never downloads weights automatically; run `folo weights pull <name>` first (`folo weights list` shows published names) |
-| `gpu_out_of_memory` (exit 1) | lower `--batch` or `--imgsz`, enable `--amp` (when tensor cores are available), or pick a smaller scale (`folo-n`) |
+| `gpu_out_of_memory` (exit 1) | lower `--batch` or `--imgsz`, or pick a smaller scale (`folo-n`). `train` can also need less memory with `--amp` (when tensor cores are available), `predict` and `val` with `--half` (on GPUs that calculate in f16) |
 | Windows cannot copy or zip a live run folder | exclude `train.lock` while training is active (the training process holds it open) |
 | a command failed in a script | the last stdout line of `--json` is `{"error":{"code","message","hint"}}` (except `folo mcp`, which reserves stdout for protocol messages and writes CLI errors to stderr); exit codes are 1 runtime, 2 usage, 3 not found, 4 not implemented or not supported |
 
