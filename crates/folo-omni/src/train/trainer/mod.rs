@@ -557,6 +557,8 @@ impl OmniTrainer {
         ref config => cfg: OmniTrainConfig;
         /// Borrow the weights metadata stored in saved `.folo` containers.
         ref weights_meta => meta: OmniWeightsMeta;
+        /// Borrow the learning-rate schedule.
+        ref schedule => schedule: LrSchedule;
         /// Total optimizer steps completed so far.
         call step_count => optimizer.step_count() -> u64;
         /// Number of completed epochs so far.

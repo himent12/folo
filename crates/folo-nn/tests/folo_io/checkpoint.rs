@@ -168,6 +168,13 @@ fn checkpoint_resume_and_scaled_ema_are_bit_identical() {
             |_, res| assert!(res.report.missing.is_empty() && res.train_config["batch"] == 2),
         );
         assert_eq!((b.opt.step_count(), b.ema.updates()), (6, 6));
+
+        // Saved after the end of a two-step schedule, which is all warmup as in a short omni run.
+        let (mut a, mut b) = (new_run(kind, 10), new_run(kind, 77));
+        a.sched = LrSchedule::with_warmup_iters(DecayKind::Wsd, 1, 2, 0.05, 2, 0.0, 0.9).unwrap();
+        let label = format!("{} past the schedule", kind.as_str());
+        assert_resume_exact(&mut a, &mut b, &path, &label, |_| {}, |_, _| {});
+        assert_eq!((b.sched.step(), b.sched.total_iters()), (6, 2));
     }
 
     let (decay, tau) = ema_for_run(44, 0.25);

@@ -79,7 +79,7 @@ pub struct SchedContract {
     pub warmup_bias_lr: f64,
     /// Momentum / β1 at iteration 0.
     pub warmup_momentum: f64,
-    /// Completed iterations; equals `sched.__step`.
+    /// Completed iterations; equals `sched.__step`. A run may go on past `epochs × steps_per_epoch`.
     pub step: u64,
     /// [`DecayKind::Wsd`] decay fraction in `(0, 1]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,9 +241,6 @@ impl LrSchedule {
         })?;
         if c.warmup_iters > total {
             return err(format!("warmup {} is longer than the run ({total})", c.warmup_iters));
-        }
-        if c.step > total {
-            return err(format!("step {} is past the end ({total})", c.step));
         }
         for (present, req, desc) in [
             (
@@ -553,7 +550,6 @@ mod tests {
                 "overflows",
             ),
             (&|c| c.warmup_iters = 131, "warmup"),
-            (&|c| c.step = 131, "past the end"),
             (&|c| c.steps_per_epoch = 0, "invalid"),
             (&|c| c.lrf = f64::NAN, "invalid"),
             (&|c| c.decay_fraction = Some(0.2), "wsd"),
@@ -568,6 +564,8 @@ mod tests {
                 "missing `{needle}`"
             );
         }
+        let past = LrSchedule::from_contract(SchedContract { step: 131, ..good }).unwrap();
+        assert_eq!((past.step(), past.lf(131)), (131, past.lf(129)));
         assert_eq!(warmup_iters(3.0, u64::MAX, u64::MAX), u64::MAX);
         assert!(LrSchedule::new(DecayKind::Linear, u64::MAX, 2, lrf, 3.0, 0.1, 0.8).is_err());
         let wsd = sched(DecayKind::Wsd, 10, 10, lrf, 0);
