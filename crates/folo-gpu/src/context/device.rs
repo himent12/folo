@@ -101,7 +101,8 @@ impl AdapterSummary {
 }
 
 fn device_memory(adapter: &wgpu::Adapter) -> u64 {
-    #[cfg(not(target_arch = "wasm32"))]
+    // wgpu builds its Vulkan backend for neither the browser nor Apple systems.
+    #[cfg(not(any(target_arch = "wasm32", target_vendor = "apple")))]
     // SAFETY: only reads physical device memory properties while `adapter` keeps the instance alive.
     if let Some(a) = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() } {
         let props = unsafe {

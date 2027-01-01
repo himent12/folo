@@ -19,7 +19,10 @@ filter that misses a dependency shows up there. During a series of merges not ev
 `ci.yml` runs three shards in parallel on each OS.
 
 - **`check`** runs `cargo clippy --locked --workspace --all-targets -- -D warnings`, which also fails on an outdated
-  `Cargo.lock`. On Linux it first runs `cargo fmt --all -- --check`.
+  `Cargo.lock`. On Linux it first runs `cargo fmt --all -- --check`, and at the end `cargo check -p folo-ffi --target
+  aarch64-apple-darwin`. That type-checks the library crates for macOS, where FOLO is built from source. Nothing is
+  linked or run there, and `folo-cli`, `folo-server`, `folo-world` and `folo-omni` are not part of it: the TLS libraries
+  of the first two (`ring`, `aws-lc-sys`) compile C and would need a macOS compiler.
 - **`engine`** runs `cargo test` for `folo-core`, `folo-gpu`, `folo-nn`, `folo-data`, `folo-vision`, `folo-world`
   and `folo-omni`.
 - **`apps`** runs `cargo test --workspace` with `--exclude` for exactly those seven crates. Together the test
