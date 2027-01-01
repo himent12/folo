@@ -248,26 +248,35 @@ impl LoadReport {
     pub fn skipped_label_images(&self) -> usize {
         self.skipped_label_images
     }
-    /// Images left out of the dataset: missing, unreadable or with a broken label.
+    /// Images left out of the dataset: missing, unreadable or with a broken label. A second row of a COCO file with the
+    /// same image id is left out too, but only reported as [`IssueKind::Other`] and not counted here.
     pub fn left_out(&self) -> usize {
         self.skipped_images() + self.skipped_label_images
     }
-    /// Says how many images are [left out](Self::left_out), and why the first is. `None` if none is.
+    /// Says how many images are [left out](Self::left_out), with one of them and its reason as an example, if that is
+    /// certain. `None` if none is.
     pub fn left_out_warning(&self) -> Option<String> {
+        if self.left_out() == 0 {
+            return None;
+        }
         let counts = [
             (self.skipped_images(), "missing or unreadable"),
             (self.skipped_label_images, "with a broken label"),
         ];
         let counts: Vec<_> = counts.iter().filter(|c| c.0 > 0).map(|(n, why)| format!("{n} {why}")).collect();
-        let left_out = |i: &&Issue| !matches!(i.kind, IssueKind::LabelWarning | IssueKind::Other);
-        let first = self.issues.iter().find(left_out).filter(|_| !counts.is_empty())?;
-        Some(format!(
-            "{} image(s) are left out ({}); the first: {}: {}",
-            self.left_out(),
-            counts.join(", "),
-            crate::paths::shown(&first.path),
-            first.message
-        ))
+        // Each image with a broken label adds such an issue. So do a broken category of a COCO file and an annotation
+        // without an image, which leave no image out.
+        let sure = self.broken_labels() == self.skipped_label_images;
+        let example = self.issues.iter().find(|i| match i.kind {
+            IssueKind::MissingImage | IssueKind::CorruptImage => true,
+            IssueKind::BrokenLabel => sure,
+            IssueKind::LabelWarning | IssueKind::Other => false,
+        });
+        let example = match example {
+            Some(i) => format!(", for example {}: {}", crate::paths::shown(&i.path), i.message),
+            None => "; `folo dataset check` names them".into(),
+        };
+        Some(format!("{} image(s) are left out ({}){}", self.left_out(), counts.join(", "), example))
     }
     pub(crate) fn push(&mut self, kind: IssueKind, path: impl Into<PathBuf>, message: impl Into<String>) {
         self.issues.push(Issue { kind, path: path.into(), message: message.into() });
