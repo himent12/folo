@@ -161,6 +161,7 @@ impl Trainer {
         let transfer_mc = resolve_transfer_config(&mut cfg, &data, opened.as_ref().map(|(_, f)| f))?;
         let mut t = Self::build(cfg, data, opts, None, transfer_mc.as_ref(), opened.as_ref(), shared_ram)?;
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), opened.is_none());
+        t.record_sources(opened.as_ref().map(|(_, f)| f));
         Ok(t)
     }
 
@@ -241,6 +242,7 @@ impl Trainer {
                 got.epochs, got.steps_per_epoch, want.epochs, want.steps_per_epoch
             )));
         }
+        t.resume_sources(&c.train, overrides.new_teacher, &shown)?;
         t.sched = r.schedule;
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), false);
         let extra = &file.metadata().extra;
@@ -664,6 +666,7 @@ impl Trainer {
             wiou_iou_mean: 1.0,
             wiou_iou_mean_o2o: 1.0,
             extra_meta: BTreeMap::new(),
+            sources: None,
             last_saved: None,
             scaler,
             prefetched: None,

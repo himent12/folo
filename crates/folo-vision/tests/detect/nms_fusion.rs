@@ -334,7 +334,9 @@ fn naive_post(
     let b: Vec<_> = cands.iter().map(|d| d.bbox).collect();
     let s: Vec<_> = cands.iter().map(|d| d.score).collect();
     let c: Vec<_> = cands.iter().map(|d| d.class).collect();
-    let mut out: Vec<_> = naive(&b, &s, &c, cfg.iou, cfg.max_det, cfg.agnostic)
+    // A score rule sees at least 300 kept boxes, and the cut to `max_det` comes after it.
+    let keep = if cfg.score == ScoreRule::None { cfg.max_det } else { cfg.max_det.max(300) };
+    let mut out: Vec<_> = naive(&b, &s, &c, cfg.iou, keep, cfg.agnostic)
         .into_iter()
         .map(|k| {
             let mut edges = cands[k].bbox.to_array();
@@ -387,6 +389,7 @@ fn naive_post(
     if cfg.score != ScoreRule::None {
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
     }
+    out.truncate(cfg.max_det);
     out
 }
 

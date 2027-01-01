@@ -482,7 +482,7 @@ fn finalize_rank0(
     ));
 }
 
-fn build_ranks_parallel<F>(builders: Vec<F>) -> Result<Vec<Trainer>>
+pub(super) fn build_ranks_parallel<F>(builders: Vec<F>) -> Result<Vec<Trainer>>
 where
     F: FnOnce() -> Result<Trainer> + Send,
 {
@@ -514,6 +514,10 @@ where
             Err(()) => return Err(Error::Failed(format!("swarm worker {} panicked during setup", rank + 1))),
         }
     }
+    config_error_if!(
+        trainers.iter().any(|t| !t.same_files(&trainers[0])),
+        "the start weights or a teacher changed while the workers loaded them; start again"
+    );
     Ok(trainers)
 }
 

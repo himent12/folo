@@ -1633,7 +1633,8 @@ derives the gains from its current epoch. The teacher files and feature banks mu
 file fails the run with an error naming `distill.teacher`; a resume may also turn distillation on or change it,
 `ResumeOverrides::distill`, `folo train --resume --teacher`, from the resumed epoch on, recorded in the run's config: the
 teacher holds no optimizer state, and `ResumeOverrides::distill` cleanly adds, replaces, or drops training-only
-`DistillAdapters` while preserving live model weights, EMA, and model optimizer state), fused (§9.1), eval mode, on the
+`DistillAdapters` while preserving live model weights, EMA, and model optimizer state; a teacher file whose content
+has changed fails the resume unless the teacher is named again, docs/FORMAT.md), fused (§9.1), eval mode, on the
 trainer's device, in f16 on a GPU when `amp` is on and in f32 otherwise; each teacher's one-to-many branch is used whatever
 its `head`. Any teacher with another `nc`, `reg_max`, `dfl_margin` or strides is refused (both heads must have the same
 anchors, §6.2, and channels, §6.3, so the raw outputs align element by element). Class names that differ are only warned
@@ -1985,9 +1986,8 @@ cluster), on the boxes as NMS saw them (before any fusion):
 
 summed in f64 in candidate order, rounded to f32. `k` is always in its own cluster; a member whose score is not `> 0`
 or whose box is not finite adds nothing, and a kept box that is not finite has no other member. The detections are
-then sorted by `s'` (stable: ties stay in NMS's order). Boxes, classes and which candidates are kept do not change;
-`conf`, NMS and `max_det` all act on the class score, before this step, so `max_det` picks the boxes and the rule only
-re-ranks them. It works with and without `--fusion`.
+then sorted by `s'` (stable: ties stay in NMS's order). Boxes and classes do not change. `conf` and NMS act on the class
+score, before this step. `max_det` cuts the sorted list after it. It works with and without `--fusion`.
 
 **The score scale changes.** `s' ∈ [s / √10, s]`: a box whose cluster carries ten times its score keeps it, and a box
 that fired alone is divided by 3.16. `conf` still filters the class score, so a box of score 0.50 passes `conf` 0.25
@@ -2024,6 +2024,9 @@ back cleanly to `elc` when callers provide boxes without DFL moments (`nms_detec
 rules preserve the `[0, 1]` score scale, single-label prediction with `conf > 0.10` lowers pre-NMS candidate extraction
 to `0.10` so nearby supporting anchors enter the cluster before filtering final calibrated scores by `score > conf`;
 validation (`multi_label`, `conf = 0.001`) extracts at `conf` and re-ranks all kept boxes without post-filtering.
+Every score rule sees at least 300 kept boxes, and the list is cut to `max_det` after it. So for one view, a smaller
+`max_det` gives the first boxes of the default result. Tiles and augmented views are each cut this way before they are
+merged, so there a small `max_det` can still give other or fewer boxes.
 With exclusive ownership demoting duplicates, keeping `--iou 0.70` (instead of `B*`'s `0.65`) recovers high-IoU boxes:
 on a locked 50/50 val2017 dev/test split (1,000 paired bootstrap resamples), `--fusion dfl --iou 0.7 --max-det 1000`
 with `--score elc` / `--score dfl-consensus` reaches **0.3758 / 0.3759** on `folo-n v5` (`+0.0058` over B0, `+0.0010`

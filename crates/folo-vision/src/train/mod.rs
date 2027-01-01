@@ -23,6 +23,7 @@ mod optim;
 mod plots;
 mod run;
 mod setup;
+mod sources;
 pub mod swarm;
 mod teacher;
 #[cfg(test)]
@@ -58,6 +59,7 @@ pub use gauge::{GAUGE_TARGET_NORM, GaugeNormReport, apply_floor_gauge_norm};
 pub use local_swarm::{LocalExchange, LocalSwarmTrainer, resume_local_swarm, train_local_swarm};
 pub use run::{early_stopped_at, update_best};
 pub use setup::{resumed_close_mosaic, schedule_warnings};
+pub use sources::SourceFiles;
 pub use teacher::{resolve_teacher, resolve_teachers};
 pub use trackers::{TrackerConfig, TrainTracker};
 
@@ -87,6 +89,8 @@ pub const MUSGD_CLS_LR_FACTOR: f64 = 3.0;
 pub const MAX_NONFINITE_BATCHES: usize = 10;
 /// Extra `folo.train` key holding the number of training images, checked on resume.
 pub const TRAIN_IMAGES_KEY: &str = "train_images";
+/// Extra `folo.train` and `config.json` key holding the run's [`SourceFiles`].
+pub const SOURCES_KEY: &str = "source_sha256";
 /// Present only for runs that exclude pseudo-label ignore regions from repeat-factor sampling.
 const RFS_POSITIVE_EPOCH_LEN: &str = "rfs_positive_epoch_len";
 /// Extra `folo.train` key holding the epochs at the end of the run with mosaic off.
@@ -176,6 +180,9 @@ pub struct ResumeOverrides {
     pub data_format: Option<folo_data::Format>,
     /// Distillation from the resumed epoch on (`None` keeps what the run stored).
     pub distill: Option<crate::loss::DistillConfig>,
+    /// The teacher was named for this resume, so a teacher file with other content than before is intended. Without it,
+    /// such a file fails the resume, unless [`Self::distill`] names another teacher than the run stored.
+    pub new_teacher: bool,
     /// Another [`TrainConfig::max_time_secs`] (`None` keeps the stored one). The time counts again from the resume.
     pub max_time_secs: Option<f64>,
 }
@@ -240,6 +247,7 @@ pub struct Trainer {
     wiou_iou_mean: f32,
     wiou_iou_mean_o2o: f32,
     extra_meta: BTreeMap<String, String>,
+    sources: Option<SourceFiles>,
     last_saved: Option<(PathBuf, u32)>,
     scaler: Option<GradScaler>,
     prefetched: Option<(u32, feed::TrainSource)>,
@@ -348,6 +356,11 @@ impl Trainer {
         self.auto_batch_plan.as_ref()
     }
 
+    /// The files the run took weights from, `None` when it was resumed from a checkpoint that does not say.
+    pub fn sources(&self) -> Option<&SourceFiles> {
+        self.sources.as_ref()
+    }
+
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -395,6 +408,9 @@ impl Trainer {
         });
         if let (Some(plan), Some(map)) = (&self.auto_batch_plan, obj.as_object_mut()) {
             map.insert("auto_batch".into(), serde_json::json!(plan));
+        }
+        if let Some(s) = &self.sources {
+            obj[SOURCES_KEY] = serde_json::json!(s);
         }
         if let Some(s) = &self.swarm {
             obj["swarm"] = serde_json::json!({"rank": s.rank(), "size": s.size(), "local_images": s.images(self.loader.epoch_len())});

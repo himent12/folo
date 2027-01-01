@@ -9,7 +9,7 @@ use crate::world::digest::{FNV_OFFSET_BASIS, fnv1a_parts, fnv1a_update};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldStorage};
 use crate::world::scene_cut::{SceneCutConfig, SceneCutDetector};
 use crate::world::shard::{self, FepShard};
-use crate::world::types::ActionSpace;
+use crate::world::types::{ActionSpace, DoneFlag};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -35,6 +35,7 @@ crate::data_enums! {
         MissingFile => "A referenced shard or split directory is missing.",
         Other => "Other diagnostic issue.",
         SceneCut => "An episode contains one or more suspected hard scene cuts (camera/shot switches).",
+        StepsAfterDone => "An episode goes on after a step with `done`, so it may hold several games.",
     }
 }
 
@@ -46,6 +47,7 @@ impl WorldCheckKind {
             | WorldCheckKind::CrossSplitLeakage
             | WorldCheckKind::DegenerateActions
             | WorldCheckKind::SceneCut
+            | WorldCheckKind::StepsAfterDone
             | WorldCheckKind::Other => Severity::Warning,
             _ => Severity::Error,
         }
@@ -63,6 +65,12 @@ crate::data_structs! {
         pub message: String => "Human-readable description.",
         @opt pub fix: Option<String> => "Suggested remediation, if any.",
     }
+    /// An episode with steps after `done`. Training windows there mix what comes before and after.
+    [Eq] StepsAfterDone {
+        pub episode_id: String => "Episode ID.",
+        pub step: usize => "First step with `done` whose next step is not done.",
+        pub times: usize => "Number of such steps.",
+    }
     /// Options controlling [`check_world`].
     #[serde(default)]
     @default [Copy] WorldCheckOptions {
@@ -77,6 +85,27 @@ crate::data_structs! {
         pub episodes_checked: usize => "Number of episodes inspected.",
         pub frames_checked: usize => "Number of frames inspected.",
         pub transitions_checked: usize => "Number of transitions inspected.",
+    }
+}
+
+impl StepsAfterDone {
+    /// What to do about it. `done` can also mean a lost life, and then the recording is fine.
+    pub const ADVICE: &str = "if these are separate games, import each one from its own folder or video; if done only \
+                              means a lost life, nothing has to change";
+
+    /// Looks for a step with `done` whose next step is not done. A `done` that stays on until the end is fine.
+    pub fn find(episode_id: &str, dones: &[DoneFlag]) -> Option<Self> {
+        let mut steps = (1..dones.len()).filter(|&i| dones[i - 1].is_done() && !dones[i].is_done());
+        let step = steps.next()? - 1;
+        Some(StepsAfterDone { episode_id: episode_id.to_string(), step, times: 1 + steps.count() })
+    }
+}
+
+impl std::fmt::Display for StepsAfterDone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let StepsAfterDone { episode_id, step, times } = self;
+        write!(f, "episode `{episode_id}` goes on after done at step {step}")?;
+        if *times > 1 { write!(f, " ({times} times in all)") } else { Ok(()) }
     }
 }
 
@@ -177,6 +206,13 @@ impl<'a> CheckCtx<'a> {
             ),
             Some("split the episode at scene boundaries before training"),
         );
+    }
+
+    fn report_steps_after_done(&mut self, ep_id: &str, file: &Path, dones: Option<&[DoneFlag]>) {
+        if let Some(found) = StepsAfterDone::find(ep_id, dones.unwrap_or_default()) {
+            let (kind, fix) = (WorldCheckKind::StepsAfterDone, Some(StepsAfterDone::ADVICE));
+            self.push(kind, Some(ep_id), file, found.to_string(), fix);
+        }
     }
 
     fn record_id_dupes(&mut self, ep_id: &str, file: &Path) {
@@ -470,8 +506,9 @@ impl<'a> CheckCtx<'a> {
             let cont =
                 block.continuous_actions().map_err(|e| invalid("continuous actions", e)).unwrap_or_default();
             let rewards = block.rewards().map_err(|e| invalid("rewards", e)).unwrap_or_default();
-            if let Err(e) = block.dones() {
-                self.err(WorldCheckKind::InvalidDoneFlag, Some(ep_id), path, e.to_string());
+            match block.dones() {
+                Ok(dones) => self.report_steps_after_done(ep_id, path, dones.as_deref()),
+                Err(e) => self.err(WorldCheckKind::InvalidDoneFlag, Some(ep_id), path, e.to_string()),
             }
             self.validate_transitions(ep_id, path, &disc, &cont, rewards.as_deref(), &mut content_hash);
             self.record_content_leak(content_hash, ep_id, path);
@@ -562,6 +599,7 @@ impl<'a> CheckCtx<'a> {
                         tr.rewards.as_deref(),
                         &mut content_hash,
                     );
+                    self.report_steps_after_done(ep_id, &steps_path, tr.dones.as_deref());
                     self.record_content_leak(content_hash, ep_id, &ep_dir);
                 }
                 Err(e) => {
