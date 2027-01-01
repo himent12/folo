@@ -3,6 +3,7 @@
 //! into JS objects.
 
 mod call;
+mod crash;
 mod track;
 mod validate;
 
@@ -21,6 +22,7 @@ use crate::tracker::TrackerOptions;
 use crate::world::{WorldLoadOptions, WorldPlanOptions, WorldStepOptions};
 
 pub(crate) use call::{ImageCall, class_mask_of, depth_map_of};
+pub(crate) use crash::{catch_crash, promise};
 pub(crate) use track::parse_track_boxes;
 pub(crate) use validate::*;
 

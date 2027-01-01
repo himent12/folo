@@ -14,11 +14,15 @@ SECTIONS = ("Fixed", "Changed", "Added")  # in the order of CHANGELOG.md
 # What Markdown reads as a heading of level 2 or 3: its level and its text.
 HEADING = re.compile(r" {0,3}(#{2,3})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*")
 # What can hide such a line or make a heading without #: a code block, HTML, and a line that underlines the one above.
-BLOCK = re.compile(r"[ \t]*(?:[-*+>][ \t]+)*(?:```|~~~|<(?!https?:)|(?:=+|-+)[ \t]*$)")
+BLOCK = re.compile(r"[ \t]*(?:[-*+>][ \t]+)*(?:```|~~~|<(?=[a-zA-Z/!?])(?!https?:)|(?:=+|-+)[ \t]*$)")
 NO_BLOCK = "code blocks, HTML and underlined headings are not possible here, but `code` is"
 CODE = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\n\s*(?:\n|[-*+] )).)*?(?<!`)\1(?!`)", re.S)  # within one point of a list
-# The target of a link, in one of its two forms: [text](target) and [name]: target.
-LINK = re.compile(r"(?:\]\(|^[ \t]*\[[^\]\n]+\]:)\s*<?([^)#\s>]+)", re.M)
+# The target of a link: in angle brackets, where it can hold spaces, or without them.
+LINK = re.compile(r"\]\(\s*(?:<((?:\\.|[^<>\\\n])*)>|([^\s)]*))")
+# The same for a line [name]: target, which is only a link when nothing but a title follows.
+NAMED_LINK = re.compile(
+    r"""^[ \t]*(?:[-*+>][ \t]+)*\[(?:\\.|[^\]\\])+\]:\s*(?:<((?:\\.|[^<>\\\n])*)>|(\S+))(?=[ \t]+["'(]|[ \t]*$)""", re.M
+)
 Entry = Tuple[Path, str, List[str]]  # the file, its section and the lines below it
 
 
@@ -51,7 +55,8 @@ def read(root: Path) -> Tuple[List[Entry], List[str]]:
         text = CODE.sub("", "\n".join(lines))
         if other := re.search(r"changelog\.d/+(?!README\.md)\w[^\s)>#]*", text):
             wrong.append(f"{name}: {other[0]} will lead nowhere, because the entries are deleted at the release")
-        for link in LINK.findall(text):
+        for found_link in (*LINK.finditer(text), *NAMED_LINK.finditer(text)):
+            link = (found_link[1] or found_link[2] or "").split("#")[0]
             if not _exists(root, link):
                 wrong.append(f"{name}: the link {link} leads nowhere. Links start at the root of the repository, like docs/CLI.md")
         found.append((path, section, lines))

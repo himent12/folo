@@ -44,8 +44,8 @@ impl std::fmt::Display for Epochs {
 }
 
 pub(crate) fn inspect(path: &Path) -> Result<Value, CliError> {
-    if let Some(file) = crate::task::open(path) {
-        return Ok(file.describe());
+    if let Some(summary) = crate::task::describe(path) {
+        return Ok(summary);
     }
     let file = ModelFile::open(path).map_err(|e| weights_error("describe", path, e))?;
     let meta = file.metadata();

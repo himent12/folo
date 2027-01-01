@@ -362,7 +362,10 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   an RL run from the model, and benchmark entries answer `501 not_implemented`, naming the task, as does `/api/predict`
   for `semseg` and `depth`. Studio and Desktop list these models and offer only detectors where one is needed.
   `v2` (additive, present only for `folo2-*` models; omitted for v1 models and older servers): structural FOLO v2 recipe
-  extracted from `folo.config` (`{ "spec", "plus", "iou_head", "spd_stem", "fullpad", "mal_bias_prior"?, "fdr_loops"?, "mhc_neck"?, "wide_p5"?, "spatial_pe"?, "area_attn"?, "aifi_layers"?, "fdr_cls_ctx"?, "fdr_edge_sample"?, "sparse_refine_k"?, "sparse_refine_layers"?, "sparse_refine_iter"? }`; optional frontier fields are omitted when disabled / `0`).
+  extracted from `folo.config` (`{ "spec", "plus", "iou_head", "spd_stem", "fullpad", "mal_bias_prior"?, "fdr_loops"?, "mhc_neck"?, "wide_p5"?, "spatial_pe"?, "area_attn"?, "aifi_layers"?, "fdr_cls_ctx"?, "fdr_edge_sample"?, "vit_backbone"?, "convnext_backbone"?, "sta_rich"?, "sparse_refine_k"?, "sparse_refine_layers"?, "sparse_refine_iter"? }`; optional frontier fields are omitted when disabled / `0`).
+  `vit_backbone` (`"dinov2_s_reg4"`, ...) and `convnext_backbone` (`"convnext_t"`, ...) name the backbone
+  that replaces the standard one, and `sta_rich` belongs to `vit_backbone`. Older servers leave these three out, so
+  there a missing field does not say that the model is a plain one.
 - `GET /api/models/{id}` → `Model` (plus `arch_name` in the JSON body and the matching `x-folo-arch` response header). The weights of a run in progress are not listed, but its `m_<run suffix>-last`
   (and `m_<run suffix>`, once it has a `best.folo`) answer here and on `/weights` as soon as the file exists: how a
   cloud control plane copies a worker run's checkpoint while it trains (docs/CLOUD.md).
@@ -445,6 +448,9 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   uses defaults; advertised by `inference_profile` in `features`) → `InferenceProfileReport`
   (`{ "model_id", "arch", "device", "precision", "task", "probe_size", "probe_source", "warmup", "repeats",
   "budget_ms"?, "presets": [PresetProfileEntry], "recommended", "selected", "overridden", "meets_budget"?, "reason" }`).
+  `PresetProfileEntry` is `{ "preset", "effective": EffectiveInference, "median_ms", "p90_ms", "p95_ms", "min_ms",
+  "max_ms", "preprocess_ms", "inference_ms", "postprocess_ms", "mean_detections", "meets_budget"? }`: latencies per
+  image, the three stages as medians.
   Profiles `fast`, `balanced`, and `accurate` presets on the live device and model with warmup passes and interleaved
   repeats (sharing measurements across presets that resolve identically on that checkpoint), recommending the highest
   accuracy tier whose median latency meets `budget_ms` (or `balanced` when `budget_ms` is omitted). Honors
@@ -530,7 +536,8 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   "path"?: "/home/me/.folo/runs/run_7d1e/weights/best.folo", // file path on server (`/` separators); omitted in mock
   "v2"?: { "spec": 3, "plus": false, "iou_head": false,     // additive: FOLO v2 structural recipe (present on folo2-*;
            "spd_stem": true, "fullpad": true,               // optional frontier fields fdr_loops, mhc_neck, wide_p5,
-           "fdr_loops"?: 1, "mhc_neck"?: true } }           // spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, fdr_edge_sample, sparse_refine_* omitted when off
+           "fdr_loops"?: 1, "mhc_neck"?: true,              // spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, fdr_edge_sample, sta_rich, sparse_refine_* omitted when off
+           "convnext_backbone"?: "convnext_t" } }           // this or vit_backbone ("dinov2_s_reg4"): what replaces the standard backbone; omitted when it is the standard one
 ```
 
 ## Training runs
@@ -1807,6 +1814,14 @@ servers can ignore the parameter, so always use the returned ID when the start r
 - `GET /api/world/models` → `WorldModelList` (`{ "models": [WorldModel] }`, newest first). `WorldModel` includes
   optional `width`, `height`, `memory_channels` (omitted when `0`), and `latent_space` (omitted when `false`); unknown
   `precision` strings decode as `null` (matching `Model.precision`).
+- `POST /api/world/models` body `{ "path", "name"?, "vae_id"? }` → `201 WorldModel`. Copies a world model's or spatial
+  VAE's `.folo` file into `<data dir>/world/models/` and registers the copy. `path` must be absolute. `name` (at most 64
+  characters) defaults to the file's name without `.folo`. The server turns it into lowercase ASCII letters, digits and
+  hyphens, and adds `-2`, `-3` and so on when it is taken: `My Model.folo` becomes `my-model`. So read `name` from the
+  answer. `vae_id` names a registered spatial VAE with as many latent channels as the model, and is only for latent-space
+  models. Errors: `400 invalid_body` (an empty or relative path), `404 path_not_found`, `422 invalid_weights`,
+  `404 world_model_not_found` (`vae_id` is not registered), `400 invalid_config` (`name` is too long, or `vae_id` is empty
+  or does not fit the model).
 - `GET /api/world/models/{id}` → `WorldModel`; `404 world_model_not_found`.
 - `POST /api/world/models/{id}/eval` body `WorldEvalRequest` (`{ "dataset_id"?, "split"?, "episodes"?, "rollout_horizon"?, "denoise_steps"?, "solver"?, "seed"?: 0 }`)
   → `WorldEvalReport` (`psnr_1step`, `ssim_1step`, `copy_last_delta_psnr`, `acs_acc`, `acs_div`, `rollout`,
@@ -2165,7 +2180,9 @@ mostly shown) for the others.
   `folo-bench` plain NMS; omitting `preset` with an explicit `iou` or post-processing field preserves legacy raw mode
   (`effective.preset` omitted).
   `effective` reports the resolved settings (omitted by older servers). `thresholds` (when the server advertises `threshold_calibration`) carries calibrated global and per-class F1
-  confidence thresholds (`global`, `macro_f1`, `per_class`). To apply them on `POST /api/predict` when `per_class` is
+  confidence thresholds (`global`, `macro_f1`, `per_class`). Each `per_class` entry has `class`, `best_conf`, `best_f1`,
+  `precision`, `recall`, and the numbers of true boxes (`truths`) and predictions (`preds`). To apply them on
+  `POST /api/predict` when `per_class` is
   non-empty, set `conf` to `thresholds.global.best_conf` (fallback for classes absent from `per_class`), build
   `per_class_conf` mapping each entry's `class` to `best_conf`, and set `conf_inclusive: true` (when `per_class` is
   empty, keep the caller's confidence settings). Studio and Desktop offer a recommendation only for a
@@ -2173,8 +2190,9 @@ mostly shown) for the others.
   export. Every cutoff was tied for those classes, so they use the global setting.
   Passing `diagnostics: true` or `worst` (`1..=50`, implies `diagnostics: true`; requires `val_diagnostics`
   in `features`) includes per-image detection error diagnostics (`conf`, `tp_iou`, `bg_iou`, `images_diagnosed`,
-  `failing_images`, `summary`, and `worst_images` ranked by total errors descending); passing `diag_*` without
-  `diagnostics: true` or `worst`, or `diag_bg_iou > diag_tp_iou`, is `400 invalid_body`.
+  `failing_images`, `summary`, and `worst_images` ranked by total errors descending; docs/METRICS.md, *Per-image error
+  diagnosis*, explains their counts); passing `diag_*` without `diagnostics: true` or `worst`, or
+  `diag_bg_iou > diag_tp_iou`, is `400 invalid_body`.
   Only `model_id` and `dataset_id` are required; `imgsz: null` uses the model's size. Errors: `model_not_found`,
   `dataset_not_found`, `invalid_body` (`conf` / `iou` outside `0..=1`, `max_det` outside `1..=3000`, an `imgsz` that is
   not a multiple of 32 in `32..=4096`), `invalid_dataset` (an empty split, as `folo val` reports it; real mode: the

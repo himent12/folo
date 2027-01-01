@@ -33,7 +33,8 @@ pub(super) fn resume(
     if !ckpt.is_file() {
         return Err(not_found_err("path_not_found", format!("{} does not exist", json::path(ckpt))));
     }
-    let file = folo_vision::train::open_checkpoint(ckpt).map_err(|e| engine_error("train", e))?;
+    let file = folo_vision::train::open_checkpoint(ckpt)
+        .map_err(|e| crate::task::unsupported("train", ckpt).unwrap_or_else(|| engine_error("train", e)))?;
     let Some(c) = file.checkpoint() else {
         return Err(invalid_config(format!(
             "{} is a weights file, not a training checkpoint",
@@ -155,6 +156,7 @@ pub(super) fn resume(
         stop,
         cache: args.cache.into(),
         cache_dir,
+        warnings: ds.report.left_out_warning().into_iter().collect(),
         ..TrainOptions::default()
     };
     let device_override = match &normalized_all {

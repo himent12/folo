@@ -121,6 +121,10 @@ class Changelog(unittest.TestCase):
                 "[X][1]\n\n  [1]: changelog.d/good.md", "[X](https://github.com/o/r/blob/main/changelog.d/good.md)", "A ` here.\n- [X](changelog.d/good.md) and ` there.",
             )),
             ("x.md", "Fixed\n- [X](\n  docs/CLL.md)\n", "the link docs/CLL.md leads nowhere"), ("x.md", "Fixed\n- [X][1]\n\n  [1]: docs/CLL.md\n", "the link docs/CLL.md leads nowhere"),
+            *(("x.md", f"Fixed\n- [X][1]\n  \n  [1]:{link}\n", "the link docs/") for link in (
+                " docs/CLL.md 't'", "\n  docs/CLL.md", " <docs/C L L.md> (t)", " <docs/C\\> L.md>", " <docs/CLI.md missing>", " docs/CLI.md)",
+            )),
+            *(("x.md", f"Fixed\n- {link}\n", "the link docs/") for link in ("[X](<docs/CLI.md missing>)", "[X](docs/CLI.md>)", "[X][1]\n- [1]: docs/CLL.md")),
             *(("x.md", f"Fixed\n- X.\n\n  {line}\n", "x.md, line 4: code blocks, HTML and") for line in ("```sh", "~~~", "<!-- X", "<pre>", "---", "- ```")),
             ("x.txt", "Fixed\n- X.\n", "x.txt: only files that end in .md belong here"),
         ):
@@ -161,6 +165,7 @@ class Changelog(unittest.TestCase):
             "\ufeffFixed\n- `arr[0](arg)` and ``a`[b](c)`` with [`x`](docs/CLI.md), [how](changelog.d/README.md), [us](mailto:a@b.c),\n"
             "  [source](docs/CLI.md?plain=1#L2), [site](HTTPS://example.org), [all](changelog.d/), [next](\n  docs/CLI.md), [space]( docs/CLI.md \"t\" ).\n"
             "- <https://example.org>, see changelog.d/, **bold** -- and `<pre>`\n  - or --- and a <b>tag</b>.\n"
+            "- < 5 ms at the start, later\n  < 2 ms, and a log says\n  [INFO]: server started.\n  [WARN]: don't stop f(x) here.\n"
         ))
         self.write("changelog.d/b.md", "Fixed\n- Issue\n  #12 and ##13, and\n  #### a small heading.\n")
         self.write("changelog.d/c.md", "Fixed\n- Released.\n")  # the same words as in an older version

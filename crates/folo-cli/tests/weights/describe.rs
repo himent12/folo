@@ -75,7 +75,8 @@ fn commands_and_explicit_files_are_looked_up_as_before() {
     }
 
     // A .folo path is never looked up in the cache, and a file called like the model wins over it.
-    assert_ne!(t.run("describe @elsewhere/folo-n.folo").0, 0);
+    let missing = t.err(3, "model_not_found", "describe @elsewhere/folo-n.folo");
+    assert_eq!(vs(&missing["message"]), format!("{} does not exist", path(t.join("elsewhere/folo-n.folo"))));
     let mut cmd = folo_cmd();
     cmd.args(["describe", "folo-n"]).env("FOLO_WEIGHTS_DIR", &cache).current_dir(&*t);
     let (code, text, stderr) = run_cmd(&mut cmd);
