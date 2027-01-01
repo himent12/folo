@@ -2403,7 +2403,8 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   `folo_vision::predict::Predictor` on the GPU uploads the decoded images as raw `u8` (a quarter of the f32
   bytes) in one `upload_with` (below: the pixels copied straight into reused mapped staging memory, each image at a
   4-byte aligned offset of one device buffer, which the letterbox kernel reads in place). The calling thread copies
-  up to 1.25 MiB of packed RGB itself, and the thread pool copies anything larger or in another pixel format. The
+  up to 1.25 MiB of packed RGB itself, and the thread pool copies anything larger or in another pixel format. The pool
+  also takes over after the first 64 KiB if those took 50 µs or longer, as in slow upload memory (below). The
   predictor then letterboxes on the device, runs the forward, decodes into candidates, and downloads the per-image counts
   plus up to `CANDIDATE_READBACK` (1024) records per image in one readback (a second one only for an image with
   more): about 28 KiB per image instead of the 2.8 MB of a decoded `[A, 4 + nc]` head. Nothing waits on the GPU

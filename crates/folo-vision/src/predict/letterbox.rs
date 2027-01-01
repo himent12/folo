@@ -2,9 +2,12 @@
 
 use folo_core::{DType, Device, LetterboxImage, Tensor, no_grad};
 use folo_data::{Image, Letterbox};
+use folo_gpu::WriteOnly;
 use rayon::prelude::*;
+use std::time::Duration;
 
 use super::ImageView;
+use crate::Instant;
 use crate::error::{Error, Result};
 
 const TAPS_NS: u8 = 2;
@@ -12,6 +15,11 @@ const TAPS_CACHE_CAP: usize = 32;
 /// Uploads of packed RGB up to this size are copied on the calling thread. Waking the pool and waiting for it would
 /// take longer than its threads save. A 640x640 image fits.
 const COPY_HERE_MAX: usize = 1280 << 10;
+/// Bytes that one thread copies at a time.
+const CHUNK: usize = 64 << 10;
+/// A chunk that takes this long (1.3 GB/s) lies in upload memory that the CPU writes slowly (docs/GPU.md, "Uploads on a
+/// shared GPU"). It normally takes a few microseconds.
+const SLOW_CHUNK: Duration = Duration::from_micros(50);
 /// `u8` pixel → network input (product, not `/ 255`, matching the device letterbox bit for bit).
 pub(super) const INV_255: f32 = 1.0 / 255.0;
 
@@ -236,14 +244,40 @@ fn copies_here(total: usize, imgs: &[ImageView<'_>]) -> bool {
     total <= COPY_HERE_MAX && imgs.iter().all(ImageView::is_packed_rgb)
 }
 
+/// Calls `fill` with every part of `dst` and its offset: `here` on the calling thread, otherwise in chunks on the pool.
+/// If the first chunk takes `slow` or longer, the pool gets the rest, because more threads may write faster.
+fn fill_parts(
+    mut dst: WriteOnly<'_, [u8]>,
+    here: bool,
+    slow: Duration,
+    fill: impl Fn(usize, WriteOnly<'_, [u8]>) + Sync,
+) {
+    let mut start = 0;
+    if here {
+        start = CHUNK.min(dst.len());
+        let (first, rest) = dst.split_at(start);
+        let began = Instant::now();
+        fill(0, first);
+        if began.elapsed() < slow {
+            return fill(start, rest);
+        }
+        dst = rest;
+    }
+    let body = dst.len() / CHUNK * CHUNK;
+    let (chunks, tail) = dst.split_at(body);
+    let (chunks, _) = chunks.into_chunks::<CHUNK>();
+    let chunks: Vec<_> = chunks.into_iter().enumerate().collect();
+    chunks.into_par_iter().for_each(|(i, c)| fill(start + i * CHUNK, c.into()));
+    fill(start + body, tail);
+}
+
 fn upload_run(ctx: &folo_gpu::GpuContext, imgs: &[ImageView<'_>], device: Device) -> Result<Vec<Tensor>> {
     let (mut offsets, mut total) = (Vec::with_capacity(imgs.len()), 0usize);
     for im in imgs {
         offsets.push(total);
         total += im.rgb_len().next_multiple_of(4);
     }
-    const CHUNK: usize = 64 * 1024;
-    let fill = |start: usize, mut dst: folo_gpu::WriteOnly<'_, [u8]>| {
+    let fill = |start: usize, mut dst: WriteOnly<'_, [u8]>| {
         let end = start + dst.len();
         for (im, &off) in imgs.iter().zip(&offsets) {
             let (a, b) = (start.max(off), end.min(off + im.rgb_len()));
@@ -253,17 +287,7 @@ fn upload_run(ctx: &folo_gpu::GpuContext, imgs: &[ImageView<'_>], device: Device
         }
     };
     let (buf, ()) = ctx
-        .upload_with(total as u64, |dst| {
-            if copies_here(total, imgs) {
-                return fill(0, dst);
-            }
-            let body = dst.len() / CHUNK * CHUNK;
-            let (chunks, tail) = dst.split_at(body);
-            let (chunks, _) = chunks.into_chunks::<CHUNK>();
-            let chunks: Vec<_> = chunks.into_iter().enumerate().collect();
-            chunks.into_par_iter().for_each(|(i, c)| fill(i * CHUNK, c.into()));
-            fill(body, tail);
-        })
+        .upload_with(total as u64, |dst| fill_parts(dst, copies_here(total, imgs), SLOW_CHUNK, fill))
         .map_err(folo_core::Error::from)?;
     let all = folo_gpu::tensor_from_buffer(device, DType::U8, [total], buf)?;
     Ok(imgs
@@ -312,6 +336,39 @@ mod tests {
         let rgba = ImageView::rgba(64, 64, &data[..4 * 64 * 64]).unwrap();
         let gaps = ImageView::rgb_with_stride(64, 64, &data[..200 * 64], 200).unwrap();
         assert!(!here(&[rgba]) && !here(&[gaps]) && !here(&[rgb(64, 64), rgba]));
+    }
+
+    #[test]
+    fn slow_upload_memory_gets_the_pool_after_the_first_chunk() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+        use std::thread::{ThreadId, current};
+
+        let caller = current().id();
+        for len in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 5 * CHUNK + 7] {
+            let src: Vec<u8> = (0..len).map(|i| (i * 31 + i / 251) as u8 | 1).collect();
+            for (here, slow) in [(true, Duration::MAX), (true, Duration::ZERO), (false, Duration::MAX)] {
+                let mut out = vec![0; len];
+                let parts = Mutex::new(BTreeMap::<usize, (usize, ThreadId)>::new());
+                let fill = |start: usize, mut dst: WriteOnly<'_, [u8]>| {
+                    if !dst.is_empty() {
+                        let part = (dst.len(), current().id());
+                        assert!(parts.lock().unwrap().insert(start, part).is_none(), "{start} twice");
+                        dst.copy_from_slice(&src[start..start + dst.len()]);
+                    }
+                };
+                fill_parts(WriteOnly::from_mut(&mut out[..]), here, slow, fill);
+                assert!(out == src, "{len} {here} {slow:?}");
+                let parts = parts.into_inner().unwrap();
+                let on_caller = |start: usize| parts.get(&start).is_none_or(|p| p.1 == caller);
+                if here && slow == Duration::MAX {
+                    assert!(parts.keys().all(|&start| on_caller(start)) && parts.len() <= 2, "{parts:?}");
+                } else {
+                    assert!(parts.values().all(|p| p.0 <= CHUNK), "{parts:?}");
+                    assert!(len < 5 * CHUNK || on_caller(0) == here && !on_caller(CHUNK), "{parts:?}");
+                }
+            }
+        }
     }
 
     #[test]
