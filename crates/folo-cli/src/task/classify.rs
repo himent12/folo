@@ -114,10 +114,11 @@ impl FindTask for Classify {
     fn draw(model: &FoloClassifier, canvas: &mut Image, found: &[Ranked]) {
         let row = |f: &Ranked| draw::Row {
             name: draw::printable(&class_name(model.classes(), f.class), f.class),
-            score: f.score,
+            value: format!("{:.2}", f.score),
+            bar: f.score,
             color: class_color(f.class),
         };
-        draw::ranking(canvas, &found.iter().map(row).collect::<Vec<_>>());
+        draw::list(canvas, &found.iter().map(row).collect::<Vec<_>>());
     }
 }
 

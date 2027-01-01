@@ -227,7 +227,8 @@ fn every_task_value_but_detect_has_its_training() {
         .filter(|t| **t != TaskArg::Detect)
         .map(|t| t.to_possible_value().unwrap().get_name().to_string())
         .collect();
-    assert_eq!(names, TASKS.iter().map(|t| t.name).collect::<Vec<_>>());
+    let trained = TASKS.iter().filter(|t| t.train.is_some()).map(|t| t.name);
+    assert_eq!(names, trained.collect::<Vec<_>>());
 }
 
 #[test]
@@ -386,24 +387,11 @@ fn a_model_of_a_task_that_a_command_does_not_support_is_named() {
         (e.message, e.hint.unwrap_or_default())
     };
     let image = std::fs::read_dir(f.at("turned/images/train")).unwrap().next().unwrap().unwrap().path();
-    for (name, rest) in [
-        ("predict", image.to_str().unwrap()),
-        ("val", "--data @turned"),
-        ("export", "--output @no.folo"),
-        ("profile", "--device cpu"),
-        ("quantize", "--data @turned --output @no.folo"),
-    ] {
-        let (message, hint) = error(&format!("{name} --model @semseg.folo {rest}"));
-        let end =
-            format!("semseg.folo is a semantic segmentation model, which `folo {name}` does not support yet");
-        assert!(message.ends_with(&end), "{message}");
-        assert!(hint.contains(").class_map;") && hint.contains("docs/VISION.md#"), "{hint}");
-    }
     for start in ["--weights", "--model", "--resume"] {
         let data = if start == "--resume" { "" } else { "--data @turned --project @runs" };
         let (message, hint) = error(&format!("train {start} @semseg.folo {data}"));
-        assert!(message.ends_with("model, which `folo train` does not support yet"), "{message}");
-        assert!(hint.contains("the Rust API also trains") && hint.contains("docs/VISION.md#"), "{hint}");
+        assert!(message.ends_with("is a semseg model, which `folo train` does not support yet"), "{message}");
+        assert!(hint.contains("the Rust API trains it") && hint.contains("docs/VISION.md#"), "{hint}");
     }
     for (command, kind, needle) in [
         ("predict --model @world.folo", "a world model, which `folo predict` does", "folo world --help"),
@@ -417,6 +405,11 @@ fn a_model_of_a_task_that_a_command_does_not_support_is_named() {
         (
             "profile --model @depth.folo --device cpu",
             "a depth model, which `folo profile` does",
+            "`folo predict`, `folo val`",
+        ),
+        (
+            "quantize --model @semseg.folo --data @turned --output @no.folo",
+            "a semseg model, which `folo quantize` does",
             "`folo predict`, `folo val`",
         ),
         ("describe @world.folo", "a world model, which `folo describe` does", "folo world --help"),
@@ -512,9 +505,23 @@ fn flags_of_depth_models_and_of_the_others_do_not_mix() {
             ("predict", "--save @x --save-maps"),
         ] {
             let name = flag.split(' ').find(|word| !["--save", "@x"].contains(word)).unwrap();
+            if (model, name) == ("semseg", "--save-maps") {
+                continue;
+            }
             let place = if command == "predict" { image } else { "" };
             f.refuses(usage, "usage", name, &format!("{command} --model @{model}.folo {place} {flag}"));
         }
+    }
+    let command = format!("predict --model @detector.folo {image} --save @x --save-maps");
+    f.refuses(usage, "usage", "--save-maps for depth and semseg models, not for", &command);
+    for flag in ["--save-maps --depth-scale 256", "--save-txt", "--conf 0.1", "--classes class0", "--track"] {
+        let command = format!("predict --model @semseg.folo {image} --save @x {flag}");
+        f.refuses(usage, "usage", "for semseg models", &command);
+    }
+    let export = "export --model @semseg.folo --format onnx --output @no.onnx";
+    for flag in ["--head o2m", "--project-neck", "--max-det 3", "--decode --max-det 3"] {
+        let name = flag.split(' ').rfind(|word| word.starts_with("--")).unwrap();
+        f.refuses(usage, "usage", name, &format!("{export} {flag}"));
     }
     // A model that does not exist is not called something else than a depth model.
     let missing = "val --model @none.folo --data @rooms --depth-scale 500";

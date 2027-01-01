@@ -108,7 +108,8 @@ pub(super) fn val<T: Task>(file: &TaskFile, args: &ValArgs, out: Out) -> Result<
         json::path(&args.model),
         precision.as_str(),
     ));
-    let numbers = |values: &[f32]| values.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>();
+    let number = |v: &f32| if v.is_nan() { "-".into() } else { format!("{v:.3}") };
+    let numbers = |values: &[f32]| values.iter().map(number).collect::<Vec<_>>();
     let line = |label: &str, cells: &[String]| {
         let cells = cells.iter().zip(&columns).zip(&overall);
         let cells =

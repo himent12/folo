@@ -1325,13 +1325,13 @@ do not cover all tasks yet:
 | [Pose](#instance-segmentation-and-pose) | `pose` | yes | yes | yes | yes | `draw_pose_mosaic` |
 | [Image classification](#image-classification-classify) | `classify` | yes | yes | yes | yes | `draw_classify_grid` |
 | [Oriented boxes](#oriented-boxes-obb) | `obb` | yes | yes | yes | yes | `draw_obb_mosaic` |
-| [Semantic segmentation](#semantic-segmentation) | `semseg` | no | yes | yes | yes | no |
+| [Semantic segmentation](#semantic-segmentation) | `semseg` | without training | yes | yes | yes | no |
 | [Monocular depth](#monocular-depth) | `depth` | yes | yes | yes | yes | no |
 
 - **`folo` commands and Python** train, validate and export detectors, instance segmentation models and pose models.
   The CLI also trains, validates and exports [classifiers and oriented-box detectors](CLI.md#classification-and-oriented-boxes)
-  and [depth models](CLI.md#depth). Of semantic segmentation models, it only shows the settings (`folo describe`); the
-  other commands say what can run the file.
+  and [depth models](CLI.md#depth). It validates, runs and exports [semantic segmentation models](CLI.md#semantic-segmentation),
+  but does not train them yet.
   Python can run inference on all seven tasks. C and the browser run all seven, and C also exports detectors.
 - **Server, Studio and Desktop** list the files of every task. The server and [`folo mcp`](MCP.md) predict with all
   but semantic segmentation and depth ([API.md](API.md#inference)). Studio and Desktop run only detectors.
@@ -1541,10 +1541,10 @@ P2 -> 1x1 --------------------+-> 3x3 -> 1x1 -> logits [B, classes, H/s, W/s]
   damaged weights, are an error, also in `validate` and after an epoch of training. [`FoloSemSeg`](WASM.md#folosemseg-semantic-segmentation)
   runs these models in the browser, and [`folo.Folo`](PYTHON.md#semantic-segmentation-and-depth) in Python.
 - **Metric.** `validate` and `SemSegEvaluator` give mean, frequency-weighted and per-class IoU and pixel accuracy
-  ([METRICS.md](METRICS.md#mean-iou)).
+  ([METRICS.md](METRICS.md#mean-iou)). [`folo val`](CLI.md#semantic-segmentation) prints them.
 - **Files.** `.folo` with `folo.task` `semseg` ([FORMAT.md](FORMAT.md#semantic-segmentation-metadata)). ONNX graphs come
-  from `to_onnx`: `logits` as above or, with `decode`, `scores` `[B, classes, H, W]`, the probability of each class for
-  every input pixel.
+  from `folo export` and `to_onnx`: `logits` as above or, with `decode`, `scores` `[B, classes, H, W]`, the probability of
+  each class for every input pixel.
 
 ```rust
 let data = open_semseg("dataset/data.yaml")?;

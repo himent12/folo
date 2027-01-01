@@ -54,6 +54,7 @@ pub(crate) use inputs::{Inputs, Saved, SideFile};
 use rgb24::Rgb24StdinSource;
 pub(crate) use rgb24::read_rgb24_record;
 use sidecar::ImageFiles;
+pub(crate) use sidecar::MapFiles;
 use stream::{StreamOpenFn, run_stream};
 use track::{build_track_config, track_det_conf};
 use video::{probe_ffmpeg, resolve_ffmpeg_bin};

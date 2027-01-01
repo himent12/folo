@@ -1,5 +1,5 @@
 //! The files `folo predict` writes next to its annotated copies: YOLO labels (`--save-txt`), cropped detections
-//! (`--save-crop`) and depth maps (`--save-maps`).
+//! (`--save-crop`) and depth maps or masks (`--save-maps`).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -36,6 +36,18 @@ pub(super) fn safe_name(name: &str) -> String {
     if is_windows_device_name(name) { format!("_{name}") } else { name.to_string() }
 }
 
+/// What `--save-maps` writes for models of a kind.
+pub(crate) struct MapFiles {
+    /// What people call one of them.
+    pub(crate) name: &'static str,
+    /// Their folder below `--save`, named as in a dataset.
+    pub(crate) folder: &'static str,
+    /// The key of this folder in the last record.
+    pub(crate) saved_to: &'static str,
+    /// The key of the file in the record of an image.
+    pub(crate) key: &'static str,
+}
+
 /// The folders below `--save`, and what is needed to name and check the files in them.
 pub(super) struct Sidecars {
     labels: Option<PathBuf>,
@@ -50,13 +62,14 @@ pub(super) struct Sidecars {
     checked: HashSet<PathBuf>,
 }
 
-/// The labels and crops of one image, or its depth map.
+/// The labels and crops of one image, or its map.
 #[derive(Default)]
 pub(super) struct ImageFiles {
     files: Vec<(PathBuf, Content)>,
     label: Option<String>,
     crops: Option<Vec<String>>,
-    map: Option<String>,
+    /// The key and the path of the map.
+    map: Option<(&'static str, String)>,
 }
 
 enum Content {
@@ -72,7 +85,7 @@ pub(super) struct StagedFiles(Vec<(StagedFile, PathBuf)>);
 impl Sidecars {
     /// `None` without `--save-txt` and `--save-crop`. Both require `--save`.
     pub(super) fn from_args(args: &PredictArgs, classes: &[String]) -> Option<Self> {
-        let [labels, crops, _] = folders(args);
+        let [labels, crops] = folders(args);
         if labels.is_none() && crops.is_none() {
             return None;
         }
@@ -202,15 +215,15 @@ pub(super) fn mixes_with(
     .hint(format!("predict the input's `{name}` folder as a source of its own")))
 }
 
-/// The folders of `--save-txt`, `--save-crop` and `--save-maps`.
-pub(super) fn folders(args: &PredictArgs) -> [Option<PathBuf>; 3] {
-    [("labels", args.save_txt), ("crops", args.save_crop), ("depths", args.save_maps)]
+/// The folders of `--save-txt` and `--save-crop`.
+pub(super) fn folders(args: &PredictArgs) -> [Option<PathBuf>; 2] {
+    [("labels", args.save_txt), ("crops", args.save_crop)]
         .map(|(name, on)| args.save.as_deref().filter(|_| on).map(|dir| dir.join(name)))
 }
 
 /// Adds the output folders to the final record.
 pub(super) fn report_folders(args: &PredictArgs, record: &mut Value) {
-    let keys = ["labels_saved_to", "crops_saved_to", "depths_saved_to"];
+    let keys = ["labels_saved_to", "crops_saved_to"];
     for (key, dir) in keys.into_iter().zip(folders(args)) {
         if let Some(dir) = dir {
             record[key] = json!(record_path(dir));
@@ -220,7 +233,7 @@ pub(super) fn report_folders(args: &PredictArgs, record: &mut Value) {
 
 /// The end of the closing line, such as `, labels in out/labels`.
 pub(super) fn folders_note(args: &PredictArgs) -> String {
-    let named = ["labels", "crops", "depth maps"].into_iter().zip(folders(args));
+    let named = ["labels", "crops"].into_iter().zip(folders(args));
     named.filter_map(|(what, dir)| Some(format!(", {what} in {}", json::path(dir?)))).collect()
 }
 
@@ -231,10 +244,10 @@ impl ImageFiles {
         Self { files, label: Some(record_path(path)), ..Self::default() }
     }
 
-    /// Only a depth map, as an encoded PNG.
-    pub(super) fn map(path: &Path, png: Vec<u8>) -> Self {
+    /// Only a map, as an encoded PNG.
+    pub(super) fn map(path: &Path, kind: &MapFiles, png: Vec<u8>) -> Self {
         let files = vec![(path.to_path_buf(), Content::Map(png))];
-        Self { files, map: Some(record_path(path)), ..Self::default() }
+        Self { files, map: Some((kind.key, record_path(path))), ..Self::default() }
     }
 
     pub(super) fn record(&self, record: &mut Value) {
@@ -244,8 +257,8 @@ impl ImageFiles {
         if let Some(crops) = &self.crops {
             record["crops"] = json!(crops);
         }
-        if let Some(map) = &self.map {
-            record["depth_map"] = json!(map);
+        if let Some((key, map)) = &self.map {
+            record[*key] = json!(map);
         }
     }
 
