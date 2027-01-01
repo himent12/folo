@@ -326,9 +326,12 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   `bytes` is the physical file size. `flops_g` is the work of one image at `imgsz`, counted from the settings in
   `folo.config`: convolutions, linear layers and attention, two operations per multiply-add, in the fused network. It
   includes optional parts such as a wider P5, a DINOv2 or ConvNeXt backbone, and every refinement loop, and is `0` if the
-  settings cannot be counted. The current COCO downloads use 5.49 GFLOPs for compact Nano and 20.56 GFLOPs for Small with
-  the Plus backbone and one refinement loop. `created` is `folo.created` or the file's modification time. `head` is `folo.config`'s head type (`o2m` for files from before the o2o head), so a front end
-  shows a model's head (and that it predicts without NMS) without looking up its run. `trained_with` comes from the
+  settings cannot be counted. It leaves out activations, normalization, biases, additions, pooling, resizing, the sampling
+  points of edge and query refinement, and everything after the head. A model with a one-to-one head counts one head,
+  because prediction runs one, without the 1×1 layer that only v2's one-to-one branch has. The current COCO downloads use
+  5.49 GFLOPs for compact Nano and 20.56 GFLOPs for Small with the Plus backbone and one refinement loop. `created` is
+  `folo.created` or the file's modification time. `head` is `folo.config`'s head type (`o2m` for files from before the o2o
+  head), so a front end shows a model's head (and that it predicts without NMS) without looking up its run. `trained_with` comes from the
   file's `folo.train` (docs/FORMAT.md: training checkpoints, so run models and checkpoints copied into `models/`):
   its `amp`, `imgsz` and `epochs` (the planned epochs; `amp` is `false` for files from before mixed precision);
   `null` for files without it (`folo export` / `folo-f16` exports, imported weights) or with one that does not parse.
