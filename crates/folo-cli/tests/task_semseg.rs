@@ -327,6 +327,7 @@ fn the_padding_of_a_wide_picture_can_be_left_out() {
             let lines = t.lines(&command);
             assert_match(lines.last().unwrap(), json!({ "event": "done", "imgsz": 64, "rect": size.rect }));
             let saved = ClassMask::read_png(&t.join(out).join("masks/c.png")).unwrap();
+            assert_eq!([saved.width(), saved.height()], [96, 32], "{command}");
             assert!(saved == model.predict(&picture, size).unwrap()[0], "{command}");
             saved
         });
