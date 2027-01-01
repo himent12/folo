@@ -188,8 +188,6 @@ pub(crate) fn windowed_config((m, n, k): (usize, usize, usize), batch: usize, ta
     // slices, so halving BM from 64 to 32 only doubles input-B traffic without adding occupancy.
     let base = if k > 1152 && ((m > 256 && n <= 400) || (m >= 128 && (401..=1600).contains(&n))) {
         pick_config_conv(m, n)
-    } else if tall {
-        pick_config_forward(m, n, batch)
     } else {
         pick_config_conv_batched(m, n, batch)
     };
@@ -291,16 +289,19 @@ pub fn pick_config_conv_batched(m: usize, n: usize, batch: usize) -> CoopConfig 
     }
 }
 
-/// Workgroups below which a large GPU has idle cores, so a forward conv takes shorter tiles.
+/// Workgroups below which a large GPU has idle cores, so a forward conv of one image takes shorter tiles.
 const IDLE: usize = 64;
 
-/// Tile of a forward conv. Outputs of up to 32 channels have wide tiles, and at a low batch a few of those cover the
-/// whole output: 13 workgroups for 32 channels at 40×40. Where there are fewer than [`IDLE`] over the batch, planes of
-/// more than 400 pixels take the shorter tiles that [`pick_config`] gives a plain GEMM. Every other shape is up to
-/// [`pick_config_conv_batched`].
-pub fn pick_config_forward(m: usize, n: usize, batch: usize) -> CoopConfig {
-    let wide = pick_config_conv_batched(m, n, batch);
-    if m <= 32 && n > 400 && wide.groups(m, n, batch) < IDLE { pick_config(m, n, batch) } else { wide }
+/// Tile of a forward conv of one image, given its usual tile `wide`. Outputs of up to 32 channels have wide tiles, and a
+/// few of those cover a whole image: 13 workgroups for 32 channels at 40×40. Where the launch has fewer than [`IDLE`],
+/// planes of more than 400 pixels take the shorter tiles that [`pick_config`] gives a plain GEMM. `launches` is how often
+/// the launch covers the output, as a split depth does.
+pub(crate) fn busier_tile(wide: CoopConfig, (m, n, k): (usize, usize, usize), launches: usize) -> CoopConfig {
+    if m <= 32 && n > 400 && wide.groups(m, n, launches) < IDLE {
+        tune_bk(pick_config(m, n, 1), k)
+    } else {
+        wide
+    }
 }
 
 /// Tile of a 1×1 conv pass (`forward`, or its input gradient) that fits this device.
@@ -313,8 +314,10 @@ pub(crate) fn conv_config_batched(
     forward: bool,
 ) -> Option<CoopConfig> {
     let padding = crowded(m, n, batch).then_some(10);
-    let pick = if forward { pick_config_forward } else { pick_config_conv_batched };
-    let c = tune_bk(conv_tile(pick(m, n, batch), (m, n), false, padding), k);
+    let mut c = tune_bk(conv_tile(pick_config_conv_batched(m, n, batch), (m, n), false, padding), k);
+    if forward && batch == 1 {
+        c = busier_tile(c, (m, n, k), 1);
+    }
     let plan = |c: CoopConfig| Ok((double_buffered(c, k, c.groups(m, n, batch)), ()));
     fit(c, ctx.caps().max_workgroup_storage, plan).ok().flatten().map(|_| c)
 }
@@ -366,33 +369,35 @@ mod tests {
     #[test]
     fn narrow_forward_convs_take_short_tiles_where_the_gpu_would_idle() {
         use CoopConfig as C;
-        // (output channels, pixels, batch), the tile and its workgroups. folo-n at 640 px first.
-        for ((m, n, batch), want, groups) in [
-            ((32, 1600, 1), C::C32X32, 50),
-            ((32, 6400, 1), C::C32X64, 100),
-            ((16, 6400, 1), C::C16X64, 100),
-            ((16, 25_600, 1), C::C16X256, 100),
-            ((32, 25_600, 1), C::C32X128, 200),
-            ((32, 1600, 16), C::C32X128, 208),
-            ((32, 400, 16), C::C32X128, 64),
-            ((16, 6400, 16), C::C16X256, 400),
-            // 63 and 64 wide tiles.
-            ((32, 8064, 1), C::C32X64, 126),
-            ((32, 8192, 1), C::C32X128, 64),
-            // Shorter tiles must not crowd the GPU either.
-            ((32, 1600, 4), C::C32X64, 100),
-            ((16, 6400, 2), C::C16X256, 50),
+        // (output channels, pixels, depth), how often the output is launched, the tile and its workgroups.
+        for (dims, launches, want, groups) in [
+            // folo-n at 640 px.
+            ((32, 1600, 288), 1, C::C32X32, 50),
+            ((32, 1600, 576), 2, C::C32X32, 100),
+            ((24, 1600, 1152), 4, C::C32X32, 200),
+            ((32, 6400, 144), 1, C::C32X64, 100),
+            ((16, 6400, 288), 1, C::C16X64, 100),
+            ((16, 25_600, 72), 1, C::C16X256, 100),
+            ((32, 25_600, 32), 1, C::C32X128, 200),
+            // Split in depth, these launches already keep the GPU busy.
+            ((24, 6400, 576), 2, C::C32X128, 100),
+            ((32, 6400, 1152), 4, C::C32X128, 200),
+            ((32, 1600, 2304), 8, C::C32X128, 104),
+            // 63 and 64 wide tiles, and a depth of 16.
+            ((32, 8064, 144), 1, C::C32X64, 126),
+            ((32, 8192, 144), 1, C::C32X128, 64),
+            ((16, 1600, 16), 1, C::C16X32.with_bk(16), 50),
+            // 400 and 401 pixels, 32 and 33 channels.
+            ((16, 400, 288), 1, C::C16X256, 2),
+            ((16, 401, 288), 1, C::C16X32, 13),
+            ((32, 1600, 144), 1, C::C32X32, 50),
+            ((33, 1600, 288), 1, C::C32X64, 50),
+            ((64, 6400, 288), 1, C::C64X64, 100),
         ] {
-            let c = pick_config_forward(m, n, batch);
-            assert_eq!((c, c.groups(m, n, batch)), (want, groups), "{m} x {n} x{batch}");
+            let (m, n, _) = dims;
+            let c = busier_tile(windowed_config(dims, 1, true), dims, launches);
+            assert_eq!((c, c.groups(m, n, launches)), (want, groups), "{dims:?} x{launches}");
         }
-        // Small planes, more than 32 channels and input gradients keep their tiles.
-        for (m, n, batch) in [(16, 64, 8), (32, 100, 16), (32, 400, 2), (33, 1600, 1), (64, 6400, 1)] {
-            let before = pick_config_conv_batched(m, n, batch);
-            assert_eq!(pick_config_forward(m, n, batch), before, "{m} x {n} x{batch}");
-        }
-        assert_eq!(windowed_config((32, 1600, 288), 1, true), C::C32X32);
-        assert_eq!(windowed_config((32, 1600, 288), 1, false), C::C32X128);
     }
 
     #[test]
@@ -423,7 +428,7 @@ mod tests {
             for c in [
                 pick_config(m, n, 1),
                 pick_config_conv_batched(m, n, 1),
-                pick_config_forward(m, n, 1),
+                busier_tile(pick_config_conv_batched(m, n, 1), (m, n, 9), 1),
                 windowed_config((m, n, 9), 1, true),
                 windowed_config((m, n, 9), 1, false),
             ] {

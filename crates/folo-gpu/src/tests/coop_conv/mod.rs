@@ -74,8 +74,18 @@ pub(super) fn planned_splits(d: &Conv2dDesc, cfg: Option<CoopConfig>, want: Opti
     }
     let ((oh, ow), (m, n, k, batch)) = (d.output().unwrap(), gemm_dims(d));
     let cfg = cfg.unwrap_or_else(|| picked_config(d));
+    splits_on(cfg, (m, n, k), batch, d.n * d.c_out * oh * ow, want)
+}
+
+fn splits_on(
+    cfg: CoopConfig,
+    (m, n, k): (usize, usize, usize),
+    batch: usize,
+    out_elems: usize,
+    want: Option<usize>,
+) -> usize {
     let tiles = m.div_ceil(cfg.bm as usize) * n.div_ceil(cfg.bn as usize);
-    split::plan(cfg.bk as usize, k, tiles, batch, d.n * d.c_out * oh * ow, want).0
+    split::plan(cfg.bk as usize, k, tiles, batch, out_elems, want).0
 }
 
 pub(super) fn gemm_dims(d: &Conv2dDesc) -> (usize, usize, usize, usize) {
@@ -85,7 +95,11 @@ pub(super) fn gemm_dims(d: &Conv2dDesc) -> (usize, usize, usize, usize) {
 
 pub(super) fn picked_config(d: &Conv2dDesc) -> CoopConfig {
     let (m, n, k, batch) = gemm_dims(d);
-    coop_k::windowed_config((m, n, k), batch, true)
+    let wide = coop_k::windowed_config((m, n, k), batch, true);
+    if batch > 1 {
+        return wide;
+    }
+    coop_k::busier_tile(wide, (m, n, k), splits_on(wide, (m, n, k), 1, m * n, None))
 }
 
 pub(super) fn embed(
