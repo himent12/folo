@@ -151,7 +151,7 @@ fn assert_same_model(cfg: TrainConfig, workers: usize, sizes: &[[usize; 2]], cac
         }
         let mut used = None;
         let (got, logs) = run_with(cfg.clone(), &data, Some(&cache), workers, |loader| {
-            used = loader.disk_cache().cloned();
+            used = Some((loader.disk_cache().unwrap().clone(), loader.config().clone()));
             None
         });
         assert!(got == want, "{workers} workers, {stored:?} stored: {logs:?}");
@@ -171,13 +171,17 @@ fn assert_same_model(cfg: TrainConfig, workers: usize, sizes: &[[usize; 2]], cac
         };
         assert!(stored.clone().any(|n| logs == line(n)), "{workers} workers, {stored:?} stored: {logs:?}");
         // Both epochs load every image, and the run stores those that were not there.
-        let (stats, there) = (used.unwrap().stats(), *stored.start());
+        let (images, loader) = used.unwrap();
+        let (stats, there) = (images.stats(), *stored.start());
         assert!(
             stats.hits >= 2 * there as u64
                 && (there < IMAGES || stats.misses == 0)
                 && stats.stored == (IMAGES - there) as u64,
             "{workers} workers, {stored:?} stored: {stats:?}"
         );
+        // The run has closed its cache, so this looks at the folder again, as the next run would.
+        let next = DataLoader::new(data.train.clone(), loader).unwrap().disk_cache_need().unwrap();
+        assert_eq!(next.stored, IMAGES as u64, "{workers} workers, {stored:?} stored: {next:?}");
     }
 }
 
