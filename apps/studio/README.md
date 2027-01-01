@@ -185,8 +185,8 @@ Opening a page still loads it on demand. A screen sets its breadcrumbs with `set
   fetch history and merge the two; `LiveRun` publishes new steps once per animation frame (`version`). A resumed run
   repeats steps the view already held: each one cuts the held history back to its position, and a step past the end only
   appends. The server goes back before it tells anyone, so a history asked for since then counts in full and the stream
-  only adds to its end. A cloud run goes back without a status event: a repeated step or epoch, or a run and history that
-  are both behind after a reconnect, show it (`liveRollback.test.ts`).
+  only adds to its end. A cloud run goes back without a status event: a repeated step or epoch, the `provisioning` phase, or
+  a run and history that are both behind after a (re)connect, show it (`liveRollback.test.ts`).
 - **Run list:** the shell polls it every 2 s (`src/lib/shell/RunWatch.tsx`, `runList.ts`) for the sidebar's live row
   and the toast when a run ends.
 - **Offline:** `src/lib/api/reach.ts` hears every request and stream and sets `hub.offline`; screens then show what

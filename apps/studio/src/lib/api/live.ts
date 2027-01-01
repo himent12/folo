@@ -235,6 +235,8 @@ export class LiveRun extends LiveBase {
   #replay: { until: number; steps: Step[]; epochs: Epoch[] } | null = null;
   /** The last step and epoch streamed on this connection. One at or below it is a repeat: the run went back to its checkpoint. */
   #seen = { step: 0, epoch: 0 };
+  /** The last cloud phase streamed on this connection. A loaded run may name a phase before its event comes. */
+  #phase: RunCloud['phase'] | null = null;
   /** Open while asking whether the run went back unseen: the step held when asking, and what was streamed since. */
   #check: { held: number; again: boolean; steps: Step[]; epochs: Epoch[] } | null = null;
   #onEnded: EndCb | undefined;
@@ -376,7 +378,11 @@ export class LiveRun extends LiveBase {
       };
 
       sess.setUnsub(api.runEvents(runId, {
-        connection: (s) => sess.onConnection(s, () => { if (!settledCompleted()) sync(0, { trackPostOpen: true }); }, () => sess.check()),
+        connection: (s) => {
+          this.#phase = null;
+          // The first load started before the stream, so the run can have gone back in between.
+          sess.onConnection(s, () => { if (!settledCompleted()) checkRollback({ trackPostOpen: true }); }, () => sess.check());
+        },
         status: ({ status, error, steps_per_epoch, epochs }) => {
           if (sess.closed) return;
           const prev = this.#run.peek(), was = (prev ?? this.#lastStatus)?.status, wasSettled = settledCompleted();
@@ -446,11 +452,11 @@ export class LiveRun extends LiveBase {
         },
         cloud: (c) => {
           if (sess.closed) return;
-          const phase = (this.run?.cloud ?? this.#lastCloud)?.phase;
-          sess.touch(false); this.#cloudSeq++; this.#lastCloud = c;
+          const phase = this.#phase;
+          sess.touch(false); this.#cloudSeq++; this.#lastCloud = c; this.#phase = c.phase;
           if (this.run) this.run = { ...this.#takePendingStep(this.run), cloud: c };
           // A lost worker: the server has already gone back to the checkpoint. The same phase comes again with every cost update.
-          if (c.phase === 'provisioning' && phase !== 'provisioning' && (this.steps.length || loadApplied < loadIssued)) checkRollback();
+          if (c.phase === 'provisioning' && phase !== 'provisioning') checkRollback();
         },
         log: (l) => {
           if (sess.closed) return;

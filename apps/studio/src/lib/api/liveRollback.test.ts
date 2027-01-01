@@ -18,9 +18,9 @@ const OLD = [[1, 3], [2, 3], [3, 3], [4, 3], [5, 3]], BACK = { steps: [[1, 3], [
 /** A page that holds steps 1 to 5 of a running run. The checkpoint is after step 2. */
 async function start(slow = false) {
   const ctx = await setupLiveRun();
-  const server = { status: 'running' as RunStatus, history: first, step: 5, asked: 0, gate: null as Promise<RunMetrics> | null };
+  const server = { status: 'running' as RunStatus, history: first, step: 5, asked: 0, gate: null as Promise<RunMetrics> | null, phase: 'training', runGate: null as Promise<void> | null };
   ctx.setFake({
-    run: () => Promise.resolve({ ...ctx.snapshot, status: server.status, step: server.step, epoch: server.history.steps.at(-1)?.epoch ?? 0 }),
+    run: async () => { await server.runGate; return { ...ctx.snapshot, cloud: { ...(ctx.snapshot.cloud ?? {}), phase: server.phase } as never, status: server.status, step: server.step, epoch: server.history.steps.at(-1)?.epoch ?? 0 }; },
     runMetrics: () => { server.asked++; const gate = server.gate; server.gate = null; return gate ?? Promise.resolve(server.history); },
   });
   const early = deferred<RunMetrics>(); if (slow) server.gate = early.promise;
@@ -35,12 +35,13 @@ async function start(slow = false) {
     step: (...steps: Step[]) => { for (const s of steps) h().step?.(s); },
     epoch: (e: Epoch) => h().epoch?.(e),
     status: (status: RunStatus) => { server.status = status; h().status?.({ status, error: null }); },
-    phase: (phase: string) => h().cloud?.({ ...(ctx.snapshot.cloud ?? {}), phase } as never),
+    phase: (phase: string) => { server.phase = phase; h().cloud?.({ ...(ctx.snapshot.cloud ?? {}), phase } as never); },
+    open: () => { h().connection?.('open'); h().status?.({ status: 'running', error: null }); },
     reconnect: () => { h().connection?.('reconnecting'); h().connection?.('open'); h().reconnect?.(); h().status?.({ status: server.status, error: null }); },
     seen: () => ({ steps: live.steps.map((s) => [s.step, s.loss.total]), epochs: live.epochs.map((e) => [e.epoch, e.val.map50]), step: live.run?.step, status: live.run?.status }),
   };
   if (slow) return t;
-  h().connection?.('open'); h().status?.({ status: 'running', error: null }); await tick();
+  t.open(); await tick();
   expect(t.seen()).toEqual({ steps: OLD, epochs: [[1, AP], [2, AP]], step: 5, status: 'running' });
   return t;
 }
@@ -132,6 +133,27 @@ describe('catching up with the new attempt', () => {
     expect(w.seen()).toMatchObject({ steps: sixth.steps.slice(0, 5), step: 5 }); w.back(...second); w.step(second[3]!); await tick(); expect(w.seen()).toMatchObject(sixth); w.stop();
   });
 
+  it('notices a rollback between the first load and the first connection', async () => {
+    for (const answered of ['before', 'after'] as const) {
+      const t = await start(true); if (answered === 'before') { t.early.resolve(first); await tick(); expect(t.seen().steps).toEqual(OLD); }
+      t.back(); const now = t.hold(); t.open(); if (answered === 'after') { t.early.resolve(first); await tick(); }
+      now.resolve(checkpoint); await tick(); expect(t.seen()).toEqual(BACK);
+      t.back(second[0]!); t.step(second[0]!); await tick(); expect(t.seen()).toMatchObject({ steps: [[1, 3], [2, 3], [3, 70]], step: 3 }); t.stop();
+    }
+  });
+
+  it('notices a lost worker when a loaded run names the phase before its event, and after a phase missed offline', async () => {
+    // Both histories are from before the loss, both runs from after it.
+    const t = await start(true), run = deferred<void>(); t.server.runGate = run.promise; t.open(); t.early.resolve(first); await tick();
+    t.back(); t.server.phase = 'provisioning'; run.resolve(); await tick(); t.phase('provisioning'); await tick(); expect(t.seen()).toEqual(BACK); t.stop();
+    // The stream last said provisioning. It trained again unheard, and then loses its worker once more.
+    const o = await start(); o.back(); o.phase('provisioning'); await tick(); o.back(...second); o.reconnect(); await tick(); expect(o.seen().step).toBe(6);
+    o.back(); o.phase('provisioning'); await tick(); expect(o.seen()).toEqual(BACK); o.stop();
+    // A page opened while the worker is being replaced asks once more at the first cost update, not at each one.
+    const p = await start(true); p.back(); p.server.phase = 'provisioning'; p.early.resolve(checkpoint); p.open(); await tick();
+    const asked = p.server.asked; for (let i = 0; i < 3; i++) { p.phase('provisioning'); await tick(); } expect([p.server.asked - asked, p.seen()]).toEqual([1, BACK]); p.stop();
+  });
+
   it('takes streamed steps and epochs of the lost attempt off the page at a second repeat', async () => {
     const t = await start(); t.step(at(5, 3)); t.back(); t.step(second[0]!); await tick(); t.epoch(redone(2)); await tick();
     t.step(second[2]!); await tick(); expect(t.seen().steps).toEqual([[1, 3], [2, 3], [3, 70], [5, 50]]);
@@ -175,39 +197,46 @@ describe('random losses, disconnects and late answers', () => {
     for (let seed = 1; seed <= 200; seed++) {
       let x = seed * 7919; const rnd = (n: number) => (x = (x * 48271) % 2147483647) % n;
       const ctx = await setupLiveRun(), h = () => ctx.handlers, late: (() => void)[] = [], did: string[] = [];
-      let steps: Step[] = [], epochs: Epoch[] = [], attempt = 1, online = true, shown = true;
+      let steps: Step[] = [], epochs: Epoch[] = [], attempt = 1, online = false, opened = false, shown = true, phase = 'training';
+      const cloud = () => ({ ...(ctx.snapshot.cloud ?? {}), phase }) as never;
       // Each answer holds what the server had when asked. A third of them arrive later, in any order.
       const answer = <T>(v: T) => (rnd(3) ? Promise.resolve(v) : new Promise<T>((r) => late.push(() => r(v))));
       ctx.setFake({
-        run: () => answer({ ...ctx.snapshot, status: 'running' as const, step: steps.at(-1)?.step ?? 0, epoch: steps.at(-1)?.epoch ?? 0, best: null }),
+        run: () => answer({ ...ctx.snapshot, cloud: cloud(), status: 'running' as const, step: steps.at(-1)?.step ?? 0, epoch: steps.at(-1)?.epoch ?? 0, best: null }),
         runMetrics: () => answer({ steps: [...steps], epochs: [...epochs] }),
       });
       const status = (...all: RunStatus[]) => { for (const s of all) h().status?.({ status: s, error: null }); };
-      const phase = (p: string) => h().cloud?.({ ...(ctx.snapshot.cloud ?? {}), phase: p } as never);
-      const reconnect = () => { if (!online) { online = true; h().connection?.('open'); h().reconnect?.(); status('running'); } };
+      const phaseIs = (p: string) => { phase = p; if (online && kind === 'lost cloud worker') h().cloud?.(cloud()); };
+      const connect = () => { if (!online) { online = true; h().connection?.('open'); if (opened) h().reconnect?.(); opened = true; status('running'); } };
+      // The first connection can fail too, and the next one then counts as a reconnect.
+      const disconnect = () => { if (online || !opened) h().connection?.('reconnecting'); online = false; opened = true; };
       // Three steps per epoch. The stream sends every epoch but leaves out some steps, and each attempt has its own values.
       const train = () => {
+        if (phase !== 'training') phaseIs('training');
         const n = (steps.at(-1)?.step ?? 0) + 1, s = at(n, Math.ceil(n / 3), attempt * 1000 + n); steps.push(s);
         shown = !online || rnd(3) > 0; if (online && shown) h().step?.(s);
         if (n % 3 === 0) { const e = { ...makeEpoch(n / 3), val: { ...makeEpoch(1).val, map50: attempt / 100 } }; epochs.push(e); if (online) h().epoch?.(e); }
       };
       const lose = () => {
-        const kept = Math.max(0, epochs.length - rnd(2)); attempt++; shown = true; did.push(`back to ${kept * 3}`);
+        // Without training since the last loss, the checkpoint is still the same.
+        const kept = Math.max(0, epochs.length - (phase === 'provisioning' ? 0 : rnd(2))); attempt++; shown = true; did.push(`back to ${kept * 3}`);
         steps = steps.slice(0, kept * 3); epochs = epochs.slice(0, kept);
-        if (online) { if (kind === 'lost cloud worker') { phase('provisioning'); phase('training'); } else status('stopped', 'queued', 'running'); }
+        if (kind === 'lost cloud worker') phaseIs('provisioning'); else if (online) status('stopped', 'queued', 'running');
       };
       for (let i = 0; i < 4; i++) train();
-      const { live, stop } = ctx.mount(); h().connection?.('open'); status('running');
-      for (let i = 0; i < 25; i++) {
-        const a = rnd(12);
+      const { live, stop } = ctx.mount(); if (rnd(2)) connect();
+      // Short runs too: a later reconnect repairs what an early fault left behind.
+      for (let i = 0, n = 3 + rnd(23); i < n; i++) {
+        const a = rnd(13);
         if (a < 6) { did.push('step'); train(); }
         else if (a === 6) lose();
-        else if (a === 7) { did.push('offline'); if (online) h().connection?.('reconnecting'); online = false; }
-        else if (a === 8) { did.push('online'); reconnect(); }
+        else if (a === 7) { did.push('offline'); disconnect(); }
+        else if (a === 8) { did.push('online'); connect(); }
         else if (a === 9) { did.push('wait'); await settle(rnd(4000)); }
+        else if (a === 10) { did.push('cost'); phaseIs(phase); }
         else { did.push('answer'); late.splice(rnd(late.length || 1), 1)[0]?.(); await settle(); }
       }
-      reconnect(); if (!shown) h().step?.(steps.at(-1)!);
+      connect(); if (!shown) h().step?.(steps.at(-1)!);
       for (let i = 0; i < 30; i++) { for (const f of late.splice(0)) f(); await settle(500); }
       // Steps left out of the stream may be missing until the next load. Nothing of a lost attempt may be left.
       const why = `seed ${seed}: ${did.join(', ')}`, real = new Map(steps.map((s) => [s.step, s.loss.total]));
