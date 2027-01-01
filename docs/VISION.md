@@ -692,7 +692,9 @@ refinement, flip augmentation, int8) and the same errors. No full-size copy of t
 - `tta_hflip` on a GPU still copies the frame, because both views sample one upload made from an `Image`. Edge
   refinement on a GPU letterboxes a borrowed frame again on the host, at the size of the network input.
 
-`predict_tiled`, `predict_tta` and the paired and pyramid views take an `Image`.
+`ImageView::crop(x, y, width, height)` is a part of a view, also without a copy. `predict_tiled_view` and
+`predict_batch_tiled_views` use it for [tiled inference](#tiled-inference-sahi) on borrowed frames. `predict_tta` and the
+paired and pyramid views take an `Image`.
 `cargo bench -p folo-vision --bench ingest` compares the paths.
 
 ### Fitting one view to a pixel budget
@@ -807,20 +809,75 @@ only eight bytes per image on a four-class head, so prediction keeps the dense p
 
 ### Tiled inference (SAHI)
 `folo_vision::tile` wires Slicing Aided Hyper Inference into `Predictor::predict_tiled`,
-`Predictor::predict_batch_tiled`, and `Predictor::predict_file_tiled` (`TileConfig`):
+`Predictor::predict_batch_tiled`, `Predictor::predict_file_tiled`, and `predict_tiled_view` /
+`predict_batch_tiled_views` for [borrowed frames](#borrowed-frames) (`TileConfig`):
 - High-resolution images are sliced into uniform overlapping `TileRect` windows (`compute_tiles`, clamped back on the
-  trailing edges so every tile shares the same `(width, height)` and `rect` letterbox canvas), cropped into reusable
-  scratch buffers (`crop_tile` / `crop_tile_into`), and run in bounded chunks (`tile_batch`, with automatic GPU OOM
-  chunk splitting), automatically inheriting CPU/int8/GPU/f16/`o2o`/candidate-first fast paths.
+  trailing edges so every tile shares the same `(width, height)` and `rect` letterbox canvas), read from the rows of the
+  frame without a copy, and run in bounded chunks (`tile_batch`, with automatic GPU OOM chunk splitting), automatically
+  inheriting CPU/int8/GPU/f16/`o2o`/candidate-first fast paths.
 - `predict_batch_tiled` groups tiles and optional full-image passes across images sharing the same letterbox canvas
   (eliminating per-image remainder batches and sequential batch-1 full-image passes while preserving exact CPU parity
   with `predict_tiled`) and merges per-image tile detections in parallel.
 - Images already fitting within a single tile degrade directly to `Predictor::predict` with zero slicing overhead.
 - An optional full-image pass (`full_image`, on by default) preserves large objects spanning tile boundaries.
+- A box within 2 pixels of an edge between tiles may show only a part of its object, but can have a higher score than
+  the box of the whole object. So `TiledBoxes` merges the other boxes first and looks at these cut ones last. A cut box
+  is dropped if a box of its class covers more than 40% of it and has at least a quarter of its score. Otherwise it
+  stays, and removes boxes with less than a quarter of its score that overlap it by more than a quarter of the smaller
+  box. `merge_metric` and `merge_threshold` do not apply to cut boxes, and `max_det` counts the boxes that remain. Each
+  tile gives at least 300 boxes to the merge, also with a smaller `max_det`, because the box that drops a cut one can have
+  a lower score.
 - `merge_tiled_detections` maps and clips boxes to original-image coordinates, sorts deterministically independent of
   tile order, clusters duplicates via `TileMergeMetric::Ios` (default, suppressing truncated tile-edge fragments) or
   `TileMergeMetric::Iou`, and refines agreeing boxes with `BoxFusion::Vote` (default), `BoxFusion::Sebf`, or
   `BoxFusion::None` without letting IoS-suppressed fragments shrink a full box.
+
+**When it helps.** Tiles help when objects are only a few pixels large after the whole image is reduced to `imgsz`. Give
+the tiles an overlap more than 4 pixels larger than the objects you look for, also along the length of thin ones. An
+object that is cut in every tile gets the box of a part, unless the full-image pass finds it. Tiles should not be larger
+than `imgsz`: those of 1280 pixels at `imgsz` 640 found few of the small objects that tiles of 640 pixels found. On
+photos that are already near `imgsz`, one view is faster and has the higher AP. Tiles then only help with small objects.
+Measured with the published `folo-n` and `folo-s` on COCO val2017 photos (f16, `multi_label`, overlap 0.2):
+
+- **Large frames:** 41 frames of 3840×2560 pixels, each with 24 photos at their own size, `imgsz` 640, tiles of 640
+  pixels. Every photo is scored alone. These frames are synthetic: real ones have no borders between scenes.
+- **Photos:** 1,000 single photos, most 640 pixels wide, `imgsz` 640, tiles of 320 pixels.
+
+AP is COCO AP at `conf` 0.001. F1 counts boxes with a score of at least 0.25 that match an object at IoU 0.5.
+
+| folo-n | frames AP | AP small | AP large | F1 | photos AP | AP small | AP large | F1 |
+|---|---|---|---|---|---|---|---|---|
+| one view, `imgsz` 640 | 6.9 | 0.1 | 18.3 | 19.7 | 41.0 | 19.7 | 59.7 | 58.1 |
+| one view, `imgsz` 1280 | 19.3 | 3.4 | 42.0 | 36.4 | 35.7 | 29.3 | 38.0 | 56.0 |
+| one view, `imgsz` 1920 | 27.0 | 7.1 | 49.2 | 45.2 | | | | |
+| tiled, all boxes merged at once | 28.9 | 15.9 | 39.7 | 53.2 | 29.3 | 24.3 | 33.2 | 51.2 |
+| **tiled, default** | 31.7 | 16.3 | 44.1 | 55.1 | 38.4 | 25.1 | 50.4 | 55.8 |
+| tiled, `TileMergeMetric::Iou` | 32.9 | 17.0 | 45.1 | 55.6 | 40.3 | 26.8 | 52.0 | 56.5 |
+
+| folo-s | frames AP | AP small | AP large | F1 | photos AP | AP small | AP large | F1 |
+|---|---|---|---|---|---|---|---|---|
+| one view, `imgsz` 640 | 12.2 | 0.5 | 30.3 | 26.2 | 45.7 | 26.5 | 64.2 | 63.4 |
+| one view, `imgsz` 1920 | 35.7 | 11.4 | 60.6 | 54.3 | | | | |
+| tiled, all boxes merged at once | 33.9 | 23.3 | 44.2 | 58.2 | 32.9 | 27.9 | 37.5 | 55.3 |
+| **tiled, default** | 38.3 | 23.7 | 51.8 | 60.6 | 42.5 | 28.8 | 55.4 | 59.9 |
+| tiled, `TileMergeMetric::Iou` | 40.0 | 24.8 | 52.9 | 61.7 | 44.7 | 31.5 | 57.5 | 60.9 |
+
+`Iou` finds more objects that partly cover each other, and more false ones.
+
+**Cut boxes.** Merging them last raises AP, but a few objects lose their only box. "Found" is the share of objects with a
+box of their class at `conf` 0.25 and an IoU of at least 0.1, so also with the box of a part. The larger frames have
+8080×5520 pixels and 96 photos each. There the full-image pass finds almost nothing. All with folo-n:
+
+| | AP: all at once | cut ones dropped | **cut ones last** | found: all at once | cut ones dropped | **cut ones last** |
+|---|---|---|---|---|---|---|
+| photos | 29.3 | 39.4 | 38.4 | 77.3% | 75.9% | 76.7% |
+| frames of 3840×2560 | 28.9 | 31.5 | 31.7 | 66.9% | 63.2% | 66.2% |
+| frames of 8080×5520 | 25.7 | 28.5 | 29.2 | 67.4% | 60.1% | 66.9% |
+| the same, overlap 0 | 23.1 | 22.6 | 24.1 | 64.9% | 51.5% | 64.8% |
+
+The limits of the rule were chosen on 720 photos, on frames made of them, and on ten large frames of other photos.
+Joining the boxes of a cut object into their outline (non-maximum merging) was tried too: it also joins neighbors, and
+AP fell to 3.8 on the frames and 4.5 on the photos with folo-n.
 
 ### RGB edge adjustment
 

@@ -2052,8 +2052,9 @@ rules preserve the `[0, 1]` score scale, single-label prediction with `conf > 0.
 to `0.10` so nearby supporting anchors enter the cluster before filtering final calibrated scores by `score > conf`;
 validation (`multi_label`, `conf = 0.001`) extracts at `conf` and re-ranks all kept boxes without post-filtering.
 Every score rule sees at least 300 kept boxes, and the list is cut to `max_det` after it. So for one view, a smaller
-`max_det` gives the first boxes of the default result. Tiles and augmented views are each cut this way before they are
-merged, so there a small `max_det` can still give other or fewer boxes.
+`max_det` gives the first boxes of the default result. Augmented views are each cut this way before they are merged, so
+there a small `max_det` can still give other or fewer boxes. Tiles give at least 300 boxes each to the merge
+([docs/VISION.md](VISION.md#tiled-inference-sahi)).
 With exclusive ownership demoting duplicates, keeping `--iou 0.70` (instead of `B*`'s `0.65`) recovers high-IoU boxes:
 on a locked 50/50 val2017 dev/test split (1,000 paired bootstrap resamples), `--fusion dfl --iou 0.7 --max-det 1000`
 with `--score elc` / `--score dfl-consensus` reaches **0.3758 / 0.3759** on `folo-n v5` (`+0.0058` over B0, `+0.0010`
