@@ -1033,11 +1033,14 @@ per-thread mutex so `clear_buffer_cache` and limit changes can drain live slots 
 in 1 MiB batches from the global credit counters so hot TLS `take` / `recycle` hits execute with zero global atomic
 RMWs while still bounding both levels strictly within `set_buffer_cache_limit`, tracking exact `buffer_cache_bytes`
 via thread-private `live_bytes`, reclaiming idle credit under pressure, and releasing all buffers and credit cleanly
-on thread exit or epoch invalidation. When the shared pool is full, lengths
-unused for two limits of traffic, and for twice the
-longest they ever went unused before coming back, are evicted for the ones now asked for, so a later workload
-(another model, another input shape) gets cached too while one that cycles through more than the cache holds keeps a
-cache-sized part.
+on thread exit or epoch invalidation. The shared pool keeps no more free buffers of a length than were once asked for
+and missing. So weights and pictures whose memory did not come from the cache don't pile up in it when they are dropped.
+Buffers that never come back (moved out as a `Vec`, or lost with a thread that ended) stay counted, so for their length
+the pool can still keep as many from elsewhere. Their count ends after 1,024 limits of traffic without a use of that
+length, or when the limit falls below it. A buffer that comes back later is missing once more. When the shared pool is
+full, lengths unused for two limits of traffic, and for twice the longest they ever went unused before coming back, are
+evicted for the ones now asked for, so a later workload (another model, another input shape) gets cached too while one
+that cycles through more than the cache holds keeps a cache-sized part.
 
 ### The dedicated pool
 `cpu::in_pool` runs a forward or prediction in a dedicated Rayon pool so its kernels can reuse the same workers.
