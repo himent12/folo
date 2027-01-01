@@ -968,6 +968,20 @@ int32_t folo_tracker_update_pixels(
     FoloTrackList** out_tracks
 );
 
+/**
+ * Tells the tracker that `frames` camera frames passed without a detection,
+ * for example because your program had to drop them. The next
+ * folo_tracker_update() or folo_tracker_update_pixels() moves and ages every
+ * track by them too, so an object that moved on can keep its ID. `frame_id`,
+ * `age` and `track_buffer` then count camera frames.
+ *
+ * The frame of that update is not one of them: with numbered frames, pass
+ * `number - last - 1`. Calls add up. An update that returns an error does not
+ * use them up, and folo_tracker_reset() clears them. A negative number is an
+ * error (FOLO_ERR_INVALID_CONFIG) and changes nothing.
+ */
+int32_t folo_tracker_skip_frames(FoloTracker* tracker, int32_t frames);
+
 /** Resets all active, tentative, and coasting tracks and ID/frame counters. */
 int32_t folo_tracker_reset(FoloTracker* tracker);
 

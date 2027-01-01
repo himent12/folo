@@ -10,8 +10,8 @@ use folo_ffi::{
     folo_detector_predict_batch_rgb, folo_detector_predict_file, folo_detector_predict_image,
     folo_detector_predict_rgb, folo_detector_predict_rgba, folo_detector_profile_file,
     folo_detector_profile_rgb, folo_devices_json, folo_export, folo_prediction_free, folo_string_free,
-    folo_track_list_free, folo_tracker_free, folo_tracker_new, folo_tracker_reset, folo_tracker_update,
-    folo_version,
+    folo_track_list_free, folo_tracker_free, folo_tracker_new, folo_tracker_reset, folo_tracker_skip_frames,
+    folo_tracker_update, folo_version,
 };
 use folo_test_support::TestDir;
 
@@ -177,6 +177,7 @@ fn null_pointers_invalid_utf8_and_invalid_handles() {
     );
     assert!(json_ptr.is_null());
     rc!(folo_tracker_reset(det.cast::<FoloTracker>()), InvalidHandle);
+    rc!(folo_tracker_skip_frames(det.cast::<FoloTracker>(), 1), InvalidHandle);
     rc!(folo_tracker_update(det.cast::<FoloTracker>(), ptr::null(), 0, &mut list), InvalidHandle);
 
     // Freeing detector and tracker twice and using after free, plus NULL frees on all result/string types.
@@ -194,6 +195,7 @@ fn null_pointers_invalid_utf8_and_invalid_handles() {
     }
     rc!(folo_detector_info_json(det, &mut json_ptr), InvalidHandle);
     rc!(folo_tracker_reset(trk), InvalidHandle);
+    rc!(folo_tracker_skip_frames(trk, 1), InvalidHandle);
     folo_clear_error();
     assert_eq!(last_err(), (None, None));
 }

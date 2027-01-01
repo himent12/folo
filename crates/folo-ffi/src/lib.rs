@@ -46,7 +46,8 @@ use crate::task::{
     segment_info_json, semseg_info_json,
 };
 use crate::tracker::{
-    TRACKERS, create_tracker, reset_tracker, tracker_kind, update_tracker_handle, update_tracker_pixels,
+    TRACKERS, create_tracker, reset_tracker, skip_tracker_frames, tracker_kind, update_tracker_handle,
+    update_tracker_pixels,
 };
 use crate::types::{
     HandleTable, free_batch_prediction, free_classify_result, free_depth_result, free_obb_result,
@@ -747,6 +748,16 @@ ffi_predict_packed! {
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_prediction` must be a valid, aligned, writable pointer to `*mut FoloPrediction`.
     fn folo_detector_predict_rgba(rgba_data, rgba_len, FoloPixelFormat::Rgba32);
+}
+
+/// Notes that `frames` camera frames passed without a detection, such as frames that had to be dropped. The next update
+/// moves and ages every track by them too. Calls add up until then. A negative number is an error and changes nothing.
+///
+/// # Safety
+/// `tracker` must be an opaque handle returned by [`folo_tracker_new`] or [`folo_tracker_new_kind`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn folo_tracker_skip_frames(tracker: *mut FoloTracker, frames: i32) -> i32 {
+    ffi_guard(|| skip_tracker_frames(tracker, frames))
 }
 
 /// Resets all tracker state and frame/ID counters.

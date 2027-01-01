@@ -368,6 +368,13 @@ change which one is in the result.
   colors. Without pixels (`folo_tracker_update`, or a `NULL` frame), BoT-SORT and OC-SORT still work, but by position
   alone. Tightly packed RGB is read in place, and so is tightly packed BGR unless `with_reid` is on. Other layouts are
   copied to packed RGB once. A tracker that has no use for pixels only checks that the view is valid.
+- `folo_tracker_skip_frames(tracker, frames)` — says before an update that `frames` camera frames passed without a
+  detection, for example because your program had to drop them. Every track then moves and ages by them too, so an
+  object that moved on can keep its ID ([VISION.md](VISION.md#multi-object-tracking)). From then on `frame_id`, `age`
+  and `track_buffer` count camera frames, so do not use `frame_id` as an index of your results. The frame of the update
+  itself does not count: with numbered frames, pass `number - last - 1`, or 0 if the same frame comes twice. Calls add
+  up, an update that returns an error does not use them up, and a reset clears them. The number is signed: a negative
+  one is `FOLO_ERR_INVALID_CONFIG` and changes nothing. Without a call every result stays as it is.
 - `folo_tracker_reset(tracker)` / `folo_tracker_free(tracker)` / `folo_track_list_free(list)`.
 - `folo_export(model_path, format, output_path, options_json, out_json)` — `format` is `"folo"`, `"folo-f16"`,
   `"weights"`, or `"onnx"`. Writes atomically via a sibling temporary file and overwrites `output_path` if it already

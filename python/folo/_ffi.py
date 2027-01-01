@@ -17,7 +17,7 @@ from .errors import (
 )
 
 EXPECTED_ABI_VERSION = 1
-_MAX_U32 = 0xFFFFFFFF
+_MAX_U32, _MAX_I32 = 0xFFFFFFFF, 0x7FFFFFFF
 PathLike = Union[str, os.PathLike[str]]
 _H = TypeVar("_H", bound="_NativeHandle")
 _c_vp, _c_cp, _c_i32, _c_u32, _c_u64, _c_f32, _c_f64, _c_sz = (
@@ -324,6 +324,9 @@ class FoloLib:
                 ) from exc
             fn.argtypes, fn.restype = argtypes, restype
             setattr(self, name, self._in_one_process(fn) if name.endswith(_USES_THREADS) else fn)
+        # None in a library from before this function, which still does everything else.
+        self.folo_tracker_skip_frames: Any = getattr(self._cdll, "folo_tracker_skip_frames", None)
+        if (skip := self.folo_tracker_skip_frames) is not None: skip.argtypes, skip.restype = [vp, i32], i32
 
     def _in_one_process(self, fn: Callable[..., int]) -> Callable[..., int]:
         def call(*args: Any) -> int:
