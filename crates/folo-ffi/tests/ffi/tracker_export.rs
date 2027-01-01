@@ -1,4 +1,6 @@
-//! ByteTrack FFI parity and model export (`folo`, `folo-f16`, `weights`, `onnx`, `coco_fit`) tests.
+//! ByteTrack FFI parity and model export (formats, `coco_fit`, damaged checkpoints) tests.
+
+use std::path::Path;
 
 use folo_ffi::{FoloDetection, FoloStatus, folo_tracker_reset};
 use folo_nn::io::ModelFile;
@@ -8,7 +10,8 @@ use folo_vision::{ByteTracker, Detection, TrackConfig, Xyxy};
 use serde_json::json;
 
 use crate::{
-    borrow_json, cstr, export, info_json, load, output, save_tiny, take_json, tracker_new, tracker_update,
+    borrow_json, cstr, export, info_json, last_err, load, output, save_tiny, take_json, tracker_new,
+    tracker_update,
 };
 
 fn fdet(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class_id: u32) -> FoloDetection {
@@ -151,4 +154,69 @@ fn export_v1_and_v2_formats_preserve_coco_fit_and_validate_options() {
             assert_eq!(status, FoloStatus::InvalidConfig.code(), "{options:?}");
         }
     }
+}
+
+/// Writes a checkpoint without averaged weights. One of an older FOLO has no checksum.
+fn write_checkpoint(path: &Path, checksum: bool) {
+    use folo_nn::io::{
+        BestState, CheckpointParts, FileKind, ModelConfig, RngState, checkpoint_contents, safetensors,
+        save_checkpoint,
+    };
+    use folo_nn::optim::{Sgd, StandardGroups};
+    use folo_nn::{DecayKind, LrSchedule};
+    let mut model = folo_vision::FoloModel::with_rng(
+        ModelConfig::new("n", 1).unwrap(),
+        &mut folo_core::rng::Rng::seed(1),
+    )
+    .unwrap();
+    model.set_classes(vec!["cat".into()]).unwrap();
+    model.set_imgsz(64);
+    let mut meta = model.metadata().unwrap();
+    meta.kind = FileKind::Checkpoint;
+    let parts = CheckpointParts {
+        model: &model,
+        ema: None,
+        optimizer: &Sgd::new(StandardGroups::from_module(&model).into_groups(0.01, 0.9, 0.0)).unwrap(),
+        schedule: &LrSchedule::new(DecayKind::Linear, 2, 10, 0.01, 0.0, 0.0, 0.8).unwrap(),
+        rng: &RngState::default(),
+        epoch: 1,
+        best: BestState::default(),
+        train_config: &serde_json::json!({}),
+    };
+    if checksum {
+        save_checkpoint(path, &meta, &parts).unwrap();
+    } else {
+        let (map, tensors) = checkpoint_contents(&meta, &parts).unwrap();
+        safetensors::write_file(path, Some(&map), &tensors).unwrap();
+    }
+}
+
+/// Flips a bit in the middle of the file.
+fn damage(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn a_damaged_checkpoint_is_not_exported() {
+    let dir = TestDir::new("ffi-export-damaged");
+    let (src, dst) = (dir.join("last.folo"), dir.join("out.file"));
+    write_checkpoint(&src, true);
+    damage(&src);
+    for format in ["folo", "folo-f16", "weights", "onnx"] {
+        assert_eq!(export(&src, format, &dst, None, None), FoloStatus::InvalidWeights.code(), "{format}");
+        let message = last_err().0.unwrap();
+        assert!(message.contains("/last.folo does not match its checksum"), "{message}");
+        assert!(!dst.exists(), "{format}");
+    }
+    // The same bit again, so the file is whole.
+    damage(&src);
+    assert_eq!(export(&src, "folo", &dst, None, None), FoloStatus::Ok.code());
+
+    let old = dir.join("old.folo");
+    write_checkpoint(&old, false);
+    damage(&old);
+    assert_eq!(export(&old, "folo", &dst, None, None), FoloStatus::Ok.code());
 }

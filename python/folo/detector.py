@@ -259,7 +259,8 @@ def export(
     """Exports a ``.folo`` checkpoint to ``"folo"``, ``"folo-f16"``, ``"weights"``, or ``"onnx"``.
 
     An ONNX graph is a square of ``imgsz`` pixels, or has the shape of the pictures of a camera whose ``(width, height)`` is
-    ``frame``.
+    ``frame``. Raises :class:`folo.FoloInvalidWeightsError` if the averaged weights of a checkpoint do not match their
+    checksum.
     """
     if imgsz is not None:
         check_side(imgsz)

@@ -19,6 +19,41 @@ fn write_tiny_model(path: &Path, seed: u64) {
     m.save(path).unwrap();
 }
 
+/// Writes a checkpoint without averaged weights, with its checksum.
+fn write_checkpoint(path: &Path) {
+    use folo_nn::io::{BestState, CheckpointParts, FileKind, ModelConfig, RngState, save_checkpoint};
+    use folo_nn::optim::{Sgd, StandardGroups};
+    use folo_nn::{DecayKind, LrSchedule};
+    let mut model = folo_vision::FoloModel::with_rng(
+        ModelConfig::new("n", 1).unwrap(),
+        &mut folo_core::rng::Rng::seed(1),
+    )
+    .unwrap();
+    model.set_classes(vec!["cat".into()]).unwrap();
+    model.set_imgsz(64);
+    let mut meta = model.metadata().unwrap();
+    meta.kind = FileKind::Checkpoint;
+    let parts = CheckpointParts {
+        model: &model,
+        ema: None,
+        optimizer: &Sgd::new(StandardGroups::from_module(&model).into_groups(0.01, 0.9, 0.0)).unwrap(),
+        schedule: &LrSchedule::new(DecayKind::Linear, 2, 10, 0.01, 0.0, 0.0, 0.8).unwrap(),
+        rng: &RngState::default(),
+        epoch: 1,
+        best: BestState::default(),
+        train_config: &serde_json::json!({}),
+    };
+    save_checkpoint(path, &meta, &parts).unwrap();
+}
+
+/// Flips a bit in the middle of the file.
+fn damage(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+}
+
 fn sample_eval(images: u32) -> ModelEval {
     ModelEval {
         pr: Vec::new(),
@@ -243,6 +278,39 @@ fn models_with_any_name_export() {
                 && !file.contains(['<', '>', '?', '"', '|', '*', '\t'])
         );
     }
+}
+
+#[test]
+fn a_damaged_checkpoint_is_not_exported() {
+    use crate::store::WeightsFormat::{F16, Onnx};
+    let dir = folo_test_support::TestDir::new("models-export-damaged");
+    let path = dir.join("last.folo");
+    write_checkpoint(&path);
+    let models = Models::new(dir.join("home"));
+    let meta = read_meta(&path).unwrap();
+    let m = ModelRef::new(model_of("m_1".into(), "last".into(), &meta, None, None), path.clone(), None);
+    let specs = [ExportFormat::FoloF16, ExportFormat::Onnx]
+        .map(|format| ExportSpec { format, onnx: Default::default() });
+    let files = |dir: &Path| std::fs::read_dir(dir).map_or(0, |files| files.count());
+
+    damage(&path);
+    let errors = specs
+        .map(|spec| models.export(&m, spec).err())
+        .into_iter()
+        .chain([F16, Onnx(Default::default())].map(|format| models.derived_weights(&m, format).err()));
+    for error in errors {
+        let body = error.expect("refused").body;
+        assert_eq!(body.code, "invalid_weights", "{}", body.message);
+        assert!(body.message.contains("/last.folo does not match its checksum"), "{}", body.message);
+    }
+    assert_eq!((files(&models.data_dir.join("exports")), files(&models.weights_cache())), (0, 0));
+
+    // The same bit again, so the file is whole.
+    damage(&path);
+    for spec in specs {
+        models.export(&m, spec).unwrap();
+    }
+    models.derived_weights(&m, F16).unwrap();
 }
 
 #[test]
