@@ -5,7 +5,8 @@ use folo_nn::io::{ModelConfig, ModelFile};
 use folo_test_support::TestDir;
 
 use super::*;
-use crate::model::{Detector, FoloModel, FoloV2Config, FoloV2Model};
+use crate::model::v2::{FoloV2Config, FoloV2Model};
+use crate::model::{Detector, FoloModel};
 
 /// Compact Nano has 64 class channels for up to 64 classes and 80 for the 80 classes of its COCO weights.
 #[test]
