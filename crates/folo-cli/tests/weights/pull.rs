@@ -12,7 +12,7 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::common::{assert_match, folo_cmd, run_cmd, run_cmd_json, save_tiny_model, vs};
+use crate::common::{assert_match, folo_cmd, json_lines, run_cmd, run_cmd_json, save_tiny_model, vs};
 
 const NAME: &str = "folo-n";
 const ASSET: &str = "/models-v2/folo-n.folo";
@@ -153,7 +153,8 @@ fn a_public_release_downloads_over_https_with_its_redirect() {
     let (code, lines, stderr) = pull(&cache, &server.base, NO_GH, &[]);
     assert_eq!(code, 0, "{stderr}");
     let p = folo_api::json::path(cache.join("folo-n.folo"));
-    let exp = json!({"event": "done", "downloaded": true, "via": "https", "sha256": sha, "bytes": bytes.len(), "path": p});
+    // A mirror's own file installs as before; it is just not the published one.
+    let exp = json!({"event": "done", "downloaded": true, "via": "https", "sha256": sha, "official": false, "bytes": bytes.len(), "path": p});
     assert_match(lines.last().unwrap(), exp);
     assert_installed(&cache, bytes);
     assert_eq!(server.paths(), [SUMS, ASSET, "/cdn/blob?sig=1"]);
@@ -168,6 +169,64 @@ fn a_public_release_downloads_over_https_with_its_redirect() {
     let (code, lines, stderr) = pull(&cache, &server.base, NO_GH, &["--force"]);
     assert!(code == 0 && lines[0]["downloaded"] == true && server.paths().len() == 6, "{stderr}");
     assert_eq!(cached(&cache), ["folo-n.folo"]);
+}
+
+#[test]
+fn another_cached_file_is_kept_and_noted_only_for_folos_own_releases() {
+    const NOTE: &str = "note: this folo-n.folo is not the file of FOLO's release models-v2.";
+    let (bytes, sha) = model();
+    let root = TestDir::new("weights-other-file");
+    let cache = root.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("folo-n.folo"), &**bytes).unwrap();
+    // The default source, without a network: a request would fail at the closed proxy port.
+    let run = |args: &[&str]| {
+        let mut c = weights_cmd(&cache, "", NO_GH);
+        for proxy in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"] {
+            c.env(proxy, "http://127.0.0.1:1").env_remove(proxy.to_ascii_lowercase());
+        }
+        let (code, stdout, stderr) = run_cmd(c.arg("weights").args(args));
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        (stdout, stderr)
+    };
+
+    let (stdout, stderr) = run(&["pull", NAME]);
+    assert!(
+        stdout.contains("already downloaded") && stdout.contains(NOTE) && stderr.is_empty(),
+        "{stdout}{stderr}"
+    );
+    assert!(stdout.contains("`folo weights pull folo-n --force`"), "{stdout}");
+    let (stdout, stderr) = run(&["list"]);
+    assert!(
+        stdout.matches("note:").count() == 1 && stdout.contains(NOTE) && stderr.is_empty(),
+        "{stdout}{stderr}"
+    );
+
+    // `--json` keeps the note off stdout.
+    let (stdout, stderr) = run(&["pull", NAME, "--json"]);
+    assert_match(
+        &json_lines(&stdout)[0],
+        json!({"downloaded": false, "sha256": sha, "official": false, "via": null}),
+    );
+    assert!(stderr.contains(NOTE), "{stderr}");
+    let (stdout, stderr) = run(&["list", "--json"]);
+    let records = json_lines(&stdout);
+    assert_match(&records[0], json!({"name": "folo-n", "cached": true, "official": false}));
+    assert_match(&records[1], json!({"name": "folo-s", "cached": false, "official": null}));
+    assert!(stderr.matches("note:").count() == 1 && stderr.contains(NOTE), "{stderr}");
+
+    // Who chose another source expects other files. Nothing is asked for either.
+    let mirror = Server::start(|_| Vec::new());
+    for (base, args) in [
+        (mirror.base.as_str(), &["pull", NAME][..]),
+        (&mirror.base, &["list"]),
+        ("", &["pull", NAME, "--repo", "someone/else"]),
+    ] {
+        let (code, stdout, stderr) = run_cmd(weights_cmd(&cache, base, NO_GH).arg("weights").args(args));
+        assert!(code == 0 && !stdout.contains("note:") && stderr.is_empty(), "{args:?}: {stdout}{stderr}");
+    }
+    assert!(mirror.paths().is_empty());
+    assert_installed(&cache, bytes);
 }
 
 #[test]
