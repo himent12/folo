@@ -112,8 +112,15 @@ and video export; HTTP MJPEG and `--stdin-rgb24` work with zero external tools).
 
 `val` reports mAP50, mAP50-95, precision and recall, overall and per class, computed as pycocotools does
 ([METRICS.md](METRICS.md)). Add `--split test` to evaluate on a test split. On a COCO dataset, `--coco` adds the
-full COCOeval table (AP small / medium / large, AR); a YOLO dataset converts with `folo dataset convert`. `--half`
-runs `val` and `predict` in f16 on the GPU (`--tensor-cores` puts it on the tensor cores), within 0.002 mAP of f32. On the CPU, `folo quantize` writes fused f32 weights with int8 calibration metadata (`<name>-int8.folo`) that `val`
+full COCOeval table (AP small / medium / large, AR); a YOLO dataset converts with `folo dataset convert`.
+
+`--half` runs `val` and `predict` in f16 on GPUs that support it (`folo doctor` shows `shader-f16 yes`). On the CPU and on
+other GPUs they stay in f32 and print a note. In our tests mAP stayed within 0.002 of f32. NVIDIA cards with tensor cores
+use them by default (Vulkan driver 580 or newer). `predict` takes one picture at a time unless you pass `--batch`, and
+`--half` [saves the most time](GPU.md#how-much-fp16-saves) with both, for example `--half --batch 16`. `val` already takes
+32 at a time. Our published AP is measured in f32, so leave `--half` out when you compare with it.
+
+On the CPU, `folo quantize` writes fused f32 weights with int8 calibration metadata (`<name>-int8.folo`) that `val`
 and `predict` run with `--precision int8` ([MODEL.md](MODEL.md) §9.6).
 
 `folo val` does not draw plots yet. From Rust, `ValConfig::plots_dir` saves a detector's precision–recall and F1 curves
@@ -524,7 +531,7 @@ out server addresses, paths, device names, credentials and raw error messages.
 | training is on the CPU | `folo doctor`: is a GPU listed, and not only a software adapter such as llvmpipe? Try `FOLO_GPU_BACKEND=dx12` or `vulkan`, or `FOLO_GPU_ADAPTER=<index or substring>` |
 | `--amp` fails with `not_supported` (exit 4) | mixed-precision training requires GPU tensor cores (`folo doctor` shows whether your adapter supports them); drop `--amp` for f32, or start `folo serve --tensor-cores` / `folo mcp --tensor-cores` when running through Studio or MCP |
 | `weights_not_found` (exit 3) on `--weights` | `train` never downloads weights automatically; run `folo weights pull <name>` first (`folo weights list` shows published names) |
-| `gpu_out_of_memory` (exit 1) | lower `--batch` or `--imgsz`, enable `--amp` (when tensor cores are available), or pick a smaller scale (`folo-n`) |
+| `gpu_out_of_memory` (exit 1) | lower `--batch` or `--imgsz`, or pick a smaller scale (`folo-n`). `train` can also need less memory with `--amp` (when tensor cores are available), `predict` and `val` with `--half` (on GPUs that calculate in f16) |
 | Windows cannot copy or zip a live run folder | exclude `train.lock` while training is active (the training process holds it open) |
 | a command failed in a script | the last stdout line of `--json` is `{"error":{"code","message","hint"}}` (except `folo mcp`, which reserves stdout for protocol messages and writes CLI errors to stderr); exit codes are 1 runtime, 2 usage, 3 not found, 4 not implemented or not supported |
 

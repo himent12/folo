@@ -203,8 +203,8 @@ it.
 
 ### Semantic segmentation masks
 
-`dataset::semseg::open_semseg` reads one class mask per image, for the models of
-[VISION.md](VISION.md#semantic-segmentation):
+`dataset::semseg::open_semseg` and `folo val` with a semantic segmentation model ([CLI.md](CLI.md#semantic-segmentation))
+read one class mask per image, for the models of [VISION.md](VISION.md#semantic-segmentation):
 
 ```text
 data.yaml                  or classes.txt with one name per line
@@ -220,9 +220,11 @@ masks/{train,val}/a.png    the same path and name, always a PNG
   - `label_mapping`: from the values in the files to class IDs or to `ignore_label`, as in Ultralytics'
     `cityscapes8.yaml`. Values without an entry stay as they are;
   - `ignore_index`: the value of pixels without a class, by default 255. It cannot be one of the classes.
+- A `data.yaml` with images only under `test` is refused, also for `folo val --split test`. Give that folder as `val`
+  instead, and leave out `--split`.
 - An image without a mask, or with one that is broken or of another size, is left out and listed in
-  `LoadedSemSeg::report`. The values are checked when a mask is read: one that is neither a class nor the ignore index
-  is an error with the file's name.
+  `LoadedSemSeg::report`. `open_semseg_splits` opens only some splits. The values are checked when a mask is read: one
+  that is neither a class nor the ignore index is an error with the file's name.
 - `ClassMask` holds one byte per pixel. Mirroring and letterboxing move the values and never mix them: every pixel of a
   resized mask has the class of the nearest original pixel. The padding gets the ignore index.
 - `epoch_batches` and `collate` give the trainer images and masks of the input size. Order, mirroring and unreadable
@@ -304,12 +306,12 @@ the server can detect changes.
 ### Robustness
 Nothing in a dataset panics the loader. While opening, every image header is read in parallel (`verify_images`,
 default on): missing and undecodable images are skipped and recorded in `LoadedDataset::report` with an `IssueKind`
-(`corrupt_image`, `missing_image`, `broken_label`, `label_warning`, `other`). `folo val` of a detector or depth model,
-`folo train --task depth`, and the training of detectors on this computer or on your own server warn about the images
-that are left out (`LoadReport::left_out_warning`), and `folo dataset check` lists them. JPEG EXIF orientation is
-applied on decode (and when probing sizes), so boxes refer to the upright image. If an image still fails to decode
-during training, the loader records it (`DataLoader::failures`) and uses the next readable sample in its place
-(`ImageMeta::index` names the image actually used).
+(`corrupt_image`, `missing_image`, `broken_label`, `label_warning`, `other`). `folo val` of a detector, a depth model
+or a semantic segmentation model, `folo train --task depth`, and the training of detectors on this computer or on your
+own server warn about the images that are left out (`LoadReport::left_out_warning`), and `folo dataset check` lists
+them. JPEG EXIF orientation is applied on decode (and when probing sizes), so boxes refer to the upright image. If an
+image still fails to decode during training, the loader records it (`DataLoader::failures`) and uses the next readable
+sample in its place (`ImageMeta::index` names the image actually used).
 
 ### Read guard
 `folo_data::guard::install(allow)` sets a process-wide check on every file and folder the dataset reader opens
@@ -854,7 +856,9 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
 - `tests/golden.rs` pins the digests of the first batches for each path of the transform (mosaic, rotation and
   shear, mixup — with runtime-dispatched AVX2 blending on x86-64 CPUs with AVX2 — and up-down flips, letterbox +
   affine, validation), from memory and from JPEG and PNG files (EXIF reorientation is pinned separately in `image.rs`
-  and `tests/formats.rs`): a change that alters a batch's bytes fails there.
+  and `tests/formats.rs`). From memory it also pins perspective, CutMix, copy-paste, blur, gray, erasing and the channel
+  swap, each alone and all together with mixup, so another order of their random draws shows too. A change that alters
+  a batch's bytes fails there.
 
 ### Disk cache of decoded images
 `folo train --cache disk` decodes each training image once and keeps its pixels in a file, for a dataset that does not fit in

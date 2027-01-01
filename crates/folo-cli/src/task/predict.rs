@@ -10,13 +10,13 @@ use folo_vision::{InputSize, NmsConfig, Precision};
 use serde_json::{Value, json};
 
 use super::infer::load;
-use super::{FindTask, MapTask, RANKED, Task, TaskFile, check_flags, given};
+use super::{FindTask, LISTED, MapTask, RANKED, Task, TaskFile, check_flags, given};
 use crate::bench::rt_err;
 use crate::cli::{PredictArgs, bounds};
 use crate::engine::engine_error;
 use crate::infer::{
-    Inputs, Saved, SideFile, check_infer_args, class_name, cut_off_warning, image_line, problem_files,
-    resolve_classes,
+    Inputs, MapFiles, Saved, SideFile, check_infer_args, class_name, cut_off_warning, image_line,
+    problem_files, resolve_classes,
 };
 use crate::output::{CliError, Out, record_path};
 
@@ -42,9 +42,6 @@ const RECT_FLAG: &str = "rect";
 const OBJECT_FLAGS: [&str; 6] = [RECT_FLAG, "conf", "iou", "agnostic_nms", "classes", "multi_label"];
 /// The flags of a task with label files.
 const LABEL_FLAGS: [&str; 2] = ["save_txt", "save_conf"];
-
-/// How many objects the line of an image lists.
-const LISTED: usize = 6;
 
 /// Milliseconds to read an image, and to predict it.
 type Timing = [f64; 2];
@@ -86,7 +83,7 @@ pub(super) fn objects<T: FindTask>(file: &TaskFile, args: PredictArgs, out: Out)
         multi_label: args.multi_label,
         ..Default::default()
     };
-    let run = Run::<T>::open(file, args, out)?;
+    let run = Run::<T>::open(file, args, None, out)?;
 
     let mut total = 0;
     let tally = run.images(
@@ -129,7 +126,7 @@ pub(super) fn maps<T: MapTask>(file: &TaskFile, args: PredictArgs, out: Out) -> 
     let nms = NmsConfig::default();
     let batch = Some(args.batch);
     check_infer_args("predict", nms.conf, nms.iou, args.max_det, args.imgsz, bounds::INFER_IMGSZ, batch)?;
-    let run = Run::<T>::open(file, args, out)?;
+    let run = Run::<T>::open(file, args, Some(T::FILES), out)?;
     if run.args.save_maps {
         T::check_files(&run.model, &run.args)?;
     }
@@ -139,9 +136,10 @@ pub(super) fn maps<T: MapTask>(file: &TaskFile, args: PredictArgs, out: Out) -> 
         |run, shot, image, map: T::Map| {
             T::check_map(&run.model, &map)?;
             let encoded = run.args.save_maps.then(|| T::encode(&map, &run.args)).transpose()?;
-            let draw = |canvas: &mut Image| *canvas = T::picture(&map);
-            let saved = run.inputs.save(shot.i, image, encoded.map(SideFile::Map), draw)?;
-            let (summary, line) = T::summary(&map);
+            let encoded = encoded.map(|png| SideFile::Map(T::FILES, png));
+            let saved =
+                run.inputs.save(shot.i, image, encoded, |canvas| T::draw(&run.model, canvas, &map))?;
+            let (summary, line) = T::summary(&run.model, &map);
             let mut record = run.record(shot, saved.as_ref());
             record[T::NAME] = summary;
             out.record(&record);
@@ -172,8 +170,14 @@ struct Run<T: Task> {
 }
 
 impl<T: Task> Run<T> {
-    fn open(file: &TaskFile, mut args: PredictArgs, out: Out) -> Result<Self, CliError> {
-        let inputs = Inputs::open(&mut args, T::NAME)?;
+    /// `maps` are those that the task can write.
+    fn open(
+        file: &TaskFile,
+        mut args: PredictArgs,
+        maps: Option<&'static MapFiles>,
+        out: Out,
+    ) -> Result<Self, CliError> {
+        let inputs = Inputs::open(&mut args, T::NAME, maps)?;
         let (model, device, precision) = load::<T>("predict", file, &args.runtime)?;
         let size = InputSize { imgsz: args.imgsz.unwrap_or(file.imgsz()), rect: args.rect };
         Ok(Run { args, inputs, model, device, precision, size, out, started: Instant::now() })
@@ -266,12 +270,12 @@ impl<T: Task> Run<T> {
         if *cut_off > 0 {
             record["truncated"] = json!(cut_off);
         }
-        Inputs::report_folders(args, &mut record);
+        self.inputs.report_folders(args, &mut record);
         report(&mut record);
         self.out.record(&record);
         let total = total.map_or(String::new(), |(name, count)| format!(", {count} {name}"));
         let copies = args.save.as_ref().map_or(String::new(), |d| {
-            format!("; annotated images in {}{}", json::path(d), Inputs::folders_note(args))
+            format!("; annotated images in {}{}", json::path(d), self.inputs.folders_note(args))
         });
         let warm = if done > 1 { ", the first image, with warm-up, left out" } else { "" };
         self.out.human(format!(

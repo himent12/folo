@@ -630,6 +630,27 @@ describe('Playground: Local Video Frame Scrubber, Live Webcam & ByteTrack', () =
     expect([old.spy.updates.length, old.spy.skips, old.spy.created[0]!.trackBuffer, o.ctrl.summary.get().unique_tracks]).toEqual([2, [], undefined, 1]);
   });
 
+  it('counts an ID as lasting once its earliest and latest result are a second apart, under its last class', () => {
+    const show = (...results: (readonly [ms: number | null, ...boxes: (readonly [id: number, cls: number])[]])[]) => {
+      const rec = new TrackHistoryRecorder();
+      for (const [i, [ms, ...boxes]] of results.entries()) rec.record(i, ms, boxes.map(([track_id, cls]) => ({ track_id, class: cls, name: '', score: 0.9, x1: 0, y1: 0, x2: 9, y2: 9 })), ['person', 'car']);
+      return rec.summary();
+    };
+    const a = [1, 0] as const, b = [2, 0] as const, lasting = (...times: (number | null)[]) => show(...times.map((ms) => [ms, a] as const)).lasting_tracks;
+    expect([lasting(500), lasting(500, 1499), lasting(500, 1500), lasting(500, 1500, 1510)]).toEqual([0, 0, 1, 1]);
+    // A video that went back, and results without a time.
+    expect([lasting(5000, 4001), lasting(5000, 4000), lasting(5000, 4400, 5400), lasting(null), lasting(NaN), lasting(500, null)]).toEqual([0, 1, 1, 1, 1, 1]);
+
+    const s = show([0, a, b], [400, a, [3, 1]], [1000, [1, 1], [4, 0]]);
+    expect(s).toMatchObject({ active_tracks: 2, unique_tracks: 4, lasting_tracks: 1, observations_recorded: 6 });
+    expect(s.by_class).toEqual([
+      { class_id: 1, class_name: 'car', unique_tracks: 2, lasting_tracks: 1, observations: 4 },
+      { class_id: 0, class_name: 'person', unique_tracks: 2, lasting_tracks: 0, observations: 2 },
+    ]);
+    const total = (key: 'unique_tracks' | 'lasting_tracks' | 'observations') => s.by_class.reduce((sum, c) => sum + c[key], 0);
+    expect([total('unique_tracks'), total('lasting_tracks'), total('observations')]).toEqual([4, 1, 6]);
+  });
+
   it('bridges FoloTracker lifecycle/trails/badges, guards duplicate frames, keeps toggle focus, and exports bounded CSV/JSON trajectories', async () => {
     const withT = makeFakeWasm({ withTracker: true }), e1 = withT.makeEngine(), opts = trackerOptionsForConf(0.25);
     expect(opts.classes).toBeUndefined();
@@ -649,7 +670,7 @@ describe('Playground: Local Video Frame Scrubber, Live Webcam & ByteTrack', () =
 
     const wasm = makeFakeWasm({ withTracker: true }), { ctrl, view, mediaKey, modelId, pred } = mountTracker(wasm.makeEngine());
     ctrl.setEnabled(true); const f1 = predFrame(10); pred.set(f1); flushSync();
-    await vi.waitFor(() => expect(ctrl.boxesFor(f1)?.[0]?.track_id).toBe(1)); expect([wasm.spy.created.length, ctrl.activeCount.get()]).toEqual([1, 1]);
+    await vi.waitFor(() => expect(ctrl.boxesFor(f1)?.[0]?.track_id).toBe(1)); expect([wasm.spy.created.length, ctrl.activeCount.get(), ctrl.summary.get().lasting_tracks]).toEqual([1, 1, 1]); // No times here.
     const f2 = predFrame(24); pred.set(f2); flushSync(); expect([ctrl.boxesFor(f2)?.[0]?.track_id, ctrl.trails.get().length, wasm.spy.updates.length]).toEqual([1, 1, 2]);
     for (const [i, trigger] of [() => ctrl.reset(), () => modelId.set('m2'), () => mediaKey.set('video:2'), () => ctrl.setEnabled(false)].entries()) {
       trigger(); flushSync(); expect(wasm.spy.resets).toBe(i + 1);
@@ -679,13 +700,14 @@ describe('Playground: Local Video Frame Scrubber, Live Webcam & ByteTrack', () =
     const f1Dup = predFrame(10); predB.set(f1Dup); iou.set(0.7); maxDet.set(10); flushSync(); expect([wasmB.spy.updates.length, cb.boxesFor(f1Dup)?.[0]?.track_id]).toEqual([1, 1]);
     predB.set(null); flushSync(); const f1Retry = { ...predFrame(12), backend: 'webgpu' as const }; predB.set(f1Retry); flushSync();
     expect([wasmB.spy.updates.length, cb.boxesFor(f1Retry)?.[0]?.track_id]).toEqual([2, 1]);
-    frameKey.set('video:1:2'); frameMeta.set({ frame: 2, timestampMs: 67 });
+    expect([host.querySelector('[data-track-unique]')?.textContent?.includes('1 active · 0 unique IDs'), host.querySelector('[data-track-classes]')]).toEqual([true, null]);
+    frameKey.set('video:1:2'); frameMeta.set({ frame: 2, timestampMs: 1033 });
     predB.set({ ...predFrame(20), boxes: [makeBox(0, 'circle', 0.9, 20, 20, 60, 60), makeBox(1, 'square', 0.88, 90, 30, 140, 80)] }); flushSync();
-    expect(cb.summary.get()).toMatchObject({ active_tracks: 2, unique_tracks: 2, observations_recorded: 4 });
-    expect([host.querySelector('[data-track-unique]')?.textContent?.includes('2 active · 2 unique IDs'), host.querySelector('[data-track-classes]')?.textContent?.includes('circle 1'), host.querySelector('[data-track-classes]')?.textContent?.includes('square 1')]).toEqual([true, true, true]);
+    expect(cb.summary.get()).toMatchObject({ active_tracks: 2, unique_tracks: 2, lasting_tracks: 1, observations_recorded: 4 });
+    expect([host.querySelector('[data-track-unique]')?.textContent?.includes('2 active · 1 unique ID '), host.querySelector('[data-track-classes]')?.textContent, host.querySelector('[data-track-classes]')?.getAttribute('title')]).toEqual([true, 'circle 1', 'circle: 1 unique (3 obs) · square: 0 unique (1 obs)']);
     const dl = mockDownloads('blob:track-'); expect([csvBtn.disabled, jsonBtn.disabled]).toEqual([false, false]); csvBtn.click(); jsonBtn.click();
     const csvText = await dl.blobs[0]!.text(), jsonParsed = JSON.parse(await dl.blobs[1]!.text());
-    expect([dl.clickSpy.mock.calls.length, csvText.includes('frame,timestamp_ms,track_id,class_id,class_name,confidence,x1,y1,x2,y2\r\n'), csvText.includes('2,67,2,1,square,0.88,90,30,140,80\r\n'), jsonParsed.source, jsonParsed.model_name, jsonParsed.observations.length, pendingBlobRevokeCount()]).toEqual([2, true, true, 'clip.mp4', 'shapes-s', 4, 2]);
+    expect([dl.clickSpy.mock.calls.length, csvText.includes('frame,timestamp_ms,track_id,class_id,class_name,confidence,x1,y1,x2,y2\r\n'), csvText.includes('2,1033,2,1,square,0.88,90,30,140,80\r\n'), jsonParsed.source, jsonParsed.model_name, jsonParsed.observations.length, jsonParsed.summary.unique_tracks, jsonParsed.summary.lasting_tracks, pendingBlobRevokeCount()]).toEqual([2, true, true, 'clip.mp4', 'shapes-s', 4, 2, 1, 2]);
     revokePendingBlobUrls();
     click(q<HTMLButtonElement>(host, '[data-clear-tracks]')); expect([wasmB.spy.resets, cb.summary.get().observations_recorded, csvBtn.disabled, jsonBtn.disabled]).toEqual([1, 0, true, true]);
     midB.set('m2'); clsB.set(['bolt']); frameKey.set('video:1:3');
@@ -713,7 +735,7 @@ describe('Playground: Local Video Frame Scrubber, Live Webcam & ByteTrack', () =
     const s2r = rec.record(2, 67, [{ track_id: 1, class: 0, name: '=person', score: 0.93, x1: 14, y1: 22, x2: 54, y2: 82 }, { track_id: 3, class: 0, name: '=person', score: 0.77, x1: 60, y1: 30, x2: 90, y2: 70 }], ['=person', 'car']);
     const obs = rec.observations();
     expect(s2r).toMatchObject({ active_tracks: 2, unique_tracks: 3, observations_recorded: 3, observations_dropped: 1, truncated: true });
-    expect([s2r.by_class[0], obs.map((o) => [o.frame, o.track_id]), toCsv(TRACK_CSV_HEADERS, buildTrackExportCsvRows(obs)).includes("2,67,1,0,'=person,0.93,14,22,54,82\r\n")]).toEqual([{ class_id: 0, class_name: '=person', unique_tracks: 2, observations: 3 }, [[1, 2], [2, 1], [2, 3]], true]);
+    expect([s2r.by_class[0], obs.map((o) => [o.frame, o.track_id]), toCsv(TRACK_CSV_HEADERS, buildTrackExportCsvRows(obs)).includes("2,67,1,0,'=person,0.93,14,22,54,82\r\n")]).toEqual([{ class_id: 0, class_name: '=person', unique_tracks: 2, lasting_tracks: 0, observations: 3 }, [[1, 2], [2, 1], [2, 3]], true]);
     expect(buildTrackExportJson({ sourceName: 'traffic.mp4', mode: 'video', modelId: 'm_1', modelName: 'folo-s', summary: s2r, observations: obs })).toMatchObject({ source: 'traffic.mp4', summary: { unique_tracks: 3 } });
     rec.clear(); expect([rec.observations(), rec.summary().unique_tracks]).toEqual([[], 0]);
 

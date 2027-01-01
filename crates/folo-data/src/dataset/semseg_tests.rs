@@ -261,6 +261,30 @@ fn images_without_a_usable_mask_are_reported_and_replaced() {
 }
 
 #[test]
+fn some_splits_open_without_the_others() {
+    let tmp = TestDir::new("data-semseg-splits");
+    let yaml = small(tmp.path(), "masks", &[0, 1, 0], "names: [a, b]\ntest: images/test\n");
+    std::fs::create_dir_all(tmp.join("images/test")).unwrap();
+    std::fs::remove_file(tmp.join("masks/train/2.png")).unwrap();
+    let sizes = |wanted: &[Split]| {
+        let ds = open_semseg_splits(&yaml, wanted).unwrap();
+        ([ds.train.len(), ds.val.len(), ds.test.len()], ds.report.left_out())
+    };
+    // Training and validation have the same images.
+    assert_eq!(sizes(&Split::ALL), ([2, 2, 0], 2));
+    assert_eq!(sizes(&[Split::Val]), ([0, 2, 0], 1));
+    assert_eq!(sizes(&[Split::Test]), ([0; 3], 0), "a split without images is no error");
+
+    // Without the folder of another split, one can still be measured. Who opens all is told what is missing.
+    std::fs::write(&yaml, "train: images/none\nval: images/train\nnames: [a, b]\n").unwrap();
+    assert_eq!(sizes(&[Split::Val]), ([0, 2, 0], 1));
+    let ds = open_semseg(&yaml).unwrap();
+    assert_eq!((ds.train.len(), ds.val.len()), (0, 2));
+    let said: Vec<_> = ds.report.issues.iter().map(|issue| &issue.message).collect();
+    assert!(said.iter().any(|m| m.contains("images/none") && m.contains("does not exist")), "{said:?}");
+}
+
+#[test]
 fn batches_mirror_the_mask_with_its_image() {
     let ds = SyntheticSemSeg::new(SyntheticConfig { empty_fraction: 0.0, ..config() }, Split::Train).unwrap();
     let cfg = TaskLoaderConfig { batch_size: 3, imgsz: 64, seed: 5, shuffle: true, flip_lr: 1.0 };

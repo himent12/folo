@@ -447,6 +447,12 @@ fn read_entry(image: PathBuf, masks_dir: &Path) -> Result<SemSegEntry, Problem> 
 /// which Ultralytics reads too, and `ignore_index` (default [`IGNORE_INDEX`]). `label_mapping` goes from the values in the
 /// files to classes or to `ignore_label`. Values without an entry stay as they are.
 pub fn open_semseg(path: impl AsRef<Path>) -> Result<LoadedSemSeg> {
+    open_semseg_splits(path, &Split::ALL)
+}
+
+/// [`open_semseg`] for some of the splits. The others stay empty, and the report does not count their images. Their folders
+/// are still listed, but none of their files is opened.
+pub fn open_semseg_splits(path: impl AsRef<Path>, wanted: &[Split]) -> Result<LoadedSemSeg> {
     let path = path.as_ref();
     let shown = crate::paths::shown(path);
     let yaml = if path.is_dir() {
@@ -490,6 +496,8 @@ pub fn open_semseg(path: impl AsRef<Path>) -> Result<LoadedSemSeg> {
         );
     }
     let ids = ClassIds { names, ignore: keys.ignore, map: keys.map };
+    let no_images = splits.values().all(Vec::is_empty);
+    splits.retain(|split, _| wanted.contains(split));
     let (mut found, mut kept) = (0, 0);
     let [train, val, test] = Split::ALL.map(|split| {
         let images = splits.remove(&split).unwrap_or_default();
@@ -510,7 +518,7 @@ pub fn open_semseg(path: impl AsRef<Path>) -> Result<LoadedSemSeg> {
         kept += entries.len();
         SemSegFiles { ids: ids.clone(), entries }
     });
-    if kept == 0 {
+    if kept == 0 && (found > 0 || no_images) {
         let example = report.issues.last();
         let example =
             example.map(|i| format!(", for example {}: {}", crate::paths::shown(&i.path), i.message));

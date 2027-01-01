@@ -9,6 +9,7 @@ use folo_nn::io::{FloatDType, ModelFile, Purpose};
 use folo_vision::Detector;
 use folo_vision::export::onnx::{self, DynamicAxes, OnnxExport, OnnxOptions, OnnxValue, proto::Dim};
 use folo_vision::model::v2::FoloV2Model;
+use folo_vision::train::{Reads, check_weights};
 use serde_json::json;
 
 use crate::bench::usage_err;
@@ -237,6 +238,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
     }
 
     let file = ModelFile::open(&args.model).map_err(|e| weights_error("export", &args.model, e))?;
+    check_weights(&args.model, file.as_folo_file(), Reads::Averaged).map_err(eng)?;
     let meta = file.metadata();
     if args.format == ExportFormatArg::Weights && meta.fused {
         return Err(fused_source_error(&args.model));
@@ -250,6 +252,8 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
     let from = ExportSource { weights, arch: &meta.arch, classes: &meta.classes, task: None };
     if onnx {
         let [width, height] = onnx::graph_size(imgsz, args.frame);
+        let mut marked = meta.for_weights();
+        folo_vision::preset::propagate_coco_fit(&file, &mut marked);
         let mut opts = OnnxOptions {
             height,
             width,
@@ -259,7 +263,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
             decode: args.decode,
             max_det: args.max_det.unwrap_or(bounds::EXPORT_MAX_DET),
             head: args.head.map(Into::into),
-            metadata: meta.for_weights().to_map(),
+            metadata: marked.to_map(),
         };
         let x = if args.project_neck {
             onnx::export_projected_file(&file, &opts, axes).map_err(eng)?

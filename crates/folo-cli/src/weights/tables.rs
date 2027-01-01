@@ -6,6 +6,7 @@ use std::path::Path;
 use folo_nn::io::{Metadata, ModelFile};
 use folo_vision::model::HeadMode;
 use folo_vision::preset::{COCO_FIT_META_KEY, CheckpointProfile, file_has_coco_fit, metadata_coco_fit};
+use folo_vision::train::{Reads, check_weights};
 use serde_json::{Value, json};
 
 use crate::cli::WeightsTablesArgs;
@@ -72,6 +73,8 @@ pub(super) fn run(args: WeightsTablesArgs, out: Out) -> Result<(), CliError> {
         return Err(usage_err("--output must be a file path"));
     }
     let file = ModelFile::open(&input).map_err(|e| weights_error(COMMAND, &input, e))?;
+    // The new file has every tensor of the old one.
+    check_weights(&input, file.as_folo_file(), Reads::All).map_err(|e| engine_error(COMMAND, e))?;
     let meta = file.metadata();
     let rank = load_rank_table(COMMAND, args.rank_table.as_deref(), None, 0.0)?;
     let edge = load_edge_table(COMMAND, args.edge_table.as_deref(), true)?;

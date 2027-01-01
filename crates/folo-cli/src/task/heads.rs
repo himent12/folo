@@ -327,9 +327,6 @@ pub(super) fn measured(
         let [map50, map50_95] = of_class(b.class);
         (b.class, vec![b.map50, b.map50_95, map50, map50_95])
     });
-    let warnings = unreadable.first().map(|first| {
-        format!("{} image(s) could not be read and are left out: {}", unreadable.len(), first.reason)
-    });
     Measured {
         images: boxes.num_images,
         objects: Some(boxes.num_truths),
@@ -339,7 +336,7 @@ pub(super) fn measured(
         overall: vec![boxes.map50, boxes.map50_95, own.map50, own.map50_95],
         per_class: per_class.collect(),
         notes: Vec::new(),
-        warnings: warnings.into_iter().collect(),
+        warnings: setup::unreadable(unreadable).into_iter().collect(),
     }
 }
 

@@ -28,6 +28,7 @@ LEFT_OPEN = {
     "solutions.RepCounter(": {"frames"},
     "solutions.ObjectBlurrer(": {"frames", "faces"},
     "folo.Tracker(track_buffer=30": {"frames"},
+    "tracker.skip_frames(": {"numbered_frames"},
     "tracks.sources": {"notes"},
 }
 
@@ -38,8 +39,10 @@ VALUES = {
     "solutions": "from folo import solutions",
     "model": 'model = folo.Folo("folo-n")',
     "faces": 'faces = folo.Folo("folo-n")',
+    "exported": 'folo.Folo("folo-n").export("onnx", "folo-n.onnx"); exported = folo.Folo("folo-n.onnx")',
     "frame": "import cv2; frame = cv2.VideoCapture(0).read()[1]",
     "frames": "import cv2; camera_ = cv2.VideoCapture(0); frames = [camera_.read()[1] for _ in range(3)]",
+    "numbered_frames": "import cv2; numbered_frames = [(n, cv2.VideoCapture(0).read()[1]) for n in (7, 7, 12, 1)]",
     "result": 'result = folo.Folo("folo-n").track("photo.jpg")',
     "found": 'found = folo.Folo("folo-n")("photo.jpg").boxes',
     "notes": 'notes = ["a note"] * 300',
@@ -171,7 +174,7 @@ def finds_something(model: Path) -> None:
             bias = array.array("f", raw[start:end])
             for i, value in enumerate((2.0, 1.0, 1.5)): bias[i] = value
             raw[start:end] = bias.tobytes()
-    header = json.dumps({"__metadata__": meta, **table}).encode()
+    header = json.dumps({"__metadata__": _helpers.without_checksums(meta), **table}).encode()
     header += b" " * (-len(header) % 8)
     model.write_bytes(struct.pack("<Q", len(header)) + header + raw)
 

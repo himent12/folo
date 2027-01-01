@@ -63,6 +63,7 @@ python scripts/build_wheel.py --verify dist/folo-0.1.0-py3-none-win_amd64.whl   
 | `--no-cli` | leaves out the `folo` program and its command |
 | `--out DIR` | the output folder, `dist` by default |
 | `--verify [WHEEL]` | checks the wheel just built, or `WHEEL` (then Python 3.9 is enough): names, metadata, the hash of every file and the binaries. Then installs it offline into a fresh venv, imports `folo`, lists the devices and runs `folo --version` and `folo doctor` |
+| `--boxes DIR` | with `--verify`: also predicts on the CPU with the installed wheel, which has to find the recorded boxes. `node crates/folo-wasm/tests/native_model.mjs DIR` writes the model, the picture and the boxes into a new folder. Without them, or with an empty record, the check fails |
 | `--no-install` | stops `--verify` before the venv, for a wheel of another system |
 
 It prints one JSON line about the wheel, and exits with 1 when something is wrong. In the wheel, the library is

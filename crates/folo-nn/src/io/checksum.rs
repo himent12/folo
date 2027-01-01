@@ -1,7 +1,8 @@
 //! The checksums of a checkpoint (docs/FORMAT.md, "Checksum of a checkpoint"). They are added up while the file is
-//! written, and one of them is compared before a run continues from the file.
+//! written, and one of them is compared before a run continues from the file or its weights go into a new one.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Display;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -10,7 +11,7 @@ use folo_core::Tensor;
 use serde_json::{Map, Value};
 
 use super::payload::{self, Entry, Sink};
-use super::{FoloFile, RenameRetry, TaskKind, parse_json, req_meta, safetensors};
+use super::{FoloFile, RenameRetry, Source, TaskKind, parse_json, req_meta, safetensors};
 use crate::{Error, Result};
 
 /// `folo.train` key holding the CRC-32 of the checkpoint's data section, compared on resume. A file without it, such as
@@ -108,22 +109,52 @@ impl Write for Checksums<'_> {
     }
 }
 
-/// Whether the tensors of a checkpoint are the ones that were written. `None` if the file has no checksum.
-fn intact(file: &FoloFile) -> Option<bool> {
-    let written = file.checkpoint()?.train.get(DATA_CRC_KEY)?.as_u64()?;
-    Some(written == u64::from(file.data_crc32()))
+/// The part of a checkpoint that somebody reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reads {
+    /// What an export takes: the averaged weights, or the trained ones of a checkpoint without them.
+    Averaged,
+    /// Anything more, such as the trained weights of a checkpoint that has averaged ones too.
+    All,
+}
+
+/// Whether what `reads` needs of `file` is what was written. `None` if the file has no checksum.
+pub fn intact(file: &FoloFile, reads: Reads) -> Option<bool> {
+    let train = &file.checkpoint()?.train;
+    let written = |key: &str| train.get(key)?.as_u64();
+    // A tensor without an average, such as one of integers, comes from the trained weights.
+    let averaged = reads == Reads::Averaged
+        && file.has_ema()
+        && file.source_names(Source::Ema).iter().all(|(_, name)| name.starts_with("ema."));
+    if averaged && let Some(ema) = written(EMA_CRC_KEY) {
+        return Some(file.ema_crc32().map(u64::from) == Some(ema));
+    }
+    Some(written(DATA_CRC_KEY)? == u64::from(file.data_crc32()))
+}
+
+/// Refuses a damaged checkpoint before its weights go into a new file. The damage would go along, and nothing would show
+/// it later: a weights file has no checksum, and inference does not compare the one of a checkpoint. A file without one
+/// passes. The message calls the file `shown`.
+pub fn check_weights(file: &FoloFile, reads: Reads, shown: impl Display) -> Result<()> {
+    if intact(file, reads) != Some(false) {
+        return Ok(());
+    }
+    Err(Error::Load(format!(
+        "{shown} does not match its checksum: it is damaged, or another tool changed it. Copy it again if it was copied \
+         here. A tool that changes a checkpoint has to update or remove its checksums (docs/FORMAT.md)"
+    )))
 }
 
 /// Refuses `file`, opened from `path` to continue its run, if its tensors are not the ones that were written. Zeros or
 /// parts of another file leave the container readable, and the run would train on with them. The message calls the file
 /// `shown` and says what to do, because the server shows a failed run's message only.
 pub fn check_checkpoint(file: &FoloFile, path: &Path, shown: &str) -> Result<()> {
-    if intact(file) != Some(false) {
+    if intact(file, Reads::All) != Some(false) {
         return Ok(());
     }
     // A hard link to the damaged file fails in the same way, so this names only another, whole file.
     let best = FoloFile::open(path.with_file_name("best.folo")).ok();
-    let best = best.filter(|f| f.task() == file.task() && intact(f) == Some(true));
+    let best = best.filter(|f| f.task() == file.task() && intact(f, Reads::All) == Some(true));
     let best = best.and_then(|f| Some(f.checkpoint()?.epoch)).map_or_else(String::new, |epoch| {
         format!(", or resume from best.folo next to it if that is from the same run (whole, epoch {epoch})")
     });

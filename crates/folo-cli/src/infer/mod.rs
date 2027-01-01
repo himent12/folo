@@ -3,6 +3,7 @@
 //! - `mod.rs`: shared model loading, arg checks, atomic writes, and `val`.
 //! - `diag.rs`: `folo val --diagnostics` / `--worst` per-image error diagnosis.
 //! - `export.rs`: `folo export` (`.folo` and ONNX with independent dynamic axes and `folo2-*` support).
+//! - `full_card.rs`: the hint of `predict` and `val` when the graphics card has no memory left.
 //! - `predict/`: `predict` (static images/folders, `--stdin-rgb24` / `--reset-tags`, HTTP/HTTPS MJPEG streams, ByteTrack `--track`, `--save`).
 //! - `profile.rs`: `profile` (device/model preset profiler and latency-budget recommender).
 //! - `tensor_cores.rs`: the note when `f16` runs without the GPU's tensor cores.
@@ -10,6 +11,7 @@
 
 mod diag;
 mod export;
+mod full_card;
 mod predict;
 mod profile;
 mod tensor_cores;
@@ -19,7 +21,8 @@ pub use export::export;
 pub(crate) use export::{ExportSource, ExportTarget, fused_source_error};
 pub use predict::predict;
 pub(crate) use predict::{
-    Inputs, Saved, SideFile, cut_off_warning, image_line, problem_files, read_rgb24_record, resolve_classes,
+    Inputs, MapFiles, Saved, SideFile, cut_off_warning, image_line, problem_files, read_rgb24_record,
+    resolve_classes,
 };
 pub use profile::profile;
 
@@ -42,6 +45,7 @@ use crate::cli::{InferRuntimeArgs, PrecisionArg, ScoreArg, ValArgs, bounds};
 use crate::engine::{engine_error, no_images, open_dataset_splits, weights_error};
 use crate::output::{CliError, ExitCode, Out, record_path};
 use crate::weights::Epochs;
+use full_card::FullCard;
 
 const TC_F16_NOTE: &str =
     "note: --tensor-cores only affects f16 inference (--half on a GPU); running without them";
@@ -652,6 +656,11 @@ fn agnostic_note(head: folo_vision::model::HeadMode) -> Option<String> {
 }
 
 pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
+    let card = FullCard::new(&args.runtime, args.batch);
+    measure(args, out).map_err(|e| card.explain(e))
+}
+
+fn measure(args: ValArgs, out: Out) -> Result<(), CliError> {
     if let Some(file) = crate::task::open(&args.model) {
         return file.val(&args, out);
     }

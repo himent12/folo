@@ -32,6 +32,9 @@ const GLYPHS: [[u8; 5]; 12] = [
     [0b101, 0b111, 0b101, 0b111, 0b101],
 ];
 
+/// How many classes have a colour of their own.
+pub const COLORS: u32 = PALETTE.len() as u32;
+
 /// The colour of class `c`.
 pub fn class_color(c: u32) -> [u8; 3] {
     PALETTE[c as usize % PALETTE.len()]

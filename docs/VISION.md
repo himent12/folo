@@ -1100,6 +1100,16 @@ let tracks = tracker.update(&detections);
   a hidden one. OC-SORT fills the gap of an active track too, as its re-update does for a hidden one.
 - Such updates would also say that all objects are gone, and `skip_frames` does not. Tracks that are not confirmed yet
   stay, and ByteTrack and BoT-SORT can still match an active track to a low score.
+- ByteTrack also helps a track that it has seen only once and that has no speed yet. Before the matching, such a track
+  heads for its nearest free box with a score of at least `high_thresh`. So somebody who walks can keep their ID at two
+  or three results per second.
+  - The box has the same class, unless `class_aware` is off. It is at most 1.5 times the track's height away per 30
+    frames and 0.7 to 1.43 times as high. With both centers at the same place, its IoU with the track's last box reaches
+    `match_iou`, or `tentative_match_iou` if the track isn't confirmed yet.
+  - A box isn't free if it is the one that an older track overlaps most, with an IoU of at least 0.3. This only counts
+    for the speed: the matching can still give the box to any track.
+  - With one to three seconds between two results, fast objects can pass their ID to another one more often than without
+    this step. It is left out after more than 90 skipped frames.
 - After a pause longer than `track_buffer`, an active track that is not found at once has one more update to be found,
   unless `track_buffer` is 0. One that was lost before the pause has only the first update.
 - Several calls add up until the next update, and `reset` clears them. An update that returns an error does not use them
@@ -1275,6 +1285,9 @@ checkpoint-aware resolver (`resolve_inference`):
     (matching `docs/BENCHMARKS.md`'s Nano 40.36 / Small 45.73 AP) and analytical `sebf` + `dfl-loop` (`iou = 0.78`) on
     `CustomO2m` checkpoints without blindly applying COCO-fitted `dfl-rank` or `refine_edges` to incompatible heads or
     custom models.
+  - Exported graphs do not give the box distribution. For their boxes,
+    [`folo_postprocess`](FFI.md#boxes-from-another-runtime) resolves `balanced` in the same way, but runs `dfl-loop` in place
+    of `dfl-rank`, counts each side of a box as equally sure for its stride, and refuses `accurate`.
   - Public callers apply resolved settings (including `multi_label`, `refine_edges`, and `nms_sigma` reporting on
     `EffectiveInference`) via `Predictor::from_resolved`, `Predictor::from_resolved_with_precision`, or
     `Predictor::apply_resolved`, so `Predictor::predict`, `predict_file`, and `predict_batch` execute the exact pipeline
@@ -1312,13 +1325,13 @@ do not cover all tasks yet:
 | [Pose](#instance-segmentation-and-pose) | `pose` | yes | yes | yes | yes | `draw_pose_mosaic` |
 | [Image classification](#image-classification-classify) | `classify` | yes | yes | yes | yes | `draw_classify_grid` |
 | [Oriented boxes](#oriented-boxes-obb) | `obb` | yes | yes | yes | yes | `draw_obb_mosaic` |
-| [Semantic segmentation](#semantic-segmentation) | `semseg` | no | yes | yes | yes | no |
+| [Semantic segmentation](#semantic-segmentation) | `semseg` | without training | yes | yes | yes | no |
 | [Monocular depth](#monocular-depth) | `depth` | yes | yes | yes | yes | no |
 
 - **`folo` commands and Python** train, validate and export detectors, instance segmentation models and pose models.
   The CLI also trains, validates and exports [classifiers and oriented-box detectors](CLI.md#classification-and-oriented-boxes)
-  and [depth models](CLI.md#depth). Of semantic segmentation models, it only shows the settings (`folo describe`); the
-  other commands say what can run the file.
+  and [depth models](CLI.md#depth). It validates, runs and exports [semantic segmentation models](CLI.md#semantic-segmentation),
+  but does not train them yet.
   Python can run inference on all seven tasks. C and the browser run all seven, and C also exports detectors.
 - **Server, Studio and Desktop** list the files of every task. The server and [`folo mcp`](MCP.md) predict with all
   but semantic segmentation and depth ([API.md](API.md#inference)). Studio and Desktop run only detectors.
@@ -1528,10 +1541,10 @@ P2 -> 1x1 --------------------+-> 3x3 -> 1x1 -> logits [B, classes, H/s, W/s]
   damaged weights, are an error, also in `validate` and after an epoch of training. [`FoloSemSeg`](WASM.md#folosemseg-semantic-segmentation)
   runs these models in the browser, and [`folo.Folo`](PYTHON.md#semantic-segmentation-and-depth) in Python.
 - **Metric.** `validate` and `SemSegEvaluator` give mean, frequency-weighted and per-class IoU and pixel accuracy
-  ([METRICS.md](METRICS.md#mean-iou)).
+  ([METRICS.md](METRICS.md#mean-iou)). [`folo val`](CLI.md#semantic-segmentation) prints them.
 - **Files.** `.folo` with `folo.task` `semseg` ([FORMAT.md](FORMAT.md#semantic-segmentation-metadata)). ONNX graphs come
-  from `to_onnx`: `logits` as above or, with `decode`, `scores` `[B, classes, H, W]`, the probability of each class for
-  every input pixel.
+  from `folo export` and `to_onnx`: `logits` as above or, with `decode`, `scores` `[B, classes, H, W]`, the probability of
+  each class for every input pixel.
 
 ```rust
 let data = open_semseg("dataset/data.yaml")?;

@@ -363,6 +363,32 @@ for name in itertools.cycle(cameras):            # the cameras in turns, or any 
 Such a tracker continues its tracks with every call, with or without `persist`, and may be used from a thread for each camera.
 It is yours: `reset()` and `close()` it yourself. The results are those of a model for each camera.
 
+If your program has to drop frames, for example because the camera is faster than the model, tell the tracker how many.
+Then an object that moved on in the meantime can keep its `id`:
+
+```python
+tracker, last = folo.Tracker(), None
+for number, frame in numbered_frames:            # your own loop: each frame with the number that the camera gave it
+    if number == last:                           # the same frame again: leave it out, since every update counts as a frame
+        continue
+    if last is not None:                         # the frames in between, without this one. 0 if the camera counts anew
+        tracker.skip_frames(max(0, number - last - 1))
+    last = number
+    result = model.track(frame, tracker=tracker, bgr=True)
+```
+
+- `track_buffer`, `age` and `frame_id` then count the frames of the camera, so `frame_id` is no index of your results.
+- If you pass only every `N`th frame, call `skip_frames(N - 1)` before each one **or** divide `track_buffer` by `N` as
+  above. Both together forget a hidden object `N` times too early. For a video file with `vid_stride`, only dividing works.
+- `model.track(frames, tracker=tracker, stream=True)` works too, if the iterator calls `skip_frames` right before it yields
+  a frame. Keep `batch=1`: a larger batch is read completely before its first frame is tracked, so the number would count
+  too early.
+- The number is an `int`. Anything else is an error, also the `float` that OpenCV's `camera.get()` returns: convert it with
+  `int()`.
+- `RegionCounter`, `QueueManager` and `SpeedEstimator` of [`folo.solutions`](#video-analytics-folosolutions) count the frames
+  that they get when they have `fps=`, so their times and speeds are wrong after a gap. Leave `fps` out and pass
+  `timestamp=` in seconds with every `update`.
+
 ### Validate and train
 
 `val` and `train` run `folo val` and `folo train`. Their named arguments cover the common settings, and every other flag
@@ -575,10 +601,11 @@ print(exported.val("data.yaml").map50_95)
 All of them need NumPy, and Pillow for image files. The extras `onnx`, `openvino` and `tensorrt` install everything
 ([setup](#setup-from-a-checkout)). A missing package raises `FoloMissingToolError` with the command.
 
-- **An exported model gives what `preset="fast"` gives.** `balanced` and `accurate` refine boxes with outputs that a
-  decoded graph does not have. So `balanced`, the default, runs as `fast` here and says so in `effective.notes`, and
-  `accurate` is an error. Compare with `model(..., preset="fast", rect=False)`, or with `model(..., preset="fast")` if you
-  exported with `frame=` and the picture has that shape.
+- **By default, an exported model runs as `fast`.** `.folo` weights run as `balanced` by default. To compare the two, run
+  the weights with `model(..., preset="fast", rect=False)`, or with `model(..., preset="fast")` if you exported with
+  `frame=` and the picture has that shape.
+- **`preset="balanced"` refines the boxes of an exported model**, in `predict`, `track` and `val`.
+  [What it does](#balanced-for-exported-models) depends on the model. `accurate` also needs the picture, and is an error.
 - Resizing, box selection and scoring follow FOLO's own code. FOLO's tests compare the boxes and the accuracy of ONNX
   Runtime and OpenVINO with the weights. TensorRT has only been tested with a stand-in, not on a GPU, so run `benchmark`
   before you rely on it.
@@ -611,6 +638,34 @@ All of them need NumPy, and Pillow for image files. The extras `onnx`, `openvino
   with `ORT_DISABLE_TELEMETRY=1` or `OPENVINO_TELEMETRY_OPTOUT=1`, unless you set the variable or imported the package
   yourself. ONNX Runtime for Windows does not read its variable, so FOLO also calls `disable_telemetry_events()` right after
   the import. What it sends while it loads can still go out there.
+
+#### Balanced for exported models
+
+```python
+result = exported("photo.jpg", preset="balanced")
+print(result.prediction.effective.score)         # "dfl-loop" for a COCO model, "none" for most others
+print(result.prediction.effective.notes)         # what was different from .folo weights, and why
+```
+
+| Exported model | What `preset="balanced"` does |
+|---|---|
+| fitted to COCO, such as `folo-n` | fuses overlapping boxes, scores each box by its neighbours, and runs NMS at 0.78 |
+| any other, and models with an IoU head | fuses overlapping boxes, keeps the scores, and runs NMS at 0.70 |
+| `reg_max` below 2, or a file that does not say its `reg_max` | the same as `fast` |
+| one-to-one head | nothing: its boxes are final |
+
+- **It gains less than with weights.** Weights also know how sure the network is of each side of a box, and a graph does not
+  give that. On COCO val2017, the weights of `folo-n` score 38.93 AP with `fast` and 40.14 with `balanced`, and those of
+  `folo-s` 44.67 and 45.58. Expect an export to end up in between, and check with `exported.val(data, preset="balanced")`.
+- **Scores change for COCO models.** A box with many neighbours that agree gets a higher score, and a lone box a lower one.
+  So choose your `conf` again.
+- **It needs FOLO's native library.** Without it, or with an older one, the model runs as `fast`. `effective` and the record
+  of `val` then say `fast`, and a note gives the reason.
+- **Older exports:** ONNX files and OpenVINO folders work as they are. Export a TensorRT engine again, because its old
+  `.metadata.json` does not have `reg_max`. Do the same if `exported.info.coco_fit` is `False` for a published model.
+- **If you trained on COCO yourself,** [mark the weights](CLI.md#coco-mark) before you export them.
+- Programs that run a graph with their own NMS, such as DeepStream, get the plain scores as before. C and C++ programs can
+  call [`folo_postprocess`](FFI.md#boxes-from-another-runtime).
 
 ### Compare formats before you deploy
 
@@ -955,7 +1010,8 @@ print(onnx_exp.opset, onnx_exp.bytes)
 
 Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights"` (unfused `f32`), and `"onnx"`
 (opset 17, with optional `imgsz`, `frame`, `batch`, `dynamic`, `dynamic_batch`, `dynamic_hw`, `half`, `project_neck`,
-`decode`, `max_det`, and `head`).
+`decode`, `max_det`, and `head`). A checkpoint whose averaged weights do not match their
+[checksum](FORMAT.md#checksum-of-a-checkpoint), for example after a broken copy, raises `FoloInvalidWeightsError`.
 
 ## Resource management, types, and errors
 

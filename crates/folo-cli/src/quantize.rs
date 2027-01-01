@@ -9,7 +9,7 @@ use folo_data::{DataLoader, Dataset, FileDataset, LoaderConfig, Split};
 use folo_nn::Module;
 use folo_nn::io::{FloatDType, Metadata, ModelFile, write_export};
 use folo_vision::model::quant::{self, Calibration, Method, SensitivityPolicy};
-use folo_vision::train::resolve_device;
+use folo_vision::train::{Reads, check_weights, resolve_device};
 use folo_vision::{Detector, Precision};
 use serde_json::json;
 
@@ -103,6 +103,7 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
     }
     let path = crate::weights::resolve(&args.model)?;
     let file = ModelFile::open(&path).map_err(|e| crate::engine::weights_error("quantize", &path, e))?;
+    check_weights(&path, file.as_folo_file(), Reads::Averaged).map_err(|e| engine_error("quantize", e))?;
     let model = open_cpu(&file)?;
     if !selective.explicit_convs.is_empty() {
         validate_explicit_convs(&model, &selective.explicit_convs)?;

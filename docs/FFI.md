@@ -177,6 +177,30 @@ optional booleans accept JSON `null` as `false`):
 Supported `options_json` fields for profiling: `budget_ms`, `override_preset`, `task` (`"predict"` | `"val"`), `imgsz`,
 `rect`, `conf`, `max_det`, `head`, `warmup`, `repeats`. The returned JSON matches [`InferenceProfileReport`](API.md).
 
+### Boxes from another runtime
+
+`folo_postprocess(rows, rows_len, width, height, model_json, options_json, out_prediction)` chooses the boxes of one picture
+when ONNX Runtime, OpenVINO, TensorRT or another runtime ran the detector. It needs no loaded model. Use it with a graph
+from `folo export --format onnx --decode` and a one-to-many head. A one-to-one head gives final boxes already.
+
+- **`rows`** is the output `detections` of one picture: for every place `x1, y1, x2, y2` in pixels of the canvas, then the
+  score of every class from 0 to 1. Pass all rows in the order of the graph, also those with low scores: boxes are fused
+  before `conf` counts. `rows` is only read during the call.
+- **`width` and `height`** are those of the graph's input, both multiples of 32 from 32 to 8192. The boxes come back in
+  pixels of that canvas, so map them to your picture yourself.
+- **`model_json`** needs `classes` (names), `strides` (`[8, 16, 32]`, each from 1 to 8192) and `reg_max`. Optional:
+  `coco_fit` (`false`), `iou_head` (`false`), `in_channels` (3) and `arch`. An exported ONNX file has them in its
+  [metadata](CLI.md#onnx-export).
+- **`options_json`** takes `preset` (`"balanced"` or `"fast"`), `task` (`"predict"` or `"val"`, which sets the defaults of
+  `conf` and `multi_label`), `conf`, `iou`, `max_det`, `multi_label`, `fusion`, `fusion_iou`, `score`, `per_class_conf` and
+  `conf_inclusive`. Unknown fields are refused.
+
+`balanced` fuses boxes. For a model with the [COCO mark](CLI.md#coco-mark) it also scores them again with `dfl-loop`, where
+weights use `dfl-rank`. The graph does not give the distribution of each side of a box, so what needs it is an error: the
+preset `accurate`, the fusion `dfl`, and the scores `dfl-rank` and `dfl-consensus`.
+
+The result is a `FoloPrediction`, with `effective` in its JSON as for a detector. Free it with `folo_prediction_free()`.
+
 ### Instance segmentation
 
 - `folo_segment_load(model_path, options_json, FoloSegmentModel** out_model)` — options as for `folo_detector_load`,
@@ -368,6 +392,14 @@ change which one is in the result.
   colors. Without pixels (`folo_tracker_update`, or a `NULL` frame), BoT-SORT and OC-SORT still work, but by position
   alone. Tightly packed RGB is read in place, and so is tightly packed BGR unless `with_reid` is on. Other layouts are
   copied to packed RGB once. A tracker that has no use for pixels only checks that the view is valid.
+- `folo_tracker_skip_frames(tracker, frames)` — says before an update that `frames` camera frames passed without a
+  detection, for example because your program had to drop them. Every track then moves and ages by them too, so an
+  object that moved on can keep its ID ([VISION.md](VISION.md#multi-object-tracking)). From then on `frame_id`, `age`
+  and `track_buffer` count camera frames, so do not use `frame_id` as an index of your results. The frame of the update
+  itself does not count: with numbered frames, pass `number - last - 1`, or 0 if the camera starts counting again. If
+  the same frame comes twice, leave the second one out, since every update counts as a frame. Calls add up, an update
+  that returns an error does not use them up, and a reset clears them. The number is signed: a negative one is
+  `FOLO_ERR_INVALID_CONFIG` and changes nothing. Without a call every result stays as it is.
 - `folo_tracker_reset(tracker)` / `folo_tracker_free(tracker)` / `folo_track_list_free(list)`.
 - `folo_export(model_path, format, output_path, options_json, out_json)` — `format` is `"folo"`, `"folo-f16"`,
   `"weights"`, or `"onnx"`. Writes atomically via a sibling temporary file and overwrites `output_path` if it already
@@ -376,7 +408,8 @@ change which one is in the result.
   square; not with `dynamic` or `dynamic_hw`), `batch`, `dynamic`, `dynamic_batch`, `dynamic_hw`, `half`,
   `project_neck`, `decode`, `max_det`, `head`. `out_json` may be `NULL`; when non-`NULL`, returns summary JSON (`path`,
   `bytes`, `format`, `dtype`, `fused`, `source`, `arch`, `classes`, `coco_fit`, `seconds`, plus ONNX fields such as
-  `opset`, `imgsz` (the longer side), `height`, `width`, `inputs` and `outputs`).
+  `opset`, `imgsz` (the longer side), `height`, `width`, `inputs` and `outputs`). A checkpoint whose averaged weights do
+  not match their [checksum](FORMAT.md#checksum-of-a-checkpoint) is refused (`invalid_weights`).
 
 ## Minimal C example
 

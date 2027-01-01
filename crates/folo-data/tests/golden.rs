@@ -1,6 +1,6 @@
 //! Golden batches: a digest of every batch the loader makes for a fixed seed, for the training transform in each of
-//! its paths (mosaic, mosaic with rotation and shear, mosaic with mixup and up-down flips, letterbox + affine) and
-//! for validation, from images in memory and from JPEG and PNG files.
+//! its paths (mosaic, mosaic with rotation and shear, mosaic with mixup and up-down flips, letterbox + affine), for the
+//! augmentations that are off by default, and for validation, from images in memory and from JPEG and PNG files.
 
 mod common;
 
@@ -135,6 +135,36 @@ fn configs() -> Vec<(&'static str, LoaderConfig)> {
     ]
 }
 
+/// The augmentations that are off by default, each alone and then all together. One that is off draws no random number, so
+/// only the last row notices when two of them draw in another order. That also needs chances between 0 and 1. Mixup is
+/// drawn between copy-paste and CutMix.
+fn opt_in() -> Vec<(&'static str, LoaderConfig)> {
+    let (p, default) = (0.6, AugmentConfig::default());
+    vec![
+        ("perspective", train(AugmentConfig { perspective: 0.002, ..default })),
+        ("cutmix", train(AugmentConfig { cutmix: p, ..default })),
+        ("copy-paste", train(AugmentConfig { copy_paste: p, ..default })),
+        ("blur", train(AugmentConfig { blur_prob: p, ..default })),
+        ("gray", train(AugmentConfig { gray_prob: p, ..default })),
+        ("erasing", train(AugmentConfig { erasing_prob: p, ..default })),
+        ("bgr", train(AugmentConfig { bgr_prob: p, ..default })),
+        (
+            "all of them and mixup",
+            train(AugmentConfig {
+                perspective: 0.002,
+                copy_paste: p,
+                mixup: p,
+                cutmix: p,
+                blur_prob: p,
+                gray_prob: p,
+                erasing_prob: p,
+                bgr_prob: p,
+                ..default
+            }),
+        ),
+    ]
+}
+
 const MEMORY: [[u64; 3]; 7] = [
     [0x5ce2a31e57129d69, 0xe104be4e3207f810, 0x07cf6fcb693f9bed],
     [0x6945f9cf19b6fe78, 0xf206d88d1ad958ea, 0x6ed911a0b1f2d839],
@@ -162,6 +192,17 @@ const LARGE: [[u64; 3]; 4] = [
     [0x3602c5be7c80e213, 0x5334afa76a869a38, 0x4a39ce535f8dd160],
 ];
 
+const OPT_IN: [[u64; 3]; 8] = [
+    [0x7ba2cc1fac6b85f1, 0x2e788b91d8e6f65f, 0xe471a44e728bdc40],
+    [0x176d6e39aa4a8e15, 0x8bc48f5304ce4b10, 0x599542ffebc6c9b0],
+    [0x214af8e9af0a664f, 0x57aa5e3e29f52574, 0x3ca87d299313ed00],
+    [0x9edfec9d6617f1fb, 0x2c374ca132e94072, 0xd40877b80a00a93f],
+    [0xe465a9fd464381c1, 0xd3d4660d40d5c3be, 0x2f33b0c22d4861bc],
+    [0xd4375f42943bde27, 0x11175b6f5d12595c, 0x43806d68c4b9b6bf],
+    [0xdf1b7bda1c9469e9, 0x8c6f733a9bde4144, 0xc2d326a4026e1981],
+    [0x6c5ce3f7d816b31d, 0x26889df107b60082, 0x328228e97d4ced83],
+];
+
 fn digests(ds: &Arc<dyn Dataset>, configs: &[(&'static str, LoaderConfig)]) -> Vec<(&'static str, [u64; 3])> {
     configs
         .iter()
@@ -181,8 +222,9 @@ fn assert_golden(got: &[(&str, [u64; 3])], golden: &[[u64; 3]], what: &str) {
     let found: Vec<[u64; 3]> = got.iter().map(|(_, d)| *d).collect();
     if found != golden {
         let mut msg = format!("{RE_BLESS}\n{what}: [\n");
-        for (name, d) in got {
-            msg += &format!("    [{:#018x}, {:#018x}, {:#018x}], // {name}\n", d[0], d[1], d[2]);
+        for ((name, d), old) in got.iter().zip(golden) {
+            let changed = if d == old { "" } else { " (changed)" };
+            msg += &format!("    [{:#018x}, {:#018x}, {:#018x}], // {name}{changed}\n", d[0], d[1], d[2]);
         }
         panic!("{msg}]");
     }
@@ -191,6 +233,19 @@ fn assert_golden(got: &[(&str, [u64; 3])], golden: &[[u64; 3]], what: &str) {
 #[test]
 fn batches_from_memory_are_golden() {
     assert_golden(&digests(&memory_dataset(14), &configs()), &MEMORY, "MEMORY");
+}
+
+#[test]
+fn batches_with_opt_in_augmentations_are_golden() {
+    assert_golden(&digests(&memory_dataset(14), &opt_in()), &OPT_IN, "OPT_IN");
+    // In each batch, every setting has to change an image. Otherwise two rows are equal, or a row equals the plain
+    // mosaic, as with a chance of 0.5.
+    for batch in 0..3 {
+        let mut values: Vec<u64> = OPT_IN.iter().chain(&MEMORY[..1]).map(|d| d[batch]).collect();
+        values.sort_unstable();
+        values.dedup();
+        assert_eq!(values.len(), OPT_IN.len() + 1, "batch {batch}");
+    }
 }
 
 #[test]

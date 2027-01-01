@@ -365,7 +365,7 @@ class TestExportedDetector(unittest.TestCase):
         result = detector.predict(np.zeros((128, 128, 3), np.uint8))
         self.assertEqual([(b.class_name, round(b.conf, 3), b.xyxy) for b in result.boxes], [("cat", 0.9, (16, 16, 80, 80)), ("dog", 0.7, (80, 80, 120, 120))])
         self.assertEqual((result.effective.preset, result.effective.imgsz, result.effective.rect), ("fast", 64, False))
-        self.assertIn("balanced as fast", result.effective.notes[0])
+        self.assertIn("balanced runs as fast", result.effective.notes[0])
         self.assertEqual((detector.runtime, detector.batch, detector.info.head_mode, detector.info.arch), ("onnxruntime", 1, "o2m", "folo-n"))
         self.assertEqual(len(detector.predict(np.zeros((64, 64, 3), np.uint8), conf=0.05, iou=1.0).boxes), 4)
         self.assertEqual([b.class_id for b in detector.predict(np.zeros((64, 64, 3), np.uint8), per_class_conf={0: 0.95}).boxes], [1])
@@ -498,10 +498,11 @@ class TestExportedDetector(unittest.TestCase):
         size = SimpleNamespace(is_dynamic=False, get_length=lambda: 64)
         image = SimpleNamespace(get_partial_shape=lambda: [size] * 4, get_element_type=lambda: SimpleNamespace(to_dtype=lambda: np.float32))
         compiled = SimpleNamespace(inputs=[image], outputs=[], create_infer_request=lambda: None)
+        graph = SimpleNamespace(has_rt_info=lambda path: False)
         for own, devices, want in ((2, ["CPU"], 2), (12, ["CPU"], None), (2, ["CPU", "GPU"], None)):
             compile_model = mock.Mock(return_value=compiled)
             module: Any = ModuleType("openvino")
-            module.Core = lambda: SimpleNamespace(available_devices=devices, read_model=lambda path: path, compile_model=compile_model)
+            module.Core = lambda: SimpleNamespace(available_devices=devices, read_model=lambda path: graph, compile_model=compile_model)
             with self.subTest(own=own, devices=devices), self.limited(own), mock.patch.dict(sys.modules, {"openvino": module}):
                 _open_openvino(folder, "auto")
                 self.assertEqual(compile_model.call_args.args[2].get("INFERENCE_NUM_THREADS"), want)
@@ -596,6 +597,16 @@ class TestExportedDetector(unittest.TestCase):
             self.engine(lambda batch: {"box_raw": boxes, "cls_raw": scores}, {"head": head, "tensors": tensors})
             with folo.Folo(self.path) as model:
                 self.assertEqual((len(model(image).boxes), model.info.head_mode), (count, head))
+                self.assertEqual((model(image).prediction.effective.iou_alpha, model.info.has_iou_head), (0.0, False))
+        # With an IoU head, half of the score is how well the box fits, and the settings say so for boxes from any export.
+        quality = np.zeros((1, 1, 84), np.float32)
+        self.engine(lambda batch: {"box_raw": boxes, "cls_raw": scores, "iou_raw": quality}, {"tensors": (*tensors, "iou_raw")})
+        with folo.Folo(self.path) as model:
+            box, = model(image).boxes
+            self.assertAlmostEqual(box.conf, (0.5 / (1 + np.exp(-2))) ** 0.5, places=5)
+            self.assertEqual((model(image).prediction.effective.iou_alpha, model.info.has_iou_head), (0.5, True))
+        self.engine(lambda batch: {"detections": fill(self.ROWS, batch)}, {"reg_max": 16, "iou_head": True, "coco_fit": False})
+        with folo.Folo(self.path) as model: self.assertEqual(model(image).prediction.effective.iou_alpha, 0.5)
         for card in (None, {"tensors": tensors, "strides": None}, {"tensors": tensors, "dfl_margin": None}, {"tensors": tensors, "head": ""}):
             self.engine(lambda batch: {"box_raw": boxes, "cls_raw": scores}, card)
             with self.assertRaisesRegex(folo.FoloInvalidWeightsError, "does not say how to decode"): folo.Folo(self.path, names=["cat", "dog"])(image)
@@ -654,13 +665,11 @@ def write_lively_weights(source: Path, target: Path, **config: Any) -> None:
             if ".box." in name: values[:] = np.tile(-0.7 * np.arange(16), 4)  # Close edges are more likely than far ones.
         else:
             values *= 0.12 if name.endswith("running_var") else 0.1 if ".box." in name else 0.05
-    if config:
-        about = header["__metadata__"]
-        about["folo.config"] = json.dumps({**json.loads(about["folo.config"]), **config})
-        text = json.dumps(header).encode()
-        text += b" " * (-len(text) % 64)
-        raw = bytearray(struct.pack("<Q", len(text)) + text) + raw[start:]
-    target.write_bytes(raw)
+    about = header["__metadata__"] = _helpers.without_checksums(header["__metadata__"])
+    about["folo.config"] = json.dumps({**json.loads(about["folo.config"]), **config})
+    text = json.dumps(header).encode()
+    text += b" " * (-len(text) % 64)
+    target.write_bytes(struct.pack("<Q", len(text)) + text + raw[start:])
 
 
 @unittest.skipIf(np is None or not HAS_LIB, "needs NumPy and a built folo program")
@@ -743,11 +752,14 @@ class TestRealRuntimes(unittest.TestCase):
                     want = model.detector.predict(image, preset="fast", rect=rect, **settings)
                     got = exported.predict(image, **settings)
                     self.assertGreater(len(want.boxes), (60 if "iou" in settings else 10) // (2 if images else 1))  # Half a square has half the places.
-                    # Each box has its twin on the other side. Those with nearly the same score may come in another order.
-                    self.assertEqual(len(got.boxes), len(want.boxes))
-                    ours, theirs = (np.array([(*b.xyxy, 100 * b.conf, 1000 * b.class_id) for b in boxes]) for boxes in (got.boxes, want.boxes))
-                    apart = abs(ours[:, None] - theirs[None]).max(axis=2)
-                    self.assertLess(max(apart.min(axis=0).max(), apart.min(axis=1).max()), 0.02)
+                    self.assert_same(got.boxes, want.boxes)
+
+    def assert_same(self, got: Any, want: Any) -> None:
+        """Each box has its twin on the other side. Those with nearly the same score may come in another order."""
+        self.assertEqual(len(got), len(want))
+        ours, theirs = (np.array([(*b.xyxy, 100 * b.conf, 1000 * b.class_id) for b in boxes]) for boxes in (got, want))
+        apart = abs(ours[:, None] - theirs[None]).max(axis=2)
+        self.assertLess(max(apart.min(axis=0).max(), apart.min(axis=1).max()), 0.02)
 
     def compare_accuracy(self, path: Path) -> None:
         want = self.model.val(self.data, preset="fast", imgsz=64)
@@ -766,6 +778,24 @@ class TestRealRuntimes(unittest.TestCase):
         self.compare_boxes("onnx")
         self.compare_margin("onnx")
         self.compare_frames("onnx")
+
+    @unittest.skipUnless(installed("onnxruntime") and pillow, "onnxruntime or Pillow is not installed")
+    def test_onnx_runs_balanced(self) -> None:
+        fused = []
+        for name, options in (("fixed", {}), ("raw", {"decode": False})):
+            with folo.Folo(self.exported("onnx", name, **options), device="cpu") as exported:
+                self.assertEqual((exported.info.checkpoint_profile, exported.info.coco_fit), ("custom_o2m", False))
+                # Without fusion nothing depends on what the graph leaves out, so the weights find the same boxes.
+                settings = {"preset": "balanced", "fusion": "none", "conf": 0.001}
+                self.assert_same(exported.detector.predict(self.images[0], **settings).boxes, self.model.detector.predict(self.images[0], rect=False, **settings).boxes)
+                result = exported.detector.predict(self.images[0], preset="balanced", conf=0.001)
+                self.assertEqual((result.effective.fusion, result.effective.score), ("sebf", "none"))
+                self.assertNotEqual([b.xyxy for b in result.boxes], [b.xyxy for b in exported.detector.predict(self.images[0], conf=0.001).boxes])
+                fused.append(result.boxes)
+                metrics = exported.val(self.data, preset="balanced")
+                self.assertEqual((metrics.raw["preset"], metrics.raw["fusion"]), ("balanced", "sebf"))
+                self.assertGreater(metrics.map50, 0.1)
+        self.assert_same(*fused)
 
     @unittest.skipUnless(installed("onnxruntime") and pillow, "onnxruntime or Pillow is not installed")
     def test_files_look_the_same_to_both(self) -> None:

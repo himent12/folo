@@ -15,10 +15,11 @@ var<workgroup> SW: array<u32, 256>;
 var<workgroup> CANDS: array<u32, 8>;
 var<workgroup> UFLAG: u32;
 
+// A `return` inside the loop is just as right, but Mesa's software driver crashes on it (fixed in Mesa 26.2.0).
 fn find_free_slot(gi: u32) -> u32 {
-    let base = gi * K;
-    for (var k = 0u; k < K; k++) { let s = base + k; if (SLOT[2u * s + 1u] == 0u) { return s; } }
-    return DET_NONE;
+    let base = gi * K; var free = DET_NONE;
+    for (var k = 0u; k < K; k++) { let s = base + k; if (free == DET_NONE && SLOT[2u * s + 1u] == 0u) { free = s; } }
+    return free;
 }
 fn assign_slot(b_anchor_base: u32, ba: u32, gi: u32, g: u32, a: u32, new_s: u32, gt: vec4<f32>, stal_c: f32) {
     PICK[3u * new_s] = a; SLOT[2u * new_s] = bitcast<u32>(safe_stal_score(gt, PD[b_anchor_base + a], stal_c)); SLOT[2u * new_s + 1u] = 1u;

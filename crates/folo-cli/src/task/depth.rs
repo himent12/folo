@@ -17,12 +17,12 @@ use folo_vision::depth::{
 use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use serde_json::{Value, json};
 
-use super::{Evaluation, MapTask, Measured, Task, setup};
+use super::{Evaluation, MapTask, Measured, Task, Train, setup};
 use crate::bench::{rt_err, usage_err};
-use crate::cli::{PredictArgs, TrainArgs, bounds};
+use crate::cli::{PredictArgs, bounds};
 use crate::engine::{engine_error, open_path};
-use crate::infer::invalid_config;
-use crate::output::{CliError, Out};
+use crate::infer::{MapFiles, invalid_config};
+use crate::output::CliError;
 
 pub(super) struct Depth;
 
@@ -77,11 +77,10 @@ impl Task for Depth {
 }
 
 impl MapTask for Depth {
+    const FILES: &'static MapFiles =
+        &MapFiles { name: "depth map", folder: "depths", saved_to: "depths_saved_to", key: "depth_map" };
+    const TRAIN: Option<Train> = Some(train::train);
     type Map = DepthMap;
-
-    fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
-        train::train(args, out)
-    }
 
     /// A depth above 65,535 steps does not fit into a 16-bit PNG. The model never predicts more than its `max_depth`.
     fn check_files(model: &FoloDepthModel, args: &PredictArgs) -> Result<(), CliError> {
@@ -111,15 +110,15 @@ impl MapTask for Depth {
         if map.data.iter().all(|d| d.is_finite()) { Ok(()) } else { Err(not_finite(model)) }
     }
 
-    fn summary(map: &DepthMap) -> (Value, String) {
+    fn summary(_: &FoloDepthModel, map: &DepthMap) -> (Value, String) {
         let depths = || map.data.iter().copied();
         let (min, max) = (depths().fold(f32::INFINITY, f32::min), depths().fold(0.0, f32::max));
         let mean = depths().map(f64::from).sum::<f64>() / map.data.len().max(1) as f64;
         (json!({ "min": min, "mean": mean, "max": max }), format!("{min:.2} to {max:.2}, mean {mean:.2}"))
     }
 
-    fn picture(map: &DepthMap) -> Image {
-        colorize(map, Colormap::Turbo, None)
+    fn draw(_: &FoloDepthModel, canvas: &mut Image, map: &DepthMap) {
+        *canvas = colorize(map, Colormap::Turbo, None);
     }
 
     fn encode(map: &DepthMap, args: &PredictArgs) -> Result<Vec<u8>, CliError> {
@@ -190,10 +189,6 @@ fn measured(report: &DepthReport, files: &DepthFiles, cfg: &DepthEvalConfig, sca
     if median_scaling {
         notes.push("each prediction scaled to the median of its measured depths (--median-scaling)".into());
     }
-    let unreadable = report.unreadable.first().map(|first| {
-        let n = report.unreadable.len();
-        format!("{n} image(s) could not be read and are left out: {}", first.reason)
-    });
     Measured {
         images: report.images as u64,
         objects: None,
@@ -211,7 +206,7 @@ fn measured(report: &DepthReport, files: &DepthFiles, cfg: &DepthEvalConfig, sca
             .to_vec(),
         per_class: Vec::new(),
         notes,
-        warnings: unreadable.into_iter().collect(),
+        warnings: setup::unreadable(&report.unreadable).into_iter().collect(),
     }
 }
 

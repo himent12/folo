@@ -306,7 +306,7 @@ simulations, and [fit a controller directly from detector outputs](OMNI.md#contr
 The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both replay fitting and policy training.
 
 - Local training supports both [detector architectures](MODEL.md#model-names-and-architectures), V1 (`--model folo-n` to `folo-x`) and V2 (`--model folo2-n` to `folo2-x`). `folo train --cloud` currently supports V1 only; `folo-server` cloud workers gate V2 runs via `FEATURE_FOLO2_ARCH` ([docs/CLOUD.md](CLOUD.md)).
-- Semantic segmentation trains through the Rust API only.
+- Semantic segmentation trains through the Rust API only. The CLI validates, runs and exports its models.
   [One table](VISION.md#vision-tasks) shows which tasks run from the CLI, Python, C and the browser.
 - Validating a detector from Rust can save precision–recall and F1 curves and confusion matrices as images. Contact
   sheets show masks, poses, rotated boxes and classes ([plots](VISION.md#diagnostic-plots-plots)).

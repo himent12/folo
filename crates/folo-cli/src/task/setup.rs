@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use folo_api::{LogLevel, json};
 use folo_core::{Device, Tensor};
 use folo_data::LoadReport;
+use folo_data::dataset::task::Unreadable;
 use folo_nn::io::{FoloFile, ModelConfig, ModelFile, Purpose};
 use folo_nn::{DecayKind, LrSchedule, Module};
 use folo_vision::TrainConfig;
@@ -323,6 +324,12 @@ pub(super) fn pick<D>(
             .hint("pass --split train, val or test for a split that has images"));
     }
     Ok(data)
+}
+
+/// Says that an evaluation goes without these images.
+pub(super) fn unreadable(images: &[Unreadable]) -> Option<String> {
+    let (n, first) = (images.len(), images.first()?);
+    Some(format!("{n} image(s) could not be read and are left out: {}", first.reason))
 }
 
 /// Says that class ids of the dataset and the model may not mean the same.

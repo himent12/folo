@@ -209,8 +209,10 @@ class _Request:
         self.decoding = {"strides": list(network.get("strides", _STRIDES)), "dfl_margin": network.get("dfl_margin", 0)}
         #: The channels of the raw boxes, and of the IoU that some v2 models predict for each of them.
         self.box_channels, self.iou_channels = 4 * int(network.get("reg_max", 16)), int(bool(network.get("iou_head")))
-        #: What a model card says about another task than detection.
-        self.about: Dict[str, Any] = {"task": self.task} if self.task != "detect" else {}
+        #: What a model card says about another task than detection, or for a detector what ``balanced`` needs to know.
+        self.about: Dict[str, Any] = {"task": self.task} if self.task != "detect" else {
+            "reg_max": self.box_channels // 4, "iou_head": bool(self.iou_channels), "coco_fit": False,
+        }
         if self.task == "pose" and "kpt_shape" in config:
             self.about["kpt_shape"] = config["kpt_shape"]
         self.protos = int(config.get("num_protos", 32)) if self.task == "segment" else 0
@@ -343,9 +345,13 @@ class _Request:
     ) -> Job:
         batch = self.batch if self.batch is not None else 8 if self.format.name == "tensorrt" and self.onnx.get("dynamic_batch") else 1
         options = {**self.options, **{k: self.onnx[k] for k in ("max_det",) if k in self.onnx}}
+
+        def known(*names: str) -> Dict[str, Any]:
+            return {name: exported[name] for name in names if name in exported}
+
         return Job(
             work / "model.onnx", out, *specs, self.classes, self.half, self.int8, batch, end_to_end,
-            {"imgsz": self.imgsz, **{k: exported[k] for k in ("arch", "head") if k in exported}, **self.decoding, **self.about},
+            {"imgsz": self.imgsz, **known("arch", "head"), **self.decoding, **self.about, **known("coco_fit")},
             options, self.tool(),
         )
 

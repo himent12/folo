@@ -1,15 +1,16 @@
-//! Dense pointwise inference over full AVX2 panels. Reuse the cached weights and
-//! schedule smaller tasks than general GEMM, especially on the 20×20 and 40×40 maps.
+//! Dense pointwise inference over full panels. Reuse the cached weights and schedule
+//! smaller tasks than general GEMM, especially on the 20×20 and 40×40 maps. AVX-512 takes
+//! two panels at a time through [`pair::run`], and AVX2 one.
 
 use std::arch::x86_64::*;
 
 use super::blocked::{tile_geometry, with_aligned_scratch};
-use super::{BiasAct, KC, MIN_SPLIT_K, MR, NR, PAR_FLOPS, b_panel_stride, gemm_flops};
+use super::{BiasAct, KC, MIN_SPLIT_K, MR, NR, PAR_FLOPS, b_panel_stride, gemm_flops, pair};
 use crate::UnaryOp;
 use crate::cpu::elementwise::{SendPtr, silu8_x2};
 use crate::cpu::{has_avx2_fma, run_par};
 
-/// Keep short or partial panels, split-K products and AVX-512 pairs on the general path.
+/// Keep short or partial panels and split-K products on the general path.
 pub(crate) fn eligible(m: usize, n: usize, k: usize) -> bool {
     m >= 32
         && n >= 256
@@ -17,7 +18,6 @@ pub(crate) fn eligible(m: usize, n: usize, k: usize) -> bool {
         && (32..MIN_SPLIT_K).contains(&k)
         && k.is_multiple_of(4)
         && has_avx2_fma()
-        && !super::pair::available()
 }
 
 /// Pack up to four adjacent panels together, then reuse each across the tile's output channels.
@@ -51,9 +51,12 @@ pub(crate) fn try_run(
     let flops = gemm_flops(m, n, k);
     let parallel = threads > 1 && flops >= PAR_FLOPS;
     let tasks = if parallel { threads.saturating_mul(12).min(flops / TASK_FLOPS) } else { 1 };
-    let g = tile_geometry(m, n, tasks);
+    // Even tiles leave at most the last panel of the image without a partner.
+    let paired = pair::available();
+    let step = if paired { 2 * NR } else { NR };
+    let g = tile_geometry(m, n, tasks, step);
     let (tm, tn) = g.tiles();
-    assert!((tm == 1 || g.mc.is_multiple_of(MR)) && g.nc.is_multiple_of(NR));
+    assert!((tm == 1 || g.mc.is_multiple_of(MR)) && g.nc.is_multiple_of(step));
     let ptr = SendPtr(c.as_mut_ptr());
     let stride = b_panel_stride(k.min(KC));
     run_par(tm * tn, parallel, |t| {
@@ -68,15 +71,37 @@ pub(crate) fn try_run(
                 for q in (0..count).step_by(PANELS) {
                     let width = PANELS.min(count - q);
                     let col = j + q * NR;
-                    // SAFETY: AVX2 and FMA checked above. The task owns disjoint rows
-                    // i..i+bias.len() and columns j..j+count*NR, all within c. The cached
-                    // panels include padded rows, and every input plane has at least n floats.
+                    let last = kb + inputs.len() == k;
+                    let pairs = if paired { width / 2 } else { 0 };
+                    // SAFETY: AVX2 and FMA checked above, and AVX-512F if `paired`. The task
+                    // owns disjoint rows i..i+bias.len() and columns j..j+count*NR, all within
+                    // c. The cached panels include padded rows, and every input plane has at
+                    // least n floats. Only blocks after the first read c, which is then initialized.
                     unsafe {
                         pack(inputs, col, width, stride, pb);
-                        for s in 0..width {
+                        for s in (0..2 * pairs).step_by(2) {
+                            let strip = |r: usize, _| {
+                                let first = weights.as_ptr().add(r * k);
+                                std::array::from_fn(|lane| first.add(lane))
+                            };
+                            let (x, y) = (pb[s * stride..].as_ptr(), pb[(s + 1) * stride..].as_ptr());
+                            let b = |p| (x.add(p * NR), y.add(p * NR));
+                            let dst = ptr.ptr().add(i * n + col + s * NR);
+                            let epi = last.then_some(BiasAct { bias: Some(bias), act });
+                            pair::run::<MR, false>(
+                                inputs.len(),
+                                strip,
+                                0..bias.len(),
+                                b,
+                                dst,
+                                n,
+                                kb != 0,
+                                epi,
+                            );
+                        }
+                        for s in 2 * pairs..width {
                             let b = &pb[s * stride..][..inputs.len() * NR];
                             let dst = ptr.ptr().add(i * n + col + s * NR);
-                            let last = kb + inputs.len() == k;
                             if act.is_some() {
                                 panel::<true>(weights, k, b, dst, n, bias, kb != 0, last);
                             } else {

@@ -148,6 +148,10 @@ def _sigmoid(x: Any) -> Any:
     return 1 / (1 + np.exp(-np.clip(x, -88, 88)))
 
 
+#: How much the localization score of a model counts in its scores, as in ``crates/folo-vision/src/model/v2/iou.rs``.
+IOU_ALPHA = 0.5
+
+
 def decode(
     sides: Any, logits: Any, quality: Optional[Any], size: Tuple[int, int], strides: Sequence[int], margin: int = 0,
 ) -> Tuple[Any, Any]:
@@ -170,8 +174,9 @@ def decode(
     boxes = np.concatenate((low, high), axis=2)
     scores = _sigmoid(logits.astype(np.float32)).transpose(0, 2, 1)
     if quality is not None:
-        scores = np.sqrt(scores * _sigmoid(quality.astype(np.float32)).reshape(batch, count, 1))
+        quality = _sigmoid(quality.astype(np.float32)).reshape(batch, count, 1)
+        scores = np.sqrt(scores * quality)  # That is scores ** (1 - IOU_ALPHA) * quality ** IOU_ALPHA.
     return boxes, scores
 
 
-__all__ = ("Detections", "Rules", "decode", "suppress", "take_best", "take_rows")
+__all__ = ("IOU_ALPHA", "Detections", "Rules", "decode", "suppress", "take_best", "take_rows")

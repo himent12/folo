@@ -11,6 +11,7 @@ use folo_vision::Detector;
 use folo_vision::export::onnx::{self, DynamicAxes, OnnxOptions, OnnxValue, proto::Dim};
 use folo_vision::model::v2::FoloV2Model;
 use folo_vision::preset::{file_has_coco_fit, propagate_coco_fit};
+use folo_vision::train::{Reads, check_weights};
 use serde_json::json;
 
 use crate::error::{
@@ -178,6 +179,7 @@ pub(crate) fn export_model(
     }
 
     let file = read_model_file(model_path)?;
+    check_weights(model_path, file.as_folo_file(), Reads::Averaged).map_err(FfiError::from_vision)?;
     let meta = file.metadata();
     let source = if file.has_ema() { "ema" } else { "model" };
     let coco_fit = file_has_coco_fit(&file);
@@ -194,6 +196,8 @@ pub(crate) fn export_model(
         let imgsz = opts.imgsz.unwrap_or(meta.imgsz);
         validate_imgsz(imgsz, "ONNX export imgsz")?;
         let [width, height] = onnx::graph_size(imgsz, opts.frame);
+        let mut marked = meta.for_weights();
+        propagate_coco_fit(&file, &mut marked);
         let mut onnx_opts = OnnxOptions {
             height,
             width,
@@ -203,7 +207,7 @@ pub(crate) fn export_model(
             decode: opts.decode,
             max_det: opts.max_det.unwrap_or(300),
             head: opts.head,
-            metadata: meta.for_weights().to_map(),
+            metadata: marked.to_map(),
         };
         let exported = if opts.project_neck {
             onnx::export_projected_file(&file, &onnx_opts, axes).map_err(FfiError::from_vision)?

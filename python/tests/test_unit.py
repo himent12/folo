@@ -127,14 +127,24 @@ class TestAbiAndDevices(unittest.TestCase):
             self.assertEqual(fields, [tuple(field) for field in struct._fields_], name)
             c_types.update({name: struct, name + "*": ctypes.POINTER(struct)})  # For the structs after it.
 
-        class Library:  # Answers every name, and remembers it.
-            def __init__(self) -> None: self.names: list[str] = []
+        class Library:  # Answers every name but one, and remembers it.
+            def __init__(self, missing: str = "") -> None: self.names: list[str] = []; self.missing = missing
             def __getattr__(self, name: str) -> object:
+                if name == self.missing: raise AttributeError(name)
                 self.names.append(name)
                 return types.SimpleNamespace()
-        bound = object.__new__(FoloLib); bound._cdll = Library()  # type: ignore[assignment]
-        bound._bind_symbols()
-        self.assertEqual(sorted(bound._cdll.names), sorted(set(re.findall(r"\b(folo_\w+)\(", text))))
+
+        def bind(missing: str = "") -> FoloLib:
+            bound = object.__new__(FoloLib); bound.path, bound._cdll = "old.so", Library(missing)  # type: ignore[assignment]
+            bound._bind_symbols()
+            return bound
+        self.assertEqual(sorted(bind()._cdll.names), sorted(set(re.findall(r"\b(folo_\w+)\(", text))))
+        # Libraries from before `folo_postprocess` still do everything else. Any other gap is an error.
+        older = bind("folo_postprocess")
+        self.assertIsNone(older.folo_postprocess)
+        self.assertEqual(len(older._cdll.names) + 1, len(bind()._cdll.names))
+        for name in ("folo_tracker_update", "folo_depth_load"):
+            with self.assertRaisesRegex(FoloLibraryNotFoundError, f"old.so is missing required symbol `{name}`"): bind(name)
 
     def test_missing_library_and_nul_strings(self) -> None:
         with self.assertRaises(FoloLibraryNotFoundError): folo.devices(lib="/nonexistent/path/to/libfolo_ffi.missing")

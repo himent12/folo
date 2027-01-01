@@ -392,6 +392,31 @@ against new in one process with the submission threads off (folo-n at 640, 40 ro
 f16 on tensor cores): `predict` b1 2.54 → 1.89 / 2.07 → 1.64 ms (−26 / −21%), planned forward b1 1.80 → 1.37 / 1.58 → 1.24 ms
 (−24 / −22%), planned forward b16 8.39 → 7.68 / 7.23 → 6.89 ms (−9 / −5%).
 
+**Independent steps side by side** (`context/plan/order.rs`, off by default: `ctx.set_plan_levels(true)` or
+`FOLO_GPU_PLAN_LEVELS=1`, for plans built afterwards). wgpu puts a barrier before a dispatch whose buffer the compute
+pass has already used in another way, and on Vulkan that barrier waits for all earlier dispatches. Plans reuse their
+buffers, so in the recorded order nearly every step waits for the one before it, needed or not. With levels, a step's
+level is one more than the highest level it depends on, by the declared access of every kernel (read after write, write
+after read, write after write; a buffer counts as one unit). A replay runs level after level: one
+`transition_resources` call announces what the level reads, and its second and later steps write buffers that the pass
+has not used yet. So a level usually needs one barrier; each further step that changes an existing buffer in place adds
+one. wgpu still tracks every buffer and adds any barrier that is missing.
+The results keep their bits. How much time it saves has not been measured reliably yet, so it stays off.
+
+- The plan holds more memory, because those buffers can't be reused within the pass: in f16 at 640 and batch 1 about
+  10 MB more for a Nano model and 5 MB more for a Small one. When that passes the limit per plan or can't be allocated,
+  the plan keeps the recorded order.
+- FOLO keeps a plan for each input shape, up to 32, so the extra memory adds up. Calculated for a Nano model at 640: about
+  150 to 190 MB over the 26 input shapes that occur more than once in COCO's validation photos, and about 210 MB at most.
+  At larger inputs, a card with little memory also keeps fewer plans than in the recorded order.
+- Every order is checked when its plan is built, in release builds too. No step may touch a buffer that another step of
+  its level writes, and every step must find the values it found in the recording. Otherwise the recorded order stays.
+- The plan never splits a level between two command buffers, so one can hold more steps than the flush interval. Only a
+  flush interval that was lowered after the plan was built can still end a command buffer within a level.
+- A replay starts its own compute pass. Plans shorter than a batch submit the open batch before they start, once it holds
+  a full batch.
+- `transition_resources` does nothing in a browser, so levels bring nothing there.
+
 Plans are keyed by the owner, the caller's key, the input's dims, dtype and logical byte size (checking that each
 replayed input buffer satisfies the recorded minimum extent, so 1-bucket-up pooled buffers hit the same plan), and
 the tensor-core switch; a key is recorded at its second sighting and replayed from the third. Before each replay the owner's
@@ -2076,6 +2101,33 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   f32 output, through the routing and explicitly. `crates/folo-vision/tests/gpu/main.rs` checks the whole
   detector (decoded scores within 1.1e-5 of f32 on a random folo-n) and the end-to-end predictor; trained-model
   mAP is within 0.002 of f32 (docs/BENCHMARKS.md).
+
+#### How much FP16 saves
+
+Milliseconds per call in FP32 and FP16, from decoded pictures in memory to boxes, with tensor cores on. A call is one
+picture or one batch.
+
+| GPU | Pictures | Nano | Small |
+|---|---|---:|---:|
+| Tesla T4 | 1 | 5.01 → 3.76 (1.3×) | 12.48 → 6.07 (2.1×) |
+| Tesla T4 | batch of 8 | 34.38 → 14.74 (2.3×) | 83.10 → 31.58 (2.6×) |
+| RTX 4080 SUPER | 1, 640×640 | 1.60 → 1.33 (1.2×) | 2.65 → 1.82 (1.5×) |
+| RTX 4080 SUPER | 1 COCO photo, `rect` | 1.38 → 1.24 (1.1×) | 2.29 → 1.63 (1.4×) |
+| RTX 4080 SUPER | batch of 16, 640×640 | 12.49 → 6.59 (1.9×) | 20.94 → 11.66 (1.8×) |
+| RTX 4080 SUPER | batch of 16 COCO photos | 9.30 → 5.81 (1.6×) | 21.53 → 10.70 (2.0×) |
+
+No row is from the models that FOLO downloads today. The T4 rows are from
+[December 2026](notes/colab-detection.md#what-a-prediction-costs), with the earlier `models` release. The RTX 4080 SUPER
+rows are from [November 13, 2026](BENCHMARKS.md#gpu-prediction-2026-11-13), with the networks of that time. Nano was larger
+then than it is today.
+
+- **Photos read from disk can gain less,** because reading and decoding them takes the same time in both precisions. We
+  haven't timed that.
+- **Without tensor cores the gain is small.** On the same RTX 4080 SUPER with its tensor cores unused, batches of 16 ran 9 to
+  14% faster from pictures to boxes, for both models. Single pictures ran between 2% slower and 7% faster. These are
+  medians from two benchmark runs, on [November 9](BENCHMARKS.md#gpu-inference) and
+  [November 12](BENCHMARKS.md#gpu-inference-2026-11-12).
+- **Not timed yet:** FP16 on AMD, Intel and Apple GPUs.
 
 ## Benchmarks
 

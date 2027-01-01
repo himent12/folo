@@ -9,11 +9,11 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple, Unio
 
 from ._decode import DETECTION, decode_tracks
 from ._ffi import (
-    CFoloDetection, CFoloTrackList, PathLike, _MAX_U32, _NativeHandle,
+    CFoloDetection, CFoloTrackList, PathLike, _MAX_I32, _MAX_U32, _NativeHandle,
     _is_strict_int, _options, _require_bool, encode_options_json, get_lib,
 )
 from ._images import FileImageSource, MemoryImageSource, normalize_source
-from .errors import _invalid_config
+from .errors import FoloLibraryNotFoundError, _invalid_config
 from .types import DetectionBox, PredictionResult, TrackResult
 
 #: The trackers by name, with their ``FoloTrackerKind``.
@@ -204,6 +204,25 @@ class Tracker(_NativeHandle):
             elif 0 <= class_id < len(class_names):
                 return str(class_names[class_id])
         return self._known_names.get(class_id, "")
+
+    def skip_frames(self, frames: int) -> None:
+        """Notes that ``frames`` camera frames passed without an :meth:`update`, for example because they had to be dropped.
+
+        The next update moves and ages every track by them too. So an object that moved on can keep its ``track_id``, and
+        ``frame_id``, ``age`` and ``track_buffer`` count camera frames. Calls add up. An update that fails does not use them
+        up, and :meth:`reset` clears them.
+        """
+        # Checked here, since ctypes cuts a number that is too large and takes True for 1.
+        if not _is_strict_int(frames) or not 0 <= frames <= _MAX_I32:
+            hint = ": convert it with int(...)" if hasattr(frames, "__int__") and not isinstance(frames, int) else ""
+            raise _invalid_config(f"frames must be an integer in 0..={_MAX_I32}, got {frames!r}{hint}")
+        with self._lock:
+            handle = self._require_handle_unlocked()
+            if self._lib.folo_tracker_skip_frames is None:
+                raise FoloLibraryNotFoundError(
+                    f"loaded library {self._lib.path} has no `folo_tracker_skip_frames`: it is older than this SDK, so build or install it again"
+                )
+            self._lib.check(self._lib.folo_tracker_skip_frames(handle, frames))
 
     def reset(self) -> None:
         """Clears all active, tentative, and coasting tracks and resets frame/track ID counters."""
