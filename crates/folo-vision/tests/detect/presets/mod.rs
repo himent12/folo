@@ -77,10 +77,10 @@ fn coco_o2m_presets_reconcile_benchmarks_without_conflating_predict_and_val() {
 #[test]
 fn checkpoint_aware_resolution_never_applies_coco_fits_blindly_to_custom_o2o_or_iou_head() {
     use InferencePreset::{Accurate, Balanced, Fast};
-    let predict = |profile, preset| {
+    let predict = |profile: &CheckpointProfile, preset| {
         resolve_inference(profile, Some(preset), InferenceTask::Predict, &Default::default()).unwrap()
     };
-    let tiers = |profile| [Balanced, Accurate].map(|preset| predict(profile, preset));
+    let tiers = |profile: &CheckpointProfile| [Balanced, Accurate].map(|preset| predict(profile, preset));
 
     // Either non-COCO classes or fine-tuning without coco_fit disables the COCO fits.
     let mut custom = coco_profile("folo-n", "folo", "n");
@@ -99,9 +99,45 @@ fn checkpoint_aware_resolution_never_applies_coco_fits_blindly_to_custom_o2o_or_
                 (CheckpointTier::CustomO2m, fusion, score, iou, false),
                 "{profile:?} {preset:?}"
             );
-            if preset != Fast {
-                assert!(!r.notes.is_empty(), "{profile:?} {preset:?}");
-            }
+            // Only a model that `folo weights tables --coco-fit` accepts is told about the command.
+            let names_command =
+                r.notes.iter().any(|n| n.contains("folo weights tables FILE -o OUT --coco-fit"));
+            assert_eq!(names_command, preset != Fast && profile.is_coco_classes, "{profile:?} {preset:?}");
+            assert_eq!(r.notes.len(), usize::from(preset != Fast), "{profile:?} {preset:?}: {:?}", r.notes);
+        }
+    }
+
+    // The note speaks of the preset's defaults, so it stays true when the rules are switched on by hand.
+    let by_hand =
+        PresetOverrides { score: Some(ScoreRule::DflRank), refine_edges: Some(true), ..Default::default() };
+    for preset in [Balanced, Accurate] {
+        let r = resolve_inference(&fine_tuned, Some(preset), InferenceTask::Predict, &by_hand).unwrap();
+        assert_eq!((r.score, r.refine_edges), (ScoreRule::DflRank, true), "{preset:?}");
+        let note = r.notes.iter().find(|n| n.contains("--coco-fit")).unwrap();
+        assert!(note.contains(&format!("so by default the {} preset uses", preset.as_str())), "{note}");
+    }
+
+    // What the rules were not fitted on is named, and such a model keeps the notes without the command.
+    assert!(fine_tuned.coco_mismatches().is_empty());
+    type Edit = fn(&mut CheckpointProfile);
+    let edits: [(&str, Edit); 5] = [
+        ("80 COCO classes", |p| p.is_coco_classes = false),
+        ("reg_max is 8", |p| p.reg_max = 8),
+        ("strides", |p| p.strides = [4, 8, 16]),
+        ("4 input channels", |p| p.in_channels = 4),
+        ("iou_head", |p| p.has_iou_head = true),
+    ];
+    for (what, edit) in edits {
+        let mut other = fine_tuned.clone();
+        edit(&mut other);
+        let found = other.coco_mismatches();
+        assert!(found.len() == 1 && found[0].contains(what), "{what}: {found:?}");
+        for r in tiers(&other) {
+            assert!(
+                !r.notes.is_empty() && r.notes.iter().all(|n| !n.contains("--coco-fit")),
+                "{:?}",
+                r.notes
+            );
         }
     }
 

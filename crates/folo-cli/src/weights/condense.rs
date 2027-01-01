@@ -9,8 +9,7 @@ use serde_json::json;
 
 use crate::bench::io_err;
 use crate::cli::WeightsCondenseArgs;
-use crate::engine::engine_error;
-use crate::infer::weights_error;
+use crate::engine::{engine_error, weights_error};
 use crate::output::{CliError, Out, record_path, usage_err};
 use crate::output_file::OutputFile;
 

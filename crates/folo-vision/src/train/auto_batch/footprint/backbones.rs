@@ -1,4 +1,4 @@
-//! Memory terms of the opt-in ViT + STA and ConvNeXt backbones.
+//! Terms of the opt-in ViT + STA and ConvNeXt backbones.
 
 use super::{ModelStats, add, mul, mul3};
 use crate::model::v2::{ConvNeXtSpec, VitBackboneSpec, resolve_window_grid};
@@ -24,6 +24,7 @@ impl ModelStats {
         let f32_tok = mul3(toks as u64, dim as u64, 4);
         let (wh, ww) = resolve_window_grid(g, g, spec.window_size);
         let win_padded = !g.is_multiple_of(wh) || !g.is_multiple_of(ww);
+        let windows = g.div_ceil(wh.max(1)).saturating_mul(g.div_ceil(ww.max(1)));
         let first_pad_blk = (0..spec.depth).find(|&i| !spec.is_global_layer(i));
         let (pad_tr, pad_ev, pad_one) = if win_padded {
             let nw = g.div_ceil(wh).saturating_mul(g.div_ceil(ww)) as u64;
@@ -45,6 +46,11 @@ impl ModelStats {
             if win_padded && !spec.is_global_layer(block_idx) {
                 let pad_full = !grad_checkpoint || first_pad_blk == Some(block_idx);
                 self.add_act(if pad_full { pad_tr } else { 0 }, pad_ev, pad_one);
+            }
+            if spec.is_global_layer(block_idx) {
+                self.attention(1, toks, dim);
+            } else {
+                self.attention(windows, wh.saturating_mul(ww).saturating_add(spec.num_register_tokens), dim);
             }
             self.linear_bias_inner(dim, 3 * dim, toks, full);
             self.linear_bias_inner(dim, dim, toks, full);

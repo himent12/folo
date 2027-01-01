@@ -4,9 +4,11 @@
 //! - `resume.rs`: `--resume` and which flags a resumed run may change.
 //! - `progress.rs`: live view / JSON lines during training and final summary.
 //! - `stop.rs`: `folo stop` (stop file, marker, lock) and Ctrl+C.
+//! - `amp_note.rs`: the note when a run could use `--amp`.
 //! - `cloud.rs`: `--cloud` launch, `--max-preempt-retries`, and live preemption progress.
 //! - `tests.rs`: unit tests of `--set`, `--resume`, run-folder reservation, and `folo stop`.
 
+mod amp_note;
 mod cloud;
 mod config;
 mod progress;
@@ -87,6 +89,15 @@ impl ActiveTrainer {
         }
     }
 
+    /// Whether every device of the run can train in mixed precision.
+    fn can_use_amp(&self) -> bool {
+        let can = |device| folo_vision::train::amp_available(device).is_ok();
+        match self {
+            Self::Single(t) => can(t.device()),
+            Self::Swarm(s) => s.devices().iter().all(|d| can(*d)),
+        }
+    }
+
     fn run(&mut self) -> folo_vision::Result<folo_vision::train::TrainSummary> {
         match self {
             Self::Single(t) => t.run(),
@@ -136,6 +147,9 @@ pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
     }
     if !out.json {
         out.human(format!("Run folder: {}", json::path(&run_dir)));
+    }
+    if fresh && let Some(note) = amp_note::note(trainer.config(), &args.set, || trainer.can_use_amp()) {
+        out.human(note);
     }
     let summary = match trainer.run() {
         Ok(s) => s,

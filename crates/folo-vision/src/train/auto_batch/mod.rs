@@ -11,8 +11,8 @@ use folo_gpu::{AllocationKind, HeadroomBlocker, HeadroomEstimate, MemoryBudget};
 use folo_nn::optim::{OptimKind, accumulate_steps};
 use serde::{Deserialize, Serialize};
 
-pub use footprint::MemoryFootprint;
 use footprint::{FIXED_WORKSPACE_BYTES, FootprintDetails, estimate_footprint_details};
+pub use footprint::{MemoryFootprint, forward_gflops};
 use wgrad::max_wgrad_scratch_bytes;
 
 use super::TrainConfig;
@@ -390,6 +390,16 @@ pub struct AutoBatchPlan {
 }
 
 impl AutoBatchPlan {
+    /// The error of a run on `device` that does not fit, with what helps. Only `folo doctor` can tell whether `--amp`
+    /// does: without it a run leaves the tensor cores of an untested driver off.
+    pub(super) fn does_not_fit(&self, device: Device, amp: bool) -> Error {
+        let try_amp = if amp { "" } else { ", or try --amp if `folo doctor` shows tensor cores" };
+        Error::Config(format!(
+            "auto_batch: cannot fit training on {device}: {}; lower --imgsz or choose a smaller model scale{try_amp}",
+            self.summary_line()
+        ))
+    }
+
     /// Concise, actionable diagnostic line suitable for training logs and CLI/UI surfaces.
     pub fn summary_line(&self) -> String {
         let vram = match (self.dedicated_vram_bytes, self.free_vram_bytes) {

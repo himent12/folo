@@ -1176,8 +1176,10 @@ checkpoint-aware resolver (`resolve_inference`):
   - `CocoO2m` eligibility requires BOTH a known published COCO checkpoint digest (`PUBLISHED_COCO_SHA256` via
     `CheckpointProfile::from_file` / `Detector::open`) or explicit `folo.coco_fit = "true"` compatibility metadata AND
     canonical COCO compatibility checks (ordered 80 COCO labels, `reg_max = 16`, strides `[8, 16, 32]`, 3 channels, no
-    `iou_head`). Custom checkpoints fine-tuned on new data while retaining the 80 COCO class names therefore safely stay
-    in `CustomO2m` instead of silently inheriting COCO-fitted post-processing.
+    `iou_head`; `CheckpointProfile::coco_mismatches` names what differs). Custom checkpoints fine-tuned on new data while
+    retaining the 80 COCO class names therefore safely stay in `CustomO2m` instead of silently inheriting COCO-fitted
+    post-processing. A note names [`folo weights tables --coco-fit`](CLI.md#coco-mark), which marks a model that was
+    trained on COCO. Training, also a resumed one, never keeps the mark.
   - `fast`: lowest latency (`fusion = none`, `score = none`, `iou = 0.70`, `refine_edges = false`, or NMS-free `o2o`
     top-k; does not auto-enable embedded calibration tables). Reproduces legacy plain post-processing (`docs/BENCHMARKS.md`: Nano 38.93 / Small 44.67 COCO AP).
   - `balanced`: checkpoint-aware default recommendation. When a checkpoint embeds `folo.rank_table` or `folo.edge_table`

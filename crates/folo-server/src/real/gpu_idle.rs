@@ -1,10 +1,11 @@
-//! Idle sweeper that releases cached GPU buffers, predictors and image memory after inference inactivity.
+//! Idle sweeper that releases cached GPU and CPU buffers, predictors and image memory after inactivity.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use folo_core::Device;
+use folo_core::cpu::{buffer_cache_bytes, clear_buffer_cache};
 use folo_data::ImageDecoder;
 
 use crate::engine::{self, Predictors};
@@ -62,6 +63,43 @@ impl GpuIdle {
     }
 }
 
+/// What the sweeper knows about the CPU buffers that the engine keeps for reuse (up to 1 GiB).
+///
+/// It knows of every request and training run. Other work, such as an export, shows only in the number of bytes, so the
+/// quiet time after it is best effort: if the work leaves the same size, the buffers may go sooner. The next such work
+/// then gets them from the system again. No result changes, because buffers in use are not in the cache.
+#[derive(Default)]
+struct CpuCache {
+    bytes: usize,
+    /// [`Runs::activity`] at the last look.
+    runs: u64,
+    /// When the cache was last seen in use, or emptied.
+    used_ms: u64,
+}
+
+impl CpuCache {
+    /// Notes the size at `now_ms`, whether a training run is active, and the counter of runs, which also shows one that
+    /// started and ended since the last look. Returns whether the cache holds something that nothing has used for
+    /// `quiet_ms`.
+    fn unused(&mut self, bytes: usize, busy: bool, runs: u64, now_ms: u64, quiet_ms: u64) -> bool {
+        if busy || runs != self.runs || bytes != self.bytes {
+            *self = CpuCache { bytes, runs, used_ms: now_ms };
+        }
+        bytes > 0 && now_ms.saturating_sub(self.used_ms) >= quiet_ms
+    }
+}
+
+/// Gives freed memory back to the system, as far as the C library can. glibc keeps freed blocks of up to 32 MiB for
+/// itself, and most buffers of a model are smaller: without this, more than half of an emptied buffer cache stays with
+/// the process. The C libraries of other systems have no such call and may keep some of it.
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim` takes no pointers, locks the heap itself and may be called from any thread.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 pub(super) struct GpuUse {
     idle: Arc<GpuIdle>,
     gpu: AtomicBool,
@@ -101,7 +139,7 @@ pub(super) fn spawn_idle_sweeper(
     runs: Weak<Runs>,
 ) {
     let spawned = std::thread::Builder::new().name("folo-gpu-idle".into()).spawn(move || {
-        let mut dropped = None;
+        let (mut dropped, mut cpu) = (None, CpuCache::default());
         loop {
             let Some(tick) =
                 idle.upgrade().map(|g| g.release_after_ms.load(Ordering::Relaxed).clamp(50, 10_000) / 2)
@@ -115,15 +153,30 @@ pub(super) fn spawn_idle_sweeper(
                 return;
             };
             g.release_images(&images);
-            if g.active.load(Ordering::SeqCst) > 0 || runs.busy() {
+            let now = g.now_ms();
+            let keep = g.predictors_after_ms.load(Ordering::Relaxed);
+            let busy = runs.busy();
+            let cpu_unused = cpu.unused(buffer_cache_bytes(), busy, runs.activity(), now, keep);
+            if busy || g.active.load(Ordering::SeqCst) > 0 {
                 continue;
             }
             let last = g.last_ms.load(Ordering::SeqCst);
-            let since = g.now_ms().saturating_sub(last);
-            if since >= g.predictors_after_ms.load(Ordering::Relaxed) && dropped != Some(last) {
-                dropped = Some(last);
-                if predictors.clear() {
-                    g.gpu_used.store(true, Ordering::SeqCst);
+            let since = now.saturating_sub(last);
+            if since >= keep {
+                if dropped != Some(last) {
+                    dropped = Some(last);
+                    if predictors.clear() {
+                        g.gpu_used.store(true, Ordering::SeqCst);
+                    }
+                    // The weights of a model on the CPU go into the cache. That does not count as use.
+                    cpu.bytes = buffer_cache_bytes();
+                }
+                // Not earlier: the next picture would have to get its buffers from the system again. Now it has to load
+                // its model anyway.
+                if cpu_unused {
+                    clear_buffer_cache();
+                    trim_heap();
+                    (cpu.bytes, cpu.used_ms) = (buffer_cache_bytes(), now);
                 }
             }
             if since >= g.release_after_ms.load(Ordering::Relaxed) && g.gpu_used.swap(false, Ordering::SeqCst)
@@ -183,5 +236,31 @@ mod tests {
         drop(request);
         assert!(idle.release_images(&images));
         assert_eq!(images.kept(), 0);
+    }
+
+    #[test]
+    fn cpu_buffers_are_unused_some_time_after_the_last_change_or_run() {
+        let mut cpu = CpuCache::default();
+        let mut unused = |bytes, busy, runs, now| cpu.unused(bytes, busy, runs, now, 300);
+        assert!(!unused(0, false, 0, 1_000), "nothing to free");
+        assert!(!unused(70, false, 0, 2_000), "just used");
+        assert!(!unused(70, false, 0, 2_299));
+        assert!(unused(70, false, 0, 2_300));
+        assert!(!unused(50, false, 0, 2_301), "used again");
+        assert!(!unused(70, false, 0, 2_600), "and again");
+        assert!(unused(70, false, 0, 2_900));
+        // Runs that leave the same size: a long one, and one between two looks.
+        assert!(!unused(70, true, 1, 3_000));
+        assert!(!unused(70, true, 1, 3_500));
+        assert!(!unused(70, false, 2, 3_600));
+        assert!(!unused(70, false, 2, 3_899));
+        assert!(unused(70, false, 2, 3_900));
+        assert!(!unused(70, false, 4, 4_000));
+        assert!(!unused(70, false, 4, 4_299));
+        assert!(unused(70, false, 4, 4_300));
+        assert!(!unused(0, false, 4, 4_301), "emptied");
+        assert!(!unused(0, false, 4, 9_000));
+        assert!(!unused(70, false, 4, 9_100), "filled again");
+        assert!(unused(70, false, 4, 9_400));
     }
 }

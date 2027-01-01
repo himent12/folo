@@ -361,6 +361,20 @@ impl FoloFile {
         &self.bytes
     }
 
+    /// CRC-32 of the file's data section as it is now. It reads all of it, and the header is not part of it.
+    pub fn data_crc32(&self) -> u32 {
+        crc32fast::hash(self.container.data_section(&self.bytes))
+    }
+
+    /// CRC-32 of the averaged weights and their counter (`ema.*`), in the order of the file. `None` if it has none.
+    pub fn ema_crc32(&self) -> Option<u32> {
+        let (data, mut crc) = (self.container.data_section(&self.bytes), crc32fast::Hasher::new());
+        let mut ema: Vec<_> = self.container.tensors.iter().filter(|t| t.name.starts_with("ema.")).collect();
+        ema.sort_by_key(|t| t.offsets);
+        ema.iter().for_each(|t| crc.update(&data[t.offsets.0..t.offsets.1]));
+        (!ema.is_empty()).then(|| crc.finalize())
+    }
+
     /// The file's task (`TaskKind::Detect` for detection models).
     pub fn task(&self) -> TaskKind {
         self.meta.task()
@@ -647,21 +661,6 @@ impl ModelFile {
         FoloFile::open_inner(path.as_ref(), true)?.into_model_file()
     }
 
-    /// CRC-32 of the file's data section as it is now. It reads all of it, and the header is not part of it.
-    pub fn data_crc32(&self) -> u32 {
-        crc32fast::hash(self.0.container.data_section(&self.0.bytes))
-    }
-
-    /// CRC-32 of the averaged weights and their counter (`ema.*`), in the order of the file. `None` if it has none.
-    pub fn ema_crc32(&self) -> Option<u32> {
-        let (container, mut crc) = (&self.0.container, crc32fast::Hasher::new());
-        let data = container.data_section(&self.0.bytes);
-        let mut ema: Vec<_> = container.tensors.iter().filter(|t| t.name.starts_with("ema.")).collect();
-        ema.sort_by_key(|t| t.offsets);
-        ema.iter().for_each(|t| crc.update(&data[t.offsets.0..t.offsets.1]));
-        (!ema.is_empty()).then(|| crc.finalize())
-    }
-
     /// Open a detection file from the same handle used to inspect its header.
     /// Reads from the beginning and uses `path` only for diagnostics.
     pub fn from_open_file(file: std::fs::File, path: &Path) -> Result<Self> {
@@ -709,6 +708,10 @@ impl ModelFile {
         pub fn checkpoint(&self) -> Option<&CheckpointMeta>;
         /// Raw bytes of the opened `.folo` container.
         pub fn raw_bytes(&self) -> &[u8];
+        /// CRC-32 of the file's data section as it is now. It reads all of it, and the header is not part of it.
+        pub fn data_crc32(&self) -> u32;
+        /// CRC-32 of the averaged weights and their counter (`ema.*`), in the order of the file. `None` if it has none.
+        pub fn ema_crc32(&self) -> Option<u32>;
         /// Warnings from opening (ignored reserved tensors).
         pub fn warnings(&self) -> &[String];
         /// Logical tensors in header order. Packed tensors retain their physical byte offsets.

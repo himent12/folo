@@ -2401,9 +2401,11 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
 - **Prediction** (folo-core's detector hooks): `letterbox_rgb8`, `detect_candidates` / `detect_candidates_with_iou`,
   and `peak_suppress` are the vision/detector kernels above.
   `folo_vision::predict::Predictor` on the GPU uploads the decoded images as raw `u8` (a quarter of the f32
-  bytes) in one `upload_with` (below: the pixels copied in parallel straight into reused mapped staging memory, each
-  image at a 4-byte aligned offset of one device buffer, which the letterbox kernel reads in place), letterboxes on
-  the device, runs the forward, decodes into candidates, and downloads the per-image counts
+  bytes) in one `upload_with` (below: the pixels copied straight into reused mapped staging memory, each image at a
+  4-byte aligned offset of one device buffer, which the letterbox kernel reads in place). The calling thread copies
+  up to 1.25 MiB of packed RGB itself, and the thread pool copies anything larger or in another pixel format. The pool
+  also takes over after the first 64 KiB if those took 50 µs or longer, as in slow upload memory (below). The
+  predictor then letterboxes on the device, runs the forward, decodes into candidates, and downloads the per-image counts
   plus up to `CANDIDATE_READBACK` (1024) records per image in one readback (a second one only for an image with
   more): about 28 KiB per image instead of the 2.8 MB of a decoded `[A, 4 + nc]` head. Nothing waits on the GPU
   before that readback. `src/tests` has no tests for these two; they are tested against the CPU path in
@@ -2474,7 +2476,23 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   still writes at less than 300 MB/s is replaced (`context/staging.rs`). That is measured on 64 KiB, before wgpu fills
   the whole buffer with zeros, which takes seconds in such memory. The search holds the slow ones, so that the driver
   runs out of that window and takes system memory, and gives up once they would add up to more than 256 MiB. In
-  `/proc/<pid>/smaps` such a mapping of `/dev/nvidia*` lacks the `ar` flag.
+  `/proc/<pid>/smaps` such a mapping of `/dev/nvidia*` lacks the `ar` flag. The missing flag alone proves nothing, fast
+  mappings often lack it too. Only the measured speed does.
+- **Room for small uploads.** Each `write_buffer` copies through a new upload buffer of wgpu's own, also for the
+  parameters of a batch. With Vulkan, wgpu's allocator frees every empty memory block but the last. The staging buffers
+  that a context keeps could fill a block to the last byte: eight 640×640 tiles take 10 MiB, the whole 1920×1080 image
+  takes 6, and wgpu's third upload block has 16. Without room elsewhere, the first batch with parameters after each wait
+  got a new block, and on an RTX 4080 SUPER the GPU started it about 2 ms late. Whether that happened depended on the
+  blocks in use when the staging buffers were made, so a process was slow from start to end or not at all. Each staging
+  buffer with a size class of up to 16 MiB now has 256 unused bytes at its end, unless the device's limit for a buffer
+  leaves no room. With them, the sizes of up to four such buffers of 1 MiB or more, as many as are kept, don't add up to
+  a whole block: at least 255 KiB stay free in a block that only they share. Larger buffers have no unused bytes. They
+  often get a block of their own, where the bytes would make no room for anything. In a shared block, large buffers alone
+  can still fill it exactly, for example 24 and 40 MiB a block of 64. Not covered either are other buffers in the block
+  and sizes that the driver rounds up, as DirectX 12 does (not tried there). This has a price. Two that used to fill one
+  block exactly now take two, so a context can reserve more upload memory. And a staging buffer of 4, 8 or 16 MiB no
+  longer fits a block of its size. In rare combinations, later uploads then need a new block where they needed none
+  before.
 
 ### Benchmark: a YOLOv8n-shaped network
 

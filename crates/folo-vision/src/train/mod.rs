@@ -38,7 +38,7 @@ mod writer;
 pub use auto_batch::{
     AutoBatchPlan, AutoBatchRequest, BatchLimitFactor, DEFAULT_AUTO_BATCH_UTILIZATION, HeadroomSummary,
     MAX_AUTO_BATCH, MAX_AUTO_BATCH_CLASSES, MAX_AUTO_BATCH_UTILIZATION, MIN_AUTO_BATCH_UTILIZATION,
-    MemoryFootprint, auto_batch_plan, estimate_training_footprint, probe_batch_size,
+    MemoryFootprint, auto_batch_plan, estimate_training_footprint, forward_gflops, probe_batch_size,
 };
 pub use aux_head::{AuxBackboneHead, AuxBackboneLevel, AuxBranch};
 pub use bn_recal::{BnRecalReport, recalibrate_bn_stats};
@@ -92,11 +92,6 @@ pub const MAX_NONFINITE_BATCHES: usize = 10;
 pub const TRAIN_IMAGES_KEY: &str = "train_images";
 /// Extra `folo.train` and `config.json` key holding the run's [`SourceFiles`].
 pub const SOURCES_KEY: &str = "source_sha256";
-/// Extra `folo.train` key holding the CRC-32 of the checkpoint's data section, checked on resume. A file without it, such
-/// as one of an older FOLO, is not checked.
-pub const DATA_CRC_KEY: &str = "data_crc32";
-/// Extra `folo.train` key holding the CRC-32 of the averaged weights only, for what reads nothing else of a checkpoint.
-pub const EMA_CRC_KEY: &str = "ema_crc32";
 /// Present only for runs that exclude pseudo-label ignore regions from repeat-factor sampling.
 const RFS_POSITIVE_EPOCH_LEN: &str = "rfs_positive_epoch_len";
 /// Extra `folo.train` key holding the epochs at the end of the run with mosaic off.

@@ -2,6 +2,8 @@
 //! buffers. [`crate::detect`] wraps them for folo-core tensors.
 
 mod candidates;
+#[cfg(test)]
+mod rounding;
 
 use super::{
     check_buf, check_dtypes, prod, push_f, push_uz, scalar_io, spec_f16_flags, typed_io, use_subgroups,

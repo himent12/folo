@@ -1115,7 +1115,9 @@ Effective weight decay: `wd = weight_decay · batch · accumulate / nbs`.
   the defaults of Ultralytics' `MuSGD` class), from pretrained weights with `musgd.muon` / `musgd.sgd` (default 0.2 / 1.0,
   the reference trainer's). Whether a run starts from weights is `TrainConfig.transfer`, which the trainer sets from
   `--weights` and stores with the run, so a resume resolves the same. An explicit `sgd`/`adamw`/`musgd` uses `lr0`,
-  `momentum`, `warmup_bias_lr` and `musgd.*` as given. Rule 6 is rule 7 without the ViT and ConvNeXt AdamW branch; rule 5 is rule 6
+  `momentum`, `warmup_bias_lr` and `musgd.*` as given. If a new detector run names `musgd`
+  and keeps 0.2 / 1.0 where `auto` would take MuSGD with 0.5 / 0.5, its log says at the start that 0.5 / 0.5 did better
+  in short tests. A resumed run does not repeat it. Rule 6 is rule 7 without the ViT and ConvNeXt AdamW branch; rule 5 is rule 6
   with `lr0 = 0.01` for every run; rule 4 is rule 5 with `musgd.*` for every run.
 
 Why the step weights (docs/notes/hill/r2-learn.md): from scratch 0.5 / 0.5 trains folo-n on the COCO proxy to AP 0.1234
@@ -1319,9 +1321,10 @@ write in flight (a panic) waits for it without delivering any event.
 
 **On a GPU** (`--device gpu:0`, or `auto` with an adapter) the same loop runs with everything on the device: the model,
 the EMA, the optimizer state and the accumulation buffers live there; the loader delivers `u8` pixels and a feeder
-thread stages the next batch in a mapped buffer while the current step runs, so a step starts with one buffer copy
-and a `u8 → f32 / 255` conversion on the device (the same thread stages the VFM feature targets of the scales the epoch
-distills, §8.9, one batch ahead; one that would take a batch above 128 MiB of staging uploads with the step instead);
+thread stages the next batch in a mapped buffer while the current step runs, so a step starts with one buffer copy and
+a `u8 → f32 / 255` conversion on the device (the same thread stages the VFM feature targets of the scales the epoch
+distills, §8.9, one batch ahead; one that would take a batch above 128 MiB of staging, without the 256 unused bytes of
+a buffer up to 16 MiB, uploads with the step instead);
 the loss is folo-gpu's (§7.4); global-norm clipping computes the norm
 and the factor on the device. A step waits for the GPU twice, both after the loss: the reported items and the
 finiteness check of the running statistics (one readback for all of them). Validation uploads `u8` batches too and

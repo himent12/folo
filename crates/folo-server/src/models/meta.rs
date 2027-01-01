@@ -23,14 +23,8 @@ pub struct FileMeta {
     pub task: Option<String>,
     pub arch: Arch,
     pub arch_name: String,
-    /// The architecture of the detector: the model itself, or what a task's head sits on (`None` without one, or with
-    /// only its backbone).
-    pub detector: Option<String>,
-    pub spec: u32,
-    /// FOLO-n weights with the smaller localization tower.
-    pub compact_box: bool,
-    /// The deeper FOLO2 backbone and neck.
-    pub plus: bool,
+    /// The detector: the model itself, or what a task's head sits on (`None` without one, or with only its backbone).
+    pub detector: Option<ModelConfig>,
     /// Full structural FOLO v2 recipe from `folo.config` (`None` for v1 models).
     pub v2: Option<ModelV2Config>,
     pub imgsz: u32,
@@ -50,9 +44,6 @@ crate::util::delegate_methods! {
     pub(super) fn fused(fused: Option<&str>) -> Option<bool> => match fused { None | Some("false") => Some(false), Some("true") => Some(true), Some(_) => None };
     pub(super) fn trained_with(train: Option<&String>) -> Option<TrainedWith> => { let t: TrainMeta = serde_json::from_str(train?).ok()?; Some(TrainedWith { amp: t.amp, imgsz: t.imgsz, epochs: t.epochs }) };
     pub(crate) fn gflops_640(arch: Arch) -> f64 => match arch { Arch::N => 6.54, Arch::S => 21.59, Arch::M => 68.10, Arch::L => 87.15, Arch::X => 195.27 };
-    /// GFLOPs per image at `imgsz` for a canonical architecture name (`folo-*` or `folo2-*`) and `spec`.
-    pub fn flops_g_for(arch_name: &str, spec: u32, fallback: Arch, imgsz: u32) -> f64 => scaled_flops(gflops_640_for(arch_name, spec, fallback), imgsz);
-    fn scaled_flops(at_640: f64, imgsz: u32) -> f64 => (at_640 * (imgsz as f64 / 640.0).powi(2) * 100.0).round() / 100.0;
     fn is_buffer(name: &str) -> bool => name.ends_with("running_mean") || name.ends_with("running_var") || name.ends_with("num_batches_tracked");
     /// Stable 8-hex-digit id (`m_xxxxxxxx`) for a `.folo` file under `<data dir>/models`.
     pub fn file_model_id(path: &Path) -> String => { let h = fnv1a(path.to_string_lossy().as_bytes()); format!("m_{:08x}", (h >> 32) as u32 ^ h as u32) };
@@ -79,16 +70,11 @@ struct TrainMeta {
     epochs: u32,
 }
 
-pub(crate) fn gflops_640_for(arch_name: &str, spec: u32, fallback: Arch) -> f64 {
-    let (legacy, compact) = match arch_name {
-        "folo2-n" => (6.57, 5.43),
-        "folo2-s" => (21.67, 18.20),
-        "folo2-m" => (56.52, 48.46),
-        "folo2-l" => (103.00, 83.32),
-        "folo2-x" => (180.32, 135.57),
-        _ => return gflops_640(fallback),
-    };
-    if spec == folo_nn::io::FOLO2_SPEC_LEGACY { legacy } else { compact }
+/// GFLOPs per image of a detector, to two decimals. 0 for a config that cannot be counted, so that the model stays in the
+/// list.
+fn flops_g(detector: &ModelConfig, imgsz: u32) -> f64 {
+    let gflops = folo_vision::train::forward_gflops(detector, imgsz).unwrap_or(0.0);
+    (gflops * 100.0).round() / 100.0
 }
 
 pub(crate) fn read_meta(path: &Path) -> Result<FileMeta> {
@@ -145,9 +131,6 @@ fn read_meta_from_file(file: std::fs::File, path: &Path) -> Result<FileMeta> {
         arch: Arch::default(),
         arch_name: m.arch().to_string(),
         detector: None,
-        spec: 1,
-        compact_box: false,
-        plus: false,
         v2: None,
         imgsz: 0,
         classes: Vec::new(),
@@ -170,7 +153,7 @@ fn read_meta_from_file(file: std::fs::File, path: &Path) -> Result<FileMeta> {
 fn detector_meta(file: FileMeta, m: Metadata) -> FileMeta {
     let file = file.with_detector(&m.config);
     FileMeta {
-        arch_name: file.detector.clone().unwrap_or_default(),
+        arch_name: format!("{}-{}", m.config.family, m.config.scale),
         imgsz: m.imgsz,
         metrics: m.metrics.map(|x| ModelMetrics {
             map50: x.map50 as f32,
@@ -219,10 +202,7 @@ impl FileMeta {
     fn with_detector(self, c: &ModelConfig) -> FileMeta {
         FileMeta {
             arch: Arch::parse(&format!("folo-{}", c.scale)).unwrap_or_default(),
-            detector: Some(format!("{}-{}", if c.is_v2() { "folo2" } else { "folo" }, c.scale)),
-            spec: c.spec,
-            compact_box: c.compact_box,
-            plus: c.plus.unwrap_or(false),
+            detector: Some(c.clone()),
             v2: c.is_v2().then(|| v2_recipe(c)),
             head: if c.has_o2o() { Head::O2o } else { Head::O2m },
             ..self
@@ -318,16 +298,7 @@ pub fn model_of(
         imgsz: meta.imgsz,
         classes: meta.classes.clone(),
         params: meta.params,
-        flops_g: match &meta.detector {
-            None => 0.0,
-            Some(_) if meta.compact_box => scaled_flops(5.4877312, meta.imgsz),
-            // COCO O2M export at 640, including the extra WS-QARep layers.
-            // 10,221,977,600 convolution MACs and 7,348,224 matrix MACs.
-            Some(arch) if meta.plus && meta.spec == folo_nn::io::FOLO2_SPEC && arch == "folo2-s" => {
-                scaled_flops(20.458651648, meta.imgsz)
-            }
-            Some(arch) => flops_g_for(arch, meta.spec, meta.arch, meta.imgsz),
-        },
+        flops_g: meta.detector.as_ref().map_or(0.0, |detector| flops_g(detector, meta.imgsz)),
         bytes: meta.bytes,
         created: meta.created.clone(),
         run_id,
@@ -343,7 +314,7 @@ pub fn model_of(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use folo_nn::io::{FOLO2_SPEC, FOLO2_SPEC_LEGACY};
+    use folo_nn::io::FOLO2_SPEC_LEGACY;
 
     #[test]
     fn packed_weights_count_logical_parameters_and_physical_bytes() {
@@ -380,34 +351,18 @@ mod tests {
         assert_eq!((saved.bytes, saved.params), (meta.bytes, 6));
     }
 
-    #[test]
-    fn flops_g_for_matches_640_specs_across_v1_legacy_v2_and_compact_v2() {
-        for (name, arch, legacy_gf, compact_gf) in [
-            ("folo2-n", Arch::N, 6.57, 5.43),
-            ("folo2-s", Arch::S, 21.67, 18.20),
-            ("folo2-m", Arch::M, 56.52, 48.46),
-            ("folo2-l", Arch::L, 103.00, 83.32),
-            ("folo2-x", Arch::X, 180.32, 135.57),
-        ] {
-            assert_eq!(flops_g_for(name, FOLO2_SPEC_LEGACY, arch, 640), legacy_gf);
-            assert_eq!(flops_g_for(name, FOLO2_SPEC, arch, 640), compact_gf);
-        }
-        assert_eq!(flops_g_for("folo-n", 1, Arch::N, 640), 6.54);
-    }
-
-    /// A model must not be described as a plain v2 model because a setting of it was forgotten in the API.
-    #[test]
-    fn the_v2_recipe_has_every_v2_setting_of_the_model_config() {
-        // Written out in full, so that a new setting does not compile until somebody comes here. Give it a value other
-        // than its default, and add it to `ModelV2Config` or, with the reason, to `NOT_IN_THE_RECIPE`.
+    /// Every setting with a value other than its default.
+    fn every_setting() -> ModelConfig {
+        // Written out in full, so that a new setting does not compile until somebody comes here. Both tests below then
+        // ask what it does: whether `ModelV2Config` has it, and whether it changes `flops_g`.
         let all = ModelConfig {
             family: "folo2".into(),
             spec: FOLO2_SPEC_LEGACY,
             scale: "s".into(),
             depth: 0.5,
             width: 0.75,
-            max_channels: 512,
-            num_classes: 2,
+            max_channels: 1024,
+            num_classes: 3,
             in_channels: 4,
             strides: vec![4, 8, 16],
             reg_max: 8,
@@ -437,6 +392,14 @@ mod tests {
             sparse_refine_layers: Some(3),
             sparse_refine_iter: Some(true),
         };
+        assert!(!format!("{all:?}").contains("None"), "a setting without a value is not tested");
+        all
+    }
+
+    /// A model must not be described as a plain v2 model because a setting of it was forgotten in the API.
+    #[test]
+    fn the_v2_recipe_has_every_v2_setting_of_the_model_config() {
+        // Settings that `ModelV2Config` does not have, with the reason.
         const NOT_IN_THE_RECIPE: [(&str, &str); 15] = [
             ("family", "`arch_name` of the model"),
             ("scale", "`arch_name` of the model"),
@@ -454,8 +417,6 @@ mod tests {
             ("bn_eps", "a constant of BatchNorm"),
             ("bn_momentum", "a constant of BatchNorm"),
         ];
-        assert!(!format!("{all:?}").contains("None"), "a setting without a value is not tested");
-
         let json = |c: &ModelConfig| serde_json::to_value(c).unwrap();
         let recipe = |c: &ModelConfig| serde_json::to_value(v2_recipe(c)).unwrap();
         let plain = ModelConfig::new_v2("n", 2).unwrap();
@@ -465,7 +426,7 @@ mod tests {
             plain_recipe,
             serde_json::json!({ "spec": 3, "plus": false, "iou_head": false, "spd_stem": true, "fullpad": true })
         );
-        let all = json(&all);
+        let all = json(&every_setting());
         for (key, value) in all.as_object().unwrap() {
             let mut one = json(&plain);
             one[key] = value.clone();
@@ -479,5 +440,78 @@ mod tests {
         for (key, _) in NOT_IN_THE_RECIPE {
             assert!(all.get(key).is_some(), "the model config has no {key}");
         }
+    }
+
+    /// A setting that adds layers must not leave `flops_g` at the value of the plain model.
+    #[test]
+    fn flops_g_follows_every_setting_that_changes_the_work() {
+        // Each changes the count of a v2 model that has only the settings behind it. If a new one with layers of its own
+        // does not, the walk in folo-vision's `footprint.rs` lacks them, and the memory estimate does too.
+        const CHANGES: [(&str, &[&str]); 22] = [
+            ("spec", &["max_channels"]),
+            ("num_classes", &[]),
+            ("in_channels", &[]),
+            ("reg_max", &[]),
+            ("iou_head", &[]),
+            ("spd_stem", &[]),
+            ("plus", &[]),
+            ("fullpad", &[]),
+            ("fdr_loops", &[]),
+            ("mhc_neck", &[]),
+            ("wide_p5", &["max_channels"]),
+            ("spatial_pe", &[]),
+            ("area_attn", &[]),
+            ("aifi_layers", &[]),
+            ("fdr_cls_ctx", &["fdr_loops"]),
+            ("fdr_edge_sample", &["fdr_loops"]),
+            ("vit_backbone", &[]),
+            ("convnext_backbone", &[]),
+            ("sta_rich", &["vit_backbone"]),
+            ("sparse_refine_k", &[]),
+            ("sparse_refine_layers", &["sparse_refine_k"]),
+            ("sparse_refine_iter", &["sparse_refine_k", "sparse_refine_layers"]),
+        ];
+        // The same for a v1 model.
+        const CHANGES_V1: [&str; 2] = ["compact_box", "cls_channels"];
+        const SAME: [(&str, &str); 5] = [
+            ("dfl_margin", "box decoding after the network"),
+            ("head", "prediction runs one head of an NMS-free model"),
+            ("mal_bias_prior", "a start value"),
+            ("bn_eps", "a constant of BatchNorm"),
+            ("bn_momentum", "a constant of BatchNorm"),
+        ];
+        // No model can have one of them alone. folo-vision tests the count of every size.
+        const SIZE: [&str; 6] = ["family", "scale", "depth", "width", "max_channels", "strides"];
+
+        let json = |c: &ModelConfig| serde_json::to_value(c).unwrap();
+        let all = json(&every_setting());
+        let count = |base: &ModelConfig, keys: &[&str]| {
+            let mut config = json(base);
+            keys.iter().for_each(|&key| config[key] = all[key].clone());
+            let config: ModelConfig = serde_json::from_value(config).unwrap();
+            folo_vision::train::forward_gflops(&config, 640).map_err(|e| format!("{keys:?}: {e}")).unwrap()
+        };
+        let (v1, v2) = (ModelConfig::new("n", 2).unwrap(), ModelConfig::new_v2("n", 2).unwrap());
+        for (key, needs) in CHANGES {
+            let mut keys = needs.to_vec();
+            // The channel limit belongs to the setting itself, not to the model without it.
+            let without = if needs == ["max_channels"] { count(&v2, &[]) } else { count(&v2, &keys) };
+            keys.push(key);
+            assert_ne!(count(&v2, &keys), without, "{key} does not change the count");
+        }
+        for key in CHANGES_V1 {
+            assert_ne!(count(&v1, &[key]), count(&v1, &[]), "{key} does not change the count");
+        }
+        for (key, why) in SAME {
+            assert_eq!(count(&v2, &[key]), count(&v2, &[]), "{key} changes the count, although it is {why}");
+        }
+
+        let mut listed: Vec<&str> = CHANGES.iter().map(|(key, _)| *key).collect();
+        listed.extend(CHANGES_V1.iter().chain(&SIZE));
+        listed.extend(SAME.iter().map(|(key, _)| *key));
+        listed.sort_unstable();
+        let mut settings: Vec<&str> = all.as_object().unwrap().keys().map(String::as_str).collect();
+        settings.sort_unstable();
+        assert_eq!(listed, settings, "say for each setting whether it changes the count");
     }
 }

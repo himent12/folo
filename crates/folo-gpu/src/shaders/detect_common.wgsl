@@ -7,12 +7,14 @@ fn is_nan_f(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f80000
 fn qnan_f() -> f32 { let bits = 0x7fc00000u; return bitcast<f32>(bits); }
 fn inf_f() -> f32 { let bits = 0x7f800000u; return bitcast<f32>(bits); }
 
+// `n` comes from the integer `ni`, not from `z - 12582912.0`: compilers may cancel that against the addition inside `z` (Mesa
+// does where it splits `fma`), and then nothing is rounded. `kernels/detect/rounding.rs` tests it.
 fn fexp(x: f32) -> f32 {
     let xc = clamp(x, -104.0, 89.0); let z = fma(xc, 1.442695041, 12582912.0);
-    let n = z - 12582912.0; let r = fma(n, 2.1219444e-4, fma(n, -0.6933594, xc));
+    let ni = bitcast<i32>(z) - 0x4b400000; let n = f32(ni); let r = fma(n, 2.1219444e-4, fma(n, -0.6933594, xc));
     var p = 8.290312e-3; p = fma(p, r, 4.1897953e-2); p = fma(p, r, 1.6667636e-1);
     p = fma(p, r, 4.999915e-1); p = fma(p, r, 9.999997e-1);
-    let y = fma(p, r, 1.0); let ni = bitcast<i32>(z) - 0x4b400000; let n1 = ni >> 1u; let n2 = ni - n1;
+    let y = fma(p, r, 1.0); let n1 = ni >> 1u; let n2 = ni - n1;
     return (y * bitcast<f32>(u32(n1 + 127) << 23u)) * bitcast<f32>(u32(n2 + 127) << 23u);
 }
 // ln(1 + e) for e in [0, 1] (4-term Remez on z^2, z = e / (2 + e)).
