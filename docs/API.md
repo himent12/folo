@@ -1811,10 +1811,13 @@ servers can ignore the parameter, so always use the returned ID when the start r
   optional `width`, `height`, `memory_channels` (omitted when `0`), and `latent_space` (omitted when `false`); unknown
   `precision` strings decode as `null` (matching `Model.precision`).
 - `POST /api/world/models` body `{ "path", "name"?, "vae_id"? }` → `201 WorldModel`. Copies a world model's or spatial
-  VAE's `.folo` file into `<data dir>/world/models/` and registers the copy. `path` must be absolute; `name` defaults to
-  the file's name; `vae_id` names a registered spatial VAE and is only for latent-space models. Errors:
-  `400 invalid_body` (a relative path), `404 path_not_found`, `422 invalid_weights`, `400 invalid_config` (`vae_id` for
-  another kind of model).
+  VAE's `.folo` file into `<data dir>/world/models/` and registers the copy. `path` must be absolute. `name` (at most 64
+  characters) defaults to the file's name without `.folo`. The server turns it into lowercase ASCII letters, digits and
+  hyphens, and adds `-2`, `-3` and so on when it is taken: `My Model.folo` becomes `my-model`. So read `name` from the
+  answer. `vae_id` names a registered spatial VAE with as many latent channels as the model, and is only for latent-space
+  models. Errors: `400 invalid_body` (an empty or relative path), `404 path_not_found`, `422 invalid_weights`,
+  `404 world_model_not_found` (`vae_id` is not registered), `400 invalid_config` (`name` is too long, or `vae_id` is empty
+  or does not fit the model).
 - `GET /api/world/models/{id}` → `WorldModel`; `404 world_model_not_found`.
 - `POST /api/world/models/{id}/eval` body `WorldEvalRequest` (`{ "dataset_id"?, "split"?, "episodes"?, "rollout_horizon"?, "denoise_steps"?, "solver"?, "seed"?: 0 }`)
   → `WorldEvalReport` (`psnr_1step`, `ssim_1step`, `copy_last_delta_psnr`, `acs_acc`, `acs_div`, `rollout`,
