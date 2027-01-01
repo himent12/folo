@@ -172,17 +172,20 @@ impl Trainer {
         opts: TrainOptions,
         overrides: ResumeOverrides,
     ) -> Result<Self> {
-        Self::resume_from(checkpoint, Source::Whole(data), opts, overrides)
+        let path = checkpoint.as_ref();
+        let file = super::checkpoint::open_checkpoint(path)?;
+        Self::resume_from(path, &file, Source::Whole(data), opts, overrides)
     }
 
+    /// Continues the run of `file`, which [`open_checkpoint`](super::open_checkpoint) opened at `path`.
     pub(super) fn resume_from(
-        checkpoint: impl AsRef<Path>,
+        path: &Path,
+        file: &ModelFile,
         source: Source,
         opts: TrainOptions,
         overrides: ResumeOverrides,
     ) -> Result<Self> {
-        let (path, shown) = (checkpoint.as_ref(), folo_api::json::path(checkpoint.as_ref()));
-        let file = super::checkpoint::open_checkpoint(path)?;
+        let shown = folo_api::json::path(path);
         let c = file
             .checkpoint()
             .ok_or_else(|| Error::Config(format!("{shown} is a weights file, not a training checkpoint")))?;
@@ -226,7 +229,7 @@ impl Trainer {
             distill_override,
         )?;
         if let Some(lora) = &mut t.lora {
-            lora.restore(&file)?;
+            lora.restore(file)?;
         }
         if c.optim.kind == OptimKind::AdamW
             && c.optim.param_steps.is_empty()
@@ -937,11 +940,9 @@ fn apply_auto_batch(
     let orig_wd = cfg.resolved_wd_mode(cfg.resolve_optimizer(n_train, nc).kind, cfg.accumulate()).2;
     let req = build_auto_batch_request(cfg, mconf, n_train, nc, vfm_channels)?;
     let plan = super::auto_batch_plan(&req, &ctx.memory_budget())?;
-    config_error_if!(
-        !plan.fits,
-        "auto_batch: cannot fit training on {device}: {}; enable --amp, lower --imgsz, or choose a smaller model scale",
-        plan.summary_line()
-    );
+    if !plan.fits {
+        return Err(plan.does_not_fit(device, cfg.amp));
+    }
     if plan.needs_reclaim {
         ctx.release_memory().map_err(|e| Error::Core(e.into()))?;
     }
