@@ -49,7 +49,7 @@ Open `runs/demo/rollout-strip.jpg` to see the boxes. To try your own photo, repl
 Start with **Nano** for speed. For higher accuracy, use `folo-s` in both commands.
 You can [fine-tune either model](docs/QUICKSTART.md#fine-tune-from-pretrained-weights) on a YOLO, COCO or Pascal VOC dataset.
 
-| FOLO v2 | Download | COCO AP ↑ | CPU latency ↓ |
+| Detector | Download | COCO AP ↑ | CPU latency ↓ |
 |---|---:|---:|---:|
 | Nano (`folo-n`) | 1.80 MB | 40.36 | 49.96 ms |
 | Small (`folo-s`) | 4.93 MB | 45.73 | 154.83 ms |
@@ -64,7 +64,7 @@ On a GPU, add `--half` to ask for FP16. On supported NVIDIA cards with NVIDIA's 
 
 - **Track objects.** Use [`folo predict --track`](docs/CLI.md#live-streaming-in-folo-predict) to follow the same car across video frames with ByteTrack. [Python](docs/PYTHON.md#multi-object-tracking) also has BoT-SORT and OC-SORT.
 - **Find masks and keypoints.** Train with [`folo train --task segment` or `--task pose`](docs/CLI.md#segmentation-and-pose). [`--task classify` and `--task obb`](docs/CLI.md#classification-and-oriented-boxes) train image classifiers and oriented boxes. From Rust, you can also train semantic segmentation and depth. [See where each task runs](docs/VISION.md#vision-tasks).
-- **Try another backbone.** Train a `folo2-*` model, such as `--model folo2-n`, with [`--recipe vit` or `--recipe convnext`](docs/QUICKSTART.md#4-train-on-your-own-data) for a vision transformer or a ConvNeXt.
+- **Try another backbone.** Train the new [V2 architecture](docs/MODEL.md#model-names-and-architectures), for example `--model folo2-n`, with [`--recipe vit` or `--recipe convnext`](docs/QUICKSTART.md#4-train-on-your-own-data) for a vision transformer or a ConvNeXt.
 - **Simulate a turn.** Pause a [world model](docs/HOME.md#world-models) in Studio and compare turning left with driving straight from the same point.
 - **Train a controller.** [FOLO-Omni](docs/OMNI.md#cli-quickstart-folo-omni) predicts frames and bounding boxes together. Use simulator rewards to [learn a steering policy](docs/OMNI.md#learning-to-steer-from-simulator-rewards).
 - **Inspect a run.** Review labels and compare checkpoints in [FOLO Studio](docs/QUICKSTART.md#7-folo-studio) or [FOLO Desktop](apps/desktop/README.md).

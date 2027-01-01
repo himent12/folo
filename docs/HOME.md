@@ -29,7 +29,7 @@ The optional [`--refine-edges`](notes/box-edges.md) step adjusts boxes from the 
 without a second detector pass. Each row pairs COCO AP with the [median CPU time](#prediction-latency)
 measured separately for that setting.
 
-| FOLO v2 | Edges | AP ↑ | CPU ms ↓ |
+| Detector | Edges | AP ↑ | CPU ms ↓ |
 |---|---|---:|---:|
 | [`folo-n`](https://github.com/himent12/folo/releases/download/models-v2/folo-n.folo) | On | 40.36 | 49.96 |
 | [`folo-n`](https://github.com/himent12/folo/releases/download/models-v2/folo-n.folo) | Off | 40.14 | 49.79 |
@@ -45,7 +45,7 @@ have 2.36 million parameters for Nano and 8.17 million for Small.
 
 ### Accuracy
 
-**FOLO v2 Nano with edge refinement scored 40.36 AP** on [COCO val2017](BENCHMARKS.md#one-pass-at-640-pixels),
+**FOLO Nano with edge refinement scored 40.36 AP** on [COCO val2017](BENCHMARKS.md#one-pass-at-640-pixels),
 **0.08 points above YOLO26n’s default end-to-end head** (40.28). YOLO26n’s alternative
 non-maximum suppression (NMS) head scored 40.89. At Small, FOLO with refinement scored 45.73,
 behind YOLO26s end-to-end (47.73) and NMS (48.50).
@@ -55,13 +55,14 @@ behind YOLO26s end-to-end (47.73) and NMS (48.50).
     <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/accuracy-narrow-dark.svg">
     <source media="(max-width: 639px)" srcset="img/charts/accuracy-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/accuracy-dark.svg">
-    <img src="img/charts/accuracy-light.svg" alt="COCO AP for Nano and Small. Prior FOLO scored 38.66 and 43.56. FOLO v2 scored 40.14 and 45.58, or 40.36 and 45.73 with edge refinement. YOLO26 scored 40.28 and 47.73 end-to-end, or 40.89 and 48.50 with NMS." width="800">
+    <img src="img/charts/accuracy-light.svg" alt="COCO AP for Nano and Small. The previous FOLO release, labelled Prior FOLO, scored 38.66 and 43.56. The current release, labelled FOLO v2, scored 40.14 and 45.58, or 40.36 and 45.73 with edge refinement. YOLO26 scored 40.28 and 47.73 end-to-end, or 40.89 and 48.50 with NMS." width="800">
   </picture>
 </p>
 
 We measured average precision across IoU thresholds from 0.50 to 0.95 on all 5,000 images.
 Each detector saw one 640×640 square input in FP32 at confidence 0.001.
-With refinement off, v2 improved on the previous release by **1.48 AP** for Nano and **2.02 AP**
+In the chart, “FOLO v2” is the current `models-v2` release, not the [V2 architecture](MODEL.md#model-names-and-architectures).
+With refinement off, it improved on the previous release by **1.48 AP** for Nano and **2.02 AP**
 for Small. The 0.08-point lead is a measured difference on this split.
 [Training data and budgets differed](BENCHMARKS.md#model-provenance).
 
@@ -301,7 +302,7 @@ FOLO is at **v0.1**. You can train detectors, instance segmentation, pose and wo
 simulations, and [fit a controller directly from detector outputs](OMNI.md#control-directly-from-a-folo-detector).
 The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both replay fitting and policy training.
 
-- Local training supports both detector generations (`folo-*` and `folo2-*`). `folo train --cloud` currently supports v1 detectors (`folo-n..folo-x`); `folo-server` cloud workers gate `folo2-*` runs via `FEATURE_FOLO2_ARCH` ([docs/CLOUD.md](CLOUD.md)).
+- Local training supports both [detector architectures](MODEL.md#model-names-and-architectures), V1 (`--model folo-n` to `folo-x`) and V2 (`--model folo2-n` to `folo2-x`). `folo train --cloud` currently supports V1 only; `folo-server` cloud workers gate V2 runs via `FEATURE_FOLO2_ARCH` ([docs/CLOUD.md](CLOUD.md)).
 - Semantic segmentation and depth train through the Rust API only.
   [One table](VISION.md#vision-tasks) shows which tasks run from the CLI, Python, C and the browser.
 - Validating a detector from Rust can save precision–recall and F1 curves and confusion matrices as images. Contact
@@ -333,7 +334,7 @@ The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both repla
 | [SERVER](SERVER.md) | Inside `folo-server`: router, Store, background services, health checks and Prometheus metrics |
 | [BENCHMARKS](BENCHMARKS.md) | FOLO and YOLO26 on COCO, matched prediction times, model sizes and training results |
 | [ARCHITECTURE](ARCHITECTURE.md) | Repository map: crates, execution flows, where to change what |
-| [MODEL](MODEL.md) | Detector architecture, losses, and training recipe (normative spec) |
+| [MODEL](MODEL.md) | Model names, detector architectures, losses, and training recipe (normative spec) |
 | [VISION](VISION.md) | Tour of `folo-vision`: the vision tasks and where they run, loss, assigner, trainer, predictor, plots |
 | [WORLD](WORLD.md) | Flow-matching world models (`folo-world`), ODE rollout engine, trainer, benchmarks |
 | [OMNI](OMNI.md) | Unified Vision + World models (`folo-omni`), bidirectional bridges, Object-Aware MPC, benchmarks |
