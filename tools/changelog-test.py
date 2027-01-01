@@ -114,6 +114,7 @@ class Changelog(unittest.TestCase):
             ("x.md", "Fixed\n\n- X.\n", "the second line must start the entry"), ("x.md", "Fixed\n- X.\nmore\n", "x.md, line 3: must start with '- ' or two spaces"),
             ("x.md", "Fixed\n- X.\n\n## 0.2.0\n", "x.md, line 4: must start"), ("x.md", "Fixed\n- X.\n  ## 0.2.0\n", "x.md, line 3: an entry cannot have a heading"), ("x.md", "Fixed\n- [X](../docs/CLI.md)\n", "the link ../docs/CLI.md leads nowhere"),
             ("x.md", "Fixed\n- [X](docs/CLL.md#x)\n", "the link docs/CLL.md leads nowhere"), ("x.md", "Fixed\n- [X](docs/../../CLI.md)\n", "leads nowhere"),
+            ("x.md", "Fixed\n- An old fix\n  on two lines.\n", "x.md: is in CHANGELOG.md already"),
             ("x.md", "Fixed\n- [X](changelog.d/good.md)\n", "the files in changelog.d are deleted"), ("x.md", "Fixed\n- [X](docs/../changelog.d/good.md#a)\n", "are deleted"), ("x.txt", "Fixed\n- X.\n", "x.txt: only files that end in .md belong here"),
         ):
             for check in (True, False):
@@ -131,8 +132,9 @@ class Changelog(unittest.TestCase):
         self.assertEqual((code, said), (1, "changelog.d/x.md: is not UTF-8\n"))
 
     def test_right_entries_are_not_refused(self) -> None:
-        self.write("changelog.d/a.md", "\ufeffFixed\n- `arr[0](arg)` and ``a`[b](c)`` with [`x`](docs/CLI.md), [how](changelog.d/README.md), [us](mailto:a@b.c).\n")
+        self.write("changelog.d/a.md", "\ufeffFixed\n- `arr[0](arg)` and ``a`[b](c)`` with [`x`](docs/CLI.md), [how](changelog.d/README.md), [us](mailto:a@b.c), [source](docs/CLI.md?plain=1#L2).\n")
         self.write("changelog.d/b.md", "Fixed\n- Issue\n  #12 and ##13, and\n  #### a small heading.\n")
+        self.write("changelog.d/c.md", "Fixed\n- Released.\n")  # the same words as in an older version
         self.assertEqual(self.run_it(), (0, ""))
         self.assertIn("  on two lines.\n- `arr[0](arg)` and", self.text())
         self.assertEqual(self.run_it(check=True), (0, ""), "the result passes the check too")
