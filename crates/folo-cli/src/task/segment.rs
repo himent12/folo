@@ -12,7 +12,7 @@ use folo_vision::{Detector, NmsConfig};
 use serde_json::{Value, json};
 
 use super::heads::{self, HeadTask, Names, measured};
-use super::{Evaluation, Measured, Task, draw};
+use super::{Evaluation, FindTask, Measured, Task, draw};
 use crate::cli::TrainArgs;
 use crate::draw::{annotate, class_color};
 use crate::output::{CliError, Out};
@@ -22,11 +22,6 @@ pub(super) struct Segment;
 impl Task for Segment {
     const NAME: &'static str = TASK;
     type Model = FoloSegmentModel;
-    type Found = SegDetection;
-
-    fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
-        heads::train::<Self>(args, out)
-    }
 
     fn load(file: &FoloFile, purpose: Purpose) -> folo_vision::Result<Self::Model> {
         FoloSegmentModel::from_file(file, purpose)
@@ -38,6 +33,22 @@ impl Task for Segment {
 
     fn evaluate(model: &Self::Model, on: &Evaluation<'_>) -> Result<Measured, CliError> {
         heads::evaluate::<Self>(model, on)
+    }
+
+    fn to_onnx(
+        model: &Self::Model,
+        opts: &OnnxOptions,
+        axes: DynamicAxes,
+    ) -> folo_vision::Result<OnnxExport> {
+        model.to_onnx_with_axes(opts, axes)
+    }
+}
+
+impl FindTask for Segment {
+    type Found = SegDetection;
+
+    fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
+        heads::train::<Self>(args, out)
     }
 
     fn predict(
@@ -64,14 +75,6 @@ impl Task for Segment {
             draw::mask(canvas, &f.mask, class_color(f.detection.class));
         }
         annotate(canvas, &found.iter().map(|f| f.detection).collect::<Vec<_>>());
-    }
-
-    fn to_onnx(
-        model: &Self::Model,
-        opts: &OnnxOptions,
-        axes: DynamicAxes,
-    ) -> folo_vision::Result<OnnxExport> {
-        model.to_onnx_with_axes(opts, axes)
     }
 }
 

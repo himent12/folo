@@ -1313,12 +1313,12 @@ do not cover all tasks yet:
 | [Image classification](#image-classification-classify) | `classify` | yes | yes | yes | yes | `draw_classify_grid` |
 | [Oriented boxes](#oriented-boxes-obb) | `obb` | yes | yes | yes | yes | `draw_obb_mosaic` |
 | [Semantic segmentation](#semantic-segmentation) | `semseg` | no | yes | yes | yes | no |
-| [Monocular depth](#monocular-depth) | `depth` | no | yes | yes | yes | no |
+| [Monocular depth](#monocular-depth) | `depth` | yes, but not `folo train` | yes | yes | yes | no |
 
 - **`folo` commands and Python** train, validate and export detectors, instance segmentation models and pose models.
   The CLI also trains, validates and exports [classifiers and oriented-box detectors](CLI.md#classification-and-oriented-boxes).
-  Of semantic segmentation and depth models, it only shows the settings (`folo describe`); the other commands say what can
-  run the file.
+  It validates, runs and exports [depth models](CLI.md#depth) too, but does not train them yet. Of semantic segmentation
+  models, it only shows the settings (`folo describe`); the other commands say what can run the file.
   Python can run inference on all seven tasks. C and the browser run all seven, and C also exports detectors.
 - **Server, Studio and Desktop** list the files of every task. The server and [`folo mcp`](MCP.md) predict with all
   but semantic segmentation and depth ([API.md](API.md#inference)). Studio and Desktop run only detectors.
@@ -1549,9 +1549,11 @@ model. It does not run, does not learn and is not saved.
 - **Prediction.** `predict` letterboxes each image and returns a `DepthMap` at its original size, interpolated between
   the predicted cells. Padding never leaks into it. `depth_maps` does that last step alone, for code that runs `forward`
   itself. `colorize` paints a map with `Colormap::Turbo` or `Inferno`, near pixels in the last colour. In the browser,
-  `FoloDepth` does all of this ([WASM.md](WASM.md#folodepth-monocular-depth)), and
-  [`folo.Folo`](PYTHON.md#semantic-segmentation-and-depth) in Python.
+  `FoloDepth` does all of this ([WASM.md](WASM.md#folodepth-monocular-depth)),
+  [`folo.Folo`](PYTHON.md#semantic-segmentation-and-depth) in Python, and [`folo predict`](CLI.md#depth) on the command
+  line.
 - **Metrics.** `DepthEvaluator` ([METRICS.md](METRICS.md#depth-metrics)) compares at the resolution of the measured maps.
+  [`folo val`](CLI.md#depth) prints the same metrics.
 - **Files.** `.folo` with `folo.task` `depth` ([FORMAT.md](FORMAT.md#depth-metadata)). `to_onnx` writes a graph with one
   output, `depth`, which is what `forward` returns.
 

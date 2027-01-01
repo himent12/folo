@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::bench::rt_err;
 use crate::output::{CliError, ExitCode};
 
 /// Opens a dataset folder or YAML/JSON/XML file with all splits and returns `(dataset, display_name)`.
@@ -48,6 +49,16 @@ fn open_dataset_splits_inner(
     let accepted = "a YOLO, COCO or Pascal VOC dataset folder, data.yaml, COCO .json or VOC .xml";
     let ds = open_path(path, display, accepted, || folo_data::open_splits(path, &opts, splits))?;
     Ok((ds, dataset_name(path)))
+}
+
+/// The error of `folo val` for a split without images. It gives the reason if the folder of the split does not exist.
+pub(crate) fn no_images(data: &str, split: folo_data::Split, report: &folo_data::LoadReport) -> CliError {
+    let (data, split) = (folo_api::json::path(data), split.as_str());
+    // The report can also have problems of other splits. This one names its split.
+    let missing = format!("{split} path ");
+    let why = report.issues.iter().find(|i| i.message.starts_with(&missing));
+    let why = why.map(|i| format!(": {}", i.message)).unwrap_or_default();
+    rt_err("invalid_dataset", format!("{data} has no {split} images{why}"))
 }
 
 /// Runs `open` on the dataset at `path`, and maps its errors. `accepted` says what the path can be.

@@ -196,7 +196,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
         return Err(usage_err("--batch and --dynamic / --dynamic-batch exclude each other")
             .hint("symbolic batch makes the batch dimension dynamic; leave out --batch"));
     }
-    for (flag, val) in [("--batch", args.batch), ("--max-det", Some(args.max_det))] {
+    for (flag, val) in [("--batch", args.batch), ("--max-det", args.max_det)] {
         usage_if!(
             val.is_some_and(|v| !bounds::POSITIVE_INT.contains_u64(v as u64)),
             "{flag} must be at least 1"
@@ -250,7 +250,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
             dynamic: axes.batch && axes.hw,
             half: args.half,
             decode: args.decode,
-            max_det: args.max_det,
+            max_det: args.max_det.unwrap_or(bounds::EXPORT_MAX_DET),
             head: args.head.map(Into::into),
             metadata: meta.for_weights().to_map(),
         };
