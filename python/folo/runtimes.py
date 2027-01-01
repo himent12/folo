@@ -35,7 +35,7 @@ except ImportError as _exc:
 from ._balanced import Balanced, Fit
 from ._canvas import MAX_SIDE, STRIDE, check_side
 from ._letterbox import Letterbox
-from ._select import Detections, Rules, decode, suppress, take_best, take_rows
+from ._select import IOU_ALPHA, Detections, Rules, decode, suppress, take_best, take_rows
 
 Names = Union[Sequence[str], Mapping[int, str]]
 
@@ -481,6 +481,8 @@ class ExportedDetector:
             raise _invalid_config(f"{self.path} has {count} classes, but {len(self._classes)} names")
         self._check(outputs, height, width)
         self._head = card.head or ("o2o" if self._kind == "end2end" else "o2m")
+        # Only the metadata of a decoded ONNX graph names it. All exports with an IoU head use the same one.
+        self._iou_alpha = card.quality_alpha or (IOU_ALPHA if card.fit.iou_head or "iou_raw" in outputs else 0.0)
         precision = "f16" if session.dtype is np.float16 else "f32"
         # Names that the caller gives, such as translated ones, do not change what the model was trained on.
         self._trained_on, fit = card.names or self._classes, card.fit
@@ -638,7 +640,7 @@ class ExportedDetector:
             imgsz=side, rect=trim,
             conf=0.25 if conf is None else conf, iou=rules.iou, max_det=rules.max_det, multi_label=rules.multi_label,
             head=self._head, fusion="none", fusion_iou=0.0, score="none", nms_kind="standard", nms_sigma=None,
-            iou_alpha=session.card.quality_alpha, refine_edges=False,
+            iou_alpha=self._iou_alpha, refine_edges=False,
             overrides=tuple(name for name, value in (
                 ("imgsz", imgsz), ("rect", rect), ("conf", conf), ("iou", iou), ("max_det", max_det), ("multi_label", multi_label),
                 ("fusion", native.get("fusion")), ("score", native.get("score")),

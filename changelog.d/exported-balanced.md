@@ -6,3 +6,5 @@ Changed
   ([docs/PYTHON.md](docs/PYTHON.md#balanced-for-exported-models)).
 - Python: `info` of an exported model says whether it is fitted to COCO (`coco_fit`) and which rules apply to it
   (`checkpoint_profile`). Before, it said `False` and `exported` for all of them.
+- Python: for an exported model with an IoU head, `effective.iou_alpha` says 0.5, which its scores always used. Some exports
+  showed 0.
