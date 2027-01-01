@@ -61,6 +61,7 @@ behind YOLO26s end-to-end (47.73) and NMS (48.50).
 
 We measured average precision across IoU thresholds from 0.50 to 0.95 on all 5,000 images.
 Each detector saw one 640×640 square input in FP32 at confidence 0.001.
+“Current FOLO” in the chart is the `models-v2` release. That tag does not stand for the [V2 architecture](MODEL.md#model-names-and-architectures).
 With refinement off, the current release improved on the previous one by **1.48 AP** for Nano and **2.02 AP**
 for Small. The 0.08-point lead is a measured difference on this split.
 [Training data and budgets differed](BENCHMARKS.md#model-provenance).
