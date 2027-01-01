@@ -166,10 +166,11 @@ pub(crate) fn available_memory() -> u64 {
 }
 
 /// The tightest memory limit that the cgroups of this process set (a container, a systemd scope, any ancestor), in
-/// bytes, whatever is in use. `None` without a limit, and on systems other than Linux. `folo` and the C library size
+/// bytes, whatever is in use. `None` without a limit, and on systems other than Linux. A container with cgroup v2
+/// may not see the groups above its own, so a limit set only there can be missing. `folo` and the C library size
 /// the CPU buffer cache by it (`folo_core::cpu::fit_buffer_cache`).
 pub fn memory_limit() -> Option<u64> {
-    of_own_cgroups(cgroup_limit)
+    of_own_cgroups(cgroup_limit_from_above)
 }
 
 /// [`tightest`] for this process.
@@ -280,8 +281,8 @@ fn cgroup_mounts(mountinfo: &str) -> Vec<CgroupMount> {
         .collect()
 }
 
-/// The least that `at` ([`cgroup_free`] or [`cgroup_limit`]) gives for the process's cgroups, given the text of
-/// `/proc/self/cgroup` and `/proc/self/mountinfo`: for the process's cgroup in every memory-limiting hierarchy
+/// The least that `at` ([`cgroup_free`] or [`cgroup_limit_from_above`]) gives for the process's cgroups, given the text
+/// of `/proc/self/cgroup` and `/proc/self/mountinfo`: for the process's cgroup in every memory-limiting hierarchy
 /// (cgroup v2 `0::path`, v1 lines naming the `memory` controller), translated through each mount of that hierarchy
 /// (its root and mount point, so a co-mounted controller or a mounted subtree resolves), the cgroup's directory
 /// and each ancestor up to the mount point. `None` when no level has a limit.
@@ -335,9 +336,25 @@ fn cgroup_limit(dir: &std::path::Path, v2: bool) -> Option<u64> {
     if v2 {
         cgroup_number(dir, "memory.max")
     } else {
-        // v1 reports "no limit" as a huge number (the largest page-aligned i64).
-        cgroup_number(dir, "memory.limit_in_bytes").filter(|&l| l < 1 << 62)
+        cgroup_number(dir, "memory.limit_in_bytes").filter(is_v1_limit)
     }
+}
+
+/// v1 reports "no limit" as a huge number (the largest page-aligned i64).
+fn is_v1_limit(bytes: &u64) -> bool {
+    *bytes < 1 << 62
+}
+
+/// [`cgroup_limit`], in v1 also the tightest limit of the groups above `dir` from its `memory.stat`: a mounted
+/// subtree hides their directories.
+fn cgroup_limit_from_above(dir: &std::path::Path, v2: bool) -> Option<u64> {
+    let own = cgroup_limit(dir, v2);
+    if v2 {
+        return own;
+    }
+    let stat = std::fs::read_to_string(dir.join("memory.stat")).ok();
+    let above = stat.and_then(|s| stat_value(&s, "hierarchical_memory_limit")).filter(is_v1_limit);
+    own.into_iter().chain(above).min()
 }
 
 /// What the memory limit of the cgroup at `dir` still allows: the limit less the usage, the reclaimable inactive
@@ -529,7 +546,7 @@ mod tests {
             )
         };
         let free = |cgroup: &str, mounts: &str| tightest(cgroup, mounts, cgroup_free);
-        let limit = |cgroup: &str, mounts: &str| tightest(cgroup, mounts, cgroup_limit);
+        let limit = |cgroup: &str, mounts: &str| tightest(cgroup, mounts, cgroup_limit_from_above);
         let v2 = mount("/", "v2", "cgroup2", "rw,nsdelegate");
         for (rel, f, v) in [
             ("v2/user.slice/run.scope", "memory.max", "max\n"),
@@ -572,6 +589,19 @@ mod tests {
         assert_eq!(limit("12:cpu,memory:/docker/abc\n", &v1), Some(2000));
         assert_eq!(limit("12:cpu,memory:/docker\n", &v1), None);
         assert_eq!(free("12:cpu,memory:/docker/abc\n0::/user.slice/run.scope\n", &(v1 + &v2)), Some(40));
+
+        // A mounted v1 subtree hides the tighter group above, and `memory.stat` still names its limit.
+        let hidden = mount("/p/c", "hidden", "cgroup", "rw,memory");
+        write("hidden", "memory.limit_in_bytes", "9223372036854771712\n");
+        write("hidden", "memory.usage_in_bytes", "1\n");
+        write("hidden", "memory.stat", "cache 7\nhierarchical_memory_limit 9223372036854771712\n");
+        assert_eq!(limit("4:memory:/p/c\n", &hidden), None);
+        write("hidden", "memory.stat", "cache 7\nhierarchical_memory_limit 536870912\n");
+        assert_eq!(limit("4:memory:/p/c\n", &hidden), Some(512 << 20));
+        assert_eq!(free("4:memory:/p/c\n", &hidden), None, "what is free needs the usage of the same group");
+        write("hidden", "memory.limit_in_bytes", "1000\n");
+        assert_eq!(limit("4:memory:/p/c\n", &hidden), Some(1000));
+        assert_eq!(free("4:memory:/p/c\n", &hidden), Some(999));
 
         let sub = mount("/tenant", "sub dir", "cgroup2", "rw");
         for (rel, f, v) in [

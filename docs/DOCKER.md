@@ -57,13 +57,14 @@ the last epoch's checkpoint. Docker kills the process after 10 seconds, so give 
 With a memory limit, such as `docker run --memory 512m` or `resources.limits.memory` in Kubernetes, FOLO keeps less
 memory for reuse. On the CPU it holds on to the buffers of finished pictures and training steps, because asking the
 system for new ones takes time. Without a limit that can be up to 1 GiB. With one it is at most a quarter of the
-limit, but never less than 64 MiB. `folo` reads the limit when it starts, and the Python package and the C library
-when they load their first model.
+limit, but never less than 64 MiB and never more than 1 GiB. `folo` reads the limit when it starts, and the Python
+package and the C library when they load or export their first model.
 
 - **Several processes** in one container share its limit, but each takes its own quarter. Four workers with a model each
   can keep as much as the whole limit, so give such a container more memory or start fewer workers.
-- **Limits of a group above** count too, such as a Kubernetes pod or a systemd slice. The smallest one decides, also
-  when other programs in that group already use most of it.
+- **Limits of a group above** count too where FOLO can see them, such as a systemd slice. The smallest one decides, also
+  when other programs in that group already use most of it. With cgroup v2, a container usually sees only its own group.
+  A limit set only on the Kubernetes pod then goes unnoticed, so set it on the container as well.
 - **There is no setting** for it in `folo` and in Python. A Rust program decides for itself: it keeps up to 1 GiB unless
   it calls `folo_core::cpu::set_buffer_cache_limit`, or `fit_buffer_cache` with the result of `folo_data::memory_limit`.
 
@@ -76,7 +77,9 @@ picture needs more than FOLO may keep: in a 512 MB container (128 MiB) not at th
 - **A segmentation model in Python** took 18% longer, about 8 ms per picture, and needed hardly less memory: 303 to
   317 MiB instead of 317 to 325 MiB.
 
-For large pictures, give the container 1 GB. Then FOLO keeps up to 256 MiB, enough for one such picture on eight cores.
+That is one Nano segmentation model, one picture at a time. When we counted its requests for new memory on eight
+threads, 256 MiB, as in a container with 1 GB, avoided most of them at 960. A larger model, a larger size or more cores
+need more.
 
 ## GPUs
 

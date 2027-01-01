@@ -775,8 +775,8 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   has left (a container, a systemd scope, cgroup v2 or v1: the limit less the usage, not counting the inactive file
   cache; the process's cgroups from `/proc/self/cgroup`, located through the cgroup mounts in `/proc/self/mountinfo`,
   so co-mounted v1 controllers and mounted subtrees resolve). `memory_limit` gives the tightest limit itself, whatever
-  is in use. The reservation is process-wide and held until the
-  loader is dropped, so two loaders created before either has filled are not both admitted against the same
+  is in use, in v1 also one of a group above that only `memory.stat` names. The reservation is process-wide and held
+  until the loader is dropped, so two loaders created before either has filled are not both admitted against the same
   memory (a filled cache counts twice, in its reservation and in the memory it took: a further one is refused
   rather than risked). Loaders of one dataset share a single reservation through `DataLoader::new_with_shared_ram`. An image that cannot be read is not cached (the loader substitutes as without a cache).
 - Batches: `images` is `n * 3 * s * s` `f32` in `0..1` (`NCHW`, RGB), or, with `u8_images`, `images_u8` holds the same

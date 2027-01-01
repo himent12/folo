@@ -297,8 +297,11 @@ pub(crate) fn check_non_empty_path(path: &Path, name: &str) -> FfiResult<()> {
     Ok(())
 }
 
+/// Reads a model file for loading or export. Its tensors are the first large buffers of a process, so the CPU buffer
+/// cache is fitted to the container before.
 pub(crate) fn read_model_file(path: &Path) -> FfiResult<folo_nn::io::ModelFile> {
     check_non_empty_path(path, "model_path")?;
+    crate::device::fit_cpu_cache();
     let bytes =
         std::fs::read(path).map_err(|e| FfiError::io(format!("cannot read {}: {e}", path.display())))?;
     folo_nn::io::ModelFile::from_bytes(bytes).map_err(FfiError::from_nn)

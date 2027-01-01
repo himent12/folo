@@ -962,7 +962,7 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
   `FoloGpuOomError`, `FoloNotSupportedError`, `FoloInternalError`, and `FoloPanicError`. The `folo` program adds
   `FoloCliError` and `FoloCliNotFoundError`. `FoloMissingToolError` is also an `ImportError`.
 - **Memory in a container**: on the CPU, each process keeps up to 1 GiB of freed memory for the next picture, and under a
-  memory limit at most a quarter of it ([DOCKER.md](DOCKER.md#memory-limits)). Python has no setting for it.
+  memory limit a quarter of it, at least 64 MiB ([DOCKER.md](DOCKER.md#memory-limits)). Python has no setting for it.
 
 ## Testing
 
