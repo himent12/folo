@@ -146,7 +146,10 @@ pub(super) fn probe_ffmpeg(ffmpeg_bin: &Path) -> Result<(), CliError> {
 pub(super) struct VideoProbe {
     pub(super) width: u32,
     pub(super) height: u32,
+    /// The average rate.
     pub(super) fps: f64,
+    /// Whether the highest rate is another one or unknown. `ffmpeg` may then write at another rate than `fps`.
+    pub(super) uneven: bool,
 }
 
 fn valid_fps(fps: f64) -> Option<f64> {
@@ -208,21 +211,19 @@ pub(super) fn parse_ffprobe_json(raw: &str) -> Option<VideoProbe> {
         if stream_is_rotated_quarter_turn(st) {
             std::mem::swap(&mut width, &mut height);
         }
-        let fps = st
-            .get("avg_frame_rate")
-            .and_then(|v| v.as_str())
-            .and_then(parse_fps_str)
-            .or_else(|| st.get("r_frame_rate").and_then(|v| v.as_str()).and_then(parse_fps_str))
-            .unwrap_or(DEFAULT_FPS);
-        return Some(VideoProbe { width, height, fps });
+        let rate = |key| st.get(key).and_then(|v| v.as_str()).and_then(parse_fps_str);
+        let (average, highest) = (rate("avg_frame_rate"), rate("r_frame_rate"));
+        let fps = average.or(highest).unwrap_or(DEFAULT_FPS);
+        return Some(VideoProbe { width, height, fps, uneven: highest.is_none() || average != highest });
     }
     None
 }
 
-fn parse_stderr_stream_line(line: &str) -> Option<(u32, u32, f64)> {
+/// Size, average rate (`fps`) and highest rate (`tbr`).
+fn parse_stderr_stream_line(line: &str) -> Option<(u32, u32, Option<f64>, Option<f64>)> {
     let after = line.split_once("Video:").map_or(line, |(_, r)| r);
     let mut dims = None;
-    let mut fps = None;
+    let (mut average, mut highest) = (None, None);
     for token in after.split(',') {
         let t = token.trim();
         if dims.is_none() {
@@ -235,16 +236,24 @@ fn parse_stderr_stream_line(line: &str) -> Option<(u32, u32, f64)> {
                 dims = Some((w, h));
             }
         }
-        if fps.is_none() {
-            let mut parts = t.split_whitespace();
-            if let (Some(num), Some(unit)) = (parts.next(), parts.next())
-                && (unit == "fps" || unit == "tbr")
-            {
-                fps = parse_fps_str(num);
+        let mut parts = t.split_whitespace();
+        if let (Some(num), Some(unit)) = (parts.next(), parts.next()) {
+            match unit {
+                "fps" => average = average.or_else(|| parse_fps_str(num)),
+                "tbr" => highest = highest.or_else(|| parse_fps_str(num)),
+                _ => {}
             }
         }
     }
-    dims.map(|(w, h)| (w, h, fps.unwrap_or(DEFAULT_FPS)))
+    dims.map(|(w, h)| (w, h, average, highest))
+}
+
+/// The rate in the time base that the `framecrc` format of `ffmpeg` writes, such as `#tb 0: 1001/30000`.
+fn parse_framecrc_fps(stdout: &[u8]) -> Option<f64> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let (seconds, frames) = text.lines().find_map(|line| line.strip_prefix("#tb 0: "))?.split_once('/')?;
+    let (seconds, frames) = (seconds.parse::<u32>().ok()?, frames.trim_end().parse::<u32>().ok()?);
+    valid_fps(f64::from(frames) / f64::from(seconds))
 }
 
 fn parse_stderr_rotation_line(line: &str) -> Option<f64> {
@@ -272,7 +281,7 @@ pub(super) fn parse_ffmpeg_stderr_probe(stderr: &str) -> Option<VideoProbe> {
         let trimmed = lines[i].trim_start();
         if trimmed.starts_with("Stream #") && trimmed.contains("Video:") {
             let is_attached = trimmed.to_ascii_lowercase().contains("(attached pic)");
-            if let Some((mut width, mut height, fps)) = parse_stderr_stream_line(trimmed) {
+            if let Some((mut width, mut height, average, highest)) = parse_stderr_stream_line(trimmed) {
                 let mut rotated = false;
                 let mut j = i + 1;
                 while j < lines.len() {
@@ -291,7 +300,9 @@ pub(super) fn parse_ffmpeg_stderr_probe(stderr: &str) -> Option<VideoProbe> {
                 if rotated {
                     std::mem::swap(&mut width, &mut height);
                 }
-                let probe = VideoProbe { width, height, fps };
+                let fps = average.or(highest).unwrap_or(DEFAULT_FPS);
+                let uneven = highest.is_none() || average != highest;
+                let probe = VideoProbe { width, height, fps, uneven };
                 if !is_attached {
                     return Some(probe);
                 }
@@ -474,6 +485,34 @@ fn probe_video(
     }
 }
 
+/// Lets `ffmpeg` write one frame to learn its rate for this file. It repeats and drops frames to keep that rate,
+/// which is the highest or the average one, or one that the video stream names. `None` if it gives no answer.
+fn output_fps(
+    ffmpeg_bin: &Path,
+    target: &StreamTarget,
+    input_arg: &std::ffi::OsStr,
+    cancel_slot: &CancelSlot,
+) -> Result<Option<f64>, CliError> {
+    let timeout = stream_timeout();
+    // `-fps_mode` replaced `-vsync` in ffmpeg 5.1.
+    for mode in ["-fps_mode", "-vsync"] {
+        let mut cmd = Command::new(ffmpeg_bin);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        target.transport(&mut cmd, timeout);
+        cmd.arg("-i").arg(input_arg).args(["-map", "0:V:0", "-an", "-sn", "-dn", mode, "cfr"]);
+        cmd.args(["-frames:v", "1", "-f", "framecrc", "-"]);
+        match run_command_with_cancel(cmd, cancel_slot.clone(), timeout) {
+            Ok((status, stdout, _)) if status.success() => return Ok(parse_framecrc_fps(&stdout)),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {
+                return Err(rt_err("interrupted", "video probe interrupted"));
+            }
+            Err(e) if e.kind() == ErrorKind::TimedOut => return Ok(None),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
 /// Streaming video decoder backed by an `ffmpeg` subprocess piping tightly packed RGB24 frames on stdout.
 pub(super) struct FfmpegVideoSource {
     safe_label: String,
@@ -544,6 +583,11 @@ impl FfmpegVideoSource {
         if is_missing_windows_batch(ffmpeg_bin) {
             return Err(ffmpeg_not_found_err(ffmpeg_bin));
         }
+        // The time of a frame in a file is its number divided by this rate.
+        let mut fps = probe.fps;
+        if probe.uneven && !target.is_live() {
+            fps = output_fps(ffmpeg_bin, &target, input_arg, &cancel_slot)?.unwrap_or(fps);
+        }
         let mut cmd = Command::new(ffmpeg_bin);
         isolate_subprocess(&mut cmd);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
@@ -572,7 +616,7 @@ impl FfmpegVideoSource {
             live: target.is_live(),
             width: probe.width,
             height: probe.height,
-            fps: probe.fps,
+            fps,
             frame_bytes,
             stdout,
             guard,
@@ -695,19 +739,27 @@ mod tests {
         let json = r#"{"streams":[{"width":1920,"height":1080,"avg_frame_rate":"30000/1001","r_frame_rate":"30/1"}]}"#;
         let p = parse_ffprobe_json(json).unwrap();
         assert_eq!((p.width, p.height), (1920, 1080));
-        assert!((p.fps - 29.97002997).abs() < 1e-4, "{}", p.fps);
+        assert!(p.uneven && (p.fps - 29.97002997).abs() < 1e-4, "{}", p.fps);
 
         // Portrait smartphone video with displaymatrix -90 rotation swaps coded dimensions to display orientation.
         let rot_side = r#"{"streams":[{"width":1920,"height":1080,"avg_frame_rate":"0/0","r_frame_rate":"25/1","side_data_list":[{"rotation":-90}]}]}"#;
-        assert_eq!(parse_ffprobe_json(rot_side), Some(VideoProbe { width: 1080, height: 1920, fps: 25.0 }));
+        assert_eq!(
+            parse_ffprobe_json(rot_side),
+            Some(VideoProbe { width: 1080, height: 1920, fps: 25.0, uneven: true })
+        );
 
-        let rot_tag =
-            r#"{"streams":[{"width":1280,"height":720,"avg_frame_rate":"30/1","tags":{"rotate":"270"}}]}"#;
-        assert_eq!(parse_ffprobe_json(rot_tag), Some(VideoProbe { width: 720, height: 1280, fps: 30.0 }));
+        let rot_tag = r#"{"streams":[{"width":1280,"height":720,"avg_frame_rate":"30/1","r_frame_rate":"30/1","tags":{"rotate":"270"}}]}"#;
+        assert_eq!(
+            parse_ffprobe_json(rot_tag),
+            Some(VideoProbe { width: 720, height: 1280, fps: 30.0, uneven: false })
+        );
 
         // 180-degree rotation keeps coded dimensions unchanged.
-        let rot_180 = r#"{"streams":[{"width":1280,"height":720,"avg_frame_rate":"30/1","side_data_list":[{"rotation":180}]}]}"#;
-        assert_eq!(parse_ffprobe_json(rot_180), Some(VideoProbe { width: 1280, height: 720, fps: 30.0 }));
+        let rot_180 = r#"{"streams":[{"width":1280,"height":720,"avg_frame_rate":"30/1","r_frame_rate":"90000/1","side_data_list":[{"rotation":180}]}]}"#;
+        assert_eq!(
+            parse_ffprobe_json(rot_180),
+            Some(VideoProbe { width: 1280, height: 720, fps: 30.0, uneven: true })
+        );
 
         // `ffmpeg -i` fallback ignores metadata lines & attached-pic cover art and applies displaymatrix rotation.
         let stderr = "\
@@ -721,7 +773,18 @@ Input #0, mov,mp4, from 'phone.mov':
 ";
         let p3 = parse_ffmpeg_stderr_probe(stderr).unwrap();
         assert_eq!((p3.width, p3.height), (1080, 1920));
-        assert!((p3.fps - 29.97).abs() < 1e-4);
+        assert!(!p3.uneven && (p3.fps - 29.97).abs() < 1e-4);
+        let p4 = parse_ffmpeg_stderr_probe(&stderr.replace("29.97 tbr", "60 tbr")).unwrap();
+        assert!(p4.uneven && p4.fps == p3.fps);
+
+        let framecrc =
+            b"#software: Lavf\r\n#tb 0: 1001/30000\r\n#media_type 0: video\r\n0, 0, 0, 1, 9216, 0x0\r\n";
+        assert_eq!(parse_framecrc_fps(framecrc), parse_fps_str("30000/1001"));
+        for no_rate in
+            ["", "#tb 0: 0/1\n", "#tb 0: 1/0\n", "#tb 0: 1/90000\n", "#tb 0: 1.5/30\n", "#tb 0: fast\n"]
+        {
+            assert_eq!(parse_framecrc_fps(no_rate.as_bytes()), None, "{no_rate}");
+        }
     }
 
     #[test]

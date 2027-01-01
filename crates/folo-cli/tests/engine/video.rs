@@ -17,7 +17,8 @@ use super::common::{
 };
 use super::{TRACK_FLAGS, predict_cmd, run_err, tiny_run};
 
-const PROBE_30: &str = r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1"}]}"#;
+const PROBE_30: &str =
+    r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1","r_frame_rate":"30/1"}]}"#;
 
 #[track_caller]
 fn vid_ok(cmd: &mut Command) -> (Vec<Value>, String) {
@@ -79,6 +80,11 @@ fn write_fake_ffmpeg(dir: &Path) -> PathBuf {
     let ps1 = dir.join("fake_ffmpeg.ps1");
     std::fs::write(&ps1, r#"if ($env:FAKE_FFMPEG_LOG) { [System.IO.File]::AppendAllText($env:FAKE_FFMPEG_LOG, ($args -join ' ') + "`n") }
 if ($args -contains '-version') { Write-Output 'ffmpeg version fake-6.0'; exit 0 }
+$mode = if ($env:FAKE_FFMPEG_RATE_MODE) { $env:FAKE_FFMPEG_RATE_MODE } else { '-fps_mode' }
+if ($env:FAKE_FFMPEG_RATE -and ($args -contains 'framecrc') -and ($args -contains $mode)) {
+  if ($env:FAKE_FFMPEG_RATE -eq 'never') { Start-Sleep -Seconds 60 }
+  Write-Output ('#tb 0: ' + $env:FAKE_FFMPEG_RATE); exit 0
+}
 if ($args -contains 'pipe:1') {
   if ($env:FAKE_FFMPEG_PID) { [System.IO.File]::WriteAllText($env:FAKE_FFMPEG_PID, "$PID") }
   if ($env:FAKE_FFMPEG_FRAMES -and (Test-Path $env:FAKE_FFMPEG_FRAMES)) {
@@ -126,6 +132,10 @@ fn write_fake_ffmpeg(dir: &Path) -> PathBuf {
 v=0; po=0; pi=0; last=""
 for a in "$@"; do case "$a" in -version) v=1;; pipe:1) po=1;; pipe:0) pi=1;; esac; last="$a"; done
 [ "$v" = 1 ] && { echo "ffmpeg version fake-6.0"; exit 0; }
+case "$*" in *" ${FAKE_FFMPEG_RATE_MODE:--fps_mode} cfr "*framecrc*)
+  [ "$FAKE_FFMPEG_RATE" = never ] && exec sleep 60
+  [ -n "$FAKE_FFMPEG_RATE" ] && { printf '#tb 0: %s\n' "$FAKE_FFMPEG_RATE"; exit 0; } ;;
+esac
 if [ "$po" = 1 ]; then
   [ -n "$FAKE_FFMPEG_PID" ] && printf '%s' "$$" > "$FAKE_FFMPEG_PID"
   [ -n "$FAKE_FFMPEG_FRAMES" ] && [ -f "$FAKE_FFMPEG_FRAMES" ] && { cat "$FAKE_FFMPEG_FRAMES" || true; }
@@ -307,6 +317,60 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
             && std::fs::read_to_string(&odd_log).unwrap().contains("-vf pad=ceil(iw/2)*2:ceil(ih/2)*2")
     );
     assert_no_temp_files(&out_dir);
+}
+
+#[test]
+fn video_files_take_their_times_from_the_rate_that_ffmpeg_writes() {
+    let tiny = tiny_run();
+    let (best, (_, img0, img1)) = (&tiny.best, tiny.validation_pair());
+    let root = TestDir::new("cli-predict-video-rate");
+    let fake = FakeFfmpeg::create(&root);
+    let (clip, frames) = (root.join("clip.mp4"), root.join("frames.rgb24"));
+    std::fs::write(&clip, b"fake").unwrap();
+    std::fs::write(&frames, [&img0.data[..], &img1.data[..]].concat()).unwrap();
+    let rtsp = "rtsp://127.0.0.1:8554/live";
+    // Source, average and highest rate in the file, time base and option ffmpeg answers with, whether it is asked,
+    // and the rate of the saved video.
+    for (i, (source, average, highest, answer, mode, asked, rate)) in [
+        (s(&clip), "18/1", "60/1", "1/60", "-fps_mode", true, 60.0),
+        (s(&clip), "18/1", "60/1", "1001/30000", "-vsync", true, 30000.0 / 1001.0),
+        (s(&clip), "25/1", "90000/1", "1/25", "-fps_mode", true, 25.0),
+        (s(&clip), "20/1", "60/1", "", "-fps_mode", true, 20.0),
+        (s(&clip), "20/1", "60/1", "never", "-fps_mode", true, 20.0),
+        (s(&clip), "30/1", "30/1", "1/60", "-fps_mode", false, 30.0),
+        (rtsp, "18/1", "60/1", "1/60", "-fps_mode", false, 18.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (log, saved) = (root.join(format!("{i}.log")), root.join(format!("{i}.mp4")));
+        let probe = json!({"streams": [{
+            "width": 64, "height": 64, "avg_frame_rate": average, "r_frame_rate": highest,
+        }]});
+        let (mut cmd, started) = (fake.video(best, &[source], &frames), Instant::now());
+        if answer == "never" {
+            cmd.env("FOLO_STREAM_TIMEOUT_MS", "3000");
+        }
+        let (lines, _) = vid_ok(
+            cmd.args(["--save-video", s(&saved)])
+                .env("FAKE_FFPROBE_JSON", probe.to_string())
+                .env("FAKE_FFMPEG_RATE", answer)
+                .env("FAKE_FFMPEG_RATE_MODE", mode)
+                .env("FAKE_FFMPEG_LOG", &log),
+        );
+        assert!(started.elapsed() < Duration::from_secs(40), "case {i} waited for ffmpeg");
+        let log = std::fs::read_to_string(&log).unwrap();
+        let question = log.lines().find(|line| line.contains("framecrc"));
+        assert_eq!(question.is_some(), asked, "case {i}: {log}");
+        assert!(question.is_none_or(|line| line.contains("-protocol_whitelist file")), "case {i}: {log}");
+        assert!(log.contains(&format!("-r {rate:.6} -i pipe:0")), "case {i}: {log}");
+        // The decoding command stays the same, so the frames do too.
+        let decode = log.lines().find(|line| line.ends_with("pipe:1")).unwrap();
+        assert!(!decode.contains("-r ") && !decode.contains(mode), "case {i}: {decode}");
+        if source != rtsp {
+            assert_near(&events_of(&lines, "prediction")[1]["timestamp_ms"], 1000.0 / rate, 1e-2);
+        }
+    }
 }
 
 #[test]

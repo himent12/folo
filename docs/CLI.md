@@ -439,9 +439,11 @@ in records. FOLO uses the system's capture input:
   (default 64 MiB, override via `FOLO_VIDEO_MAX_FRAME_BYTES`, failing with `payload_too_large` if exceeded), decodes
   RGB24 frames via `ffmpeg` (using `-protocol_whitelist file` for local files and `-rtsp_transport tcp` for RTSP),
   computes deterministic media timestamps (`source_frame / fps * 1000`) for video files and wall-clock timestamps for
-  live streams, redacts URL credentials from logs and errors, and terminates/reaps child processes cleanly on
-  completion, error, `--max-frames`, or Ctrl+C. Override the binary with `--ffmpeg PATH` or `FOLO_FFMPEG`; when
-  `ffmpeg` is missing, `folo predict` fails with `ffmpeg_not_found` (exit 3) and an install/override hint.
+  live streams (if the frame rate of a file varies, `ffmpeg` repeats or drops frames to keep a steady one. `fps` is
+  that rate, so a time can be off by up to one frame), redacts URL credentials from logs and errors, and
+  terminates/reaps child processes cleanly on completion, error, `--max-frames`, or Ctrl+C. Override the binary with
+  `--ffmpeg PATH` or `FOLO_FFMPEG`; when `ffmpeg` is missing, `folo predict` fails with `ffmpeg_not_found` (exit 3)
+  and an install/override hint.
 - **Annotated video export (`--save-video PATH`)**: streams annotated RGB24 frames (boxes, class/score labels, and
   `#<track_id>` tags when `--track` is active) into an `.mp4`, `.mkv`, or `.webm` file via `ffmpeg` at
   `source_fps / vid_stride` (default `30 / vid_stride`; resolution and frame rate must stay uniform across frames),
