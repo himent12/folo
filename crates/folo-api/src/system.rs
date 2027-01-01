@@ -66,6 +66,7 @@ api_structs! {
     [Eq] CliCommand {
         pub cli: String => "The command line, arguments quoted for a POSIX shell or PowerShell (single quotes where needed).",
         pub argv: Vec<String> => "The same command as separate arguments (`argv[0]` is `folo`), for clients that spawn it without a shell.",
+        @opt pub warning: Option<String> => "What the user should know before running it: the command loads other weights files than the run did. Absent when nothing is known to differ.",
     }
     /// CPU name, logical thread count and current utilisation.
     CpuInfo {

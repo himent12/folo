@@ -10,6 +10,7 @@ use folo_server::api::*;
 use folo_server::{RealStore, Store};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::common::{Http, dir_names, merge, multipart, save_model_at};
 use crate::{TIMEOUT, tiny};
@@ -697,4 +698,111 @@ async fn cli_reproduction_recipes_for_legacy_transfer_and_folo2() {
     assert_eq!(sets(&cli(&app, "run_v2_wd_eff").await), ["weight_decay=0.0005", "wd_eff=0.006"]);
     let c7 = cli(&app, "run_v2_cont_named_lr").await;
     assert!(c7.cli.contains("--optimizer adamw") && c7.cli.contains("--lr0 0.001") && sets(&c7).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_of_a_run_says_when_it_loads_another_weights_file() {
+    let t = TestDir::new("runs-files");
+    let (home, cache, data) = (t.join("home"), t.join("weights"), t.join("data"));
+    for d in [&cache, &data] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let sha = |bytes: &str| Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let (start, teacher) = (t.join("start.folo"), t.join("teacher.folo"));
+    std::fs::write(&start, "start").unwrap();
+    std::fs::write(&teacher, "teacher").unwrap();
+    let (start_name, teacher_name) = (folo_api::json::path(&start), folo_api::json::path(&teacher));
+    let published = folo_api::weights::find("folo-n").unwrap().sha256;
+    let (old, both) = (sha("old"), format!("folo-n, {teacher_name}"));
+    let differs = |name: &str, now: &str, flag: &str| {
+        format!(
+            "{name} is not the file this run used (SHA-256 {} now, {} then), so the result will differ. Put the \
+             earlier file back or pass its path with {flag}.",
+            &now[..8],
+            &old[..8]
+        )
+    };
+    let unnamed = format!(
+        "This run started from weights that the command does not name (SHA-256 {}). Add them with --weights.",
+        &old[..8]
+    );
+    let switched = format!(
+        "This run changed its teacher on the way (SHA-256 {} before), so no single command repeats it.",
+        &old[..8]
+    );
+
+    let path = Some(start.as_path());
+    let none = json!([]);
+    type Case<'a> = (&'a str, Option<&'a str>, Option<&'a Path>, &'a str, Value, Option<String>);
+    let cases: [Case; 9] = [
+        ("run_same", Some("m_1"), path, "", json!({ "weights": sha("start"), "teachers": none }), None),
+        (
+            "run_changed",
+            Some("m_1"),
+            path,
+            "",
+            json!({ "weights": old, "teachers": none }),
+            Some(differs(&start_name, &sha("start"), "--weights")),
+        ),
+        ("run_published", Some("folo-n"), None, "", json!({ "weights": published, "teachers": none }), None),
+        (
+            "run_republished",
+            Some("folo-n"),
+            None,
+            "",
+            json!({ "weights": old, "teachers": none }),
+            Some(differs("folo-n", published, "--weights")),
+        ),
+        ("run_random", None, None, "", json!({ "weights": "none", "teachers": none }), None),
+        ("run_unnamed", None, None, "", json!({ "weights": old, "teachers": none }), Some(unnamed)),
+        (
+            "run_teachers",
+            None,
+            None,
+            &both,
+            json!({ "weights": "none", "teachers": [published, old] }),
+            Some(differs(&teacher_name, &sha("teacher"), "--teacher")),
+        ),
+        (
+            "run_switched",
+            None,
+            None,
+            &teacher_name,
+            json!({ "weights": "none", "teachers": [sha("teacher")], "earlier_teachers": [old] }),
+            Some(switched),
+        ),
+        ("run_unrecorded", Some("m_1"), path, "", Value::Null, None),
+    ];
+    for (id, weights, path, teacher, files, _) in &cases {
+        let cfg = json!({ "dataset_id": "ds_legacy", "epochs": 3, "imgsz": 64, "weights": weights });
+        let dir = write_run_with(&home, id, &data, cfg, None, *path, None);
+        let mut train = serde_json::to_value(folo_vision::TrainConfig::default()).unwrap();
+        train["distill"] = json!({ "teacher": teacher });
+        let mut config = json!({ "train": train });
+        if !files.is_null() {
+            config["source_sha256"] = files.clone();
+        }
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        // A cloud run has the record in its checkpoint only.
+        if *id == "run_changed" {
+            std::fs::remove_file(dir.join("config.json")).unwrap();
+            config["train"]["source_sha256"] = files.clone();
+            write_checkpoint(&dir.join("weights/last.folo"), &config["train"]);
+        }
+    }
+    let app = Http::from_store(Arc::new(RealStore::open(home).device("cpu").published_weights(&cache)));
+    for (id, .., want) in &cases {
+        assert_eq!(&cli(&app, id).await.warning, want, "{id}");
+    }
+
+    // Files that change while the server runs: a start file, and published weights that are downloaded now.
+    std::fs::write(&start, "another start").unwrap();
+    std::fs::write(cache.join("folo-n.folo"), "a mirror").unwrap();
+    for (id, name) in [("run_same", start_name.as_str()), ("run_published", "folo-n")] {
+        let warning = cli(&app, id).await.warning.unwrap_or_default();
+        assert!(warning.starts_with(&format!("{name} is not the file this run used")), "{id}: {warning}");
+    }
+    // A missing file stops the command, which says so itself.
+    std::fs::remove_file(&start).unwrap();
+    assert_eq!(cli(&app, "run_same").await.warning, None);
 }

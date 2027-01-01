@@ -1027,6 +1027,13 @@ i7-14700KF, scaled by compute to other sizes; `note` says which and how).
   trains from random weights, without the `transfer_*` settings, which act on starting weights only. A LoRA run gets
   `400 invalid_config`, because LoRA needs pretrained weights.
 
+  `warning` is one text for the user, and absent when there is nothing to say. It is there when the command does not
+  load the [weights files that the run used](FORMAT.md#weights-files-a-run-used): `--weights` or a `--teacher` is
+  another file now, the command names no weights although the run started from some, or the run changed its teacher on
+  the way. Each file is given with the first eight characters of its SHA-256. Published weights that are not downloaded
+  count as the ones `folo weights pull` would fetch. A run that did not record its files gets no warning, and neither
+  does a missing file, because the command stops there itself.
+
   A run whose optimizer this server does not know (made by a newer FOLO) gets `400 invalid_config` instead of a
   command that would train `auto`. `cli` is quoted for PowerShell, as Studio shows commands: arguments with spaces or shell characters are single-quoted, a quote inside doubled
   (`'O''Brien'`, also for the typographic quotes PowerShell reads as quotes); POSIX shells read the same words

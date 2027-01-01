@@ -4,8 +4,12 @@
 //! resulting config with the server's.
 
 use folo_api::{CliCommand, DatasetFormat, Head, Optimizer, TrainConfig};
-use folo_vision::train::OptimizerChoice;
+use folo_vision::train::{OptimizerChoice, SOURCES_KEY, SourceFiles};
 use serde_json::Value;
+
+mod sources;
+
+pub(crate) use sources::{Digests, files_warning};
 
 crate::util::delegate_methods! {
     fn default_api_config() -> TrainConfig => serde_json::from_value(serde_json::json!({ "dataset_id": "" })).expect("TrainConfig has defaults");
@@ -27,7 +31,7 @@ crate::util::delegate_methods! {
     fn starts_from_weights(cmd: &CliCommand) -> bool => cmd.argv.iter().any(|a| a == "--weights" || a.starts_with("--weights="));
     fn push_set(cmd: &mut CliCommand, k: &str, v: impl std::fmt::Display) => cmd.argv.extend(["--set".to_string(), format!("{k}={v}")]);
     fn push_flag(cmd: &mut CliCommand, flag: &str, v: impl Into<String>) => cmd.argv.extend([flag.to_string(), v.into()]);
-    fn refresh_cli(cmd: CliCommand) -> CliCommand => CliCommand { cli: shell_join(&cmd.argv), argv: cmd.argv };
+    fn refresh_cli(cmd: CliCommand) -> CliCommand => CliCommand { cli: shell_join(&cmd.argv), ..cmd };
     /// `argv` as one command line, quoted for PowerShell (as Studio shows commands).
     pub fn shell_join(argv: &[String]) -> String => argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
 }
@@ -225,7 +229,7 @@ pub fn train_command(
     if config.cos_lr == Some(true) {
         argv.push("--cos-lr".into());
     }
-    CliCommand { cli: shell_join(&argv), argv }
+    CliCommand { cli: shell_join(&argv), argv, warning: None }
 }
 
 /// Finalize the swarm command only after recorded settings have been applied. Never
@@ -294,15 +298,24 @@ fn check_lora(cmd: &CliCommand) -> crate::error::Result<()> {
     .hint("run folo train with --weights <the original weights> and the run's lora_* settings, or continue the checkpoint again"))
 }
 
-fn recorded_train(run_dir: &std::path::Path) -> Option<serde_json::Value> {
+fn recorded_train(run_dir: &std::path::Path) -> Option<Value> {
+    Some(recorded(run_dir)?.0)
+}
+
+/// The settings a run trained with, and the weights files it loaded if it recorded them.
+fn recorded(run_dir: &std::path::Path) -> Option<(Value, Option<SourceFiles>)> {
+    let sources = |v: &Value| serde_json::from_value(v.get(SOURCES_KEY)?.clone()).ok();
     if let Ok(bytes) = std::fs::read(run_dir.join("config.json")) {
-        let mut v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        return Some(v.get_mut("train")?.take());
+        let mut v: Value = serde_json::from_slice(&bytes).ok()?;
+        let files = sources(&v);
+        return Some((v.get_mut("train")?.take(), files));
     }
     ["last.folo", "best.folo"].iter().find_map(|f| {
         let header =
             folo_nn::io::safetensors::Container::read_header(&run_dir.join("weights").join(f)).ok()?;
-        serde_json::from_str(header.metadata?.get("folo.train")?).ok()
+        let train: Value = serde_json::from_str(header.metadata?.get("folo.train")?).ok()?;
+        let files = sources(&train);
+        Some((train, files))
     })
 }
 

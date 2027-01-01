@@ -202,7 +202,10 @@ impl Store for RealStore {
             arch.as_deref(),
             auto_batch,
         )?;
-        crate::cli::with_swarm_options(cmd, &config, arch.as_deref(), e.max_preempt_retries())
+        let mut cmd = crate::cli::with_swarm_options(cmd, &config, arch.as_deref(), e.max_preempt_retries())?;
+        cmd.warning =
+            crate::cli::files_warning(dir, weights.as_deref(), self.models.published_dir(), &self.digests);
+        Ok(cmd)
     }
 
     fn benchmark(&self, req: BenchmarkRequest) -> Result<BenchmarkReport> {
