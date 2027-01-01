@@ -508,12 +508,15 @@ impl GpuContext {
                 static_cache: Mutex::default(),
                 plan_epoch: AtomicU64::new(0),
                 plans_on: AtomicBool::new(!env_flag(super::ENV_NO_PLAN)),
+                plan_levels: AtomicBool::new(env_flag(super::ENV_PLAN_LEVELS)),
                 #[cfg(not(target_arch = "wasm32"))]
                 submit_behind: AtomicBool::new(!env_flag(super::ENV_NO_SUBMIT_THREADS)),
                 #[cfg(not(target_arch = "wasm32"))]
                 submitter: Default::default(),
                 #[cfg(test)]
                 pipeline_sets: AtomicU64::new(0),
+                #[cfg(test)]
+                plan_room: AtomicU64::new(u64::MAX),
             }),
         };
         if env_flag(super::ENV_NO_BIND_CACHE) {
