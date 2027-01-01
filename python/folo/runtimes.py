@@ -191,45 +191,52 @@ def _only_input(path: Path, inputs: Sequence[Any]) -> Any:
 
 
 def _allowed_cpus() -> Set[int]:
-    """The processors that this process may use. Only Linux can say that it is not all of them."""
-    return os.sched_getaffinity(0) if sys.platform == "linux" else set(range(os.cpu_count() or 1))
+    """The processors that this process may use. Only Linux can say that it is not all of them, and a sandbox can forbid to ask."""
+    if sys.platform == "linux":
+        with contextlib.suppress(OSError):
+            return os.sched_getaffinity(0)
+    return set(range(os.cpu_count() or 1))
 
 
 def _quota(listing: Path = Path("/proc/self/cgroup"), mount: Path = Path("/sys/fs/cgroup")) -> Optional[int]:
     """How many cores the CPU quota of a container leaves (cgroup v2), or None without one. As in Rust's standard library,
     the quotas of the groups above count too, and a part of a core is not counted."""
     found = []
-    with contextlib.suppress(OSError, StopIteration):
-        group = next(line[3:] for line in listing.read_text().splitlines() if line.startswith("0::"))
+    with contextlib.suppress(OSError, ValueError, StopIteration):
+        # The name of a group can hold any bytes, also some that other functions take for the end of a line.
+        group = next(line[3:] for line in os.fsdecode(listing.read_bytes()).split("\n") if line.startswith("0::"))
         folder = mount / group.lstrip("/")
         for folder in (folder, *folder.parents) if (folder / "cgroup.controllers").exists() else ():
             if folder != mount and mount not in folder.parents:
                 break
-            with contextlib.suppress(OSError, ValueError, ZeroDivisionError):  # Without a limit the file says "max".
-                limit, period = (folder / "cpu.max").read_text().split()[:2]
-                found.append(int(limit) // int(period))
+            with contextlib.suppress(OSError, ValueError):  # Without a limit the file says "max".
+                limit, period = map(int, (folder / "cpu.max").read_bytes().split()[:2])
+                if limit >= 0 and period > 0:
+                    found.append(limit // period)
     return min(found, default=None)
 
 
 def _own_threads() -> int:
     """How many threads FOLO's own engine uses here."""
-    if re.fullmatch(r"\+?[0-9]+", given := os.environ.get("RAYON_NUM_THREADS", "")) and int(given):
+    if re.fullmatch(r"\+?[0-9]{1,20}", given := os.environ.get("RAYON_NUM_THREADS", "")) and 0 < int(given) < 2**64:
         return int(given)
     cpus, quota = len(_allowed_cpus()), _quota()
     return max(1, cpus if quota is None else min(cpus, quota))
 
 
-def _cores(cpus: Iterable[int], folder: Path = Path("/sys/devices/system/cpu")) -> int:
-    """How many cores these processors belong to. Two of them can share one."""
-    cpus = list(cpus)
-    try:
-        return len({(folder / f"cpu{i}" / "topology" / "thread_siblings_list").read_text() for i in cpus})
-    except OSError:  # Not Linux. With two processors per core, a number below this one is never more than the cores.
-        return len(cpus) // 2 + 1
+def _cores(cpus: Optional[Set[int]], folder: Path = Path("/sys/devices/system/cpu")) -> int:
+    """How many cores these processors belong to, or with None all that are switched on. Two processors can share a core.
+    Only Linux says which. Elsewhere this is the number of processors."""
+    names = ["cpu[0-9]*"] if cpus is None else [f"cpu{i}" for i in cpus]
+    with contextlib.suppress(OSError):
+        if found := {path.read_bytes() for name in names for path in folder.glob(f"{name}/topology/thread_siblings_list")}:
+            return len(found)
+    return (os.cpu_count() or 1) if cpus is None else len(cpus)
 
 
-def _thread_limit(cpus: Iterable[int]) -> Optional[int]:
-    """The number of threads for a runtime that starts one for each core of ``cpus``, or None if that is right already.
+def _thread_limit(cpus: Optional[Set[int]]) -> Optional[int]:
+    """The number of threads for a runtime that starts one for each core of ``cpus`` (None: of the computer), or None if
+    that is right already.
 
     A runtime does not see a quota, and ONNX Runtime not even which processors it may use. Threads that outnumber the
     cores of the process wait for each other, which makes a model several times slower.
@@ -247,7 +254,7 @@ def _open_onnx(path: Path, device: str) -> Session:
     options = ort.SessionOptions()
     options.log_severity_level = 3
     # Also for a GPU: without the vendor's libraries the session falls back to the processor.
-    if threads := _thread_limit(range(os.cpu_count() or 1)):
+    if threads := _thread_limit(None):
         options.intra_op_num_threads = threads
     session = ort.InferenceSession(str(path), options, providers=[*providers, "CPUExecutionProvider"])
     # Without the vendor's libraries it falls back to the processor and only logs that.

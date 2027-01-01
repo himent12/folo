@@ -152,7 +152,7 @@ class TestThreads(unittest.TestCase):
             (folder / "cgroup.controllers").write_text("cpu\n")
             (folder / "cpu.max").unlink() if (folder / "cpu.max").exists() else None
             if name in limits: (folder / "cpu.max").write_text(limits[name])
-        (self.tmp / "self").write_text(group)
+        (self.tmp / "self").write_bytes(group.encode())  # Linux ends lines with a line feed only.
         return _quota(self.tmp / "self", mount)
 
     def test_the_quota_of_a_container(self) -> None:
@@ -160,6 +160,7 @@ class TestThreads(unittest.TestCase):
             ({}, None), ({"b": "max 100000\n"}, None), ({"b": "200000 100000\n"}, 2), ({"b": "350000 100000\n"}, 3), ({"b": "50000 100000\n"}, 0),
             ({"a": "300000 100000\n", "b": "max 100000\n"}, 3), ({"a": "300000 100000\n", "b": "800000 100000\n"}, 3), ({"top": "100000 50000\n"}, 2),
             ({"b": ""}, None), ({"b": "many 100000\n"}, None), ({"b": "100000 0\n"}, None),
+            ({"a": "300000 100000\n", "b": "-100000 100000\n"}, 3), ({"b": "-100000 -100000\n"}, None), ({"b": "100000\n"}, None),
         ):
             with self.subTest(limits): self.assertEqual(self.quota("0::/a/b\n", **limits), want)
         self.assertEqual(self.quota("0::/\n", top="400000 100000\n", a="100000 100000\n"), 4, "only the groups above count")
@@ -168,12 +169,37 @@ class TestThreads(unittest.TestCase):
         from folo.runtimes import _quota
         self.assertIsNone(_quota(self.tmp / "missing", self.tmp))
 
+    def test_any_name_of_a_group_is_read(self) -> None:
+        from folo.runtimes import _quota
+
+        names = [b"app", "a\u2028b".encode(), b"a\x0bb", b"app-\xff"]
+        for name in names if sys.platform == "linux" else names[:1]:  # Other systems do not allow all of these names.
+            with self.subTest(name):
+                folder = self.tmp / "cgroup" / os.fsdecode(name)
+                folder.mkdir(parents=True)
+                (folder / "cgroup.controllers").touch()
+                (folder / "cpu.max").write_text("200000 100000")
+                (self.tmp / "self").write_bytes(b"1:name=x:/\n0::/" + name + b"\n")
+                self.assertEqual(_quota(self.tmp / "self", self.tmp / "cgroup"), 2)
+        (self.tmp / "self").write_bytes(b"0::/a\0b\n")
+        self.assertIsNone(_quota(self.tmp / "self", self.tmp / "cgroup"), "no folder can have this name")
+
+    def test_a_sandbox_can_forbid_to_ask_for_the_processors(self) -> None:
+        from folo import runtimes
+
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.object(os, "sched_getaffinity", side_effect=PermissionError, create=True), \
+                mock.patch.object(os, "cpu_count", return_value=8), mock.patch.dict(os.environ):
+            os.environ.pop("RAYON_NUM_THREADS", None)
+            for quota, want in ((None, 8), (3, 3)):
+                with self.subTest(quota=quota), mock.patch.object(runtimes, "_quota", return_value=quota): self.assertEqual(runtimes._own_threads(), want)
+
     def test_the_number_of_the_own_engine(self) -> None:
         from folo import runtimes
 
         for given, cpus, quota, want in (
             (None, 8, None, 8), (None, 8, 3, 3), (None, 2, 3, 2), (None, 8, 0, 1), ("5", 8, 3, 5), ("+5", 8, None, 5), ("20", 8, None, 20),
             ("0", 8, 3, 3), ("", 8, 3, 3), ("-1", 8, 3, 3), ("two", 8, 3, 3), (" 2", 8, 3, 3), ("2.5", 8, None, 8),
+            (str(2**64), 8, 3, 3), (str(2**64 - 1), 8, 3, 2**64 - 1), ("9" * 4400, 8, 3, 3),
         ):
             with self.subTest(given=given, cpus=cpus, quota=quota), mock.patch.dict(os.environ), \
                     mock.patch.multiple(runtimes, _allowed_cpus=lambda: set(range(cpus)), _quota=lambda: quota):
@@ -188,9 +214,19 @@ class TestThreads(unittest.TestCase):
             folder = self.tmp / f"cpu{i}" / "topology"
             folder.mkdir(parents=True)
             (folder / "thread_siblings_list").write_text(siblings + "\n")
-        self.assertEqual([_cores(cpus, self.tmp) for cpus in (range(5), {0, 1}, {1, 2}, {4})], [3, 1, 2, 1])
-        # Without these files nobody knows, and then half of them is the most that is never too many.
-        self.assertEqual([_cores(range(n), self.tmp / "none") for n in (1, 2, 8)], [1, 2, 5])
+        (self.tmp / "cpufreq").mkdir()
+        (self.tmp / "cpu5").mkdir()  # Switched off: it has no topology.
+        self.assertEqual([_cores(cpus, self.tmp) for cpus in (None, {0, 1}, {1, 2}, {4})], [3, 1, 2, 1])
+
+    def test_where_nobody_knows_the_cores_any_lower_number_counts(self) -> None:
+        from folo import runtimes
+
+        cores = runtimes._cores
+        with mock.patch.multiple(runtimes, _cores=lambda cpus: cores(cpus, self.tmp / "none"), _allowed_cpus=lambda: set(range(8)), _quota=lambda: None), \
+                mock.patch.object(os, "cpu_count", return_value=8), mock.patch.dict(os.environ):
+            for given, want in (("", None), ("6", 6), ("7", 7), ("8", None), ("20", None)):
+                os.environ["RAYON_NUM_THREADS"] = given
+                with self.subTest(given): self.assertEqual([runtimes._thread_limit(cpus) for cpus in (None, set(range(8)))], [want, want])
 
 
 @unittest.skipIf(np is None, "NumPy is not installed")

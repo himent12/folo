@@ -537,11 +537,14 @@ All of them need NumPy, and Pillow for image files. The extras `onnx`, `openvino
 - JPEG files are decoded by Pillow, which rounds some pixels differently from FOLO's decoder. On 40 COCO photos that moved
   mAP50-95 by up to 0.0015. With PNG copies of them the difference was 0.00000001.
 - `half=True` stores ONNX numbers in 16 bits, so scores move by about 0.0001 and corners by a fraction of a pixel.
-- **In a container with a CPU limit**, ONNX Runtime and OpenVINO get as many threads as FOLO's own engine uses. By themselves
-  they start one for every core of the computer, and under a limit of one core that is several times slower. On Linux, FOLO
-  reads the CPU quota (cgroup v2, which `docker run --cpus` sets) and the processors that the process may use (`taskset`).
-  `RAYON_NUM_THREADS` comes before both. On Windows and macOS, and with cgroup v1, only that variable counts. FOLO never asks
-  for more threads than the computer has cores, and without a limit it changes nothing.
+- **In a container with a CPU limit**, ONNX Runtime and OpenVINO never get more threads than FOLO's own engine uses. By
+  themselves they start one for every core of the computer, and under a limit of one core that is several times slower. On
+  Linux, FOLO reads the processors that the process may use (`taskset`) and the CPU quota, which `docker run --cpus` sets
+  (cgroup v2 only). `RAYON_NUM_THREADS` comes before both, and on Windows and macOS only that variable counts. Without a
+  limit FOLO changes nothing.
+- FOLO only ever lowers the number of threads, as long as it knows how many cores there are. On Windows and macOS it only
+  knows the processors. With 8 cores and 16 processors, `RAYON_NUM_THREADS=12` then gives 12 threads, although ONNX Runtime
+  would start 8 by itself.
 - A graph of a fixed size takes only its own `imgsz`, always sees the whole square canvas, and fills up a fixed batch by
   itself. `dynamic=True` leaves both open.
 - The graph of a one-to-one head gives its 300 best pairs of box and class (`max_det` in the export). With a `conf` so low
