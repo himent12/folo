@@ -727,7 +727,7 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 | Source type | Notes |
 |---|---|
 | `str` / `pathlib.Path` | Image file decoded natively by `folo-data` (JPEG, PNG, BMP, WebP). |
-| `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`), or with `bgr=True` BGR or BGRA, as OpenCV has them. C-contiguous and row-strided slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. So do views that turn the colors around (`img[..., ::-1]`) or leave out the alpha (`rgba[..., :3]`). |
+| `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`), or with `bgr=True` BGR or BGRA, as OpenCV has them. C-contiguous and row-strided slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. So do views of three colors that turn them around (`img[..., ::-1]`) or leave out the alpha (`rgba[..., :3]`). |
 | `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically, and 16-bit gray is scaled to 8 bits, as in a file. Pillow 13.0 and newer lend their pixels with **zero extra copy**, except images over Pillow's 16 MiB block size (about 4 megapixels), which are copied. Older versions always copy: their export can crash the process. |
 | `folo.ImageInput(data, width, height, channels=3, stride_bytes=0, bgr=False)` | Raw `bytes`, `bytearray`, or `memoryview` buffer with explicit geometry and optional row stride. |
 | `(buffer, width, height[, channels[, stride_bytes]])` | Compact tuple shorthand for `ImageInput`. |

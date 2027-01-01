@@ -134,12 +134,19 @@ def _serializes_itself(source: Any) -> bool:
     return isinstance(ndarray, type) and isinstance(source, ndarray) and type(source).tobytes is not ndarray.tobytes
 
 
-def _owns_byte(source: Any, address: int) -> bool:
-    """Whether the array that ``source`` is a view of reaches over the byte at ``address``, which is not before its start."""
-    owner = getattr(source, "base", None)
-    if type(owner) is not _loaded("numpy", "ndarray"): return False
-    steps = sum((size - 1) * step for size, step in zip(owner.shape, owner.strides) if step > 0)
-    return address < owner.__array_interface__["data"][0] + steps + owner.itemsize
+def _base_holds(source: Any, start: int, end: int) -> bool:
+    """Whether ``source`` is a view of a NumPy array that holds the bytes from ``start`` up to ``end``.
+
+    Another type can have any ``base``, also one that does not stay alive, and a C extension can give a NumPy array one
+    that it is not a view of.
+    """
+    ndarray = _loaded("numpy", "ndarray")
+    if type(source) is not ndarray or type(owner := source.base) is not ndarray or owner.size == 0: return False
+    low = high = owner.__array_interface__["data"][0]
+    for size, step in zip(owner.shape, owner.strides):
+        if step < 0: low += (size - 1) * step
+        else: high += (size - 1) * step
+    return low <= start and end <= high + owner.itemsize
 
 
 def _color_view(source: Any, ptr: int, width: int, height: int, strides: Tuple[int, int, int]) -> Optional[Tuple[int, int, bool]]:
@@ -147,10 +154,11 @@ def _color_view(source: Any, ptr: int, width: int, height: int, strides: Tuple[i
     and whether the view turns the colors around. ``img[..., ::-1]`` does, and ``rgba[..., :3]`` skips the alpha.
     """
     row, step, color = strides
-    if step not in (3, 4) or color not in (1, -1) or row < width * step: return None
+    if not (_is_strict_int(step) and _is_strict_int(color)) or step not in (3, 4) or color not in (1, -1) or row < width * step: return None
     start = ptr if color == 1 else ptr - 2
+    if start <= 0: return None
     # The view does not show the fourth byte of its last pixel, so it may lie outside of the memory.
-    if step == 4 and not _owns_byte(source, start + (height - 1) * row + width * 4 - 1): return None
+    if step == 4 and not _base_holds(source, start, start + (height - 1) * row + width * 4): return None
     return start, step, color == -1
 
 

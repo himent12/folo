@@ -230,6 +230,36 @@ class TestImageNormalization(unittest.TestCase):
             assert isinstance(norm, MemoryImageSource)
             self.assertEqual(norm.to_tight_rgb_bytes()[0], want)
 
+    def test_an_array_type_cannot_claim_bytes_that_it_does_not_have(self) -> None:
+        if (np := _helpers.optional_import("numpy")) is None:
+            self.skipTest("NumPy not installed")
+        memory = np.arange(200, dtype=np.uint8)
+        start, later = memory.ctypes.data, memory[100:]
+
+        class Foreign:
+            def __init__(self, strides: Any, address: int, base: Any = None) -> None:
+                self.base = base
+                self.__array_interface__ = {"shape": (3, 7, 3), "typestr": "|u1", "strides": strides, "data": (address, False), "version": 3}
+
+            def tobytes(self) -> bytes:
+                return bytes(63)
+
+        class Derived(np.ndarray):
+            base = memory
+
+        # The last pixel of each ends at byte 83. ``base`` starts after it, or holds the next byte but is not known to stay.
+        derived = Derived((3, 7, 3), np.uint8, memory[:83].data, 0, (28, 4, 1))
+        for name, source, want in (
+            ("later base", Foreign((28, 4, 1), start, later), bytes(63)), ("foreign base", Foreign((28, 4, 1), start, memory), bytes(63)),
+            ("derived base", derived, derived.tobytes()),
+            ("float step", Foreign((21, 3.0, -1), start + 2), bytes(63)), ("float color", Foreign((21, 3, -1.0), start + 2), bytes(63)),
+            ("no address 0", Foreign((21, 3, -1), 2), bytes(63)), ("no address -1", Foreign((21, 3, -1), 1), bytes(63)),
+        ):
+            with self.subTest(name):
+                norm = _memory(source)
+                self.assertFalse(norm.ptr < 3 or start <= norm.ptr < start + memory.nbytes)
+                self.assertEqual((type(norm.channels), norm.data_len, norm.to_tight_rgb_bytes()[0]), (int, 63, want))
+
     def test_one_bgr_row_may_declare_any_stride(self) -> None:
         _helpers.optional_import("numpy")
         for hidden in ({}, {"numpy": None}):
