@@ -116,6 +116,8 @@ class Tracker(_NativeHandle):
             use_low_scores=use_low_scores,
         )
         self._open(self._lib.folo_tracker_new_kind, _KINDS[kind], encode_options_json(opts))
+        # The lowest score of a box that it has a use for. Without the option, the library sets it by this rule.
+        self._low_thresh = low_thresh if low_thresh is not None else 0.1 if high_thresh is None else min(0.1, high_thresh)
         # The library accepted the options, so each of them belongs to this kind.
         self._uses_frames = bool(with_reid) or (gmc or ("sparse_block_flow" if kind == "botsort" else "none")) != "none"
 
