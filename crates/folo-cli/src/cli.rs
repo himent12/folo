@@ -126,7 +126,7 @@ define_value_enums! {
         Auto => "MuSGD for CNN runs (`auto` rule 7: lr0 0.012 on folo2-* from scratch, 0.01 otherwise), and AdamW (lr0 5e-4, wd 0.05, LLRD 0.85) on folo2-* runs with a ViT or ConvNeXt backbone (docs/MODEL.md §8.2).",
         Sgd => "SGD with Nesterov momentum.",
         Adamw => "AdamW.",
-        Musgd => "MuSGD: SGD plus a Muon (orthogonalised momentum) update on conv weights (docs/MODEL.md §8.2).",
+        Musgd => "MuSGD: SGD plus a Muon (orthogonalised momentum) update on conv weights (docs/MODEL.md §8.2). Its step weights are 0.2 / 1 unless `musgd.muon` and `musgd.sgd` are set, while `auto` trains a CNN detector from scratch with 0.5 / 0.5.",
     }
     /// Zero-teacher training recipe (`folo train --recipe`).
     pub enum RecipeArg [Default] {

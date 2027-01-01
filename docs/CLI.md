@@ -160,6 +160,12 @@ and fusion. It conflicts with tiling, TTA, paired and pyramid views. When enable
 the validation record and prediction summary include `"refine_edges":true` (plus
 `"edge_max_area_frac"`, `"edge_table"`, and `"edge_table_fingerprint"` when those flags are set).
 
+`--optimizer auto` and `--optimizer musgd` are not the same for a CNN detector trained from scratch. Both
+run MuSGD, but `auto` uses the step weights 0.5 / 0.5 and `musgd` uses 0.2 / 1. In short tests 0.5 / 0.5
+did better ([MODEL.md](MODEL.md#82-optimizer-and-parameter-groups)). To keep your own `--lr0` with them, use
+`--optimizer musgd --set musgd.muon=0.5 --set musgd.sgd=0.5`. A new run that names `musgd` without them says so
+at the start of its log.
+
 For the [compact Nano box head](MODEL.md#compact-nano-box-head), use
 `folo train --data DATA --model folo-n --set compact_box=true` (and optionally `--set cls_channels=80` on v1 models to pin the classification branch width across class counts such as Objects365 to COCO transfer). A compact
 `--weights` checkpoint selects it automatically on FOLO-n. Set

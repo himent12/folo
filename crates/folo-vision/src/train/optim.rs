@@ -1,11 +1,36 @@
 //! Optimizer and parameter-group construction for [`super::Trainer`].
 
 use folo_nn::Module;
-use folo_nn::optim::{AdamW, MuSgd, OptimKind, Optimizer, Sgd, StandardGroups};
+use folo_nn::optim::{
+    AUTO_MUSGD_SCRATCH_WEIGHTS, AdamW, MuSgd, MuSgdWeights, OptimKind, Optimizer, Sgd, StandardGroups,
+};
 
-use super::{ResolvedOptim, TrainConfig};
+use super::{OptimizerChoice, ResolvedOptim, TrainConfig};
 use crate::error::Result;
 use crate::model::Detector;
+
+/// What a run that names `musgd` and keeps its default step weights is told, if `auto` would train it with MuSGD and the
+/// step weights for runs from scratch (docs/MODEL.md §8.2). Asking `auto` covers start weights, older rules and the
+/// backbones that it trains with AdamW.
+pub(super) fn step_weight_hint(
+    cfg: &TrainConfig,
+    resolved: &ResolvedOptim,
+    images: usize,
+    classes: usize,
+) -> Option<String> {
+    let (used, scratch) = (MuSgdWeights::default(), AUTO_MUSGD_SCRATCH_WEIGHTS);
+    let named = cfg.optimizer == OptimizerChoice::Musgd && resolved.musgd == used;
+    let auto = named.then(|| {
+        TrainConfig { optimizer: OptimizerChoice::Auto, ..cfg.clone() }.resolve_optimizer(images, classes)
+    })?;
+    (auto.kind == OptimKind::MuSgd && auto.musgd == scratch).then(|| {
+        format!(
+            "in short detection tests from scratch, MuSGD did better with the step weights {m} / {s} than with {} / {}: \
+             --set musgd.muon={m} --set musgd.sgd={s}. --optimizer auto uses them too, but sets lr0 and momentum itself",
+            used.muon, used.sgd, m = scratch.muon, s = scratch.sgd
+        )
+    })
+}
 
 pub(super) fn build_optimizer(
     cfg: &TrainConfig,

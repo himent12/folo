@@ -128,6 +128,12 @@ impl Trainer {
             self.resolved.kind.as_str(), self.resolved.lr0, self.resolved.momentum,
             self.nb, c.steps_per_epoch, c.warmup_iters,
         ));
+        // A run that was saved before its first epoch also resumes at epoch 0, but from a file.
+        if self.epoch == 0 && self.last_saved.is_none() {
+            let (images, classes) = (self.schedule_images(), self.data.classes.len());
+            let hint = super::optim::step_weight_hint(&self.cfg, &self.resolved, images, classes);
+            hint.into_iter().for_each(|h| self.log_info(h));
+        }
         if let Some(s) = super::view::summary(&self.cfg, &self.data) {
             self.log_info(s);
         }
