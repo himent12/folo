@@ -12,7 +12,9 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::common::{assert_match, folo_cmd, json_lines, run_cmd, run_cmd_json, save_tiny_model, vs};
+use crate::common::{
+    assert_match, folo_cmd, json_lines, run_cmd, run_cmd_json, run_cmd_timeout, save_tiny_model, vs,
+};
 
 const NAME: &str = "folo-n";
 const ASSET: &str = "/models-v2/folo-n.folo";
@@ -173,7 +175,7 @@ fn a_public_release_downloads_over_https_with_its_redirect() {
 
 #[test]
 fn another_cached_file_is_kept_and_noted_only_for_folos_own_releases() {
-    const NOTE: &str = "note: this folo-n.folo is not the file of FOLO's release models-v2.";
+    const NOTE: &str = "note: this folo-n.folo is not the published file of release models-v2.";
     let (bytes, sha) = model();
     let root = TestDir::new("weights-other-file");
     let cache = root.join("cache");
@@ -183,7 +185,8 @@ fn another_cached_file_is_kept_and_noted_only_for_folos_own_releases() {
     let run = |args: &[&str]| {
         let mut c = weights_cmd(&cache, "", NO_GH);
         for proxy in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"] {
-            c.env(proxy, "http://127.0.0.1:1").env_remove(proxy.to_ascii_lowercase());
+            // In this order: on Windows both names are the same variable.
+            c.env_remove(proxy.to_ascii_lowercase()).env(proxy, "http://127.0.0.1:1");
         }
         let (code, stdout, stderr) = run_cmd(c.arg("weights").args(args));
         assert_eq!(code, 0, "{args:?}: {stderr}");
@@ -227,6 +230,31 @@ fn another_cached_file_is_kept_and_noted_only_for_folos_own_releases() {
     }
     assert!(mirror.paths().is_empty());
     assert_installed(&cache, bytes);
+}
+
+#[test]
+fn only_a_regular_file_counts_as_cached() {
+    let root = TestDir::new("weights-not-a-file");
+    let list = |cache: &Path| {
+        let mut c = weights_cmd(cache, "", NO_GH);
+        c.args(["weights", "list", "--json"]);
+        let (code, stdout, stderr) = run_cmd_timeout(c, std::time::Duration::from_secs(20));
+        assert_eq!(code, 0, "{stderr}");
+        assert_match(&json_lines(&stdout)[0], json!({"name": "folo-n", "cached": false, "official": null}));
+        assert!(!stderr.contains("note:"), "{stderr}");
+    };
+    let folder = root.join("folder");
+    std::fs::create_dir_all(folder.join("folo-n.folo")).unwrap();
+    list(&folder);
+
+    // Opening a named pipe waits until something writes to it.
+    #[cfg(unix)]
+    {
+        let pipe = root.join("pipe");
+        std::fs::create_dir_all(&pipe).unwrap();
+        assert!(Command::new("mkfifo").arg(pipe.join("folo-n.folo")).status().unwrap().success());
+        list(&pipe);
+    }
 }
 
 #[test]

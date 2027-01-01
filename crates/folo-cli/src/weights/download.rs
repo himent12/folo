@@ -35,7 +35,8 @@ pub fn base_url(repo: &str) -> String {
     mirror().unwrap_or_else(|| format!("https://github.com/{repo}/releases/download"))
 }
 
-/// Whether the user chose another source than FOLO's own releases, so that the cache may well hold other files.
+/// Whether the weights come from another repository than FOLO's own or from a mirror, so that the cache may well hold
+/// other files.
 pub fn custom_source(repo: &str) -> bool {
     !repo.eq_ignore_ascii_case(folo_cli::WEIGHTS_REPO) || mirror().is_some()
 }

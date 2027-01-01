@@ -64,16 +64,18 @@ pub fn run(cmd: WeightsCommand, out: Out) -> Result<(), CliError> {
 }
 
 /// Whether the cached file `path` is the one FOLO publishes as `p` (`None`: not downloaded, or unreadable). This
-/// reads the whole file, so only `folo weights` asks, never a command that runs the model.
+/// reads the whole file, so only `folo weights` asks, never a command that runs the model. Anything but a regular file
+/// is left alone, because opening a named pipe would wait for a writer.
 fn is_official(p: &Published, path: &Path) -> Option<bool> {
-    sha256_file(path).ok().map(|sha| sha == p.sha256)
+    let sha = path.is_file().then(|| sha256_file(path).ok()).flatten()?;
+    Some(sha == p.sha256)
 }
 
 /// Says that a cached file is not the published one, which can be what the user wants.
 fn other_file_note(p: &Published) -> String {
     format!(
-        "note: this {} is not the file of FOLO's release {}. Keep it if it is your own or a mirror's. `folo weights \
-         pull {} --force` replaces it with the published file",
+        "note: this {} is not the published file of release {}. It may be from an earlier release, a mirror or your \
+         own, and FOLO keeps using it. `folo weights pull {} --force` replaces it with the published file",
         p.asset, p.release, p.name
     )
 }
@@ -228,7 +230,7 @@ mod tests {
             ..PUBLISHED[0]
         };
         assert_eq!((is_official(&p, &f), is_official(&PUBLISHED[0], &f)), (Some(true), Some(false)));
-        assert_eq!(is_official(&p, &dir.join("missing.folo")), None);
+        assert_eq!((is_official(&p, &dir.join("missing.folo")), is_official(&p, dir.path())), (None, None));
     }
 
     #[test]
