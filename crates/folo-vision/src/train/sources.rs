@@ -56,14 +56,14 @@ impl SourceFiles {
         }
         config_error_if!(
             !new_teacher,
-            "the teacher file (distill.teacher) is not the one this run started with (sha256 {} then, {} now), so the \
+            "the teacher file (distill.teacher) is not the one this run used so far (sha256 {} then, {} now), so the \
              training target would change halfway. Restore that file, or name the teacher again with --teacher to \
              continue with the new one",
             self.teachers.join(", "),
             teachers.join(", ")
         );
         for old in std::mem::replace(&mut self.teachers, teachers) {
-            if !self.earlier_teachers.contains(&old) {
+            if !self.teachers.contains(&old) && !self.earlier_teachers.contains(&old) {
                 self.earlier_teachers.push(old);
             }
         }
@@ -74,6 +74,11 @@ impl SourceFiles {
 impl Trainer {
     fn teacher_sha256(&self) -> Vec<String> {
         self.teacher.as_ref().map_or_else(Vec::new, |t| t.sha256().to_vec())
+    }
+
+    /// Whether `other` loaded the same files. Also compares the teachers when the run has no record of them.
+    pub(super) fn same_files(&self, other: &Self) -> bool {
+        self.sources == other.sources && self.teacher_sha256() == other.teacher_sha256()
     }
 
     /// Records the files of a new run.

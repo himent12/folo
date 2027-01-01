@@ -117,10 +117,16 @@ fn another_teacher_file_stops_a_resume_until_it_is_named() {
     // Another path in `distill` names the teacher as well.
     let other = dir.join("other.folo");
     let third = write_model(&other, 4);
-    let distill = Some(DistillConfig::new(other.display().to_string()));
-    let t = resume(&run, 4, ResumeOverrides { distill, ..Default::default() }).unwrap();
-    let s = t.sources().unwrap();
-    assert_eq!((&s.teachers, &s.earlier_teachers), (&vec![third], &vec![old, new]));
+    let resumed_with = |teachers: &[&Path]| {
+        let overrides = ResumeOverrides { distill: distilled(teachers).distill, ..Default::default() };
+        let s = resume(&run, 4, overrides).unwrap().sources().unwrap().clone();
+        [s.teachers, s.earlier_teachers]
+    };
+    assert_eq!(resumed_with(&[&other]), [vec![third.clone()], vec![old.clone(), new.clone()]]);
+    // A teacher that stays is not an earlier one, and one that left twice is listed once.
+    assert_eq!(resumed_with(&[&other, &teacher]), [vec![third.clone(), new.clone()], vec![old.clone()]]);
+    rewrite(&run, Some(json!({"weights": "none", "teachers": [new], "earlier_teachers": [new, old]})));
+    assert_eq!(resumed_with(&[&other]), [vec![third], vec![new, old]]);
 }
 
 #[test]
@@ -167,7 +173,29 @@ fn workers_that_loaded_different_files_do_not_start() {
                 .collect(),
         )
     };
+    let refused = |r: Result<Vec<Trainer>>| {
+        r.err().unwrap().to_string().contains("changed while the workers loaded them")
+    };
     let [a, b] = paths;
     assert_eq!(build([a.clone(), a.clone()]).unwrap().len(), 2);
-    assert!(build([a, b]).err().unwrap().to_string().contains("changed while the workers loaded them"));
+    assert!(refused(build([a.clone(), b.clone()])));
+
+    // Without a record in the checkpoint, the workers of a resume still have to agree on the teacher.
+    let run = dir.join("run");
+    Trainer::new(distilled(&[&a]), two_classes(), until(1, &run, None)).unwrap().run().unwrap();
+    rewrite(&run, None);
+    let build = |teachers: [&PathBuf; 2]| {
+        let run = &run;
+        build_ranks_parallel(
+            teachers
+                .into_iter()
+                .map(|t| {
+                    let distill = Some(DistillConfig::new(t.display().to_string()));
+                    move || resume(run, 2, ResumeOverrides { distill, ..Default::default() })
+                })
+                .collect(),
+        )
+    };
+    assert!(build([&a, &a]).unwrap().iter().all(|t| t.sources().is_none()));
+    assert!(refused(build([&a, &b])));
 }

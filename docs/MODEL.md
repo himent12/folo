@@ -1634,7 +1634,7 @@ file fails the run with an error naming `distill.teacher`; a resume may also tur
 `ResumeOverrides::distill`, `folo train --resume --teacher`, from the resumed epoch on, recorded in the run's config: the
 teacher holds no optimizer state, and `ResumeOverrides::distill` cleanly adds, replaces, or drops training-only
 `DistillAdapters` while preserving live model weights, EMA, and model optimizer state; a teacher file whose content
-changed since the run started fails the resume unless the teacher is named again, docs/FORMAT.md), fused (§9.1), eval mode, on the
+has changed fails the resume unless the teacher is named again, docs/FORMAT.md), fused (§9.1), eval mode, on the
 trainer's device, in f16 on a GPU when `amp` is on and in f32 otherwise; each teacher's one-to-many branch is used whatever
 its `head`. Any teacher with another `nc`, `reg_max`, `dfl_margin` or strides is refused (both heads must have the same
 anchors, §6.2, and channels, §6.3, so the raw outputs align element by element). Class names that differ are only warned

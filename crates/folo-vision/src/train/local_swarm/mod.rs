@@ -515,7 +515,7 @@ where
         }
     }
     config_error_if!(
-        trainers.iter().any(|t| t.sources != trainers[0].sources),
+        trainers.iter().any(|t| !t.same_files(&trainers[0])),
         "the start weights or a teacher changed while the workers loaded them; start again"
     );
     Ok(trainers)

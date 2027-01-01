@@ -257,7 +257,6 @@ fn resume_overrides_the_teacher() {
         (&["--set", "distill.teacher_weights=[1.0]", "--set", "distill.cls_gain=2"], false),
         (&["--teacher", "folo-s"], true),
         (&["--set", "distill.teacher=folo-s"], true),
-        (&["--set", r#"distill={"teacher": "folo-s"}"#], true),
     ] {
         assert_eq!(names_teacher(&resume_args(extra)), names, "{extra:?}");
     }

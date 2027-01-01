@@ -115,13 +115,15 @@ run folder's `config.json`, next to `train_images`:
 Each value is the SHA-256 in lowercase hex of the file as it was loaded, the same number `sha256sum` prints.
 
 - `weights`: the start weights (`--weights`), or `"none"` for random weights.
-- `teachers`: one value per teacher, in the order of `distill.teacher`. Empty without distillation.
-- `earlier_teachers`: teachers of earlier epochs that a resume replaced or dropped. Omitted when there are none.
+- `teachers`: one value per teacher, in the order of `distill.teacher`. Empty without a teacher.
+- `earlier_teachers`: teachers of earlier epochs that a resume replaced or dropped. A teacher that stays is not listed,
+  also when its place in the list changes. Omitted when there are none.
 
 It is a record and not a setting: `--set` does not take it. A resume keeps it. If a teacher file has changed since, the
 resume stops, because the training target would change halfway; naming the teacher again with `--teacher` continues with
 the new file. A checkpoint without `source_sha256` did not record its sources: it is from an older version or from
-training of another task. Resuming it does not add the record, as its start weights are no longer known.
+training of another task. Resuming it does not add the record, as its start weights are no longer known. So a teacher
+file that changed between two resumes of such a run goes unnoticed, and the log says so.
 
 Cached teacher features (`distill.vfm_dir`) and the dataset are not covered.
 

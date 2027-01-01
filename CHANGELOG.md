@@ -59,7 +59,7 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 
 ### Added
 - **Which weights a run used**: detector training records the SHA-256 of its start weights and of every teacher in
-  `config.json` and in its checkpoints. Resuming with a teacher file that changed since the start now stops with an error;
+  `config.json` and in its checkpoints. Resuming with a teacher file that has changed now stops with an error;
   name it again with `--teacher` to continue with the new one. Rust programs: `ResumeOverrides` has the new field
   `new_teacher` ([docs/FORMAT.md](docs/FORMAT.md#weights-files-a-run-used)).
 - **LoRA fine-tuning**: `folo train --weights W --set lora_rank=8` trains low-rank adapters and the detection head and
