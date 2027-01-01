@@ -50,11 +50,19 @@ export function skippedFrames(previousMs: number | null, currentMs: number | nul
 /** How far the camera's time between two pictures may be from the clock's. */
 const CAMERA_TOLERANCE_MS = 100;
 
-/** `skippedFrames` by the camera's own times if both pictures have one and the clock agrees, otherwise by the clock for both. */
-export function skippedBetween(previous: FrameMeta | null, current: FrameMeta | null): number {
-  if (!previous || !current) return 0;
-  const camera = (current.cameraMs ?? NaN) - (previous.cameraMs ?? NaN), clock = current.timestampMs - previous.timestampMs;
-  return camera > 0 && Math.abs(camera - clock) <= CAMERA_TOLERANCE_MS ? skippedFrames(0, camera) : skippedFrames(previous.timestampMs, current.timestampMs);
+/** The newest picture that was tracked, by its first result, and how many more results the tracker got for it. */
+export interface TrackedPicture { meta: FrameMeta; repeats: number }
+
+/**
+ * Pictures of a 30 fps camera to skip before `current`, by the camera's own times if both pictures have one and the clock
+ * agrees, otherwise by the clock for both. A camera that is slower than the results shows a picture more than once. Each
+ * time moves the tracker by one picture, so the next difference is that much shorter.
+ */
+export function nextPicture(last: TrackedPicture | null, current: FrameMeta | null): { skipped: number; tracked: TrackedPicture | null } {
+  if (!last || !current) return { skipped: 0, tracked: current && { meta: current, repeats: 0 } };
+  const { meta, repeats } = last, camera = (current.cameraMs ?? NaN) - (meta.cameraMs ?? NaN), clock = current.timestampMs - meta.timestampMs;
+  const byCamera = camera >= 0 && Math.abs(camera - clock) <= CAMERA_TOLERANCE_MS, skipped = Math.max(0, skippedFrames(0, byCamera ? camera : clock) - repeats);
+  return { skipped, tracked: byCamera && camera === 0 ? { meta, repeats: repeats + 1 } : { meta: current, repeats: 0 } };
 }
 
 export function formatBoxChipText(box: Pick<ViewBox, 'class' | 'score' | 'track_id'>, classes: readonly string[], showScore: boolean): string {
@@ -147,7 +155,7 @@ export function useTracking(input: UseTrackingInput) {
   const activeCount = signal(0), trails = signal<TrackTrail[]>([]), summary = signal<TrackSessionSummary>(EMPTY_TRACK_SUMMARY);
   const trackedFrame = signal<{ pred: Prediction; frameKey: string | null; threshKey: string; boxes: PredictBox[] } | null>(null), trackerReadyTick = signal(0);
   let tracker: Tracker | null = null, trackerConf: number | null = null, trackerThreshKey = '', trackerSeq = 0;
-  let alive = true, lastProcessedPred: Prediction | null = null, lastProcessedFrameKey: string | null = null, lastTracked: FrameMeta | null = null, fallbackFrame = 0;
+  let alive = true, lastProcessedPred: Prediction | null = null, lastProcessedFrameKey: string | null = null, lastTracked: TrackedPicture | null = null, fallbackFrame = 0;
   const activeTrackedClasses = new Set<number>(), trailHistory = new TrackTrailHistory();
   const trackHistory = new TrackHistoryRecorder(input.maxObservations ?? MAX_TRACK_OBSERVATIONS, MAX_TRACK_SUMMARIES);
 
@@ -225,10 +233,10 @@ export function useTracking(input: UseTrackingInput) {
       lastProcessedPred = p; lastProcessedFrameKey = fk;
       const c = input.conf(), pcc = input.perClassConf?.(), eff = effectiveMinConf(c, pcc), cls = input.classes();
       const eligible = p.boxes.filter((b) => { const t = thresholdForClass(b.class, c, pcc); return b.score >= t || (b.score >= Math.min(0.1, t) && b.score < eff && activeTrackedClasses.has(b.class)); });
-      const meta = input.frameMeta?.() ?? null, skipped = skippedBetween(lastTracked, meta);
-      if (skipped > 0) tracker.skipFrames?.(skipped);
+      const meta = input.frameMeta?.() ?? null, next = nextPicture(lastTracked, meta);
+      if (next.skipped > 0) tracker.skipFrames?.(next.skipped);
       // After a reset, the picture on screen can be tracked again. The new tracker has then seen it, so its time counts.
-      lastTracked = meta;
+      lastTracked = next.tracked;
       const tracked = tracker.update(filterDetections(eligible, { conf: Math.min(0.1, eff), iou: filterIouFor(p, input.iou(), input.o2o()), maxDet: input.maxDet() }));
       for (const t of tracked) activeTrackedClasses.add(t.class);
       const boxes: PredictBox[] = tracked.map((t) => ({ class: t.class, name: cls[t.class] ?? t.name, score: t.score, x1: t.x1, y1: t.y1, x2: t.x2, y2: t.y2, track_id: t.track_id }));

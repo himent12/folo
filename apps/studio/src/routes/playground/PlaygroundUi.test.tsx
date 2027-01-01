@@ -363,22 +363,45 @@ it('draws the camera picture that it has the time of, and the video when the bro
   expect(count).toEqual({ opened: 7, closed: 7 });
 });
 
-it('counts skipped camera pictures by their own times, and by the clock for both where one has none or it does not fit', async () => {
+/** A camera with Track IDs on and its first picture tracked. `shoot` takes the next one, so many ms later by the clock and by the camera, and returns the skipped pictures. */
+async function trackCamera() {
   mockWebcam(); const h = mountVideoTrackHarness(); let clock = 1000, last = 70_000, camera: number | null = last;
   vi.spyOn(performance, 'now').mockImplementation(() => clock);
   const count = stubVideoFrame(() => { if (camera === null) throw new Error('no picture'); return { timestamp: camera * 1000 }; });
   await h.media.startWebcam(); h.media.toggleCamPause(); h.tracking.setEnabled(true); await until(() => h.spy.updates.length === 1, 'first picture tracked');
-  const shoot = async (clockStep: number, cameraStep: number | null) => {
-    const updates = h.spy.updates.length; clock += clockStep; last += cameraStep ?? clockStep; camera = cameraStep === null ? null : last;
-    await h.media.detectCurrentFrame(); await until(() => h.spy.updates.length === updates + 1, 'next picture tracked'); return h.spy.skips.splice(0);
+  const shoot = async (...steps: [clock: number, camera: number | null][]) => {
+    const skips: number[] = [];
+    for (const [clockStep, cameraStep] of steps) {
+      const updates = h.spy.updates.length; clock += clockStep; last += cameraStep ?? clockStep; camera = cameraStep === null ? null : last;
+      await h.media.detectCurrentFrame(); await until(() => h.spy.updates.length === updates + 1, 'next picture tracked'); skips.push(h.spy.skips.splice(0)[0] ?? 0);
+    }
+    return skips;
   };
+  return { h, count, shoot };
+}
+
+it('counts skipped camera pictures by their own times, and by the clock for both where one has none or it does not fit', async () => {
+  const { h, count, shoot } = await trackCamera();
   // Two pictures later by the camera, three by the clock. Then one without a camera time, which makes two differences by the clock.
-  expect([await shoot(110, 67), await shoot(110, null), await shoot(110, 67), await shoot(110, 67)]).toEqual([[1], [2], [2], [1]]);
-  // The same picture again, one from before, and a camera time that jumps.
-  expect([await shoot(67, 0), await shoot(67, -33), await shoot(100, 5000), await shoot(100, 133)]).toEqual([[1], [1], [2], [3]]);
-  h.tracking.reset(); expect([await shoot(100, 100), await shoot(100, 67)]).toEqual([[], [1]]);
-  expect(h.tracking.getObservations().map((o) => o.timestamp_ms)).toEqual([874, 974]); // Exports keep the clock since the camera's start.
+  expect(await shoot([110, 67], [110, null], [110, 67], [110, 67])).toEqual([1, 2, 2, 1]);
+  // One from before, and a camera time that jumps.
+  expect(await shoot([67, -33], [100, 5000], [100, 133])).toEqual([1, 2, 3]);
+  h.tracking.reset(); expect(await shoot([100, 100], [100, 67])).toEqual([0, 1]);
+  expect(h.tracking.getObservations().map((o) => o.timestamp_ms)).toEqual([807, 907]); // Exports keep the clock since the camera's start.
   expect(count.closed).toBe(count.opened);
+});
+
+it('counts a camera picture once when a slow camera shows it to several results', async () => {
+  const { h, shoot } = await trackCamera();
+  // 15 pictures and 30 results per second: each result is one step, and two results make the two steps between the pictures.
+  expect(await shoot([33, 0], [34, 67], [33, 0], [33, 66])).toEqual([0, 0, 0, 0]);
+  // 15 pictures and 25 results per second, then 10 pictures with a run of three results for one of them.
+  expect(await shoot([40, 0], [40, 67], [40, 67])).toEqual([0, 0, 1]);
+  expect(await shoot([33, 0], [33, 0], [34, 100], [100, 100])).toEqual([0, 0, 0, 2]);
+  // A camera time that never changes: after the tolerance the clock counts, without what the repeats took.
+  expect(await shoot([40, 0], [40, 0], [40, 0], [500, 0])).toEqual([0, 0, 1, 14]);
+  // A reset forgets the repeats too.
+  await shoot([33, 0]); h.tracking.reset(); expect(await shoot([100, 100], [100, 100])).toEqual([0, 2]);
 });
 
 it.each(['success', 'failure'])('keeps the replacement encoder in flight after a stale %s', async (outcome) => {
