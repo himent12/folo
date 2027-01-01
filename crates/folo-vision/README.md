@@ -38,6 +38,7 @@ depend on it. The box maths, decode, NMS, metrics and assigner work on plain sli
 | `src/train/tests/calibration.rs` | That neither a fine-tune nor a resumed run keeps the COCO mark or the tables of the file it starts from |
 | `src/train/tests/checksum.rs` | Which damaged checkpoints a resume refuses, and what it says then |
 | `src/train/start_record/` | What a run read and started from ([FORMAT.md](../../docs/FORMAT.md#start-record-of-a-run)): `mod.rs` (writes the record of a new run, compares a resumed one), `inputs.rs` (the lists of dataset files) |
+| `src/train/tests/start_record.rs` | What a start record holds, that it changes neither the training nor the files of other runs, and when a run or a resume stops because its data or its record changed |
 | `src/train/plots.rs` | The plots of a run (`TrainConfig::plots`), drawn with `src/plots/`: at the start, and after each epoch on a thread |
 | `src/train/trackers/` | Records of a run for other tools ([VISION.md](../../docs/VISION.md#experiment-trackers)): `mod.rs` (`TrackerConfig`, the `TrainTracker` trait), `csv.rs`, `tensorboard.rs`, `jsonl.rs`, `webhook.rs` |
 | `src/readout.rs` | Lazy loading of [embedded detector tables](../../docs/VISION.md#embedded-detector-calibration), JSON conversion, dimension checks and fingerprints for DFL-Rank and Box-Edges. `readout/tests.rs` checks selection, transfer and prediction/validation parity |
