@@ -25,8 +25,7 @@ There are three ways to use it:
 
 ## Install a release wheel
 
-Each [release](https://github.com/himent12/folo/releases) with binaries has one wheel per platform, once one is
-published as `latest` ([RELEASE.md](RELEASE.md)); until then, use a checkout as below. A wheel holds the SDK, the
+Each [release](https://github.com/himent12/folo/releases) has one wheel per platform. A wheel holds the SDK, the
 native library and the `folo` program with Studio embedded, so it needs no Rust and no other package:
 
 ```sh
@@ -42,11 +41,16 @@ folo doctor
 | Linux arm64, glibc 2.28 or newer | `manylinux_2_28_aarch64.whl` |
 | macOS 11 or newer on Apple silicon, when the release has it | `macosx_11_0_arm64.whl` |
 
+This page describes `main`. For a release's wheel, read it at the release's tag, such as
+[v0.1.0](https://github.com/himent12/folo/blob/v0.1.0/docs/PYTHON.md).
+
 The version is in the file name, so there is no `latest` link: take the address from the release page. Add extras as
 `pip install "folo[numpy] @ https://github.com/..."`. The wheels are not on PyPI, so `pip install folo` does not get
 them. Alpine Linux (musl) has no wheel.
 
 To build the wheel of your own machine from a checkout, see [scripts/README.md](../scripts/README.md#build_wheelpy).
+All builds of `main` between two releases have the same version, so pip keeps the installed one. To replace it with a
+newer build, use `pip install --force-reinstall <wheel>`.
 
 ## Setup from a checkout
 
@@ -88,8 +92,9 @@ this order and verifies `folo_abi_version() == 1` on load:
 4. `CARGO_TARGET_DIR/{release,fast,debug}/` and repository `target/{release,fast,debug}/`.
 5. Platform system library search path.
 
-The `folo` program is looked up in a similar order: the `cli=` argument of `Folo`, `FOLO_CLI`, the package (`folo/_bin/`),
-the same `target` folders, then `PATH`.
+The `folo` program is looked up in a similar order: the `cli=` argument of `Folo`, `FOLO_CLI`, the build of the library that
+`lib=` or `FOLO_LIB` names, the package (`folo/_bin/`), the same `target` folders, then `PATH`. So for a build of your own,
+`FOLO_LIB=target/debug` is enough for both.
 
 ## One object for everything: `folo.Folo`
 
@@ -297,10 +302,13 @@ yourself, for example with OpenCV, and pass each with `bgr=True`. Train these mo
 ### Track
 
 ```python
+import cv2                                       # pip install opencv-python
+
 for result in model.track("clip.mp4", stream=True):
     print(result.boxes.id, result.boxes.xyxy)
 
-while (frame := camera.read()) is not None:      # your own loop: one frame per call
+camera = cv2.VideoCapture(0)                     # your own loop, here with OpenCV: one frame per call
+while (frame := camera.read()[1]) is not None:
     result = model.track(frame, persist=True, bgr=True)
 ```
 
@@ -573,12 +581,14 @@ format, with `format`, `size_mb`, `latency_ms`, `inference_ms`, `map50`, `map50_
 These classes turn tracked boxes into answers. They need nothing but Python, and Pillow to draw. Use one object per camera.
 
 ```python
+import cv2                                       # pip install opencv-python
 from folo import Folo, solutions
 
 model = Folo("folo-n", auto_download=True)
 door = solutions.ObjectCounter([(100, 400), (900, 400)], classes=["person"])
 
-while (frame := camera.read()) is not None:
+camera = cv2.VideoCapture(0)                     # its frames are BGR, hence bgr=True below. Leave that out for RGB
+while (frame := camera.read()[1]) is not None:
     result = model.track(frame, persist=True, bgr=True)
     for crossing in door.update(result):
         print(crossing.track_id, crossing.direction)
@@ -629,6 +639,12 @@ keeps the place and the time. Somebody who is seen outside is not waiting from t
 return within `patience` seconds. When the tracker gives somebody a new id, their time starts again. A `QueueStatus` also has
 `peak`, those who were gone for too long and lost their place in this frame (`finished`), and `visits`, `mean_wait` and
 `longest_wait` over all of them.
+
+Where people are often hidden, such as behind a pillar, raise `patience` together with the memory of the tracker. `patience`
+is in seconds, and the tracker counts frames: at 30 processed frames per second, `patience=3` goes with
+`tracker={"track_buffer": 90}` in `model.track`. Somebody who is hidden for longer, or whom the tracker does not recognize,
+still starts again. A vehicle that the model calls a car in one frame and a truck in the next can get a second id, and then
+it waits twice. `tracker={"class_aware": False}` lets a track go on under another class, which can prevent that.
 
 **Speed.** Say how large things are in one of two ways:
 
@@ -684,6 +700,9 @@ follow weaker objects too, lower both thresholds, as in `tracker={"high_thresh":
 output before you publish it. Only `fill` surely leaves nothing of the pixels.
 
 ```python
+from pathlib import Path
+
+Path("out").mkdir(exist_ok=True)                 # apply() returns a Pillow image, whose save() needs the folder
 blurrer = solutions.ObjectBlurrer(["face", "license_plate"], hold=10)
 for i, result in enumerate(faces.track(frames, stream=True, conf=0.1)):
     blurrer.apply(result).save(f"out/{i:06}.jpg")
@@ -728,24 +747,40 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 | Source type | Notes |
 |---|---|
 | `str` / `pathlib.Path` | Image file decoded natively by `folo-data` (JPEG, PNG, BMP, WebP). |
-| `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`), or with `bgr=True` BGR or BGRA, as OpenCV has them. C-contiguous and row-strided slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. So do views of three colors that turn them around (`img[..., ::-1]`) or leave out the alpha (`rgba[..., :3]`). |
+| `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`), or with `bgr=True` BGR or BGRA, as OpenCV has them. C-contiguous and row-strided slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. So do views of three colors that turn them around (`img[..., ::-1]`). Views that leave out the alpha (`rgba[..., :3]`) do so for plain NumPy arrays that are not views of another type. From other types, such as `np.memmap`, such a view is copied. |
 | `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically, and 16-bit gray is scaled to 8 bits, as in a file. Pillow 13.0 and newer lend their pixels with **zero extra copy**, except images over Pillow's 16 MiB block size (about 4 megapixels), which are copied. Older versions always copy: their export can crash the process. |
 | `folo.ImageInput(data, width, height, channels=3, stride_bytes=0, bgr=False)` | Raw `bytes`, `bytearray`, or `memoryview` buffer with explicit geometry and optional row stride. |
 | `(buffer, width, height[, channels[, stride_bytes]])` | Compact tuple shorthand for `ImageInput`. |
 
 For OpenCV, pass the frame as it is: `det.predict(frame, bgr=True)`. The library reads blue and red in that order, so
-nothing is swapped or copied, for whole frames and for crops. `det.predict(frame[..., ::-1])` does the same.
+nothing is swapped or copied, for whole frames and for crops. For a frame with three channels,
+`det.predict(frame[..., ::-1])` does the same. With alpha, use `bgr=True`: turned around, the alpha would come first and
+be read as red.
+
+**Zero extra copy** holds for `predict`, and for `predict_batch` under the conditions below. `profile` copies images in
+memory before it measures.
+
+**A JPEG can give different results as a path than when you open it with Pillow**, for two reasons:
+
+- **Orientation.** For a path, FOLO turns a JPEG upright by its EXIF tag, which phones often set. Pillow leaves the
+  pixels as they are stored. Pass the image that `ImageOps.exif_transpose(image)` returns, or an array made from it. FOLO
+  turns no other format.
+- **Rounding.** The two decoders round some pixels differently. On 59 COCO photos with `folo-n` and the default
+  settings, 90% of the matched scores changed by less than 0.003, and 7 of about 830 objects were found only one way,
+  with scores of about 0.25 to 0.30. The same pixels saved as PNG gave identical results as a path and as an array.
+
+Use one way for a comparison.
 
 **Do not change a borrowed image until the call returns**, also not from another thread. The SDK reads a copy of arrays
 and views whose pixels are not next to each other in a row, such as `img[:, ::-1]`, of masked arrays (with their fill
 value), of read-only `memoryview`s unless NumPy is imported, and of Pillow images as the table says. Everything else is
 borrowed:
 
-- in `predict` and `profile`, always.
-- in `predict_batch`, when you pass a list or tuple of only paths, NumPy arrays, Pillow's own image types, `ImageInput`s
-  and buffer tuples. From any other iterable, or next to an object of another type, every image is copied as it is read:
-  a capture loop may read every frame into the same array, iterators such as `PIL.ImageSequence` decode every frame into
-  the same image, and a custom object's `tobytes()` may change an image before it in the list.
+- in `predict`, always.
+- in `predict_batch`, when you pass a list or tuple of only paths, plain NumPy arrays, Pillow's own image types,
+  `ImageInput`s and buffer tuples. From any other iterable, or next to an object of another type, every image is copied
+  as it is read: a capture loop may read every frame into the same array, iterators such as `PIL.ImageSequence` decode
+  every frame into the same image, and a custom object's `tobytes()` may change an image before it in the list.
 
 ## Hardware latency-budget profiling
 
@@ -895,10 +930,10 @@ The tests of exported models skip without NumPy, Pillow, `onnxruntime` or `openv
 Without a built library most of the suite still runs, and the tests that call native code skip. With `FOLO_LIB` set, a
 missing library is an error. [CI](CI.md) runs the suite on Linux and Windows, both with and without the library.
 
-If you also have a `target/release/` build alongside a newer `target/debug/` build, pass `FOLO_LIB` (and optionally
-`FOLO_CLI`) explicitly so discovery pins the intended binary. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing
-`folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run the published `models-v2` CPU + GPU exact parity,
-tracking, `folo.coco_fit` export, and 200-call soak tests too.
+If you also have a `target/release/` build alongside a newer `target/debug/` build, set `FOLO_LIB` to the folder of the one
+you want. The `folo` program is then taken from there too. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing
+`folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run the published `models-v2` CPU + GPU exact parity, tracking,
+`folo.coco_fit` export, and 200-call soak tests too.
 
 `python python/benchmarks/bench_sdk.py --baseline <other checkout>/python` compares the SDK's own time per frame (image
 conversion, options, results, tracking) with another checkout, taking turns in one process. It needs only the standard

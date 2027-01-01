@@ -8,9 +8,11 @@ use std::path::Path;
 use std::process::Stdio;
 
 use common::{
-    DEFAULT_TIMEOUT, assert_match, folo_cmd, json_lines, run_cmd, s, spawn_serve, vs, vstr, write_files,
+    DEFAULT_TIMEOUT, assert_match, folo_cmd, json_lines, run_cmd, run_cmd_json, s, spawn_serve, vs, vstr,
+    write_files,
 };
 use folo_test_support::{ChildGuard, TestDir};
+use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use serde_json::{Value, json};
 
 const TOKEN: &str = "cli-remote-token-0123456789";
@@ -119,6 +121,34 @@ fn connections_offers_and_instances_from_the_command_line() {
     assert!(std::fs::read_to_string(home.join("cloud/connections.json")).unwrap().contains(TOKEN));
     let (_, shown, _) = run_cmd(folo_cmd().args(["cloud", "connections", "--data-dir", s(&home)]));
     assert!(shown.starts_with("ID ") && shown.contains("box") && !shown.contains(TOKEN), "{shown}");
+}
+
+#[test]
+fn a_cloud_run_refuses_v2_weights_without_suggesting_their_own_name() {
+    let root = TestDir::new("cli-cloud-v2-weights");
+    let cache = root.join("weights");
+    std::fs::create_dir_all(&cache).unwrap();
+    // A published name does not say which architecture its file has.
+    let cfg = FoloV2Config::new("n", 2).unwrap();
+    let mut m = FoloV2Model::with_rng(cfg, &mut folo_core::rng::Rng::seed(3)).unwrap();
+    m.set_classes(vec!["cat".into(), "dog".into()]).unwrap();
+    folo_nn::io::save_weights(cache.join("folo-n.folo"), &m.metadata().unwrap(), &m).unwrap();
+
+    let mut c = folo_cmd();
+    c.env("FOLO_WEIGHTS_DIR", &cache).args(["train", "--json", "--data", "none", "--cloud", "cc_none"]);
+    let (code, records, stderr) =
+        run_cmd_json(c.args(["--weights", "folo-n", "--data-dir", s(&root.join("home"))]));
+    assert_eq!(code, 2, "{stderr}");
+    let e = &records.last().unwrap()["error"];
+    assert!(
+        e["code"] == "invalid_config" && vs(&e["message"]).contains("`--weights folo-n` uses folo2-n"),
+        "{e}"
+    );
+    let hint = vs(&e["hint"]);
+    assert!(
+        hint.contains("v1 architecture") && hint.contains("omit `--cloud`") && !hint.contains("folo-"),
+        "{e}"
+    );
 }
 
 /// Unix seconds as the ledger writes times (`YYYY-MM-DDTHH:MM:SSZ`, UTC).

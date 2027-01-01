@@ -27,7 +27,8 @@ FOLO-Omni gets four frames and an estimate of how the camera car moves over the 
 
 ## Quickstart
 
-[Try your own image in the browser](https://getfolo.net/#detector) or install the CLI with [stable Rust](https://rustup.rs/) on Linux, macOS or Windows.
+[Try your own image in the browser](https://getfolo.net/#detector) or install the CLI.
+On Linux and Windows, [use an installer](docs/QUICKSTART.md#1-get-folo). On macOS, or for the newest features, build it with [stable Rust](https://rustup.rs/):
 
 ```sh
 git clone https://github.com/himent12/folo
@@ -36,13 +37,14 @@ cargo install --locked --path crates/folo-cli
 ```
 
 Download the pretrained Nano detector and run it on the dashcam image above.
+If you used an installer, replace the `.webp` path with your own photo: the dashcam image is only in the repository.
 
 ```sh
 folo weights pull folo-n
 folo predict --model folo-n docs/img/omni-dashcam/rollout-strip.webp --save runs/demo
 ```
 
-Open `runs/demo/rollout-strip.jpg` to see the boxes. To try your own photo, replace the `.webp` path with yours.
+Open the picture in `runs/demo/` to see the boxes.
 
 ## Choose a detector
 

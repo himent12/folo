@@ -11,14 +11,15 @@ const REFRESH: &str = "1//0g_COLAB_REFRESH_SECRET_1234";
 const CLIENT_SECRET: &str = "GOCSPX-COLAB_CLIENT_SECRET_5678";
 const PROXY_TOKEN: &str = "colab-proxy-secret-token-99999";
 const WORKER_TOKEN: &str = "wrk_colab_secret_token_888888";
+/// The release of this version. Tests name it, because the default can be changed by an environment variable.
+const OFFICIAL: &str =
+    concat!("https://github.com/himent12/folo/releases/download/v", env!("CARGO_PKG_VERSION"));
 
 fn adc_values() -> crate::Values {
-    kv(&[(
-        "credentials_key",
-        &format!(
-            r#"{{"type":"authorized_user","client_id":"cid","client_secret":"{CLIENT_SECRET}","refresh_token":"{REFRESH}","quota_project_id":"my-quota-proj"}}"#
-        ),
-    )])
+    let credentials = format!(
+        r#"{{"type":"authorized_user","client_id":"cid","client_secret":"{CLIENT_SECRET}","refresh_token":"{REFRESH}","quota_project_id":"my-quota-proj"}}"#
+    );
+    kv(&[("credentials_key", &credentials), ("worker_base_url", OFFICIAL)])
 }
 
 fn oauth_ok() -> Answer {
@@ -55,11 +56,24 @@ fn swarm_requires_verified_positive_paid_compute_units() {
 
 #[test]
 fn untagged_controller_never_chooses_a_stale_release_over_its_own_revision() {
-    let official = concat!("https://github.com/himent12/folo/releases/download/v", env!("CARGO_PKG_VERSION"));
-    assert!(provider::needs_source(official, false, false));
-    assert!(provider::needs_source(official, true, true));
-    assert!(!provider::needs_source(official, true, false));
+    assert!(provider::needs_source(OFFICIAL, false, false));
+    assert!(provider::needs_source(OFFICIAL, true, true));
+    assert!(!provider::needs_source(OFFICIAL, true, false));
     assert!(!provider::needs_source("https://mirror.example", false, false));
+}
+
+#[test]
+fn a_development_version_is_refused_for_one_runtime_but_not_for_a_swarm_from_a_checkout() {
+    let f = Fixture::serve(Vec::new());
+    let colab = Colab { check_download: true, ..Colab::with_urls(f.base(), f.url("/token")) };
+    let dev = "https://github.com/himent12/folo/releases/download/v0.2.0-dev";
+    let spec = LaunchSpec { worker_base_url: dev.into(), ..test_spec("folo-run-1-ab", "L4") };
+    let e = colab.launch(&adc_values(), &spec).unwrap_err();
+    assert_error(&e, ErrorKind::NoWorker, "0.2.0-dev is a development version", &[WORKER_TOKEN, REFRESH]);
+    assert_eq!(f.requests().len(), 0, "no sign-in and no runtime is asked for");
+    if !provider::TAGGED {
+        assert_eq!(colab.release_problem(OFFICIAL, true), None, "the swarm builds this exact source");
+    }
 }
 
 #[test]
@@ -268,6 +282,8 @@ fn check_and_offers_list_eligible_gpus_sorted_by_tier() {
     let v = adc_values();
     let acc = colab.check(&v).unwrap();
     assert_eq!((acc.label.as_deref(), acc.balance_usd), (Some("Colab Pro+ / AI Ultra"), None));
+    let swarm = acc.note.is_some_and(|n| n.starts_with("A GPU swarm needs no worker download URL if"));
+    assert_eq!(swarm, !provider::TAGGED, "a build without a release tag says what swarms do");
     let offers = colab.offers(&v).unwrap();
     assert_eq!(
         offers.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),

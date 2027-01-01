@@ -267,7 +267,8 @@ impl TrainConfig {
     }
 }
 
-/// Parse a device string: `cpu`, `gpu` (= `gpu:0`), `gpu:<n>`, or `auto`.
+/// Parse a device string: `cpu`, `gpu` (= `gpu:0`), `gpu:<n>`, or `auto` (the GPU when there is one, else the CPU). A
+/// software GPU adapter counts for `auto` only when `FOLO_GPU_ADAPTER` asks for it ([`folo_gpu::auto_may_use`]).
 pub fn resolve_device(s: &str) -> Result<Device> {
     let gpu = |i: usize| {
         let d = Device::Gpu(i);
@@ -275,7 +276,7 @@ pub fn resolve_device(s: &str) -> Result<Device> {
     };
     match s.trim().to_ascii_lowercase().as_str() {
         "cpu" => Ok(Device::Cpu),
-        "auto" | "" => Ok(gpu(0).unwrap_or(Device::Cpu)),
+        "auto" | "" => Ok(super::super::device::auto_device()),
         "gpu" | "cuda" => gpu(0),
         other => match other
             .strip_prefix("gpu:")

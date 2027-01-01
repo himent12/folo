@@ -10,6 +10,10 @@ inherits it (`version.workspace = true`), `folo --version` and `folo-desktop --v
 `python/pyproject.toml` or `apps/desktop/Cargo.toml` (its own cargo workspace, so it cannot inherit) disagree. The release workflow refuses a tag that is not `v<version>`; a version
 with a pre-release suffix (`0.2.0-rc.1`) makes a pre-release.
 
+Between releases, `main` has a development version: the next release's number with `-dev` (`0.2.0-dev`; `0.2.0.dev0`
+in a wheel's name). So a build of `main` is not taken for the last release, and pip installs it over that release. It
+is never released: the workflow refuses its tag. Builds without a tag, such as a pull request's, accept it.
+
 ## Cutting a release
 1. **Bump the version** on a branch (`release/v0.2.0`):
    - `Cargo.toml`: `[workspace.package] version = "0.2.0"`
@@ -66,6 +70,10 @@ with a pre-release suffix (`0.2.0-rc.1`) makes a pre-release.
    PowerShell); no account is needed. The scripts' token path (`GH_TOKEN`, `GITHUB_TOKEN`, else a logged-in `gh`)
    is for private forks and mirrors.
 
+6. **Open the next version**: a PR that sets the next development version (`0.3.0-dev`) in the same files as step 1,
+   without a CHANGELOG section. Merge it while nobody measures speed: the version is part of the GPU shader cache's
+   key, so the first run after it compiles the shaders again.
+
 Re-running the workflow for a tag whose draft already exists replaces that draft's assets (and removes any asset
 the run did not build, so a draft never mixes commits); it refuses to touch a release that is already published. To abandon a draft, delete it and the tag
 (`gh release delete v0.2.0 --cleanup-tag`) and fix forward with a new version: a published version is never
@@ -102,8 +110,9 @@ git push origin :refs/tags/dryrun-0.2.0 && git tag -d dryrun-0.2.0     # once th
 | `install-test` | Linux, Windows | runs the `install.sh` / `install.ps1` assets against those assets (`--base-url`), checks the installed `folo` (and `folo-desktop`), checks that a tampered archive is refused, and runs the installed Linux `folo` in an `ubuntu:22.04` container, where it must start without loader warnings |
 
 Targets: `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu` (runs on glibc 2.35 and newer, see below) and
-`aarch64-apple-darwin` (macOS 11+). The Windows `folo.exe` has the C runtime linked in (`+crt-static`), and the job
-fails if it links anything that a clean Windows does not have (the wheels' check, below).
+`aarch64-apple-darwin` (macOS 11+). The Windows programs, `folo.exe` and `folo-desktop.exe`, have the C runtime linked
+in (`+crt-static`), and their jobs fail if they link anything that a clean Windows does not have (the wheels' check,
+below).
 The macOS build is optional: it can fail without blocking the release, and tag builds and dispatches skip it when
 the repository variable `FOLO_RELEASE_MACOS` is `false`. The desktop and wheel jobs are separate for the same reason;
 the release goes out with whatever desktop build and wheels succeeded.
@@ -152,7 +161,7 @@ writes the chosen `runs-on` into each CLI matrix entry, and its summary lists th
 - **Tools.** The jobs install what they need: the Rust toolchain and targets (`dtolnay/rust-toolchain`),
   wasm-bindgen-cli at the `Cargo.lock` version (`taiki-e/install-action`, checksummed), binaryen's `wasm-opt`
   (pinned and checksummed), Node 22 (`actions/setup-node`) and Python (`actions/setup-python`, for the wheels and the
-  check of the Windows `folo.exe`). They rely on the runner for `bash`, `curl`, `tar`, `sha256sum`, `jq` (Linux),
+  check of the Windows programs). They rely on the runner for `bash`, `curl`, `tar`, `sha256sum`, `jq` (Linux),
   `objdump` (Linux), `docker` (Linux: the Ubuntu 22.04 build and check, with network access for apt and crates.io) and
   `gh` (Linux, the `release` job); the hosted images have them. Windows zips are written with Windows' own `tar.exe`
   (bsdtar), so 7-Zip is not needed.

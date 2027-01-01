@@ -218,8 +218,12 @@ class Canvas:
         closed = [*corners, corners[0], corners[1]] if len(corners) > 2 else list(corners)
         self._draw.line(closed, fill=_color(index)[0], width=self.width, joint="curve")
 
-    def text(self, at: Point, text: str, index: int = 0) -> None:
-        """A label with its middle at ``at``, moved so that all of it is in the image."""
+    def text(self, at: Point, text: str, index: int = 0, line: Sequence[Point] = ()) -> None:
+        """A label with its middle at ``at``, moved so that all of it is in the image.
+
+        When the label would hide a ``line``, or all but the tips of it, it goes next to that line: below it, above it, or to
+        the right or left of it, where the image has room first. Without any room it stays on the line.
+        """
         from .._draw import _color
 
         fill, ink = _color(index)
@@ -231,6 +235,12 @@ class Canvas:
         w, h = right - left + 2 * self.width, bottom - top + 2 * self.width
         x = max(0.0, min(at[0] - w / 2, self.image.width - w))
         y = max(0.0, min(at[1] - h / 2, self.image.height - h))
+        gap = 2 * self.width  # Pillow rounds to whole pixels, and a shorter tip is hard to see.
+        if line and all(x - gap < px < x + w + gap and y - gap < py < y + h + gap for px, py in line):
+            xs, ys = [px for px, _ in line], [py for _, py in line]
+            spots = (x, max(ys) + gap), (x, min(ys) - gap - h), (max(xs) + gap, y), (min(xs) - gap - w, y)
+            fits = (spot for spot in spots if 0 <= spot[0] <= self.image.width - w and 0 <= spot[1] <= self.image.height - h)
+            x, y = next(fits, (x, y))
         self._draw.rectangle((x, y, x + w, y + h), fill=fill)
         self._draw.text((x + self.width - left, y + self.width - top), text, fill=ink, font=self._font)
 

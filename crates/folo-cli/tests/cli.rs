@@ -150,7 +150,9 @@ fn doctor_json() {
     assert!(c["tensor_cores"]["available"].is_boolean() && c["amp"]["available"].is_boolean());
     assert_eq!(c["amp"]["available"].as_bool().unwrap(), c["amp"]["reason"].is_null());
     assert_eq!(c["tensor_cores"]["enabled"].as_bool().unwrap(), c["tensor_cores"]["reason"].is_null());
-    if let Some(tc) = v["gpu_selected"]["tensor_cores"].as_str().filter(|s| *s != "on") {
+    if let Some(tc) =
+        v["gpu_selected"]["tensor_cores"].as_str().filter(|s| c["device"] != "cpu" && *s != "on")
+    {
         assert_eq!(c["tensor_cores"]["reason"], tc);
     }
     assert_contains_all(&stderr, &["amp ", "cpu", "simd", "data ", "weights ", "cache ", "gpu"]);
@@ -164,6 +166,43 @@ fn doctor_json() {
     assert!(code == 0 && ok_sha, "{line}");
     assert!(d.iter().map(|p| p.len()).eq([4, 2, 2]) && d.iter().all(|p| p.parse::<u32>().is_ok()), "{line}");
     assert_match(v, json!({"git_sha": sha, "build_date": date}));
+}
+
+/// On the adapters of this machine: none at all, GPUs, or only a software one such as llvmpipe and WARP.
+#[test]
+fn auto_takes_a_software_adapter_only_on_request() {
+    let doctor = |adapter: &str| {
+        let (code, mut lines, text) =
+            run_cmd_json(folo_cmd().args(["doctor", "--json"]).env("FOLO_GPU_ADAPTER", adapter));
+        assert_eq!(code, 0, "{text}");
+        (lines.remove(0), text)
+    };
+    // A blank value asks for nothing.
+    let (v, text) = doctor(" ");
+    let (picked, gpus) = (&v["gpu_selected"], varr(&v["gpus"]));
+    let is_software = |g: &Value| g["device_type"] == "Cpu";
+    if picked["error"].is_null() {
+        let software = gpus.iter().all(is_software);
+        assert_eq!(picked["software"], software, "a GPU goes first: {v}");
+        assert_eq!(v["capabilities"]["device"], if software { "cpu" } else { "gpu:0" }, "{v}");
+        assert_eq!(text.contains("is a software adapter, so --device auto uses the CPU"), software, "{text}");
+    } else {
+        assert_eq!(v["capabilities"]["device"], "cpu", "{v}");
+    }
+
+    // A name that fits none is an error for `gpu`, and the CPU for `auto`.
+    let (v, _) = doctor("no such adapter");
+    assert!(v["gpu_selected"]["error"].is_string() && v["capabilities"]["device"] == "cpu", "{v}");
+
+    let Some(software) = gpus.iter().find(|g| is_software(g)) else {
+        return eprintln!("note: no software adapter on this machine to ask for");
+    };
+    let (v, text) = doctor(&software["index"].to_string());
+    if v["gpu_selected"]["error"].is_null() {
+        let want = json!({ "gpu_selected": { "index": software["index"], "software": true }, "capabilities": { "device": "gpu:0" } });
+        assert_match(&v, want);
+        assert!(text.contains("FOLO uses ["), "{text}");
+    }
 }
 
 #[test]

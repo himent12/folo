@@ -52,9 +52,9 @@ MACOS_LIBS = re.compile(r"/(usr/lib|System/Library)/.+")
 # Parts of every Windows since 10; add another one when FOLO starts to use it. The Universal CRT (api-ms-win-crt-*) is
 # one of them, the Visual C++ runtime is not.
 WINDOWS_LIBS = re.compile(
-    r"((api|ext)-ms-win-[\w-]+|advapi32|bcrypt|bcryptprimitives|combase|crypt32|d3d11|d3d12|dbghelp|dwmapi|dxgi|gdi32|"
-    r"iphlpapi|kernel32|ncrypt|ntdll|ole32|oleaut32|opengl32|pdh|powrprof|propsys|psapi|rpcrt4|secur32|setupapi|shell32|"
-    r"shlwapi|user32|userenv|version|winmm|ws2_32)\.dll", re.IGNORECASE)
+    r"((api|ext)-ms-win-[\w-]+|advapi32|bcrypt|bcryptprimitives|combase|crypt32|d3d11|d3d12|dbghelp|dwmapi|dwrite|dxgi|"
+    r"gdi32|imm32|iphlpapi|kernel32|ncrypt|ntdll|ole32|oleaut32|opengl32|pdh|powrprof|propsys|psapi|rpcrt4|secur32|"
+    r"setupapi|shell32|shlwapi|uiautomationcore|user32|userenv|version|winmm|ws2_32)\.dll", re.IGNORECASE)
 VISUAL_CPP = re.compile(r"(vcruntime|msvcp|msvcr|concrt|vcomp)\d.*\.dll", re.IGNORECASE)
 
 # `folo` on PATH, unless python/pyproject.toml has its own [project.scripts] entry for it.
@@ -282,10 +282,16 @@ def check_binary(name: str, data: bytes, platform: Platform) -> None:
 
 
 def wheel_version(version: str) -> str:
-    """The PEP 440 form of a cargo version: `0.2.0-rc.1` is `0.2.0rc1` in a wheel's name and metadata."""
+    """The PEP 440 form of a cargo version: `0.2.0-rc.1` is `0.2.0rc1` in a wheel's name and metadata.
+
+    `0.2.0-dev`, the version of `main` between releases, is `0.2.0.dev0`: newer than 0.1.0, older than 0.2.0.
+    """
+    if m := re.fullmatch(r"(\d+(?:\.\d+)*)-dev", version):
+        return f"{m[1]}.dev0"
     m = re.fullmatch(r"(\d+(?:\.\d+)*)(?:[-.]?(alpha|beta|a|b|rc)[-.]?(\d+))?", version)
     if not m:
-        raise WheelError(f"version {version!r} has no PEP 440 form here (use X.Y.Z or X.Y.Z-alpha.N, -beta.N, -rc.N)")
+        raise WheelError(f"version {version!r} has no PEP 440 form here (use X.Y.Z, X.Y.Z-dev or X.Y.Z-alpha.N, "
+                         "-beta.N, -rc.N)")
     return m[1] + (m[2].replace("alpha", "a").replace("beta", "b") + str(int(m[3])) if m[2] else "")
 
 
