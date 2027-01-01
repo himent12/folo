@@ -21,6 +21,7 @@ mod stem_spd;
 mod up2x;
 mod winograd;
 mod winograd4;
+mod winograd_blocks;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod winograd_wasm;
 
