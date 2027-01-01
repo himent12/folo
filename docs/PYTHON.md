@@ -25,9 +25,9 @@ There are three ways to use it:
 
 ## Install a release wheel
 
-A [release](https://github.com/himent12/folo/releases) with programs has one wheel for each platform that was built. A
-wheel holds the SDK, the native library and the `folo` program with Studio embedded, so it needs no Rust and no other
-package:
+A [release](https://github.com/himent12/folo/releases) with programs has the wheels that were built successfully, at
+most one for each platform. A wheel holds the SDK, the native library and the `folo` program with Studio embedded, so it
+needs no Rust and no other package:
 
 ```sh
 pip install https://github.com/himent12/folo/releases/download/v0.1.0/folo-0.1.0-py3-none-manylinux_2_28_x86_64.whl
@@ -333,8 +333,9 @@ model.track(frames, tracker={"track_buffer": 60}, stream=True)                  
 
 Video files and streams are tracked with ByteTrack. For the others, decode the frames and pass them. The tracker
 counts the frames it gets, not the time. So with `vid_stride=N` for a video, or when you pass only every `N`th frame,
-divide `track_buffer` by `N` to remember a hidden object for about the same time. Fast objects need a small `N` to
-keep their `id` ([CLI.md](CLI.md)).
+divide `track_buffer` by `N` to remember a hidden object for about the same time. It has to stay a whole number, such as
+`tracker={"track_buffer": max(1, round(30 / N))}` for the default of 30. Fast objects need a small `N` to keep their `id`
+([CLI.md](CLI.md)).
 
 `persist=True` is for one camera: frames of a second one would continue the tracks of the first and mix them. Several
 cameras can share one model if each has its own [`folo.Tracker`](#multi-object-tracking):
@@ -565,9 +566,10 @@ All of them need NumPy, and Pillow for image files. The extras `onnx`, `openvino
   Linux, FOLO reads the processors that the process may use (`taskset`) and the CPU quota, which `docker run --cpus` sets
   (cgroup v2 only). `RAYON_NUM_THREADS` comes before both, and on Windows and macOS only that variable counts. Without a
   limit FOLO changes nothing.
-- FOLO only ever lowers the number of threads, as long as it knows how many cores there are. On Windows and macOS it only
-  knows the processors. With 8 cores and 16 processors, `RAYON_NUM_THREADS=12` then gives 12 threads, although ONNX Runtime
-  would start 8 by itself.
+- FOLO only ever lowers the number of threads, as long as it knows how many cores there are. On Windows and macOS, and on
+  Linux without the lists of cores in `/sys`, it only knows the processors. With 8 cores and 16 processors,
+  `RAYON_NUM_THREADS=12` then gives 12 threads, although ONNX Runtime would start 8 by itself. On such a Linux, a CPU
+  quota of 12 cores does the same.
 - A graph of a fixed size takes only its own `imgsz`, always sees the whole square canvas, and fills up a fixed batch by
   itself. `dynamic=True` leaves both open.
 - The graph of a one-to-one head gives its 300 best pairs of box and class (`max_det` in the export). With a `conf` so low

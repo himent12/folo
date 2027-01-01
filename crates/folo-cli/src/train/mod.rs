@@ -152,6 +152,13 @@ pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Opens the `.folo` file of a detector to start or go on from.
+fn open_detector(path: &Path) -> Result<folo_nn::io::ModelFile, CliError> {
+    folo_nn::io::ModelFile::open(path).map_err(|e| {
+        crate::task::unsupported("train", path).unwrap_or_else(|| engine_error("train", e.into()))
+    })
+}
+
 /// Whether `ckpt` belongs to a mixed-precision run (`folo.train.amp == true`).
 fn checkpoint_uses_amp(ckpt: &Path) -> bool {
     folo_nn::io::ModelFile::open(ckpt)
@@ -251,7 +258,7 @@ fn start(
         args.weights.as_deref().or_else(|| args.model.ends_with(".folo").then_some(args.model.as_str()));
     let arch = if let Some(init) = init {
         let p = crate::weights::resolve(Path::new(init))?;
-        let file = folo_nn::io::ModelFile::open(&p).map_err(|e| engine_error("train", e.into()))?;
+        let file = open_detector(&p)?;
         weights = Some(p);
         if file.metadata().config.has_o2o() {
             weights_head = folo_vision::model::HeadMode::O2o;

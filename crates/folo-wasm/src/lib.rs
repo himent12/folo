@@ -74,8 +74,8 @@ pub use detector::{
     TtaDetectOptions,
 };
 use js_util::{
-    ImageCall, bytes_of, js_err, js_present, parse_options, parse_track_boxes, parse_track_options,
-    prepare_rgba_input, to_js,
+    ImageCall, bytes_of, catch_crash, js_err, js_present, parse_options, parse_track_boxes,
+    parse_track_options, prepare_rgba_input, promise, to_js,
 };
 pub use omni::{
     MAX_OMNI_ANTICIPATE_EVALS, MAX_OMNI_ANTICIPATE_HORIZON, MAX_OMNI_SNAPSHOTS, MAX_OMNI_SNAPSHOTS_CAP,
@@ -197,10 +197,13 @@ impl FoloDetector {
     /// (`options.backend`). (TypeScript: declared in the custom section.)
     #[wasm_bindgen(skip_typescript)]
     pub async fn load(bytes: JsValue, options_: Option<JsValue>) -> Result<FoloDetector, JsValue> {
-        let bytes = bytes_of(&bytes, "load")?;
-        let opts: LoadOptions = parse_options(options_.as_ref())?;
-        let det = Detector::load(bytes, opts).await.map_err(js_err)?;
-        Ok(FoloDetector { inner: Rc::new(det), pool: Rc::default() })
+        catch_crash(async move {
+            let bytes = bytes_of(&bytes, "load")?;
+            let opts: LoadOptions = parse_options(options_.as_ref())?;
+            let det = Detector::load(bytes, opts).await.map_err(js_err)?;
+            Ok(FoloDetector { inner: Rc::new(det), pool: Rc::default() })
+        })
+        .await
     }
 
     /// `"webgpu"` or `"cpu"`.
@@ -283,7 +286,7 @@ impl FoloDetector {
     ) -> Promise {
         let prepared = self.prepare_profile_call(image_or_opts, width, height, options_);
         let inner = self.inner.clone();
-        wasm_bindgen_futures::future_to_promise(async move {
+        promise(async move {
             let (probe, opts) = prepared?;
             let res = match &probe {
                 Some((rgba, w, h)) => inner.profile(Some((&rgba.buf, *w, *h)), opts).await,

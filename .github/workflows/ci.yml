@@ -29,7 +29,9 @@ on:
     branches: [main]
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A new push cancels the run of a pull request. A push to main leaves the run alone that has started, and replaces
+  # only the one that waits (docs/CI.md, Rust workspace).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
