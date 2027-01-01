@@ -10,6 +10,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   machine without a GPU. `folo predict` with `folo-n` then took about 13 s for its first image and 0.8 s in later runs,
   instead of 0.1 s. `auto` now uses the CPU there. `--device gpu` and `FOLO_GPU_ADAPTER` still select the software
   adapter, and `folo doctor` says when there is no other ([docs/GPU.md](docs/GPU.md#device-gpucontext)).
+- Python: with `lib=` or `FOLO_LIB` set, video files, training, validation and export could start a `folo` program from
+  another, older build without a message. The program of the same build now comes first. `cli=` and `FOLO_CLI` still
+  decide when they are set ([docs/PYTHON.md](docs/PYTHON.md#native-library-discovery-order)).
 - FOLO Desktop could not open a model or run that had left the server's list and come back, for example because the
   model's file was moved away and back. It said that the model was deleted until the app was restarted.
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
@@ -18,15 +21,23 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
   runs continued from a checkpoint. For a continued run, `--model`, `--epochs`, `--batch`, `--imgsz` and other flags
   could be wrong too ([docs/API.md](docs/API.md)).
+- Windows: `folo.exe` and `folo-desktop.exe` from the release archives start without the Visual C++ runtime, which is
+  not part of Windows. The Python wheel never needed it.
 - The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`
   ([docs/PYTHON.md](docs/PYTHON.md)).
 
 ### Changed
+- `main` now has the development version `0.2.0-dev` (`0.2.0.dev0` in Python wheels) and no longer calls itself 0.1.0.
+  pip installs its wheels over the released one. Cloud training from such a build needs a worker download URL, because
+  a development version has no release; FOLO says so before it rents anything ([docs/CLOUD.md](docs/CLOUD.md)). Colab
+  swarms don't need one: they build the worker from the same public commit.
 - Python: `predict` reads NumPy frames given as `frame[..., ::-1]` (three channels) or `rgba[..., :3]` where they are
   and no longer copies them. With `folo-n` on a cloud CPU (AMD EPYC, 8 virtual CPUs), such a 1080p frame takes 9 to
   10 ms instead of 16 to 17 ms, with the same results. As with other arrays, do not change the frame until the call
   returns
   ([docs/PYTHON.md](docs/PYTHON.md#accepted-image-sources-source)).
+- Python: the optional Pillow has to be 9.5 or newer. Before 9.5, drawing and saving class maps and depths failed, and
+  before 9.2 everything that writes text into an image, such as `result.plot()`.
 - `POST /api/predict` answers faster for large JPEGs, with the same results: on an RTX 4080 SUPER with `folo-n` in 5 ms
   instead of 9 ms at 1080p, and 14 ms instead of 33 ms at 4K. With the model on the CPU, it helps while there is one
   request at a time. The server keeps up to 64 MiB of image memory until 30 s after the last request
@@ -53,6 +64,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   the new files. Existing local checkpoints still work by path.
 - Use `folo train --weights folo-n` to fine-tune. The same name passed to
   `train --model` selects a scratch architecture, even if weights are cached.
+- `folo weights list` and `folo weights pull` say when the cached `folo-n` or `folo-s` is not the published file, for
+  example after an earlier release. They never replace it without `--force`, and scripts can read `official` with `--json`
+  ([docs/CLI.md](docs/CLI.md#weights)).
 
 ### Added
 - **LoRA fine-tuning**: `folo train --weights W --set lora_rank=8` trains low-rank adapters and the detection head and

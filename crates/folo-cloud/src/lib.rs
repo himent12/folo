@@ -34,6 +34,8 @@ pub const WORKER_PORT: u16 = 7878;
 pub const WORKER_BASE_URL_ENV: &str = "FOLO_CLOUD_WORKER_BASE_URL";
 /// The connection field with the same job as [`WORKER_BASE_URL_ENV`], for one connection.
 pub const WORKER_BASE_URL_FIELD: &str = "worker_base_url";
+/// Where GitHub serves the files of FOLO's releases: followed by the tag.
+const RELEASES: &str = "https://github.com/himent12/folo/releases/download/";
 /// Custom PEM CA certificate file for `https://` `remote` workers (self-signed or private CA).
 pub const TLS_CA_ENV: &str = "FOLO_TLS_CA";
 /// The platform every worker runs on: the release archive an instance installs is `folo-<this>.tar.gz`.
@@ -63,7 +65,7 @@ pub fn worker_base_url(values: &Values, version: &str) -> String {
     let chosen = values.get(WORKER_BASE_URL_FIELD).map(str::to_string).or(from_env);
     match chosen.as_deref().map(|u| u.trim().trim_end_matches('/')) {
         Some(u) if !u.is_empty() => u.to_string(),
-        _ => format!("https://github.com/himent12/folo/releases/download/v{version}"),
+        _ => format!("{RELEASES}v{version}"),
     }
 }
 
@@ -455,8 +457,21 @@ pub(crate) fn checked_worker_base_url(values: &Values) -> Result<String> {
     Ok(base_url)
 }
 
+/// Why no instance can install a worker from `base_url`, or `None` when it can or nobody knows.
 pub(crate) fn download_problem(enabled: bool, base_url: &str) -> Option<String> {
-    enabled.then(|| worker_download(base_url).problem()).flatten()
+    enabled.then(|| development_version(base_url).or_else(|| worker_download(base_url).problem())).flatten()
+}
+
+/// The problem with the release of a development version (`0.2.0-dev`, a build of `main`): there is none. This needs
+/// no request, so a launch is refused even when this machine cannot reach GitHub.
+fn development_version(base_url: &str) -> Option<String> {
+    let version = base_url.trim_end_matches('/').strip_prefix(RELEASES)?.strip_prefix('v')?;
+    version.ends_with("-dev").then(|| {
+        format!(
+            "instances cannot install FOLO: {version} is a development version, which has no release. Give the \
+             connection a worker download URL (`{WORKER_BASE_URL_FIELD}`), or set {WORKER_BASE_URL_ENV}"
+        )
+    })
 }
 
 pub(crate) fn sentence(message: &str) -> String {
@@ -561,6 +576,28 @@ mod tests {
             assert_eq!((err.kind, err.code()), (ErrorKind::Invalid, "invalid_body"));
             assert!(err.message.contains(TLS_CA_ENV), "{}", err.message);
         }
+    }
+
+    #[test]
+    fn a_development_version_is_refused_without_a_request() {
+        let dev = worker_base_url(
+            &values(&[(WORKER_BASE_URL_FIELD, &format!("{RELEASES}v0.2.0-dev/"))]),
+            "0.2.0-dev",
+        );
+        let problem = download_problem(true, &dev).unwrap();
+        assert!(
+            problem.contains("0.2.0-dev is a development version")
+                && problem.contains(&format!("`{WORKER_BASE_URL_FIELD}`"))
+                && problem.contains(WORKER_BASE_URL_ENV),
+            "{problem}"
+        );
+        assert_eq!(download_problem(false, &dev), None);
+        for base in ["v0.2.0", "v0.2.0-rc.1", "v0.2.0-devel"] {
+            assert_eq!(development_version(&format!("{RELEASES}{base}")), None, "{base}");
+        }
+        // A place of one's own is asked, whatever its name.
+        let f = Fixture::serve(vec![Answer::json(503, "{}")]);
+        assert_eq!((download_problem(true, &f.url("/v0.2.0-dev")), f.requests().len()), (None, 1));
     }
 
     #[test]

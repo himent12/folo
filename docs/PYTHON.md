@@ -25,8 +25,7 @@ There are three ways to use it:
 
 ## Install a release wheel
 
-Each [release](https://github.com/himent12/folo/releases) with binaries has one wheel per platform, once one is
-published as `latest` ([RELEASE.md](RELEASE.md)); until then, use a checkout as below. A wheel holds the SDK, the
+Each [release](https://github.com/himent12/folo/releases) has one wheel per platform. A wheel holds the SDK, the
 native library and the `folo` program with Studio embedded, so it needs no Rust and no other package:
 
 ```sh
@@ -42,11 +41,16 @@ folo doctor
 | Linux arm64, glibc 2.28 or newer | `manylinux_2_28_aarch64.whl` |
 | macOS 11 or newer on Apple silicon, when the release has it | `macosx_11_0_arm64.whl` |
 
+This page describes `main`. For a release's wheel, read it at the release's tag, such as
+[v0.1.0](https://github.com/himent12/folo/blob/v0.1.0/docs/PYTHON.md).
+
 The version is in the file name, so there is no `latest` link: take the address from the release page. Add extras as
 `pip install "folo[numpy] @ https://github.com/..."`. The wheels are not on PyPI, so `pip install folo` does not get
 them. Alpine Linux (musl) has no wheel.
 
 To build the wheel of your own machine from a checkout, see [scripts/README.md](../scripts/README.md#build_wheelpy).
+All builds of `main` between two releases have the same version, so pip keeps the installed one. To replace it with a
+newer build, use `pip install --force-reinstall <wheel>`.
 
 ## Setup from a checkout
 
@@ -88,8 +92,9 @@ this order and verifies `folo_abi_version() == 1` on load:
 4. `CARGO_TARGET_DIR/{release,fast,debug}/` and repository `target/{release,fast,debug}/`.
 5. Platform system library search path.
 
-The `folo` program is looked up in a similar order: the `cli=` argument of `Folo`, `FOLO_CLI`, the package (`folo/_bin/`),
-the same `target` folders, then `PATH`.
+The `folo` program is looked up in a similar order: the `cli=` argument of `Folo`, `FOLO_CLI`, the build of the library that
+`lib=` or `FOLO_LIB` names, the package (`folo/_bin/`), the same `target` folders, then `PATH`. So for a build of your own,
+`FOLO_LIB=target/debug` is enough for both.
 
 ## One object for everything: `folo.Folo`
 
@@ -297,10 +302,13 @@ yourself, for example with OpenCV, and pass each with `bgr=True`. Train these mo
 ### Track
 
 ```python
+import cv2                                       # pip install opencv-python
+
 for result in model.track("clip.mp4", stream=True):
     print(result.boxes.id, result.boxes.xyxy)
 
-while (frame := camera.read()) is not None:      # your own loop: one frame per call
+camera = cv2.VideoCapture(0)                     # your own loop, here with OpenCV: one frame per call
+while (frame := camera.read()[1]) is not None:
     result = model.track(frame, persist=True, bgr=True)
 ```
 
@@ -573,12 +581,14 @@ format, with `format`, `size_mb`, `latency_ms`, `inference_ms`, `map50`, `map50_
 These classes turn tracked boxes into answers. They need nothing but Python, and Pillow to draw. Use one object per camera.
 
 ```python
+import cv2                                       # pip install opencv-python
 from folo import Folo, solutions
 
 model = Folo("folo-n", auto_download=True)
 door = solutions.ObjectCounter([(100, 400), (900, 400)], classes=["person"])
 
-while (frame := camera.read()) is not None:
+camera = cv2.VideoCapture(0)                     # its frames are BGR, hence bgr=True below. Leave that out for RGB
+while (frame := camera.read()[1]) is not None:
     result = model.track(frame, persist=True, bgr=True)
     for crossing in door.update(result):
         print(crossing.track_id, crossing.direction)
@@ -690,6 +700,9 @@ follow weaker objects too, lower both thresholds, as in `tracker={"high_thresh":
 output before you publish it. Only `fill` surely leaves nothing of the pixels.
 
 ```python
+from pathlib import Path
+
+Path("out").mkdir(exist_ok=True)                 # apply() returns a Pillow image, whose save() needs the folder
 blurrer = solutions.ObjectBlurrer(["face", "license_plate"], hold=10)
 for i, result in enumerate(faces.track(frames, stream=True, conf=0.1)):
     blurrer.apply(result).save(f"out/{i:06}.jpg")
@@ -917,10 +930,10 @@ The tests of exported models skip without NumPy, Pillow, `onnxruntime` or `openv
 Without a built library most of the suite still runs, and the tests that call native code skip. With `FOLO_LIB` set, a
 missing library is an error. [CI](CI.md) runs the suite on Linux and Windows, both with and without the library.
 
-If you also have a `target/release/` build alongside a newer `target/debug/` build, pass `FOLO_LIB` (and optionally
-`FOLO_CLI`) explicitly so discovery pins the intended binary. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing
-`folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run the published `models-v2` CPU + GPU exact parity,
-tracking, `folo.coco_fit` export, and 200-call soak tests too.
+If you also have a `target/release/` build alongside a newer `target/debug/` build, set `FOLO_LIB` to the folder of the one
+you want. The `folo` program is then taken from there too. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing
+`folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run the published `models-v2` CPU + GPU exact parity, tracking,
+`folo.coco_fit` export, and 200-call soak tests too.
 
 `python python/benchmarks/bench_sdk.py --baseline <other checkout>/python` compares the SDK's own time per frame (image
 conversion, options, results, tracking) with another checkout, taking turns in one process. It needs only the standard

@@ -30,7 +30,7 @@ from .types import (
 #: :class:`Folo` under the name that code written for other YOLO packages uses.
 YOLO = Folo
 
-__version__ = "0.1.0"
+__version__ = "0.2.0-dev"
 
 
 def abi_version(*, lib: Optional[Union[str, os.PathLike[str]]] = None) -> int:

@@ -177,5 +177,9 @@ mod tests {
             assert_eq!(digest.len(), 64);
             assert!(is_published_coco_sha256(&digest.to_ascii_uppercase()));
         }
+        // The registry names the same files. One that declares `COCO_FIT_META_KEY` itself would not need to be here.
+        for p in folo_api::weights::PUBLISHED {
+            assert!(is_published_coco_sha256(p.sha256), "{}", p.name);
+        }
     }
 }
