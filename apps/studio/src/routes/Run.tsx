@@ -111,9 +111,10 @@ export default function Run() {
     const rid = id.get();
     if (!rid || !hasFeature(system.data, 'run_cli')) return null;
     const cmd = await hub.api.runCli(rid, s);
-    return { id: rid, cli: cmd.cli, arch: archFromCli(cmd) };
+    return { id: rid, cli: cmd.cli, warning: cmd.warning ?? null, arch: archFromCli(cmd) };
   });
   const runCli = computed(() => (cli.data?.id === id.get() ? cli.data.cli : null));
+  const cliWarning = computed(() => (cli.data?.id === id.get() ? cli.data.warning : null));
   const cliArch = computed(() => (cli.data?.id === id.get() ? cli.data.arch : null));
 
   const run = computed(() => { const r = live.run, a = cliArch.get(); return r && a && isFolo2Arch(a) && a !== r.config.arch ? { ...r, config: { ...r.config, arch: a } } : r; });
@@ -319,7 +320,7 @@ export default function Run() {
               {model.shortNote.get() && !queuedOnly.get() ? <Callout tone="warning" icon={TriangleAlert} title={model.shortNote.get()!.title} role="note" label="Run history">{model.shortNote.get()!.why}</Callout> : null}
               {queuedOnly.get() ? (
                 <div class="waiting">
-                  <div class="w-main"><ConfigPanel config={config.get()!} resolved={resolved.get()} datasetName={datasetName.get()} weights={lineage.get()} essential={phone.current} cli={runCli.get()} runId={R().id} /></div>
+                  <div class="w-main"><ConfigPanel config={config.get()!} resolved={resolved.get()} datasetName={datasetName.get()} weights={lineage.get()} essential={phone.current} cli={runCli.get()} cliWarning={cliWarning.get()} runId={R().id} /></div>
                   <div class="w-side">{cloud.get() ? cloudPanel() : null}<WaitingPanels queue={place.get() !== null ? queue.get() : []} ahead={ahead.get()} self={R().id} waiting={waitingCount.get()} later={later.get()} /></div>
                 </div>
               ) : (
@@ -333,7 +334,7 @@ export default function Run() {
                     {!neverTrained.get() ? <><div class="part" data-part="samples"><Samples runId={R().id} classes={classes.get()} datasetGone={datasetGone.get()} epochsDone={epochsDone.get()} ended={model.unvalidated.get()} pending={model.pending.get()} title={`${scoresTitle(evalOn.get())} samples`} unavailable={historyError.get() !== undefined} /></div><div class="part" data-part="classes"><PerClass classes={classes.get()} epochs={live.epochs} version={live.version} loading={live.loading || model.pending.get()} compact unavailable={historyError.get() !== undefined} ended={model.unvalidated.get()} exportItems={exportItems.get()} /></div></> : null}
                     <div class="part" data-part="logs"><Logs log={live.logsLog} version={live.version} live={active.get()} earlier={live.logsEarlier} /></div>
                     {cloud.get() ? <div class="part" data-part="cloud">{cloudPanel()}</div> : null}
-                    <div class="part" data-part="config"><ConfigPanel config={config.get()!} resolved={resolved.get()} datasetName={datasetName.get()} weights={lineage.get()} compact={!stacked.current || phone.current} cli={runCli.get()} checkpointCli={checkpointCli.get()} runId={R().id} /></div>
+                    <div class="part" data-part="config"><ConfigPanel config={config.get()!} resolved={resolved.get()} datasetName={datasetName.get()} weights={lineage.get()} compact={!stacked.current || phone.current} cli={runCli.get()} cliWarning={cliWarning.get()} checkpointCli={checkpointCli.get()} runId={R().id} /></div>
                   </div>
                 </>
               )}

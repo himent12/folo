@@ -4,6 +4,7 @@ import ChevronRight from '$icons/chevron-right';
 import Copy from '$icons/copy';
 import Download from '$icons/download';
 import FileJson from '$icons/file-json';
+import TriangleAlert from '$icons/triangle-alert';
 import { computed, css, For, Index, MediaQuery, signal } from 'fw';
 import type { Epoch, ResolvedTrain, TrainConfig } from '$lib/api/types';
 import { stepDecimals, unitTop } from '$lib/charts/domain';
@@ -23,6 +24,7 @@ import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Skeleton from '$lib/ui/Skeleton';
 import { copyWithToast, usePhone } from '../routeUi';
+import Callout from './Callout';
 import { tooltip } from '$lib/ui/tooltip';
 import type { IconType } from '$lib/ui/types';
 import { buildLatestPerClass, type CheckpointCliBundle, type CheckpointCliMode } from './runExport';
@@ -30,7 +32,7 @@ import { batchSetting, closeMosaicSetting, effectiveBatchSetting, headSetting, l
 
 export interface ConfigPanelProps {
   config: TrainConfig; resolved?: ResolvedTrain | null; datasetName?: string; compact?: boolean; essential?: boolean;
-  weights?: Origin | null; cli?: string | null; checkpointCli?: CheckpointCliBundle | null; runId?: string;
+  weights?: Origin | null; cli?: string | null; cliWarning?: string | null; checkpointCli?: CheckpointCliBundle | null; runId?: string;
 }
 
 type Row = [string, Setting];
@@ -73,7 +75,8 @@ export default function ConfigPanel(props: ConfigPanelProps) {
     JSON.stringify(withoutInexactSeed(props.config), null, 2), 'Config copied', 'Could not copy',
     `The request as POST /api/runs and MCP train take it.${exactSeed(props.config.seed) ? '' : ` ${SEED_LEFT_OUT}`}`,
   );
-  const copyCli = () => void copyWithToast(props.cli ?? '', `${SHELL} command copied`, 'Could not copy', "The run's folo train command, for the server's machine.");
+  const copiedCli = () => props.cliWarning ?? "The run's folo train command, for the server's machine.";
+  const copyCli = () => void copyWithToast(props.cli ?? '', `${SHELL} command copied`, 'Could not copy', copiedCli());
 
   const list = (heading: string | null, items: () => Row[]) => (
     <dl>
@@ -134,7 +137,8 @@ export default function ConfigPanel(props: ConfigPanelProps) {
       {props.cli ? (
         <div class="cli">
           <p class="shell">In {SHELL} (for the server&apos;s machine):</p>
-          <CommandLine command={props.cli} label={`${SHELL} command`} copied="The run's folo train command, for the server's machine." />
+          <CommandLine command={props.cli} label={`${SHELL} command`} copied={copiedCli()} />
+          {props.cliWarning ? <Callout tone="warning" icon={TriangleAlert} title="This command does not repeat the run exactly" role="note">{props.cliWarning}</Callout> : null}
         </div>
       ) : null}
       {props.checkpointCli ? <CheckpointCli bundle={props.checkpointCli} /> : null}
@@ -264,6 +268,8 @@ css`
   :global(.ident.run-id) { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .act-tip { display: inline-flex; }
   .cli { display: grid; gap: var(--space-1); margin-top: var(--space-4); min-width: 0; }
+  .cli :global(.callout) { margin-top: var(--space-1); }
+  .cli :global(.c-title), .cli :global(.c-msg) { display: block; overflow-wrap: anywhere; }
   .shell { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .cols { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-6); }
   .col { display: grid; gap: var(--space-4); align-content: start; }
