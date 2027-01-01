@@ -9,7 +9,7 @@ use serde_json::Value;
 
 mod sources;
 
-pub(crate) use sources::{Digests, files_warning};
+pub(crate) use sources::{Digests, Start, files_warning};
 
 crate::util::delegate_methods! {
     fn default_api_config() -> TrainConfig => serde_json::from_value(serde_json::json!({ "dataset_id": "" })).expect("TrainConfig has defaults");

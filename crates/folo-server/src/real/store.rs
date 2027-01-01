@@ -203,8 +203,13 @@ impl Store for RealStore {
             auto_batch,
         )?;
         let mut cmd = crate::cli::with_swarm_options(cmd, &config, arch.as_deref(), e.max_preempt_retries())?;
-        cmd.warning =
-            crate::cli::files_warning(dir, weights.as_deref(), self.models.published_dir(), &self.digests);
+        let start = match &config.weights {
+            Some(id) if config.compute.as_ref().is_some_and(|c| c.swarm_size > 1) => {
+                Some(crate::cli::Start::Model(id, self.model(id).ok().map(|m| m.path)))
+            }
+            _ => weights.as_deref().map(crate::cli::Start::Local),
+        };
+        cmd.warning = crate::cli::files_warning(dir, start, self.models.published_dir(), &self.digests);
         Ok(cmd)
     }
 

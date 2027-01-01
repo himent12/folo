@@ -734,7 +734,7 @@ async fn the_command_of_a_run_says_when_it_loads_another_weights_file() {
     let path = Some(start.as_path());
     let none = json!([]);
     type Case<'a> = (&'a str, Option<&'a str>, Option<&'a Path>, &'a str, Value, Option<String>);
-    let cases: [Case; 9] = [
+    let cases: [Case; 10] = [
         ("run_same", Some("m_1"), path, "", json!({ "weights": sha("start"), "teachers": none }), None),
         (
             "run_changed",
@@ -752,6 +752,15 @@ async fn the_command_of_a_run_says_when_it_loads_another_weights_file() {
             "",
             json!({ "weights": old, "teachers": none }),
             Some(differs("folo-n", published, "--weights")),
+        ),
+        // The model of a Colab swarm is looked up on the server, so its command takes no path.
+        (
+            "run_swarm",
+            Some("folo-n"),
+            None,
+            "",
+            json!({ "weights": old, "teachers": none }),
+            Some(differs("folo-n", published, "").replace(" or pass its path with ", "")),
         ),
         ("run_random", None, None, "", json!({ "weights": "none", "teachers": none }), None),
         ("run_unnamed", None, None, "", json!({ "weights": old, "teachers": none }), Some(unnamed)),
@@ -774,7 +783,11 @@ async fn the_command_of_a_run_says_when_it_loads_another_weights_file() {
         ("run_unrecorded", Some("m_1"), path, "", Value::Null, None),
     ];
     for (id, weights, path, teacher, files, _) in &cases {
-        let cfg = json!({ "dataset_id": "ds_legacy", "epochs": 3, "imgsz": 64, "weights": weights });
+        let mut cfg = json!({ "dataset_id": "ds_legacy", "epochs": 3, "imgsz": 64, "weights": weights });
+        if *id == "run_swarm" {
+            cfg["compute"] =
+                json!({ "connection_id": "cc_1", "offer_id": "t4", "max_hours": 1, "swarm_size": 2 });
+        }
         let dir = write_run_with(&home, id, &data, cfg, None, *path, None);
         let mut train = serde_json::to_value(folo_vision::TrainConfig::default()).unwrap();
         train["distill"] = json!({ "teacher": teacher });
