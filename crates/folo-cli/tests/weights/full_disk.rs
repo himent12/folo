@@ -61,7 +61,7 @@ fn an_export_names_its_output() {
     );
     let model = model.unwrap();
     let meta = FileMetadata::Custom(model.metadata().unwrap());
-    save_weights_any(&t.join("segment.folo"), &meta, &model).unwrap();
+    save_weights_any(t.join("segment.folo"), &meta, &model).unwrap();
 
     for args in [
         "@v1.folo --format weights",
