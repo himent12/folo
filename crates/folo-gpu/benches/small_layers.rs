@@ -14,8 +14,10 @@
 //! `encode;LAYER;FORM;us per layer` is the CPU's part: where it comes near the whole time, the GPU was waiting.
 //!
 //! An argument keeps only the rows whose name contains it. `FOLO_BENCH_ORDER` (0 to 3) picks which form is set up
-//! first and where the balanced order of the timed blocks starts. `FOLO_BENCH_TRIAL=1` also runs without tensor
-//! cores, to try the output: all forms are then the ordinary kernel. Without it the bench then ends with an error.
+//! first and where the balanced order of the timed blocks starts. `FOLO_BENCH_FULL=1` calculates the two small
+//! layers of the box branch on the whole map, as a model with its full output does. Without tensor cores the bench
+//! ends with an error. `FOLO_BENCH_TRIAL=1` runs it anyway, to try the output: all forms are then the ordinary
+//! kernel.
 
 mod common;
 
@@ -111,7 +113,9 @@ fn main() {
     let repeats = common::env_usize("FOLO_BENCH_REPEATS", 32).max(1);
     let trial = common::env_usize("FOLO_BENCH_TRIAL", 0) == 1;
     let only = std::env::args().skip(1).find(|a| !a.starts_with('-')).unwrap_or_default();
-    let layers: Vec<&Layer> = LAYERS.iter().filter(|l| l.0.contains(&only)).collect();
+    let full = common::env_usize("FOLO_BENCH_FULL", 0) == 1;
+    let layers = LAYERS.map(|l| if full { (l.0, l.1, l.2, l.3, l.4, None, l.6) } else { l });
+    let layers: Vec<&Layer> = layers.iter().filter(|l| l.0.contains(&only)).collect();
     let mut contexts = [const { None }; 4];
     for form in ORDERS[first] {
         let Some(ctx) = common::init_ctx("small_layers") else { std::process::exit(1) };
@@ -125,6 +129,7 @@ fn main() {
     let _guard = folo_core::no_grad();
 
     println!("\nF16, batch 1, {CHAIN} layers in a chain, {repeats} times per block, order {first}");
+    println!("small box layers: {}", if full { "the whole map" } else { "only listed pixels" });
     println!("plan;layers={};rounds={rounds};blocks={}", layers.len(), rounds * FORMS.len());
     let mut table = Vec::new();
     for layer in &layers {
