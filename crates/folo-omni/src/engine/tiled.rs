@@ -828,14 +828,18 @@ mod tests {
         let (mut model, (img, views)) = (o2m_model(), mixed_views());
         let nms = NmsConfig { conf: 0.001, iou: 0.5, max_det: 4, ..NmsConfig::default() };
         let cpu = detect_views(&model, &img, &views, &nms, 1);
-        let same = |(a, b): (&Detection, &Detection)| a.class == b.class && box_iou(&a.bbox, &b.bbox) > 0.95;
+        let same = |a: &Detection, b: &Detection| a.class == b.class && box_iou(&a.bbox, &b.bbox) > 0.95;
         model.to_device(gpu).unwrap();
         let half = ctx.caps().shader_f16.then_some(DType::F16);
         for dtype in [DType::F32].into_iter().chain(half) {
             model.to_dtype(dtype).unwrap();
             for batch in [1, 5] {
-                for (a, b) in cpu.iter().zip(detect_views(&model, &img, &views, &nms, batch)) {
-                    assert!(a.len() == b.len() && a.iter().zip(&b).all(same), "{dtype:?}: {a:?} {b:?}");
+                let gpu = detect_views(&model, &img, &views, &nms, batch);
+                assert_eq!(gpu.len(), cpu.len(), "{dtype:?}: views");
+                for (a, b) in cpu.iter().zip(&gpu) {
+                    // In any order: rounding can swap boxes with nearly equal scores.
+                    let found = a.iter().all(|a| b.iter().any(|b| same(a, b)));
+                    assert!(a.len() == b.len() && found, "{dtype:?}: {a:?} {b:?}");
                 }
             }
         }
