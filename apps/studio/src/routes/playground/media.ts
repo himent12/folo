@@ -107,6 +107,7 @@ export function resetCaptureCanvas(): void { if (captureCanvas) { captureCanvas.
  * The camera picture that `video` shows, with the time the camera gave it. Null if the browser can't tell, or would draw it turned.
  * Firefox (162) has no camera time there: it stores `currentTime` cut to whole seconds, as if they were microseconds. That is never
  * larger than `currentTime`, and a real time always is, but for a 0 at the start. So the check below is what keeps Firefox on the clock.
+ * `currentTime` has to be read after the picture was made, as here: read before, it can still be in the second before.
  */
 function cameraFrame(video: HTMLVideoElement): VideoFrame | null {
   if (typeof VideoFrame !== 'function') return null;
