@@ -625,7 +625,7 @@ impl MockBackend {
             .map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() })
             .collect::<Vec<_>>()
             .join(" ");
-        CliCommand { cli, argv }
+        CliCommand { cli, argv, warning: None }
     }
 
     pub(super) fn benchmark_for(&self, req: &BenchmarkRequest) -> ApiResult<BenchmarkReport> {
