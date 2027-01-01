@@ -465,6 +465,10 @@ All streaming modes support `--vid-stride N` (process every `N`th source frame, 
 Pressing Ctrl+C (or Ctrl+Break on Windows) finishes the current frame, finalizes `--save-video` if active, terminates any reader subprocess cleanly, and emits a valid final `done` JSON
 summary with `"stopped_early": true, "stop_reason": "interrupted"`; a second interrupt exits immediately (code 130).
 
+For a video file, FOLO reads the next frame while it predicts the current one. With the model on the CPU both share the
+cores, so the times of a single frame can rise a little even when more frames per second come out. Webcams, URLs and
+stdin are read only once the next frame is needed, because a frame read earlier would be old by then.
+
 With `--track`, the tracker counts processed frames and does not know the time between them. So with `--vid-stride N`,
 a lost track waits `N` times as long for its object: divide `--track-buffer` by `N` (but keep at least 1) for about
 the same time. Objects also move farther from one processed frame to the next. Until a track knows its object's speed,
