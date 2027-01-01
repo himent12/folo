@@ -31,8 +31,8 @@ crate::data_structs! {
     }
     /// A picture that was found while opening but is not part of the dataset.
     @plain Clone, Debug, PartialEq, Eq LeftOut {
-        pub image: PathBuf => "The picture, or the name that stands for it in a list, when it was not found.",
-        pub file: PathBuf => "The file that is the reason: the picture, also when it is missing, its label file, or the list or JSON that names it.",
+        pub image: PathBuf => "The absolute path of the picture, or the name that stands for it in a list, when it was not found.",
+        pub file: PathBuf => "The absolute path of the file that is the reason: the picture, also when it is missing, its label file, or the list or JSON that names it.",
         pub kind: IssueKind => "Why it is left out.",
     }
 }
@@ -121,9 +121,9 @@ impl FileLog {
         }
     }
 
-    /// Notes that the picture `image` is left out because of `file`.
+    /// Notes that the picture `image`, an absolute path or a name from a list, is left out because of `file`.
     pub(crate) fn leave_out(&self, image: impl Into<PathBuf>, file: impl Into<PathBuf>, kind: IssueKind) {
-        let left = LeftOut { image: image.into(), file: file.into(), kind };
+        let left = LeftOut { image: image.into(), file: crate::paths::normalize(&file.into()), kind };
         self.left_out.lock().unwrap_or_else(|p| p.into_inner()).push(left);
     }
 

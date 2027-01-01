@@ -101,33 +101,48 @@ fn a_resume_stops_while_a_picture_is_another_and_keeps_the_record() {
     assert_eq!(entry(&run.join("weights/last.folo")), digest);
 }
 
-/// With relative paths, as somebody types them, the record names no folder next to the dataset either.
+/// A record names no folder outside of the dataset, however a list spells it: with relative paths, as somebody types them,
+/// or with those of Windows, which Linux reads as names of files in the folder of the list.
 #[test]
 fn a_missing_picture_from_another_folder_is_recorded_by_its_name_only() {
     let t = Cli::new("cli-start-record-relative");
-    let data = t.join("shapes");
+    let (home, data) = (t.join("private-folder"), t.join("private-folder/shapes"));
     write_synth_yolo(&data, 6, 64, &["circle", "square"], 3, 0.34);
     let yaml = std::fs::read_to_string(data.join("data.yaml")).unwrap();
-    let listed = yaml.replace("train: images/train", "train: train.txt");
+    let lists = "path: shapes\ntrain: [beside.txt, top.txt, lists/nested.txt]";
+    let listed = yaml.replace("train: images/train", lists);
     assert_ne!(listed, yaml);
-    let mut names: Vec<String> = std::fs::read_dir(data.join("images/train"))
+    common::write_files(&home, &[("data.yaml", listed.as_bytes())]);
+    let pictures: String = std::fs::read_dir(data.join("images/train"))
         .unwrap()
         .map(|f| format!("images/train/{}\n", f.unwrap().file_name().to_str().unwrap()))
         .collect();
-    names.sort();
-    let list = names.concat() + "../other/private-folder/gone.jpg\n";
-    common::write_files(&data, &[("data.yaml", listed.as_bytes()), ("train.txt", list.as_bytes())]);
+    let mut want = Vec::new();
+    std::fs::create_dir_all(data.join("lists")).unwrap();
+    for (dir, list) in [(&home, "beside"), (&data, "top"), (&data, "lists/nested")] {
+        let mut text = if list == "top" { pictures.clone() } else { String::new() };
+        // A bare name is in the folder of the list, which is outside of the dataset only for the first one.
+        let bare = if list == "beside" { &[""][..] } else { &[] };
+        let folders = [r"C:\Users\private-folder\", r"..\..\private-folder\", "../../other/private-folder/"];
+        for (i, folder) in folders.iter().chain(bare).enumerate() {
+            let name = format!("{}{i}.jpg", list.trim_start_matches("lists/"));
+            text += &format!("{folder}{name}\n");
+            want.push(json!({"image": name, "file": name, "reason": "missing_image"}));
+        }
+        std::fs::write(dir.join(format!("{list}.txt")), text).unwrap();
+    }
 
-    let args = "train --data shapes --project runs --name demo --model n --imgsz 64 --batch 2 --workers 1 --epochs 1 \
-                --device cpu --set start_record=true --json";
+    let args = "train --data private-folder/data.yaml --project runs --name demo --model n --imgsz 64 --batch 2 \
+                --workers 1 --epochs 1 --device cpu --set start_record=true --json";
     let (code, lines, stderr) =
         common::run_cmd_json(folo_cmd().current_dir(t.join(".")).args(args.split_whitespace()));
     assert_eq!(code, 0, "{stderr} {:?}", lines.last());
     let text = std::fs::read_to_string(t.join("runs/demo/start/record.json")).unwrap();
     let json: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(
-        json["data"]["left_out"],
-        json!([{"image": "gone.jpg", "file": "gone.jpg", "reason": "missing_image"}])
-    );
-    assert!(!text.contains("private-folder") && !text.contains("other/"), "{text}");
+    let mut left_out = json["data"]["left_out"].as_array().unwrap().clone();
+    for list in [&mut left_out, &mut want] {
+        list.sort_by_key(|l| l["image"].to_string());
+    }
+    assert_eq!(left_out, want);
+    assert!(!text.contains("private-folder"), "{text}");
 }

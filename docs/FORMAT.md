@@ -145,8 +145,8 @@ then no file changes. The record is the folder `start/` of the run:
 | `record.json` | the settings, the program, files from elsewhere, and the digests of the files above |
 
 Names are relative to the dataset folder, with `/`. Of anything outside of it, the record has only the last part of the
-path, and no user or computer name. Files that FOLO only looks at to find out what kind of dataset a folder has are not
-in the list.
+path, and no user or computer name. That is also so for a path of another system in an image list. Files that FOLO only
+looks at to find out what kind of dataset a folder has are not in the list.
 Settings that name places (`dataset`, `trackers`, `distill.teacher`, `distill.vfm_dir`) are left out. The name of the
 run, the classes and the file names are in it, so look at them before you publish a record.
 

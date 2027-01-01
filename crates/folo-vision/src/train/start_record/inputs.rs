@@ -59,10 +59,7 @@ impl Inputs {
             paths.map(|p| Ok(name_of(log, p?)? + "\n")).collect()
         };
         let left_out = log.left_out().into_iter().map(|l| {
-            // A COCO file and a list of Pascal VOC give names and not paths.
-            let name = || without_outside(&folo_api::json::path(&l.image)).to_string();
-            let image = log.relative(&l.image).unwrap_or_else(name);
-            let file = log.relative(&l.file).unwrap_or_else(|| file_name(&l.file));
+            let (image, file) = (name_of_left_out(log, &l.image), name_of_left_out(log, &l.file));
             json!({ "image": image, "file": file, "reason": reason(l.kind) })
         });
         Ok(Self {
@@ -139,12 +136,23 @@ fn name_of(log: &FileLog, path: &Path) -> Result<String> {
     Ok(name)
 }
 
-/// The name of an image that is not part of the dataset, as a list or a COCO file has it. Only its last part if it leads
-/// out of the dataset folder, up or from the root of a drive, also one of another computer.
+/// How the record names `path`, an image that is not part of the dataset or the file that is the reason. A COCO file and a
+/// list of Pascal VOC give names and not paths.
+fn name_of_left_out(log: &FileLog, path: &Path) -> String {
+    let inside = Some(path).filter(|p| p.is_absolute()).and_then(|p| log.relative(p));
+    without_outside(&inside.unwrap_or_else(|| folo_api::json::path(path))).to_string()
+}
+
+/// `name`, or only its last part if it leads out of the dataset folder, up or from the root of a drive. That can start
+/// anywhere in it: for Linux, `C:\Users\a.jpg` in a list from Windows is a file in the folder of the list.
 fn without_outside(name: &str) -> &str {
     let parts: Vec<&str> = name.split(['/', '\\']).collect();
-    let outside = parts[0].is_empty() || parts[0].contains(':') || parts.contains(&"..");
-    if outside { parts[parts.len() - 1] } else { name }
+    let outside = parts.iter().any(|p| match p.as_bytes() {
+        [] | [b'.', b'.'] => true,
+        [letter, b':', ..] => letter.is_ascii_alphabetic(),
+        _ => false,
+    });
+    if outside { parts.into_iter().rfind(|p| !p.is_empty()).unwrap_or("?") } else { name }
 }
 
 fn reason(kind: IssueKind) -> &'static str {
@@ -194,6 +202,15 @@ mod tests {
             ("C:/Users/somebody/gone.jpg", "gone.jpg"),
             (r"C:\Users\somebody\gone.jpg", "gone.jpg"),
             (r"\\server\private\gone.jpg", "gone.jpg"),
+            // Below a folder of the dataset, as Linux reads the paths of Windows.
+            (r"images/train/C:\Users\somebody\gone.jpg", "gone.jpg"),
+            (r"lists/..\private\gone.jpg", "gone.jpg"),
+            (r"lists/\Users\somebody\gone.jpg", "gone.jpg"),
+            (r"images/\\server\private\gone.jpg", "gone.jpg"),
+            (r"C:\Users\somebody\", "somebody"),
+            ("images/run 3: cats/gone.jpg", "images/run 3: cats/gone.jpg"),
+            (r"images/cats\gone.jpg", r"images/cats\gone.jpg"),
+            ("/", "?"),
         ] {
             assert_eq!(super::without_outside(name), want, "{name}");
         }

@@ -822,7 +822,7 @@ fn check_candidate(
         Ok(entry) => (Some(entry), issues, fresh),
         Err(fatal) => {
             if let Some((log, image)) = log {
-                log.leave_out(image, &fatal.path, fatal.kind);
+                log.leave_out(crate::paths::normalize(&image), &fatal.path, fatal.kind);
             }
             issues.push(fatal);
             (None, issues, fresh)
