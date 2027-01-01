@@ -245,6 +245,9 @@ _FORKED = (
     "this process was forked after FOLO had been used, and a fork does not copy FOLO's worker threads. Use the model for the "
     "first time in the child process, or start processes with multiprocessing.get_context(\"spawn\")"
 )
+_IN_USE = "another thread used this tracker while this process was forked from its parent. Make a new tracker in this process"
+# The process that the worker threads of each loaded library run in. By the system's handle, since two paths can lead to one library.
+_THREADS_OF: Dict[int, int] = {}
 
 
 class FoloLib:
@@ -252,7 +255,6 @@ class FoloLib:
 
     def __init__(self, path: str) -> None:
         self.path: str = path
-        self._threads_of: Optional[int] = None  # The process that the library's worker threads run in.
         try: self._cdll = ctypes.CDLL(path)
         except OSError as exc: raise FoloLibraryNotFoundError(f"failed to load {path}: {exc}") from exc
         self._bind_symbols()
@@ -324,10 +326,11 @@ class FoloLib:
             setattr(self, name, self._in_one_process(fn) if name.endswith(_USES_THREADS) else fn)
 
     def _in_one_process(self, fn: Callable[..., int]) -> Callable[..., int]:
+        library = getattr(self._cdll, "_handle", id(self._cdll))
+
         def call(*args: Any) -> int:
-            if self._threads_of is None:
-                self._threads_of = os.getpid()
-            elif self._threads_of != os.getpid():
+            here = os.getpid()
+            if _THREADS_OF.setdefault(library, here) != here:
                 raise _status_error(FoloStatus.NOT_SUPPORTED, _FORKED)
             return fn(*args)
         return call
@@ -378,17 +381,22 @@ def get_lib(lib_path: Optional[PathLike] = None) -> FoloLib:
         return _LIB_CACHE[resolved]
 
 
-_LOCK_OWNERS: "weakref.WeakSet[Any]" = weakref.WeakSet()
+# By identity, since a subclass may define ``__eq__``.
+_LOCK_OWNERS: "weakref.WeakValueDictionary[int, Any]" = weakref.WeakValueDictionary()
 
 
 def lock_of(owner: Any) -> Any:
     """A lock for ``owner._lock`` that is free again in a forked process. A thread that holds it is not there to give it back."""
-    _LOCK_OWNERS.add(owner)
+    _LOCK_OWNERS[id(owner)] = owner
     return threading.RLock()
 
 
 def _free_locks() -> None:
-    for owner in _LOCK_OWNERS:
+    global _LIB_LOCK
+    _LIB_LOCK = threading.Lock()
+    for owner in list(_LOCK_OWNERS.values()):
+        if isinstance(owner, _NativeHandle) and (lock := getattr(owner, "_lock", None)) and not lock.acquire(blocking=False):
+            owner._in_use_at_fork = True
         owner._lock = threading.RLock()
 
 
@@ -398,6 +406,8 @@ if hasattr(os, "register_at_fork"):
 
 class _NativeHandle:
     """Shared lifetime of a detector or tracker, including partially initialized instances."""
+
+    _in_use_at_fork = False  # By a thread that this process does not have. The library's own lock of it may stay taken.
 
     def __init__(self, lib: FoloLib, kind: str, free: Callable[[ctypes.c_void_p], None]) -> None:
         self._lock = lock_of(self)
@@ -412,6 +422,8 @@ class _NativeHandle:
     def _require_handle_unlocked(self) -> ctypes.c_void_p:
         if self._handle is None or not self._handle.value:
             raise _status_error(FoloStatus.INVALID_HANDLE, f"{self._kind} handle has been closed")
+        if self._in_use_at_fork:
+            raise _status_error(FoloStatus.NOT_SUPPORTED, _IN_USE if self._kind == "Tracker" else _FORKED)
         return self._handle
 
     def __enter__(self: _H) -> _H:

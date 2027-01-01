@@ -912,6 +912,8 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
   workers of PyTorch's `DataLoader`, all up to Python 3.13, and gunicorn with `--preload`. Tried with gunicorn 27.0.1: a
   model that the preloaded app only creates answers in every worker, one that it has loaded or used raises the error, and
   without `--preload` both answer.
+  A tracker that another thread is using at the moment of the fork raises the error in the child too. Exported models
+  don't have this check, since ONNX Runtime or OpenVINO run them. With ONNX Runtime 1.31 one still answered in the child.
 - **Typed results** (`folo/py.typed`): `DetectionBox` (`.xyxy`, `.xywh`, `.tlwh`, `.area`, `.conf`/`.score`,
   `.class_id`, `.class_name`, `.track_id`, `.age`, `.hits`), `Timing`, `EffectiveInference`, `PredictionResult`,
   `SegmentResult`, `InstanceMask`, `PoseResult`, `ClassifyResult`, `ClassScore`, `ObbResult`, `OrientedBox`, `SemsegResult`,

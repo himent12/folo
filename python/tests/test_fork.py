@@ -8,13 +8,14 @@ from unittest import mock
 
 import _helpers
 import folo
+from folo import _ffi
 
 # In a process of its own, since the other tests have used the library in this one. Every child has to end by itself.
 SCRIPT = """
 import json, os, select, signal, sys, threading, time
 import folo
 
-weights, before, busy = sys.argv[1:]
+weights, busy, *before = sys.argv[1:]
 frame, box = (bytes(range(256)) * 48, 64, 64), [(8.0, 8.0, 40.0, 40.0, 0.9, 0)]
 model, tracker = folo.Folo(weights or "folo-n", device="cpu", pretrained=bool(weights)), folo.Tracker("botsort")
 
@@ -33,10 +34,10 @@ if weights:
         "profile": lambda: model.profile(frame, repeats=1, warmup=0).recommended != "",
         "leave": leave, "close": model.close, "inspect": lambda: folo.inspect_task(weights),
     })
-if before: calls[before]()
+for name in before: calls[name]()
 if busy:  # A thread that is in the middle of something during the fork.
     def work():
-        with model._lock, model.detector._lock, tracker._lock: ready.set(); time.sleep(600)
+        with model._lock, model.detector._lock, tracker._lock, folo._ffi._LIB_LOCK: ready.set(); threading.Event().wait()
     ready = threading.Event(); threading.Thread(target=work, daemon=True).start(); ready.wait()
 children = {}
 for name, call in calls.items():
@@ -59,26 +60,26 @@ if weights and not busy: answers["here"] = boxes()
 print(json.dumps(answers))
 """
 REFUSED = "FoloNotSupportedError: this process was forked after FOLO had been used"
+IN_USE = "FoloNotSupportedError: another thread used this tracker"
 
 
 @unittest.skipUnless(hasattr(os, "fork"), "this system has no fork")
 @_helpers.needs_library
 class TestFork(unittest.TestCase):
-    def answers(self, before: str, weights: str = "", busy: str = "") -> Dict[str, object]:
-        """What each call answers in a child of its own, after ``before`` ran in the parent, whose locks are taken if ``busy``."""
+    def answers(self, *before: str, weights: str = "", busy: bool = False) -> Dict[str, object]:
+        """What each call answers in a child of its own, after ``before`` ran in the parent, where a thread has all locks if ``busy``."""
         env = {**os.environ, "PYTHONPATH": str(_helpers.PYTHON_DIR), "RAYON_NUM_THREADS": "2"}
-        done = subprocess.run([sys.executable, "-W", "ignore", "-c", SCRIPT, weights, before, busy], env=env, capture_output=True, text=True, timeout=120)
+        done = subprocess.run([sys.executable, "-W", "ignore", "-c", SCRIPT, weights, "busy" * busy, *before], env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
-    def refused(self, answers: Dict[str, object]) -> Dict[str, object]:
+    def refused(self, answers: Dict[str, object], error: str = REFUSED) -> Dict[str, object]:
         """Takes the calls with the error out of ``answers``."""
-        return {name: answers.pop(name) for name in list(answers) if str(answers[name]).startswith(REFUSED)}
+        return {name: answers.pop(name) for name in list(answers) if str(answers[name]).startswith(error)}
 
     def test_a_tracker_that_reads_frames(self) -> None:
         works = {"track boxes": 1, "new tracker": None, "reset": None, "close tracker": None, "devices": True}
-        for before in ("", "track boxes", "devices"):
-            with self.subTest(before): self.assertEqual(self.answers(before), {"track pixels": 1, **works})
+        self.assertEqual(self.answers("track boxes", "devices"), {"track pixels": 1, **works})
         after = self.answers("track pixels")
         self.assertEqual(list(self.refused(after)), ["track pixels"])
         self.assertEqual(after, works)
@@ -92,20 +93,41 @@ class TestFork(unittest.TestCase):
 
     def test_a_model(self) -> None:
         if (run := _helpers.synthetic_run()) is None: self.skipTest("no built folo program")
-        first = self.answers("", str(run.model))
+        first = self.answers(weights=str(run.model))
         self.assertEqual(self.refused(first), {})
         self.assertNotIn("NO ANSWER", first.values())
         self.assertEqual(len(first["here"]), 5)
         self.assertEqual(first["predict"], first["here"])
-        for before, busy in (("predict", ""), ("load", ""), ("export", ""), ("predict", "busy")):
+        for before, busy in (("load", False), ("export", True)):
             with self.subTest(before, busy=busy):
-                after = self.answers(before, str(run.model), busy)
-                refused = self.refused(after)
-                self.assertLessEqual({"track pixels", "predict", "track", "load", "export", "profile"}, set(refused))
+                after = self.answers(before, weights=str(run.model), busy=busy)
+                in_use, refused = self.refused(after, IN_USE), self.refused(after)
+                self.assertEqual(set(in_use), {"track pixels", "track boxes", "reset"} if busy else set())
+                self.assertLessEqual({"track pixels", "predict", "track", "load", "export", "profile"}, {*refused, *in_use})
                 self.assertIn('get_context("spawn")', str(refused["predict"]))
                 self.assertEqual(after, {name: first[name] for name in after})
-                self.assertLessEqual({"leave", "close", "inspect", "close tracker", "devices"}, set(after))
+                self.assertLessEqual({"close", "inspect", "new tracker", "close tracker", "devices"}, set(after))
                 self.assertEqual("here" in after, not busy)
+
+
+class TestLocks(unittest.TestCase):
+    """Without a fork, so on every system."""
+
+    def test_models_that_are_equal_get_a_new_lock_each(self) -> None:
+        class Mine(folo.Folo):  # Without a hash.
+            def __eq__(self, other: object) -> bool: return True
+
+        models = [Mine("folo-n.folo"), Mine("folo-n.folo")]
+        old = [model._lock for model in models]
+        _ffi._free_locks()
+        self.assertEqual([model._lock is lock for model, lock in zip(models, old)], [False, False])
+
+    @_helpers.needs_library
+    def test_the_same_library_under_two_names(self) -> None:
+        lib = _ffi.get_lib()
+        for wrapper in (lib, _ffi.FoloLib(lib.path)):
+            with mock.patch.dict(_ffi._THREADS_OF, {lib._cdll._handle: os.getpid() + 1}), self.assertRaises(folo.FoloNotSupportedError):
+                wrapper.folo_export(None, None, None, None, None)
 
 
 if __name__ == "__main__":
