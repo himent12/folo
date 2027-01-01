@@ -6,10 +6,11 @@ what an example leaves to the reader, and ``SHORTER`` what is not run as written
 
 from __future__ import annotations
 
-import array, ast, builtins, json, os, re, shutil, struct, subprocess, sys, unittest
+import array, ast, builtins, json, os, re, shutil, site, struct, subprocess, symtable, sys, unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Iterator, List, NamedTuple, Set
+from typing import Dict, Iterator, List, Mapping, NamedTuple, Set, Tuple
+from unittest import mock
 
 import _helpers
 
@@ -96,20 +97,34 @@ class Example(NamedTuple):
     unknown: List[str]  # those that no earlier example of the page defines either
 
 
+class OwnScopes(ast.NodeTransformer):
+    """Makes every comprehension a generator. Since Python 3.12 the variables of the others count as names of the code around."""
+
+    def visit_ListComp(self, node: ast.ListComp) -> ast.AST: return self.generic_visit(ast.GeneratorExp(node.elt, node.generators))
+    def visit_SetComp(self, node: ast.SetComp) -> ast.AST: return self.generic_visit(ast.GeneratorExp(node.elt, node.generators))
+    def visit_DictComp(self, node: ast.DictComp) -> ast.AST: return self.generic_visit(ast.GeneratorExp(ast.Tuple([node.key, node.value], ast.Load()), node.generators))
+
+
+def names_of(code: str, place: str) -> Tuple[Set[str], Set[str]]:
+    """The names that the code defines for what comes after it, and those that it needs from elsewhere."""
+    made, read = set(), set()
+    tables = [symtable.symtable(ast.unparse(OwnScopes().visit(ast.parse(code, place))), place, "exec")]
+    for table in tables:  # The code itself, then what is inside its functions, classes and comprehensions.
+        tables += table.get_children()
+        for name in table.get_symbols():
+            if table is tables[0] or name.is_global():
+                if name.is_assigned() or name.is_imported(): made.add(name.get_name())
+                if name.is_referenced(): read.add(name.get_name())
+    return made, read - made - set(dir(builtins))
+
+
 def examples(text: str, name: str) -> Iterator[Example]:
     """The Python blocks of a page, from top to bottom, as people read it."""
     known: Set[str] = set()
     for block in re.finditer(r"^```python\n(.*?)^```", text, re.M | re.S):
         place = f"{name}:{text.count(chr(10), 0, block.start(1)) + 1}"
-        made, read = set(dir(builtins)), []
-        for node in ast.walk(ast.parse(block[1], place)):
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load): read.append(node.id)
-            elif isinstance(node, ast.Name): made.add(node.id)
-            elif isinstance(node, (ast.FunctionDef, ast.ClassDef)): made.add(node.name)
-            elif isinstance(node, ast.arg): made.add(node.arg)
-            elif isinstance(node, ast.alias): made.add(node.asname or node.name.split(".")[0])
-        needs = [name for name in dict.fromkeys(read) if name not in made]
-        yield Example(place, block[1], needs, [n for n in needs if n not in known])
+        made, needs = names_of(block[1], place)
+        yield Example(place, block[1], sorted(needs), sorted(needs - known))
         known |= made
 
 
@@ -129,6 +144,13 @@ def runnable(example: Example) -> str:
     for pattern, new, _ in SHORTER: code = re.sub(pattern, new, code)
     given = [VALUES["folo"], *(VALUES[name] for name in example.needs if name in VALUES)] if example.needs else []
     return "\n".join([NO_NETWORK, *given, code])
+
+
+def isolated(computer: Mapping[str, str], home: Path) -> Dict[str, str]:
+    """The environment of the computer without what could change an example or let it out: settings of FOLO, such as another
+    folder for weights, a proxy, and the user's own folder. Packages that were installed for the user stay."""
+    kept = {name: value for name, value in computer.items() if not name.startswith("FOLO_") and not name.lower().endswith("_proxy")}
+    return {**kept, "HOME": str(home), "FOLO_HOME": str(home), "PYTHONUSERBASE": site.getuserbase(), "PYTHONPATH": str(_helpers.PYTHON_DIR)}
 
 
 def finds_something(model: Path) -> None:
@@ -156,15 +178,23 @@ class TestDocsExamples(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         import folo
+        from folo._ffi import resolve_library_path
         from PIL import Image
 
         cls.tmp = _helpers.make_temp_dir("docs")
         cls.addClassCleanup(_helpers.remove_temp_dir, cls.tmp)
         cls.user, home, cli = cls.tmp / "user", cls.tmp / "home", str(_helpers.find_folo_cli())
+        # Each example runs in another folder, so the paths must not depend on this one.
+        cls.env = {
+            **isolated(os.environ, home), "FOLO_LIB": resolve_library_path()[0], "FOLO_CLI": cli, "FOLO_WEIGHTS_BASE_URL": "http://127.0.0.1:9",
+            "FOLO_FFMPEG": str(_helpers.write_program(cls.tmp / "ffmpeg", FFMPEG)),
+        }
         synth = [cli, "dataset", "synth", str(cls.user), "--images", "4", "--imgsz", "64", "--classes", ",".join(CLASSES)]
-        subprocess.run(synth, check=True, capture_output=True)
-        trainer = folo.Folo("folo-n", device="cpu", pretrained=False, cli=cli)
-        trained = trainer.train(cls.user, epochs=1, batch=2, imgsz=64, project=cls.tmp / "runs", name="docs", verbose=False).best_weights
+        subprocess.run(synth, check=True, capture_output=True, env=cls.env)
+        with mock.patch.dict(os.environ, cls.env, clear=True):
+            trainer = folo.Folo("folo-n", device="cpu", pretrained=False, cli=cli)
+            trained = trainer.train(cls.user, epochs=1, batch=2, imgsz=64, project=cls.tmp / "runs", name="docs", verbose=False).best_weights
+        cls.env.update(RAYON_NUM_THREADS="1", OMP_NUM_THREADS="1")  # As many examples as cores run at once.
         small = cls.user / "folo-n.folo"
         folo.export(trained, "weights", small)
         finds_something(small)
@@ -192,10 +222,6 @@ class TestDocsExamples(unittest.TestCase):
             outline = cls.user / "my-shapes" / labels.relative_to(cls.user)
             outline.parent.mkdir(parents=True, exist_ok=True)
             outline.write_text("\n".join(outlines), encoding="utf-8")
-        cls.env = {
-            **os.environ, "FOLO_HOME": str(home), "FOLO_CLI": cli, "PYTHONPATH": str(_helpers.PYTHON_DIR),
-            "FOLO_FFMPEG": str(_helpers.write_program(cls.tmp / "ffmpeg", FFMPEG)), "FOLO_WEIGHTS_BASE_URL": "http://127.0.0.1:9",
-        }
 
     def run_example(self, number: int, example: Example) -> str:
         """Runs one example and returns what is wrong with it, or nothing."""
@@ -245,6 +271,25 @@ class TestNames(unittest.TestCase):
         page = "```python\nimport folo\nmodel = folo.Folo('folo-n')\n```\n```python\nwhile (frame := camera.read()) is not None: model(frame)\n```\n"
         self.assertEqual([unexplained(e) for e in examples(page, "docs/X.md")], [[], ["camera"]])
         self.assertEqual([unexplained(e) for e in examples(page.replace("import folo\n", ""), "docs/X.md")], [["folo"], ["camera"]])
+
+    def test_only_names_of_the_page_itself_are_known_later(self) -> None:
+        for first, later, want in (
+            ("def draw(frame): pass", "draw(frame)", ["frame"]), ("[frame for frame in ()]", "frame", ["frame"]), ("{a: [b for b in a] for a in ()}", "a; b", ["a", "b"]), ("draw = lambda frame: 0", "frame", ["frame"]),
+            ("class Mine:\n    size = 1\n    def draw(self): return self", "Mine(); size; self", ["self", "size"]),
+            ("with open('x') as f, open('y') as g: pass", "f; g", []), ("for i, (x, y) in (): pass", "i; x; y", []), ("import a.b, c as d", "a; d; c", ["c"]),
+            ("try: pass\nexcept OSError as err: print(err)", "", []), ("async def later(x): return x", "later", []), ("while (n := len('')): pass", "n", []),
+            ("def set_up():\n    global area\n    area = 1", "area", []),
+        ):
+            with self.subTest(first): self.assertEqual([e.unknown for e in examples(f"```python\n{first}\n```\n```python\n{later}\n```\n", "docs/X.md")], [[], want])
+        for code in ("def draw(frame): return frame\ndraw(frame)", "def draw(): return frame", "class A:\n    x = frame", "print([x for x in frame])", "f'{frame}'"):
+            with self.subTest(code): self.assertEqual([e.unknown for e in examples(f"```python\n{code}\n```\n", "docs/X.md")], [["frame"]])
+
+    def test_an_example_sees_nothing_of_the_computer(self) -> None:
+        computer = {"PATH": "/bin", "HOME": "/me", "FOLO_WEIGHTS_DIR": "/me/w", "FOLO_CACHE_DIR": "/me/c", "HTTPS_PROXY": "http://p", "all_proxy": "http://p", "PYTHONPATH": "python"}
+        home = Path("empty")
+        got = isolated(computer, home)
+        self.assertEqual({name: got.get(name) for name in computer}, {**dict.fromkeys(computer), "PATH": "/bin", "HOME": str(home), "PYTHONPATH": str(_helpers.PYTHON_DIR)})
+        self.assertEqual(got["FOLO_HOME"], str(home))
 
     def test_nothing_is_listed_in_vain(self) -> None:
         found = all_examples()
