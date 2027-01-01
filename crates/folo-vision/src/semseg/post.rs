@@ -24,6 +24,7 @@ use folo_data::dataset::semseg::ClassMask;
 use rayon::prelude::*;
 
 use crate::error::{Error, Result};
+use crate::loss::assignment::all_finite;
 
 /// `len` zeros, or `None` when memory cannot hold them.
 fn zeros<T: Zeroable>(len: usize) -> Option<Vec<T>> {
@@ -270,7 +271,8 @@ fn fill(logits: &[f32], plane: usize, w: usize, [rows, columns]: [&[Span]; 2], o
 /// The most likely class of every pixel of the original images, given the logits `[B, C, h, w]` of their letterboxed
 /// versions. Logits between two centers are interpolated. The first of equal classes wins.
 ///
-/// `Letterbox::orig` is the size of a mask. Fails when memory cannot hold it.
+/// `Letterbox::orig` is the size of a mask. Fails when memory cannot hold it, and when a logit is NaN or infinite, as
+/// from damaged weights.
 pub fn class_masks(logits: &Tensor, letterboxes: &[Letterbox]) -> Result<Vec<ClassMask>> {
     let [b, nc, h, w] = logits.dims()[..] else {
         return Err(Error::Config(format!(
@@ -309,7 +311,17 @@ pub fn class_masks(logits: &Tensor, letterboxes: &[Letterbox]) -> Result<Vec<Cla
         Ok(ClassMask::from_raw(iw, ih, out)?)
     };
     let host = logits.detach().to_dtype(DType::F32)?.to_device(Device::Cpu)?;
-    host.with_f32_slice(|v| v.chunks_exact(nc * h * w).zip(letterboxes).map(mask).collect())?
+    host.with_f32_slice(|v| {
+        // No comparison with NaN is true, so its pixels would silently get class 0.
+        if !v.par_chunks(1 << 16).all(all_finite) {
+            let msg = format!(
+                "the scores of the model are not finite numbers: its weights are damaged, or too large for {}",
+                logits.dtype()
+            );
+            return Err(folo_core::Error::InvalidArgument { op: "class_masks", msg }.into());
+        }
+        v.chunks_exact(nc * h * w).zip(letterboxes).map(mask).collect()
+    })?
 }
 
 #[cfg(test)]
