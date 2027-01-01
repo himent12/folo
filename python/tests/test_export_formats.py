@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json, os, shutil, subprocess, sys, unittest
+import json, os, re, shutil, subprocess, sys, unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
@@ -21,7 +21,8 @@ def fake_onnx(weights: Any, format: str, output: Path, *, lib: Any = None, **opt
     batch, dtype = "batch" if options.get("dynamic_batch") else options.get("batch", 1), "float16" if options.get("half") else "float"
     Path(output).write_text("onnx float16" if options.get("half") else "onnx")
     o2o = options.get("head") == "o2o"
-    outputs = [{"name": "detections", "dtype": dtype, "shape": [batch, 84, 6]}] if options.get("decode") else [
+    # The final boxes of a one-to-one head stay in full precision.
+    outputs = [{"name": "detections", "dtype": "float" if o2o else dtype, "shape": [batch, 84, 6]}] if options.get("decode") else [
         {"name": "box_raw", "dtype": dtype, "shape": [batch, 64, 84]}, {"name": "cls_raw", "dtype": dtype, "shape": [batch, 2, 84]}]
     data = {"path": str(output), "format": "onnx", "opset": 17, "imgsz": options.get("imgsz"), "arch": "folo-n", "head": "o2o" if o2o else "o2m",
             "inputs": [{"name": "images", "dtype": dtype, "shape": [batch, 3, 64, 64]}], "outputs": outputs}
@@ -352,6 +353,8 @@ class TestConverters(_Case):
         root = Path(self.model.export("triton", backend="tensorrt", name="shapes", half=True, max_batch_size=0).path)
         self.assertEqual((root / "shapes/1/model.plan").read_text(), "onnx float16")
         self.assertEqual((root / "shapes/config.pbtxt").read_text().count("TYPE_FP16"), 2)
+        root = Path(self.model.export("triton", self.tmp / "final", backend="tensorrt", name="shapes", half=True, head="o2o").path)
+        self.assertEqual(re.findall("TYPE_FP[0-9]+", (root / "shapes/config.pbtxt").read_text()), ["TYPE_FP16", "TYPE_FP32"])
         # The program goes before the package, also when they are different versions.
         self.tensorrt(FP16="fp16")
         self.assertEqual(Path(self.model.export("tensorrt", half=True).path).read_text(), "onnx float16")

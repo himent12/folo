@@ -493,10 +493,12 @@ model.export("deepstream", "ds", batch=4, conf=0.3)       # then run `make` in d
 - TensorRT 11 no longer has a switch for FP16 and takes the types from the graph. With `half=True` it therefore gets FOLO's
   FP16 graph, and TensorRT 8 to 10 get the FP32 graph and the switch, as before. An engine that TensorRT 11 builds with
   `half=True` takes and gives `float16`, for Triton with `backend="tensorrt"` too, so your own code has to send and read that
-  type. Corners above 512 pixels are multiples of 0.5 there, above 1024 of 1. The `input_type` in `.metadata.json` says what
-  the engine takes, and `Folo` converts by itself. Triton with `tensorrt=True` keeps `float32`.
+  type. Corners above 512 pixels are multiples of 0.5 there, above 1024 of 1. Only the final boxes of a one-to-one head
+  (`head="o2o"`) stay `float32`, without these steps. The `input_type` in `.metadata.json` says what the engine takes, and
+  `Folo` converts by itself. Triton with `tensorrt=True` keeps `float32`.
 - `dry_run=True` returns the `ExportPlan` and writes nothing. A missing converter raises `FoloMissingToolError` with the
-  install command, also before anything is written.
+  install command, also before anything is written. If TensorRT is installed but does not start, a dry run with `half=True`
+  raises the same error as the export.
 - The graph decodes its boxes by default, unlike `folo.export`: one `detections` output with corners in input pixels and a
   score per class, before NMS. A one-to-one head gives final `x1 y1 x2 y2 score class` rows. `decode=False` keeps the raw
   outputs. ncnn always gets the raw outputs, because `pnnx` converts the decode step wrongly. rknn gets them by default
