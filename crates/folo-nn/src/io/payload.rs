@@ -59,7 +59,7 @@ impl Entry<'_> {
 }
 
 fn put(w: &mut dyn Write, bytes: &[u8]) -> Result<()> {
-    w.write_all(bytes).map_err(|source| Error::Io { path: "<writer>".into(), source })
+    w.write_all(bytes).map_err(Error::write)
 }
 
 /// Host copy of a run of device tensors, end to end in row-major order.
