@@ -39,6 +39,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   ([docs/CLI.md](docs/CLI.md#image-folders-in-folo-predict)).
 - Windows: `folo.exe` and `folo-desktop.exe` from the release archives start without the Visual C++ runtime, which is
   not part of Windows. The Python wheel never needed it.
+- Python: exported ONNX and OpenVINO models no longer start a thread for every core of the computer when the process may
+  use fewer. In a container with a CPU limit that made them several times slower: with `folo-n` on one core of a laptop,
+  an image now takes about 0.5 s instead of 2 s or more. `RAYON_NUM_THREADS` now limits them too, and ONNX Runtime stays
+  on the cores that `taskset` allows ([docs/PYTHON.md](docs/PYTHON.md#exported-models-onnx-openvino-tensorrt)).
 - The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`
   ([docs/PYTHON.md](docs/PYTHON.md)).
 - A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
