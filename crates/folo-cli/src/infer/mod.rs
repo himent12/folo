@@ -153,21 +153,24 @@ fn check_val_views(args: &ValArgs) -> Result<(), CliError> {
 
 pub(super) use crate::output_file::{ensure_parent, write_atomic};
 
-/// Opens weights for inference (EMA when present, fused) on `rt.device` in the requested precision.
+/// Opens weights for inference (EMA when present, fused) on `rt.device` in the requested precision. Also returns
+/// the [`Epochs`](crate::weights::Epochs) of that open file, because a running training can replace it at any time.
 pub(super) fn open_model(
     command: &str,
     path: &Path,
     rt: &InferRuntimeArgs,
     shape: &str,
-) -> Result<Detector, CliError> {
+) -> Result<(Detector, Option<crate::weights::Epochs>), CliError> {
     let path = &crate::weights::resolve(path)?;
     if rt.precision == Some(PrecisionArg::Int8) {
-        return open_int8(command, path, &rt.device, rt.tensor_cores);
+        return Ok((open_int8(command, path, &rt.device, rt.tensor_cores)?, None));
     }
     let (device, precision) = place(command, rt)?;
     let file = ModelFile::open(path).map_err(|e| weights_error(command, path, e))?;
     folo_vision::precompile::precompile_inference(&file, device, precision.dtype(), command, shape);
-    Detector::from_file_for_inference(&file, device, precision.dtype()).map_err(|e| nn_error(command, e))
+    let model = Detector::from_file_for_inference(&file, device, precision.dtype())
+        .map_err(|e| nn_error(command, e))?;
+    Ok((model, crate::weights::Epochs::of(&file)))
 }
 
 /// The device and the precision that the flags of `folo <command>` ask for: `f32` where `f16` cannot run.
@@ -683,7 +686,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     }
     let shape =
         views.shape(format!("imgsz {:?} batch {} head {:?}", args.imgsz, args.batch, args.head), args.rect);
-    let model = open_model("val", &resolved_model, &args.runtime, &shape)?;
+    let (model, epochs) = open_model("val", &resolved_model, &args.runtime, &shape)?;
     let mut checkpoint = model.checkpoint_profile();
     if let Some(size) = views.override_size(&model).map_err(eng)? {
         checkpoint.imgsz = size;
@@ -840,6 +843,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         "preset": effective.preset, "fusion": cfg.nms.fusion.as_str(), "score": cfg.nms.score.as_str(),
         "iou_alpha": cfg.iou_alpha, "effective": effective, "seconds": r.seconds, "coco": coco,
     });
+    if let Some(epochs) = &epochs {
+        epochs.report(&mut record);
+    }
     if cfg.nms.iou_rank_blend > 0.0 {
         record["iou_rank_blend"] = json!(cfg.nms.iou_rank_blend);
     }
@@ -857,8 +863,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     out.record(&record);
     profile::print_effective_human(out, &effective);
     let size = if args.auto_size { "automatic sizes".to_string() } else { format!("{imgsz}px") };
+    let trained = epochs.map_or(String::new(), |e| format!(" ({e})"));
     out.human(format!(
-        "{} on {} ({} images, {} boxes) at {size} on {device} ({precision}, head {head}) in {:.1}s",
+        "{}{trained} on {} ({} images, {} boxes) at {size} on {device} ({precision}, head {head}) in {:.1}s",
         json::path(&args.model),
         split.as_str(),
         r.report.num_images,

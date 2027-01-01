@@ -14,18 +14,49 @@ use crate::output_file::OutputFile;
 
 const COMMAND: &str = "weights tables";
 
+/// How far the run of a training checkpoint got.
+pub(crate) struct Epochs {
+    completed: u64,
+    planned: u64,
+}
+
+impl Epochs {
+    /// `None` for a weights file. Its `folo.epoch` can count an epoch that is still running (`step.folo`), and it
+    /// has no planned number.
+    pub(crate) fn of(file: &ModelFile) -> Option<Self> {
+        let checkpoint = file.checkpoint()?;
+        Some(Self { completed: checkpoint.epoch, planned: checkpoint.train.get("epochs")?.as_u64()? })
+    }
+
+    /// Adds the names that `folo train` ends with.
+    pub(crate) fn report(&self, record: &mut Value) {
+        record["epochs_completed"] = json!(self.completed);
+        record["epochs"] = json!(self.planned);
+    }
+}
+
+impl std::fmt::Display for Epochs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} of {} epochs completed", self.completed, self.planned)
+    }
+}
+
 pub(crate) fn inspect(path: &Path) -> Result<Value, CliError> {
     if let Some(file) = crate::task::open(path) {
         return Ok(file.describe());
     }
     let file = ModelFile::open(path).map_err(|e| weights_error("describe", path, e))?;
     let meta = file.metadata();
-    Ok(json!({
+    let mut summary = json!({
         "path": record_path(path), "task": "detect", "arch": meta.arch, "kind": meta.kind.as_str(),
         "imgsz": meta.imgsz, "classes": meta.classes, "dtype": meta.dtype.as_str(),
         "fused": meta.fused, "packed": file.is_packed(), "ema": file.has_ema(),
         "rank_table": meta.rank_table_json().is_some(), "edge_table": meta.edge_table_json().is_some(),
-    }))
+    });
+    if let Some(epochs) = Epochs::of(&file) {
+        epochs.report(&mut summary);
+    }
+    Ok(summary)
 }
 
 pub(super) fn run(args: WeightsTablesArgs, out: Out) -> Result<(), CliError> {

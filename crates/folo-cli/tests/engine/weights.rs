@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::common::{assert_match, read_json, s, varr, vf, vs, vu};
+use super::common::{Cli, assert_match, edit_folo_meta, read_json, s, varr, vf, vs, vu};
 use super::tiny_run;
 
 #[test]
@@ -86,4 +86,42 @@ fn weights_names_export_and_coco_val() {
         assert!(d["image_id"].is_u64() && d["category_id"].is_u64() && d["score"].is_f64());
         assert!(b.len() == 4 && vf(&b[2]) >= 0.0 && vf(&b[3]) >= 0.0);
     }
+}
+
+#[test]
+fn describe_and_val_say_how_far_the_run_of_a_checkpoint_got() {
+    let tiny = tiny_run();
+    let t = Cli::new("cli-epochs").cpu().with(&[&tiny.run.join("weights"), &tiny.data]);
+    let val = |file: &str| {
+        let (code, mut lines, stderr) =
+            t.run(&format!("val --model {file} --data {{1}} --imgsz 64 --batch 4"));
+        assert_eq!(code, 0, "{file}: {stderr}");
+        (lines.pop().unwrap(), stderr)
+    };
+
+    assert_match(&t.ok("describe {0}/last.folo"), json!({"epochs_completed": 1, "epochs": 1}));
+
+    // The checkpoint of a run that ended after 12 of 30 epochs.
+    std::fs::copy(tiny.run.join("weights/last.folo"), t.join("cut.folo")).unwrap();
+    edit_folo_meta(&t.join("cut.folo"), |meta| {
+        let mut train: Value = serde_json::from_str(vs(&meta["folo.train"])).unwrap();
+        train["epochs"] = json!(30);
+        meta.insert("folo.train".into(), json!(train.to_string()));
+        meta.insert("folo.epoch".into(), json!("12"));
+    });
+    let want = json!({"epochs_completed": 12, "epochs": 30});
+    assert_match(&t.ok("describe @cut.folo"), want.clone());
+    let (record, text) = val("@cut.folo");
+    assert_match(&record, want);
+    assert!(text.contains("cut.folo (12 of 30 epochs completed) on val ("), "{text}");
+
+    // A weights file keeps quiet, although this one has `folo.epoch`.
+    let snapshot = "{0}/epoch_001.folo";
+    let about = t.ok(&format!("describe {snapshot}"));
+    assert_eq!(about["kind"], "weights");
+    let (record, text) = val(snapshot);
+    for told in [about, record] {
+        assert!(told.get("epochs_completed").is_none() && told.get("epochs").is_none(), "{told}");
+    }
+    assert!(!text.contains("epochs completed"), "{text}");
 }
