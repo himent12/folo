@@ -272,6 +272,8 @@ pub(crate) fn finish(scan: YoloScan, opts: &OpenOptions, wanted: &[Split]) -> Re
     }
     let soft_ctx = sidecar.as_ref().map(|sc| (root.as_path(), sc));
     let mut built: BTreeMap<Split, Vec<super::ImageEntry>> = BTreeMap::new();
+    // Without names, every split is read for its classes, but the report is only about the asked ones.
+    let mut unasked = LoadReport::default();
     for (split, images) in splits {
         let mut candidates = Vec::with_capacity(images.len());
         let mut run = labels.run();
@@ -286,7 +288,8 @@ pub(crate) fn finish(scan: YoloScan, opts: &OpenOptions, wanted: &[Split]) -> Re
             }
             candidates.push(Candidate { image, labels: LabelSource::Yolo(label) });
         }
-        built.insert(split, build_entries(candidates, nc, opts, soft_ctx, &mut report)?);
+        let report = if wanted.contains(&split) { &mut report } else { &mut unasked };
+        built.insert(split, build_entries(candidates, nc, opts, soft_ctx, report)?);
     }
     let classes = names.unwrap_or_else(|| {
         default_names(

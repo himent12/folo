@@ -6,6 +6,8 @@ mod common;
 mod disk_cache;
 #[path = "engine/infer.rs"]
 mod infer;
+#[path = "engine/left_out.rs"]
+mod left_out;
 #[path = "engine/predict_save.rs"]
 mod predict_save;
 #[path = "engine/predict_ux.rs"]

@@ -156,6 +156,7 @@ pub(super) fn resume(
         stop,
         cache: args.cache.into(),
         cache_dir,
+        warnings: ds.report.left_out_warning().into_iter().collect(),
         ..TrainOptions::default()
     };
     let device_override = match &normalized_all {
