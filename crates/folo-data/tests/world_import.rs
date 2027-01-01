@@ -340,6 +340,10 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
 
     // Games that end inside an episode of fixed length are named, and one that ends at its last step is not.
     assert_eq!((logged.steps_after_done.len(), passive.steps_after_done.len()), (0, 0));
+    // A report that was saved before this field existed still loads.
+    let mut old = serde_json::to_value(&logged).unwrap();
+    old.as_object_mut().unwrap().remove("steps_after_done").unwrap();
+    assert!(serde_json::from_value::<WorldImportReport>(old).unwrap().steps_after_done.is_empty());
     let games: String =
         (0..10).map(|i| format!("left,0,{}\n", u8::from(i == 1 || i == 6 || i == 9))).collect();
     write(&vlog, format!("action,reward,done\n{games}"));

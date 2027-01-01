@@ -176,33 +176,41 @@ fn world_pixel_vae_mismatch_and_resume_flag_checks() {
     assert_match(&r, json!({"epochs_completed": 2, "cache_ram": true}));
 }
 
-/// Five of six recordings hold two games: a warning, three names in the text and all of them in the JSON.
+/// All recordings but the last hold two games: a warning, three names in the text and all of them in the JSON.
 fn world_recordings_that_go_on_after_done(t: &Cli) {
-    for ep in 0..6 {
-        let dir = t.join(format!("games/ep_{ep}"));
-        write_frames(
-            &dir,
-            5,
-            32,
-            32,
-            |f| format!("frames/{f:04}.png"),
-            |f| [(ep * 30 + f * 9) as u8, 90, 40],
-        );
-        let first = u8::from(ep != 5);
-        let csv = format!("frame,action,done\n0,left,0\n1,right,{first}\n2,left,0\n3,right,1\n");
-        std::fs::write(dir.join("actions.csv"), csv).unwrap();
-    }
-    for (args, list) in [
-        ("world import --json --src @games --out @games_ds --val-fraction 0.0", "steps_after_done"),
-        ("world check --json @games_ds", "issues"),
+    for (src, mixed, more) in [
+        ("games", 5, "2 more episodes go on after done"),
+        ("few_games", 4, "1 more episode goes on after done"),
     ] {
-        let (rc, lines, text) = run_cmd_json(folo_cmd().args(t.args(args)));
-        let found = lines.last().unwrap()[list].as_array().unwrap();
-        assert_eq!((rc, found.len()), (0, 5), "{text}");
-        assert!(found.iter().all(|i| i["episode_id"] != "ep_5"), "{found:?}");
-        assert_eq!(text.matches("goes on after done at step 1").count(), 3, "{text}");
-        assert!(text.contains("2 more episodes go on after done"), "{text}");
-        assert_eq!(text.matches("if these are separate games").count(), 1, "{text}");
+        for ep in 0..=mixed {
+            let dir = t.join(format!("{src}/ep_{ep}"));
+            write_frames(
+                &dir,
+                5,
+                32,
+                32,
+                |f| format!("frames/{f:04}.png"),
+                |f| [(ep * 30 + f * 9) as u8, 90, 40],
+            );
+            let first = u8::from(ep != mixed);
+            let csv = format!("frame,action,done\n0,left,0\n1,right,{first}\n2,left,0\n3,right,1\n");
+            std::fs::write(dir.join("actions.csv"), csv).unwrap();
+        }
+        for (args, list) in [
+            (
+                format!("world import --json --src @{src} --out @{src}_ds --val-fraction 0.0"),
+                "steps_after_done",
+            ),
+            (format!("world check --json @{src}_ds"), "issues"),
+        ] {
+            let (rc, lines, text) = run_cmd_json(folo_cmd().args(t.args(&args)));
+            let found = lines.last().unwrap()[list].as_array().unwrap();
+            assert_eq!((rc, found.len()), (0, mixed), "{text}");
+            assert!(found.iter().all(|i| i["episode_id"] != format!("ep_{mixed}")), "{found:?}");
+            assert_eq!(text.matches("goes on after done at step 1").count(), 3, "{text}");
+            assert!(text.contains(more), "{text}");
+            assert_eq!(text.matches("if these are separate games").count(), 1, "{text}");
+        }
     }
 }
 
