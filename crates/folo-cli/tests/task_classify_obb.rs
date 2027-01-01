@@ -109,14 +109,20 @@ fn a_classifier_from_training_to_export() {
         assert!(SHAPES.contains(&vs(&c["name"])) && c["name"] != c["predicted_name"], "{c}");
     }
 
-    // An unreadable image is reported and the others go on.
+    // An unreadable image is reported and the others go on. A JPEG without its end marker is marked.
     std::fs::write(t.join("data/train/ring/broken.png"), "no image").unwrap();
+    let cut = folo_data::encode(&folo_data::Image::new(32, 32, [9, 99, 199]), ImageFormat::Jpeg(90)).unwrap();
+    std::fs::write(t.join("data/train/ring/cut.jpg"), &cut[..cut.len() - 2]).unwrap();
     let (shown, text) = both(&t, &format!("predict --model {best} @data/train --batch 2 --save @shown"));
     assert!(text.contains("circle 0.") && !text.contains("box"), "{text}");
+    assert!(
+        text.contains("cut.jpg ends too early") && text.contains("4 images, 1 unreadable, 1 cut off; mean")
+    );
     assert_eq!(events_of(&shown, "error").len(), 1);
     let images = events_of(&shown, "prediction");
-    assert_eq!(images.len(), 3);
+    assert_eq!(images.len(), 4);
     for image in &images {
+        assert_eq!(image.get("truncated").is_some(), vs(&image["file"]).ends_with("cut.jpg"), "{image}");
         assert_match(image, json!({ "task": "classify", "image": { "width": 32, "height": 32 } }));
         assert_omits(image, &["boxes", "labels"]);
         let top = varr(&image["top"]);
@@ -126,7 +132,10 @@ fn a_classifier_from_training_to_export() {
         assert_annotated(image);
     }
     let end = shown.last().unwrap();
-    assert_match(end, json!({ "event": "done", "task": "classify", "images": 3, "failed": 1 }));
+    assert_match(
+        end,
+        json!({ "event": "done", "task": "classify", "images": 4, "failed": 1, "truncated": 1 }),
+    );
     assert_omits(end, &["top", "boxes"]);
     exported(&t, "classify", "probs");
 }

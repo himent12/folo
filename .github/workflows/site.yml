@@ -22,6 +22,9 @@ jobs:
       # here because this is the one workflow that runs for every pull request, and it takes a second.
       - name: file sizes
         run: bash tools/file-size.sh
+      # Like the file sizes, for every pull request: a mistake in an entry would only show at the release otherwise.
+      - name: changelog entries
+        run: python3 tools/changelog-test.py && python3 tools/changelog.py --check
       # Node 24 runs the TypeScript build scripts directly (type stripping).
       - uses: actions/setup-node@v4
         with:

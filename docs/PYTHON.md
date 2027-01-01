@@ -25,8 +25,9 @@ There are three ways to use it:
 
 ## Install a release wheel
 
-Each [release](https://github.com/himent12/folo/releases) has one wheel per platform. A wheel holds the SDK, the
-native library and the `folo` program with Studio embedded, so it needs no Rust and no other package:
+A [release](https://github.com/himent12/folo/releases) with programs has one wheel for each platform that was built. A
+wheel holds the SDK, the native library and the `folo` program with Studio embedded, so it needs no Rust and no other
+package:
 
 ```sh
 pip install https://github.com/himent12/folo/releases/download/v0.1.0/folo-0.1.0-py3-none-manylinux_2_28_x86_64.whl
@@ -38,7 +39,7 @@ folo doctor
 |---|---|
 | Windows x64 | `win_amd64.whl` |
 | Linux x86_64, glibc 2.28 or newer | `manylinux_2_28_x86_64.whl` |
-| Linux arm64, glibc 2.28 or newer | `manylinux_2_28_aarch64.whl` |
+| Linux arm64, glibc 2.28 or newer, when the release has it | `manylinux_2_28_aarch64.whl` |
 | macOS 11 or newer on Apple silicon, when the release has it | `macosx_11_0_arm64.whl` |
 
 This page describes `main`. For a release's wheel, read it at the release's tag, such as
@@ -559,6 +560,14 @@ All of them need NumPy, and Pillow for image files. The extras `onnx`, `openvino
 - JPEG files are decoded by Pillow, which rounds some pixels differently from FOLO's decoder. On 40 COCO photos that moved
   mAP50-95 by up to 0.0015. With PNG copies of them the difference was 0.00000001.
 - `half=True` stores ONNX numbers in 16 bits, so scores move by about 0.0001 and corners by a fraction of a pixel.
+- **In a container with a CPU limit**, ONNX Runtime and OpenVINO never get more threads than FOLO's own engine uses. By
+  themselves they start one for every core of the computer, and under a limit of one core that is several times slower. On
+  Linux, FOLO reads the processors that the process may use (`taskset`) and the CPU quota, which `docker run --cpus` sets
+  (cgroup v2 only). `RAYON_NUM_THREADS` comes before both, and on Windows and macOS only that variable counts. Without a
+  limit FOLO changes nothing.
+- FOLO only ever lowers the number of threads, as long as it knows how many cores there are. On Windows and macOS it only
+  knows the processors. With 8 cores and 16 processors, `RAYON_NUM_THREADS=12` then gives 12 threads, although ONNX Runtime
+  would start 8 by itself.
 - A graph of a fixed size takes only its own `imgsz`, always sees the whole square canvas, and fills up a fixed batch by
   itself. `dynamic=True` leaves both open.
 - The graph of a one-to-one head gives its 300 best pairs of box and class (`max_det` in the export). With a `conf` so low
@@ -926,6 +935,18 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
   `.close()` explicitly (idempotent). Finalizers (`__del__`) also release native handles on GC. Every per-call
   native prediction/JSON buffer is freed before the call returns, except a class or depth map: that is freed when
   nothing uses it any more, also after `.close()`.
+- **Several processes**: use a model for the first time in the process that needs it. A fork does not copy FOLO's worker
+  threads. So if the parent process has loaded a model (reading `model.names` is enough), exported one or followed a
+  camera with BoT-SORT, models raise `FoloNotSupportedError` in a child that was forked afterwards. Creating
+  `folo.Folo("folo-n.folo")` before the fork is fine, since that loads nothing. Or start the processes with
+  `multiprocessing.get_context("spawn")`. On Linux these fork: `multiprocessing.Pool`, `ProcessPoolExecutor` and the
+  workers of PyTorch's `DataLoader`, all up to Python 3.13, and gunicorn with `--preload`. Tried with gunicorn 27.0.1: a
+  model that the preloaded app only creates answers in every worker, one that it has loaded or used raises the error, and
+  without `--preload` both answer.
+  A tracker that another thread is using at the moment of the fork raises the error in the child too. If the fork lands
+  in the short moment in which another thread creates, looks up or closes a tracker, a tracker call in the child can still
+  wait forever. So with threads that track, use `spawn`. Exported models don't have this check, since ONNX Runtime or
+  OpenVINO run them. With ONNX Runtime 1.31 one still answered in the child.
 - **Typed results** (`folo/py.typed`): `DetectionBox` (`.xyxy`, `.xywh`, `.tlwh`, `.area`, `.conf`/`.score`,
   `.class_id`, `.class_name`, `.track_id`, `.age`, `.hits`), `Timing`, `EffectiveInference`, `PredictionResult`,
   `SegmentResult`, `InstanceMask`, `PoseResult`, `ClassifyResult`, `ClassScore`, `ObbResult`, `OrientedBox`, `SemsegResult`,

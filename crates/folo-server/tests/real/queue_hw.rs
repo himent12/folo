@@ -73,6 +73,21 @@ async fn queue_stop_resume_and_restart() {
         app.err_post("/api/runs", json!({ "resume_run_id": a.id, "epochs": 5 }), 400, "invalid_config").await;
     assert!(e.message.contains("epochs"));
     app.err_post("/api/runs", json!({ "resume_run_id": "run_none" }), 404, "run_not_found").await;
+    // A checkpoint that was cut short fails the run with the file's name and what to do. The next resume works again.
+    let last = home.join("runs").join(&a.id).join("weights/last.folo");
+    let whole = std::fs::read(&last).unwrap();
+    std::fs::write(&last, &whole[..whole.len() / 2]).unwrap();
+    let _: Run = app.post_ok("/api/runs", json!({ "resume_run_id": a.id })).await;
+    let evs = sse.until_status(TIMEOUT, &["completed", "failed", "stopped"]).await;
+    assert_eq!(evs.last().unwrap().1["status"], "failed");
+    let cut = app.run_get(&a.id).await;
+    assert_eq!(cut.error_code.as_deref(), Some("invalid_weights"));
+    let message = cut.error.unwrap();
+    assert!(
+        message.contains("weights/last.folo is damaged") && message.contains("copy it again"),
+        "{message}"
+    );
+    std::fs::write(&last, &whole).unwrap();
     let res: Run = app
         .post_ok("/api/runs", json!({ "resume_run_id": a.id, "dataset_id": ds.id, "device": "cpu" }))
         .await;

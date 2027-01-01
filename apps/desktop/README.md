@@ -488,7 +488,9 @@ connected as typed, as with the automatic start off, and Settings says what that
 with `--token` shows as needing one (the app can't send a token); the server the app starts itself never inherits a
 `FOLO_TOKEN` from the app's environment, so it is always one the app can use. A run's live event stream that stays
 silent for 45 s (three of the server's 15 s keep-alives) counts as dropped: the app opens it again and reads the history
-anew, and when the run list says the run ended meanwhile it loads the final history. When the server answers again
+anew, and when the run list says the run ended meanwhile it loads the final history. When a cloud run loses its machine
+and waits for another one, the app reads the history and the sample pictures anew while the stream stays open, because
+the run goes back to its last checkpoint. When the server answers again
 after being unreachable, every list that failed (runs too) is read again; until then the 5 s refresh asks for a failed
 list again (one request at a time) and its page keeps the error and its actions meanwhile. `--open run:<id>` (or `dataset:`, `model:`, `runs`,
 …) starts on a screen. The deciding is `FoloApp::autoconnect` (`src/app/connection.rs`); finding the binary,

@@ -52,7 +52,7 @@ use folo_vision::{
     Detector as VisionDetector, Precision as VisionPrecision, PredictConfig, Predictor, Timing,
 };
 
-use crate::runtime::{available_threads, gpu_adapter_name};
+use crate::runtime::{ClearBufferCache, available_threads, gpu_adapter_name};
 use crate::simd::{RgbaScratch, letterbox_rgba_planar_f32_with_scratch, rgba_to_rgb};
 use crate::tasks::check_task;
 
@@ -83,6 +83,7 @@ pub struct Detector {
     model_id: String,
     fallback: Option<String>,
     precision_fallback: Option<String>,
+    _clear_cache: ClearBufferCache,
 }
 
 pub(crate) fn err(e: impl std::fmt::Display) -> String {
@@ -290,6 +291,7 @@ impl Detector {
             model_id,
             fallback,
             precision_fallback,
+            _clear_cache: ClearBufferCache,
         }
     }
 

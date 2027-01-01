@@ -6,7 +6,9 @@ use std::path::Path;
 use folo_api::LogLevel;
 use folo_core::Device;
 use folo_core::rng::Rng;
-use folo_nn::io::{CheckpointParts, FileContents, FileKind, FileMetadata, Metrics, Namespace, RngState};
+use folo_nn::io::{
+    CheckpointParts, FileContents, FileKind, FileMetadata, Metrics, ModelFile, Namespace, RngState,
+};
 use folo_nn::{EmaState, Module};
 
 use super::{
@@ -15,6 +17,27 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::loss::BoxLossKind;
+
+/// Opens the checkpoint that a run continues from. If its content is unreadable, the error names the file, and says what
+/// to do about a damaged one. That is part of the message because the server shows a failed run's message only.
+pub fn open_checkpoint(path: &Path) -> Result<ModelFile> {
+    use folo_nn::Error::{Format, Load, Metadata};
+    let shown = || folo_api::json::path(path);
+    let damaged = |reason: String| {
+        let file = shown();
+        Load(format!(
+            "{file} is damaged, incomplete or not a checkpoint; if it was copied here, copy it again ({reason})"
+        ))
+    };
+    let file = ModelFile::open(path).map_err(|e| match e {
+        Format(_) => damaged(e.to_string()),
+        Load(reason) => damaged(reason),
+        // An intact file of a newer format or another task also ends here, and a new copy would not help.
+        Metadata(reason) => Metadata(format!("{}: {reason}", shown())),
+        e => e,
+    })?;
+    Ok(file)
+}
 
 impl Trainer {
     /// Write the complete training state (FORMAT.md checkpoint) to `path`, atomically, at an epoch boundary.

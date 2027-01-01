@@ -70,7 +70,8 @@ Subagent guidelines:
   needs what CI does not have, or a documented manual acceptance run, not for a slow one.
 - **Docs as you go.** Public items get a doc comment. When you change behaviour or an interface, update the matching
   file in `docs/` in the same PR. A change that adds, moves or removes a module updates that crate's (or folder's)
-  README in the same PR, and `docs/ARCHITECTURE.md` when the map or the change table no longer matches. For any
+  README in the same PR, and `docs/ARCHITECTURE.md` when the map or the change table no longer matches. A change that
+  users of FOLO will notice also gets an entry in `changelog.d/` ([changelog.d/README.md](changelog.d/README.md)). For any
   Markdown change, run `cd site && npm run check` to verify every link, anchor, and image.
 - **No god files.** A source file stays under 1000 lines, every line counted (`bash tools/file-size.sh`, which CI runs
   on every pull request; docs and data are exempt). Before a file gets there, split it by responsibility
