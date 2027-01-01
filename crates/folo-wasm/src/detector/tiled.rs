@@ -155,6 +155,12 @@ fn effective_gpu_tile_batch(tiles: &[TileRect], requested: usize, imgsz: u32) ->
     (cap as usize).max(1)
 }
 
+/// [`TileConfig::view_max_det`], but never more than `max_det` where `views` tiles and passes could then exceed
+/// [`MAX_BROWSER_TILED_DETECTIONS`].
+fn view_max_det(cfg: &TileConfig, views: usize) -> usize {
+    cfg.view_max_det().min(MAX_BROWSER_TILED_DETECTIONS / views).max(cfg.max_det)
+}
+
 fn check_tiled_detection_budget(current: usize, added: usize) -> Result<(), String> {
     match current.checked_add(added) {
         Some(total) if total <= MAX_BROWSER_TILED_DETECTIONS => Ok(()),
@@ -178,7 +184,7 @@ impl Detector {
         let t0 = Instant::now();
         validate_rgba(rgba, width, height)?;
         let tile_cfg = opts.to_tile_config()?;
-        let (resolved, nms) = opts.into_call().prepare(self, MultiViewMode::Tile)?;
+        let (resolved, mut nms) = opts.into_call().prepare(self, MultiViewMode::Tile)?;
         check_tile_grid_limit(width, height, &tile_cfg)?;
         let tiles = compute_tiles(width, height, &tile_cfg).map_err(err)?;
 
@@ -188,6 +194,7 @@ impl Detector {
         }
 
         let effective = resolved.to_api();
+        nms.max_det = view_max_det(&tile_cfg, tiles.len() + usize::from(tile_cfg.full_image));
         let mut timing = TimingAcc::default();
         let mut boxes = TiledBoxes::new(width, height);
 
@@ -322,6 +329,9 @@ mod tests {
             effective_gpu_tile_batch(&[TileRect { x: 0, y: 0, width: 4096, height: 4096 }; 2], 8, 640),
             1
         );
+        for (max_det, views, want) in [(1, 9, 300), (300, 4096, 300), (1, 4096, 48), (1000, 9, 1000)] {
+            assert_eq!(view_max_det(&TileConfig { max_det, ..Default::default() }, views), want);
+        }
         assert!(check_tiled_detection_budget(MAX_BROWSER_TILED_DETECTIONS, 0).is_ok());
         assert!(check_tiled_detection_budget(MAX_BROWSER_TILED_DETECTIONS, 1).is_err());
         assert!(check_tiled_detection_budget(usize::MAX, 1).is_err());

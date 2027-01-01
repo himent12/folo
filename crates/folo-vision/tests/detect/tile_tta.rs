@@ -258,14 +258,15 @@ fn assert_tiles_match_copies(p: &Predictor, cfg: &TileConfig, tag: &str) {
 }
 
 /// Tiles of 64 pixels are used as they are, those of 80 are resampled and those of 128 are averaged.
+/// The copies get a limit of 300, because tiles give that many boxes to the merge also with a `max_det` of 40.
 #[test]
 fn borrowed_tiles_predict_like_owned_copies() {
-    let v2 = Predictor::new_v2(build_v2_biased(5, 2, HeadMode::O2m, false), pcfg(64, 0.0, 40)).unwrap();
+    let v2 = Predictor::new_v2(build_v2_biased(5, 2, HeadMode::O2m, false), pcfg(64, 0.0, 300)).unwrap();
     for (tag, p) in [
-        ("v1 o2m", v1_pred(2, HeadMode::O2m, 3, true, pcfg(64, 0.0, 40))),
-        ("v1 o2o", v1_pred(2, HeadMode::O2o, 3, true, pcfg(64, 0.0, 40))),
+        ("v1 o2m", v1_pred(2, HeadMode::O2m, 3, true, pcfg(64, 0.0, 300))),
+        ("v1 o2o", v1_pred(2, HeadMode::O2o, 3, true, pcfg(64, 0.0, 300))),
         ("v2", v2),
-        ("int8", q8_v1_pred(3, 4, true, pcfg(64, 0.0, 40))),
+        ("int8", q8_v1_pred(3, 4, true, pcfg(64, 0.0, 300))),
     ] {
         for (size, full, batch) in [(64, true, 4), (80, false, 3), (128, true, 1)] {
             assert_tiles_match_copies(&p, &tile_cfg(size, 0.25, full, batch, 40), &format!("{tag} {size}"));
@@ -276,7 +277,7 @@ fn borrowed_tiles_predict_like_owned_copies() {
     if let Some(dev) = gpu_dev() {
         let mut m = fused_v1("n", 2, HeadMode::O2m, 3, true);
         m.to_device(dev).unwrap();
-        let p = Predictor::new(m, pcfg(64, 0.0, 40)).unwrap();
+        let p = Predictor::new(m, pcfg(64, 0.0, 300)).unwrap();
         for (size, full) in [(64, true), (80, true), (128, false)] {
             assert_tiles_match_copies(&p, &tile_cfg(size, 0.25, full, 4, 40), &format!("gpu {size}"));
         }

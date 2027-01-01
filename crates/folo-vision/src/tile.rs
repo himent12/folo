@@ -103,6 +103,13 @@ impl TileConfig {
         TileConfig { tile_width: tile_size, tile_height: tile_size, ..Self::default() }
     }
 
+    /// How many boxes each tile and the full-image pass should give to [`TiledBoxes`]: [`Self::max_det`], but at least
+    /// 300. The box that drops a cut one can have a lower score, and a small limit would take it away. The best box
+    /// could then be one that isn't in a longer list.
+    pub fn view_max_det(&self) -> usize {
+        self.max_det.max(300)
+    }
+
     /// Validate all fields before slicing or merging.
     pub fn validate(&self) -> Result<()> {
         config_error_if!(
@@ -582,10 +589,13 @@ impl Predictor {
         imgs.iter().try_for_each(ImageView::check)?;
 
         let (n, imgsz, rect) = (imgs.len(), self.config().imgsz, self.config().rect);
-        let view_max_det = self.config().max_det.max(tile_cfg.max_det);
+        // An image that fits one tile gets what `predict` gives, and has no cut boxes.
+        let single_max_det = self.config().max_det.max(tile_cfg.max_det);
+        let view_max_det = single_max_det.max(tile_cfg.view_max_det());
         type TileGroup = ([u32; 2], Vec<(usize, TileRect)>);
+        type FullGroup = (([u32; 2], bool), Vec<usize>);
         let (mut is_single_tile, mut tile_groups, mut full_groups) =
-            (vec![false; n], Vec::<TileGroup>::new(), Vec::<([u32; 2], Vec<usize>)>::new());
+            (vec![false; n], Vec::<TileGroup>::new(), Vec::<FullGroup>::new());
 
         for (i, img) in imgs.iter().enumerate() {
             let (width, height) = (img.width(), img.height());
@@ -593,18 +603,18 @@ impl Predictor {
             if tiles.len() == 1 {
                 if n == 1 {
                     let mut p =
-                        self.run_tile_views(imgs, rect, view_max_det)?.pop().expect("one in, one out");
+                        self.run_tile_views(imgs, rect, single_max_det)?.pop().expect("one in, one out");
                     p.detections.truncate(tile_cfg.max_det);
                     return Ok(vec![p]);
                 }
                 is_single_tile[i] = true;
-                grouped_mut(&mut full_groups, rect_canvas(width, height, imgsz, rect)).push(i);
+                grouped_mut(&mut full_groups, (rect_canvas(width, height, imgsz, rect), true)).push(i);
             } else {
                 let first = tiles[0];
                 let tile_canvas = rect_canvas(first.width, first.height, imgsz, rect);
                 grouped_mut(&mut tile_groups, tile_canvas).extend(tiles.into_iter().map(|r| (i, r)));
                 if tile_cfg.full_image {
-                    grouped_mut(&mut full_groups, rect_canvas(width, height, imgsz, rect)).push(i);
+                    grouped_mut(&mut full_groups, (rect_canvas(width, height, imgsz, rect), false)).push(i);
                 }
             }
         }
@@ -638,14 +648,15 @@ impl Predictor {
             }
         }
 
-        for (_, idxs) in &full_groups {
+        for &((_, single), ref idxs) in &full_groups {
+            let max_det = if single { single_max_det } else { view_max_det };
             for chunk in idxs.chunks(tile_cfg.tile_batch) {
                 let full: Vec<ImageView<'_>> = chunk.iter().map(|&idx| imgs[idx]).collect();
                 let t_batch = Instant::now();
-                let preds = self.run_tile_views(&full, rect, view_max_det)?;
+                let preds = self.run_tile_views(&full, rect, max_det)?;
                 distribute_chunk_timing(&mut per_img_timing, chunk.iter().copied(), &preds, ms(t_batch));
                 for (mut pred, &img_idx) in preds.into_iter().zip(chunk) {
-                    if is_single_tile[img_idx] {
+                    if single {
                         pred.detections.truncate(tile_cfg.max_det);
                         single_dets[img_idx] = pred.detections;
                     } else {

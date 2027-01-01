@@ -821,7 +821,9 @@ only eight bytes per image on a four-class head, so prediction keeps the dense p
   the box of the whole object. So `TiledBoxes` merges the other boxes first and looks at these cut ones last. A cut box
   is dropped if a box of its class covers more than 40% of it and has at least a quarter of its score. Otherwise it
   stays, and removes boxes with less than a quarter of its score that overlap it by more than a quarter of the smaller
-  box. `merge_metric` and `merge_threshold` do not apply to cut boxes, and `max_det` counts the boxes that remain.
+  box. `merge_metric` and `merge_threshold` do not apply to cut boxes, and `max_det` counts the boxes that remain. Each
+  tile gives at least 300 boxes to the merge, also with a smaller `max_det`, because the box that drops a cut one can have
+  a lower score.
 - `merge_tiled_detections` maps and clips boxes to original-image coordinates, sorts deterministically independent of
   tile order, clusters duplicates via `TileMergeMetric::Ios` (default, suppressing truncated tile-edge fragments) or
   `TileMergeMetric::Iou`, and refines agreeing boxes with `BoxFusion::Vote` (default), `BoxFusion::Sebf`, or
