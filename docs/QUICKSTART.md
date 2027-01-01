@@ -165,7 +165,8 @@ Things to know:
   or backbones. Use `--weights` to inherit the downloaded architecture.
 - **Small objects**: use a larger `--imgsz` (a multiple of 32) when targets are only a few pixels across at 640 px.
   The log of a new detector run says so if the median size of a class (the root of width times height) is below 5 px
-  after scaling. In our tests folo-n missed most objects of 3 to 4 px. A larger size may help, but we have not
+  after scaling. That takes at least 10 boxes that the run learns from, in images of known size. In our tests folo-n
+  had low AP (0.1 to 15.6) on four classes with median sizes of 3.0 to 4.3 px. A larger size may help, but we have not
   trained with one on such data.
 - **Data loading**: with large JPEGs and mosaic, the data loader can set the pace. `--workers N` (default
   `min(cores, 16)`) adds decode threads, and `--cache ram` decodes and resizes each training image once into RAM

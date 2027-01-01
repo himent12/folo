@@ -66,7 +66,7 @@ fn the_note_names_the_smallest_class_and_counts_the_others() {
     assert_eq!(
         note(&boxes).unwrap(),
         "note: the objects of class `human` are only about 3.0 px in size at --imgsz 640 (median of 12 training \
-         boxes, root of width times height). Objects this small are often missed. A larger --imgsz may help, but \
+         boxes, root of width times height). Objects this small can be hard to detect. A larger --imgsz may help, but \
          training then takes longer and needs more memory"
     );
     let two = note(&[boxes.clone(), squares(0, 10, 4.5)].concat()).unwrap();
@@ -93,8 +93,11 @@ fn only_a_median_below_the_limit_of_enough_boxes_gets_the_note() {
     // A long thin box counts with the root of its area: 2 × 8 px is 4 px, and 2 × 18 px is 6 px.
     assert!(note(&[(0, 2.0, 8.0); 10]).unwrap().contains("about 4.0 px"));
     assert_eq!(note(&[(0, 2.0, 18.0); 10]), None);
-    // Boxes without an area and boxes of a class that does not exist do not count.
-    assert_eq!(note(&[squares(0, 9, 3.0), squares(0, 5, 0.0), squares(7, 20, 3.0)].concat()), None);
+    // Boxes without an area, with negative sides, or of a class that does not exist do not count.
+    assert_eq!(
+        note(&[squares(0, 9, 3.0), squares(0, 5, 0.0), squares(0, 5, -3.0), squares(7, 20, 3.0)].concat()),
+        None
+    );
 }
 
 #[test]

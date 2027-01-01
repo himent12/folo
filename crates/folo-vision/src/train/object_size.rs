@@ -1,5 +1,5 @@
-//! How large the training objects are after the letterbox scaled the images to the run's `imgsz`: for the start value of
-//! `tiny_box_prior`, and for the note about classes that are only a few pixels in size.
+//! How large the training objects are after the letterbox scaled the images to the run's `imgsz`: for the start value
+//! of `tiny_box_prior`, and for the note about classes that are only a few pixels in size.
 
 use folo_data::{Dataset, Letterbox, LetterboxOptions};
 
@@ -7,8 +7,8 @@ use super::TrainConfig;
 use crate::assign::is_pseudo_ignore;
 
 /// A class gets the note if the median size of its boxes is below this. It is a choice and no measured limit: after 100
-/// epochs at 640 px, folo-n had 0.1 to 15.6 AP on four classes of 3.0 to 4.3 px, and 74.8 and 53.0 AP on the next larger
-/// ones of 9.5 and 11.5 px. All of them are from two related datasets, and nothing in between was measured.
+/// epochs at 640 px, folo-n had 0.1 to 15.6 AP on four classes of 3.0 to 4.3 px, and 74.8 and 53.0 AP on the next
+/// larger ones of 9.5 and 11.5 px. All of them are from two related datasets, and nothing in between was measured.
 const SMALL_PX: f64 = 5.0;
 
 /// A class with fewer boxes gets no note, because a few odd ones would decide.
@@ -65,7 +65,9 @@ pub(super) fn small_class_note(train: &dyn Dataset, classes: &[String], cfg: &Tr
                 continue;
             }
             let px = (f64::from(b.w) * width * f64::from(b.h) * height).sqrt();
-            if px > 0.0
+            if b.w > 0.0
+                && b.h > 0.0
+                && px.is_finite()
                 && let Some(of_class) = sizes.get_mut(b.class as usize)
             {
                 of_class.push(px);
@@ -88,7 +90,7 @@ pub(super) fn small_class_note(train: &dyn Dataset, classes: &[String], cfg: &Tr
     };
     Some(format!(
         "note: the objects of class `{class}` are only about {px:.1} px in size at --imgsz {imgsz} (median of {boxes} \
-         training boxes, root of width times height). {more}Objects this small are often missed. A larger --imgsz may \
-         help, but training then takes longer and needs more memory"
+         training boxes, root of width times height). {more}Objects this small can be hard to detect. A larger --imgsz \
+         may help, but training then takes longer and needs more memory"
     ))
 }
