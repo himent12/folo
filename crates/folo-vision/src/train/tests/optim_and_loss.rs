@@ -310,6 +310,18 @@ fn the_step_weight_hint_follows_the_first_line_of_a_new_run_only() {
     resumed.run().unwrap();
     assert_eq!(hints("new"), [true]);
 
+    // So are those of a run that was saved before its first epoch.
+    let start = dir.join("start.folo");
+    Trainer::new(cfg.clone(), data.clone(), TrainOptions::default())
+        .unwrap()
+        .save_checkpoint(&start)
+        .unwrap();
+    let mut resumed =
+        Trainer::resume(&start, data.clone(), options("start", 1, None), ResumeOverrides::default()).unwrap();
+    assert_eq!(resumed.epoch, 0);
+    resumed.run().unwrap();
+    assert!(hints("start").is_empty());
+
     Trainer::new(cfg, data, options("tuned", 1, Some(last))).unwrap().run().unwrap();
     assert!(hints("tuned").is_empty());
 }
