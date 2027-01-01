@@ -6,7 +6,7 @@ use std::cell::RefCell;
 
 use folo_core::{DType, Device, Result, Tensor, no_grad};
 
-use super::{gpu, on_dev, register_private_dev};
+use super::{alloc_private_dev, gpu, on_dev, register_private_dev};
 use crate::ForwardPlans;
 
 struct PlanFix {
@@ -703,4 +703,178 @@ fn forward_plans_owner_cap_bounds_multiscale_memory_with_lru_eviction() {
     let r1 = plans.replays();
     (0..3).for_each(|_| assert_eq!(vals(&plans.run(&[500], &shapes[9], &|_| {}, call).unwrap())[0], 3.0));
     assert_eq!((ctx.plan_stats().0, plans.replays()), (0, r1));
+}
+
+/// Two branches of many steps with a shared start, updates in place and a join. Whatever the batch size, levels encode
+/// every recorded step and give the bits of the recorded order, also when a batch ends exactly where the plan submits.
+#[test]
+fn independent_steps_side_by_side_keep_every_step_and_bit() {
+    // A context of its own: other tests would count into the shared one.
+    let Some((ctx, d)) = alloc_private_dev() else { return };
+    let _g = no_grad();
+    let w = dev_gen(d, 4096, |i| 0.5 + (i % 13) as f32 * 0.03);
+    let call = |x: &Tensor| -> Result<Vec<Tensor>> {
+        let start = x.mul(&w)?;
+        let (mut a, mut b) = (start.add_scalar(1.0)?, start.relu()?);
+        for i in 0..40 {
+            a = a.mul(&w)?.add_scalar(i as f32 * 0.01)?.add_into_unique(&start)?;
+            b = b.add(&w)?.sigmoid()?;
+        }
+        Ok(vec![a.add(&b)?, b])
+    };
+    let xs: Vec<Tensor> =
+        (0..3).map(|k| dev_gen(d, 4096, |i| ((i * 7 + k * 31) % 97) as f32 * 0.02 - 1.0)).collect();
+    let want: Vec<_> = xs.iter().map(|x| bits(&call(x).unwrap())).collect();
+    for flush in [1, 3, 16, 17, 64, 1000] {
+        ctx.set_flush_interval(flush);
+        let steps = [false, true].map(|on| {
+            ctx.set_plan_levels(on);
+            let plans = ForwardPlans::new();
+            let list = |v: &mut dyn FnMut(&Tensor)| v(&w);
+            (0..2).for_each(|_| assert_eq!(bits(&plans.run(&[0], &xs[0], &list, call).unwrap()), want[0]));
+            let before = ctx.work_stats().dispatches;
+            let held: Vec<_> = (0..6).map(|i| plans.run(&[0], &xs[i % 3], &list, call).unwrap()).collect();
+            let steps = ctx.work_stats().dispatches - before;
+            assert_eq!((plans.replays(), plans.refusal()), (6, None));
+            held.iter()
+                .enumerate()
+                .for_each(|(i, o)| assert_eq!(bits(o), want[i % 3], "levels {on}, flush {flush}"));
+            steps
+        });
+        assert_eq!(steps[0], steps[1], "flush {flush}");
+        assert!(steps[0] > 6 * 64, "the plan is longer than a batch");
+    }
+}
+
+/// A level counts on buffers that are unused in its pass, so each replay opens its own.
+#[test]
+fn side_by_side_replays_of_one_batch_start_their_own_pass() {
+    let Some((ctx, d)) = alloc_private_dev() else { return };
+    let _g = no_grad();
+    ctx.set_flush_interval(1000);
+    let x = dev_gen(d, 4096, |i| i as f32 * 0.01);
+    let call = |x: &Tensor| -> Result<Vec<Tensor>> { Ok(vec![x.sigmoid()?]) };
+    for (on, sets) in [(false, 1), (true, 2)] {
+        ctx.set_plan_levels(on);
+        let plans = ForwardPlans::new();
+        let run = || plans.run(&[0], &x, &|_| {}, call).unwrap();
+        (0..2).for_each(|_| drop(run()));
+        ctx.sync().unwrap();
+        let (before, batches) = (ctx.pipeline_sets(), ctx.work_stats().submissions);
+        let held = [run(), run()];
+        assert_eq!(
+            (ctx.pipeline_sets() - before, ctx.work_stats().submissions - batches),
+            (sets, 0),
+            "levels {on}"
+        );
+        assert_eq!(bits(&held[0]), bits(&held[1]));
+        assert_eq!(plans.replays(), 2);
+    }
+}
+
+/// A plan shorter than a batch never submits by itself. Replayed in a loop, it still starts the GPU as often as before.
+#[test]
+fn short_plans_in_a_loop_do_not_pile_up_in_one_batch() {
+    let Some((ctx, d)) = alloc_private_dev() else { return };
+    let _g = no_grad();
+    let x = dev_gen(d, 64, |i| i as f32);
+    let call = |x: &Tensor| -> Result<Vec<Tensor>> {
+        (0..4).try_fold(x.add_scalar(1.0)?, |acc, _| acc.add_scalar(1.0)).map(|t| vec![t])
+    };
+    let submissions = [false, true].map(|on| {
+        ctx.set_plan_levels(on);
+        let plans = ForwardPlans::new();
+        let run = || plans.run(&[0], &x, &|_| {}, call).unwrap();
+        (0..2).for_each(|_| drop(run()));
+        ctx.sync().unwrap();
+        let before = ctx.work_stats().submissions;
+        let mut last = run();
+        for _ in 1..200 {
+            last = run();
+        }
+        let submissions = ctx.work_stats().submissions - before;
+        assert_eq!((vals(&last)[1], plans.replays()), (6.0, 200), "levels {on}");
+        submissions
+    });
+    assert!(submissions[1] * 4 >= submissions[0] * 3 && submissions[0] > 10, "{submissions:?}");
+}
+
+/// Plans of several sizes, called in turns without a wait and fed with each other's results, give the bits of the eager
+/// calls, also when their buffers hold NaN from before.
+#[test]
+fn side_by_side_plans_keep_their_bits_across_sizes_chains_and_old_contents() {
+    let Some((ctx, d)) = alloc_private_dev() else { return };
+    let _g = no_grad();
+    let sizes = [(1, 12), (2, 12), (1, 20), (2, 20)];
+    let w = dev_gen(d, 8 * 6 * 9, |i| ((i * 37) % 101) as f32 * 0.004 - 0.2).reshape([8, 6, 3, 3]).unwrap();
+    let back = dev_gen(d, 6 * 8, |i| ((i * 29) % 83) as f32 * 0.02 - 0.8).reshape([6, 8, 1, 1]).unwrap();
+    let call = |x: &Tensor| -> Result<Vec<Tensor>> {
+        let y = x.conv2d(&w, None, 1, 1, 1, 1)?;
+        let (a, b) = (y.relu()?.conv2d(&back, None, 1, 0, 1, 1)?, y.sigmoid()?.mean([2, 3], true)?);
+        let c = y.mul(&b.tanh()?)?.conv2d(&back, None, 1, 0, 1, 1)?;
+        Ok(vec![a.add(&c)?.tanh()?, c])
+    };
+    let xs: Vec<Tensor> = sizes
+        .iter()
+        .map(|&(n, s)| dev_gen(d, n * 6 * s * s, |i| ((i * 13) % 89) as f32 * 0.02 - 0.9))
+        .zip(&sizes)
+        .map(|(x, &(n, s))| x.reshape([n, 6, s, s]).unwrap())
+        .collect();
+    let chain = |f: &dyn Fn(&Tensor) -> Vec<Tensor>| {
+        let mut now = xs.clone();
+        let mut out = Vec::new();
+        for round in 0..6 {
+            for x in &mut now {
+                let y = f(x);
+                *x = y[0].clone();
+                out.push(y);
+            }
+            if round == 3 {
+                ctx.fill_plan_buffers(0xff);
+            }
+        }
+        out.iter().map(|y| bits(y)).collect::<Vec<_>>()
+    };
+    let want = chain(&|x| call(x).unwrap());
+    let different: std::collections::HashSet<u32> = want.iter().flatten().flatten().copied().collect();
+    assert!(different.len() > 2000, "the results tell little: {} values", different.len());
+    for on in [false, true] {
+        ctx.set_plan_levels(on);
+        let plans = ForwardPlans::new();
+        let list = |v: &mut dyn FnMut(&Tensor)| [&w, &back].into_iter().for_each(v);
+        assert!(chain(&|x| plans.run(&[0], x, &list, call).unwrap()) == want, "levels {on}");
+        assert_eq!((plans.replays(), plans.refusal()), (16, None), "levels {on}");
+    }
+}
+
+/// When the memory for levels can't be had, the plan is built in the recorded order with the buffers that order needs.
+#[test]
+fn a_plan_falls_back_to_the_recorded_order_when_memory_is_short() {
+    let Some((ctx, d)) = alloc_private_dev() else { return };
+    let _g = no_grad();
+    let x = dev_gen(d, 4096, |i| (i % 97) as f32 * 0.02 - 1.0);
+    let call = |x: &Tensor| -> Result<Vec<Tensor>> {
+        let (mut a, mut b) = (x.add_scalar(1.0)?, x.relu()?);
+        for _ in 0..6 {
+            (a, b) = (a.sigmoid()?, b.add_scalar(0.5)?);
+        }
+        Ok(vec![a.add(&b)?])
+    };
+    let want = bits(&call(&x).unwrap());
+    let [recorded, levels, fallback] = [(false, false), (true, false), (true, true)].map(|(on, fail)| {
+        ctx.release_memory().unwrap();
+        ctx.set_plan_levels(on);
+        let plans = ForwardPlans::new();
+        let run = || bits(&plans.run(&[0], &x, &|_| {}, call).unwrap());
+        assert_eq!(run(), want);
+        if fail {
+            assert!(!ctx.fail_next_plan_buffer());
+        }
+        (0..3).for_each(|_| assert_eq!(run(), want));
+        assert_eq!((plans.replays(), plans.refusal()), (2, None), "levels {on}");
+        (ctx.plan_internal_buffers(), ctx.plan_stats().1)
+    });
+    assert!(levels.0 > recorded.0, "{levels:?} against {recorded:?}");
+    assert_eq!(fallback, recorded);
+    assert!(!ctx.fail_next_plan_buffer(), "no buffer was asked for, so nothing was tested");
 }
