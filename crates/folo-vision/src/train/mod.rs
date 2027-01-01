@@ -37,7 +37,7 @@ mod writer;
 pub use auto_batch::{
     AutoBatchPlan, AutoBatchRequest, BatchLimitFactor, DEFAULT_AUTO_BATCH_UTILIZATION, HeadroomSummary,
     MAX_AUTO_BATCH, MAX_AUTO_BATCH_CLASSES, MAX_AUTO_BATCH_UTILIZATION, MIN_AUTO_BATCH_UTILIZATION,
-    MemoryFootprint, auto_batch_plan, estimate_training_footprint, probe_batch_size,
+    MemoryFootprint, auto_batch_plan, estimate_training_footprint, forward_gflops, probe_batch_size,
 };
 pub use aux_head::{AuxBackboneHead, AuxBackboneLevel, AuxBranch};
 pub use bn_recal::{BnRecalReport, recalibrate_bn_stats};

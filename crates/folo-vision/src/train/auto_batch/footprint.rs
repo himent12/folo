@@ -8,10 +8,13 @@ use super::wgrad::ConvWgradShape;
 use super::{AutoBatchRequest, parse_arch};
 use crate::error::{Error, Result};
 use crate::model::head::Detect;
-use crate::model::v2::{FoloV2Config, ScalingV2};
+use crate::model::v2::{DEFAULT_AREA_ATTN_AREAS, FoloV2Config, ScalingV2, effective_areas};
 use crate::model::{HeadMode, Scaling};
 
 mod backbones;
+mod flops;
+
+pub use flops::forward_gflops;
 
 const POOL_OVERHEAD_NUM: u64 = 5;
 const POOL_OVERHEAD_DEN: u64 = 4;
@@ -299,6 +302,9 @@ struct ModelStats {
     neck_channels: [usize; 3],
     cross_widths: (usize, usize),
     convs: Vec<ConvWgradShape>,
+    /// Multiply-adds of a forward pass that `convs` does not have: linear layers, products of activations such as
+    /// attention, and the refinement loops after the first.
+    other_macs: u64,
 }
 
 impl ModelStats {
@@ -321,6 +327,9 @@ impl ModelStats {
         self.per_sample_bytes = add(self.per_sample_bytes, train);
         self.eval_forward_bytes = add(self.eval_forward_bytes, eval);
         self.max_single_tensor = self.max_single_tensor.max(single);
+    }
+    fn add_macs(&mut self, macs: u64) {
+        self.other_macs = add(self.other_macs, macs);
     }
     fn push_conv(&mut self, cin: usize, cout: usize, k: usize, groups: usize, h: usize) {
         if self.record_convs {
@@ -359,6 +368,7 @@ impl ModelStats {
     fn linear_bias_inner(&mut self, cin: usize, cout: usize, tokens: usize, count_train_act: bool) {
         let wp = mul(cout as u64, cin as u64);
         self.add_params(wp, cout as u64, wp.max(cout as u64), 0);
+        self.add_macs(mul(wp, tokens as u64));
         let out_b = mul3(tokens as u64, cout as u64, 4);
         self.add_act(if count_train_act { mul(out_b, 2) } else { 0 }, out_b, out_b);
     }
@@ -411,6 +421,7 @@ impl ModelStats {
         for _ in 0..n {
             self.pw(mid, qkv, h);
             self.add_act(tr, ev, mul(ae, 4));
+            self.add_macs(mul(ae, (hd / 2 + hd) as u64));
             self.conv(mid, mid, 3, mid, h);
             self.pw(mid, mid, h);
             self.pw(mid, 2 * mid, h);
@@ -433,14 +444,22 @@ impl ModelStats {
         }
         let ae = mul(mul3(m_edges as u64, h as u64, h as u64), 4);
         self.add_act(mul(ae, 6), mul(ae, 3), ae);
+        // Every position writes to each hyperedge and reads from it.
+        self.add_macs(mul(2 * m_edges as u64, mul3(h as u64, h as u64, c_g as u64)));
         (0..2).for_each(|_| self.linear_bias(c_g, c_g, m_edges));
         self.pw(c_g, c5, h);
+    }
+    /// The two products of softmax attention over `tokens` of `c` channels, in each of the `groups`.
+    fn attention(&mut self, groups: usize, tokens: usize, c: usize) {
+        self.add_macs(mul(2 * groups as u64, mul3(tokens as u64, tokens as u64, c as u64)));
     }
     fn area_attn(&mut self, c: usize, h: usize) {
         self.pw(c, 3 * c, h);
         let f32_map = mul(mul3(c as u64, h as u64, h as u64), 4);
         // FlashAttention retains O(N) Q, K, V, O in F32 (no L×L score buffer).
         self.add_act(mul(f32_map, 6), mul(f32_map, 4), f32_map);
+        let areas = effective_areas(h, h, DEFAULT_AREA_ATTN_AREAS);
+        self.attention(areas, h.saturating_mul(h) / areas, c);
         self.conv(c, c, 7, c, h);
         self.pw(c, c, h);
         self.pw(c, 2 * c, h);
@@ -454,6 +473,7 @@ impl ModelStats {
         self.add_params(0, mul(c as u64, 6), c as u64, 0);
         let f32_tok = mul3(toks as u64, c as u64, 4);
         self.add_act(mul(f32_tok, 8), mul(f32_tok, 4), f32_tok);
+        self.attention(1, toks, c);
         self.linear_bias(c, 3 * c, toks);
         self.linear_bias(c, c, toks);
         self.linear_bias(c, 2 * c, toks);
@@ -696,6 +716,9 @@ fn analyze_folo_v2_model(
             if cfg.iou_head {
                 st.push_conv(s.c_box, 1, 1, 1, h);
             }
+            // A further loop runs the same layers again, except the two that prepare its inputs.
+            let loop_w = conv_w - cls_w - edge_in_w;
+            st.add_macs(mul(cfg.fdr_loops as u64 - 1, mul3(loop_w, h as u64, h as u64)));
         }
     }
     if cfg.sparse_refine_k > 0 {
@@ -723,6 +746,11 @@ fn analyze_folo_v2_model(
             (q_in * d_q).max(3 * d_q * d_q) as u64,
             0,
         );
+        // Linear layers of the `k` queries, and in each layer their attention and the bias of every pair of boxes.
+        let pair_w = (5 * 16 + 16 * heads) as u64;
+        st.add_macs(mul(k, add(lin_w, mul((8 * d_q * d_q) as u64, l))));
+        st.add_macs(mul(l, mul3(k, k, 2 * d_q as u64 + pair_w)));
+        st.add_macs(mul3(iter_steps, k, (q_in * d_q + d_q * r4) as u64));
         // 9-point bilinear sampling across 3 levels (gathered + bilinear weights + U32 indices).
         let sample_b = mul(mul(3 * (72 * d_s as u64 + 36), k), 4);
         let sample_peak = mul(mul(36 * d_s as u64, k), 4);
