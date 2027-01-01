@@ -30,7 +30,8 @@ irm https://github.com/himent12/folo/releases/latest/download/install.ps1 | iex
   `powershell -ExecutionPolicy Bypass -File install.ps1 -Desktop`.
 
 This guide describes the current source, which can be ahead of the release. If `folo` does not know an option shown here,
-look for it under [Unreleased](../CHANGELOG.md#unreleased): what is listed there needs a build from source.
+look for it under [Unreleased](../CHANGELOG.md#unreleased) and in the newest entries, the files in
+[changelog.d](https://github.com/himent12/folo/tree/main/changelog.d). What is listed there needs a build from source.
 
 **Build from source** on macOS, or for the newest features. You need Rust stable:
 
