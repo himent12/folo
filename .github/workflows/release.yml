@@ -550,11 +550,24 @@ jobs:
         run: echo "CARGO_TARGET_DIR=$(cygpath -m "$RUNNER_TEMP")/folo-desktop-release-target" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         if: steps.desktop.outputs.present == 'true'
+      # With the C runtime linked in, as in the cli job.
       - name: build
         if: steps.desktop.outputs.present == 'true'
         env:
           ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
+          RUSTFLAGS: -C target-feature=+crt-static
         run: bash tools/ci-retry.sh cargo build --profile dist --locked --manifest-path apps/desktop/Cargo.toml
+      # The cli job's check.
+      - uses: actions/setup-python@v5
+        if: steps.desktop.outputs.present == 'true'
+        with:
+          python-version: "3.13"
+      - name: no Visual C++ runtime
+        if: steps.desktop.outputs.present == 'true'
+        run: |
+          PYTHONPATH=scripts python -c 'import pathlib, sys, build_wheel as wheel
+          wheel.check_binary("folo-desktop.exe", pathlib.Path(sys.argv[1]).read_bytes(), wheel.parse_platform("win_amd64"))
+          ' "$CARGO_TARGET_DIR/dist/folo-desktop.exe"
       - name: smoke test
         if: steps.desktop.outputs.present == 'true'
         env:
