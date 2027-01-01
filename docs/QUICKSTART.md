@@ -112,8 +112,15 @@ and video export; HTTP MJPEG and `--stdin-rgb24` work with zero external tools).
 
 `val` reports mAP50, mAP50-95, precision and recall, overall and per class, computed as pycocotools does
 ([METRICS.md](METRICS.md)). Add `--split test` to evaluate on a test split. On a COCO dataset, `--coco` adds the
-full COCOeval table (AP small / medium / large, AR); a YOLO dataset converts with `folo dataset convert`. `--half`
-runs `val` and `predict` in f16 on the GPU (`--tensor-cores` puts it on the tensor cores), within 0.002 mAP of f32. On the CPU, `folo quantize` writes fused f32 weights with int8 calibration metadata (`<name>-int8.folo`) that `val`
+full COCOeval table (AP small / medium / large, AR); a YOLO dataset converts with `folo dataset convert`.
+
+`--half` runs `val` and `predict` in f16 on GPUs that support it (`folo doctor` shows `shader-f16 yes`). On the CPU and on
+other GPUs they stay in f32 and print a note. In our tests mAP stayed within 0.002 of f32. NVIDIA cards with tensor cores
+use them by default (Vulkan driver 580 or newer). `predict` takes one picture at a time unless you pass `--batch`, and
+`--half` [saves the most time](GPU.md#how-much-fp16-saves) with both, for example `--half --batch 16`. `val` already takes
+32 at a time. Our published AP is measured in f32, so leave `--half` out when you compare with it.
+
+On the CPU, `folo quantize` writes fused f32 weights with int8 calibration metadata (`<name>-int8.folo`) that `val`
 and `predict` run with `--precision int8` ([MODEL.md](MODEL.md) §9.6).
 
 `folo val` does not draw plots yet. From Rust, `ValConfig::plots_dir` saves a detector's precision–recall and F1 curves

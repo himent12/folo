@@ -2077,6 +2077,33 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   detector (decoded scores within 1.1e-5 of f32 on a random folo-n) and the end-to-end predictor; trained-model
   mAP is within 0.002 of f32 (docs/BENCHMARKS.md).
 
+#### How much FP16 saves
+
+Milliseconds per call in FP32 and FP16, from decoded pictures in memory to boxes, with tensor cores on. A call is one
+picture or one batch.
+
+| GPU | Pictures | Nano | Small |
+|---|---|---:|---:|
+| Tesla T4 | 1 | 5.01 → 3.76 (1.3×) | 12.48 → 6.07 (2.1×) |
+| Tesla T4 | batch of 8 | 34.38 → 14.74 (2.3×) | 83.10 → 31.58 (2.6×) |
+| RTX 4080 SUPER | 1, 640×640 | 1.60 → 1.33 (1.2×) | 2.65 → 1.82 (1.5×) |
+| RTX 4080 SUPER | 1 COCO photo, `rect` | 1.38 → 1.24 (1.1×) | 2.29 → 1.63 (1.4×) |
+| RTX 4080 SUPER | batch of 16, 640×640 | 12.49 → 6.59 (1.9×) | 20.94 → 11.66 (1.8×) |
+| RTX 4080 SUPER | batch of 16 COCO photos | 9.30 → 5.81 (1.6×) | 21.53 → 10.70 (2.0×) |
+
+No row is from the models that FOLO downloads today. The T4 rows are from
+[December 2026](notes/colab-detection.md#what-a-prediction-costs), with the earlier `models` release. The RTX 4080 SUPER
+rows are from [November 13, 2026](BENCHMARKS.md#gpu-prediction-2026-11-13), with the networks of that time. Nano was larger
+then than it is today.
+
+- **Photos read from disk can gain less,** because reading and decoding them takes the same time in both precisions. We
+  haven't timed that.
+- **Without tensor cores the gain is small.** On the same RTX 4080 SUPER with its tensor cores unused, batches of 16 ran 9 to
+  14% faster from pictures to boxes, for both models. Single pictures ran between 2% slower and 7% faster. These are
+  medians from two benchmark runs, on [November 9](BENCHMARKS.md#gpu-inference) and
+  [November 12](BENCHMARKS.md#gpu-inference-2026-11-12).
+- **Not timed yet:** FP16 on AMD, Intel and Apple GPUs.
+
 ## Benchmarks
 
 `cargo bench -p folo-gpu --bench gemm | tensor_core | conv | elementwise`. Times are wall-clock, best of three runs.
