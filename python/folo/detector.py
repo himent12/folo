@@ -8,6 +8,7 @@ from functools import lru_cache
 from itertools import groupby
 from typing import Any, Callable, ClassVar, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union, cast
 
+from ._canvas import check_frame, check_side
 from ._decode import PREDICTION, decode_prediction
 from ._ffi import (
     CFoloBatchPrediction, CFoloImageView, CFoloPrediction, PathLike,
@@ -253,12 +254,18 @@ def export(
     imgsz: Optional[int] = None, batch: Optional[int] = None, dynamic: bool = False,
     dynamic_batch: bool = False, dynamic_hw: bool = False, half: bool = False,
     project_neck: bool = False, decode: bool = False, max_det: Optional[int] = None,
-    head: Optional[str] = None, lib: Optional[PathLike] = None,
+    head: Optional[str] = None, frame: Optional[Tuple[int, int]] = None, lib: Optional[PathLike] = None,
 ) -> ExportResult:
-    """Exports a ``.folo`` checkpoint to ``"folo"``, ``"folo-f16"``, ``"weights"``, or ``"onnx"``."""
-    native = get_lib(lib)
+    """Exports a ``.folo`` checkpoint to ``"folo"``, ``"folo-f16"``, ``"weights"``, or ``"onnx"``.
+
+    An ONNX graph is a square of ``imgsz`` pixels, or has the shape of the pictures of a camera whose ``(width, height)`` is
+    ``frame``.
+    """
+    if imgsz is not None:
+        check_side(imgsz)
+    frame, native = check_frame(frame), get_lib(lib)
     opts = {
-        **_options(imgsz=imgsz, batch=batch, max_det=max_det, head=head),
+        **_options(imgsz=imgsz, frame=frame, batch=batch, max_det=max_det, head=head),
         **_enabled_flags(
             dynamic=dynamic, dynamic_batch=dynamic_batch, dynamic_hw=dynamic_hw,
             half=half, project_neck=project_neck, decode=decode,

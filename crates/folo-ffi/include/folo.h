@@ -981,9 +981,10 @@ void folo_track_list_free(FoloTrackList* list);
  * `folo.coco_fit` metadata on `.folo` outputs. Writes atomically via a sibling
  * temporary file and overwrites `output_path` if it already exists.
  *
- * `options_json` may be NULL or empty. ONNX-only options: `imgsz`, `batch`,
- * `dynamic`, `dynamic_batch`, `dynamic_hw`, `half`, `project_neck`, `decode`,
- * `max_det`, `head`.
+ * `options_json` may be NULL or empty. ONNX-only options: `imgsz`, `frame`
+ * (`[width, height]` of a camera's pictures: the graph gets their shape
+ * instead of a square), `batch`, `dynamic`, `dynamic_batch`, `dynamic_hw`,
+ * `half`, `project_neck`, `decode`, `max_det`, `head`.
  * `out_json` is optional (may be NULL). If non-NULL, free `*out_json` with
  * folo_string_free().
  */

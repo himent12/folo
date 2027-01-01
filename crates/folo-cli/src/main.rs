@@ -675,7 +675,8 @@ mod tests {
         assert_eq!(find_arg(&describe_path(&["label", "set"]), "expect")["required"], json!(true));
         check!(&describe_path(&["export"]) =>
             "batch"."conflicts_with" == ["--dynamic", "--dynamic-batch"],
-            "dynamic"."conflicts_with" == ["--batch"], "dynamic_batch"."conflicts_with" == ["--batch"],
+            "dynamic"."conflicts_with" == ["--batch", "--frame"], "dynamic_batch"."conflicts_with" == ["--batch"],
+            "dynamic_hw"."conflicts_with" == ["--frame"], "frame"."conflicts_with" == ["--dynamic", "--dynamic-hw"],
         );
 
         let synthetic =

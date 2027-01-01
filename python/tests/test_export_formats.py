@@ -19,13 +19,14 @@ IMAGES, DETECTIONS = TensorSpec("images", "float", ("batch", 3, 64, 64)), Tensor
 def fake_onnx(weights: Any, format: str, output: Path, *, lib: Any = None, **options: Any) -> folo.ExportResult:
     """Stands in for the native ONNX export, and reports the tensors the way it does."""
     batch, dtype = "batch" if options.get("dynamic_batch") else options.get("batch", 1), "float16" if options.get("half") else "float"
+    (height, width), places = {None: ((64, 64), 84), (1280, 480): ((32, 64), 42)}[options.get("frame")]
     Path(output).write_text("onnx float16" if options.get("half") else "onnx")
     o2o = options.get("head") == "o2o"
     # The final boxes of a one-to-one head stay in full precision.
-    outputs = [{"name": "detections", "dtype": "float" if o2o else dtype, "shape": [batch, 84, 6]}] if options.get("decode") else [
-        {"name": "box_raw", "dtype": dtype, "shape": [batch, 64, 84]}, {"name": "cls_raw", "dtype": dtype, "shape": [batch, 2, 84]}]
+    outputs = [{"name": "detections", "dtype": "float" if o2o else dtype, "shape": [batch, places, 6]}] if options.get("decode") else [
+        {"name": "box_raw", "dtype": dtype, "shape": [batch, 64, places]}, {"name": "cls_raw", "dtype": dtype, "shape": [batch, 2, places]}]
     data = {"path": str(output), "format": "onnx", "opset": 17, "imgsz": options.get("imgsz"), "arch": "folo-n", "head": "o2o" if o2o else "o2m",
-            "inputs": [{"name": "images", "dtype": dtype, "shape": [batch, 3, 64, 64]}], "outputs": outputs}
+            "inputs": [{"name": "images", "dtype": dtype, "shape": [batch, 3, height, width]}], "outputs": outputs, "height": height, "width": width}
     return folo.ExportResult.from_dict(data)
 
 
@@ -98,6 +99,37 @@ class TestPlans(_Case):
         tmp = self.tmp.as_posix()
         self.assertEqual(posix(self.plan("folo", half=True).steps[0].code), f"folo.export('{tmp}/m.folo', 'folo-f16', '{tmp}/m-f16.folo')")
         self.assertEqual(folo.Folo(self.tmp / "m.folo", imgsz=96).export("folo", dry_run=True).onnx, {})
+
+    def test_a_frame_gives_every_format_the_shape_of_the_camera(self) -> None:
+        plan = self.plan("onnx", frame=(1280, 480))
+        self.assertEqual(plan.onnx, {"imgsz": 64, "frame": (1280, 480), "batch": 1, "decode": True})
+        self.assertIn("\n  input: 64x32 (width x height), for pictures of 1280x480\n", str(plan))
+        self.assertIn("frame=(1280, 480)", str(plan.steps[0]))
+        self.assertNotIn("input:", str(self.plan("onnx")))
+        sizes: Any = {"half": False, "int8": False, "dynamic": False, "dynamic_batch": False, "imgsz": None, "batch": None, "options": {}}
+        for name in folo.SUPPORTED_EXPORT_FORMATS:
+            if name == "folo": continue
+            for frame, shape, count in (((1280, 480), (32, 64), 42), ((480, 1280), (64, 32), 42), ((700, 700), (64, 64), 84), (None, (64, 64), 84)):
+                with self.subTest(name, frame=frame):
+                    request = export_formats._Request(self.model.weights, name, None, frame=frame, **sizes)
+                    specs = request.expected_specs()
+                    self.assertEqual((specs[0][0].shape[1:], count in specs[1][0].shape), ((3, *shape), True))
+                    self.assertEqual(request.job(self.tmp, self.tmp, specs, False, {}).shape[1:], (3, *shape))
+        self.assertIn(" inputshape=[1,3,32,64] ", str(self.plan("ncnn", frame=(1280, 480)).steps[1]))
+        # Only the batch stays open here, so both fit together.
+        self.assertIn("--maxShapes=images:4x3x32x64", str(self.plan("tensorrt", frame=(1280, 480), dynamic=True, batch=4).steps[1]))
+
+    def test_a_frame_that_does_not_fit_is_refused(self) -> None:
+        for format, options in (("onnx", {"dynamic": True}), ("openvino", {"dynamic": True}), ("onnx", {"dynamic_hw": True})):
+            self.refused("frame fixes the height and width that dynamic leaves open", format, frame=(1280, 720), **options)
+        self.refused("`frame` does not apply to folo", "folo", frame=(1280, 720))
+        self.refused("`frame` does not apply to folo", "folo", frame=(1280, 720), int8=True, data="d.yaml")
+        for frame in ("1280x720", 1280, (1280,), (1280, 720, 3), (0, 720), (1280, 8193), (1280.0, 720), (True, 720)):
+            self.refused(r"frame must be \(width, height\)", "onnx", frame=frame)
+        for imgsz in ((384, 640), [640, 384]):
+            self.refused(r"imgsz must be .*export with frame=\(width, height\)", "onnx", imgsz=imgsz)
+            with self.assertRaisesRegex(folo.FoloInvalidConfigError, r"export with frame=\(width, height\)"):
+                folo.export(self.tmp / "m.folo", "onnx", self.tmp / "no.onnx", imgsz=imgsz)  # type: ignore[arg-type]
 
     def test_options_that_do_not_fit_are_refused(self) -> None:
         self.refused("unknown export format 'pt'; supported: .*engine", "pt")
@@ -215,6 +247,19 @@ class TestConverters(_Case):
                                 "imgsz": 64, "arch": "folo-n", "head": "o2m", "strides": [8, 16, 32], "dfl_margin": 0,
                                 "outputs": [{"name": "out0", "tensor": "box_raw"}, {"name": "out1", "tensor": "cls_raw"}]})
 
+    def test_cards_and_configs_have_the_shape_of_the_camera(self) -> None:
+        self.trtexec("--fp16")
+        result = self.model.export("tensorrt", frame=(1280, 480))
+        self.assertEqual((result.imgsz, result.height, result.width), (64, 32, 64))
+        card = json.loads((self.tmp / "m.metadata.json").read_text())
+        self.assertEqual((card["shape"], card["imgsz"]), ([1, 3, 32, 64], 64))
+        folder = Path(self.model.export("deepstream", frame=(1280, 480)).path)
+        self.assertIn("infer-dims=3;32;64\n", (folder / "config_infer_primary_folo.txt").read_text())
+        folder = Path(self.model.export("triton", name="shapes", frame=(1280, 480)).path)
+        config = (folder / "shapes" / "config.pbtxt").read_text()
+        self.assertIn("dims: [ 3, 32, 64 ]", config)
+        self.assertIn("dims: [ 42, 6 ]", config)
+
     def test_an_engine_has_a_card_next_to_it(self) -> None:
         self.trtexec("--fp16")
         result = self.model.export("tensorrt", head="o2o")
@@ -274,6 +319,8 @@ class TestConverters(_Case):
         image = ct.ImageType.call_args.kwargs
         self.assertEqual((image["name"], image["shape"], image["scale"]), ("images", (1, 3, 64, 64), 1 / 255))
         self.assertIs(ct.convert.call_args.kwargs["compute_precision"], ct.precision.FLOAT16)
+        self.model.export("coreml", self.tmp / "wide.mlpackage", frame=(1280, 480))
+        self.assertEqual((ct.ImageType.call_args.kwargs["shape"], torch.rand.call_args.args), ((1, 3, 32, 64), (1, 3, 32, 64)))
         self.assertEqual(json.loads(ct.convert.return_value.user_defined_metadata["names"]), {"0": "cat", "1": "dog"})
         del torch.jit.trace
         torch.__version__ = "9.0"
@@ -576,13 +623,17 @@ class TestRealExports(unittest.TestCase):
         result = self.model.export("onnx", self.tmp / "new" / "m.onnx")
         self.assertEqual((result.format, result.opset, result.imgsz, result.validated), ("onnx", 17, 64, True))
         self.assertEqual([(t["name"], t["shape"]) for t in result.raw_json["inputs"]], [("images", [1, 3, 64, 64])])
+        wide = self.model.export("onnx", self.tmp / "wide.onnx", frame=(1280, 480))
+        self.assertEqual((wide.imgsz, wide.height, wide.width, wide.raw_json["inputs"][0]["shape"]), (64, 32, 64, [1, 3, 32, 64]))
+        self.check_onnx(Path(wide.path), 1)
         self.assertEqual([(t["name"], t["shape"]) for t in result.raw_json["outputs"]], [("detections", [1, 84, 4 + len(self.classes)])])
         self.check_onnx(Path(result.path), 1)
         fused = self.model.export("folo", self.tmp / "m-f16.folo", half=True)
         with folo.Folo(fused.path, device="cpu") as again: self.assertEqual(list(again.names.values()), self.classes)
 
     def test_the_plan_names_the_tensors_that_the_export_has(self) -> None:
-        for options in ({}, {"dynamic": True}, {"decode": False, "batch": 2}, {"half": True}):
+        frames: Any = ({"frame": (1280, 480)}, {"frame": (480, 1280), "decode": False})
+        for options in ({}, {"dynamic": True}, {"decode": False, "batch": 2}, {"half": True}, *frames):
             with self.subTest(**options):
                 request = export_formats._Request(self.model.weights, "onnx", None, **{
                     "half": False, "int8": False, "dynamic": False, "dynamic_batch": False, "imgsz": 64, "batch": None,

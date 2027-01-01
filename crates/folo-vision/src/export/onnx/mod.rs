@@ -101,6 +101,13 @@ pub struct OnnxOptions {
     pub metadata: BTreeMap<String, String>,
 }
 
+/// `[width, height]` of a graph at `imgsz`. Without a `frame` it is a square. With the `[width, height]` of a camera's
+/// pictures it is the canvas that [`crate::Predictor`] puts such a picture on: its longer side is `imgsz`, and the other
+/// one ends at the next multiple of 32 after the picture.
+pub fn graph_size(imgsz: u32, frame: Option<[u32; 2]>) -> [u32; 2] {
+    frame.map_or([imgsz; 2], |[width, height]| crate::predict::rect_canvas(width, height, imgsz, true))
+}
+
 impl OnnxOptions {
     /// Square `imgsz × imgsz`, batch 1, `F32`, raw-output export.
     pub fn new(imgsz: u32) -> Self {

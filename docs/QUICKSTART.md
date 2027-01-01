@@ -264,8 +264,9 @@ f16: 5.2 MB for folo-n, against 42 MB for the full checkpoint. Exports load anyw
 input `images: [1, 3, S, S]` (RGB in `[0, 1]`, `S` the model's imgsz), outputs the raw head `box_raw` / `cls_raw`.
 `--decode` puts the box decode in the graph (one `detections: [B, A, 4 + nc]` output: `x1 y1 x2 y2` in input pixels,
 then class scores; you still run NMS; for an `--head o2o` model it outputs end-to-end `[B, K, 6]` detections without
-NMS), `--dynamic` makes batch, height and width symbolic, `--half` writes f16. Class
-names are in the model's metadata (`names`). Details: [CLI.md, ONNX export](CLI.md#onnx-export).
+NMS), `--dynamic` makes batch, height and width symbolic, `--half` writes f16. For a camera, `--frame 1280x720` gives the
+graph the shape of its pictures instead of a square, which is 40% less to compute at 640 pixels. Class names are in the
+model's metadata (`names`). Details: [CLI.md, ONNX export](CLI.md#onnx-export).
 
 ```sh
 folo export --model runs/shapes-n/weights/best.folo --format onnx --decode --output best-decoded.onnx

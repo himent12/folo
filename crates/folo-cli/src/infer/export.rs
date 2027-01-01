@@ -104,7 +104,8 @@ impl ExportTarget {
         let mut record = json!({
             "path": json::path(&out_path), "bytes": x.bytes.len(), "format": self.format, "dtype": self.dtype_name(),
             "fused": true, "source": from.weights, "arch": from.arch, "classes": from.classes,
-            "opset": onnx::OPSET, "imgsz": opts.height,
+            "opset": onnx::OPSET, "imgsz": opts.height.max(opts.width),
+            "height": (!axes.hw).then_some(opts.height), "width": (!axes.hw).then_some(opts.width),
             "batch": if axes.batch { json!("dynamic") } else { json!(opts.batch) },
             "dynamic": axes.is_any(), "dynamic_batch": axes.batch, "dynamic_hw": axes.hw, "decode": args.decode,
             "project_neck": args.project_neck,
@@ -117,8 +118,11 @@ impl ExportTarget {
         out.record(&record);
         let shp = |v: &OnnxValue| v.shape.iter().map(ToString::to_string).collect::<Vec<_>>().join("x");
         let outs = x.outputs.iter().map(|o| format!("{} {}", o.name, shp(o))).collect::<Vec<_>>().join(", ");
+        let canvas = args.frame.map_or(String::new(), |[w, h]| {
+            format!("; {w}x{h} pictures go on a canvas of {}x{} (width x height)", opts.width, opts.height)
+        });
         out.human(format!(
-            "Exported the {} weights of {} to {} (ONNX opset {}, {}, {:.1} MB): {} {} -> {outs}",
+            "Exported the {} weights of {} to {} (ONNX opset {}, {}, {:.1} MB): {} {} -> {outs}{canvas}",
             from.weights,
             json::path(&args.model),
             json::path(&out_path),
@@ -173,6 +177,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
     if !onnx {
         let onnx_only = [
             ("--imgsz", args.imgsz.is_some()),
+            ("--frame", args.frame.is_some()),
             ("--batch", args.batch.is_some()),
             ("--dynamic", args.dynamic),
             ("--dynamic-batch", args.dynamic_batch),
@@ -237,9 +242,10 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
     let weights = if file.has_ema() { "ema" } else { "model" };
     let from = ExportSource { weights, arch: &meta.arch, classes: &meta.classes, task: None };
     if onnx {
+        let [width, height] = onnx::graph_size(imgsz, args.frame);
         let mut opts = OnnxOptions {
-            height: imgsz,
-            width: imgsz,
+            height,
+            width,
             batch: args.batch.unwrap_or(1),
             dynamic: axes.batch && axes.hw,
             half: args.half,
