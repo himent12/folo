@@ -27,14 +27,15 @@ FOLO v2-Iso in §11. Training from scratch chooses between them by name, and `fo
 
 | In a command | What it uses |
 |---|---|
-| `folo predict --model folo-n`, `folo train --weights folo-n` | the download with that name, with the architecture stored in it |
+| `folo predict --model folo-n`, `folo train --weights folo-n` | the cached download of that name, or a local file if one has exactly that path. The architecture is the one stored in the file |
 | `folo train --model folo-n` to `folo-x` | a new V1 model |
 | `folo train --model folo2-n` to `folo2-x` | a new V2 model (`--recipe frontier`, `vit` and `convnext` work only with V2) |
 
 A file name does not settle the architecture. The current `folo-n.folo` is a V1 model with the
-[compact box head](#compact-nano-box-head), and the current `folo-s.folo` is a V2 model. Every `.folo` file records its
-own in [`folo.config`](FORMAT.md): `"family": "folo"` is V1 and `"family": "folo2"` is V2. The `v2` in the release tag
-`models-v2` and in older weights such as `folo-n-coco-v2` counts releases or training runs, not architectures.
+[compact box head](#compact-nano-box-head), and the current `folo-s.folo` is a V2 model. Every detector file
+records its own in [`folo.config`](FORMAT.md): `"family": "folo"` is V1 and `"family": "folo2"` is V2. The `v2` in the
+release tag `models-v2` and in older weights such as `folo-n-coco-v2` counts releases or training runs, not
+architectures.
 
 ## 0. Summary of decisions
 

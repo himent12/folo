@@ -302,7 +302,7 @@ FOLO is at **v0.1**. You can train detectors, instance segmentation, pose and wo
 simulations, and [fit a controller directly from detector outputs](OMNI.md#control-directly-from-a-folo-detector).
 The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both replay fitting and policy training.
 
-- Local training supports both [detector architectures](MODEL.md#model-names-and-architectures), V1 (`--model folo-n` to `folo-x`) and V2 (`--model folo2-n` to `folo2-x`). `folo train --cloud` currently supports V1 only; `folo-server` cloud workers gate `folo2-*` runs via `FEATURE_FOLO2_ARCH` ([docs/CLOUD.md](CLOUD.md)).
+- Local training supports both [detector architectures](MODEL.md#model-names-and-architectures), V1 (`--model folo-n` to `folo-x`) and V2 (`--model folo2-n` to `folo2-x`). `folo train --cloud` currently supports V1 only; `folo-server` cloud workers gate V2 runs via `FEATURE_FOLO2_ARCH` ([docs/CLOUD.md](CLOUD.md)).
 - Semantic segmentation and depth train through the Rust API only.
   [One table](VISION.md#vision-tasks) shows which tasks run from the CLI, Python, C and the browser.
 - Validating a detector from Rust can save precision–recall and F1 curves and confusion matrices as images. Contact
