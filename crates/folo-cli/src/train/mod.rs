@@ -22,9 +22,9 @@ use folo_data::{Dataset, Split};
 use folo_vision::{LocalSwarmTrainer, TrainConfig, TrainData, TrainOptions, Trainer};
 
 use crate::bench::{io_err, rt_err};
-use crate::cli::TrainArgs;
+use crate::cli::{CacheArg, TrainArgs};
 use crate::engine::{engine_error, open_dataset};
-use crate::output::{CliError, Out, invalid_config};
+use crate::output::{CliError, Out, invalid_config, usage_err};
 use config::{apply_sets, apply_weights_backbone, config_of};
 use progress::{finish, progress_sink};
 use resume::resume;
@@ -222,6 +222,17 @@ pub(crate) fn check_run_name(raw: &str) -> Result<String, CliError> {
     Ok(raw.to_string())
 }
 
+/// The folder of `--cache disk`.
+fn image_cache_dir(cache: CacheArg) -> Result<Option<PathBuf>, CliError> {
+    match (cache, crate::cache_dir()) {
+        (CacheArg::Disk, None) => {
+            Err(usage_err("--cache disk keeps images in FOLO's cache folder, which FOLO_NO_CACHE turns off")
+                .hint("unset FOLO_NO_CACHE, and choose the folder with FOLO_CACHE_DIR"))
+        }
+        (_, dir) => Ok(dir.map(|dir| dir.join("images"))),
+    }
+}
+
 fn start(
     args: &TrainArgs,
     out: Out,
@@ -230,6 +241,7 @@ fn start(
     init_devices: Option<&[folo_core::Device]>,
 ) -> Result<(ActiveTrainer, PathBuf, RunClaim), CliError> {
     let explicit_name = args.name.as_deref().map(check_run_name).transpose()?;
+    let cache_dir = image_cache_dir(args.cache)?;
     let data_arg = args.data.as_deref().expect("clap requires --data without --resume");
     let (ds, ds_name) = open_dataset(data_arg, crate::dataset::format_of(args.format))?;
     let (mut weights, mut weights_head, mut weights_config) = (None, folo_vision::model::HeadMode::O2m, None);
@@ -288,6 +300,7 @@ fn start(
         stop,
         weights,
         cache: args.cache.into(),
+        cache_dir,
         ..TrainOptions::default()
     };
     let created = if devices.len() == 1 {

@@ -38,7 +38,8 @@ fn sources(dir: &TempDir, count: u64, (w, h): (u32, u32)) -> Vec<PathBuf> {
 }
 
 fn cache(dir: &TempDir, max_side: Option<u32>, max_bytes: Option<u64>) -> DiskImageCache {
-    DiskImageCache::open(dir.join("cache"), DiskCacheOptions { max_side, max_bytes }).unwrap()
+    let options = DiskCacheOptions { max_side, max_bytes, ..Default::default() };
+    DiskImageCache::open(dir.join("cache"), options).unwrap()
 }
 
 fn files(dir: &Path) -> Vec<PathBuf> {
@@ -118,12 +119,12 @@ fn large_images_are_shrunk_as_the_loader_shrinks_them() {
         assert!(small.image == read_image(&paths[1]).unwrap() && small.orig_size == [40, 25]);
     }
     assert_eq!((cache.stats().hits, cache.stats().misses), (2, 2));
-    let zero = DiskCacheOptions { max_side: Some(0), max_bytes: None };
+    let zero = DiskCacheOptions { max_side: Some(0), ..Default::default() };
     assert!(DiskImageCache::open(dir.join("zero"), zero).unwrap_err().to_string().contains("max_side"));
 }
 
 #[test]
-fn a_changed_source_or_side_replaces_the_entry() {
+fn a_changed_source_replaces_the_entry_and_each_side_has_its_own() {
     let dir = TempDir::new("disk-cache-stale");
     let path = dir.join("a.png");
     // Bytes after the end of a PNG do not matter, so a file can have any length.
@@ -147,10 +148,16 @@ fn a_changed_source_or_side_replaces_the_entry() {
 
     let small = cache(&dir, Some(12), None);
     assert_eq!(small.get_or_decode(&path).unwrap().image.width, 12);
-    assert_eq!((small.stats().misses, small.stats().entries), (1, 1));
-    assert_eq!(files(small.dir()).len(), 1);
+    assert_eq!((small.stats().misses, small.stats().entries), (1, 2));
+    assert!(is_hit(&full, &path));
+    assert_eq!(small.get_or_decode(&path).unwrap().image.width, 12);
+    let bytes = [HEADER + 20 * 20 * 3, HEADER + 12 * 12 * 3];
+    assert_eq!((small.stats().hits, small.stats().bytes), (1, bytes[0] + bytes[1]));
+    // Both are of the old file now.
+    write(3002, 4, 12);
     assert!(!is_hit(&full, &path));
-    assert_eq!((full.stats().entries, full.stats().bytes), (1, HEADER + 20 * 20 * 3));
+    assert_eq!(small.get_or_decode(&path).unwrap().image.width, 12);
+    assert_eq!((small.stats().misses, small.stats().entries, files(small.dir()).len()), (2, 2, 2));
 }
 
 #[test]
@@ -239,6 +246,24 @@ fn the_size_limit_holds_and_entries_in_use_stay() {
     let tiny = cache(&dir, None, Some(entry - 1));
     assert_eq!((tiny.stats().entries, hits(&tiny, &[0, 0])), (0, vec![false, false]));
     assert!(files(tiny.dir()).is_empty());
+}
+
+#[test]
+fn old_entries_are_deleted_when_the_cache_is_opened() {
+    let dir = TempDir::new("disk-cache-age");
+    let paths = sources(&dir, 2, (12, 12));
+    let first = cache(&dir, None, None);
+    paths.iter().for_each(|p| assert!(!is_hit(&first, p)));
+    age(&files(first.dir())[0], 24 * 10 + 1);
+    let open = |days| {
+        let options = DiskCacheOptions { max_age_days: Some(days), ..Default::default() };
+        DiskImageCache::open(first.dir(), options).unwrap()
+    };
+    assert_eq!(open(11).stats().entries, 2);
+    let later = open(10);
+    assert_eq!((later.stats().entries, files(later.dir()).len()), (1, 1));
+    assert_eq!(paths.iter().filter(|p| is_hit(&later, p)).count(), 1);
+    assert_eq!(later.stats().entries, 2);
 }
 
 #[test]

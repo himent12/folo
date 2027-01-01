@@ -4,7 +4,7 @@ mod collate;
 mod index;
 mod window;
 
-use crate::error::Result;
+use crate::error::{Result, bail_cfg};
 use crate::ram_cache::CacheMode;
 use crate::world::augment::{ResizeMode, SequenceAugmentConfig};
 use crate::world::boxes::FrameBox;
@@ -141,6 +141,7 @@ impl SequenceLoader {
                 Some(WorldRamCache::new_source_res(ds.clone(), cfg.size, cfg.resize_mode)?)
             }
             CacheMode::Ram => Some(WorldRamCache::new(ds.clone(), cfg.size, cfg.resize_mode)?),
+            CacheMode::Disk => bail_cfg!("the sequence loader has no disk cache; use CacheMode::Ram or None"),
             CacheMode::None => None,
         };
         Ok(SequenceLoader {

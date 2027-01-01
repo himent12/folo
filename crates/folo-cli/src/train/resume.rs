@@ -29,6 +29,7 @@ pub(super) fn resume(
     nb: Arc<AtomicU64>,
     init_devices: Option<&[folo_core::Device]>,
 ) -> Result<(ActiveTrainer, PathBuf, RunClaim), CliError> {
+    let cache_dir = super::image_cache_dir(args.cache)?;
     if !ckpt.is_file() {
         return Err(not_found_err("path_not_found", format!("{} does not exist", json::path(ckpt))));
     }
@@ -148,6 +149,7 @@ pub(super) fn resume(
         events: Some(progress_sink(out, args.json_events, stored.epochs, nb)),
         stop,
         cache: args.cache.into(),
+        cache_dir,
         ..TrainOptions::default()
     };
     let device_override = match &normalized_all {

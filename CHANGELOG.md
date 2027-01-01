@@ -39,6 +39,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   `--single-cls` and `--fraction` (train on a part of a dataset without copying it), `--rect` (batches of similar shapes with
   less padding), and `--cls-weights` or `--auto-cls-weights` (class weights for the classification loss)
   ([docs/CLI.md](docs/CLI.md#time-limit-a-part-of-the-dataset-rectangular-batches-and-class-weights)).
+- **Disk cache for training images**: `folo train --cache disk` decodes each training image once and keeps it in files, shrunk
+  to the training size, for datasets that do not fit in memory. The batches are the same as without it, and later runs reuse
+  the files ([docs/DATA.md](docs/DATA.md#disk-cache-of-decoded-images)).
 - **Experiment trackers**: a YOLO-style `results.csv`, TensorBoard event files, JSON lines and an HTTP webhook for
   training runs, all off by default ([docs/VISION.md](docs/VISION.md#experiment-trackers)).
 - **FOLO v2-Iso & frontier detector stack**: clean-sheet `folo2-n/s/m/l/x` detector family with `HyperContext`, `FullPadGate`, `LazyAlignHead` (`iou_head`), `LoopedFdrHead`, `BirkhoffNeckMix`, spatial-PE, P4 `AreaAttention`, P5 `AIFI`, wide-P5, cls-aware FDR, fused Looped-FDR and Birkhoff mHC inference paths, configurable `iou_alpha`, IoU-aware DFL-Rank, and pseudo-label tooling (#424, #560, #1211, #1217, #1234, #1251, #1255).
@@ -66,7 +69,7 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   class probabilities and rotated boxes with their corners. `plot`, `summary`, `save_txt` and `to_df` know both, and `track`
   follows rotated boxes ([docs/PYTHON.md](docs/PYTHON.md#classification-and-oriented-boxes)).
 - **Semantic segmentation and depth in Python**: `folo.Folo` and the new `folo.SemanticSegmenter` and `folo.DepthEstimator`
-  give the class or the distance of every pixel, as arrays that are not copied again or without NumPy. `plot` paints both,
+  give the class or the distance of every pixel, as a NumPy array that is not a copy or without NumPy. `plot` paints both,
   and `save` writes them as PNG labels to train on. Python now runs models of all seven vision tasks
   ([docs/PYTHON.md](docs/PYTHON.md#semantic-segmentation-and-depth)).
 - **Queues, distances and repetitions in Python**: `folo.solutions` gets `QueueManager` (who is waiting, for how long, and an

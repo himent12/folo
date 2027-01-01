@@ -26,7 +26,7 @@ pub(super) fn check_config(cfg: &LoaderConfig) -> Result<()> {
         || cfg.vfm_p3
     {
         bail_cfg!(
-            "validation canvases require unshuffled data without augmentation, RAM cache, multi-scale, rectangular batches, repeat-factor sampling or VFM"
+            "validation canvases require unshuffled data without augmentation, image cache, multi-scale, rectangular batches, repeat-factor sampling or VFM"
         );
     }
     Ok(())
@@ -60,7 +60,7 @@ impl Shared {
     pub(super) fn produce_by_image(&self, index: usize) -> Result<DoneSample> {
         let Some(Canvases::ByImage(select)) = &self.canvases else { unreachable!() };
         let run = || {
-            let sample = self.fetch(index)?.into_decoded()?;
+            let sample = self.fetch(index, self.output_size)?.into_decoded()?;
             let size = select(sample.image());
             // The loader checked the largest permitted allocation at construction.
             if !fits(size, self.cfg.imgsz) {

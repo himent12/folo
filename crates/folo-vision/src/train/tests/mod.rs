@@ -2,6 +2,7 @@
 
 mod class_weights;
 mod freeze_and_lr;
+mod image_cache;
 mod local_swarm;
 mod optim_and_loss;
 mod plots;

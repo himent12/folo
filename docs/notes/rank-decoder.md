@@ -210,9 +210,12 @@ done; done; done
     [tables stored in the checkpoint](../CLI.md#detector-calibration-tables).
     Replay does not see them and uses the built-in ones, so pass the same
     tables with `--rank-table` and `--edge-table`.
-  - For a model with an IoU head, it multiplies the IoU score in, with
-    `--iou-alpha 0.5` by default. The dump above uses 0. To compare with
-    `folo val`, make the dump with the same `--iou-alpha`.
+  - For a model with an IoU head, use the same `--iou-alpha` for
+    `candidate_dump` and `folo val`. Validation normally uses 0.5.
+    A 27-feature rank table or a positive `--iou-rank-blend` requires
+    `--iou-alpha 0` for both commands, as in the dump above. When
+    `folo val` uses an embedded 27-feature table and you omit the flag,
+    it selects 0 automatically. Replay reads the value from the dump.
 - A setting of a step that is off is an error: `--fusion-iou` needs
   `--fusion sebf`, and `--rank-table` or a positive `--iou-rank-blend` needs
   `--score dfl-rank`.
