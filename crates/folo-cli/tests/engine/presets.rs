@@ -46,6 +46,9 @@ fn presets_resolve_checkpoint_aware_defaults_and_respect_overrides_in_val_and_pr
     assert_near(&p_sq["effective"]["iou"], 0.70, 1e-6);
     let ovs = varr(&p_sq["effective"]["overrides"]);
     assert!(["rect", "fusion", "score"].iter().all(|k| ovs.iter().any(|v| v == k)), "{ovs:?}");
+    // --rect is what detectors do anyway.
+    let p_rect = t.ok("predict --model {0} {2} --rect");
+    assert_match(&p_rect["effective"], json!({"rect": true, "overrides": ["rect"]}));
 
     // Verified COCO 80-class o2m vs unmarked 80-class vs o2o checkpoints.
     save_coco_model(&t.join("coco-n.folo"), HeadMode::O2m, 64, 19, true, true);

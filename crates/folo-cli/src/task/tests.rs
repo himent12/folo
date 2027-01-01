@@ -409,11 +409,19 @@ fn flags_of_detectors_are_refused_for_the_other_commands() {
     let image = "@shapes/val/ring";
     refused(
         &format!("predict --model @classify.folo {image}"),
-        &["--conf 0.1", "--classes ring", "--agnostic-nms", "--save @x --save-txt", "--track", "--tile 32"],
+        &[
+            "--conf 0.1",
+            "--classes ring",
+            "--agnostic-nms",
+            "--save @x --save-txt",
+            "--track",
+            "--tile 32",
+            "--rect",
+        ],
     );
     refused(
         &format!("predict --model @obb.folo {image}"),
-        &["--track", "--tile 32", "--save @x --save-crop", "--save-txt", "--classes ring"],
+        &["--track", "--tile 32", "--save @x --save-crop", "--save-txt", "--classes ring", "--rect --square"],
     );
     assert!(!f.at("x").exists());
     refused("export --model @obb.folo --format onnx --output @no.onnx", &["--head o2m"]);
@@ -613,7 +621,7 @@ fn exports<T: FindTask>(f: &Files, raw: &[&str], decoded: &str) {
     let image = [Image::from_raw(48, 32, pixels).unwrap()];
     let nms = NmsConfig { conf: 1e-4, max_det: 3, ..Default::default() };
     let found = |model: &T::Model| {
-        let found = T::predict(model, &image, 32, &nms).unwrap().remove(0);
+        let found = T::predict(model, &image, 32.into(), &nms).unwrap().remove(0);
         found.iter().map(|f| (T::label(f), T::place(f))).collect::<Vec<_>>()
     };
     let want = found(&model);

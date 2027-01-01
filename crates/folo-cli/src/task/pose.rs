@@ -9,7 +9,7 @@ use folo_data::synthetic::stick::STICK_LIMBS;
 use folo_nn::io::{CustomMetadata, FoloFile, Purpose};
 use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use folo_vision::pose::{FoloPoseModel, PoseDetection, PoseReport, TASK};
-use folo_vision::{Detector, NmsConfig};
+use folo_vision::{Detector, InputSize, NmsConfig};
 use serde_json::{Value, json};
 
 use super::heads::{self, HeadTask, Names, measured};
@@ -81,10 +81,10 @@ impl FindTask for Pose {
     fn predict(
         model: &Self::Model,
         images: &[Image],
-        imgsz: u32,
+        size: InputSize,
         nms: &NmsConfig,
     ) -> folo_vision::Result<Vec<Vec<PoseDetection>>> {
-        model.predict(images, imgsz, nms)
+        model.predict(images, size, nms)
     }
 
     fn label(found: &PoseDetection) -> (u32, f32) {

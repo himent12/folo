@@ -6,6 +6,7 @@ use folo_api::json;
 use folo_data::Image;
 use folo_data::dataset::depth::{DepthEntry, DepthMap, DepthUnits, encode_depth, open_depth_splits};
 use folo_nn::io::{FoloFile, Purpose};
+use folo_vision::InputSize;
 use folo_vision::depth::{Colormap, DepthEvalConfig, DepthRange, FoloDepthModel, TASK, colorize};
 use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use serde_json::{Value, json};
@@ -144,8 +145,12 @@ impl MapTask for Depth {
         .hint(format!("pass --depth-scale {most} or less")))
     }
 
-    fn predict(model: &FoloDepthModel, images: &[Image], imgsz: u32) -> folo_vision::Result<Vec<DepthMap>> {
-        model.predict(images, imgsz)
+    fn predict(
+        model: &FoloDepthModel,
+        images: &[Image],
+        size: InputSize,
+    ) -> folo_vision::Result<Vec<DepthMap>> {
+        model.predict(images, size)
     }
 
     fn check_map(model: &FoloDepthModel, map: &DepthMap) -> Result<(), CliError> {

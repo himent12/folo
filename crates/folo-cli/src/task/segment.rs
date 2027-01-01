@@ -8,7 +8,7 @@ use folo_data::dataset::seg::{BitMask, LoadedSeg, open_seg};
 use folo_nn::io::{CustomMetadata, FoloFile, Purpose};
 use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use folo_vision::segment::{FoloSegmentModel, NUM_PROTOS, SegDetection, SegPredictConfig, SegReport, TASK};
-use folo_vision::{Detector, NmsConfig};
+use folo_vision::{Detector, InputSize, NmsConfig};
 use serde_json::{Value, json};
 
 use super::heads::{self, HeadTask, Names, measured};
@@ -54,10 +54,10 @@ impl FindTask for Segment {
     fn predict(
         model: &Self::Model,
         images: &[Image],
-        imgsz: u32,
+        size: InputSize,
         nms: &NmsConfig,
     ) -> folo_vision::Result<Vec<Vec<SegDetection>>> {
-        model.predict(images, imgsz, &SegPredictConfig { nms: nms.clone(), ..Default::default() })
+        model.predict(images, size, &SegPredictConfig { nms: nms.clone(), ..Default::default() })
     }
 
     fn label(found: &SegDetection) -> (u32, f32) {

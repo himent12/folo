@@ -13,13 +13,13 @@ use folo_data::dataset::classify::{
     LoadedClassifyDataset, center_crop, open_image_folder,
 };
 use folo_nn::io::{FileMetadata, FoloFile, ModelConfig, Purpose};
-use folo_vision::NmsConfig;
 use folo_vision::classify::{
     ClassifyHeadConfig, ClassifyReport, ClassifyTrainConfig, ClassifyTrainer, FoloClassifier,
     evaluate_classifier,
 };
 use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use folo_vision::train::SHORT_RUN_STEPS;
+use folo_vision::{InputSize, NmsConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -92,14 +92,14 @@ impl FindTask for Classify {
     fn predict(
         model: &FoloClassifier,
         images: &[Image],
-        imgsz: u32,
+        size: InputSize,
         nms: &NmsConfig,
     ) -> folo_vision::Result<Vec<Vec<Ranked>>> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
-        let squares: Vec<_> = images.iter().map(|image| center_crop(image, imgsz)).collect();
-        let results = model.classify(&fit::input(&squares, imgsz, model.device())?)?;
+        let squares: Vec<_> = images.iter().map(|image| center_crop(image, size.imgsz)).collect();
+        let results = model.classify(&fit::input(&squares, size.imgsz, model.device())?)?;
         Ok(results.into_iter().map(|r| rank(&r.probs, nms.max_det)).collect())
     }
 

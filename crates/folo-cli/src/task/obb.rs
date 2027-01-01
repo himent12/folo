@@ -11,14 +11,14 @@ use folo_data::dataset::obb::{
     LoadedObbDataset, ObbBatch, ObbLabel, ObbLoader, ObbLoaderConfig, ObbSource, format_obb_labels, open_obb,
     unletterbox,
 };
-use folo_data::{AugmentConfig, Image, Letterbox, LetterboxOptions};
+use folo_data::{AugmentConfig, Image};
 use folo_nn::io::{FoloFile, ModelConfig, Purpose, is_class_output};
-use folo_vision::NmsConfig;
 use folo_vision::export::onnx::{DynamicAxes, OnnxExport, OnnxOptions};
 use folo_vision::obb::{
     FoloObbModel, ObbDetection, ObbLossConfig, ObbNmsConfig, ObbReport, ObbTrainConfig, ObbTrainer,
     evaluate_obb,
 };
+use folo_vision::{InputSize, NmsConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -83,19 +83,14 @@ impl FindTask for Obb {
     fn predict(
         model: &FoloObbModel,
         images: &[Image],
-        imgsz: u32,
+        size: InputSize,
         nms: &NmsConfig,
     ) -> folo_vision::Result<Vec<Vec<ObbDetection>>> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
-        let options = LetterboxOptions::default();
-        let square = |image: &Image| {
-            let lb = Letterbox::compute(image.width, image.height, imgsz, imgsz, &options);
-            (lb.apply(image, options.pad_value), lb)
-        };
-        let (squares, letterboxes): (Vec<_>, Vec<_>) = images.iter().map(square).unzip();
-        let mut found = detect(model, &fit::input(&squares, imgsz, model.device())?, nms)?;
+        let (input, letterboxes) = model.network_input(images, size)?;
+        let mut found = detect(model, &input, nms)?;
         for (found, lb) in found.iter_mut().zip(&letterboxes) {
             found.retain_mut(|d| unletterbox(&d.bbox, lb).map(|bbox| d.bbox = bbox).is_some());
         }

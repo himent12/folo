@@ -523,7 +523,7 @@ fn validate_upfront(args: &mut PredictArgs) -> Result<(PredictInput, Prepared), 
         "predict",
         *args,
         bounds::INFER_IMGSZ,
-        args.square.then_some(false),
+        super::profile::toggle(args.rect, args.square),
         check_predict_views
     )?;
     let options = build_predict_options(args)?;

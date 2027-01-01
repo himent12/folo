@@ -8,6 +8,8 @@ mod disk_cache;
 mod infer;
 #[path = "engine/left_out.rs"]
 mod left_out;
+#[path = "engine/predict_rect.rs"]
+mod predict_rect;
 #[path = "engine/predict_save.rs"]
 mod predict_save;
 #[path = "engine/predict_ux.rs"]
