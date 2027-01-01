@@ -41,7 +41,7 @@ VALUES = {
     "faces": 'faces = folo.Folo("folo-n")',
     "frame": "import cv2; frame = cv2.VideoCapture(0).read()[1]",
     "frames": "import cv2; camera_ = cv2.VideoCapture(0); frames = [camera_.read()[1] for _ in range(3)]",
-    "numbered_frames": "import cv2; camera_ = cv2.VideoCapture(0); numbered_frames = [(n, camera_.read()[1]) for n in (7, 7, 12)]",
+    "numbered_frames": "import cv2; numbered_frames = [(n, cv2.VideoCapture(0).read()[1]) for n in (7, 7, 12, 1)]",
     "result": 'result = folo.Folo("folo-n").track("photo.jpg")',
     "found": 'found = folo.Folo("folo-n")("photo.jpg").boxes',
     "notes": 'notes = ["a note"] * 300',

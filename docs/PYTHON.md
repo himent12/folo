@@ -367,8 +367,8 @@ tracker, last = folo.Tracker(), None
 for number, frame in numbered_frames:            # your own loop: each frame with the number that the camera gave it
     if number == last:                           # the same frame again: leave it out, since every update counts as a frame
         continue
-    if last is not None:
-        tracker.skip_frames(number - last - 1)   # the frames in between, without this one
+    if last is not None:                         # the frames in between, without this one. 0 if the camera counts anew
+        tracker.skip_frames(max(0, number - last - 1))
     last = number
     result = model.track(frame, tracker=tracker, bgr=True)
 ```
