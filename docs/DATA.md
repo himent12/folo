@@ -336,8 +336,8 @@ rebuilds its dataset indexes then). Nothing installs one by default; `folo mcp
   `hamming_distance`) using anti-aliased `9x8` BT.601 luminance gradients, exact pigeonhole multi-index hashing, and
   per-run reuse of already-decoded hashes across byte-identical copies, populating `near_duplicate_groups`,
   `near_duplicate_leakage`, and `near_duplicate_image_count()` so recompressed, resized, brightened or EXIF-rotated
-  cross-split leaks are caught alongside exact byte duplicates. It finds few cropped copies and can match different
-  images ([What the near-duplicate check finds](#what-the-near-duplicate-check-finds)).
+  cross-split leaks are caught alongside exact byte duplicates. Cropping can sharply reduce the matches, and different
+  images can match ([What the near-duplicate check finds](#what-the-near-duplicate-check-finds)).
 - `curate::remap_classes(&loaded, &RemapConfig)` / `LoadedDataset::remap_classes` renames, unifies, or drops classes
   with `ClassNormalize::Exact` or `ClassNormalize::CaseAndWhitespace`, compacting surviving class ids to `0..n` and
   optionally dropping images left empty.
@@ -390,8 +390,14 @@ rebuilds its dataset indexes then). Nothing installs one by default; `folo mcp
 
 ### What the near-duplicate check finds
 `folo dataset check --perceptual`, `audit_with(&AuditOptions::perceptual(6))` and the MCP tool `audit_dataset` report
-two images when at most 6 of the 64 bits of their hashes differ. The hash sees brightness steps on a 9x8 grid, so it
-knows the layout of an image but not its details. Share of copies found, for 885 COCO photos with one change each:
+two images when at most 6 of the 64 bits of their hashes differ. Such pairs join into groups: if A matches B and B
+matches C, all three are one group, even if A and C differ in more bits. So the `dHash max distance` of a group can be
+above 6. `folo dataset check` names the first image of the group in each message, but the image that matched can be
+another one of the group. The MCP tool returns the whole groups.
+
+The hash sees brightness steps on a 9x8 grid, so it knows the layout of an image but not its details. The table shows
+how many copies of 885 COCO photos, each with one change, matched their original at 6 bits. A Python version of the hash
+compared them. In three folders it gave the same groups as FOLO 0.1.0.
 
 | Copy | Found |
 |---|---:|
