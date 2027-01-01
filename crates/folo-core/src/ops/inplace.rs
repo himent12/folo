@@ -211,8 +211,8 @@ impl Tensor {
         false
     }
 
-    /// Compute `self + rhs` bit-for-bit identically to [`Tensor::add`], reusing `self`'s buffer in
-    /// place when it is safe to do so.
+    /// Compute `self + rhs` like [`Tensor::add`], reusing `self`'s buffer in place when it is safe to
+    /// do so.
     ///
     /// Runs a zero-allocation serial SIMD (AVX-512F / AVX2 / Wasm SIMD128 / scalar) in-place CPU
     /// `F32` addition — with no Rayon joins while storage locks are held — only when gradient
