@@ -12,7 +12,7 @@ use crate::model::init::LayerInit;
 /// `t.transpose(1, 2)` as a dense tensor of `dt`.
 ///
 /// The GPU casts a transposed view in one pass. This is one operation, so that its gradient is one pass as well.
-fn transpose_to(t: &Tensor, dt: DType) -> folo_core::Result<Tensor> {
+pub(super) fn transpose_to(t: &Tensor, dt: DType) -> folo_core::Result<Tensor> {
     let from = t.dtype();
     if t.device().is_cpu() || from == dt {
         return to_dtype_if_needed(t.transpose(1, 2)?.contiguous()?, dt);

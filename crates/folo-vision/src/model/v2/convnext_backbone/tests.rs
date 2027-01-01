@@ -3,6 +3,7 @@ use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{DType, Tensor, no_grad};
 use folo_nn::{Conv2d, Conv2dConfig, Linear};
 
+use super::block::transpose_to;
 use super::*;
 use crate::test_util::{
     assert_param_grads_match_finite_differences, assert_tensors_close, f32v, max_abs_diff,
@@ -142,6 +143,75 @@ fn pyramid_shapes_gradients_checkpointing_and_fusion_agree() {
     for autocast in [false, true] {
         let out = folo_core::with_autocast(autocast, || outputs(&bb, &half));
         assert!(out.iter().all(|t| f32v(t).iter().all(|v| v.is_finite())), "autocast={autocast}");
+    }
+}
+
+/// The transpose that also casts has its own backward on the GPU. All values here are multiples of 1/64, which both
+/// dtypes hold exactly, so outputs and central differences must be exact.
+#[test]
+fn gradients_of_the_casting_transpose_match_central_differences() {
+    let Some((dev, ctx)) = private_gpu_context() else { return };
+    if !folo_core::backend::computes_f16(dev) {
+        return;
+    }
+    let coarse = |shape: &[usize], seed: u64| -> Vec<f32> {
+        let v = f32v(&Tensor::randn(shape, 0.0, 1.0, &mut Rng::seed(seed)));
+        v.iter().map(|v| (v.clamp(-1.9, 1.9) * 64.0).round() / 64.0).collect()
+    };
+    // Whole vectors, which take the one-pass kernel, and rows and columns that are none.
+    for (shape, one_pass) in [([2usize, 8, 12], true), ([2, 5, 7], false)] {
+        let [b, rows, cols] = shape;
+        let (x, g) = (coarse(&shape, 61), coarse(&[b, cols, rows], 62));
+        let moved_to = |i: usize| {
+            let (image, r, c) = (i / (rows * cols), i / cols % rows, i % cols);
+            (image * cols + c) * rows + r
+        };
+        for (from, to) in [(DType::F32, DType::F16), (DType::F16, DType::F32)] {
+            let on_gpu = |v: &[f32], dims: [usize; 3], dt| {
+                Tensor::from_slice(v, dims).unwrap().to_device(dev).unwrap().to_dtype(dt).unwrap()
+            };
+            let traced = |f: &dyn Fn() -> Tensor| {
+                ctx.trace_begin();
+                let t = f();
+                let ops: Vec<_> = ctx.trace_end().into_iter().map(|op| op.name).collect();
+                let passes = if one_pass { ops == ["cast_transpose_vec4"] } else { ops.len() == 2 };
+                assert!(passes, "{shape:?} {from:?} -> {to:?}: {ops:?}");
+                f32v(&t)
+            };
+            let leaf = on_gpu(&x, shape, from).detach().requires_grad_();
+            let y = transpose_to(&leaf, to).unwrap();
+            assert_eq!((y.dims(), y.dtype()), (&[b, cols, rows][..], to));
+            let seed = on_gpu(&g, [b, cols, rows], to);
+            let got = traced(&|| {
+                let dx = y.backward_with(&seed).unwrap().get(&leaf).unwrap().clone();
+                assert_eq!((dx.dims(), dx.dtype()), (&shape[..], from));
+                dx
+            });
+            let _ng = no_grad();
+            let forward = |x: &[f32]| {
+                let x = on_gpu(x, shape, from);
+                traced(&|| transpose_to(&x, to).unwrap())
+            };
+            let y = forward(&x);
+            assert!((0..x.len()).all(|i| y[moved_to(i)] == x[i]), "{shape:?} {from:?} -> {to:?}");
+            let loss = |x: &[f32]| -> f64 {
+                forward(x).iter().zip(&g).map(|(y, g)| f64::from(*y) * f64::from(*g)).sum()
+            };
+            let numeric: Vec<f64> = (0..x.len())
+                .map(|i| {
+                    let at = |step: f32| {
+                        let mut x = x.clone();
+                        x[i] += step;
+                        loss(&x)
+                    };
+                    (at(0.25) - at(-0.25)) / 0.5
+                })
+                .collect();
+            let exact = |v: &[f32]| v.iter().zip(&numeric).all(|(&a, &b)| f64::from(a) == b);
+            assert!(exact(&got), "{shape:?} {from:?} -> {to:?}: {got:?}, want {numeric:?}");
+            // A gradient that was cast but not transposed back is refused.
+            assert!(!exact(&g), "{shape:?}: the check cannot tell the two layouts apart");
+        }
     }
 }
 

@@ -84,6 +84,120 @@ fn tokens_and_gradients_match_the_separate_steps() {
     }
 }
 
+/// Multiples of 1/64 up to 1.9 around `center`. F16 holds them and their neighbours at the steps below exactly.
+fn coarse(shape: &[usize], seed: u64, center: f32) -> Tensor {
+    let v = f32_v(&randn(shape, seed));
+    let v: Vec<f32> = v.iter().map(|v| (v.clamp(-1.9, 1.9) * 64.0).round() / 64.0 + center).collect();
+    Tensor::from_vec(v, shape).unwrap()
+}
+
+/// The LayerNorm of a `[B, C, N]` map as `[B, N, C]` tokens, in f64 and straight from its definition. With a loss
+/// `Σ g · y`, `direct` is the part of its gradient that ignores that `x` also moves the mean and the variance.
+fn definition(x: &[f32], w: &[f32], b: &[f32], g: &[f32]) -> (Vec<f64>, Vec<f64>) {
+    let (c, n) = (w.len(), 12);
+    let (mut y, mut direct) = (Vec::new(), vec![0.0; x.len()]);
+    for (i, image) in x.chunks(c * n).enumerate() {
+        for t in 0..n {
+            let v: Vec<f64> = (0..c).map(|ch| f64::from(image[ch * n + t])).collect();
+            let mean = v.iter().sum::<f64>() / c as f64;
+            let var = v.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / c as f64;
+            for ch in 0..c {
+                let scale = f64::from(w[ch]) / (var + 1e-6).sqrt();
+                direct[(i * c + ch) * n + t] = f64::from(g[y.len()]) * scale;
+                y.push((v[ch] - mean) * scale + f64::from(b[ch]));
+            }
+        }
+    }
+    (y, direct)
+}
+
+/// `(f(v + h) - f(v - h)) / 2h` for the elements `picks` of `v`.
+fn central_differences(v: &[f32], picks: &[usize], h: f32, f: impl Fn(&[f32]) -> f64) -> Vec<f64> {
+    let at = |i: usize, to: f32| {
+        assert_eq!(f16::from_f32(to).to_f32(), to, "a step to a value that F16 does not have");
+        let mut v = v.to_vec();
+        v[i] = to;
+        f(&v)
+    };
+    picks.iter().map(|&i| (at(i, v[i] + h) - at(i, v[i] - h)) / (2.0 * f64::from(h))).collect()
+}
+
+/// The backward against central differences of the forward kernel, and of the definition in f64. An error that the
+/// forward and the backward share shows in the second.
+#[test]
+fn gradients_match_central_differences() {
+    let Some((ctx, dev)) = alloc_private_dev() else { return };
+    if !folo_core::backend::computes_f16(dev) || !use_subgroups(&ctx) {
+        return;
+    }
+    // Every element of a map with two blocks of channels, and some of one with more than one block per lane. The steps
+    // for F16 tokens are far above their rounding, and small enough next to the spread of a token.
+    for (shape, stride, half_step) in [([2, 8, 12], 1, 0.125), ([1, 132, 12], 23, 0.25)] {
+        let [batch, c, n] = shape;
+        let inputs = [coarse(&shape, 21, 0.0), coarse(&[c], 22, 1.0), coarse(&[c], 23, 0.0)];
+        let g = coarse(&[batch, n, c], 24, 0.0);
+        let (vals, gv) = (inputs.each_ref().map(f32_v), f32_v(&g));
+        let loss = |y: &[f64]| y.iter().zip(&gv).map(|(y, g)| y * f64::from(*g)).sum::<f64>();
+        for (param_dt, out) in [(DType::F32, DType::F32), (DType::F16, DType::F16)] {
+            let dtypes = [DType::F16, param_dt, param_dt];
+            let run = |t: [&Tensor; 3]| {
+                assert_traced_ops(&ctx, &["norm_planes_fwd"], || {
+                    planes(t[0], Some(t[1]), Some(t[2]), 1e-6, out)
+                })
+            };
+            let leaves: [Tensor; 3] = std::array::from_fn(|k| lift(&inputs[k], dev, dtypes[k]));
+            let y = run(leaves.each_ref());
+            let (want_y, direct) = definition(&vals[0], &vals[1], &vals[2], &gv);
+            let want_y: Vec<f32> = want_y.iter().map(|&v| v as f32).collect();
+            let tol = if out == DType::F16 { 1e-3 } else { 2e-6 };
+            crate::tests::assert_close(&f32_v(&f32_t(&y)), &want_y, tol, tol, "the definition");
+
+            // The sums for F16 parameters are cast once at the end.
+            let ops = ["norm_planes_bwd", "split_col_sum_finish", "cast_f16_vec4", "cast_f16_vec4"];
+            let (ops, seed) = (&ops[..if param_dt == DType::F16 { 4 } else { 2 }], to_dev(&g, dev, out));
+            let grads = assert_traced_ops(&ctx, ops, || y.backward_with(&seed).unwrap());
+            for (k, name) in ["x", "weight", "bias"].into_iter().enumerate() {
+                let what = format!("{shape:?} {param_dt:?} -> {out:?}: gradient of {name}");
+                let picks: Vec<usize> =
+                    (0..vals[k].len()).step_by(if k == 0 { stride } else { 1 + stride / 4 }).collect();
+                // The output is linear in the weight and the bias, so their steps can be large.
+                let h = match (k, out) {
+                    (0, DType::F32) => 1.0 / 32.0,
+                    (0, _) => half_step,
+                    _ => 0.5,
+                };
+                let kernel = central_differences(&vals[k], &picks, h, |v| {
+                    let _ng = no_grad();
+                    let moved = to_dev(&Tensor::from_slice(v, inputs[k].shape()).unwrap(), dev, dtypes[k]);
+                    let mut t = leaves.each_ref();
+                    t[k] = &moved;
+                    loss(&f32_v(&f32_t(&run(t))).into_iter().map(f64::from).collect::<Vec<_>>())
+                });
+                let exact = central_differences(&vals[k], &picks, 1.0 / 128.0, |v| {
+                    let mut t = vals.each_ref().map(Vec::as_slice);
+                    t[k] = v;
+                    loss(&definition(t[0], t[1], t[2], &gv).0)
+                });
+                let peak = exact.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                let error = |got: &[f64], want: &[f64]| {
+                    got.iter().zip(want).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / peak
+                };
+                let got = f32_v(&f32_t(grads.get(&leaves[k]).unwrap()));
+                let got: Vec<f64> = picks.iter().map(|&i| f64::from(got[i])).collect();
+                // Differences of F16 tokens see their rounding, the gradient of `x` itself is F16.
+                let tol = if out == DType::F16 { 2e-2 } else { 2e-3 };
+                assert!(error(&got, &kernel) < tol, "{what}: {} from the kernel", error(&got, &kernel));
+                assert!(error(&got, &exact) < 2e-3, "{what}: {} from the definition", error(&got, &exact));
+                if k == 0 {
+                    // Both comparisons are sharp enough to refuse a backward without the mean and the variance.
+                    let wrong: Vec<f64> = picks.iter().map(|&i| direct[i]).collect();
+                    assert!(error(&wrong, &kernel) > 2.0 * tol && error(&wrong, &exact) > 0.05, "{what}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn only_wanted_gradients_are_returned_and_runs_agree_bit_for_bit() {
     let dev = dev16!();
