@@ -243,6 +243,10 @@ fn run(cli: Cli, out: Out) -> Result<(), CliError> {
         Command::Describe(args) => {
             let surface = match args.command.as_slice() {
                 [path] if path.to_ascii_lowercase().ends_with(".folo") => weights::inspect(path.as_ref())?,
+                // No command has a published name (`describe_covers_every_command`).
+                [name] if weights::find(name).is_some() => {
+                    weights::inspect(&weights::resolve(name.as_ref())?)?
+                }
                 _ => describe::describe(&Cli::command(), &args.command, !args.no_mcp_tools)?,
             };
             if out.json {
@@ -466,6 +470,7 @@ mod tests {
         ] {
             assert!(names.contains(&want), "{want} missing from {names:?}");
         }
+        assert!(names.iter().all(|n| weights::find(n).is_none()), "`folo describe` could mean a model");
         assert_eq!(d["global_args"][0]["long"], "--json");
         let serve = find_cmd(&d, "folo serve").unwrap();
         assert_eq!(
