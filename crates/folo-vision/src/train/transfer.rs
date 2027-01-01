@@ -90,13 +90,20 @@ pub(super) fn load(
 /// list`. The `sliced` class outputs of the file whose rows were copied by class name do not count.
 fn unused_by_reason(skipped: &[Skipped], sliced: usize) -> String {
     let count = |is: fn(&SkipReason) -> bool| skipped.iter().filter(|s| is(&s.reason)).count();
+    let class_outputs = count(|r| matches!(r, SkipReason::ClassMismatch)).saturating_sub(sliced);
+    let biases = count(|r| matches!(r, SkipReason::BiasWithoutWeight));
+    let plural = |n: usize, one: &'static str, many: &'static str| if n == 1 { one } else { many };
     let reasons = [
         (count(|r| matches!(r, SkipReason::ShapeMismatch { .. })), "of another shape"),
         (
-            count(|r| matches!(r, SkipReason::ClassMismatch)).saturating_sub(sliced),
-            "class outputs of another class list",
+            class_outputs,
+            plural(
+                class_outputs,
+                "class output of another class list",
+                "class outputs of another class list",
+            ),
         ),
-        (count(|r| matches!(r, SkipReason::BiasWithoutWeight)), "class biases without their weight"),
+        (biases, plural(biases, "class bias without its weight", "class biases without their weight")),
         (count(|r| matches!(r, SkipReason::DTypeMismatch { .. })), "of another number type"),
         (count(|r| matches!(r, SkipReason::NotInModel)), "not part of this model"),
     ];
@@ -146,10 +153,10 @@ mod tests {
         // The O2O head got its rows from the same six tensors as the O2M head, so the last two gave none.
         let mut all = vec![skipped("head.cls.p3.out.weight", SkipReason::ClassMismatch); 8];
         all.push(skipped("head.cls.p3.out.bias", SkipReason::BiasWithoutWeight));
-        assert_eq!(
-            unused_by_reason(&all, 6),
-            "2 class outputs of another class list, 1 class biases without their weight"
-        );
+        let unused = |sliced| unused_by_reason(&all, sliced);
+        assert_eq!(unused(6), "2 class outputs of another class list, 1 class bias without its weight");
+        assert_eq!(unused(7), "1 class output of another class list, 1 class bias without its weight");
+        assert_eq!(unused(8), "1 class bias without its weight");
     }
 
     #[test]
