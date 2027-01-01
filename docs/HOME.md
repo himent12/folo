@@ -55,14 +55,14 @@ behind YOLO26s end-to-end (47.73) and NMS (48.50).
     <source media="(prefers-color-scheme: dark) and (max-width: 639px)" srcset="img/charts/accuracy-narrow-dark.svg">
     <source media="(max-width: 639px)" srcset="img/charts/accuracy-narrow-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="img/charts/accuracy-dark.svg">
-    <img src="img/charts/accuracy-light.svg" alt="COCO AP for Nano and Small. The previous FOLO release, labelled Prior FOLO, scored 38.66 and 43.56. The current release, labelled FOLO v2, scored 40.14 and 45.58, or 40.36 and 45.73 with edge refinement. YOLO26 scored 40.28 and 47.73 end-to-end, or 40.89 and 48.50 with NMS." width="800">
+    <img src="img/charts/accuracy-light.svg" alt="COCO AP for Nano and Small. Prior FOLO scored 38.66 and 43.56. Current FOLO scored 40.14 and 45.58, or 40.36 and 45.73 with edge refinement. YOLO26 scored 40.28 and 47.73 end-to-end, or 40.89 and 48.50 with NMS." width="800">
   </picture>
 </p>
 
 We measured average precision across IoU thresholds from 0.50 to 0.95 on all 5,000 images.
 Each detector saw one 640×640 square input in FP32 at confidence 0.001.
-In the chart, “FOLO v2” is the current `models-v2` release, not the [V2 architecture](MODEL.md#model-names-and-architectures).
-With refinement off, it improved on the previous release by **1.48 AP** for Nano and **2.02 AP**
+“Current FOLO” in the chart is the `models-v2` release. That tag does not stand for the [V2 architecture](MODEL.md#model-names-and-architectures).
+With refinement off, the current release improved on the previous one by **1.48 AP** for Nano and **2.02 AP**
 for Small. The 0.08-point lead is a measured difference on this split.
 [Training data and budgets differed](BENCHMARKS.md#model-provenance).
 
