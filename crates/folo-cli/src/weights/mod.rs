@@ -19,7 +19,7 @@ use crate::bench::{io_err, not_found_err, rt_err, usage_err};
 use crate::cli::{WeightsCommand, WeightsPullArgs};
 use crate::output::{CliError, Out};
 
-pub use folo_api::weights::{PUBLISHED, SUMS, cache_dir, find};
+pub use folo_api::weights::{PUBLISHED, Published, SUMS, cache_dir, find};
 
 /// Resolves a `.folo` path as given, or a published name to its cached file (an existing file always wins).
 pub fn resolve(arg: &Path) -> Result<PathBuf, CliError> {
@@ -63,15 +63,33 @@ pub fn run(cmd: WeightsCommand, out: Out) -> Result<(), CliError> {
     }
 }
 
+/// Whether the cached file `path` is the one FOLO publishes as `p` (`None`: not downloaded, or unreadable). This
+/// reads the whole file, so only `folo weights` asks, never a command that runs the model. Anything but a regular file
+/// is left alone, because opening a named pipe would wait for a writer.
+fn is_official(p: &Published, path: &Path) -> Option<bool> {
+    let sha = path.is_file().then(|| sha256_file(path).ok()).flatten()?;
+    Some(sha == p.sha256)
+}
+
+/// Says that a cached file is not the published one, which can be what the user wants.
+fn other_file_note(p: &Published) -> String {
+    format!(
+        "note: this {} is not the published file of release {}. It may be from an earlier release, a mirror or your \
+         own, and FOLO keeps using it. `folo weights pull {} --force` replaces it with the published file",
+        p.asset, p.release, p.name
+    )
+}
+
 fn list(out: Out) {
     let dir = cache_dir();
+    let custom_source = download::custom_source(folo_cli::WEIGHTS_REPO);
     let name_w = PUBLISHED.iter().map(|p| p.name.len()).max().unwrap_or(20).max(20);
     for p in PUBLISHED {
         let path = dir.join(p.asset);
-        let cached = path.is_file();
+        let (cached, official) = (path.is_file(), is_official(p, &path));
         out.record(&json!({
             "name": p.name, "release": p.release, "asset": p.asset, "path": json::path(&path),
-            "cached": cached, "about": p.about,
+            "cached": cached, "official": official, "about": p.about,
         }));
         out.human(format!(
             "{:<name_w$} {:<14} {}\n{:<name_w$} {}",
@@ -81,6 +99,9 @@ fn list(out: Out) {
             "",
             json::path(&path)
         ));
+        if official == Some(false) && !custom_source {
+            out.human(format!("{:<name_w$} {}", "", other_file_note(p)));
+        }
     }
 }
 
@@ -157,9 +178,10 @@ fn pull(args: WeightsPullArgs, out: Out) -> Result<(), CliError> {
         res?
     };
     let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    let official = sha == p.sha256;
     out.record(&json!({
         "event": "done", "name": p.name, "path": json::path(&dest), "downloaded": downloaded,
-        "sha256": sha, "bytes": bytes, "via": via.map(download::Via::name),
+        "sha256": sha, "official": official, "bytes": bytes, "via": via.map(download::Via::name),
     }));
     if let Some(via) = via {
         out.human(format!(
@@ -175,6 +197,9 @@ fn pull(args: WeightsPullArgs, out: Out) -> Result<(), CliError> {
             p.name,
             json::path(&dest)
         ));
+        if !official && !download::custom_source(&args.repo) {
+            out.human(other_file_note(p));
+        }
     }
     Ok(())
 }
@@ -199,6 +224,13 @@ mod tests {
             sha256_file(&f).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+
+        let p = Published {
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ..PUBLISHED[0]
+        };
+        assert_eq!((is_official(&p, &f), is_official(&PUBLISHED[0], &f)), (Some(true), Some(false)));
+        assert_eq!((is_official(&p, &dir.join("missing.folo")), is_official(&p, dir.path())), (None, None));
     }
 
     #[test]

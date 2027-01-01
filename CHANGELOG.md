@@ -42,6 +42,8 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - Training on a GPU waits less between epochs: the copy of the model that is validated reads its weights back together,
   not layer by layer: once instead of 405 times for `folo-n`, and in pieces of about 128 MiB for large models. This
   matters most for small datasets, whose epochs are short.
+- The Linux download of the `folo` program is less than half as large (about 43 instead of 110 MB), because it no longer
+  contains debug info. After a crash, `RUST_BACKTRACE=1` still names the functions, but not their files and lines.
 - Semantic segmentation turns logits into class masks much faster, with the same class for every pixel. For 80 classes at
   1280×720 it is about 20 to 100 times faster where regions are clear, and 2 to 6 times on pure noise.
 - Published `models-v2` COCO detector weights (`folo weights pull folo-n` → `1.80 MB`, `40.14 AP` / `40.36 AP` with `--refine-edges`; `folo weights pull folo-s` → `4.93 MB`, `45.58 AP` / `45.73 AP` with `--refine-edges`; see [docs/notes/coco-superkd-campaign.md](docs/notes/coco-superkd-campaign.md)). The previous `models` release remains online for older builds; use `folo weights pull <name> --force` to refresh an existing cache.
@@ -51,8 +53,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   the new files. Existing local checkpoints still work by path.
 - Use `folo train --weights folo-n` to fine-tune. The same name passed to
   `train --model` selects a scratch architecture, even if weights are cached.
-- The Linux download of the `folo` program is less than half as large (about 43 instead of 110 MB), because it no longer
-  contains debug info. After a crash, `RUST_BACKTRACE=1` still names the functions, but not their files and lines.
+- `folo weights list` and `folo weights pull` say when the cached `folo-n` or `folo-s` is not the published file, for
+  example after an earlier release. They never replace it without `--force`, and scripts can read `official` with `--json`
+  ([docs/CLI.md](docs/CLI.md#weights)).
 
 ### Added
 - **LoRA fine-tuning**: `folo train --weights W --set lora_rank=8` trains low-rank adapters and the detection head and

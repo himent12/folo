@@ -24,11 +24,21 @@ const DEFAULT_RETRY_BASE: Duration = Duration::from_millis(500);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(10);
 const RATE_MIN_ELAPSED: Duration = Duration::from_millis(100);
 
+/// The mirror that [`BASE_URL_ENV`] names.
+fn mirror() -> Option<String> {
+    let url = std::env::var(BASE_URL_ENV).ok()?;
+    let url = url.trim();
+    (!url.is_empty()).then(|| url.trim_end_matches('/').to_string())
+}
+
 pub fn base_url(repo: &str) -> String {
-    match std::env::var(BASE_URL_ENV) {
-        Ok(u) if !u.trim().is_empty() => u.trim().trim_end_matches('/').to_string(),
-        _ => format!("https://github.com/{repo}/releases/download"),
-    }
+    mirror().unwrap_or_else(|| format!("https://github.com/{repo}/releases/download"))
+}
+
+/// Whether the weights come from another repository than FOLO's own or from a mirror, so that the cache may well hold
+/// other files.
+pub fn custom_source(repo: &str) -> bool {
+    !repo.eq_ignore_ascii_case(folo_cli::WEIGHTS_REPO) || mirror().is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
