@@ -10,8 +10,11 @@ from unittest import mock
 import _helpers
 import folo
 from folo._decode import decode_tracks
+from folo._ffi import FoloLib
 from folo._video import track_flags
-from folo.errors import FoloInvalidConfigError, FoloInvalidHandleError, FoloInvalidImageError, FoloMissingToolError
+from folo.errors import (
+    FoloInvalidConfigError, FoloInvalidHandleError, FoloInvalidImageError, FoloLibraryNotFoundError, FoloMissingToolError,
+)
 from folo.model import _tracker_settings
 
 WIDTH, HEIGHT = 240, 180
@@ -244,6 +247,73 @@ class TestFrames(unittest.TestCase):
             self.assertEqual([(t.track_id, t.hits) for t in tracker.update(found, frame=(bytes(8 * 6 * 3), 8, 6))], [(1, 2)])
 
 
+@_helpers.needs_library
+class TestSkippedFrames(unittest.TestCase):
+    KINDS = ("bytetrack", "botsort", "ocsort")
+
+    def walk(self, kind: str, skip: Any = lambda tracker: None) -> Tuple[Any, ...]:
+        """Somebody is seen for 20 frames and then 15 frames later, further on than they are wide. The ids and ages, and all of the JSON."""
+        with folo.Tracker(kind) as tracker:
+            for t in range(20): tracker.update(boxes(20.0 + 8 * t))
+            skip(tracker)
+            found = tracker.update(boxes(20.0 + 8 * 34))
+            return [(track.track_id, track.age) for track in found], found.frame_id, found.raw_json
+
+    def test_a_pause_costs_no_id_if_the_tracker_knows_of_it(self) -> None:
+        for kind in self.KINDS:
+            with self.subTest(kind):
+                silent = self.walk(kind)
+                self.assertEqual(silent[:2], ([(2, 1)], 21))
+                self.assertEqual(self.walk(kind, lambda tracker: tracker.skip_frames(0)), silent)
+                told = self.walk(kind, lambda tracker: tracker.skip_frames(14))
+                self.assertEqual(told[:2], ([(1, 35)], 35))
+                self.assertEqual(self.walk(kind, lambda tracker: [tracker.skip_frames(n) for n in (5, 0, 9)]), told)
+                self.assertEqual(self.walk(kind, lambda tracker: tracker._lib.folo_tracker_skip_frames(tracker._handle, 14)), told)
+
+    def test_wrong_numbers_are_errors_and_change_nothing(self) -> None:
+        numbers: List[Any] = [14.0, float("nan"), float("inf")]
+        if (np := _helpers.optional_import("numpy")) is not None: numbers += [np.int64(14), np.float32(14)]
+        others: List[Any] = [-1, 2**31, 2**32 + 5, -(2**32) + 5, True, False, "14", None, [14]]
+        with folo.Tracker() as tracker:
+            tracker.update(boxes(9.0))
+            for values, hint in ((numbers, ": convert it with int(...)"), (others, "")):
+                for frames in values:
+                    with self.subTest(frames), self.assertRaises(FoloInvalidConfigError) as caught: tracker.skip_frames(frames)
+                    self.assertTrue(str(caught.exception).endswith(f"frames must be an integer in 0..=2147483647, got {frames!r}{hint}"), caught.exception)
+            self.assertEqual(tracker.update(boxes(9.0)).frame_id, 2)
+            tracker.skip_frames(2**31 - 1)
+            self.assertEqual(tracker.update(boxes(9.0)).frame_id, 2**31 + 2)
+        with self.assertRaises(FoloInvalidHandleError): tracker.skip_frames(1)
+
+    def test_a_refused_frame_keeps_the_number_and_a_reset_clears_it(self) -> None:
+        for kind in self.KINDS:
+            with self.subTest(kind), folo.Tracker(kind) as tracker:
+                tracker.update(boxes(9.0))
+                tracker.skip_frames(4)
+                with self.assertRaises(FoloInvalidConfigError): tracker.update([(1, 2, 3)])  # type: ignore[list-item]
+                self.assertEqual(tracker.update(boxes(9.0)).frame_id, 6)
+                tracker.skip_frames(4)
+                tracker.reset()
+                self.assertEqual(tracker.update(boxes(9.0)).frame_id, 1)
+
+    def test_a_library_from_before_it_does_everything_else(self) -> None:
+        with folo.Tracker() as tracker:
+            library = tracker._lib._cdll
+
+            class Older:
+                def __getattr__(self, name: str) -> Any:
+                    if name == "folo_tracker_skip_frames": raise AttributeError(name)
+                    return getattr(library, name)
+
+            older = object.__new__(FoloLib)
+            older.path, older._cdll = "old.so", Older()  # type: ignore[assignment]
+            older._bind_symbols()
+            tracker._lib = older
+            self.assertEqual(tracker.update(boxes(9.0)).frame_id, 1)
+            with self.assertRaisesRegex(FoloLibraryNotFoundError, "old.so has no `folo_tracker_skip_frames`: it is older"): tracker.skip_frames(1)
+            self.assertEqual(tracker.update(boxes(9.0)).frame_id, 2)
+
+
 class TestFoloTrackers(unittest.TestCase):
     def test_a_name_or_options_with_a_kind(self) -> None:
         defaults = {"low_thresh": 0.1, "new_track_thresh": 0.6}
@@ -334,6 +404,14 @@ class TestFoloTrackers(unittest.TestCase):
             results.close()
             model.reset_tracker()
             self.assertEqual(number(model.track(frame, tracker=own)), 4)
+            def camera() -> Iterator[Any]:
+                for dropped in (0, 3, 1):
+                    own.skip_frames(dropped)
+                    yield frame
+
+            own.skip_frames(5)
+            self.assertEqual(number(model.track(frame, tracker=own)), 10)
+            self.assertEqual([number(result) for result in model.track(camera(), tracker=own, stream=True)], [11, 15, 17])
         self.assertFalse(own.closed)
         with folo.Folo(run.model, device="cpu", imgsz=64) as model, mock.patch.object(folo.Detector, "predict") as predict:
             with self.assertRaisesRegex(FoloInvalidConfigError, "decode the frames"): model.track("clip.mp4", tracker=own)

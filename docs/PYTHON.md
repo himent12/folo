@@ -359,6 +359,32 @@ for name in itertools.cycle(cameras):            # the cameras in turns, or any 
 Such a tracker continues its tracks with every call, with or without `persist`, and may be used from a thread for each camera.
 It is yours: `reset()` and `close()` it yourself. The results are those of a model for each camera.
 
+If your program has to drop frames, for example because the camera is faster than the model, tell the tracker how many.
+Then an object that moved on in the meantime can keep its `id`:
+
+```python
+tracker, last = folo.Tracker(), None
+for number, frame in numbered_frames:            # your own loop: each frame with the number that the camera gave it
+    if number == last:                           # the same frame again: leave it out, since every update counts as a frame
+        continue
+    if last is not None:                         # the frames in between, without this one. 0 if the camera counts anew
+        tracker.skip_frames(max(0, number - last - 1))
+    last = number
+    result = model.track(frame, tracker=tracker, bgr=True)
+```
+
+- `track_buffer`, `age` and `frame_id` then count the frames of the camera, so `frame_id` is no index of your results.
+- If you pass only every `N`th frame, call `skip_frames(N - 1)` before each one **or** divide `track_buffer` by `N` as
+  above. Both together forget a hidden object `N` times too early. For a video file with `vid_stride`, only dividing works.
+- `model.track(frames, tracker=tracker, stream=True)` works too, if the iterator calls `skip_frames` right before it yields
+  a frame. Keep `batch=1`: a larger batch is read completely before its first frame is tracked, so the number would count
+  too early.
+- The number is an `int`. Anything else is an error, also the `float` that OpenCV's `camera.get()` returns: convert it with
+  `int()`.
+- `RegionCounter`, `QueueManager` and `SpeedEstimator` of [`folo.solutions`](#video-analytics-folosolutions) count the frames
+  that they get when they have `fps=`, so their times and speeds are wrong after a gap. Leave `fps` out and pass
+  `timestamp=` in seconds with every `update`.
+
 ### Validate and train
 
 `val` and `train` run `folo val` and `folo train`. Their named arguments cover the common settings, and every other flag

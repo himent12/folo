@@ -1,4 +1,4 @@
-//! Multi-object tracker handles (ByteTrack, BoT-SORT, OC-SORT) and their frame updates.
+//! Multi-object tracker handles (ByteTrack, BoT-SORT, OC-SORT), their frame updates and skipped frames.
 
 use std::sync::Mutex;
 
@@ -90,6 +90,15 @@ pub(crate) unsafe fn update_tracker_pixels(
         .map_err(|e| FfiError::invalid_image(e.summary()))?;
     let dets = from_c(detections);
     advance(handle, |trk| trk.update_with(&dets, &context))
+}
+
+/// The number is signed, so that a caller's -1 is an error and not a pause of 4 billion frames.
+pub(crate) fn skip_tracker_frames(ptr: *mut FoloTracker, frames: i32) -> FfiResult<()> {
+    let handle = TRACKERS.lookup(ptr)?;
+    let frames = u32::try_from(frames)
+        .map_err(|_| FfiError::invalid_config(format!("frames must be 0 or more, got {frames}")))?;
+    lock_unpoisoned(&handle.inner).skip_frames(frames);
+    Ok(())
 }
 
 pub(crate) fn reset_tracker(ptr: *mut FoloTracker) -> FfiResult<()> {

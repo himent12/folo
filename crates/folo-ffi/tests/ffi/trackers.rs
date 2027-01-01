@@ -7,7 +7,7 @@ use folo_data::Image;
 use folo_ffi::{
     FoloDetection, FoloImageView, FoloPixelFormat, FoloStatus, FoloTrackList, FoloTracker, FoloTrackerKind,
     folo_track_list_free, folo_tracker_free, folo_tracker_new_kind, folo_tracker_reset,
-    folo_tracker_update_pixels,
+    folo_tracker_skip_frames, folo_tracker_update, folo_tracker_update_pixels,
 };
 use folo_vision::{
     BotSortConfig, Detection, FrameContext, GmcMethod, MultiObjectTracker, OcSortConfig, TrackedDetection,
@@ -168,6 +168,74 @@ fn sources_tell_detections_with_equal_scores_apart() {
             }
         }
     }
+}
+
+/// The JSON of an update without pixels.
+fn update_json(trk: &OwnedPtr<FoloTracker>, dets: &[Detection]) -> serde_json::Value {
+    let input: Vec<FoloDetection> = dets.iter().map(FoloDetection::from).collect();
+    let list =
+        output(|out| unsafe { folo_tracker_update(trk.as_mut_ptr(), input.as_ptr(), input.len(), out) });
+    let list = OwnedPtr::<FoloTrackList>::new(list, folo_track_list_free);
+    let json = borrow_json(list.get().json);
+    assert_eq!(json["frame_id"], list.get().frame_id);
+    json
+}
+
+/// Somebody who walks on by more than their own width during a pause of 14 frames.
+#[test]
+fn skipped_frames_count_as_in_the_engine() {
+    let walker = |t: u32| [det(20.0 + 8.0 * t as f32, 60.0)];
+    let skip =
+        |trk: &OwnedPtr<FoloTracker>, frames| unsafe { folo_tracker_skip_frames(trk.as_mut_ptr(), frames) };
+    let (_pixels, good) = caller_frame(&wall(0), FoloPixelFormat::Bgr24, 0);
+    let broken = FoloImageView { channels: 5, ..good };
+    let cases: [(&[i32], u64); 4] = [(&[0], 2), (&[14], 1), (&[5, 0, 9], 1), (&[i32::MAX; 2], 2)];
+    for kind in [FoloTrackerKind::ByteTrack, FoloTrackerKind::BotSort, FoloTrackerKind::OcSort] {
+        let silent = new_kind(kind, c"{}");
+        let mut before: Vec<_> = (0..20).map(|t| update_json(&silent, &walker(t))).collect();
+        before.push(update_json(&silent, &walker(34)));
+        for (calls, id) in cases {
+            let trk = new_kind(kind, c"{}");
+            for run in 0..2 {
+                let place = format!("{kind:?} {calls:?}, run {run}");
+                let mut rust = MultiObjectTracker::new(rust_kind(kind)).unwrap();
+                for t in 0..20 {
+                    assert_eq!(update_json(&trk, &walker(t)), before[t as usize], "{place}, frame {t}");
+                    rust.update(&walker(t));
+                }
+                for &frames in calls {
+                    assert_eq!(skip(&trk, frames), FoloStatus::Ok.code());
+                    rust.skip_frames(frames as u32);
+                }
+                // Neither a wrong number nor a refused frame changes what was said before.
+                for wrong in [-1, i32::MIN] {
+                    assert_eq!(skip(&trk, wrong), FoloStatus::InvalidConfig.code());
+                    assert!(last_err().0.unwrap().ends_with(&format!("got {wrong}")));
+                }
+                let mut list: *mut FoloTrackList = ptr::null_mut();
+                let status = unsafe {
+                    folo_tracker_update_pixels(trk.as_mut_ptr(), ptr::null(), 0, &broken, &mut list)
+                };
+                assert_eq!((status, list.is_null()), (FoloStatus::InvalidImage.code(), true));
+
+                let got = update_json(&trk, &walker(34));
+                let want = rust.update(&walker(34));
+                assert_eq!((got["tracks"].as_array().unwrap().len(), want.len()), (1, 1), "{place}");
+                assert_eq!(got["tracks"][0]["track_id"], id, "{place}");
+                assert_eq!(got["tracks"][0]["age"], want[0].age, "{place}");
+                assert_eq!(got["frame_id"], rust.frame_id(), "{place}");
+                assert_eq!(got == before[20], calls == [0], "{place}");
+                let after = update(&trk, &walker(35), None);
+                assert_eq!(after, rust.update(&walker(35)), "{place}");
+
+                // A reset clears the number: the second run starts at frame 1 again.
+                assert_eq!(skip(&trk, 7), FoloStatus::Ok.code());
+                assert_eq!(unsafe { folo_tracker_reset(trk.as_mut_ptr()) }, FoloStatus::Ok.code());
+            }
+        }
+    }
+    let status = unsafe { folo_tracker_skip_frames(ptr::null_mut(), 1) };
+    assert_eq!(status, FoloStatus::InvalidHandle.code());
 }
 
 #[test]
