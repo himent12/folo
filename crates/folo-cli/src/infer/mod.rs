@@ -39,7 +39,7 @@ use serde_json::json;
 
 use crate::bench::{rt_err, usage_err};
 use crate::cli::{InferRuntimeArgs, PrecisionArg, ScoreArg, ValArgs, bounds};
-use crate::engine::{engine_error, no_images, open_dataset_splits};
+use crate::engine::{engine_error, no_images, open_dataset_splits, weights_error};
 use crate::output::{CliError, ExitCode, Out, record_path};
 use crate::weights::Epochs;
 
@@ -48,25 +48,6 @@ const TC_F16_NOTE: &str =
 
 pub(super) fn nn_error(command: &str, e: folo_nn::Error) -> CliError {
     engine_error(command, e.into())
-}
-
-/// A file that cannot be opened as a detector's: `invalid_weights` saying which task it is for, or that it is not a
-/// weights file. Not for what fails later with a file of a task that `command` supports.
-pub(crate) fn weights_error(command: &str, path: &Path, e: folo_nn::Error) -> CliError {
-    let mut err = nn_error(command, e);
-    if err.code == "invalid_weights" {
-        if let Some(other_task) = crate::task::unsupported(command, path) {
-            return other_task;
-        }
-        err.message = folo_api::codes::cap(
-            &format!("{} is not a .folo weights file ({})", json::path(path), err.message),
-            folo_api::codes::MAX_MESSAGE_CHARS,
-        );
-        err = err.hint(
-            "pass a .folo file written by `folo train` (runs/<name>/weights/best.folo) or `folo export`",
-        );
-    }
-    err
 }
 
 pub(crate) fn class_name(classes: &[String], class: u32) -> String {

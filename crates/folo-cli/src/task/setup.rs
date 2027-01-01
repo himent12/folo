@@ -18,8 +18,7 @@ use super::run::{LogLines, Plan};
 use super::{Evaluation, Task, a};
 use crate::bench::{rt_err, usage_err};
 use crate::cli::{BatchArg, FormatArg, SplitArg, TrainArgs};
-use crate::engine::{dataset_name, engine_error, init_device, no_images};
-use crate::infer::weights_error;
+use crate::engine::{dataset_name, engine_error, init_device, no_images, weights_error};
 use crate::output::{CliError, invalid_config};
 use crate::train::absolute;
 

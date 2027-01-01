@@ -112,6 +112,30 @@ pub fn engine_error(command: &str, e: folo_vision::Error) -> CliError {
     hint.map_or(err.clone(), |h| err.hint(h))
 }
 
+/// A file that cannot be opened as a detector's: `invalid_weights` saying which task it is for, or that it is not a
+/// weights file. Not for what fails later with a file of a task that `command` supports. One with an unknown setting is a
+/// weights file, and its message already says what to do.
+pub(crate) fn weights_error(command: &str, path: &Path, e: folo_nn::Error) -> CliError {
+    let unknown = matches!(&e, folo_nn::Error::Metadata(m) if m.starts_with(folo_nn::io::UNKNOWN_SETTING));
+    let mut err = engine_error(command, e.into());
+    if unknown {
+        let message = format!("{}: {}", folo_api::json::path(path), err.message);
+        err.message = folo_api::codes::cap(&message, folo_api::codes::MAX_MESSAGE_CHARS);
+    } else if err.code == "invalid_weights" {
+        if let Some(other_task) = crate::task::unsupported(command, path) {
+            return other_task;
+        }
+        err.message = folo_api::codes::cap(
+            &format!("{} is not a .folo weights file ({})", folo_api::json::path(path), err.message),
+            folo_api::codes::MAX_MESSAGE_CHARS,
+        );
+        err = err.hint(
+            "pass a .folo file written by `folo train` (runs/<name>/weights/best.folo) or `folo export`",
+        );
+    }
+    err
+}
+
 /// Registers the GPU backend(s) when `--device` may use one or more GPUs (`auto`, `gpu`, `gpu:<n>`,
 /// `gpu:0,1,...`, or `gpu:all`).
 pub fn init_device(device: &str) {
