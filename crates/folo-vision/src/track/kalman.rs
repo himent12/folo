@@ -224,7 +224,8 @@ impl KalmanBox {
     /// Blends `(cx, cy, a, h)` toward `prior` and shifts `(vx, vy)` toward the implied step
     /// displacement `prior_center - prev_center` so nonlinear turns/bounces steer both association
     /// and subsequent coasting frames.
-    pub(crate) fn blend_with_prior(&mut self, prior: Xyxy, prev_center: (f64, f64), trust: f32) {
+    /// `prev_center` is the center `frames` camera frames ago.
+    pub(crate) fn blend_with_prior(&mut self, prior: Xyxy, prev_center: (f64, f64), frames: u64, trust: f32) {
         let valid = trust.is_finite()
             && trust > 0.0
             && prior.is_finite()
@@ -242,7 +243,8 @@ impl KalmanBox {
             let v = inv * self.dims[i].pos + alpha * p[i];
             self.dims[i].pos = if i >= 2 { v.max(1e-3) } else { v };
         }
-        let (ivx, ivy) = (p[0] - prev_center.0, p[1] - prev_center.1);
+        let frames = frames.max(1) as f64;
+        let (ivx, ivy) = ((p[0] - prev_center.0) / frames, (p[1] - prev_center.1) / frames);
         if ivx.is_finite() && ivy.is_finite() {
             self.dims[0].vel = inv * self.dims[0].vel + alpha * ivx;
             self.dims[1].vel = inv * self.dims[1].vel + alpha * ivy;
@@ -758,12 +760,12 @@ mod tests {
             (valid_prior, (f64::NAN, 20.0), 0.75),
         ] {
             let mut k = orig;
-            k.blend_with_prior(prior, pc, trust);
+            k.blend_with_prior(prior, pc, 1, trust);
             assert_eq!(k.bbox(), orig.bbox(), "invalid input must be no-op");
             assert_eq!(k.velocity(), orig.velocity());
         }
         let mut full = orig;
-        full.blend_with_prior(valid_prior, prev_center, 2.5);
+        full.blend_with_prior(valid_prior, prev_center, 1, 2.5);
         assert!((full.center().0 - 30.0).abs() < 1e-4 && (full.center().1 - 25.0).abs() < 1e-4);
         assert!((full.velocity().0 - 10.0).abs() < 1e-4 && (full.velocity().1 - 5.0).abs() < 1e-4);
     }
