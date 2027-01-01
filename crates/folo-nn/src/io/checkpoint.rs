@@ -520,7 +520,8 @@ fn optim_state_keys(kind: OptimKind) -> &'static [&'static str] {
 
 impl FoloFile {
     /// Resume training for any task without class-list checking: strictly load model, restore optimizer,
-    /// rebuild schedule, and restore EMA.
+    /// rebuild schedule, and restore EMA. It does not compare the checksum, so call
+    /// [`check_checkpoint`](super::check_checkpoint) first.
     pub fn resume(
         &self,
         model: &dyn Module,
@@ -814,6 +815,7 @@ impl FoloFile {
 
 impl ModelFile {
     /// Resume training: strictly load model, restore optimizer, rebuild schedule, and restore EMA.
+    /// As [`FoloFile::resume`], it does not compare the checksum.
     pub fn resume(
         &self,
         model: &dyn Module,

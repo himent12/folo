@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crc32fast::Hasher;
 use folo_core::Tensor;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::payload::{self, Entry, Sink};
 use super::{FoloFile, RenameRetry, TaskKind, parse_json, req_meta, safetensors};
@@ -19,7 +19,7 @@ pub const DATA_CRC_KEY: &str = "data_crc32";
 /// `folo.train` key holding the CRC-32 of the averaged weights only, for what reads nothing else of a checkpoint.
 pub const EMA_CRC_KEY: &str = "ema_crc32";
 
-/// Write a checkpoint atomically to `path`, with its checksums in `folo.train`.
+/// Write a checkpoint atomically to `path`, with its checksums in `folo.train`, which has to be a JSON object.
 ///
 /// The header is written twice: before the tensors with room for the checksums, and after them with their values. So
 /// every tensor is read once, and the checksums describe what reached the file.
@@ -29,19 +29,17 @@ pub fn write_checkpoint(
     tensors: &[(String, Tensor)],
 ) -> Result<()> {
     let entries = safetensors::entries(tensors)?;
-    let train: Value = parse_json("folo.train", req_meta(metadata, "folo.train", "missing ")?)?;
+    let train: Map<String, Value> = parse_json("folo.train", req_meta(metadata, "folo.train", "missing ")?)?;
     let has_ema = entries.iter().any(is_ema);
     let header = |data: u32, ema: u32| {
         let (mut train, mut metadata) = (train.clone(), metadata.clone());
-        if let Some(train) = train.as_object_mut() {
-            train.insert(DATA_CRC_KEY.into(), data.into());
-            // The config may come from an earlier checkpoint, which had averaged weights.
-            train.shift_remove(EMA_CRC_KEY);
-            if has_ema {
-                train.insert(EMA_CRC_KEY.into(), ema.into());
-            }
+        train.insert(DATA_CRC_KEY.into(), data.into());
+        // The config may come from an earlier checkpoint, which had averaged weights.
+        train.shift_remove(EMA_CRC_KEY);
+        if has_ema {
+            train.insert(EMA_CRC_KEY.into(), ema.into());
         }
-        metadata.insert("folo.train".into(), train.to_string());
+        metadata.insert("folo.train".into(), Value::Object(train).to_string());
         safetensors::header(Some(&metadata), &entries)
     };
     // No other value is longer.
@@ -124,7 +122,8 @@ pub fn check_checkpoint(file: &FoloFile, path: &Path, shown: &str) -> Result<()>
         return Ok(());
     }
     // A hard link to the damaged file fails in the same way, so this names only another, whole file.
-    let best = FoloFile::open(path.with_file_name("best.folo")).ok().filter(|f| intact(f) == Some(true));
+    let best = FoloFile::open(path.with_file_name("best.folo")).ok();
+    let best = best.filter(|f| f.task() == file.task() && intact(f) == Some(true));
     let best = best.and_then(|f| Some(f.checkpoint()?.epoch)).map_or_else(String::new, |epoch| {
         format!(", or resume from best.folo next to it if that is from the same run (whole, epoch {epoch})")
     });
@@ -215,6 +214,10 @@ mod tests {
             written,
             serde_json::json!({ "lr0": 0.12345678901234568, "batch": 2, "data_crc32": data })
         );
+
+        // Without an object there is no place for the values.
+        let err = write_checkpoint(&path, &metadata("null"), &tensors).unwrap_err().to_string();
+        assert!(err.contains("folo.train"), "{err}");
     }
 
     #[test]
