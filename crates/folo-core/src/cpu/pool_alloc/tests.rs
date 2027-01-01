@@ -2,7 +2,9 @@ use super::*;
 
 const N: usize = MIN_POOLED;
 
+/// Return a buffer that was once asked for and missing.
 fn put(p: &mut Pool, n: usize, limit: usize) -> usize {
+    p.free.entry(n).or_insert_with(|| Class::new(p.traffic)).lacked += 1;
     p.put(vec![0.0; n], limit).len()
 }
 fn put_n(p: &mut Pool, n: usize, limit: usize, count: usize) {
@@ -26,7 +28,7 @@ fn cached(p: &Pool) -> Vec<usize> {
     v
 }
 fn rec(c: &Cache, s: &Arc<SlotEntry>, n: usize) {
-    c.recycle_with_slot(Some(s), vec![0.0; n]);
+    c.recycle_with_slot(Some(s), c.take_from_pool(n).unwrap_or_else(|| vec![0.0; n]));
 }
 fn take(c: &Cache, s: &Arc<SlotEntry>, n: usize) -> Option<Vec<f32>> {
     c.take_with_slot(Some(s), n)
@@ -120,6 +122,37 @@ fn pool_eviction_working_set_oversized_and_forget_invariants() {
         let _ = put(&mut p, N + i, limit);
     }
     assert!(p.free.len() <= FORGET_LIMITS as usize * 4 + 8, "{} records", p.free.len());
+}
+
+#[test]
+fn buffers_that_nobody_asked_for_are_not_kept() {
+    // The pool: as many free buffers of a length as were missing, also after an eviction.
+    let (limit, mut p) = (4 * N * 4, Pool::default());
+    assert_eq!((p.put(vec![0.0; N], limit).len(), p.bytes, p.free.len()), (1, 0, 0));
+    assert!(p.take(N).is_none() && p.take(N).is_none());
+    let left: Vec<_> = (0..3).map(|_| p.put(vec![0.0; N], limit).len()).collect();
+    assert_eq!((left, p.bytes), (vec![0, 0, 1], 2 * N * 4));
+    while cached(&p) != [3 * N] {
+        put(&mut p, 3 * N, limit);
+    }
+    assert_eq!(p.put(vec![0.0; N], limit).len(), 1, "both buffers were evicted");
+    assert_eq!(workload(&mut p, 2 * N, 1, 8, limit)[7], 0, "a new length finds room");
+
+    // Both levels: pictures from outside leave nothing but what one magazine holds, and the work buffer stays.
+    static PICTURES: Cache = Cache::new(1 << 30);
+    let (slot, big, mut misses) = (PICTURES.register_slot(), TLS_MAX_BUF_BYTES / 4 + 1, 0);
+    for _ in 0..50 {
+        let work = take(&PICTURES, &slot, big).unwrap_or_else(|| {
+            misses += 1;
+            vec![0.0; big]
+        });
+        PICTURES.recycle_with_slot(Some(&slot), vec![0.0; 2 * big]);
+        PICTURES.recycle_with_slot(Some(&slot), vec![0.0; N]);
+        PICTURES.recycle_with_slot(Some(&slot), work);
+    }
+    assert_eq!((misses, PICTURES.pool_bytes.load(Ordering::Acquire)), (1, big * 4));
+    assert!(PICTURES.tls_bytes() <= TLS_MAX_BYTES);
+    PICTURES.clear();
 }
 
 #[test]
@@ -269,10 +302,11 @@ fn cache_budget_limit_reduction_and_clear_are_atomic_across_levels() {
             rx.recv().unwrap();
             let p = g.pool.get_or_insert_with(Pool::default);
             let before = p.bytes;
+            assert!(p.take(5 * N).is_none());
             assert!(p.put_with_budget(vec![0.0; 5 * N], lim, Some(&COMBO_CACHE.total_credit)).is_empty());
             COMBO_CACHE.pool_bytes.fetch_add(p.bytes - before, Ordering::AcqRel);
         },
-        || rec(&COMBO_CACHE, &cslot, 2 * N),
+        || COMBO_CACHE.recycle_with_slot(Some(&cslot), vec![0.0; 2 * N]),
     );
     drop(cslot);
 }

@@ -1,7 +1,9 @@
 //! A two-level cache of large `f32` buffers: per-thread batched-credit [`Slot`] magazines in front of a
 //! shared [`Pool`].
 //!
-//! Storages of at least [`MIN_POOLED`] floats are recycled on drop and reused for exact-length requests.
+//! Storages of at least [`MIN_POOLED`] floats are recycled on drop and reused for exact-length requests. The shared
+//! pool keeps no more free buffers of a length than were once asked for and missing, so that weights and pictures
+//! that did not come from the cache don't pile up in it.
 //! Each thread's [`Slot`] acquires byte-budget credit in batches ([`CREDIT_CHUNK`]) from the global
 //! `tls_credit` / `total_credit` counters so hot TLS `take` and `recycle` hits within the thread's credit
 //! window execute with **zero** global atomic RMWs (only read-only shared loads of `epoch` and `limit`, plus
@@ -54,9 +56,16 @@ struct Class {
     bufs: Vec<Vec<f32>>,
     used: u64,
     idle: u64,
+    /// Requests that found no free buffer, minus the buffers that were evicted or had no room since. The cache
+    /// never needs more free ones at once.
+    lacked: usize,
 }
 
 impl Class {
+    fn new(traffic: u64) -> Self {
+        Class { bufs: Vec::new(), used: traffic, idle: 0, lacked: 0 }
+    }
+
     fn touch(&mut self, traffic: u64) {
         self.idle = self.idle.max(traffic - self.used);
         self.used = traffic;
@@ -80,9 +89,12 @@ struct Pool {
 
 impl Pool {
     fn take(&mut self, n: usize) -> Option<Vec<f32>> {
-        let c = self.free.get_mut(&n)?;
+        let c = self.free.entry(n).or_insert_with(|| Class::new(self.traffic));
         c.touch(self.traffic);
-        let v = c.bufs.pop()?;
+        let Some(v) = c.bufs.pop() else {
+            c.lacked += 1;
+            return None;
+        };
         self.bytes -= n * 4;
         Some(v)
     }
@@ -92,8 +104,9 @@ impl Pool {
         self.put_with_budget(v, limit, None)
     }
 
-    /// Keep `v` if it fits under `limit` bytes (optionally reserving against shared `total_credit`), evicting
-    /// stale lengths if needed; returns buffers leaving the cache for the caller to drop outside the lock.
+    /// Keep `v` if its length was missing and it fits under `limit` bytes (optionally reserving against shared
+    /// `total_credit`), evicting stale lengths if needed; returns buffers leaving the cache for the caller to drop
+    /// outside the lock.
     fn put_with_budget(
         &mut self,
         v: Vec<f32>,
@@ -101,15 +114,12 @@ impl Pool {
         total_credit: Option<&AtomicUsize>,
     ) -> Vec<Vec<f32>> {
         let (n, bytes) = (v.len(), v.len() * 4);
-        if bytes > limit {
+        let Some(c) = self.free.get_mut(&n).filter(|c| bytes <= limit && c.bufs.len() < c.lacked) else {
             return vec![v];
-        }
+        };
         self.traffic += bytes as u64;
         let traffic = self.traffic;
-        self.free
-            .entry(n)
-            .or_insert_with(|| Class { bufs: Vec::new(), used: traffic, idle: 0 })
-            .touch(traffic);
+        c.touch(traffic);
         if traffic >= self.next_forget {
             self.forget(limit);
         }
@@ -133,12 +143,14 @@ impl Pool {
                 self.bytes + bytes <= limit
             }
         };
+        let c = self.free.get_mut(&n).expect("touched above");
         if !reserved {
+            c.lacked -= 1;
             out.push(v);
             return out;
         }
         self.bytes += bytes;
-        self.free.get_mut(&n).expect("touched above").bufs.push(v);
+        c.bufs.push(v);
         out
     }
 
@@ -156,6 +168,7 @@ impl Pool {
             let at = c.stale_at(age);
             if at <= traffic {
                 freed += n * 4 * c.bufs.len();
+                c.lacked -= c.bufs.len();
                 out.append(&mut c.bufs);
             } else {
                 soonest = soonest.min(at);
@@ -517,7 +530,11 @@ impl Cache {
             let mut g = lock(&self.pool);
             let stale =
                 g.sync_epoch(self.epoch.load(Ordering::Acquire), &self.pool_bytes, &self.total_credit);
-            let found = g.pool.as_mut().and_then(|p| p.take(n));
+            let found = if self.limit.load(Ordering::Acquire) == 0 {
+                None
+            } else {
+                g.pool.get_or_insert_with(Pool::default).take(n)
+            };
             if found.is_some() {
                 self.pool_bytes.fetch_sub(n * 4, Ordering::AcqRel);
                 self.total_credit.fetch_sub(n * 4, Ordering::AcqRel);
@@ -702,7 +719,8 @@ pub(crate) fn alloc_filled(n: usize, v: f32) -> Vec<f32> {
     }
     b
 }
-/// Return a buffer to the cache (dropped if small, or if the cache is full and nothing in it is stale).
+/// Return a buffer to the cache. It is dropped if it is small, if there are already as many free ones of its length as
+/// were ever missing, or if the cache is full and nothing in it is stale.
 pub(crate) fn recycle(v: Vec<f32>) {
     if v.len() >= MIN_POOLED && v.capacity() == v.len() {
         with_slot(|slot| CACHE.recycle_with_slot(slot, v));
