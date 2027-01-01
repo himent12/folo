@@ -187,7 +187,15 @@ enum ParsedItem {
 
 enum Resolved {
     Cand(Candidate, Vec<PathBuf>),
-    Issue { kind: IssueKind, path: PathBuf, msg: String, skipped_label: bool, sources: Vec<PathBuf> },
+    /// `name`: what is left out, see [`super::LeftOut::image`].
+    Issue {
+        name: PathBuf,
+        kind: IssueKind,
+        path: PathBuf,
+        msg: String,
+        skipped_label: bool,
+        sources: Vec<PathBuf>,
+    },
 }
 
 fn voc_cand(
@@ -307,6 +315,7 @@ fn open_voc_inner(
                         )
                     } else {
                         Resolved::Issue {
+                            name: xml_path.clone(),
                             kind: IssueKind::BrokenLabel,
                             path: xml_path,
                             msg: message,
@@ -321,9 +330,10 @@ fn open_voc_inner(
                         voc_cand(image, Vec::new(), None, None, None, srcs)
                     } else {
                         Resolved::Issue {
+                            msg: format!("no annotation XML or image found for {raw:?}"),
+                            name: raw.into(),
                             kind: IssueKind::MissingImage,
                             path: split_file,
-                            msg: format!("no annotation XML or image found for {raw:?}"),
                             skipped_label: false,
                             sources: Vec::new(),
                         }
@@ -332,7 +342,7 @@ fn open_voc_inner(
             })
             .collect();
 
-        let mut candidates = Vec::with_capacity(resolved.len());
+        let (mut candidates, log) = (Vec::with_capacity(resolved.len()), super::file_log::current());
         let mut last = Vec::new();
         let mut add_sources = |srcs: Vec<PathBuf>| {
             // Neighbours are mostly in the same folders.
@@ -347,8 +357,11 @@ fn open_voc_inner(
                     add_sources(srcs);
                     candidates.push(c);
                 }
-                Resolved::Issue { kind, path, msg, skipped_label, sources: srcs } => {
+                Resolved::Issue { name, kind, path, msg, skipped_label, sources: srcs } => {
                     add_sources(srcs);
+                    if let Some(log) = &log {
+                        log.leave_out(name, &path, kind);
+                    }
                     report.push(kind, path, msg);
                     if skipped_label {
                         report.record_skipped_label_image();
@@ -370,9 +383,7 @@ fn open_voc_inner(
 }
 
 pub(crate) fn read_and_parse_xml(path: &Path) -> std::result::Result<VocAnnotation, String> {
-    let bytes = crate::guard::check(path)
-        .and_then(|_| std::fs::read(path))
-        .map_err(|e| format!("cannot read XML: {e}"))?;
+    let bytes = super::file_log::read_label(path).map_err(|e| format!("cannot read XML: {e}"))?;
     parse_voc_xml(std::str::from_utf8(&bytes).map_err(|_| "XML file is not valid UTF-8 text".to_string())?)
 }
 

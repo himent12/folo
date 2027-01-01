@@ -116,8 +116,10 @@ stopped run shows exactly where it stopped):
   as often as a good one. A copy that this version of FOLO cannot read, but whose checksum is right, is kept; as
   `last.folo` only if it is marked as a checkpoint. At the end of the run a damaged copy is not fetched again, so it
   does not keep the instance: the run fails with `cloud_sync_failed`. It can be resumed if an incomplete `last.folo`
-  remains. If only `best.folo` was damaged, the finished `weights/last.folo` stays in the run's folder and can be used
-  by its path, for example with `--weights`.
+  remains. A completed run that loses only `best.folo`, damaged or not copied for another reason, still ends
+  `completed`: its model is then `last.folo`, and a warning in its log names both epochs. The run still fails
+  if `last.folo` is not from its last epoch, or if a `best.folo` from before a resume is in the folder: that one would
+  be the model, although it can be older than the lost one. A world run fails when either file is lost.
 - **Stopping.** `POST /api/runs/{id}/stop` stops the worker's run, collects its checkpoint and releases the
   instance; before `training` it releases at once. `Run.model_id` is set as for a local run, and a stop after the
   worker's last batch changes nothing, as for a local run: the run ends `completed` with all its results.
@@ -130,10 +132,11 @@ stopped run shows exactly where it stopped):
   gone (for `remote`: while it does not answer at all) fails the run with `cloud_instance_lost`, and so does an
   instance terminated by hand; the checkpoints copied so far stay, so it can be resumed. So does a copy of the final
   weights that fails while the provider says the instance is gone (or stopped): whichever request noticed it, a
-  gone instance is a lost one; `cloud_sync_failed` is a copy that failed from an instance that is still there. A
-  launch request that fails as `cloud_unavailable` may have gone through: the instance is looked up by its name, and one that exists is
-  used. One that is not listed may only be listed later: the run fails, and the reaper keeps looking for its
-  instance by its name (*Instances are never left behind*). A failure code is in `Run.error_code`:
+  gone instance is a lost one; `cloud_sync_failed` is a copy that failed from an instance that is still there. Neither
+  applies to a completed run that lost only `best.folo` (*Checkpoints*). A launch request that fails as
+  `cloud_unavailable` may have gone through: the instance is looked up by its name, and one that exists is used. One
+  that is not listed may only be listed later: the run fails, and the reaper keeps looking for its instance by its
+  name (*Instances are never left behind*). A failure code is in `Run.error_code`:
   `cloud_auth_failed`, `cloud_refused` (no capacity, no balance),
   `cloud_unavailable`, `cloud_boot_failed` (the worker check, an instance whose setup failed, or a worker that
   cannot be downloaded: nothing is rented then), `cloud_sync_failed`, `cloud_instance_lost`.

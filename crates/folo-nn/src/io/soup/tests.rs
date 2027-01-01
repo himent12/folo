@@ -130,7 +130,8 @@ fn soup_pair_err(a: &Path, b: &Path, out: &Path, opts: &SoupOptions, needle: &st
 #[test]
 fn uniform_two_way_and_weighted_three_way_math() {
     let dir = TestDir::new("soup-math");
-    let meta = detect_meta("n", &["cat", "dog"]);
+    let mut meta = detect_meta("n", &["cat", "dog"]);
+    meta.extra.insert(Metadata::START_RECORD.into(), "ab".repeat(32));
     let a = write_net(&dir, "a.folo", &meta, vec![1.0, 2.0, 3.0, 4.0], vec![10.0, -2.0], 10);
     let b = write_net(&dir, "b.folo", &meta, vec![5.0, 6.0, 7.0, 8.0], vec![20.0, 6.0], 25);
     let c = write_net(&dir, "c.folo", &meta, vec![9.0, 14.0, 19.0, 24.0], vec![40.0, 14.0], 15);
@@ -147,7 +148,8 @@ fn uniform_two_way_and_weighted_three_way_math() {
         (opened.metadata().kind, opened.metadata().classes.as_slice(), opened.metadata().imgsz),
         (FileKind::Weights, &["cat".to_string(), "dog".to_string()][..], 640)
     );
-    assert!(opened.metadata().extra.contains_key("folo.soup"));
+    let extra = &opened.metadata().extra;
+    assert!(extra.contains_key("folo.soup") && !extra.contains_key(Metadata::START_RECORD));
     assert_net_vals(&opened, &[3.0, 4.0, 5.0, 6.0], &[15.0, 2.0], Some(25), None);
 
     let out3 = dir.join("soup3.folo");

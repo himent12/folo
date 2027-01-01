@@ -406,7 +406,7 @@ fn collect_images(src: &Path, root: &Path, out: &mut Vec<PathBuf>, report: &mut 
         super::files::sort_below(src, &mut found);
         out.extend(found);
     } else if src.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")) {
-        let text = match std::fs::read_to_string(src) {
+        let text = match super::file_log::read_text(src) {
             Ok(t) => t,
             Err(e) => return report.push(IssueKind::Other, src, format!("cannot read image list: {e}")),
         };

@@ -179,6 +179,7 @@ pub(crate) fn read_annotations(
     wanted: &[Split],
 ) -> Result<Annotations> {
     let (mut report, mut skipped_image_rows) = (LoadReport::default(), 0usize);
+    let log = super::file_log::current();
     let mut categories: BTreeMap<u64, String> = BTreeMap::new();
     let (mut parsed, mut other_files) = (Vec::with_capacity(jsons.len()), Vec::new());
     for (split, path) in jsons {
@@ -222,11 +223,18 @@ pub(crate) fn read_annotations(
             continue;
         }
         let mut imgs = Vec::with_capacity(raw_images.len());
-        for im in raw_images {
+        for (row, im) in raw_images.into_iter().enumerate() {
             match im {
                 ParsedImage::Valid { id, file_name, declared } => imgs.push((id, file_name, declared)),
                 ParsedImage::Bad(msg) => {
                     skipped_image_rows += 1;
+                    if let Some(log) = &log {
+                        log.leave_out(
+                            format!("entry {} of `images`", row + 1),
+                            &path,
+                            IssueKind::BrokenLabel,
+                        );
+                    }
                     report.push(
                         IssueKind::BrokenLabel,
                         &path,
@@ -330,6 +338,9 @@ pub(crate) fn read_annotations(
         let mut images = Vec::with_capacity(first_row.len());
         for (row, (id, file, declared)) in p.images.iter().enumerate() {
             if let Some(kept_row) = dup_of[row] {
+                if let Some(log) = &log {
+                    log.leave_out(file, &p.path, IssueKind::Other);
+                }
                 report.push(
                     IssueKind::Other,
                     &p.path,

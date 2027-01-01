@@ -119,6 +119,13 @@ dataset without class names (counted from all labels then) is opened whole. `fol
 opens without checking train2017's 118 287 images (the probe of a file not opened before costs about 6 ms on our test
 machine (an i7-14700KF), 0.35 ms each at 28 threads: 40-50 s for train2017).
 
+`open_recorded(path, &opts, &splits)` is `open_splits` for a run that has to show what it was trained on
+([FORMAT.md](FORMAT.md#start-record-of-a-run)). It reads every file completely and keeps the SHA-256 of the bytes that
+were parsed or decoded, in a `FileLog` (`Dataset::file_log`): the images, the labels, and files such as `data.yaml`. It
+also lists the pictures that were left out, with the reason. From then on a picture has to have the same content each
+time it is read, in `get` and in the loader. Otherwise that read fails with `DataError::Changed`, and the loader does not
+put another picture in its place. The scan cache is not used, because it compares lengths and times only.
+
 ### Segmentation and pose labels
 
 Two readers beside `open` keep more than the box of each object, for the models of

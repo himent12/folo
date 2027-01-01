@@ -457,6 +457,8 @@ pub fn condense_model_file(file: &ModelFile, opts: &CondenseOptions) -> Result<(
         out_meta.extra.remove(key);
     }
 
+    // The network is no longer the one that the run trained.
+    out_meta.extra.remove(Metadata::START_RECORD);
     let mut stripped_tables = Vec::new();
     if plan.structural_changed {
         out_meta.metrics = None;

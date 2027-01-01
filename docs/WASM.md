@@ -953,6 +953,12 @@ score within 0.01), or does not reject bad inputs (detached buffers, wrong or ov
 - **f16 on WebGPU is opt-in** (`precision: "f16"`) and needs the adapter's `shader-f16` (Chrome exposes it on most
   desktop GPUs; WebGPU on D3D12 through Dawn may not). It is not benchmarked in the browser yet; natively it is a
   modest gain at large batches (docs/BENCHMARKS.md) and none at batch 1, which is what the page runs.
+- **Firefox before version 164 is slow on WebGPU.** Firefox 162, the 163 beta and ESR 153 check only every 100 ms
+  whether the GPU is done, unless the page sends it more work in the meantime. This can limit a page that waits for
+  each result before it sends the next image to about 10 results per second, however fast the GPU is. Firefox 164
+  (planned for January 2027) [fixes this](https://bugzilla.mozilla.org/show_bug.cgi?id=1870699). With an older version,
+  use Chrome for live video. We measured this on Linux with a software GPU and a tiny job, not with a FOLO model.
+  Windows and macOS use the same code, but we did not test them.
 - No video / webcam streaming helper yet (call `detect` per frame); no batching (`predictBatch`) in the JS API.
 - Segmentation, pose, oriented boxes, classification and depth have no presets, tiling, test-time augmentation or
   candidate-first decode, and load as f32 when asked for int8. On WebGPU they read back every output of the network,

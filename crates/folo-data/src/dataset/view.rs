@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{Dataset, Split};
+use super::{Dataset, FileLog, Split};
 use crate::bbox::BBox;
 use crate::error::{DataError, Result, bail_cfg};
 use crate::image::Sample;
@@ -234,6 +234,9 @@ impl Dataset for DatasetView {
     }
     fn encoded_image(&self, index: usize) -> Option<&Path> {
         self.base.encoded_image(self.known(index)?)
+    }
+    fn file_log(&self) -> Option<&Arc<FileLog>> {
+        self.base.file_log()
     }
 }
 

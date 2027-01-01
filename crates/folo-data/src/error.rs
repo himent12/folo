@@ -1,5 +1,6 @@
 //! Error type for the data pipeline.
 
+use crate::dataset::file_log;
 use std::path::PathBuf;
 
 /// Result alias used throughout folo-data.
@@ -46,6 +47,17 @@ pub enum DataError {
         crate::unfinished::MARKER
     )]
     Unfinished(PathBuf),
+    /// A file of a dataset opened with [`crate::open_recorded`] is not the one that was read then.
+    #[error(
+        "{} is not the file that was recorded when the dataset was opened: {message}",
+        crate::paths::shown(path)
+    )]
+    Changed {
+        /// The file.
+        path: PathBuf,
+        /// What is different.
+        message: String,
+    },
     /// An invalid configuration value.
     #[error("invalid config: {0}")]
     Config(String),
@@ -79,12 +91,20 @@ impl DataError {
 
 /// Guards `path` and reads its contents as raw bytes.
 pub(crate) fn read_guarded(path: &std::path::Path) -> Result<Vec<u8>> {
-    crate::guard::check(path).and_then(|()| crate::read::read_whole(path)).map_err(|e| DataError::io(path, e))
+    let bytes = crate::guard::check(path)
+        .and_then(|()| crate::read::read_whole(path))
+        .map_err(|e| DataError::io(path, e))?;
+    file_log::note(path, file_log::FileRole::Description, &bytes)?;
+    Ok(bytes)
 }
 
 /// Guards `path` and reads its contents as UTF-8 text.
 pub(crate) fn read_string_guarded(path: &std::path::Path) -> Result<String> {
-    crate::guard::check(path).and_then(|()| std::fs::read_to_string(path)).map_err(|e| DataError::io(path, e))
+    let text = crate::guard::check(path)
+        .and_then(|()| std::fs::read_to_string(path))
+        .map_err(|e| DataError::io(path, e))?;
+    file_log::note(path, file_log::FileRole::Description, text.as_bytes())?;
+    Ok(text)
 }
 
 /// Canonicalizes `path`, mapping errors to [`DataError::Io`].

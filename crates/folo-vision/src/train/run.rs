@@ -43,7 +43,11 @@ impl Trainer {
     /// Run to the end (all epochs, early stopping, or the stop flag).
     pub fn run(&mut self) -> Result<TrainSummary> {
         self.check_at_boundary()?;
-        let r = self.run_unreported();
+        config_error_if!(
+            self.cfg.start_record && self.swarm.is_some(),
+            "start_record works on one machine, with one or more devices; this run is one worker of several"
+        );
+        let r = self.keep_start_record().and_then(|()| self.run_unreported());
         self.report_end(r)
     }
 
