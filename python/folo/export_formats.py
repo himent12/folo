@@ -266,8 +266,9 @@ class _Request:
         if spec.name != "folo":
             # Boxes in pixels and scores in 0..1 cannot share one int8 scale, so rknn int8 keeps the raw outputs apart.
             self.onnx.setdefault("decode", not (spec.name == "ncnn" or self.int8 and spec.name == "rknn"))
-        if self.half and spec.name in ("onnx", "triton") and not (
-            self.options.get("tensorrt") or self.options.get("backend") == "tensorrt"
+        if self.half and (
+            drivers.reads_fp16_from_the_graph(self.tool()) if self.tools == _TENSORRT_TOOLS
+            else spec.name in ("onnx", "triton") and not self.options.get("tensorrt")
         ):
             self.onnx["half"] = True  # The others get an f32 graph and lower the precision themselves.
 

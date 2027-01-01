@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json, os, shutil, subprocess, sys, unittest
+import json, os, re, shutil, subprocess, sys, unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
@@ -18,10 +18,11 @@ IMAGES, DETECTIONS = TensorSpec("images", "float", ("batch", 3, 64, 64)), Tensor
 
 def fake_onnx(weights: Any, format: str, output: Path, *, lib: Any = None, **options: Any) -> folo.ExportResult:
     """Stands in for the native ONNX export, and reports the tensors the way it does."""
-    Path(output).write_bytes(b"onnx")
     batch, dtype = "batch" if options.get("dynamic_batch") else options.get("batch", 1), "float16" if options.get("half") else "float"
+    Path(output).write_text("onnx float16" if options.get("half") else "onnx")
     o2o = options.get("head") == "o2o"
-    outputs = [{"name": "detections", "dtype": dtype, "shape": [batch, 84, 6]}] if options.get("decode") else [
+    # The final boxes of a one-to-one head stay in full precision.
+    outputs = [{"name": "detections", "dtype": "float" if o2o else dtype, "shape": [batch, 84, 6]}] if options.get("decode") else [
         {"name": "box_raw", "dtype": dtype, "shape": [batch, 64, 84]}, {"name": "cls_raw", "dtype": dtype, "shape": [batch, 2, 84]}]
     data = {"path": str(output), "format": "onnx", "opset": 17, "imgsz": options.get("imgsz"), "arch": "folo-n", "head": "o2o" if o2o else "o2m",
             "inputs": [{"name": "images", "dtype": dtype, "shape": [batch, 3, 64, 64]}], "outputs": outputs}
@@ -192,14 +193,20 @@ class TestConverters(_Case):
     def program(self, name: str, body: str) -> None:
         _helpers.write_program(self.bin / name, f"import json, pathlib, sys\nargs = sys.argv[1:]\n{body}\n")
 
+    def trtexec(self, *switches: str) -> None:
+        """TensorRT's program, which lists ``switches`` in its help. Its engines hold the graph and the options it was given."""
+        listed = "".join(f"  {name}    what it does\n" for name in ("--saveEngine=<file>", *switches))
+        self.program("trtexec", f"if args == ['--help']: sys.exit(print({listed!r}))\n"
+                     "graph, engine = (pathlib.Path(a.split('=')[1]) for a in args[:2])\nengine.write_text(' '.join((graph.read_text(), *args[2:])))")
+
     def test_programs(self) -> None:
-        self.program("trtexec", "pathlib.Path(args[1].split('=')[1]).write_text(' '.join(args[2:]))")
+        self.trtexec("--fp16")
         self.program("pnnx", "[pathlib.Path(a.split('=')[1]).write_text(a[:8]) for a in args[2:4]]")
         self.program("mnnconvert", "pathlib.Path(args[args.index('--MNNModel') + 1]).write_text(' '.join(args[6:]))")
         self.program("onnx2tf", "out = pathlib.Path(args[3]); out.mkdir()\nfor bits in (16, 32): (out / f'model_float{bits}.tflite').write_text(str(bits))")
         results = {name: self.model.export(name, half=True) for name in ("tensorrt", "ncnn", "mnn", "tflite")}
         read = {name: [Path(f).read_text() for f in r.files if not f.endswith("metadata.json")] for name, r in results.items()}
-        self.assertEqual(read, {"tensorrt": ["--fp16"], "ncnn": ["ncnnbin=", "ncnnpara"], "mnn": ["--bizCode folo --fp16"], "tflite": ["16"]})
+        self.assertEqual(read, {"tensorrt": ["onnx --fp16"], "ncnn": ["ncnnbin=", "ncnnpara"], "mnn": ["--bizCode folo --fp16"], "tflite": ["16"]})
         for name, result in results.items():
             self.assertEqual((result.format, result.dtype, result.validated, result.raw_json["validated"]), (name, "f16", False, False))
             self.assertEqual(result.bytes, sum(Path(f).stat().st_size for f in result.files))
@@ -209,12 +216,13 @@ class TestConverters(_Case):
                                 "outputs": [{"name": "out0", "tensor": "box_raw"}, {"name": "out1", "tensor": "cls_raw"}]})
 
     def test_an_engine_has_a_card_next_to_it(self) -> None:
-        self.program("trtexec", "pathlib.Path(args[1].split('=')[1]).write_text(' '.join(args[2:]))")
+        self.trtexec("--fp16")
         result = self.model.export("tensorrt", head="o2o")
         card = Path(result.files[1])
         self.assertEqual([Path(f).name for f in result.files], ["m.engine", "m.metadata.json"])
         about = json.loads(card.read_text())
         self.assertEqual((about["names"], about["head"], about["end_to_end"], about["dfl_margin"]), ({"0": "cat", "1": "dog"}, "o2o", True, 0))
+        self.assertEqual(about["input_type"], "float32")
         self.model.export("tensorrt")
         self.assertFalse(json.loads(card.read_text())["end_to_end"])
         card.write_text('{"mine": 1}')
@@ -314,22 +322,82 @@ class TestConverters(_Case):
         with self.assertRaisesRegex(folo.FoloError, "could not read the ONNX model"): self.model.export("rknn")
         self.assertEqual(converter.release.call_count, 5)
 
-    def test_tensorrt_in_python(self) -> None:
-        trt = mock.MagicMock()
+    def tensorrt(self, **flags: str) -> Any:
+        """TensorRT's Python package with these builder flags. A mock alone would seem to have every flag."""
+        trt = mock.MagicMock(BuilderFlag=SimpleNamespace(**flags))
         trt.OnnxParser.return_value.parse.return_value = True
         trt.Builder.return_value.build_serialized_network.return_value = b"engine"
-        trt.NetworkDefinitionCreationFlag = SimpleNamespace()  # TensorRT 10: explicit batches only.
+        trt.NetworkDefinitionCreationFlag = SimpleNamespace()  # TensorRT 10 and newer: explicit batches only.
         self.modules(tensorrt=trt)
+        return trt
+
+    def test_tensorrt_in_python(self) -> None:
+        trt = self.tensorrt(FP16="fp16")
         result = self.model.export("tensorrt", dynamic=True, batch=4, half=True)
         self.assertEqual(Path(result.path).read_bytes(), b"engine")
+        trt.Builder.return_value.create_builder_config.return_value.set_flag.assert_called_once_with("fp16")
+        trt.OnnxParser.return_value.parse.assert_called_once_with(b"onnx")
         trt.Builder.return_value.create_network.assert_called_once_with()
         trt.Builder.return_value.create_optimization_profile.return_value.set_shape.assert_called_once_with("images", (1, 3, 64, 64), (4, 3, 64, 64), (4, 3, 64, 64))
         trt.OnnxParser.return_value.parse.return_value = False
         trt.OnnxParser.return_value.num_errors = 0
         with self.assertRaisesRegex(folo.FoloError, "cannot read the ONNX model"): self.model.export("tensorrt")
 
+    def test_tensorrt_without_a_switch_for_fp16_gets_an_fp16_graph(self) -> None:
+        """TensorRT 11 takes the types from the graph: an FP32 graph would silently give an FP32 engine called -f16."""
+        self.trtexec()
+        result = self.model.export("tensorrt", half=True)
+        self.assertEqual((Path(result.path).name, Path(result.path).read_text()), ("m-f16.engine", "onnx float16"))
+        self.assertEqual(json.loads(Path(result.files[1]).read_text())["input_type"], "float16")
+        self.assertEqual(Path(self.model.export("tensorrt").path).read_text(), "onnx")
+        root = Path(self.model.export("triton", backend="tensorrt", name="shapes", half=True, max_batch_size=0).path)
+        self.assertEqual((root / "shapes/1/model.plan").read_text(), "onnx float16")
+        self.assertEqual((root / "shapes/config.pbtxt").read_text().count("TYPE_FP16"), 2)
+        root = Path(self.model.export("triton", self.tmp / "final", backend="tensorrt", name="shapes", half=True, head="o2o").path)
+        self.assertEqual(re.findall("TYPE_FP[0-9]+", (root / "shapes/config.pbtxt").read_text()), ["TYPE_FP16", "TYPE_FP32"])
+        # The program goes before the package, also when they are different versions.
+        self.tensorrt(FP16="fp16")
+        self.assertEqual(Path(self.model.export("tensorrt", half=True).path).read_text(), "onnx float16")
+
+    def test_an_fp16_engine_shows_that_its_convolutions_run_in_fp16(self) -> None:
+        trt = self.tensorrt()
+        told = trt.Runtime.return_value.deserialize_cuda_engine.return_value.create_engine_inspector.return_value.get_engine_information
+        def layer(name: str, *types: str, key: str = "Datatype", **kind: str) -> Dict[str, Any]:
+            return {"Name": name, **kind, "Inputs": [{"Name": "x", key: t, "Format": "(NHWC) Channel major format"} for t in types]}
+
+        # As TensorRT 11.2 lists them. The last step decodes the boxes and reads both types, and its name can say anything.
+        conv, decode = layer("node_conv2d_myl0_2", "Half", LayerType="correlation"), layer("/head/Conv_myl0_9", "Float", "Half", LayerType="kgen")
+        joined = "__myl_CorrMulTanhMulAdd_myl0_7"
+        older = layer("a", "N FP16", key="Format/Datatype", LayerType="CaskConvolution", ParameterType="Convolution")
+        other = layer("__myl_MulAdd_myl0_8", "Float", LayerType="fusion")
+        for layers in ([conv, decode, "text"], [older, decode], [conv, layer(joined, "Half", LayerType="fusion"), other], [layer("__myl_conv_0", "Half"), layer("__myl_Convert_1", "Float")]):
+            told.return_value = json.dumps({"Layers": layers})
+            with self.subTest(layers): self.assertEqual(Path(self.model.export("tensorrt", half=True).path).read_bytes(), b"engine")
+        trt.OnnxParser.return_value.parse.assert_called_with(b"onnx float16")
+        trt.Builder.return_value.create_builder_config.return_value.set_flag.assert_not_called()
+        wrong, unseen = layer("b", "Float", LayerType="correlation"), layer(joined, "Float", LayerType="fusion")
+        for layers, found in (
+            ([conv, wrong], "Float, Half"), ([conv, unseen], "Float, Half"), ([layer("Mul", "Half")], "no type at all"), (["Conv_0"], "no type at all"),
+            ([layer("a", "BFloat16", LayerType="correlation")], "BFloat16"), ([layer("/decode/Conv", "Half", LayerType="kgen")], "no type at all"),
+            ([conv, layer("b", LayerType="correlation")], "Half, no type at all"), ([conv, layer("__myl_conv_1", "Float")], "Float, Half"),
+        ):
+            told.return_value = json.dumps({"Layers": layers})
+            with self.subTest(found), self.assertRaisesRegex(folo.FoloError, f"should read FP16, but it lists {found}"): self.model.export("tensorrt", half=True)
+
+    def test_tensorrt_that_does_not_tell_how_it_builds_fp16(self) -> None:
+        self.assertIn("(TensorRT 11 and newer: without --fp16, from an FP16 graph): trtexec", str(self.model.export("tensorrt", half=True, dry_run=True)))
+        self.assertNotIn("FP16 graph", str(self.model.export("tensorrt", dry_run=True)))
+        for broken in ("sys.exit('libcuda.so.1 is missing')", "print('  --saveEngine=<file>'); sys.exit('libcuda.so.1 is missing')"):
+            self.program("trtexec", broken)
+            with self.subTest(broken), self.assertRaisesRegex(folo.FoloError, r"does not list its options \(exit code 1\):\n(.|\n)*libcuda.so.1 is missing"):
+                self.model.export("tensorrt", half=True)
+        (self.bin / "trtexec").unlink(missing_ok=True)
+        (self.bin / "trtexec.cmd").unlink(missing_ok=True)
+        self.modules(tensorrt=SimpleNamespace())
+        with self.assertRaisesRegex(folo.FoloError, "cannot load TensorRT"): self.model.export("tensorrt", half=True)
+
     def test_triton_runs_an_engine_with_the_tensorrt_backend(self) -> None:
-        self.program("trtexec", "pathlib.Path(args[1].split('=')[1]).write_text(' '.join(args[2:]))")
+        self.trtexec("--fp16")
         root = Path(self.model.export("triton", backend="tensorrt", name="shapes", version=3, half=True, max_batch_size=2).path)
         self.assertEqual(sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()),
                          ["shapes/3/model.plan", "shapes/config.pbtxt", "shapes/labels.txt"])
