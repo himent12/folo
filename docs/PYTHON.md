@@ -25,9 +25,9 @@ There are three ways to use it:
 
 ## Install a release wheel
 
-A [release](https://github.com/himent12/folo/releases) with programs has one wheel for each platform that was built. A
-wheel holds the SDK, the native library and the `folo` program with Studio embedded, so it needs no Rust and no other
-package:
+A [release](https://github.com/himent12/folo/releases) with programs has the wheels that were built successfully, at
+most one for each platform. A wheel holds the SDK, the native library and the `folo` program with Studio embedded, so it
+needs no Rust and no other package:
 
 ```sh
 pip install https://github.com/himent12/folo/releases/download/v0.1.0/folo-0.1.0-py3-none-manylinux_2_28_x86_64.whl
@@ -333,8 +333,9 @@ model.track(frames, tracker={"track_buffer": 60}, stream=True)                  
 
 Video files and streams are tracked with ByteTrack. For the others, decode the frames and pass them. The tracker
 counts the frames it gets, not the time. So with `vid_stride=N` for a video, or when you pass only every `N`th frame,
-divide `track_buffer` by `N` to remember a hidden object for about the same time. Fast objects need a small `N` to
-keep their `id` ([CLI.md](CLI.md)).
+divide `track_buffer` by `N` to remember a hidden object for about the same time. It has to stay a whole number, such as
+`tracker={"track_buffer": max(1, round(30 / N))}` for the default of 30. Fast objects need a small `N` to keep their `id`
+([CLI.md](CLI.md)).
 
 `persist=True` is for one camera: frames of a second one would continue the tracks of the first and mix them. Several
 cameras can share one model if each has its own [`folo.Tracker`](#multi-object-tracking):
