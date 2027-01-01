@@ -51,6 +51,19 @@ pub fn uses_avx512() -> bool {
     }
 }
 
+/// Whether an `m x n` GEMM of depth `k` takes two adjacent `NR`-wide column panels at once (the AVX-512F kernel).
+pub(crate) fn pairs_panels(m: usize, n: usize, k: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        pair::enabled(m, n, k.min(KC))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (m, n, k);
+        false
+    }
+}
+
 /// Rows of a micro-tile.
 pub const MR: usize = 6;
 /// Columns of a micro-tile.

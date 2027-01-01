@@ -272,6 +272,11 @@ the result.
   `2 * blocks <= threads` or `blocks < 2 * threads && C · O >= 8192`; when `blocks * ⌈O / MR⌉ < threads` with
   `C · O >= 8192` (e.g., coarse P5 maps on high-thread-count hybrid CPUs), it also parallelizes across the `XI`
   independent GEMM planes before parallel output transforms, preserving bitwise determinism across thread counts.
+- Where the AVX-512 kernel can run (at least 32 input and 6 output channels, more than 16 tiles), blocks are 32 tiles
+  wide, because it takes two 16-wide panels at once, and the last block multiplies only as many panels as it has tiles
+  for. A block keeps its L2-sized width if 32 would give the busiest thread more columns, or if its planes would take
+  more than 2 MiB (from 456 channels in and out together in F(4x4)). On AVX2, maps with up to 128 channels in and out
+  together mostly use blocks of 16. `cpu/conv/winograd_blocks.rs` decides, and no width changes a bit of the result.
 - A worker's own scratch for the transformed planes starts on a cache line (`with_aligned_scratch`), here, in F(4x4)
   and in the stride-2 polyphase kernel, as do the Winograd input planes that workers share. Windows aligns a small
   `Vec` to only 16 bytes, so AVX2 loads could straddle two lines.

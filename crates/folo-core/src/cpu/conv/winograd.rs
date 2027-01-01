@@ -2,18 +2,18 @@
 //! plus shared Winograd weight transform, tiling, row-segment loading, GEMM runner, and block-parallel driver
 //! reused by [`super::winograd4`].
 
+use super::winograd_blocks::{block_tiles, two_passes};
 use super::{ChannelEpilogue, ConvGeom, ConvInput, for_each_image};
 use crate::cpu::elementwise::SendPtr;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::gemm::apply_bias_act_avx2;
-use crate::cpu::gemm::{MR, NR, gemm_packed_a_strided_b_serial, with_aligned_scratch};
+use crate::cpu::gemm::{MR, NR, gemm_packed_a_strided_b_serial, pairs_panels, with_aligned_scratch};
 #[cfg(target_arch = "x86_64")]
 pub(super) use crate::cpu::has_avx2_fma;
 use crate::cpu::{par_for, run_par};
 
 /// Tiles a segment of one tile row is processed in at most (stack buffers).
 pub(super) const SEG: usize = 64;
-const BLOCK_FLOATS: usize = 1 << 18;
 const MAX_CHANNELS: usize = 4096;
 
 /// Whether `g` has the 3x3 stride-1 dilation-1 single-group shape Winograd handles.
@@ -136,13 +136,15 @@ pub(super) enum Tiles<'a> {
     List(&'a [u32]),
 }
 
-/// One block of tiles `t0..t1` inside `ts`, padded to `tb` columns (multiple of `NR`).
+/// One block of tiles `t0..t1` inside `ts`, padded to `tb` columns (multiple of `NR`). The GEMMs multiply the first
+/// `cols` of them.
 #[derive(Clone, Copy)]
 pub(super) struct TileBlock<'a> {
     pub ts: Tiles<'a>,
     pub t0: usize,
     pub t1: usize,
     pub tb: usize,
+    pub cols: usize,
 }
 
 impl TileBlock<'_> {
@@ -182,16 +184,17 @@ fn run_winograd_gemms<const XI: usize>(
     os: std::ops::Range<usize>,
     pm: usize,
     c: usize,
-    tb: usize,
+    blk: TileBlock<'_>,
     m: &mut [f32],
 ) {
-    let mo = os.len();
+    let (mo, tb) = (os.len(), blk.tb);
     debug_assert!(os.start.is_multiple_of(MR));
     let (p0, p1) = (os.start / MR, os.end.div_ceil(MR));
     for xi in 0..XI {
         let a = &u[(xi * pm + p0) * c * MR..(xi * pm + p1) * c * MR];
         let b = &v[xi * c * tb..(xi + 1) * c * tb];
-        gemm_packed_a_strided_b_serial(mo, tb, c, a, b, tb, &mut m[xi * mo * tb..(xi + 1) * mo * tb], tb);
+        let m = &mut m[xi * mo * tb..(xi + 1) * mo * tb];
+        gemm_packed_a_strided_b_serial(mo, blk.cols, c, a, b, tb, m, tb);
     }
 }
 
@@ -235,36 +238,26 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
         }
         let planes = x.planes(img, hw);
         let planes_ref = &planes;
-        let cache = (BLOCK_FLOATS / (XI * (c + o))).max(NR) / NR * NR;
-        let spread = tiles.div_ceil(threads.max(1)).div_ceil(NR).max(1) * NR;
-        let tb = cache.min(spread).clamp(NR, MAX_MULT * NR);
-        // A single 16-column GEMM panel per task keeps the transformed working
-        // set small and gives work stealing room to balance faster and slower
-        // cores. Small channel counts need several panels per worker to
-        // amortize the extra dispatches. Keep wide serial blocks and the
-        // AVX-512 GEMM kernel's paired panels intact.
+        let pair = pairs_panels(o, 2 * NR, c);
         #[cfg(target_arch = "x86_64")]
-        let min_panels = if c + o >= 96 { 1 } else { 3 };
-        #[cfg(target_arch = "x86_64")]
-        let tb = if (threads > 1 || !g.w.is_multiple_of(16))
-            && tiles >= NR * threads * min_panels
-            && c + o <= 128
+        let narrow = !pair
+            && (threads > 1 || !g.w.is_multiple_of(16))
             && matches!(ts, Tiles::All(_))
             && g.p.padding == [1, 1]
             && g.h.is_multiple_of(TILE)
             && g.w.is_multiple_of(TILE)
-            && has_avx2_fma()
-            && !crate::cpu::gemm::uses_avx512()
-        {
-            NR
-        } else {
-            tb
-        };
+            && has_avx2_fma();
+        #[cfg(not(target_arch = "x86_64"))]
+        let narrow = false;
+        let tb = block_tiles((tiles, threads), (c, o), (XI, MAX_MULT), (pair, narrow));
         let blocks = tiles.div_ceil(tb);
-        let blk = |b: usize| TileBlock { ts, t0: b * tb, t1: ((b + 1) * tb).min(tiles), tb };
+        let blk = |b: usize| {
+            let (t0, t1) = (b * tb, ((b + 1) * tb).min(tiles));
+            TileBlock { ts, t0, t1, tb, cols: if pair { (t1 - t0).next_multiple_of(NR) } else { tb } }
+        };
         let optr = SendPtr(out_img.as_mut_ptr());
         let optr = &optr;
-        if threads > 1 && (2 * blocks <= threads || (blocks < 2 * threads && c.saturating_mul(o) >= 8192)) {
+        if two_passes(blocks, threads, (c, o)) {
             let (cparts, vlen) = (threads.div_ceil(blocks).min(c.div_ceil(8)).max(1), XI * c * tb);
             let mut vall = crate::cpu::alloc_uninit(blocks * vlen + 16);
             let off = vall.as_ptr().align_offset(64).min(16);
@@ -296,7 +289,7 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
                         let m_dst = unsafe {
                             std::slice::from_raw_parts_mut(mptr.0.add(m_base + xi * mo * tb), mo * tb)
                         };
-                        gemm_packed_a_strided_b_serial(mo, tb, c, a, bv, tb, m_dst, tb);
+                        gemm_packed_a_strided_b_serial(mo, blk(b).cols, c, a, bv, tb, m_dst, tb);
                     }
                 });
                 let mall_ref = &mall;
@@ -322,7 +315,7 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
                     let v = &vall_ref[b * vlen..(b + 1) * vlen];
                     with_aligned_scratch(XI * (o1 - o0) * tb, |m| {
                         let m = &mut m[..XI * (o1 - o0) * tb];
-                        run_winograd_gemms::<XI>(u, v, o0..o1, pm, c, tb, m);
+                        run_winograd_gemms::<XI>(u, v, o0..o1, pm, c, blk(b), m);
                         out_tx(m, o0..o1, blk(b), planes_ref, optr.0);
                     });
                 });
@@ -334,7 +327,7 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
             with_aligned_scratch(XI * (c + o) * tb, |buf| {
                 let (v, m) = buf[..XI * (c + o) * tb].split_at_mut(XI * c * tb);
                 in_tx(planes_ref, 0, blk(b), v.as_mut_ptr());
-                run_winograd_gemms::<XI>(u, v, 0..o, pm, c, tb, m);
+                run_winograd_gemms::<XI>(u, v, 0..o, pm, c, blk(b), m);
                 out_tx(m, 0..o, blk(b), planes_ref, optr.0);
             });
         });

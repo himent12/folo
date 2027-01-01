@@ -505,7 +505,8 @@ impl Grid {
         };
         let make_blk = |b: usize, tb: usize| {
             let (t0, t1) = (b * tb, ((b + 1) * tb).min(tiles));
-            TileBlock { ts: Tiles::All(tiles), t0, t1, tb: (t1 - t0).next_multiple_of(NR) }
+            let tb = (t1 - t0).next_multiple_of(NR);
+            TileBlock { ts: Tiles::All(tiles), t0, t1, tb, cols: tb }
         };
         let o_range = |part: usize, base_s: usize, rem_s: usize| {
             let s0 = part * base_s + part.min(rem_s);
