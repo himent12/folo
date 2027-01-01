@@ -23,6 +23,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   not part of Windows. The Python wheel never needed it.
 - The label of two objects close to each other no longer hides the line between them in `DistanceCalculator.draw`
   ([docs/PYTHON.md](docs/PYTHON.md)).
+- A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
+  had ended, for example during a long validation. It is now `interrupted`, like the runs that were waiting, and its
+  log says how to resume it ([docs/API.md](docs/API.md)).
 
 ### Changed
 - `main` now has the development version `0.2.0-dev` (`0.2.0.dev0` in Python wheels) and no longer calls itself 0.1.0.
