@@ -9,6 +9,9 @@ use crate::error::{Error, Result};
 
 const TAPS_NS: u8 = 2;
 const TAPS_CACHE_CAP: usize = 32;
+/// Uploads of packed RGB up to this size are copied on the calling thread. Waking the pool and waiting for it would
+/// take longer than its threads save. A 640x640 image fits.
+const COPY_HERE_MAX: usize = 1280 << 10;
 /// `u8` pixel → network input (product, not `/ 255`, matching the device letterbox bit for bit).
 pub(super) const INV_255: f32 = 1.0 / 255.0;
 
@@ -227,6 +230,12 @@ fn upload_images(imgs: &[ImageView<'_>], device: Device) -> Result<Vec<Tensor>> 
     Ok(out)
 }
 
+/// Whether an upload of `total` bytes is copied on the calling thread. Pixels that are converted on the way cost more
+/// per byte, so they go to the pool.
+fn copies_here(total: usize, imgs: &[ImageView<'_>]) -> bool {
+    total <= COPY_HERE_MAX && imgs.iter().all(ImageView::is_packed_rgb)
+}
+
 fn upload_run(ctx: &folo_gpu::GpuContext, imgs: &[ImageView<'_>], device: Device) -> Result<Vec<Tensor>> {
     let (mut offsets, mut total) = (Vec::with_capacity(imgs.len()), 0usize);
     for im in imgs {
@@ -245,6 +254,9 @@ fn upload_run(ctx: &folo_gpu::GpuContext, imgs: &[ImageView<'_>], device: Device
     };
     let (buf, ()) = ctx
         .upload_with(total as u64, |dst| {
+            if copies_here(total, imgs) {
+                return fill(0, dst);
+            }
             let body = dst.len() / CHUNK * CHUNK;
             let (chunks, tail) = dst.split_at(body);
             let (chunks, _) = chunks.into_chunks::<CHUNK>();
@@ -288,6 +300,48 @@ mod tests {
     use super::*;
     use crate::decode::make_anchors;
     use crate::model::lazy_gpu::{device_bins, device_decode_consts};
+
+    #[test]
+    fn only_small_uploads_of_packed_rgb_are_copied_on_the_calling_thread() {
+        let data = vec![0; 4 * 640 * 640];
+        let rgb = |w: u32, h: u32| ImageView::rgb(w, h, &data[..(3 * w * h) as usize]).unwrap();
+        let here = |imgs: &[ImageView<'_>]| copies_here(imgs.iter().map(ImageView::rgb_len).sum(), imgs);
+        assert!(here(&[rgb(640, 640)]) && here(&[rgb(640, 320); 2]));
+        assert!(!here(&[rgb(640, 480); 2]), "the limit holds for all images together");
+        assert!(copies_here(COPY_HERE_MAX, &[]) && !copies_here(COPY_HERE_MAX + 1, &[]));
+        let rgba = ImageView::rgba(64, 64, &data[..4 * 64 * 64]).unwrap();
+        let gaps = ImageView::rgb_with_stride(64, 64, &data[..200 * 64], 200).unwrap();
+        assert!(!here(&[rgba]) && !here(&[gaps]) && !here(&[rgb(64, 64), rgba]));
+    }
+
+    #[test]
+    fn uploads_on_either_side_of_the_limit_hold_the_bytes_of_their_images() {
+        let Ok(dev) = folo_gpu::init() else { return };
+        let Some(ctx) = folo_gpu::context_for(dev) else { return };
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            return;
+        }
+        let make = |w: u32, h: u32| {
+            let data = (0..w * h * 3).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+            Image::from_raw(w, h, data).unwrap()
+        };
+        // The widest row that is padded to exactly the limit, then one pixel more, and two images that only pass it
+        // together. Most byte counts are no multiple of 4.
+        let most = (COPY_HERE_MAX / 3) as u32;
+        for sizes in [
+            &[(most, 1)][..],
+            &[(most + 1, 1)],
+            &[(201, 131), (17, 9), (333, 77)],
+            &[(501, 601), (17, 9), (499, 603)],
+        ] {
+            let imgs: Vec<Image> = sizes.iter().map(|&(w, h)| make(w, h)).collect();
+            let views: Vec<ImageView<'_>> = imgs.iter().map(Into::into).collect();
+            for (got, img) in upload_images(&views, dev).unwrap().iter().zip(&imgs) {
+                let got = got.to_device(Device::Cpu).unwrap().to_vec::<u8>().unwrap();
+                assert!(got == img.data, "{}x{} of {sizes:?}", img.width, img.height);
+            }
+        }
+    }
 
     #[test]
     fn mirrored_sampling_matches_a_finished_canvas_in_both_cache_orders() {
