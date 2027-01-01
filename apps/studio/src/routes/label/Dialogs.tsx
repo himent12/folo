@@ -15,7 +15,7 @@ import { hasFeature } from '$lib/api/queue';
 import type { Dataset, LabelDatasetRequest, LabelImage, LabelJob, LabelSplitStrategy, LabelSplitSummary, SystemInfo, UpdateLabelJob } from '$lib/api/types';
 import { classColor } from '$lib/design/tokens';
 import { count, num } from '$lib/format';
-import { CLASSES_MAX, classChangeError, classesError, folderPath, folderPathError, INSTRUCTIONS_MAX, JOB_NAME_MAX, LABEL_FEATURE } from '$lib/label';
+import { CLASSES_MAX, classChangeError, classesError, folderPath, folderPathError, INSTRUCTIONS_MAX, JOB_NAME_MAX } from '$lib/label';
 import { href, router } from '$lib/router';
 import { TOUCH_ONLY } from '$lib/shell/shortcuts';
 import Button from '$lib/ui/Button';

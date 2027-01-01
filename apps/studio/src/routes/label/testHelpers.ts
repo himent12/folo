@@ -7,12 +7,12 @@ import { MockApi, type Scenario } from '$lib/api/mock';
 import type { LabelImage } from '$lib/api/types';
 import { parse, router } from '$lib/router';
 import {
-  button, chooseOpt, click as baseClick, deferred, goRoute, hoverTooltip, pressKey as basePressKey, qa, qMust as q,
+  button, chooseOpt, click as baseClick, deferred, hoverTooltip, pressKey as basePressKey, qa, qMust as q,
   stubClientSize as baseStubClientSize, stubMatchMedia, submitBtn, submitFormSync, text, typeIn as typeInput, until, useRouteDom, why,
 } from '../routeTestHarness.testing';
 import LabelJobPage from '../LabelJob';
 
-export { button, chooseOpt, deferred, goRoute, hoverTooltip, q, qa, submitBtn, text, typeInput, until, why };
+export { button, chooseOpt, deferred, hoverTooltip, q, qa, submitBtn, text, typeInput, until, why };
 
 type LabelDomEnv = ReturnType<typeof useLabelDom>;
 

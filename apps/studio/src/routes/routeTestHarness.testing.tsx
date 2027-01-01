@@ -75,7 +75,8 @@ function runCleanup(fn: (run: (step: () => void) => void) => void): void {
   run(views.reset); run(() => vi.restoreAllMocks()); run(() => vi.unstubAllGlobals());
   run(() => { activeWasmFallback = null; }); run(resetWasmProbe);
   run(subcase.reset); run(revokePendingBlobUrls); run(() => vi.useRealTimers());
-  run(clearToasts);
+  for (const t of [...toast.items]) run(() => toast.dismiss(t.id));
+  run(() => toast.hold(false));
   fn(run);
   if (hasErr) throw firstErr;
 }
@@ -364,9 +365,9 @@ export async function submitForm(root: ParentNode): Promise<void> {
 export function hoverTooltip(el: Element, useFakeTimers = false): string {
   if (useFakeTimers) vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   try {
-    el.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })); vi.advanceTimersByTime(500);
+    el.dispatchEvent(new PointerEvent('pointerenter')); vi.advanceTimersByTime(500);
     const tip = document.getElementById('folo-tooltip')?.textContent ?? '';
-    el.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true })); vi.advanceTimersByTime(200);
+    el.dispatchEvent(new PointerEvent('pointerleave')); vi.advanceTimersByTime(200);
     return tip;
   } finally { if (useFakeTimers) vi.useRealTimers(); }
 }
