@@ -45,6 +45,10 @@ command below works as `cargo folo` from the checkout. You can also put the buil
 (`target/release/folo`, or `cargo install --locked --path crates/folo-cli`). See
 [how to build with Studio](HOME.md#install).
 
+On a computer with few cores the build takes much longer, and its last step can look as if it hangs. Use
+`cargo install --locked --path crates/folo-cli --profile fast` there. It skips the optimisation across crates. On a Mac
+with 3 cores and 7 GB of memory it took 18 minutes instead of 33.
+
 **Check your GPU** with `folo doctor`. Training at speed needs a GPU with Vulkan, DX12 or Metal. The GPU kernels are
 FOLO's own WGSL on wgpu. Without a usable GPU, `--device auto` falls back to the CPU, which is about 25× slower to train.
 `folo doctor` lists your GPU adapters and the one FOLO picks (`FOLO uses [0] NVIDIA GeForce RTX 4080 SUPER
