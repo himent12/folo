@@ -67,6 +67,7 @@ test used rectangular letterboxing, a target side of 640 pixels and the first 12
 The log gives one end-to-end time for each configuration without identifying it as
 a mean or a median. We preserve those times below. The last column shows separate
 [batch-32 validation runs](../BENCHMARKS.md#gpu-results) on all 5,000 photos with square inputs.
+Their record does not say which steps the timer covered.
 
 | Packed model | Precision | Batch-one GPU timing | Full prediction including JPEG and postprocessing (statistic unspecified) | Validation time (batch 32, FP32) |
 |---|---|---:|---:|---:|
