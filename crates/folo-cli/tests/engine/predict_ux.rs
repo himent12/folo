@@ -255,6 +255,24 @@ fn globs_expand_in_name_order_and_must_match() {
 }
 
 #[test]
+fn a_folder_without_images_is_named() {
+    let t = fixture("cli-predict-no-images");
+    std::fs::create_dir(t.join("none")).unwrap();
+    let e = t.err_msg(3, "path_not_found", "no images found in ", "predict --model @model.folo @none");
+    assert!(vs(&e["message"]).ends_with("/none"), "{e}");
+    for (splits, end) in [
+        ("val: gone", "/data.yaml has no val images: val path \"gone\" does not exist"),
+        // The missing folder of another split is not the reason.
+        ("val: none\ntest: gone", "/data.yaml has no val images"),
+    ] {
+        std::fs::write(t.join("data.yaml"), format!("train: in\n{splits}\nnames: [a]\n")).unwrap();
+        let val = "val --model @model.folo --data @data.yaml";
+        let e = t.err_msg(1, "invalid_dataset", "has no val images", val);
+        assert!(vs(&e["message"]).ends_with(end), "{e}");
+    }
+}
+
+#[test]
 fn a_number_opens_the_webcam_through_ffmpeg() {
     let tiny = tiny_run();
     let (_, img0, img1) = tiny.validation_pair();
