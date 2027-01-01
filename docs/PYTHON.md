@@ -25,8 +25,9 @@ There are three ways to use it:
 
 ## Install a release wheel
 
-Each [release](https://github.com/himent12/folo/releases) has one wheel per platform. A wheel holds the SDK, the
-native library and the `folo` program with Studio embedded, so it needs no Rust and no other package:
+A [release](https://github.com/himent12/folo/releases) with programs has one wheel for each platform that was built. A
+wheel holds the SDK, the native library and the `folo` program with Studio embedded, so it needs no Rust and no other
+package:
 
 ```sh
 pip install https://github.com/himent12/folo/releases/download/v0.1.0/folo-0.1.0-py3-none-manylinux_2_28_x86_64.whl
@@ -38,7 +39,7 @@ folo doctor
 |---|---|
 | Windows x64 | `win_amd64.whl` |
 | Linux x86_64, glibc 2.28 or newer | `manylinux_2_28_x86_64.whl` |
-| Linux arm64, glibc 2.28 or newer | `manylinux_2_28_aarch64.whl` |
+| Linux arm64, glibc 2.28 or newer, when the release has it | `manylinux_2_28_aarch64.whl` |
 | macOS 11 or newer on Apple silicon, when the release has it | `macosx_11_0_arm64.whl` |
 
 This page describes `main`. For a release's wheel, read it at the release's tag, such as
