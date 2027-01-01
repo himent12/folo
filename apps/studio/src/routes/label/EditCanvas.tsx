@@ -1,6 +1,7 @@
 /** Labeling editor geometry/history helpers, pointer `EditCanvas`, and quick class/shortcut `EditorHints`. */
 import { bindable, computed, css, effect, For, Index, onCleanup, onWindow, signal } from 'fw';
 import type { Box, LabelImage } from '$lib/api/types';
+import { containFit, type Fit } from '$lib/bench/frame';
 import { classInk } from '$lib/design/classInk';
 import DatasetImage from '$lib/detect/DatasetImage';
 import { fadeScroll } from '$lib/ui/fadeScroll';
@@ -11,12 +12,8 @@ export const MIN_SIDE = 2, CLICK_SLOP = 4, HISTORY_MAX = 200;
 const HANDLE_REACH = 8, HANDLE_REACH_TOUCH = 16;
 export const isClick = (a: readonly [number, number], b: readonly [number, number]) => Math.max(Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1])) < CLICK_SLOP;
 
-export interface Placement { s: number; ox: number; oy: number }
-export function fit(width: number, height: number, cw: number, ch: number): Placement {
-  if (![width, height, cw, ch].every((v) => Number.isFinite(v) && v > 0)) return { s: 0, ox: 0, oy: 0 };
-  const s = Math.min(cw / width, ch / height);
-  return { s, ox: (cw - width * s) / 2, oy: (ch - height * s) / 2 };
-}
+export type Placement = Fit;
+export const fit = (width: number, height: number, cw: number, ch: number): Placement => containFit(cw, ch, width, height) ?? { s: 0, ox: 0, oy: 0 };
 export const toImage = (p: Placement, x: number, y: number): [number, number] => !Number.isFinite(p.s) || p.s <= 0 ? [0, 0] : [(x - p.ox) / p.s, (y - p.oy) / p.s];
 export const toScreen = (p: Placement, x: number, y: number): [number, number] => [p.ox + x * p.s, p.oy + y * p.s];
 

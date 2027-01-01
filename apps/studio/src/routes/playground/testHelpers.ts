@@ -1,5 +1,6 @@
 // Shared test helpers, fixture builders, and DOM/media/WASM mocks for Playground tests (built on routeTestHarness).
 import { flush as flushSync, signal } from 'fw';
+import { createComponent } from 'fw/internal';
 import { vi } from 'vitest';
 import type { Rendered } from '../../../framework/testing';
 import type { Api } from '$lib/api/client';
@@ -10,9 +11,9 @@ import {
   BrowserEngine, resetWasmProbe, type DetectorInfo, type FoloTrackConfig, type FoloTrackedBox,
   type FoloTrackInputBox, type FoloTrackOptions, type Tracker, type WasmDetectOptions, type WasmModule,
 } from '$lib/inference/browser';
-import { toast } from '$lib/ui/toast';
+import Playground from '../Playground';
 import {
-  captureDownloads, click, deferred, mountRoot, mountView as baseMountView, onTeardown, openRoute, saveRouteState, selectFiles,
+  captureDownloads, clearToasts, click, deferred, mountRoot, mountView as baseMountView, onTeardown, openRoute, saveRouteState, selectFiles,
   setViewportWidth, stubClipboard, stubDescriptor, teardownRoute, textOf, until,
 } from '../routeTestHarness.testing';
 import type { Det, SinglePredictInput, Source } from './predict';
@@ -22,13 +23,13 @@ import type { CompareControllerInput } from './useCompare';
 import type { MediaMode, MediaSession } from './media';
 import type { UseTrackingInput } from './tracking';
 
-export { click, deferred as makeDeferred, onTeardown as onTestCleanup, selectFiles, setViewportWidth, stubClipboard as mockClipboard, textOf, until };
+export { clearToasts, click, deferred as makeDeferred, onTeardown as onTestCleanup, selectFiles, setViewportWidth, stubClipboard as mockClipboard, textOf, until };
 
 export const PNG_1X1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 export const PNG_HEAD = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
-export const DEFAULT_TIMING = { preprocess_ms: 1, inference_ms: 4, postprocess_ms: 1, total_ms: 6 };
+const DEFAULT_TIMING = { preprocess_ms: 1, inference_ms: 4, postprocess_ms: 1, total_ms: 6 };
+const renderPlayground = () => createComponent(Playground, {});
 
-export const clearToasts = () => { for (const item of [...toast.items]) toast.dismiss(item.id); };
 export function cleanupPlayground(): void {
   try { session.set(null); consumeThresholdHandoff(null); resetWasmProbe(); }
   finally { try { teardownRoute(); } finally { hub.features = null; hub.serverMock = null; } }
@@ -125,7 +126,8 @@ export function mountController<T>(setup: () => T): T {
   return controller;
 }
 
-export function mountPlaygroundView(renderFn: () => JSX.Element, opts: MountOpts = {}) {
+export function mountPlaygroundView(renderOrOpts: (() => JSX.Element) | MountOpts = {}, maybeOpts?: MountOpts) {
+  const [renderFn, opts] = typeof renderOrOpts === 'function' ? [renderOrOpts, maybeOpts ?? {}] : [renderPlayground, renderOrOpts];
   saveRouteState();
   const api = opts.api ?? (opts.mode === 'live' && opts.features ? makeLiveApi(opts.features) : new MockApi(opts.scenario ?? 'normal', 0));
   if (!opts.api) api.imageUrl = opts.imageUrl ?? (async () => PNG_1X1);
@@ -138,7 +140,8 @@ export function mountPlaygroundView(renderFn: () => JSX.Element, opts: MountOpts
   return { target: mounted.target, api, view: asView(mounted), predictSpy };
 }
 
-export async function openPlaygroundSample(renderFn: () => JSX.Element, opts: MountOpts & { waitForRows?: boolean } = {}) {
+export async function openPlaygroundSample(renderOrOpts: (() => JSX.Element) | (MountOpts & { waitForRows?: boolean }) = {}, maybeOpts?: MountOpts & { waitForRows?: boolean }) {
+  const [renderFn, opts] = typeof renderOrOpts === 'function' ? [renderOrOpts, maybeOpts ?? {}] : [renderPlayground, renderOrOpts];
   const res = mountPlaygroundView(renderFn, opts);
   (await until(() => res.target.querySelector<HTMLButtonElement>('button.sample'), 'a sample image')).click();
   if (opts.waitForRows !== false) await until(() => res.target.querySelector('#pg-panel tbody tr'), 'the detections');
@@ -224,18 +227,18 @@ export async function loadLocalVideo(target: HTMLElement, file: File, videoOpts:
 }
 
 /** Load a local video in Playground and return the media controls after the decoder reports its first frame. */
-export async function openPlaygroundVideo(render: () => JSX.Element, api: MockApi, file: File, path = '/playground') {
+export async function openPlaygroundVideo(api: MockApi, file: File, path = '/playground') {
   mockVideoMedia();
   api.imageUrl = async () => 'data:,';
   api.predict = async (_, opts) => videoPrediction(opts.model_id, [], 320, 180);
-  const { target } = openRoute(path, render, { api });
+  const { target } = openRoute(path, renderPlayground, { api });
   const { bar } = await loadLocalVideo(target, file, { duration: 8 });
   flushSync();
   return bar;
 }
 
-export interface FakeTrackerSpy { created: FoloTrackOptions[]; updates: FoloTrackInputBox[][]; skips: number[]; resets: number; frees: number }
-export interface FakeWasmOpts {
+interface FakeTrackerSpy { created: FoloTrackOptions[]; updates: FoloTrackInputBox[][]; skips: number[]; resets: number; frees: number }
+interface FakeWasmOpts {
   withTracker?: boolean; countsSkipped?: boolean; trackerMode?: 'byte' | 'passthrough'; loadError?: Error;
   info?: (args: { backend: 'cpu' | 'webgpu'; modelId: string; precision?: string }) => DetectorInfo;
   detect?: (args: { backend: 'cpu' | 'webgpu'; modelId: string; opts?: WasmDetectOptions }) => Prediction;

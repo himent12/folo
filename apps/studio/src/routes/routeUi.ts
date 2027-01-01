@@ -1,12 +1,14 @@
 // Shared UI/router/list plumbing for Studio routes: live-region announcer, Escape guard, timed flags, ?new=1, clocks, hub-reset, and URL list sync.
 import { computed, effect, onCleanup, signal, untrack, type ReadSignal, type Signal } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
+import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
-import type { SystemInfo } from '$lib/api/types';
+import type { LabelJob, SystemInfo } from '$lib/api/types';
+import { LABEL_FEATURE } from '$lib/label';
 import { probeWasm, servedBy, wasmFromFeatures, wasmFromSystem } from '$lib/inference/browser';
 import { router } from '$lib/router';
 import { gChord } from '$lib/shell/shortcuts';
-import { usePhone } from '$lib/ui/internal';
+import { hasOpenPopover, usePhone } from '$lib/ui/internal';
 import type { MenuItem } from '$lib/ui/Menu';
 import { toast } from '$lib/ui/toast';
 
@@ -131,11 +133,8 @@ export function watchHubReset(onReset: (epoch: number, connecting: boolean) => v
 export const onInput = (s: Signal<string>) => (e: Event) => s.set((e.currentTarget as HTMLInputElement).value);
 
 /** Returns true when an open dialog, menu, popover, tooltip, or `g`-chord owns the Escape key. */
-export function isEscapeBlocked(): boolean {
-  let popoverOpen = false;
-  try { popoverOpen = !!document.querySelector('[popover]:popover-open'); } catch { /* happy-dom */ }
-  return gChord.peek() || popoverOpen || !!document.querySelector('dialog[open], [aria-expanded="true"][aria-haspopup], [role="menu"], #folo-tooltip[data-show], .info-pop.open');
-}
+export const isEscapeBlocked = (): boolean =>
+  gChord.peek() || hasOpenPopover() || !!document.querySelector('dialog[open], [aria-expanded="true"][aria-haspopup], [role="menu"], #folo-tooltip[data-show]');
 
 /** Polite live-region announcer that re-triggers identical messages via microtask and supports cancellation via `clear()`. */
 export function useAnnounce() {
@@ -171,6 +170,21 @@ export function focusInput(el: Signal<HTMLInputElement | undefined>, isAlive: ()
 
 /** True when `err` is an HTTP 501 `not_implemented` API error. */
 export const isNotImplemented = (err: unknown): boolean => err instanceof ApiError && err.status === 501 && err.code === 'not_implemented';
+/** True when hub features or server system/error indicate image labeling is unavailable. */
+export const labelUnavailable = (system: SystemInfo | undefined, error?: unknown): boolean =>
+  hub.lacks(LABEL_FEATURE) || isNotImplemented(error) || (!!system && !hasFeature(system, LABEL_FEATURE));
+/** Feature- and 501-guarded labeling jobs resource with automatic hub-epoch reset. */
+export function useLabelJobs(system: Resource<SystemInfo>, opts?: { poll?: number }) {
+  const saw501 = signal(false);
+  effect(() => { void hub.epoch; void hub.back; saw501.set(false); });
+  const noLabel = computed(() => labelUnavailable(system.data) || saw501.get());
+  const jobs = new Resource<LabelJob[] | undefined>(
+    (s) => (noLabel.get() ? Promise.resolve(undefined) : hub.api.labelJobs(s).catch((e) => { if (isNotImplemented(e)) saw501.set(true); throw e; })),
+    opts,
+  );
+  const unsupported = computed(() => noLabel.get() || labelUnavailable(system.data, jobs.error));
+  return { noLabel, jobs, unsupported };
+}
 /** True when `err` indicates an endpoint or feature is unavailable (404 or 501 `not_implemented`). */
 export const isFeatureUnsupported = (err: unknown): boolean => err instanceof ApiError && (err.status === 404 || (err.status === 501 && err.code === 'not_implemented'));
 /** Activates a focusable list row on unmodified Enter or Space keydown. */
@@ -235,21 +249,19 @@ export function createReturnMemory() {
   };
 }
 
-/** Bidirectional URL query <-> list state sync with return-memory restoration. */
-export function useListUrlSync<
-  S,
-  R extends { readState: () => S; peekState: () => S; applyState: (s: S) => void },
->(opts: {
+/** Bidirectional URL query <-> flat signal-map sync with return-memory restoration. */
+export function useSyncedList<S extends object>(opts: {
   routeName: string; path: string; childRoute?: string;
   read: (q: URLSearchParams) => S; write: (s: S, preserve?: URLSearchParams) => string;
   leave?: (entry: number, q: string) => void; restore?: (entry: number, q: URLSearchParams) => string | null;
-  init: (start: S) => R;
-}): R {
+}): { [K in keyof S]: Signal<S[K]> } {
   const back = opts.restore ? untrack(() => opts.restore!(router.entry, router.route.query)) : null;
   if (back !== null) router.go(`${opts.path}?${back}`, { replace: true });
   const startQuery = back !== null ? new URLSearchParams(back) : untrack(() => router.route.query);
-  const res = opts.init(opts.read(startQuery));
-  const { readState, peekState, applyState } = res;
+  const start = opts.read(startQuery), keys = Object.keys(start) as (keyof S)[];
+  const sigs = Object.fromEntries(keys.map((k) => [k, signal(start[k])])) as unknown as { [K in keyof S]: Signal<S[K]> };
+  const readState = () => Object.fromEntries(keys.map((k) => [k, sigs[k].get()])) as S;
+  const peekState = () => Object.fromEntries(keys.map((k) => [k, sigs[k].peek()])) as S;
   const norm = (q: URLSearchParams) => opts.write(opts.read(q));
   let written = norm(startQuery);
   if (opts.leave && opts.childRoute) onCleanup(() => router.location.name === opts.childRoute && opts.leave!(router.entry, written));
@@ -265,30 +277,10 @@ export function useListUrlSync<
     const urlState = norm(router.location.query);
     if (urlState === written && urlState === opts.write(peekState())) return;
     written = urlState;
-    applyState(opts.read(router.location.query));
+    const st = opts.read(router.location.query);
+    for (const k of keys) sigs[k].set(st[k]);
   });
-  return res;
-}
-
-/** Signal-map wrapper over `useListUrlSync` for flat URL-synced list states. */
-export function useSyncedList<S extends Record<string, unknown>>(opts: {
-  routeName: string; path: string; childRoute?: string;
-  read: (q: URLSearchParams) => S; write: (s: S, preserve?: URLSearchParams) => string;
-  leave?: (entry: number, q: string) => void; restore?: (entry: number, q: URLSearchParams) => string | null;
-}): { [K in keyof S]: Signal<S[K]> } {
-  return useListUrlSync({
-    ...opts,
-    init: (start) => {
-      const keys = Object.keys(start) as (keyof S)[];
-      const sigs = Object.fromEntries(keys.map((k) => [k, signal(start[k])])) as unknown as { [K in keyof S]: Signal<S[K]> };
-      return {
-        ...sigs,
-        readState: () => Object.fromEntries(keys.map((k) => [k, sigs[k].get()])) as S,
-        peekState: () => Object.fromEntries(keys.map((k) => [k, sigs[k].peek()])) as S,
-        applyState: (st: S) => { for (const k of keys) sigs[k].set(st[k]); },
-      };
-    },
-  });
+  return sigs;
 }
 
 /** Tracks whether filters have ever been engaged and builds a polite screen-reader count summary. */

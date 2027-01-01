@@ -64,6 +64,7 @@ export function saveRouteState(): void {
   };
 }
 
+export const clearToasts = (): void => { for (const t of [...toast.items]) toast.dismiss(t.id); toast.hold(false); };
 export const onTeardown = (fn: () => void): void => void subcase.defer(fn);
 export const unmountViews = views.reset;
 const cancelHappyDomAsync = () => void (window as unknown as { happyDOM?: { cancelAsync?: () => Promise<void> } }).happyDOM?.cancelAsync?.().catch(() => {});
@@ -320,13 +321,18 @@ export async function tickFake(ms = 0): Promise<void> {
 export const nextFrame = async () => { await new Promise((r) => requestAnimationFrame(r)); flush(); };
 
 export const textOf = (el: Element | null | undefined): string => el?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+export const text = (root: ParentNode = document): string => (root === document ? document.body.textContent : root.textContent) ?? '';
 export const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
+export const qMust = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document): T => root.querySelector<T>(sel)!;
 export const qa = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => [...root.querySelectorAll<T>(sel)];
+export const inp = (sel: string, root: ParentNode = document): HTMLInputElement => qMust<HTMLInputElement>(sel, root);
+export const sel = (selector: string, root: ParentNode = document): HTMLSelectElement => qMust<HTMLSelectElement>(selector, root);
 export const dlg = (root: ParentNode = document) => root.querySelector<HTMLDialogElement>('dialog[open]')!;
 export const submitBtn = (root: ParentNode = document) => root.querySelector<HTMLButtonElement>('dialog[open] button[type="submit"]')!;
 export const why = (el: HTMLElement) => document.getElementById(el.getAttribute('aria-describedby') ?? '')?.textContent;
 export const findByText = <T extends HTMLElement = HTMLButtonElement>(root: ParentNode, match: string | RegExp, sel = 'button'): T | undefined =>
   qa<T>(sel, root).find((el) => (typeof match === 'string' ? textOf(el) === match : match.test(textOf(el))));
+export const button = (match: string | RegExp, root: ParentNode = document) => findByText(root, match, 'button');
 export const radio = (match: string | RegExp, root: ParentNode = document) => findByText<HTMLButtonElement>(root, match, '[role="radio"]');
 export function btn<T extends HTMLElement = HTMLButtonElement>(root: ParentNode, match: string | RegExp, sel = 'button'): T {
   const found = findByText<T>(root, match, sel);
@@ -334,11 +340,14 @@ export function btn<T extends HTMLElement = HTMLButtonElement>(root: ParentNode,
   return found;
 }
 export const click = (el: HTMLElement): void => { el.click(); flush(); };
+export const clickBtn = (match: string | RegExp, root: ParentNode = document): void => click(button(match, root)!);
+export const goRoute = (path: string): void => { router.route = parse(path.startsWith('#') ? path : `#${path}`); flush(); };
+export const stubRouterGo = () => vi.spyOn(router, 'go').mockImplementation((path) => void (router.route = parse(`#${path}`)));
 export function selectFiles(input: HTMLInputElement, files: File[]): void {
   Object.defineProperty(input, 'files', { value: files, configurable: true });
   input.dispatchEvent(new Event('change', { bubbles: true })); flush();
 }
-export function typeIn<T extends HTMLInputElement | HTMLTextAreaElement>(el: T, value: string | number): T {
+export function typeIn(el: HTMLInputElement | HTMLTextAreaElement, value: string | number): HTMLInputElement | HTMLTextAreaElement {
   el.value = String(value); el.dispatchEvent(new Event('input', { bubbles: true })); flush(); return el;
 }
 export function chooseOpt(sel: HTMLSelectElement, value: string): HTMLSelectElement {
@@ -346,8 +355,21 @@ export function chooseOpt(sel: HTMLSelectElement, value: string): HTMLSelectElem
   if (opt) opt.selected = true; else sel.value = value;
   sel.dispatchEvent(new Event('change', { bubbles: true })); flush(); return sel;
 }
+export function submitFormSync(target: ParentNode = dlg() ?? document): void {
+  (target instanceof HTMLFormElement ? target : qMust<HTMLFormElement>('form', target)).dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+  flush();
+}
 export async function submitForm(root: ParentNode): Promise<void> {
   root.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true })); await tick();
+}
+export function hoverTooltip(el: Element, useFakeTimers = false): string {
+  if (useFakeTimers) vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    el.dispatchEvent(new PointerEvent('pointerenter')); vi.advanceTimersByTime(500);
+    const tip = document.getElementById('folo-tooltip')?.textContent ?? '';
+    el.dispatchEvent(new PointerEvent('pointerleave')); vi.advanceTimersByTime(200);
+    return tip;
+  } finally { if (useFakeTimers) vi.useRealTimers(); }
 }
 
 export const readSource = (relPath: string): string => readFileSync(resolve(process.cwd(), relPath), 'utf8');

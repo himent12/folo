@@ -254,7 +254,6 @@ css`
   .count { font-size: var(--type-sm-size); color: var(--text-tertiary); white-space: nowrap; }
   .clear { display: inline-flex; align-items: center; gap: 4px; height: var(--control-sm); margin-left: calc(var(--space-2) * -1); padding: 0 var(--space-2); border-radius: var(--radius-sm); font-size: var(--type-sm-size); color: var(--text-secondary); font-weight: var(--weight-medium); white-space: nowrap; }
   .clear:hover { color: var(--text-primary); background: var(--bg-hover); }
-  .spacer { flex: 1; }
   .ds-toolbar.phone { flex-wrap: wrap; gap: var(--space-2); }
   .ds-toolbar.phone .break { order: 1; flex-basis: 100%; height: 0; }
   .ds-toolbar.phone .count, .ds-toolbar.phone .clear { order: 2; }

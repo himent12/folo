@@ -22,7 +22,7 @@ import NewBenchDialog, { EditBenchDialog } from './NewBenchDialog';
 import NewLoopDialog from './NewLoopDialog';
 import {
   button, click, clickBtn, clickMenuItem, clickRadio, deferred, dlg, findTeacherFixture, goRoute, holdNextUpdateBench,
-  mountAddEntry, pickOption, pressKey, q, qa, radio, remoteUpdateWeight, selectFile, settle, stubRouterGo, submitBtn,
+  hoverTooltip, mountAddEntry, pickOption, pressKey, q, qa, radio, remoteUpdateWeight, selectFile, settle, stubRouterGo, submitBtn,
   submitForm, text, typeInput, until, useBenchDom, waitUntil, why,
 } from './testHelpers';
 import { FROZEN } from './words';
@@ -33,15 +33,6 @@ const spyBenchEvents = () => {
   const real = hub.api.benchEvents.bind(hub.api);
   vi.spyOn(hub.api, 'benchEvents').mockImplementation((id, fn) => ((h = fn), real(id, fn)));
   return () => h;
-};
-const hoverTooltip = (el: HTMLElement) => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  try {
-    el.dispatchEvent(new Event('pointerenter')); vi.advanceTimersByTime(500);
-    const tip = document.getElementById('folo-tooltip')?.textContent;
-    el.dispatchEvent(new Event('pointerleave')); vi.advanceTimersByTime(200);
-    return tip;
-  } finally { vi.useRealTimers(); }
 };
 
 describe('New benchmark & generated-scene source', () => {
@@ -429,7 +420,7 @@ describe('the benchmark page & plan editing', () => {
       return list.map((e) => (e.id === 'be_f102' ? { ...e, name: ' fasteners-s-v1 ', ci95: leader.ci95 } : e));
     });
     await page('/benchmarks/bn_3c90');
-    expect(hoverTooltip(q<HTMLElement>('.plot', row('be_f102')))).toContain('overlaps fasteners-s-v1 · be_f101’s');
+    expect(hoverTooltip(q<HTMLElement>('.plot', row('be_f102')), true)).toContain('overlaps fasteners-s-v1 · be_f101’s');
     sse().removed?.({ id: 'be_f100' }); sse().removed?.({ id: 'be_f102' }); flushSync();
     expectNoIdent();
 
@@ -494,7 +485,7 @@ describe('the benchmark page & plan editing', () => {
     for (const b of boxes.slice(0, 5)) click(b);
     expect([boxes.filter((b) => b.checked).length, boxes[4]!.disabled]).toEqual([4, true]);
 
-    expect(hoverTooltip(boxes[4]!.closest<HTMLLabelElement>('label.hit')!)).toBe('Compare up to 4 entries');
+    expect(hoverTooltip(boxes[4]!.closest<HTMLLabelElement>('label.hit')!, true)).toBe('Compare up to 4 entries');
 
     const first4 = qa('table.board tbody tr[data-id]').slice(0, 4).map((r) => r.dataset.id);
     expect(compare().getAttribute('href')).toBe(`#/benchmarks/bn_3c90/compare?entries=${first4.join(',')}`);

@@ -26,8 +26,8 @@ import { RunModel } from './runModel';
 import Samples, { imageFileName, SampleInspector } from './Samples';
 import { DeleteRun, deleteWords } from './StopRun';
 import {
-  findControl, makeCloud, makeConfig, makeEpoch, makeLog, makeRun, makeStep, mountRunView, openRoute, qa, resetSubcase,
-  setupHub, SHORT_WARN, stubClipboard, teardownRoute, textOf, until, WARMUP_WARN, withClientWidth,
+  chooseOpt, findControl, makeCloud, makeConfig, makeEpoch, makeLog, makeRun, makeStep, mountRunView, openRoute, qa, resetSubcase,
+  setupHub, SHORT_WARN, stubClipboard, teardownRoute, textOf, typeIn, until, WARMUP_WARN, withClientWidth,
 } from './testHelpers';
 
 afterEach(teardownRoute);
@@ -159,7 +159,6 @@ describe('RunCharts, KPI strip, Samples & SampleInspector', () => {
 
   const GIF_1X1 = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
   const chooseSeg = (root: ParentNode, group: string, label: string) => { qa<HTMLButtonElement>(`[aria-label="${group}"] button`, root).find((b) => textOf(b).startsWith(label))!.click(); flushSync(); };
-  const setVal = (el: HTMLSelectElement | HTMLInputElement, value: string, ev: 'change' | 'input' = 'change') => { el.value = value; el.dispatchEvent(new Event(ev, { bubbles: true })); flushSync(); };
 
   it('keeps sample filtering, error sorting, box visibility and inspector navigation in sync', async () => {
     const api = setupHub('normal'), done = (await api.runs()).find((r) => r.status === 'completed' && r.config.dataset_id === 'ds_shapes')!;
@@ -173,7 +172,7 @@ describe('RunCharts, KPI strip, Samples & SampleInspector', () => {
     const cells = () => qa<HTMLButtonElement>('.cell', target), labels = () => cells().map((b) => b.getAttribute('aria-label')!.split('.')[0]);
     await until(() => cells().length === 4, 'initial samples');
     chooseSeg(target, 'Filter samples', 'FN'); expect(labels()).toEqual(['Open sample miss', 'Open sample two']);
-    setVal(target.querySelector<HTMLSelectElement>('select[aria-label="Sort samples"]')!, 'worst'); expect(labels()).toEqual(['Open sample two', 'Open sample miss']);
+    chooseOpt(target.querySelector<HTMLSelectElement>('select[aria-label="Sort samples"]')!, 'worst'); expect(labels()).toEqual(['Open sample two', 'Open sample miss']);
     cells()[0]!.click(); await until(() => document.querySelector('dialog[open]'), 'filtered inspector');
     expect(textOf(document.querySelector('dialog[open]'))).toContain('2 missed');
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' })); flushSync();
@@ -181,7 +180,7 @@ describe('RunCharts, KPI strip, Samples & SampleInspector', () => {
     document.querySelector<HTMLDialogElement>('dialog[open]')!.close(); flushSync();
     chooseSeg(target, 'Filter samples', 'FP'); chooseSeg(target, 'Show boxes', 'Truth'); expect(labels()).toEqual(['Open sample extra']);
     const slider = target.querySelector<HTMLInputElement>('input[type="range"]')!; expect(slider.min).toBe('0.25');
-    setVal(slider, '0.75', 'input'); expect(cells()).toHaveLength(0);
+    typeIn(slider, '0.75'); expect(cells()).toHaveLength(0);
     findControl(target, 'Show all', 'button').click(); flushSync(); expect([cells().length, fetch.mock.calls.length]).toEqual([4, 1]);
   });
 
@@ -216,7 +215,7 @@ describe('RunCharts, KPI strip, Samples & SampleInspector', () => {
     const epochsDone = signal(10), { target } = mountRunView(() => <Samples runId={done2.id} classes={['circle', 'square', 'triangle']} epochsDone={epochsDone.get()} />);
     await until(() => target.querySelectorAll('.cell').length === 4, '4 samples');
     const sel = target.querySelector<HTMLSelectElement>('select[aria-label="Epoch"]')!;
-    setVal(sel, '10');
+    chooseOpt(sel, '10');
     await until(() => spy.mock.calls.some((call) => call[1] === 10) && target.querySelectorAll('.cell').length === 4, 'epoch 10');
     qa<HTMLButtonElement>('.cell', target)[2]!.click(); await until(() => document.querySelector<HTMLDialogElement>('dialog[open]'), 'inspector open');
     spy.mockClear(); epochsDone.set(5);
@@ -256,11 +255,11 @@ describe('RunCharts, KPI strip, Samples & SampleInspector', () => {
 
     await until(() => cells().length === 8, 'initial 8 samples');
     chooseSeg(target, 'Filter samples', 'FN'); chooseSeg(target, 'Show boxes', 'Truth');
-    setVal(orderSel(), 'worst'); setVal(slider(), '0.75', 'input');
+    chooseOpt(orderSel(), 'worst'); typeIn(slider(), '0.75');
     target.querySelector<HTMLButtonElement>('button.more')!.click(); flushSync();
     expect(cells()).toHaveLength(10);
     cells()[0]!.click(); await until(() => document.querySelector<HTMLDialogElement>('dialog[open]'), 'inspector open');
-    setVal(epochSel(), '5');
+    chooseOpt(epochSel(), '5');
     const staleCall = calls.at(-1)!;
     expect([staleCall.id, staleCall.ep]).toEqual(['run_a', 5]);
 
@@ -276,7 +275,7 @@ describe('RunCharts, KPI strip, Samples & SampleInspector', () => {
 
     runId.set('run_c'); epochsDone.set(10); flushSync(); await until(() => cells().length === 8, 'run_c samples');
     chooseSeg(target, 'Filter samples', 'FN'); chooseSeg(target, 'Show boxes', 'Predicted');
-    setVal(orderSel(), 'fn'); setVal(slider(), '0.6', 'input');
+    chooseOpt(orderSel(), 'fn'); typeIn(slider(), '0.6');
     target.querySelector<HTMLButtonElement>('button.more')!.click(); flushSync();
     cells()[0]!.click(); await until(() => document.querySelector<HTMLDialogElement>('dialog[open]'), 'run_c inspector');
     hub.epoch++; flushSync(); await until(() => cells().length === 8, 'reloaded after hub.epoch');

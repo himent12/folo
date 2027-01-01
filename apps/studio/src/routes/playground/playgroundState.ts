@@ -14,7 +14,7 @@ import { router } from '$lib/router';
 import { betterModel, modelChoices, scoreContext } from '$lib/scoreSummary';
 import { watched } from '$lib/shell/runList';
 import { toast } from '$lib/ui/toast';
-import { noDatasetsYet, refreshOnDatasetChange } from '../firstStep';
+import { useDatasets } from '../firstStep';
 import { useSystem, useWasmProbe } from '../routeUi';
 import { isVideoFile } from './media';
 import { hasPerClassConf, perClassConfForExport } from './perClassConf';
@@ -225,9 +225,7 @@ export function useModelCatalog(onSyncUrl: (id: string) => void) {
   const models = detectorsResource();
   const runs = new Resource((s) => hub.api.runs(s), { startFrom: () => watched.source });
   refreshOnModelsChange(runs);
-  const datasets = new Resource((s) => hub.api.datasets(s));
-  const noDatasets = computed(() => noDatasetsYet(datasets.data));
-  refreshOnDatasetChange(datasets);
+  const { datasets, noDatasets } = useDatasets();
 
   const choices = computed(() => {
     if (!models.data || (!runs.data && !runs.error) || (!datasets.data && !datasets.error)) return [];

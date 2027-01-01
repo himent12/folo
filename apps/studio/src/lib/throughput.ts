@@ -1,10 +1,11 @@
 // Measured throughput and run-estimate provenance/wording shared across screens (docs/API.md).
 import type { Api } from '$lib/api/client';
+import { hasFeature as hasServerFeature } from '$lib/api/queue';
 import type { Arch, InferThroughput, RunEstimate, SystemInfo, ThroughputTable, TrainThroughput } from '$lib/api/types';
 import { ago, num } from '$lib/format';
 
 export type ThroughputFeature = 'throughput' | 'run_estimate' | 'benchmark';
-export const hasFeature = (sys: SystemInfo | null | undefined, f: ThroughputFeature) => !!sys?.features?.includes(f);
+export const hasFeature = (sys: SystemInfo | null | undefined, f: ThroughputFeature) => hasServerFeature(sys, f);
 
 export async function loadThroughput(api: Api, signal?: AbortSignal): Promise<ThroughputTable | null> {
   try {

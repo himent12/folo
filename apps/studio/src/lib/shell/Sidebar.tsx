@@ -106,7 +106,6 @@ css`
   .badge.held { background: var(--bg-active); color: var(--text-secondary); }
   .collapsed .label, .collapsed .keys, .collapsed .badge { display: none; }
   .live { margin-block: var(--space-3); }
-  .spacer { flex: 1; }
   .foot { display: flex; align-items: center; gap: var(--space-1); margin-top: var(--space-1); min-height: var(--size-topbar); padding-block: var(--space-2); border-top: 1px solid var(--line-subtle); }
   .collapsed .foot { flex-direction: column; }
   .collapse { display: grid; place-items: center; width: var(--control-md); height: var(--control-md); border-radius: var(--radius-md); color: var(--text-tertiary); margin-left: auto; flex-shrink: 0; }

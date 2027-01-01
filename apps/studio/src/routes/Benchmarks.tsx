@@ -225,7 +225,6 @@ export default function Benchmarks() {
 }
 
 css`
-  .list-toolbar[hidden] { display: none; }
   .name-cell { max-width: 0; min-width: 160px; }
   .name { display: block; }
   .src { max-width: 0; color: var(--text-secondary); }

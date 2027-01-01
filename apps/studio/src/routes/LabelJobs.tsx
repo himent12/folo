@@ -27,10 +27,10 @@ import Segmented from '$lib/ui/Segmented';
 import Skeleton from '$lib/ui/Skeleton';
 import StatusBadge from '$lib/ui/StatusBadge';
 import TableState from '$lib/ui/TableState';
-import { JobDialog, labelUnavailable, Unsupported } from './label/Dialogs';
+import { JobDialog, Unsupported } from './label/Dialogs';
 import { emptyFilterSummary, leftForLabelJob, readState, returnQuery, writeState, type LabelFilter as Filter } from './label/listState';
 import { jobStatus, runAgent } from './label/words';
-import { focusInput, isNotImplemented, shallowEqual, useNewQuery, useSyncedList, usePhone, useSystem } from './routeUi';
+import { focusInput, shallowEqual, useLabelJobs, useNewQuery, useSyncedList, usePhone, useSystem } from './routeUi';
 
 const COLS = 7;
 const STATUS_FILTERS: readonly [Filter, string][] = [['all', 'All'], ['active', 'Labeling'], ['failed', 'Failed'], ['idle', 'Idle']];
@@ -44,15 +44,8 @@ export default function LabelJobs() {
   setCrumbs({ label: 'Labeling' });
   ownCreateAction();
 
-  const system = useSystem(), saw501 = signal(false);
-  effect(() => { void hub.epoch; void hub.back; saw501.set(false); });
-  const noLabel = computed(() => labelUnavailable(system.data) || saw501.get());
-  const jobs = new Resource<LabelJob[] | undefined>(
-    (s) => (noLabel.get() ? Promise.resolve(undefined) : hub.api.labelJobs(s).catch((e) => { if (isNotImplemented(e)) saw501.set(true); throw e; })),
-    { poll: 5000 },
-  );
+  const system = useSystem(), { noLabel, jobs, unsupported } = useLabelJobs(system, { poll: 5000 });
   const agents = new Resource((s) => (noLabel.get() ? Promise.resolve(undefined) : hub.api.labelAgents(s)));
-  const unsupported = computed(() => noLabel.get() || labelUnavailable(system.data, jobs.error));
 
   const creating = signal(false);
   useNewQuery('label-jobs', '/datasets/label', unsupported, creating);
@@ -191,7 +184,6 @@ export default function LabelJobs() {
 }
 
 css`
-  .list-toolbar[hidden] { display: none; }
   .name-cell, .agent-cell { max-width: 0; }
   .name { display: block; }
   .lab { display: grid; grid-template-columns: minmax(40px, max-content) minmax(0, 1fr); align-items: center; gap: var(--space-2); }

@@ -5,29 +5,31 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, hub } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
 import { modelsChanged } from '$lib/api/models';
-import type { ModelEval } from '$lib/api/types';
+import type { Model, ModelEval } from '$lib/api/types';
 import { parse, router, section } from '$lib/router';
+import { modelChoices, type ScoreContext } from '$lib/scoreSummary';
 import { backPath } from '$lib/shell/shortcuts';
 import ModelCompare from './ModelCompare';
+import { comparison, delta, pickModels, type Column } from './modelCompare/data';
+import { report } from './modelCompare/report';
 import Models from './Models';
 import {
   btn, captureDownloads, chooseOpt, click, deferred, flushMicro, openRoute, paletteItems, pressKey, q, qa, setViewportWidth,
   setupHub, stubClipboard, stubDialogEnv, stubMatchMedia, teardownRoute, textOf, typeIn, until,
 } from './routeTestHarness.testing';
 
-let api: MockApi;
-beforeEach(() => { stubDialogEnv(); api = setupHub(); setViewportWidth(1440); });
-afterEach(teardownRoute);
-
-const pair = 'm_shapes_n,m_shapes_s';
-const open = (ids = pair) => openRoute(`/models/compare?ids=${ids}`, () => <ModelCompare />);
-const ready = () => until(() => q('#model-ap table[aria-busy="false"]'), 'evaluations settled');
-const models = () => qa<HTMLAnchorElement>('#model-scores thead a').map(textOf);
-const exportBtn = () => q<HTMLButtonElement>('[aria-label="Export model comparison"]')!;
-const choose = (label: string, id: string) => chooseOpt(q<HTMLSelectElement>(`select[aria-label="${label}"]`)!, id);
-const ids = () => router.route.query.get('ids');
-
 describe('Compare models', () => {
+  let api: MockApi;
+  beforeEach(() => { stubDialogEnv(); api = setupHub(); setViewportWidth(1440); });
+  afterEach(teardownRoute);
+
+  const pair = 'm_shapes_n,m_shapes_s';
+  const open = (ids = pair) => openRoute(`/models/compare?ids=${ids}`, () => <ModelCompare />);
+  const ready = () => until(() => q('#model-ap table[aria-busy="false"]'), 'evaluations settled');
+  const models = () => qa<HTMLAnchorElement>('#model-scores thead a').map(textOf);
+  const exportBtn = () => q<HTMLButtonElement>('[aria-label="Export model comparison"]')!;
+  const choose = (label: string, id: string) => chooseOpt(q<HTMLSelectElement>(`select[aria-label="${label}"]`)!, id);
+  const ids = () => router.route.query.get('ids');
   it('opens a dedicated Models route from the list and palette, leaving the engine measurements separate', async () => {
     const { target } = openRoute('/models', () => <Models />), link = await until(() => q<HTMLAnchorElement>('a[aria-label="Compare models"]', target));
     const route = parse(link.hash);
@@ -185,5 +187,96 @@ describe('Compare models', () => {
     expect(reads).not.toHaveBeenCalled();
     modelsChanged(); flush(); router.go('/models', { replace: true }); refresh.resolve(inventory); await flushMicro();
     expect([router.location.path, reads.mock.calls.length]).toEqual(['/models', 0]);
+  });
+});
+
+describe('Model comparison', () => {
+  const ctx: ScoreContext = { kind: 'run', datasetId: 'ds', datasetName: 'shapes', split: 'val' };
+  const model = (id: string, score: number, classes: string[] = ['bolt', 'nut']): Model => ({
+    id, name: id, arch: 'folo2-s', classes, imgsz: 640, params: 7100000, bytes: 11223344, flops_g: 11.2,
+    run_id: 'run', created: '', metrics: { map50_95: score, map50: 0.8, precision: 0.6, recall: 0.5, best_f1_conf: 0.31 },
+  });
+  const evaluation = (values: number[]): ModelEval => ({
+    dataset_id: 'ds', dataset_name: 'shapes', split: 'val', images: 12, pr: [], confusion: [],
+    per_class: values.map((v, i) => ({ class: i, map50_95: v, map50: v + 0.1, precision: 0.5, recall: 0.4 })),
+  });
+  const column = (m: Model, e: ModelEval = evaluation([0.6, 0.5]), c = ctx): Column => ({ choice: modelChoices([m], () => c)[0]!, report: e, revision: 'v1' });
+
+  it('fills a seeded baseline from its own group, deduplicates, skips deleted models and caps at four', () => {
+    const choices = modelChoices([model('a', 0.2), model('b', 0.99), model('c', 0.61), model('d', 0.63), model('e', 0.4)],
+      (m) => m.id === 'b' ? { ...ctx, datasetId: 'other' } : ctx);
+    const chooseIds = (...wanted: string[]) => pickModels(choices, wanted).map((c) => c.model.id);
+    expect(chooseIds()).toEqual(['d', 'c']);
+    expect(chooseIds('gone', 'a')).toEqual(['a', 'd']);
+    expect(chooseIds('b', 'gone', 'b', 'e', 'c', 'a', 'd')).toEqual(['b', 'e', 'c', 'a']);
+  });
+
+  it('aligns the union by class name and never manufactures a score or delta', () => {
+    const a = model('a', 0.3), b = model('b', 0.5, ['nut', 'washer', 'bolt']);
+    a.metrics = null; b.metrics = { ...b.metrics!, precision: 0, recall: 0, best_f1_conf: 1 };
+    const data = comparison([column(a), column(b, evaluation([0.3, 0.5, NaN]))], 'metric');
+    expect(data.caution).toBe('');
+    expect(data.classes.map50_95).toEqual([{ label: 'bolt', values: [0.6, null] }, { label: 'nut', values: [0.5, 0.3] }, { label: 'washer', values: [null, 0.5] }]);
+    expect(data.classes.map50_95.map((r) => delta(r, 1))).toEqual([null, -0.2, null]);
+    expect(data.scores.at(-1)?.values).toEqual([null, null]);
+    expect(report(data, 'csv')).toContain('summary,mAP50-95,,0.5,\r\n');
+    expect(report(data, 'md')).toContain('| nut | 0.600 | 0.400 | -0.200 |');
+    expect(delta({ label: '', values: [0.5, 0.4999] }, 1)).toBe(0);
+  });
+
+  it('never pairs duplicate names when the evaluation omits classes without ground truth', () => {
+    const a = column(model('a', 0.3, ['nut', 'nut']), evaluation([0.8]));
+    const b = column(model('b', 0.4, ['nut', 'nut']), evaluation([0.2]));
+    b.report!.per_class[0]!.class = 1;
+    const data = comparison([a, b], 'metric');
+    expect(data.caution).toContain('duplicate class names');
+    expect(data.classes.map50_95).toEqual([{ label: 'nut', values: [null, null] }]);
+    expect(report(data, 'csv')).toContain('per_class_ap50_95,nut,,,\r\n');
+    expect(report(data, 'md')).toContain('| nut | — | — | — |');
+  });
+
+  it('keeps individual AP but never subtracts scores across revisions, splits or different dataset sizes', () => {
+    const a = column(model('a', 0.4, ['class1']), evaluation([0.2]));
+    const b = column(model('b', 0.6, ['class1']), evaluation([0.7]));
+    for (const peer of [
+      { ...b, revision: undefined }, { ...b, revision: 'v2' }, { ...b, report: { ...b.report!, images: 13 } },
+      { ...b, report: { ...b.report!, dataset_id: 'unrelated' } }, { ...b, report: { ...b.report!, split: 'train' as const } },
+    ]) {
+      const data = comparison([a, peer], 'metric'), r = data.classes.map50_95[0]!;
+      expect([r.values, delta(r, 1), data.caution.includes('same dataset revision')]).toEqual([[0.2, 0.7], null, true]);
+      expect(report(data, 'md')).toContain('| class1 | 0.200 | 0.700 | — |');
+      expect(report(data, 'csv')).toContain('per_class_ap50_95,class1,0.2,0.7,\r\n');
+    }
+    expect(delta(comparison([a, b], 'metric').classes.map50_95[0]!, 1)).toBe(0.5);
+  });
+
+  it('distinguishes current evaluations, unknown splits and training images from saved metrics', () => {
+    const a = column(model('a', 0.5));
+    for (const [change, expected] of [
+      [{ dataset_id: 'other' }, 'different datasets'], [{ split: null }, 'could not be verified'],
+      [{ dataset_id: null }, 'could not be verified'], [{ split: 'train' }, 'Training scores'],
+    ] as const) {
+      const data = comparison([a, column(model('b', 0.5), { ...evaluation([0.7]), ...change })], 'binary');
+      expect(data.caution).toContain(expected);
+      for (const format of ['csv', 'md'] as const) expect(report(data, format)).toContain(expected);
+    }
+    const file = column(model('b', 0.7), evaluation([0.5]), { kind: 'imported', datasetId: null, datasetName: null, split: null });
+    const data = comparison([a, file], 'binary');
+    expect([data.saved[0], data.saved[1], data.current[1], data.caution]).toEqual([
+      expect.stringContaining('split unverified'), expect.stringContaining('Imported'),
+      expect.stringContaining('shapes · validation'), expect.stringContaining('Imported or published'),
+    ]);
+  });
+
+  it('neutralizes formulas, quotes multiline CSV fields and escapes GFM in headers, classes and context', () => {
+    const a = model('a', 0.123, ['@sum(A1)', 'x|y<z>']);
+    a.name = '=HYPERLINK("a,b")\n|x';
+    const data = comparison([column(a, { ...evaluation([0.4, 0.8]), dataset_name: '+x|<img>' }), column(model('b', 0.5))], 'binary');
+    const csv = report(data, 'csv'), md = report(data, 'md');
+    expect(csv).toContain(`"'=HYPERLINK(""a,b"")\n|x (baseline)"`);
+    expect(csv).toContain("per_class_ap50_95,'@sum(A1),0.4,,\r\n");
+    expect(csv).toContain("'+x|<img> · validation split · 12 images");
+    expect(csv.split('\r\n').slice(0, -1).every((line) => line.replace(/"(?:[^"]|"")*"/g, '').split(',').length === 5)).toBe(true);
+    expect([md.includes('x\\|y\\<z\\>'), md.includes('+x\\|\\<img\\>'), md.includes('\n|x'), md.includes('FOLO v2')]).toEqual([true, true, false, true]);
   });
 });

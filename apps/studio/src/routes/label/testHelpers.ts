@@ -7,15 +7,14 @@ import { MockApi, type Scenario } from '$lib/api/mock';
 import type { LabelImage } from '$lib/api/types';
 import { parse, router } from '$lib/router';
 import {
-  click as baseClick, deferred, findByText, pressKey as basePressKey, qa,
-  stubClientSize as baseStubClientSize, stubMatchMedia, submitBtn, typeIn, until, useRouteDom, why,
+  button, chooseOpt, click as baseClick, deferred, hoverTooltip, pressKey as basePressKey, qa, qMust as q,
+  stubClientSize as baseStubClientSize, stubMatchMedia, submitBtn, submitFormSync, text, typeIn as typeInput, until, useRouteDom, why,
 } from '../routeTestHarness.testing';
 import LabelJobPage from '../LabelJob';
 
-export { deferred, qa, submitBtn, until, why };
-export const typeInput = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => typeIn(el, value);
+export { button, chooseOpt, deferred, hoverTooltip, q, qa, submitBtn, text, typeInput, until, why };
 
-export type LabelDomEnv = ReturnType<typeof useLabelDom>;
+type LabelDomEnv = ReturnType<typeof useLabelDom>;
 
 export function useLabelDom(opts: { scenario?: Scenario; latency?: number; bumpEpoch?: boolean } = {}) {
   return useRouteDom(opts, (api) => {
@@ -24,11 +23,9 @@ export function useLabelDom(opts: { scenario?: Scenario; latency?: number; bumpE
   });
 }
 
-export const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;
 export const click = (el: HTMLElement | undefined) => baseClick(el!);
-export const submitForm = (form: HTMLFormElement = q<HTMLFormElement>('dialog[open] form')) => { form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true })); flushSync(); };
+export const submitForm = (form: HTMLFormElement = q<HTMLFormElement>('dialog[open] form')) => submitFormSync(form);
 export const pressKey = (k: string, init: KeyboardEventInit = {}, on: EventTarget = editor()!) => basePressKey(on, k, init);
-export const button = (match: string | RegExp, root: ParentNode = document) => findByText(root, match, 'button');
 export const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 export const settle = async (ms = 0) => { await tick(ms); flushSync(); };
 export const stubClientSize = (_env: LabelDomEnv, w: number, h: number) => baseStubClientSize(w, h);

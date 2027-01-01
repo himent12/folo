@@ -33,7 +33,7 @@ import AddDatasetDialog from './datasets/AddDatasetDialog';
 import DatasetCard, { cardFacts, DatasetCardSkeleton } from './datasets/DatasetCard';
 import { datasetChanges, generationEnded, landed, pendingGeneration } from './datasets/changes';
 import { datasetProblem, missingError, PROBLEM_LABEL, readDataset, type ListedDataset } from './datasets/problem';
-import { cleanQuery, copyParams, createReturnMemory, emptySummaryText, focusInput, readEnum, shallowEqual, useAddParamDialog, useAnnounce, useFilterStatus, useListUrlSync, useVisibilityRefresh, usePhone } from './routeUi';
+import { cleanQuery, copyParams, createReturnMemory, emptySummaryText, focusInput, readEnum, shallowEqual, useAddParamDialog, useAnnounce, useFilterStatus, useSyncedList, useVisibilityRefresh, usePhone } from './routeUi';
 
 export type Format = 'all' | 'yolo' | 'coco';
 export type SortKey = 'name' | 'images' | 'boxes' | 'classes';
@@ -140,17 +140,9 @@ export default function Datasets() {
     routeName: 'datasets', fallback: 'folder', parse: (p) => (p === 'folder' || p === 'synthetic' ? p : null),
     clear: () => { const rest = new URLSearchParams(router.route.query); rest.delete('add'); router.go(`/datasets${rest.toString() ? `?${rest}` : ''}`, { replace: true }); },
   });
-  const { query, format, sort, view } = useListUrlSync({
-    routeName: 'datasets', path: '/datasets', childRoute: 'dataset', read: readState, write: writeState, leave: leftForDataset, restore: returnQuery,
-    init: (s) => {
-      const query = signal(s.q), format = signal<Format>(s.format), sort = signal<SortKey>(s.sort), view = signal<'grid' | 'list'>(s.view ?? 'grid');
-      return {
-        query, format, sort, view,
-        readState: () => ({ format: format.get(), sort: sort.get(), q: query.get(), view: view.get() }),
-        peekState: () => ({ format: format.peek(), sort: sort.peek(), q: query.peek(), view: view.peek() }),
-        applyState: (st) => { format.set(st.format); sort.set(st.sort); query.set(st.q); view.set(st.view ?? 'grid'); },
-      };
-    },
+  const { q: query, format, sort, view } = useSyncedList({
+    routeName: 'datasets', path: '/datasets', childRoute: 'dataset',
+    read: (q) => ({ view: 'grid' as const, ...readState(q) }), write: writeState, leave: leftForDataset, restore: returnQuery,
   });
 
   const searchEl = signal<HTMLInputElement | undefined>(undefined), { liveNote, announce, isAlive } = useAnnounce();

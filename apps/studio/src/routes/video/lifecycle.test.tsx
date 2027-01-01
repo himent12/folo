@@ -11,13 +11,12 @@ import { router } from '$lib/router';
 import { uploadVideoSelectionToJob } from '$lib/video/handoff';
 import { createHtmlVideoFrameSource } from '$lib/video/scanner';
 import { scoreModelDisagreement } from '$lib/video/signals';
-import Playground from '../Playground';
 import { openPlaygroundVideo, videoPrediction } from '../playground/testHelpers';
 import { btn, chooseOpt, click, deferred, enabledButton, flushMicro, mountView, openRoute, q, setupHub, stubDialogEnv, teardownRoute, textOf, typeIn, until } from '../routeTestHarness.testing';
 import VideoActiveLearning from '../VideoActiveLearning';
 import { alignCompareBoxesToPrimary, resolveUploadClassMapping } from './classMap';
 import { clearPendingVideoHandoff } from './handoffStore';
-import { addFrame, makeBmpFile, makeSelectedFrame, makeValReport, openJob, openUploadQueue, trainingJob } from './testHelpers';
+import { addFrame, makeBmpFile, makeSelectedFrame, makeValReport, openJob, openUploadQueue, stubHtmlVideoMetadata, trainingJob } from './testHelpers';
 
 afterEach(() => { clearPendingVideoHandoff(); teardownRoute(); });
 
@@ -57,13 +56,7 @@ describe('Video active learning: class-name mapping & validation on upload', () 
     vi.spyOn(api as Api, 'predict').mockImplementation(async (_, opts) => videoPrediction(opts.model_id, [{ class: 0, name: 'bolt', score: 0.42, x1: 120, y1: 110, x2: 180, y2: 170 }]));
     const addSpy = vi.spyOn(api, 'addLabelImages'), createSpy = vi.spyOn(api, 'createLabelJob');
 
-    const { target } = openRoute('/datasets/label/video', () => <VideoActiveLearning />, { api });
-    await until(() => sel(target, 'primary')?.options.length, 'models loaded');
-    click(q<HTMLButtonElement>('button[data-load-demo="three-clip"]', target)!);
-    typeIn(q<HTMLInputElement>('input[id$="-budget"]', target)!, 4);
-    typeIn(q<HTMLInputElement>('input[id$="-max-samples"]', target)!, 12);
-    click(q<HTMLButtonElement>('button[data-start-scan]', target)!);
-    await until(() => q('[data-step-panel="queue"]', target), 'Step 2 queue');
+    const target = await openUploadQueue(api, '12', '4');
 
     click(btn(target, /Append to existing job/, '[role="radio"]'));
     const existingSel = await until(() => q<HTMLSelectElement>('select[id$="-existing-job"]', target), 'existing job select');
@@ -198,23 +191,15 @@ describe('Video active learning: Reset, hub.epoch isolation, legacy servers, and
     }
     vi.spyOn(legacyApi, 'system').mockResolvedValue({ ...baseSys, features: [LABEL_FEATURE] } as SystemInfo);
     hub.features = null;
-    const bar = await openPlaygroundVideo(() => <Playground />, legacyApi, new File(['ftyp'], 'legacy.mp4', { type: 'video/mp4' }));
+    const bar = await openPlaygroundVideo(legacyApi, new File(['ftyp'], 'legacy.mp4', { type: 'video/mp4' }));
     await new Promise((r) => setTimeout(r, 20)); flush();
     expect(q('button[data-video-action="review-frames"]', bar)).toBeNull();
   });
 
   it('aborts createHtmlVideoFrameSource during metadata wait and revokes its object URL', async () => {
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:abort-meta');
-    const revoked = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {}), origCreate = document.createElement.bind(document);
-    vi.spyOn(document, 'createElement').mockImplementation(((tag: string, options?: ElementCreationOptions) => {
-      const el = origCreate(tag, options);
-      if (tag.toLowerCase() === 'video') {
-        Object.defineProperties(el, { readyState: { configurable: true, value: 0 }, src: { configurable: true, set() {}, get() { return 'blob:abort-meta'; } } });
-        vi.spyOn(el as HTMLVideoElement, 'pause').mockImplementation(() => {});
-        vi.spyOn(el as HTMLVideoElement, 'load').mockImplementation(() => {});
-      }
-      return el;
-    }) as typeof document.createElement);
+    const revoked = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    stubHtmlVideoMetadata(18, 640, 360, { readyState: 0, fireLoaded: false, src: 'blob:abort-meta', stubCanvas: false });
     const ctrl = new AbortController(), pending = createHtmlVideoFrameSource(new File(['x'], 'slow.mp4', { type: 'video/mp4' }), 'slow.mp4', { signal: ctrl.signal });
     ctrl.abort();
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });

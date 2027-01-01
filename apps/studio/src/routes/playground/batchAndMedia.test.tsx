@@ -10,7 +10,6 @@ import { BrowserEngine, detectorInfoBadge } from '$lib/inference/browser';
 import { parse, router } from '$lib/router';
 import { pendingBlobRevokeCount, revokePendingBlobUrls, toCsv } from '$lib/tableExport';
 import { toast } from '$lib/ui/toast';
-import Playground from '../Playground';
 import { drawAnnotations } from './export';
 import type { MediaMode } from './media';
 import MediaBar from './MediaBar';
@@ -20,7 +19,7 @@ import {
   type AbortableCall, balancedPrediction, btn, cleanupPlayground, click, findBtn, loadLocalVideo, makeAbortablePredict, makeBox, makeDeferred, makeDenseBoxes,
   makeDetectorInfo, makeFakeMediaSession, makeFakeWasm, makeImageFile, makePred, makeTrackingInput,
   mockCanvas2d, mockDownloads, mockVideoMedia, mockWebcam, mountPlaygroundView, mountView, onTestCleanup,
-  PNG_HEAD, q, qa, selectFiles, setInput, setupVideoElement, sleep, until,
+  PNG_HEAD, q, qa, selectFiles, setInput, setupVideoElement, sleep, until, type MountOpts,
 } from './testHelpers';
 import { PlaygroundTiming } from './TimingBar';
 import {
@@ -28,8 +27,7 @@ import {
   skippedFrames, TrackHistoryRecorder, TrackTrailHistory, trackerOptionsForConf, useTracking,
 } from './tracking';
 
-const pg = () => <Playground />;
-const mountPg = (opts: Parameters<typeof mountPlaygroundView>[1] = {}) => mountPlaygroundView(pg, { path: '#/playground?model=m_hard_s', syncHistory: true, ...opts });
+const mountPg = (opts: MountOpts = {}) => mountPlaygroundView({ path: '#/playground?model=m_hard_s', syncHistory: true, ...opts });
 const predFrame = (x: number, score = 0.9, modelId = 'm1'): Prediction =>
   makePred([makeBox(0, 'circle', score, x, 20, x + 40, 60)], { model_id: modelId, image: { width: 640, height: 360 }, device: 'cpu', backend: 'cpu' });
 const batchPrediction = (model_id: string, boxes: Prediction['boxes']) =>
@@ -46,7 +44,7 @@ const WEBM_10FPS = new Uint8Array([
 
 async function setupBatch(files: (File | string)[], predict: Api['predict'], path = '#/playground?model=m_hard_s') {
   vi.stubGlobal('createImageBitmap', async () => ({ width: 320, height: 240, close: () => {} }));
-  const dl = mockDownloads('blob:batch-'), res = mountPlaygroundView(pg, { path, predict });
+  const dl = mockDownloads('blob:batch-'), res = mountPlaygroundView({ path, predict });
   await until(() => res.target.querySelector('.model-pick, #compare-meta-B'), 'model picker');
   const pickFiles = (items: (File | string)[]) => selectFiles(q<HTMLInputElement>(res.target, 'input[type="file"][multiple]'),
     items.map((item) => typeof item === 'string' ? makeImageFile(item) : item));

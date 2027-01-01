@@ -25,10 +25,10 @@ import { AddImagesDialog, DatasetDialog, JobDialog, type DatasetDialogProps, typ
 import Editor from './Editor';
 import ImagesArea, { LabelTile, type Show } from './ImagesArea';
 import UploadStatus, { Uploads } from './UploadStatus';
-import { button, byAria, click, deferred, makeLabelImage, openEditor, openJobPage, pressKey, q, qa, settle, submitBtn, submitForm, tick, typeInput, until, useLabelDom, why } from './testHelpers';
+import { button, byAria, click, deferred, makeLabelImage, openEditor, openJobPage, pressKey, q, qa, settle, submitBtn, submitForm, text, tick, typeInput, until, useLabelDom, why } from './testHelpers';
 
 const env = useLabelDom(), noop = () => {};
-const text = () => document.body.textContent ?? '', nameInput = () => q<HTMLInputElement>('input[id$="-name"]'), classesInput = () => q<HTMLInputElement>('input[id$="-classes"]');
+const nameInput = () => q<HTMLInputElement>('input[id$="-name"]'), classesInput = () => q<HTMLInputElement>('input[id$="-classes"]');
 const reopenDialog = (p: { open?: boolean }) => ((p.open = false), flushSync(), (p.open = true), flushSync());
 const goRoute = (path: string) => { router.go(path); flushSync(); };
 
