@@ -89,6 +89,9 @@ All values are strings; structured values are JSON encoded into a string.
 
 Unknown `folo.*` keys must be preserved by tools that rewrite a file. Keys outside the `folo.` namespace are ignored.
 
+A model config in `folo.config` with a setting that the reader does not know is refused, because the network would differ.
+The message names the setting and compares `folo.version` with the reader's version.
+
 For `folo` and `folo2` detectors, `folo.config.dfl_margin` is an optional integer from 0 to 4.
 It defaults to zero and writers omit it at zero. A positive value changes the box coordinates
 decoded from the same tensor shapes. Readers must apply the inset in [MODEL.md §6.4](MODEL.md#64-decode-inference)

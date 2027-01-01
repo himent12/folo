@@ -49,10 +49,15 @@ pub(super) fn nn_error(command: &str, e: folo_nn::Error) -> CliError {
     engine_error(command, e.into())
 }
 
-/// A weights file that cannot be read: `invalid_weights` saying what the file is not.
+/// A weights file that cannot be read: `invalid_weights` saying what the file is not. One with an unknown setting is a
+/// weights file, and its message already says what to do.
 pub(crate) fn weights_error(command: &str, path: &Path, e: folo_nn::Error) -> CliError {
+    let unknown = matches!(&e, folo_nn::Error::Metadata(m) if m.starts_with(folo_nn::io::UNKNOWN_SETTING));
     let mut err = nn_error(command, e);
-    if err.code == "invalid_weights" {
+    if unknown {
+        let message = format!("{}: {}", json::path(path), err.message);
+        err.message = folo_api::codes::cap(&message, folo_api::codes::MAX_MESSAGE_CHARS);
+    } else if err.code == "invalid_weights" {
         err.message = folo_api::codes::cap(
             &format!("{} is not a .folo weights file ({})", json::path(path), err.message),
             folo_api::codes::MAX_MESSAGE_CHARS,

@@ -523,3 +523,20 @@ fn invalid_config_hints_name_the_command() {
         );
     }
 }
+
+#[test]
+fn a_model_file_with_an_unknown_setting_is_not_called_a_wrong_file() {
+    let t = Cli::new("cli-unknown-setting").cpu();
+    let model = t.join("m.folo");
+    save_tiny_model(&model, &["a"], None, 1);
+    edit_folo_meta(&model, |meta| {
+        let mut config: Value = serde_json::from_str(vs(&meta["folo.config"])).unwrap();
+        config["from_the_future"] = json!(true);
+        meta.insert("folo.config".into(), Value::String(config.to_string()));
+        meta.insert("folo.version".into(), json!("999.0.0"));
+    });
+    let e = run_err(&["export", "--model", s(&model)], "", 1, "invalid_weights");
+    let message = vs(&e["message"]);
+    assert!(message.contains("m.folo: ") && message.contains("unknown setting `from_the_future`"), "{e}");
+    assert!(message.ends_with("update to 999.0.0 or newer") && e["hint"].is_null(), "{e}");
+}

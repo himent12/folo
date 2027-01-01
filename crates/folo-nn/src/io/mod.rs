@@ -43,6 +43,7 @@ pub use soup::{
 };
 pub use task::{CustomMetadata, FileMetadata, TaskKind};
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -54,6 +55,49 @@ pub(super) fn to_json<T: serde::Serialize + ?Sized>(v: &T) -> String {
 
 pub(super) fn parse_json<T: serde::de::DeserializeOwned>(key: &str, s: &str) -> Result<T> {
     serde_json::from_str(s).map_err(|e| Error::Metadata(format!("{key}: {e}")))
+}
+
+/// How the message of an unknown model setting in a file's `folo.config` starts. Such a file is intact: it mostly comes
+/// from a newer FOLO.
+pub const UNKNOWN_SETTING: &str = "folo.config: unknown setting";
+
+/// The error for a `folo.config` that does not parse. `version` is the file's `folo.version`.
+pub(super) fn config_error(e: &serde_json::Error, version: Option<&str>) -> Error {
+    let text = e.to_string();
+    let unknown = text.strip_prefix("unknown field `").and_then(|t| t.split_once('`'));
+    Error::Metadata(match unknown {
+        Some((name, _)) => unknown_setting(name, version, env!("CARGO_PKG_VERSION")),
+        None => format!("folo.config: {text}"),
+    })
+}
+
+/// Names the setting first. Only a newer version in the file is a reason to promise that an update helps, because
+/// development builds with different settings share one version.
+fn unknown_setting(name: &str, file: Option<&str>, own: &str) -> String {
+    let order = file.and_then(|f| Some((f, version_key(f)?.cmp(&version_key(own)?))));
+    let why = match order {
+        Some((file, Ordering::Greater)) => {
+            format!("FOLO {file} wrote this file and this is FOLO {own}: update to {file} or newer")
+        }
+        Some((file, Ordering::Less)) => format!(
+            "An older FOLO ({file}) wrote this file, so its config was probably damaged or edited by hand, or it \
+             comes from a development build (this is FOLO {own})"
+        ),
+        _ => format!("The file probably comes from a newer build that knows it (this is FOLO {own})"),
+    };
+    format!("{UNKNOWN_SETTING} `{}`. {why}", name.escape_debug())
+}
+
+/// `major.minor.patch` as numbers, and whether it is a release, which is newer than its `-dev` builds.
+fn version_key(version: &str) -> Option<([u64; 3], bool)> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || ".-+".contains(c);
+    if version.len() > 40 || !version.chars().all(plain) {
+        return None;
+    }
+    let version = version.split('+').next()?;
+    let (numbers, pre) = version.split_once('-').unwrap_or((version, ""));
+    let numbers: Option<Vec<u64>> = numbers.split('.').map(|n| n.parse().ok()).collect();
+    Some((numbers?.try_into().ok()?, pre.is_empty()))
 }
 
 pub(super) fn req_meta<'a>(map: &'a BTreeMap<String, String>, key: &str, prefix: &str) -> Result<&'a str> {
