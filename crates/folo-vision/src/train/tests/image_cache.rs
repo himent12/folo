@@ -96,41 +96,105 @@ fn run_with(
     (tensors, std::mem::take(&mut logs.lock().unwrap()))
 }
 
+/// [`cfg`] with fewer, larger batches. On such small images the time of a run depends on its steps.
+fn quick() -> TrainConfig {
+    TrainConfig { batch: 3, nbs: 3, ..cfg() }
+}
+
+/// The first `train` training images of `data`, and one for validation.
+fn few(data: &TrainData, train: usize) -> TrainData {
+    let first = |ds: &Arc<dyn Dataset>, n: usize| -> Arc<dyn Dataset> {
+        let entry = |i: usize| ImageEntry {
+            image: ds.image_path(i).unwrap().into(),
+            label: None,
+            size: ds.image_size(i),
+            boxes: ds.boxes(i).to_vec(),
+            weights: None,
+        };
+        Arc::new(FileDataset::new(ds.split(), ds.class_names().to_vec(), (0..n).map(entry).collect()))
+    };
+    TrainData { train: first(&data.train, train), val: first(&data.val, 1), classes: data.classes.clone() }
+}
+
+/// Stores the training images of `data` in `cache`, as a run on them would.
+fn fill(cache: &Path, data: &TrainData) {
+    let cfg = LoaderConfig {
+        imgsz: 64,
+        cache: CacheMode::Disk,
+        cache_dir: Some(cache.to_path_buf()),
+        ..LoaderConfig::default()
+    };
+    let loader = DataLoader::new(data.train.clone(), cfg).unwrap();
+    loader.epoch(0).for_each(|batch| drop(batch.unwrap()));
+    loader.flush_disk_cache();
+}
+
+/// Checks that runs on six images train the same tensors with each of `caches` as without one. Each comes with how many
+/// of the images it may hold when the run looks. The log says that and nothing else.
+fn assert_same_model(
+    cfg: TrainConfig,
+    data: &TrainData,
+    workers: usize,
+    caches: &[(&Path, std::ops::RangeInclusive<usize>)],
+) {
+    let (want, silent) = run(cfg.clone(), data, None, workers);
+    assert!(silent.is_empty(), "{silent:?}");
+    let kept = if cfg.multi_scale > 0.0 { "in full size" } else { "at up to 64 px" };
+    for (cache, stored) in caches {
+        // On a drive that is almost full the cache stores nothing, and the runs still agree.
+        let roomy =
+            free_space(cache.parent().unwrap()).is_none_or(|free| free > DISK_CACHE_SPARE + (1 << 30));
+        let line = |stored| {
+            let holds = match stored {
+                6 => format!("holds all 6 training images {kept} (0 MiB)"),
+                n => format!("holds {n} of 6 training images {kept}; this run adds the rest (0 MiB)"),
+            };
+            [(LogLevel::Info, format!("disk cache {}: {holds}", cache.display()))]
+        };
+        let (got, logs) = run(cfg.clone(), data, Some(cache), workers);
+        assert!(got == want, "{workers} workers, {stored:?} stored: {logs:?}");
+        assert!(
+            !roomy || stored.clone().any(|n| logs == line(n)),
+            "{workers} workers, {stored:?} stored: {logs:?}"
+        );
+    }
+}
+
 #[test]
 fn a_run_with_the_disk_cache_trains_the_same_model() {
     let dir = TestDir::new("train-disk-cache");
-    let data = data(&dir);
-    let cache = dir.join("cache");
-    // On a drive that is almost full the cache stores nothing, and the runs still agree.
-    let roomy = free_space(&dir).is_none_or(|free| free > DISK_CACHE_SPARE + (1 << 30));
-    // All that the log says when `cache` holds `stored` images at the start.
-    let line = |cache: &Path, stored| {
-        let holds = match stored {
-            9 => "holds all 9 training images at up to 64 px (0 MiB)".into(),
-            n => format!("holds {n} of 9 training images at up to 64 px; this run adds the rest (0 MiB)"),
-        };
-        [(LogLevel::Info, format!("disk cache {}: {holds}", cache.display()))]
-    };
-    for (rect_train, workers, stored) in [(false, 1, 0), (false, 2, 9), (true, 1, 9)] {
-        let cfg = TrainConfig { rect_train, ..cfg() };
-        let (want, silent) = run(cfg.clone(), &data, None, workers);
-        let (got, logs) = run(cfg, &data, Some(&cache), workers);
-        assert!(got == want && silent.is_empty(), "rect {rect_train}, {workers} workers");
-        if roomy {
-            assert_eq!(logs, line(&cache, stored));
-        }
-    }
-    // Two workers that fill it together. One may have stored any number of images before the other logs what is there.
-    let other = dir.join("other");
-    let (want, _) = run(cfg(), &data, None, 2);
-    let (got, logs) = run(cfg(), &data, Some(&other), 2);
-    assert!(got == want && (!roomy || (0..=9).any(|stored| logs == line(&other, stored))), "{logs:?}");
-    let (_, logs) = run(cfg(), &data, Some(&other), 2);
-    assert!(!roomy || logs == line(&other, 9), "{logs:?}");
-    let full = TrainConfig { multi_scale: 0.5, ..cfg() };
-    let (want, _) = run(full.clone(), &data, None, 1);
-    let (got, logs) = run(full, &data, Some(&cache), 1);
-    assert!(got == want && (!roomy || logs[0].1.contains("9 training images in full size")), "{logs:?}");
+    let data = few(&data(&dir), 6);
+    let (empty, partial) = (dir.join("empty"), dir.join("partial"));
+    fill(&partial, &few(&data, 2));
+    assert_same_model(quick(), &data, 1, &[(&empty, 0..=0), (&partial, 2..=2)]);
+}
+
+#[test]
+fn workers_that_share_the_disk_cache_train_the_same_model() {
+    let dir = TestDir::new("train-disk-cache-shared");
+    let (data, cache) = (few(&data(&dir), 6), dir.join("cache"));
+    // They fill it together. One may have stored any number of images before the other logs what is there.
+    assert_same_model(quick(), &data, 2, &[(&cache, 0..=6), (&cache, 6..=6)]);
+}
+
+#[test]
+fn rectangles_from_the_disk_cache_train_the_same_model() {
+    let dir = TestDir::new("train-disk-cache-rect");
+    let (data, cache) = (few(&data(&dir), 6), dir.join("cache"));
+    fill(&cache, &data);
+    // Small batches, so that they have different shapes.
+    let cfg = TrainConfig { rect_train: true, ..cfg() };
+    assert_same_model(cfg, &data, 1, &[(&cache, 6..=6)]);
+}
+
+#[test]
+fn several_scales_from_the_disk_cache_train_the_same_model() {
+    let dir = TestDir::new("train-disk-cache-scales");
+    let (data, cache) = (few(&data(&dir), 6), dir.join("cache"));
+    // The images at up to 64 px are of no use here.
+    fill(&cache, &data);
+    let cfg = TrainConfig { multi_scale: 0.5, ..quick() };
+    assert_same_model(cfg, &data, 1, &[(&cache, 0..=0)]);
 }
 
 #[test]
