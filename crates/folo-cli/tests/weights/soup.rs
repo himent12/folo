@@ -356,7 +356,7 @@ fn weights_soup_recalibration_errors_and_temp_hygiene() {
             use std::os::unix::fs::PermissionsExt;
             let locked = t.join("locked.folo");
             std::fs::write(&locked, &whole).unwrap();
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
             // Root reads it anyway.
             if std::fs::File::open(&locked).is_err() {
                 t.err_msg(1, "io_error", "locked.folo: ", &with("locked.folo"));
