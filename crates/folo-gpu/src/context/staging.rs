@@ -119,6 +119,7 @@ impl GpuContext {
 
 #[cfg(test)]
 mod tests {
+    use super::super::memory::staging_size;
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
@@ -189,6 +190,71 @@ mod tests {
             ctx.copy_recorded(&buf, 0, out.raw(), 0, size);
             assert!(ctx.read(out.raw(), 0, size).unwrap() == bytes);
         }
+    }
+
+    #[test]
+    fn staging_buffers_never_fill_a_memory_block() {
+        const KIB: u64 = 1 << 10;
+        let mut sizes: Vec<u64> =
+            (1024..=16 * 1024).step_by(256).map(|k| staging_size(k * KIB, u64::MAX)).collect();
+        sizes.dedup();
+        assert_eq!(sizes.len(), 17, "quarter steps from 1 to 16 MiB");
+        // All ways to place up to four of them, as many as are kept, in one block.
+        for block in (2..=7).map(|n| (KIB * KIB) << n) {
+            let mut used = vec![0];
+            for _ in 0..4 {
+                used = used
+                    .iter()
+                    .flat_map(|u| sizes.iter().map(move |s| u + s))
+                    .filter(|&u| u <= block)
+                    .collect();
+                used.sort_unstable();
+                used.dedup();
+                assert!(used.iter().all(|u| block - u >= 255 * KIB), "{} MiB", block >> 20);
+            }
+        }
+        let max = 16 * KIB * KIB;
+        assert_eq!(staging_size(max, max), max, "never above the limit of the device");
+        assert_eq!(staging_size(max - 4, max), max);
+        assert_eq!(staging_size(max + 1, max), max + 1, "the caller checks the limit");
+    }
+
+    #[test]
+    fn only_staging_buffers_up_to_16_mib_have_unused_bytes() {
+        let size = |mib: u64| staging_size(mib << 20, u64::MAX);
+        assert_eq!(size(16), (16 << 20) + 256);
+        assert_eq!(staging_size((16 << 20) + 1, u64::MAX), 20 << 20, "the next class is exact");
+        for mib in [20, 32, 48, 64, 128] {
+            assert_eq!(size(mib), mib << 20);
+        }
+        assert_eq!(staging_size(u64::MAX, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn small_writes_need_no_new_memory_block_next_to_staging_buffers() {
+        let Some(ctx) = crate::tests::private_ctx() else { return };
+        let blocks = || ctx.inner.device.generate_allocator_report().map(|r| r.blocks.len());
+        let target = ctx.alloc(256).unwrap();
+        ctx.release_memory().unwrap();
+        if blocks().is_none() {
+            eprintln!("note: skipping, this backend doesn't report its memory blocks");
+            return;
+        }
+        // With Vulkan, wgpu's first upload block has 4 MiB and each further one twice as much. While the first two are in
+        // use, a staging buffer of 10 MiB gets the third. Exactly 6 MiB would fill the rest of it.
+        let others =
+            [3, 5].map(|mib| ctx.try_create_buf_oom("folo-gpu other upload", mib << 20, USAGE, false));
+        let staged = [10, 6].map(|mib| ctx.stage(&vec![1; mib << 20]).unwrap());
+        drop(others.map(Result::unwrap));
+        for write in 1..=3 {
+            ctx.wait_idle().unwrap();
+            let before = blocks();
+            ctx.write(&target, 0, &[write; 256]).unwrap();
+            assert_eq!(blocks(), before, "write {write}");
+            ctx.submit_uploads().unwrap();
+        }
+        assert_eq!(ctx.read(target.raw(), 0, 256).unwrap(), [3; 256]);
+        drop(staged);
     }
 
     #[test]
