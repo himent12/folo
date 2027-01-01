@@ -13,6 +13,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   machine without a GPU. `folo predict` with `folo-n` then took about 13 s for its first image and 0.8 s in later runs,
   instead of 0.1 s. `auto` now uses the CPU there. `--device gpu` and `FOLO_GPU_ADAPTER` still select the software
   adapter, and `folo doctor` says when there is no other ([docs/GPU.md](docs/GPU.md#device-gpucontext)).
+- Python: a process that was forked after its parent had used a model waited forever at its first prediction, for example
+  in `multiprocessing.Pool` or under gunicorn with `--preload`. It now gets a `FoloNotSupportedError` that names the ways
+  out. A child of a process that had only followed a camera with BoT-SORT gets it too, although its predictions worked
+  ([docs/PYTHON.md](docs/PYTHON.md#resource-management-types-and-errors)).
 - Python: with `lib=` or `FOLO_LIB` set, video files, training, validation and export could start a `folo` program from
   another, older build without a message. The program of the same build now comes first. `cli=` and `FOLO_CLI` still
   decide when they are set ([docs/PYTHON.md](docs/PYTHON.md#native-library-discovery-order)).
