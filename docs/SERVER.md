@@ -178,7 +178,7 @@ the optional services through `Store::labeler`, `Store::benches`, `Store::worlds
 - Predictions run in f32 by default. `--precision f16` (or `FOLO_PRECISION=f16`) switches `POST /api/predict` and
   `POST /api/val` to f16 where the GPU supports it. Elsewhere they stay in f32, with a warning in the log. The metrics of
   `GET /api/models/{id}/eval` are always measured in f32. A plain prediction is one picture, so it
-  [gains less from f16](GPU.md#how-much-fp16-saves) than tiles or a validation, which run in batches.
+  [can gain less from f16](GPU.md#how-much-fp16-saves) than tiles or a validation, which run in batches.
 - A model of another task shares that cache, the device, the precision and the checks of the request, but not presets:
   `tasks::TaskModel` runs the network and folo-vision's own post-processing on the host. `check_predict_model` refuses
   options that say nothing to the model's task, so that none is silently ignored. Masks are drawn on a grid of at most

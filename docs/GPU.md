@@ -2091,11 +2091,13 @@ picture or one batch.
 | RTX 4080 SUPER | batch of 16, 640×640 | 12.49 → 6.59 (1.9×) | 20.94 → 11.66 (1.8×) |
 | RTX 4080 SUPER | batch of 16 COCO photos | 9.30 → 5.81 (1.6×) | 21.53 → 10.70 (2.0×) |
 
-The T4 rows are from [December 2026](notes/colab-detection.md#what-a-prediction-costs). The RTX 4080 SUPER rows are from
-[November 13, 2026](BENCHMARKS.md#gpu-prediction-2026-11-13), with the networks of that time. Nano was larger then than it
-is today.
+No row is from the models that FOLO downloads today. The T4 rows are from
+[December 2026](notes/colab-detection.md#what-a-prediction-costs), with the earlier `models` release. The RTX 4080 SUPER
+rows are from [November 13, 2026](BENCHMARKS.md#gpu-prediction-2026-11-13), with the networks of that time. Nano was larger
+then than it is today.
 
-- **Photos read from disk gain less,** because reading and decoding them takes the same time in both precisions.
+- **Photos read from disk can gain less,** because reading and decoding them takes the same time in both precisions. We
+  haven't timed that.
 - **Without tensor cores the gain is small.** On the same RTX 4080 SUPER with its tensor cores unused, batches of 16 ran 9 to
   14% faster from pictures to boxes, for both models. Single pictures ran between 2% slower and 7% faster. These are
   medians from two benchmark runs, on [November 9](BENCHMARKS.md#gpu-inference) and

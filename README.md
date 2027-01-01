@@ -63,9 +63,9 @@ Average precision (AP) covers all 5,000 COCO val2017 images. Latency is the medi
 
 On a GPU, add `--half` to ask for FP16. On supported NVIDIA cards with NVIDIA's Vulkan driver 580 or newer, FOLO then uses
 [tensor cores](docs/GPU.md#tensor-cores-cooperative-matrices) by default, after a short self-test.
-FP16 saves the most time with several pictures at once. At 640×640 with pictures in memory, Nano's batches were 2.3 times as
-fast as in FP32 on a Tesla T4 (`--batch 8`) and 1.6 to 1.9 times on an RTX 4080 SUPER (`--batch 16`, the larger network of
-November 2026). One picture at a time was 1.1 to 1.3 times as fast, and photos read from disk gain less.
+FP16 saves the most time with several pictures at once. In our tests with earlier Nano models and pictures in memory, batches
+at 640×640 were 2.3 times as fast as in FP32 on a Tesla T4 (`--batch 8`) and 1.6 to 1.9 times on an RTX 4080 SUPER
+(`--batch 16`). One picture at a time was 1.1 to 1.3 times as fast. Photos read from disk can gain less.
 [How much FP16 saves](docs/GPU.md#how-much-fp16-saves) also covers Small and runs without tensor cores.
 
 ## What to try next
