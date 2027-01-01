@@ -41,7 +41,8 @@ pub(super) struct FrameCounts {
 }
 
 impl FrameCounts {
-    /// Also counts the frames that `--vid-stride` skips and those that were [dropped](Self::dropped).
+    /// Also counts the frames that `--vid-stride` skips and those that were [dropped](Self::dropped), but not one that
+    /// was read ahead and never used.
     pub(super) fn read(&self) -> usize {
         self.read.load(Ordering::Relaxed)
     }
@@ -70,7 +71,26 @@ struct Desk {
     end: Option<Result<(), CliError>>,
     /// Buffers for [`Reading::Newest`], which doesn't wait to be asked.
     spare: Vec<Vec<u8>>,
+    /// Frames of this source that were counted.
+    position: usize,
+    /// A frame that `--vid-stride` skipped began a new clip.
+    reset: bool,
     closed: bool,
+}
+
+impl Desk {
+    /// Counts a frame. Returns it if `--vid-stride` uses it, and its buffer if not.
+    fn count(&mut self, mut frame: RawFrame, options: &ReadOptions) -> Result<RawFrame, Vec<u8>> {
+        options.counts.read.fetch_add(1, Ordering::Relaxed);
+        let used = self.position.is_multiple_of(options.vid_stride);
+        self.position += 1;
+        self.reset |= frame.reset;
+        if !used {
+            return Err(frame.into_pixels());
+        }
+        frame.reset = std::mem::take(&mut self.reset);
+        Ok(frame)
+    }
 }
 
 /// What the reading thread and the prediction share.
@@ -98,12 +118,7 @@ struct Worker {
     source: Box<dyn FrameSource>,
     shared: Arc<Shared>,
     reading: Reading,
-    vid_stride: usize,
-    counts: Arc<FrameCounts>,
-    /// Frames of this source so far.
-    position: usize,
-    /// Those of them that are not in `counts` yet.
-    uncounted: usize,
+    options: ReadOptions,
 }
 
 impl Worker {
@@ -114,50 +129,34 @@ impl Worker {
                 let Some(asked) = self.shared.wait_until_asked() else { return };
                 pixels = asked;
             }
-            let frame = catch_unwind(AssertUnwindSafe(|| self.read_used(pixels)))
+            let read = catch_unwind(AssertUnwindSafe(|| self.source.next_frame(pixels)))
                 .unwrap_or_else(|_| Err(rt_err("internal", "stream reader thread panicked")));
             let mut desk = self.shared.lock();
             if desk.closed {
                 return;
             }
-            // Only before the reader is dropped, so that the counts are final then.
-            self.counts.read.fetch_add(std::mem::take(&mut self.uncounted), Ordering::Relaxed);
-            pixels = match frame {
-                Ok(Some(frame)) => self.put(&mut desk, frame),
-                Ok(None) => {
-                    desk.end = Some(Ok(()));
+            let frame = match read {
+                Ok(Some(frame)) => frame,
+                end => {
+                    desk.end = Some(end.map(|_| ()));
                     return self.shared.changed.notify_all();
                 }
-                Err(e) => {
-                    desk.end = Some(Err(e));
-                    return self.shared.changed.notify_all();
+            };
+            pixels = if self.reading == Reading::Newest {
+                match desk.count(frame, &self.options) {
+                    Ok(frame) => self.put(&mut desk, frame),
+                    Err(pixels) => pixels,
                 }
+            } else {
+                // It counts once it is taken. After Ctrl+C that may never happen.
+                desk.frame = Some(frame);
+                self.shared.changed.notify_all();
+                Vec::new()
             };
         }
     }
 
-    /// Reads up to the next frame that `--vid-stride` uses. A reset on a skipped one moves to it.
-    fn read_used(&mut self, mut pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
-        let mut reset = false;
-        while let Some(mut frame) = self.source.next_frame(pixels)? {
-            if self.shared.lock().closed {
-                break;
-            }
-            let used = self.position.is_multiple_of(self.vid_stride);
-            self.position += 1;
-            self.uncounted += 1;
-            reset |= frame.reset;
-            if used {
-                frame.reset = reset;
-                return Ok(Some(frame));
-            }
-            pixels = frame.into_pixels();
-        }
-        Ok(None)
-    }
-
-    /// Hands over a frame and returns the buffer for the next one. Only [`Reading::Newest`] can find one that
-    /// still waits.
+    /// Hands over the newest frame and returns the buffer for the next one.
     fn put(&self, desk: &mut Desk, frame: RawFrame) -> Vec<u8> {
         // A picture that was cut off on the way would replace a good one and then fail to decode.
         let old = if desk.frame.is_some() && frame.is_cut_off() {
@@ -168,7 +167,7 @@ impl Worker {
         };
         match old {
             Some(old) => {
-                self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+                self.options.counts.dropped.fetch_add(1, Ordering::Relaxed);
                 old.into_pixels()
             }
             None => desk.spare.pop().unwrap_or_default(),
@@ -195,7 +194,7 @@ pub(super) struct FrameReader {
     shared: Arc<Shared>,
     cancel_slot: CancelSlot,
     join: Option<JoinHandle<()>>,
-    counts: Arc<FrameCounts>,
+    options: ReadOptions,
     source_fps: Option<f64>,
     live: bool,
     reading: Reading,
@@ -213,13 +212,23 @@ impl FrameReader {
         if stop.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let cancel_slot = CancelSlot::default();
-        let worker_cancel = cancel_slot.clone();
-        let shared = Arc::<Shared>::default();
-        let (worker_shared, worker_options) = (shared.clone(), options.clone());
-        let (open_tx, open_rx) = mpsc::sync_channel::<Result<(Option<f64>, bool, Reading), CliError>>(1);
-        let join = std::thread::spawn(move || {
-            let opened = catch_unwind(AssertUnwindSafe(move || open(worker_cancel)))
+        // Dropping it cleans up, also when the stream did not open.
+        let mut reader = Self {
+            shared: Arc::default(),
+            cancel_slot: CancelSlot::default(),
+            join: None,
+            options: options.clone(),
+            source_fps: None,
+            live: false,
+            reading: Reading::WhenAsked,
+            requested: false,
+        };
+        let (shared, cancel, options) = (reader.shared.clone(), reader.cancel_slot.clone(), options.clone());
+        // Without room for a message, the thread only starts to read if the stream is taken here. The receiver has to
+        // be declared after `reader`, so that it is gone when dropping that waits for the thread.
+        let (open_tx, open_rx) = mpsc::sync_channel::<Result<(Option<f64>, bool, Reading), CliError>>(0);
+        reader.join = Some(std::thread::spawn(move || {
+            let opened = catch_unwind(AssertUnwindSafe(move || open(cancel)))
                 .unwrap_or_else(|_| Err(rt_err("internal", "stream opener panicked")));
             let source = match opened {
                 Ok(source) => source,
@@ -228,25 +237,12 @@ impl FrameReader {
                     return;
                 }
             };
-            let ReadOptions { every_frame, vid_stride, counts } = worker_options;
             let live = source.reading() == Reading::Newest;
-            let reading = if live && every_frame { Reading::WhenAsked } else { source.reading() };
+            let reading = if live && options.every_frame { Reading::WhenAsked } else { source.reading() };
             if open_tx.send(Ok((source.source_fps(), live, reading))).is_ok() {
-                let shared = worker_shared;
-                Worker { source, shared, reading, vid_stride, counts, position: 0, uncounted: 0 }.run();
+                Worker { source, shared, reading, options }.run();
             }
-        });
-        // Dropping it cleans up, also when the stream did not open.
-        let mut reader = Self {
-            shared,
-            cancel_slot,
-            join: Some(join),
-            counts: options.counts.clone(),
-            source_fps: None,
-            live: false,
-            reading: Reading::WhenAsked,
-            requested: false,
-        };
+        }));
         loop {
             match open_rx.recv_timeout(INTERRUPT_POLL) {
                 Ok(Ok(opened)) => {
@@ -297,16 +293,32 @@ impl FrameReader {
         }
     }
 
-    /// Waits for a frame. With [`Reading::Newest`] that is the newest one, and never one that was returned before.
+    /// Waits for the next frame that `--vid-stride` uses. With [`Reading::Newest`] that is the newest one, and never one
+    /// that was returned before.
     pub(super) fn next(
         &mut self,
         recycled: &mut Vec<Vec<u8>>,
         stop: &AtomicBool,
     ) -> Result<NextFrame, CliError> {
-        if stop.load(Ordering::Relaxed) {
-            return Ok(NextFrame::Interrupted);
+        while !stop.load(Ordering::Relaxed) {
+            self.request(recycled);
+            let frame = match self.wait(stop)? {
+                NextFrame::Frame(frame) if self.reading != Reading::Newest => frame,
+                // The thread has counted that one.
+                found => return Ok(found),
+            };
+            let counted = self.shared.lock().count(frame, &self.options);
+            match counted {
+                Ok(frame) => return Ok(NextFrame::Frame(frame)),
+                Err(pixels) if pixels.is_empty() => {}
+                Err(pixels) => recycled.push(pixels),
+            }
         }
-        self.request(recycled);
+        Ok(NextFrame::Interrupted)
+    }
+
+    /// Waits for what the thread hands over.
+    fn wait(&mut self, stop: &AtomicBool) -> Result<NextFrame, CliError> {
         let mut desk = self.shared.lock();
         loop {
             if let Some(frame) = desk.frame.take() {
@@ -337,7 +349,7 @@ impl Drop for FrameReader {
         let mut desk = self.shared.lock();
         desk.closed = true;
         if self.reading == Reading::Newest && desk.frame.take().is_some() {
-            self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+            self.options.counts.dropped.fetch_add(1, Ordering::Relaxed);
         }
         drop(desk);
         self.shared.changed.notify_all();
@@ -365,8 +377,23 @@ mod tests {
         frames: mpsc::Receiver<Sent>,
         reading: Reading,
         position: usize,
+        seen: Arc<Seen>,
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        reads: AtomicUsize,
         /// Reads that got no buffer.
-        empty: Arc<AtomicUsize>,
+        empty: AtomicUsize,
+    }
+
+    impl Seen {
+        /// Until the thread began this many reads. Then it has handed over all frames before the last one.
+        fn wait_for_reads(&self, count: usize) {
+            while self.reads.load(Ordering::Relaxed) < count {
+                std::thread::yield_now();
+            }
+        }
     }
 
     impl FrameSource for Fed {
@@ -375,7 +402,8 @@ mod tests {
         }
 
         fn next_frame(&mut self, pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
-            self.empty.fetch_add(pixels.is_empty().into(), Ordering::Relaxed);
+            self.seen.empty.fetch_add(pixels.is_empty().into(), Ordering::Relaxed);
+            self.seen.reads.fetch_add(1, Ordering::Relaxed);
             let Some(data) = self.frames.recv().unwrap_or(Ok(None))? else { return Ok(None) };
             self.position += 1;
             Ok(Some(RawFrame {
@@ -392,19 +420,19 @@ mod tests {
         send: mpsc::SyncSender<Sent>,
         reader: FrameReader,
         counts: Arc<FrameCounts>,
-        empty: Arc<AtomicUsize>,
+        seen: Arc<Seen>,
         recycled: Vec<Vec<u8>>,
     }
 
     impl Test {
         fn new(reading: Reading, every_frame: bool, vid_stride: usize) -> Self {
             let (send, frames) = mpsc::sync_channel(0);
-            let (counts, empty) = (Arc::<FrameCounts>::default(), Arc::<AtomicUsize>::default());
+            let (counts, seen) = (Arc::<FrameCounts>::default(), Arc::<Seen>::default());
             let options = ReadOptions { every_frame, vid_stride, counts: counts.clone() };
-            let source = Fed { frames, reading, position: 0, empty: empty.clone() };
+            let source = Fed { frames, reading, position: 0, seen: seen.clone() };
             let open: StreamOpenFn = Box::new(move |_| Ok(Box::new(source)));
             let reader = FrameReader::open(open, &options, &AtomicBool::new(false)).unwrap().unwrap();
-            Self { send, reader, counts, empty, recycled: Vec::new() }
+            Self { send, reader, counts, seen, recycled: Vec::new() }
         }
 
         fn image(&self) {
@@ -433,6 +461,19 @@ mod tests {
                 NextFrame::Eof => Ok(None),
                 NextFrame::Interrupted => panic!("interrupted"),
             }
+        }
+
+        /// Asks for a frame and stops the run once the thread began read number `reads`.
+        fn interrupt_during_read(&mut self, reads: usize) {
+            let (stop, seen) = (AtomicBool::new(false), self.seen.clone());
+            let found = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    seen.wait_for_reads(reads);
+                    stop.store(true, Ordering::Relaxed);
+                });
+                self.reader.next(&mut self.recycled, &stop).unwrap()
+            });
+            assert!(matches!(found, NextFrame::Interrupted));
         }
 
         /// Frames that were read and those that were dropped, once the reader is gone.
@@ -472,7 +513,8 @@ mod tests {
         }
         t.end();
         t.next().unwrap();
-        assert!(t.empty.load(Ordering::Relaxed) <= 3, "{:?}", t.empty);
+        let empty = t.seen.empty.load(Ordering::Relaxed);
+        assert!(empty <= 3, "{empty}");
     }
 
     #[test]
@@ -490,25 +532,15 @@ mod tests {
             assert_eq!(t.next().unwrap(), number);
         }
         feeder.join().unwrap();
-        assert_eq!(t.empty.load(Ordering::Relaxed), 1);
+        assert_eq!(t.seen.empty.load(Ordering::Relaxed), 1);
         assert_eq!(t.counts(), (6, 0));
     }
 
     #[test]
     fn the_frame_that_was_asked_for_still_comes_after_an_interruption() {
         let mut t = Test::new(Reading::OneAhead, false, 1);
-        let (stop, empty) = (AtomicBool::new(false), t.empty.clone());
-        let found = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                // Until the thread reads.
-                while empty.load(Ordering::Relaxed) == 0 {
-                    std::thread::yield_now();
-                }
-                stop.store(true, Ordering::Relaxed);
-            });
-            t.reader.next(&mut t.recycled, &stop).unwrap()
-        });
-        assert!(matches!(found, NextFrame::Interrupted) && t.reader.requested);
+        t.interrupt_during_read(1);
+        assert!(t.reader.requested);
         for number in 0..3 {
             t.image();
             assert_eq!(t.next().unwrap(), Some(number));
@@ -517,6 +549,65 @@ mod tests {
         t.end();
         assert_eq!(t.next().unwrap(), None);
         assert_eq!(t.counts(), (3, 0));
+    }
+
+    #[test]
+    fn a_frame_read_ahead_counts_only_once_it_is_used() {
+        for vid_stride in [1, 4] {
+            let mut t = Test::new(Reading::OneAhead, false, vid_stride);
+            let send = t.send.clone();
+            let feeder = std::thread::spawn(move || {
+                let image = || Ok(Some(RawFrameData::Image(Image::new(2, 2, [1; 3]))));
+                (0..2).for_each(|_| send.send(image()).unwrap());
+                send
+            });
+            assert_eq!(t.next().unwrap(), Some(0));
+            t.reader.read_ahead(&mut t.recycled);
+            let send = feeder.join().unwrap();
+            while t.reader.shared.lock().frame.is_none() {
+                std::thread::yield_now();
+            }
+            // One frame, also if --vid-stride skips it.
+            assert!(send.try_send(Ok(None)).is_err() && t.seen.reads.load(Ordering::Relaxed) == 2);
+            let found = t.reader.next(&mut t.recycled, &AtomicBool::new(true)).unwrap();
+            assert!(matches!(found, NextFrame::Interrupted));
+            assert_eq!(t.counts(), (1, 0), "stride {vid_stride}");
+        }
+    }
+
+    #[test]
+    fn the_frames_that_the_stride_skipped_count_before_the_next_used_one_comes() {
+        for reading in [Reading::WhenAsked, Reading::OneAhead, Reading::Newest] {
+            let mut t = Test::new(reading, false, 4);
+            let send = t.send.clone();
+            let feeder = std::thread::spawn(move || {
+                let image = || Ok(Some(RawFrameData::Image(Image::new(2, 2, [1; 3]))));
+                (0..3).for_each(|_| send.send(image()).unwrap());
+            });
+            assert_eq!(t.next().unwrap(), Some(0));
+            t.interrupt_during_read(4);
+            feeder.join().unwrap();
+            assert_eq!(t.counts(), (3, 0), "{reading:?}");
+        }
+    }
+
+    #[test]
+    fn a_stream_that_opens_after_the_stop_is_not_read() {
+        let (stop, seen) = (Arc::<AtomicBool>::default(), Arc::<Seen>::default());
+        let counts = Arc::<FrameCounts>::default();
+        let options = ReadOptions { every_frame: false, vid_stride: 1, counts: counts.clone() };
+        let (_, frames) = mpsc::sync_channel(0);
+        let source = Fed { frames, reading: Reading::Newest, position: 0, seen: seen.clone() };
+        let stopped = stop.clone();
+        let open: StreamOpenFn = Box::new(move |cancel| {
+            // Makes the drop wait for the thread.
+            cancel.mark_child_for_test();
+            stopped.store(true, Ordering::Relaxed);
+            assert!(cancel.wait_cancelled(Duration::from_secs(5)));
+            Ok(Box::new(source))
+        });
+        assert!(FrameReader::open(open, &options, &stop).unwrap().is_none());
+        assert_eq!((seen.reads.load(Ordering::Relaxed), counts.read()), (0, 0));
     }
 
     #[test]

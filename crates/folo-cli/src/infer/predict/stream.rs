@@ -510,8 +510,8 @@ mod tests {
                 && self.idx == *at
             {
                 flag.store(true, Ordering::Relaxed);
-                // Block until `FrameReader::drop` calls `cancel_slot.cancel()`, then return a frame
-                // to prove `Drop` drops `resp_rx` before joining the worker (no rendezvous deadlock).
+                // Block until `FrameReader::drop` calls `cancel_slot.cancel()`, then return a frame that nobody
+                // takes. The thread must end anyway, because `Drop` waits for it.
                 assert!(
                     cancel.wait_cancelled(Duration::from_secs(5)),
                     "CancelSlot was not cancelled on drop"
@@ -642,8 +642,8 @@ mod tests {
             setup_session(args, prepared, None, out).unwrap()
         };
         // 1. Interrupt while blocked in `next_frame` with `had_child() == true`: worker blocks until
-        // `FrameReader::drop` calls `cancel_slot.cancel()`, then returns a frame to verify `Drop`
-        // drops `resp_rx` before `join.join()` (no deadlock). A frame read ahead blocks during the prediction.
+        // `FrameReader::drop` calls `cancel_slot.cancel()`, then returns a frame that nobody takes, and `Drop` still
+        // gets to the end of the thread. A frame read ahead blocks during the prediction.
         for ahead in [false, true] {
             let session = fresh_session(&mut args);
             let stop = Arc::new(AtomicBool::new(false));

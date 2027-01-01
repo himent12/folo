@@ -479,10 +479,11 @@ cores, so the times of a single frame can rise a little even when more frames pe
 
 **Webcams, `rtsp(s)://` and MJPEG streams** are read all the time, and each prediction gets the newest frame. So if the
 model is slower than the camera, the results stay current, and the frames that arrived during a prediction are left
-out, except the last one. The first time, one line says so. In this mode:
+out, except the last one. One line says so at the first result after a gap. In this mode:
 
-- `dropped` in a record counts the frames that were left out since the one before, and in `done` all of them.
-  `source_frames` includes them. A broken picture that was left out counts as dropped, not as `failed`.
+- `dropped` in a record counts the frames that were left out since the one before, and in `done` all of them, also
+  those after the last result. `source_frames` includes them. A broken picture that was left out counts as dropped, not
+  as `failed`.
 - With `--vid-stride N`, each prediction gets the newest of every `N`th frame.
 - Frames are predicted one at a time, so `--batch` has no effect.
 - With `--track`, the tracker counts every frame of the camera, also those that were left out. So an object can keep its
