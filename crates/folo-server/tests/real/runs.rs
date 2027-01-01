@@ -789,7 +789,7 @@ async fn the_command_of_a_run_says_when_it_loads_another_weights_file() {
                 json!({ "connection_id": "cc_1", "offer_id": "t4", "max_hours": 1, "swarm_size": 2 });
         }
         let dir = write_run_with(&home, id, &data, cfg, None, *path, None);
-        let mut train = serde_json::to_value(folo_vision::TrainConfig::default()).unwrap();
+        let mut train = serde_json::to_value(folo_vision::TrainConfig::for_arch("folo-n")).unwrap();
         train["distill"] = json!({ "teacher": teacher });
         let mut config = json!({ "train": train });
         if !files.is_null() {
