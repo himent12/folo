@@ -77,18 +77,14 @@ fn native_boxes(weights: &Path, img: &Image, preset: InferencePreset) -> Vec<Sco
         img.data.as_chunks_mut::<3>().0.iter_mut().for_each(change);
         img
     };
-    let default = predictor(None);
+    let (default, square) = (predictor(None), predictor(Some(false)));
     let want = find(&default, img);
     assert!(!want.is_empty(), "{preset:?} finds nothing");
-    let mut others = vec![
+    for (what, other) in [
         ("the negative", find(&default, &changed(|px| *px = px.map(|v| !v)))),
         ("red and blue swapped", find(&default, &changed(|px| px.swap(0, 2)))),
-    ];
-    // The canvas of a square image is square either way.
-    if img.width != img.height {
-        others.push(("a square canvas", find(&predictor(Some(false)), img)));
-    }
-    for (what, other) in others {
+        ("a square canvas", find(&square, img)),
+    ] {
         assert_ne!(other, want, "{preset:?} gives the same boxes for {what}");
     }
     want
@@ -253,6 +249,12 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
     let dir = TestDir::new("real-presets-http");
     let ds_dir = dir.join("shapes_ds");
     write_shapes(&ds_dir, 6, 17);
+    // The image of every prediction here, also of those from the dataset. Its canvas is 32x64, or 64x64 when it is square.
+    let probe_img = synthetic_probe_image(128, 256);
+    let probe_png = folo_data::encode(&probe_img, ImageFormat::Png).unwrap();
+    for entry in std::fs::read_dir(ds_dir.join("images/val")).unwrap() {
+        std::fs::write(entry.unwrap().path(), &probe_png).unwrap();
+    }
     let custom_path = save_detector(dir.path(), "custom", &["circle", "square", "triangle"], 7, false, false);
     let coco_fit_path = save_coco_model(dir.path(), "coco80_fit", 9, false, true);
     let _coco_unmarked_path = save_coco_model(dir.path(), "coco80_custom", 11, false, false);
@@ -274,9 +276,6 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
 
     // 1. Verified COCO (`folo.coco_fit = "true"`) resolves `coco_o2m` across fast/balanced/accurate
     //    and matches native `Predictor::from_resolved` box-for-box.
-    // On a canvas of 32x64, or 64x64 when it is square.
-    let probe_img = synthetic_probe_image(128, 256);
-    let probe_png = folo_data::encode(&probe_img, ImageFormat::Png).unwrap();
     let probe = async |fields: &[(&str, &str)]| {
         let file = ("image", "probe.png", Some("image/png"), probe_png.as_slice());
         c.ok::<PredictResponse>(multipart("/api/predict", fields, &[file])).await
