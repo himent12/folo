@@ -491,7 +491,7 @@ class TestRealModels(unittest.TestCase):
         with self.assertRaises(FoloInvalidHandleError): model.predict(self.frame)
 
     def test_depth_maps_of_the_program(self) -> None:
-        """``folo predict --save-maps`` and ``DepthMap.save`` write the same pixels."""
+        """``folo predict --save-maps`` writes the depths of Python, and the same pixels as ``DepthMap.save``."""
         cli, model = _helpers.find_folo_cli(), str(self.models["depth"])
         assert cli is not None, "setUp needs the program too"
         command = [str(cli), "predict", "--model", model, str(self.tmp / "a.png"), "--imgsz", "96", "--device", "cpu", "--json",
@@ -499,8 +499,12 @@ class TestRealModels(unittest.TestCase):
         lines = [json.loads(line) for line in subprocess.run(command, check=True, capture_output=True, text=True).stdout.splitlines()]
         with folo.DepthEstimator(model, device="cpu") as estimator:
             depth = estimator.predict(self.tmp / "a.png", imgsz=96).depth
-        want = read_gray_png(depth.save(str(self.tmp / "python.png"), scale=256))
-        self.assertEqual(read_gray_png(str(self.tmp / "out" / "depths" / "a.png")), want)
+        # Times 256 is exact, and halves are rounded up.
+        steps = [max(int(d * 256 + 0.5), 1) for row in depth.pixels.tolist() for d in row]
+        written = read_gray_png(str(self.tmp / "out" / "depths" / "a.png"))
+        self.assertEqual(written, (self.WIDTH, self.HEIGHT, 16, steps))
+        if _helpers.optional_import("PIL.Image") is not None:
+            self.assertEqual(read_gray_png(depth.save(str(self.tmp / "python.png"), scale=256)), written)
         self.assertEqual((lines[0]["depth"]["min"], lines[0]["depth"]["max"], lines[1]["depth_scale"]), (depth.min, depth.max, 256))
 
     def test_bad_input_is_refused(self) -> None:
