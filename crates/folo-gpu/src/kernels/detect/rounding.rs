@@ -4,7 +4,7 @@
 use super::{R, RW, lanes_prelude};
 use crate::DType;
 use crate::pipeline::{KernelDef, Params, Spec};
-use crate::tests::{gpu, read_pod, upload_pod};
+use crate::tests::{private_gpu, read_pod, upload_pod};
 
 static EXP: KernelDef = KernelDef::generated("test_fexp", &[R, RW], |s| {
     format!("{}{}", lanes_prelude(s, "L", "L_LOAD", None, false), include_str!("rounding.wgsl"))
@@ -21,7 +21,8 @@ fn on_gpu(ctx: &crate::GpuContext, xs: &[f32], vec4: bool) -> Vec<[f32; 3]> {
 
 #[test]
 fn the_driver_keeps_the_rounding_step_of_fexp() {
-    let ctx = gpu!();
+    // Its own context: the shared one must only hold registered kernels (`assert_registered`).
+    let ctx = private_gpu!();
     // Up to the largest finite result, and down to the smallest that isn't subnormal: drivers may flush those to zero.
     let xs: Vec<f32> = (0..=32_768).map(|i| -87.3 + i as f32 * (88.7 + 87.3) / 32_768.0).collect();
     for vec4 in [false, true] {
@@ -52,23 +53,28 @@ fn the_driver_keeps_the_rounding_step_of_fexp() {
 /// A driver that keeps the subtraction passes the test above with the old form too, so this one reads the text.
 #[test]
 fn fexp_takes_its_whole_number_from_the_bits() {
-    for (file, text, whole) in [
+    for (file, text, name, number) in [
         (
             "detect_common.wgsl",
             include_str!("../../shaders/detect_common.wgsl"),
-            "bitcast<i32>(z) - 0x4b400000",
+            "fn fexp(",
+            "let n = f32(ni);",
         ),
         (
             "detect_lanes.wgsl",
             include_str!("../../shaders/detect_lanes.wgsl"),
-            "bitcast<VI>(z) - VI(0x4b400000)",
+            "fn fexp_v(",
+            "let n = VF(ni);",
         ),
     ] {
-        let code: String = text.lines().map(|l| l.split("//").next().unwrap_or("")).collect();
+        // `ni` alone proves nothing: the exponent needs it in the old form too.
+        let body = text.split_once(name).and_then(|(_, t)| t.split_once("\n}")).expect("the function").0;
         assert!(
-            code.matches("12582912").count() == 1 && code.contains(whole),
-            "{file}: `fexp` adds 12582912.0 once and reads the whole number from the bits of the sum. Subtracting it again \
-             lets a compiler drop both steps, and then the scores are wrong"
+            body.matches("12582912").count() == 1
+                && body.matches("let n = ").count() == 1
+                && body.contains(number),
+            "{file}: `fexp` adds 12582912.0 once and takes the whole number from the bits of the sum (`{number}`). \
+             Subtracting it again lets a compiler drop both steps, and then the scores are wrong"
         );
     }
 }
