@@ -117,8 +117,8 @@ pub use model::v2::{FoloV2Config, FoloV2Model};
 pub use model::{Detector, DetectorOutput, FoloModel, HeadOutput, ModelConfig};
 pub use nms::{Detection, NmsConfig, NmsKind};
 pub use predict::{
-    EnsembleConfig, EnsembleFusion, EnsemblePredictor, Precision, PredictConfig, Prediction, Predictor,
-    PreparedBatch, Timing,
+    EnsembleConfig, EnsembleFusion, EnsemblePredictor, InputSize, Precision, PredictConfig, Prediction,
+    Predictor, PreparedBatch, Timing,
 };
 pub use preset::{
     CheckpointProfile, CheckpointTier, EffectiveInference, InferencePreset, InferenceProfileReport,

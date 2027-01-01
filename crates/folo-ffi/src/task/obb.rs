@@ -99,6 +99,7 @@ fn detections(
 #[derive(Serialize)]
 struct Effective<'a> {
     imgsz: u32,
+    rect: bool,
     conf: f32,
     iou: f32,
     max_det: usize,
@@ -137,7 +138,8 @@ pub(crate) fn predict_obb(
         })?;
         out.text("]");
         let effective = Effective {
-            imgsz: found.imgsz,
+            imgsz: found.input.imgsz,
+            rect: found.input.rect,
             conf: nms.conf,
             iou: nms.iou,
             max_det: nms.max_det,

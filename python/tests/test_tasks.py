@@ -414,9 +414,9 @@ class TestFoloOnTaskModels(unittest.TestCase):
             self.assertEqual([call.args for call in predict.call_args_list], [(frame,)] * 3)
             self.assertEqual(predict.call_args.kwargs, {"bgr": True, "conf": 0.5, "mask_threshold": 0.4, "polygons": True})
             self.assertEqual([(r.task, len(r.masks)) for r in results], [("segment", 3)] * 3)
-            model(frame, polygons=False, preset=None)
-            self.assertEqual(predict.call_args.kwargs, {"bgr": False, "polygons": False})
-            for options, name in (({"preset": "fast"}, "preset"), ({"fusion": "w2", "rect": True}, "fusion`, `rect"), ({"batch_size": 2}, "batch_size")):
+            model(frame, polygons=False, preset=None, rect=True)
+            self.assertEqual(predict.call_args.kwargs, {"bgr": False, "polygons": False, "rect": True})
+            for options, name in (({"preset": "fast"}, "preset"), ({"fusion": "w2", "tta": True}, "fusion`, `tta"), ({"batch_size": 2}, "batch_size")):
                 with self.subTest(name), self.assertRaisesRegex(FoloInvalidConfigError, f"`{name}` is not an option of `segment` models"): model(frame, **options)
             model, predict = self.scripted(folo.PoseEstimator, "pose", poses())
             self.assertEqual(model(frame).keypoints.xy[0][0], (3.0, 2.0))  # type: ignore[union-attr]
@@ -492,6 +492,9 @@ class TestRealTaskModels(unittest.TestCase):
                 with self.subTest(name):
                     other = model(source, bgr=bgr, **options)
                     self.assertEqual((other.boxes, other.masks, other.polygons), (result.boxes, result.masks, result.polygons))
+            trimmed = model.predict(self.frame, rect=True, **options)
+            self.assertEqual((trimmed.effective.rect, result.effective.rect, len(trimmed.masks) > 3), (True, False, True))
+            self.assertNotEqual(trimmed.masks, result.masks)
             looser = model.predict(self.frame, **{**options, "mask_threshold": 0.0, "polygons": False})
             self.assertEqual((looser.effective.mask_threshold, looser.polygons), (0.0, None))
             self.assertGreater(sum(m.area for m in looser.masks), sum(m.area for m in result.masks))
@@ -510,6 +513,9 @@ class TestRealTaskModels(unittest.TestCase):
                 self.assertGreater(len(result), 3)
                 self.assertEqual((result.kpt_shape, {len(points) for points in result.keypoints}), (shape, {shape[0]}))
                 self.assertGreater(len(set(result.keypoints)), 3)
+                trimmed = model.predict(self.frame, rect=True, **self.OPTIONS)
+                self.assertEqual((trimmed.effective.rect, result.effective.rect, len(trimmed.keypoints) > 3), (True, False, True))
+                self.assertNotEqual(trimmed.keypoints, result.keypoints)
                 for points, row in zip(result.keypoints, result.raw_json["boxes"]):
                     for point, wire in zip(points, row["keypoints"]):
                         for a, b in zip(point, wire): self.assertAlmostEqual(a, b, places=4)

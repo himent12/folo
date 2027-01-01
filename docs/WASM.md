@@ -259,7 +259,7 @@ runs in f32 and `info().precisionFallback` says why.
 | option | default | meaning |
 |---|---|---|
 | `conf`, `iou`, `maxDet`, `perClassConf`, `confInclusive`, `classes`, `agnosticNms` | `0.25`, `0.7`, `300`, none, `false`, all, `false` | as for `detect`. There are no presets: box fusion, score rules and soft NMS move or re-score a box away from the anchor that its mask belongs to |
-| `rect` | `true` | pad the image only to multiples of 32. `false` pads to a square, which takes longer and gives the result of `FoloSegmentModel::predict` up to float rounding |
+| `rect` | `true` | pad the image only to multiples of 32, as [`InputSize::rect`](VISION.md#shape-of-the-input) does in Rust. `false` pads to a square and gives the result of `FoloSegmentModel::predict` up to float rounding |
 | `masks` | `"polygons"` | `"polygons"` or `"rle"`, see below |
 | `maskThreshold` | `0.5` | a pixel belongs to the object when its probability is above this (`0..=1`) |
 | `maskSize` | `2048` | longest side of the masks (`32..=8192`) |
@@ -355,7 +355,7 @@ semseg.free();
 
 | option | default | meaning |
 |---|---|---|
-| `rect` | `true` | pad the image only to multiples of 32. `false` pads to a square, which takes longer and gives the mask of `FoloSemSegModel::predict` up to float rounding, for images up to `maskSize` |
+| `rect` | `true` | pad the image only to multiples of 32, as [`InputSize::rect`](VISION.md#shape-of-the-input) does in Rust. `false` pads to a square and gives the mask of `FoloSemSegModel::predict` up to float rounding, for images up to `maskSize` |
 | `maskSize` | `2048` | longest side of the mask (`32..=8192`). Larger images get a coarser mask, which has the classes at the centres of its cells |
 
 It resolves to `{ model_id, image, mask, classes, timing, device, backend }`:
@@ -404,7 +404,7 @@ estimator.free();
 
 | option | default | meaning |
 |---|---|---|
-| `rect` | `true` | pad the image only to multiples of 32. `false` pads to a square, which takes longer and gives the depths of `FoloDepthModel::predict` up to float rounding, for images up to `mapSize` |
+| `rect` | `true` | pad the image only to multiples of 32, as [`InputSize::rect`](VISION.md#shape-of-the-input) does in Rust. `false` pads to a square and gives the depths of `FoloDepthModel::predict` up to float rounding, for images up to `mapSize` |
 | `mapSize` | `2048` | longest side of the depth map (`32..=8192`). Larger images get a coarser map, which has the depths at the centres of its cells |
 
 It resolves to `{ model_id, image, depth, timing, device, backend }`. `depth` has:

@@ -50,6 +50,7 @@ use crate::error::Result;
 use crate::loss::LossConfig;
 use crate::model::Detector;
 use crate::nms::NmsConfig;
+use crate::predict::InputSize;
 use crate::task_head::{
     batch_size, check_dataset, detection_loss_with_positives, for_each_batch, image_targets, join_loss,
     network_input, pixel_box,
@@ -85,18 +86,19 @@ impl Default for SegLossConfig {
 }
 
 impl FoloSegmentModel {
-    /// Finds and outlines objects in `images`, letterboxed to `imgsz`. The model must be in evaluation mode.
+    /// Finds and outlines objects in `images`, letterboxed to `size`: a number for the square, or an [`InputSize`]. The
+    /// model must be in evaluation mode.
     pub fn predict(
         &self,
         images: &[Image],
-        imgsz: u32,
+        size: impl Into<InputSize>,
         cfg: &SegPredictConfig,
     ) -> Result<Vec<Vec<SegDetection>>> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
         let _g = no_grad();
-        let (input, letterboxes) = network_input(images, imgsz, &self.detector)?;
+        let (input, letterboxes) = network_input(images, size.into(), &self.detector)?;
         postprocess(&self.forward(&input)?, &letterboxes, cfg)
     }
 }
@@ -151,7 +153,7 @@ impl TaskModel for FoloSegmentModel {
         let cfg = SegPredictConfig { nms: NmsConfig::val(), ..Default::default() };
         let _g = no_grad();
         let unreadable = for_each_batch(data, batch, |images, labels| {
-            let (input, letterboxes) = network_input(images, imgsz, &self.detector)?;
+            let (input, letterboxes) = network_input(images, imgsz.into(), &self.detector)?;
             postprocess_each(&self.forward(&input)?, &letterboxes, &cfg, |i, found| {
                 let truth = |l| SegTruth::from_label(l, images[i].width, images[i].height);
                 eval.add_image(&found, &labels[i].iter().map(truth).collect::<Vec<_>>());

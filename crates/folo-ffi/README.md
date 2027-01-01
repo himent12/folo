@@ -25,7 +25,7 @@ ABI, memory-ownership, error-handling, and integration guide.
 | `src/tracker.rs` | Thread-safe opaque handle table for `FoloTracker` over `folo_vision::MultiObjectTracker`, and updates with a frame's pixels |
 | `src/export.rs` | Atomic `.folo` (`folo`, `folo-f16`, `weights`) and ONNX (opset 17) export preserving `folo.coco_fit` metadata |
 | `benches/bridge.rs` | C ABI latency and throughput: caller frames (640x640 to 4K, RGB, RGBA, BGR, BGRA and strided), two threads on one detector, result JSON, tracker updates and JPEG batches from disk |
-| `tests/ffi/` | Integration test binary (`main.rs`, `header.rs`, `soundness.rs`, `predict.rs`, `tasks.rs`, `classify_obb.rs`, `semseg_depth.rs`, `trackers.rs`, `tracker_export.rs`, `real_models.rs`). `header.rs` lets the C compilers on the machine check `folo.h` against the Rust layouts |
+| `tests/ffi/` | Integration test binary (`main.rs`, `header.rs`, `soundness.rs`, `predict.rs`, `tasks.rs`, `classify_obb.rs`, `semseg_depth.rs`, `rect.rs`, `trackers.rs`, `tracker_export.rs`, `real_models.rs`). `header.rs` lets the C compilers on the machine check `folo.h` against the Rust layouts |
 
 ## Building & testing
 

@@ -611,6 +611,10 @@ void folo_segment_free(FoloSegmentModel* model);
  *
  * `options_json` may be NULL or empty for defaults. Supported JSON fields:
  * - `conf` (0.25), `iou` (0.7), `imgsz` (the model's), `max_det` (300)
+ * - `rect` (false): the image is padded to a square of `imgsz`. With true, only
+ *   to the next multiple of 32, so 1280x720 runs at 640x384 instead of 640x640:
+ *   40% fewer input pixels. Results can change. Neither speed nor accuracy
+ *   has been compared.
  * - `nms_kind`: `"standard"` (default) or `"diou"`
  * - `multi_label`, `per_class_conf`, `conf_inclusive`, `detailed_timing`
  * - `mask_threshold` (0.5): probability above which a pixel is in the mask
@@ -775,6 +779,7 @@ void folo_obb_free(FoloObbModel* model);
  *
  * `options_json` may be NULL or empty for defaults. Supported JSON fields:
  * - `conf` (0.25), `imgsz` (the model's), `max_det` (300), `detailed_timing`
+ * - `rect` (false): as for folo_segment_predict_image()
  * - `iou` (0.45): exact IoU of the rotated boxes above which the one with the
  *   lower score is dropped
  * - `agnostic_nms` (false): let boxes of different classes drop each other
@@ -828,7 +833,8 @@ void folo_semseg_free(FoloSemsegModel* model);
  * Gives every pixel of a borrowed FoloImageView a class.
  *
  * `options_json` may be NULL or empty for defaults. Supported JSON fields:
- * `imgsz` (the model's), `detailed_timing`.
+ * `imgsz` (the model's), `detailed_timing`, and `rect` (false) as for
+ * folo_segment_predict_image().
  *
  * Fails with FOLO_ERR_INTERNAL if the scores of the model are not finite
  * numbers: its weights are damaged, or too large for f16.

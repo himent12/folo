@@ -107,7 +107,7 @@ pub(crate) fn predict_classify(
             Ok(())
         })?;
         out.text("]");
-        let settings = json!({ "imgsz": found.imgsz, "top_k": top_k });
+        let settings = json!({ "imgsz": found.input.imgsz, "top_k": top_k });
         let json = handle.close(out, &found.timing, &settings)?;
         let named = |id: u32| Ok((id, all[id as usize], c_name(&classes[id as usize])?));
         let top = top.into_iter().map(named).collect::<FfiResult<_>>()?;

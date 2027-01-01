@@ -54,6 +54,7 @@ use folo_data::dataset::task::Unreadable;
 use rayon::prelude::*;
 
 use crate::error::{Error, Result};
+use crate::predict::InputSize;
 use crate::task_head::network_input;
 
 pub use colormap::{Colormap, colorize};
@@ -70,19 +71,20 @@ fn no_depth(split: &str, range: DepthRange) -> Error {
 }
 
 impl FoloDepthModel {
-    /// The depth of every pixel of `images`, letterboxed to `imgsz` for the network. The model must be in evaluation
-    /// mode.
-    pub fn predict(&self, images: &[Image], imgsz: u32) -> Result<Vec<DepthMap>> {
-        self.predict_at(images, &images.iter().map(|i| [i.width, i.height]).collect::<Vec<_>>(), imgsz)
+    /// The depth of every pixel of `images`, letterboxed to `size` for the network: a number for the square, or an
+    /// [`InputSize`]. The model must be in evaluation mode.
+    pub fn predict(&self, images: &[Image], size: impl Into<InputSize>) -> Result<Vec<DepthMap>> {
+        let sizes: Vec<_> = images.iter().map(|i| [i.width, i.height]).collect();
+        self.predict_at(images, &sizes, size.into())
     }
 
     /// [`FoloDepthModel::predict`] with depth maps of the given `[width, height]`.
-    fn predict_at(&self, images: &[Image], sizes: &[[u32; 2]], imgsz: u32) -> Result<Vec<DepthMap>> {
+    fn predict_at(&self, images: &[Image], sizes: &[[u32; 2]], size: InputSize) -> Result<Vec<DepthMap>> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
         let _g = no_grad();
-        let (input, mut letterboxes) = network_input(images, imgsz, self.detector())?;
+        let (input, mut letterboxes) = network_input(images, size, self.detector())?;
         letterboxes.iter_mut().zip(sizes).for_each(|(lb, &size)| lb.orig = size);
         depth_maps(&self.forward(&input)?, &letterboxes)
     }
@@ -118,7 +120,7 @@ impl FoloDepthModel {
                 }
             }
             let sizes: Vec<_> = truths.iter().map(|t| [t.width, t.height]).collect();
-            for (pred, truth) in self.predict_at(&images, &sizes, imgsz)?.iter().zip(&truths) {
+            for (pred, truth) in self.predict_at(&images, &sizes, imgsz.into())?.iter().zip(&truths) {
                 eval.add_image(pred, truth)?;
             }
         }

@@ -139,7 +139,7 @@ opt_structs! {
     }
     /// Per-call options accepted by `folo_segment_predict_*` and `folo_pose_predict_*`. The last three are for masks.
     TaskOptions {
-        conf: Option<f32>, iou: Option<f32>, imgsz: Option<u32>, max_det: Option<usize>,
+        conf: Option<f32>, iou: Option<f32>, imgsz: Option<u32>, @bool rect, max_det: Option<usize>,
         @de("SnakeCase::nms_kind") nms_kind: Option<NmsKind>, multi_label: Option<bool>,
         @de("SnakeCase::per_class_conf") per_class_conf: Option<BTreeMap<u32, f32>>,
         @bool conf_inclusive, @bool detailed_timing,
@@ -149,11 +149,11 @@ opt_structs! {
     ClassifyOptions { top_k: Option<usize>, imgsz: Option<u32>, @bool detailed_timing }
     /// Per-call options accepted by `folo_obb_predict_*`.
     ObbOptions {
-        conf: Option<f32>, iou: Option<f32>, imgsz: Option<u32>, max_det: Option<usize>,
+        conf: Option<f32>, iou: Option<f32>, imgsz: Option<u32>, @bool rect, max_det: Option<usize>,
         classes: Option<Vec<ClassRef>>, @bool agnostic_nms, @bool detailed_timing,
     }
     /// Per-call options accepted by `folo_semseg_predict_*` and `folo_depth_predict_*`.
-    MapOptions { imgsz: Option<u32>, @bool detailed_timing }
+    MapOptions { imgsz: Option<u32>, @bool rect, @bool detailed_timing }
     /// Options accepted by `folo_tracker_new` and `folo_tracker_new_kind`: those of every tracker, then of BoT-SORT,
     /// then of OC-SORT.
     TrackerOptions {
@@ -282,15 +282,16 @@ impl TaskOptions {
 }
 
 macro_rules! impl_call_options {
-    ($($ty:ident),*) => {$(
+    ($($ty:ident { $($rect:ident)? })*) => {$(
         impl $ty {
             pub(crate) fn call(&self) -> CallOptions {
-                CallOptions { imgsz: self.imgsz, detailed_timing: self.detailed_timing }
+                let rect = false $(|| self.$rect)?;
+                CallOptions { imgsz: self.imgsz, rect, detailed_timing: self.detailed_timing }
             }
         }
     )*};
 }
-impl_call_options!(TaskOptions, ClassifyOptions, ObbOptions, MapOptions);
+impl_call_options!(TaskOptions { rect } ClassifyOptions {} ObbOptions { rect } MapOptions { rect });
 
 impl MapOptions {
     pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {

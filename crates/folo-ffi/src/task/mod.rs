@@ -24,12 +24,12 @@ use std::time::Instant;
 
 use folo_core::cpu::take_buffer;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::{Image, Letterbox, LetterboxOptions};
+use folo_data::{Image, Letterbox};
 use folo_nn::Module;
 use folo_nn::io::safetensors::Container;
 use folo_nn::io::{FileMetadata, FoloFile};
 use folo_vision::nms::{NmsConfig, NmsKind};
-use folo_vision::predict::ImageView;
+use folo_vision::predict::{ImageView, InputSize};
 use folo_vision::{Detector, Timing};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -115,6 +115,8 @@ pub(crate) enum Source<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct CallOptions {
     pub(crate) imgsz: Option<u32>,
+    /// Trim the padding of the input. Always off for models that see the central square.
+    pub(crate) rect: bool,
     pub(crate) detailed_timing: bool,
 }
 
@@ -123,7 +125,7 @@ pub(crate) struct Found<T> {
     pub(crate) size: [u32; 2],
     pub(crate) objects: Vec<T>,
     pub(crate) timing: Timing,
-    pub(crate) imgsz: u32,
+    pub(crate) input: InputSize,
 }
 
 /// Loads a fused model onto the device that `opts` ask for, and registers it.
@@ -169,16 +171,16 @@ fn open<M: TaskNet>(path: &Path, opts: &LoadOptions) -> FfiResult<TaskHandle<M>>
 /// The network input of one frame, read from where its pixels are.
 fn network_input(
     view: ImageView<'_>,
-    imgsz: u32,
+    size: InputSize,
     device: Device,
     dtype: DType,
 ) -> folo_vision::Result<(Tensor, Letterbox)> {
-    let lb = Letterbox::compute(view.width(), view.height(), imgsz, imgsz, &LetterboxOptions::default());
-    let side = imgsz as usize;
+    let lb = size.letterbox(view.width(), view.height());
+    let [w, h] = lb.out.map(|v| v as usize);
     // The cache that takes this buffer back when the tensor is dropped. A new buffer per call would fill it up.
-    let mut planes = take_buffer(3 * side * side);
+    let mut planes = take_buffer(3 * w * h);
     view.letterbox_planar(&lb, &mut planes);
-    let input = Tensor::from_vec(planes, [1, 3, side, side])?;
+    let input = Tensor::from_vec(planes, [1, 3, h, w])?;
     Ok((input.to_device(device)?.to_dtype(dtype)?, lb))
 }
 
@@ -216,7 +218,7 @@ impl<M: TaskNet> TaskHandle<M> {
 
         // Waiting for another call's turn is not part of the timing, as for detectors.
         let model = lock_unpoisoned(&self.model);
-        let imgsz = opts.imgsz.unwrap_or(self.imgsz);
+        let input = InputSize { imgsz: opts.imgsz.unwrap_or(self.imgsz), rect: opts.rect };
         let (device, dtype) = (self.device, self.dtype);
         let _guard = no_grad();
         let mut stage_start = Instant::now();
@@ -228,13 +230,13 @@ impl<M: TaskNet> TaskHandle<M> {
             Ok((now - std::mem::replace(&mut stage_start, now)).as_secs_f64() * 1e3)
         };
         let mut run = || {
-            let (input, letterbox) = network_input(view, imgsz, device, dtype)?;
+            let (x, letterbox) = network_input(view, input, device, dtype)?;
             let pre = lap(true)?;
-            let out = model.forward(&input)?;
+            let out = model.forward(&x)?;
             let inference = lap(true)?;
             let objects = model.finish(out, letterbox, settings)?.pop().expect("one image");
             let timing = Timing::new(decode_ms + pre, inference, lap(false)?);
-            Ok(Found { size: frame.size(), objects, timing, imgsz })
+            Ok(Found { size: frame.size(), objects, timing, input })
         };
         let found = run().map_err(FfiError::from_vision)?;
         stage(&model, found)
@@ -284,6 +286,7 @@ impl<M: TaskNet> TaskHandle<M> {
 #[derive(Serialize)]
 struct BoxSettings {
     imgsz: u32,
+    rect: bool,
     conf: f32,
     iou: f32,
     max_det: usize,
@@ -295,9 +298,10 @@ struct BoxSettings {
 }
 
 impl BoxSettings {
-    fn new(imgsz: u32, nms: &NmsConfig, mask_threshold: Option<f32>) -> Self {
+    fn new(InputSize { imgsz, rect }: InputSize, nms: &NmsConfig, mask_threshold: Option<f32>) -> Self {
         BoxSettings {
             imgsz,
+            rect,
             conf: nms.conf,
             iou: nms.iou,
             max_det: nms.max_det,
@@ -334,7 +338,7 @@ mod tests {
         // A wide image, so that part of the input is padding.
         let img = Image::new(200, 50, [255, 0, 51]);
         let view = Frame::from(&img).view().unwrap();
-        let (input, _) = network_input(view, SIDE as u32, Device::Cpu, DType::F32).unwrap();
+        let (input, _) = network_input(view, (SIDE as u32).into(), Device::Cpu, DType::F32).unwrap();
         let values = input.to_vec::<f32>().unwrap();
         assert!(values.iter().all(|v| (0.0..=1.0).contains(v)), "old contents are left");
         drop(input);

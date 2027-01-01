@@ -1,7 +1,7 @@
 //! Semantic segmentation against `FoloSemSegModel::predict`, and pictures of masks against a plain reading of them.
 
 use folo_nn::Module;
-use folo_vision::semseg::{ClassMask, FoloSemSegModel, class_masks};
+use folo_vision::semseg::{ClassMask, FoloSemSegModel};
 use folo_wasm::{ClassShare, PaintOptions, SemSegOptions, SemSegResult, SemSegmenter};
 
 use super::common::{fill_named, perturb_named};
@@ -98,9 +98,8 @@ fn masks_are_those_of_native_prediction() {
             assert!(square.classes.len() > 2, "{what}: needs classes, {:?}", square.classes);
             assert_summary(&square, &what);
 
-            let _g = no_grad();
-            let (input, lb) = picture.rect_input();
-            let want = class_masks(&reference.forward(&input).unwrap(), &[lb]).unwrap().remove(0);
+            let size = InputSize::rect(IMGSZ);
+            let want = reference.predict(std::slice::from_ref(&picture.rgb), size).unwrap().remove(0);
             let rect = predict(picture, &model, "{}");
             assert!(rect.mask == want, "{what} rect: {} differ", difference(&rect.mask, &want));
             assert_eq!(rect.mask == square.mask, picture.w == picture.h, "{what}: `rect` is idle");

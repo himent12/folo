@@ -1373,6 +1373,7 @@ so a trained detector can be the start: `from_detector(detector, ..)` adds fresh
   the pixels of each box. Every mask has the size of the original image, one bit per pixel: 300 masks of a 4000x3000 image
   take 450 MB. `validate` therefore makes and scores them one image at a time, but `predict` returns those of all its
   images. `mask_polygons` follows the pixel edges, so its outlines rasterise to the same mask.
+- **Shape of the input.** A square by default, or without the padding ([below](#shape-of-the-input)).
 - **Prediction settings.** Thresholds, class filters, multi-label and plain or DIoU NMS work as in the detector. Box
   fusion, score rules and soft NMS are refused, because a mask or keypoints belong to the box of one anchor. Detectors
   with a one-to-one branch are refused too.
@@ -1394,6 +1395,35 @@ trainer.fit(&data.train, Some(&data.val), |epoch, model, report| {
     Ok(true)
 })?;
 ```
+
+### Shape of the input
+
+The models for masks, keypoints, oriented boxes, classes of pixels and depth see an image in a square of `imgsz` pixels,
+with padding around it. `InputSize::rect` leaves out the padding that the image does not need, by the rule that
+detectors use by default. 1280x720 then runs at 640x384 instead of 640x640, which is 40% fewer input pixels:
+
+```rust
+let square = model.predict(&images, 640, &cfg)?;
+let trimmed = model.predict(&images, InputSize::rect(640), &cfg)?;   // oriented boxes: `predict_at`
+```
+
+- **Results can change.** Neither the speed nor the AP of these models was compared between the two inputs. An image
+  that is nearly square, such as 640x639, has nothing to trim and keeps the square.
+- **Images of one call share one input.** If they need different ones, for example because one is wide and one is tall,
+  all get the square. So what `rect` finds in an image can depend on the other images of the call. Pass them one by one
+  to avoid that.
+- **Validation always uses the square**, so its metrics are those of the default.
+
+| | Default | The other one |
+|---|---|---|
+| Rust | square | `InputSize::rect(imgsz)` |
+| [C](FFI.md#instance-segmentation) | square | `"rect": true` |
+| [Python](PYTHON.md#models-of-the-other-tasks-directly) | square | `rect=True` |
+| `folo predict` | square | none |
+| [Server](API.md) and [MCP](MCP.md) (masks, keypoints, oriented boxes) | without the padding | `rect: false` |
+| [Browser](WASM.md) | without the padding | `rect: false` |
+
+Classifiers see the square in the middle of the image, which has no padding.
 
 ## Image classification (`classify/`)
 

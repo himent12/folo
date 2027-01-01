@@ -2,7 +2,7 @@
 
 use folo_data::dataset::depth::DepthMap;
 use folo_nn::Module;
-use folo_vision::depth::{Colormap, DepthRange, FoloDepthModel, colorize, depth_maps};
+use folo_vision::depth::{Colormap, DepthRange, FoloDepthModel, colorize};
 use folo_wasm::{DepthEstimator, DepthOptions, DepthPaintOptions, DepthPrediction, DepthResult};
 
 use super::common::fill_named;
@@ -89,9 +89,8 @@ fn depths_are_those_of_native_prediction() {
             assert!(square.map == want, "{what}: off by {}", difference(&square.map, &want));
             assert_summary(&square, &what);
 
-            let _g = no_grad();
-            let (input, lb) = picture.rect_input();
-            let want = depth_maps(&reference.forward(&input).unwrap(), &[lb]).unwrap().remove(0);
+            let size = InputSize::rect(IMGSZ);
+            let want = reference.predict(std::slice::from_ref(&picture.rgb), size).unwrap().remove(0);
             let rect = predict(picture, &model, "{}");
             assert!(rect.map == want, "{what} rect: off by {}", difference(&rect.map, &want));
             assert_eq!(rect.map == square.map, picture.w == picture.h, "{what}: `rect` is idle");

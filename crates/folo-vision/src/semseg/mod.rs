@@ -43,6 +43,7 @@ use folo_data::Image;
 use folo_data::dataset::semseg::SemSegDataset;
 
 use crate::error::{Error, Result};
+use crate::predict::InputSize;
 use crate::task_head::{network_input, read_batches};
 
 pub use crate::task_head::TaskTrainConfig;
@@ -54,14 +55,14 @@ pub use post::class_masks;
 pub use train::{SemSegEpoch, SemSegTrainer};
 
 impl FoloSemSegModel {
-    /// The class of every pixel of `images`, at their own sizes. The network sees them letterboxed to `imgsz`. The
-    /// model must be in evaluation mode.
-    pub fn predict(&self, images: &[Image], imgsz: u32) -> Result<Vec<ClassMask>> {
+    /// The class of every pixel of `images`, at their own sizes. The network sees them letterboxed to `size`: a number
+    /// for the square, or an [`InputSize`]. The model must be in evaluation mode.
+    pub fn predict(&self, images: &[Image], size: impl Into<InputSize>) -> Result<Vec<ClassMask>> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
         let _g = no_grad();
-        let (input, letterboxes) = network_input(images, imgsz, &self.detector)?;
+        let (input, letterboxes) = network_input(images, size.into(), &self.detector)?;
         class_masks(&self.forward(&input)?, &letterboxes)
     }
 

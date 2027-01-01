@@ -47,6 +47,7 @@ use crate::error::Result;
 use crate::loss::LossConfig;
 use crate::model::Detector;
 use crate::nms::{Detection, NmsConfig};
+use crate::predict::InputSize;
 use crate::task_head::{
     batch_size, check_dataset, detection_loss_with_positives, for_each_batch, gather_anchors, host_f32,
     image_targets, join_loss, network_input, pixel_box, select, to_image,
@@ -145,14 +146,19 @@ pub fn postprocess(
 }
 
 impl FoloPoseModel {
-    /// Finds objects and their keypoints in `images`, letterboxed to `imgsz`. The model must be in evaluation mode.
-    /// Box fusion, score rules and soft NMS are not supported.
-    pub fn predict(&self, images: &[Image], imgsz: u32, nms: &NmsConfig) -> Result<Vec<Vec<PoseDetection>>> {
+    /// Finds objects and their keypoints in `images`, letterboxed to `size`: a number for the square, or an
+    /// [`InputSize`]. The model must be in evaluation mode. Box fusion, score rules and soft NMS are not supported.
+    pub fn predict(
+        &self,
+        images: &[Image],
+        size: impl Into<InputSize>,
+        nms: &NmsConfig,
+    ) -> Result<Vec<Vec<PoseDetection>>> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
         let _g = no_grad();
-        let (input, letterboxes) = network_input(images, imgsz, &self.detector)?;
+        let (input, letterboxes) = network_input(images, size.into(), &self.detector)?;
         postprocess(&self.forward(&input)?, self.layout(), &letterboxes, nms)
     }
 }

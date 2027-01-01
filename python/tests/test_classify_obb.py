@@ -116,6 +116,15 @@ class TestOptions(unittest.TestCase):
         self.assertEqual(self.sent(folo.ObbDetector, conf=0.0, iou=0.5, max_det=7, imgsz=64, agnostic_nms=True),
                          {"conf": 0.0, "iou": 0.5, "max_det": 7, "imgsz": 64, "agnostic_nms": True})
 
+    def test_trimmed_inputs(self) -> None:
+        for kind in (folo.Segmenter, folo.PoseEstimator, folo.ObbDetector, folo.SemanticSegmenter, folo.DepthEstimator):
+            with self.subTest(kind):
+                self.assertIs((self.sent(kind, rect=True) or {}).get("rect"), True)
+                self.assertNotIn("rect", self.sent(kind, rect=False) or {})
+                for bad in (1, None, "yes"):
+                    with self.assertRaisesRegex(FoloInvalidConfigError, "rect must be a bool"): self.sent(kind, rect=bad)
+        with self.assertRaises(TypeError): self.sent(folo.Classifier, rect=True)  # It sees the square in the middle.
+
     def test_classes_are_ids_and_names(self) -> None:
         for classes, want in ((0, [0]), ("ship", ["ship"]), ([2, "ship"], [2, "ship"]), ((), []), ({1}, [1]), ((i for i in (1, 0)), [1, 0])):
             with self.subTest(want=want): self.assertEqual(self.sent(folo.ObbDetector, classes=classes), {"classes": want})
@@ -433,6 +442,9 @@ class TestRealModels(NearlyEqual):
             for name, source, bgr in self.sources:
                 with self.subTest(name): self.assertEqual(model(source, bgr=bgr, **self.OPTIONS).boxes, result.boxes)
             self.assertNotEqual(model(self.frame, bgr=True, **self.OPTIONS).boxes, result.boxes)
+            trimmed = model(self.frame, rect=True, **self.OPTIONS)
+            self.assertEqual((trimmed.effective.rect, result.effective.rect, len(trimmed) > 3), (True, False, True))
+            self.assertNotEqual(trimmed.boxes, result.boxes)
 
             names = model.classes
             wanted = result[0].class_id
