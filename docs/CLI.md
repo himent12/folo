@@ -307,9 +307,11 @@ including images skipped by either flag. Copies may go through linked folders, b
 replace a directory link itself. FOLO also protects input entries and the targets that dangling
 input links could reach after output folders are created. These conflicts produce a `usage` error
 naming the threatened input or directory link before any copies are written.
-The [depth map](DATA.md#depth-maps) of an input is protected too, because the copy of `images/val/a.png` has the same
-name as `depths/val/a.png`. Existing unrelated output files can still be replaced. If an I/O error prevents checking a
-write, the affected write fails with `io_error`. An image that fails to decode never attempts a write.
+The [depth map](DATA.md#depth-maps) and the [mask](DATA.md#semantic-segmentation-masks) of an input are protected too,
+because the copy of `images/val/a.png` has the same name as `depths/val/a.png` and `masks/val/a.png`. `predict` does not
+read `data.yaml`, so it does not know another `masks_dir`. Existing unrelated output files can still be replaced. If an
+I/O error prevents checking a write, the affected write fails with `io_error`. An image that fails to decode never
+attempts a write.
 
 ### Class filters, labels and crops
 

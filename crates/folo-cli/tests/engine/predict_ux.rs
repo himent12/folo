@@ -200,6 +200,31 @@ fn labels_and_crops_match_the_records_of_an_image_folder() {
 }
 
 #[test]
+fn pictures_never_replace_the_depth_map_or_the_mask_of_an_input() {
+    let t = save_fixture("cli-predict-save-masks-protected");
+    std::fs::create_dir_all(t.join("set/images")).unwrap();
+    std::fs::copy(t.join("in/a/same.png"), t.join("set/images/x.png")).unwrap();
+    for (folder, file) in [("depths", "depth map"), ("masks", "mask")] {
+        let kept = t.join("set").join(folder).join("x.png");
+        std::fs::create_dir(kept.parent().unwrap()).unwrap();
+        image::GrayImage::from_pixel(32, 32, image::Luma([1])).save(&kept).unwrap();
+        let before = std::fs::read(&kept).unwrap();
+        let text = format!("would overwrite the {file} of");
+        let _link = DirLink::new(kept.parent().unwrap(), t.join(format!("to-{folder}")));
+        for save in [format!("@set/{folder}"), format!("@to-{folder}")] {
+            t.err_msg(2, "usage", &text, &format!("predict --model @model.folo @set/images --save {save}"));
+            assert_eq!(std::fs::read(&kept).unwrap(), before, "{save}");
+        }
+        let mut cmd = folo_cmd();
+        cmd.current_dir(t.join("set/images")).args(["predict", "--json", "--device", "cpu", "x.png"]);
+        cmd.args(["--model", s(&t.join("model.folo")), "--save", &format!("../{folder}")]);
+        let (code, lines, human) = run_cmd_json(&mut cmd);
+        assert!(code == 2 && vs(&lines[0]["error"]["message"]).contains(&text), "{human}");
+        assert_eq!(std::fs::read(&kept).unwrap(), before);
+    }
+}
+
+#[test]
 fn labels_never_replace_the_labels_of_the_inputs() {
     let t = save_fixture("cli-predict-save-txt-protected");
     std::fs::create_dir_all(t.join("set/images")).unwrap();

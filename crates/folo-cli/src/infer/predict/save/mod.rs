@@ -47,6 +47,9 @@ fn is_png(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
 }
 
+/// One file per image of a dataset: its folder next to `images`, its extension and its name for people.
+type OfDataset = (&'static str, &'static str, &'static str);
+
 /// What to name for each input: its annotated copy, its label file or its depth map.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -73,13 +76,12 @@ impl Kind {
         }
     }
 
-    /// What a dataset has for each image that these files must not replace: its folder next to `images`, the extension and
-    /// the name for people.
-    fn of_dataset(self) -> (&'static str, &'static str, &'static str) {
+    /// What a dataset has for each image that these files must not replace.
+    fn of_dataset(self) -> &'static [OfDataset] {
         match self {
-            Self::Label => ("labels", "txt", "label file"),
-            // The copy of a PNG has the name of its depth map.
-            Self::Copy | Self::Map => ("depths", "png", "depth map"),
+            Self::Label => &[("labels", "txt", "label file")],
+            // The copy of a PNG has the name of its depth map and of its mask.
+            Self::Copy | Self::Map => &[("depths", "png", "depth map"), ("masks", "png", "mask")],
         }
     }
 }
@@ -114,9 +116,9 @@ impl Destination {
 }
 
 /// The existing folders that can hold the labels of the images in `folder`: the folder itself, and its `labels`
-/// counterparts when it is below `images`. `name` is `labels`, or `depths` for depth maps. The name typed for a folder
-/// may lack that part or differ from the stored one, so both count, in any letter case. Every `images` folder of the path
-/// counts, although a dataset replaces only the last one: refusing a write is the safe side.
+/// counterparts when it is below `images`. `name` is `labels`, or the folder of another [`OfDataset`]. The name typed for
+/// a folder may lack that part or differ from the stored one, so both count, in any letter case. Every `images` folder of
+/// the path counts, although a dataset replaces only the last one: refusing a write is the safe side.
 fn label_folders(folder: &Path, name: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for spelled in [std::path::absolute(folder), fs::canonicalize(folder)].into_iter().flatten() {
@@ -321,9 +323,9 @@ impl<'a> Checked<'a> {
         checked
     }
 
-    /// Predictions must not replace the labels or the depth map an input was trained with, next to it or in its dataset.
-    fn protect_labels(&mut self, images: &'a [(PathBuf, PathBuf)], kind: Kind) {
-        let (folder, extension, file) = kind.of_dataset();
+    /// Predictions must not replace the labels, the depth map or the mask an input was trained with, next to it or in its
+    /// dataset.
+    fn protect_labels(&mut self, images: &'a [(PathBuf, PathBuf)], (folder, extension, file): OfDataset) {
         let mut folders: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
         for (src, _) in images.iter().filter(|(src, _)| image_url(src).is_none()) {
             let dirs =
@@ -599,7 +601,8 @@ impl<'a> Checked<'a> {
     }
 }
 
-/// Plan the selected names in order, retaining all original inputs and their depth maps for overwrite checks.
+/// Plan the selected names in order, retaining all original inputs, their depth maps and their masks for overwrite
+/// checks.
 pub(super) fn plan(
     dir: &Path,
     images: &[(PathBuf, PathBuf)],
@@ -621,7 +624,7 @@ pub(super) fn plan_labels(
     plan_kind(Kind::Label, dir, images, stride, limit, may_have_dangling_links)
 }
 
-/// [`plan`] for the `--save-maps` files in `dir`. The depth maps of the inputs are protected as well.
+/// [`plan`] for the `--save-maps` files in `dir`. The depth maps and masks of the inputs are protected as well.
 pub(super) fn plan_maps(
     dir: &Path,
     images: &[(PathBuf, PathBuf)],
@@ -673,7 +676,7 @@ fn plan_kind(
         });
     let mut checked = (!fresh).then(|| Checked::new(images));
     if let Some(checked) = &mut checked {
-        checked.protect_labels(images, kind);
+        kind.of_dataset().iter().for_each(|&files| checked.protect_labels(images, files));
     }
     let mut used = HashSet::with_capacity(selected.len());
     let mut out = Vec::with_capacity(selected.len());

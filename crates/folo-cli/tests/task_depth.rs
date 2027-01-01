@@ -160,6 +160,14 @@ fn the_scores_are_those_of_the_maps_that_predict_saves() {
         assert!(vs(&e["message"]).contains("would overwrite the depth map of"), "{e}");
         assert_eq!(bytes(), before, "{flags}");
     }
+    // Nor the masks of the same images.
+    let mask = t.join("data/masks/val").join(name);
+    std::fs::create_dir_all(mask.parent().unwrap()).unwrap();
+    image::GrayImage::from_pixel(64, 48, image::Luma([1])).save(&mask).unwrap();
+    let before = std::fs::read(&mask).unwrap();
+    let e = t.usage("predict --model @depth.folo @data/images/val --save @data/masks/val");
+    assert!(vs(&e["message"]).contains("would overwrite the mask of"), "{e}");
+    assert_eq!(std::fs::read(&mask).unwrap(), before);
 }
 
 #[test]
