@@ -177,14 +177,31 @@ class TestDistanceCalculator(unittest.TestCase):
 
     @unittest.skipIf(pillow is None, "Pillow is not installed")
     def test_a_label_does_not_hide_a_short_line(self) -> None:
-        image, white = pillow.new("RGB", (200, 100), "white"), (255, 255, 255)
-        for y, label_side in ((5, 1), (50, 1), (95, -1)):  # Below the line, and above it at the bottom of the image.
-            gaps = DistanceCalculator(min_distance=50)
-            gaps.update([box(100, y, 1), box(112, y, 2)])
-            out = gaps.draw(image)
-            self.assertEqual([out.getpixel((106, y + d)) for d in (-3, 0, 3)], [white, RED, white])
-            self.assertEqual([any(out.getpixel((x, y + side * d)) == RED for x in range(90, 125) for d in range(5, 15) if 0 <= y + side * d < 100)
-                              for side in (label_side, -label_side)], [True, False])
+        def red(start: Tuple[float, float], end: Tuple[float, float], size: Tuple[int, int]) -> Any:
+            gaps = DistanceCalculator(min_distance=200)
+            gaps.update([box(*start, 1), box(*end, 2)])
+            out = gaps.draw(pillow.new("RGB", size, "white"))
+            return lambda x, y: 0 <= x < size[0] and 0 <= y < size[1] and out.getpixel((x, y)) == RED
+
+        # Where the label is: below, above at the bottom, and beside the line in an image that is too low for both.
+        for start, end, size, label in (
+            ((100, 5), (112, 5), (200, 100), (0, 1)), ((100, 50), (112, 50), (200, 100), (0, 1)), ((100, 95), (112, 95), (200, 100), (0, -1)),
+            ((100, 12), (112, 12), (200, 31), (1, 0)), ((185, 12), (197, 12), (200, 31), (-1, 0)), ((100, 50), (100, 50), (200, 100), (0, 1)),
+        ):
+            is_red, (x, y) = red(start, end, size), (round((start[0] + end[0]) / 2), start[1])
+            self.assertEqual([is_red(x, y + d) for d in (-3, 0, 3)], [False, True, False], (start, size))
+            sides = {(dx, dy) for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)) if any(is_red(x + dx * d, y + dy * d) for d in range(5 + 7 * abs(dx), 18))}
+            self.assertEqual(sides, {label}, (start, size))
+
+        # Around the length where the label starts to fit between the ends, which depends on the font, and with ends between
+        # two pixels: some of the line is always outside the label, which is red in the rows above and below the line too.
+        for upright in (False, True):
+            for quarter in range(40, 320):
+                near, far = 20.125, 20.125 + quarter / 4
+                is_red = red((50, near), (50, far), (200, 200)) if upright else red((near, 50), (far, 50), (200, 200))
+                above, line, below = ([v for v in range(200) if (is_red(50 + d, v) if upright else is_red(v, 50 + d))] for d in (-3, 0, 3))
+                label = above + below or [200]
+                self.assertGreaterEqual(sum(not min(label) <= v <= max(label) for v in line), 4, (upright, far - near))
 
 
 Person = Tuple[int, Optional[float]]
