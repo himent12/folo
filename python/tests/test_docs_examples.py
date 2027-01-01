@@ -6,7 +6,7 @@ what an example leaves to the reader, and ``SHORTER`` what is not run as written
 
 from __future__ import annotations
 
-import array, ast, builtins, json, os, re, shutil, site, struct, subprocess, symtable, sys, unittest
+import array, ast, builtins, hashlib, json, os, re, shutil, site, struct, subprocess, symtable, sys, time, unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, Iterator, List, Mapping, NamedTuple, Set, Tuple
@@ -52,10 +52,11 @@ VALUES = {
 
 #: What is not run as written: the pattern, what takes its place, and why.
 SHORTER = (
-    (r"epochs=\d+", "epochs=1, imgsz=64, batch=2", "training takes hours"),
+    (r"epochs=[1-9]\d*", "epochs=1, imgsz=64, batch=2", "training takes hours"),
     (r'"openvino"\], imgsz=640', "], imgsz=64, runs=1", "CI has no OpenVINO, and 640 px take long"),
     (r'export\("openvino", half=True', r'export("openvino", half=True, dry_run=True', "CI has no OpenVINO"),
     (r', WandbCallback\("shapes"\)', "", "Weights & Biases needs an account"),
+    (r"(?m)^(model\.track\(.*stream=True\))", r"next(\1)", "nothing is tracked until somebody takes a result"),
 )
 
 #: Stands in for OpenCV, which CI does not have. Like the real one, ``read`` returns a pair and ends with ``(False, None)``.
@@ -153,6 +154,13 @@ def isolated(computer: Mapping[str, str], home: Path) -> Dict[str, str]:
     return {**kept, "HOME": str(home), "FOLO_HOME": str(home), "PYTHONUSERBASE": site.getuserbase(), "PYTHONPATH": str(_helpers.PYTHON_DIR)}
 
 
+def surroundings(home: Path, cli: str) -> Dict[str, str]:
+    """The environment of an example. Each one runs in another folder, so the path of the library must not depend on this one."""
+    from folo._ffi import resolve_library_path
+
+    return {**isolated(os.environ, home), "FOLO_LIB": resolve_library_path()[0], "FOLO_CLI": cli, "FOLO_WEIGHTS_BASE_URL": "http://127.0.0.1:9"}
+
+
 def finds_something(model: Path) -> None:
     """Raises the bias of the first three classes, so that the barely trained model finds objects in every picture."""
     meta, table, data = _helpers.read_folo(model)
@@ -175,20 +183,17 @@ def finds_something(model: Path) -> None:
 class TestDocsExamples(unittest.TestCase):
     """Every Python block of ``DOCS``."""
 
+    seconds: Dict[str, float] = {}  # how long each example took
+
     @classmethod
     def setUpClass(cls) -> None:
         import folo
-        from folo._ffi import resolve_library_path
         from PIL import Image
 
         cls.tmp = _helpers.make_temp_dir("docs")
         cls.addClassCleanup(_helpers.remove_temp_dir, cls.tmp)
         cls.user, home, cli = cls.tmp / "user", cls.tmp / "home", str(_helpers.find_folo_cli())
-        # Each example runs in another folder, so the paths must not depend on this one.
-        cls.env = {
-            **isolated(os.environ, home), "FOLO_LIB": resolve_library_path()[0], "FOLO_CLI": cli, "FOLO_WEIGHTS_BASE_URL": "http://127.0.0.1:9",
-            "FOLO_FFMPEG": str(_helpers.write_program(cls.tmp / "ffmpeg", FFMPEG)),
-        }
+        cls.env = {**surroundings(home, cli), "FOLO_FFMPEG": str(_helpers.write_program(cls.tmp / "ffmpeg", FFMPEG))}
         synth = [cli, "dataset", "synth", str(cls.user), "--images", "4", "--imgsz", "64", "--classes", ",".join(CLASSES)]
         subprocess.run(synth, check=True, capture_output=True, env=cls.env)
         with mock.patch.dict(os.environ, cls.env, clear=True):
@@ -222,26 +227,41 @@ class TestDocsExamples(unittest.TestCase):
             outline = cls.user / "my-shapes" / labels.relative_to(cls.user)
             outline.parent.mkdir(parents=True, exist_ok=True)
             outline.write_text("\n".join(outlines), encoding="utf-8")
+        cls.models = {path: hashlib.sha256(path.read_bytes()).digest() for folder in (cls.user, home) for path in folder.rglob("*.folo")}
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        changed = [path.name for path, digest in cls.models.items() if hashlib.sha256(path.read_bytes()).digest() != digest]
+        if changed: raise AssertionError(f"an example writes into {', '.join(changed)}, which all examples share: give each its own copy in run_example in {HERE}")
 
     def run_example(self, number: int, example: Example) -> str:
         """Runs one example and returns what is wrong with it, or nothing."""
         folder = self.tmp / f"example-{number}"
-        # The models are large and never written to. An example may replace a picture, so each gets its own.
+        # The models are large, and tearDownClass checks that nothing writes into them. An example may replace a picture, so each gets its own.
         shutil.copytree(self.user, folder, copy_function=lambda old, new: (os.link if old.endswith(".folo") else shutil.copy)(old, new))
         (folder / "example.py").write_text(runnable(example), encoding="utf-8")
+        start = time.monotonic()
         try:
             ran = subprocess.run([sys.executable, "example.py"], cwd=folder, env=self.env, capture_output=True, text=True, timeout=300)
         except subprocess.TimeoutExpired:
             return f"{example.place}: this example runs for more than 5 minutes. Shorten it in SHORTER in {HERE}."
         finally:
+            self.seconds[example.place] = time.monotonic() - start
             shutil.rmtree(folder, ignore_errors=True)
         if ran.returncode == 0: return ""
         return f"{example.place}: this example stops with an error. Correct it, so that a reader can copy it.\n{ran.stderr[-1500:]}"
 
     def test_every_example_runs(self) -> None:
+        import resource  # Windows, where this class is skipped, does not have it
+
         found = all_examples()
         cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+        start = time.monotonic()
         with ThreadPoolExecutor(cores) as pool: wrong = list(filter(None, pool.map(self.run_example, range(len(found)), found)))
+        # Of every process that the tests have started so far, so an example may have used less. macOS counts in bytes.
+        most = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1024 if sys.platform == "darwin" else 1) / 1024
+        print(f"\n{len(found)} examples in {time.monotonic() - start:.0f} s, {cores} at once, each process with at most {most:.0f} MB:")
+        for place, seconds in sorted(self.seconds.items(), key=lambda item: -item[1]): print(f"{seconds:6.1f} s  {place}")
         self.assertFalse(wrong, "\n\n" + "\n\n".join(wrong))
 
     def test_mistakes_are_found(self) -> None:
@@ -290,6 +310,20 @@ class TestNames(unittest.TestCase):
         got = isolated(computer, home)
         self.assertEqual({name: got.get(name) for name in computer}, {**dict.fromkeys(computer), "PATH": "/bin", "HOME": str(home), "PYTHONPATH": str(_helpers.PYTHON_DIR)})
         self.assertEqual(got["FOLO_HOME"], str(home))
+
+    def test_an_example_finds_a_library_with_a_relative_path(self) -> None:
+        """As on GitHub's machines. A runner of one's own has an absolute path, which would hide a mistake here."""
+        tmp = _helpers.make_temp_dir("docs-lib").resolve()
+        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        (tmp / "target").mkdir()
+        (tmp / "target" / "folo_ffi").touch()
+        (tmp / "example").mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp)
+        with mock.patch.dict(os.environ, FOLO_LIB="target/folo_ffi"): env = surroundings(tmp / "home", "folo")
+        code = "from folo._ffi import resolve_library_path; print(resolve_library_path()[0])"
+        found = subprocess.run([sys.executable, "-c", code], cwd=tmp / "example", env=env, capture_output=True, text=True)
+        self.assertEqual(found.stdout.strip(), str(tmp / "target" / "folo_ffi"), found.stderr)
 
     def test_nothing_is_listed_in_vain(self) -> None:
         found = all_examples()

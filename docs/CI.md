@@ -46,11 +46,15 @@ The Linux `apps` job similarly builds `folo-ffi` and `folo-cli` and runs the std
 exported models with the weights run even on a clean runner.
 
 `test_docs_examples` runs every Python example of [PYTHON.md](PYTHON.md), [QUICKSTART.md](QUICKSTART.md) and
-[python/README.md](../python/README.md) in a folder of its own, with tiny models, without a network, and with stand-ins for
-OpenCV and ffmpeg. An example fails when it stops with an error, or when it uses a name that neither it nor an earlier one
-on the page defines. The message names the file and the line. The lists at the top of the test hold the names that the text
-leaves to the reader (`LEFT_OPEN`) and what is not run as written, such as 100 epochs (`SHORTER`). The test does not
-check whether a comment in an example is true.
+[python/README.md](../python/README.md) in a folder of its own, with tiny models and with stand-ins for OpenCV and ffmpeg,
+which do not look at the source or the arguments. No example should need a network: connections from Python are refused, and
+the address for weights leads nowhere. This is no sandbox, though. The `folo` program is a process of its own.
+
+An example fails when it stops with an error, or when it uses a name that neither it nor an earlier one on the page defines.
+The message names the file and the line. The lists at the top of the test hold the names that the text leaves to the reader
+(`LEFT_OPEN`) and what is not run as written, such as 100 epochs (`SHORTER`). The test does not check whether a comment in an
+example is true. Its output lists the seconds of each example, the slowest first, and the most
+memory that one process used.
 
 The Windows `apps` job runs the same suite with Python 3.12. It uses the `folo.exe` and `folo_ffi.dll` that `test apps`
 has just built, so it only costs the time of the tests. `FOLO_LIB` names the library in both jobs: then a missing one fails the tests
