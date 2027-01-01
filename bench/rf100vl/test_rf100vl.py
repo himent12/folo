@@ -529,6 +529,26 @@ class Reports(TempDirCase):
         self.write("s-fast", scores, identity=identity, **{"from": "n"})
         self.assertEqual(self.warnings(*self.variants_with("s-fast", **{"from": "n", "val": ["--preset", "fast"]})), [])
 
+    def test_results_of_another_variants_checkpoints_do_not_count_for_the_weights_name(self) -> None:
+        """An old `s` that tested the checkpoints of `n`: its hash is the one of `folo-n`, not of `folo-s`."""
+        def reuse(*datasets: str) -> None:
+            for name in datasets:
+                identity = row("s", SUITE.datasets[name], 0.5)["identity"]
+                identity["train"]["weights_sha256"] = "of folo-n"
+                self.write("s", {name: 0.5}, identity=identity, **{"from": "n"})
+
+        for v in ("s", "s-transfer"):
+            self.write(v, dict.fromkeys(self.names, 0.5))
+        self.write_from("n", "of folo-n", *self.names)
+        reuse("pill")
+        self.assertFalse([w for w in self.warnings() if "same file" in w], "one dataset")
+        self.write_from("s-transfer", "other", "ball")
+        self.assertEqual([w for w in self.warnings() if "same file" in w], ["folo-s was not the same file for every variant on ball: w (s); other (s-transfer)"])
+        reuse(*self.names)
+        found = self.warnings()
+        self.assertFalse([w for w in found if "same file" in w], "all datasets")
+        self.assertTrue([w for w in found if w.startswith("s tested with checkpoints of n")], "undeclared() still names it")
+
     def test_unusable_input(self) -> None:
         with self.assertRaisesRegex(SystemExit, "no results"):
             self.call()

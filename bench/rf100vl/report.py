@@ -104,7 +104,8 @@ def undeclared(results: Results, names: list[str], variants: dict[str, Variant],
 
 def weights_files(results: Results, names: list[str], variants: dict[str, Variant]) -> list[str]:
     """Names of pretrained weights that stood for different files. Variants without such a name are left out: they start
-    from scratch or test the checkpoints of another one."""
+    from scratch or test the checkpoints of another one. So are results that tested another variant's checkpoints although
+    the file says otherwise: their hash belongs to that variant's weights."""
     groups: dict[str, list[str]] = {}
     for v in results:
         if v in variants and variants[v].weights:
@@ -115,7 +116,8 @@ def weights_files(results: Results, names: list[str], variants: dict[str, Varian
         for n in names:
             files: dict[str, list[str]] = {}
             for v in vs:
-                if sha := results[v][n]["identity"]["train"].get("weights_sha256"):
+                r = results[v][n]
+                if not r.get("from") and (sha := r["identity"]["train"].get("weights_sha256")):
                     files.setdefault(sha, []).append(v)
             if len(files) > 1:
                 found.setdefault("; ".join(f"{sha[:12]} ({', '.join(which)})" for sha, which in files.items()), []).append(n)
