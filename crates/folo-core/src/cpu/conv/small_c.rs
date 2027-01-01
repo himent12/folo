@@ -8,6 +8,7 @@ use super::{ChannelEpilogue, ConvGeom, ConvInput, valid_cols, with_tls_scratch};
 #[cfg(target_arch = "x86_64")]
 use crate::backend::UnaryOp;
 use crate::cpu::elementwise::SendPtr;
+use crate::cpu::gemm::madd;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::has_avx2_fma;
 use crate::cpu::run_par;
@@ -239,13 +240,13 @@ fn small_c_gather(planes: &[&[f32]], g: &ConvGeom, oy: usize, owp: usize, gat: &
     }
 }
 
-/// One output row of one channel from the gathered taps (portable multiply-then-add matching GEMM).
+/// One output row of one channel from the gathered taps (portable, rounded like the GEMM).
 fn small_c_row(w: &[f32], gat: &[f32], owp: usize, orow: &mut [f32]) {
     for (t, o) in orow.as_chunks_mut::<SMALL_C_TILE>().0.iter_mut().enumerate() {
         let mut acc = [0f32; SMALL_C_TILE];
         for (kk, &wv) in w.iter().enumerate() {
             let src = &gat[kk * owp + t * SMALL_C_TILE..][..SMALL_C_TILE];
-            acc.iter_mut().zip(src).for_each(|(a, &v)| *a += wv * v);
+            acc.iter_mut().zip(src).for_each(|(a, &v)| *a = madd(wv, v, *a));
         }
         *o = acc;
     }

@@ -26,8 +26,13 @@ macro_rules! row_kernel {
                 unsafe {
                     let (b, rows) = (std::slice::from_raw_parts(b, kc * NR), a.map(|p| std::slice::from_raw_parts(p, kc)));
                     run_generic_kernel::<$seed>(kc, c, ldc, mr, nr, acc, epi, |p, tile| {
-                        let av = std::array::from_fn(|i| rows[i][p]);
-                        rank1_update(tile, &av, b[p * NR..][..NR].try_into().unwrap());
+                        // Bounds checks make LLVM store all the sums at each step on ARM.
+                        let (av, bv) = if cfg!(target_arch = "aarch64") {
+                            (std::array::from_fn(|i| *rows[i].get_unchecked(p)), &*b.as_ptr().add(p * NR).cast())
+                        } else {
+                            (std::array::from_fn(|i| rows[i][p]), b[p * NR..][..NR].try_into().unwrap())
+                        };
+                        rank1_update(tile, &av, bv);
                     });
                 }
             }
@@ -226,13 +231,14 @@ mod tests {
             let (a, b) = (random(m * k), random(k * n));
             let rows: Vec<_> = a.chunks_exact(k).map(|row| row.as_ptr()).collect();
             for simd in [false, crate::cpu::gemm::uses_avx2()] {
+                let sum = if simd { f32::mul_add } else { crate::cpu::gemm::madd };
                 let mut c = vec![f32::NAN; m * n];
                 gemm_arows_as(m, n, k, &rows, 0, &b, k * NR, &mut c, n, Sum::InOrder, simd);
                 for (i, &got) in c.iter().enumerate() {
                     let (row, panel, lane) = (i / n, i % n / NR, i % NR);
                     let want = (0..k).fold(0f32, |acc, p| {
                         let (a, b) = (a[row * k + p], b[(panel * k + p) * NR + lane]);
-                        if simd { a.mul_add(b, acc) } else { acc + a * b }
+                        sum(a, b, acc)
                     });
                     assert_eq!(got.to_bits(), want.to_bits(), "{m}x{n}x{k} simd={simd} at {i}");
                 }
