@@ -11,6 +11,8 @@ use folo_api::{
 };
 use folo_client::transfer::{self, Control, TransferError};
 use folo_client::{Client, encode};
+use folo_nn::io::FORMAT_VERSION;
+use folo_nn::io::safetensors::Container;
 
 use crate::cloud::state::Outcome;
 use crate::cloud::worker;
@@ -130,7 +132,8 @@ impl Exec {
             std::fs::create_dir_all(&weights).map_err(TransferError::Io)?;
             let stop = || cancelled.load(Ordering::SeqCst) || core.halt.is_on() || entry.stop_requested();
             let mut ctl = Control { progress: &mut |_| {}, stop: &stop, backoff: transfer::FIRST_BACKOFF };
-            let fetched = transfer::download(&client, &path, &dest, &mut ctl).and_then(|_| check_copy(&dest));
+            let fetched =
+                transfer::download(&client, &path, &dest, &mut ctl).and_then(|_| check_copy(&dest, true));
             if cancelled.load(Ordering::SeqCst) {
                 let _ = std::fs::remove_file(&dest);
             }
@@ -253,7 +256,7 @@ impl Exec {
         let mut ctl = Control { progress: &mut progress, stop: &stop, backoff: transfer::FIRST_BACKOFF };
         let (staged, dest) = (weights.join(format!(".{file}.final.download")), weights.join(file));
         match transfer::download(bounded.as_ref().unwrap_or(client), &path, &staged, &mut ctl)
-            .and_then(|_| check_copy(&staged))
+            .and_then(|_| check_copy(&staged, last))
             .and_then(|()| publish(&staged, &dest, &mut || {}).map_err(TransferError::Io))
         {
             Ok(()) => {}
@@ -336,18 +339,38 @@ impl Exec {
     }
 }
 
-/// Opens a weights file copied from a worker, so that a damaged one never replaces an earlier good copy. An intact file
-/// of a newer FOLO passes. It is closed again on return, because Windows does not rename an open file.
-fn check_copy(staged: &Path) -> std::result::Result<(), TransferError> {
+/// Opens a weights file copied from a worker, so that a damaged one never replaces an earlier good copy, and nothing but
+/// a checkpoint replaces `last.folo`. An intact file that only this version cannot read passes. It is closed again on
+/// return, because Windows does not rename an open file.
+fn check_copy(staged: &Path, last: bool) -> std::result::Result<(), TransferError> {
     use std::io::{Error, ErrorKind};
-    match folo_vision::train::open_checkpoint(staged) {
-        Ok(_) | Err(folo_vision::Error::Nn(folo_nn::Error::Metadata(_))) => Ok(()),
+    let what = match folo_vision::train::open_checkpoint(staged) {
+        Ok(file) if last && file.checkpoint().is_none() => "the copy has no training state",
+        Ok(_) => return Ok(()),
+        Err(folo_vision::Error::Nn(folo_nn::Error::Metadata(_))) if is_intact(staged) => return Ok(()),
         Err(e) => {
             tracing::debug!("a weights file copied from a worker is damaged: {e}");
-            let why = "the copy arrived damaged and was thrown away; an earlier copy, if there is one, stays";
-            Err(TransferError::Io(Error::new(ErrorKind::InvalidData, why)))
+            "the copy arrived damaged"
         }
-    }
+    };
+    let why = format!("{what} and was thrown away; an earlier copy, if there is one, stays");
+    Err(TransferError::Io(Error::new(ErrorKind::InvalidData, why)))
+}
+
+/// Whether a file with metadata that this version refuses is what the worker wrote. Zeros in the step counters, the
+/// first tensors, are refused in the same way as a setting of a newer FOLO, so the checksum decides. A file without one
+/// counts as intact only if it has another format.
+fn is_intact(path: &Path) -> bool {
+    let intact = || {
+        let header = Container::read_header(path).ok()?;
+        let meta = header.metadata.as_ref()?;
+        let train = meta.get("folo.train").and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
+        match train.and_then(|t| t.get("data_crc32")?.as_u64()) {
+            Some(written) => Some(written == u64::from(header.read_data_crc32(path).ok()?)),
+            None => Some(meta.get("folo.format")?.split('.').next() != Some(FORMAT_VERSION)),
+        }
+    };
+    intact().unwrap_or(false)
 }
 
 fn is_damaged(e: &TransferError) -> bool {
@@ -370,11 +393,14 @@ pub(crate) fn publish(staged: &Path, dest: &Path, retrying: &mut dyn FnMut()) ->
 
 #[cfg(test)]
 mod tests {
+    use folo_nn::io::safetensors::Container;
     use folo_test_support::TestDir;
+    use serde_json::{Map, Value, json};
     use std::path::PathBuf;
     use std::time::Duration;
 
     use super::{check_copy, is_damaged, publish, retry_after};
+    use crate::runs::tests::write_valid_checkpoint;
 
     fn staged_pair(name: &str) -> (TestDir, PathBuf, PathBuf) {
         let dir = TestDir::new(name);
@@ -408,19 +434,67 @@ mod tests {
         assert!(dest.is_dir() && names(&dir) == ["last.folo"]);
     }
 
+    fn data_start(file: &[u8]) -> usize {
+        8 + u64::from_le_bytes(file[..8].try_into().unwrap()) as usize
+    }
+
+    /// `file` with other metadata and the same tensors.
+    fn edited(file: &[u8], edit: impl FnOnce(&mut Map<String, Value>)) -> Vec<u8> {
+        let mut header: Value = serde_json::from_slice(&file[8..data_start(file)]).unwrap();
+        edit(header["__metadata__"].as_object_mut().unwrap());
+        let header = header.to_string();
+        [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), &file[data_start(file)..]].concat()
+    }
+
+    /// `file` with another value in a step counter, its first tensor.
+    fn with_another_step(file: &[u8]) -> Vec<u8> {
+        let mut file = file.to_vec();
+        let start = data_start(&file);
+        file[start] ^= 1;
+        file
+    }
+
     #[test]
     fn a_damaged_copy_is_refused_and_an_intact_one_of_a_newer_folo_is_not() {
         let (_dir, staged, dest) = staged_pair("cloud-check-copy");
-        let header = br#"{"__metadata__":{"folo.format":"99"}}"#;
-        let newer = [&(header.len() as u64).to_le_bytes()[..], header].concat();
-        for damaged in [&newer[..20], &[]] {
-            std::fs::write(&staged, damaged).unwrap();
-            assert!(is_damaged(&check_copy(&staged).unwrap_err()));
+        write_valid_checkpoint(&staged, 2, 1, 0.4);
+        let sum = Container::read_header(&staged).unwrap().read_data_crc32(&staged).unwrap();
+        let file = std::fs::read(&staged).unwrap();
+        let train = |t: Value| edited(&file, |m| m["folo.train"] = t.to_string().into());
+        let (bare, good) = (train(json!({ "epochs": 5 })), train(json!({ "epochs": 5, "data_crc32": sum })));
+        let setting = edited(&good, |m| {
+            let mut config: Value = serde_json::from_str(m["folo.config"].as_str().unwrap()).unwrap();
+            config["from_the_future"] = 1.into();
+            m["folo.config"] = config.to_string().into();
+        });
+        let format = |file| edited(file, |m| m["folo.format"] = "99".into());
+
+        let newer = [format(&good), format(&bare), setting];
+        for (i, whole) in [&good, &bare].into_iter().chain(&newer).enumerate() {
+            std::fs::write(&staged, whole).unwrap();
+            assert_eq!(folo_nn::io::ModelFile::open(&staged).is_ok(), i < 2);
+            check_copy(&staged, true).unwrap();
+            publish(&staged, &dest, &mut || panic!("the check still holds the file open")).unwrap();
+            assert!(std::fs::read(&dest).unwrap() == *whole);
         }
-        std::fs::write(&staged, &newer).unwrap();
-        check_copy(&staged).unwrap();
-        publish(&staged, &dest, &mut || panic!("the check still holds the file open")).unwrap();
-        assert!(std::fs::read(&dest).unwrap() == newer);
+        let steps = [&good, &bare, &newer[0], &newer[2]].map(|f| with_another_step(f));
+        for damaged in steps.iter().map(Vec::as_slice).chain([&good[..good.len() / 2], &[]]) {
+            std::fs::write(&staged, damaged).unwrap();
+            assert!(is_damaged(&check_copy(&staged, true).unwrap_err()));
+        }
+    }
+
+    #[test]
+    fn weights_without_a_training_state_never_become_last_folo() {
+        use folo_nn::io::{FileKind, Metadata, ModelConfig, save_weights};
+        let (_dir, staged, _) = staged_pair("cloud-check-kind");
+        let config = ModelConfig::new("n", 1).unwrap();
+        let meta = Metadata::new(FileKind::Weights, config, vec!["box".into()], 64).unwrap();
+        let model = folo_nn::Linear::new(2, 2, true, &mut folo_core::rng::Rng::seed(0));
+        save_weights(&staged, &meta, &model).unwrap();
+        check_copy(&staged, false).unwrap();
+        let refused = check_copy(&staged, true).unwrap_err();
+        assert!(is_damaged(&refused) && refused.to_string().contains("no training state"), "{refused}");
     }
 
     #[test]

@@ -61,6 +61,9 @@ pub(super) enum Fault {
     Panic,
 }
 
+/// Changes a part of a file on its way.
+pub(super) type Damage = fn(&mut [u8]);
+
 #[derive(Default)]
 pub(super) struct Gates {
     pub(super) uploads: AtomicBool,
@@ -72,8 +75,8 @@ pub(super) struct Gates {
     pub(super) cut: AtomicBool,
     pub(super) weights: AtomicBool,
     pub(super) weights_held: AtomicU32,
-    /// Sends weights files with zeros in their second half.
-    pub(super) damage: AtomicBool,
+    /// For weights files.
+    pub(super) damage: Mutex<Option<Damage>>,
     pub(super) metrics: AtomicBool,
     pub(super) metrics_held: AtomicU32,
     pub(super) metrics_down: AtomicBool,
@@ -129,16 +132,14 @@ async fn proxy_gate(
                           "features": ["queue_control"] });
         return axum::Json(sys).into_response();
     }
-    let damage = path.ends_with("/weights") && g.damage.load(Ordering::SeqCst);
+    let damage = *g.damage.lock().unwrap();
+    let damage = damage.filter(|_| path.ends_with("/weights"));
     let res = filter_folo2(req, next, &g.no_folo2).await;
-    if !damage || !res.status().is_success() {
-        return res;
-    }
+    let Some(damage) = damage.filter(|_| res.status().is_success()) else { return res };
     let (head, body) = res.into_parts();
-    let mut file = axum::body::to_bytes(body, usize::MAX).await.unwrap().to_vec();
-    let half = file.len() / 2;
-    file[half..].fill(0);
-    Response::from_parts(head, file.into())
+    let mut part = axum::body::to_bytes(body, usize::MAX).await.unwrap().to_vec();
+    damage(&mut part);
+    Response::from_parts(head, part.into())
 }
 
 async fn filter_folo2(req: Request, next: Next, strip: &AtomicBool) -> Response {

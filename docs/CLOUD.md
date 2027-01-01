@@ -111,10 +111,12 @@ stopped run shows exactly where it stopped):
   wait for it (a large checkpoint takes minutes on a slow link). It fetches into a staging file that only the run's
   own thread moves into place, so a copy that outlives its run cannot put an old checkpoint over a newer one. One
   that fails is tried again at least a minute later, not at every epoch. Every copy is opened, and its checksum
-  compared, before it replaces the one before it. A damaged copy is thrown away and the earlier one stays; the log
-  says so once, and after three early retries the file is fetched only as often as a good one. At the end of the run a
-  damaged copy is not fetched again, so it does not keep the instance: the run fails with `cloud_sync_failed` and can
-  be resumed from the earlier copy.
+  compared, before it replaces the one before it; `last.folo` must also have a training state. A damaged copy is
+  thrown away and the earlier one stays; the log says so once, and after three early retries the file is fetched only
+  as often as a good one. A copy that this version of FOLO cannot read, but whose checksum is right, is kept. At the
+  end of the run a damaged copy is not fetched again, so it does not keep the instance: the run fails with
+  `cloud_sync_failed`. It can be resumed if an incomplete `last.folo` remains. If only `best.folo` was damaged, the
+  finished `weights/last.folo` stays in the run's folder and can be used by its path, for example with `--weights`.
 - **Stopping.** `POST /api/runs/{id}/stop` stops the worker's run, collects its checkpoint and releases the
   instance; before `training` it releases at once. `Run.model_id` is set as for a local run, and a stop after the
   worker's last batch changes nothing, as for a local run: the run ends `completed` with all its results.

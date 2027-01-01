@@ -1,13 +1,11 @@
 //! Damaged checkpoints: none costs a machine, and none replaces an earlier good copy.
 
-use std::sync::atomic::Ordering;
-
 use folo_server::Store;
 use folo_server::api::*;
 use serde_json::json;
 
 use super::common::dir_names_opt;
-use super::harness::{Call, Env, log_of, resume, until};
+use super::harness::{Call, Damage, Env, log_of, resume, until};
 
 #[test]
 fn a_damaged_checkpoint_is_refused_before_anything_is_rented() {
@@ -52,11 +50,24 @@ fn a_lost_machine_is_not_replaced_for_a_damaged_checkpoint() {
     assert_eq!(lost.epoch, 1);
 }
 
+fn zero_second_half(part: &mut [u8]) {
+    let half = part.len() / 2;
+    part[half..].fill(0);
+}
+
+/// The step counters are the first tensors. With zeros there, the file is refused before its checksum is compared.
+fn zero_step_counters(part: &mut [u8]) {
+    if part.get(8..).is_some_and(|p| p.starts_with(br#"{"__metadata__""#)) {
+        let data = 8 + u64::from_le_bytes(part[..8].try_into().unwrap()) as usize;
+        part[data..data + 16].fill(0);
+    }
+}
+
 #[test]
 fn a_damaged_copy_never_replaces_the_last_good_checkpoint() {
     let e = Env::new("cloud-damaged-copy");
-    let damage = |on| e.cloud.gates.damage.store(on, Ordering::SeqCst);
-    damage(true);
+    let damage = |how: Option<Damage>| *e.cloud.gates.damage.lock().unwrap() = how;
+    damage(Some(zero_second_half));
     e.cloud.hold_epochs(true);
     let run = e.start(3);
     let weights = e.weights(&run.id);
@@ -68,13 +79,13 @@ fn a_damaged_copy_never_replaces_the_last_good_checkpoint() {
     until("the first copy", || (told() == 1 || last.exists()).then_some(()));
     assert!(!last.exists() && e.run(&run.id).cloud.unwrap().synced.is_none());
 
-    damage(false);
+    damage(None);
     e.store.stop_run(&run.id).unwrap();
     assert_eq!(e.finish(&run.id).status, RunStatus::Stopped);
     let good = std::fs::read(&last).unwrap();
 
     // While the worker trains, and then again at the end of the run.
-    damage(true);
+    damage(Some(zero_step_counters));
     resume(&e.store, &run.id, json!({}));
     until("the second damaged copy", || (told() == 2).then_some(()));
     assert!(std::fs::read(&last).unwrap() == good);
