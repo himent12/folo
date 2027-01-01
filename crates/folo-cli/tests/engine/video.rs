@@ -244,7 +244,7 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
     let rtsp_url = "rtsp://admin:supersecret@127.0.0.1:8554/live?fps=25&token=tok999";
     let (lines_r, stderr_r) = vid_ok(
         predict_cmd(best)
-            .args([rtsp_url, "--save-video", s(&mkv_out)])
+            .args([rtsp_url, "--save-video", s(&mkv_out), "--batch", "2"])
             .env("FOLO_FFMPEG", &fake.ffmpeg)
             .env("FAKE_FFPROBE_JSON", PROBE_30)
             .env("FAKE_FFMPEG_FRAMES", &frames_bin)
@@ -260,7 +260,7 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
     }
     assert_match(
         lines_r.last().unwrap(),
-        json!({"source": "rtsp://***@127.0.0.1:8554/live?fps=25&token=***", "frames": 4}),
+        json!({"source": "rtsp://***@127.0.0.1:8554/live?fps=25&token=***", "frames": 4, "batch": 2}),
     );
     let rtsp_args = std::fs::read_to_string(&rtsp_log).unwrap();
     assert!(rtsp_args.contains("-rtsp_transport tcp") && !rtsp_args.contains("-rw_timeout"), "{rtsp_args}");

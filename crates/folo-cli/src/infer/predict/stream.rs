@@ -167,16 +167,26 @@ struct FrameMeta {
 
 /// Core streaming inference loop accepting an explicit stop flag (for Ctrl+C and deterministic tests).
 pub(super) fn run_stream_with_stop(
-    mut session: PredictSession,
+    session: PredictSession,
     sources: Vec<StreamOpener>,
     args: &PredictArgs,
     out: Out,
     stop: Arc<AtomicBool>,
 ) -> Result<(), CliError> {
-    let eng = |e| crate::engine::engine_error("predict", e);
-    let emit = |value: serde_json::Value| -> Result<(), CliError> {
+    run_stream_with_sink(session, sources, args, out, stop, |value| {
         out.try_record_value(value).map_err(|e| rt_err("io_error", format!("writing stream output: {e}")))
-    };
+    })
+}
+
+fn run_stream_with_sink(
+    mut session: PredictSession,
+    sources: Vec<StreamOpener>,
+    args: &PredictArgs,
+    out: Out,
+    stop: Arc<AtomicBool>,
+    mut emit: impl FnMut(serde_json::Value) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let eng = |e| crate::engine::engine_error("predict", e);
     let source_labels: Vec<String> = sources.iter().map(|(label, _)| label.clone()).collect();
     let multi_source = source_labels.len() > 1;
     let vid_stride = args.vid_stride.max(1);
@@ -193,6 +203,7 @@ pub(super) fn run_stream_with_stop(
     let mut track_counter = TrackCounter::default();
     let t_all = Instant::now();
     let mut stopped_early = false;
+    let mut batch = 1u32;
     let mut notes = Notes::default();
     let mut video_writer = VideoWriter::from_args(args);
     let mut sidecars = Sidecars::from_args(args, session.predictor.classes());
@@ -209,7 +220,9 @@ pub(super) fn run_stream_with_stop(
         };
         let newest_only = reader.newest_only();
         // Waiting for a full batch would make the first of its frames old.
-        let batch_size = if newest_only { 1 } else { args.batch.max(1) as usize };
+        let source_batch = if newest_only { 1 } else { args.batch.max(1) };
+        batch = batch.max(source_batch);
+        let batch_size = source_batch as usize;
         notes.opened(&reader, args);
         if let (Some(writer), Some(fps)) = (video_writer.as_mut(), reader.source_fps()) {
             writer.set_fps(fps / vid_stride as f64)?;
@@ -453,6 +466,7 @@ pub(super) fn run_stream_with_stop(
         extra,
         (!out.json).then_some(out),
         track_counter.total,
+        batch,
     );
     emit(done_rec)?;
     if !out.json {
@@ -799,5 +813,92 @@ mod tests {
         c.reset_clip();
         c.record(&shown(&[1]), &[]);
         assert_eq!((c.total, c.counted.len()), (6, 1));
+    }
+
+    #[test]
+    fn done_record_reports_actual_stream_batch_size() {
+        struct FixedSource {
+            reading: Reading,
+            remaining: usize,
+            idx: usize,
+        }
+        impl FrameSource for FixedSource {
+            fn reading(&self) -> Reading {
+                self.reading
+            }
+            fn next_frame(&mut self, _pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
+                if self.idx >= self.remaining {
+                    return Ok(None);
+                }
+                let cur = self.idx;
+                self.idx += 1;
+                Ok(Some(RawFrame {
+                    data: RawFrameData::Image(Image::new(32, 32, [cur as u8, 64, 128])),
+                    source_frame: cur,
+                    timestamp_ms: cur as f64,
+                    source: "fixed".into(),
+                    reset: false,
+                }))
+            }
+        }
+
+        let (_dir, mut args) = tiny_predict_fixture("predict-stream-done-batch");
+        args.save = None;
+        let out = Out { json: true };
+        let run_case = |args: &mut PredictArgs, sources: &[Reading], stop: bool| -> serde_json::Value {
+            let (_, prepared) = validate_upfront(args).unwrap();
+            let session = setup_session(args, prepared, None, out).unwrap();
+            let openers = sources
+                .iter()
+                .map(|&reading| {
+                    let open: StreamOpenFn =
+                        Box::new(move |_| Ok(Box::new(FixedSource { reading, remaining: 2, idx: 0 })));
+                    ("fixed".into(), open)
+                })
+                .collect();
+            let mut records = Vec::new();
+            run_stream_with_sink(session, openers, args, out, Arc::new(AtomicBool::new(stop)), |v| {
+                records.push(v);
+                Ok(())
+            })
+            .unwrap();
+            let done = records.pop().expect("done record");
+            assert_eq!(done["event"], "done", "{done}");
+            done
+        };
+
+        // Live newest-only ignores --batch and omits `"batch"` from `done`.
+        args.batch = 8;
+        args.every_frame = false;
+        args.max_frames = None;
+        let live_done = run_case(&mut args, &[Reading::Newest], false);
+        assert!(live_done.get("batch").is_none(), "{live_done}");
+        assert!(live_done.get("dropped").is_some(), "{live_done}");
+
+        // With --every-frame, live streams batch normally and report `"batch": 8`.
+        args.every_frame = true;
+        let every_done = run_case(&mut args, &[Reading::Newest], false);
+        assert_eq!(every_done.get("batch"), Some(&json!(8)), "{every_done}");
+        assert!(every_done.get("dropped").is_none(), "{every_done}");
+
+        // Regular video footage preserves batch reporting, including when mixed with a live stream.
+        args.every_frame = false;
+        args.batch = 4;
+        let footage_done = run_case(&mut args, &[Reading::OneAhead], false);
+        assert_eq!(footage_done.get("batch"), Some(&json!(4)), "{footage_done}");
+        let mixed_done = run_case(&mut args, &[Reading::OneAhead, Reading::Newest], false);
+        assert_eq!(mixed_done.get("batch"), Some(&json!(4)), "{mixed_done}");
+        assert!(mixed_done.get("dropped").is_some(), "{mixed_done}");
+
+        // Stopping during a live source before a later footage source opens never ran batched inference.
+        args.max_frames = Some(1);
+        let early_mixed = run_case(&mut args, &[Reading::Newest, Reading::OneAhead], false);
+        assert!(early_mixed.get("batch").is_none(), "{early_mixed}");
+
+        // Interrupting before any source opens omits `"batch"`.
+        args.max_frames = None;
+        let interrupted = run_case(&mut args, &[Reading::Newest], true);
+        assert!(interrupted.get("batch").is_none(), "{interrupted}");
+        assert_eq!(interrupted["stop_reason"], "interrupted");
     }
 }

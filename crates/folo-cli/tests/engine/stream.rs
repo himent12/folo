@@ -340,7 +340,7 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     assert_match(&lines2[2], json!({"event": "prediction", "source_frame": 2}));
     assert_match(
         lines2.last().unwrap(),
-        json!({"event": "done", "frames": 2, "source_frames": 3, "failed": 1}),
+        json!({"event": "done", "frames": 2, "source_frames": 3, "failed": 1, "batch": 2}),
     );
 
     // 2b. Without --every-frame, only the newest frame is predicted. The last one always is, before the end.
@@ -371,6 +371,7 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
         done,
         json!({"frames": used.len(), "source_frames": 301, "failed": 0, "stop_reason": "eof"}),
     );
+    assert!(done.get("batch").is_none(), "newest-only live stream must not report ignored --batch: {done}");
     assert!(used.len() < 151, "nothing was dropped");
     assert_eq!(vu(&done["dropped"]), 151 - used.len() as u64);
     assert_eq!(predictions.iter().map(|p| vu(&p["dropped"])).sum::<u64>(), vu(&done["dropped"]));

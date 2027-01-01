@@ -122,6 +122,7 @@ impl PredictSession {
         extra: Value,
         human: Option<Out>,
         unique_tracks: usize,
+        batch: u32,
     ) -> Value {
         let mut done_rec = crate::world::rollout::merge_json(
             extra,
@@ -136,7 +137,7 @@ impl PredictSession {
         if args.save_video.is_some() {
             done_rec["saved_video"] = json!(saved_video.map(record_path));
         }
-        finalize_done_record(self, args, human, &mut done_rec, unique_tracks);
+        finalize_done_record(self, args, human, &mut done_rec, unique_tracks, batch);
         done_rec
     }
 }
@@ -465,9 +466,10 @@ fn finalize_done_record(
     human: Option<Out>,
     done_rec: &mut Value,
     unique_track_count: usize,
+    batch: u32,
 ) {
-    if args.batch > 1 {
-        done_rec["batch"] = json!(args.batch);
+    if batch > 1 {
+        done_rec["batch"] = json!(batch);
     }
     if let Some(classes) = &session.predictor.config().classes {
         done_rec["classes"] = json!(classes);
