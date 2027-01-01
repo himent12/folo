@@ -22,8 +22,9 @@ export interface FoloTrackOptions extends Partial<FoloTrackConfig> { classes?: s
 export interface FoloTrackInputBox { class: number; name?: string; score: number; x1: number; y1: number; x2: number; y2: number }
 export interface FoloTrackedBox extends Omit<FoloTrackInputBox, 'name'> { track_id: number; age: number; hits: number; state: 'tracked'; name: string }
 export interface FoloTrackerInfo { frameId: number; activeTracks: number; lostTracks: number; config: FoloTrackConfig }
-export interface Tracker { update(boxes: readonly FoloTrackInputBox[]): FoloTrackedBox[]; reset(): void; config(): FoloTrackConfig; info(): FoloTrackerInfo; free(): void }
-export interface FoloTrackerConstructor { new (options?: FoloTrackOptions): Tracker }
+/** Packages from before `skipFrames` lack it. */
+export interface Tracker { update(boxes: readonly FoloTrackInputBox[]): FoloTrackedBox[]; skipFrames?(frames: number): void; reset(): void; config(): FoloTrackConfig; info(): FoloTrackerInfo; free(): void }
+export interface FoloTrackerConstructor { new (options?: FoloTrackOptions): Tracker; prototype?: Partial<Pick<Tracker, 'skipFrames'>> }
 export interface Detector {
   readonly backend: Backend; info(): DetectorInfo;
   detect(image: ImageData, width?: number, height?: number, options?: WasmDetectOptions): Promise<Prediction>;
@@ -203,10 +204,12 @@ export class BrowserEngine {
     } finally { this.#profiling.set(false); }
   }
 
-  async createTracker(options?: FoloTrackOptions): Promise<Tracker | null> {
+  /** `options` can depend on whether the package's tracker counts skipped frames. */
+  async createTracker(options?: FoloTrackOptions | ((countsSkipped: boolean) => FoloTrackOptions)): Promise<Tracker | null> {
     const m = await this.load();
     this.#runtimeReady = true; this.#recordModuleCaps(m);
-    return typeof m.FoloTracker === 'function' ? new m.FoloTracker(options) : null;
+    if (typeof m.FoloTracker !== 'function') return null;
+    return new m.FoloTracker(typeof options === 'function' ? options(typeof m.FoloTracker.prototype?.skipFrames === 'function') : options);
   }
 
   #setCapabilities(patch: Partial<BrowserCapabilities>) {

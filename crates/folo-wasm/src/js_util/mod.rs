@@ -383,6 +383,10 @@ pub(crate) fn parse_u32_handle(v: &JsValue, op: &str) -> Result<u32, JsValue> {
     parse_js_int(v, op, "handle", 0.0, u32::MAX as f64, true, "a non-negative integer").map(|f| f as u32)
 }
 
+pub(crate) fn parse_frame_count(v: &JsValue, op: &str) -> Result<u32, JsValue> {
+    parse_js_int(v, op, "frames", 0.0, u32::MAX as f64, true, "a non-negative integer").map(|f| f as u32)
+}
+
 pub(crate) fn parse_bounded_usize(v: &JsValue, op: &str, name: &str, max: usize) -> Result<usize, JsValue> {
     parse_js_int(v, op, name, 1.0, max as f64, true, format_args!("an integer in 1..={max}"))
         .map(|f| f as usize)

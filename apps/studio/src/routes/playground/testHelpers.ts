@@ -234,16 +234,16 @@ export async function openPlaygroundVideo(render: () => JSX.Element, api: MockAp
   return bar;
 }
 
-export interface FakeTrackerSpy { created: FoloTrackOptions[]; updates: FoloTrackInputBox[][]; resets: number; frees: number }
+export interface FakeTrackerSpy { created: FoloTrackOptions[]; updates: FoloTrackInputBox[][]; skips: number[]; resets: number; frees: number }
 export interface FakeWasmOpts {
-  withTracker?: boolean; trackerMode?: 'byte' | 'passthrough'; loadError?: Error;
+  withTracker?: boolean; countsSkipped?: boolean; trackerMode?: 'byte' | 'passthrough'; loadError?: Error;
   info?: (args: { backend: 'cpu' | 'webgpu'; modelId: string; precision?: string }) => DetectorInfo;
   detect?: (args: { backend: 'cpu' | 'webgpu'; modelId: string; opts?: WasmDetectOptions }) => Prediction;
   detectTiled?: (args: { backend: 'cpu' | 'webgpu'; modelId: string; opts?: WasmDetectOptions }) => Prediction;
 }
 
 export function makeFakeWasm(opts: FakeWasmOpts = {}) {
-  const spy: FakeTrackerSpy = { created: [], updates: [], resets: 0, frees: 0 }, detectOpts: (WasmDetectOptions | undefined)[] = [];
+  const spy: FakeTrackerSpy = { created: [], updates: [], skips: [], resets: 0, frees: 0 }, detectOpts: (WasmDetectOptions | undefined)[] = [];
   let tiledRuns = 0, nextId = 1;
   const mode = opts.trackerMode ?? 'byte';
   const mod: WasmModule = {
@@ -277,13 +277,15 @@ export function makeFakeWasm(opts: FakeWasmOpts = {}) {
           }
           return out.sort((a, b) => a.track_id - b.track_id);
         }
+        skipFrames(frames: number): void { spy.skips.push(frames); }
         reset(): void { spy.resets++; this.#ids.clear(); this.#frameId = 0; nextId = 1; }
-        config(): FoloTrackConfig { return { highThresh: this.#opts.highThresh ?? 0.5, lowThresh: this.#opts.lowThresh ?? 0.1, newTrackThresh: this.#opts.newTrackThresh ?? 0.6, matchIou: 0.2, secondMatchIou: 0.5, tentativeMatchIou: 0.3, trackBuffer: 30, minHits: 1, classAware: true }; }
+        config(): FoloTrackConfig { return { highThresh: this.#opts.highThresh ?? 0.5, lowThresh: this.#opts.lowThresh ?? 0.1, newTrackThresh: this.#opts.newTrackThresh ?? 0.6, matchIou: 0.2, secondMatchIou: 0.5, tentativeMatchIou: 0.3, trackBuffer: this.#opts.trackBuffer ?? 30, minHits: 1, classAware: true }; }
         info() { return { frameId: this.#frameId, activeTracks: this.#ids.size, lostTracks: 0, config: this.config() }; }
         free(): void { spy.frees++; }
       },
     } : {}),
   };
+  if (opts.countsSkipped === false) delete mod.FoloTracker?.prototype?.skipFrames;
   const makeEngine = () => {
     const engine = new BrowserEngine(async () => mod, async () => ({ data: new Uint8ClampedArray(4), width: 1, height: 1 }) as ImageData);
     onTeardown(() => engine.dispose());
