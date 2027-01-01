@@ -2,8 +2,8 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, is_grad_enabled, no_grad};
-use folo_data::LetterboxOptions;
 use folo_data::dataset::obb::unletterbox;
+use folo_data::{Letterbox, LetterboxOptions};
 use folo_nn::io::{
     FileMetadata, FloatDType, FoloFile, LoadOptions, LoadReport, ModelConfig, ModelFile, Purpose,
 };
@@ -217,14 +217,28 @@ impl FoloObbModel {
         size: impl Into<InputSize>,
         nms: &ObbNmsConfig,
     ) -> crate::Result<Vec<ObbDetection>> {
-        let lb = size.into().letterboxes(std::slice::from_ref(image), &self.detector)?.remove(0);
-        let [w, h] = lb.out.map(|v| v as usize);
-        let fitted = lb.apply(image, LetterboxOptions::default().pad_value);
-        let x = Tensor::from_vec(folo_data::dataset::image_to_chw(&fitted), [1, 3, h, w])?
-            .to_device(self.device())?;
+        let (x, boxes) = self.network_input(std::slice::from_ref(image), size)?;
         let mut dets = self.detect(&x, nms)?.pop().unwrap_or_default();
-        dets.retain_mut(|d| unletterbox(&d.bbox, &lb).map(|b| d.bbox = b).is_some());
+        dets.retain_mut(|d| unletterbox(&d.bbox, &boxes[0]).map(|b| d.bbox = b).is_some());
         Ok(dets)
+    }
+
+    /// Images of any size as one batch for [`FoloObbModel::forward`], on the model's device, and where each lies in it.
+    /// Images that would need different inputs share the square, also with [`InputSize::rect`].
+    pub fn network_input(
+        &self,
+        images: &[folo_data::Image],
+        size: impl Into<InputSize>,
+    ) -> crate::Result<(Tensor, Vec<Letterbox>)> {
+        let boxes = size.into().letterboxes(images, &self.detector)?;
+        let [w, h] = boxes[0].out.map(|v| v as usize);
+        let pad = LetterboxOptions::default().pad_value;
+        let mut planes = Vec::with_capacity(images.len() * 3 * h * w);
+        for (image, lb) in images.iter().zip(&boxes) {
+            planes.extend(folo_data::dataset::image_to_chw(&lb.apply(image, pad)));
+        }
+        let x = Tensor::from_vec(planes, [images.len(), 3, h, w])?.to_device(self.device())?;
+        Ok((x, boxes))
     }
 
     /// The metadata of a file with these weights (`folo.task = "obb"`), without metrics and a creation time.
