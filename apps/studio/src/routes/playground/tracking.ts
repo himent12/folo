@@ -29,7 +29,10 @@ const fix = (v: number, digits: number) => (Number.isFinite(v) ? Number(v.toFixe
 
 /** Steps of the tracker per second. It moves and forgets objects by pictures of a 30 fps camera, not by results. */
 const TRACK_FPS = 30;
-/** How long a hidden object is remembered, in those pictures: 2 s. */
+/**
+ * How long a hidden object is remembered, in those steps: about 2 s at up to 30 results per second. Each gap is rounded to
+ * whole steps, so it is 1.5 s at 20 results per second and 2.4 s at 25.
+ */
 const TRACK_BUFFER = 60;
 
 /** Without `countsSkipped`, the tracker counts results, and its default of 30 stays. */
@@ -214,6 +217,7 @@ export function useTracking(input: UseTrackingInput) {
       const eligible = p.boxes.filter((b) => { const t = thresholdForClass(b.class, c, pcc); return b.score >= t || (b.score >= Math.min(0.1, t) && b.score < eff && activeTrackedClasses.has(b.class)); });
       const meta = input.frameMeta?.(), trackedMs = meta?.timestampMs ?? null, skipped = skippedFrames(lastTrackedMs, trackedMs);
       if (skipped > 0) tracker.skipFrames?.(skipped);
+      // After a reset, the picture on screen can be tracked again. The new tracker has then seen it, so its time counts.
       lastTrackedMs = trackedMs;
       const tracked = tracker.update(filterDetections(eligible, { conf: Math.min(0.1, eff), iou: filterIouFor(p, input.iou(), input.o2o()), maxDet: input.maxDet() }));
       for (const t of tracked) activeTrackedClasses.add(t.class);

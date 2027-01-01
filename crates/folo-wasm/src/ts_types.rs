@@ -331,7 +331,7 @@ export interface FoloTrackedBox extends FoloBox {
 }
 
 export interface FoloTrackerInfo {
-  /** Updates since the start or the last `reset`, and the frames of `skipFrames`. */
+  /** Updates since the start or the last `reset`, and the frames of `skipFrames` from the next `update` on. */
   frameId: number;
   activeTracks: number;
   lostTracks: number;

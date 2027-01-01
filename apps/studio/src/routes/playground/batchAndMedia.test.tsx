@@ -95,7 +95,7 @@ function mountTracker(engine: BrowserEngine, opts: {
   const mediaMode = signal<MediaMode>(opts.webcam ? 'webcam' : 'video'), mediaKey = signal<string | null>(`${mediaMode.get()}:1`);
   const frameKey = signal<string | null>(opts.frameKey ?? null), frameMeta = signal(opts.frameMeta ?? null);
   const matches = signal(opts.matches ?? true), modelId = signal<string | null>('m1'), classes = signal(opts.classes ?? ['circle']);
-  const pred = signal<Prediction | null>(opts.pred ?? null), iou = signal(opts.iou ?? 0.45), maxDet = signal(300), conf = signal(0.25);
+  const pred = signal<Prediction | null>(opts.pred ?? null), iou = signal(opts.iou ?? 0.45), maxDet = signal(300), conf = signal(0.25), perClassConf = signal<Record<number, number>>({});
   const fakeMedia = opts.mediaBar ? makeFakeMediaSession({ mode: mediaMode, ...opts.mediaBar }) : null;
   let ctrl!: ReturnType<typeof useTracking>;
   const view = mountView(() => {
@@ -104,11 +104,11 @@ function mountTracker(engine: BrowserEngine, opts: {
       frameKey: opts.frameKey ? () => frameKey.get() : undefined, frameMeta: opts.frameMeta ? () => frameMeta.get() : undefined,
       predMatchesFrame: opts.matches === undefined ? undefined : () => matches.get(), maxObservations: opts.maxObservations,
       sourceName: () => 'clip.mp4', modelId: () => modelId.get(), modelName: () => 'shapes-s',
-      classes: () => classes.get(), pred: () => pred.get(), iou: () => iou.get(), maxDet: () => maxDet.get(), conf: () => conf.get(),
+      classes: () => classes.get(), pred: () => pred.get(), iou: () => iou.get(), maxDet: () => maxDet.get(), conf: () => conf.get(), perClassConf: () => perClassConf.get(),
     }));
     return fakeMedia ? <MediaBar media={fakeMedia} predicting={false} tracking={ctrl} /> : <div />;
   });
-  return { ctrl, view, host: view.container, mediaKey, frameKey, frameMeta, matches, modelId, classes, pred, iou, maxDet, conf };
+  return { ctrl, view, host: view.container, mediaKey, frameKey, frameMeta, matches, modelId, classes, pred, iou, maxDet, conf, perClassConf };
 }
 
 afterEach(cleanupPlayground);
@@ -592,8 +592,8 @@ describe('Playground: Local Video Frame Scrubber, Live Webcam & ByteTrack', () =
   });
 
   it('tells the tracker how many pictures of a 30 fps camera passed between two results, and forgets the time on every reset', async () => {
-    expect([[null, 100], [100, null], [100, 100], [200, 100], [0, 16], [0, 33], [0, 50], [0, 67], [0, 100], [0, 1000], [0, NaN], [0, Infinity]].map(([a, b]) => skippedFrames(a!, b!)))
-      .toEqual([0, 0, 0, 0, 0, 0, 1, 1, 2, 29, 0, 0]);
+    expect([[null, 100], [100, null], [100, 100], [200, 100], [0, 16], [0, 33], [0, 40], [0, 50], [0, 67], [0, 100], [0, 1000], [0, NaN], [0, Infinity]].map(([a, b]) => skippedFrames(a!, b!)))
+      .toEqual([0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 29, 0, 0]);
 
     const wasm = makeFakeWasm({ withTracker: true }), t = mountTracker(wasm.makeEngine(), { frameKey: 'video:1:0', frameMeta: { frame: 0, timestampMs: 0 } });
     let frame = 0;
@@ -611,6 +611,16 @@ describe('Playground: Local Video Frame Scrubber, Live Webcam & ByteTrack', () =
     for (const [i, change] of resets.entries()) {
       change(); flushSync(); const ms = 5000 * (i + 1);
       expect([i, await show(ms), await show(ms + 100)]).toEqual([i, [], [2]]);
+    }
+
+    // The picture on screen is tracked again after these. The new tracker has seen it, so the gap to the next one counts.
+    const replays = [() => t.conf.set(0.5), () => t.perClassConf.set({ 0: 0.6 }), () => { t.ctrl.setEnabled(false); flushSync(); t.ctrl.setEnabled(true); }];
+    for (const [i, change] of replays.entries()) {
+      const ms = 50_000 + 10_000 * i, updates = wasm.spy.updates.length + 2;
+      await show(ms); change(); flushSync();
+      await vi.waitFor(() => expect(wasm.spy.updates).toHaveLength(updates));
+      expect([i, wasm.spy.skips, t.ctrl.summary.get().frames_recorded]).toEqual([i, [], 1]);
+      expect([i, await show(ms + 100), await show(ms + 5100)]).toEqual([i, [2], [149]]);
     }
 
     // A package without skipFrames counts results as before.
