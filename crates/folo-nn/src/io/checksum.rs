@@ -45,16 +45,16 @@ pub fn write_checkpoint(
     // No other value is longer.
     let room = header(u32::MAX, u32::MAX);
     let length = room.len();
-    safetensors::replace_file(path, RenameRetry::DEFAULT, |file, temp| {
+    safetensors::replace_file(path, RenameRetry::DEFAULT, |file, path| {
         let mut w = BufWriter::with_capacity(1 << 20, file);
         safetensors::write_header(&mut w, room)?;
         let mut sums = Checksums::new(&mut w, &entries);
         payload::write_all(&mut sums, &entries, Sink::Own)?;
         let mut header = header(sums.data.finalize(), sums.ema.finalize());
         header.push_str(&" ".repeat(length - header.len()));
-        w.seek(SeekFrom::Start(0)).map_err(|e| Error::io(temp, e))?;
+        w.seek(SeekFrom::Start(0)).map_err(|e| Error::io(path, e))?;
         safetensors::write_header(&mut w, header)?;
-        w.flush().map_err(|e| Error::io(temp, e))
+        w.flush().map_err(|e| Error::io(path, e))
     })
 }
 

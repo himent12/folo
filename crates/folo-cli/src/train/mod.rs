@@ -25,8 +25,7 @@ use folo_vision::{LocalSwarmTrainer, TrainConfig, TrainData, TrainOptions, Train
 
 use crate::bench::{io_err, rt_err};
 use crate::cli::{CacheArg, TrainArgs};
-use crate::engine::{engine_error, open_dataset};
-use crate::infer::weights_error;
+use crate::engine::{engine_error, open_dataset, weights_error};
 use crate::output::{CliError, Out, invalid_config, usage_err};
 use config::{apply_sets, apply_weights_backbone, config_of};
 use progress::{finish, progress_sink};
