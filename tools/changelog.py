@@ -61,6 +61,8 @@ def read(root: Path) -> Tuple[List[Entry], List[str]]:
 def _exists(root: Path, link: str) -> bool:
     """Whether a link leads somewhere. People read an entry in CHANGELOG.md, so its links start at the root of the repository."""
     place = posixpath.normpath(link.split("?")[0])
+    if place.startswith("changelog.d/") and place != "changelog.d/README.md":
+        return False  # the release deletes it
     return bool(re.match(r"[a-z][a-z0-9+.-]*:", link, re.I)) or (not place.startswith(("../", "/")) and (root / place).exists())
 
 

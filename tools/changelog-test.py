@@ -133,6 +133,18 @@ class Changelog(unittest.TestCase):
                     self.assertEqual((self.text(), self.files()), (BEFORE, sorted(["README.md", "good.md", name])))
                     (self.root / "changelog.d" / name).unlink()
 
+    def test_a_link_to_an_entry_with_an_odd_path_is_refused(self) -> None:
+        files = ["-good.md", "README.md-extra.md", "good.md"]
+        for name in files:
+            self.write(f"changelog.d/{name}", f"Fixed\n- {name}.\n")
+        for other in ("./good.md", "-good.md", "README.md-extra.md"):
+            self.write("changelog.d/x.md", f"Fixed\n- [X](changelog.d/{other})\n")
+            for check in (True, False):
+                with self.subTest(other=other, check=check):
+                    code, said = self.run_it(check)
+                    self.assertEqual((code, self.text(), self.files()), (1, BEFORE, sorted([*files, "README.md", "x.md"])))
+                    self.assertIn(f"x.md: the link changelog.d/{other} leads nowhere", said)
+
     def test_a_file_that_is_not_utf8_is_named(self) -> None:
         (self.root / "changelog.d/x.md").write_bytes("Fixed\n- X.\n".encode("utf-16"))  # as the shell of Windows writes it
         code, said = self.run_it(check=True)
