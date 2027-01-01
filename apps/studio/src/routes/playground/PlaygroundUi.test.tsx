@@ -380,27 +380,32 @@ async function trackCamera() {
   return { h, count, shoot };
 }
 
-it('counts skipped camera pictures by their own times, and by the clock for both where one has none or it does not fit', async () => {
+it('counts skipped camera pictures by their own times, and by the clock where a picture has none or it does not fit', async () => {
   const { h, count, shoot } = await trackCamera();
-  // Two pictures later by the camera, three by the clock. Then one without a camera time, which makes two differences by the clock.
-  expect(await shoot([110, 67], [110, null], [110, 67], [110, 67])).toEqual([1, 2, 2, 1]);
-  // One from before, and a camera time that jumps.
-  expect(await shoot([67, -33], [100, 5000], [100, 133])).toEqual([1, 2, 3]);
+  // Copied after 51 and 49 ms, but one and two pictures later. Then one without a camera time, and one that has it again.
+  expect(await shoot([51, 33], [49, 67], [70, null], [30, 30])).toEqual([0, 1, 1, 0]);
+  // The camera's time goes back, jumps ahead, starts again at 0 and goes on from there.
+  expect(await shoot([100, -50], [100, 5000], [100, -75_000], [100, 67], [100, 100])).toEqual([2, 2, 2, 1, 2]);
   h.tracking.reset(); expect(await shoot([100, 100], [100, 67])).toEqual([0, 1]);
-  expect(h.tracking.getObservations().map((o) => o.timestamp_ms)).toEqual([807, 907]); // Exports keep the clock since the camera's start.
+  expect(h.tracking.getObservations().map((o) => o.timestamp_ms)).toEqual([800, 900]); // Exports keep the clock since the camera's start.
   expect(count.closed).toBe(count.opened);
 });
 
-it('counts a camera picture once when a slow camera shows it to several results', async () => {
+it.each<[string, [number, number | null][], number[]]>([
+  ['15 pictures, 30 results per second', [[33, 0], [34, 67], [33, 0], [33, 66]], [0, 0, 0, 0]],
+  ['15 pictures, 25 results per second', [[40, 0], [40, 67], [40, 67]], [0, 0, 1]],
+  ['10 pictures, 30 results per second', [[33, 0], [33, 0], [34, 100], [100, 100]], [0, 0, 0, 2]],
+  ['7.5 pictures, 29 results per second', [[34, 0], [35, 0], [34, 0], [35, 133]], [0, 0, 0, 0]],
+  ['20 pictures, 30 results per second', [[33, 0], [34, 50], [33, 50], [33, 0], [34, 50], [33, 50]], [0, 0, 0, 0, 0, 0]],
+  ['60 pictures, 20 results per second', [[50, 50], [50, 50], [50, 50], [50, 50]], [1, 0, 1, 0]],
+  ['a repeat without a camera time', [[33, null], [34, -33], [33, 100]], [0, 0, 0]],
+  ['25 pictures per second without a camera time', [[40, null], [40, null], [40, null], [40, null], [40, null], [40, null]], [0, 0, 0, 0, 0, 0]],
+  ['a camera time that never changes', [[40, 0], [40, 0], [40, 0], [500, 0]], [0, 0, 1, 14]],
+  ['results faster than steps, then a pause', [[16, 16], [17, 17], [17, 17], [16, 16], [17, 17], [17, 17], [210, 210]], [0, 0, 0, 0, 0, 0, 5]],
+])('moves the tracker by the time that passed, not by results or pictures: %s', async (_, steps, skips) => {
   const { h, shoot } = await trackCamera();
-  // 15 pictures and 30 results per second: each result is one step, and two results make the two steps between the pictures.
-  expect(await shoot([33, 0], [34, 67], [33, 0], [33, 66])).toEqual([0, 0, 0, 0]);
-  // 15 pictures and 25 results per second, then 10 pictures with a run of three results for one of them.
-  expect(await shoot([40, 0], [40, 67], [40, 67])).toEqual([0, 0, 1]);
-  expect(await shoot([33, 0], [33, 0], [34, 100], [100, 100])).toEqual([0, 0, 0, 2]);
-  // A camera time that never changes: after the tolerance the clock counts, without what the repeats took.
-  expect(await shoot([40, 0], [40, 0], [40, 0], [500, 0])).toEqual([0, 0, 1, 14]);
-  // A reset forgets the repeats too.
+  expect(await shoot(...steps)).toEqual(skips);
+  // A reset forgets how far the tracker was ahead.
   await shoot([33, 0]); h.tracking.reset(); expect(await shoot([100, 100], [100, 100])).toEqual([0, 2]);
 });
 
