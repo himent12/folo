@@ -247,9 +247,7 @@ fn register_gpu_ordinal(ordinal: usize, summary: &folo_gpu::AdapterSummary) -> b
     if folo_core::backend::backend(dev).is_ok() {
         return true;
     }
-    let opts =
-        folo_gpu::GpuOptions { adapter: Some(summary.index.to_string()), ..folo_gpu::GpuOptions::from_env() };
-    match folo_gpu::GpuContext::with_options(&opts) {
+    match folo_gpu::GpuContext::from_env_with(|opts| opts.adapter = Some(summary.index.to_string())) {
         Ok(ctx) => match folo_gpu::register(ctx, dev) {
             Ok(()) => true,
             Err(e) => {
