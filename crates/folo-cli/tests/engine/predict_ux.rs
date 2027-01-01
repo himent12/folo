@@ -240,10 +240,10 @@ fn crops_never_replace_the_mask_of_another_input() {
                    --multi-label --classes person --save-crop";
     t.ok(&format!("{command} --save @out"));
     assert!(t.join("out/crops/person/a_0.png").is_file());
-    // The mask of an image that is skipped counts too.
-    for rest in ["", " --max-frames 1"] {
-        t.err_msg(1, "io_error", "depth maps or masks", &format!("{command} --save @set/masks{rest}"));
-        assert_eq!(std::fs::read(&mask).unwrap(), before, "{rest}");
+    // The mask of an image that is skipped counts too, and so does one that no path finds before `missing` is created.
+    for save in ["@set/masks", "@set/masks --max-frames 1", "@set/masks/missing/.. --max-frames 1"] {
+        t.err_msg(1, "io_error", "depth maps or masks", &format!("{command} --save {save}"));
+        assert_eq!(std::fs::read(&mask).unwrap(), before, "{save}");
     }
 }
 

@@ -143,9 +143,19 @@ fn label_folders(folder: &Path, name: &str) -> Vec<PathBuf> {
     found
 }
 
-/// The existing files of [`OF_DATASET`] for `images`, next to an image or in its dataset, each with its image and its name
-/// for people. Their folders are resolved.
-pub(super) fn dataset_files(images: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, &Path, &'static str)> {
+/// A file that a dataset has for an input.
+pub(super) struct DatasetFile<'a> {
+    /// Its folder is resolved.
+    pub(super) path: PathBuf,
+    image: &'a Path,
+    /// What people call it.
+    what: &'static str,
+    /// Whether a link leads to it. Then it can have any name.
+    linked: bool,
+}
+
+/// The existing files of [`OF_DATASET`] for `images`, next to an image or in its dataset.
+pub(super) fn dataset_files(images: &[(PathBuf, PathBuf)]) -> Vec<DatasetFile<'_>> {
     let mut files = Vec::new();
     let mut folders: HashMap<PathBuf, [Vec<PathBuf>; 3]> = HashMap::new();
     for (src, _) in images.iter().filter(|(src, _)| image_url(src).is_none()) {
@@ -158,13 +168,14 @@ pub(super) fn dataset_files(images: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, &Pat
                 let found = OF_DATASET.map(|(folder, ..)| label_folders(parent, folder));
                 folders.insert(parent.to_owned(), found);
             }
-            for (dirs, (_, extension, file)) in folders[parent].iter().zip(OF_DATASET) {
+            for (dirs, (_, extension, what)) in folders[parent].iter().zip(OF_DATASET) {
                 for path in dirs.iter().map(|dir| dir.join(name).with_extension(extension)) {
                     let Ok(meta) = fs::symlink_metadata(&path) else { continue };
                     // A label can be a link. Keep the link, even one without a target, and the file behind it.
                     let real = redirected(&meta).then(|| fs::canonicalize(&path).ok()).flatten();
-                    let both = [real, Some(path)];
-                    files.extend(both.into_iter().flatten().map(|path| (path, src.as_path(), file)));
+                    let both = [real.map(|end| (end, true)), Some((path, false))];
+                    let file = |(path, linked)| DatasetFile { path, image: src, what, linked };
+                    files.extend(both.into_iter().flatten().map(file));
                 }
             }
         }
@@ -353,12 +364,13 @@ impl<'a> Checked<'a> {
     }
 
     /// Predictions must not replace what a dataset has for an input. All of it counts for every kind of output, because the
-    /// file behind a link can have any name, a mask also that of a label.
+    /// file behind a link can have any name, a mask also that of a label. It is kept whatever its name is: an output can also
+    /// replace a second link on the way to it.
     fn protect_dataset(&mut self, images: &'a [(PathBuf, PathBuf)], kind: Kind) {
-        for (path, src, file) in dataset_files(images) {
-            if kind.writes(&path) {
+        for DatasetFile { path, image, what, linked } in dataset_files(images) {
+            if linked || kind.writes(&path) {
                 let key = self.existing(&path);
-                self.protect(key, src, Some(file));
+                self.protect(key, image, Some(what));
             }
         }
     }

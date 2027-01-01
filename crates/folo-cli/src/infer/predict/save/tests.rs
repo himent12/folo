@@ -284,37 +284,44 @@ fn label_files_are_numbered_and_never_replace_the_labels_of_an_input() {
 
     // The same for a label that is a link to a file elsewhere, which does not have to exist.
     for (image, target) in [("flat/c.jpg", "b.txt"), ("flat/d.jpg", "missing.txt")] {
-        let link = root.join(image).with_extension("txt");
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(target, &link).is_ok();
-        // Windows allows this only with a privilege.
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_file(target, &link).is_ok();
-        if linked {
+        if link_file(target, &root.join(image).with_extension("txt")) {
             fs::write(root.join(image), b"original").unwrap();
             assert_eq!(planned("flat", &images(&[image])).unwrap_err().code, "usage", "{image}");
         }
     }
 
-    // Any output can lead to any file of the dataset: here the mask is a link to a file with the name of a label.
+    // Any output can lead to any file of the dataset: here the mask is a link to a file with the name of a label, and then
+    // that file is a link too. To replace it would change the mask.
     for name in ["masks/a.png", "old/labels/a.txt"] {
         fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
     }
-    fs::write(root.join("old/labels/a.txt"), b"original").unwrap();
+    let label = root.join("old/labels/a.txt");
+    fs::write(&label, b"original").unwrap();
     let image = images(&["images/a.png"]);
     planned("old/labels", &image).unwrap();
-    #[cfg(unix)]
-    let linked = std::os::unix::fs::symlink("../old/labels/a.txt", root.join("masks/a.png")).is_ok();
-    #[cfg(windows)]
-    let linked = std::os::windows::fs::symlink_file(r"..\old\labels\a.txt", root.join("masks/a.png")).is_ok();
-    if linked {
+    let keeps_mask = || {
         let e = planned("old/labels", &image).unwrap_err();
         assert!(
             e.message.starts_with("--save-txt would overwrite the mask of the input image"),
             "{}",
             e.message
         );
+    };
+    if link_file(&label, &root.join("masks/a.png")) {
+        keeps_mask();
+        fs::rename(&label, root.join("old/labels/original.png")).unwrap();
+        assert!(link_file("original.png", &label));
+        keeps_mask();
     }
+}
+
+/// Makes `link` lead to the file `target`. `false` on Windows without the privilege for it.
+fn link_file(target: impl AsRef<Path>, link: &Path) -> bool {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as symlink_file;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file;
+    symlink_file(target, link).is_ok()
 }
 
 #[test]

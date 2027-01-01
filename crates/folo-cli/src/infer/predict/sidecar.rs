@@ -103,14 +103,16 @@ impl Sidecars {
     ) -> Result<(), CliError> {
         let Some(crops) = &self.crops else { return Ok(()) };
         mixes_with(images, crops, "--save-crop", "crops")?;
-        // Without an old folder and without broken links, no path can lead from it to an input.
-        if may_have_dangling_links || std::fs::symlink_metadata(crops).is_ok() {
+        // Without an old folder and without broken links, no path can lead from it to an input. A part that is missing
+        // before `..` hides an old folder until the first file is saved.
+        let hidden = crops.components().any(|c| c == Component::ParentDir);
+        if may_have_dangling_links || hidden || std::fs::symlink_metadata(crops).is_ok() {
             let folders: HashSet<&Path> = images.iter().map(|(path, _)| parent_dir(path)).collect();
             self.input_folders.extend(folders.into_iter().filter_map(|dir| std::fs::canonicalize(dir).ok()));
             let targets = images.iter().filter_map(|(path, _)| link_target(path));
             self.input_folders.extend(targets.filter_map(|target| target.parent().map(Path::to_path_buf)));
             self.input_folders
-                .extend(dataset_files(images).iter().map(|(path, ..)| parent_dir(path).to_path_buf()));
+                .extend(dataset_files(images).iter().map(|file| parent_dir(&file.path).to_path_buf()));
         }
         Ok(())
     }
@@ -527,6 +529,11 @@ mod tests {
         let e = own.prepare(&car).unwrap_err();
         assert!(e.code == "io_error" && e.message.contains("holds input images"), "{}", e.message);
         own.prepare(&bus).unwrap();
+        // `missing` is created with the first file. Until then, no path through it finds the input.
+        let mut own = sidecars(&out.join("missing/.."), &["car"]);
+        own.protect_inputs(&[(input.join("a_0.png"), "a_0.png".into())], false).unwrap();
+        let car = own.image_files(Path::new("a"), (9, 9), &[found(0, [0., 0., 5., 5.])], None);
+        assert_eq!(own.prepare(&car).unwrap_err().code, "io_error");
 
         // Copies of a source folder that has a `crops` folder itself would share the output folder.
         for rel in ["crops/a.png", "Crops/x/a.png"] {
