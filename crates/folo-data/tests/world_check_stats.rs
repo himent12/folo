@@ -4,9 +4,9 @@ use common::fep_header;
 use common::world::{write_discrete_world_manifest, write_fep_ep};
 use folo_data::Image;
 use folo_data::world::{
-    ActionStats, DoneFlag, FepWriter, FrameCodec, PolicyKind, WorldCheckKind, WorldCheckOptions,
-    WorldSplitConfig, WorldSplits, WorldStorage, WorldSynthConfig, check_world, encode_frame,
-    normalized_discrete_entropy, open_world, split_world_dataset, write_world_synth,
+    ActionStats, DoneFlag, FepWriter, FrameCodec, PolicyKind, StepsAfterDone, WorldCheckKind,
+    WorldCheckOptions, WorldSplitConfig, WorldSplits, WorldStorage, WorldSynthConfig, check_world,
+    encode_frame, normalized_discrete_entropy, open_world, split_world_dataset, write_world_synth,
 };
 use folo_test_support::TestDir;
 
@@ -135,6 +135,8 @@ fn check_world_detects_corruptions_leakage_and_degeneracy() {
         assert!(report.issues.iter().any(|i| i.kind == kind), "missing {kind:?}: {:?}", report.issues);
     }
 
+    assert!(report.issues.iter().all(|i| i.kind != WorldCheckKind::StepsAfterDone), "{:?}", report.issues);
+
     let mut bytes = std::fs::read(&train_shard).unwrap();
     bytes[120] ^= 0xFF;
     std::fs::write(&train_shard, &bytes).unwrap();
@@ -143,4 +145,25 @@ fn check_world_detects_corruptions_leakage_and_degeneracy() {
 
     assert_eq!(normalized_discrete_entropy(&[100, 0, 0]), 0.0);
     assert!((normalized_discrete_entropy(&[25, 25, 25, 25]) - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn steps_after_done_are_found_where_a_game_ends_and_the_episode_goes_on() {
+    let find = |flags: &[u8]| {
+        let dones: Vec<_> = flags.iter().map(|&b| DoneFlag::from_u8(b).unwrap()).collect();
+        StepsAfterDone::find("ep", &dones).map(|f| (f.step, f.times))
+    };
+    // No end, one at the last step, and a flag that stays on until the recording stops.
+    for fine in [&[][..], &[0], &[1], &[0, 0, 0], &[0, 0, 1], &[0, 0, 2], &[0, 1, 1, 1], &[1, 1]] {
+        assert_eq!(find(fine), None, "{fine:?}");
+    }
+    // `1` is terminated, `2` truncated. A flag that is held counts once.
+    for (flags, want) in [
+        (&[1, 0][..], (0, 1)),
+        (&[0, 2, 0, 1], (1, 1)),
+        (&[0, 1, 1, 0, 1], (2, 1)),
+        (&[1, 0, 1, 0, 2, 0], (0, 3)),
+    ] {
+        assert_eq!(find(flags), Some(want), "{flags:?}");
+    }
 }

@@ -5,6 +5,7 @@ use crate::dataset::Split;
 use crate::error::{DataError, Result, write_io};
 use crate::image::{probe_size, read_image};
 use crate::world::augment::resize_frame;
+use crate::world::check::StepsAfterDone;
 use crate::world::dataset::EpisodeTransitions;
 use crate::world::import::flip::infer_flip_action_map;
 use crate::world::import::{WorldImportConfig, WorldImportReport};
@@ -270,5 +271,9 @@ pub(crate) fn write_world_dataset_into(
         frames: frame_counts,
         transitions: trans_counts,
         inferred_flip_action_map,
+        steps_after_done: episodes
+            .iter()
+            .filter_map(|ep| StepsAfterDone::find(&ep.id, ep.transitions.dones.as_deref()?))
+            .collect(),
     })
 }

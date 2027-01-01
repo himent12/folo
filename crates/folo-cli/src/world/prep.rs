@@ -22,7 +22,7 @@ use crate::output::{CliError, Out};
 use super::synth::ensure_empty_output;
 use super::{
     check_bound_f64, check_bound_u64, check_non_empty_path, check_unit_f32, display_data_path,
-    invalid_config, open_world_dataset, parse_size, world_data_error,
+    invalid_config, open_world_dataset, parse_size, print_steps_after_done, world_data_error,
 };
 use crate::world::rollout::merge_json;
 
@@ -304,6 +304,7 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
             "episodes": split_counts(report.episodes, true), "frames": split_counts(report.frames, true),
             "transitions": split_counts(report.transitions, true),
             "inferred_flip_action_map": report.inferred_flip_action_map,
+            "steps_after_done": report.steps_after_done,
         }),
     ));
     out.human(format!(
@@ -318,6 +319,7 @@ pub(super) fn import(args: WorldImportArgs, out: Out) -> Result<(), CliError> {
     if report.inferred_flip_action_map.is_some() {
         out.human("  horizontal-flip action symmetry detected (`folo world train --flip-augment` ready)");
     }
+    print_steps_after_done(out, report.steps_after_done.iter());
     Ok(())
 }
 

@@ -71,6 +71,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - `folo weights list` and `folo weights pull` say when the cached `folo-n` or `folo-s` is not the published file, for
   example after an earlier release. They never replace it without `--force`, and scripts can read `official` with `--json`
   ([docs/CLI.md](docs/CLI.md#weights)).
+- `folo world import` and `folo world check` warn when an episode goes on after `done`, for example because one folder holds
+  several games. World-model training then mixes the end of one game with the start of the next. The warning says what to
+  do, and the data stays as it is ([docs/CLI.md](docs/CLI.md)).
 
 ### Added
 - **LoRA fine-tuning**: `folo train --weights W --set lora_rank=8` trains low-rank adapters and the detection head and
