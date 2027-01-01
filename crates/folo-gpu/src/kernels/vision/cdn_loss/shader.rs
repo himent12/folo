@@ -18,6 +18,8 @@ pub(super) const MAX_REDUCE_WGS: usize = 256;
 /// `qnan_f` takes a bit from the element count in `pu(0)` (`>= 1` in every dispatch) so the NaN is unknown at
 /// compile time: NVIDIA's Vulkan compiler folds arithmetic on a constant NaN (`ax - qnan * st`) to a finite
 /// value, which would hide a diverged DFL logit from the loss.
+///
+/// `log1p_f` is `LOG1P` of `kernels/ew.rs` for one value: `e` from 0 to 1 only, and `u - 1` from the bits of `u`.
 const COMMON_MATH: &str = "\
 fn is_nan_f(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }\n\
 fn is_finite_f(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u; }\n\
@@ -33,7 +35,8 @@ fn sigm_f(x: f32) -> f32 {\n\
 }\n\
 fn log1p_f(e: f32) -> f32 {\n\
   let u = 1.0 + e;\n\
-  return select(log(u) * (e / (u - 1.0)), e, u == 1.0);\n\
+  let d = f32(bitcast<u32>(u) - 0x3f800000u) * 1.1920929e-7;\n\
+  return select(log(u) * (e / d), e, d == 0.0);\n\
 }\n\
 fn softplus_f(x: f32) -> f32 {\n\
   return max(x, 0.0) + log1p_f(exp(-abs(x)));\n\

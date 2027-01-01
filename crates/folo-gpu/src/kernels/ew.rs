@@ -118,6 +118,14 @@ const H_ORD: u16 = 1 << 9;
 const H_POW: u16 = 1 << 10;
 const H_CMP: u16 = H_ISNAN | H_ORD | H_MASK;
 
+/// `ln(1 + e)` for `e` from 0 to 1 only: `above_one(u)` is `u - 1` from the bits of `u`, exact for `u` from 1 to 2.
+/// Compilers may cancel a plain `u - 1` against `1 + e` (Mesa does), and then small results are up to twice too large.
+/// `log1p_unit` (detect_common.wgsl) has no such step, but would change last digits on drivers that are right today.
+pub(super) const LOG1P: &str = "\
+fn above_one(u: V) -> V { return V(bitcast<UV>(u) - UV(0x3f800000u)) * V(1.1920929e-7); }
+fn log1pv(e: V) -> V { let u = V(1.0) + e; let d = above_one(u); return select(log(u) * (e / d), e, d == V(0.0)); }
+";
+
 const HELPERS: &[(u16, &str)] = &[
     (H_ISNAN, "fn isnanv(x: V) -> BV { return (bitcast<UV>(x) & UV(0x7fffffffu)) > UV(0x7f800000u); }\n"),
     // Rust f32::max / f32::min: a NaN operand loses.
@@ -127,10 +135,7 @@ const HELPERS: &[(u16, &str)] = &[
         H_SIGM,
         "fn sigm(x: V) -> V { let e = exp(-abs(x)); let r = V(1.0) / (V(1.0) + e); return select(e * r, r, x >= V(0.0)); }\n",
     ),
-    (
-        H_LOG1P,
-        "fn log1pv(e: V) -> V { let u = V(1.0) + e; return select(log(u) * (e / (u - V(1.0))), e, u == V(1.0)); }\n",
-    ),
+    (H_LOG1P, LOG1P),
     (
         H_TANH,
         "fn tanhv(x: V) -> V {\n    return select(select(tanh(clamp(x, V(-9.0), V(9.0))), sign(x), abs(x) >= V(9.0)), x, isnanv(x));\n}\n",
