@@ -147,6 +147,16 @@ fn exported(t: &Cli, task: &str, output: &str) {
     assert_match(&onnx, json!({ "task": task, "format": "onnx", "imgsz": 64, "batch": 1 }));
     assert_eq!(varr(&onnx["outputs"]).iter().map(|o| vs(&o["name"])).collect::<Vec<_>>(), [output]);
     assert_files(t, &["model.onnx"]);
+    let wide = format!("export --model {best} --format onnx --decode --output @wide.onnx --frame 1280x480");
+    if task == "classify" {
+        t.err_msg(2, "usage", "--frame is for models that find objects", &wide);
+        assert!(!t.join("wide.onnx").exists());
+    } else {
+        let wide = t.ok(&wide);
+        assert_match(&wide, json!({ "task": task, "imgsz": 64, "height": 32, "width": 64 }));
+        assert_eq!(wide["inputs"][0]["shape"], json!([1, 3, 32, 64]));
+        assert_eq!(wide["outputs"][0]["shape"][1], 42);
+    }
 }
 
 fn assert_annotated(image: &Value) {

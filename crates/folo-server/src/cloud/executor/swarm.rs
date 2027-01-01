@@ -210,6 +210,7 @@ impl Exec {
             dir: self.dir.clone(),
             queued_at: None,
             copy_failed: None,
+            damaged_copies: 0,
             copying: None,
             coordinator_lock: None,
             launch_error: self.launch_error.clone(),

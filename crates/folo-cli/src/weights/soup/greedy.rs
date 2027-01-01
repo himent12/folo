@@ -271,7 +271,7 @@ pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result
     };
 
     let model_num_classes = {
-        let f = FoloFile::open(&resolved[0]).map_err(soup_nn_err)?;
+        let f = FoloFile::open(&resolved[0]).map_err(|e| soup_nn_err(e.in_file(&resolved[0])))?;
         f.as_detect_metadata().expect("prechecked detection model").config.num_classes
     };
 

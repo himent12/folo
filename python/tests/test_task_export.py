@@ -28,15 +28,16 @@ if target.exists():
     sys.exit(1)
 target.write_bytes(b"new " + flags["format"].encode())
 batch, size = "batch" if "dynamic-batch" in flags else int(flags.get("batch", 1)), int(flags.get("imgsz", 64))
+height, width = {None: (size, size), "1280x480": (size // 2, size)}[flags.get("frame")]
 tensor = lambda name, *shape: {"name": name, "dtype": "float16" if "half" in flags else "float", "shape": [batch, *shape]}
-count, own = sum((size // s) ** 2 for s in (8, 16, 32)), 32 if task == "segment" else 15
+count, own = sum((height // s) * (width // s) for s in (8, 16, 32)), 32 if task == "segment" else 15
 outputs = [tensor("det_out", count, 6 + own)] if "decode" in flags else [
     tensor("box_raw", 64, count), tensor("cls_raw", 2, count), tensor("coef_raw" if task == "segment" else "kpt_raw", own, count)]
-if task == "segment": outputs.append(tensor("proto_out", 32, size // 4, size // 4))
+if task == "segment": outputs.append(tensor("proto_out", 32, height // 4, width // 4))
 print(json.dumps({
     "path": str(target), "bytes": target.stat().st_size, "format": flags["format"], "dtype": "f16" if "half" in flags or flags["format"] == "folo-f16" else "f32", "fused": True,
     "source": "ema", "arch": f"folo-n-{task}", "classes": ["cat", "dog"], "seconds": 0.5, "task": task, "opset": 17, "imgsz": size,
-    "head": "o2m", "inputs": [tensor("images", 3, size, size)], "outputs": outputs}))
+    "head": "o2m", "inputs": [tensor("images", 3, height, width)], "outputs": outputs}))
 '''
 
 
@@ -76,6 +77,7 @@ class TestTaskExport(unittest.TestCase):
             for format, options, flags in (
                 ("onnx", {}, "--format=onnx --output={} --decode --imgsz=64 --batch=1"), ("onnx", {"decode": False, "half": True, "imgsz": 96, "batch": 2}, None),
                 ("onnx", {"dynamic": True}, "--format=onnx --output={} --dynamic-batch --dynamic-hw --imgsz=64 --decode"),
+                ("onnx", {"frame": (1280, 480)}, "--format=onnx --output={} --decode --imgsz=64 --frame=1280x480 --batch=1"),
                 ("folo", {}, "--format=folo --output={}"), ("folo", {"half": True}, "--format=folo-f16 --output={}"),
             ):
                 with self.subTest(task, format=format, options=options):
@@ -90,7 +92,7 @@ class TestTaskExport(unittest.TestCase):
 
     def test_the_plan_names_the_tensors_that_the_export_has(self) -> None:
         for model in self.models.values():
-            for options in ({}, {"decode": False}, {"half": True, "batch": 3, "imgsz": 96}):
+            for options in ({}, {"decode": False}, {"half": True, "batch": 3, "imgsz": 96}, {"frame": (1280, 480)}):
                 settings: Dict[str, Any] = {"half": False, "int8": False, "dynamic": False, "dynamic_batch": False, "imgsz": None, "batch": None, **options}
                 decode = {"decode": settings.pop("decode")} if "decode" in settings else {}
                 request = export_formats._Request(model.weights, "onnx", None, options=decode, **settings)  # type: ignore[arg-type]
@@ -203,7 +205,7 @@ class TestRealTaskExports(unittest.TestCase):
 
     def test_graphs_have_the_tensors_of_the_plan(self) -> None:
         for name, model in self.models.items():
-            for options in ({}, {"decode": False}, {"dynamic": True}, {"half": True, "batch": 2}):
+            for options in ({}, {"decode": False}, {"dynamic": True}, {"half": True, "batch": 2}, {"frame": (1280, 720)}, {"frame": (480, 1280), "decode": False}):
                 settings: Dict[str, Any] = {"half": False, "int8": False, "dynamic": False, "dynamic_batch": False, "imgsz": self.SIDE, "batch": None, **options}
                 decode = {"decode": settings.pop("decode")} if "decode" in settings else {}
                 request = export_formats._Request(model.weights, "onnx", None, options=decode, **settings)  # type: ignore[arg-type]

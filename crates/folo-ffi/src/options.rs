@@ -166,7 +166,7 @@ opt_structs! {
     }
     /// Options accepted by `folo_export`.
     ExportOptions {
-        imgsz: Option<u32>, batch: Option<usize>, @bool dynamic, @bool dynamic_batch, @bool dynamic_hw,
+        imgsz: Option<u32>, frame: Option<[u32; 2]>, batch: Option<usize>, @bool dynamic, @bool dynamic_batch, @bool dynamic_hw,
         @bool half, @bool project_neck, @bool decode, max_det: Option<usize>, @de("deserialize_name") head: Option<HeadMode>,
     }
 }

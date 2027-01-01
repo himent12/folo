@@ -135,6 +135,7 @@ pub(crate) fn export_model(
     if !onnx {
         let onnx_only = [
             ("imgsz", opts.imgsz.is_some()),
+            ("frame", opts.frame.is_some()),
             ("batch", opts.batch.is_some()),
             ("dynamic", opts.dynamic),
             ("dynamic_batch", opts.dynamic_batch),
@@ -155,6 +156,8 @@ pub(crate) fn export_model(
 
     ensure_ffi! {
         !(axes.batch && opts.batch.is_some()) => FfiError::invalid_config("options `batch` and `dynamic` / `dynamic_batch` are mutually exclusive");
+        !(axes.hw && opts.frame.is_some()) => FfiError::invalid_config("options `frame` and `dynamic` / `dynamic_hw` are mutually exclusive");
+        opts.frame.is_none_or(|f| f.iter().all(|side| (1..=8192).contains(side))) => FfiError::invalid_config("option `frame` must be [width, height] with each side in 1..=8192");
         opts.batch != Some(0) => FfiError::invalid_config("option `batch` must be at least 1");
         opts.max_det != Some(0) => FfiError::invalid_config("option `max_det` must be at least 1");
     }
@@ -180,9 +183,10 @@ pub(crate) fn export_model(
     if onnx {
         let imgsz = opts.imgsz.unwrap_or(meta.imgsz);
         validate_imgsz(imgsz, "ONNX export imgsz")?;
+        let [width, height] = onnx::graph_size(imgsz, opts.frame);
         let mut onnx_opts = OnnxOptions {
-            height: imgsz,
-            width: imgsz,
+            height,
+            width,
             batch: opts.batch.unwrap_or(1),
             dynamic: axes.batch && axes.hw,
             half: opts.half,
@@ -228,6 +232,7 @@ pub(crate) fn export_model(
             summary(exported.bytes.len() as u64, "onnx", if opts.half { "f16" } else { "f32" }, true);
         let extra = json!({
             "opset": onnx::OPSET, "imgsz": imgsz,
+            "height": (!axes.hw).then_some(height), "width": (!axes.hw).then_some(width),
             "batch": if axes.batch { json!("dynamic") } else { json!(onnx_opts.batch) },
             "dynamic": axes.is_any(), "dynamic_batch": axes.batch, "dynamic_hw": axes.hw,
             "decode": opts.decode, "project_neck": opts.project_neck,

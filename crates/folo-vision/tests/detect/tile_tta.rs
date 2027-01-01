@@ -1,14 +1,16 @@
 //! End-to-end integration tests for SAHI tiled inference and Test-Time Augmentation (`Predictor`).
 
 use crate::common::{
-    assert_dets_close, assert_in_bounds, assert_sorted_scores, det, fused_v1, gpu_dev, gpu_lock, pcfg,
-    rect_pattern_image, v1_pred,
+    assert_dets_close, assert_in_bounds, assert_sorted_scores, det, fused_v1, gpu::noisy_image, gpu_dev,
+    gpu_lock, pcfg, rect_pattern_image, v1_pred,
 };
-use crate::{assert_timing_sum, q8_v1_pred};
+use crate::{assert_timing_sum, batch_det_bits, build_v2_biased, q8_v1_pred};
 use folo_data::Image;
 use folo_test_support::TestDir;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::model::HeadMode;
+use folo_vision::predict::ImageView;
+use folo_vision::tile::{TileRect, TiledBoxes, compute_tiles, crop_tile, merge_tiled_detections};
 use folo_vision::{
     Detection, PredictConfig, PredictOptions, Prediction, Predictor, TileConfig, TileMergeMetric, TtaConfig,
 };
@@ -165,6 +167,146 @@ fn sahi_tiled_parity_f32_int8_o2o_batched_and_gpu() {
             );
         }
     }
+}
+
+/// Tiled prediction with an owned copy of every tile, from the public parts.
+fn predict_copied_tiles(p: &Predictor, img: &Image, cfg: &TileConfig) -> Vec<Detection> {
+    let (mut boxes, mut all) = (TiledBoxes::new(img.width, img.height), Vec::new());
+    let mut add = |tile: Option<TileRect>, dets: Vec<Detection>| {
+        all.extend(dets.iter().copied());
+        boxes.add(tile, dets);
+    };
+    for rects in compute_tiles(img.width, img.height, cfg).unwrap().chunks(cfg.tile_batch) {
+        let copies: Vec<_> = rects.iter().map(|&r| crop_tile(img, r).unwrap()).collect();
+        for (&r, pred) in rects.iter().zip(p.predict_batch(&copies).unwrap()) {
+            let (x, y) = (r.x as f32, r.y as f32);
+            let moved = pred.detections.into_iter().map(|d| Detection { bbox: d.bbox.translate(x, y), ..d });
+            add(Some(r), moved.collect());
+        }
+    }
+    if cfg.full_image {
+        add(None, p.predict(img).unwrap().detections);
+    }
+    let merged = boxes.merge(cfg).unwrap();
+    // The comparison is only worth something if boxes that are cut between tiles make a difference.
+    assert_ne!(merged, merge_tiled_detections(all, img.width, img.height, cfg).unwrap());
+    merged
+}
+
+/// The pixels of `img` with `channels` bytes per pixel and `pad` more per row. Alpha and padding are noise.
+fn packed(img: &Image, channels: usize, bgr: bool, pad: usize) -> (Vec<u8>, usize) {
+    let stride = img.width as usize * channels + pad;
+    let mut out: Vec<u8> = (0..stride * img.height as usize).map(|i| ((i * 89) >> 3) as u8).collect();
+    for (row, src) in out.chunks_exact_mut(stride).zip(img.data.chunks_exact(img.width as usize * 3)) {
+        for (o, p) in row.chunks_exact_mut(channels).zip(src.as_chunks::<3>().0) {
+            o[..3].copy_from_slice(p);
+            if bgr {
+                o.swap(0, 2);
+            }
+        }
+    }
+    (out, stride)
+}
+
+#[track_caller]
+fn assert_tiles_match_copies(p: &Predictor, cfg: &TileConfig, tag: &str) {
+    let imgs = [noisy_image(300, 200, 1), noisy_image(210, 301, 2)];
+    let want: Vec<_> = imgs.iter().map(|img| predict_copied_tiles(p, img, cfg)).collect();
+    assert!(want.iter().all(|d| !d.is_empty()), "{tag}: nothing to compare");
+    let bits =
+        |preds: Vec<Prediction>| batch_det_bits(&preds.into_iter().map(|p| p.detections).collect::<Vec<_>>());
+
+    let buffers = imgs.each_ref().map(|img| {
+        [
+            packed(img, 3, false, 5),
+            packed(img, 4, false, 0),
+            packed(img, 3, true, 0),
+            packed(img, 4, true, 12),
+        ]
+    });
+    let views: Vec<[ImageView<'_>; 5]> = imgs
+        .iter()
+        .zip(&buffers)
+        .map(|(img, [rgb, rgba, bgr, bgra])| {
+            let (w, h) = (img.width, img.height);
+            [
+                img.into(),
+                ImageView::rgb_with_stride(w, h, &rgb.0, rgb.1).unwrap(),
+                ImageView::rgba(w, h, &rgba.0).unwrap(),
+                ImageView::bgr(w, h, &bgr.0).unwrap(),
+                ImageView::bgra_with_stride(w, h, &bgra.0, bgra.1).unwrap(),
+            ]
+        })
+        .collect();
+    for ((img, want), views) in imgs.iter().zip(&want).zip(&views) {
+        let (w, h) = (img.width, img.height);
+        let want = batch_det_bits(std::slice::from_ref(want));
+        assert_eq!(bits(vec![p.predict_tiled(img, cfg).unwrap()]), want, "{tag} {w}x{h}");
+        for (i, &view) in views.iter().enumerate() {
+            let got = p.predict_tiled_view(view, cfg).unwrap();
+            assert_eq!((got.width, got.height), (w, h));
+            assert_timing_sum(&got.timing);
+            assert_eq!(bits(vec![got]), want, "{tag} view {i} {w}x{h}");
+        }
+    }
+    // Two sizes and two formats in one batch.
+    let owned = bits(p.predict_batch_tiled(&imgs, cfg).unwrap());
+    for i in 0..5 {
+        let batch = [views[0][i], views[1][(i + 1) % 5]];
+        assert_eq!(bits(p.predict_batch_tiled_views(&batch, cfg).unwrap()), owned, "{tag} batch {i}");
+    }
+}
+
+/// Tiles of 64 pixels are used as they are, those of 80 are resampled and those of 128 are averaged.
+/// The copies get a limit of 300, because tiles give that many boxes to the merge also with a `max_det` of 40.
+#[test]
+fn borrowed_tiles_predict_like_owned_copies() {
+    let v2 = Predictor::new_v2(build_v2_biased(5, 2, HeadMode::O2m, false), pcfg(64, 0.0, 300)).unwrap();
+    for (tag, p) in [
+        ("v1 o2m", v1_pred(2, HeadMode::O2m, 3, true, pcfg(64, 0.0, 300))),
+        ("v1 o2o", v1_pred(2, HeadMode::O2o, 3, true, pcfg(64, 0.0, 300))),
+        ("v2", v2),
+        ("int8", q8_v1_pred(3, 4, true, pcfg(64, 0.0, 300))),
+    ] {
+        for (size, full, batch) in [(64, true, 4), (80, false, 3), (128, true, 1)] {
+            assert_tiles_match_copies(&p, &tile_cfg(size, 0.25, full, batch, 40), &format!("{tag} {size}"));
+        }
+    }
+
+    let _lock = gpu_lock();
+    if let Some(dev) = gpu_dev() {
+        let mut m = fused_v1("n", 2, HeadMode::O2m, 3, true);
+        m.to_device(dev).unwrap();
+        let p = Predictor::new(m, pcfg(64, 0.0, 300)).unwrap();
+        for (size, full) in [(64, true), (80, true), (128, false)] {
+            assert_tiles_match_copies(&p, &tile_cfg(size, 0.25, full, 4, 40), &format!("gpu {size}"));
+        }
+    }
+}
+
+#[test]
+fn borrowed_tiles_keep_the_error_contract() {
+    let p = v1_pred(2, HeadMode::O2m, 5, true, pcfg(64, 0.0, 20));
+    let (img, cfg) = (noisy_image(90, 40, 1), tile_cfg(64, 0.2, true, 4, 20));
+    assert!(p.predict_batch_tiled_views(&[], &cfg).unwrap().is_empty());
+    let bad_cfg = TileConfig { tile_batch: 0, ..cfg.clone() };
+    let (empty, short) = (
+        Image { width: 0, height: 4, data: Vec::new() },
+        Image { width: 90, height: 40, data: vec![0; img.data.len() - 1] },
+    );
+    for err in [
+        p.predict_batch_tiled_views(&[], &bad_cfg).unwrap_err(),
+        p.predict_tiled_view((&img).into(), &bad_cfg).unwrap_err(),
+        p.predict_tiled_view((&empty).into(), &cfg).unwrap_err(),
+        p.predict_batch_tiled_views(&[(&img).into(), (&short).into()], &cfg).unwrap_err(),
+    ] {
+        assert!(matches!(err, folo_vision::Error::Config(_)), "{err}");
+    }
+    // An image that fits in one tile is predicted as a whole.
+    let small = noisy_image(60, 33, 2);
+    let (rgba, _) = packed(&small, 4, false, 0);
+    let got = p.predict_tiled_view(ImageView::rgba(60, 33, &rgba).unwrap(), &cfg).unwrap();
+    assert_eq!(got.detections, p.predict(&small).unwrap().detections);
 }
 
 #[test]

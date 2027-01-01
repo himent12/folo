@@ -372,9 +372,11 @@ change which one is in the result.
 - `folo_export(model_path, format, output_path, options_json, out_json)` — `format` is `"folo"`, `"folo-f16"`,
   `"weights"`, or `"onnx"`. Writes atomically via a sibling temporary file and overwrites `output_path` if it already
   exists. Preserves `folo.coco_fit` metadata across `.folo` exports (stripping `folo.quant` on `folo-f16`). ONNX-only
-  options: `imgsz`, `batch`, `dynamic`, `dynamic_batch`, `dynamic_hw`, `half`, `project_neck`, `decode`, `max_det`,
-  `head`. `out_json` may be `NULL`; when non-`NULL`, returns summary JSON (`path`, `bytes`, `format`, `dtype`, `fused`,
-  `source`, `arch`, `classes`, `coco_fit`, `seconds`, plus ONNX `opset`/`inputs`/`outputs` fields).
+  options: `imgsz`, `frame` (`[width, height]` of a camera's pictures, which gives the graph their shape instead of a
+  square; not with `dynamic` or `dynamic_hw`), `batch`, `dynamic`, `dynamic_batch`, `dynamic_hw`, `half`,
+  `project_neck`, `decode`, `max_det`, `head`. `out_json` may be `NULL`; when non-`NULL`, returns summary JSON (`path`,
+  `bytes`, `format`, `dtype`, `fused`, `source`, `arch`, `classes`, `coco_fit`, `seconds`, plus ONNX fields such as
+  `opset`, `imgsz` (the longer side), `height`, `width`, `inputs` and `outputs`).
 
 ## Minimal C example
 

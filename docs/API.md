@@ -571,7 +571,8 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   its config: every other field in the body must equal it or be omitted (`dataset_id` too; an empty `name` counts
   as omitted), except `device` and `compute`, which may change. Errors: `run_not_found`, `run_active` (still queued / running /
   stopping), `run_not_resumable` (it completed; start a new run with `weights` set to its model instead),
-  `invalid_config` (a field differs; the message names it), `dataset_not_found` (its dataset folder is gone).
+  `invalid_config` (a field differs; the message names it), `dataset_not_found` (its dataset folder is gone),
+  `422 invalid_weights` (a run that continues on a cloud connection has a damaged `weights/last.folo`; nothing is rented).
   `weights: <model id>` without `resume_run_id` starts a **new** run initialised from those weights (matching
   tensors load; the class outputs are re-initialised when the class lists differ; no optimizer state).
   `"checkpoint": "<model id>"` (feature `run_checkpoint`; not part of `Run.config`) starts a new run that
@@ -1031,6 +1032,14 @@ i7-14700KF, scaled by compute to other sizes; `note` says which and how).
   The server does not know which weights a continued checkpoint started from. The command of such a run therefore
   trains from random weights, without the `transfer_*` settings, which act on starting weights only. A LoRA run gets
   `400 invalid_config`, because LoRA needs pretrained weights.
+
+  `warning` is one text for the user, and absent when there is nothing to say. It is there when the command does not
+  load the [weights files that the run used](FORMAT.md#weights-files-a-run-used): `--weights` or a `--teacher` is
+  another file now, the command names no weights although the run started from some, or the run changed its teacher on
+  the way. Each file is given with the first eight characters of its SHA-256. Published weights that are not
+  downloaded count as the ones `folo weights pull` would fetch. For a Colab swarm, `--weights` is the model with that
+  ID on this server. A run that did not record its files gets no warning, and neither does a missing file, because the
+  command stops there itself.
 
   A run whose optimizer this server does not know (made by a newer FOLO) gets `400 invalid_config` instead of a
   command that would train `auto`. `cli` is quoted for PowerShell, as Studio shows commands: arguments with spaces or shell characters are single-quoted, a quote inside doubled

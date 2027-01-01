@@ -8,7 +8,7 @@ use common::{
 };
 use folo_data::Image;
 use folo_vision::model::Detector;
-use folo_vision::predict::{Precision, PredictConfig, Predictor};
+use folo_vision::predict::{ImageView, Precision, PredictConfig, Predictor};
 use folo_vision::{TileConfig, TtaConfig};
 
 fn bench_predictor(
@@ -46,6 +46,15 @@ fn bench_predictor(
     let (s, ps) =
         time_ms_last(2, iters, || pred.predict_batch_tiled(batch_sq, &tile_nf).expect("batch tiled nf"));
     report("sahi 4x1280x1280 (tiles)", true, s, ps[0].timing);
+    // A borrowed frame, against first copying it into an `Image`.
+    let (w, h) = (3840, 2160);
+    let rgba: Vec<u8> =
+        synth_image(w, h, 40).data.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
+    let frame = ImageView::rgba(w, h, &rgba).expect("view");
+    let (s, p) = time_ms_last(2, iters, || pred.predict_tiled(&frame.to_image(), &tile).expect("tiled copy"));
+    report("sahi 4K RGBA (copied)", false, s, p.timing);
+    let (s, p) = time_ms_last(2, iters, || pred.predict_tiled_view(frame, &tile).expect("tiled view"));
+    report("sahi 4K RGBA (borrowed)", false, s, p.timing);
     let (s, p) = time_ms_last(2, iters, || pred.predict_tta(img_hd, &tta).expect("tta"));
     report("tta  1x1920x1080 (3s+hf)", false, s, p.timing);
     let (s, ps) = time_ms_last(2, iters, || pred.predict_batch_tta(batch_hd, &tta).expect("batch tta"));

@@ -599,13 +599,17 @@ class Folo:
 
     def export(
         self, format: str = "onnx", output: Optional[PathLike] = None, *, half: bool = False, int8: bool = False,
-        dynamic: bool = False, imgsz: Optional[int] = None, batch: Optional[int] = None, dry_run: bool = False,
-        verbose: bool = False, **options: Any,
+        dynamic: bool = False, imgsz: Optional[int] = None, frame: Optional[Tuple[int, int]] = None, batch: Optional[int] = None,
+        dry_run: bool = False, verbose: bool = False, **options: Any,
     ) -> Union[ExportResult, ExportPlan]:
         """Writes the model for another runtime. ``folo.SUPPORTED_EXPORT_FORMATS`` lists the formats and their options.
 
         ``output`` defaults to a name next to the weights, or in the current folder for a published model. ``dry_run``
         returns the :class:`ExportPlan`, with every command and what is not installed, and writes nothing.
+
+        A graph is a square of ``imgsz`` pixels. ``frame=(1280, 720)``, the width and height of your camera's pictures, gives it
+        their shape instead: 640x384 at 640 pixels, with 40% less to compute. Pictures of another shape get smaller on it.
+        ``dynamic=True`` leaves the sizes open, in the formats that can.
 
         The graph decodes its boxes by default, unlike :func:`folo.export`: one ``detections`` output with corners in
         input pixels and a score per class. ``decode=False`` gives the raw head outputs, which ncnn always gets.
@@ -617,7 +621,7 @@ class Folo:
         if imgsz is None and (int8 or get_format(format).name != "folo"):  # Weights have no fixed size.
             imgsz = self._imgsz
         return export_model(
-            weights, format, output, half=half, int8=int8, dynamic=dynamic, imgsz=imgsz, batch=batch,
+            weights, format, output, half=half, int8=int8, dynamic=dynamic, imgsz=imgsz, frame=frame, batch=batch,
             dry_run=dry_run, verbose=verbose, lib=self._lib, cli=self._cli, **options,
         )
 

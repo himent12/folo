@@ -32,12 +32,12 @@ try:
 except ImportError as _exc:
     raise FoloMissingToolError("running an exported model needs NumPy: pip install numpy", code="missing_tool") from _exc
 
-from ._letterbox import STRIDE, Letterbox
+from ._canvas import MAX_SIDE, STRIDE, check_side
+from ._letterbox import Letterbox
 from ._select import Detections, Rules, decode, suppress, take_best, take_rows
 
 Names = Union[Sequence[str], Mapping[int, str]]
 
-_MAX_SIDE = 8192
 _INV_255 = np.float32(1 / 255)
 _DEVICE = re.compile(r"auto|cpu|gpu(?::(\d+))?")
 # Options of the detector that need more than the outputs of an exported graph, with the values that ask for nothing.
@@ -132,7 +132,7 @@ def _card(names: Any, arch: Any, sizes: Any, head: str, raw: bool, strides: Any,
     # Early exports with open sizes wrote 1 for them.
     if (imgsz := max(_whole(sizes, "the input size"))) < STRIDE:
         imgsz = 0
-    if imgsz % STRIDE or imgsz > _MAX_SIDE:
+    if imgsz % STRIDE or imgsz > MAX_SIDE:
         raise ValueError(f"the input size is {imgsz}")
     return Card(
         _names_of(names), str(arch), imgsz, "raw" if raw else "end2end" if head == "o2o" else "decoded", head,
@@ -611,9 +611,10 @@ class ExportedDetector:
         if not images:
             return []
         target = self._fixed or (side, side)
-        fits = [Letterbox.fit(image.shape[1], image.shape[0], target, rect=trim) for image in images]
+        sizes = [(image.shape[1], image.shape[0]) for image in images]
+        fits = [Letterbox.fit(*size, target, rect=True) if trim else Letterbox.into(*size, target) for size in sizes]
         if trim and len({fit.out for fit in fits}) > 1:  # Images of one batch share a canvas.
-            fits = [Letterbox.fit(*fit.orig, target) for fit in fits]
+            fits = [Letterbox.fit(*size, target) for size in sizes]
         found, spent = self._detect(session, images, fits, rules)
         shares = [ms / len(images) for ms in spent]
         reading = (time.perf_counter() - started) * 1e3 / len(images) - sum(shares)
@@ -691,12 +692,11 @@ class ExportedDetector:
 
     def _side(self, imgsz: int) -> int:
         """Checks an input size against the graph."""
-        if not _is_strict_int(imgsz) or not STRIDE <= imgsz <= _MAX_SIDE or imgsz % STRIDE:
-            raise _invalid_config(f"imgsz must be a multiple of 32 in 32..=8192, got {imgsz!r}")
+        check_side(imgsz)
         if self._fixed is not None and imgsz != max(self._fixed):
-            raise _invalid_config(
-                f"{self.path} was exported for {max(self._fixed)} pixels: export it again with imgsz={imgsz}, or with dynamic=True"
-            )
+            width, height = self._fixed
+            size, again = (f"{width}", f"imgsz={imgsz}") if width == height else (f"{width}x{height}", f"imgsz={imgsz} and your camera's frame=")
+            raise _invalid_config(f"{self.path} was exported for {size} pixels: export it again with {again}, or with dynamic=True")
         return imgsz
 
     def _trims(self, rect: Optional[bool]) -> bool:
@@ -726,7 +726,7 @@ class ExportedDetector:
         """Measures accuracy on a dataset as ``folo val`` does, and returns a record with the same names.
 
         The program reads the labels. Images go through on square canvases of ``imgsz`` pixels, ``batch`` at a time, or as
-        many as a graph with a fixed batch takes.
+        many as a graph with a fixed batch takes. A graph that was exported with ``frame=`` gets them on its own canvas.
         """
         from ._dataset import load_split
         from ._evaluate import Evaluator
@@ -744,10 +744,15 @@ class ExportedDetector:
         if dataset.names != self._classes:
             warnings.warn("the dataset's class names differ from the model's: class ids are compared as they are", stacklevel=3)
         evaluator, target = Evaluator(len(self._classes)), self._fixed or (side, side)
+        if target[0] != target[1]:
+            warnings.warn(
+                f"{self.path} takes {target[0]}x{target[1]} pixels, so images of another shape can get smaller than on a square: "
+                "do not compare this accuracy with that of a square graph", stacklevel=3,
+            )
         for start in range(0, len(dataset.images), size):
             part = dataset.images[start : start + size]
             images = [_pixels(image.path, False)[0] for image in part]
-            fits = [Letterbox.fit(image.shape[1], image.shape[0], target) for image in images]
+            fits = [Letterbox.into(image.shape[1], image.shape[0], target) for image in images]
             for labels, fit, found in zip(part, fits, self._detect(session, images, fits, rules)[0]):
                 truths = fit.forward(np.array(labels.boxes, np.float32).reshape(-1, 4))
                 evaluator.add(found._replace(boxes=fit.clip(found.boxes)), truths, np.array(labels.classes, np.intp))

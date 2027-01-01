@@ -243,6 +243,19 @@ fn onnx_matches_folo_in_onnxruntime() {
             let exp = reference_k(&fwd, r.head_mode(), dec, &dir, &name, 300);
             cases.push(case_entry(&name, half, vec![input.clone()], vec![exp]));
         }
+        if scale == "n" {
+            // The shape of a camera: 1280x720 pictures on 128x96.
+            let x = Tensor::rand_uniform([1, 3, 96, 128], 0.0, 1.0, &mut Rng::seed(150));
+            let (name, fwd) = ("folo-n-f32-frame", forward(&r, &x, "folo-n-frame"));
+            exports.0.push(export(
+                &weights,
+                &dir.join(format!("{name}.onnx")),
+                &["--frame", "1280x720", "--decode"],
+                json!({"imgsz": 128, "height": 96, "width": 128}),
+            ));
+            let exp = reference_k(&fwd, r.head_mode(), true, &dir, name, 300);
+            cases.push(case_entry(name, false, vec![dump(&dir, "in-frame.f32", &x)], vec![exp]));
+        }
         flush(scale, &mut cases, &mut exports);
 
         if scale == "n" {
@@ -308,5 +321,5 @@ fn onnx_matches_folo_in_onnxruntime() {
     cases.push(o2m_case);
 
     flush("o2o", &mut cases, &mut exports);
-    assert_eq!(checkers.finish().into_iter().sum::<usize>(), 17);
+    assert_eq!(checkers.finish().into_iter().sum::<usize>(), 18);
 }

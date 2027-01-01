@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_nn::Module;
-use folo_nn::io::ModelFile;
 
 use crate::error::{Error, Result};
 use crate::loss::DistillAssignment;
@@ -156,8 +155,9 @@ impl Teacher {
                 refuse_own_checkpoint(path, dir)?;
             }
             let shown = folo_api::json::path(path);
-            let file = ModelFile::open(path)?;
-            let model = Detector::from_file_for_inference(&file, device, dtype)?;
+            let file = super::checkpoint::open_named(path, "a .folo file")?;
+            let model = Detector::from_file_for_inference(&file, device, dtype)
+                .map_err(|e| e.in_file(Path::new(&shown)))?;
             for (what, t, s) in [
                 ("nc", model.num_classes().to_string(), student.num_classes().to_string()),
                 ("reg_max", model.reg_max().to_string(), student.reg_max().to_string()),

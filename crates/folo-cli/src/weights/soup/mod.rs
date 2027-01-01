@@ -114,7 +114,7 @@ pub(super) fn precheck_detectors(
 ) -> Result<Vec<u32>, CliError> {
     let mut stored_imgszs = Vec::with_capacity(resolved.len());
     for path in resolved {
-        let file = FoloFile::open(path).map_err(soup_nn_err)?;
+        let file = FoloFile::open(path).map_err(|e| soup_nn_err(e.in_file(path)))?;
         let p = json::path(path);
         if file.is_packed() {
             return Err(rt_err(

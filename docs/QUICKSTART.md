@@ -45,6 +45,11 @@ command below works as `cargo folo` from the checkout. You can also put the buil
 (`target/release/folo`, or `cargo install --locked --path crates/folo-cli`). See
 [how to build with Studio](HOME.md#install).
 
+On a computer with few cores the build takes much longer, and its last step can look as if it hangs. Use
+`cargo install --locked --path crates/folo-cli --profile fast` there instead of `cargo folo`. It skips the optimisation
+across crates. On a Mac with 3 cores and 7 GB of memory it took 18 minutes instead of 33. Then run `folo doctor` and the
+other commands as `folo`: `cargo folo` would build everything a second time, the slow way.
+
 **Check your GPU** with `folo doctor`. Training at speed needs a GPU with Vulkan, DX12 or Metal. The GPU kernels are
 FOLO's own WGSL on wgpu. Without a usable GPU, `--device auto` falls back to the CPU, which is about 25× slower to train.
 `folo doctor` lists your GPU adapters and the one FOLO picks (`FOLO uses [0] NVIDIA GeForce RTX 4080 SUPER
@@ -164,6 +169,10 @@ Things to know:
   and 21.6 GFLOPs. The [pretrained downloads](CLI.md#weights) use different heads
   or backbones. Use `--weights` to inherit the downloaded architecture.
 - **Small objects**: use a larger `--imgsz` (a multiple of 32) when targets are only a few pixels across at 640 px.
+  The log of a new detector run says so if the median size of a class (the root of width times height) is below 5 px
+  after scaling. That takes at least 10 boxes that the run learns from, in images of known size. In our tests folo-n
+  had low AP (0.1 to 15.6) on four classes with median sizes of 3.0 to 4.3 px. A larger size may help, but we have not
+  trained with one on such data.
 - **Data loading**: with large JPEGs and mosaic, the data loader can set the pace. `--workers N` (default
   `min(cores, 16)`) adds decode threads, and `--cache ram` decodes and resizes each training image once into RAM
   between epochs (refused up front if it does not fit). `--cache disk` keeps them in files instead, for datasets that do
@@ -205,7 +214,8 @@ near 0 at that point.
 
 With the `folo-n` download, more than the class outputs starts fresh: its class branch is 80 channels wide for COCO, but
 64 for a dataset with up to 64 classes, so its hidden class layers do not fit. To keep them, add
-`--set cls_channels=80` ([details](MODEL.md#class-branch-width-when-fine-tuning)). `folo-s` keeps them anyway.
+`--set cls_channels=80`. In our measurement this made no clear difference after 100 epochs
+([details](MODEL.md#class-branch-width-when-fine-tuning)). `folo-s` keeps them anyway.
 
 ### Fine-tune from pretrained weights
 
@@ -217,8 +227,11 @@ the release checksum and caches the file under `~/.folo/weights/` by default.
 folo weights list
 folo weights pull folo-n
 folo predict --model folo-n photo.jpg
-folo train --data my-data --weights folo-n --epochs 20
+folo train --data my-data --weights folo-n
 ```
+
+This trains for the default 100 epochs. For a quick first try, for example without a graphics card, add `--epochs 20`.
+We have not measured how that changes the accuracy.
 
 Use `--weights` to inherit the downloaded model's architecture. In a training
 command, `--model folo-n` and `--model folo-s` start from scratch with the V1
@@ -251,8 +264,9 @@ f16: 5.2 MB for folo-n, against 42 MB for the full checkpoint. Exports load anyw
 input `images: [1, 3, S, S]` (RGB in `[0, 1]`, `S` the model's imgsz), outputs the raw head `box_raw` / `cls_raw`.
 `--decode` puts the box decode in the graph (one `detections: [B, A, 4 + nc]` output: `x1 y1 x2 y2` in input pixels,
 then class scores; you still run NMS; for an `--head o2o` model it outputs end-to-end `[B, K, 6]` detections without
-NMS), `--dynamic` makes batch, height and width symbolic, `--half` writes f16. Class
-names are in the model's metadata (`names`). Details: [CLI.md, ONNX export](CLI.md#onnx-export).
+NMS), `--dynamic` makes batch, height and width symbolic, `--half` writes f16. For a camera, `--frame 1280x720` gives the
+graph the shape of its pictures instead of a square, which is 40% less to compute at 640 pixels. Class names are in the
+model's metadata (`names`). Details: [CLI.md, ONNX export](CLI.md#onnx-export).
 
 ```sh
 folo export --model runs/shapes-n/weights/best.folo --format onnx --decode --output best-decoded.onnx

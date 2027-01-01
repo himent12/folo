@@ -17,6 +17,25 @@ fn detailed_timing_defaults_false_and_toggles() {
 }
 
 #[test]
+fn a_graph_for_a_camera_has_the_canvas_of_its_pictures() {
+    use crate::export::onnx::graph_size;
+
+    for (size, canvas) in [
+        ([1280, 720], [640, 384]),
+        ([720, 1280], [384, 640]),
+        ([320, 180], [640, 384]),
+        ([1001, 333], [640, 224]),
+        ([1000, 1], [640, 32]),
+        ([48, 48], [640, 640]),
+    ] {
+        let image = Image::new(size[0], size[1], [0; 3]);
+        let used = compute_letterboxes(&[ImageView::from(&image)], true, [640; 2]).unwrap()[0].out;
+        assert_eq!((graph_size(640, Some(size)), used), (canvas, canvas), "{size:?}");
+    }
+    assert_eq!(graph_size(96, None), [96, 96]);
+}
+
+#[test]
 fn predict_config_validates_iou_alpha_and_nms_kind_and_runs_v2_iou_head() {
     use crate::fusion::{BoxFusion, ScoreRule};
     use crate::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Config};

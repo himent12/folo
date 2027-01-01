@@ -7,6 +7,7 @@ mod freeze_and_lr;
 mod image_cache;
 mod image_cache_end;
 mod local_swarm;
+mod object_size;
 mod optim_and_loss;
 mod plots;
 mod recipe;

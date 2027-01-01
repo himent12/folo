@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import _converters as drivers
+from ._canvas import Size, check_frame, check_side, graph_size
 from ._cli import build_flags, find_cli, run_cli
 from ._converters import ExportStep, Job, Tool
 from ._ffi import PathLike, _is_strict_int, _require_bool
@@ -156,6 +157,9 @@ class ExportPlan:
 
     def __str__(self) -> str:
         lines = [f"{self.format}: {self.weights} -> {self.output}"]
+        if (frame := self.onnx.get("frame")) is not None:
+            (width, height), (w, h) = frame, graph_size(self.onnx["imgsz"], frame)
+            lines.append(f"  input: {w}x{h} (width x height), for pictures of {width}x{height}")
         lines += [f"  {i}. {step.description}: {step}" for i, step in enumerate(self.steps, 1)]
         if self.missing:
             lines.append(f"  missing: {self._needs} ({self.install})")
@@ -169,7 +173,7 @@ class _Request:
 
     def __init__(
         self, weights: Path, format: str, output: Optional[PathLike], *, half: bool, int8: bool, dynamic: bool,
-        dynamic_batch: bool, imgsz: Optional[int], batch: Optional[int], options: Mapping[str, Any],
+        dynamic_batch: bool, imgsz: Optional[int], batch: Optional[int], options: Mapping[str, Any], frame: Optional[Size] = None,
     ) -> None:
         self.format, self.weights = get_format(format), weights
         spec, metadata = self.format, read_metadata(weights)
@@ -210,11 +214,10 @@ class _Request:
         if self.task == "pose" and "kpt_shape" in config:
             self.about["kpt_shape"] = config["kpt_shape"]
         self.protos = int(config.get("num_protos", 32)) if self.task == "segment" else 0
-        self.imgsz = imgsz if imgsz is not None else int(metadata.get("folo.imgsz", config.get("imgsz", 640)))
-        if not _is_strict_int(self.imgsz) or not 32 <= self.imgsz <= 8192 or self.imgsz % 32:
-            raise _invalid_config(f"imgsz must be a multiple of 32 in 32..=8192, got {self.imgsz!r}")
+        self.imgsz = check_side(imgsz if imgsz is not None else int(metadata.get("folo.imgsz", config.get("imgsz", 640))))
+        self.frame = check_frame(frame)
         if spec.name == "folo":
-            used = [n for n, v in (("dynamic", dynamic), ("dynamic_batch", dynamic_batch), ("batch", batch)) if v]
+            used = [n for n, v in (("dynamic", dynamic), ("dynamic_batch", dynamic_batch), ("batch", batch), ("frame", frame)) if v]
             if used := sorted({*used, *self.onnx, *(("imgsz",) if imgsz is not None and not int8 else ())}):
                 raise _invalid_config(f"`{'`, `'.join(used)}` does not apply to folo: only exported graphs have fixed sizes")
         self.batch = batch
@@ -251,8 +254,12 @@ class _Request:
             dynamic_batch = True  # The last batch of a stream group may be smaller.
         axes = {"dynamic_batch": dynamic or dynamic_batch, "dynamic_hw": hw or (dynamic and spec.dynamic == "all")}
         self.onnx.update((name, True) for name, on in axes.items() if on)
+        if self.frame is not None and axes["dynamic_hw"]:
+            raise _invalid_config("frame fixes the height and width that dynamic leaves open: pass one of them")
         if spec.name != "folo":
             self.onnx["imgsz"] = self.imgsz
+            if self.frame is not None:
+                self.onnx["frame"] = self.frame
             if not axes["dynamic_batch"]:
                 self.onnx["batch"] = self.batch if self.batch is not None else 1
             elif spec.name in ("onnx", "openvino") and batch is not None:
@@ -266,8 +273,9 @@ class _Request:
         if spec.name != "folo":
             # Boxes in pixels and scores in 0..1 cannot share one int8 scale, so rknn int8 keeps the raw outputs apart.
             self.onnx.setdefault("decode", not (spec.name == "ncnn" or self.int8 and spec.name == "rknn"))
-        if self.half and spec.name in ("onnx", "triton") and not (
-            self.options.get("tensorrt") or self.options.get("backend") == "tensorrt"
+        if self.half and (
+            drivers.reads_fp16_from_the_graph(self.tool()) if self.tools == _TENSORRT_TOOLS
+            else spec.name in ("onnx", "triton") and not self.options.get("tensorrt")
         ):
             self.onnx["half"] = True  # The others get an f32 graph and lower the precision themselves.
 
@@ -297,15 +305,16 @@ class _Request:
     def expected_specs(self) -> Tuple[Tuple[TensorSpec, ...], Tuple[TensorSpec, ...]]:
         """The tensors of the ONNX export, as far as a plan needs them before it exists."""
         batch = "batch" if self.onnx.get("dynamic_batch") else self.onnx.get("batch", 1)
-        size: Tuple[Union[int, str], ...] = ("height", "width") if self.onnx.get("dynamic_hw") else (self.imgsz, self.imgsz)
-        dtype, anchors = "float16" if self.onnx.get("half") else "float", sum((self.imgsz // s) ** 2 for s in self.decoding["strides"])
+        width, height = graph_size(self.imgsz, self.frame)
+        size: Tuple[Union[int, str], ...] = ("height", "width") if self.onnx.get("dynamic_hw") else (height, width)
+        dtype, anchors = "float16" if self.onnx.get("half") else "float", sum((height // s) * (width // s) for s in self.decoding["strides"])
         count: Union[int, str] = "anchors" if self.onnx.get("dynamic_hw") else anchors
         inputs = (TensorSpec("images", dtype, (batch, 3, *size)),)
         # What a task has for each box: the coefficients of its mask, or its keypoints.
         own = self.protos or math.prod(self.about.get("kpt_shape", (0,)))
         others: Tuple[TensorSpec, ...] = ()
         if self.protos:
-            side: Tuple[Union[int, str], ...] = ("proto_height", "proto_width") if self.onnx.get("dynamic_hw") else (self.imgsz // 4,) * 2
+            side: Tuple[Union[int, str], ...] = ("proto_height", "proto_width") if self.onnx.get("dynamic_hw") else (height // 4, width // 4)
             others = (TensorSpec("proto_out", dtype, (batch, self.protos, *side)),)
         if self.onnx["decode"]:
             name = "detections" if self.task == "detect" else "det_out"
@@ -354,6 +363,8 @@ class _Request:
     def export_flags(self, target: Path) -> List[str]:
         """The command that writes what the native library writes for detection models."""
         flags = {"model": self.weights, "format": self.native_format, "output": target, **{k: v for k, v in self.onnx.items() if v is not False}}
+        if self.frame is not None:
+            flags["frame"] = "{}x{}".format(*self.frame)
         return ["export", *build_flags("export", flags, cli="folo")]  # Only `False` would ask the program.
 
     def quantize_flags(self) -> List[str]:
@@ -363,13 +374,13 @@ class _Request:
 
 def export_model(
     weights: PathLike, format: str = "onnx", output: Optional[PathLike] = None, *, half: bool = False, int8: bool = False,
-    dynamic: bool = False, dynamic_batch: bool = False, imgsz: Optional[int] = None, batch: Optional[int] = None,
+    dynamic: bool = False, dynamic_batch: bool = False, imgsz: Optional[int] = None, frame: Optional[Size] = None, batch: Optional[int] = None,
     dry_run: bool = False, verbose: bool = False, lib: Optional[PathLike] = None, cli: Optional[PathLike] = None, **options: Any,
 ) -> Union[ExportResult, ExportPlan]:
     """Exports a ``.folo`` file to any of :data:`SUPPORTED_EXPORT_FORMATS`. See :meth:`folo.Folo.export`."""
     request = _Request(
         Path(weights), format, output, half=half, int8=int8, dynamic=dynamic, dynamic_batch=dynamic_batch, imgsz=imgsz,
-        batch=batch, options=options,
+        frame=frame, batch=batch, options=options,
     )
     # Planned first, so that a bad option or a missing tool fails before anything is written.
     plan = _plan(request, cli)

@@ -6,7 +6,7 @@ use folo_api::json;
 use folo_core::Device;
 use folo_nn::Module;
 use folo_nn::io::{FileMetadata, Purpose};
-use folo_vision::export::onnx::OnnxOptions;
+use folo_vision::export::onnx::{OnnxOptions, graph_size};
 use folo_vision::{NmsConfig, Precision};
 use serde_json::{Value, json};
 
@@ -303,6 +303,11 @@ pub(super) fn export<T: Task>(
     for (flag, given) in [("--head", args.head.is_some()), ("--project-neck", args.project_neck)] {
         usage_if!(given, "{flag} is for detectors: `folo export` does not use it for {} models", T::NAME);
     }
+    usage_if!(
+        args.frame.is_some() && T::RANKS,
+        "--frame is for models that find objects: a {} model always sees a square part of the picture",
+        T::NAME
+    );
     let meta = file.meta();
     let fused = args.format != ExportFormatArg::Weights;
     if !fused && meta.fused {
@@ -322,9 +327,10 @@ pub(super) fn export<T: Task>(
     let mut meta = meta.for_weights();
     meta.fused = fused;
     if onnx {
+        let [width, height] = graph_size(imgsz, args.frame);
         let opts = OnnxOptions {
-            height: imgsz,
-            width: imgsz,
+            height,
+            width,
             batch: args.batch.unwrap_or(1),
             dynamic: target.axes.batch && target.axes.hw,
             half: args.half,

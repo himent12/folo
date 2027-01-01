@@ -328,7 +328,7 @@ fn open_and_validate_inputs(
 
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
-        let f = FoloFile::open(path)?;
+        let f = FoloFile::open(path).map_err(|e| e.in_file(path))?;
         check_not_packed_or_quantized(path, &f)?;
         files.push(f);
     }

@@ -173,7 +173,15 @@ fn from_training_to_export(t: &Cli, want: &Expected, check_object: impl Fn(&Valu
     assert_eq!(names(&raw), [&["box_raw", "cls_raw"], want.outputs].concat());
     let decoded = t.ok(&format!("export --model {half_file} --format onnx --output @decoded.onnx --decode"));
     assert_eq!(names(&decoded)[0], "det_out");
-    assert_files(t, &["raw.onnx", "decoded.onnx"]);
+    // The shape of a camera: 32 + 8 + 2 places, and masks of a quarter of each side.
+    let wide = t.ok(&format!("export --model {best} --format onnx --output @wide.onnx --frame 1280x480"));
+    assert_match(&wide, json!({ "task": task, "imgsz": 64, "height": 32, "width": 64 }));
+    assert_eq!(wide["inputs"][0]["shape"], json!([1, 3, 32, 64]));
+    for output in varr(&wide["outputs"]) {
+        let sides = if output["name"] == "proto_out" { json!([8, 16]) } else { json!([42]) };
+        assert_eq!(varr(&output["shape"])[2..], varr(&sides)[..], "{output}");
+    }
+    assert_files(t, &["raw.onnx", "decoded.onnx", "wide.onnx"]);
 }
 
 #[test]

@@ -24,7 +24,7 @@ crate::util::delegate_methods! {
     fn step_ids(runs: &Runs, id: &str, q: MetricsQuery) -> Vec<u64> => runs.metrics(id, &q).unwrap().steps.into_iter().map(|s| s.step).collect();
 }
 
-pub(super) fn write_valid_checkpoint(path: &Path, epoch: u64, best_epoch_zero_based: i64, best_fitness: f64) {
+pub(crate) fn write_valid_checkpoint(path: &Path, epoch: u64, best_epoch_zero_based: i64, best_fitness: f64) {
     use folo_core::rng::Rng;
     use folo_nn::io::{
         BestState, CheckpointParts, FileKind, Metadata, ModelConfig, RngState, save_checkpoint,
