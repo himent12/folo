@@ -217,35 +217,42 @@ fn task_meta(file: FileMeta, m: CustomMetadata) -> folo_nn::Result<FileMeta> {
 impl FileMeta {
     /// Takes over what the config of the detector says about the network.
     fn with_detector(self, c: &ModelConfig) -> FileMeta {
-        let v2 = c.is_v2().then(|| ModelV2Config {
-            spec: c.spec,
-            plus: c.plus.unwrap_or(false),
-            iou_head: c.iou_head.unwrap_or(false),
-            spd_stem: c.spd_stem.unwrap_or(true),
-            fullpad: c.fullpad.unwrap_or(true),
-            mal_bias_prior: c.mal_bias_prior.unwrap_or(false),
-            fdr_loops: c.fdr_loops.unwrap_or(0),
-            mhc_neck: c.mhc_neck.unwrap_or(false),
-            wide_p5: c.wide_p5.unwrap_or(false),
-            spatial_pe: c.spatial_pe.unwrap_or(false),
-            area_attn: c.area_attn.unwrap_or(false),
-            aifi_layers: c.aifi_layers.unwrap_or(0),
-            fdr_cls_ctx: c.fdr_cls_ctx.unwrap_or(false),
-            fdr_edge_sample: c.fdr_edge_sample.unwrap_or(false),
-            sparse_refine_k: c.sparse_refine_k.unwrap_or(0),
-            sparse_refine_layers: c.sparse_refine_layers.unwrap_or(0),
-            sparse_refine_iter: c.sparse_refine_iter.unwrap_or(false),
-        });
         FileMeta {
             arch: Arch::parse(&format!("folo-{}", c.scale)).unwrap_or_default(),
             detector: Some(format!("{}-{}", if c.is_v2() { "folo2" } else { "folo" }, c.scale)),
             spec: c.spec,
             compact_box: c.compact_box,
             plus: c.plus.unwrap_or(false),
-            v2,
+            v2: c.is_v2().then(|| v2_recipe(c)),
             head: if c.has_o2o() { Head::O2o } else { Head::O2m },
             ..self
         }
+    }
+}
+
+/// The FOLO v2 recipe of `c` for the API. A test fails when a v2 setting of [`ModelConfig`] is missing here.
+fn v2_recipe(c: &ModelConfig) -> ModelV2Config {
+    ModelV2Config {
+        spec: c.spec,
+        plus: c.plus.unwrap_or(false),
+        iou_head: c.iou_head.unwrap_or(false),
+        spd_stem: c.spd_stem.unwrap_or(true),
+        fullpad: c.fullpad.unwrap_or(true),
+        mal_bias_prior: c.mal_bias_prior.unwrap_or(false),
+        fdr_loops: c.fdr_loops.unwrap_or(0),
+        mhc_neck: c.mhc_neck.unwrap_or(false),
+        wide_p5: c.wide_p5.unwrap_or(false),
+        spatial_pe: c.spatial_pe.unwrap_or(false),
+        area_attn: c.area_attn.unwrap_or(false),
+        aifi_layers: c.aifi_layers.unwrap_or(0),
+        fdr_cls_ctx: c.fdr_cls_ctx.unwrap_or(false),
+        fdr_edge_sample: c.fdr_edge_sample.unwrap_or(false),
+        vit_backbone: c.vit_backbone.clone(),
+        convnext_backbone: c.convnext_backbone.clone(),
+        sta_rich: c.sta_rich.unwrap_or(false),
+        sparse_refine_k: c.sparse_refine_k.unwrap_or(0),
+        sparse_refine_layers: c.sparse_refine_layers.unwrap_or(0),
+        sparse_refine_iter: c.sparse_refine_iter.unwrap_or(false),
     }
 }
 
@@ -329,7 +336,7 @@ pub fn model_of(
         trained_with: meta.trained_with,
         precision: meta.precision,
         fused: meta.fused,
-        v2: meta.v2,
+        v2: meta.v2.clone(),
     }
 }
 
@@ -386,5 +393,91 @@ mod tests {
             assert_eq!(flops_g_for(name, FOLO2_SPEC, arch, 640), compact_gf);
         }
         assert_eq!(flops_g_for("folo-n", 1, Arch::N, 640), 6.54);
+    }
+
+    /// A model must not be described as a plain v2 model because a setting of it was forgotten in the API.
+    #[test]
+    fn the_v2_recipe_has_every_v2_setting_of_the_model_config() {
+        // Written out in full, so that a new setting does not compile until somebody comes here. Give it a value other
+        // than its default, and add it to `ModelV2Config` or, with the reason, to `NOT_IN_THE_RECIPE`.
+        let all = ModelConfig {
+            family: "folo2".into(),
+            spec: FOLO2_SPEC_LEGACY,
+            scale: "s".into(),
+            depth: 0.5,
+            width: 0.75,
+            max_channels: 512,
+            num_classes: 2,
+            in_channels: 4,
+            strides: vec![4, 8, 16],
+            reg_max: 8,
+            dfl_margin: 2,
+            compact_box: true,
+            cls_channels: Some(80),
+            head: "o2o".into(),
+            bn_eps: 0.5,
+            bn_momentum: 0.5,
+            iou_head: Some(true),
+            spd_stem: Some(false),
+            plus: Some(true),
+            fullpad: Some(false),
+            mal_bias_prior: Some(true),
+            fdr_loops: Some(1),
+            mhc_neck: Some(true),
+            wide_p5: Some(true),
+            spatial_pe: Some(true),
+            area_attn: Some(true),
+            aifi_layers: Some(2),
+            fdr_cls_ctx: Some(true),
+            fdr_edge_sample: Some(true),
+            vit_backbone: Some("dinov2_s_reg4".into()),
+            convnext_backbone: Some("convnext_t".into()),
+            sta_rich: Some(true),
+            sparse_refine_k: Some(300),
+            sparse_refine_layers: Some(3),
+            sparse_refine_iter: Some(true),
+        };
+        const NOT_IN_THE_RECIPE: [(&str, &str); 15] = [
+            ("family", "`arch_name` of the model"),
+            ("scale", "`arch_name` of the model"),
+            ("depth", "follows from the scale and the recipe"),
+            ("width", "follows from the scale and the recipe"),
+            ("max_channels", "follows from the scale and the recipe"),
+            ("num_classes", "`classes` of the model"),
+            ("in_channels", "the same in every model"),
+            ("strides", "the same in every model"),
+            ("reg_max", "the same in every model"),
+            ("dfl_margin", "box decoding of v1 and v2, not a part of the network"),
+            ("compact_box", "only folo-n has it"),
+            ("cls_channels", "only v1 has it"),
+            ("head", "`head` of the model"),
+            ("bn_eps", "a constant of BatchNorm"),
+            ("bn_momentum", "a constant of BatchNorm"),
+        ];
+        assert!(!format!("{all:?}").contains("None"), "a setting without a value is not tested");
+
+        let json = |c: &ModelConfig| serde_json::to_value(c).unwrap();
+        let recipe = |c: &ModelConfig| serde_json::to_value(v2_recipe(c)).unwrap();
+        let plain = ModelConfig::new_v2("n", 2).unwrap();
+        let plain_recipe = recipe(&plain);
+        // The exact answer for a plain model, which a new setting must not change.
+        assert_eq!(
+            plain_recipe,
+            serde_json::json!({ "spec": 3, "plus": false, "iou_head": false, "spd_stem": true, "fullpad": true })
+        );
+        let all = json(&all);
+        for (key, value) in all.as_object().unwrap() {
+            let mut one = json(&plain);
+            one[key] = value.clone();
+            let mut want = plain_recipe.clone();
+            if !NOT_IN_THE_RECIPE.iter().any(|(name, _)| name == key) {
+                want[key] = value.clone();
+                assert_ne!(want, plain_recipe, "{key} needs a value other than its default");
+            }
+            assert_eq!(recipe(&serde_json::from_value(one).unwrap()), want, "only {key} is set");
+        }
+        for (key, _) in NOT_IN_THE_RECIPE {
+            assert!(all.get(key).is_some(), "the model config has no {key}");
+        }
     }
 }

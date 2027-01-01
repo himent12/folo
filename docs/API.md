@@ -362,7 +362,10 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   an RL run from the model, and benchmark entries answer `501 not_implemented`, naming the task, as does `/api/predict`
   for `semseg` and `depth`. Studio and Desktop list these models and offer only detectors where one is needed.
   `v2` (additive, present only for `folo2-*` models; omitted for v1 models and older servers): structural FOLO v2 recipe
-  extracted from `folo.config` (`{ "spec", "plus", "iou_head", "spd_stem", "fullpad", "mal_bias_prior"?, "fdr_loops"?, "mhc_neck"?, "wide_p5"?, "spatial_pe"?, "area_attn"?, "aifi_layers"?, "fdr_cls_ctx"?, "fdr_edge_sample"?, "sparse_refine_k"?, "sparse_refine_layers"?, "sparse_refine_iter"? }`; optional frontier fields are omitted when disabled / `0`).
+  extracted from `folo.config` (`{ "spec", "plus", "iou_head", "spd_stem", "fullpad", "mal_bias_prior"?, "fdr_loops"?, "mhc_neck"?, "wide_p5"?, "spatial_pe"?, "area_attn"?, "aifi_layers"?, "fdr_cls_ctx"?, "fdr_edge_sample"?, "vit_backbone"?, "convnext_backbone"?, "sta_rich"?, "sparse_refine_k"?, "sparse_refine_layers"?, "sparse_refine_iter"? }`; optional frontier fields are omitted when disabled / `0`).
+  `vit_backbone` (`"dinov2_s_reg4"`, ...) and `convnext_backbone` (`"convnext_t"`, ...) name the backbone
+  that replaces the standard one, and `sta_rich` belongs to `vit_backbone`. Older servers leave these three out, so
+  there a missing field does not say that the model is a plain one.
 - `GET /api/models/{id}` → `Model` (plus `arch_name` in the JSON body and the matching `x-folo-arch` response header). The weights of a run in progress are not listed, but its `m_<run suffix>-last`
   (and `m_<run suffix>`, once it has a `best.folo`) answer here and on `/weights` as soon as the file exists: how a
   cloud control plane copies a worker run's checkpoint while it trains (docs/CLOUD.md).
@@ -533,7 +536,8 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   "path"?: "/home/me/.folo/runs/run_7d1e/weights/best.folo", // file path on server (`/` separators); omitted in mock
   "v2"?: { "spec": 3, "plus": false, "iou_head": false,     // additive: FOLO v2 structural recipe (present on folo2-*;
            "spd_stem": true, "fullpad": true,               // optional frontier fields fdr_loops, mhc_neck, wide_p5,
-           "fdr_loops"?: 1, "mhc_neck"?: true } }           // spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, fdr_edge_sample, sparse_refine_* omitted when off
+           "fdr_loops"?: 1, "mhc_neck"?: true,              // spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, fdr_edge_sample, sta_rich, sparse_refine_* omitted when off
+           "convnext_backbone"?: "convnext_t" } }           // this or vit_backbone ("dinov2_s_reg4"): what replaces the standard backbone; omitted when it is the standard one
 ```
 
 ## Training runs
