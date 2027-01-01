@@ -196,9 +196,9 @@ mod tests {
     fn staging_buffers_never_fill_a_memory_block() {
         const KIB: u64 = 1 << 10;
         let mut sizes: Vec<u64> =
-            (1024..=128 * 1024).step_by(256).map(|k| staging_size(k * KIB, u64::MAX)).collect();
+            (1024..=16 * 1024).step_by(256).map(|k| staging_size(k * KIB, u64::MAX)).collect();
         sizes.dedup();
-        assert_eq!(sizes.len(), 29, "quarter steps from 1 to 128 MiB");
+        assert_eq!(sizes.len(), 17, "quarter steps from 1 to 16 MiB");
         // All ways to place up to four of them, as many as are kept, in one block.
         for block in (2..=7).map(|n| (KIB * KIB) << n) {
             let mut used = vec![0];
@@ -216,6 +216,18 @@ mod tests {
         let max = 16 * KIB * KIB;
         assert_eq!(staging_size(max, max), max, "never above the limit of the device");
         assert_eq!(staging_size(max - 4, max), max);
+        assert_eq!(staging_size(max + 1, max), max + 1, "the caller checks the limit");
+    }
+
+    #[test]
+    fn only_staging_buffers_up_to_16_mib_have_unused_bytes() {
+        let size = |mib: u64| staging_size(mib << 20, u64::MAX);
+        assert_eq!(size(16), (16 << 20) + 256);
+        assert_eq!(staging_size((16 << 20) + 1, u64::MAX), 20 << 20, "the next class is exact");
+        for mib in [20, 32, 48, 64, 128] {
+            assert_eq!(size(mib), mib << 20);
+        }
+        assert_eq!(staging_size(u64::MAX, u64::MAX), u64::MAX);
     }
 
     #[test]

@@ -18,7 +18,8 @@ use crate::error::{Error, Result};
 pub(super) type TrainSource = Box<dyn Iterator<Item = Result<(Batch, Option<Staged>, StagedVfm)>> + Send>;
 
 /// Maximum total host staging bytes across queued, blocked-producer, and in-flight consumer buffers in [`Feeder`],
-/// counted in size classes. The 256 unused bytes of each buffer ([`folo_gpu::context::staging_size`]) come on top.
+/// counted in size classes. The 256 unused bytes of a buffer up to 16 MiB ([`folo_gpu::context::staging_size`]) come on
+/// top.
 const FEED_STAGE_MAX_BYTES: usize = 256 << 20;
 
 /// One batch's share of [`FEED_STAGE_MAX_BYTES`] when none is queued: the consumer holds one staged batch while the
@@ -271,8 +272,8 @@ mod tests {
         assert_eq!(stage_depth_for_bytes(24 * 3 * 800 * 800), 2);
         // Exact 64 MiB class boundary: 4 * 64 MiB = 256 MiB -> depth 2.
         assert_eq!(stage_depth_for_bytes(64 << 20), 2);
-        // The unused bytes of the four buffers come on top of the budget.
-        assert_eq!(4 * padded(64 << 20), FEED_STAGE_MAX_BYTES as u64 + 4 * 256);
+        // Buffers of that size have no unused bytes, so four of them take exactly the budget.
+        assert_eq!(4 * padded(64 << 20), FEED_STAGE_MAX_BYTES as u64);
         // Just over 64 MiB rounds to 80 MiB class: 256/80 = 3 -> 3 - 2 = 1.
         assert_eq!(stage_depth_for_bytes((64 << 20) + 1), 1);
         assert_eq!(stage_depth_for_bytes(80 << 20), 1);
@@ -299,12 +300,14 @@ mod tests {
         let mib = |n: usize| Some(n << 20);
         assert_eq!(targets_within(16 << 20, [None, mib(128), mib(112)], 128 << 20), [false, false, true]);
         assert_eq!(targets_within(16 << 20, [mib(112), mib(1), None], 128 << 20), [true, false, false]);
-        // Two overlapping batches never exceed the budget of the whole feeder by more than the unused bytes.
+        // Two overlapping batches never exceed the budget of the whole feeder by more than the unused bytes of their
+        // buffers up to 16 MiB.
         for (b, c) in (1..=64).flat_map(|b| [384, 768, 1024].map(|c| (b, c))) {
             let staged = vfm(b, c).into_iter().zip(fits(b, c)).filter(|t| t.1).filter_map(|t| t.0);
             let buffers: Vec<usize> = staged.chain([pixels(b)]).collect();
             let batch: u64 = buffers.iter().map(|&bytes| padded(bytes)).sum();
-            let most = FEED_STAGE_MAX_BYTES as u64 + 2 * buffers.len() as u64 * 256;
+            let small = buffers.iter().filter(|&&bytes| staging_class(bytes) <= 16 << 20).count() as u64;
+            let most = FEED_STAGE_MAX_BYTES as u64 + 2 * small * 256;
             assert!(2 * batch <= most, "batch {b}, {c} channels: {batch} B");
         }
     }

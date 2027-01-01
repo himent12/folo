@@ -41,8 +41,8 @@ fn touch_static<T: std::any::Any + Send + Sync>(
     Some(val)
 }
 
-/// Unused bytes at the end of each staging buffer, so that the sizes of the kept ones don't add up to a whole memory
-/// block.
+/// Unused bytes at the end of each staging buffer up to [`STAGING_GAP_MAX`], so that the sizes of the kept ones don't
+/// add up to a whole memory block.
 ///
 /// wgpu copies each `write_buffer` through a new upload buffer, and its allocator frees every empty memory block but
 /// the last. With the other blocks full, the first batch after each wait got a new one for its parameters, and the GPU
@@ -51,11 +51,19 @@ fn touch_static<T: std::any::Any + Send + Sync>(
 /// only they share. Not covered: other buffers in that block, and sizes that the driver or DirectX 12 rounds up.
 const STAGING_GAP: u64 = 256;
 
-/// The size of a staging buffer for `bytes`, on a device whose buffers can have `max` bytes: the pool's size class and
-/// 256 unused bytes, where the limit has room for them.
+/// The largest size class that gets [`STAGING_GAP`]. wgpu's shared blocks start with 4 MiB and only grow while others
+/// are in use, so a larger buffer often gets a block of its own. There the bytes make room for nothing, they only give
+/// the block an odd size. The gain was measured with buffers up to this size only. Larger ones alone can still fill a
+/// shared block, for example 24 and 40 MiB one of 64.
+const STAGING_GAP_MAX: u64 = 16 << 20;
+
+/// The size of a staging buffer for `bytes`, on a device whose buffers can have `max` bytes: the pool's size class and,
+/// for classes up to 16 MiB, 256 unused bytes where the limit has room for them. If `bytes` are above `max`, it returns
+/// them unchanged: the limit is for the caller to check.
 pub fn staging_size(bytes: u64, max: u64) -> u64 {
     let class = aligned_within_limit(bytes, max).unwrap_or(bytes);
-    class.checked_add(STAGING_GAP).filter(|&size| size <= max).unwrap_or(class)
+    let gap = class <= STAGING_GAP_MAX && class + STAGING_GAP <= max;
+    if gap { class + STAGING_GAP } else { class }
 }
 
 fn alloc_kind(usage: wgpu::BufferUsages) -> AllocationKind {
