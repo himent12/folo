@@ -450,7 +450,8 @@ With `--track`, the tracker counts processed frames and does not know the time b
 a lost track waits `N` times as long for its object: divide `--track-buffer` by `N` to keep the same time. Objects
 also move farther from one processed frame to the next. Until a track knows its object's speed, the next box has to
 overlap the last one (`--track-match-iou`), so an object that moves more than about two thirds of its own width in
-between gets a new ID. At 30 frames per second, that is 20 widths per second for `N = 1` and 4 for `N = 5`. An object
+between gets a new ID. At 30 frames per second, that is 20 widths per second for `N = 1` and 4 for `N = 5`. A box that
+scores under `--track-high-thresh` needs an overlap of a half, so there it is only a third of the width. An object
 that suddenly turns back can lose its ID at about half that speed.
 
 With `--json`, each processed frame is flushed immediately as one compact JSON line:
