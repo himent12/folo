@@ -344,6 +344,26 @@ fn weights_soup_recalibration_errors_and_temp_hygiene() {
         let s = format!("weights soup {inputs} -o @out/soup.folo --recalibrate-data {data} --device cpu");
         t.err_msg(1, "invalid_weights", needle, &s);
     }
+    // The second file is broken, and every kind of soup says which one it is.
+    let whole = std::fs::read(&m2).unwrap();
+    std::fs::write(t.join("broken.folo"), &whole[..whole.len() / 2]).unwrap();
+    for kind in ["", "--recalibrate-data @no-such-dataset", "--greedy-data @no-such-dataset"] {
+        let with = |second: &str| format!("weights soup @m1.folo @{second} -o @out/soup.folo {kind}");
+        t.err_msg(1, "invalid_weights", "broken.folo: ", &with("broken.folo"));
+        t.err_msg(3, "model_not_found", "missing.folo", &with("missing.folo"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = t.join("locked.folo");
+            std::fs::write(&locked, &whole).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+            // Root reads it anyway.
+            if std::fs::File::open(&locked).is_err() {
+                t.err_msg(1, "io_error", "locked.folo: ", &with("locked.folo"));
+            }
+            std::fs::remove_file(&locked).unwrap();
+        }
+    }
     t.err(
         3,
         "dataset_not_found",

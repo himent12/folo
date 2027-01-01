@@ -323,6 +323,21 @@ fn weighted_multi_teacher_ensemble_parity_mixed_iou_single_teacher_and_fast_fail
     let msg = err.to_string();
     assert!(msg.contains("3 weight(s)") && msg.contains("expected 2"), "got: {msg}");
 
+    // A broken second teacher is named, and only a damaged one is to be copied again.
+    let (broken, whole) = (dir.join("broken.folo"), std::fs::read(&p2).unwrap());
+    let version = br#""folo.format":"1""#;
+    let at = whole.windows(version.len()).position(|w| w == version).unwrap();
+    let mut newer = whole.clone();
+    newer[at + version.len() - 2] = b'2';
+    for (content, damaged) in [(&whole[..whole.len() / 2], true), (&newer[..], false)] {
+        std::fs::write(&broken, content).unwrap();
+        let both = DistillConfig::new(format!("{},{}", p1.display(), broken.display()));
+        let err = load_cpu(&both, &student).err().expect("a broken second teacher");
+        let msg = err.to_string();
+        assert!(err.code() == "invalid_weights" && msg.contains(&folo_api::json::path(&broken)), "{msg}");
+        assert_eq!(msg.contains("copy it again"), damaged, "{msg}");
+    }
+
     // 2. Single-teacher with `teacher_weights: Some(vec![2.5])` matches unweighted single-teacher bit-for-bit.
     let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng);
     let mut single_plain = DistillConfig::new(p1.to_string_lossy().as_ref());

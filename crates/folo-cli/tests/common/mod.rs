@@ -204,6 +204,19 @@ impl Cli {
             .collect()
     }
     pub fn run(&self, spec: &str) -> (i32, Vec<Value>, String) {
+        self.run_as(folo_cmd(), spec)
+    }
+    /// [`Cli::run`] with a limit on the size of a file, which stands in for a full disk: a write fails after `bytes`.
+    #[cfg(target_os = "linux")]
+    pub fn run_with_file_limit(&self, bytes: u64, spec: &str) -> (i32, Vec<Value>, String) {
+        let folo = folo_cmd();
+        let mut sh = Command::new("sh");
+        // The shell counts in blocks of 512 bytes. Without the trap the limit would end the program.
+        sh.arg("-c").arg(format!(r#"trap "" XFSZ; ulimit -f {}; exec "$0" "$@""#, bytes / 512));
+        sh.arg(folo.get_program()).env("FOLO_NO_CACHE", "1");
+        self.run_as(sh, spec)
+    }
+    fn run_as(&self, mut cmd: Command, spec: &str) -> (i32, Vec<Value>, String) {
         let mut args = self.args(spec);
         if self.auto_cpu
             && matches!(args.first().map(String::as_str), Some("train" | "val" | "predict" | "profile"))
@@ -212,7 +225,6 @@ impl Cli {
             args.extend(["--device".into(), "cpu".into()]);
         }
         args.push("--json".into());
-        let mut cmd = folo_cmd();
         cmd.args(args);
         for (k, v) in &self.envs {
             cmd.env(k, v);
