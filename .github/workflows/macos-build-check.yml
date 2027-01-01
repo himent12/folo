@@ -1,0 +1,36 @@
+# TEMPORARY, removed before the merge: builds FOLO on a Mac once, as the README says.
+name: macos-build-check
+on:
+  push:
+    branches: [gpu/build-on-macos]
+    paths: [.github/workflows/macos-build-check.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build as in the README
+        run: time cargo install --locked --path crates/folo-cli
+      - name: machine report
+        run: folo doctor
+      - name: predict as in the README, then on the CPU
+        run: |
+          folo weights pull folo-n
+          folo predict --model folo-n docs/img/omni-dashcam/rollout-strip.webp --save runs/demo
+          folo predict --model folo-n docs/img/omni-dashcam/rollout-strip.webp --device cpu --save runs/cpu
+      # Information only: must not fail the job.
+      - name: graphics card, one convolution with two plans
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: |
+          mkdir -p crates/folo-gpu/examples
+          cp .github/macos_card.rs crates/folo-gpu/examples/zz_card.rs
+          cargo run --locked -p folo-gpu --example zz_card
