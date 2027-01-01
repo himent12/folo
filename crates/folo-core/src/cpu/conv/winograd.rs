@@ -7,7 +7,9 @@ use super::{ChannelEpilogue, ConvGeom, ConvInput, for_each_image};
 use crate::cpu::elementwise::SendPtr;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::gemm::apply_bias_act_avx2;
-use crate::cpu::gemm::{MR, NR, gemm_packed_a_strided_b_serial, pairs_panels, with_aligned_scratch};
+use crate::cpu::gemm::{
+    MR, NR, gemm_packed_a_strided_b_serial, pairs_panels, uses_avx512, with_aligned_scratch,
+};
 #[cfg(target_arch = "x86_64")]
 pub(super) use crate::cpu::has_avx2_fma;
 use crate::cpu::{par_for, run_par};
@@ -16,12 +18,18 @@ use crate::cpu::{par_for, run_par};
 pub(super) const SEG: usize = 64;
 const MAX_CHANNELS: usize = 4096;
 
-/// Floats between two transformed planes of `channels` rows of `tb` tiles. The transforms touch the same place of
-/// every plane in turn, for more planes than an L1 set has ways. An odd number of cache lines puts these places in
-/// different sets for up to 64 planes. `channels * tb` floats alone are often a multiple of the 4 KiB at which sets
-/// repeat.
-pub(super) fn plane_stride(channels: usize, tb: usize) -> usize {
+/// Floats between two transformed planes of `channels` rows of `tb` tiles, an odd number of cache lines. The transforms
+/// touch the same place of every plane in turn, for more planes than an L1 set has ways. The odd number puts these
+/// places in different sets for up to 64 planes. `channels * tb` floats alone are often a multiple of the 4 KiB at which
+/// sets repeat.
+pub(super) fn odd_lines(channels: usize, tb: usize) -> usize {
     ((channels * tb).div_ceil(16) | 1) * 16
+}
+
+/// Floats between two transformed planes of the stride-1 kernels: [`odd_lines`] on CPUs with the AVX-512 GEMM kernel.
+/// On the others the gain was too small to keep (under 1% of folo-n on one thread with AVX2, none measured on more).
+pub(super) fn plane_stride(channels: usize, tb: usize) -> usize {
+    if uses_avx512() { odd_lines(channels, tb) } else { channels * tb }
 }
 
 /// Whether `g` has the 3x3 stride-1 dilation-1 single-group shape Winograd handles.

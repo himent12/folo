@@ -547,7 +547,7 @@ fn image_scratch_budget_does_not_change_results() {
 #[test]
 fn transformed_planes_start_in_different_l1_sets() {
     for (channels, tb) in (1..=512).flat_map(|c| (1..=8).map(move |w| (c, 16 * w))) {
-        let stride = super::winograd::plane_stride(channels, tb);
+        let stride = super::winograd::odd_lines(channels, tb);
         assert!(stride >= channels * tb && stride % 16 == 0);
         // 64 sets of 64 bytes, and at most 36 planes.
         let sets: std::collections::HashSet<_> = (0..36).map(|plane| plane * stride / 16 % 64).collect();

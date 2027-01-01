@@ -274,15 +274,16 @@ the result.
   independent GEMM planes before parallel output transforms, preserving bitwise determinism across thread counts.
 - Where the AVX-512 kernel can run (at least 32 input and 6 output channels, more than 16 tiles), blocks are 32 tiles
   wide, because it takes two 16-wide panels at once, and the last block multiplies only as many panels as it has tiles
-  for. A block keeps its L2-sized width if 32 would give the busiest thread more columns, or if its planes would take
-  more than 2 MiB (from 456 channels in and out together in F(4x4)). On AVX2, maps with up to 128 channels in and out
-  together mostly use blocks of 16. `cpu/conv/winograd_blocks.rs` decides, and no width changes a bit of the result.
+  for. A block keeps its L2-sized width if 32 would give the busiest thread more columns, if the fewer blocks would turn
+  the single pass into the two passes above, or if its planes would take more than 2 MiB (from 456 channels in and out
+  together in F(4x4)). On AVX2, maps with up to 128 channels in and out together mostly use blocks of 16.
+  `cpu/conv/winograd_blocks.rs` decides, and no width changes a bit of the result.
 - A worker's own scratch for the transformed planes starts on a cache line (`with_aligned_scratch`), here, in F(4x4)
   and in the stride-2 polyphase kernel, as do the Winograd input planes that workers share. Windows aligns a small
   `Vec` to only 16 bytes, so AVX2 loads could straddle two lines.
-- In all three, transformed planes lie an odd number of cache lines apart (`plane_stride`). A transform touches the
-  same place of all 16, 25 or 36 planes in turn. Without the extra line these places are often a multiple of 4 KiB
-  apart, and so compete for the 8 or 12 ways of one L1 set.
+- In the stride-2 kernel, and on CPUs with the AVX-512 kernel in all three, transformed planes lie an odd number of
+  cache lines apart (`odd_lines`). A transform touches the same place of all 16, 25 or 36 planes in turn. Without the
+  extra line these places are often a multiple of 4 KiB apart, and so compete for the 8 or 12 ways of one L1 set.
 - Not bit for bit the direct conv: an F(2x2) output is within `(C + 8) · 2^-23 · 9 · Σ_c D_c · G_c` of the exact sum
   (`D_c`, `G_c`: the sums of |inputs| over its tile's 4x4 input patch and of |weights| over its 3x3 kernel in channel
   c; derived in the module doc and tested); COCO val AP of folo-n-coco changed by less than 1e-6.

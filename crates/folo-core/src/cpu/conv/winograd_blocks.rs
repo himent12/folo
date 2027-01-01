@@ -24,7 +24,8 @@ fn busiest(cols: usize, width: usize, threads: usize) -> usize {
 ///
 /// - `pair`: the GEMM kernel takes two `NR`-wide panels at once (AVX-512), and only blocks of at least two reach
 ///   it. Exactly two also keep the planes small and let the transforms cross row boundaries (`DenseRows`). A block
-///   may take up to twice [`BLOCK_FLOATS`] for that, but no thread may get more columns than in L2-sized blocks.
+///   may take up to twice [`BLOCK_FLOATS`] for that, but no thread may get more columns than in L2-sized blocks, and
+///   the fewer blocks must not turn one pass into two: on 8 threads that took 1.3 to 1.5 times as long.
 /// - `narrow`: one panel keeps the planes small and gives work stealing room to balance faster and slower cores.
 ///   Small channel counts need several panels per worker to amortize the extra dispatches.
 /// - Otherwise a block fills L2, unless the tiles then don't reach all `threads`.
@@ -43,13 +44,16 @@ pub(super) fn block_tiles(
     let spread = tiles.div_ceil(threads).div_ceil(NR).max(1) * NR;
     let wide = cache.min(spread).clamp(NR, max_mult * NR);
     let (two, cols) = (2 * NR, tiles.next_multiple_of(NR));
-    if pair
-        && tiles > NR
-        && NR * floats <= BLOCK_FLOATS
-        && (two_passes(tiles.div_ceil(two), threads, (c, o))
-            || busiest(cols, two, threads) <= busiest(cols, wide, threads))
-    {
-        return two;
+    if pair && tiles > NR && NR * floats <= BLOCK_FLOATS {
+        let passes = |width: usize| two_passes(tiles.div_ceil(width), threads, (c, o));
+        let fits = if passes(two) {
+            passes(wide)
+        } else {
+            busiest(cols, two, threads) <= busiest(cols, wide, threads)
+        };
+        if fits {
+            return two;
+        }
     }
     wide
 }
@@ -72,7 +76,7 @@ mod tests {
     #[test]
     fn blocks_hold_two_panels_where_the_kernel_takes_two() {
         let pair = (true, false);
-        for threads in [1, 2, 3, 4, 8] {
+        for threads in [1, 2, 4] {
             // Layers of folo-n and folo-s on 20x20 and 40x40 maps, then the most channels that two panels may hold.
             for (four, channels, tiles) in [
                 (false, (64, 64), 100),
@@ -97,8 +101,27 @@ mod tests {
     fn two_panels_never_give_the_busiest_thread_more_columns() {
         assert_eq!([1, 4, 5, 7].map(|t| busiest(400, 32, t)), [400, 112, 96, 64]);
         // 64 -> 64 at 20x20 on 7 threads has 7 blocks of 16 or 4 of 32, 32 -> 32 at 40x40 on 5 has 80 or 96 columns.
-        assert_eq!([6, 7, 8].map(|t| width(false, (64, 64), 100, t, (true, false))), [32, 16, 32]);
+        assert_eq!([6, 7].map(|t| width(false, (64, 64), 100, t, (true, false))), [32, 16]);
         assert_eq!([4, 5, 6, 10].map(|t| width(false, (32, 32), 400, t, (true, false))), [32, 80, 32, 48]);
+    }
+
+    #[test]
+    fn two_panels_never_turn_one_pass_into_two() {
+        // 100 tiles are 7 blocks of 16 or 4 of 32, and 4 blocks are too few for 8 threads. From 14 on, 7 are too.
+        assert_eq!([4, 8, 13, 14].map(|t| width(false, (64, 64), 100, t, (true, false))), [32, 16, 16, 32]);
+        for (four, tiles) in [(false, 100), (false, 400), (true, 25), (true, 100), (true, 400)] {
+            for (c, o) in
+                [(32, 16), (32, 32), (64, 32), (64, 64), (128, 24), (128, 128), (192, 192), (256, 24)]
+            {
+                for threads in 1..=32 {
+                    let passes = |pair| {
+                        let width = width(four, (c, o), tiles, threads, (pair, false));
+                        two_passes(tiles.div_ceil(width), threads, (c, o))
+                    };
+                    assert!(!passes(true) || passes(false), "{c} -> {o}, {tiles} tiles, {threads} threads");
+                }
+            }
+        }
     }
 
     #[test]
