@@ -64,6 +64,8 @@ pub const TENSOR_CORES_TURNED_OFF: &str =
 pub const ENV_NO_BIND_CACHE: &str = "FOLO_GPU_NO_BIND_CACHE";
 /// Environment variable disabling forward plans (`FOLO_GPU_NO_PLAN=1`).
 pub const ENV_NO_PLAN: &str = "FOLO_GPU_NO_PLAN";
+/// For timing only: [`GpuContext::set_wide_conv_tiles`] for contexts created afterwards.
+pub const ENV_WIDE_CONV_TILES: &str = "FOLO_GPU_WIDE_CONV_TILES";
 /// Environment variable keeping every queue submission on the calling thread (`FOLO_GPU_NO_SUBMIT_THREADS=1`).
 pub const ENV_NO_SUBMIT_THREADS: &str = "FOLO_GPU_NO_SUBMIT_THREADS";
 /// Environment variable overriding [`GpuContext::set_flush_interval`].
@@ -348,6 +350,7 @@ struct Inner {
     static_cache: Mutex<StaticCache>,
     plan_epoch: AtomicU64,
     plans_on: AtomicBool,
+    wide_conv_tiles: AtomicBool,
     #[cfg(not(target_arch = "wasm32"))]
     submit_behind: AtomicBool,
     /// Started by the first full batch; `None` when no thread could be started.
@@ -528,6 +531,17 @@ impl GpuContext {
         let on = on && self.inner.caps.coop_f16 && *status == "on";
         self.inner.tensor_cores.store(on, Ordering::Relaxed);
         on
+    }
+
+    /// For timing only: gives narrow forward convs the wide tensor-core tiles they had before. Recorded plans keep the
+    /// tiles they were recorded with, so this drops them.
+    pub fn set_wide_conv_tiles(&self, on: bool) {
+        self.inner.wide_conv_tiles.store(on, Ordering::Relaxed);
+        self.clear_plans();
+    }
+
+    pub(crate) fn wide_conv_tiles(&self) -> bool {
+        self.inner.wide_conv_tiles.load(Ordering::Relaxed)
     }
 
     /// Whether [`GpuContext::set_tensor_cores`]`(true)` can enable tensor-core kernels.

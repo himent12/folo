@@ -4,7 +4,7 @@ use super::matmul::{base_spec, build, build_def, check_io, encode_gemm};
 use super::shader::{COOP, COOP_CAT, COOP_RES, COOP_SITES};
 use super::{
     CoopConfig, MAX_WG, col_major_tiles, conv_config_batched, conv_double_buffered, conv_tile, crowded,
-    double_buffered, pick_config_conv, resolve_for, tune_bk, windowed_config,
+    double_buffered, pick_config_conv, resolve_for, tune_bk, windowed_config_ab,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -81,7 +81,7 @@ pub(crate) fn encode_conv_split(
         let groups = c.groups(dims.0, dims.1, p.batch.saturating_mul(p.splits));
         Ok((conv_double_buffered(c, descs.1.k, conv_mode, groups, p.splits), ()))
     };
-    let pick = || windowed_config(dims, batch, conv_mode == 1);
+    let pick = || windowed_config_ab(dims, batch, conv_mode == 1, ctx.wide_conv_tiles());
     let Some((cfg, double_buf, ())) = resolve_for(ctx, cfg, pick, plan)? else { return Ok(false) };
     let tile = (cfg.bm, cfg.bn, cfg.bk);
     split::run_conv_split(ctx, d, descs, ohow, bufs, tile, (split_mode, MAX_WG, out), |g, split, extra| {

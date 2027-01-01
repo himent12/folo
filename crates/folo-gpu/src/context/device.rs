@@ -507,6 +507,7 @@ impl GpuContext {
                 static_cache: Mutex::default(),
                 plan_epoch: AtomicU64::new(0),
                 plans_on: AtomicBool::new(!env_flag(super::ENV_NO_PLAN)),
+                wide_conv_tiles: AtomicBool::new(env_flag(super::ENV_WIDE_CONV_TILES)),
                 #[cfg(not(target_arch = "wasm32"))]
                 submit_behind: AtomicBool::new(!env_flag(super::ENV_NO_SUBMIT_THREADS)),
                 #[cfg(not(target_arch = "wasm32"))]

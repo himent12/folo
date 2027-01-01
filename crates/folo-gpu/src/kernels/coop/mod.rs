@@ -183,12 +183,22 @@ fn fits_128(len: usize, percent: usize) -> bool {
 const BUSY: usize = 240;
 
 /// Tile of a windowed conv pass with an `m × n` output per image and depth `k` (`tall` as in [`conv_tile`]).
-pub(crate) fn windowed_config((m, n, k): (usize, usize, usize), batch: usize, tall: bool) -> CoopConfig {
+pub(crate) fn windowed_config(dims: (usize, usize, usize), batch: usize, tall: bool) -> CoopConfig {
+    windowed_config_ab(dims, batch, tall, false)
+}
+
+/// For timing only: `wide` keeps the tiles that narrow forward convs had before ([`GpuContext::set_wide_conv_tiles`]).
+pub(crate) fn windowed_config_ab(
+    (m, n, k): (usize, usize, usize),
+    batch: usize,
+    tall: bool,
+    wide: bool,
+) -> CoopConfig {
     // Long-K non-pointwise convs (e.g. K = 2304 at P4/P5) already split K into 4-8 workgroup
     // slices, so halving BM from 64 to 32 only doubles input-B traffic without adding occupancy.
     let base = if k > 1152 && ((m > 256 && n <= 400) || (m >= 128 && (401..=1600).contains(&n))) {
         pick_config_conv(m, n)
-    } else if tall {
+    } else if tall && !wide {
         pick_config_forward(m, n, batch)
     } else {
         pick_config_conv_batched(m, n, batch)
@@ -313,7 +323,7 @@ pub(crate) fn conv_config_batched(
     forward: bool,
 ) -> Option<CoopConfig> {
     let padding = crowded(m, n, batch).then_some(10);
-    let pick = if forward { pick_config_forward } else { pick_config_conv_batched };
+    let pick = if forward && !ctx.wide_conv_tiles() { pick_config_forward } else { pick_config_conv_batched };
     let c = tune_bk(conv_tile(pick(m, n, batch), (m, n), false, padding), k);
     let plan = |c: CoopConfig| Ok((double_buffered(c, k, c.groups(m, n, batch)), ()));
     fit(c, ctx.caps().max_workgroup_storage, plan).ok().flatten().map(|_| c)
