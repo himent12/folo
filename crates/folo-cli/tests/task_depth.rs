@@ -162,7 +162,9 @@ fn a_dataset_says_how_its_maps_are_read_and_which_images_it_lacks() {
     // Four times the depths, and some of them too far for the model.
     let (lines, text) = both(&t, &format!("{val} --depth-scale 250 --median-scaling"));
     let scaled = &lines[0];
-    assert_match(scaled, json!({ "images": 3, "depth_scale": 250.0, "median_scaling": true }));
+    assert_match(scaled, json!({ "depth_scale": 250.0, "median_scaling": true }));
+    // A picture can have all of its depths too far away.
+    assert_eq!(vu(&scaled["images"]) + vu(&scaled["images_without_depth"]), 3, "{scaled}");
     let share = vf(&scaled["in_range_share"]);
     assert!(share > 0.0 && share < 1.0 && scaled["rmse"] != plain["rmse"], "{scaled}");
     assert!(text.contains("250 steps per unit") && text.contains("--median-scaling"), "{text}");
