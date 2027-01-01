@@ -20,6 +20,16 @@ fn variants(nc: usize) -> [(&'static str, FoloV2Config, usize); 4] {
     ]
 }
 
+/// Gives the FullPAD gates, which start at zero, and the class outputs, which start tiny, values that let the scene
+/// vector change the scores.
+fn open_gates(m: &FoloV2Model, seed: u64) {
+    let mut rng = CoreRng::seed(seed);
+    let gates = [&m.neck.pad_p3, &m.neck.pad_p4].into_iter().flatten().map(|pad| (&pad.proj.weight, 4.0));
+    for (w, lim) in gates.chain(m.head.levels.iter().map(|l| (&l.cls_branch.out.weight, 0.5))) {
+        folo_nn::init::copy_(w, &unif(&mut rng, w.shape().clone(), lim)).unwrap();
+    }
+}
+
 #[test]
 fn v1_blocks_in_v2_sizes_config_and_footprint() {
     let base = v2_cfg("n", 80);
@@ -64,7 +74,15 @@ fn v1_blocks_in_v2_gradients_fuse_files_and_onnx() {
 
         randomize_bn_params(&m, 304, (0.75, 1.35), (-0.15, 0.15));
         m.eval();
+        // The FullPAD gates start at zero and would hide the scene vector.
+        let closed = run_v2_both_heads(&m, &x);
+        open_gates(&m, 305);
         let h0 = run_v2_both_heads(&m, &x);
+        let moved = max_abs_diff(&f32s(&closed.0.cls_raw), &f32s(&h0.0.cls_raw));
+        assert!(
+            !m.config().psa_p5 || moved > 1e-2,
+            "{label}: the scene vector moves the scores by only {moved}"
+        );
         let path = dir.path().join(format!("{i}.folo"));
         m.save(&path).unwrap();
         let (again, report) =
@@ -119,6 +137,8 @@ fn v1_blocks_in_v2_cpu_vs_gpu() {
     let xg = x.to_device(dev).unwrap();
     for (label, cfg, _) in variants(4) {
         let (cpu, mut gpu) = (v2_model(cfg.clone(), Some(601)), v2_model(cfg, Some(601)));
+        open_gates(&cpu, 602);
+        open_gates(&gpu, 602);
         gpu.to_device(dev).unwrap();
         cpu.train();
         gpu.train();
