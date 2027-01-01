@@ -282,10 +282,16 @@ def check_binary(name: str, data: bytes, platform: Platform) -> None:
 
 
 def wheel_version(version: str) -> str:
-    """The PEP 440 form of a cargo version: `0.2.0-rc.1` is `0.2.0rc1` in a wheel's name and metadata."""
+    """The PEP 440 form of a cargo version: `0.2.0-rc.1` is `0.2.0rc1` in a wheel's name and metadata.
+
+    `0.2.0-dev`, the version of `main` between releases, is `0.2.0.dev0`: newer than 0.1.0, older than 0.2.0.
+    """
+    if m := re.fullmatch(r"(\d+(?:\.\d+)*)-dev", version):
+        return f"{m[1]}.dev0"
     m = re.fullmatch(r"(\d+(?:\.\d+)*)(?:[-.]?(alpha|beta|a|b|rc)[-.]?(\d+))?", version)
     if not m:
-        raise WheelError(f"version {version!r} has no PEP 440 form here (use X.Y.Z or X.Y.Z-alpha.N, -beta.N, -rc.N)")
+        raise WheelError(f"version {version!r} has no PEP 440 form here (use X.Y.Z, X.Y.Z-dev or X.Y.Z-alpha.N, "
+                         "-beta.N, -rc.N)")
     return m[1] + (m[2].replace("alpha", "a").replace("beta", "b") + str(int(m[3])) if m[2] else "")
 
 
