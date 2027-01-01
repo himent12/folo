@@ -31,6 +31,28 @@ def evaluate(truth, dets, quiet=True): return run_cocoeval_quiet(truth.coco, det
 def eval_results(truth, files, results, quiet=True): return evaluate(truth, detections_array(truth, files, results), quiet=quiet)
 
 
+def _blocks(scores, imgs, tp, ig):
+    """Where each block of sorted records starts, or None if every record is its own block.
+
+    A block of several records is an image's run of equal scores that holds both a hit and a false alarm at some IoU
+    threshold. Only there does AP depend on how the copies of a resampled image are ordered.
+    """
+    new = np.ones(len(scores), dtype=bool); new[1:] = (scores[1:] != scores[:-1]) | (imgs[1:] != imgs[:-1])
+    if new.all(): return None
+    runs = np.flatnonzero(new); hit, miss = (np.logical_or.reduceat(m & ~ig, runs, axis=1) for m in (tp, ~tp))
+    mixed = (hit & miss).any(axis=0)
+    return np.flatnonzero(new | ~np.repeat(mixed, np.diff(runs, append=len(new)))) if mixed.any() else None
+
+
+def _repeat_blocks(blocks, w):
+    """Record order and weights that repeat each block of several records as a whole, once per copy of its image."""
+    size = np.diff(blocks, append=len(w))
+    times = np.where(size > 1, w[blocks], w[blocks] > 0).astype(np.intp, casting="same_kind")  # any integer type
+    start, size = np.repeat(blocks, times), np.repeat(size, times)
+    order = np.arange(size.sum()) + np.repeat(start - (np.cumsum(size) - size), size)
+    return order, np.where(np.repeat(size, size) > 1, 1, w[order])
+
+
 def match_records(ev):
     """Per-category match records for area 'all' and maxDet 100, for paired image bootstrapping."""
     p = ev.params; n_img, n_area, md = len(p.imgIds), len(p.areaRng), p.maxDets[-1]
@@ -44,19 +66,25 @@ def match_records(ev):
             tp.append(np.asarray(e["dtMatches"])[:, :md] != 0); ig.append(np.asarray(e["dtIgnore"])[:, :md].astype(bool))
             npig[i] = int(np.count_nonzero(np.asarray(e["gtIgnore"]) == 0))
         if not scores: recs.append(None); continue
-        order = np.argsort(-np.concatenate(scores), kind="mergesort")
-        recs.append({"imgs": np.concatenate(imgs)[order], "tp": np.concatenate(tp, axis=1)[:, order],
-                     "ig": np.concatenate(ig, axis=1)[:, order], "npig": npig})
+        scores = np.concatenate(scores); order = np.argsort(-scores, kind="mergesort")
+        imgs, tp, ig = np.concatenate(imgs)[order], np.concatenate(tp, axis=1)[:, order], np.concatenate(ig, axis=1)[:, order]
+        recs.append({"imgs": imgs, "tp": tp, "ig": ig, "npig": npig, "blocks": _blocks(scores[order], imgs, tp, ig)})
     return recs, img_pos
 
 
 def ap_from_records(recs, weights, rec_thrs):
+    """COCO AP when image k is drawn `weights[k]` (an integer) times, or -1 without eligible ground truth.
+
+    Equals COCOeval on a set with that many copies of each image, ordered by original image id.
+    """
     aps = []
     for r in recs:
         if r is None or (npig := float((r["npig"] * weights).sum())) == 0: continue
-        w = weights[r["imgs"]].astype(np.float64)
-        tp_sum = np.cumsum(np.logical_and(r["tp"], ~r["ig"]) * w, axis=1)[:, w > 0]
-        fp_sum = np.cumsum(np.logical_and(~r["tp"], ~r["ig"]) * w, axis=1)[:, w > 0]
+        w, tp, ig = weights[r["imgs"]], r["tp"], r["ig"]
+        if r.get("blocks") is not None: order, w = _repeat_blocks(r["blocks"], w); tp, ig = tp[:, order], ig[:, order]
+        w = w.astype(np.float64)
+        tp_sum = np.cumsum(np.logical_and(tp, ~ig) * w, axis=1)[:, w > 0]
+        fp_sum = np.cumsum(np.logical_and(~tp, ~ig) * w, axis=1)[:, w > 0]
         T, nd = tp_sum.shape; prec_all = np.zeros((T, len(rec_thrs)))
         if nd:
             rc, pr = tp_sum / npig, np.maximum.accumulate((tp_sum / (fp_sum + tp_sum + np.spacing(1)))[:, ::-1], axis=1)[:, ::-1]
