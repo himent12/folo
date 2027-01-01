@@ -308,19 +308,30 @@ impl Exec {
         // This is our last chance to recover each checkpoint before releasing the
         // runtime. A failed transfer or local rename must not skip the other file.
         let (mut errors, mut copied_last) = (Vec::new(), false);
+        // The worker's run names its best model if it has one. After a resume without a better epoch it has none, and
+        // then a missing best.folo is no loss.
+        let model = end.as_ref().and_then(|r| r.model_id.as_deref());
         for last in [true, false] {
+            let file = if last { "last.folo" } else { "best.folo" };
+            let had = model.is_some_and(|m| last || m == run_model_id(run_id, false));
             match self.copy(client, run_id, last) {
-                Ok(copied) => copied_last |= last && copied,
-                Err(TransferError::Stopped) => return Err(Halt::LetGo),
-                Err(e) => {
-                    let file = if last { "last.folo" } else { "best.folo" };
-                    errors.push(format!("copying weights/{file}: {e}"));
+                Ok(true) => copied_last |= last,
+                Ok(false) if had => {
+                    errors.push(format!("copying weights/{file}: the worker no longer offers it"));
                 }
+                Ok(false) => {}
+                Err(TransferError::Stopped) => return Err(Halt::LetGo),
+                Err(e) => errors.push(format!("copying weights/{file}: {e}")),
             }
+        }
+        let completed = end.as_ref().filter(|r| r.status == RunStatus::Completed);
+        if completed.is_some() && copied_last {
+            // A swarm is collected even if its last metrics did not arrive. Without this, the run and its last weights
+            // would show the epoch and the metrics that came before.
+            self.entry.recover_completed_checkpoint();
         }
         if !errors.is_empty() {
             let message = errors.join("; ");
-            let completed = end.as_ref().filter(|r| r.status == RunStatus::Completed);
             // Before asking for the instance's state: the training is complete, so a lost instance changes nothing.
             let instead = completed
                 .filter(|_| copied_last)
