@@ -37,8 +37,9 @@ def class_temp_dir(cls: Any, prefix: str) -> Path:
 
 
 def start_patch(tc: unittest.TestCase, patcher: Any) -> Any:
+    started = patcher.start()
     tc.addCleanup(patcher.stop)
-    return patcher.start()
+    return started
 
 
 TIMING: Dict[str, float] = {"preprocess_ms": 1.0, "inference_ms": 2.0, "postprocess_ms": 0.5, "total_ms": 3.5}
@@ -405,11 +406,12 @@ def assert_plan_matches_export(
 
     shapes = lambda specs: [[(t.name, t.dtype, [d if isinstance(d, int) else None for d in t.shape]) for t in side] for side in specs]
     for options in options_list:
-        settings: Dict[str, Any] = {"half": False, "int8": False, "dynamic": False, "dynamic_batch": False, "imgsz": imgsz, "batch": None, **options}
-        decode = {"decode": settings.pop("decode")} if "decode" in settings else {}
-        request = export_formats._Request(model.weights, "onnx", None, options=decode, **settings)
-        record = model.export("onnx", out, **options).raw_json
-        with tc.subTest(model.weights, **options): tc.assertEqual(shapes(request.expected_specs()), shapes(_serving.tensor_specs(record)))
+        with tc.subTest(model.weights, **options):
+            settings: Dict[str, Any] = {"half": False, "int8": False, "dynamic": False, "dynamic_batch": False, "imgsz": imgsz, "batch": None, **options}
+            decode = {"decode": settings.pop("decode")} if "decode" in settings else {}
+            request = export_formats._Request(model.weights, "onnx", None, options=decode, **settings)
+            record = model.export("onnx", out, **options).raw_json
+            tc.assertEqual(shapes(request.expected_specs()), shapes(_serving.tensor_specs(record)))
 
 
 class RealTaskTestBase(unittest.TestCase):

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from ._converters import load_package
-from ._ffi import DEFAULT_PRESET, PathLike, _is_strict_int, _require_bool, _require_bools, _require_int, get_lib
+from ._ffi import DEFAULT_PRESET, PathLike, _is_strict_int, _require_bool, _require_int, get_lib
 from ._images import FileImageSource, normalize_source, runs_no_user_code
 from ._weights import engine_card, exported_format
 from .errors import (
@@ -619,7 +619,9 @@ class ExportedDetector:
         session = self._open()
         if isinstance(sources, (str, bytes, bytearray, memoryview, os.PathLike)):
             raise _invalid_config("predict_batch expects an iterable of image sources: use predict() for a single image")
-        _require_bools(bgr=bgr, conf_inclusive=conf_inclusive, detailed_timing=detailed_timing)
+        _require_bool(bgr, name="bgr")
+        _require_bool(conf_inclusive, name="conf_inclusive")
+        _require_bool(detailed_timing, name="detailed_timing")
         self._check_preset(preset, head, native)
         conf, iou = _given_fraction(conf, "conf"), _given_fraction(iou, "iou")
         rules = Rules(

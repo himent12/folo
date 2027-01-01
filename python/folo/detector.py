@@ -6,7 +6,7 @@ import ctypes
 import os
 from functools import lru_cache
 from itertools import groupby
-from typing import Any, Callable, ClassVar, Dict, Generic, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar, Union, cast
+from typing import Any, Callable, ClassVar, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union, cast
 
 from ._canvas import check_frame, check_side
 from ._decode import PREDICTION, decode_prediction
@@ -18,9 +18,6 @@ from ._ffi import (
 from ._images import FileImageSource, MemoryImageSource, NormalizedSource, normalize_source, runs_no_user_code
 from .errors import _invalid_config
 from .types import DetectorInfo, DevicesReport, ExportResult, PredictionResult, ProfileReport
-
-_R = TypeVar("_R")
-
 
 def _enabled_flags(**flags: bool) -> Dict[str, bool]:
     return {name: True for name, value in flags.items() if _require_bool(value, name=name)}
@@ -61,7 +58,7 @@ def _build_predict_options(**opts: Any) -> Optional[bytes]:
     return _encode_predict_options(**opts)
 
 
-class LoadedModel(_NativeHandle, Generic[_R]):
+class LoadedModel(_NativeHandle):
     """A ``.folo`` network in the native library: what :class:`Detector` and the models of :mod:`folo.tasks` share."""
 
     #: Its functions in the C ABI are called ``folo_<this>_*``.
@@ -82,10 +79,6 @@ class LoadedModel(_NativeHandle, Generic[_R]):
             self.close()
             raise
 
-    def __call__(self, source: Any, **options: Any) -> _R:
-        """Shorthand for :meth:`predict`."""
-        return self.predict(source, **options)  # type: ignore[attr-defined,no-any-return]
-
     def _function(self, lib: Any, name: str) -> Callable[..., Any]:
         return getattr(lib, f"folo_{self._symbols}_{name}")
 
@@ -102,10 +95,14 @@ class LoadedModel(_NativeHandle, Generic[_R]):
         return self.info.classes
 
 
-class Detector(LoadedModel[PredictionResult]):
+class Detector(LoadedModel):
     """Loaded native FOLO v1 (``folo-*``) or v2 (``folo2-*``) object detector."""
 
     _symbols = "detector"
+
+    def __call__(self, source: Any, **kwargs: Any) -> PredictionResult:
+        """Shorthand alias for :meth:`predict`."""
+        return self.predict(source, **kwargs)
 
     def predict(
         self, source: Any, *, preset: Optional[str] = DEFAULT_PRESET, conf: Optional[float] = None,

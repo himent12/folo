@@ -55,34 +55,40 @@ def _from_spec(
 
 
 _EFFECTIVE_SPEC = _spec(
-    (None, None, "preset top_k"), (str, "predict", "task"), (str, "", "checkpoint_profile head fusion score nms_kind"),
-    (int, 0, "imgsz max_det"), (bool, False, "rect multi_label refine_edges agnostic_nms"),
-    (float, 0.0, "conf iou fusion_iou iou_alpha"), (_opt_float, None, "nms_sigma mask_threshold"),
-    (_str_tuple, (), "overrides notes"), (_opt_ints, None, "classes"),
+    (None, None, "preset"), (str, "predict", "task"), (str, "", "checkpoint_profile"),
+    (int, 0, "imgsz"), (bool, False, "rect"), (float, 0.0, "conf iou"), (int, 0, "max_det"),
+    (bool, False, "multi_label"), (str, "", "head fusion"), (float, 0.0, "fusion_iou"),
+    (str, "", "score nms_kind"), (_opt_float, None, "nms_sigma"), (float, 0.0, "iou_alpha"),
+    (bool, False, "refine_edges"), (_str_tuple, (), "overrides notes"),
+    (_opt_float, None, "mask_threshold"), (None, None, "top_k"), (_opt_ints, None, "classes"),
+    (bool, False, "agnostic_nms"),
 )
 _DEVICE_INFO_SPEC = _spec(
-    (str, ..., "id kind name backend"), (None, None, "ordinal device_type memory_bytes int8_kernel int8_fast"),
-    (bool, False, "shader_f16 tensor_cores"),
+    (str, ..., "id kind name backend"), (None, None, "ordinal device_type memory_bytes"),
+    (bool, False, "shader_f16 tensor_cores"), (None, None, "int8_kernel int8_fast"),
 )
 _DETECTOR_INFO_SPEC = _spec(
-    (str, "", "arch family scale task device precision head_mode checkpoint_profile"),
-    (None, None, "adapter precision_fallback tensor_cores_status num_protos embed ignore_index"),
-    (bool, False, "tensor_cores has_o2o has_iou_head coco_fit is_int8"),
-    (int, 0, "imgsz model_imgsz num_classes"), (int, 3, "in_channels"),
-    (_str_tuple, (), "classes"), (_opt_ints, None, "kpt_shape flip_idx"), (_opt_float, None, "min_depth max_depth"),
+    (str, "", "arch family scale task device"), (None, None, "adapter"), (str, "", "precision"),
+    (None, None, "precision_fallback"), (bool, False, "tensor_cores"), (None, None, "tensor_cores_status"),
+    (int, 0, "imgsz model_imgsz"), (int, 3, "in_channels"), (int, 0, "num_classes"), (_str_tuple, (), "classes"),
+    (str, "", "head_mode"), (bool, False, "has_o2o has_iou_head coco_fit"), (str, "", "checkpoint_profile"),
+    (bool, False, "is_int8"), (None, None, "num_protos"), (_opt_ints, None, "kpt_shape flip_idx"),
+    (None, None, "embed ignore_index"), (_opt_float, None, "min_depth max_depth"),
 )
 _PRESET_PROFILE_SPEC = _spec(
-    (str, "", "preset"), (None, None, "meets_budget"),
+    (str, "", "preset"),
     (float, 0.0, "median_ms p90_ms p95_ms min_ms max_ms preprocess_ms inference_ms postprocess_ms mean_detections"),
+    (None, None, "meets_budget"),
 )
 _PROFILE_REPORT_SPEC = _spec(
-    (str, "", "arch device precision probe_source recommended selected reason"), (str, "predict", "task"),
-    (None, None, "model_id meets_budget budget_ms"), (int, 0, "warmup repeats"), (bool, False, "overridden"),
+    (str, "", "arch"), (None, None, "model_id"), (str, "", "device precision"), (str, "predict", "task"),
+    (str, "", "probe_source"), (int, 0, "warmup repeats"), (str, "", "recommended selected"),
+    (bool, False, "overridden"), (None, None, "meets_budget budget_ms"), (str, "", "reason"),
 )
 _EXPORT_RESULT_SPEC = _spec(
-    (str, "", "path format dtype source arch"), (str, "detect", "task"),
-    (int, 0, "bytes"), (bool, False, "fused coco_fit"), (float, 0.0, "seconds"),
-    (_str_tuple, (), "classes"), (None, None, "opset imgsz height width"),
+    (str, "", "path"), (int, 0, "bytes"), (str, "", "format dtype"), (bool, False, "fused"),
+    (str, "", "source arch"), (_str_tuple, (), "classes"), (bool, False, "coco_fit"), (float, 0.0, "seconds"),
+    (None, None, "opset imgsz"), (str, "detect", "task"), (None, None, "height width"),
 )
 
 

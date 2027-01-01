@@ -44,15 +44,10 @@ def _require_bool(val: Any, *, name: str) -> bool:
     return val
 
 
-def _require_bools(**flags: Any) -> None:
-    for name, value in flags.items():
-        _require_bool(value, name=name)
-
-
 def _require_int(value: Any, name: str, *, least: int = 1) -> int:
     if not _is_strict_int(value) or value < least:
         raise _invalid_config(f"{name} must be an integer of at least {least}, got {value!r}")
-    return int(value)
+    return value
 
 
 class CFoloDetection(ctypes.Structure):
@@ -312,9 +307,6 @@ class FoloLib:
             ("folo_tracker_reset", [vp], i32), ("folo_tracker_free", [vp], None),
             ("folo_track_list_free", [p_trk], None), ("folo_export", [cp, cp, cp, cp, p_vp], i32),
             ("folo_model_inspect_task", [cp, p_vp], i32),
-            ("folo_tracker_new_kind", [i32, cp, p_vp], i32),
-            ("folo_tracker_update_pixels", [vp, p_det, sz, p_img, pp_trk], i32),
-            ("folo_tracker_skip_frames", [vp, i32], i32),
         ]
         for task, struct_cls in (
             ("segment", CFoloSegmentResult), ("pose", CFoloPoseResult), ("classify", CFoloClassifyResult),
@@ -327,6 +319,11 @@ class FoloLib:
                 (f"folo_{task}_free", [vp], None), (f"folo_{task}_predict_image", [vp, p_img, cp, pp_res], i32),
                 (f"folo_{task}_predict_file", [vp, cp, cp, pp_res], i32), (f"folo_{task}_result_free", [p_res], None),
             ))
+        specs.extend((
+            ("folo_tracker_new_kind", [i32, cp, p_vp], i32),
+            ("folo_tracker_update_pixels", [vp, p_det, sz, p_img, pp_trk], i32),
+            ("folo_tracker_skip_frames", [vp, i32], i32),
+        ))
         for name, argtypes, restype in specs:
             try: fn = getattr(self._cdll, name)
             except AttributeError as exc:

@@ -49,7 +49,7 @@ def _task_options(**options: Any) -> Optional[bytes]:
         return _encode_task_options.__wrapped__(**options)
 
 
-class _TaskModel(LoadedModel[_R]):
+class _TaskModel(LoadedModel):
     """A model with a head of its own. It takes one image at a time, by default in a square of ``imgsz`` pixels."""
 
     _struct: ClassVar[Type[ctypes.Structure]]
@@ -69,10 +69,14 @@ class _TaskModel(LoadedModel[_R]):
             return decode(self._layout.unpack_from(self._lib._checked_result(rc, found, "prediction")), owner)
 
 
-class Segmenter(_TaskModel[SegmentResult]):
+class Segmenter(_TaskModel):
     """Loaded instance segmentation model: a detector that also finds the pixels of every object."""
 
     _symbols, _struct, _layout = "segment", CFoloSegmentResult, SEGMENT_RESULT
+
+    def __call__(self, source: Any, **options: Any) -> SegmentResult:
+        """Shorthand for :meth:`predict`."""
+        return self.predict(source, **options)
 
     def predict(
         self, source: Any, *, conf: Optional[float] = None, iou: Optional[float] = None, imgsz: Optional[int] = None,
@@ -99,10 +103,14 @@ class Segmenter(_TaskModel[SegmentResult]):
         return self._run(source, options, bgr, lambda found, _: decode_segments(found, classes, polygons))
 
 
-class PoseEstimator(_TaskModel[PoseResult]):
+class PoseEstimator(_TaskModel):
     """Loaded pose model: a detector that also places keypoints, such as the joints of a person, on every object."""
 
     _symbols, _struct, _layout = "pose", CFoloPoseResult, POSE_RESULT
+
+    def __call__(self, source: Any, **options: Any) -> PoseResult:
+        """Shorthand for :meth:`predict`."""
+        return self.predict(source, **options)
 
     def predict(
         self, source: Any, *, conf: Optional[float] = None, iou: Optional[float] = None, imgsz: Optional[int] = None,
@@ -124,10 +132,14 @@ class PoseEstimator(_TaskModel[PoseResult]):
         return self._run(source, options, bgr, lambda found, _: decode_poses(found, classes, shape))
 
 
-class Classifier(_TaskModel[ClassifyResult]):
+class Classifier(_TaskModel):
     """Loaded image classification model: it says what a picture shows as a whole."""
 
     _symbols, _struct, _layout = "classify", CFoloClassifyResult, CLASSIFY_RESULT
+
+    def __call__(self, source: Any, **options: Any) -> ClassifyResult:
+        """Shorthand for :meth:`predict`."""
+        return self.predict(source, **options)
 
     def predict(
         self, source: Any, *, top_k: Optional[int] = None, imgsz: Optional[int] = None, detailed_timing: bool = False,
@@ -142,10 +154,14 @@ class Classifier(_TaskModel[ClassifyResult]):
         return self._run(source, options, bgr, lambda found, _: decode_classes(found, classes))
 
 
-class ObbDetector(_TaskModel[ObbResult]):
+class ObbDetector(_TaskModel):
     """Loaded oriented-box model: a detector whose boxes turn with the objects, such as ships seen from above."""
 
     _symbols, _struct, _layout = "obb", CFoloObbResult, OBB_RESULT
+
+    def __call__(self, source: Any, **options: Any) -> ObbResult:
+        """Shorthand for :meth:`predict`."""
+        return self.predict(source, **options)
 
     def predict(
         self, source: Any, *, conf: Optional[float] = None, iou: Optional[float] = None, imgsz: Optional[int] = None,
@@ -169,10 +185,14 @@ class ObbDetector(_TaskModel[ObbResult]):
         return self._run(source, options, bgr, lambda found, _: decode_obb(found, known))
 
 
-class SemanticSegmenter(_TaskModel[SemsegResult]):
+class SemanticSegmenter(_TaskModel):
     """Loaded semantic segmentation model: it gives every pixel a class, such as road, sky or car."""
 
     _symbols, _struct, _layout = "semseg", CFoloSemsegResult, SEMSEG_RESULT
+
+    def __call__(self, source: Any, **options: Any) -> SemsegResult:
+        """Shorthand for :meth:`predict`."""
+        return self.predict(source, **options)
 
     def predict(
         self, source: Any, *, imgsz: Optional[int] = None, rect: bool = False, detailed_timing: bool = False, bgr: bool = False,
@@ -186,10 +206,14 @@ class SemanticSegmenter(_TaskModel[SemsegResult]):
         return self._run(source, options, bgr, lambda found, owner: decode_class_map(found, classes, owner))
 
 
-class DepthEstimator(_TaskModel[DepthResult]):
+class DepthEstimator(_TaskModel):
     """Loaded depth model: it tells from a single image how far away every pixel is."""
 
     _symbols, _struct, _layout = "depth", CFoloDepthResult, DEPTH_RESULT
+
+    def __call__(self, source: Any, **options: Any) -> DepthResult:
+        """Shorthand for :meth:`predict`."""
+        return self.predict(source, **options)
 
     def predict(
         self, source: Any, *, imgsz: Optional[int] = None, rect: bool = False, detailed_timing: bool = False, bgr: bool = False,

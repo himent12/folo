@@ -31,7 +31,7 @@ def number(value: Any, name: str, *, above: float = -math.inf, least: float = -m
 
 def count(value: Any, name: str, *, least: int = 1) -> int:
     """``value`` as an integer of at least ``least``, or a clear error."""
-    return _require_int(value, name, least=least)
+    return int(_require_int(value, name, least=least))
 
 
 def frame_size(result: Source) -> Optional[Tuple[int, int]]:
