@@ -134,8 +134,13 @@ fn recorded_boxes_are_those_of_the_native_build() {
             block_on(detector.detect(&image, WIDTH, HEIGHT, opts)).unwrap().response.boxes
         };
         let got = find("");
+        assert!(got.is_sorted_by(|a, b| a.score >= b.score), "{name}: the highest score comes first");
+        for b in &got {
+            assert_eq!(b.name, format!("c{}", b.class), "{name}: {b:?}");
+        }
 
-        // Another machine rounds differently. That must not decide which boxes are found.
+        // Another machine rounds differently. These are the likeliest ways for that to decide which boxes are found. Two
+        // classes with nearly the same score in one place are not looked for.
         for limits in [r#","conf":0.249,"iou":0.71"#, r#","conf":0.251,"iou":0.69"#] {
             assert_eq!(find(limits), got, "{name}: a score or an overlap is close to its limit");
         }

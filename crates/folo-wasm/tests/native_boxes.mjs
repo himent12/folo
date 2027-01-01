@@ -109,6 +109,12 @@ test("a detector on the CPU finds the boxes of the native build", async (t) => {
   // The square input is large enough for the Winograd kernels of 4x4 tiles, the other one uses those of 2x2 tiles.
   for (const [name, rect] of [["trimmed", true], ["square", false]]) {
     const { boxes } = await detector.detect(image(), WIDTH, HEIGHT, { preset: "fast", rect });
+    boxes.forEach((b, i) => {
+      // JSON turns a number that is not finite into null, and a difference to null is one to 0.
+      const numbers = [b.score, b.x1, b.y1, b.x2, b.y2];
+      assert.ok(numbers.every(Number.isFinite), `${name}: a number is missing in ${JSON.stringify(b)}`);
+      assert.ok(i === 0 || b.score <= boxes[i - 1].score, `${name}: box ${i} has a higher score than the one before`);
+    });
     const far = { score: 0, px: 0 };
     for (const want of recorded[name]) {
       const px = (b) => Math.max(...["x1", "y1", "x2", "y2"].map((k) => Math.abs(b[k] - want[k])));
