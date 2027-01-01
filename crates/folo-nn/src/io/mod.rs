@@ -64,7 +64,8 @@ pub const UNKNOWN_SETTING: &str = "folo.config: unknown setting";
 /// The error for a `folo.config` that does not parse. `version` is the file's `folo.version`.
 pub(super) fn config_error(e: &serde_json::Error, version: Option<&str>) -> Error {
     let text = e.to_string();
-    let unknown = text.strip_prefix("unknown field `").and_then(|t| t.split_once('`'));
+    // The last one, so that a name with a backtick stays whole.
+    let unknown = text.strip_prefix("unknown field `").and_then(|t| t.rsplit_once("`, expected"));
     Error::Metadata(match unknown {
         Some((name, _)) => unknown_setting(name, version, env!("CARGO_PKG_VERSION")),
         None => format!("folo.config: {text}"),
@@ -88,16 +89,30 @@ fn unknown_setting(name: &str, file: Option<&str>, own: &str) -> String {
     format!("{UNKNOWN_SETTING} `{}`. {why}", name.escape_debug())
 }
 
-/// `major.minor.patch` as numbers, and whether it is a release, which is newer than its `-dev` builds.
-fn version_key(version: &str) -> Option<([u64; 3], bool)> {
-    let plain = |c: char| c.is_ascii_alphanumeric() || ".-+".contains(c);
-    if version.len() > 40 || !version.chars().all(plain) {
+/// A version in the order of SemVer: its numbers, whether it is a release, and the parts of its pre-release, where a number
+/// comes before a name. So `dev` < `rc.1` < `rc.2` < the release.
+type VersionKey<'a> = ([u64; 3], bool, Vec<std::result::Result<u64, &'a str>>);
+
+/// `None` for what is not a whole version, such as `0.3.0-` or `0.3.0+a+b`.
+fn version_key(version: &str) -> Option<VersionKey<'_>> {
+    let number = |part: &str| part.parse().ok().filter(|n: &u64| n.to_string() == part);
+    let name = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let (rest, build) = version.split_once('+').map_or((version, None), |(v, build)| (v, Some(build)));
+    let (numbers, pre) = rest.split_once('-').map_or((rest, None), |(v, pre)| (v, Some(pre)));
+    if version.len() > 40 || !build.is_none_or(|b| b.split('.').all(name)) {
         return None;
     }
-    let version = version.split('+').next()?;
-    let (numbers, pre) = version.split_once('-').unwrap_or((version, ""));
-    let numbers: Option<Vec<u64>> = numbers.split('.').map(|n| n.parse().ok()).collect();
-    Some((numbers?.try_into().ok()?, pre.is_empty()))
+    let numbers: Option<Vec<u64>> = numbers.split('.').map(number).collect();
+    let pre: Option<Vec<_>> = pre
+        .into_iter()
+        .flat_map(|pre| pre.split('.'))
+        .map(|part| match number(part) {
+            Some(n) => Some(Ok(n)),
+            None => (name(part) && !part.chars().all(|c| c.is_ascii_digit())).then_some(Err(part)),
+        })
+        .collect();
+    let pre = pre?;
+    Some((numbers?.try_into().ok()?, pre.is_empty(), pre))
 }
 
 pub(super) fn req_meta<'a>(map: &'a BTreeMap<String, String>, key: &str, prefix: &str) -> Result<&'a str> {

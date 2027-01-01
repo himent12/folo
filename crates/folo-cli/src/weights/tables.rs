@@ -7,8 +7,8 @@ use folo_vision::preset::{COCO_FIT_META_KEY, file_has_coco_fit};
 use serde_json::{Value, json};
 
 use crate::cli::WeightsTablesArgs;
-use crate::engine::engine_error;
-use crate::infer::{load_edge_table, load_rank_table, weights_error};
+use crate::engine::{engine_error, weights_error};
+use crate::infer::{load_edge_table, load_rank_table};
 use crate::output::{CliError, Out, invalid_config, record_path, usage_err};
 use crate::output_file::OutputFile;
 
