@@ -34,6 +34,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - A run that was training when the server shut down was shown as stopped by a user if the server exited before the run
   had ended, for example during a long validation. It is now `interrupted`, like the runs that were waiting, and its
   log says how to resume it ([docs/API.md](docs/API.md)).
+- Browser, CPU backend: a page that predicts pictures of many shapes needs much less memory: 140 MiB instead of 712 MiB
+  for `folo-n` at 640 after all 39 shapes that the letterbox can give, at the same speed. `free()` now makes a model's
+  memory usable for the next model ([docs/WASM.md](docs/WASM.md#how-it-works)).
 
 ### Changed
 - `main` now has the development version `0.2.0-dev` (`0.2.0.dev0` in Python wheels) and no longer calls itself 0.1.0.

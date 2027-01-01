@@ -25,8 +25,9 @@ use self::step::detections_to_scored_boxes;
 use self::temporal::{GpuTemporalState, init_gpu_temporal_state};
 use crate::detector::{FrameFitMode, Instant, err, ms};
 use crate::runtime::{
-    FrameFit, HasInFlightGen, RgbaFrame, RuntimeMeta, RuntimeState, ShadowEnv, available_threads,
-    create_validated_shadow_env, impl_runtime_accessors, validate_finite_opt_f32, validate_finite_opt_prob,
+    ClearBufferCache, FrameFit, HasInFlightGen, RgbaFrame, RuntimeMeta, RuntimeState, ShadowEnv,
+    available_threads, create_validated_shadow_env, impl_runtime_accessors, validate_finite_opt_f32,
+    validate_finite_opt_prob,
 };
 use crate::simd::{RgbaScratch, rgb_to_rgba};
 
@@ -63,6 +64,7 @@ pub struct OmniRuntime {
     inner: RefCell<OmniInner>,
     scratch: RefCell<RgbaScratch>,
     meta: RuntimeMeta,
+    _clear_cache: ClearBufferCache,
 }
 
 impl_runtime_accessors!(OmniRuntime, CachedOmniPlanner::reset_warm_start);
@@ -82,6 +84,7 @@ impl OmniRuntime {
             }),
             scratch: RefCell::default(),
             meta,
+            _clear_cache: ClearBufferCache,
         }
     }
 
