@@ -2098,7 +2098,7 @@ is today.
 - **Photos read from disk gain less,** because reading and decoding them takes the same time in both precisions.
 - **Without tensor cores the gain is small.** On the same RTX 4080 SUPER with its tensor cores unused, batches of 16 ran 9 to
   14% faster from pictures to boxes, for both models. Single pictures ran between 2% slower and 7% faster. These are
-  medians from two sessions on a quiet machine, on [November 9](BENCHMARKS.md#gpu-inference) and
+  medians from two benchmark runs, on [November 9](BENCHMARKS.md#gpu-inference) and
   [November 12](BENCHMARKS.md#gpu-inference-2026-11-12).
 - **Not timed yet:** FP16 on AMD, Intel and Apple GPUs.
 
