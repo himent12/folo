@@ -1,21 +1,27 @@
-//! V1's attention stage (`psa_p5`) and class branch (`light_cls`) as settings of FOLO v2: exact sizes, config and
-//! file round trips, gradients, fused outputs, the memory estimate, ONNX export and the GPU forward plan.
+//! V1's attention stage (`psa_p5`), class branch (`light_cls`) and nested `C3k` stages (`deep_stages`) as settings of
+//! FOLO v2: exact sizes, config and file round trips, gradients, fused outputs, the memory estimate, ONNX export and
+//! the GPU forward plan.
 
+use folo_nn::Forward;
 use folo_nn::io::{ModelFile, Purpose};
 use folo_test_support::TestDir;
 use folo_vision::export::onnx::OnnxOptions;
+use folo_vision::model::blocks::{C3k2, Init};
 use folo_vision::model::quant;
 use folo_vision::train::{AutoBatchRequest, estimate_training_footprint};
 use folo_vision::{TrainConfig, Trainer};
 
 use crate::*;
 
-fn variants(nc: usize) -> [(&'static str, FoloV2Config, usize); 4] {
+fn variants(nc: usize) -> [(&'static str, FoloV2Config, usize); 7] {
     let (a, b) = (v2_cfg("n", nc).with_psa_p5(true), v2_cfg("n", nc).with_light_cls(80));
     [
         ("attention", a.clone(), 2_062_288),
         ("class branch", b.clone(), 1_910_080),
         ("both", a.with_light_cls(80), 1_991_376),
+        ("deep stages", v2_cfg("n", nc).with_deep_stages(1), 1_786_656),
+        ("deep stages, two blocks", v2_cfg("n", nc).with_deep_stages(2), 1_960_352),
+        ("class branch, deep stages", b.clone().with_deep_stages(2), 1_889_440),
         ("class branch, wide", b.with_wide_p5(true), 2_234_752),
     ]
 }
@@ -35,7 +41,9 @@ fn v1_blocks_in_v2_sizes_config_and_footprint() {
     let base = v2_cfg("n", 80);
     let text = serde_json::to_string(&base).unwrap()
         + &serde_json::to_string(&base.to_model_config().unwrap()).unwrap();
-    assert!(!text.contains("psa_p5") && !text.contains("light_cls"), "defaults must stay out of the files");
+    for key in ["psa_p5", "light_cls", "deep_stages"] {
+        assert!(!text.contains(key), "the default `{key}` must stay out of the files");
+    }
     for (label, cfg, want) in variants(80) {
         let m = v2_model(cfg.clone(), Some(7));
         let mc = cfg.to_model_config().unwrap();
@@ -49,6 +57,7 @@ fn v1_blocks_in_v2_sizes_config_and_footprint() {
     }
     assert!(v2_cfg("n", 80).with_psa_p5(true).with_spatial_pe(true).validate().is_err());
     assert!(v2_cfg("n", 80).with_light_cls(8).validate().is_err());
+    assert!(v2_cfg("n", 80).with_deep_stages(5).validate().is_err());
 }
 
 #[test]
@@ -63,7 +72,7 @@ fn v1_blocks_in_v2_gradients_fuse_files_and_onnx() {
         let loss = mean_sq(&out.box_raw).add(&mean_sq(&out.cls_raw)).unwrap().add(&o2o_cls).unwrap();
         let grads = loss.backward().unwrap();
         for (name, p) in m.named_parameters() {
-            if name.contains(".psa.") || name.contains(".cls.") {
+            if name.contains(".psa.") || name.contains(".cls.") || name.contains(".block") {
                 let g = f32s(grads.get(&p).unwrap_or_else(|| panic!("{label}: no gradient for `{name}`")));
                 assert!(
                     g.iter().all(|v| v.is_finite()) && g.iter().any(|&v| v != 0.0),
@@ -118,12 +127,35 @@ fn v1_blocks_in_v2_gradients_fuse_files_and_onnx() {
 #[test]
 fn v1_blocks_in_v2_train_from_the_settings() {
     let ds_cfg = shapes_cfg(4, 2, 64, 12, &["circle", "square"]);
-    let tcfg = TrainConfig { v2_psa_p5: Some(true), v2_light_cls: Some(80), ..tiny_v2(1, 2) };
+    let tcfg = TrainConfig {
+        v2_psa_p5: Some(true),
+        v2_light_cls: Some(80),
+        v2_deep_stages: Some(2),
+        ..tiny_v2(1, 2)
+    };
     let dir = TestDir::new("v2-v1-blocks-train");
     let mut trainer = Trainer::new(tcfg, synth_train_data(&ds_cfg), train_opts(Some(&dir)).0).unwrap();
     assert_eq!(trainer.run().unwrap().status, folo_api::RunStatus::Completed);
     let mc = ModelFile::open(dir.join("weights/last.folo")).unwrap().metadata().config.clone();
-    assert_eq!((mc.psa_p5, mc.light_cls), (Some(true), Some(80)));
+    assert_eq!((mc.psa_p5, mc.light_cls, mc.deep_stages), (Some(true), Some(80), Some(2)));
+}
+
+/// With one nested block, stage 4 is V1's `C3k2`: the same tensor names, and the same output from the same weights.
+#[test]
+fn v1_blocks_in_v2_deep_stage_is_v1s_c3k2() {
+    let m = v2_model(v2_cfg("n", 4).with_deep_stages(1), Some(11));
+    let (stage, mut rng) = (&m.backbone.as_cnn().unwrap().stage4, CoreRng::seed(12));
+    let v1 = C3k2::new(128, 128, 1, true, 0.5, &mut Init::new(&mut rng));
+    let ours = stage.named_tensors();
+    for t in v1.named_tensors() {
+        let same = ours.iter().find(|o| o.name == t.name).unwrap_or_else(|| panic!("no `{}`", t.name));
+        folo_nn::init::copy_(&t.tensor, &same.tensor).unwrap();
+    }
+    assert_eq!(ours.len(), v1.named_tensors().len());
+    m.eval();
+    v1.eval();
+    let x = unif(&mut CoreRng::seed(13), [1, 128, 12, 10], 1.0);
+    assert_eq!(f32s(&stage.forward(&x).unwrap()), f32s(&v1.forward(&x).unwrap()));
 }
 
 #[test]

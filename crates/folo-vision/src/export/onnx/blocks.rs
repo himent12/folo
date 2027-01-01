@@ -33,9 +33,21 @@ impl Graph {
     }
 
     fn c3k2_after_projection(&mut self, p: &str, c: &C3k2, y: &str) -> Result<String> {
-        let half = (out_channels(&c.cv1) / 2) as i64;
+        self.csp_after_projection(p, &c.cv1, &c.cv2, c.blocks.items(), y)
+    }
+
+    /// `cv2(cat(y, b_1, .., b_n))` of a stage whose `blocks` run in a chain on the second half of `cv1`'s output `y`.
+    pub(super) fn csp_after_projection(
+        &mut self,
+        p: &str,
+        cv1: &ConvBnAct,
+        cv2: &ConvBnAct,
+        blocks: &[C3k2Block],
+        y: &str,
+    ) -> Result<String> {
+        let half = (out_channels(cv1) / 2) as i64;
         let mut parts = Vec::from(self.split_n(&format!("{p}.split"), y, &[half, half], 1));
-        for (i, b) in c.blocks.iter().enumerate() {
+        for (i, b) in blocks.iter().enumerate() {
             let (prev, q) = (parts.last().expect("two halves"), format!("{p}.block{i}"));
             parts.push(match b {
                 C3k2Block::Bottleneck(b) => self.bottleneck(&q, b, prev)?,
@@ -43,7 +55,7 @@ impl Graph {
             });
         }
         let cat = self.concat(&format!("{p}.cat"), &parts, 1);
-        self.conv(&format!("{p}.cv2"), &c.cv2, &cat)
+        self.conv(&format!("{p}.cv2"), cv2, &cat)
     }
 
     pub(super) fn sppf(&mut self, p: &str, s: &Sppf, x: &str) -> Result<String> {

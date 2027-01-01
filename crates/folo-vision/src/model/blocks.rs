@@ -163,6 +163,13 @@ macro_rules! match_c3k2 {
     };
 }
 
+impl C3k2Block {
+    /// `C3k(c→c, n=2, e=0.5)`.
+    pub(super) fn c3k(c: usize, init: &mut LayerInit) -> Self {
+        C3k2Block::C3k(C3k::build(c, c, 2, 0.5, init))
+    }
+}
+
 impl Module for C3k2Block {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         match_c3k2!(self, |b| b.visit_children(f))
@@ -237,7 +244,7 @@ impl C3k2 {
         let blocks = (0..n)
             .map(|_| {
                 if c3k {
-                    C3k2Block::C3k(C3k::build(c, c, 2, 0.5, init))
+                    C3k2Block::c3k(c, init)
                 } else {
                     C3k2Block::Bottleneck(Bottleneck::build(c, c, 0.5, init))
                 }
@@ -258,21 +265,25 @@ impl C3k2 {
     }
 
     fn finish(&self, y: Tensor) -> Result<Tensor> {
-        // `cat(split(y), b_1, ..)` is `cat(y, b_1, ..)`: cv2 reads y whole, and the chain starts on its
-        // second half (a channel slice, read in place by the CPU conv).
-        let mut outs: Vec<Tensor> = Vec::with_capacity(self.blocks.len());
-        for b in self.blocks.iter() {
-            let next = match outs.last() {
-                Some(prev) => b.forward(prev)?,
-                None => b.forward(&y.narrow(1, self.c, self.c)?)?,
-            };
-            outs.push(next);
-        }
-        let mut parts = Vec::with_capacity(1 + outs.len());
-        parts.push(&y);
-        parts.extend(&outs);
-        self.cv2.forward_cat(&parts)
+        csp_chain(y, self.c, self.blocks.items(), &self.cv2)
     }
+}
+
+/// `cv2(cat(y, b_1, .., b_n))`: a chain of `blocks` on the second half (`c` channels) of `y`. `cat(split(y), b_1, ..)` is
+/// `cat(y, b_1, ..)`: `cv2` reads `y` whole, and the chain starts on a channel slice, read in place by the CPU conv.
+pub(super) fn csp_chain(y: Tensor, c: usize, blocks: &[C3k2Block], cv2: &ConvBnAct) -> Result<Tensor> {
+    let mut outs: Vec<Tensor> = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        let next = match outs.last() {
+            Some(prev) => b.forward(prev)?,
+            None => b.forward(&y.narrow(1, c, c)?)?,
+        };
+        outs.push(next);
+    }
+    let mut parts = Vec::with_capacity(1 + outs.len());
+    parts.push(&y);
+    parts.extend(&outs);
+    cv2.forward_cat(&parts)
 }
 
 impl_module_children!(C3k2 => cv1, cv2, (flat blocks));

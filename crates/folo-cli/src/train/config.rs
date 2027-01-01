@@ -148,7 +148,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "v2_spd_stem": null, "v2_fullpad": null, "v2_fdr_loops": null,
             "v2_mhc_neck": null, "v2_wide_p5": null,
             "v2_spatial_pe": null, "v2_area_attn": null, "v2_aifi_layers": null, "v2_psa_p5": null,
-            "v2_light_cls": null, "v2_fdr_cls_ctx": null,
+            "v2_light_cls": null, "v2_deep_stages": null, "v2_fdr_cls_ctx": null,
             "v2_fdr_edge_sample": null,
             "v2_vit_backbone": null, "v2_sparse_refine_k": null, "v2_sparse_refine_layers": null,
             "v2_sparse_refine_iter": null,

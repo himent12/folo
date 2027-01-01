@@ -109,6 +109,9 @@ impl Graph {
     }
 
     fn folo_after_projection(&mut self, p: &str, blk: &FoloBlock, y: &str) -> Result<String> {
+        if !blk.deep.is_empty() {
+            return self.csp_after_projection(p, &blk.cv1, &blk.cv2, blk.deep.items(), y);
+        }
         let (c_mid, m) = (blk.c_mid as i64, blk.reps.len());
         let mid_idx = (m >= 3).then(|| m / 2 - 1);
         let mut cur = self.slice_axis(&format!("{p}.half"), y, 1, c_mid, 2 * c_mid);

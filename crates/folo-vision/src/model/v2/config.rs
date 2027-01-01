@@ -101,6 +101,10 @@ pub struct FoloV2Config {
     /// omitted on serde when `0`).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub light_cls: usize,
+    /// Nested `C3k` blocks (V1's stage) in place of the dense `3×3` layers of `backbone.stage4` and `backbone.stage5`
+    /// (`0` = the dense layers; omitted on serde when `0`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub deep_stages: usize,
     /// Inject zero-initialized `ClsBranchV2` feature context (`Conv1×1(c_cls → c_box, bias=false)`) into
     /// `LoopedFdrHead::step_hidden` when `fdr_loops > 0` (`false` = disabled; omitted on serde when `false`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -163,6 +167,7 @@ impl FoloV2Config {
             aifi_layers: 0,
             psa_p5: false,
             light_cls: 0,
+            deep_stages: 0,
             fdr_cls_ctx: false,
             fdr_edge_sample: false,
             vit_backbone: None,
@@ -212,6 +217,8 @@ impl FoloV2Config {
         pub fn with_psa_p5(psa_p5: bool);
         /// Set the width of V1's depthwise-separable class branch (`0` = the dense branch).
         pub fn with_light_cls(light_cls: usize);
+        /// Put this many nested `C3k` blocks into stages 4 and 5 (`0` = the dense `3×3` layers).
+        pub fn with_deep_stages(deep_stages: usize);
         /// Enable or disable classification-context injection into `LoopedFdrHead`.
         pub fn with_fdr_cls_ctx(fdr_cls_ctx: bool);
         /// Enable or disable differentiable 4-edge bilinear feature sampling inside `LoopedFdrHead`.
@@ -261,6 +268,7 @@ impl FoloV2Config {
         mc.aifi_layers = (self.aifi_layers > 0).then_some(self.aifi_layers as u32);
         mc.psa_p5 = self.psa_p5.then_some(true);
         mc.light_cls = (self.light_cls > 0).then_some(self.light_cls as u32);
+        mc.deep_stages = (self.deep_stages > 0).then_some(self.deep_stages as u32);
         mc.fdr_cls_ctx = self.fdr_cls_ctx.then_some(true);
         mc.fdr_edge_sample = self.fdr_edge_sample.then_some(true);
         mc.vit_backbone = self.vit_backbone.clone();
@@ -309,6 +317,7 @@ impl FoloV2Config {
             aifi_layers: mc.aifi_layers.unwrap_or(0) as usize,
             psa_p5: mc.psa_p5.unwrap_or(false),
             light_cls: mc.light_cls.unwrap_or(0) as usize,
+            deep_stages: mc.deep_stages.unwrap_or(0) as usize,
             fdr_cls_ctx: mc.fdr_cls_ctx.unwrap_or(false),
             fdr_edge_sample: mc.fdr_edge_sample.unwrap_or(false),
             vit_backbone: mc.vit_backbone.clone(),
@@ -352,6 +361,11 @@ impl FoloV2Config {
             self.light_cls == 0 || (16..=4096).contains(&self.light_cls),
             "light_cls must be 0 or in 16..=4096, got {}",
             self.light_cls
+        );
+        check!(
+            self.deep_stages <= 4 && (self.deep_stages == 0 || self.vit_backbone.is_none()),
+            "deep_stages must be in 0..=4 and needs the CNN backbone, got {}",
+            self.deep_stages
         );
         check!(
             !self.psa_p5 || (!self.spatial_pe && self.vit_backbone.is_none()),

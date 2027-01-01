@@ -21,7 +21,7 @@ use folo_nn::{
 };
 
 use crate::model::attn_simd::{self, BorrowedF32, is_cpu_f32, with_stack_or_heap};
-use crate::model::blocks::{Fuse, Init, impl_fuse, impl_module_children};
+use crate::model::blocks::{C3k2Block, Fuse, Init, csp_chain, impl_fuse, impl_module_children};
 use crate::model::init::LayerInit;
 use crate::model::v2::mhc::scale_feature_with_f32_gate;
 
@@ -336,6 +336,8 @@ pub struct FoloBlock {
     pub cv1: ConvBnAct,
     /// `m` sequential [`WsQARepConv3x3`] layers (`c_mid → c_mid`).
     pub reps: ModuleList<WsQARepConv3x3>,
+    /// V1's nested `C3k(c_mid → c_mid)` blocks in place of `reps` (empty by default); `cv2` reads the output of each.
+    pub deep: ModuleList<C3k2Block>,
     /// `Conv((2 + taps)·c_mid → c2, 1×1)` with SiLU (`taps = 1` for `m <= 2`, else `2`).
     pub cv2: ConvBnAct,
     /// Mid-branch width (`% 16 == 0`).
@@ -354,7 +356,16 @@ impl FoloBlock {
         let cv1 = init.conv(c1, 2 * c_mid, 1, 1);
         let reps = (0..m).map(|_| WsQARepConv3x3::build(c_mid, c_mid, init)).collect();
         let cv2 = init.conv((2 + taps) * c_mid, c2, 1, 1);
-        FoloBlock { cv1, reps: ModuleList::with_prefix("rep", reps), cv2, c_mid }
+        let deep = ModuleList::with_prefix("block", Vec::new());
+        FoloBlock { cv1, reps: ModuleList::with_prefix("rep", reps), deep, cv2, c_mid }
+    }
+
+    /// The same stage with `n` nested `C3k` blocks (V1's `C3k2`) in place of the dense `3×3` layers.
+    pub(super) fn build_deep(c1: usize, c2: usize, n: usize, c_mid: usize, init: &mut LayerInit) -> Self {
+        let cv1 = init.conv(c1, 2 * c_mid, 1, 1);
+        let cv2 = init.conv((2 + n) * c_mid, c2, 1, 1);
+        let deep = ModuleList::with_prefix("block", (0..n).map(|_| C3k2Block::c3k(c_mid, init)).collect());
+        FoloBlock { cv1, reps: ModuleList::with_prefix("rep", Vec::new()), deep, cv2, c_mid }
     }
 
     /// Forward reading concatenated inputs `xs` without materialising `cat(xs)` when fused.
@@ -372,6 +383,9 @@ impl FoloBlock {
     }
 
     fn finish(&self, y: Tensor) -> Result<Tensor> {
+        if !self.deep.is_empty() {
+            return csp_chain(y, self.c_mid, self.deep.items(), &self.cv2);
+        }
         let m = self.reps.len();
         let mid_idx = if m >= 3 { Some(m / 2 - 1) } else { None };
         let mut cur = y.narrow(1, self.c_mid, self.c_mid)?;
@@ -389,8 +403,8 @@ impl FoloBlock {
     }
 }
 
-impl_module_children!(FoloBlock => cv1, (flat reps), cv2);
-impl_fuse!(FoloBlock => cv1, reps, cv2);
+impl_module_children!(FoloBlock => cv1, (flat reps), (flat deep), cv2);
+impl_fuse!(FoloBlock => cv1, reps, deep, cv2);
 
 impl Forward for FoloBlock {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {

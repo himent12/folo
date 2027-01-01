@@ -28,6 +28,7 @@ impl TrainConfig {
             || self.v2_fdr_loops.is_some()
             || self.v2_aifi_layers.is_some()
             || self.v2_light_cls.is_some()
+            || self.v2_deep_stages.is_some()
             || self.v2_vit_backbone.is_some()
             || self.v2_sparse_refine_k.is_some()
             || self.v2_sparse_refine_layers.is_some()
@@ -141,7 +142,7 @@ impl TrainConfig {
         }
         check!(
             self.is_v2() || !self.has_v2_overrides(),
-            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_psa_p5 / v2_light_cls / v2_fdr_cls_ctx / v2_fdr_edge_sample / v2_vit_backbone / v2_sparse_refine_k / v2_sparse_refine_layers / v2_sparse_refine_iter apply only to folo2-* models"
+            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_psa_p5 / v2_light_cls / v2_deep_stages / v2_fdr_cls_ctx / v2_fdr_edge_sample / v2_vit_backbone / v2_sparse_refine_k / v2_sparse_refine_layers / v2_sparse_refine_iter apply only to folo2-* models"
         );
         check!(
             !(self.v2_fdr_edge_sample == Some(true) && self.v2_fdr_loops == Some(0)),

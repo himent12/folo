@@ -7,7 +7,7 @@ use folo_nn::Result;
 
 use crate::model::v2::{FoloBlock, FoloV2Model, HyperContext};
 
-use super::{Exec, NameBuf, run_conv, sppf};
+use super::{Exec, NameBuf, csp_with_cv2, run_conv, sppf};
 
 fn folo_block_with_cv2<E: Exec, R>(
     e: &mut E,
@@ -16,6 +16,9 @@ fn folo_block_with_cv2<E: Exec, R>(
     xs: &[&E::A],
     run_cv2: impl FnOnce(&mut E, &str, &[&E::A]) -> Result<R>,
 ) -> Result<R> {
+    if !b.deep.is_empty() {
+        return csp_with_cv2(e, nb, (&b.cv1, &b.cv2), b.deep.items(), xs, run_cv2);
+    }
     let cv2_f32 = nb.wants_f32_field(e, "cv2", &b.cv2);
     let first_rep_f32 =
         b.reps.items().first().is_none_or(|first| nb.with_rep(0, |nb| e.wants_f32_rep(nb.as_str(), first)));

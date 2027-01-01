@@ -54,6 +54,12 @@ fn hash_folo_block(h: &mut FnvHasher, b: &FoloBlock) {
     hash_cba(h, &b.cv1);
     (b.c_mid, b.reps.len()).hash(h);
     b.reps.iter().for_each(|r| hash_rep(h, r));
+    b.deep.len().hash(h);
+    b.deep.for_each_module(&mut |_, m| {
+        if let Some(c) = (m as &dyn std::any::Any).downcast_ref::<ConvBnAct>() {
+            hash_cba(h, c);
+        }
+    });
     hash_cba(h, &b.cv2);
 }
 

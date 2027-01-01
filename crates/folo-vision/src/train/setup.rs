@@ -671,6 +671,7 @@ pub(crate) fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
         (cfg.v2_fdr_loops, &mut mc.fdr_loops),
         (cfg.v2_aifi_layers, &mut mc.aifi_layers),
         (cfg.v2_light_cls, &mut mc.light_cls),
+        (cfg.v2_deep_stages, &mut mc.deep_stages),
         (cfg.v2_sparse_refine_k, &mut mc.sparse_refine_k),
         (cfg.v2_sparse_refine_layers, &mut mc.sparse_refine_layers),
     ] {
@@ -775,6 +776,7 @@ pub(super) fn resolve_transfer_config(
                 aifi_layers: src.aifi_layers,
                 psa_p5: src.psa_p5,
                 light_cls: src.light_cls,
+                deep_stages: src.deep_stages,
                 fdr_cls_ctx: src.fdr_cls_ctx,
                 fdr_edge_sample: src.fdr_edge_sample,
                 vit_backbone: src.vit_backbone.clone(),

@@ -292,6 +292,10 @@ pub struct ModelConfig {
     /// FOLO v2 only: V1's depthwise-separable class branch with this many channels (`None` = the dense branch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light_cls: Option<u32>,
+    /// FOLO v2 only: this many nested `C3k` blocks (V1's stage) in place of the dense `3×3` layers of `backbone.stage4`
+    /// and `backbone.stage5` (`None` = the dense layers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_stages: Option<u32>,
     /// FOLO v2 only: inject `ClsBranchV2` feature context into `LoopedFdrHead` (`None` or `Some(false)` = disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fdr_cls_ctx: Option<bool>,
@@ -348,6 +352,7 @@ impl ModelConfig {
             aifi_layers: None,
             psa_p5: None,
             light_cls: None,
+            deep_stages: None,
             fdr_cls_ctx: None,
             fdr_edge_sample: None,
             vit_backbone: None,
@@ -430,10 +435,11 @@ impl ModelConfig {
                         && self.fdr_loops.is_none()
                         && self.aifi_layers.is_none()
                         && self.light_cls.is_none()
+                        && self.deep_stages.is_none()
                         && self.vit_backbone.is_none()
                         && self.sparse_refine_k.is_none()
                         && self.sparse_refine_layers.is_none(),
-                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck, wide_p5, spatial_pe, area_attn, aifi_layers, psa_p5, light_cls, fdr_cls_ctx, fdr_edge_sample, vit_backbone, sparse_refine_k, sparse_refine_layers, sparse_refine_iter) are not valid for family `folo`"
+                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck, wide_p5, spatial_pe, area_attn, aifi_layers, psa_p5, light_cls, deep_stages, fdr_cls_ctx, fdr_edge_sample, vit_backbone, sparse_refine_k, sparse_refine_layers, sparse_refine_iter) are not valid for family `folo`"
                 );
                 Some(scale_row(&self.scale))
             }
@@ -458,6 +464,11 @@ impl ModelConfig {
                     self.light_cls.is_none_or(|c| (16..=4096).contains(&c)),
                     "light_cls must be in 16..=4096, got {:?}",
                     self.light_cls
+                );
+                check!(
+                    self.deep_stages.is_none_or(|n| (1..=4).contains(&n) && self.vit_backbone.is_none()),
+                    "deep_stages must be in 1..=4 and needs the CNN backbone, got {:?}",
+                    self.deep_stages
                 );
                 check!(
                     !self.psa_p5.unwrap_or(false)

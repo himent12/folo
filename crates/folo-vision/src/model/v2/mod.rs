@@ -170,13 +170,13 @@ pub struct BackboneV2 {
     pub stage3: FoloBlock,
     /// Layer 5: `Conv(c4 → c5, 3×3, s=2)`, P4/16.
     pub down4: ConvBnAct,
-    /// Layer 6: `FoloBlock(c5 → c6, bb_m, c_mid = c6 / 2)` (P4 tap).
+    /// Layer 6: `FoloBlock(c5 → c6, bb_m, c_mid = c6 / 2)` (P4 tap), with nested `C3k` blocks for `deep_stages`.
     pub stage4: FoloBlock,
     /// Optional P4 Area Self-Attention (`A2`) with `DWConv7×7` PE applied after `stage4` (`area_attn`).
     pub area_attn: Option<AreaAttentionBlock>,
     /// Layer 7: `Conv(c6 → c7, 3×3, s=2)`, P5/32.
     pub down5: ConvBnAct,
-    /// Layer 8: `FoloBlock(c7 → c8, stage5_m, c_mid = c8 / 2)`.
+    /// Layer 8: `FoloBlock(c7 → c8, stage5_m, c_mid = c8 / 2)`, with nested `C3k` blocks for `deep_stages`.
     pub stage5: FoloBlock,
     /// Layer 9: `SPPF(c8 → c9, k=5)`.
     pub sppf: Sppf,
@@ -295,6 +295,10 @@ impl FoloV2Model {
                 .ok_or_else(|| Error::Invalid(format!("FoloV2Model: unknown vit_backbone `{vit_name}`")))?;
             V2Backbone::Vit(Box::new(VitStaBackbone::build(spec, config.in_channels, [c1, c4, c6, c9], i)?))
         } else {
+            let stage = |c1, c2, m, i: &mut LayerInit| match config.deep_stages {
+                0 => FoloBlock::build(c1, c2, m, c2 / 2, i),
+                n => FoloBlock::build_deep(c1, c2, n, c2 / 2, i),
+            };
             let stage2 = if config.is_legacy_spec() {
                 Stage2V2::RepList(ModuleList::with_prefix(
                     "rep",
@@ -310,10 +314,10 @@ impl FoloV2Model {
                 down3: i.conv(c1, c3, 3, 2),
                 stage3: FoloBlock::build(c3, c4, s.bb_m, c3 / 2, i),
                 down4: i.conv(c4, c5, 3, 2),
-                stage4: FoloBlock::build(c5, c6, s.bb_m, c6 / 2, i),
+                stage4: stage(c5, c6, s.bb_m, i),
                 area_attn: None,
                 down5: i.conv(c6, c7, 3, 2),
-                stage5: FoloBlock::build(c7, c8, s.stage5_m, c8 / 2, i),
+                stage5: stage(c7, c8, s.stage5_m, i),
                 sppf: Sppf::build(c8, c9, 5, i),
                 hyper: (!config.psa_p5).then(|| HyperContext::build(c9, s.hyper_edges, config.spatial_pe, i)),
                 psa: config.psa_p5.then(|| C2Psa::build(c9, 1, i)).transpose()?,

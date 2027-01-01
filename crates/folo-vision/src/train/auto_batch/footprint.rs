@@ -423,6 +423,10 @@ impl ModelStats {
         self.add_cat(cat_c, h);
         self.pw(cat_c, c2, h);
     }
+    /// Stage 4 or 5 of the v2 backbone: `m` dense layers, or `deep` nested `C3k` blocks.
+    fn v2_stage(&mut self, c1: usize, c2: usize, m: usize, deep: usize, h: usize) {
+        if deep > 0 { self.c3k2(c1, c2, deep, true, 0.5, h) } else { self.folo_block(c1, c2, m, c2 / 2, h) }
+    }
     fn hyper_context(&mut self, c5: usize, m_edges: usize, spatial_pe: bool, h: usize) {
         let c_g = c5 / 2;
         self.pw(c5, m_edges + c_g, h);
@@ -659,12 +663,12 @@ fn analyze_folo_v2_model(
         st.conv(c1, c3, 3, 1, h8);
         st.folo_block(c3, c4, s.bb_m, c3 / 2, h8);
         st.conv(c4, c5, 3, 1, h16);
-        st.folo_block(c5, c6, s.bb_m, c6 / 2, h16);
+        st.v2_stage(c5, c6, s.bb_m, cfg.deep_stages, h16);
         if cfg.area_attn {
             st.area_attn(c6, h16);
         }
         st.conv(c6, c7, 3, 1, h32);
-        st.folo_block(c7, c8, s.stage5_m, c8 / 2, h32);
+        st.v2_stage(c7, c8, s.stage5_m, cfg.deep_stages, h32);
         st.sppf(c8, c9, h32);
         if cfg.psa_p5 {
             st.c2psa(c9, 1, h32);

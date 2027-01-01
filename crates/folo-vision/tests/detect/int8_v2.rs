@@ -32,6 +32,7 @@ fn folo2_int8_variants_rgb0_sensitivity_and_fp32_parity() {
         ("v2-conv-stem", FoloV2Config::new("n", 4).unwrap().with_spd_stem(false)),
         ("v2-plus-midtap", FoloV2Config::new("n", 4).unwrap().with_plus(true)),
         ("v2-no-fullpad", FoloV2Config::new("n", 4).unwrap().with_fullpad(false)),
+        ("v2-deep-stages", FoloV2Config::new("n", 4).unwrap().with_deep_stages(2)),
     ] {
         let m = fused_v2(cfg, 101, Some(&x_cal));
         let cal = calibrate_v2(&m, &x_cal, Method::MinMax);

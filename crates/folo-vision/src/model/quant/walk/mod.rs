@@ -415,22 +415,33 @@ fn c3k2_with_cv2<E: Exec, R>(
     xs: &[&E::A],
     run_cv2: impl FnOnce(&mut E, &str, &[&E::A]) -> Result<R>,
 ) -> Result<R> {
-    let cv2_f32 = nb.wants_f32_field(e, "cv2", &b.cv2);
-    let first_blk_f32 =
-        b.blocks.items().first().is_none_or(|first| nb.with_block(0, |nb| block_entry_is_f32(e, nb, first)));
+    csp_with_cv2(e, nb, (&b.cv1, &b.cv2), b.blocks.items(), xs, run_cv2)
+}
 
-    let y = nb.run_conv_field(e, "cv1", &b.cv1, xs, None, cv2_f32 && first_blk_f32)?;
+/// A stage whose `blocks` run in a chain on the second half of `cv1`'s output. `cv2` reads that output and every block's.
+pub(super) fn csp_with_cv2<E: Exec, R>(
+    e: &mut E,
+    nb: &mut NameBuf,
+    (cv1, cv2): (&ConvBnAct, &ConvBnAct),
+    blocks: &[C3k2Block],
+    xs: &[&E::A],
+    run_cv2: impl FnOnce(&mut E, &str, &[&E::A]) -> Result<R>,
+) -> Result<R> {
+    let cv2_f32 = nb.wants_f32_field(e, "cv2", cv2);
+    let first_blk_f32 =
+        blocks.first().is_none_or(|first| nb.with_block(0, |nb| block_entry_is_f32(e, nb, first)));
+
+    let y = nb.run_conv_field(e, "cv1", cv1, xs, None, cv2_f32 && first_blk_f32)?;
     if !cv2_f32 {
         e.ensure_u8(&y)?;
     }
 
-    let c = b.cv1.conv.config().out_channels / 2;
-    let n_blocks = b.blocks.len();
+    let c = cv1.conv.config().out_channels / 2;
+    let n_blocks = blocks.len();
     let mut outs = BlockOuts::with_capacity(n_blocks);
-    for (j, blk) in b.blocks.iter().enumerate() {
+    for (j, blk) in blocks.iter().enumerate() {
         let next_f32 = cv2_f32
-            && (j + 1 >= n_blocks
-                || nb.with_block(j + 1, |nb| block_entry_is_f32(e, nb, &b.blocks.items()[j + 1])));
+            && (j + 1 >= n_blocks || nb.with_block(j + 1, |nb| block_entry_is_f32(e, nb, &blocks[j + 1])));
         let first;
         let src = match outs.last() {
             Some(prev) => prev,

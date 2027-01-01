@@ -284,6 +284,9 @@ pub struct TrainConfig {
     /// FOLO v2 only: override `FoloV2Config::light_cls` (width of V1's class branch, `0` = dense) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_light_cls: Option<usize>,
+    /// FOLO v2 only: override `FoloV2Config::deep_stages` (nested `C3k` blocks in stages 4 and 5, `0` = dense) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_deep_stages: Option<usize>,
     /// FOLO v2 only: override `FoloV2Config::fdr_cls_ctx` (cls-context injection in `LoopedFdrHead`) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_fdr_cls_ctx: Option<bool>,
@@ -473,6 +476,7 @@ impl Default for TrainConfig {
             v2_aifi_layers: None,
             v2_psa_p5: None,
             v2_light_cls: None,
+            v2_deep_stages: None,
             v2_fdr_cls_ctx: None,
             v2_fdr_edge_sample: None,
             v2_vit_backbone: None,
