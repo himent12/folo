@@ -18,17 +18,21 @@ use super::{
 use crate::error::{Error, Result};
 use crate::loss::BoxLossKind;
 
-/// Opens the checkpoint that a run continues from. If its content is unreadable, the error names the file and says what
-/// to do. That is part of the message because the server shows a failed run's message only.
+/// Opens the checkpoint that a run continues from. If its content is unreadable, the error names the file, and says what
+/// to do about a damaged one. That is part of the message because the server shows a failed run's message only.
 pub fn open_checkpoint(path: &Path) -> Result<ModelFile> {
     use folo_nn::Error::{Format, Load, Metadata};
-    ModelFile::open(path).map_err(|e| match e {
-        Format(_) | Metadata(_) | Load(_) => Error::Nn(Load(format!(
-            "{} is damaged, incomplete or not a checkpoint ({e}); if it was copied here, copy it again",
-            folo_api::json::path(path)
-        ))),
-        e => e.into(),
-    })
+    let shown = || folo_api::json::path(path);
+    let file = ModelFile::open(path).map_err(|e| match e {
+        Format(_) => Load(format!(
+            "{} is damaged, incomplete or not a checkpoint; if it was copied here, copy it again ({e})",
+            shown()
+        )),
+        // An intact file of a newer format or another task also ends here, and a new copy would not help.
+        Metadata(reason) => Metadata(format!("{}: {reason}", shown())),
+        e => e,
+    })?;
+    Ok(file)
 }
 
 impl Trainer {
