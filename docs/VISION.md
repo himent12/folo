@@ -1101,10 +1101,15 @@ let tracks = tracker.update(&detections);
 - Such updates would also say that all objects are gone, and `skip_frames` does not. Tracks that are not confirmed yet
   stay, and ByteTrack and BoT-SORT can still match an active track to a low score.
 - ByteTrack also helps a track that it has seen only once and that has no speed yet. Before the matching, such a track
-  heads for its nearest free box of the same class: at most 1.5 times its height away per 30 frames, and 0.7 to 1.43
-  times as high. An older track keeps the box that it overlaps most, if the IoU is at least 0.3. So somebody who walks
-  keeps their ID at two or three results per second. With one to three seconds between two results, fast objects can pass
-  their ID to another one more often than without this step. It is left out after more than 90 skipped frames.
+  heads for its nearest free box with a score of at least `high_thresh`. So somebody who walks can keep their ID at two
+  or three results per second.
+  - The box has the same class, unless `class_aware` is off. It is at most 1.5 times the track's height away per 30
+    frames and 0.7 to 1.43 times as high. With both centers at the same place, its IoU with the track's last box reaches
+    `match_iou`, or `tentative_match_iou` if the track isn't confirmed yet.
+  - A box isn't free if it is the one that an older track overlaps most, with an IoU of at least 0.3. This only counts
+    for the speed: the matching can still give the box to any track.
+  - With one to three seconds between two results, fast objects can pass their ID to another one more often than without
+    this step. It is left out after more than 90 skipped frames.
 - After a pause longer than `track_buffer`, an active track that is not found at once has one more update to be found,
   unless `track_buffer` is 0. One that was lost before the pause has only the first update.
 - Several calls add up until the next update, and `reset` clears them. An update that returns an error does not use them

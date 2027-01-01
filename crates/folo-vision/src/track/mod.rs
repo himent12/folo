@@ -308,7 +308,7 @@ impl ByteTracker {
         let found = detections.iter().enumerate().map(Candidate::<Xyxy>::new);
         let valid = canonical(found, self.cfg.low_thresh);
         let high = valid.partition_point(|d| d.score >= self.cfg.high_thresh);
-        self.store.give_first_speed(&valid[..high], self.cfg.class_aware);
+        self.store.give_first_speed(&valid[..high], &self.cfg);
         for t in self.store.iter_mut() {
             let prev_center = (!priors.is_empty()).then(|| t.kalman.center());
             t.advance(frames);

@@ -327,6 +327,41 @@ fn a_track_seen_once_only_takes_a_box_that_can_be_its_own() {
     }
 }
 
+/// A box that the matching would refuse, even right on top of the track, does not pull the track away.
+#[test]
+fn a_track_seen_once_stays_where_it_is_for_a_box_that_it_cannot_match() {
+    let mut tracker = ByteTracker::default();
+    tracker.update(&[person(0.0)]);
+    let narrow = det(67.0, 100.0, 73.0, 200.0, 0.55, 0);
+    tracker.skip_frames(10);
+    let tracks = tracker.update(&[narrow, Detection { score: 0.4, ..person(0.0) }]);
+    assert_eq!(tracks.iter().map(|t| (t.track_id, t.bbox.x1)).collect::<Vec<_>>(), [(1, 0.0)]);
+
+    // The other box is on the left and a little farther away. It only gets the track if the near one can't.
+    for (min_hits, width, height, follow) in [
+        (1, 8.1, 100.0, true),
+        (1, 7.9, 100.0, false),
+        (1, 199.0, 100.0, true),
+        (1, 201.0, 100.0, false),
+        (1, 9.0, 142.0, true),
+        (1, 8.6, 142.0, false),
+        (1, 11.3, 72.0, true),
+        (1, 10.9, 72.0, false),
+        (1, 11.9, 100.0, true),
+        (2, 11.9, 100.0, false),
+        (2, 12.1, 100.0, true),
+    ] {
+        let mut tracker = ByteTracker::new(TrackConfig { min_hits, ..Default::default() }).unwrap();
+        tracker.update(&[person(200.0)]);
+        let (w, h) = (width / 2.0, height / 2.0);
+        let near = det(270.0 - w, 150.0 - h, 270.0 + w, 150.0 + h, 0.9, 0);
+        tracker.skip_frames(10);
+        let tracks = tracker.update(&[near, person(146.0)]);
+        let first = tracks.iter().find(|t| t.track_id == 1).unwrap();
+        assert_eq!(first.bbox.center().0 > 220.0, follow, "{min_hits} {width} {height}");
+    }
+}
+
 #[test]
 fn a_track_that_waits_for_its_second_detection_takes_the_next_box_too() {
     let mut tracker = ByteTracker::new(TrackConfig { min_hits: 2, ..Default::default() }).unwrap();

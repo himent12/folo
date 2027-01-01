@@ -7,9 +7,10 @@ use std::ops::RangeInclusive;
 
 use crate::boxes::{IouKind, Xyxy, iou};
 
+use super::TrackConfig;
 use super::kalman::{BoxFilter, SidesFilter, center_size};
 use super::shape::Candidate;
-use super::store::{Track, TrackStore};
+use super::store::{Track, TrackState, TrackStore};
 
 /// After more skipped frames than this, the nearest box is only a guess.
 const MOST_SKIPPED: u64 = 90;
@@ -27,7 +28,7 @@ fn is_new(track: &Track) -> bool {
 impl TrackStore {
     /// Lets every track that was seen only once, in the last update, head for its nearest free box in `found`. It runs
     /// between [`TrackStore::begin`] and the move of the tracks. The matching then decides as always.
-    pub(super) fn give_first_speed(&mut self, found: &[Candidate<Xyxy>], class_aware: bool) {
+    pub(super) fn give_first_speed(&mut self, found: &[Candidate<Xyxy>], cfg: &TrackConfig) {
         // One of the frames is that of this update.
         let frames = self.frames;
         if !(2..=MOST_SKIPPED + 1).contains(&frames)
@@ -35,7 +36,7 @@ impl TrackStore {
         {
             return;
         }
-        let fits = |track: &Track, det: &Candidate<Xyxy>| !class_aware || track.class_id == det.class;
+        let fits = |track: &Track, det: &Candidate<Xyxy>| !cfg.class_aware || track.class_id == det.class;
 
         let mut kept = vec![false; found.len()];
         for track in self.tracked.iter().chain(&self.tentative).chain(&self.lost).filter(|t| !is_new(t)) {
@@ -55,13 +56,20 @@ impl TrackStore {
             self.tracked.iter_mut().chain(&mut self.tentative).filter(|t| is_new(t)).collect();
         let mut pairs = Vec::new();
         for (i, track) in new.iter().enumerate() {
-            let [cx, cy, _, height] = track.kalman.sides();
-            let height = height.max(1.0);
+            let [cx, cy, width, height] = track.kalman.sides();
+            let least = match track.state {
+                TrackState::Tentative => cfg.tentative_match_iou,
+                _ => cfg.match_iou,
+            };
             for (k, det) in found.iter().enumerate().filter(|&(k, det)| !kept[k] && fits(track, det)) {
-                let [x, y, _, h] = center_size(det.bbox);
+                let [x, y, w, h] = center_size(det.bbox);
                 let (dx, dy) = (x - cx, y - cy);
-                let distance = dx.hypot(dy) / height;
-                if distance <= REACH * frames as f64 && HEIGHTS.contains(&(h / height)) {
+                let (distance, ratio) = (dx.hypot(dy) / height.max(1.0), h / height.max(1.0));
+                // The IoU after the move, when both centers are the same. If the matching would refuse the pair, the
+                // track must not leave its place, where a box with a low score can still be its own.
+                let both = width.min(w) * height.min(h);
+                let overlap = both / (width * height + w * h - both);
+                if distance <= REACH * frames as f64 && HEIGHTS.contains(&ratio) && overlap >= least as f64 {
                     pairs.push((distance, i, k, [dx, dy]));
                 }
             }
