@@ -172,6 +172,8 @@ impl GpuContext {
         }
         let (slot_of, slots) = alias_internal_intervals(&intervals);
         layouts.push(Layout { slot_of, slots, schedule: None });
+        // First, because both orders need it: a larger order may not take its place.
+        let params = self.params_buffer(&rec.ops).map_err(|e| e.to_string())?;
         // Side by side needs more memory. Without room for it, the plan keeps the recorded order.
         let (mut refusal, mut held) = (String::new(), Vec::new());
         let found = layouts.into_iter().find_map(|layout| {
@@ -187,7 +189,7 @@ impl GpuContext {
         });
         let Some((Layout { slot_of, schedule, .. }, pinned, internal)) = found else { return Err(refusal) };
         let mut frozen = self
-            .freeze_mapped(&rec.ops, |op_idx, b| {
+            .freeze_mapped(&rec.ops, params, |op_idx, b| {
                 let id = id_of(b);
                 match classify(b, id, op_idx).expect("classified in first pass") {
                     BufRole::Input(k) => Buf::Input(k),
@@ -294,7 +296,7 @@ impl GpuContext {
         for (slot, buf) in slots.iter().zip(&adopted) {
             let b = match buf {
                 Some(b) => b.clone(),
-                None => match self.new_plan_buffer(slot) {
+                None => match self.create_plan_buffer("folo-gpu plan intermediate", slot.size, slot.usage) {
                     Ok(b) => b,
                     Err(e) => {
                         held.extend(adopted.into_iter().flatten());
@@ -306,13 +308,5 @@ impl GpuContext {
             internal.push(b);
         }
         Ok(internal)
-    }
-
-    fn new_plan_buffer(&self, slot: &BufferSlot) -> Result<wgpu::Buffer> {
-        #[cfg(test)]
-        if self.inner.fail_plan_buffer.swap(false, Ordering::Relaxed) {
-            return Err(crate::error::GpuError::OutOfMemory("asked for by a test".into()));
-        }
-        self.try_create_buf_oom("folo-gpu plan intermediate", slot.size, slot.usage, false)
     }
 }

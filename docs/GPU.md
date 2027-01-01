@@ -399,7 +399,8 @@ buffers, so in the recorded order nearly every step waits for the one before it,
 level is one more than the highest level it depends on, by the declared access of every kernel (read after write, write
 after read, write after write; a buffer counts as one unit). A replay runs level after level: one
 `transition_resources` call announces what the level reads, and its second and later steps write buffers that the pass
-has not used yet. So a level needs one barrier. wgpu still tracks every buffer and adds any barrier that is missing.
+has not used yet. So a level usually needs one barrier; each further step that changes an existing buffer in place adds
+one. wgpu still tracks every buffer and adds any barrier that is missing.
 The results keep their bits. How much time it saves has not been measured reliably yet, so it stays off.
 
 - The plan holds more memory, because those buffers can't be reused within the pass: in f16 at 640 and batch 1 about
@@ -407,6 +408,7 @@ The results keep their bits. How much time it saves has not been measured reliab
   the plan keeps the recorded order.
 - Every order is checked when its plan is built, in release builds too. No step may touch a buffer that another step of
   its level writes, and every step must find the values it found in the recording. Otherwise the recorded order stays.
+- A level is never split between two command buffers, so one can hold more steps than the flush interval.
 - A replay starts its own compute pass. Plans shorter than a batch submit the open batch before they start, once it holds
   a full batch.
 - `transition_resources` does nothing in a browser, so levels bring nothing there.

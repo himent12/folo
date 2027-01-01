@@ -515,7 +515,7 @@ impl GpuContext {
                 #[cfg(test)]
                 pipeline_sets: AtomicU64::new(0),
                 #[cfg(test)]
-                fail_plan_buffer: AtomicBool::new(false),
+                plan_room: AtomicU64::new(u64::MAX),
             }),
         };
         if env_flag(super::ENV_NO_BIND_CACHE) {

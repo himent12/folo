@@ -3,10 +3,13 @@
 //! wgpu puts a barrier before a dispatch whose buffers change use within the compute pass, and every barrier waits for
 //! all earlier compute work. A plan that reuses its buffers step by step therefore runs strictly one step at a time.
 //! [`schedule`] sorts the steps into levels: a step's level is one more than the highest level it depends on, so the
-//! steps of one level never need each other. One barrier per level is then enough, if
+//! steps of one level never need each other. One barrier per level is then nearly always enough, because
 //!
 //! - everything the level reads is announced before its first dispatch ([`Level::reads`]), and
 //! - its second and later dispatches write buffers the compute pass has not used yet ([`Schedule::lifetimes`]).
+//!
+//! The exception is a dispatch that changes an existing buffer in place. It goes first in its level, and every further
+//! one in the same level adds a barrier of its own.
 //!
 //! wgpu still tracks every buffer: a wrong guess here costs a barrier. Only a wrong order would change results, and
 //! [`Schedule::check`] tests the order against the buffers the steps really bind.
@@ -73,7 +76,7 @@ fn levels_of(steps: &[StepUses], resources: usize) -> Vec<usize> {
 }
 
 /// Sorts `steps` (in recorded order) into levels. A command buffer ends after the level that reaches `first_submit`
-/// dispatches, then twice as many, and so on up to `every`.
+/// dispatches, then twice as many, and so on up to `every`. A level is never split, so it can hold more than that.
 pub(super) fn schedule(steps: &[StepUses], resources: usize, first_submit: u32, every: u32) -> Schedule {
     let level_of = levels_of(steps, resources);
     let mut first_touch = vec![usize::MAX; resources];

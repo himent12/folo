@@ -490,9 +490,10 @@ impl GpuContext {
         self.plans().entries.iter().map(|e| e.plan._internal.len()).sum()
     }
 
+    /// Sets how many bytes new plan buffers may still take, and returns what was left.
     #[cfg(test)]
-    pub(crate) fn fail_next_plan_buffer(&self) -> bool {
-        self.inner.fail_plan_buffer.swap(true, Ordering::Relaxed)
+    pub(crate) fn set_plan_room(&self, bytes: u64) -> u64 {
+        self.inner.plan_room.swap(bytes, Ordering::Relaxed)
     }
 
     /// Overwrites every buffer the plans keep between replays, in stream order.
@@ -522,7 +523,7 @@ impl GpuContext {
 
     /// Freezes traced operations into a [`Frozen`] list for [`GpuContext::replay_frozen`].
     pub fn freeze(&self, ops: &[TracedOp]) -> Result<Frozen> {
-        self.freeze_mapped(ops, |_, b| Buf::Fixed(b.clone(), None))
+        self.freeze_mapped(ops, self.params_buffer(ops)?, |_, b| Buf::Fixed(b.clone(), None))
     }
 
     fn uniform_bytes(&self, ops: &[TracedOp]) -> Result<u64> {
@@ -533,27 +534,51 @@ impl GpuContext {
             .ok_or_else(|| GpuError::Limit("freeze: uniform buffer size overflow".into()))
     }
 
-    fn freeze_mapped(&self, ops: &[TracedOp], map: impl Fn(usize, &wgpu::Buffer) -> Buf) -> Result<Frozen> {
+    /// Buffer for the parameters of every dispatch in `ops`, or `None` without one.
+    fn params_buffer(&self, ops: &[TracedOp]) -> Result<Option<wgpu::Buffer>> {
+        let size = self.uniform_bytes(ops)?;
+        if size == 0 {
+            return Ok(None);
+        }
+        limit_error_if!(
+            size > self.inner.caps.max_buffer_size,
+            self.limit_diagnostic(size, AllocationKind::Buffer)
+        );
+        limit_error_if!(
+            size > u32::MAX as u64 || usize::try_from(size).is_err(),
+            format!("freeze: uniform buffer of {size} bytes exceeds dynamic offset limit")
+        );
+        let usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        self.create_plan_buffer("folo-gpu plan params", size, usage).map(Some)
+    }
+
+    fn create_plan_buffer(
+        &self,
+        label: &'static str,
+        size: u64,
+        usage: wgpu::BufferUsages,
+    ) -> Result<wgpu::Buffer> {
+        #[cfg(test)]
+        if self
+            .inner
+            .plan_room
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |room| room.checked_sub(size))
+            .is_err()
+        {
+            return Err(GpuError::OutOfMemory("asked for by a test".into()));
+        }
+        self.try_create_buf_oom(label, size, usage, false)
+    }
+
+    /// `uniform` comes from [`Self::params_buffer`] for the same `ops`.
+    fn freeze_mapped(
+        &self,
+        ops: &[TracedOp],
+        uniform: Option<wgpu::Buffer>,
+        map: impl Fn(usize, &wgpu::Buffer) -> Buf,
+    ) -> Result<Frozen> {
         let align = UNIFORM_SLOT.max(self.inner.caps.uniform_align as u64);
         let size = self.uniform_bytes(ops)?;
-        let uniform = if size > 0 {
-            limit_error_if!(
-                size > self.inner.caps.max_buffer_size,
-                self.limit_diagnostic(size, AllocationKind::Buffer)
-            );
-            limit_error_if!(
-                size > u32::MAX as u64 || usize::try_from(size).is_err(),
-                format!("freeze: uniform buffer of {size} bytes exceeds dynamic offset limit")
-            );
-            Some(self.try_create_buf_oom(
-                "folo-gpu plan params",
-                size,
-                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                false,
-            )?)
-        } else {
-            None
-        };
         let mut bytes = vec![0u8; size as usize];
         let mut steps = Vec::with_capacity(ops.len());
         let mut dynamic = Vec::new();

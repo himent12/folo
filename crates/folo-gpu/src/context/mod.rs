@@ -359,9 +359,9 @@ struct Inner {
     submitter: OnceLock<Option<submit::Submitter>>,
     #[cfg(test)]
     pipeline_sets: AtomicU64,
-    /// The next buffer a plan asks for fails, once.
+    /// Bytes that new plan buffers may still take.
     #[cfg(test)]
-    pub(crate) fail_plan_buffer: AtomicBool,
+    pub(crate) plan_room: AtomicU64,
 }
 
 #[derive(Default)]

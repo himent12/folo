@@ -475,6 +475,8 @@ fn liveness_aliasing_handles_pool_recycled_spans_and_protects_externals() {
 #[test]
 fn liveness_aliasing_bucket_adoption_and_unused_eviction() {
     let Some((ctx, d)) = register_private_dev(18) else { return };
+    // The buffer counts below are those of the recorded order.
+    ctx.set_plan_levels(false);
     let _g = no_grad();
     let (x1, x2) =
         (dev_gen(d, 512, |i| (i as f32 - 256.0) * 0.01), dev_gen(d, 512, |i| (256.0 - i as f32) * 0.02));
@@ -847,7 +849,8 @@ fn side_by_side_plans_keep_their_bits_across_sizes_chains_and_old_contents() {
     }
 }
 
-/// When the memory for levels can't be had, the plan is built in the recorded order with the buffers that order needs.
+/// When the memory for levels can't be had, the plan is built in the recorded order with the buffers that order needs,
+/// also when only the last byte is missing. The parameters, which both orders need, come first.
 #[test]
 fn a_plan_falls_back_to_the_recorded_order_when_memory_is_short() {
     let Some((ctx, d)) = alloc_private_dev() else { return };
@@ -861,20 +864,31 @@ fn a_plan_falls_back_to_the_recorded_order_when_memory_is_short() {
         Ok(vec![a.add(&b)?])
     };
     let want = bits(&call(&x).unwrap());
-    let [recorded, levels, fallback] = [(false, false), (true, false), (true, true)].map(|(on, fail)| {
+    // Buffers, bytes and new bytes of the plan that is built when its new buffers may take `room` bytes.
+    let build = |on: bool, room: u64| {
         ctx.release_memory().unwrap();
         ctx.set_plan_levels(on);
         let plans = ForwardPlans::new();
         let run = || bits(&plans.run(&[0], &x, &|_| {}, call).unwrap());
         assert_eq!(run(), want);
-        if fail {
-            assert!(!ctx.fail_next_plan_buffer());
-        }
-        (0..3).for_each(|_| assert_eq!(run(), want));
-        assert_eq!((plans.replays(), plans.refusal()), (2, None), "levels {on}");
-        (ctx.plan_internal_buffers(), ctx.plan_stats().1)
-    });
-    assert!(levels.0 > recorded.0, "{levels:?} against {recorded:?}");
-    assert_eq!(fallback, recorded);
-    assert!(!ctx.fail_next_plan_buffer(), "no buffer was asked for, so nothing was tested");
+        ctx.set_plan_room(room);
+        assert_eq!(run(), want);
+        let used = room - ctx.set_plan_room(u64::MAX);
+        (0..2).for_each(|_| assert_eq!(run(), want));
+        let built = plans.refusal().is_none();
+        assert_eq!(plans.replays(), if built { 2 } else { 0 }, "levels {on}, room {room}");
+        built.then(|| (ctx.plan_internal_buffers(), ctx.plan_stats().1, used))
+    };
+    let recorded = build(false, u64::MAX).unwrap();
+    let levels = build(true, u64::MAX).unwrap();
+    assert!(
+        levels.0 > recorded.0 && levels.2 > recorded.2 && recorded.2 > 0,
+        "{levels:?} against {recorded:?}"
+    );
+    assert_eq!(build(true, levels.2), Some(levels), "exactly enough for levels");
+    for room in [levels.2 - 1, recorded.2] {
+        let (buffers, bytes, _) = build(true, room).expect("the recorded order fits");
+        assert_eq!((buffers, bytes), (recorded.0, recorded.1), "room {room}");
+    }
+    assert_eq!(build(true, recorded.2 - 1), None, "not even the recorded order fits");
 }
