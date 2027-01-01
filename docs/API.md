@@ -153,7 +153,8 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   without a request while no run is queued or training; the cached predictors (loaded models) are dropped after
   5 minutes of that. So an idle server holds no pooled GPU memory (`cached_bytes` 0, `live_bytes` 0 once the
   predictors are gone), and other processes on the GPU get it back. Absent in mock mode, on a CPU-only server (also one
-  with only a software adapter, until something runs on it) and from servers older than the field.
+  with only a software adapter that `FOLO_GPU_ADAPTER` does not pick, until something runs on it) and from servers older
+  than the field.
 
 For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-store` (docs/SERVER.md, *Monitoring*):
 - `GET /healthz` → `200 { "status": "ok" }` as long as the process serves requests, whatever state its data is in.
