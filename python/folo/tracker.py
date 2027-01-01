@@ -188,10 +188,8 @@ class Tracker(_NativeHandle):
             finally:
                 if tracks_ptr:
                     self._lib.folo_track_list_free(tracks_ptr)
-        if type(detections) is PredictionResult:  # It has nothing but boxes, so nobody looks for the mask of a track.
-            tracks.__dict__["_count"] = count
-        else:
-            tracks._remember(items, packed, data)
+        # A plain result has nothing but boxes, so hardly anyone looks for more of its tracks. That is not worth a search in every frame.
+        tracks._remember(None if type(detections) is PredictionResult else items, packed, data)
         return tracks
 
     def _resolve_class_name(

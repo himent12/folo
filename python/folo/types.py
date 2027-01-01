@@ -7,7 +7,8 @@ import math
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import (
-    TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic, Iterable, Iterator, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union, overload,
+    TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic, Iterable, Iterator, Mapping, Optional, Sequence, Set, Tuple, Type, TypeVar, Union,
+    overload,
 )
 
 from .errors import FoloMissingToolError
@@ -481,16 +482,28 @@ class TrackResult(_NativeResult[DetectionBox]):
             return None
         return tuple(found)
 
-    def _remember(self, given: Iterable[Any], packed: Sequence[bytes], data: bytes) -> None:
-        """Notes what the tracker got for this frame, for :class:`folo.Results`: its bytes, and not the boxes themselves."""
+    def _remember(self, given: Optional[Iterable[Any]], packed: Sequence[bytes], data: bytes) -> None:
+        """Notes what the tracker got for this frame, for :class:`folo.Results`: its bytes, and not the boxes themselves.
+
+        Only the objects tell those apart that are equal in everything. ``_twins`` has them by index, or ``None`` for what is not a
+        box or was given twice. Without ``given``, nobody has looked for such boxes yet.
+        """
         state = self.__dict__
         state["_count"], state["_given"] = len(packed), data
-        if len(set(packed)) != len(packed):
-            # Only the objects tell those apart that are equal in everything: boxes, and each of them given once. Else it is ``None``.
-            times = Counter(packed)
-            twins = {index: item if isinstance(item, DetectionBox) else None for index, item in enumerate(given) if times[packed[index]] > 1}
-            times_given = Counter(map(id, twins.values()))
-            state["_twins"] = {index: box if times_given[id(box)] == 1 else None for index, box in twins.items()}
+        if given is not None:
+            state["_twins"] = {}
+            if repeated := _repeated(packed):
+                twins = {index: item if isinstance(item, DetectionBox) else None for index, item in enumerate(given) if index in repeated}
+                times = Counter(map(id, twins.values()))
+                state["_twins"] = {index: box if times[id(box)] == 1 else None for index, box in twins.items()}
+
+
+def _repeated(keys: Sequence[Any]) -> Set[int]:
+    """The places of those that are there more than once."""
+    if len(set(keys)) == len(keys):
+        return set()
+    times = Counter(keys)
+    return {index for index, key in enumerate(keys) if times[key] > 1}
 
 
 _JSON = json.JSONDecoder()

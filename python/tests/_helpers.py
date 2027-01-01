@@ -331,10 +331,10 @@ def write_program(path: Path, body: str) -> Path:
     return path
 
 
-def tracked_from(tracks: Any, given: Sequence[Any]) -> Any:
-    """These tracks as if ``Tracker.update`` had returned them for ``given``."""
+def tracked_from(tracks: Any, given: Sequence[Any], *, plain: bool = False) -> Any:
+    """These tracks as if ``Tracker.update`` had returned them for ``given``, or for a ``PredictionResult`` with these boxes."""
     from folo.tracker import _pack_detection
 
     packed = [_pack_detection(item, {}) for item in given]
-    tracks._remember(given, packed, b"".join(packed))
+    tracks._remember(None if plain else given, packed, b"".join(packed))
     return tracks

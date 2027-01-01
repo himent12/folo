@@ -85,9 +85,11 @@ def with_points(*found: Tuple[float, float, float, float, float]) -> folo.PoseRe
     )
 
 
-def without_sources(address: int, count: int, frame_id: int, raw: bytes, *names: Any) -> folo.TrackResult:
-    """Reads tracks as if an older library had made them."""
-    return decode_tracks(address, count, frame_id, raw.partition(b',"sources":')[0] + b"}", *names)
+def reporting(sources: bytes) -> Any:
+    """Patches the library: this is what it says about the detections of the tracks, or nothing, as an older one."""
+    def decode(address: int, count: int, frame_id: int, raw: bytes, *names: Any) -> folo.TrackResult:
+        return decode_tracks(address, count, frame_id, raw.partition(b',"sources":')[0].rstrip(b"}") + sources + b"}", *names)
+    return mock.patch("folo.tracker.decode_tracks", decode)
 
 
 @_helpers.needs_library
@@ -119,9 +121,18 @@ class TestWhichDetectionATrackHas(unittest.TestCase):
                     self.assertEqual((len(tracks), tracks.sources), (2, tuple(int(rows[0][0]) for rows in want)))
                     self.assertEqual(folo.Results(frames[-1], {0: "a"}, tracks=tracks).keypoints.data, want)  # type: ignore[union-attr]
                     # An older library does not say which detection it was, and then it is not guessed.
-                    with mock.patch("folo.tracker.decode_tracks", without_sources): tracks = self.follow(kind, *frames)
+                    with reporting(b""): tracks = self.follow(kind, *frames)
                     self.assertEqual((len(tracks), tracks.sources), (2, None))
                     self.assertEqual(folo.Results(frames[-1], {0: "a"}, tracks=tracks).keypoints.data, [missing] * 2)  # type: ignore[union-attr]
+
+    def test_plain_boxes_keep_the_keypoints_of_another_result(self) -> None:
+        pose = with_points((10, 10, 60, 60, 0.875), (80, 10, 130, 60, 0.875), (10, 80, 60, 130, 0.75))
+        plain = folo.PredictionResult(pose.width, pose.height, pose.boxes, pose.timing, pose.device, pose.precision, pose.effective)
+        own, nothing = [[(float(i), 0.0, 1.0)] for i in range(3)], [(0.0, 0.0, 0.0)]
+        for end, want in ((b"", [nothing, nothing, own[2]]), (b',"sources":[0,1,2]', own), (b',"sources":[0,1,99]', [nothing] * 3), (b',"sources":null', [nothing] * 3)):
+            for given in (plain, pose, list(pose.boxes)):
+                with self.subTest(end, given=type(given)), reporting(end), folo.Tracker() as tracker:
+                    self.assertEqual(folo.Results(pose, {0: "a"}, tracks=tracker.update(given)).keypoints.data, want)  # type: ignore[union-attr]
 
     def test_sources_are_indexes_into_what_the_tracker_got(self) -> None:
         # Weak and unusable boxes come first, and the frames have the objects in another order each.

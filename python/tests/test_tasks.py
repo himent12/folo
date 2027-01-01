@@ -226,8 +226,12 @@ class TestResults(unittest.TestCase):
         # The tracker got the same object twice, and nobody can say which of the two is left.
         for sources, want in (([0, 1, 2], [None, None, 1]), ([1, 2], [None, 1])):
             self.assertEqual(rows([box(1.0, 0.75), box(1.0, 0.75), box(1.0, 0.875)][-len(sources):], sources, [one, one, other], [one, other]), want)
+        # For a plain result, nobody looks at the objects.
+        for among, want in ((found[:3], [None, None, 2]), (found[2::-1], [None, None, 0]), (found[1:3], [None, None, 1]), (found[3:], [None] * 3)):
+            plain = _helpers.tracked_from(folo.TrackResult(1, 3, 0, (*both, box(1.0)), {"sources": [1, 0, 2]}), found[:3], plain=True)
+            self.assertEqual((_detections_of(plain, among), _detections_of(pickle.loads(pickle.dumps(plain)), among)), (want, want))
         # A box that no tracker would take moves the others, and has no track itself.
-        for bad in (box(0.0, class_id=-1), folo.DetectionBox("bad", 0.0, 10.0, 10.0, 0.5, 0)):  # type: ignore[arg-type]
+        for bad in (box(0.0, class_id=-1), *(folo.DetectionBox(x, 0.0, 10.0, 10.0, 0.5, 0) for x in ("bad", 10**400))):  # type: ignore[arg-type]
             self.assertEqual(rows(both, [0, 1], found[1:3], [bad, *found[1:3]]), [1, 2])
         # Python's own 64 bits for a score are as good, in either of them.
         precise = [box(0.0, 0.6), box(20.0, 0.6)]
@@ -247,6 +251,7 @@ class TestResults(unittest.TestCase):
         self.assertEqual(rows((*both, box(30.0, 0.25)), [2, 0, 3], among=[*moved[:2], *found[2:3], *moved[3:]]), [2, None, 3])  # Some are cut off.
         self.assertEqual(rows(both[:1], [2], among=moved[:1]), [None])
         self.assertEqual(_detections_of(folo.TrackResult(1, 2, 0, apart, {"sources": [0, 1]}), found), [None, 3])  # Made by hand.
+        for wrong in ([0, 0], None): self.assertEqual(_detections_of(folo.TrackResult(1, 2, 0, apart, {"sources": wrong}), found), [None, None])
 
     def test_copied_and_pickled_tracks_fit_their_detections(self) -> None:
         pose = _with(poses(), boxes=tuple(folo.DetectionBox(*BOXES[i][:4], 0.5, 1) for i in (0, 0, 2)))

@@ -19,7 +19,7 @@ from .maps import ClassMap, DepthMap
 from .tracker import _pack_detection
 from .types import (
     ClassifyResult, ClassShare, DepthResult, DetectionBox, InstanceMask, ObbResult, Outline, PoseResult, PredictionResult, SegmentResult,
-    SemsegResult, TrackResult,
+    SemsegResult, TrackResult, _repeated,
 )
 
 Point = Tuple[float, float]
@@ -361,21 +361,22 @@ def _detections_of(tracks: TrackResult, found: Sequence[DetectionBox]) -> List[O
     and also boxes that were made from them.
     """
     state, sources = tracks.__dict__, tracks._read_sources()
+    if sources is None:  # Reported, but wrong.
+        return [None] * len(tracks.tracks)
     if sources is False or "_given" not in state:  # From an older library, or not as a tracker returned them.
         return _by_class_and_score(tracks, found)
-    if sources is None:
-        return [None] * len(tracks.tracks)
-    given, twins, packed = state["_given"], state.get("_twins"), _packed(found)
-    if twins is None and len(packed) == state["_count"] and b"".join(packed) == given:
+    given, twins, packed, size = state["_given"], state.get("_twins"), _packed(found), DETECTION.size
+    if twins is None:  # The tracker got a plain result. Boxes of it that are equal in everything cannot be told apart.
+        twins = state["_twins"] = dict.fromkeys(_repeated([given[at:at + size] for at in range(0, len(given), size)]))
+    if not twins and len(packed) == state["_count"] and b"".join(packed) == given:
         return [row if _repeats(track, found[row].class_id, found[row].conf) else None for row, track in zip(sources, tracks.tracks)]
-    size = DETECTION.size
     own = [given[source * size:(source + 1) * size] for source in sources]
     places = _only_places(packed)
     rows = [places.get(one) for one in own]
     if None in rows:  # It is gone, or someone has moved it since then. Then its score and class, the last 8 bytes, can still tell.
         alike, only = _only_places([one[-8:] for one in packed]), _only_places([given[at - 8:at] for at in range(size, len(given) + 1, size)])
         rows = [row if row is not None or only[one[-8:]] is None else alike.get(one[-8:]) for row, one in zip(rows, own)]
-    if twins is not None:
+    if twins:
         objects = _only_places([id(box) for box in found])  # ``None`` stands for a twin that cannot be told apart, and is in no result.
         rows = [objects.get(id(twins[source])) if source in twins else row for source, row in zip(sources, rows)]
     repeated = DETECTION.iter_unpack(b"".join(own))
@@ -384,14 +385,15 @@ def _detections_of(tracks: TrackResult, found: Sequence[DetectionBox]) -> List[O
 
 def _repeats(track: DetectionBox, class_id: int, conf: float) -> bool:
     """Whether the track has the class and score of its detection, as every track does. The library has 32 bits for a score."""
-    return track.class_id == class_id and (track.conf == conf or ctypes.c_float(track.conf).value == ctypes.c_float(conf).value)
+    return track.class_id == class_id and (
+        track.conf == conf or track.conf == (short := ctypes.c_float(conf).value) or ctypes.c_float(track.conf).value == short)
 
 
 def _packed(boxes: Sequence[DetectionBox]) -> List[bytes]:
     """The bytes that a tracker gets for each box, or none for one that it would not take."""
     def one(box: DetectionBox) -> bytes:
         try: return _pack_detection(box, {})
-        except (FoloError, TypeError, ValueError): return b""
+        except (FoloError, OverflowError, TypeError, ValueError): return b""
 
     try: return [DETECTION.pack(box.x1, box.y1, box.x2, box.y2, box.conf, box.class_id) for box in boxes]
     except (struct.error, OverflowError, TypeError): return [one(box) for box in boxes]
