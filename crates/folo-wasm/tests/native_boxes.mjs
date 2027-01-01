@@ -13,8 +13,16 @@ const folo = await import(pathToFileURL(join(pkg, "folo_wasm.js")));
 await folo.default({ module_or_path: readFileSync(join(pkg, "folo_wasm_bg.wasm")) });
 
 const recorded = JSON.parse(readFileSync(new URL("native_boxes.json", import.meta.url), "utf8"));
-/** Names and shapes of the tensors of folo-n with 80 classes, in the order of the model. */
-const tensors = readFileSync(join(repo, "crates/folo-vision/tests/golden/folo-n-names.txt"), "utf8").trim().split(/\r?\n/);
+/** Channels of the box branch with `compact_box`, as in the published folo-n. */
+const compact = { conv0: [24], conv1: [32, 24], out: [64, 32] };
+/** Names and shapes of the tensors of folo-n with 80 classes, in the order of the model. The file is without `compact_box`. */
+const names = readFileSync(join(repo, "crates/folo-vision/tests/golden/folo-n-names.txt"), "utf8");
+const tensors = names.trim().split(/\r?\n/).map((line) => {
+  const space = line.indexOf(" ");
+  const [name, shape] = [line.slice(0, space), JSON.parse(line.slice(space))];
+  const [, layer] = name.match(/^head\.box\.p[345]\.(conv0|conv1|out)\./) ?? [];
+  return [name, layer ? shape.map((n, i) => compact[layer][i] ?? n) : shape];
+});
 const [WIDTH, HEIGHT] = [200, 120];
 
 /** A function from an index to a number from 0 to below 1, which depends on `name` and the index alone. */
@@ -55,6 +63,7 @@ const model = () => {
   const config = {
     family: "folo", spec: 1, scale: "n", depth: 0.5, width: 0.25, max_channels: 1024, num_classes: 80, in_channels: 3,
     strides: [8, 16, 32], reg_max: 16, head: "o2m", bn_eps: 0.001, bn_momentum: 0.03,
+    compact_box: true,
   };
   const metadata = {
     "folo.format": "1", "folo.kind": "weights", "folo.task": "detect", "folo.arch": "folo-n", "folo.imgsz": "256",
@@ -63,9 +72,7 @@ const model = () => {
   };
   const [header, parts, variances] = [{ __metadata__: metadata }, [], recorded.variances.values()];
   let size = 0;
-  for (const line of tensors) {
-    const space = line.indexOf(" ");
-    const [name, shape] = [line.slice(0, space), JSON.parse(line.slice(space))];
+  for (const [name, shape] of tensors) {
     const data = new Float32Array(shape.reduce((a, b) => a * b));
     const value = values(name, shape, variances);
     for (let i = 0; i < data.length; i++) data[i] = value(i);
@@ -87,7 +94,7 @@ const model = () => {
 
 /** RGBA, in blocks of 8x8 pixels of one colour each. */
 const image = () => {
-  const [rgba, random] = [new Uint8Array(WIDTH * HEIGHT * 4).fill(255), noise("picture 17")];
+  const [rgba, random] = [new Uint8Array(WIDTH * HEIGHT * 4).fill(255), noise("picture 325")];
   for (let y = 0; y < HEIGHT; y++) {
     for (let x = 0; x < WIDTH; x++) {
       const block = (y >> 3) * (WIDTH / 8) + (x >> 3);
@@ -105,7 +112,8 @@ test("a detector on the CPU finds the boxes of the native build", async (t) => {
     const far = { score: 0, px: 0 };
     for (const want of recorded[name]) {
       const px = (b) => Math.max(...["x1", "y1", "x2", "y2"].map((k) => Math.abs(b[k] - want[k])));
-      const [found] = boxes.filter((b) => b.class === want.class).sort((a, b) => px(a) - px(b));
+      const same = boxes.filter((b) => b.class === want.class && b.name === want.name);
+      const [found] = same.sort((a, b) => px(a) - px(b));
       assert.ok(found, `${name}: no box for ${JSON.stringify(want)}`);
       far.score = Math.max(far.score, Math.abs(found.score - want.score));
       far.px = Math.max(far.px, px(found));

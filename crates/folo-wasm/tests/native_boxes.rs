@@ -90,7 +90,9 @@ fn values(name: &str, dims: &[usize], variances: &mut impl Iterator<Item = f32>,
 }
 
 fn model(r: &Recorded) -> Vec<u8> {
-    let mut m = FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut Rng::seed(0)).unwrap();
+    // The layout of the published folo-n.
+    let config = ModelConfig { compact_box: true, ..ModelConfig::new("n", 80).unwrap() };
+    let mut m = FoloModel::with_rng(config, &mut Rng::seed(0)).unwrap();
     m.set_classes((0..80).map(|i| format!("c{i}")).collect()).unwrap();
     m.set_imgsz(256);
     let _guard = no_grad();
@@ -106,7 +108,7 @@ fn model(r: &Recorded) -> Vec<u8> {
 
 /// RGBA, in blocks of 8x8 pixels of one colour each.
 fn image() -> Vec<u8> {
-    let random = noise("picture 17");
+    let random = noise("picture 325");
     (0..WIDTH * HEIGHT)
         .flat_map(|i| {
             let (x, y) = (i % WIDTH, i / WIDTH);
