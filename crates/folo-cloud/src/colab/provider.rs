@@ -87,7 +87,11 @@ impl Provider for Colab {
             notes.push(sentence(problem));
         }
         if needs_source(&base_url, TAGGED, problem.is_some()) {
-            notes.push("A GPU swarm needs a public FOLO revision or a matching worker mirror. Building from source uses compute units.".into());
+            notes.push(
+                "A GPU swarm needs no worker download URL if this FOLO revision is public: it builds FOLO from \
+                 source, which uses compute units."
+                    .into(),
+            );
         }
         Ok(Account {
             label: Some(label),
