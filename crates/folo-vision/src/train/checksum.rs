@@ -4,14 +4,15 @@
 use std::path::Path;
 
 use folo_nn::io::safetensors::FileDType;
-use folo_nn::io::{DATA_CRC_KEY, EMA_CRC_KEY, FoloFile, Namespace};
+use folo_nn::io::{DATA_CRC_KEY, EMA_CRC_KEY, FoloFile, ModelFile, Namespace};
 
+use super::checkpoint::open_named;
 use crate::error::{Error, Result};
 
 /// The part of a checkpoint that somebody reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reads {
-    /// What an export takes: the averaged weights, or the trained ones of a checkpoint without them.
+    /// What an export or a teacher takes: the averaged weights, or the trained ones of a checkpoint without them.
     Averaged,
     /// Anything more, such as the trained weights of a checkpoint that has averaged ones too.
     All,
@@ -35,18 +36,55 @@ fn intact(file: &FoloFile, reads: Reads) -> Option<bool> {
     Some(written(DATA_CRC_KEY)? == u64::from(file.data_crc32()))
 }
 
-/// Refuses a damaged checkpoint before its weights go into a new file. The damage would go along, and nothing would show
-/// it later: a weights file has no checksum, and inference does not compare the one of a checkpoint. A file without one
-/// passes.
+/// Refuses a damaged checkpoint before its weights go into a new file or another model. The damage would go along, and
+/// nothing would show it later: a weights file has no checksum, and inference does not compare the one of a checkpoint. A
+/// file without one passes.
 pub fn check_weights(path: &Path, file: &FoloFile, reads: Reads) -> Result<()> {
+    check(path, file, reads, "")
+}
+
+/// Refuses a damaged checkpoint before a run starts from its trained weights. Such a start looks like a good one: every
+/// tensor has the right name and shape. If the averaged weights are whole, the message has `averaged` too, which says how
+/// to start from those. A file without a checksum passes.
+pub fn check_start(path: &Path, file: &FoloFile, averaged: &str) -> Result<()> {
+    check(path, file, Reads::All, averaged)
+}
+
+fn check(path: &Path, file: &FoloFile, reads: Reads, averaged: &str) -> Result<()> {
     if intact(file, reads) != Some(false) {
         return Ok(());
     }
+    // `Error::summary` cuts off the end if the path is long, so the way out comes before the note about other tools.
+    let way_out = if !averaged.is_empty() && intact(file, Reads::Averaged) == Some(true) {
+        format!("Its averaged weights are whole: {averaged}. ")
+    } else {
+        String::new()
+    };
     Err(Error::Nn(folo_nn::Error::Load(format!(
         "{} does not match its checksum: it is damaged, or another tool changed it. Copy it again if it was copied \
-         here. A tool that changes a checkpoint has to update or remove its checksums (docs/FORMAT.md)",
+         here. {way_out}A tool that changes a checkpoint has to update or remove its checksums (docs/FORMAT.md)",
         folo_api::json::path(path)
     ))))
+}
+
+/// Opens the weights that a new run starts from, and refuses a damaged checkpoint. `load_ema` is
+/// [`TrainConfig::transfer_load_ema`](super::TrainConfig::transfer_load_ema): the averaged weights are read then, if the
+/// file has them.
+pub(super) fn open_start(path: &Path, load_ema: bool) -> Result<ModelFile> {
+    let file = open_named(path, "a .folo file")?;
+    if load_ema {
+        check_weights(path, file.as_folo_file(), Reads::Averaged)?;
+    } else {
+        check_start(path, file.as_folo_file(), "--set transfer_load_ema=true starts from those")?;
+    }
+    Ok(file)
+}
+
+/// Opens a teacher, and refuses a damaged checkpoint: the student would learn from the damage.
+pub(super) fn open_teacher(path: &Path) -> Result<ModelFile> {
+    let file = open_named(path, "a .folo file")?;
+    check_weights(path, file.as_folo_file(), Reads::Averaged)?;
+    Ok(file)
 }
 
 #[cfg(test)]

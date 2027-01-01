@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use folo_data::Dataset;
 use folo_data::world::{FlipActionMap, SequenceLoader, SequenceLoaderConfig, WorldBoxSidecar};
 use folo_nn::io::{
-    BestState, CheckpointParts, FileKind, FileMetadata, FloatDType, Metadata, ModelConfig, RngState,
-    save_checkpoint_any, save_weights,
+    BestState, CheckpointParts, FileKind, FileMetadata, FloatDType, FoloFile, Metadata, ModelConfig,
+    RngState, save_checkpoint_any, save_weights,
 };
 use folo_nn::optim::{AdamW, StandardGroups};
 use folo_nn::{Conv2d, Conv2dConfig, DecayKind, LrSchedule, ModelEma, TensorKind};
@@ -415,10 +415,9 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
     let mut cmeta = live.metadata().unwrap();
     cmeta.kind = FileKind::Checkpoint;
     let cp = dir.path().join("v1_ckpt.folo");
-    save_checkpoint_any(
-        &cp,
-        &FileMetadata::Detect(cmeta),
-        &CheckpointParts {
+    let cmeta = FileMetadata::Detect(cmeta);
+    let save = |train_config: serde_json::Value| {
+        let parts = CheckpointParts {
             model: &live,
             ema: Some(&ema),
             optimizer: &opt,
@@ -426,10 +425,11 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
             rng: &RngState { seed: 7, streams: BTreeMap::new() },
             epoch: 3,
             best: BestState::default(),
-            train_config: &serde_json::json!({"epochs": 10}),
-        },
-    )
-    .unwrap();
+            train_config: &train_config,
+        };
+        save_checkpoint_any(&cp, &cmeta, &parts).unwrap();
+    };
+    save(serde_json::json!({"epochs": 10}));
     let o_ema = new_model(tiny_arena_model_cfg(2, 0), 32);
     transfer_from_world_or_vision(&o_ema, &cp).unwrap();
     let got_e = tensor_f32(&o_ema, "encoder.stage5.0.conv1.weight");
@@ -438,6 +438,27 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
         "backbone.stage5.block0.block0.cv1.conv.weight",
     );
     assert!(got_e.iter().zip(&want_e).all(|(a, b)| (a - b).abs() < 1e-5));
+
+    // So only damage in the averaged weights stops a transfer.
+    let (whole, ema_whole) = {
+        let file = FoloFile::open(&cp).unwrap();
+        (file.data_crc32(), file.ema_crc32().unwrap())
+    };
+    for (damaged, stops) in [("backbone.stem.conv.weight", false), ("ema.backbone.stem.conv.weight", true)] {
+        save(serde_json::json!({"epochs": 10, "data_crc32": whole, "ema_crc32": ema_whole}));
+        let at = FoloFile::open(&cp).unwrap().info(damaged).unwrap().offsets.0;
+        let mut bytes = std::fs::read(&cp).unwrap();
+        let data = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        bytes[data + at] ^= 1;
+        std::fs::write(&cp, bytes).unwrap();
+        let before = tensor_bits_map(&o_ema);
+        let error = transfer_from_world_or_vision(&o_ema, &cp).err().map(|e| e.to_string());
+        assert_eq!(error.is_some(), stops, "{damaged}: {error:?}");
+        if let Some(error) = error {
+            assert!(error.contains("v1_ckpt.folo does not match its checksum"), "{error}");
+            assert!(tensor_bits_map(&o_ema) == before);
+        }
+    }
 
     // Low-coverage warning triggers < 25% (folo-n -> Nano) and stays None on >= 25% (full omni -> Nano).
     let nano_cfg = OmniModelConfig::new(OmniScale::Nano, [32, 32], 4, 2, disc_act(4));

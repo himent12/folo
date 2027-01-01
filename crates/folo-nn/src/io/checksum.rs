@@ -128,14 +128,14 @@ pub fn check_checkpoint(file: &FoloFile, path: &Path, shown: &str) -> Result<()>
         format!(", or resume from best.folo next to it if that is from the same run (whole, epoch {epoch})")
     });
     let ema = file.checkpoint().and_then(|c| c.train.get(EMA_CRC_KEY)?.as_u64());
-    // --weights alone would take the trained weights, which may be the damaged part. So it comes last, because a long
-    // path cuts off the end of the message.
+    // --weights alone is refused too, because it takes the trained weights. So it comes last: a long path cuts off the
+    // end of the message.
     let fresh = if file.task() != TaskKind::Detect {
         "Otherwise start a new run"
     } else if ema.is_some() && ema == file.ema_crc32().map(u64::from) {
         "The averaged weights of the refused file are whole: --set transfer_load_ema=true with --weights starts a new run"
     } else {
-        "If it was changed on purpose, start a new run from it with --weights"
+        "If it was changed on purpose, update or remove its checksums (docs/FORMAT.md)"
     };
     Err(Error::Load(format!(
         "{shown} does not match its checksum: it is damaged, or another tool changed it. Copy it again if it was copied \

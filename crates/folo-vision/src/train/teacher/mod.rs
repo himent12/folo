@@ -155,7 +155,7 @@ impl Teacher {
                 refuse_own_checkpoint(path, dir)?;
             }
             let shown = folo_api::json::path(path);
-            let file = super::checkpoint::open_named(path, "a .folo file")?;
+            let file = super::checksum::open_teacher(path)?;
             let model = Detector::from_file_for_inference(&file, device, dtype)
                 .map_err(|e| e.in_file(Path::new(&shown)))?;
             for (what, t, s) in [

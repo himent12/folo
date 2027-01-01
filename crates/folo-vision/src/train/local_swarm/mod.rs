@@ -22,6 +22,7 @@ pub use self::exchange::LocalExchange;
 #[cfg(test)]
 pub(super) use self::exchange::PARALLEL_REDUCE_THRESHOLD;
 use self::exchange::{GroupControl, PanicAbortGuard};
+use super::checksum::open_start;
 use super::device::{can_place, format_device_list};
 use super::setup::{build_auto_batch_request, build_model_config, resolve_transfer_config};
 use super::swarm::{Exchange, Swarm};
@@ -157,15 +158,14 @@ fn resolve_swarm_auto_batch(
     cfg: &mut TrainConfig,
     devices: &[Device],
     data: &TrainData,
-    weights: Option<&Path>,
+    weights: Option<&ModelFile>,
 ) -> Result<Option<(AutoBatchPlan, String)>> {
     let (n_train, nc) = (data.train.len(), data.classes.len());
     if nc == 0 || n_train == 0 {
         return Ok(None);
     }
     let mut probe_cfg = TrainConfig { transfer: weights.is_some(), ..cfg.clone() };
-    let opened = weights.map(ModelFile::open).transpose()?;
-    let transfer_mc = resolve_transfer_config(&mut probe_cfg, data, opened.as_ref())?;
+    let transfer_mc = resolve_transfer_config(&mut probe_cfg, data, weights)?;
     let mconf = build_model_config(&probe_cfg, nc, false, transfer_mc.as_ref())?;
     let vfm_channels = probe_cfg
         .distill
@@ -264,12 +264,15 @@ impl LocalSwarmTrainer {
             return Err(Error::Dataset("a swarm needs at least one training image per worker".into()));
         }
 
+        // A damaged file is refused here, before the RAM cache is filled. Each worker opens and compares it again.
+        let start = opts.weights.as_deref().map(|p| open_start(p, cfg.transfer_load_ema)).transpose()?;
         let requested_auto_batch = cfg.auto_batch;
         let auto_batch_resolved = if cfg.auto_batch {
-            resolve_swarm_auto_batch(&mut cfg, &devices, &data, opts.weights.as_deref())?
+            resolve_swarm_auto_batch(&mut cfg, &devices, &data, start.as_ref())?
         } else {
             None
         };
+        drop(start);
         let total_workers = cfg.workers;
         let shared_ram = shared_ram(&cfg, &data, opts.cache)?;
         let mut per_rank_base = cfg.clone();

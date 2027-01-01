@@ -157,6 +157,9 @@ impl Source {
         let Some(given) = given else { return Ok(None) };
         let path = crate::weights::resolve(Path::new(given))?;
         let file = FoloFile::open(&path).map_err(|e| weights_error("train", &path, e))?;
+        // `--set` has no key here for the averaged weights, so the way to them is a file that has only those.
+        let averaged = "folo export --format weights writes them to a new file that training can start from";
+        folo_vision::train::check_start(&path, &file, averaged).map_err(|e| engine_error("train", e))?;
         Ok(Some(Source { given: given.to_string(), path, file }))
     }
 

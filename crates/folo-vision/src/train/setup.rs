@@ -15,6 +15,7 @@ use folo_nn::{
     LrSchedule, ModelEma, Module,
 };
 
+use super::checksum::{open_start, open_teacher};
 use super::events::Emitter;
 use super::optim::is_cls_head_param;
 use super::teacher::Teacher;
@@ -135,8 +136,8 @@ impl Trainer {
         let mut cfg = TrainConfig { transfer: opts.weights.is_some(), ..cfg };
         let (data, shared_ram) = source.resolve(&cfg)?;
         validate_setup(&cfg, &data, &opts, false)?;
-        let opened =
-            opts.weights.take().map(|path| ModelFile::open(&path).map(|file| (path, file))).transpose()?;
+        let open = |path: PathBuf| open_start(&path, cfg.transfer_load_ema).map(|file| (path, file));
+        let opened = opts.weights.take().map(open).transpose()?;
         let transfer_mc = resolve_transfer_config(&mut cfg, &data, opened.as_ref().map(|(_, f)| f))?;
         let mut t = Self::build(cfg, data, opts, None, transfer_mc.as_ref(), opened.as_ref(), shared_ram)?;
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), opened.is_none());
@@ -866,7 +867,7 @@ pub(super) fn build_auto_batch_request(
             let mut best: Option<(usize, ModelConfig)> = None;
             let mut total_params = 0usize;
             for (index, p) in paths.iter().enumerate() {
-                let file = ModelFile::open(p)?;
+                let file = open_teacher(p)?;
                 let tc = file.metadata().config.clone();
                 // The ordinary forward uses the largest teacher as a proxy. CrossKD always uses teacher 0.
                 if index == 0 && paths.len() > 1 && d.cross_kd_gain > 0.0 {
