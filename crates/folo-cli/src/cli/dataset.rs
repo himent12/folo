@@ -82,7 +82,7 @@ define_args! {
         @enum_def(format: FormatArg = FormatArg::Auto, "Format to read."),
         @flag(fix_dry_run, "Also show, for every issue, what a cleanup would change (nothing is modified)."),
         @arg(headers_only: bool, [long, conflicts_with_all = ["perceptual", "dhash_threshold"]], "Read only image headers instead of decoding every image (faster; misses truncated image data)."),
-        @arg(perceptual: bool, [long, conflicts_with = "headers_only"], "Also run 64-bit perceptual difference-hash (`dHash`) near-duplicate and cross-split leakage detection\n(catches recompressed, resized, or lightly cropped copies). Incompatible with --headers-only."),
+        @arg(perceptual: bool, [long, conflicts_with = "headers_only"], "Also run 64-bit perceptual difference-hash (`dHash`) near-duplicate and cross-split leakage detection\n(finds recompressed, resized and slightly brighter or darker copies, but few cropped ones). Different images with\nthe same background can match too, so look before you remove any. Incompatible with --headers-only."),
         @arg(dhash_threshold: Option<u32>, [long, value_name = "BITS", conflicts_with = "headers_only"], "Maximum Hamming distance [0..=64] for perceptual `dHash` near-duplicate detection (implies `--perceptual`;\ndefault 6 with `--perceptual`). Incompatible with --headers-only."),
         @enum_opt(min_severity: SeverityArg, "List only issues at least this serious (`counts` always covers every issue) [default: warning in human\noutput, info in --json]."),
     }

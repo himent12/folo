@@ -766,6 +766,12 @@ object `GET /api/datasets/{id}/issues` returns. `--fix-dry-run` adds `fix` to ea
 cleanup would do, e.g. `delete line 3`, `clip the box on line 2 to the image`, `remove this copy (and its label
 file); keep images/train/a.jpg`) and prints it under each issue; nothing is ever modified.
 
+`--perceptual` also compares what the images look like and reports near-duplicates as `duplicate_image`, with a message
+that starts with `perceptual split leakage (` across splits and `perceptual near-duplicate` within one. It finds
+recompressed, resized and slightly brighter or darker copies, but few cropped ones. Different images with the same
+background, such as frames of a fixed camera, can match too: look at them before you remove any
+([measured](DATA.md#what-the-near-duplicate-check-finds)).
+
 Exit code 0 when `clean` (no errors or warnings). Otherwise the report is followed by the error envelope with code
 `dataset_issues` and the exit code is 1.
 

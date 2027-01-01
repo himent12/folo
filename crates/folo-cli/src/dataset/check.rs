@@ -129,7 +129,7 @@ fn append_perceptual_audit(path: &Path, report: &mut CheckReport, threshold: u32
             &mut report.issues,
             &g.images,
             msg,
-            "remove the near-duplicate image from one of the splits to prevent leakage",
+            "compare the two images first, because different ones with the same background can match; keep real copies in one split only",
         );
     }
     for g in audit.near_duplicate_groups.iter().filter(|g| !leak_hashes.contains(g.dhash.as_str())) {
@@ -139,7 +139,12 @@ fn append_perceptual_audit(path: &Path, report: &mut CheckReport, threshold: u32
             rel(&first.path, &report.root),
             g.max_distance
         );
-        push_dups(&mut report.issues, &g.images, msg, "remove or deduplicate the near-duplicate copy");
+        push_dups(
+            &mut report.issues,
+            &g.images,
+            msg,
+            "compare the two images first, because different ones with the same background can match; remove this one only if it is a copy",
+        );
     }
     json!({
         "threshold": threshold,
@@ -281,8 +286,9 @@ fn check_lines(r: &CheckReport, fixes: bool, min_severity: SeverityArg, secs: f6
             (0, p) if p > 0 => "perceptually near-duplicate images across splits".into(),
             (e, p) => format!("{e} exact and {p} perceptual near-duplicate images across splits"),
         };
+        let look = if perceptual > 0 { "look at the near-duplicates, then " } else { "" };
         l.push(format!(
-            "{} cross-split duplicate leakage warning(s) ({detail}; remove duplicate copies to keep evaluation unbiased)",
+            "{} cross-split duplicate leakage warning(s) ({detail}; {look}remove duplicate copies to keep evaluation unbiased)",
             exact + perceptual
         ));
     }
