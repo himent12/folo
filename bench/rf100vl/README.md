@@ -151,11 +151,13 @@ that is:
   `folo --version`: version, commit and build date;
 - results that were not made as `variants.json` says, for example with 50 epochs instead of 100, from scratch instead of
   from pretrained weights, or with own checkpoints instead of those of `s`. If you made them with your own file, pass it
-  as `--variants-file` here too. A difference that the file asks for, such as batch 8 for `l`, is not listed.
+  as `--variants-file` here too. A difference that the file asks for, such as batch 8 for `l`, is not listed;
+- pretrained weights that have one name in `variants.json` but were not the same file for every variant, for example
+  `folo-s` for `s` and `s-transfer`.
 
-These lines do not fail the check below. Three things you must compare yourself in `result.json`: the pretrained weights
-(`identity.train.weights_sha256`), the NMS IoU of the test (`test.effective`) and the epochs that were really trained
-(`training.epochs_completed`).
+These lines do not fail the check below. Three things you must compare yourself in `result.json`: whether the pretrained
+weights are the ones you meant (`identity.train.weights_sha256`; the report only sees that two variants differ), the NMS
+IoU of the test (`test.effective`) and the epochs that were really trained (`training.epochs_completed`).
 
 `--fail-on-regression 0.5` exits with 1 if a variant's mean AP is more than 0.5 below the baseline, if a result is
 missing, or if results do not belong together: made from different data, or from a checkpoint that has been trained again

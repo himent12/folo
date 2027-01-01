@@ -79,7 +79,8 @@ def other_builds(results: Results, names: list[str]) -> list[str]:
 def undeclared(results: Results, names: list[str], variants: dict[str, Variant], file: str) -> list[str]:
     """What results were made with, if the variants file says something else: the settings, the model that was trained from
     scratch, and the variant whose checkpoints were tested. Differences that the file asks for are not listed.
-    It cannot tell whether the weights are others: the file only has their name, a result only their hash."""
+    It cannot tell whether the weights are the right ones: the file only has their name, a result only their hash. So
+    `weights_files` compares the hashes of variants that share a name."""
     found: dict[tuple, list[str]] = {}
     for v in (v for v in results if v in variants):
         wrong: dict[str, list[str]] = {}
@@ -98,6 +99,27 @@ def undeclared(results: Results, names: list[str], variants: dict[str, Variant],
     out = [f"{', '.join(vs)} {what}{where} ({file} says otherwise)" for (what, where), vs in found.items()]
     if unknown := [v for v in results if v not in variants]:
         out.append(f"{', '.join(unknown)}: not in {file}, so the settings are not checked")
+    return out
+
+
+def weights_files(results: Results, names: list[str], variants: dict[str, Variant]) -> list[str]:
+    """Names of pretrained weights that stood for different files. Variants without such a name are left out: they start
+    from scratch or test the checkpoints of another one."""
+    groups: dict[str, list[str]] = {}
+    for v in results:
+        if v in variants and variants[v].weights:
+            groups.setdefault(variants[v].weights, []).append(v)
+    out = []
+    for weights, vs in groups.items():
+        found: dict[str, list[str]] = {}
+        for n in names:
+            files: dict[str, list[str]] = {}
+            for v in vs:
+                if sha := results[v][n]["identity"]["train"].get("weights_sha256"):
+                    files.setdefault(sha, []).append(v)
+            if len(files) > 1:
+                found.setdefault("; ".join(f"{sha[:12]} ({', '.join(which)})" for sha, which in files.items()), []).append(n)
+        out += [f"{weights} was not the same file for every variant{'' if len(where) == len(names) else f' on {_some(where)}'}: {files}" for files, where in found.items()]
     return out
 
 
@@ -200,7 +222,7 @@ def build(results: Results, wanted: list[str], table: dict[str, Dataset], baseli
             kinds = {json.dumps({k: x for k, x in rows[n]["identity"][part].items() if k not in ("dataset", "sha256")}, sort_keys=True) for n in common}
             if len(kinds) > 1:
                 warnings.append(f"{v} mixes {len(kinds)} different {what} settings")
-    warnings += other_builds(results, common) + undeclared(results, common, variants, file)
+    warnings += other_builds(results, common) + undeclared(results, common, variants, file) + weights_files(results, common, variants)
     return {"format": 1, "baseline": baseline, "wanted": wanted, "common": common, "mismatches": mismatches(results, everything, common, baseline), "warnings": warnings,
             "variants": {v: summarize(rows, common, table) for v, rows in results.items()},
             "paired": {v: paired(results[baseline], rows, common) for v, rows in results.items() if v != baseline}}
