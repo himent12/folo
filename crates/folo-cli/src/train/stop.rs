@@ -132,7 +132,7 @@ pub fn request_stop(run_dir: &Path, out: Out) -> Result<(), CliError> {
         )
         .hint(
             "pass the run_dir that `folo train` printed, e.g. runs/shapes-n; a run of an older FOLO gets its \
-             folo-train.json when it is resumed with this one (folo train --resume <run_dir>/weights/last.folo), \
+             folo-train.json when it is resumed with this one (folo train --resume <run_dir>), \
              and a finished one needs no stop",
         ));
     }

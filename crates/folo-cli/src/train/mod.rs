@@ -29,6 +29,7 @@ use crate::engine::{engine_error, open_dataset, weights_error};
 use crate::output::{CliError, Out, invalid_config, usage_err};
 use config::{apply_sets, apply_weights_backbone, config_of};
 use progress::{finish, progress_sink};
+pub(crate) use resume::find_checkpoint;
 use resume::resume;
 
 pub use stop::request_stop;
@@ -106,7 +107,8 @@ impl ActiveTrainer {
     }
 }
 
-pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
+pub fn train(mut args: TrainArgs, out: Out) -> Result<(), CliError> {
+    find_checkpoint(&mut args.resume)?;
     if let Some(done) = crate::task::train(&args, out) {
         return done;
     }

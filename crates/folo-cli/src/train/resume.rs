@@ -21,6 +21,34 @@ use super::{
     finalize_distill_after_sets, invalid_config, train_data,
 };
 
+/// Makes `--resume` name the checkpoint itself, before a command reads anything from it: a run folder stands for the
+/// `weights/last.folo` in it. A path that does not name the run folder, such as `last.folo` from inside `weights`,
+/// becomes absolute, because the run goes on in the folder that its checkpoint is in.
+pub(crate) fn find_checkpoint(resume: &mut Option<PathBuf>) -> Result<(), CliError> {
+    let Some(path) = resume else { return Ok(()) };
+    if path.is_dir() {
+        let checkpoint = path.join("weights").join("last.folo");
+        if !checkpoint.is_file() {
+            return Err(not_found_err(
+                "path_not_found",
+                format!("{} has no weights/last.folo", json::path(path)),
+            )
+            .hint(WHAT_TO_RESUME));
+        }
+        *path = checkpoint;
+    }
+    let run_dir = path.parent().and_then(Path::parent);
+    if run_dir.is_none_or(|dir| dir.file_name().is_none())
+        && let Ok(absolute) = std::path::absolute(&*path)
+    {
+        *path = absolute;
+    }
+    Ok(())
+}
+
+const WHAT_TO_RESUME: &str =
+    "pass the run folder that the training printed, or a checkpoint in it (runs/<name>/weights/last.folo)";
+
 pub(super) fn resume(
     args: &TrainArgs,
     ckpt: &Path,
@@ -31,7 +59,8 @@ pub(super) fn resume(
 ) -> Result<(ActiveTrainer, PathBuf, RunClaim), CliError> {
     let cache_dir = super::image_cache_dir(args.cache)?;
     if !ckpt.is_file() {
-        return Err(not_found_err("path_not_found", format!("{} does not exist", json::path(ckpt))));
+        return Err(not_found_err("path_not_found", format!("{} does not exist", json::path(ckpt)))
+            .hint(WHAT_TO_RESUME));
     }
     let file = folo_vision::train::open_checkpoint(ckpt)
         .map_err(|e| crate::task::unsupported("train", ckpt).unwrap_or_else(|| engine_error("train", e)))?;
@@ -332,5 +361,49 @@ fn show(v: &Value) -> String {
         Value::String(s) => s,
         Value::Null => "(none)".into(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_test_support::TestDir;
+
+    use super::*;
+
+    fn found(path: impl AsRef<Path>) -> Result<PathBuf, CliError> {
+        let mut resume = Some(path.as_ref().to_path_buf());
+        find_checkpoint(&mut resume).map(|()| resume.unwrap())
+    }
+
+    #[test]
+    fn a_run_folder_stands_for_its_last_checkpoint() {
+        let dir = TestDir::new("find-checkpoint");
+        let (run, empty) = (dir.join("run"), dir.join("empty"));
+        let last = run.join("weights").join("last.folo");
+        std::fs::create_dir_all(run.join("weights")).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(&last, "a checkpoint").unwrap();
+
+        assert_eq!(found(&run).unwrap(), last);
+        assert_eq!(found(&last).unwrap(), last);
+        for folder in [&empty, &run.join("weights")] {
+            let e = found(folder).unwrap_err();
+            assert_eq!(e.code, "path_not_found");
+            assert!(e.message.ends_with("has no weights/last.folo"), "{}", e.message);
+            assert!(e.hint.unwrap().contains("the run folder"));
+        }
+        let mut none = None;
+        find_checkpoint(&mut none).unwrap();
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn a_path_without_the_run_folder_becomes_absolute() {
+        for path in ["last.folo", "./last.folo", "weights/last.folo", "./weights/last.folo"] {
+            assert_eq!(found(path).unwrap(), std::path::absolute(path).unwrap(), "{path}");
+        }
+        for path in ["run/weights/last.folo", "runs/run/weights/best.folo", "missing/run/folder"] {
+            assert_eq!(found(path).unwrap(), Path::new(path), "{path}");
+        }
     }
 }

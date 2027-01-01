@@ -89,7 +89,8 @@ pub(crate) fn training_device(
 pub(super) const TRAIN_DATA_HINT: &str =
     "generate a world dataset with `folo world synth` or add episodes to the `train` split";
 
-pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
+pub(super) fn train(mut args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
+    crate::train::find_checkpoint(&mut args.resume)?;
     let (image_size, schedule) = validate_train_args(&args)?;
     let resume_cfg = args.resume.as_deref().map(read_resume_config).transpose()?;
     if let Some(ref saved) = resume_cfg {
@@ -488,7 +489,7 @@ pub(crate) fn check_out_dir_safety(dir: &Path, resume_ckpt: Option<&Path>) -> Re
     .hint(if resume_ckpt.is_some() {
         "pick a new --out directory, or resume a checkpoint inside that run directory"
     } else {
-        "pick a new --out directory, or resume with `--resume <DIR>/weights/last.folo`"
+        "pick a new --out directory, or go on with that run: `--resume <DIR> --out <DIR>`"
     }))
 }
 

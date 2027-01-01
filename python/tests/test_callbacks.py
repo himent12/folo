@@ -223,6 +223,16 @@ class TestTraining(unittest.TestCase):
         self.model.train("data.yaml", callbacks=[diaries[2]], verbose=False)
         self.assertEqual([run.settings for run in runs], [{}, {"device": "gpu:1"}, {"device": "cpu"}])
 
+    def test_a_resumed_run_names_its_model_from_the_folder_too(self) -> None:
+        run = self.tmp / "run"
+        (run / "weights").mkdir(parents=True)
+        _helpers.write_folo_header(run / "weights" / "last.folo", arch="folo-s")
+        runs: List[TrainRun] = []
+        diary = Diary()
+        diary.on_train_end = runs.append  # type: ignore[method-assign]
+        for resume in (run, run / "weights" / "last.folo", self.tmp / "missing"): self.model.train(resume=resume, callbacks=[diary], verbose=False)
+        self.assertEqual([run.model for run in runs], ["folo-s", "folo-s", ""])
+
     def test_a_failed_run_ends_them_and_raises_its_error(self) -> None:
         diary = Diary(fails="end")
         with self.assertWarns(RuntimeWarning), self.assertRaisesRegex(folo.FoloCliError, "bad data"):

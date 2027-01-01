@@ -501,7 +501,7 @@ class Folo:
     ) -> TrainResult:
         """Trains with ``folo train``, starting from this model's weights, then switches this object to the best ones.
 
-        ``resume`` continues a checkpoint. ``overrides`` sets any other training key (``--set``), and ``options`` are the
+        ``resume`` continues a run, from its folder or a checkpoint in it. ``overrides`` sets any other training key (``--set``), and ``options`` are the
         command's other flags with underscores, such as ``patience=20`` or ``cos_lr=True``. ``task="segment"`` and
         ``task="pose"`` make such a model from a detector's weights. The weights of one go on with their own task.
 
@@ -522,7 +522,7 @@ class Folo:
         if self._exported is not None:
             self._require_native("train")
         if (data is None) == (resume is None):
-            raise _invalid_config("train() needs data=, or resume= with a checkpoint, and not both")
+            raise _invalid_config("train() needs data=, or resume= with the folder of a run, and not both")
         lora = {
             "lora_rank": lora_rank, "lora_alpha": lora_alpha, "lora_target": lora_target, "lora_train_bn": lora_train_bn,
             "lora_save_adapter": lora_save_adapter,
@@ -586,6 +586,8 @@ class Folo:
         path = self._weights if resume is None else Path(os.fsdecode(resume))
         if path is None:
             return self._architecture or ""
+        if path.is_dir():  # The folder of a run, which the program takes too.
+            path = path / "weights" / "last.folo"
         try:
             return read_metadata(path).get("folo.arch", "")
         except FoloError:  # For the program to refuse.
