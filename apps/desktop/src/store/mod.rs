@@ -126,7 +126,6 @@ pub struct Store => fn defaults(api: Arc<dyn Backend>) {
     /// Bumped on every log change (length stops changing once the cap is hit).
     pub log_rev: u64,
     pending: HashMap<String, Vec<RunEvent>>,
-    resumed: HashSet<String>,
     /// Last live-reported `(steps_per_epoch, epochs)` per run so stale snapshots cannot zero them.
     lengths: HashMap<String, (u64, u32)>,
     pub images_px: ImageCache,

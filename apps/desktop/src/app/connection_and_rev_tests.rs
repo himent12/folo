@@ -16,8 +16,8 @@ use super::{Connector, FoloApp, Reason, Route, ServerMode};
 use crate::api::http::{HttpBackend, Probe, Spawned};
 use crate::api::mock::{Held, MockBackend};
 use crate::api::{
-    ApiError, Backend, CloudPhase, Dataset, ImageInfo, Loss, RunCloud, RunEvent, RunLogs, RunStatus, Split,
-    StatusEvent, Step,
+    ApiError, Backend, CloudPhase, Dataset, Epoch, ImageInfo, Loss, RunCloud, RunEvent, RunLogs, RunSamples,
+    RunStatus, Split, StatusEvent, Step,
 };
 use crate::screens::datasets::ImageSort;
 use crate::store::Load;
@@ -741,18 +741,20 @@ fn large_dataset_scroll_anchor_and_list_detail_tickets() {
     });
 }
 
+const RUN: &str = "run_a19f";
+
+fn cloud_phase(t: &FoloApp, phase: CloudPhase) -> RunEvent {
+    RunEvent::Cloud(Box::new(RunCloud { phase, ..t.run_of("run_c1d0").cloud.clone().unwrap() }))
+}
+
 /// A cloud run loses its worker while its page is open. The mock's history is what the server then holds.
 #[test]
 fn a_cloud_run_that_goes_back_loads_its_history_again() {
-    const RUN: &str = "run_a19f";
     const LOST: f32 = 77.;
     let shown = |t: &FoloApp| {
         let m = t.run_data_of(RUN).metrics();
         let steps: Vec<_> = m.steps.iter().map(|s| (s.step, s.loss.total)).collect();
         (steps, m.epochs.iter().map(|e| (e.epoch, e.val.map50)).collect::<Vec<_>>())
-    };
-    let phase = |t: &FoloApp, phase| {
-        RunEvent::Cloud(Box::new(RunCloud { phase, ..t.run_of("run_c1d0").cloud.clone().unwrap() }))
     };
     let loading = |t: &FoloApp| matches!(t.store.run_data.get(RUN), Some(Load::Loading));
 
@@ -776,7 +778,9 @@ fn a_cloud_run_that_goes_back_loads_its_history_again() {
         hold_lost_attempt(t);
         let samples = t.store.api.samples("run_52e8", None).unwrap();
         t.store.samples.insert(RUN.into(), Load::Ready(samples));
-        for ev in [phase(t, CloudPhase::Training), step(1, LOST), phase(t, CloudPhase::Provisioning)] {
+        for ev in
+            [cloud_phase(t, CloudPhase::Training), step(1, LOST), cloud_phase(t, CloudPhase::Provisioning)]
+        {
             tx.send(ev).unwrap();
         }
         assert!(!t.store.samples_stale.contains(RUN));
@@ -787,10 +791,10 @@ fn a_cloud_run_that_goes_back_loads_its_history_again() {
 
     // Every cost update repeats the phase. The new attempt goes on from there.
     h.act(|t, cx| {
-        tx.send(phase(t, CloudPhase::Provisioning)).unwrap();
+        tx.send(cloud_phase(t, CloudPhase::Provisioning)).unwrap();
         t.drain_streams(cx);
         assert!(!loading(t), "one load is enough");
-        tx.send(phase(t, CloudPhase::Training)).unwrap();
+        tx.send(cloud_phase(t, CloudPhase::Training)).unwrap();
         tx.send(step(1, 5.)).unwrap();
         t.drain_streams(cx);
         assert_eq!(shown(t).0.last(), Some(&(last.step + 1, 5.)));
@@ -805,7 +809,7 @@ fn a_cloud_run_that_goes_back_loads_its_history_again() {
     h.wait_for_held(&old, false, "the first answer");
     h.step_cx(1, |t, cx| {
         tx.send(step(1, LOST)).unwrap();
-        tx.send(phase(t, CloudPhase::Provisioning)).unwrap();
+        tx.send(cloud_phase(t, CloudPhase::Provisioning)).unwrap();
         t.drain_streams(cx);
     });
     drop(old);
@@ -817,8 +821,84 @@ fn a_cloud_run_that_goes_back_loads_its_history_again() {
     let tx = h.act(|t, _| t.add_run_stream(RUN));
     h.act(|t, cx| {
         hold_lost_attempt(t);
-        tx.send(phase(t, CloudPhase::Provisioning)).unwrap();
+        tx.send(cloud_phase(t, CloudPhase::Provisioning)).unwrap();
         t.drain_streams(cx);
     });
     assert_eq!(h.read(shown), server, "lost again after a reconnect");
+}
+
+/// A picked epoch can show pictures of the lost attempt too, whether the app saw the loss or was not connected.
+#[test]
+fn a_picked_epoch_is_loaded_again_or_given_up_when_its_run_goes_back() {
+    for seen in [true, false] {
+        for after_checkpoint in [-1, 0, 1] {
+            let mut h = AppHarness::open_with(Arc::new(MockBackend::with_cloud_runs(4200, true)));
+            h.nav(Route::Run(RUN.into()));
+            let tx = h.act(|t, _| t.add_run_stream(RUN));
+            let checkpoint = h.read(|t| t.run_data_of(RUN).last_epoch().unwrap().epoch);
+            let pick = checkpoint.checked_add_signed(after_checkpoint).unwrap();
+            h.act_settle(|t, cx| {
+                let Some(Load::Ready(d)) = t.store.run_data.get_mut(RUN) else { panic!("loaded") };
+                d.edit_metrics(|m| {
+                    let last = m.epochs.last().unwrap().clone();
+                    m.epochs.extend([1, 2].map(|n| Epoch { epoch: checkpoint + n, ..last.clone() }));
+                });
+                t.sample_epoch = Some(pick);
+                let lost = RunSamples { epoch: 99, samples: Vec::new() };
+                t.store.samples.insert(RUN.into(), Load::Ready(lost));
+                let on_its_way = t.history_ticket(RUN, "samples");
+                if seen {
+                    tx.send(cloud_phase(t, CloudPhase::Provisioning)).unwrap();
+                } else {
+                    drop(tx);
+                }
+                t.drain_streams(cx);
+                if seen {
+                    let ticket = t.history_tickets.get(&(RUN.to_string(), "samples"));
+                    assert_ne!(ticket, Some(&on_its_way), "an answer from before the loss");
+                }
+            });
+            let stays = (pick <= checkpoint).then_some(pick);
+            h.check_eq(
+                |t| (t.sample_epoch, t.store.samples[RUN].ready().map(|s| s.epoch)),
+                (stays, Some(pick.min(checkpoint))),
+            );
+        }
+    }
+}
+
+/// The server cuts its history before it answers a resume. What it sends after that counts in full.
+#[test]
+fn a_resumed_run_shows_the_steps_of_its_unfinished_epoch() {
+    let shown = |t: &FoloApp| t.run_data_of(RUN).metrics().steps.iter().map(|s| s.step).collect::<Vec<_>>();
+    let mut h = AppHarness::open_with(Arc::new(MockBackend::with_cloud_runs(4250, true)));
+    h.nav(Route::Run(RUN.into()));
+    let server = h.read(shown);
+    h.check(|t| {
+        let d = t.run_data_of(RUN);
+        d.last_epoch().unwrap().epoch < d.last_step().unwrap().epoch
+    });
+
+    h.act(|t, cx| {
+        let on_their_way = ["metrics", "logs", "samples"].map(|what| (what, t.history_ticket(RUN, what)));
+        t.follow_resumed(t.run_of(RUN).clone(), cx);
+        for (what, ticket) in on_their_way {
+            let now = t.history_tickets.get(&(RUN.to_string(), what));
+            assert_ne!(now, Some(&ticket), "an answer with {what} from before the resume");
+        }
+        t.ensure_run_data(RUN, cx);
+    });
+    assert_eq!(h.read(shown), server, "after the resume");
+
+    h.act(|t, cx| {
+        drop(t.add_run_stream(RUN));
+        t.drain_streams(cx);
+    });
+    assert_eq!(h.read(shown), server, "after a reconnect");
+    h.act(|t, cx| {
+        let tx = t.add_run_stream(RUN);
+        tx.send(cloud_phase(t, CloudPhase::Provisioning)).unwrap();
+        t.drain_streams(cx);
+    });
+    assert_eq!(h.read(shown), server, "after a lost machine");
 }
