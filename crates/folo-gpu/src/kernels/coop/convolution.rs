@@ -4,13 +4,26 @@ use super::matmul::{base_spec, build, build_def, check_io, encode_gemm};
 use super::shader::{COOP, COOP_CAT, COOP_RES, COOP_SITES};
 use super::{
     CoopConfig, MAX_WG, col_major_tiles, conv_config_batched, conv_double_buffered, conv_tile, crowded,
-    double_buffered, pick_config_conv, resolve_for, tune_bk, windowed_config,
+    double_buffered, fit, pick_config_conv, resolve_for, tune_bk, windowed_config, windowed_config_for,
 };
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::conv::{self, Conv2dDesc, Phase, conv_spec, split, wgrad_dispatch_and_finish};
 use crate::kernels::gemm::{GemmDesc, gemm_params, grid_mn, matmul_spec};
+use crate::kernels::pooling::Window2d;
+
+fn experimental_short_conv_desc_eligible(d: &Conv2dDesc) -> bool {
+    d.n == 1 && d.groups == 1 && (d.is_pointwise() || d.win == Window2d::square(3, 1, 1))
+}
+
+/// Whether `d` is an eligible batch-1, ungrouped, `1×1` or stride-1 `3×3` (`pad = 1`) no-grad inference
+/// candidate for experimental shorter tensor-core tiles (`GpuContext::experimental_short_conv_tiles`).
+pub(crate) fn experimental_short_conv_eligible(ctx: &GpuContext, d: &Conv2dDesc) -> bool {
+    ctx.experimental_short_conv_tiles()
+        && !folo_core::is_grad_enabled()
+        && experimental_short_conv_desc_eligible(d)
+}
 
 /// Tensor-core conv2d (`x`, `weight` f16; `y`, bias `out`). Returns `(OH, OW)`.
 #[allow(clippy::too_many_arguments)]
@@ -33,6 +46,7 @@ pub fn conv2d(
         return Ok((oh, ow));
     }
     let g = d.gemm_view(oh, ow, bias.is_some());
+    let exp_short = cfg.is_none() && experimental_short_conv_eligible(ctx, d);
     let built = if d.is_pointwise() {
         encode_gemm(
             ctx,
@@ -42,7 +56,7 @@ pub fn conv2d(
             x,
             bias.unwrap_or(ctx.dummy()),
             y,
-            cfg.or_else(|| conv_config_batched(ctx, g.m, g.n, g.k, d.n * d.groups)),
+            cfg.or_else(|| conv_config_batched(ctx, g.m, g.n, g.k, d.n * d.groups, exp_short)),
         )?
     } else {
         encode_conv_split(
@@ -52,6 +66,7 @@ pub fn conv2d(
             (oh, ow),
             (weight, x, bias, y, split::ConvExtra::None),
             (1, d.n * d.groups, out, cfg, None),
+            exp_short,
         )?
     };
     if !built {
@@ -69,6 +84,7 @@ pub(crate) fn encode_conv_split(
     ohow: (usize, usize),
     bufs: (&wgpu::Buffer, &wgpu::Buffer, Option<&wgpu::Buffer>, &wgpu::Buffer, split::ConvExtra<'_>),
     (conv_mode, batch, out, cfg, want_splits): (u32, usize, DType, Option<CoopConfig>, Option<usize>),
+    experimental_short: bool,
 ) -> Result<bool> {
     if matches!(bufs.4, split::ConvExtra::Residual(_)) && ctx.caps().max_storage_buffers < 5 {
         return Ok(false);
@@ -76,13 +92,35 @@ pub(crate) fn encode_conv_split(
     let dims = (descs.0.m, descs.0.n, descs.0.k);
     let split_mode = (conv_mode, want_splits, conv_mode == 1 || d.win.stride == (1, 1));
     let up2x = matches!(bufs.4, split::ConvExtra::Up2x { .. });
+    let short_ok = experimental_short
+        && conv_mode == 1
+        && want_splits.is_none()
+        && d.n == 1
+        && d.groups == 1
+        && batch == 1
+        && !up2x
+        && !matches!(bufs.4, split::ConvExtra::Sites(_));
     let plan = |c: CoopConfig| {
         let p = split::plan_conv(d, descs, (c.bm, c.bn, c.bk), split_mode, up2x)?;
         let groups = c.groups(dims.0, dims.1, p.batch.saturating_mul(p.splits));
         Ok((conv_double_buffered(c, descs.1.k, conv_mode, groups, p.splits), ()))
     };
-    let pick = || windowed_config(dims, batch, conv_mode == 1);
-    let Some((cfg, double_buf, ())) = resolve_for(ctx, cfg, pick, plan)? else { return Ok(false) };
+    let resolved = if cfg.is_none() && short_ok {
+        let default = windowed_config(dims, batch, true);
+        let short = windowed_config_for(dims, batch, true, true);
+        if short != default {
+            match fit(short, ctx.caps().max_workgroup_storage, plan)? {
+                Some(hit) => Some(hit),
+                None => fit(default, ctx.caps().max_workgroup_storage, plan)?,
+            }
+        } else {
+            fit(default, ctx.caps().max_workgroup_storage, plan)?
+        }
+    } else {
+        let pick = || windowed_config(dims, batch, conv_mode == 1);
+        resolve_for(ctx, cfg, pick, plan)?
+    };
+    let Some((cfg, double_buf, ())) = resolved else { return Ok(false) };
     let tile = (cfg.bm, cfg.bn, cfg.bk);
     split::run_conv_split(ctx, d, descs, ohow, bufs, tile, (split_mode, MAX_WG, out), |g, split, extra| {
         let dx_direct_w = conv_mode == 2;
@@ -282,6 +320,43 @@ mod tests {
             ((64, 4_194_241), CoopConfig::C64X128),
         ] {
             assert_eq!(pick_config_weight_grad(m, n), want, "({m}, {n})");
+        }
+    }
+
+    #[test]
+    fn experimental_short_conv_desc_filters_non_candidate_shapes() {
+        let base = Conv2dDesc {
+            n: 1,
+            c_in: 32,
+            h: 40,
+            w: 40,
+            c_out: 32,
+            groups: 1,
+            win: Window2d::square(3, 1, 1),
+            act: crate::UnaryOp::Silu,
+            dtype: DType::F16,
+        };
+        assert!(experimental_short_conv_desc_eligible(&base));
+        assert!(experimental_short_conv_desc_eligible(&Conv2dDesc {
+            win: Window2d::square(1, 1, 0),
+            ..base.clone()
+        }));
+        // Multi-image, grouped, strided/4x4 (such as conv2d_up2x_backward_input), non-same padding, dilation,
+        // and larger kernels are excluded.
+        for rejected in [
+            Conv2dDesc { n: 2, ..base.clone() },
+            Conv2dDesc { n: 4, ..base.clone() },
+            Conv2dDesc { groups: 2, ..base.clone() },
+            Conv2dDesc { win: Window2d::square(4, 2, 1), ..base.clone() },
+            Conv2dDesc { win: Window2d::square(3, 2, 1), ..base.clone() },
+            Conv2dDesc { win: Window2d::square(3, 1, 0), ..base.clone() },
+            Conv2dDesc { win: Window2d::square(5, 1, 2), ..base.clone() },
+            Conv2dDesc {
+                win: Window2d { kernel: (3, 3), stride: (1, 1), padding: (2, 2), dilation: (2, 2) },
+                ..base
+            },
+        ] {
+            assert!(!experimental_short_conv_desc_eligible(&rejected), "{rejected:?}");
         }
     }
 }

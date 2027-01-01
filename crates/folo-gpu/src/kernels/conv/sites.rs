@@ -108,6 +108,7 @@ pub fn conv2d_sites(
             (oh, ow),
             (weight, x, bias, y, split::ConvExtra::Sites(sites)),
             (1, d.n * d.groups, DType::F16, None, None),
+            false,
         )? {
             return Ok(());
         }

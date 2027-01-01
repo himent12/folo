@@ -84,6 +84,9 @@ pub const ENV_WAIT_SPIN_US: &str = "FOLO_GPU_WAIT_SPIN_US";
 pub const ENV_VRAM_SOFT_LIMIT_MB: &str = "FOLO_GPU_VRAM_SOFT_LIMIT_MB";
 /// Ask wgpu to favor lower memory use when requesting a device.
 pub const ENV_LOW_MEMORY: &str = "FOLO_GPU_LOW_MEMORY";
+/// Experimental opt-in enabling shorter tensor-core tiles for batch-1 ungrouped inference convs
+/// (`FOLO_GPU_EXPERIMENTAL_SHORT_CONV_TILES=1`).
+pub const ENV_EXPERIMENTAL_SHORT_CONV_TILES: &str = "FOLO_GPU_EXPERIMENTAL_SHORT_CONV_TILES";
 /// Default spin duration before blocking on a GPU wait.
 pub const DEFAULT_WAIT_SPIN: std::time::Duration = std::time::Duration::from_millis(2);
 
@@ -389,6 +392,7 @@ struct Inner {
     tensor_cores: AtomicBool,
     tensor_cores_status: Mutex<String>,
     experimental: bool,
+    experimental_short_conv_tiles: AtomicBool,
     tracing: AtomicBool,
     trace: Mutex<Vec<TracedOp>>,
     staging: Arc<Mutex<StagingFree>>,
@@ -588,6 +592,19 @@ impl GpuContext {
         let on = on && self.inner.caps.coop_f16 && *status == "on";
         self.inner.tensor_cores.store(on, Ordering::Relaxed);
         on
+    }
+
+    /// Whether experimental shorter tensor-core tiles are enabled for batch-1 ungrouped inference convs
+    /// ([`ENV_EXPERIMENTAL_SHORT_CONV_TILES`]). Defaults to `false`.
+    pub fn experimental_short_conv_tiles(&self) -> bool {
+        self.inner.experimental_short_conv_tiles.load(Ordering::Relaxed)
+    }
+
+    /// Toggles experimental shorter tensor-core tiles for batch-1 ungrouped inference convs at run time.
+    pub fn set_experimental_short_conv_tiles(&self, on: bool) {
+        if self.inner.experimental_short_conv_tiles.swap(on, Ordering::Relaxed) != on {
+            self.bump_plan_epoch();
+        }
     }
 
     /// Whether [`GpuContext::set_tensor_cores`]`(true)` can enable tensor-core kernels.

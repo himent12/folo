@@ -487,7 +487,7 @@ pub fn conv2d_backward_input(
     }
     if d.is_pointwise() {
         let g = dx_gemm_desc(d, (cin_g, hw_in, cout_g), (oh, ow), 0, true);
-        let cfg = coop::conv_config_batched(ctx, g.m, g.n, g.k, d.n.saturating_mul(d.groups));
+        let cfg = coop::conv_config_batched(ctx, g.m, g.n, g.k, d.n.saturating_mul(d.groups), false);
         if coop && coop::encode_gemm(ctx, &g, DType::F16, weight, grad, ctx.dummy(), gx, cfg)? {
             return Ok(());
         }
@@ -504,6 +504,7 @@ pub fn conv2d_backward_input(
             (oh, ow),
             bufs,
             (2, d.n * d.groups, DType::F16, None, None),
+            false,
         )?
     {
         return Ok(());

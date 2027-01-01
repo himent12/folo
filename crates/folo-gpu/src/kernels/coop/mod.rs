@@ -13,7 +13,7 @@ use crate::error::{Result, shape_err};
 pub use self::convolution::conv2d;
 pub(crate) use self::convolution::{
     encode_conv_backward_input_phase, encode_conv_backward_input_subpixel, encode_conv_backward_weight,
-    encode_conv_split, stride2_dx_tile,
+    encode_conv_split, experimental_short_conv_eligible, stride2_dx_tile,
 };
 pub use self::matmul::gemm;
 pub(crate) use self::matmul::{encode_gemm, encode_gemm_cat, encode_gemm_res};
@@ -182,8 +182,20 @@ fn fits_128(len: usize, percent: usize) -> bool {
 /// Workgroups from which windowed forward convs and stride-1 input gradients gain from 128-long tiles.
 const BUSY: usize = 240;
 
-/// Tile of a windowed conv pass with an `m × n` output per image and depth `k` (`tall` as in [`conv_tile`]).
+/// Default tile of a windowed conv pass with an `m × n` output per image and depth `k` (`tall` as in
+/// [`conv_tile`]).
 pub(crate) fn windowed_config((m, n, k): (usize, usize, usize), batch: usize, tall: bool) -> CoopConfig {
+    windowed_config_for((m, n, k), batch, tall, false)
+}
+
+/// [`windowed_config`], optionally enabling experimental shorter tiles for a batch-1 ungrouped forward conv
+/// when the split-K count and chunk boundaries are unchanged.
+pub(crate) fn windowed_config_for(
+    (m, n, k): (usize, usize, usize),
+    batch: usize,
+    tall: bool,
+    experimental_short: bool,
+) -> CoopConfig {
     // Long-K non-pointwise convs (e.g. K = 2304 at P4/P5) already split K into 4-8 workgroup
     // slices, so halving BM from 64 to 32 only doubles input-B traffic without adding occupancy.
     let base = if k > 1152 && ((m > 256 && n <= 400) || (m >= 128 && (401..=1600).contains(&n))) {
@@ -194,7 +206,19 @@ pub(crate) fn windowed_config((m, n, k): (usize, usize, usize), batch: usize, ta
     // Input gradients read the weight one scalar at a time; sharing it across a wide tile is worth more padding.
     let (tile, padding) = if tall { (CoopConfig::C128X64_S4, 10) } else { (CoopConfig::C64X128_S4, 15) };
     let busy = tile.groups(m, n, batch) >= BUSY;
-    tune_bk(conv_tile(base, (m, n), tall, busy.then_some(padding)), k)
+    let default = tune_bk(conv_tile(base, (m, n), tall, busy.then_some(padding)), k);
+    if !experimental_short || !tall || batch != 1 || !(1..=32).contains(&m) || n <= 400 {
+        return default;
+    }
+    let short = tune_bk(pick_config_forward_experimental(m, n, 1), k);
+    if short == default {
+        return default;
+    }
+    // Preserve both the split-K count and chunk boundary so floating-point reduction order stays identical.
+    let split = |c: CoopConfig| {
+        crate::kernels::conv::split::plan(c.bk as usize, k, c.groups(m, n, 1), 1, m.saturating_mul(n), None)
+    };
+    if split(short) == split(default) { short } else { default }
 }
 
 fn crowded(m: usize, n: usize, batch: usize) -> bool {
@@ -289,15 +313,38 @@ pub fn pick_config_conv_batched(m: usize, n: usize, batch: usize) -> CoopConfig 
     }
 }
 
+/// Workgroups below which a large GPU may have idle cores, eligible for experimental shorter tiles.
+const IDLE: usize = 64;
+
+/// Experimental shorter tile for a single-image, ungrouped forward conv (`batch == 1`, `1..=32` channels,
+/// `n > 400`).
+///
+/// Outputs of up to 32 channels normally use wide tiles (`C32X128` or `C16X256`). When `batch == 1` and those
+/// wide tiles give fewer than [`IDLE`] workgroups, this delegates to [`pick_config`], which selects 32- or
+/// 64-column tiles only while they stay within 128 workgroups (so wider shapes such as `m <= 16, n > 8192` keep
+/// `C16X256`). Grouped convs, `batch != 1`, and all other shapes stay on [`pick_config_conv_batched`].
+pub fn pick_config_forward_experimental(m: usize, n: usize, batch: usize) -> CoopConfig {
+    let wide = pick_config_conv_batched(m, n, batch);
+    if batch == 1 && (1..=32).contains(&m) && n > 400 && wide.groups(m, n, 1) < IDLE {
+        pick_config(m, n, 1)
+    } else {
+        wide
+    }
+}
+
+/// Tile of a 1×1 conv pass that fits this device. When `experimental_short` is `true`, eligible batch-1 narrow
+/// outputs may take shorter tiles via [`pick_config_forward_experimental`].
 pub(crate) fn conv_config_batched(
     ctx: &GpuContext,
     m: usize,
     n: usize,
     k: usize,
     batch: usize,
+    experimental_short: bool,
 ) -> Option<CoopConfig> {
     let padding = crowded(m, n, batch).then_some(10);
-    let c = tune_bk(conv_tile(pick_config_conv_batched(m, n, batch), (m, n), false, padding), k);
+    let pick = if experimental_short { pick_config_forward_experimental } else { pick_config_conv_batched };
+    let c = tune_bk(conv_tile(pick(m, n, batch), (m, n), false, padding), k);
     let plan = |c: CoopConfig| Ok((double_buffered(c, k, c.groups(m, n, batch)), ()));
     fit(c, ctx.caps().max_workgroup_storage, plan).ok().flatten().map(|_| c)
 }
@@ -347,6 +394,97 @@ mod tests {
     }
 
     #[test]
+    fn experimental_short_forward_tiles_respect_opt_in_batch_and_split_boundaries() {
+        use CoopConfig as C;
+        // (output channels, pixels, batch), experimental tile and its workgroups.
+        for ((m, n, batch), want, groups) in [
+            // Eligible batch-1 narrow shapes that shorten.
+            ((32, 1600, 1), C::C32X32, 50),
+            ((32, 4096, 1), C::C32X32, 128),
+            ((32, 6400, 1), C::C32X64, 100),
+            ((32, 8064, 1), C::C32X64, 126),
+            ((16, 1600, 1), C::C16X32, 50),
+            ((16, 4096, 1), C::C16X32, 128),
+            ((16, 6400, 1), C::C16X64, 100),
+            ((16, 8192, 1), C::C16X64, 128),
+            // Batch-1 shapes that stay wide: >= 64 wide groups, or shorter tiles exceeding 128 groups.
+            ((32, 8065, 1), C::C32X128, 64),
+            ((32, 8192, 1), C::C32X128, 64),
+            ((16, 8193, 1), C::C16X256, 33),
+            ((16, 10_000, 1), C::C16X256, 40),
+            ((16, 25_600, 1), C::C16X256, 100),
+            ((32, 25_600, 1), C::C32X128, 200),
+            // Multi-image and grouped calls (batch > 1) stay wide, including 16x6400 B2 (where pick_config also
+            // keeps C16X256 because 64-column tiles would exceed 128 workgroups).
+            ((32, 1600, 2), C::C32X128, 26),
+            ((32, 1600, 4), C::C32X128, 52),
+            ((16, 6400, 2), C::C16X256, 50),
+            ((32, 1600, 16), C::C32X128, 208),
+            ((32, 400, 16), C::C32X128, 64),
+            ((16, 6400, 16), C::C16X256, 400),
+        ] {
+            let c = pick_config_forward_experimental(m, n, batch);
+            assert_eq!((c, c.groups(m, n, batch)), (want, groups), "{m} x {n} x{batch}");
+        }
+        assert_eq!(pick_config(16, 6400, 2), C::C16X256);
+        // Zero/small planes and more than 32 channels keep their default tiles.
+        for (m, n, batch) in [
+            (0, 1600, 1),
+            (16, 64, 8),
+            (16, 400, 1),
+            (32, 100, 16),
+            (32, 400, 1),
+            (32, 400, 2),
+            (33, 1600, 1),
+            (64, 6400, 1),
+        ] {
+            let before = pick_config_conv_batched(m, n, batch);
+            assert_eq!(pick_config_forward_experimental(m, n, batch), before, "{m} x {n} x{batch}");
+        }
+        // Default windowed_config is unchanged; opt-in shortens only when split-K boundaries match.
+        assert_eq!(windowed_config((32, 1600, 288), 1, true), C::C32X128);
+        assert_eq!(windowed_config((32, 6400, 144), 1, true), C::C32X128);
+        assert_eq!(windowed_config((16, 6400, 288), 1, true), C::C16X256);
+        assert_eq!(windowed_config((32, 6400, 2304), 1, true), C::C32X128);
+
+        assert_eq!(windowed_config_for((32, 1600, 288), 1, true, true), C::C32X32);
+        assert_eq!(windowed_config_for((32, 1600, 576), 1, true, true), C::C32X32);
+        assert_eq!(windowed_config_for((32, 6400, 144), 1, true, true), C::C32X64);
+        assert_eq!(windowed_config_for((32, 6400, 576), 1, true, true), C::C32X64);
+        assert_eq!(windowed_config_for((16, 6400, 288), 1, true, true), C::C16X64);
+        assert_eq!(windowed_config_for((16, 1600, 16), 1, true, true), C::C16X32.with_bk(16));
+
+        // Input gradients, batch > 1, and long-K > 1152 wide layers never change under opt-in.
+        assert_eq!(windowed_config_for((32, 1600, 288), 1, false, true), C::C32X128);
+        assert_eq!(windowed_config_for((32, 1600, 288), 2, true, true), C::C32X128);
+        assert_eq!(windowed_config_for((32, 1600, 288), 4, true, true), C::C32X128);
+        assert_eq!(windowed_config_for((16, 6400, 288), 2, true, true), C::C16X256);
+        assert_eq!(windowed_config_for((256, 1600, 2304), 1, true, true), C::C64X64);
+
+        // Shapes whose split-K count or chunk boundary would shift stay on the default wide tile
+        // (including B1 M32 N6400 K2304: 8x288 vs 5x480).
+        let plan_split = |c: C, m, n, k| {
+            crate::kernels::conv::split::plan(c.bk as usize, k, c.groups(m, n, 1), 1, m * n, None)
+        };
+        assert_eq!(plan_split(C::C32X128, 32, 6400, 2304), (8, 288));
+        assert_eq!(plan_split(C::C32X64, 32, 6400, 2304), (5, 480));
+        assert_eq!(windowed_config_for((32, 6400, 2304), 1, true, true), C::C32X128);
+        assert_eq!(windowed_config_for((32, 6400, 1728), 1, true, true), C::C32X128);
+        assert_eq!(windowed_config_for((16, 6400, 1728), 1, true, true), C::C16X256);
+        assert_eq!(windowed_config_for((32, 4096, 1440), 1, true, true), C::C32X128);
+
+        for m in [1, 16, 24, 32] {
+            for n in [401, 1600, 4096, 6400, 8064, 8192, 8193] {
+                for k in [9, 16, 144, 288, 576, 1152, 1440, 1728, 2304, 4608] {
+                    let def = windowed_config((m, n, k), 1, true);
+                    let exp = windowed_config_for((m, n, k), 1, true, true);
+                    assert_eq!(plan_split(def, m, n, k), plan_split(exp, m, n, k), "{m}x{n}x{k}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn crowded_outputs_take_128_thread_tiles_that_do_not_pad() {
         use CoopConfig as C;
         // ViT-S forward at batch 24, 8 and 1, then a width that would pad 128-column tiles by a third.
@@ -374,7 +512,9 @@ mod tests {
             for c in [
                 pick_config(m, n, 1),
                 pick_config_conv_batched(m, n, 1),
+                pick_config_forward_experimental(m, n, 1),
                 windowed_config((m, n, 9), 1, true),
+                windowed_config_for((m, n, 9), 1, true, true),
                 windowed_config((m, n, 9), 1, false),
             ] {
                 assert!(m.div_ceil(c.bm as usize) <= MAX_WG && n.div_ceil(c.bn as usize) <= MAX_WG, "{c:?}");

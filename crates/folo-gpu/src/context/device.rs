@@ -530,6 +530,9 @@ impl GpuContext {
                 tensor_cores: AtomicBool::new(false),
                 tensor_cores_status: Mutex::new(status),
                 experimental: coop,
+                experimental_short_conv_tiles: AtomicBool::new(env_flag(
+                    super::ENV_EXPERIMENTAL_SHORT_CONV_TILES,
+                )),
                 tracing: AtomicBool::new(false),
                 trace: Mutex::default(),
                 staging: Arc::default(),

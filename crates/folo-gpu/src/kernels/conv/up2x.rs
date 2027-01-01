@@ -8,8 +8,8 @@
 //! - Backward weight (`dW`): computes the `4×4, stride=2, pad=1` cross-correlation `G4 [C_in, C_out, 4, 4]` in
 //!   `F32` via `conv2d_backward_weight_as(dY, X)` (2.25× fewer MACs) and folds `4×4 -> 3×3` into `dW`.
 
-use super::forward::ConvInput;
-use super::{Conv2dDesc, check_strided_input, conv2d, conv2d_backward_weight_as, split};
+use super::forward::{ConvInput, conv2d_for_grad};
+use super::{Conv2dDesc, check_strided_input, conv2d_backward_weight_as, split};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
@@ -190,6 +190,7 @@ pub fn conv2d_up2x(
             (u.h, u.w),
             (wq_raw, x, bias, y, extra),
             (1, d.n.saturating_mul(4), DType::F16, None, None),
+            false,
         )?
     {
         return Ok(());
@@ -231,7 +232,7 @@ pub fn conv2d_up2x_backward_input(
     let k = ctx.kernel(&UP2X_DX_PACK, Spec::new().f16(u.dtype == DType::F16))?;
     let p = Params::new().uz(pairs)?.uz(u.c_in)?.uz(u.c_out)?;
     ctx.dispatch(&k, &[weight, wdx.raw()], &p, ctx.grid_1d(pairs as u64, 256)?)?;
-    conv2d(ctx, &u.desc4(oh2, ow2), grad, wdx.raw(), None, gx).map(drop)
+    conv2d_for_grad(ctx, &u.desc4(oh2, ow2), grad, wdx.raw(), None, gx).map(drop)
 }
 
 /// Weight gradient of [`conv2d_up2x`]: exact `4×4, stride=2, pad=1` weight-grad cross-correlation in F32
