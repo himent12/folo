@@ -135,6 +135,10 @@ python bench/finetune/run_ultralytics.py --data-root datasets/finetune --work-di
 python bench/finetune/render_table.py runs/finetune/current
 ```
 
+`render_table.py` stops if two result files hold the same run, because a copied file would hide a seed that is missing. It
+uses only the planned seeds (0, 1 and 2, and 0 from scratch), and it counts only runs that have a score. If the runs of one dataset differ in image size, batch, epochs
+run, split, scored images or dataset files, a line under the table says so.
+
 Python 3.10+ with `requests`, Pillow, numpy and pycocotools (plus torch and ultralytics for the Ultralytics side).
 Both runners check at start-up that numpy and pycocotools import, before anything is trained or rented, and exit 1
 with a line naming every run left without a result file. The tests need nothing beyond the standard library:

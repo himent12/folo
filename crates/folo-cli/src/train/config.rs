@@ -115,13 +115,14 @@ const FLAG_ONLY_KEYS: [(&str, &str); 6] = [
     ("amp", "--amp"),
 ];
 
-pub(super) fn sets_vfm_dir(sets: &[String]) -> bool {
+/// Whether `--set` gives `distill.<key>`, alone or in a `distill` object.
+pub(super) fn sets_distill(sets: &[String], key: &str) -> bool {
     sets.iter().any(|s| {
         s.split_once('=').is_some_and(|(k, raw)| match k.trim() {
-            "distill.vfm_dir" => true,
+            k if k.strip_prefix("distill.") == Some(key) => true,
             "distill" => serde_json::from_str::<serde_json::Value>(raw.trim())
                 .ok()
-                .and_then(|val| val.as_object().map(|obj| obj.contains_key("vfm_dir")))
+                .and_then(|val| val.as_object().map(|obj| obj.contains_key(key)))
                 .unwrap_or(false),
             _ => false,
         })
@@ -198,7 +199,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "musgd": { "normuon_beta2": null, "cautious": false },
         }),
     );
-    if sets_vfm_dir(sets)
+    if sets_distill(sets, "vfm_dir")
         && let Some(root) = v.as_object_mut()
     {
         root.entry("distill").or_insert_with(|| {

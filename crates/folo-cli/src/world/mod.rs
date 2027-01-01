@@ -11,6 +11,7 @@ pub(crate) mod synth;
 pub(crate) mod train;
 pub(crate) mod vae;
 
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -21,8 +22,8 @@ use folo_core::Device;
 use folo_data::check::Severity;
 use folo_data::world::{
     ALL_ENV_NAMES, Action, ActionSpace, ActionStats, ENV_NAMES, EnvConfig, EpisodeTransitions,
-    LoadedWorldDataset, WorldCheckOptions, WorldDataset, WorldSplitStats, WorldStorage, check_world,
-    compute_world_stats, create_env, open_world,
+    LoadedWorldDataset, StepsAfterDone, WorldCheckKind, WorldCheckOptions, WorldDataset, WorldSplitStats,
+    WorldStorage, check_world, compute_world_stats, create_env, open_world,
 };
 use folo_data::{DataError, Image, Split};
 use folo_nn::io::{FoloFile, Namespace};
@@ -269,7 +270,9 @@ fn check(args: WorldCheckArgs, out: Out) -> Result<(), CliError> {
         report.frames_checked,
         report.transitions_checked,
     ));
-    for i in &report.issues {
+    let (after_done, others): (Vec<_>, Vec<_>) =
+        report.issues.iter().partition(|i| i.kind == WorldCheckKind::StepsAfterDone);
+    for i in others {
         let sev = match i.severity {
             Severity::Error => "error",
             Severity::Warning => "warn",
@@ -278,6 +281,7 @@ fn check(args: WorldCheckArgs, out: Out) -> Result<(), CliError> {
         let split = i.split.map(|s| format!("[{s}] ")).unwrap_or_default();
         out.human(format!("  {sev:<5} {split}{}: {}", json::path(&i.file), i.message));
     }
+    print_steps_after_done(out, after_done.iter().map(|i| &i.message));
     if report.has_errors() {
         return Err(rt_err(
             "dataset_issues",
@@ -286,6 +290,20 @@ fn check(args: WorldCheckArgs, out: Out) -> Result<(), CliError> {
         .hint("fix the errors listed above and re-run `folo world check`"));
     }
     Ok(())
+}
+
+/// The first three episodes, the number of the others, and the advice once: a big dataset can have thousands.
+pub(super) fn print_steps_after_done(out: Out, mut episodes: impl ExactSizeIterator<Item = impl Display>) {
+    if episodes.len() == 0 {
+        return;
+    }
+    for text in episodes.by_ref().take(3) {
+        out.human(format!("  warn  {text}"));
+    }
+    if episodes.len() > 0 {
+        out.human(format!("  warn  {} more episodes go on after done", episodes.len()));
+    }
+    out.human(format!("        Training mixes what comes before and after: {}.", StepsAfterDone::ADVICE));
 }
 
 // ---- shared helpers ----------------------------------------------------------------------------------------------

@@ -367,6 +367,38 @@ fn sahi_and_tta_max_det_override_options_and_errors() {
     }
 }
 
+/// Each view is cut after its score rule, and the merged list after the views.
+#[test]
+fn a_small_max_det_gives_the_first_boxes_with_tiles_and_views() {
+    let img = rect_pattern_image(192, 128);
+    let model = fused_v1("n", 2, HeadMode::O2m, 19, true);
+    // At these merge thresholds no box replaces or moves one of another view, so only the cuts matter.
+    let tile = TileConfig {
+        merge_threshold: 1.0,
+        merge_fusion: BoxFusion::None,
+        ..tile_cfg(80, 0.25, true, 4, 300)
+    };
+    let tta = TtaConfig { merge_iou: Some(1.0), merge_fusion: BoxFusion::None, ..TtaConfig::flip_only() };
+    let run = |max_det: usize, tiled: bool| {
+        let cfg =
+            PredictConfig { score: ScoreRule::DflRank, fusion: BoxFusion::Sebf, ..pcfg(64, 0.0, max_det) };
+        let pred = Predictor::new(model.fused_eval_clone().unwrap(), cfg).unwrap();
+        let out = if tiled {
+            pred.predict_tiled(&img, &TileConfig { max_det, ..tile.clone() })
+        } else {
+            pred.predict_tta(&img, &tta)
+        };
+        out.unwrap().detections
+    };
+    for tiled in [true, false] {
+        let all = run(300, tiled);
+        assert!(all.len() > 10, "tiled={tiled}: {} boxes", all.len());
+        for max_det in [1, 2, 5, 10] {
+            assert_eq!(run(max_det, tiled), all[..max_det], "tiled={tiled} max_det={max_det}");
+        }
+    }
+}
+
 #[test]
 fn fitting_one_view_uses_real_pixels_and_falls_back_for_mixed_targets() {
     let make = |imgsz, rect| {

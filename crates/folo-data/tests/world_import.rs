@@ -338,6 +338,15 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
         assert_clean(dir);
     }
 
+    // Games that end inside an episode of fixed length are named, and one that ends at its last step is not.
+    assert_eq!((logged.steps_after_done.len(), passive.steps_after_done.len()), (0, 0));
+    let games: String =
+        (0..10).map(|i| format!("left,0,{}\n", u8::from(i == 1 || i == 6 || i == 9))).collect();
+    write(&vlog, format!("action,reward,done\n{games}"));
+    let found = import_video_with_log(&vid, &vlog, &tmp.join("ov_games"), &config).unwrap().steps_after_done;
+    let found: Vec<_> = found.iter().map(|f| (f.episode_id.as_str(), f.step, f.times)).collect();
+    assert_eq!(found, [("passive_rec_0000", 1, 1)]);
+
     let dl = open_world(&ov).unwrap();
     assert!(dl.train.has_rewards() && dl.train.has_dones());
     assert!(!dl.train.get_meta_json(0).unwrap().unwrap().contains("\"passive\""));

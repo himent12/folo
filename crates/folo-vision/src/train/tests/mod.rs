@@ -9,6 +9,7 @@ mod optim_and_loss;
 mod plots;
 mod recipe;
 mod rect;
+mod sources;
 mod swarm;
 mod time_limit;
 mod transfer;
