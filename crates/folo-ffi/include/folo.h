@@ -613,8 +613,8 @@ void folo_segment_free(FoloSegmentModel* model);
  * - `conf` (0.25), `iou` (0.7), `imgsz` (the model's), `max_det` (300)
  * - `rect` (false): the image is padded to a square of `imgsz`. With true, only
  *   to the next multiple of 32, so 1280x720 runs at 640x384 instead of 640x640:
- *   40% less work and slightly other results. How the accuracy compares has
- *   not been measured.
+ *   40% fewer input pixels. Results can change. Neither speed nor accuracy
+ *   has been compared.
  * - `nms_kind`: `"standard"` (default) or `"diou"`
  * - `multi_label`, `per_class_conf`, `conf_inclusive`, `detailed_timing`
  * - `mask_threshold` (0.5): probability above which a pixel is in the mask

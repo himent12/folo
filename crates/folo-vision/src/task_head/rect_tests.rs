@@ -181,6 +181,31 @@ fn oriented_boxes_come_from_the_trimmed_input() {
     }
 }
 
+/// Sizes that no model takes and images without pixels are errors, as a square and trimmed.
+#[test]
+fn impossible_inputs_are_errors() {
+    let cfg = &configs(3)[0];
+    let masks = random(FoloSegmentModel::new(cfg, &mut Rng::seed(1)).unwrap(), 2);
+    let turned = random(FoloObbModel::new(cfg).unwrap(), 9);
+    let refused = |image: &Image, size: InputSize, why: &str| {
+        let errors = [
+            masks.predict(std::slice::from_ref(image), size, &Default::default()).unwrap_err(),
+            turned.predict_at(image, size, &Default::default()).unwrap_err(),
+        ];
+        for e in errors {
+            assert!(e.to_string().contains(why), "{size:?}: {e}");
+        }
+    };
+    for rect in [false, true] {
+        for imgsz in [0, 33] {
+            refused(&picture([640, 320]), InputSize { imgsz, rect }, "positive multiple of 32");
+        }
+        for size in [[0, 0], [0, 20], [20, 0]] {
+            refused(&picture(size), InputSize { imgsz: SIDE, rect }, "empty image");
+        }
+    }
+}
+
 fn layout() -> KeypointLayout {
     KeypointLayout::new([4, 3], None).unwrap()
 }

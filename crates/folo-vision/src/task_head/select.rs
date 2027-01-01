@@ -90,14 +90,8 @@ pub(crate) fn network_input(
     size: InputSize,
     det: &Detector,
 ) -> Result<(Tensor, Vec<Letterbox>)> {
-    let imgsz = size.imgsz;
-    let stride = *det.strides().iter().max().expect("three strides");
-    config_error_if!(
-        imgsz == 0 || !imgsz.is_multiple_of(stride),
-        "imgsz {imgsz} must be a positive multiple of {stride}"
-    );
     config_error_if!(det.is_training(), "the model is in training mode: call eval() or fuse() first");
-    let boxes = size.letterboxes(images)?;
+    let boxes = size.letterboxes(images, det)?;
     let input = letterbox_on_host(images, &boxes)?.to_device(det.device())?.to_dtype(det.dtype())?;
     Ok((input, boxes))
 }

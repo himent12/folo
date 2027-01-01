@@ -211,9 +211,9 @@ with 13 (the same without eyes and ears). `save_txt` writes such points as `0 0 
 largest outline.
 
 These models take one image at a time, by default in a square of `imgsz` pixels. `rect=True` leaves out the padding that
-the image does not need: 1280x720 runs at 640x384 instead of 640x640, which is 40% less work. Results then differ
-slightly, and how the accuracy compares has not been measured ([VISION.md](VISION.md#shape-of-the-input)). `rect=` also
-works with the models below, except for classification. They have no presets, so `preset=`, `fusion=` and the other
+the image does not need: 1280x720 runs at 640x384 instead of 640x640, which is 40% fewer input pixels. Results can
+change, and neither speed nor accuracy has been compared ([VISION.md](VISION.md#shape-of-the-input)). `rect=` also works
+with the models below, except for classification. They have no presets, so `preset=`, `fusion=` and the other
 options for detectors are errors. They do not read video files or streams: decode the
 frames and pass an iterator. `profile` and `benchmark` are for detection models. `export` works, with
 [outputs of its own](#export-of-segmentation-and-pose-models).

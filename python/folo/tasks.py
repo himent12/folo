@@ -90,8 +90,8 @@ class Segmenter(_TaskModel):
         traces the outlines of the masks. ``nms_kind`` is ``"standard"`` or ``"diou"``.
 
         The network sees the image in a square of ``imgsz`` pixels, with padding around it. ``rect=True`` leaves out the
-        padding that the image does not need: 1280x720 then runs at 640x384 instead of 640x640, which is 40% less work.
-        Results differ slightly. How the accuracy compares has not been measured.
+        padding that the image does not need: 1280x720 then runs at 640x384 instead of 640x640, which is 40% fewer
+        input pixels. Results can change. Neither speed nor accuracy has been compared.
         """
         options = _build_predict_options(
             conf=conf, iou=iou, imgsz=imgsz, rect=_require_bool(rect, name="rect") or None, max_det=max_det,
@@ -121,7 +121,7 @@ class PoseEstimator(_TaskModel):
         """Finds the objects in one image and their keypoints. ``source`` is what :meth:`folo.Detector.predict` takes.
 
         ``info.kpt_shape`` tells how many keypoints an object has. ``nms_kind`` is ``"standard"`` or ``"diou"``. ``rect=True``
-        runs images that are not square faster, as in :meth:`Segmenter.predict`.
+        leaves out the padding that the image does not need, as in :meth:`Segmenter.predict`.
         """
         options = _build_predict_options(
             conf=conf, iou=iou, imgsz=imgsz, rect=_require_bool(rect, name="rect") or None, max_det=max_det,
@@ -175,7 +175,7 @@ class ObbDetector(_TaskModel):
         different classes. A model whose ``info.head_mode`` is ``"o2o"`` needs neither.
 
         ``classes`` are the ids or names of the only classes to look for. The others then do not count for ``max_det``.
-        ``rect=True`` runs images that are not square faster, as in :meth:`Segmenter.predict`.
+        ``rect=True`` leaves out the padding that the image does not need, as in :meth:`Segmenter.predict`.
         """
         options = _task_options(
             conf=conf, iou=iou, imgsz=imgsz, rect=rect, max_det=max_det, classes=_wanted_classes(classes),
@@ -200,7 +200,7 @@ class SemanticSegmenter(_TaskModel):
         """The class of every pixel of one image, and how much of it each class covers.
 
         ``source`` is what :meth:`folo.Detector.predict` takes. The map has the size of the image, whatever ``imgsz`` is.
-        ``rect=True`` runs images that are not square faster, as in :meth:`Segmenter.predict`.
+        ``rect=True`` leaves out the padding that the image does not need, as in :meth:`Segmenter.predict`.
         """
         options, classes = _task_options(imgsz=imgsz, rect=rect, detailed_timing=detailed_timing), self._info.classes
         return self._run(source, options, bgr, lambda found, owner: decode_class_map(found, classes, owner))
@@ -221,7 +221,7 @@ class DepthEstimator(_TaskModel):
         """The depth of every pixel of one image, from ``info.min_depth`` to ``info.max_depth``.
 
         ``source`` is what :meth:`folo.Detector.predict` takes. The map has the size of the image, whatever ``imgsz`` is.
-        ``rect=True`` runs images that are not square faster, as in :meth:`Segmenter.predict`.
+        ``rect=True`` leaves out the padding that the image does not need, as in :meth:`Segmenter.predict`.
         """
         return self._run(source, _task_options(imgsz=imgsz, rect=rect, detailed_timing=detailed_timing), bgr, decode_depth)
 

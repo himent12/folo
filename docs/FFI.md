@@ -193,9 +193,9 @@ or `"diou"`), `multi_label`, `per_class_conf`, `conf_inclusive`, `detailed_timin
 only.
 
 By default the image is padded to an `imgsz` square. `"rect": true` leaves out the padding that it does not need, as
-detectors do by default: 1280x720 runs at 640x384 instead of 640x640, which is 40% less work. The results then differ
-slightly, and how the accuracy compares has not been measured ([VISION.md](VISION.md#shape-of-the-input)). `effective`
-says which of the two was used. All models below take `rect` except classifiers.
+detectors do by default: 1280x720 runs at 640x384 instead of 640x640, which is 40% fewer input pixels. Results can
+change, and neither speed nor accuracy has been compared ([VISION.md](VISION.md#shape-of-the-input)). `effective` says
+which of the two was used. All models below take `rect` except classifiers.
 
 `FoloSegmentResult` holds `num_detections` boxes in `detections` and as many masks in `masks`. A `FoloMask` covers only
 the window of the image that has the object's pixels: `x`, `y`, `width` and `height` place it, `area` counts its pixels,

@@ -1321,15 +1321,15 @@ trainer.fit(&data.train, Some(&data.val), |epoch, model, report| {
 
 The models for masks, keypoints, oriented boxes, classes of pixels and depth see an image in a square of `imgsz` pixels,
 with padding around it. `InputSize::rect` leaves out the padding that the image does not need, by the rule that
-detectors use by default. 1280x720 then runs at 640x384 instead of 640x640, which is 40% less work:
+detectors use by default. 1280x720 then runs at 640x384 instead of 640x640, which is 40% fewer input pixels:
 
 ```rust
 let square = model.predict(&images, 640, &cfg)?;
 let trimmed = model.predict(&images, InputSize::rect(640), &cfg)?;   // oriented boxes: `predict_at`
 ```
 
-- **Results differ slightly** from those of the square. The AP of these models with both inputs was never compared. So
-  `rect` means less work, not the same accuracy.
+- **Results can change.** Neither the speed nor the AP of these models was compared between the two inputs. An image
+  that is nearly square, such as 640x639, has nothing to trim and keeps the square.
 - **Images of one call share one input.** If they need different ones, for example because one is wide and one is tall,
   all get the square. So what `rect` finds in an image can depend on the other images of the call. Pass them one by one
   to avoid that.

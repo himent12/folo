@@ -217,7 +217,7 @@ impl FoloObbModel {
         size: impl Into<InputSize>,
         nms: &ObbNmsConfig,
     ) -> crate::Result<Vec<ObbDetection>> {
-        let lb = size.into().letterbox(image.width, image.height);
+        let lb = size.into().letterboxes(std::slice::from_ref(image), &self.detector)?.remove(0);
         let [w, h] = lb.out.map(|v| v as usize);
         let fitted = lb.apply(image, LetterboxOptions::default().pad_value);
         let x = Tensor::from_vec(folo_data::dataset::image_to_chw(&fitted), [1, 3, h, w])?
