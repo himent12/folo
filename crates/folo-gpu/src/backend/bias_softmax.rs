@@ -1,12 +1,12 @@
 //! High-level differentiable GPU tensor wrapper for fused `softmax(scores + bias + optional mask, dim = -1)`
 //! in `F32` ([`try_bias_mask_softmax`]).
 
-use folo_core::{DType as CoreDType, Error, Result, Tensor, no_grad};
+use folo_core::{DType as CoreDType, Result, Tensor, no_grad};
 
 use super::convert::Core;
 use super::storage::{alloc_poison_min4, owned_dense_tensor};
 use super::tensor_from_buffer;
-use super::validate::{check_device_eq, check_shape_eq, ctx_ready, storage_bytes_fit};
+use super::validate::{ctx_ready, prep_f32_grad, storage_bytes_fit};
 use crate::kernels::layer_norm::NORM_WARP_CACHE_MAX;
 use crate::kernels::reduce::{BiasMaskSoftmaxConfig, MaskBuf, softmax_bias_mask_forward};
 use crate::kernels::softmax_bwd::softmax_backward_dim;
@@ -165,16 +165,7 @@ pub fn try_bias_mask_softmax(
     let ctx_bwd = ctx.clone();
 
     Tensor::custom_op_only_saved(OP_NODE, &inputs, &saved_refs, out, move |g| {
-        check_device_eq(OP_BWD, dev, g.device())?;
-        check_shape_eq(OP_BWD, &[b, h, m, n], g.shape())?;
-        let g32 = match g.dtype() {
-            CoreDType::F32 => g.detach(),
-            CoreDType::F16 => {
-                let _ng = no_grad();
-                g.detach().to_dtype(CoreDType::F32)?
-            }
-            dtype => return Err(Error::UnsupportedDType { op: OP_BWD, dtype }),
-        };
+        let g32 = prep_f32_grad(g, dev, &[b, h, m, n], OP_BWD)?;
         let dx_buf = alloc_poison_min4(&ctx_bwd, CoreDType::F32, total)?;
         if total > 0 {
             let _p = profile::scope(|| format!("softmax_bias_mask_bwd {b}x{h}x{m}x{n}"));

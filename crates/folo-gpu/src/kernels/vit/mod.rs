@@ -95,17 +95,7 @@ pub struct VitQkvConfig {
     pub dtype: DType,
 }
 
-fn check_no_rw_alias(reads: &[&wgpu::Buffer], writes: &[&wgpu::Buffer], op: &'static str) -> Result<()> {
-    for (i, w) in writes.iter().enumerate() {
-        if writes[i + 1..].contains(w) {
-            return Err(GpuError::Shape(format!("{op}: writable output buffers must not alias each other")));
-        }
-        if reads.contains(w) {
-            return Err(GpuError::Shape(format!("{op}: output buffer must not alias an input buffer")));
-        }
-    }
-    Ok(())
-}
+use super::check_no_rw_alias;
 
 struct QkvPlan {
     windowed: bool,

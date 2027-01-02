@@ -63,10 +63,10 @@ fn film_vec_lits(vec4: bool) -> (&'static str, &'static str, &'static str) {
     if vec4 { ("vec4<f32>", "vec4<f32>(1.0)", "vec4<f32>(0.0)") } else { ("f32", "1.0", "0.0") }
 }
 
-fn silu_fwd_helper(vec4: bool) -> String {
+pub(super) fn silu_fn(name: &str, vec4: bool) -> String {
     let (ty, one, zero) = film_vec_lits(vec4);
     format!(
-        "fn film_silu(x: {ty}) -> {ty} {{ let e = exp(-abs(x)); return select(x * e, x, x >= {zero}) * ({one} / ({one} + e)); }}\n"
+        "fn {name}(x: {ty}) -> {ty} {{ let e = exp(-abs(x)); return select(x * e, x, x >= {zero}) * ({one} / ({one} + e)); }}\n"
     )
 }
 
@@ -205,7 +205,7 @@ fn gen_fdr_film_silu_fwd(spec: &Spec) -> String {
     format!(
         "{}{TANH_SAFE_HELPER}{}{binds}{}",
         film_common_io(spec, vec4, Some("st_h"), false),
-        silu_fwd_helper(vec4),
+        silu_fn("film_silu", vec4),
         film_1d_main(vec4, "Y[i] = st_h(film_silu(u));"),
     )
 }

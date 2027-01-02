@@ -7,16 +7,85 @@ use super::convert::{Core, kdt};
 use super::storage::{alloc_poison_min4, owned_dense_tensor};
 use super::tensor_from_buffer;
 use super::validate::{
-    check_device_eq, check_dtype_eq, check_same_shape, check_shape_eq, ctx_ready, inv_arg, inv_shape,
-    storage_bytes_fit,
+    align_grad, all_storage_fit, cast_grad_owned, check_device_eq, check_dtype_eq, check_same_shape,
+    check_shape_eq, ctx_ready, inv_arg, inv_shape, is_gpu_float, wrap_param_grad,
 };
-use super::vit::{align_grad, qkv_bias_fits, wrap_bias_grad};
+use super::vit::{dispatch_qkv_split, qkv_bias_fits};
+use crate::context::GpuContext;
 use crate::kernels::flash_attn::{self, FlashAttnConfig, FlashAttnGradOut, KeyMask};
 use crate::kernels::strided;
-use crate::kernels::vit::{
-    VitQkvConfig, vit_qkv_pack_bias_bwd, vit_qkv_pack_bwd, vit_qkv_split_bias_fwd, vit_qkv_split_fwd,
-};
+use crate::kernels::vit::{VitQkvConfig, vit_qkv_pack_bias_bwd, vit_qkv_pack_bwd};
 use crate::profile;
+
+fn check_key_mask(
+    op: &'static str,
+    key_mask: &Tensor,
+    b: usize,
+    n_kv: usize,
+    shape_msg: &'static str,
+) -> Result<usize> {
+    let (num_win, mask_nkv) = key_mask.dims2().map_err(|_| inv_shape(op, key_mask.shape(), shape_msg))?;
+    if mask_nkv != n_kv {
+        return Err(Error::ShapeMismatch {
+            op,
+            lhs: Shape::new(&[num_win, n_kv]),
+            rhs: key_mask.shape().clone(),
+        });
+    }
+    if num_win == 0 {
+        if b > 0 {
+            return Err(inv_shape(op, key_mask.shape(), "num_win must be positive when batch > 0"));
+        }
+    } else if !b.is_multiple_of(num_win) {
+        return Err(inv_shape(
+            op,
+            key_mask.shape(),
+            format!("batch {b} is not divisible by num_win {num_win}"),
+        ));
+    }
+    Ok(num_win)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_masked_bwd(
+    ctx: &GpuContext,
+    tensors: [&Tensor; 5],
+    lse_s: &Tensor,
+    m_s: &Tensor,
+    num_win: usize,
+    bwd_dt: CoreDType,
+    out: FlashAttnGradOut<'_>,
+    cfg: FlashAttnConfig,
+    op: &'static str,
+) -> Result<()> {
+    let [q_w, k_w, v_w, o_w, g_w] = [
+        align_grad(tensors[0], bwd_dt)?,
+        align_grad(tensors[1], bwd_dt)?,
+        align_grad(tensors[2], bwd_dt)?,
+        align_grad(tensors[3], bwd_dt)?,
+        align_grad(tensors[4], bwd_dt)?,
+    ];
+    let qd = owned_dense_tensor(ctx, &q_w, op)?;
+    let kd = owned_dense_tensor(ctx, &k_w, op)?;
+    let vd = owned_dense_tensor(ctx, &v_w, op)?;
+    let od = owned_dense_tensor(ctx, &o_w, op)?;
+    let gd = owned_dense_tensor(ctx, &g_w, op)?;
+    let ld = owned_dense_tensor(ctx, lse_s, op)?;
+    let md = owned_dense_tensor(ctx, m_s, op)?;
+    flash_attn::flash_attn_backward_masked(
+        ctx,
+        qd.raw(),
+        kd.raw(),
+        vd.raw(),
+        od.raw(),
+        gd.raw(),
+        ld.raw(),
+        Some(KeyMask { buf: md.raw(), num_win }),
+        out,
+        cfg,
+    )
+    .core()
+}
 
 /// Fused differentiable online-softmax FlashAttention-2 with a broadcast per-window binary
 /// key-padding mask (`key_mask: [num_win, N_kv]`, `F32`).
@@ -69,7 +138,7 @@ pub fn try_flash_attn_key_mask(
     }
 
     let dt = q.dtype();
-    if !matches!(dt, CoreDType::F32 | CoreDType::F16) {
+    if !is_gpu_float(dt) {
         return Ok(None);
     }
     check_dtype_eq(OP, dt, k.dtype())?;
@@ -87,26 +156,7 @@ pub fn try_flash_attn_key_mask(
         });
     }
     check_same_shape(OP, k.shape(), v.shape())?;
-    let (num_win, mask_nkv) =
-        key_mask.dims2().map_err(|_| inv_shape(OP, key_mask.shape(), "expected [num_win, N_kv]"))?;
-    if mask_nkv != n_kv {
-        return Err(Error::ShapeMismatch {
-            op: OP,
-            lhs: Shape::new(&[num_win, n_kv]),
-            rhs: key_mask.shape().clone(),
-        });
-    }
-    if num_win == 0 {
-        if b > 0 {
-            return Err(inv_shape(OP, key_mask.shape(), "num_win must be positive when batch > 0"));
-        }
-    } else if !b.is_multiple_of(num_win) {
-        return Err(inv_shape(
-            OP,
-            key_mask.shape(),
-            format!("batch {b} is not divisible by num_win {num_win}"),
-        ));
-    }
+    let num_win = check_key_mask(OP, key_mask, b, n_kv, "expected [num_win, N_kv]")?;
 
     let grad_on = folo_core::is_grad_enabled();
     if grad_on && key_mask.requires_grad() {
@@ -148,12 +198,8 @@ pub fn try_flash_attn_key_mask(
     // An `F32` upstream gradient runs the backward of an `F16` op in `F32` (below), so a tracked call must
     // fit its operands and gradients at that size too: decline here rather than fail in `.backward()`.
     let widest_dt = if track { CoreDType::F32 } else { work_dt };
-    if storage_bytes_fit(&ctx, widest_dt, q_elems).is_none()
-        || storage_bytes_fit(&ctx, widest_dt, kv_elems).is_none()
-        || storage_bytes_fit(&ctx, CoreDType::F32, mask_elems).is_none()
-        || (track
-            && (storage_bytes_fit(&ctx, CoreDType::F32, lse_elems).is_none()
-                || storage_bytes_fit(&ctx, CoreDType::F32, ld_elems).is_none()))
+    if !all_storage_fit(&ctx, &[(widest_dt, q_elems), (widest_dt, kv_elems), (CoreDType::F32, mask_elems)])
+        || (track && !all_storage_fit(&ctx, &[(CoreDType::F32, lse_elems), (CoreDType::F32, ld_elems)]))
     {
         return Ok(None);
     }
@@ -221,7 +267,7 @@ pub fn try_flash_attn_key_mask(
     Tensor::custom_op_only_saved(OP, &[q, k, v], &saved_refs, out, move |g| {
         check_device_eq(OP_BWD, dev, g.device())?;
         check_shape_eq(OP_BWD, &o_shape, g.shape())?;
-        if !matches!(g.dtype(), CoreDType::F32 | CoreDType::F16) {
+        if !is_gpu_float(g.dtype()) {
             return Err(Error::UnsupportedDType { op: OP_BWD, dtype: g.dtype() });
         }
         // Keep `F32` upstream gradients in `F32` when forward ran in `F16` so scaled seeds > `F16::MAX`
@@ -238,40 +284,21 @@ pub fn try_flash_attn_key_mask(
         let dk_buf = need[1].then(|| alloc_poison_min4(&ctx_bwd, bwd_dt, kv_elems)).transpose()?;
         let dv_buf = need[2].then(|| alloc_poison_min4(&ctx_bwd, bwd_dt, kv_elems)).transpose()?;
         if q_elems > 0 && kv_elems > 0 {
-            let align = |t: &Tensor| -> Result<Tensor> {
-                if t.dtype() == bwd_dt {
-                    Ok(t.detach())
-                } else {
-                    let _ng = no_grad();
-                    t.detach().to_dtype(bwd_dt)
-                }
-            };
-            let (q_w, k_w, v_w, o_w, g_w) =
-                (align(&q_s)?, align(&k_s)?, align(&v_s)?, align(&o_s)?, align(g)?);
-            let qd = owned_dense_tensor(&ctx_bwd, &q_w, OP_BWD)?;
-            let kd = owned_dense_tensor(&ctx_bwd, &k_w, OP_BWD)?;
-            let vd = owned_dense_tensor(&ctx_bwd, &v_w, OP_BWD)?;
-            let od = owned_dense_tensor(&ctx_bwd, &o_w, OP_BWD)?;
-            let gd = owned_dense_tensor(&ctx_bwd, &g_w, OP_BWD)?;
-            let ld = owned_dense_tensor(&ctx_bwd, &lse_s, OP_BWD)?;
-            let md = owned_dense_tensor(&ctx_bwd, &m_s, OP_BWD)?;
-            flash_attn::flash_attn_backward_masked(
+            run_masked_bwd(
                 &ctx_bwd,
-                qd.raw(),
-                kd.raw(),
-                vd.raw(),
-                od.raw(),
-                gd.raw(),
-                ld.raw(),
-                Some(KeyMask { buf: md.raw(), num_win }),
+                [&q_s, &k_s, &v_s, &o_s, g],
+                &lse_s,
+                &m_s,
+                num_win,
+                bwd_dt,
                 FlashAttnGradOut {
                     dq: dq_buf.as_ref().map(|b| b.raw()),
                     dk: dk_buf.as_ref().map(|b| b.raw()),
                     dv: dv_buf.as_ref().map(|b| b.raw()),
                 },
                 bwd_cfg,
-            )
-            .core()?;
+                OP_BWD,
+            )?;
         } else {
             for (buf, elems) in [(&dq_buf, q_elems), (&dk_buf, kv_elems), (&dv_buf, kv_elems)] {
                 if elems > 0
@@ -283,14 +310,7 @@ pub fn try_flash_attn_key_mask(
             }
         }
         let finish = |buf: Option<crate::GpuBuffer>, shape: [usize; 4]| -> Result<Option<Tensor>> {
-            let Some(buf) = buf else { return Ok(None) };
-            let t = tensor_from_buffer(dev, bwd_dt, shape, buf)?;
-            if bwd_dt == dt {
-                Ok(Some(t))
-            } else {
-                let _ng = no_grad();
-                t.to_dtype(dt).map(Some)
-            }
+            buf.map(|b| cast_grad_owned(tensor_from_buffer(dev, bwd_dt, shape, b)?, dt)).transpose()
         };
         let dq = finish(dq_buf, [b, heads, n_q, head_dim])?;
         let dk = finish(dk_buf, [b, heads, n_kv, head_dim])?;
@@ -356,7 +376,7 @@ pub fn try_vit_qkv_bias_flash_attn_key_mask(
         return Err(inv_arg(OP, format!("scale must be finite (got {scale})")));
     }
     let dt = qkv.dtype();
-    if !matches!(dt, CoreDType::F32 | CoreDType::F16) {
+    if !is_gpu_float(dt) {
         return Ok(None);
     }
     check_dtype_eq(OP, CoreDType::F32, key_mask.dtype())?;
@@ -368,26 +388,7 @@ pub fn try_vit_qkv_bias_flash_attn_key_mask(
     }
     let head_dim = c3 / denom;
     let c = heads * head_dim;
-    let (num_win, mask_n) =
-        key_mask.dims2().map_err(|_| inv_shape(OP, key_mask.shape(), "expected [num_win, N]"))?;
-    if mask_n != seq {
-        return Err(Error::ShapeMismatch {
-            op: OP,
-            lhs: Shape::new(&[num_win, seq]),
-            rhs: key_mask.shape().clone(),
-        });
-    }
-    if num_win == 0 {
-        if b > 0 {
-            return Err(inv_shape(OP, key_mask.shape(), "num_win must be positive when batch > 0"));
-        }
-    } else if !b.is_multiple_of(num_win) {
-        return Err(inv_shape(
-            OP,
-            key_mask.shape(),
-            format!("batch {b} is not divisible by num_win {num_win}"),
-        ));
-    }
+    let num_win = check_key_mask(OP, key_mask, b, seq, "expected [num_win, N]")?;
 
     let grad_on = folo_core::is_grad_enabled();
     if grad_on && key_mask.requires_grad() {
@@ -419,12 +420,8 @@ pub fn try_vit_qkv_bias_flash_attn_key_mask(
         return Ok(None);
     }
     // `qkv_elems = 3 * out_elems`, so fitting `qkv` in `F16` also covers the `F32` backward operands.
-    if storage_bytes_fit(&ctx, work_dt, qkv_elems).is_none()
-        || storage_bytes_fit(&ctx, work_dt, out_elems).is_none()
-        || storage_bytes_fit(&ctx, CoreDType::F32, mask_elems).is_none()
-        || (track
-            && (storage_bytes_fit(&ctx, CoreDType::F32, lse_elems).is_none()
-                || storage_bytes_fit(&ctx, CoreDType::F32, ld_elems).is_none()))
+    if !all_storage_fit(&ctx, &[(work_dt, qkv_elems), (work_dt, out_elems), (CoreDType::F32, mask_elems)])
+        || (track && !all_storage_fit(&ctx, &[(CoreDType::F32, lse_elems), (CoreDType::F32, ld_elems)]))
     {
         return Ok(None);
     }
@@ -477,16 +474,7 @@ pub fn try_vit_qkv_bias_flash_attn_key_mask(
     let v_buf = alloc_poison_min4(&ctx, dt, out_elems)?;
     let o_buf = alloc_poison_min4(&ctx, dt, out_elems)?;
     let lse_buf = track.then(|| alloc_poison_min4(&ctx, CoreDType::F32, lse_elems)).transpose()?;
-    {
-        let qkv_d = owned_dense_tensor(&ctx, qkv, OP)?;
-        if let Some(t) = bias {
-            let bd = owned_dense_tensor(&ctx, t, OP)?;
-            let outs = [q_buf.raw(), k_buf.raw(), v_buf.raw()];
-            vit_qkv_split_bias_fwd(&ctx, qkv_d.raw(), (bd.raw(), kdt(t.dtype())), outs, qkv_cfg).core()?;
-        } else {
-            vit_qkv_split_fwd(&ctx, qkv_d.raw(), q_buf.raw(), k_buf.raw(), v_buf.raw(), qkv_cfg).core()?;
-        }
-    }
+    dispatch_qkv_split(&ctx, qkv, bias, [q_buf.raw(), k_buf.raw(), v_buf.raw()], qkv_cfg, OP)?;
     {
         let md = owned_dense_tensor(&ctx, key_mask, OP)?;
         flash_attn::flash_attn_forward_masked(
@@ -522,7 +510,7 @@ pub fn try_vit_qkv_bias_flash_attn_key_mask(
     Tensor::custom_op_only_saved(OP, &inputs, &saved_refs, out, move |g| {
         check_device_eq(OP_BWD, dev, g.device())?;
         check_shape_eq(OP_BWD, &[b, seq, c], g.shape())?;
-        if !matches!(g.dtype(), CoreDType::F32 | CoreDType::F16) {
+        if !is_gpu_float(g.dtype()) {
             return Err(Error::UnsupportedDType { op: OP_BWD, dtype: g.dtype() });
         }
         let bwd_dt = if g.dtype() == CoreDType::F32 && dt == CoreDType::F16 { CoreDType::F32 } else { dt };
@@ -531,41 +519,27 @@ pub fn try_vit_qkv_bias_flash_attn_key_mask(
         let dq_buf = alloc_poison_min4(&ctx_bwd, bwd_dt, out_elems)?;
         let dk_buf = alloc_poison_min4(&ctx_bwd, bwd_dt, out_elems)?;
         let dv_buf = alloc_poison_min4(&ctx_bwd, bwd_dt, out_elems)?;
-        {
-            let align = |t: &Tensor| align_grad(t, bwd_dt);
-            let (q_w, k_w, v_w, o_w, g_w) =
-                (align(&q_s)?, align(&k_s)?, align(&v_s)?, align(&o_s)?, align(g)?);
-            let qd = owned_dense_tensor(&ctx_bwd, &q_w, OP_BWD)?;
-            let kd = owned_dense_tensor(&ctx_bwd, &k_w, OP_BWD)?;
-            let vd = owned_dense_tensor(&ctx_bwd, &v_w, OP_BWD)?;
-            let od = owned_dense_tensor(&ctx_bwd, &o_w, OP_BWD)?;
-            let gd = owned_dense_tensor(&ctx_bwd, &g_w, OP_BWD)?;
-            let ld = owned_dense_tensor(&ctx_bwd, &lse_s, OP_BWD)?;
-            let md = owned_dense_tensor(&ctx_bwd, &m_s, OP_BWD)?;
-            flash_attn::flash_attn_backward_masked(
-                &ctx_bwd,
-                qd.raw(),
-                kd.raw(),
-                vd.raw(),
-                od.raw(),
-                gd.raw(),
-                ld.raw(),
-                Some(KeyMask { buf: md.raw(), num_win }),
-                FlashAttnGradOut { dq: Some(dq_buf.raw()), dk: Some(dk_buf.raw()), dv: Some(dv_buf.raw()) },
-                fa_bwd_cfg,
-            )
-            .core()?;
-        }
+        run_masked_bwd(
+            &ctx_bwd,
+            [&q_s, &k_s, &v_s, &o_s, g],
+            &lse_s,
+            &m_s,
+            num_win,
+            bwd_dt,
+            FlashAttnGradOut { dq: Some(dq_buf.raw()), dk: Some(dk_buf.raw()), dv: Some(dv_buf.raw()) },
+            fa_bwd_cfg,
+            OP_BWD,
+        )?;
         let dqkv_buf = alloc_poison_min4(&ctx_bwd, dt, qkv_elems)?;
         let mut d_bias = None;
         if need_b {
             let db_buf = alloc_poison_min4(&ctx_bwd, CoreDType::F32, c3)?;
             let grads = ([dq_buf.raw(), dk_buf.raw(), dv_buf.raw()], kdt(bwd_dt));
             vit_qkv_pack_bias_bwd(&ctx_bwd, grads, dqkv_buf.raw(), db_buf.raw(), qkv_cfg).core()?;
-            d_bias = Some(wrap_bias_grad(dev, c3, bias_dt.expect("need_b => bias"), db_buf)?);
+            d_bias = Some(wrap_param_grad(dev, c3, bias_dt.expect("need_b => bias"), db_buf)?);
         } else {
             let narrow = |buf: crate::GpuBuffer| {
-                align_grad(&tensor_from_buffer(dev, bwd_dt, [b, heads, seq, head_dim], buf)?, dt)
+                cast_grad_owned(tensor_from_buffer(dev, bwd_dt, [b, heads, seq, head_dim], buf)?, dt)
             };
             let (dq_t, dk_t, dv_t) = (narrow(dq_buf)?, narrow(dk_buf)?, narrow(dv_buf)?);
             let (dq, dk, dv) = (

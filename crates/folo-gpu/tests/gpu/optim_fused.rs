@@ -3,31 +3,20 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Grads, Tensor, with_no_grad};
+use folo_gpu::GpuContext;
 use folo_gpu::kernels::optim::{
     EMA_MAX_PAIRS, HETERO_ADAMW_MAX_J, HETERO_ADAMW_PER_BC2_MAX_J, HETERO_SGD_MAX_J, ManyHeteroItem,
     OptimUpdate, ema_update_many, ema_update_many_capped, norm_partials_len, optimizer_step_many_hetero,
     reduce_scaled_norm, reduce_scaled_norm_clip, scale_many, unscale_check_and_norm_many, unscale_check_many,
 };
-use folo_gpu::{GpuContext, set_storage_slots_cap};
 use folo_nn::optim::{AdamW, GradAccumulator, GradSource, Optimizer, ParamGroup, Sgd, global_grad_norm};
 use folo_nn::{GradScaler, ModelEma, Module, ScaleUpdate, TensorKind};
 
 use crate::*;
 
-struct SlotsCapGuard(Option<u32>, #[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
-
-impl SlotsCapGuard {
-    fn set(cap: u32) -> Self {
-        let lock = TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
-        let prev = set_storage_slots_cap(Some(cap));
-        Self(prev, lock)
-    }
-}
-
-impl Drop for SlotsCapGuard {
-    fn drop(&mut self) {
-        set_storage_slots_cap(self.0);
-    }
+fn with_slots_cap(cap: u32) -> (SlotsCapGuard, std::sync::RwLockWriteGuard<'static, ()>) {
+    let lock = TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    (SlotsCapGuard::set(Some(cap)), lock)
 }
 
 struct FlatVecModel(Vec<(String, Tensor)>);
@@ -40,27 +29,15 @@ impl Module for FlatVecModel {
     }
 }
 
-fn upload_f32(ctx: &GpuContext, v: &[f32]) -> folo_gpu::GpuBuffer {
-    if v.is_empty() {
-        return ctx.alloc(4).unwrap();
-    }
-    ctx.upload(bytemuck::cast_slice::<f32, u8>(v)).unwrap()
+fn upload_pod<T: bytemuck::Pod>(ctx: &GpuContext, v: &[T]) -> folo_gpu::GpuBuffer {
+    if v.is_empty() { ctx.alloc(4).unwrap() } else { ctx.upload(bytemuck::cast_slice(v)).unwrap() }
 }
 
-fn upload_u32(ctx: &GpuContext, v: &[u32]) -> folo_gpu::GpuBuffer {
-    ctx.upload(bytemuck::cast_slice::<u32, u8>(v)).unwrap()
-}
-
-fn read_f32(ctx: &GpuContext, b: &wgpu::Buffer, n: usize) -> Vec<f32> {
+fn read_pod<T: bytemuck::Pod>(ctx: &GpuContext, b: &wgpu::Buffer, n: usize) -> Vec<T> {
     if n == 0 {
         return Vec::new();
     }
-    let raw = ctx.read(b, 0, (n * 4) as u64).unwrap();
-    bytemuck::cast_slice(&raw).to_vec()
-}
-
-fn read_u32(ctx: &GpuContext, b: &wgpu::Buffer, n: usize) -> Vec<u32> {
-    let raw = ctx.read(b, 0, (n * 4) as u64).unwrap();
+    let raw = ctx.read(b, 0, (n * std::mem::size_of::<T>()) as u64).unwrap();
     bytemuck::cast_slice(&raw).to_vec()
 }
 
@@ -251,8 +228,8 @@ fn hetero_llrd_adamw_sgd_and_ema_packed_match_cpu() {
         lens.iter().map(|&n| (0..n).map(|k| ((k % 13) as f32 - 6.0) * 0.25).collect()).collect();
     let src_cpu: Vec<Vec<f32>> =
         lens.iter().map(|&n| (0..n).map(|k| ((k % 11) as f32 - 5.0) * 0.3).collect()).collect();
-    let ema_bufs: Vec<_> = ema_cpu.iter().map(|v| upload_f32(&ctx, v)).collect();
-    let src_bufs: Vec<_> = src_cpu.iter().map(|v| upload_f32(&ctx, v)).collect();
+    let ema_bufs: Vec<_> = ema_cpu.iter().map(|v| upload_pod(&ctx, v)).collect();
+    let src_bufs: Vec<_> = src_cpu.iter().map(|v| upload_pod(&ctx, v)).collect();
     let pairs: Vec<_> =
         ema_bufs.iter().zip(&src_bufs).zip(&lens).map(|((e, s), &n)| (e.raw(), s.raw(), n)).collect();
     let (decay, weight) = (0.999f32, 0.001f32);
@@ -270,7 +247,7 @@ fn hetero_llrd_adamw_sgd_and_ema_packed_match_cpu() {
         }
     }
     for (i, ((b, want), &n)) in ema_bufs.iter().zip(&ema_cpu).zip(&lens).enumerate() {
-        assert_slice_close(&read_f32(&ctx, b.raw(), n), want, 1e-6, 1e-6, &format!("ema30[{i}]"));
+        assert_slice_close(&read_pod::<f32>(&ctx, b.raw(), n), want, 1e-6, 1e-6, &format!("ema30[{i}]"));
     }
     let cap16_j = 16.min(EMA_MAX_PAIRS).min(slots / 2);
     let want16 = expected_dispatches(18, 18, cap16_j);
@@ -300,10 +277,10 @@ fn fused_unscale_norm_clip_edges_and_grad_scaler_parity() {
         .map(|&n| if n == 0 { vec![] } else { f32s(&Tensor::randn([n], 0.0, 200.0, &mut rng)) })
         .collect();
     let inv_scale = 1.0f32 / 65536.0;
-    let bufs: Vec<_> = host_in.iter().map(|v| upload_f32(&ctx, v)).collect();
+    let bufs: Vec<_> = host_in.iter().map(|v| upload_pod(&ctx, v)).collect();
     let xs: Vec<_> = bufs.iter().zip(&lens).map(|(b, &n)| (b.raw(), n)).collect();
     let part = ctx.alloc((n_part * 2 * 4) as u64).unwrap();
-    let flag = upload_u32(&ctx, &[0u32]);
+    let flag = upload_pod(&ctx, &[0u32]);
     let out_ss = ctx.alloc(8).unwrap();
     let (out_fin, out_f1, out_f2) = (ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap());
 
@@ -316,19 +293,19 @@ fn fused_unscale_norm_clip_edges_and_grad_scaler_parity() {
     assert!(ops.iter().any(|o| o.name == "unscale_check_and_norm_many"));
     assert!(ops.iter().any(|o| o.name == "norm_scaled_part"));
     assert!(ops.iter().any(|o| o.name == "norm_scaled_clip"));
-    assert_eq!(read_u32(&ctx, flag.raw(), 1)[0], 0);
+    assert_eq!(read_pod::<u32>(&ctx, flag.raw(), 1)[0], 0);
 
-    let ss = read_f32(&ctx, out_ss.raw(), 2);
+    let ss: Vec<f32> = read_pod(&ctx, out_ss.raw(), 2);
     let gpu_norm = (ss[0] as f64) * (ss[1] as f64).sqrt();
     let cpu_sq: f64 = host_in.iter().flatten().map(|&x| ((x * inv_scale) as f64).powi(2)).sum();
     let cpu_norm = cpu_sq.sqrt();
     assert!((gpu_norm - cpu_norm).abs() / cpu_norm.max(1e-12) < 1e-5, "gpu={gpu_norm} cpu={cpu_norm}");
-    assert!(read_f32(&ctx, out_fin.raw(), 1)[0].is_finite());
-    assert_eq!(read_f32(&ctx, out_f1.raw(), 1)[0], 1.0);
-    assert_eq!(read_f32(&ctx, out_f2.raw(), 1)[0], 1.0);
+    assert!(read_pod::<f32>(&ctx, out_fin.raw(), 1)[0].is_finite());
+    assert_eq!(read_pod::<f32>(&ctx, out_f1.raw(), 1)[0], 1.0);
+    assert_eq!(read_pod::<f32>(&ctx, out_f2.raw(), 1)[0], 1.0);
     for (i, ((b, orig), &n)) in bufs.iter().zip(&host_in).zip(&lens).enumerate() {
         let want: Vec<f32> = orig.iter().map(|&v| v * inv_scale).collect();
-        assert_slice_close(&read_f32(&ctx, b.raw(), n), &want, 0.0, 0.0, &format!("unscaled[{i}]"));
+        assert_slice_close(&read_pod::<f32>(&ctx, b.raw(), n), &want, 0.0, 0.0, &format!("unscaled[{i}]"));
     }
 
     // 2. Extreme IEEE-754 values: f32::MAX (overflow-free clip), f32::MIN_POSITIVE (underflow-free; square
@@ -345,8 +322,8 @@ fn fused_unscale_norm_clip_edges_and_grad_scaler_parity() {
         ("nan_beats_inf", vec![f32::INFINITY, f32::NAN, 1.0, 2.0], 1.0, 1.0, false, 1, None),
         ("mul_overflow", vec![1e38, 1.0, 2.0, 3.0], 10.0, 1.0, false, 1, Some(f64::INFINITY)),
     ] {
-        let bx = upload_f32(&ctx, &vals);
-        let fl = upload_u32(&ctx, &[0u32]);
+        let bx = upload_pod(&ctx, &vals);
+        let fl = upload_pod(&ctx, &[0u32]);
         let pt = ctx.alloc(8).unwrap();
         let ss_b = ctx.alloc(8).unwrap();
         let (fn_b, f1_b, f2_b) = (ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap());
@@ -354,10 +331,10 @@ fn fused_unscale_norm_clip_edges_and_grad_scaler_parity() {
             .unwrap();
         reduce_scaled_norm(&ctx, pt.raw(), 1, ss_b.raw()).unwrap();
         reduce_scaled_norm_clip(&ctx, pt.raw(), 1, max_norm, fn_b.raw(), f1_b.raw(), f2_b.raw()).unwrap();
-        assert_eq!(read_u32(&ctx, fl.raw(), 1)[0], expect_flag, "{tag} flag");
-        let fin_v = read_f32(&ctx, fn_b.raw(), 1)[0];
+        assert_eq!(read_pod::<u32>(&ctx, fl.raw(), 1)[0], expect_flag, "{tag} flag");
+        let fin_v = read_pod::<f32>(&ctx, fn_b.raw(), 1)[0];
         assert_eq!(fin_v.is_finite(), expect_finite, "{tag} fin={fin_v}");
-        let sv = read_f32(&ctx, ss_b.raw(), 2);
+        let sv: Vec<f32> = read_pod(&ctx, ss_b.raw(), 2);
         match expect_norm_f64 {
             None => assert!(sv[0].is_nan() && fin_v.is_nan(), "{tag}: expected NaN, got {sv:?} fin={fin_v}"),
             Some(w) if w.is_infinite() => assert!(sv[0].is_infinite(), "{tag}: expected Inf, got {sv:?}"),
@@ -370,14 +347,14 @@ fn fused_unscale_norm_clip_edges_and_grad_scaler_parity() {
         if !expect_finite {
             // Non-finite norm must yield f1=f2=1.0 so finite gradients are never zeroed.
             assert_eq!(
-                (read_f32(&ctx, f1_b.raw(), 1)[0], read_f32(&ctx, f2_b.raw(), 1)[0]),
+                (read_pod::<f32>(&ctx, f1_b.raw(), 1)[0], read_pod::<f32>(&ctx, f2_b.raw(), 1)[0]),
                 (1.0, 1.0),
                 "{tag}"
             );
         } else if tag == "f32_max" {
             // Huge finite grads clip cleanly to norm ≈ 1.0.
             scale_many(&ctx, &[(bx.raw(), vals.len())], f1_b.raw(), f2_b.raw()).unwrap();
-            let clipped = read_f32(&ctx, bx.raw(), vals.len());
+            let clipped: Vec<f32> = read_pod(&ctx, bx.raw(), vals.len());
             let cn = clipped.iter().map(|&v| (v as f64).powi(2)).sum::<f64>().sqrt();
             assert!((cn - 1.0).abs() < 1e-5, "f32_max clipped norm={cn}");
         }
@@ -385,10 +362,10 @@ fn fused_unscale_norm_clip_edges_and_grad_scaler_parity() {
 
     // 3. scale_many early-exit preserves exact IEEE bits (-0.0, +Inf, subnormal, NaN) when f1 == 1 && f2 == 1.
     let special = vec![-0.0f32, 0.0, sub, -sub, 1.5, -2.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
-    let bs = upload_f32(&ctx, &special);
-    let (b1, b2) = (upload_f32(&ctx, &[1.0f32]), upload_f32(&ctx, &[1.0f32]));
+    let bs = upload_pod(&ctx, &special);
+    let (b1, b2) = (upload_pod(&ctx, &[1.0f32]), upload_pod(&ctx, &[1.0f32]));
     scale_many(&ctx, &[(bs.raw(), special.len())], b1.raw(), b2.raw()).unwrap();
-    let got = read_f32(&ctx, bs.raw(), special.len());
+    let got: Vec<f32> = read_pod(&ctx, bs.raw(), special.len());
     for (i, (&g, &w)) in got.iter().zip(&special).enumerate() {
         assert!(g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()), "early-exit[{i}] {g:?} vs {w:?}");
     }
@@ -456,13 +433,13 @@ fn fused_unscale_norm_clip_edges_and_grad_scaler_parity() {
 
     // 6. `merge_scaled` propagates NaN / Inf from `.y` even when `.x` is finite.
     for (tag, bad_y, expect_nan) in [("nan_in_y", f32::NAN, true), ("inf_in_y", f32::INFINITY, false)] {
-        let pt = upload_f32(&ctx, &[1.0, bad_y, 2.0, 4.0]);
+        let pt = upload_pod(&ctx, &[1.0f32, bad_y, 2.0, 4.0]);
         let ss_b = ctx.alloc(8).unwrap();
         let (fn_b, f1_b, f2_b) = (ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap());
         reduce_scaled_norm(&ctx, pt.raw(), 2, ss_b.raw()).unwrap();
         reduce_scaled_norm_clip(&ctx, pt.raw(), 2, 1.0, fn_b.raw(), f1_b.raw(), f2_b.raw()).unwrap();
-        let sv = read_f32(&ctx, ss_b.raw(), 2);
-        let fin_v = read_f32(&ctx, fn_b.raw(), 1)[0];
+        let sv: Vec<f32> = read_pod(&ctx, ss_b.raw(), 2);
+        let fin_v = read_pod::<f32>(&ctx, fn_b.raw(), 1)[0];
         if expect_nan {
             assert!(sv[0].is_nan() && sv[1].is_nan() && fin_v.is_nan(), "{tag}: sv={sv:?} fin={fin_v}");
         } else {
@@ -472,7 +449,7 @@ fn fused_unscale_norm_clip_edges_and_grad_scaler_parity() {
             );
         }
         assert_eq!(
-            (read_f32(&ctx, f1_b.raw(), 1)[0], read_f32(&ctx, f2_b.raw(), 1)[0]),
+            (read_pod::<f32>(&ctx, f1_b.raw(), 1)[0], read_pod::<f32>(&ctx, f2_b.raw(), 1)[0]),
             (1.0, 1.0),
             "{tag}: clip factors"
         );
@@ -486,14 +463,15 @@ fn optim_public_apis_reject_rw_aliasing_and_validate_portable_wgsl() {
     let _read = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let Some((_, ctx)) = private_dev() else { return };
 
-    let b0 = upload_f32(&ctx, &[1.0, 2.0, 3.0, 4.0]);
-    let b1 = upload_f32(&ctx, &[5.0, 6.0, 7.0, 8.0]);
-    let b2 = upload_f32(&ctx, &[0.1, 0.2, 0.3, 0.4]);
-    let b3 = upload_f32(&ctx, &[0.5, 0.6, 0.7, 0.8]);
-    let sc0 = upload_f32(&ctx, &[1.0, 1.0]);
-    let sc1 = upload_f32(&ctx, &[1.0]);
-    let sc2 = upload_f32(&ctx, &[1.0]);
-    let fl = upload_u32(&ctx, &[0u32]);
+    let [b0, b1, b2, b3] =
+        [[1.0f32, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8]]
+            .map(|v| upload_pod(&ctx, &v));
+    let (sc0, sc1, sc2, fl) = (
+        upload_pod(&ctx, &[1.0f32, 1.0]),
+        upload_pod(&ctx, &[1.0f32]),
+        upload_pod(&ctx, &[1.0f32]),
+        upload_pod(&ctx, &[0u32]),
+    );
 
     // ema_update_many / ema_update_many_capped: reject duplicate writes and read/write overlap.
     assert!(ema_update_many(&ctx, &[(b0.raw(), b0.raw(), 4)], 0.9, 0.1).is_err());
@@ -505,27 +483,13 @@ fn optim_public_apis_reject_rw_aliasing_and_validate_portable_wgsl() {
 
     // optimizer_step_many_hetero: reject duplicate writable targets and grad aliasing param/state.
     let sgd = OptimUpdate::Sgd { lr: 0.1, momentum: 0.9, weight_decay: 0.0, nesterov: false };
+    let item = |p, g, s0| ManyHeteroItem { p, g, s0: Some(s0), s1: None, n: 4, update: sgd };
+    assert!(optimizer_step_many_hetero(&ctx, &[item(b0.raw(), b0.raw(), b1.raw())]).is_err());
+    assert!(optimizer_step_many_hetero(&ctx, &[item(b0.raw(), b1.raw(), b0.raw())]).is_err());
     assert!(
         optimizer_step_many_hetero(
             &ctx,
-            &[ManyHeteroItem { p: b0.raw(), g: b0.raw(), s0: Some(b1.raw()), s1: None, n: 4, update: sgd }]
-        )
-        .is_err()
-    );
-    assert!(
-        optimizer_step_many_hetero(
-            &ctx,
-            &[ManyHeteroItem { p: b0.raw(), g: b1.raw(), s0: Some(b0.raw()), s1: None, n: 4, update: sgd }]
-        )
-        .is_err()
-    );
-    assert!(
-        optimizer_step_many_hetero(
-            &ctx,
-            &[
-                ManyHeteroItem { p: b0.raw(), g: b2.raw(), s0: Some(b1.raw()), s1: None, n: 4, update: sgd },
-                ManyHeteroItem { p: b3.raw(), g: b0.raw(), s0: Some(b2.raw()), s1: None, n: 4, update: sgd },
-            ]
+            &[item(b0.raw(), b2.raw(), b1.raw()), item(b3.raw(), b0.raw(), b2.raw())]
         )
         .is_err()
     );
@@ -548,9 +512,13 @@ fn optim_public_apis_reject_rw_aliasing_and_validate_portable_wgsl() {
 
     // reduce_scaled_norm / reduce_scaled_norm_clip / scale_many / unscale_check_many.
     assert!(reduce_scaled_norm(&ctx, sc0.raw(), 1, sc0.raw()).is_err());
-    assert!(reduce_scaled_norm_clip(&ctx, sc0.raw(), 1, 1.0, sc0.raw(), sc1.raw(), sc2.raw()).is_err());
-    assert!(reduce_scaled_norm_clip(&ctx, sc0.raw(), 1, 1.0, sc1.raw(), sc1.raw(), sc2.raw()).is_err());
-    assert!(reduce_scaled_norm_clip(&ctx, sc0.raw(), 1, 1.0, sc1.raw(), sc2.raw(), sc2.raw()).is_err());
+    for (o, f1, f2) in [
+        (sc0.raw(), sc1.raw(), sc2.raw()),
+        (sc1.raw(), sc1.raw(), sc2.raw()),
+        (sc1.raw(), sc2.raw(), sc2.raw()),
+    ] {
+        assert!(reduce_scaled_norm_clip(&ctx, sc0.raw(), 1, 1.0, o, f1, f2).is_err());
+    }
     assert!(scale_many(&ctx, &[(b0.raw(), 4), (b0.raw(), 4)], sc1.raw(), sc2.raw()).is_err());
     assert!(scale_many(&ctx, &[(b0.raw(), 4)], b0.raw(), sc2.raw()).is_err());
     // Read-only f1 == f2 is valid.
@@ -568,8 +536,8 @@ fn optim_public_apis_reject_rw_aliasing_and_validate_portable_wgsl() {
                 (vec![1.0f32, f32::NAN, 2.0, 3.0, 4.0], false, true),
                 (vec![1.0f32, f32::INFINITY, 2.0, 3.0], false, true),
             ] {
-                let bx = upload_f32(&ctx, &vals);
-                let flag_b = upload_u32(&ctx, &[0u32]);
+                let bx = upload_pod(&ctx, &vals);
+                let flag_b = upload_pod(&ctx, &[0u32]);
                 let pt = ctx.alloc(8).unwrap();
                 unscale_check_and_norm_many(
                     &ctx,
@@ -580,14 +548,14 @@ fn optim_public_apis_reject_rw_aliasing_and_validate_portable_wgsl() {
                     pt.raw(),
                 )
                 .unwrap();
-                let pv = read_f32(&ctx, pt.raw(), 2);
+                let pv: Vec<f32> = read_pod(&ctx, pt.raw(), 2);
                 if want_nf {
                     assert!(
                         !pv[0].is_finite() && !pv[1].is_finite(),
                         "expected non-finite partial, got {pv:?}"
                     );
                     if has_flag {
-                        assert_eq!(read_u32(&ctx, flag_b.raw(), 1)[0], 1);
+                        assert_eq!(read_pod::<u32>(&ctx, flag_b.raw(), 1)[0], 1);
                     }
                 } else if want_zero {
                     assert_eq!(pv, [0.0, 0.0]);
@@ -604,7 +572,7 @@ fn optim_public_apis_reject_rw_aliasing_and_validate_portable_wgsl() {
 fn webgpu_8buf_and_4buf_storage_slot_fallbacks_and_no_f16() {
     // 1. 8-buffer WebGPU fallback cap (exercises J<=2 AdamW/SGD-mom, J<=4 EMA/SGD-nomom, J<=6/7 norm/scale).
     {
-        let _cap = SlotsCapGuard::set(8);
+        let _cap = with_slots_cap(8);
         let Some((dev, ctx)) = private_dev() else { return };
         let (live_c, ema_c, grps_c, ps_c) = build_llrd_model(Device::Cpu, 6, 7300);
         let (live_g, ema_g, grps_g, ps_g) = build_llrd_model(dev, 6, 7300);
@@ -666,7 +634,7 @@ fn webgpu_8buf_and_4buf_storage_slot_fallbacks_and_no_f16() {
 
     // 2. 4-buffer fallback (j_max < 2 for AdamW -> single-tensor `optim` fallback).
     {
-        let _cap = SlotsCapGuard::set(4);
+        let _cap = with_slots_cap(4);
         let Some((dev, ctx)) = private_dev() else { return };
         let (_, _, grps_c, ps_c) = build_llrd_model(Device::Cpu, 3, 7310);
         let (_, _, grps_g, ps_g) = build_llrd_model(dev, 3, 7310);
@@ -726,10 +694,10 @@ fn webgpu_8buf_and_4buf_storage_slot_fallbacks_and_no_f16() {
             assert_close(g, c, 1e-5, 1e-5, "no_f16 EMA");
         }
         // Also exercise raw `optimizer_step_many_hetero` directly on `!shader_f16`.
-        let p_b = upload_f32(&ctx, &[1.0, 2.0, 3.0, 4.0]);
-        let g_b = upload_f32(&ctx, &[0.5, -0.5, 0.25, -0.25]);
-        let p2_b = upload_f32(&ctx, &[2.0, 3.0, 4.0]);
-        let g2_b = upload_f32(&ctx, &[0.1, 0.2, 0.3]);
+        let p_b = upload_pod(&ctx, &[1.0f32, 2.0, 3.0, 4.0]);
+        let g_b = upload_pod(&ctx, &[0.5f32, -0.5, 0.25, -0.25]);
+        let p2_b = upload_pod(&ctx, &[2.0f32, 3.0, 4.0]);
+        let g2_b = upload_pod(&ctx, &[0.1f32, 0.2, 0.3]);
         optimizer_step_many_hetero(
             &ctx,
             &[

@@ -7,78 +7,20 @@
 //! `F32` `d_bias` with zero floating-point atomics, max 5 storage buffers for full WebGPU baseline
 //! compatibility).
 
-use folo_core::{DType as CoreDType, Device, Error, Result, Tensor, no_grad};
+use folo_core::{DType as CoreDType, Result, Tensor};
 
 use super::convert::{Core, kdt};
 use super::storage::{OwnedDense, alloc_poison_min4, owned_dense_tensor};
 use super::tensor_from_buffer;
-use super::validate::{check_device_eq, check_shape_eq, ctx_ready, storage_bytes_fit};
-use crate::context::GpuContext;
+use super::validate::{
+    all_storage_fit, ctx_ready, is_gpu_float, prep_bwd_grad, split_part_fits, storage_bytes_fit,
+    wrap_param_grad,
+};
 use crate::kernels::bias_act::{
     BiasAct, BiasActBwdConfig, BiasActFwdConfig, bias_act_backward, bias_act_forward,
 };
-use crate::kernels::layer_norm::{DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER};
-use crate::kernels::split_k_plan;
 use crate::pool::GpuBuffer;
 use crate::profile;
-
-pub(super) fn is_gpu_float(dt: CoreDType) -> bool {
-    matches!(dt, CoreDType::F32 | CoreDType::F16)
-}
-
-pub(super) fn prep_bwd_grad(
-    ctx: &GpuContext,
-    g: &Tensor,
-    dev: Device,
-    expected: &[usize],
-    op: &'static str,
-) -> Result<Tensor> {
-    check_device_eq(op, dev, g.device())?;
-    check_shape_eq(op, expected, g.shape())?;
-    match g.dtype() {
-        CoreDType::F32 => Ok(g.detach()),
-        CoreDType::F16 if ctx.caps().shader_f16 => Ok(g.detach()),
-        CoreDType::F16 => {
-            let _ng = no_grad();
-            g.detach().to_dtype(CoreDType::F32)
-        }
-        dtype => Err(Error::UnsupportedDType { op, dtype }),
-    }
-}
-
-pub(super) fn wrap_param_grad(dev: Device, d: usize, target_dt: CoreDType, buf: GpuBuffer) -> Result<Tensor> {
-    let t = tensor_from_buffer(dev, CoreDType::F32, [d], buf)?;
-    if target_dt == CoreDType::F32 {
-        Ok(t)
-    } else {
-        let _ng = no_grad();
-        t.to_dtype(target_dt)
-    }
-}
-
-fn split_part_fits_with(outer: usize, d: usize, vec4: bool, fits_f32: impl Fn(usize) -> bool) -> bool {
-    if d == 0 {
-        return true;
-    }
-    if !fits_f32(d) {
-        return false;
-    }
-    if outer == 0 {
-        return true;
-    }
-    let units = if vec4 { d / 4 } else { d };
-    let col_groups = units.div_ceil(32);
-    let (splits, chunk) = split_k_plan(col_groups, outer, DWB_SPLIT_MIN_OUTER, DWB_MIN_CHUNK, usize::MAX);
-    let Some(groups) = splits.checked_mul(col_groups) else { return false };
-    let Some(su) = splits.checked_mul(units) else { return false };
-    let Some(sc) = splits.checked_mul(chunk) else { return false };
-    let Some(part_elems) = splits.checked_mul(d) else { return false };
-    groups <= u32::MAX as usize && su <= u32::MAX as usize && sc <= u32::MAX as usize && fits_f32(part_elems)
-}
-
-fn split_part_fits(ctx: &GpuContext, outer: usize, d: usize, vec4: bool) -> bool {
-    split_part_fits_with(outer, d, vec4, |elems| storage_bytes_fit(ctx, CoreDType::F32, elems).is_some())
-}
 
 /// Fused differentiable `y = cast(act(f32(x) + f32(bias)))` over GPU tensors `[..., D]` with optional
 /// 1-D `[D]` `bias` and `act ∈ {BiasAct::Gelu, BiasAct::Silu}`.
@@ -140,8 +82,7 @@ pub fn try_bias_act(
     if outer.checked_mul(units).is_none_or(|n| n > u32::MAX as usize) {
         return Ok(None);
     }
-    if storage_bytes_fit(&ctx, x_dt, total).is_none()
-        || storage_bytes_fit(&ctx, out_dtype, total).is_none()
+    if !all_storage_fit(&ctx, &[(x_dt, total), (out_dtype, total)])
         || bias.is_some_and(|b| storage_bytes_fit(&ctx, b.dtype(), d).is_none())
     {
         return Ok(None);
@@ -218,7 +159,7 @@ pub fn try_bias_act(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::validate::split_part_fits_with;
 
     #[test]
     fn split_part_fits_rejects_empty_batch_when_f32_db_exceeds_storage_limit() {

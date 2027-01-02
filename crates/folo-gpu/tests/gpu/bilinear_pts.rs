@@ -1,30 +1,17 @@
 //! GPU integration tests for differentiable WebGPU-portable 2-D bilinear point sampling
 //! (`folo_gpu::try_bilinear_pts_sample`).
 
-use std::collections::HashSet;
-
 use folo_core::rng::Rng;
 use folo_core::{DType, Error as CoreError, Tensor, with_no_grad};
-use folo_gpu::{set_storage_preflight_cap, try_bilinear_pts_sample};
+use folo_gpu::try_bilinear_pts_sample;
 
 use super::{
-    PoisonGuard, TEST_LOCK, assert_modified_in_place, assert_nan_pattern_matches, assert_ops,
-    assert_registered, assert_slice_close, check_nan_grads, check_replay, dev_unif, f32_bits, f32s, full_on,
-    gpu_finite_diff_sampled, gpu_vec, leaf, leaf_vec, measure_vram_delta, private_dev_with_buffers,
+    PoisonGuard, PreflightCapGuard, TEST_LOCK, assert_deterministic, assert_modified_in_place,
+    assert_nan_pattern_matches, assert_ops, assert_registered, assert_slice_close, assert_vram_less,
+    check_grad, check_named_grads, check_nan_grads, check_replay, dev_unif, f32_bits, f32s, full_on,
+    gpu_finite_diff_sampled, gpu_vec, leaf, leaf_vec, maybe_leaf, private_dev_with_buffers,
     private_no_f16_dev, rounded, to_dev, zeros_on,
 };
-
-struct PreflightCapGuard(Option<u64>);
-impl PreflightCapGuard {
-    fn set(cap: u64) -> Self {
-        Self(set_storage_preflight_cap(Some(cap)))
-    }
-}
-impl Drop for PreflightCapGuard {
-    fn drop(&mut self) {
-        set_storage_preflight_cap(self.0);
-    }
-}
 
 fn unfused_bilinear_pts_ref(feat: &Tensor, px: &Tensor, py: &Tensor, stride: f32, pts: usize) -> Tensor {
     let (b, c, h, w) = feat.dims4().unwrap();
@@ -198,27 +185,17 @@ fn bilinear_pts_parity_dtypes_shapes_noncontig_and_nof16() {
             .unwrap();
         let g_nc = y_nc.backward_with(&up_t).unwrap();
         assert_slice_close(&f32s(&y_nc), &f32s(&yr), 2e-5, 2e-5, "nc fwd");
-        assert_slice_close(
-            &f32s(&g_nc.get(&f_src).unwrap().transpose(2, 3).unwrap().narrow(0, 1, b).unwrap()),
-            &f32s(gr.get(&fr).unwrap()),
-            5e-5,
-            5e-5,
-            "nc df",
-        );
-        assert_slice_close(
-            &f32s(&g_nc.get(&px_src).unwrap().narrow(1, 3, m).unwrap()),
-            &f32s(gr.get(&pxr).unwrap()),
-            5e-5,
-            5e-5,
-            "nc dpx",
-        );
-        assert_slice_close(
-            &f32s(&g_nc.get(&py_src).unwrap().narrow(1, 2, m).unwrap()),
-            &f32s(gr.get(&pyr).unwrap()),
-            5e-5,
-            5e-5,
-            "nc dpy",
-        );
+        for (tag, g, r) in [
+            (
+                "nc df",
+                g_nc.get(&f_src).unwrap().transpose(2, 3).unwrap().narrow(0, 1, b).unwrap(),
+                gr.get(&fr).unwrap(),
+            ),
+            ("nc dpx", g_nc.get(&px_src).unwrap().narrow(1, 3, m).unwrap(), gr.get(&pxr).unwrap()),
+            ("nc dpy", g_nc.get(&py_src).unwrap().narrow(1, 2, m).unwrap(), gr.get(&pyr).unwrap()),
+        ] {
+            assert_slice_close(&f32s(&g), &f32s(r), 5e-5, 5e-5, tag);
+        }
     }
 
     // 3. CPU returns Ok(None); `!shader_f16` device supports F32 & F16 feat/grad seamlessly.
@@ -245,27 +222,8 @@ fn bilinear_pts_parity_dtypes_shapes_noncontig_and_nof16() {
         let g16 = y16.backward_with(&to_dev(&u_cpu, nf_dev, DType::F16)).unwrap();
         assert_eq!(g16.get(&f16).unwrap().dtype(), DType::F16);
         assert_slice_close(&f32s(&y16), &f32s(&yr), 2e-4, 2e-4, "nof16 fwd");
-        assert_slice_close(
-            &f32s(g16.get(&f16).unwrap()),
-            &f32s(gr.get(&fr).unwrap()),
-            3e-2,
-            3e-2,
-            "nof16 df",
-        );
-        assert_slice_close(
-            &f32s(g16.get(&pxg).unwrap()),
-            &f32s(gr.get(&pxr).unwrap()),
-            5e-3,
-            5e-3,
-            "nof16 dpx",
-        );
-        assert_slice_close(
-            &f32s(g16.get(&pyg).unwrap()),
-            &f32s(gr.get(&pyr).unwrap()),
-            5e-3,
-            5e-3,
-            "nof16 dpy",
-        );
+        check_grad(&g16, &gr, &f16, &fr, 3e-2, 3e-2, "nof16 df");
+        check_named_grads(&g16, &gr, &[("dpx", &pxg, &pxr), ("dpy", &pyg, &pyr)], 5e-3, 5e-3, "nof16");
         assert_registered(&nf_ctx, "bilinear_pts no_f16");
     }
     assert_registered(&ctx, "bilinear_pts parity");
@@ -332,10 +290,11 @@ fn bilinear_pts_fd_edges_nan_poison_partial_grads_and_determinism() {
             (true, false, true),
             (false, false, false),
         ] {
-            let mk = |t: &Tensor, req: bool| {
-                if req { leaf(t, dev, DType::F32) } else { to_dev(t, dev, DType::F32).detach() }
-            };
-            let (fg, pxg, pyg) = (mk(&f_cpu, rf), mk(&px_cpu, rx), mk(&py_cpu, ry));
+            let (fg, pxg, pyg) = (
+                maybe_leaf(&f_cpu, dev, DType::F32, rf),
+                maybe_leaf(&px_cpu, dev, DType::F32, rx),
+                maybe_leaf(&py_cpu, dev, DType::F32, ry),
+            );
             let y = try_bilinear_pts_sample(&fg, &pxg, &pyg, stride, pts).unwrap().unwrap();
             if !(rf || rx || ry) {
                 assert!(!y.requires_grad());
@@ -343,62 +302,29 @@ fn bilinear_pts_fd_edges_nan_poison_partial_grads_and_determinism() {
             }
             let gs = y.backward_with(&ug).unwrap();
             assert_eq!((gs.get(&fg).is_some(), gs.get(&pxg).is_some(), gs.get(&pyg).is_some()), (rf, rx, ry));
-            if rf {
-                assert_slice_close(
-                    &f32s(gs.get(&fg).unwrap()),
-                    &f32s(gr.get(&fr).unwrap()),
-                    5e-5,
-                    5e-5,
-                    "p df",
-                );
-            }
-            if rx {
-                assert_slice_close(
-                    &f32s(gs.get(&pxg).unwrap()),
-                    &f32s(gr.get(&pxr).unwrap()),
-                    5e-5,
-                    5e-5,
-                    "p dpx",
-                );
-            }
-            if ry {
-                assert_slice_close(
-                    &f32s(gs.get(&pyg).unwrap()),
-                    &f32s(gr.get(&pyr).unwrap()),
-                    5e-5,
-                    5e-5,
-                    "p dpy",
-                );
+            for (on, tag, gl, rl) in
+                [(rf, "p df", &fg, &fr), (rx, "p dpx", &pxg, &pxr), (ry, "p dpy", &pyg, &pyr)]
+            {
+                if on {
+                    check_grad(&gs, &gr, gl, rl, 5e-5, 5e-5, tag);
+                }
             }
         }
 
-        let fg = leaf(&f_cpu, dev, DType::F32);
-        let pxg = leaf(&px_cpu, dev, DType::F32);
-        let pyg = leaf(&py_cpu, dev, DType::F32);
-        assert!(matches!(
+        let (fg, pxg, pyg) =
+            (leaf(&f_cpu, dev, DType::F32), leaf(&px_cpu, dev, DType::F32), leaf(&py_cpu, dev, DType::F32));
+        for res in [
             try_bilinear_pts_sample(&fg, &px_cpu, &pyg, stride, pts),
-            Err(CoreError::DeviceMismatch { .. })
-        ));
-        assert!(matches!(
             try_bilinear_pts_sample(&fg, &pxg, &py_cpu, stride, pts),
-            Err(CoreError::DeviceMismatch { .. })
-        ));
-        assert!(matches!(
-            try_bilinear_pts_sample(&fg, &pxg, &pyg, stride, 0),
-            Err(CoreError::InvalidArgument { .. })
-        ));
-        assert!(matches!(
-            try_bilinear_pts_sample(&fg, &pxg, &pyg, 0.0, pts),
-            Err(CoreError::InvalidArgument { .. })
-        ));
-        assert!(matches!(
-            try_bilinear_pts_sample(&fg, &pxg, &pyg, -2.0, pts),
-            Err(CoreError::InvalidArgument { .. })
-        ));
-        assert!(matches!(
-            try_bilinear_pts_sample(&fg, &pxg, &pyg, f32::NAN, pts),
-            Err(CoreError::InvalidArgument { .. })
-        ));
+        ] {
+            assert!(matches!(res, Err(CoreError::DeviceMismatch { .. })));
+        }
+        for (st, p) in [(stride, 0), (0.0, pts), (-2.0, pts), (f32::NAN, pts)] {
+            assert!(matches!(
+                try_bilinear_pts_sample(&fg, &pxg, &pyg, st, p),
+                Err(CoreError::InvalidArgument { .. })
+            ));
+        }
 
         // ModifiedInPlace on feat (when coords require grad) and on px/py (including narrow view!).
         assert_modified_in_place(
@@ -450,26 +376,13 @@ fn bilinear_pts_fd_edges_nan_poison_partial_grads_and_determinism() {
             let yg_n = try_bilinear_pts_sample(&fg_n, &pxg_n, &pyg_n, 8.0, 9).unwrap().unwrap();
             let gg_n = yg_n.backward_with(&to_dev(&u_nan_c, dev, DType::F32)).unwrap();
             assert_slice_close(&f32s(&yg_n), &f32s(&yr), 2e-5, 2e-5, "nan coord fwd");
-            assert_slice_close(
-                &f32s(gg_n.get(&fg_n).unwrap()),
-                &f32s(gr.get(&fr).unwrap()),
+            check_named_grads(
+                &gg_n,
+                &gr,
+                &[("df", &fg_n, &fr), ("dpx", &pxg_n, &pxr), ("dpy", &pyg_n, &pyr)],
                 5e-5,
                 5e-5,
-                "nan coord df",
-            );
-            assert_slice_close(
-                &f32s(gg_n.get(&pxg_n).unwrap()),
-                &f32s(gr.get(&pxr).unwrap()),
-                5e-5,
-                5e-5,
-                "nan coord dpx",
-            );
-            assert_slice_close(
-                &f32s(gg_n.get(&pyg_n).unwrap()),
-                &f32s(gr.get(&pyr).unwrap()),
-                5e-5,
-                5e-5,
-                "nan coord dpy",
+                "nan coord",
             );
             assert_eq!(f32s(gg_n.get(&pxg_n).unwrap())[1], 0.0);
             assert_eq!(f32s(gg_n.get(&pyg_n).unwrap())[2], 0.0);
@@ -638,22 +551,19 @@ fn bilinear_pts_fd_edges_nan_poison_partial_grads_and_determinism() {
         let f_cpu = Tensor::rand_uniform([2, 8, h, w], -1.0, 1.0, &mut rng);
         let (px_cpu, py_cpu) = make_coords_with_edges(2, k * 9, h, w, 8.0, &mut rng);
         let u_gpu = dev_unif([2, k, 72], -1.0, 1.0, dev, DType::F32, &mut rng);
-        let mut hashes = HashSet::new();
-        for _ in 0..16 {
-            let fg = leaf(&f_cpu, dev, DType::F32);
-            let pxg = leaf(&px_cpu, dev, DType::F32);
-            let pyg = leaf(&py_cpu, dev, DType::F32);
+        assert_deterministic(16, &format!("bilinear_pts {h}x{w}"), || {
+            let (fg, pxg, pyg) = (
+                leaf(&f_cpu, dev, DType::F32),
+                leaf(&px_cpu, dev, DType::F32),
+                leaf(&py_cpu, dev, DType::F32),
+            );
             let gs = try_bilinear_pts_sample(&fg, &pxg, &pyg, 8.0, 9)
                 .unwrap()
                 .unwrap()
                 .backward_with(&u_gpu)
                 .unwrap();
-            let mut bits = f32_bits(gs.get(&fg).unwrap());
-            bits.extend(f32_bits(gs.get(&pxg).unwrap()));
-            bits.extend(f32_bits(gs.get(&pyg).unwrap()));
-            hashes.insert(bits);
-        }
-        assert_eq!(hashes.len(), 1, "expected 1/16 bit-exact replay for {h}x{w}");
+            [&fg, &pxg, &pyg].map(|t| f32_bits(gs.get(t).unwrap()))
+        });
     }
 
     // 4. Dispatch collapse, ForwardPlans replay, and tape VRAM savings (without poison_uninit noise).
@@ -707,10 +617,13 @@ fn bilinear_pts_fd_edges_nan_poison_partial_grads_and_determinism() {
         let fb = dev_unif([8, 48, 40, 40], -1.0, 1.0, dev, DType::F32, &mut rng).requires_grad_();
         let pxb = dev_unif([8, 300 * 9], 0.0, 640.0, dev, DType::F32, &mut rng).requires_grad_();
         let pyb = dev_unif([8, 300 * 9], 0.0, 640.0, dev, DType::F32, &mut rng).requires_grad_();
-        let unfused = measure_vram_delta(&ctx, || unfused_bilinear_pts_ref(&fb, &pxb, &pyb, 16.0, 9));
-        let fused =
-            measure_vram_delta(&ctx, || try_bilinear_pts_sample(&fb, &pxb, &pyb, 16.0, 9).unwrap().unwrap());
-        assert!(fused * 3 < unfused, "expected >3x tape VRAM savings: unfused={unfused}B vs fused={fused}B");
+        assert_vram_less(
+            &ctx,
+            3,
+            "bilinear_pts tape VRAM savings",
+            || try_bilinear_pts_sample(&fb, &pxb, &pyb, 16.0, 9).unwrap().unwrap(),
+            || unfused_bilinear_pts_ref(&fb, &pxb, &pyb, 16.0, 9),
+        );
     }
     assert_registered(&ctx, "bilinear_pts edges");
 }

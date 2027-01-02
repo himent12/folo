@@ -18,12 +18,15 @@ mod shader;
 #[cfg(test)]
 mod tests;
 
-use super::fdr_mhc::{check_storage_buf_fit, check_u32_len};
+use super::fdr_mhc::{check_aligned_storage_fit, check_u32_len};
 use crate::DType;
 use crate::backend::{ctx_storage_limit, storage_fits_limit};
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
-use crate::kernels::{check_dtypes, check_storage_slots, prod, push_uz, spec_f16_flags};
+use crate::kernels::{
+    check_dtypes, check_no_rw_alias, check_no_rw_alias_opt, check_storage_slots, prod, push_uz,
+    spec_f16_flags,
+};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
@@ -146,40 +149,6 @@ fn check_bilinear_dims(
     Ok((hw, m, coord_elems, feat_elems, out_elems))
 }
 
-fn check_aligned_storage_fit(
-    ctx: &GpuContext,
-    buf: &wgpu::Buffer,
-    elems: usize,
-    dtype: DType,
-    label: &str,
-) -> Result<()> {
-    check_storage_buf_fit(ctx, buf, elems, dtype, false, label)?;
-    shape_error_if!(
-        !buf.size().is_multiple_of(4),
-        format!("{label}: storage buffer size {} must be a multiple of 4 bytes", buf.size())
-    );
-    Ok(())
-}
-
-fn check_no_alias(
-    op: &'static str,
-    outputs: &[(&str, &wgpu::Buffer)],
-    inputs: &[(&str, &wgpu::Buffer)],
-) -> Result<()> {
-    for (i, &(oname, obuf)) in outputs.iter().enumerate() {
-        for &(other_name, other_buf) in &outputs[i + 1..] {
-            shape_error_if!(
-                obuf == other_buf,
-                format!("{op}: writable output `{oname}` aliases writable output `{other_name}`")
-            );
-        }
-        for &(iname, ibuf) in inputs {
-            shape_error_if!(obuf == ibuf, format!("{op}: writable output `{oname}` aliases input `{iname}`"));
-        }
-    }
-    Ok(())
-}
-
 /// Single-dispatch WebGPU-portable 2-D bilinear point sampling forward for contiguous inputs:
 /// `FEAT [B, C, H, W]` (`F32` or `F16`) + `PX [B, K·pts]` (`F32`) + `PY [B, K·pts]` (`F32`) ->
 /// `OUT [B, K, C·pts]` (`F32`, layout `[B, K, C, pts]`).
@@ -204,7 +173,7 @@ pub fn bilinear_pts_fwd(
     check_aligned_storage_fit(ctx, px, coord_elems, DType::F32, "bilinear_pts_fwd px")?;
     check_aligned_storage_fit(ctx, py, coord_elems, DType::F32, "bilinear_pts_fwd py")?;
     check_aligned_storage_fit(ctx, out, out_elems, DType::F32, "bilinear_pts_fwd out")?;
-    check_no_alias(OP, &[("out", out)], &[("feat", feat), ("px", px), ("py", py)])?;
+    check_no_rw_alias(&[feat, px, py], &[out], OP)?;
     if out_elems == 0 {
         return Ok(());
     }
@@ -242,16 +211,13 @@ pub fn bilinear_pts_bwd_coords(
     check_aligned_storage_fit(ctx, px, coord_elems, DType::F32, "bilinear_pts_bwd_coords px")?;
     check_aligned_storage_fit(ctx, py, coord_elems, DType::F32, "bilinear_pts_bwd_coords py")?;
     check_aligned_storage_fit(ctx, grad_out, out_elems, grad_dtype, "bilinear_pts_bwd_coords grad_out")?;
-    let mut outputs = Vec::with_capacity(2);
     if let Some(buf) = d_px {
         check_aligned_storage_fit(ctx, buf, coord_elems, DType::F32, "bilinear_pts_bwd_coords d_px")?;
-        outputs.push(("d_px", buf));
     }
     if let Some(buf) = d_py {
         check_aligned_storage_fit(ctx, buf, coord_elems, DType::F32, "bilinear_pts_bwd_coords d_py")?;
-        outputs.push(("d_py", buf));
     }
-    check_no_alias(OP, &outputs, &[("feat", feat), ("px", px), ("py", py), ("grad_out", grad_out)])?;
+    check_no_rw_alias_opt(&[Some(feat), Some(px), Some(py), Some(grad_out)], &[d_px, d_py], OP)?;
     if (!need_px && !need_py) || coord_elems == 0 {
         return Ok(());
     }
@@ -365,7 +331,7 @@ fn bilinear_pts_bwd_feat_with_policy(
     check_aligned_storage_fit(ctx, py, coord_elems, DType::F32, "bilinear_pts_bwd_feat py")?;
     check_aligned_storage_fit(ctx, grad_out, out_elems, grad_dtype, "bilinear_pts_bwd_feat grad_out")?;
     check_aligned_storage_fit(ctx, d_feat_f32, feat_elems, DType::F32, "bilinear_pts_bwd_feat d_feat")?;
-    check_no_alias(OP, &[("d_feat", d_feat_f32)], &[("px", px), ("py", py), ("grad_out", grad_out)])?;
+    check_no_rw_alias(&[px, py, grad_out], &[d_feat_f32], OP)?;
     if feat_elems == 0 {
         return Ok(());
     }

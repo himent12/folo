@@ -1,12 +1,15 @@
 //! Opt-in GPU compact shared-index last-dimension gather with deterministic two-pass bucketed bitmap
 //! backward ([`try_gather_last_shared`]) for `SparseQueryRefiner` bilinear sampling.
 
-use folo_core::{DType as CoreDType, Error, Result, Tensor, no_grad};
+use folo_core::{DType as CoreDType, Error, Result, Tensor};
 
 use super::convert::{Core, elem};
 use super::storage::{alloc_poison_min4, dense_raw_view};
 use super::tensor_from_buffer;
-use super::validate::{check_device_eq, check_shape_eq, ctx_ready, storage_bytes_fit};
+use super::validate::{
+    check_device_eq, check_empty_views, check_gen, check_views_dev_dt, ctx_ready, prep_f32_grad,
+    storage_bytes_fit,
+};
 use crate::kernels::strided;
 use crate::profile;
 
@@ -77,29 +80,16 @@ pub fn try_gather_last_shared(x: &Tensor, idx: &Tensor) -> Result<Option<Tensor>
     let _p = profile::scope(|| format!("gather_last_shared {b}x{d}x{hw} e={e}"));
     let out_buf = alloc_poison_min4(&ctx, CoreDType::F32, y_elems)?;
     let idx_gen = Tensor::with_views(&[x, &idx_saved], |views| -> Result<u64> {
-        let (xv, iv) = (&views[0], &views[1]);
-        // Revalidate devices and dtypes under the deduplicated read locks so a concurrent
-        // `to_dtype_` / `to_device_` between preflight and lock acquisition cannot alias raw bits.
-        check_device_eq(OP, dev, xv.storage.device())?;
-        check_device_eq(OP, dev, iv.storage.device())?;
-        if xv.storage.dtype() != CoreDType::F32 {
-            return Err(Error::UnsupportedDType { op: OP, dtype: xv.storage.dtype() });
-        }
-        if iv.storage.dtype() != CoreDType::U32 {
-            return Err(Error::UnsupportedDType { op: OP, dtype: iv.storage.dtype() });
-        }
+        check_views_dev_dt(OP, dev, views, &[CoreDType::F32, CoreDType::U32])?;
         let write_gen = idx_saved.storage_write_generation();
         if y_elems == 0 || hw == 0 {
-            super::validate::check_layout_fits(xv.layout, xv.storage.len(), OP)?;
-            super::raw_storage_buf(xv.storage).ok_or_else(|| super::validate::not_supported(OP))?;
-            super::validate::check_layout_fits(iv.layout, iv.storage.len(), OP)?;
-            super::raw_storage_buf(iv.storage).ok_or_else(|| super::validate::not_supported(OP))?;
+            check_empty_views(OP, views)?;
             if y_elems > 0 {
                 ctx.clear(out_buf.raw(), y_bytes);
             }
         } else {
-            let xd = dense_raw_view(&ctx, xv, OP)?;
-            let id = dense_raw_view(&ctx, iv, OP)?;
+            let xd = dense_raw_view(&ctx, &views[0], OP)?;
+            let id = dense_raw_view(&ctx, &views[1], OP)?;
             strided::gather_last_shared(&ctx, xd.raw(), id.raw(), (b, d, hw, e), out_buf.raw()).core()?;
         }
         Ok(write_gen)
@@ -112,42 +102,19 @@ pub fn try_gather_last_shared(x: &Tensor, idx: &Tensor) -> Result<Option<Tensor>
     let ctx_bwd = ctx.clone();
     let saved = idx_saved.clone();
     Tensor::custom_op_only_saved(OP_NODE, &[x], &[&saved], out, move |g| {
-        check_device_eq(OP_BWD, dev, g.device())?;
-        check_shape_eq(OP_BWD, &[b, d, e], g.shape())?;
-        let g_f32 = match g.dtype() {
-            CoreDType::F32 => g.detach(),
-            CoreDType::F16 => {
-                let _ng = no_grad();
-                g.detach().to_dtype(CoreDType::F32)?
-            }
-            dtype => return Err(Error::UnsupportedDType { op: OP_BWD, dtype }),
-        };
+        let g_f32 = prep_f32_grad(g, dev, &[b, d, e], OP_BWD)?;
         let dx_bytes = elem(CoreDType::F32).buffer_bytes(x_elems).core()?;
         let dx_buf = alloc_poison_min4(&ctx_bwd, CoreDType::F32, x_elems)?;
         if x_elems > 0 {
             if e == 0 {
-                let current = idx_saved.storage_write_generation();
-                if current != idx_gen {
-                    return Err(Error::ModifiedInPlace { op: OP_NODE, recorded: idx_gen, current });
-                }
+                check_gen(OP_NODE, &idx_saved, idx_gen)?;
                 ctx_bwd.clear(dx_buf.raw(), dx_bytes);
             } else {
                 Tensor::with_views(&[&g_f32, &idx_saved], |views| -> Result<()> {
-                    let (gv, iv) = (&views[0], &views[1]);
-                    check_device_eq(OP_BWD, dev, gv.storage.device())?;
-                    check_device_eq(OP_BWD, dev, iv.storage.device())?;
-                    if gv.storage.dtype() != CoreDType::F32 {
-                        return Err(Error::UnsupportedDType { op: OP_BWD, dtype: gv.storage.dtype() });
-                    }
-                    if iv.storage.dtype() != CoreDType::U32 {
-                        return Err(Error::UnsupportedDType { op: OP_BWD, dtype: iv.storage.dtype() });
-                    }
-                    let current = idx_saved.storage_write_generation();
-                    if current != idx_gen {
-                        return Err(Error::ModifiedInPlace { op: OP_NODE, recorded: idx_gen, current });
-                    }
-                    let gd = dense_raw_view(&ctx_bwd, gv, OP_BWD)?;
-                    let id = dense_raw_view(&ctx_bwd, iv, OP_BWD)?;
+                    check_views_dev_dt(OP_BWD, dev, views, &[CoreDType::F32, CoreDType::U32])?;
+                    check_gen(OP_NODE, &idx_saved, idx_gen)?;
+                    let gd = dense_raw_view(&ctx_bwd, &views[0], OP_BWD)?;
+                    let id = dense_raw_view(&ctx_bwd, &views[1], OP_BWD)?;
                     let _p = profile::scope(|| format!("gather_last_shared_bwd {b}x{d}x{hw} e={e}"));
                     strided::gather_last_shared_backward(
                         &ctx_bwd,

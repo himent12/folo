@@ -1,30 +1,17 @@
 //! GPU integration tests for differentiable fused pairwise geometric relation bias
 //! (`folo_gpu::try_sparse_geo_bias`).
 
-use std::collections::HashSet;
-
 use folo_core::rng::Rng;
 use folo_core::{DType, Error as CoreError, Tensor, with_no_grad};
-use folo_gpu::{set_storage_preflight_cap, try_sparse_geo_bias};
+use folo_gpu::try_sparse_geo_bias;
 
 use super::{
-    PoisonGuard, TEST_LOCK, assert_modified_in_place, assert_nan_pattern_matches, assert_ops,
-    assert_registered, assert_slice_close, check_nan_grads, check_replay, dev_unif, f32_bits, f32s, full_on,
-    gpu_finite_diff_sampled, gpu_vec, leaf, leaf_vec, measure_vram_delta, private_dev_with_buffers,
-    private_no_f16_dev, rounded, to_dev, zeros_on,
+    PoisonGuard, PreflightCapGuard, TEST_LOCK, assert_deterministic, assert_modified_in_place,
+    assert_nan_pattern_matches, assert_ops, assert_registered, assert_slice_close, assert_vram_less,
+    check_grad, check_named_grads, check_nan_grads, check_replay, check_unscaled_grads, dev_unif, f32_bits,
+    f32s, full_on, gpu_finite_diff_sampled, gpu_vec, leaf, leaf_vec, maybe_leaf, maybe_leaf_cpu,
+    private_dev_with_buffers, private_no_f16_dev, rounded, to_dev, zeros_on,
 };
-
-struct PreflightCapGuard(Option<u64>);
-impl PreflightCapGuard {
-    fn set(cap: u64) -> Self {
-        Self(set_storage_preflight_cap(Some(cap)))
-    }
-}
-impl Drop for PreflightCapGuard {
-    fn drop(&mut self) {
-        set_storage_preflight_cap(self.0);
-    }
-}
 
 /// Exact unfused reference matching `pairwise_box_relations` + `SparseRefineLayer::project_geo_bias_with_chunk`.
 fn unfused_sparse_geo_bias_ref(
@@ -172,18 +159,14 @@ fn sparse_geo_bias_parity_dtypes_shapes_noncontig_and_nof16() {
             let u_c = Tensor::rand_uniform([b, heads, n, n], -u_scale, u_scale, &mut rng);
 
             let (br, w1r, b1r, w2r) = (
-                if grad_boxes { boxes_c.detach().requires_grad_() } else { boxes_c.detach() },
+                maybe_leaf_cpu(&boxes_c, grad_boxes),
                 rounded(&w1_c, w1_dt).detach().requires_grad_(),
                 rounded(&b1_c, b1_dt).detach().requires_grad_(),
                 rounded(&w2_c, w2_dt).detach().requires_grad_(),
             );
             // Run unfused reference on GPU for N=300 so test stays sub-second, CPU for small shapes.
             let (yr, gr) = if n >= 300 {
-                let bg = if grad_boxes {
-                    leaf(&boxes_c, dev, DType::F32)
-                } else {
-                    to_dev(&boxes_c, dev, DType::F32).detach()
-                };
+                let bg = maybe_leaf(&boxes_c, dev, DType::F32, grad_boxes);
                 let (w1g, b1g, w2g) = (
                     leaf(&rounded(&w1_c, w1_dt), dev, DType::F32),
                     leaf(&rounded(&b1_c, b1_dt), dev, DType::F32),
@@ -191,31 +174,31 @@ fn sparse_geo_bias_parity_dtypes_shapes_noncontig_and_nof16() {
                 );
                 let y = unfused_sparse_geo_bias_ref(&bg, &w1g, &b1g, &w2g, 65_520);
                 let g = y.backward_with(&to_dev(&rounded(&u_c, u_dt), dev, DType::F32)).unwrap();
-                let grads = vec![
-                    grad_boxes.then(|| f32s(g.get(&bg).unwrap())),
-                    Some(f32s(g.get(&w1g).unwrap())),
-                    Some(f32s(g.get(&b1g).unwrap())),
-                    Some(f32s(g.get(&w2g).unwrap())),
-                ];
-                (f32s(&y), grads)
+                (
+                    f32s(&y),
+                    [
+                        grad_boxes.then(|| f32s(g.get(&bg).unwrap())),
+                        Some(f32s(g.get(&w1g).unwrap())),
+                        Some(f32s(g.get(&b1g).unwrap())),
+                        Some(f32s(g.get(&w2g).unwrap())),
+                    ],
+                )
             } else {
                 let y = unfused_sparse_geo_bias_ref(&br, &w1r, &b1r, &w2r, 65_520);
                 let g = y.backward_with(&rounded(&u_c, u_dt)).unwrap();
-                let grads = vec![
-                    grad_boxes.then(|| f32s(g.get(&br).unwrap())),
-                    Some(f32s(g.get(&w1r).unwrap())),
-                    Some(f32s(g.get(&b1r).unwrap())),
-                    Some(f32s(g.get(&w2r).unwrap())),
-                ];
-                (f32s(&y), grads)
+                (
+                    f32s(&y),
+                    [
+                        grad_boxes.then(|| f32s(g.get(&br).unwrap())),
+                        Some(f32s(g.get(&w1r).unwrap())),
+                        Some(f32s(g.get(&b1r).unwrap())),
+                        Some(f32s(g.get(&w2r).unwrap())),
+                    ],
+                )
             };
 
             let (bg, w1g, b1g, w2g) = (
-                if grad_boxes {
-                    leaf(&boxes_c, dev, DType::F32)
-                } else {
-                    to_dev(&boxes_c, dev, DType::F32).detach()
-                },
+                maybe_leaf(&boxes_c, dev, DType::F32, grad_boxes),
                 leaf(&w1_c, dev, w1_dt),
                 leaf(&b1_c, dev, b1_dt),
                 leaf(&w2_c, dev, w2_dt),
@@ -241,27 +224,15 @@ fn sparse_geo_bias_parity_dtypes_shapes_noncontig_and_nof16() {
                     &format!("{tag} d_boxes"),
                 );
             }
-            assert_slice_close(
-                &f32s(gg.get(&w1g).unwrap()),
-                gr[1].as_ref().unwrap(),
-                dpt,
-                dpt,
-                &format!("{tag} d_w1"),
-            );
-            assert_slice_close(
-                &f32s(gg.get(&b1g).unwrap()),
-                gr[2].as_ref().unwrap(),
-                dpt,
-                dpt,
-                &format!("{tag} d_b1"),
-            );
-            assert_slice_close(
-                &f32s(gg.get(&w2g).unwrap()),
-                gr[3].as_ref().unwrap(),
-                dpt,
-                dpt,
-                &format!("{tag} d_w2"),
-            );
+            for (name, g_t, r_v) in [("d_w1", &w1g, &gr[1]), ("d_b1", &b1g, &gr[2]), ("d_w2", &w2g, &gr[3])] {
+                assert_slice_close(
+                    &f32s(gg.get(g_t).unwrap()),
+                    r_v.as_ref().unwrap(),
+                    dpt,
+                    dpt,
+                    &format!("{tag} {name}"),
+                );
+            }
         }
     }
 
@@ -303,34 +274,19 @@ fn sparse_geo_bias_parity_dtypes_shapes_noncontig_and_nof16() {
         let g_nc = y_nc.backward_with(&up_t).unwrap();
 
         assert_slice_close(&f32s(&y_nc), &f32s(&yr), 5e-5, 5e-5, "nc fwd");
-        assert_slice_close(
-            &f32s(&g_nc.get(&b_src).unwrap().transpose(1, 2).unwrap().narrow(0, 1, b).unwrap()),
-            &f32s(gr.get(&br).unwrap()),
-            5e-4,
-            5e-4,
-            "nc d_boxes",
-        );
-        assert_slice_close(
-            &f32s(&g_nc.get(&w1_src).unwrap().narrow(0, 2, h_geo).unwrap()),
-            &f32s(gr.get(&w1r).unwrap()),
-            1e-3,
-            1e-3,
-            "nc d_w1",
-        );
-        assert_slice_close(
-            &f32s(&g_nc.get(&b1_src).unwrap().narrow(0, 3, h_geo).unwrap()),
-            &f32s(gr.get(&b1r).unwrap()),
-            1e-3,
-            1e-3,
-            "nc d_b1",
-        );
-        assert_slice_close(
-            &f32s(&g_nc.get(&w2_src).unwrap().t().unwrap()),
-            &f32s(gr.get(&w2r).unwrap()),
-            1e-3,
-            1e-3,
-            "nc d_w2",
-        );
+        for (tag, tol, g, r) in [
+            (
+                "nc d_boxes",
+                5e-4,
+                g_nc.get(&b_src).unwrap().transpose(1, 2).unwrap().narrow(0, 1, b).unwrap(),
+                gr.get(&br).unwrap(),
+            ),
+            ("nc d_w1", 1e-3, g_nc.get(&w1_src).unwrap().narrow(0, 2, h_geo).unwrap(), gr.get(&w1r).unwrap()),
+            ("nc d_b1", 1e-3, g_nc.get(&b1_src).unwrap().narrow(0, 3, h_geo).unwrap(), gr.get(&b1r).unwrap()),
+            ("nc d_w2", 1e-3, g_nc.get(&w2_src).unwrap().t().unwrap(), gr.get(&w2r).unwrap()),
+        ] {
+            assert_slice_close(&f32s(&g), &f32s(r), tol, tol, tag);
+        }
     }
 
     // 3. CPU & out-of-bounds shapes return Ok(None); `!shader_f16` promotes F16 weights & grad on-device.
@@ -340,36 +296,18 @@ fn sparse_geo_bias_parity_dtypes_shapes_noncontig_and_nof16() {
     let w2_c = Tensor::rand_uniform([4, 16], -0.4, 0.4, &mut rng).requires_grad_();
     assert!(try_sparse_geo_bias(&bx_c, &w1_c, &b1_c, &w2_c).unwrap().is_none());
     let bx_g = to_dev(&bx_c, dev, DType::F32);
-    assert!(
-        try_sparse_geo_bias(
-            &bx_g,
-            &zeros_on([33, 5], DType::F32, dev),
-            &zeros_on([33], DType::F32, dev),
-            &zeros_on([4, 33], DType::F32, dev),
-        )
-        .unwrap()
-        .is_none()
-    );
-    assert!(
-        try_sparse_geo_bias(
-            &bx_g,
-            &zeros_on([16, 5], DType::F32, dev),
-            &zeros_on([16], DType::F32, dev),
-            &zeros_on([33, 16], DType::F32, dev),
-        )
-        .unwrap()
-        .is_none()
-    );
-    assert!(
-        try_sparse_geo_bias(
-            &bx_g,
-            &zeros_on([0, 5], DType::F32, dev),
-            &zeros_on([0], DType::F32, dev),
-            &zeros_on([4, 0], DType::F32, dev),
-        )
-        .unwrap()
-        .is_none()
-    );
+    for (h_bad, p_bad) in [(33, 4), (16, 33), (0, 4)] {
+        assert!(
+            try_sparse_geo_bias(
+                &bx_g,
+                &zeros_on([h_bad, 5], DType::F32, dev),
+                &zeros_on([h_bad], DType::F32, dev),
+                &zeros_on([p_bad, h_bad], DType::F32, dev),
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
 
     if let Some((nf_dev, nf_ctx)) = private_no_f16_dev() {
         assert!(!nf_ctx.caps().shader_f16);
@@ -402,27 +340,14 @@ fn sparse_geo_bias_parity_dtypes_shapes_noncontig_and_nof16() {
             (DType::F32, DType::F16, DType::F16, DType::F16)
         );
         assert_slice_close(&f32s(&yg), &f32s(&yr), 1e-4, 1e-4, "nof16 fwd");
-        assert_slice_close(&f32s(gg.get(&bg).unwrap()), &f32s(gr.get(&br).unwrap()), 1e-3, 1e-3, "nof16 db");
-        assert_slice_close(
-            &f32s(gg.get(&w1g).unwrap()),
-            &f32s(gr.get(&w1r).unwrap()),
+        check_grad(&gg, &gr, &bg, &br, 1e-3, 1e-3, "nof16 db");
+        check_named_grads(
+            &gg,
+            &gr,
+            &[("w1", &w1g, &w1r), ("b1", &b1g, &b1r), ("w2", &w2g, &w2r)],
             5e-2,
             5e-2,
-            "nof16 w1",
-        );
-        assert_slice_close(
-            &f32s(gg.get(&b1g).unwrap()),
-            &f32s(gr.get(&b1r).unwrap()),
-            5e-2,
-            5e-2,
-            "nof16 b1",
-        );
-        assert_slice_close(
-            &f32s(gg.get(&w2g).unwrap()),
-            &f32s(gr.get(&w2r).unwrap()),
-            5e-2,
-            5e-2,
-            "nof16 w2",
+            "nof16",
         );
         assert_registered(&nf_ctx, "sparse_geo_bias no_f16");
     }
@@ -493,10 +418,12 @@ fn sparse_geo_bias_fd_edges_gradscaler_poison_partial_grads_and_determinism() {
             (true, true, false, true),
             (false, false, false, false),
         ] {
-            let mk = |t: &Tensor, req: bool| {
-                if req { leaf(t, dev, DType::F32) } else { to_dev(t, dev, DType::F32).detach() }
-            };
-            let (bg, w1g, b1g, w2g) = (mk(&boxes_c, rb), mk(&w1_c, rw1), mk(&b1_c, rb1), mk(&w2_c, rw2));
+            let (bg, w1g, b1g, w2g) = (
+                maybe_leaf(&boxes_c, dev, DType::F32, rb),
+                maybe_leaf(&w1_c, dev, DType::F32, rw1),
+                maybe_leaf(&b1_c, dev, DType::F32, rb1),
+                maybe_leaf(&w2_c, dev, DType::F32, rw2),
+            );
             let y = try_sparse_geo_bias(&bg, &w1g, &b1g, &w2g).unwrap().unwrap();
             if !(rb || rw1 || rb1 || rw2) {
                 assert!(!y.requires_grad());
@@ -512,64 +439,32 @@ fn sparse_geo_bias_fd_edges_gradscaler_poison_partial_grads_and_determinism() {
                 ),
                 (rb, rw1, rb1, rw2)
             );
-            if rb {
-                assert_slice_close(
-                    &f32s(gs.get(&bg).unwrap()),
-                    &f32s(gr.get(&br).unwrap()),
-                    5e-4,
-                    5e-4,
-                    "p db",
-                );
-            }
-            if rw1 {
-                assert_slice_close(
-                    &f32s(gs.get(&w1g).unwrap()),
-                    &f32s(gr.get(&w1r).unwrap()),
-                    1e-3,
-                    1e-3,
-                    "p w1",
-                );
-            }
-            if rb1 {
-                assert_slice_close(
-                    &f32s(gs.get(&b1g).unwrap()),
-                    &f32s(gr.get(&b1r).unwrap()),
-                    1e-3,
-                    1e-3,
-                    "p b1",
-                );
-            }
-            if rw2 {
-                assert_slice_close(
-                    &f32s(gs.get(&w2g).unwrap()),
-                    &f32s(gr.get(&w2r).unwrap()),
-                    1e-3,
-                    1e-3,
-                    "p w2",
-                );
+            for (on, tag, tol, gl, rl) in [
+                (rb, "p db", 5e-4, &bg, &br),
+                (rw1, "p w1", 1e-3, &w1g, &w1r),
+                (rb1, "p b1", 1e-3, &b1g, &b1r),
+                (rw2, "p w2", 1e-3, &w2g, &w2r),
+            ] {
+                if on {
+                    check_grad(&gs, &gr, gl, rl, tol, tol, tag);
+                }
             }
         }
 
         // GradScaler parity (65536x F32 upstream scaling unscales cleanly).
         {
             let scale = 65536.0f32;
-            let (bg, w1g, b1g, w2g) = (
-                leaf(&boxes_c, dev, DType::F32),
-                leaf(&w1_c, dev, DType::F32),
-                leaf(&b1_c, dev, DType::F32),
-                leaf(&w2_c, dev, DType::F32),
-            );
+            let [bg, w1g, b1g, w2g] = [&boxes_c, &w1_c, &b1_c, &w2_c].map(|t| leaf(t, dev, DType::F32));
             let y = try_sparse_geo_bias(&bg, &w1g, &b1g, &w2g).unwrap().unwrap();
             let gs = y.backward_with(&ug.mul_scalar(scale).unwrap()).unwrap();
-            for (tag, g, r) in [
-                ("gs db", gs.get(&bg).unwrap(), gr.get(&br).unwrap()),
-                ("gs w1", gs.get(&w1g).unwrap(), gr.get(&w1r).unwrap()),
-                ("gs b1", gs.get(&b1g).unwrap(), gr.get(&b1r).unwrap()),
-                ("gs w2", gs.get(&w2g).unwrap(), gr.get(&w2r).unwrap()),
-            ] {
-                let unscaled = g.mul_scalar(1.0 / scale).unwrap();
-                assert_slice_close(&f32s(&unscaled), &f32s(r), 1e-3, 1e-3, tag);
-            }
+            check_unscaled_grads(
+                &gs,
+                &gr,
+                scale,
+                &[("db", &bg, &br), ("w1", &w1g, &w1r), ("b1", &b1g, &b1r), ("w2", &w2g, &w2r)],
+                1e-3,
+                "gs",
+            );
         }
 
         // DeviceMismatch checks.
@@ -665,23 +560,12 @@ fn sparse_geo_bias_fd_edges_gradscaler_poison_partial_grads_and_determinism() {
         let b1_c = Tensor::rand_uniform([h_geo], -0.2, 0.2, &mut rng);
         let w2_c = Tensor::rand_uniform([heads, h_geo], -0.4, 0.4, &mut rng);
         let u_g = dev_unif([b, heads, n, n], -0.2, 0.2, dev, DType::F32, &mut rng);
-        let mut hashes = HashSet::new();
-        for _ in 0..16 {
-            let (bg, w1g, b1g, w2g) = (
-                leaf(&bx_c, dev, DType::F32),
-                leaf(&w1_c, dev, DType::F32),
-                leaf(&b1_c, dev, DType::F32),
-                leaf(&w2_c, dev, DType::F32),
-            );
+        assert_deterministic(16, &format!("sparse_geo_bias b={b} n={n} h={h_geo} p={heads}"), || {
+            let [bg, w1g, b1g, w2g] = [&bx_c, &w1_c, &b1_c, &w2_c].map(|t| leaf(t, dev, DType::F32));
             let gs =
                 try_sparse_geo_bias(&bg, &w1g, &b1g, &w2g).unwrap().unwrap().backward_with(&u_g).unwrap();
-            let mut bits = f32_bits(gs.get(&bg).unwrap());
-            bits.extend(f32_bits(gs.get(&w1g).unwrap()));
-            bits.extend(f32_bits(gs.get(&b1g).unwrap()));
-            bits.extend(f32_bits(gs.get(&w2g).unwrap()));
-            hashes.insert(bits);
-        }
-        assert_eq!(hashes.len(), 1, "expected 1/16 bit-exact replay for b={b} n={n} h={h_geo} p={heads}");
+            [&bg, &w1g, &b1g, &w2g].map(|t| f32_bits(gs.get(t).unwrap()))
+        });
     }
 
     // 4. Dispatch collapse, ForwardPlans replay, and tape VRAM savings (without poison_uninit noise).
@@ -741,13 +625,12 @@ fn sparse_geo_bias_fd_edges_gradscaler_poison_partial_grads_and_determinism() {
         let (_, unf_ops) =
             super::trace_ops(&ctx, || unfused_sparse_geo_bias_ref(&bx_big, &w1g, &b1g, &w2g, 65_520));
         assert!(unf_ops.len() >= 40, "expected >= 40 unfused fwd dispatches, got {}", unf_ops.len());
-        let unfused_vram =
-            measure_vram_delta(&ctx, || unfused_sparse_geo_bias_ref(&bx_big, &w1g, &b1g, &w2g, 65_520));
-        let fused_vram =
-            measure_vram_delta(&ctx, || try_sparse_geo_bias(&bx_big, &w1g, &b1g, &w2g).unwrap().unwrap());
-        assert!(
-            fused_vram * 4 < unfused_vram,
-            "expected >4x tape VRAM savings: unfused={unfused_vram}B vs fused={fused_vram}B"
+        assert_vram_less(
+            &ctx,
+            4,
+            "sparse_geo_bias tape VRAM savings",
+            || try_sparse_geo_bias(&bx_big, &w1g, &b1g, &w2g).unwrap().unwrap(),
+            || unfused_sparse_geo_bias_ref(&bx_big, &w1g, &b1g, &w2g, 65_520),
         );
     }
     assert_registered(&ctx, "sparse_geo_bias edges");

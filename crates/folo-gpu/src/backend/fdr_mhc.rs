@@ -1,11 +1,11 @@
 //! FOLO v2 Looped-FDR and Birkhoff mHC GPU op wrappers (differentiable `try_channel_scale_f32_gate`,
 //! `try_fdr_summary` and `try_fdr_film_silu`, and `try_conv1x1_sites_add`).
 
-use folo_core::{DType as CoreDType, Device, Error, Result, Tensor, no_grad};
+use folo_core::{DType as CoreDType, Error, Result, Tensor, no_grad};
 
 use super::convert::{Core, elem, kdt};
 use super::storage::{alloc_opt_min4, detached_dense_tensor, require_dense_buf};
-use super::validate::{check_device_eq, check_shape_eq, ctx_ready, storage_bytes_fit};
+use super::validate::{check_device_eq, ctx_ready, is_gpu_float, prep_bwd_grad, storage_bytes_fit};
 use super::vision::storage_fits;
 use super::{raw_storage_buf, tensor_from_buffer};
 use crate::context::GpuContext;
@@ -46,37 +46,13 @@ fn with_dense_bufs<R>(
     .unwrap_or(Ok(None))
 }
 
-pub(super) fn prep_grad_tensor(
-    ctx: &GpuContext,
-    g: &Tensor,
-    dev: Device,
-    expected: &[usize],
-    op: &'static str,
-) -> Result<Tensor> {
-    check_device_eq(op, dev, g.device())?;
-    check_shape_eq(op, expected, g.shape())?;
-    match g.dtype() {
-        CoreDType::F32 => Ok(g.detach()),
-        CoreDType::F16 if ctx.caps().shader_f16 => Ok(g.detach()),
-        CoreDType::F16 => {
-            let _ng = no_grad();
-            g.detach().to_dtype(CoreDType::F32)
-        }
-        dtype => Err(Error::UnsupportedDType { op, dtype }),
-    }
-}
-
 /// Single-dispatch per-`(batch, channel)` `F32` gate scaling over a contiguous NCHW GPU tensor (`F32` or
 /// `F16`, computing `cast(f32(x[b, c, p]) * gate[b, c])`). Differentiable: the tape holds `x` in its own dtype
 /// and the gate, and one backward pass returns both gradients. Returns `Ok(None)` on CPU and for unsupported
 /// dtypes and layouts, including `F16` with gradients on a device without `shader-f16`.
 pub fn try_channel_scale_f32_gate(x: &Tensor, gate: &Tensor) -> Result<Option<Tensor>> {
     let (dt, dev) = (x.dtype(), x.device());
-    if dev.is_cpu()
-        || gate.device() != dev
-        || !matches!(dt, CoreDType::F32 | CoreDType::F16)
-        || gate.dtype() != CoreDType::F32
-    {
+    if dev.is_cpu() || gate.device() != dev || !is_gpu_float(dt) || gate.dtype() != CoreDType::F32 {
         return Ok(None);
     }
     let Ok((b, c, h, w)) = x.dims4() else { return Ok(None) };
@@ -110,7 +86,7 @@ fn record_channel_scale(ctx: &GpuContext, x: &Tensor, gate: &Tensor, y: Tensor) 
     let saved = if need_gate { vec![x, gate] } else { vec![gate] };
     Tensor::custom_op_only_saved("channel_scale_gpu", &[x, gate], &saved, y, move |g| {
         let _ng = no_grad();
-        let g = prep_grad_tensor(&ctx, g, dev, &[b, c, h, w], OP)?;
+        let g = prep_bwd_grad(&ctx, g, dev, &[b, c, h, w], OP)?;
         // A root gradient may be wider than `x`: narrowing it before the products could overflow.
         let work = if g.dtype() == dt { dt } else { CoreDType::F32 };
         let (g, dy) = detached_dense_tensor(&ctx, dev, &g.to_dtype(work)?, OP)?;
@@ -153,11 +129,7 @@ pub fn try_fdr_summary(box_logits: &Tensor, reg_max: usize, out_dtype: CoreDType
     const OP_BWD: &str = "fdr_summary_bwd";
 
     let (in_dt, dev) = (box_logits.dtype(), box_logits.device());
-    if dev.is_cpu()
-        || reg_max < 2
-        || !matches!(in_dt, CoreDType::F32 | CoreDType::F16)
-        || !matches!(out_dtype, CoreDType::F32 | CoreDType::F16)
-    {
+    if dev.is_cpu() || reg_max < 2 || !is_gpu_float(in_dt) || !is_gpu_float(out_dtype) {
         return Ok(None);
     }
     let Ok((b, c, h, w)) = box_logits.dims4() else { return Ok(None) };
@@ -195,7 +167,7 @@ pub fn try_fdr_summary(box_logits: &Tensor, reg_max: usize, out_dtype: CoreDType
     if track {
         let ctx_bwd = ctx.clone();
         out = Tensor::custom_op("fdr_summary_gpu", &[x_ref], out, move |g| {
-            let g_work = prep_grad_tensor(&ctx_bwd, g, dev, &[b, 8, h, w], OP_BWD)?;
+            let g_work = prep_bwd_grad(&ctx_bwd, g, dev, &[b, 8, h, w], OP_BWD)?;
             let g_dt = g_work.dtype();
             let (_g_dense, g_buf) = detached_dense_tensor(&ctx_bwd, dev, &g_work, OP_BWD)?;
             let x_b = require_dense_buf(&x_saved, OP_BWD)?;
@@ -238,7 +210,7 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
     check_device_eq(OP, dev, step_gamma.device())?;
     check_device_eq(OP, dev, bias.device())?;
     let (h_dt, g_dt, b_dt) = (h.dtype(), step_gamma.dtype(), bias.dtype());
-    if [h_dt, g_dt, b_dt].iter().any(|dt| !matches!(dt, CoreDType::F32 | CoreDType::F16)) {
+    if [h_dt, g_dt, b_dt].iter().any(|&dt| !is_gpu_float(dt)) {
         return Ok(None);
     }
     let Ok((b, c, hh, ww)) = h.dims4() else { return Ok(None) };
@@ -302,7 +274,7 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
     let (need_h, need_g, need_b) = (h.requires_grad(), step_gamma.requires_grad(), bias.requires_grad());
     let ctx_bwd = ctx.clone();
     Tensor::custom_op("fdr_film_silu_gpu", &[h, step_gamma, bias], out, move |g| {
-        let g_work = prep_grad_tensor(&ctx_bwd, g, dev, &[b, c, hh, ww], OP_BWD)?;
+        let g_work = prep_bwd_grad(&ctx_bwd, g, dev, &[b, c, hh, ww], OP_BWD)?;
         let dy_dt = g_work.dtype();
         let (_dy_dense, dy_buf) = detached_dense_tensor(&ctx_bwd, dev, &g_work, OP_BWD)?;
         let (hb, gb, bb) = (
@@ -353,7 +325,7 @@ pub fn try_conv1x1_sites_add(
     let (dt, dev) = (x.dtype(), x.device());
     if folo_core::is_grad_enabled()
         || dev.is_cpu()
-        || !matches!(dt, CoreDType::F32 | CoreDType::F16)
+        || !is_gpu_float(dt)
         || weight.device() != dev
         || weight.dtype() != dt
         || sites.device() != dev

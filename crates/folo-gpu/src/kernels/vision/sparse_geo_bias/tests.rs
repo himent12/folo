@@ -1,7 +1,6 @@
 use super::*;
-use crate::kernels::{assert_close_slice, assert_no_const_nonfinite};
-use crate::pipeline::portable_wgsl;
-use crate::tests::{ctx, f16_round, read_pod, upload_dtype, upload_pod};
+use crate::kernels::{assert_clean_portable_wgsl, assert_close_slice};
+use crate::tests::{ctx, f16_round, read_dtype, read_pod, upload_dtype, upload_pod};
 use folo_core::rng::Rng;
 
 #[test]
@@ -12,38 +11,22 @@ fn sparse_geo_bias_wgsl_is_portable_and_clean() {
                 Spec::new().u32("P_MODE", p_mode),
                 &[("W1_F16", w1f), ("B1_F16", b1f), ("W2_F16", w2f)],
             );
-            let wgsl = portable_wgsl(&SPARSE_GEO_BIAS_FWD, sf);
-            assert!(!wgsl.contains("atomic"), "unexpected atomic:\n{wgsl}");
-            assert!(!wgsl.contains("subgroup"), "unexpected subgroup:\n{wgsl}");
-            assert!(!wgsl.contains("select(0.0, ld_w2("), "eager OOB W2 select:\n{wgsl}");
-            assert_eq!(wgsl.contains("enable f16"), w1f || b1f || w2f);
-            assert_no_const_nonfinite(&wgsl, "sparse_geo_bias_fwd");
+            assert_clean_portable_wgsl(&SPARSE_GEO_BIAS_FWD, sf, w1f || b1f || w2f, &["select(0.0, ld_w2("]);
         }
         for &(w1f, gf) in &[(false, false), (true, false), (false, true), (true, true)] {
             let sb = spec_f16_flags(
                 Spec::new().u32("P_MODE", p_mode),
                 &[("W1_F16", w1f), ("B1_F16", w1f), ("W2_F16", w1f), ("GRAD_F16", gf)],
             );
-            let wgsl = portable_wgsl(&SPARSE_GEO_BIAS_BWD_BOXES, sb);
-            assert!(!wgsl.contains("atomic"), "unexpected atomic:\n{wgsl}");
-            assert!(!wgsl.contains("subgroup"), "unexpected subgroup:\n{wgsl}");
-            assert!(!wgsl.contains("select(0.0, ld_w2("), "eager OOB W2 select:\n{wgsl}");
-            assert!(!wgsl.contains("select(0.0, ld_grad("), "eager OOB GRAD select:\n{wgsl}");
-            assert_eq!(wgsl.contains("enable f16"), w1f || gf);
-            assert_no_const_nonfinite(&wgsl, "sparse_geo_bias_bwd_boxes");
-
+            let banned = &["select(0.0, ld_w2(", "select(0.0, ld_grad("];
+            assert_clean_portable_wgsl(&SPARSE_GEO_BIAS_BWD_BOXES, sb.clone(), w1f || gf, banned);
             for h_wide in [false, true] {
-                let sp = spec_f16_flags(
-                    Spec::new().u32("P_MODE", p_mode).bool("H_WIDE", h_wide),
-                    &[("W1_F16", w1f), ("B1_F16", w1f), ("W2_F16", w1f), ("GRAD_F16", gf)],
+                assert_clean_portable_wgsl(
+                    &SPARSE_GEO_BIAS_BWD_PARAMS_PART,
+                    sb.clone().bool("H_WIDE", h_wide),
+                    w1f || gf,
+                    banned,
                 );
-                let pw = portable_wgsl(&SPARSE_GEO_BIAS_BWD_PARAMS_PART, sp);
-                assert!(!pw.contains("atomic"), "unexpected atomic:\n{pw}");
-                assert!(!pw.contains("subgroup"), "unexpected subgroup:\n{pw}");
-                assert!(!pw.contains("select(0.0, ld_w2("), "eager OOB W2 select:\n{pw}");
-                assert!(!pw.contains("select(0.0, ld_grad("), "eager OOB GRAD select:\n{pw}");
-                assert_eq!(pw.contains("enable f16"), w1f || gf);
-                assert_no_const_nonfinite(&pw, "sparse_geo_bias_bwd_params_part");
             }
         }
     }
@@ -59,11 +42,7 @@ fn sparse_geo_bias_wgsl_is_portable_and_clean() {
                 Spec::new().bool("NEED_W1", nw1).bool("NEED_B1", nb1).bool("NEED_W2", nw2),
                 &[("W1_F16", nw1 && f16_on), ("B1_F16", nb1 && f16_on), ("W2_F16", nw2 && f16_on)],
             );
-            let rw = portable_wgsl(&SPARSE_GEO_BIAS_BWD_PARAMS_REDUCE, sr);
-            assert!(!rw.contains("atomic"), "unexpected atomic:\n{rw}");
-            assert!(!rw.contains("subgroup"), "unexpected subgroup:\n{rw}");
-            assert_eq!(rw.contains("enable f16"), f16_on);
-            assert_no_const_nonfinite(&rw, "sparse_geo_bias_bwd_params_reduce");
+            assert_clean_portable_wgsl(&SPARSE_GEO_BIAS_BWD_PARAMS_REDUCE, sr, f16_on, &[]);
         }
     }
 }
@@ -431,9 +410,6 @@ fn sparse_geo_bias_raw_kernels_match_cpu_f32_and_f16() {
                 [DType::F16; 4],
             )
             .unwrap();
-            let read_f16 = |buf: &wgpu::Buffer, len: usize| -> Vec<f32> {
-                read_pod::<half::f16>(&ctx, buf, len).into_iter().map(f32::from).collect()
-            };
             assert_close_slice(
                 &read_pod(&ctx, out_b.raw(), w_o16.len()),
                 &w_o16,
@@ -446,16 +422,16 @@ fn sparse_geo_bias_raw_kernels_match_cpu_f32_and_f16() {
                 ..=2e-4,
                 &format!("{tag} f16 d_boxes"),
             );
-            let assert_f16_close = |got: &[f32], want: &[f32], label: &str| {
-                assert_eq!(got.len(), want.len(), "{tag} {label}: length mismatch");
-                for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
-                    let lim = 2e-3 * w.abs() + 2e-2;
-                    assert!((g - w).abs() <= lim, "{tag} {label}[{i}]: got={g} want={w} lim={lim}");
-                }
-            };
-            assert_f16_close(&read_f16(dw1_16.raw(), w1.len()), &w_dw1_16, "f16 d_w1");
-            assert_f16_close(&read_f16(db1_16.raw(), b1.len()), &w_db1_16, "f16 d_b1");
-            assert_f16_close(&read_f16(dw2_16.raw(), w2.len()), &w_dw2_16, "f16 d_w2");
+            for (buf, want, label) in [
+                (dw1_16.raw(), &w_dw1_16[..], "f16 d_w1"),
+                (db1_16.raw(), &w_db1_16[..], "f16 d_b1"),
+                (dw2_16.raw(), &w_dw2_16[..], "f16 d_w2"),
+            ] {
+                let got = read_dtype(&ctx, buf, want.len(), DType::F16);
+                assert!(got.iter().all(|v| v.is_finite()), "{tag} {label}: non-finite GPU grad");
+                assert!(want.iter().all(|v| v.is_finite()), "{tag} {label}: non-finite CPU grad");
+                crate::tests::assert_close(&got, want, 2e-2, 2e-3, &format!("{tag} {label}"));
+            }
         }
     }
 }
@@ -466,111 +442,43 @@ fn sparse_geo_bias_raw_kernels_validate_aliasing_bounds_and_empty() {
     if ctx.caps().max_storage_buffers < 6 {
         return;
     }
-    let a = ctx.alloc(1024).unwrap();
-    let b = ctx.alloc(1024).unwrap();
-    let c = ctx.alloc(1024).unwrap();
-    let d = ctx.alloc(1024).unwrap();
-    let e = ctx.alloc(1024).unwrap();
-    let f = ctx.alloc(1024).unwrap();
-    let g = ctx.alloc(1024).unwrap();
+    let [a, b, c, d, e, f, g] = [(); 7].map(|()| ctx.alloc(1024).unwrap());
+    let (a, b, c, d, e, f, g) = (a.raw(), b.raw(), c.raw(), d.raw(), e.raw(), f.raw(), g.raw());
 
-    // Out-of-bounds h_geo / heads rejected.
+    // Out-of-bounds h_geo / heads and writable output aliasing rejected.
+    for (out, dims) in [(e, [1, 2, 0, 2]), (e, [1, 2, 33, 2]), (e, [1, 2, 16, 33]), (a, [1, 2, 4, 2])] {
+        assert!(matches!(
+            sparse_geo_bias_fwd(&ctx, a, b, c, d, out, dims, [DType::F32; 3]),
+            Err(GpuError::Shape(_))
+        ));
+    }
     assert!(matches!(
-        sparse_geo_bias_fwd(&ctx, a.raw(), b.raw(), c.raw(), d.raw(), e.raw(), [1, 2, 0, 2], [DType::F32; 3]),
-        Err(GpuError::Shape(_))
-    ));
-    assert!(matches!(
-        sparse_geo_bias_fwd(
-            &ctx,
-            a.raw(),
-            b.raw(),
-            c.raw(),
-            d.raw(),
-            e.raw(),
-            [1, 2, 33, 2],
-            [DType::F32; 3]
-        ),
-        Err(GpuError::Shape(_))
-    ));
-    assert!(matches!(
-        sparse_geo_bias_fwd(
-            &ctx,
-            a.raw(),
-            b.raw(),
-            c.raw(),
-            d.raw(),
-            e.raw(),
-            [1, 2, 16, 33],
-            [DType::F32; 3]
-        ),
-        Err(GpuError::Shape(_))
-    ));
-
-    // Aliasing checks rejected.
-    assert!(matches!(
-        sparse_geo_bias_fwd(&ctx, a.raw(), b.raw(), c.raw(), d.raw(), a.raw(), [1, 2, 4, 2], [DType::F32; 3]),
-        Err(GpuError::Shape(_))
-    ));
-    assert!(matches!(
-        sparse_geo_bias_bwd_boxes(
-            &ctx,
-            a.raw(),
-            b.raw(),
-            c.raw(),
-            d.raw(),
-            e.raw(),
-            a.raw(),
-            [1, 2, 4, 2],
-            [DType::F32; 4],
-        ),
+        sparse_geo_bias_bwd_boxes(&ctx, a, b, c, d, e, a, [1, 2, 4, 2], [DType::F32; 4]),
         Err(GpuError::Shape(_))
     ));
     assert!(matches!(
         sparse_geo_bias_bwd_params(
             &ctx,
-            a.raw(),
-            b.raw(),
-            c.raw(),
-            d.raw(),
-            e.raw(),
-            Some(f.raw()),
-            Some(f.raw()),
+            a,
+            b,
+            c,
+            d,
+            e,
+            Some(f),
+            Some(f),
             None,
             [1, 2, 4, 2],
-            [DType::F32; 4],
+            [DType::F32; 4]
         ),
         Err(GpuError::Shape(_))
     ));
 
     // Zero-dim N=0 clears requested param outputs cleanly.
     let init = upload_pod(&ctx, &[1.5f32; 20]);
-    sparse_geo_bias_fwd(&ctx, a.raw(), b.raw(), c.raw(), d.raw(), e.raw(), [2, 0, 4, 2], [DType::F32; 3])
+    let z = [2, 0, 4, 2];
+    sparse_geo_bias_fwd(&ctx, a, b, c, d, e, z, [DType::F32; 3]).unwrap();
+    sparse_geo_bias_bwd_boxes(&ctx, a, b, c, d, e, f, z, [DType::F32; 4]).unwrap();
+    sparse_geo_bias_bwd_params(&ctx, a, b, c, d, e, Some(init.raw()), Some(f), Some(g), z, [DType::F32; 4])
         .unwrap();
-    sparse_geo_bias_bwd_boxes(
-        &ctx,
-        a.raw(),
-        b.raw(),
-        c.raw(),
-        d.raw(),
-        e.raw(),
-        f.raw(),
-        [2, 0, 4, 2],
-        [DType::F32; 4],
-    )
-    .unwrap();
-    sparse_geo_bias_bwd_params(
-        &ctx,
-        a.raw(),
-        b.raw(),
-        c.raw(),
-        d.raw(),
-        e.raw(),
-        Some(init.raw()),
-        Some(f.raw()),
-        Some(g.raw()),
-        [2, 0, 4, 2],
-        [DType::F32; 4],
-    )
-    .unwrap();
     assert_eq!(read_pod::<f32>(&ctx, init.raw(), 20), vec![0.0; 20]);
 }

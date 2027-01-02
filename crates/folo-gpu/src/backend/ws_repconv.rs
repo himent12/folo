@@ -1,13 +1,14 @@
 //! Fused GPU autograd entry points for FOLO v2 `WsQARepConv3x3::effective_weight` weight-space folding
 //! (`try_ws_repconv_fold`, `ws_repconv_fold`).
 
-use folo_core::{DType as CoreDType, Result, Tensor, no_grad};
+use folo_core::{DType as CoreDType, Result, Tensor};
 
 use super::convert::{Core, kdt};
 use super::storage::{Dense, alloc_min4, alloc_opt_min4, dense_raw_view, detached_dense_tensor};
 use super::tensor_from_buffer;
 use super::validate::{
-    check_device_eq, check_dtype_eq, check_shape_eq, ctx_ready, inv_shape, not_supported, storage_bytes_fit,
+    align_grad, check_device_eq, check_dtype_eq, check_shape_eq, ctx_ready, inv_shape, is_gpu_float,
+    not_supported, storage_bytes_fit,
 };
 use crate::kernels::vision;
 use crate::pool::GpuBuffer;
@@ -59,7 +60,7 @@ pub fn try_ws_repconv_fold(
         }
         check_shape_eq(OP, &[co], g.shape())?;
     }
-    if !matches!(dt, CoreDType::F32 | CoreDType::F16) {
+    if !is_gpu_float(dt) {
         return Ok(None);
     }
     let Some(ctx) = ctx_ready(dev, 6, dt == CoreDType::F16) else { return Ok(None) };
@@ -102,12 +103,7 @@ pub fn try_ws_repconv_fold(
     Tensor::custom_op_no_saved("ws_repconv_fold", inputs, out, move |g| {
         check_device_eq(OP_BWD, dev, g.device())?;
         check_shape_eq(OP_BWD, &[co, ci, 3, 3], g.shape())?;
-        let g_dt = if g.dtype() == dt {
-            g.detach()
-        } else {
-            let _ng = no_grad();
-            g.detach().to_dtype(dt)?
-        };
+        let g_dt = align_grad(g, dt)?;
         if !need_sub {
             let mut grads = vec![None; 4 + usize::from(has_gamma_id)];
             grads[0] = need_w3x3.then_some(g_dt);

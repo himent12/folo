@@ -1,14 +1,155 @@
 //! Shared argument, shape, dtype, device, capability, and storage-preflight validation for [`GpuBackend`].
 
 use folo_core::backend::View;
-use folo_core::{DType as CoreDType, Device, Error, Layout, Result, Shape, Tensor};
+use folo_core::{DType as CoreDType, Device, Error, Layout, Result, Shape, Tensor, no_grad};
 
 use super::convert::{elem, require_f32};
 use super::vision::storage_fits;
-use super::{BACKEND_NAME, GpuBackend, context_for};
+use super::{BACKEND_NAME, GpuBackend, context_for, raw_storage_buf, tensor_from_buffer};
 use crate::context::GpuContext;
 use crate::error::GpuError;
+use crate::kernels::layer_norm::{DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER};
+use crate::kernels::split_k_plan;
 use crate::kernels::vision::{DETECT_STATS_ENTROPY, DETECT_STATS_MOMENTS, detect_record_words};
+use crate::pool::GpuBuffer;
+
+pub(super) fn is_gpu_float(dt: CoreDType) -> bool {
+    matches!(dt, CoreDType::F32 | CoreDType::F16)
+}
+
+pub(super) fn cast_grad_owned(t: Tensor, dt: CoreDType) -> Result<Tensor> {
+    if t.dtype() == dt {
+        Ok(t)
+    } else {
+        let _ng = no_grad();
+        t.to_dtype(dt)
+    }
+}
+
+pub(super) fn align_grad(g: &Tensor, dt: CoreDType) -> Result<Tensor> {
+    cast_grad_owned(g.detach(), dt)
+}
+
+pub(super) fn prep_bwd_grad(
+    ctx: &GpuContext,
+    g: &Tensor,
+    dev: Device,
+    expected: &[usize],
+    op: &'static str,
+) -> Result<Tensor> {
+    check_device_eq(op, dev, g.device())?;
+    check_shape_eq(op, expected, g.shape())?;
+    match g.dtype() {
+        CoreDType::F32 => Ok(g.detach()),
+        CoreDType::F16 if ctx.caps().shader_f16 => Ok(g.detach()),
+        CoreDType::F16 => align_grad(g, CoreDType::F32),
+        dtype => Err(Error::UnsupportedDType { op, dtype }),
+    }
+}
+
+pub(super) fn prep_f32_grad(g: &Tensor, dev: Device, expected: &[usize], op: &'static str) -> Result<Tensor> {
+    check_device_eq(op, dev, g.device())?;
+    check_shape_eq(op, expected, g.shape())?;
+    match g.dtype() {
+        CoreDType::F32 => Ok(g.detach()),
+        CoreDType::F16 => align_grad(g, CoreDType::F32),
+        dtype => Err(Error::UnsupportedDType { op, dtype }),
+    }
+}
+
+pub(super) fn wrap_param_grad(dev: Device, d: usize, target_dt: CoreDType, buf: GpuBuffer) -> Result<Tensor> {
+    cast_grad_owned(tensor_from_buffer(dev, CoreDType::F32, [d], buf)?, target_dt)
+}
+
+pub(super) fn split_part_fits_with(
+    outer: usize,
+    d: usize,
+    vec4: bool,
+    fits_f32: impl Fn(usize) -> bool,
+) -> bool {
+    if d == 0 {
+        return true;
+    }
+    if !fits_f32(d) {
+        return false;
+    }
+    if outer == 0 {
+        return true;
+    }
+    let units = if vec4 { d / 4 } else { d };
+    let col_groups = units.div_ceil(32);
+    let (splits, chunk) = split_k_plan(col_groups, outer, DWB_SPLIT_MIN_OUTER, DWB_MIN_CHUNK, usize::MAX);
+    let Some(groups) = splits.checked_mul(col_groups) else { return false };
+    let Some(su) = splits.checked_mul(units) else { return false };
+    let Some(sc) = splits.checked_mul(chunk) else { return false };
+    let Some(part_elems) = splits.checked_mul(d) else { return false };
+    groups <= u32::MAX as usize && su <= u32::MAX as usize && sc <= u32::MAX as usize && fits_f32(part_elems)
+}
+
+pub(super) fn split_part_fits(ctx: &GpuContext, outer: usize, d: usize, vec4: bool) -> bool {
+    split_part_fits_with(outer, d, vec4, |elems| storage_bytes_fit(ctx, CoreDType::F32, elems).is_some())
+}
+
+pub(super) fn check_gen(op_node: &'static str, t: &Tensor, recorded: u64) -> Result<()> {
+    let current = t.storage_write_generation();
+    if current != recorded {
+        return Err(Error::ModifiedInPlace { op: op_node, recorded, current });
+    }
+    Ok(())
+}
+
+pub(super) fn check_gens(op_node: &'static str, pairs: &[(&Tensor, u64)]) -> Result<()> {
+    for &(t, rec) in pairs {
+        check_gen(op_node, t, rec)?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_views_dev_dt(
+    op: &'static str,
+    dev: Device,
+    views: &[View<'_>],
+    dts: &[CoreDType],
+) -> Result<()> {
+    assert_eq!(views.len(), dts.len(), "{op}: views/dtypes length mismatch");
+    for (v, &dt) in views.iter().zip(dts) {
+        check_device_eq(op, dev, v.storage.device())?;
+        if v.storage.dtype() != dt {
+            return Err(Error::UnsupportedDType { op, dtype: v.storage.dtype() });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_views_f32(op: &'static str, dev: Device, views: &[View<'_>]) -> Result<()> {
+    for v in views {
+        check_device_eq(op, dev, v.storage.device())?;
+        if v.storage.dtype() != CoreDType::F32 {
+            return Err(Error::UnsupportedDType { op, dtype: v.storage.dtype() });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_empty_views(op: &'static str, views: &[View<'_>]) -> Result<()> {
+    for v in views {
+        check_layout_fits(v.layout, v.storage.len(), op)?;
+        raw_storage_buf(v.storage).ok_or_else(|| not_supported(op))?;
+    }
+    Ok(())
+}
+
+pub(super) fn all_storage_fit(ctx: &GpuContext, items: &[(CoreDType, usize)]) -> bool {
+    items.iter().all(|&(dt, elems)| storage_bytes_fit(ctx, dt, elems).is_some())
+}
+
+pub(super) fn clear_opt_buf(ctx: &GpuContext, buf: &Option<GpuBuffer>, dt: crate::DType, elems: usize) {
+    if let Some(b) = buf
+        && elems > 0
+    {
+        ctx.clear(b.raw(), dt.bytes(elems));
+    }
+}
 
 pub(super) fn not_supported(op: &'static str) -> Error {
     Error::NotSupported { op, backend: BACKEND_NAME }

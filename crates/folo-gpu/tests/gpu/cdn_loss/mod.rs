@@ -11,7 +11,10 @@ use folo_gpu::{
     try_sparse_cdn_decode,
 };
 
-use super::{TEST_LOCK, assert_registered, assert_slice_close, f32s, leaf, private_dev_with_buffers, to_dev};
+use super::{
+    TEST_LOCK, assert_registered, assert_slice_close, check_grad, f32s, leaf, private_dev_with_buffers,
+    to_dev,
+};
 
 const EPS: f32 = 1e-7;
 
@@ -476,137 +479,33 @@ fn cdn_loss_box_cls_decode_parity_all_modes_packed_and_noncontig() {
         assert_slice_close(&f32s(&out_g.loss), &f32s(&loss_r), 2e-3, 1e-4, &format!("{tag} loss"));
         assert_slice_close(&f32s(&out_g.iou_det), &f32s(&iou_r), 1e-5, 1e-5, &format!("{tag} iou_det"));
         assert_slice_close(&f32s(&out_g.pd_boxes), &f32s(&pd_r), 1e-4, 1e-4, &format!("{tag} pd_boxes"));
-        assert_slice_close(
-            &f32s(gg.get(&db_g).unwrap()),
-            &f32s(gr.get(&db_r).unwrap()),
-            5e-4,
-            5e-4,
-            &format!("{tag} d_box"),
-        );
+        check_grad(&gg, &gr, &db_g, &db_r, 5e-4, 5e-4, &format!("{tag} d_box"));
         assert_eq!(gg.get(&di_g).is_some(), has_iou && iou_scale > 0.0);
         if has_iou && iou_scale > 0.0 {
-            assert_slice_close(
-                &f32s(gg.get(&di_g).unwrap()),
-                &f32s(gr.get(&di_r).unwrap()),
-                2e-4,
-                2e-4,
-                &format!("{tag} d_iou"),
-            );
+            check_grad(&gg, &gr, &di_g, &di_r, 2e-4, 2e-4, &format!("{tag} d_iou"));
         }
     }
 
     // 2. Cls loss parity across ALL 4 ClsLossKind modes and nc ∈ {1, 5, 80}, both 1-WG and multi-WG!
+    let base_c = CdnClsLossConfig {
+        cls_loss: ClsLossKind::Bce,
+        mal_gamma: 0.0,
+        vfl_alpha: 0.75,
+        vfl_gamma: 2.0,
+        qfl_beta: 2.0,
+        cls_scale: 0.5,
+    };
     let cls_modes: &[(&str, CdnClsLossConfig)] = &[
-        (
-            "bce",
-            CdnClsLossConfig {
-                cls_loss: ClsLossKind::Bce,
-                mal_gamma: 0.0,
-                vfl_alpha: 0.75,
-                vfl_gamma: 2.0,
-                qfl_beta: 2.0,
-                cls_scale: 0.5,
-            },
-        ),
-        (
-            "mal_1.0",
-            CdnClsLossConfig {
-                cls_loss: ClsLossKind::Bce,
-                mal_gamma: 1.0,
-                vfl_alpha: 0.75,
-                vfl_gamma: 2.0,
-                qfl_beta: 2.0,
-                cls_scale: 0.5,
-            },
-        ),
-        (
-            "mal_1.5",
-            CdnClsLossConfig {
-                cls_loss: ClsLossKind::Bce,
-                mal_gamma: 1.5,
-                vfl_alpha: 0.75,
-                vfl_gamma: 2.0,
-                qfl_beta: 2.0,
-                cls_scale: 0.5,
-            },
-        ),
-        (
-            "mal_2.0",
-            CdnClsLossConfig {
-                cls_loss: ClsLossKind::Bce,
-                mal_gamma: 2.0,
-                vfl_alpha: 0.75,
-                vfl_gamma: 2.0,
-                qfl_beta: 2.0,
-                cls_scale: 0.5,
-            },
-        ),
-        (
-            "vfl_1.5",
-            CdnClsLossConfig {
-                cls_loss: ClsLossKind::Vfl,
-                mal_gamma: 0.0,
-                vfl_alpha: 0.75,
-                vfl_gamma: 1.5,
-                qfl_beta: 2.0,
-                cls_scale: 0.5,
-            },
-        ),
-        (
-            "vfl_2.0",
-            CdnClsLossConfig {
-                cls_loss: ClsLossKind::Vfl,
-                mal_gamma: 0.0,
-                vfl_alpha: 0.75,
-                vfl_gamma: 2.0,
-                qfl_beta: 2.0,
-                cls_scale: 0.5,
-            },
-        ),
-        (
-            "qfl_0.0",
-            CdnClsLossConfig {
-                cls_loss: ClsLossKind::Qfl,
-                mal_gamma: 0.0,
-                vfl_alpha: 0.75,
-                vfl_gamma: 2.0,
-                qfl_beta: 0.0,
-                cls_scale: 0.5,
-            },
-        ),
-        (
-            "qfl_1.0",
-            CdnClsLossConfig {
-                cls_loss: ClsLossKind::Qfl,
-                mal_gamma: 0.0,
-                vfl_alpha: 0.75,
-                vfl_gamma: 2.0,
-                qfl_beta: 1.0,
-                cls_scale: 0.5,
-            },
-        ),
-        (
-            "qfl_1.5",
-            CdnClsLossConfig {
-                cls_loss: ClsLossKind::Qfl,
-                mal_gamma: 0.0,
-                vfl_alpha: 0.75,
-                vfl_gamma: 2.0,
-                qfl_beta: 1.5,
-                cls_scale: 0.5,
-            },
-        ),
-        (
-            "qfl_2.0",
-            CdnClsLossConfig {
-                cls_loss: ClsLossKind::Qfl,
-                mal_gamma: 0.0,
-                vfl_alpha: 0.75,
-                vfl_gamma: 2.0,
-                qfl_beta: 2.0,
-                cls_scale: 0.5,
-            },
-        ),
+        ("bce", base_c),
+        ("mal_1.0", CdnClsLossConfig { mal_gamma: 1.0, ..base_c }),
+        ("mal_1.5", CdnClsLossConfig { mal_gamma: 1.5, ..base_c }),
+        ("mal_2.0", CdnClsLossConfig { mal_gamma: 2.0, ..base_c }),
+        ("vfl_1.5", CdnClsLossConfig { cls_loss: ClsLossKind::Vfl, vfl_gamma: 1.5, ..base_c }),
+        ("vfl_2.0", CdnClsLossConfig { cls_loss: ClsLossKind::Vfl, ..base_c }),
+        ("qfl_0.0", CdnClsLossConfig { cls_loss: ClsLossKind::Qfl, qfl_beta: 0.0, ..base_c }),
+        ("qfl_1.0", CdnClsLossConfig { cls_loss: ClsLossKind::Qfl, qfl_beta: 1.0, ..base_c }),
+        ("qfl_1.5", CdnClsLossConfig { cls_loss: ClsLossKind::Qfl, qfl_beta: 1.5, ..base_c }),
+        ("qfl_2.0", CdnClsLossConfig { cls_loss: ClsLossKind::Qfl, ..base_c }),
     ];
     for &(b, n_dn, nc) in &[(1usize, 13usize, 1usize), (2, 21, 5), (4, 32, 80)] {
         let s = make_synth_cdn(b, n_dn, 8, nc, &mut rng);
@@ -632,13 +531,7 @@ fn cdn_loss_box_cls_decode_parity_all_modes_packed_and_noncontig() {
 
             let tag = format!("{m_tag} b={b} n_dn={n_dn} nc={nc}");
             assert_slice_close(&f32s(&loss_g), &f32s(&loss_r), 2e-3, 1e-4, &format!("{tag} fwd"));
-            assert_slice_close(
-                &f32s(gg.get(&dc_g).unwrap()),
-                &f32s(gr.get(&dc_r).unwrap()),
-                2e-4,
-                2e-4,
-                &format!("{tag} bwd"),
-            );
+            check_grad(&gg, &gr, &dc_g, &dc_r, 2e-4, 2e-4, &format!("{tag} bwd"));
         }
     }
 
