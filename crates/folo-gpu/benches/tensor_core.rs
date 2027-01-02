@@ -9,10 +9,9 @@ mod common;
 
 use std::time::Instant;
 
-use folo_gpu::kernels::conv::{self, Conv2dDesc};
+use folo_gpu::kernels::conv;
 use folo_gpu::kernels::coop;
 use folo_gpu::kernels::gemm::GemmDesc;
-use folo_gpu::kernels::pooling::Window2d;
 use folo_gpu::{DType, GpuContext, GpuTensor, UnaryOp};
 use folo_test_support::FixtureRng;
 
@@ -42,21 +41,14 @@ fn cases(batch: usize) -> Vec<(String, Case)> {
         }
     }
     // The costliest convs of a folo2-l step, by GPU time.
-    for (c_in, side, c_out, k, s) in [
-        (896, 80, 256, 1, 1),
-        (480, 80, 384, 1, 1),
-        (576, 40, 384, 1, 1),
-        (768, 20, 384, 1, 1),
-        (48, 160, 128, 1, 1),
-        (128, 80, 128, 3, 1),
-        (192, 40, 192, 3, 1),
-        (192, 20, 192, 3, 1),
-        (256, 80, 64, 3, 1),
-        (48, 320, 48, 3, 2),
-        (48, 160, 96, 3, 2),
-        (256, 80, 256, 3, 2),
+    #[rustfmt::skip]
+    let convs = [
+        (896, 80, 256, 1, 1), (480, 80, 384, 1, 1), (576, 40, 384, 1, 1), (768, 20, 384, 1, 1),
+        (48, 160, 128, 1, 1), (128, 80, 128, 3, 1), (192, 40, 192, 3, 1), (192, 20, 192, 3, 1),
+        (256, 80, 64, 3, 1), (48, 320, 48, 3, 2), (48, 160, 96, 3, 2), (256, 80, 256, 3, 2),
         (384, 40, 384, 3, 2),
-    ] {
+    ];
+    for (c_in, side, c_out, k, s) in convs {
         v.push((
             format!("conv {k}x{k} s{s} {c_in}->{c_out} @{side}"),
             Case::Conv { n: batch, c_in, side, c_out, k, s },
@@ -108,23 +100,18 @@ fn main() {
     }
     let mut rng = FixtureRng::new(0x7c);
     for (name, case) in cases(common::env_usize("FOLO_TC_BATCH", 24).max(1)) {
-        if !only.is_empty() && !only.split(',').any(|f| name.contains(f.trim())) {
+        if !common::matches_csv(&only, &name, false) {
             continue;
         }
         let (x_len, y_len, w_len, flops, desc) = match case {
             Case::Linear { rows, i, o } => (rows * i, rows * o, i * o, 2.0 * (rows * i * o) as f64, None),
             Case::Conv { n, c_in, side, c_out, k, s } => {
-                let d = Conv2dDesc {
-                    n,
-                    c_in,
-                    h: side,
-                    w: side,
-                    c_out,
-                    groups: 1,
-                    win: Window2d::square(k, s, k / 2),
-                    act: UnaryOp::Identity,
-                    dtype: DType::F16,
-                };
+                let d = common::conv_desc(
+                    (n, c_in, side, side, c_out, 1),
+                    (k, s, k / 2),
+                    UnaryOp::Identity,
+                    DType::F16,
+                );
                 let (oh, ow) = d.output().unwrap();
                 let (x, y) = (n * c_in * side * side, n * c_out * oh * ow);
                 (x, y, c_out * c_in * k * k, d.flops().unwrap(), Some(d))
@@ -133,7 +120,7 @@ fn main() {
         let (x, w, y) =
             (random(&ctx, &mut rng, x_len), random(&ctx, &mut rng, w_len), random(&ctx, &mut rng, y_len));
         for (pass, label) in [(Pass::Fwd, "fwd"), (Pass::Dx, "dX"), (Pass::Dw, "dW")] {
-            if !passes.is_empty() && !passes.split(',').any(|p| p.trim() == label) {
+            if !common::matches_csv(&passes, label, true) {
                 continue;
             }
             // Weight gradients and the gradients of F32 LayerNorm outputs (qkv, fc1) are F32, the rest F16.

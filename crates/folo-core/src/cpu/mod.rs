@@ -249,32 +249,112 @@ macro_rules! simd_wasm {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) use simd_wasm;
 
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) fn has_avx2() -> bool {
-    std::is_x86_feature_detected!("avx2")
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) fn has_avx2_fma() -> bool {
-    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
-}
-
 /// Element count above which kernels go parallel.
 pub(crate) const PAR_MIN: usize = 1 << 15;
 /// Elements per parallel task for streaming kernels.
 pub(crate) const CHUNK: usize = 1 << 13;
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn has_avx2() -> bool {
+    std::is_x86_feature_detected!("avx2")
+}
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn has_avx2_fma() -> bool {
+    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+}
 /// A buffer of `n` floats from the CPU buffer cache (see [`set_buffer_cache_limit`]), with unspecified contents.
 pub fn take_buffer(n: usize) -> Vec<f32> {
     alloc_uninit(n)
 }
-
 /// Return a buffer of [`take_buffer`] to the CPU buffer cache. Any other `Vec<f32>` is mostly just dropped: the cache
 /// keeps no more free buffers of a length than were once asked for and missing.
 pub fn recycle_buffer(buf: Vec<f32>) {
     recycle(buf);
+}
+/// `f(i, piece)` for every `chunk`-long piece `i` of `out` in parallel (monomorphized once per `T`).
+pub(crate) fn par_chunks<T: Send>(out: &mut [T], chunk: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
+    out.par_chunks_mut(chunk).enumerate().for_each(|(i, piece)| f(i, piece));
+}
+/// Process matching chunks of three equal-length output planes with one shared Rayon driver.
+pub(crate) fn par_chunks3<T: Send>(
+    [a, b, c]: [&mut [T]; 3],
+    chunk: usize,
+    f: &(dyn Fn(usize, [&mut [T]; 3]) + Sync),
+) {
+    a.par_chunks_mut(chunk)
+        .zip(b.par_chunks_mut(chunk))
+        .zip(c.par_chunks_mut(chunk))
+        .enumerate()
+        .for_each(|(i, ((x, y), z))| f(i, [x, y, z]));
+}
+/// Run `f(i, piece)` over `chunk`-long pieces of `out`, in parallel when `par` is true.
+#[inline]
+pub(crate) fn run_par_chunks<T: Send>(
+    out: &mut [T],
+    chunk: usize,
+    par: bool,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    if par && out.len() > chunk {
+        par_chunks(out, chunk, &f);
+    } else {
+        out.chunks_mut(chunk).enumerate().for_each(|(i, piece)| f(i, piece));
+    }
+}
+/// `f(t)` for every `t < n` in parallel (monomorphized once).
+pub(crate) fn par_for(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    (0..n).into_par_iter().for_each(f);
+}
+/// Run `f(t)` for `0..n`, in parallel when `par && n > 1`.
+#[inline]
+pub(crate) fn run_par(n: usize, par: bool, f: impl Fn(usize) + Sync) {
+    if par && n > 1 {
+        par_for(n, &f);
+    } else {
+        (0..n).for_each(f);
+    }
+}
+crate::short_fns! {
+    #[inline] fn cpu<'a>(v: &View<'a>, op: &'static str) -> Result<&'a CpuStorage> => v.storage.as_cpu(op);
+    #[inline] fn f32s<'a>(v: &View<'a>, op: &'static str) -> Result<&'a [f32]> => cpu(v, op)?.as_f32(op);
+    #[inline] fn f32_storage(v: Vec<f32>) -> Storage => Storage::Cpu(CpuStorage::F32(v));
+}
+#[inline]
+fn nchw(shape: &Shape) -> (usize, usize, usize, usize) {
+    let d = shape.dims();
+    (d[0], d[1], d[2], d[3])
+}
+#[inline]
+fn planes(shape: &Shape) -> (usize, usize, usize) {
+    let (n, c, h, w) = nchw(shape);
+    (n * c, h, w)
+}
+#[inline]
+fn pool_hw(p: &Pool2dParams, pl: (usize, usize, usize), op: &str) -> [usize; 2] {
+    p.output_hw(pl.1, pl.2).unwrap_or_else(|| panic!("{op}: output size validated by caller"))
+}
+fn opt_contig<'a>(v: Option<View<'a>>, op: &'static str) -> Result<Option<PooledSlice<'a>>> {
+    v.map(|v| contiguous_f32(&v, op)).transpose()
+}
+fn check_eps(op: &'static str, eps: f32) -> Result<()> {
+    (eps.is_finite() && eps >= 0.0)
+        .then_some(())
+        .ok_or_else(|| Error::invalid_arg(op, format!("eps must be finite and >= 0 (got {eps})")))
+}
+fn conv_geom(x: &Shape, w: &Shape, g: &Shape, p: &Conv2dParams) -> conv::ConvGeom {
+    let ((n, c, h, wi), (o, _, kh, kw), (_, _, oh, ow)) = (nchw(x), nchw(w), nchw(g));
+    conv::ConvGeom { n, c, h, w: wi, o, kh, kw, oh, ow, p: *p }
+}
+fn derived_key(what: &str, layout: &Layout) -> u64 {
+    derived_key_with(what, 0, layout)
+}
+fn derived_key_with(what: &str, tag: usize, layout: &Layout) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    (what, tag, layout.offset(), layout.shape().dims(), layout.strides()).hash(&mut h);
+    h.finish()
 }
 
 /// Run `f` in the dedicated CPU pool with the caller's grad, autocast and BatchNorm update modes.
@@ -305,84 +385,9 @@ fn cpu_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-/// `f(i, piece)` for every `chunk`-long piece `i` of `out` in parallel (monomorphized once per `T`).
-pub(crate) fn par_chunks<T: Send>(out: &mut [T], chunk: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
-    out.par_chunks_mut(chunk).enumerate().for_each(|(i, piece)| f(i, piece));
-}
-
-/// Process matching chunks of three equal-length output planes with one shared Rayon driver.
-pub(crate) fn par_chunks3<T: Send>(
-    [a, b, c]: [&mut [T]; 3],
-    chunk: usize,
-    f: &(dyn Fn(usize, [&mut [T]; 3]) + Sync),
-) {
-    a.par_chunks_mut(chunk)
-        .zip(b.par_chunks_mut(chunk))
-        .zip(c.par_chunks_mut(chunk))
-        .enumerate()
-        .for_each(|(i, ((x, y), z))| f(i, [x, y, z]));
-}
-
-/// Run `f(i, piece)` over `chunk`-long pieces of `out`, in parallel when `par` is true.
-#[inline]
-pub(crate) fn run_par_chunks<T: Send>(
-    out: &mut [T],
-    chunk: usize,
-    par: bool,
-    f: impl Fn(usize, &mut [T]) + Sync,
-) {
-    if par && out.len() > chunk {
-        par_chunks(out, chunk, &f);
-    } else {
-        out.chunks_mut(chunk).enumerate().for_each(|(i, piece)| f(i, piece));
-    }
-}
-
-/// `f(t)` for every `t < n` in parallel (monomorphized once).
-pub(crate) fn par_for(n: usize, f: &(dyn Fn(usize) + Sync)) {
-    (0..n).into_par_iter().for_each(f);
-}
-
-/// Run `f(t)` for `0..n`, in parallel when `par && n > 1`.
-#[inline]
-pub(crate) fn run_par(n: usize, par: bool, f: impl Fn(usize) + Sync) {
-    if par && n > 1 {
-        par_for(n, &f);
-    } else {
-        (0..n).for_each(f);
-    }
-}
-
 /// The CPU backend. Stateless; obtain it through [`crate::backend::backend`]`(Device::Cpu)`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CpuBackend;
-
-#[inline]
-fn cpu<'a>(v: &View<'a>, op: &'static str) -> Result<&'a CpuStorage> {
-    v.storage.as_cpu(op)
-}
-#[inline]
-fn f32s<'a>(v: &View<'a>, op: &'static str) -> Result<&'a [f32]> {
-    cpu(v, op)?.as_f32(op)
-}
-#[inline]
-fn f32_storage(v: Vec<f32>) -> Storage {
-    Storage::Cpu(CpuStorage::F32(v))
-}
-#[inline]
-fn nchw(shape: &Shape) -> (usize, usize, usize, usize) {
-    let d = shape.dims();
-    (d[0], d[1], d[2], d[3])
-}
-#[inline]
-fn planes(shape: &Shape) -> (usize, usize, usize) {
-    let (n, c, h, w) = nchw(shape);
-    (n * c, h, w)
-}
-#[inline]
-fn pool_hw(p: &Pool2dParams, pl: (usize, usize, usize), op: &str) -> [usize; 2] {
-    p.output_hw(pl.1, pl.2).unwrap_or_else(|| panic!("{op}: output size validated by caller"))
-}
 
 /// A contiguous `f32` slice borrowing existing storage or owning a pooled buffer recycled on drop.
 pub(crate) enum PooledSlice<'a> {
@@ -429,10 +434,6 @@ pub(crate) fn contiguous_f32<'a>(v: &View<'a>, op: &'static str) -> Result<Poole
         Some(r) => PooledSlice::Borrowed(&data[r]),
         None => PooledSlice::Owned(elementwise::copy_strided_f32(data, v.layout)),
     })
-}
-
-fn opt_contig<'a>(v: Option<View<'a>>, op: &'static str) -> Result<Option<PooledSlice<'a>>> {
-    v.map(|v| contiguous_f32(&v, op)).transpose()
 }
 
 /// The elements of a view of any dtype as a contiguous slice (borrowed when already contiguous).
@@ -515,13 +516,6 @@ fn check_norm_views(
     Ok((outer, d))
 }
 
-fn check_eps(op: &'static str, eps: f32) -> Result<()> {
-    if !eps.is_finite() || eps < 0.0 {
-        return Err(Error::invalid_arg(op, format!("eps must be finite and >= 0 (got {eps})")));
-    }
-    Ok(())
-}
-
 fn batch_offsets(layout: &Layout) -> smallvec::SmallVec<[usize; 8]> {
     let (dims, strides) = (&layout.dims()[..layout.rank() - 2], &layout.strides()[..layout.rank() - 2]);
     let count: usize = dims.iter().product();
@@ -576,11 +570,6 @@ pub(crate) fn cat_contiguous(dst: &mut Storage, views: &[View<'_>], dim: usize) 
         };
     }
     go!(F32, F16, U8, U32, I64)
-}
-
-fn conv_geom(x: &Shape, w: &Shape, g: &Shape, p: &Conv2dParams) -> conv::ConvGeom {
-    let ((n, c, h, wi), (o, _, kh, kw), (_, _, oh, ow)) = (nchw(x), nchw(w), nchw(g));
-    conv::ConvGeom { n, c, h, w: wi, o, kh, kw, oh, ow, p: *p }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -982,15 +971,4 @@ fn conv_forward(
         conv::conv2d_forward_parts_with_packed(input, &wd, pa, &mut out, &g, false, epi);
     }
     Ok(f32_storage(out))
-}
-
-fn derived_key(what: &str, layout: &Layout) -> u64 {
-    derived_key_with(what, 0, layout)
-}
-
-fn derived_key_with(what: &str, tag: usize, layout: &Layout) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::hash::DefaultHasher::new();
-    (what, tag, layout.offset(), layout.shape().dims(), layout.strides()).hash(&mut h);
-    h.finish()
 }

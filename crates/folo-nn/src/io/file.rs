@@ -289,9 +289,9 @@ impl FoloFile {
         };
         let (mut warnings, mut non_model) = (Vec::new(), Vec::new());
         let mut index = HashMap::with_capacity(container.tensors.len());
+        let is_weights = meta.kind() == FileKind::Weights;
         for (i, t) in container.tensors.iter().enumerate() {
             let ns = Namespace::of(&t.name);
-            let is_weights = meta.kind() == FileKind::Weights;
             match ns {
                 Namespace::Reserved => warnings.push(format!("ignoring reserved tensor `{}`", t.name)),
                 Namespace::Model => {
@@ -751,44 +751,29 @@ mod tests {
 
     #[test]
     fn names() {
-        for (n, want) in [
-            ("backbone.stem.conv.weight", Namespace::Model),
-            ("ema.backbone.stem.conv.weight", Namespace::Ema),
-            ("optim.__step", Namespace::Optim),
-            ("sched.__step", Namespace::Sched),
+        #[rustfmt::skip]
+        let ns_cases = [
+            ("backbone.stem.conv.weight", Namespace::Model), ("ema.backbone.stem.conv.weight", Namespace::Ema),
+            ("optim.__step", Namespace::Optim), ("sched.__step", Namespace::Sched),
             ("distill_adapter.cwd.p3.weight", Namespace::DistillAdapter),
             ("aux_head.box.p3.conv0.conv.weight", Namespace::AuxHead),
-            ("lora.backbone.stem.conv.lora_a", Namespace::Lora),
-            ("__future", Namespace::Reserved),
+            ("lora.backbone.stem.conv.lora_a", Namespace::Lora), ("__future", Namespace::Reserved),
             ("emax.w", Namespace::Model),
-        ] {
-            assert_eq!(Namespace::of(n), want);
-        }
-        for ok in [
-            "head.cls.p3.out.weight",
-            "head.fdr.cls_delta.weight",
-            "head.fdr.cls_delta.bias",
-            "head.sparse.delta_cls.weight",
-            "head.sparse.delta_cls.bias",
-            "head.o2o.cls.p5.out.bias",
-            "head.o2o.p3.cls.out.weight",
-            "head.o2o.p4.cls.out.bias",
-            "head.o2o.p5.suppress.alpha_raw",
-        ] {
-            assert!(is_class_output(ok), "{ok}");
-        }
-        for no in [
-            "head.cls.p3.pw1.conv.weight",
-            "head.fdr.box_delta.weight",
-            "head.fdr.in_proj.weight",
-            "head.sparse.delta_box.weight",
-            "head.sparse.query_proj.weight",
-            "head.o2o.p3.cls.c1.conv.weight",
-            "head.o2o.p3.suppress.gate.weight",
-            "head.box.p3.out.bias",
-            "head.cls.p6.out.bias",
-        ] {
-            assert!(!is_class_output(no), "{no}");
-        }
+        ];
+        ns_cases.into_iter().for_each(|(n, want)| assert_eq!(Namespace::of(n), want));
+        #[rustfmt::skip]
+        let ok = [
+            "head.cls.p3.out.weight", "head.fdr.cls_delta.weight", "head.fdr.cls_delta.bias",
+            "head.sparse.delta_cls.weight", "head.sparse.delta_cls.bias", "head.o2o.cls.p5.out.bias",
+            "head.o2o.p3.cls.out.weight", "head.o2o.p4.cls.out.bias", "head.o2o.p5.suppress.alpha_raw",
+        ];
+        ok.into_iter().for_each(|n| assert!(is_class_output(n), "{n}"));
+        #[rustfmt::skip]
+        let no = [
+            "head.cls.p3.pw1.conv.weight", "head.fdr.box_delta.weight", "head.fdr.in_proj.weight",
+            "head.sparse.delta_box.weight", "head.sparse.query_proj.weight", "head.o2o.p3.cls.c1.conv.weight",
+            "head.o2o.p3.suppress.gate.weight", "head.box.p3.out.bias", "head.cls.p6.out.bias",
+        ];
+        no.into_iter().for_each(|n| assert!(!is_class_output(n), "{n}"));
     }
 }

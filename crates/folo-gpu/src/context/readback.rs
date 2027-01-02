@@ -16,7 +16,6 @@ impl GpuContext {
     pub fn read(&self, buf: &wgpu::Buffer, offset: u64, len: u64) -> Result<Vec<u8>> {
         self.read_with(buf, offset, len, <[u8]>::to_vec)
     }
-
     /// Blocking [`GpuContext::read`] passing mapped bytes directly to `f` (native only).
     pub fn read_with<R>(
         &self,
@@ -27,12 +26,19 @@ impl GpuContext {
     ) -> Result<R> {
         self.read_deferred(buf, offset, len)?.finish(f)
     }
+    /// Starts a non-blocking readback of `len` bytes at `offset` of `buf`.
+    pub fn read_deferred(&self, buf: &wgpu::Buffer, offset: u64, len: u64) -> Result<Readback> {
+        Ok(self.read_batch_deferred(&[(buf, offset, len)])?.pop().expect("single readback"))
+    }
+    /// Reads several buffer ranges back to the host in one submission and wait (blocking; native only).
+    pub fn read_batch(&self, reads: &[(&wgpu::Buffer, u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        self.read_batch_deferred(reads)?.into_iter().map(Readback::into_vec).collect()
+    }
 
     /// Non-blocking [`GpuContext::read`] (works in browser WebGPU and native).
     pub async fn read_async(&self, buf: &wgpu::Buffer, offset: u64, len: u64) -> Result<Vec<u8>> {
         self.read_with_async(buf, offset, len, <[u8]>::to_vec).await
     }
-
     /// Non-blocking [`GpuContext::read_with`].
     pub async fn read_with_async<R>(
         &self,
@@ -43,10 +49,14 @@ impl GpuContext {
     ) -> Result<R> {
         self.read_deferred(buf, offset, len)?.finish_async(f).await
     }
-
-    /// Starts a non-blocking readback of `len` bytes at `offset` of `buf`.
-    pub fn read_deferred(&self, buf: &wgpu::Buffer, offset: u64, len: u64) -> Result<Readback> {
-        Ok(self.read_batch_deferred(&[(buf, offset, len)])?.pop().expect("single readback"))
+    /// Reads several buffer ranges back to the host in one submission without blocking.
+    pub async fn read_batch_async(&self, reads: &[(&wgpu::Buffer, u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        let pending = self.read_batch_deferred(reads)?;
+        let mut out = Vec::with_capacity(pending.len());
+        for r in pending {
+            out.push(r.into_vec_async().await?);
+        }
+        Ok(out)
     }
 
     /// Starts a batch of readbacks in a single command buffer and queue submission.
@@ -139,21 +149,6 @@ impl GpuContext {
             })
             .collect())
     }
-
-    /// Reads several buffer ranges back to the host in one submission and wait (blocking; native only).
-    pub fn read_batch(&self, reads: &[(&wgpu::Buffer, u64, u64)]) -> Result<Vec<Vec<u8>>> {
-        self.read_batch_deferred(reads)?.into_iter().map(Readback::into_vec).collect()
-    }
-
-    /// Reads several buffer ranges back to the host in one submission without blocking.
-    pub async fn read_batch_async(&self, reads: &[(&wgpu::Buffer, u64, u64)]) -> Result<Vec<Vec<u8>>> {
-        let pending = self.read_batch_deferred(reads)?;
-        let mut out = Vec::with_capacity(pending.len());
-        for r in pending {
-            out.push(r.into_vec_async().await?);
-        }
-        Ok(out)
-    }
 }
 
 /// Handle to an in-flight host readback ([`GpuContext::read_deferred`], [`GpuContext::read_batch_deferred`]).
@@ -162,16 +157,10 @@ pub struct Readback {
 }
 
 impl Readback {
-    /// Bytes this readback will yield.
-    pub fn len(&self) -> u64 {
-        self.inner.as_ref().map_or(0, |p| p.len)
+    crate::short_fns! {
+        pub fn len(&self) -> u64 => self.inner.as_ref().map_or(0, |p| p.len) => "Bytes this readback will yield.";
+        pub fn is_empty(&self) -> bool => self.len() == 0 => "Whether this readback is empty (`0` bytes).";
     }
-
-    /// Whether this readback is empty (`0` bytes).
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Polls non-blockingly and reports whether the mapped bytes are ready to collect.
     pub fn poll_ready(&self) -> Result<bool> {
         let Some(p) = &self.inner else { return Ok(true) };
@@ -185,14 +174,12 @@ impl Readback {
         p.ctx.check_lost()?;
         Ok(p.is_signaled())
     }
-
     /// Waits for this readback's submission (blocking; native only), passes mapped bytes to `f`, and unmaps.
     pub fn finish<R>(self, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
         let Some(mut p) = self.inner else { return Ok(f(&[])) };
         p.wait_blocking()?;
         p.finish(f)
     }
-
     /// [`Readback::finish`] returning the bytes in a `Vec<u8>`.
     pub fn into_vec(self) -> Result<Vec<u8>> {
         self.finish(<[u8]>::to_vec)
@@ -204,7 +191,6 @@ impl Readback {
         p.wait().await?;
         p.finish(f)
     }
-
     /// [`Readback::finish_async`] returning the bytes in a `Vec<u8>`.
     pub async fn into_vec_async(self) -> Result<Vec<u8>> {
         self.finish_async(<[u8]>::to_vec).await
@@ -241,16 +227,10 @@ pub(crate) struct PendingRead {
 }
 
 impl PendingRead {
-    #[inline]
-    fn is_signaled(&self) -> bool {
-        self.state.lock().result.is_some()
+    crate::short_fns! {
+        #[inline] fn is_signaled(&self) -> bool => self.state.lock().result.is_some();
+        #[inline] fn is_signaled_ok(&self) -> bool => matches!(self.state.lock().result, Some(Ok(())));
     }
-
-    #[inline]
-    fn is_signaled_ok(&self) -> bool {
-        matches!(self.state.lock().result, Some(Ok(())))
-    }
-
     fn complete_map(&mut self, r: std::result::Result<(), String>) -> Result<()> {
         self.ctx.map_outcome(r)?;
         self.retired = true;

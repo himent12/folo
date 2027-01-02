@@ -122,7 +122,6 @@ fn swiglu_composite(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
     }
     gate.silu()?.mul(up)
 }
-
 fn swiglu_split_composite(x: &Tensor, last: usize, h: usize) -> Result<Tensor> {
     if x.numel() == 0 {
         let out = Tensor::zeros_with(x.shape().with_dim(last, h), x.dtype(), x.device())?;
@@ -139,7 +138,6 @@ fn swiglu_split_composite(x: &Tensor, last: usize, h: usize) -> Result<Tensor> {
     }
     x.narrow(last, 0, h)?.silu()?.mul(&x.narrow(last, h, h)?)
 }
-
 fn swiglu_backward_composite(
     gate: &Tensor,
     up: &Tensor,
@@ -151,7 +149,7 @@ fn swiglu_backward_composite(
     if gate.numel() == 0 {
         return Ok(smallvec::smallvec![
             need_gate.then(|| gate.zeros_like()).transpose()?,
-            need_up.then(|| up.zeros_like()).transpose()?,
+            need_up.then(|| up.zeros_like()).transpose()?
         ]);
     }
     crate::with_no_grad(|| {
@@ -167,7 +165,6 @@ fn swiglu_backward_composite(
         Ok(smallvec::smallvec![dg, du])
     })
 }
-
 fn swiglu_split_backward_composite(
     x: &Tensor,
     g: &Tensor,

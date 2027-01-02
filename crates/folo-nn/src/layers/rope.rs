@@ -56,7 +56,6 @@ impl RoPE {
     pub fn new(head_dim: usize, max_seq_len: usize) -> Result<Self> {
         Self::with_base(head_dim, max_seq_len, ROPE_DEFAULT_BASE)
     }
-
     /// Create 1-D `RoPE` with an explicit frequency `base > 0`.
     pub fn with_base(head_dim: usize, max_seq_len: usize, base: f32) -> Result<Self> {
         invalid_if!(
@@ -70,22 +69,11 @@ impl RoPE {
         let (cos, sin) = build_cos_sin_table(max_seq_len, head_dim, base)?;
         Ok(Self { cos, sin, head_dim, max_seq_len, base })
     }
-
-    /// Head dimension `D`.
-    pub fn head_dim(&self) -> usize {
-        self.head_dim
+    crate::short_fns! {
+        pub fn head_dim(&self) -> usize => self.head_dim => "Head dimension `D`.";
+        pub fn max_seq_len(&self) -> usize => self.max_seq_len => "Maximum supported sequence length.";
+        pub fn base(&self) -> f32 => self.base => "Frequency base.";
     }
-
-    /// Maximum supported sequence length.
-    pub fn max_seq_len(&self) -> usize {
-        self.max_seq_len
-    }
-
-    /// Frequency base.
-    pub fn base(&self) -> f32 {
-        self.base
-    }
-
     /// Apply rotary embeddings to `x` (`[B, H, N, D]`) at positions `offset..offset + N`.
     pub fn apply(&self, x: &Tensor, offset: usize) -> Result<Tensor> {
         let (_, _, n, d) = x
@@ -102,17 +90,13 @@ impl RoPE {
             offset.saturating_add(n),
             self.max_seq_len
         );
-        let half = d / 2;
-        let dt = x.dtype();
-        let x_in = match_dtype(x, DType::F32)?;
-        let c = match_dtype(&self.cos.narrow(0, offset, n)?, DType::F32)?.reshape([1, 1, n, half])?;
-        let s = match_dtype(&self.sin.narrow(0, offset, n)?, DType::F32)?.reshape([1, 1, n, half])?;
-        let x1 = x_in.narrow(3, 0, half)?;
-        let x2 = x_in.narrow(3, half, half)?;
-        let y1 = x1.mul(&c)?.sub(&x2.mul(&s)?)?;
-        let y2 = x1.mul(&s)?.add(&x2.mul(&c)?)?;
-        let y = Tensor::cat(&[y1, y2], 3)?;
-        match_dtype(&y, dt)
+        let (half, dt, x_in) = (d / 2, x.dtype(), match_dtype(x, DType::F32)?);
+        let (c, s) = (
+            match_dtype(&self.cos.narrow(0, offset, n)?, DType::F32)?.reshape([1, 1, n, half])?,
+            match_dtype(&self.sin.narrow(0, offset, n)?, DType::F32)?.reshape([1, 1, n, half])?,
+        );
+        let (x1, x2) = (x_in.narrow(3, 0, half)?, x_in.narrow(3, half, half)?);
+        match_dtype(&Tensor::cat(&[x1.mul(&c)?.sub(&x2.mul(&s)?)?, x1.mul(&s)?.add(&x2.mul(&c)?)?], 3)?, dt)
     }
 }
 
@@ -149,7 +133,6 @@ impl RoPE2d {
     pub fn new(head_dim: usize, max_h: usize, max_w: usize) -> Result<Self> {
         Self::with_base(head_dim, max_h, max_w, ROPE_DEFAULT_BASE)
     }
-
     /// Create 2-D `RoPE2d` with an explicit frequency `base > 0`.
     pub fn with_base(head_dim: usize, max_h: usize, max_w: usize, base: f32) -> Result<Self> {
         invalid_if!(
@@ -158,32 +141,18 @@ impl RoPE2d {
         );
         invalid_if!(max_h == 0 || max_w == 0, "RoPE2d: max_h ({max_h}) and max_w ({max_w}) must be >= 1");
         validate_base("RoPE2d", base)?;
-        let axis_dim = head_dim / 2;
-        let (cos_h, sin_h) = build_cos_sin_table(max_h, axis_dim, base)?;
-        let (cos_w, sin_w) = build_cos_sin_table(max_w, axis_dim, base)?;
+        let ((cos_h, sin_h), (cos_w, sin_w)) = (
+            build_cos_sin_table(max_h, head_dim / 2, base)?,
+            build_cos_sin_table(max_w, head_dim / 2, base)?,
+        );
         Ok(Self { cos_h, sin_h, cos_w, sin_w, head_dim, max_h, max_w, base })
     }
-
-    /// Head dimension `D`.
-    pub fn head_dim(&self) -> usize {
-        self.head_dim
+    crate::short_fns! {
+        pub fn head_dim(&self) -> usize => self.head_dim => "Head dimension `D`.";
+        pub fn max_h(&self) -> usize => self.max_h => "Maximum supported grid height.";
+        pub fn max_w(&self) -> usize => self.max_w => "Maximum supported grid width.";
+        pub fn base(&self) -> f32 => self.base => "Frequency base.";
     }
-
-    /// Maximum supported grid height.
-    pub fn max_h(&self) -> usize {
-        self.max_h
-    }
-
-    /// Maximum supported grid width.
-    pub fn max_w(&self) -> usize {
-        self.max_w
-    }
-
-    /// Frequency base.
-    pub fn base(&self) -> f32 {
-        self.base
-    }
-
     pub(crate) fn slice_tables(
         &self,
         head_dim: usize,
@@ -210,7 +179,6 @@ impl RoPE2d {
             self.sin_w.narrow(0, 0, w)?,
         ))
     }
-
     /// Apply 2-D spatial rotary embeddings to `x` (`[B, H, h * w, D]`).
     pub fn apply(&self, x: &Tensor, h: usize, w: usize) -> Result<Tensor> {
         let (_, _, n, d) = x.dims4().map_err(|_| {
@@ -219,13 +187,15 @@ impl RoPE2d {
         let (ch, sh, cw, sw) = self.slice_tables(d, n, h, w)?;
         if !folo_core::backend::computes_f16(x.device()) {
             let dt = x.dtype();
-            let y = match_dtype(x, DType::F32)?.rope2d(
-                &match_dtype(&ch, DType::F32)?,
-                &match_dtype(&sh, DType::F32)?,
-                &match_dtype(&cw, DType::F32)?,
-                &match_dtype(&sw, DType::F32)?,
-            )?;
-            return match_dtype(&y, dt);
+            return match_dtype(
+                &match_dtype(x, DType::F32)?.rope2d(
+                    &match_dtype(&ch, DType::F32)?,
+                    &match_dtype(&sh, DType::F32)?,
+                    &match_dtype(&cw, DType::F32)?,
+                    &match_dtype(&sw, DType::F32)?,
+                )?,
+                dt,
+            );
         }
         Ok(x.rope2d(&ch, &sh, &cw, &sw)?)
     }

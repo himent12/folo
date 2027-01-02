@@ -26,7 +26,6 @@ pub fn usable_scale(s: f64) -> bool {
     let f = s as f32;
     f > 0.0 && f.is_normal() && (1.0 / f).is_normal()
 }
-
 /// Device-only non-blocking half of [`unscale_`]: returns `Ok(Some(flag))` (`U32` scalar on device, `0` iff all
 /// finite) when all `grads` share one non-CPU device and the multi-tensor kernel applies; otherwise `Ok(None)`.
 pub fn unscale_prepare_device_(grads: &[&Tensor], inv_scale: f32) -> Result<Option<Tensor>> {
@@ -159,18 +158,14 @@ impl Default for GradScaler {
     }
 }
 
-macro_rules! scaler_getters {
-    ($($doc:literal $name:ident -> $ty:ty;)*) => {
-        $(#[doc = $doc] pub fn $name(&self) -> $ty { self.c.$name })*
-    };
-}
+/// Generates documented field getters on [`GradScaler`].
+macro_rules! scaler_getters { ($($doc:literal $name:ident -> $ty:ty;)*) => { $(#[doc = $doc] pub fn $name(&self) -> $ty { self.c.$name })* }; }
 
 impl GradScaler {
     /// PyTorch defaults: scale `2^16`, growth 2 every 2000 finite steps, backoff 0.5.
     pub fn new() -> Self {
         Self::default()
     }
-
     /// Explicit settings (`usable_scale(init_scale)`, `growth_factor > 1`, `0 < backoff_factor < 1`, `growth_interval >= 1`).
     pub fn with_options(
         init_scale: f64,
@@ -190,26 +185,44 @@ impl GradScaler {
         s.validate()?;
         Ok(s)
     }
-
     fn validate(&self) -> Result<()> {
         let c = &self.c;
-        let ok = usable_scale(c.scale)
+        if usable_scale(c.scale)
             && c.growth_factor.is_finite()
             && c.growth_factor > 1.0
             && c.backoff_factor > 0.0
             && c.backoff_factor < 1.0
             && c.growth_interval >= 1
-            && c.growth_tracker < c.growth_interval;
-        if ok {
+            && c.growth_tracker < c.growth_interval
+        {
             Ok(())
         } else {
             Err(Error::Invalid(format!("invalid loss scaler settings or state: {self:?}")))
         }
     }
-
-    /// `1 / S` as `f32`.
-    pub fn inv_scale(&self) -> f32 {
-        (1.0 / self.c.scale) as f32
+    crate::short_fns! {
+        pub fn inv_scale(&self) -> f32 => (1.0 / self.c.scale) as f32 => "`1 / S` as `f32`.";
+        pub fn contract(&self) -> AmpContract => self.c => "The `folo.amp` checkpoint entry.";
+    }
+    /// Construct and validate a scaler from a `folo.amp` entry.
+    pub fn from_contract(c: &AmpContract) -> Result<Self> {
+        let s = GradScaler { c: *c };
+        s.validate()?;
+        invalid_if!(
+            s.c.skip_streak > s.c.skipped_steps,
+            "loss scaler state with more skips in a row than in all: {s:?}"
+        );
+        Ok(s)
+    }
+    /// Compact JSON for `folo.amp`.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(&self.contract()).expect("the contract serialises")
+    }
+    /// Parse a `folo.amp` JSON value.
+    pub fn from_json(s: &str) -> Result<Self> {
+        let c: AmpContract = serde_json::from_str(s)
+            .map_err(|e| Error::Metadata(format!("folo.amp is not a loss scaler state: {e}")))?;
+        Self::from_contract(&c)
     }
 
     scaler_getters! {
@@ -247,34 +260,6 @@ impl GradScaler {
         } else {
             ScaleUpdate::Kept
         }
-    }
-
-    /// The `folo.amp` checkpoint entry.
-    pub fn contract(&self) -> AmpContract {
-        self.c
-    }
-
-    /// Construct and validate a scaler from a `folo.amp` entry.
-    pub fn from_contract(c: &AmpContract) -> Result<Self> {
-        let s = GradScaler { c: *c };
-        s.validate()?;
-        invalid_if!(
-            s.c.skip_streak > s.c.skipped_steps,
-            "loss scaler state with more skips in a row than in all: {s:?}"
-        );
-        Ok(s)
-    }
-
-    /// Compact JSON for `folo.amp`.
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(&self.contract()).expect("the contract serialises")
-    }
-
-    /// Parse a `folo.amp` JSON value.
-    pub fn from_json(s: &str) -> Result<Self> {
-        let c: AmpContract = serde_json::from_str(s)
-            .map_err(|e| Error::Metadata(format!("folo.amp is not a loss scaler state: {e}")))?;
-        Self::from_contract(&c)
     }
 }
 

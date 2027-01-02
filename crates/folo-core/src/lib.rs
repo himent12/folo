@@ -44,6 +44,35 @@
 //! See `crates/folo-core/README.md` for where things are, and `docs/ARCHITECTURE.md` for how this crate fits into
 //! FOLO.
 
+/// Compact single-expression function/method definitions preserving doc comments, attributes, generics, and `const`.
+/// Multi-statement functions stay outside this macro so `rustfmt` formats them directly.
+macro_rules! short_fns {
+    () => {};
+    ($(#[$m:meta])* $vis:vis const fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis const fn $name($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => {
+        $crate::short_fns!(@gen [$(#[$m])*] [$vis] [$name] [] $($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)*>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)* >>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen $m:tt $vis:tt $name:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::short_fns!(@gen $m $vis $name [$($g)* $t] $($rest)*);
+    };
+}
+pub(crate) use short_fns;
+
 pub mod autocast;
 pub mod autograd;
 pub mod backend;

@@ -145,10 +145,10 @@ fn rope2d_table_grads_one(
         to_f32_detached(x)?.reshape([b, heads, gh, gw, d])?,
         to_f32_detached(g)?.reshape([b, heads, gh, gw, d])?,
     );
-    let (x0, x1, g0, g1) =
-        (x5.narrow(4, 0, q)?, x5.narrow(4, q, q)?, g5.narrow(4, 0, q)?, g5.narrow(4, q, q)?);
-    let (x2, x3, g2, g3) =
-        (x5.narrow(4, 2 * q, q)?, x5.narrow(4, 3 * q, q)?, g5.narrow(4, 2 * q, q)?, g5.narrow(4, 3 * q, q)?);
+    let [x0, x1, x2, x3] = [0, 1, 2, 3].map(|k| x5.narrow(4, k * q, q));
+    let [g0, g1, g2, g3] = [0, 1, 2, 3].map(|k| g5.narrow(4, k * q, q));
+    let (x0, x1, x2, x3) = (x0?, x1?, x2?, x3?);
+    let (g0, g1, g2, g3) = (g0?, g1?, g2?, g3?);
     Ok([
         req[0].then(|| g0.mul(&x0)?.add(&g1.mul(&x1)?)?.sum([0, 1, 3], false)).transpose()?,
         req[1].then(|| g1.mul(&x0)?.sub(&g0.mul(&x1)?)?.sum([0, 1, 3], false)).transpose()?,
@@ -426,32 +426,17 @@ pub(super) fn qkv_qk_norm_rope2d_bwd_raw(
     };
     let (dq_a, dk_a, dv_a) = (align(grads_in[0])?, align(grads_in[1])?, align(grads_in[2])?);
     let be = qkv.backend()?;
-    let fused = with_qkv_params(
-        qkv,
-        &[dq_a.as_ref(), dk_a.as_ref(), dv_a.as_ref(), rstd_qk],
-        c,
-        false,
-        |vs, ex, p| {
-            be.qkv_qk_norm_rope2d_backward(
-                vs[0],
-                ex[0].map(|i| vs[i]),
-                ex[1].map(|i| vs[i]),
-                ex[2].map(|i| vs[i]),
-                ex[3].map(|i| vs[i]),
-                p,
-                need,
-            )
-        },
-    )?;
+    let ex_in = [dq_a.as_ref(), dk_a.as_ref(), dv_a.as_ref(), rstd_qk];
+    let fused = with_qkv_params(qkv, &ex_in, c, false, |vs, ex, p| {
+        let [dq, dk, dv, rs] = [0, 1, 2, 3].map(|k| ex[k].map(|i| vs[i]));
+        be.qkv_qk_norm_rope2d_backward(vs[0], dq, dk, dv, rs, p, need)
+    })?;
     match fused {
         Some((dqkv_s, dwq_s, dwk_s)) => {
             let cast_w = |s: Option<Storage>, w: Option<&Tensor>| -> Result<Option<Tensor>> {
-                match (s, w) {
-                    (Some(st), Some(wt)) => {
-                        Ok(Some(cast_dtype(Tensor::wrap(st, Shape::new(&[c.hd]), OP)?, wt.dtype())?))
-                    }
-                    _ => Ok(None),
-                }
+                s.zip(w)
+                    .map(|(st, wt)| cast_dtype(Tensor::wrap(st, Shape::new(&[c.hd]), OP)?, wt.dtype()))
+                    .transpose()
             };
             Ok((
                 dqkv_s.map(|s| Tensor::wrap(s, qkv.shape().clone(), OP)).transpose()?,
@@ -610,13 +595,8 @@ impl Tensor {
                 let c_bw =
                     QkvCfg { b, n, h, hd, qk_norm, w_q: wq_r, w_k: wk_r, eps_q, eps_k, rope2d: rs.as_arg() };
                 let gin = if is_q { [Some(g), None, None] } else { [None, Some(g), None] };
-                let (dqkv, dwq, dwk) = qkv_qk_norm_rope2d_bwd_raw(
-                    &qkv_d,
-                    &c_bw,
-                    gin,
-                    rstd_c.as_ref(),
-                    [qkv_req, is_q && w_req, !is_q && w_req],
-                )?;
+                let nd = [qkv_req, is_q && w_req, !is_q && w_req];
+                let (dqkv, dwq, dwk) = qkv_qk_norm_rope2d_bwd_raw(&qkv_d, &c_bw, gin, rstd_c.as_ref(), nd)?;
                 let mut gs: SmallVec<[Option<Tensor>; 2]> = smallvec::smallvec![dqkv];
                 if w_d.is_some() {
                     gs.push(if is_q { dwq } else { dwk });
@@ -643,16 +623,15 @@ impl Tensor {
                         eps_k,
                         rope2d: None,
                     };
-                    Ok(grads![
-                        qkv_qk_norm_rope2d_bwd_raw(
-                            &qkv_d,
-                            &c_v,
-                            [None, None, Some(g)],
-                            None,
-                            [true, false, false]
-                        )?
-                        .0
-                    ])
+                    let dqkv = qkv_qk_norm_rope2d_bwd_raw(
+                        &qkv_d,
+                        &c_v,
+                        [None, None, Some(g)],
+                        None,
+                        [true, false, false],
+                    )?
+                    .0;
+                    Ok(grads![dqkv])
                 }
             })
         } else {

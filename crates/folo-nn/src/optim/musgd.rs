@@ -329,8 +329,10 @@ impl MuSgd {
             let n = scales.len();
             let (mut ps, mut bs, mut dws, mut gr) =
                 (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-            let mut vs = Vec::with_capacity(if normuon.is_some() { n } else { 0 });
-            let mut lrs = Vec::with_capacity(if use_ext && !same_lr { n } else { 0 });
+            let (mut vs, mut lrs) = (
+                Vec::with_capacity(if normuon.is_some() { n } else { 0 }),
+                Vec::with_capacity(if use_ext && !same_lr { n } else { 0 }),
+            );
             for a in &active {
                 ps.extend_from_slice(&a.ps);
                 bs.extend_from_slice(&a.bs);
@@ -343,19 +345,9 @@ impl MuSgd {
                     lrs.extend(std::iter::repeat_n(a.lr, a.ps.len()));
                 }
             }
-            if !run_gpu_batch(
-                &ps,
-                &bs,
-                &gr,
-                &vs,
-                &scales,
-                (!lrs.is_empty()).then_some(lrs.as_slice()),
-                &dws,
-                make_cfg(&active[0], step_lr),
-            )? {
-                for a in &active {
-                    fallback_group(a)?;
-                }
+            let lr_opt = (!lrs.is_empty()).then_some(lrs.as_slice());
+            if !run_gpu_batch(&ps, &bs, &gr, &vs, &scales, lr_opt, &dws, make_cfg(&active[0], step_lr))? {
+                active.iter().try_for_each(fallback_group)?;
             }
             return Ok(());
         }
@@ -677,16 +669,15 @@ fn muon_fused_with_scales(
     if ps.iter().all(|p| p.device().is_cpu()) {
         return Ok(false);
     }
-    let mut settings = if let Some(cs9) = c.ortho.cs9_schedule() {
+    let mut s = if let Some(cs9) = c.ortho.cs9_schedule() {
         MuonSettings::from_cs9(c.mu, c.nesterov, cs9, NS_EPS, c.lr)
     } else {
         MuonSettings::from_schedule(c.mu, c.nesterov, c.ortho.schedule(), c.ortho.schatten4(), NS_EPS, c.lr)
     };
     if let Some(cfg) = c.normuon {
-        settings = settings.with_normuon(cfg.beta2 as f32, cfg.eps as f32);
+        s = s.with_normuon(cfg.beta2 as f32, cfg.eps as f32);
     }
-    settings = settings.with_cautious(c.cautious);
-    Ok(Tensor::muon_step_many_ext_(ps, bs, gs, vs, scales, lrs, dws, &settings)?)
+    Ok(Tensor::muon_step_many_ext_(ps, bs, gs, vs, scales, lrs, dws, &s.with_cautious(c.cautious))?)
 }
 
 fn axpby_many(ps: &[&Tensor], gs: &[&Tensor], a: f32, b: f32) -> Result<()> {
@@ -730,17 +721,14 @@ impl Optimizer for MuSgd {
         self.ensure_buffers()?;
         let f16_shadows = collect_f16_shadow_indices(self.sgd.groups(), grads);
         self.muon_step(grads)?;
-        if self.weights.sgd == 1.0 {
-            self.sgd.step_with_lr_scales(grads, None, false)?;
-        } else {
-            let scales: Vec<f64> = self
-                .sgd
+        let scales = (self.weights.sgd != 1.0).then(|| {
+            self.sgd
                 .groups()
                 .iter()
                 .map(|g| if is_muon_group(&g.name) { self.weights.sgd } else { 1.0 })
-                .collect();
-            self.sgd.step_with_lr_scales(grads, Some(&scales), false)?;
-        }
+                .collect::<Vec<_>>()
+        });
+        self.sgd.step_with_lr_scales(grads, scales.as_deref(), false)?;
         refresh_f16_shadows(self.sgd.groups(), &f16_shadows)
     }
 

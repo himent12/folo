@@ -519,29 +519,27 @@ impl Kernel {
         });
         #[cfg(not(target_arch = "wasm32"))]
         let module_time = t0.map(|t| t.elapsed());
-        let mut entries = Vec::with_capacity(def.storage.len() + 1);
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 0,
+        let bgl_entry = |binding, ty, has_dynamic_offset, min_binding_size| wgpu::BindGroupLayoutEntry {
+            binding,
             visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: true,
-                min_binding_size: wgpu::BufferSize::new(UNIFORM_SLOT),
-            },
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset, min_binding_size },
             count: None,
-        });
-        for (i, a) in def.storage.iter().enumerate() {
-            entries.push(wgpu::BindGroupLayoutEntry {
-                binding: i as u32 + 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: *a == Access::Read },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            });
-        }
+        };
+        let mut entries = Vec::with_capacity(def.storage.len() + 1);
+        entries.push(bgl_entry(
+            0,
+            wgpu::BufferBindingType::Uniform,
+            true,
+            wgpu::BufferSize::new(UNIFORM_SLOT),
+        ));
+        entries.extend(def.storage.iter().enumerate().map(|(i, a)| {
+            bgl_entry(
+                i as u32 + 1,
+                wgpu::BufferBindingType::Storage { read_only: *a == Access::Read },
+                false,
+                None,
+            )
+        }));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(def.name),
             entries: &entries,
@@ -645,25 +643,19 @@ mod tests {
             coop: false,
             subgroups: true,
         };
-        assert_eq!(inline, heap);
-        assert_eq!(id_of(&inline), id_of(&heap));
-        assert_eq!(inline.header(), heap.header());
-        assert_eq!(inline.describe(), heap.describe());
-
+        assert_eq!(
+            (&inline, id_of(&inline), inline.header(), inline.describe()),
+            (&heap, id_of(&heap), heap.header(), heap.describe())
+        );
         let spilled = inline.clone().bool("TAIL", true).i32("NEG", -7);
         assert!(matches!(spilled.vals, SpecVals::Heap(ref v) if v.len() == INLINE_SPECS + 2));
-        assert_eq!(spilled.get("C"), Some(SpecVal::U32(0)));
-        assert!(spilled.get_bool("TAIL"));
-        assert_eq!(spilled.get("NEG"), Some(SpecVal::I32(-7)));
+        assert_eq!(
+            (spilled.get("C"), spilled.get_bool("TAIL"), spilled.get("NEG")),
+            (Some(SpecVal::U32(0)), true, Some(SpecVal::I32(-7)))
+        );
         let mut encoded = String::new();
         spilled.encode_fields(&mut encoded);
-        let decoded = Spec::decode_fields(encoded.split_whitespace(), 1024, |n| match n {
-            "C" => Some("C"),
-            "TAIL" => Some("TAIL"),
-            "NEG" => Some("NEG"),
-            _ => None,
-        })
-        .expect("round trip spilled spec");
-        assert_eq!(decoded, spilled);
+        let intern = |n: &str| ["C", "TAIL", "NEG"].into_iter().find(|&k| k == n);
+        assert_eq!(Spec::decode_fields(encoded.split_whitespace(), 1024, intern).unwrap(), spilled);
     }
 }

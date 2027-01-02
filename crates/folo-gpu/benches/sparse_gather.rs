@@ -40,21 +40,18 @@ impl SamplerBench {
                 for _bi in 0..b {
                     let mut x0s = Vec::with_capacity(m);
                     let mut y0s = Vec::with_capacity(m);
-                    for _qi in 0..k {
-                        let cx = rng.uniform(0.0, (side - 1) as f32);
-                        let cy = rng.uniform(0.0, (side - 1) as f32);
-                        let bw = rng.uniform(0.5, (side as f32 * 0.35).max(1.0));
-                        let bh = rng.uniform(0.5, (side as f32 * 0.35).max(1.0));
-                        let x1 = (cx - 0.5 * bw).clamp(0.0, (side - 1) as f32);
-                        let x2 = (cx + 0.5 * bw).clamp(0.0, (side - 1) as f32);
-                        let y1 = (cy - 0.5 * bh).clamp(0.0, (side - 1) as f32);
-                        let y2 = (cy + 0.5 * bh).clamp(0.0, (side - 1) as f32);
-                        let xs = [x1, x2, x1, x2, cx, cx, x1, x2, cx];
-                        let ys = [y1, y1, y2, y2, y1, y2, cy, cy, cy];
-                        for (&x, &y) in xs.iter().zip(&ys) {
-                            x0s.push(x.floor() as usize);
-                            y0s.push(y.floor() as usize);
-                        }
+                    for _ in 0..k {
+                        let (lim_f, span_hi) = ((side - 1) as f32, (side as f32 * 0.35).max(1.0));
+                        let (cx, cy, bw, bh) = (
+                            rng.uniform(0.0, lim_f),
+                            rng.uniform(0.0, lim_f),
+                            rng.uniform(0.5, span_hi),
+                            rng.uniform(0.5, span_hi),
+                        );
+                        let (x1, x2) = ((cx - 0.5 * bw).clamp(0.0, lim_f), (cx + 0.5 * bw).clamp(0.0, lim_f));
+                        let (y1, y2) = ((cy - 0.5 * bh).clamp(0.0, lim_f), (cy + 0.5 * bh).clamp(0.0, lim_f));
+                        x0s.extend([x1, x2, x1, x2, cx, cx, x1, x2, cx].map(|v| v.floor() as usize));
+                        y0s.extend([y1, y1, y2, y2, y1, y2, cy, cy, cy].map(|v| v.floor() as usize));
                     }
                     let lim = side - 1;
                     for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
@@ -125,9 +122,7 @@ impl SamplerBench {
     }
 
     fn run(&self, compact: bool) {
-        let outs = self.forward(compact);
-        let grads = self.backward(outs);
-        drop(grads);
+        drop(self.backward(self.forward(compact)));
     }
 }
 

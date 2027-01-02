@@ -6,29 +6,20 @@ use super::vision::{
     DETECT_STATS_ENTROPY, DETECT_STATS_MOMENTS, detect_dfl_emit_wgsl, detect_record_words,
     detect_stats_prelude, detect_stats_spec,
 };
-use super::{check_buf, prod};
+use super::{check_buf, kernel_defs, prod};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Spec};
+use crate::pipeline::{Access, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
-static RESET: KernelDef =
-    KernelDef::fixed("sites_reset", &[RW, RW, RW], include_str!("../shaders/sites_reset.wgsl"));
-static CLASS: KernelDef = KernelDef::generated("sites_class", &[R, RW, RW, RW, RW], |_| {
-    format!("{}{CLASS_CHOICE}{}", common_prelude(""), include_str!("../shaders/sites_class.wgsl"))
-});
-static SCATTER: KernelDef =
-    KernelDef::fixed("sites_scatter", &[R, R, RW], include_str!("../shaders/sites_scatter.wgsl"));
 const DECODE_MAIN: &str = "\n@compute @workgroup_size(256)\n\
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
         @builtin(local_invocation_index) lid: u32) {\n\
-    let i = linear_id(wid, nwg, lid, 256u);\n\
-    if (i >= pu(0u)) { return; }\n\
-    let cap = pu(1u); let rm = pu(2u);\n\
-    let b = i / cap; let s = i % cap;\n\
+    let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) { return; }\n\
+    let cap = pu(1u); let rm = pu(2u); let b = i / cap; let s = i % cap;\n\
     let row = b * (cap + 1u); let n = SITES[row]; let region = b * pu(6u);\n\
     if (s == 0u && n > cap) { atomicOr(&OUT[region + 1u], pu(7u)); }\n\
     if (s >= min(n, cap)) { return; }\n\
@@ -45,11 +36,19 @@ fn gen_decode(spec: &Spec, tail: &str) -> String {
     )
 }
 
-static DECODE: KernelDef =
-    KernelDef::generated("sites_decode", &[R, R, R, RW], |spec| gen_decode(spec, DECODE_MAIN));
-static DECODE_IOU: KernelDef = KernelDef::generated("sites_decode_iou", &[R, R, R, RW, R, R], |spec| {
-    gen_decode(spec, &format!("{CLASS_CHOICE}{}", include_str!("../shaders/sites_decode_iou.wgsl")))
-});
+kernel_defs! {
+    pub(crate) DEFS = {
+        RESET: fixed "sites_reset", [RW, RW, RW], include_str!("../shaders/sites_reset.wgsl");
+        CLASS: "sites_class", [R, RW, RW, RW, RW], |_| {
+            format!("{}{CLASS_CHOICE}{}", common_prelude(""), include_str!("../shaders/sites_class.wgsl"))
+        };
+        SCATTER: fixed "sites_scatter", [R, R, RW], include_str!("../shaders/sites_scatter.wgsl");
+        DECODE: "sites_decode", [R, R, R, RW], |spec| gen_decode(spec, DECODE_MAIN);
+        DECODE_IOU: "sites_decode_iou", [R, R, R, RW, R, R], |spec| {
+            gen_decode(spec, &format!("{CLASS_CHOICE}{}", include_str!("../shaders/sites_decode_iou.wgsl")))
+        };
+    }
+}
 
 /// Words per record of [`decode_sites`] (as [`super::vision::RECORD_WORDS`]).
 pub const RECORD_WORDS: usize = 7;
@@ -373,6 +372,3 @@ pub fn decode_sites_with_iou_stats(
     }
     Ok(())
 }
-
-/// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] = &[&RESET, &CLASS, &SCATTER, &DECODE, &DECODE_IOU];

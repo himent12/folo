@@ -72,6 +72,16 @@ impl GpuBackend {
         ])
     }
 
+    /// Resolves all four prepared RoPE table buffers.
+    fn rope_tab_bufs<'a>(&self, tabs: &'a [RopeTab<'a>; 4]) -> Result<[&'a wgpu::Buffer; 4]> {
+        Ok([
+            self.rope_tab_buf(&tabs[0])?,
+            self.rope_tab_buf(&tabs[1])?,
+            self.rope_tab_buf(&tabs[2])?,
+            self.rope_tab_buf(&tabs[3])?,
+        ])
+    }
+
     fn prepare_rope<'a>(
         &self,
         rope: &Option<folo_core::backend::Rope2dViews<'a>>,
@@ -84,15 +94,8 @@ impl GpuBackend {
 
     fn rope_bufs<'a>(&self, prep: &'a Option<PreparedRope<'a>>) -> Result<Option<Rope2dBufs<'a>>> {
         let Some(p) = prep else { return Ok(None) };
-        Ok(Some(Rope2dBufs {
-            cos_h: self.rope_tab_buf(&p.tabs[0])?,
-            sin_h: self.rope_tab_buf(&p.tabs[1])?,
-            cos_w: self.rope_tab_buf(&p.tabs[2])?,
-            sin_w: self.rope_tab_buf(&p.tabs[3])?,
-            grid_h: p.gh,
-            grid_w: p.gw,
-            dtype: kdt(p.dt),
-        }))
+        let [cos_h, sin_h, cos_w, sin_w] = self.rope_tab_bufs(&p.tabs)?;
+        Ok(Some(Rope2dBufs { cos_h, sin_h, cos_w, sin_w, grid_h: p.gh, grid_w: p.gw, dtype: kdt(p.dt) }))
     }
 
     fn alloc_float_or_f16_via_f32(
@@ -150,16 +153,8 @@ impl GpuBackend {
         });
         self.alloc_wrap_nonempty(out_dtype, outer * inner, |out| {
             let xd = self.dense(&x)?;
-            reduce::reduce_split_as(
-                &self.ctx,
-                gop,
-                (xd.raw(), kdt(xdt)),
-                (out, kdt(out_dtype)),
-                outer,
-                r,
-                inner,
-            )
-            .core()
+            let (xs, os) = ((xd.raw(), kdt(xdt)), (out, kdt(out_dtype)));
+            reduce::reduce_split_as(&self.ctx, gop, xs, os, outer, r, inner).core()
         })
     }
 
@@ -212,23 +207,10 @@ impl GpuBackend {
         });
         self.alloc_wrap_nonempty(x_dt, x.layout.numel(), |out| {
             let (xd, p) = (self.dense(&x)?, self.prepare_rope_tabs(tabs, table_dt)?);
-            rope::rope2d(
-                &self.ctx,
-                xd.raw(),
-                self.rope_tab_buf(&p[0])?,
-                self.rope_tab_buf(&p[1])?,
-                self.rope_tab_buf(&p[2])?,
-                self.rope_tab_buf(&p[3])?,
-                out,
-                b * heads,
-                h,
-                w,
-                q,
-                kdt(x_dt),
-                kdt(table_dt),
-                inverse,
-            )
-            .core()
+            let [ch, sh, cw, sw] = self.rope_tab_bufs(&p)?;
+            let (xdt, tdt) = (kdt(x_dt), kdt(table_dt));
+            rope::rope2d(&self.ctx, xd.raw(), ch, sh, cw, sw, out, b * heads, h, w, q, xdt, tdt, inverse)
+                .core()
         })
     }
 
@@ -441,16 +423,22 @@ impl GpuBackend {
             let (qkv_d, wq_d, wk_d) = (self.dense(&qkv)?, self.dense_opt(&p.w_q)?, self.dense_opt(&p.w_k)?);
             let rope_tabs = self.prepare_rope(&p.rope2d, r_dt)?;
             let rope_arg = self.rope_bufs(&rope_tabs)?;
+            let (wq, wk, rs) = (
+                wq_d.as_ref().map(Dense::raw),
+                wk_d.as_ref().map(Dense::raw),
+                rstd_buf.as_ref().map(|b| b.raw()),
+            );
+            let (qb, kb, vb) = (q_buf.raw(), k_buf.raw(), v_buf.raw());
             rope::qkv_qk_norm_rope2d_fwd(
                 &self.ctx,
                 qkv_d.raw(),
-                wq_d.as_ref().map(Dense::raw),
-                wk_d.as_ref().map(Dense::raw),
+                wq,
+                wk,
                 rope_arg.as_ref(),
-                q_buf.raw(),
-                k_buf.raw(),
-                v_buf.raw(),
-                rstd_buf.as_ref().map(|b| b.raw()),
+                qb,
+                kb,
+                vb,
+                rs,
                 cfg,
             )
             .core()?;
@@ -509,19 +497,20 @@ impl GpuBackend {
             );
             let rope_tabs = self.prepare_rope(&p.rope2d, r_dt)?;
             let rope_arg = self.rope_bufs(&rope_tabs)?;
+            fn raw<'a>(o: &'a Option<Dense<'a>>) -> Option<&'a wgpu::Buffer> {
+                o.as_ref().map(Dense::raw)
+            }
+            let gi = QkvGradIn { dq: raw(&dq_d), dk: raw(&dk_d), dv: raw(&dv_d) };
+            let go = QkvGradOut { dqkv: dqkv.raw(), dw_q: dwq.raw(), dw_k: dwk.raw() };
             rope::qkv_qk_norm_rope2d_bwd(
                 &self.ctx,
                 qkv_d.raw(),
-                QkvGradIn {
-                    dq: dq_d.as_ref().map(Dense::raw),
-                    dk: dk_d.as_ref().map(Dense::raw),
-                    dv: dv_d.as_ref().map(Dense::raw),
-                },
-                r_d.as_ref().map(Dense::raw),
-                wq_d.as_ref().map(Dense::raw),
-                wk_d.as_ref().map(Dense::raw),
+                gi,
+                raw(&r_d),
+                raw(&wq_d),
+                raw(&wk_d),
                 rope_arg.as_ref(),
-                QkvGradOut { dqkv: dqkv.raw(), dw_q: dwq.raw(), dw_k: dwk.raw() },
+                go,
                 cfg,
             )
             .core()?;
@@ -606,16 +595,9 @@ impl GpuBackend {
             (self.alloc(dt, q_elems)?, self.alloc_opt(p.save_lse, CoreDType::F32, lse_elems)?);
         if q_elems > 0 && cfg.n_kv > 0 {
             let (qd, kd, vd) = (self.dense(&q)?, self.dense(&k)?, self.dense(&v)?);
-            flash_attn::flash_attn_forward(
-                &self.ctx,
-                qd.raw(),
-                kd.raw(),
-                vd.raw(),
-                o_buf.raw(),
-                lse_buf.as_ref().map(|b| b.raw()),
-                cfg,
-            )
-            .core()?;
+            let lse = lse_buf.as_ref().map(|b| b.raw());
+            flash_attn::flash_attn_forward(&self.ctx, qd.raw(), kd.raw(), vd.raw(), o_buf.raw(), lse, cfg)
+                .core()?;
         } else if q_elems > 0 {
             self.zero_buf(o_buf.raw(), dt, q_elems)?;
             if let Some(l) = &lse_buf {
@@ -668,6 +650,7 @@ impl GpuBackend {
         if q_elems > 0 && kv_elems > 0 && need.iter().any(|&x| x) {
             let (qd, kd, vd) = (self.dense(&q)?, self.dense(&k)?, self.dense(&v)?);
             let (od, gd, ld) = (self.dense(&o)?, self.dense(&grad)?, self.dense(&lse)?);
+            let go = FlashAttnGradOut { dq: outs[0].raw(), dk: outs[1].raw(), dv: outs[2].raw() };
             flash_attn::flash_attn_backward(
                 &self.ctx,
                 qd.raw(),
@@ -676,7 +659,7 @@ impl GpuBackend {
                 od.raw(),
                 gd.raw(),
                 ld.raw(),
-                FlashAttnGradOut { dq: outs[0].raw(), dk: outs[1].raw(), dv: outs[2].raw() },
+                go,
                 cfg,
             )
             .core()?;

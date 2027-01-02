@@ -43,6 +43,38 @@ pub(super) struct Table {
 fn invalid() -> Error {
     Error::Load("invalid LUT1 weight block".to_owned())
 }
+/// An empty buffer for the values of `info`, or an error if they do not fit in memory.
+fn reserve(info: &TensorInfo) -> Result<Vec<f16>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(info.numel()).map_err(|_| invalid())?;
+    Ok(values)
+}
+// WS-QARep sums the branches in weight space. Keep the entire effective
+// kernel on the 3x3 branch. Infer missing extents only from the matching,
+// byte-validated kernel so a zero-length vector cannot request arbitrary RAM.
+fn expand_strips(tensors: &mut [TensorInfo], strips: Vec<usize>) -> Result<()> {
+    let kernels: std::collections::HashMap<_, _> = tensors
+        .iter()
+        .filter_map(|t| {
+            let prefix = t.name.strip_suffix(".w3x3")?;
+            let &[out, input, 3, 3] = t.shape.as_slice() else { return None };
+            (out > 0 && input > 0).then(|| (prefix.to_owned(), (out, input)))
+        })
+        .collect();
+    for i in strips {
+        let info = &mut tensors[i];
+        let (prefix, suffix) = info.name.rsplit_once('.').ok_or_else(invalid)?;
+        let &(out, input) = kernels.get(prefix).ok_or_else(invalid)?;
+        let (h, w) = match suffix {
+            "w1x1" => (1, 1),
+            "w1x3" => (1, 3),
+            "w3x1" => (3, 1),
+            _ => return Err(invalid()),
+        };
+        (info.dtype, info.shape) = (FileDType::F16, vec![out, input, h, w]);
+    }
+    Ok(())
+}
 
 /// Interpret only files explicitly advertising the codec. The metadata of the
 /// decoded weights carries no packing marker, including on export.
@@ -51,28 +83,22 @@ pub(super) fn prepare(
     bytes: &[u8],
     imported: bool,
 ) -> Result<Vec<Option<Packed>>> {
-    let Some(raw) = container.metadata.as_mut() else {
-        return Ok(Vec::new());
-    };
-    let Some(tag) = raw.remove(MARKER) else {
-        return Ok(Vec::new());
-    };
+    let Some(raw) = container.metadata.as_mut() else { return Ok(Vec::new()) };
+    let Some(tag) = raw.remove(MARKER) else { return Ok(Vec::new()) };
     let init = tag == "lut1-init";
     ensure_err!(tag == "lut1" || init, Metadata, "unsupported {MARKER} value {tag:?}");
     let value = |k: &str| raw.get(k).map(String::as_str);
-    let expected_fused = if init { "false" } else { "true" };
     ensure_err!(
         !imported
             && matches!(value("folo.task"), None | Some("detect"))
             && value("folo.kind") == Some("weights")
-            && value("folo.fused").unwrap_or("false") == expected_fused
+            && value("folo.fused").unwrap_or("false") == if init { "false" } else { "true" }
             && value("folo.dtype") == Some("F16")
             && !raw.contains_key("folo.quant"),
         Metadata,
         "expected native F16 detector weights with the fusion status required by {tag}"
     );
-    let mut layouts = Vec::with_capacity(container.tensors.len());
-    let mut strips = Vec::new();
+    let (mut layouts, mut strips) = (Vec::with_capacity(container.tensors.len()), Vec::new());
     for i in 0..container.tensors.len() {
         let info = &container.tensors[i];
         ensure_err!(Namespace::of(&info.name) == Namespace::Model, Metadata, "LUT1 expects model tensors");
@@ -98,8 +124,7 @@ pub(super) fn prepare(
             return Err(invalid());
         }
         let info = &mut container.tensors[i];
-        info.dtype = FileDType::F16;
-        info.shape = shape;
+        (info.dtype, info.shape) = (FileDType::F16, shape);
         layouts.push(Some(Packed::Lookup(desc)));
     }
     ensure_err!(
@@ -111,34 +136,6 @@ pub(super) fn prepare(
         expand_strips(&mut container.tensors, strips)?;
     }
     Ok(layouts)
-}
-
-// WS-QARep sums the branches in weight space. Keep the entire effective
-// kernel on the 3x3 branch. Infer missing extents only from the matching,
-// byte-validated kernel so a zero-length vector cannot request arbitrary RAM.
-fn expand_strips(tensors: &mut [TensorInfo], strips: Vec<usize>) -> Result<()> {
-    let kernels: std::collections::HashMap<_, _> = tensors
-        .iter()
-        .filter_map(|t| {
-            let prefix = t.name.strip_suffix(".w3x3")?;
-            let &[out, input, 3, 3] = t.shape.as_slice() else { return None };
-            (out > 0 && input > 0).then(|| (prefix.to_owned(), (out, input)))
-        })
-        .collect();
-    for i in strips {
-        let info = &mut tensors[i];
-        let (prefix, suffix) = info.name.rsplit_once('.').ok_or_else(invalid)?;
-        let &(out, input) = kernels.get(prefix).ok_or_else(invalid)?;
-        let (h, w) = match suffix {
-            "w1x1" => (1, 1),
-            "w1x3" => (1, 3),
-            "w3x1" => (3, 1),
-            _ => return Err(invalid()),
-        };
-        info.dtype = FileDType::F16;
-        info.shape = vec![out, input, h, w];
-    }
-    Ok(())
 }
 
 impl Packed {
@@ -153,13 +150,6 @@ impl Packed {
             (None, Self::ZeroStrip) => unreachable!("zero strips need no check"),
         }
     }
-}
-
-/// An empty buffer for the values of `info`, or an error if they do not fit in memory.
-fn reserve(info: &TensorInfo) -> Result<Vec<f16>> {
-    let mut values = Vec::new();
-    values.try_reserve_exact(info.numel()).map_err(|_| invalid())?;
-    Ok(values)
 }
 
 impl Table {
@@ -195,20 +185,16 @@ impl Table {
         );
         Ok((Self { bits, group, levels, end_scales, end_codes }, shape))
     }
-
     fn visit(self, data: &[u8], mut visit: impl FnMut(f16)) -> Result<()> {
         let Self { bits, group, levels, end_scales, end_codes } = self;
         let mut table = [0f32; 256];
-        let entries = data[HEADER..HEADER + 2 * levels].as_chunks::<2>().0;
-        for (dst, &raw) in table.iter_mut().zip(entries) {
+        for (dst, &raw) in table.iter_mut().zip(data[HEADER..HEADER + 2 * levels].as_chunks::<2>().0) {
             *dst = f16::from_le_bytes(raw).to_f32();
             ensure_err!(dst.is_finite(), Load, "nonfinite LUT1 coefficient");
         }
-        let mut codes = data[end_scales..end_codes].iter().copied();
-        let mut literals = data[end_codes..].as_chunks::<2>().0.iter();
-        let mut remaining = 0u8;
-        let mut word = 0u16;
-        let mask = (1u16 << bits) - 1;
+        let (mut codes, mut literals) =
+            (data[end_scales..end_codes].iter().copied(), data[end_codes..].as_chunks::<2>().0.iter());
+        let (mut remaining, mut word, mask) = (0u8, 0u16, (1u16 << bits) - 1);
         for &raw in data[HEADER + 2 * levels..end_scales].as_chunks::<2>().0 {
             let scale = f16::from_le_bytes(raw).to_f32();
             ensure_err!(scale.is_finite() && scale > 0., Load, "invalid LUT1 group scale");
@@ -232,7 +218,6 @@ impl Table {
         ensure_err!(word == 0 && literals.next().is_none(), Load, "nonzero LUT1 padding or unused literals");
         Ok(())
     }
-
     pub(super) fn validate_bytes(self, data: &[u8]) -> Result<()> {
         self.visit(data, |_| {})
     }

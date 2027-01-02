@@ -106,6 +106,99 @@ fn modulated_norm(
 fn promote_opt_f32(p: Option<&Tensor>) -> Result<Option<Tensor>> {
     p.map(|t| t.to_dtype(DType::F32)).transpose()
 }
+fn check_eps_and_affine(
+    x: &Tensor,
+    len: usize,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    eps: f32,
+    op: &'static str,
+) -> Result<()> {
+    if !eps.is_finite() || eps < 0.0 {
+        return Err(Error::invalid_arg(op, format!("eps must be finite and >= 0 (got {eps})")));
+    }
+    for param in [weight, bias].into_iter().flatten() {
+        check_f16_or_same(x, param, op)?;
+        if param.dims() != [len] {
+            return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[len]), rhs: param.shape().clone() });
+        }
+    }
+    Ok(())
+}
+fn check_norm_args(
+    x: &Tensor,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    eps: f32,
+    op: &'static str,
+) -> Result<(usize, usize)> {
+    x.check_float(op)?;
+    if x.rank() == 0 {
+        return Err(Error::invalid_shape(op, x.shape(), "needs rank >= 1"));
+    }
+    let d = x.dims()[x.rank() - 1];
+    if d == 0 {
+        return Err(Error::invalid_shape(op, x.shape(), "last dimension must be non-zero"));
+    }
+    check_eps_and_affine(x, d, weight, bias, eps, op)?;
+    Ok((x.numel() / d, d))
+}
+pub(super) fn check_group_norm_base(
+    x: &Tensor,
+    num_groups: usize,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    eps: f32,
+    op: &'static str,
+) -> Result<(usize, usize, usize, usize)> {
+    x.check_float(op)?;
+    if x.rank() != 4 {
+        return Err(Error::invalid_shape(op, x.shape(), "expected NCHW (rank 4)"));
+    }
+    let [n, c, h, w] = [x.dims()[0], x.dims()[1], x.dims()[2], x.dims()[3]];
+    if num_groups == 0 {
+        return Err(Error::invalid_arg(op, "num_groups must be positive"));
+    } else if c == 0 {
+        return Err(Error::invalid_shape(op, x.shape(), "channel dimension must be non-zero"));
+    } else if !c.is_multiple_of(num_groups) {
+        return Err(Error::invalid_arg(
+            op,
+            format!("channels {c} must be divisible by num_groups {num_groups}"),
+        ));
+    } else if h == 0 || w == 0 {
+        return Err(Error::invalid_shape(op, x.shape(), "spatial dimensions must be non-zero"));
+    }
+    check_eps_and_affine(x, c, weight, bias, eps, op)?;
+    Ok((n, c, h, w))
+}
+pub(super) fn scaled_normalize(u: &Tensor, eps: f32) -> Result<Tensor> {
+    if u.numel() == 0 {
+        return Ok(u.clone());
+    }
+    let eps_sqrt = eps.sqrt();
+    let s = crate::with_no_grad(|| -> Result<Tensor> {
+        let raw = u.abs()?.max(-1, true)?.maximum_scalar(eps_sqrt)?;
+        raw.gt_scalar(0.0)?.mul(&raw.lt_scalar(f32::INFINITY)?)?.where_cond(&raw, &u.scalar_like(1.0)?)
+    })?;
+    let (us, eps_scaled) = (u.div(&s)?, s.rdiv_scalar(eps_sqrt)?.square()?);
+    us.mul(&us.square()?.mean(-1, true)?.add(&eps_scaled)?.rsqrt()?)
+}
+/// Centered LayerNorm/GroupNorm backward gradient `gw - (mean(gw) - mean(xh) * c2 + xh * c2)` along `-1`.
+pub(super) fn ln_d_centered(gw: &Tensor, xh: &Tensor) -> Result<Tensor> {
+    let c2 = gw.mul(xh)?.mean(-1, true)?;
+    let c1_adj = gw.mean(-1, true)?.sub(&xh.mean(-1, true)?.mul(&c2)?)?;
+    gw.sub(&c1_adj.add(&xh.mul(&c2)?)?)
+}
+/// Reconstruct normalized GroupNorm activations `[groups, group_size]` in `F32` from saved `stats`.
+pub(super) fn gn_xh_grouped(
+    x32: &Tensor,
+    stats: &Tensor,
+    groups: usize,
+    group_size: usize,
+) -> Result<Tensor> {
+    let (mean, rstd_s, scale) = (stats.narrow(1, 0, 1)?, stats.narrow(1, 1, 1)?, stats.narrow(1, 2, 1)?);
+    x32.reshape([groups, group_size])?.mul(&scale)?.sub(&mean.mul(&scale)?)?.mul(&rstd_s)
+}
 
 /// Compose the same operation when the backend lacks the fused kernel.
 fn modulated_fallback(
@@ -174,77 +267,6 @@ fn modulated_grads(
     Ok(out)
 }
 
-fn check_eps_and_affine(
-    x: &Tensor,
-    len: usize,
-    weight: Option<&Tensor>,
-    bias: Option<&Tensor>,
-    eps: f32,
-    op: &'static str,
-) -> Result<()> {
-    if !eps.is_finite() || eps < 0.0 {
-        return Err(Error::invalid_arg(op, format!("eps must be finite and >= 0 (got {eps})")));
-    }
-    for param in [weight, bias].into_iter().flatten() {
-        check_f16_or_same(x, param, op)?;
-        if param.dims() != [len] {
-            return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[len]), rhs: param.shape().clone() });
-        }
-    }
-    Ok(())
-}
-
-fn check_norm_args(
-    x: &Tensor,
-    weight: Option<&Tensor>,
-    bias: Option<&Tensor>,
-    eps: f32,
-    op: &'static str,
-) -> Result<(usize, usize)> {
-    x.check_float(op)?;
-    if x.rank() == 0 {
-        return Err(Error::invalid_shape(op, x.shape(), "needs rank >= 1"));
-    }
-    let d = x.dims()[x.rank() - 1];
-    if d == 0 {
-        return Err(Error::invalid_shape(op, x.shape(), "last dimension must be non-zero"));
-    }
-    check_eps_and_affine(x, d, weight, bias, eps, op)?;
-    Ok((x.numel() / d, d))
-}
-
-pub(super) fn check_group_norm_base(
-    x: &Tensor,
-    num_groups: usize,
-    weight: Option<&Tensor>,
-    bias: Option<&Tensor>,
-    eps: f32,
-    op: &'static str,
-) -> Result<(usize, usize, usize, usize)> {
-    x.check_float(op)?;
-    if x.rank() != 4 {
-        return Err(Error::invalid_shape(op, x.shape(), "expected NCHW (rank 4)"));
-    }
-    let [n, c, h, w] = [x.dims()[0], x.dims()[1], x.dims()[2], x.dims()[3]];
-    if num_groups == 0 {
-        return Err(Error::invalid_arg(op, "num_groups must be positive"));
-    }
-    if c == 0 {
-        return Err(Error::invalid_shape(op, x.shape(), "channel dimension must be non-zero"));
-    }
-    if !c.is_multiple_of(num_groups) {
-        return Err(Error::invalid_arg(
-            op,
-            format!("channels {c} must be divisible by num_groups {num_groups}"),
-        ));
-    }
-    if h == 0 || w == 0 {
-        return Err(Error::invalid_shape(op, x.shape(), "spatial dimensions must be non-zero"));
-    }
-    check_eps_and_affine(x, c, weight, bias, eps, op)?;
-    Ok((n, c, h, w))
-}
-
 pub(super) fn empty_or_unused_norm_grads(
     x: &Tensor,
     params: &[Option<&Tensor>],
@@ -290,7 +312,6 @@ impl Tensor {
     pub fn layer_norm(&self, weight: Option<&Tensor>, bias: Option<&Tensor>, eps: f32) -> Result<Tensor> {
         self.norm_impl(weight, bias, eps, true)
     }
-
     /// RMS normalisation over the last dimension `d`: `(x / sqrt(mean(x^2) + eps)) * weight`.
     pub fn rms_norm(&self, weight: Option<&Tensor>, eps: f32) -> Result<Tensor> {
         self.norm_impl(weight, None, eps, false)
@@ -474,19 +495,6 @@ impl Tensor {
     }
 }
 
-pub(super) fn scaled_normalize(u: &Tensor, eps: f32) -> Result<Tensor> {
-    if u.numel() == 0 {
-        return Ok(u.clone());
-    }
-    let eps_sqrt = eps.sqrt();
-    let s = crate::with_no_grad(|| -> Result<Tensor> {
-        let raw = u.abs()?.max(-1, true)?.maximum_scalar(eps_sqrt)?;
-        raw.gt_scalar(0.0)?.mul(&raw.lt_scalar(f32::INFINITY)?)?.where_cond(&raw, &u.scalar_like(1.0)?)
-    })?;
-    let (us, eps_scaled) = (u.div(&s)?, s.rdiv_scalar(eps_sqrt)?.square()?);
-    us.mul(&us.square()?.mean(-1, true)?.add(&eps_scaled)?.rsqrt()?)
-}
-
 fn norm_backward_composite(
     x: &Tensor,
     g: &Tensor,
@@ -562,24 +570,6 @@ pub(super) fn group_norm_backward_composite(
         out.push(need_b.then(|| cast_dtype(g32.sum([0, 2, 3], false)?, bt.dtype())).transpose()?);
     }
     Ok(out)
-}
-
-/// Centered LayerNorm/GroupNorm backward gradient `gw - (mean(gw) - mean(xh) * c2 + xh * c2)` along `-1`.
-pub(super) fn ln_d_centered(gw: &Tensor, xh: &Tensor) -> Result<Tensor> {
-    let c2 = gw.mul(xh)?.mean(-1, true)?;
-    let c1_adj = gw.mean(-1, true)?.sub(&xh.mean(-1, true)?.mul(&c2)?)?;
-    gw.sub(&c1_adj.add(&xh.mul(&c2)?)?)
-}
-
-/// Reconstruct normalized GroupNorm activations `[groups, group_size]` in `F32` from saved `stats`.
-pub(super) fn gn_xh_grouped(
-    x32: &Tensor,
-    stats: &Tensor,
-    groups: usize,
-    group_size: usize,
-) -> Result<Tensor> {
-    let (mean, rstd_s, scale) = (stats.narrow(1, 0, 1)?, stats.narrow(1, 1, 1)?, stats.narrow(1, 2, 1)?);
-    x32.reshape([groups, group_size])?.mul(&scale)?.sub(&mean.mul(&scale)?)?.mul(&rstd_s)
 }
 
 /// Extreme-scale-safe composite GroupNorm `dx` in `F32` given upstream `du` (`[n, c, h, wi]`),

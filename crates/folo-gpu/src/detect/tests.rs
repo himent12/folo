@@ -3,20 +3,21 @@ use crate::tests::backend::{assert_close_t, dev, f16_dtypes};
 use crate::tests::{f32_bits as bits, f32_v, sg_guard};
 
 fn default_settings(reg_max: usize) -> LossSettings {
+    let tal = TalSettings {
+        topk: 4,
+        topk2: None,
+        alpha: 0.5,
+        beta: 6.0,
+        eps: 1e-9,
+        min_box_size: 0.0,
+        eps_free: false,
+        nwd_weight: 0.0,
+        stal_min_px: 0.0,
+    };
     LossSettings {
         reg_max,
         gains: [7.5, 0.5, 1.5],
-        tal: TalSettings {
-            topk: 4,
-            topk2: None,
-            alpha: 0.5,
-            beta: 6.0,
-            eps: 1e-9,
-            min_box_size: 0.0,
-            eps_free: false,
-            nwd_weight: 0.0,
-            stal_min_px: 0.0,
-        },
+        tal,
         mal_gamma: 0.0,
         cls_loss: ClsLossKind::Bce,
         vfl_alpha: 0.75,
@@ -565,18 +566,15 @@ fn check_f16_heads(dev: Device, tag: &str) {
 }
 
 #[test]
-fn detect_f16_heads_match_an_f32_cast_bit_for_bit() {
+fn detect_f16_heads_native_and_without_shader_f16_match_f32_cast() {
     let dev = dev!();
     if folo_core::backend::computes_f16(dev) {
         check_f16_heads(dev, "native f16");
     }
-}
-
-#[test]
-fn detect_f16_heads_without_shader_f16_match_an_f32_cast() {
-    let Some((ctx, dev)) = crate::tests::alloc_private_no_f16_dev() else { return };
-    check_f16_heads(dev, "without shader-f16");
-    crate::tests::assert_registered(&ctx);
+    if let Some((ctx, dev_nf)) = crate::tests::alloc_private_no_f16_dev() {
+        check_f16_heads(dev_nf, "without shader-f16");
+        crate::tests::assert_registered(&ctx);
+    }
 }
 
 /// Bit for bit on Vulkan. Elsewhere to a relative `1e-5`, because a driver may round the two widths differently.
@@ -646,9 +644,10 @@ fn detect_classification_tiles_match_the_reference_across_every_boundary() {
             assert!(target(a + 1024).0 == 10 && target(a + 1024).1 > 0.0, "positive past the first chunk");
             assert!(a == 1025 || (target(a + 1027).0 == 11 && target(a + 1027).1 < 0.0), "ignored class");
             assert!((0..b).all(|i| dense[i * a..][..a].contains(&u32::MAX)), "fully ignored anchors");
-            let got = f32_v(loss.total.backward().unwrap().get(&cx).unwrap());
-            let rel = if dt == DType::F16 { 6e-4 } else { 1e-4 };
-            let tag = format!("{dt:?} A={a} mode {m}");
+            let (got, rel) = (
+                f32_v(loss.total.backward().unwrap().get(&cx).unwrap()),
+                if dt == DType::F16 { 6e-4 } else { 1e-4 },
+            );
             check_cls_against_ref(
                 cfg,
                 &logits,
@@ -659,7 +658,7 @@ fn detect_classification_tiles_match_the_reference_across_every_boundary() {
                 None,
                 (1e-6, rel, 0.0, 1e-4),
                 1.0,
-                &tag,
+                &format!("{dt:?} A={a} mode {m}"),
             );
         }
         // The last logit of the last partial tile still reaches the overflow flag.
@@ -784,9 +783,9 @@ fn class_weights_scale_each_class_of_the_loss_and_its_gradient() {
                 1024.0,
                 &tag,
             );
-            for k in [1, 3, 4, 5, 7] {
-                assert_eq!(plain.0[k], weighted.0[k], "{tag}: stats[{k}]");
-            }
+            [1, 3, 4, 5, 7]
+                .into_iter()
+                .for_each(|k| assert_eq!(plain.0[k], weighted.0[k], "{tag}: stats[{k}]"));
         }
     }
 }

@@ -430,18 +430,9 @@ impl MultiHeadAttention {
 
         // Fast path: fused QKV + QK-RMSNorm + RoPE2d + FlashAttention (2 dispatches total, zero transpose copies).
         if rope.is_none() && kv_cache.is_none() && attn_mask.is_none() {
-            let out = qkv.fused_qkv_flash_attn(
-                h,
-                qk_norm,
-                w_q,
-                w_k,
-                eps_q,
-                eps_k,
-                rope2d_arg,
-                scale,
-                self.config.causal,
-                true,
-            )?;
+            let causal = self.config.causal;
+            let out = qkv
+                .fused_qkv_flash_attn(h, qk_norm, w_q, w_k, eps_q, eps_k, rope2d_arg, scale, causal, true)?;
             return self.out_proj.forward(&out);
         }
 
@@ -579,7 +570,11 @@ impl WindowAttention {
         // Build an on-device Swin attention mask whenever padding or cyclic shifting is active so
         // real tokens never attend to zero-padded keys and wrapped opposite borders stay isolated.
         let win_mask = if pad_h > 0 || pad_w > 0 || shift_h > 0 || shift_w > 0 {
-            Some(build_window_attn_mask(self, b, h, w, hp, wp, nh, nw, window, shift_h, shift_w, x.device())?)
+            Some(build_window_attn_mask(
+                self,
+                [b, h, w, hp, wp, nh, nw, window, shift_h, shift_w],
+                x.device(),
+            )?)
         } else {
             None
         };
@@ -655,23 +650,10 @@ pub(super) fn arange_f32(len: usize, device: folo_core::Device) -> CoreResult<Te
 }
 
 /// Build an additive `[B * nh * nw, 1, W*W, W*W]` `F32` Swin window attention mask (`0.0` allowed,
-/// `-inf` blocked) purely on `device` (zero host uploads, `ForwardPlans`-safe):
-/// - Padded positions (`orig_r >= h || orig_c >= w`) cannot be attended to or attend to real tokens.
-/// - Under cyclic shifting, tokens from opposite wrapped edges belong to distinct region IDs and
-///   never attend across the wrap boundary.
-#[allow(clippy::too_many_arguments)]
+/// `-inf` blocked) purely on `device` (zero host uploads, `ForwardPlans`-safe).
 fn build_window_attn_mask(
     kind: WindowAttention,
-    b: usize,
-    h: usize,
-    w: usize,
-    hp: usize,
-    wp: usize,
-    nh: usize,
-    nw: usize,
-    window: usize,
-    shift_h: usize,
-    shift_w: usize,
+    [b, h, w, hp, wp, nh, nw, window, shift_h, shift_w]: [usize; 10],
     device: folo_core::Device,
 ) -> CoreResult<Tensor> {
     folo_core::with_no_grad(|| -> CoreResult<Tensor> {

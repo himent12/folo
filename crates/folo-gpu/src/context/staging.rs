@@ -125,81 +125,42 @@ mod tests {
     use std::rc::Rc;
 
     #[test]
-    fn slow_buffers_are_kept_until_a_fast_one_is_found() {
+    fn staging_search_speed_sizes_and_late_map_callback() {
         let (made, alive) = (Cell::new(0), Rc::new(()));
         let first = || (0, alive.clone());
         let make = || {
             made.set(made.get() + 1);
             Some((made.get(), alive.clone()))
         };
-        assert_eq!(first_fast(20 << 20, first(), make, |_| false).0, 0);
-        assert_eq!(made.get(), 0, "a fast first one is used");
+        assert_eq!((first_fast(20 << 20, first(), make, |_| false).0, made.get()), (0, 0));
         let found = first_fast(20 << 20, first(), make, |b| b.0 < 4);
-        assert_eq!((found.0, made.get()), (4, 4));
-        assert_eq!(Rc::strong_count(&alive), 2, "the slow ones are freed with the search");
+        assert_eq!((found.0, made.get(), Rc::strong_count(&alive)), (4, 4, 2));
         drop(found);
         let most = Cell::new(0);
         let all_slow = |_: &(i32, Rc<()>)| {
             most.set(most.get().max(Rc::strong_count(&alive) - 1));
             true
         };
-        assert_eq!(first_fast(20 << 20, first(), make, all_slow).0, 0, "the first one stays");
-        assert_eq!(most.get(), 13, "12 fit the window, the 13th does not");
+        assert_eq!((first_fast(20 << 20, first(), make, all_slow).0, most.get()), (0, 13));
         for (mib, tries) in [(80, 3), (128, 2), (160, 1), (256, 1), (300, 0)] {
             made.set(0);
-            assert_eq!(first_fast(mib << 20, first(), make, |_| true).0, 0);
-            assert_eq!(made.get(), tries, "{mib} MiB");
+            assert_eq!(
+                (first_fast(mib << 20, first(), make, |_| true).0, made.get()),
+                (0, tries),
+                "{mib} MiB"
+            );
         }
-        assert_eq!(
-            first_fast(20 << 20, first(), || None, |_| true).0,
-            0,
-            "out of memory, or it can't be mapped"
-        );
-    }
+        assert_eq!(first_fast(20 << 20, first(), || None, |_| true).0, 0);
 
-    #[test]
-    fn the_speed_limit_lies_between_uncached_and_sleeping_links() {
         let second = Duration::from_secs(1);
         assert!(slow(9_000_000, second) && slow(175_000_000, second));
         assert!(!slow(1_444_000_000, second) && !slow(SAMPLE as u64, Duration::ZERO));
-    }
 
-    #[test]
-    fn a_replacement_buffer_is_mapped_and_uploads() {
-        let Some(ctx) = crate::tests::ctx() else { return };
-        let size = 5 << 20;
-        // The first is fast, the second is, or none of them.
-        for (accepted, tries) in [(1, 1), (2, 2), (u64::MAX, WINDOW / size + 1)] {
-            let mut checked = 0;
-            let is_slow = |buf: &wgpu::Buffer| {
-                let mut view = buf.slice(..SAMPLE as u64).get_mapped_range_mut().unwrap();
-                view.slice(..).copy_from_slice(&[7; SAMPLE]);
-                assert!(
-                    buf.slice(SAMPLE as u64..).get_mapped_range_mut().is_err(),
-                    "only the sample is mapped"
-                );
-                checked += 1;
-                checked < accepted
-            };
-            let buf = ctx.checked_staging("folo-gpu staging test", size, is_slow).unwrap();
-            assert_eq!(checked, tries);
-            let bytes: Vec<u8> = (0..size as u32 / 4).flat_map(u32::to_le_bytes).collect();
-            buf.slice(..).get_mapped_range_mut().unwrap().slice(..).copy_from_slice(&bytes);
-            buf.unmap();
-            let out = ctx.alloc(size).unwrap();
-            ctx.copy_recorded(&buf, 0, out.raw(), 0, size);
-            assert!(ctx.read(out.raw(), 0, size).unwrap() == bytes);
-        }
-    }
-
-    #[test]
-    fn staging_buffers_never_fill_a_memory_block() {
         const KIB: u64 = 1 << 10;
         let mut sizes: Vec<u64> =
             (1024..=16 * 1024).step_by(256).map(|k| staging_size(k * KIB, u64::MAX)).collect();
         sizes.dedup();
         assert_eq!(sizes.len(), 17, "quarter steps from 1 to 16 MiB");
-        // All ways to place up to four of them, as many as are kept, in one block.
         for block in (2..=7).map(|n| (KIB * KIB) << n) {
             let mut used = vec![0];
             for _ in 0..4 {
@@ -214,20 +175,64 @@ mod tests {
             }
         }
         let max = 16 * KIB * KIB;
-        assert_eq!(staging_size(max, max), max, "never above the limit of the device");
-        assert_eq!(staging_size(max - 4, max), max);
-        assert_eq!(staging_size(max + 1, max), max + 1, "the caller checks the limit");
+        assert_eq!(
+            (staging_size(max, max), staging_size(max - 4, max), staging_size(max + 1, max)),
+            (max, max, max + 1)
+        );
+        let sz = |mib: u64| staging_size(mib << 20, u64::MAX);
+        assert_eq!(
+            (sz(16), staging_size((16 << 20) + 1, u64::MAX), staging_size(u64::MAX, u64::MAX)),
+            ((16 << 20) + 256, 20 << 20, u64::MAX)
+        );
+        for mib in [20, 32, 48, 64, 128] {
+            assert_eq!(sz(mib), mib << 20);
+        }
+
+        let (done, mapped) = mpsc::channel();
+        let mut polls = 0;
+        assert!(wait_mapped(&mapped, || {
+            polls += 1;
+            if polls == 3 {
+                done.send(true).unwrap();
+            }
+            true
+        }));
+        assert_eq!(polls, 3);
+        done.send(false).unwrap();
+        assert!(!wait_mapped(&mapped, || true) && !wait_mapped(&mapped, || false));
+        drop(done);
+        assert!(!wait_mapped(&mapped, || true));
     }
 
     #[test]
-    fn only_staging_buffers_up_to_16_mib_have_unused_bytes() {
-        let size = |mib: u64| staging_size(mib << 20, u64::MAX);
-        assert_eq!(size(16), (16 << 20) + 256);
-        assert_eq!(staging_size((16 << 20) + 1, u64::MAX), 20 << 20, "the next class is exact");
-        for mib in [20, 32, 48, 64, 128] {
-            assert_eq!(size(mib), mib << 20);
+    fn a_replacement_buffer_is_mapped_and_uploads() {
+        let Some(ctx) = crate::tests::ctx() else { return };
+        let size = 5 << 20;
+        for (accepted, tries) in [(1, 1), (2, 2), (u64::MAX, WINDOW / size + 1)] {
+            let mut checked = 0;
+            let buf = ctx
+                .checked_staging("folo-gpu staging test", size, |buf| {
+                    buf.slice(..SAMPLE as u64)
+                        .get_mapped_range_mut()
+                        .unwrap()
+                        .slice(..)
+                        .copy_from_slice(&[7; SAMPLE]);
+                    assert!(
+                        buf.slice(SAMPLE as u64..).get_mapped_range_mut().is_err(),
+                        "only the sample is mapped"
+                    );
+                    checked += 1;
+                    checked < accepted
+                })
+                .unwrap();
+            assert_eq!(checked, tries);
+            let bytes: Vec<u8> = (0..size as u32 / 4).flat_map(u32::to_le_bytes).collect();
+            buf.slice(..).get_mapped_range_mut().unwrap().slice(..).copy_from_slice(&bytes);
+            buf.unmap();
+            let out = ctx.alloc(size).unwrap();
+            ctx.copy_recorded(&buf, 0, out.raw(), 0, size);
+            assert!(ctx.read(out.raw(), 0, size).unwrap() == bytes);
         }
-        assert_eq!(staging_size(u64::MAX, u64::MAX), u64::MAX);
     }
 
     #[test]
@@ -240,8 +245,6 @@ mod tests {
             eprintln!("note: skipping, this backend doesn't report its memory blocks");
             return;
         }
-        // With Vulkan, wgpu's first upload block has 4 MiB and each further one twice as much. While the first two are in
-        // use, a staging buffer of 10 MiB gets the third. Exactly 6 MiB would fill the rest of it.
         let others =
             [3, 5].map(|mib| ctx.try_create_buf_oom("folo-gpu other upload", mib << 20, USAGE, false));
         let staged = [10, 6].map(|mib| ctx.stage(&vec![1; mib << 20]).unwrap());
@@ -255,25 +258,5 @@ mod tests {
         }
         assert_eq!(ctx.read(target.raw(), 0, 256).unwrap(), [3; 256]);
         drop(staged);
-    }
-
-    #[test]
-    fn a_late_map_callback_is_waited_for() {
-        let (done, mapped) = mpsc::channel();
-        let mut polls = 0;
-        let third = || {
-            polls += 1;
-            if polls == 3 {
-                done.send(true).unwrap();
-            }
-            true
-        };
-        assert!(wait_mapped(&mapped, third), "another thread runs the callback after this one's second poll");
-        assert_eq!(polls, 3);
-        done.send(false).unwrap();
-        assert!(!wait_mapped(&mapped, || true), "mapping failed");
-        assert!(!wait_mapped(&mapped, || false), "the device is lost");
-        drop(done);
-        assert!(!wait_mapped(&mapped, || true), "the callback was dropped");
     }
 }

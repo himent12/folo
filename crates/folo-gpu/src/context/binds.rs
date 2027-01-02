@@ -29,7 +29,6 @@ impl Hasher for Fx {
             self.add(u64::from_le_bytes(w));
         }
     }
-
     fn write_u8(&mut self, n: u8) {
         self.add(n as u64);
     }
@@ -45,7 +44,6 @@ impl Hasher for Fx {
     fn write_usize(&mut self, n: usize) {
         self.add(n as u64);
     }
-
     fn finish(&self) -> u64 {
         self.0.rotate_left(26)
     }
@@ -60,6 +58,21 @@ pub(crate) fn id_of(h: &impl Hash) -> u64 {
     let mut s = Fx::default();
     h.hash(&mut s);
     s.finish()
+}
+fn key(layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, buffers: &[&wgpu::Buffer]) -> u64 {
+    let mut s = Fx::default();
+    layout.hash(&mut s);
+    uniform.hash(&mut s);
+    buffers.hash(&mut s);
+    s.finish()
+}
+pub(super) fn create(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+    buffers: &[&wgpu::Buffer],
+) -> wgpu::BindGroup {
+    create_with(device, layout, uniform, buffers.len(), |i| buffers[i].as_entire_binding())
 }
 
 struct Entry {
@@ -176,7 +189,6 @@ impl BindCache {
     ) {
         self.with_get(device, layout, uniform, buffers, cacheable, created, |_| ());
     }
-
     fn roll(&mut self) {
         if self.cur.len() < GENERATION {
             return;
@@ -185,7 +197,6 @@ impl BindCache {
             self.unindex(k, &e.ids);
         }
     }
-
     fn unindex(&mut self, key: u64, ids: &[u64]) {
         for id in ids {
             if let Some(keys) = self.users.get_mut(id) {
@@ -196,7 +207,6 @@ impl BindCache {
             }
         }
     }
-
     pub(crate) fn retire(&mut self, ids: &FxSet) {
         for id in ids {
             let Some(keys) = self.users.remove(id) else { continue };
@@ -207,23 +217,16 @@ impl BindCache {
             }
         }
     }
-
     pub(crate) fn clear(&mut self) {
         self.cur.clear();
         self.old.clear();
         self.users.clear();
         self.seen.clear();
     }
-
-    pub(crate) fn len(&self) -> usize {
-        self.cur.len() + self.old.len()
+    crate::short_fns! {
+        pub(crate) fn len(&self) -> usize => self.cur.len() + self.old.len();
+        #[cfg(test)] pub(crate) fn index_size(&self) -> (usize, usize) => (self.users.len(), self.users.values().map(HashSet::len).sum());
     }
-
-    #[cfg(test)]
-    pub(crate) fn index_size(&self) -> (usize, usize) {
-        (self.users.len(), self.users.values().map(HashSet::len).sum())
-    }
-
     #[cfg(test)]
     pub(crate) fn holds(
         &self,
@@ -241,14 +244,6 @@ impl BindCache {
             None
         }
     }
-}
-
-fn key(layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, buffers: &[&wgpu::Buffer]) -> u64 {
-    let mut s = Fx::default();
-    layout.hash(&mut s);
-    uniform.hash(&mut s);
-    buffers.hash(&mut s);
-    s.finish()
 }
 
 const INLINE_ENTRIES: usize = 24;
@@ -287,13 +282,4 @@ pub(super) fn create_with<'a>(
     entries.push(uniform_entry());
     entries.extend((0..count).map(|i| wgpu::BindGroupEntry { binding: i as u32 + 1, resource: entry(i) }));
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
-}
-
-pub(super) fn create(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    uniform: &wgpu::Buffer,
-    buffers: &[&wgpu::Buffer],
-) -> wgpu::BindGroup {
-    create_with(device, layout, uniform, buffers.len(), |i| buffers[i].as_entire_binding())
 }

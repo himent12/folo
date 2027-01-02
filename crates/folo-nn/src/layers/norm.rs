@@ -19,7 +19,6 @@ fn validate_eps(op: &str, eps: f64) -> Result<()> {
     );
     Ok(())
 }
-
 fn validate_opt_1d(op: &str, name: &str, t: &Option<Tensor>, len: usize) -> Result<()> {
     if let Some(t) = t {
         invalid_if!(!t.dtype().is_float(), "{op}: {name} must be floating-point, got {}", t.dtype());
@@ -27,12 +26,10 @@ fn validate_opt_1d(op: &str, name: &str, t: &Option<Tensor>, len: usize) -> Resu
     }
     Ok(())
 }
-
 fn validate_positive_dim(op: &str, dim: usize) -> Result<()> {
     invalid_if!(dim == 0, "{op}: dim must be > 0");
     Ok(())
 }
-
 fn validate_group_dims(num_groups: usize, num_channels: usize) -> Result<()> {
     invalid_if!(
         num_groups == 0 || num_channels == 0,
@@ -44,7 +41,6 @@ fn validate_group_dims(num_groups: usize, num_channels: usize) -> Result<()> {
     );
     Ok(())
 }
-
 fn validate_nchw(x: &Tensor, num_channels: usize) -> Result<()> {
     let (_, c, _, _) = x
         .dims4()
@@ -52,23 +48,20 @@ fn validate_nchw(x: &Tensor, num_channels: usize) -> Result<()> {
     invalid_if!(c != num_channels, "GroupNorm: input has {c} channels, expected {num_channels}");
     Ok(())
 }
-
 fn validate_last_dim(op: &str, x: &Tensor, dim: usize, min_rank: usize) -> Result<()> {
     invalid_if!(x.rank() < min_rank, "{op}: expected rank >= {min_rank} input, got {:?}", x.dims());
     let last = *x.dims().last().expect("rank >= min_rank >= 1");
     invalid_if!(last != dim, "{op}: input {:?} has last dim {last}, expected {dim}", x.dims());
     Ok(())
 }
-
 fn align_mod_dtype(x: &Tensor, p: Option<&Tensor>) -> Result<Option<Tensor>> {
     let Some(t) = p else { return Ok(None) };
-    if x.dtype() == DType::F32 && t.dtype() == DType::F16 {
-        Ok(Some(t.to_dtype(DType::F32)?))
+    Ok(Some(if x.dtype() == DType::F32 && t.dtype() == DType::F16 {
+        t.to_dtype(DType::F32)?
     } else {
-        Ok(Some(t.clone()))
-    }
+        t.clone()
+    }))
 }
-
 fn set_affine(weight: &mut Option<Tensor>, bias: Option<&mut Option<Tensor>>, dim: usize, on: bool) {
     if on {
         weight.get_or_insert_with(|| Tensor::ones([dim]).requires_grad_());
@@ -82,7 +75,6 @@ fn set_affine(weight: &mut Option<Tensor>, bias: Option<&mut Option<Tensor>>, di
         }
     }
 }
-
 fn visit_affine(
     weight: Option<&Tensor>,
     bias: Option<&Tensor>,
@@ -100,49 +92,24 @@ macro_rules! impl_norm_common {
     ($ty:ident, $op:literal, $dim_field:ident, $has_bias:tt) => {
         impl $ty {
             /// Set the numerical stability epsilon (`eps >= 0` and finite).
-            pub fn eps(mut self, eps: f64) -> Result<Self> {
-                validate_eps($op, eps)?;
-                self.eps = eps;
-                Ok(self)
-            }
+            pub fn eps(mut self, eps: f64) -> Result<Self> { validate_eps($op, eps)?; self.eps = eps; Ok(self) }
             /// Enable or disable learnable affine parameters.
-            pub fn affine(mut self, on: bool) -> Self {
-                impl_norm_common!(@set_affine self, on, $dim_field, $has_bias);
-                self
-            }
+            pub fn affine(mut self, on: bool) -> Self { impl_norm_common!(@set_affine self, on, $dim_field, $has_bias); self }
             /// Configured epsilon.
-            pub fn epsilon(&self) -> f64 {
-                self.eps
-            }
+            pub fn epsilon(&self) -> f64 { self.eps }
             /// True if learnable affine parameters are present.
-            pub fn is_affine(&self) -> bool {
-                impl_norm_common!(@is_affine self, $has_bias)
-            }
+            pub fn is_affine(&self) -> bool { impl_norm_common!(@is_affine self, $has_bias) }
         }
         impl Module for $ty {
-            fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-                impl_norm_common!(@visit self, f, $has_bias);
-            }
+            fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) { impl_norm_common!(@visit self, f, $has_bias); }
         }
     };
-    (@set_affine $self:ident, $on:ident, $dim:ident, bias) => {
-        set_affine(&mut $self.weight, Some(&mut $self.bias), $self.$dim, $on)
-    };
-    (@set_affine $self:ident, $on:ident, $dim:ident, weight_only) => {
-        set_affine(&mut $self.weight, None, $self.$dim, $on)
-    };
-    (@is_affine $self:ident, bias) => {
-        $self.weight.is_some() || $self.bias.is_some()
-    };
-    (@is_affine $self:ident, weight_only) => {
-        $self.weight.is_some()
-    };
-    (@visit $self:ident, $f:ident, bias) => {
-        visit_affine($self.weight.as_ref(), $self.bias.as_ref(), $f)
-    };
-    (@visit $self:ident, $f:ident, weight_only) => {
-        visit_affine($self.weight.as_ref(), None, $f)
-    };
+    (@set_affine $s:ident, $on:ident, $d:ident, bias) => { set_affine(&mut $s.weight, Some(&mut $s.bias), $s.$d, $on) };
+    (@set_affine $s:ident, $on:ident, $d:ident, weight_only) => { set_affine(&mut $s.weight, None, $s.$d, $on) };
+    (@is_affine $s:ident, bias) => { $s.weight.is_some() || $s.bias.is_some() };
+    (@is_affine $s:ident, weight_only) => { $s.weight.is_some() };
+    (@visit $s:ident, $f:ident, bias) => { visit_affine($s.weight.as_ref(), $s.bias.as_ref(), $f) };
+    (@visit $s:ident, $f:ident, weight_only) => { visit_affine($s.weight.as_ref(), None, $f) };
 }
 
 /// Group normalisation over `NCHW` tensors (`[N, C, H, W]`).
@@ -157,7 +124,6 @@ pub struct GroupNorm {
     num_channels: usize,
     eps: f64,
 }
-
 impl_norm_common!(GroupNorm, "GroupNorm", num_channels, bias);
 
 impl GroupNorm {
@@ -172,7 +138,6 @@ impl GroupNorm {
             eps: GROUP_NORM_EPS,
         })
     }
-
     /// Construct from existing optional `[num_channels]` affine tensors.
     pub fn from_tensors(
         num_groups: usize,
@@ -187,22 +152,14 @@ impl GroupNorm {
         validate_opt_1d("GroupNorm", "bias", &bias, num_channels)?;
         Ok(Self { weight, bias, num_groups, num_channels, eps })
     }
-
-    /// Number of channel groups.
-    pub fn num_groups(&self) -> usize {
-        self.num_groups
+    crate::short_fns! {
+        pub fn num_groups(&self) -> usize => self.num_groups => "Number of channel groups.";
+        pub fn num_channels(&self) -> usize => self.num_channels => "Expected channel count `C`.";
     }
-
-    /// Expected channel count `C`.
-    pub fn num_channels(&self) -> usize {
-        self.num_channels
-    }
-
     /// Run GroupNorm followed by fused activation (`None`, `Gelu`, or `Silu`).
     pub fn forward_act(&self, x: &Tensor, act: NormAct) -> Result<Tensor> {
         self.forward_film_act(x, None, None, act)
     }
-
     /// Run GroupNorm followed by fused FiLM modulation `(1 + scale) * y + shift` and activation
     /// (`None`, `Gelu`, or `Silu`) in a single GPU dispatch.
     pub fn forward_film_act(
@@ -244,7 +201,6 @@ pub struct LayerNorm {
     dim: usize,
     eps: f64,
 }
-
 impl_norm_common!(LayerNorm, "LayerNorm", dim, bias);
 
 impl LayerNorm {
@@ -258,7 +214,6 @@ impl LayerNorm {
             eps: LAYER_NORM_EPS,
         })
     }
-
     /// Construct from existing optional `[dim]` affine tensors.
     pub fn from_tensors(dim: usize, weight: Option<Tensor>, bias: Option<Tensor>, eps: f64) -> Result<Self> {
         validate_positive_dim("LayerNorm", dim)?;
@@ -267,12 +222,10 @@ impl LayerNorm {
         validate_opt_1d("LayerNorm", "bias", &bias, dim)?;
         Ok(Self { weight, bias, dim, eps })
     }
-
     /// Normalised feature dimension.
     pub fn dim(&self) -> usize {
         self.dim
     }
-
     /// Run LayerNorm followed by fused per-batch AdaLN modulation `(1 + scale) * y + shift` over
     /// `[B, ..., dim]` in a single GPU dispatch.
     pub fn forward_adaln(
@@ -309,7 +262,6 @@ pub struct RmsNorm {
     dim: usize,
     eps: f64,
 }
-
 impl_norm_common!(RmsNorm, "RmsNorm", dim, weight_only);
 
 impl RmsNorm {
@@ -318,7 +270,6 @@ impl RmsNorm {
         validate_positive_dim("RmsNorm", dim)?;
         Ok(Self { weight: Some(Tensor::ones([dim]).requires_grad_()), dim, eps: RMS_NORM_EPS })
     }
-
     /// Construct from an existing optional `[dim]` scale tensor.
     pub fn from_tensors(dim: usize, weight: Option<Tensor>, eps: f64) -> Result<Self> {
         validate_positive_dim("RmsNorm", dim)?;
@@ -326,7 +277,6 @@ impl RmsNorm {
         validate_opt_1d("RmsNorm", "weight", &weight, dim)?;
         Ok(Self { weight, dim, eps })
     }
-
     /// Normalised feature dimension.
     pub fn dim(&self) -> usize {
         self.dim

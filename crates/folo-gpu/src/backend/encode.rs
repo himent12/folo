@@ -32,7 +32,6 @@ fn mat_operand(rows: usize, cols: usize, rs: usize, cs: usize) -> Option<(bool, 
     let (rs2, cs2) = (if rows == 1 { 1 } else { rs }, if cols == 1 { rows } else { cs });
     (rs2 == 1 && cs2 >= rows).then_some((true, cs2))
 }
-
 /// Returns [`ConvInput`] if `v` is an NCHW view with contiguous `C·H·W` images separated by at least `C·H·W`.
 pub(crate) fn conv_input(v: &View<'_>) -> Option<ConvInput> {
     let (d, s) = (v.layout.dims(), v.layout.strides());
@@ -40,12 +39,11 @@ pub(crate) fn conv_input(v: &View<'_>) -> Option<ConvInput> {
         return None;
     }
     let (n, c, h, w) = (d[0], d[1], d[2], d[3]);
-    let image = c * h * w;
-    let inner = (w <= 1 || s[3] == 1) && (h <= 1 || s[2] == w) && (c <= 1 || s[1] == h * w);
+    let (image, inner) =
+        (c * h * w, (w <= 1 || s[3] == 1) && (h <= 1 || s[2] == w) && (c <= 1 || s[1] == h * w));
     let n_stride = if n <= 1 { image } else { s[0] };
     (inner && n_stride >= image).then_some(ConvInput { offset: v.layout.offset(), n_stride })
 }
-
 pub(super) fn conv_out_len(d: &Conv2dDesc) -> Result<((usize, usize), usize)> {
     let (oh, ow) = d.output().core()?;
     Ok(((oh, ow), crate::kernels::prod(&[d.n, d.c_out, oh, ow]).core()?))
@@ -123,7 +121,6 @@ impl GpuBackend {
         let (n, c, h, w) = nchw(x.shape());
         Ok(BnDesc { n, c, hw: h * w, act, dtype: kdt(x.storage.dtype()) })
     }
-
     pub(super) fn via_f32(
         &self,
         x: View<'_>,
@@ -136,7 +133,6 @@ impl GpuBackend {
         let out = f(View::new(&tmp, &Layout::contiguous(x.shape().clone())))?;
         self.cast_whole(&out, CoreDType::F16)
     }
-
     pub(super) fn run_scatter(
         &self,
         op: &'static str,
@@ -146,8 +142,7 @@ impl GpuBackend {
         src: View<'_>,
         di: Option<usize>,
     ) -> Result<Storage> {
-        let dims = split3(x.shape().dims(), dim);
-        let out = self.copy_strided(x)?;
+        let (dims, out) = (split3(x.shape().dims(), dim), self.copy_strided(x)?);
         let ((id, i64), sd) = (self.indices(&idx, op)?, self.dense(&src)?);
         let (ix, ob) = (Indices { buf: id.raw(), i64, len: idx.layout.numel() }, self.storage_buf(&out)?);
         match di {
@@ -157,7 +152,6 @@ impl GpuBackend {
         .core()?;
         Ok(out)
     }
-
     pub(super) fn run_gather(
         &self,
         op: &'static str,
@@ -167,8 +161,7 @@ impl GpuBackend {
         di: Option<usize>,
     ) -> Result<Storage> {
         let (dtype, dims, l) = (x.storage.dtype(), split3(x.shape().dims(), dim), idx.layout.numel());
-        let len = if di.is_some() { l } else { dims.0 * l * dims.2 };
-        self.alloc_wrap(dtype, len, |out| {
+        self.alloc_wrap(dtype, if di.is_some() { l } else { dims.0 * l * dims.2 }, |out| {
             let ((id, i64), xd) = (self.indices(&idx, op)?, self.dense(&x)?);
             let ix = Indices { buf: id.raw(), i64, len: l };
             match di {
@@ -178,7 +171,6 @@ impl GpuBackend {
             .core()
         })
     }
-
     pub(super) fn pool_setup(
         &self,
         x: &View<'_>,
@@ -186,10 +178,8 @@ impl GpuBackend {
     ) -> Result<((usize, usize, usize), pool_grad::Pool2d, usize)> {
         let ((n, c, h, w), win) = (nchw(x.shape()), pool2d(p));
         let (oh, ow) = win.output(h, w).core()?;
-        let len = crate::kernels::prod(&[n, c, oh, ow]).core()?;
-        Ok(((n * c, h, w), win, len))
+        Ok(((n * c, h, w), win, crate::kernels::prod(&[n, c, oh, ow]).core()?))
     }
-
     pub(super) fn ew<const N: usize>(
         &self,
         op: EwOp,
@@ -209,7 +199,6 @@ impl GpuBackend {
         ew::elementwise(&self.ctx, op, out_shape.dims(), &ins, out.raw(), kdt(dtype)).core()?;
         Ok(self.wrap(dtype, n, out))
     }
-
     pub(super) fn conv_desc(&self, x: &Shape, w: &Shape, p: &Conv2dParams, dtype: CoreDType) -> Conv2dDesc {
         let ((n, c_in, h, wi), (c_out, _, kh, kw)) = (nchw(x), nchw(w));
         Conv2dDesc {
@@ -228,6 +217,67 @@ impl GpuBackend {
             act: GpuUnary::Identity,
             dtype: kdt(dtype),
         }
+    }
+    /// Runs `f(d, x, out)` in batch slices when `N · groups` exceeds 65535 workgroup z-layers.
+    pub(super) fn conv_by_batch(
+        &self,
+        d: &Conv2dDesc,
+        (x, x_per): (&wgpu::Buffer, usize),
+        (out, out_per): (&wgpu::Buffer, usize),
+        f: impl Fn(&Conv2dDesc, &wgpu::Buffer, &wgpu::Buffer) -> std::result::Result<(), GpuError>,
+    ) -> Result<()> {
+        let piece = match 65535 / d.groups.max(1) {
+            p @ 0..=1 => p,
+            p => p & !1,
+        };
+        if d.n * d.groups <= 65535 || piece == 0 {
+            return f(d, x, out).core();
+        }
+        self.run_chunked_batch(d.dtype, d.n, piece, (x_per, out_per), x, out, |pn, tx, to| {
+            f(&Conv2dDesc { n: pn, ..d.clone() }, tx, to).core()
+        })
+    }
+    pub(super) fn run_matmul_as(
+        &self,
+        a: View<'_>,
+        b: View<'_>,
+        alpha: f32,
+        out_dtype: CoreDType,
+    ) -> Result<Storage> {
+        const OP: &str = "matmul_as";
+        let in_dtype = a.storage.dtype();
+        check_float_dt(OP, in_dtype)?;
+        check_dtype_eq(OP, in_dtype, b.storage.dtype())?;
+        check_float_dt(OP, out_dtype)?;
+        if !self.computes_f16() && in_dtype == CoreDType::F16 {
+            let (a32, b32) = (self.cast(a, CoreDType::F32)?, self.cast(b, CoreDType::F32)?);
+            let (la, lb) = (Layout::contiguous(a.shape().clone()), Layout::contiguous(b.shape().clone()));
+            let tmp =
+                self.run_matmul_as(View::new(&a32, &la), View::new(&b32, &lb), alpha, CoreDType::F32)?;
+            return if out_dtype == CoreDType::F32 { Ok(tmp) } else { self.cast_whole(&tmp, CoreDType::F16) };
+        } else if in_dtype == CoreDType::F32 && out_dtype == CoreDType::F16 {
+            let tmp = self.run_matmul_as(a, b, alpha, CoreDType::F32)?;
+            return self.cast_whole(&tmp, CoreDType::F16);
+        }
+        self.encode_matmul(OP, a, b, alpha, out_dtype)
+    }
+    pub(super) fn run_u8_to_float_scale(
+        &self,
+        input: View<'_>,
+        scale: f32,
+        out_dtype: CoreDType,
+    ) -> Result<Storage> {
+        const OP: &str = "u8_to_float_scale";
+        self.check_fits(&input, OP)?;
+        check_dtype_eq(OP, CoreDType::U8, input.storage.dtype())?;
+        check_gpu_float(&self.ctx, out_dtype, OP)?;
+        let n = input.layout.numel();
+        let _p = profile::scope(|| format!("u8_scale {out_dtype} {n}"));
+        self.alloc_wrap_nonempty(out_dtype, n, |out| {
+            let (src, src_offset) = self.contiguous_or_dense(&input)?;
+            vision::u8_to_float_scale(&self.ctx, src.raw(), out, n, src_offset, 0, scale, kdt(out_dtype))
+                .core()
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -254,26 +304,6 @@ impl GpuBackend {
             strided::scatter_strided(&self.ctx, el, to.raw(), &ov, dst, &out_s).core()?;
         }
         Ok(())
-    }
-
-    /// Runs `f(d, x, out)` in batch slices when `N · groups` exceeds 65535 workgroup z-layers.
-    pub(super) fn conv_by_batch(
-        &self,
-        d: &Conv2dDesc,
-        (x, x_per): (&wgpu::Buffer, usize),
-        (out, out_per): (&wgpu::Buffer, usize),
-        f: impl Fn(&Conv2dDesc, &wgpu::Buffer, &wgpu::Buffer) -> std::result::Result<(), GpuError>,
-    ) -> Result<()> {
-        let piece = match 65535 / d.groups.max(1) {
-            p @ 0..=1 => p,
-            p => p & !1,
-        };
-        if d.n * d.groups <= 65535 || piece == 0 {
-            return f(d, x, out).core();
-        }
-        self.run_chunked_batch(d.dtype, d.n, piece, (x_per, out_per), x, out, |pn, tx, to| {
-            f(&Conv2dDesc { n: pn, ..d.clone() }, tx, to).core()
-        })
     }
 
     /// Encodes `alpha * (a @ b)` into `out` (`out_dtype` matches `a` or is `F32` for `F16` inputs).
@@ -370,32 +400,6 @@ impl GpuBackend {
         })
     }
 
-    pub(super) fn run_matmul_as(
-        &self,
-        a: View<'_>,
-        b: View<'_>,
-        alpha: f32,
-        out_dtype: CoreDType,
-    ) -> Result<Storage> {
-        const OP: &str = "matmul_as";
-        let in_dtype = a.storage.dtype();
-        check_float_dt(OP, in_dtype)?;
-        check_dtype_eq(OP, in_dtype, b.storage.dtype())?;
-        check_float_dt(OP, out_dtype)?;
-        if !self.computes_f16() && in_dtype == CoreDType::F16 {
-            let (a32, b32) = (self.cast(a, CoreDType::F32)?, self.cast(b, CoreDType::F32)?);
-            let (la, lb) = (Layout::contiguous(a.shape().clone()), Layout::contiguous(b.shape().clone()));
-            let tmp =
-                self.run_matmul_as(View::new(&a32, &la), View::new(&b32, &lb), alpha, CoreDType::F32)?;
-            return if out_dtype == CoreDType::F32 { Ok(tmp) } else { self.cast_whole(&tmp, CoreDType::F16) };
-        }
-        if in_dtype == CoreDType::F32 && out_dtype == CoreDType::F16 {
-            let tmp = self.run_matmul_as(a, b, alpha, CoreDType::F32)?;
-            return self.cast_whole(&tmp, CoreDType::F16);
-        }
-        self.encode_matmul(OP, a, b, alpha, out_dtype)
-    }
-
     /// Direct zero-cleared `index_select` or `gather` backward (`F32` and `F16`).
     ///
     /// For `F16` gradients (on both `shader_f16` and non-`shader_f16` adapters), casts `grad` to
@@ -463,25 +467,6 @@ impl GpuBackend {
         }
         self.alloc_wrap(CoreDType::F16, len, |out| {
             strided::cast(&self.ctx, acc.raw(), Elem::F32, 0, out, Elem::F16, len).core()
-        })
-    }
-
-    pub(super) fn run_u8_to_float_scale(
-        &self,
-        input: View<'_>,
-        scale: f32,
-        out_dtype: CoreDType,
-    ) -> Result<Storage> {
-        const OP: &str = "u8_to_float_scale";
-        self.check_fits(&input, OP)?;
-        check_dtype_eq(OP, CoreDType::U8, input.storage.dtype())?;
-        check_gpu_float(&self.ctx, out_dtype, OP)?;
-        let n = input.layout.numel();
-        let _p = profile::scope(|| format!("u8_scale {out_dtype} {n}"));
-        self.alloc_wrap_nonempty(out_dtype, n, |out| {
-            let (src, src_offset) = self.contiguous_or_dense(&input)?;
-            vision::u8_to_float_scale(&self.ctx, src.raw(), out, n, src_offset, 0, scale, kdt(out_dtype))
-                .core()
         })
     }
 

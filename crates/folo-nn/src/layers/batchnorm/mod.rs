@@ -44,7 +44,6 @@ impl BatchNorm2d {
     pub fn new(channels: usize) -> Self {
         Self::with_options(channels, BN_EPS, BN_MOMENTUM)
     }
-
     /// `channels` with an explicit `eps` and `momentum`.
     pub fn with_options(channels: usize, eps: f64, momentum: f64) -> Self {
         Self {
@@ -57,7 +56,6 @@ impl BatchNorm2d {
             mode: Mode::new(),
         }
     }
-
     /// A BatchNorm over existing `[C]` `F32` tensors.
     pub fn from_tensors(
         weight: Tensor,
@@ -83,12 +81,10 @@ impl BatchNorm2d {
         }
         Ok(Self { weight, bias, running_mean, running_var, eps, momentum, mode: Mode::new() })
     }
-
     /// Number of channels.
     pub fn channels(&self) -> usize {
         self.weight.numel()
     }
-
     fn check_input(&self, x: &Tensor) -> Result<(usize, usize)> {
         let (n, c, h, w) = x
             .dims4()
@@ -100,16 +96,12 @@ impl BatchNorm2d {
         );
         Ok((c, n * h * w))
     }
-
     /// Per-channel `(scale, shift)` for evaluation: `scale = γ / sqrt(running_var + eps)`,
     /// `shift = β − running_mean · scale`.
     pub fn eval_scale_shift(&self) -> Result<(Tensor, Tensor)> {
-        let inv = self.running_var.add_scalar(self.eps as f32)?.rsqrt()?;
-        let scale = self.weight.mul(&inv)?;
-        let shift = self.bias.sub(&self.running_mean.mul(&scale)?)?;
-        Ok((scale, shift))
+        let scale = self.weight.mul(&self.running_var.add_scalar(self.eps as f32)?.rsqrt()?)?;
+        Ok((scale.clone(), self.bias.sub(&self.running_mean.mul(&scale)?)?))
     }
-
     /// `act(BatchNorm(x))`, fusing activation and running-stats update where supported.
     pub fn forward_act(&self, x: &Tensor, act: Activation) -> Result<Tensor> {
         if self.mode.is_training() && !x.device().is_cpu() {
@@ -127,24 +119,23 @@ impl BatchNorm2d {
         let (y, applied) = self.forward_plain(x, act)?;
         if applied { Ok(y) } else { act.forward(&y) }
     }
-
     fn train_fused(&self, x: &Tensor, act: Option<UnaryOp>) -> Result<Option<Tensor>> {
         let running =
             is_bn_stats_update_enabled().then_some((&self.running_mean, &self.running_var, self.momentum));
         let Some(out) = x.batch_norm_act_train(&self.weight, &self.bias, self.eps, act, running)? else {
             return Ok(None);
         };
-        let (xd, w, b) = (x.detach(), self.weight.detach(), self.bias.detach());
-        let (mean, invstd) = (out.mean, out.invstd);
-        // The backward reads the inputs, not `y`: a consumer that does not save `y` either lets it go.
-        let inputs = [x, &self.weight, &self.bias];
-        let y = Tensor::custom_op_only_saved("batch_norm2d_act", &inputs, &inputs, out.y, move |g| {
+        let ((xd, w, b), (mean, invstd), inputs) = (
+            (x.detach(), self.weight.detach(), self.bias.detach()),
+            (out.mean, out.invstd),
+            [x, &self.weight, &self.bias],
+        );
+        Ok(Some(Tensor::custom_op_only_saved("batch_norm2d_act", &inputs, &inputs, out.y, move |g| {
             let (dx, dw, db) = xd.batch_norm_act_train_backward(g, &w, &b, &mean, &invstd, act)?.ok_or(
                 folo_core::Error::NotSupported { op: "batch_norm_act_train_backward", backend: "?" },
             )?;
             Ok(vec![Some(dx), Some(dw), Some(db)])
-        })?;
-        Ok(Some(y))
+        })?))
     }
 
     fn forward_plain(&self, x: &Tensor, act: Activation) -> Result<(Tensor, bool)> {

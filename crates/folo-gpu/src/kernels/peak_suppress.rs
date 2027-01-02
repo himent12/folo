@@ -11,8 +11,8 @@
 
 use super::detect::common_prelude;
 use super::{
-    WGSL_ISNAN1, check_buf, check_dtypes, check_storage_slots, emit_binds, prod, push_uz, scalar_io,
-    spec_f16_flags, strided, use_subgroups, wg256_entry, wg256_reduce_sum_fn,
+    WGSL_ISNAN1, check_buf, check_dtypes, check_storage_slots, emit_binds, kernel_defs, prod, push_uz,
+    scalar_io, spec_f16_flags, strided, use_subgroups, wg256_entry, wg256_reduce_sum_fn,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -224,17 +224,14 @@ fn gen_bwd_gate(spec: &Spec) -> String {
 
 use Access::{Read as R, ReadWrite as RW};
 
-static PEAK_SUPPRESS_FWD: KernelDef = KernelDef::generated("peak_suppress_fwd", &[R, R, R, RW], gen_fwd);
-static PEAK_SUPPRESS_BWD_CLS: KernelDef =
-    KernelDef::generated("peak_suppress_bwd_cls", &[R, R, R, R, RW], |s| gen_bwd_cls_impl(s, false));
-static PEAK_SUPPRESS_BWD_CLS_ALPHA: KernelDef =
-    KernelDef::generated("peak_suppress_bwd_cls_alpha", &[R, R, R, R, RW, RW], |s| gen_bwd_cls_impl(s, true));
-static PEAK_SUPPRESS_BWD_ALPHA_PART: KernelDef =
-    KernelDef::generated("peak_suppress_bwd_alpha_part", &[R, R, R, R, RW], gen_bwd_alpha_part);
-static PEAK_SUPPRESS_BWD_ALPHA_REDUCE: KernelDef =
-    KernelDef::generated("peak_suppress_bwd_alpha_reduce", &[R, R, RW], gen_bwd_alpha_reduce);
-static PEAK_SUPPRESS_BWD_GATE: KernelDef =
-    KernelDef::generated("peak_suppress_bwd_gate", &[R, R, R, R, RW], gen_bwd_gate);
+kernel_defs! {
+    PEAK_SUPPRESS_FWD: "peak_suppress_fwd", [R, R, R, RW], gen_fwd;
+    PEAK_SUPPRESS_BWD_CLS: "peak_suppress_bwd_cls", [R, R, R, R, RW], |s| gen_bwd_cls_impl(s, false);
+    PEAK_SUPPRESS_BWD_CLS_ALPHA: "peak_suppress_bwd_cls_alpha", [R, R, R, R, RW, RW], |s| gen_bwd_cls_impl(s, true);
+    PEAK_SUPPRESS_BWD_ALPHA_PART: "peak_suppress_bwd_alpha_part", [R, R, R, R, RW], gen_bwd_alpha_part;
+    PEAK_SUPPRESS_BWD_ALPHA_REDUCE: "peak_suppress_bwd_alpha_reduce", [R, R, RW], gen_bwd_alpha_reduce;
+    PEAK_SUPPRESS_BWD_GATE: "peak_suppress_bwd_gate", [R, R, R, R, RW], gen_bwd_gate;
+}
 
 fn validate_cfg(ctx: &GpuContext, cfg: PeakSuppressConfig, op: &'static str) -> Result<(usize, usize)> {
     check_dtypes(ctx, &[cfg.cls_dtype, cfg.alpha_dtype, cfg.gate_dtype], op)?;

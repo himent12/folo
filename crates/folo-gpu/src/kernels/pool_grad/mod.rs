@@ -14,12 +14,12 @@ use super::pooling::{
     try_stride1_maxpool,
 };
 use super::reduce::{self, ReduceOp};
-use super::{WGSL_ISNAN1, WGSL_MAIN_1D, check_buf, emit_binds, prod};
+use super::{WGSL_ISNAN1, WGSL_MAIN_1D, check_buf, emit_binds, kernel_defs, prod};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
 pub(crate) use max_tiled::pool_tiled_fits;
 use max_tiled::{gen_pool_bw_idx_plane_vec4, gen_pool_bw_idx_tiled, gen_pool_bw_idx_tiled_vec4};
 
@@ -192,17 +192,16 @@ fn gen_pool(spec: &Spec) -> String {
 }
 
 use Access::{Read as R, ReadWrite as RW};
-macro_rules! pdef {
-    ($id:ident, $name:literal, $st:expr, $src:expr) => {
-        static $id: KernelDef = KernelDef { name: $name, storage: $st, source: $src };
-    };
+kernel_defs! {
+    pub(crate) DEFS = {
+        POOL_IDX: "pool_idx", [R, RW, RW], gen_pool;
+        POOL_BW_IDX: "pool_bw_idx", [R, R, RW], gen_pool;
+        POOL: "pool", [R, RW], gen_pool;
+        POOL_2X2_S2_VEC4: "pool_2x2_s2_vec4", [R, RW], gen_pool_2x2_s2_vec4;
+        AVG_2X2_S2_BWD_VEC4: fixed "avg_2x2_s2_bwd_vec4", [R, RW], AVG_2X2_S2_BWD_VEC4_SRC;
+        ADAPTIVE_GAP_BWD: "adaptive_gap_bwd", [R, RW], gen_adaptive_gap_bwd;
+    }
 }
-pdef!(POOL_IDX, "pool_idx", &[R, RW, RW], Source::Generated(gen_pool));
-pdef!(POOL_BW_IDX, "pool_bw_idx", &[R, R, RW], Source::Generated(gen_pool));
-pdef!(POOL, "pool", &[R, RW], Source::Generated(gen_pool));
-pdef!(POOL_2X2_S2_VEC4, "pool_2x2_s2_vec4", &[R, RW], Source::Generated(gen_pool_2x2_s2_vec4));
-pdef!(AVG_2X2_S2_BWD_VEC4, "avg_2x2_s2_bwd_vec4", &[R, RW], Source::Static(AVG_2X2_S2_BWD_VEC4_SRC));
-pdef!(ADAPTIVE_GAP_BWD, "adaptive_gap_bwd", &[R, RW], Source::Generated(gen_adaptive_gap_bwd));
 
 #[allow(clippy::too_many_arguments)]
 fn launch(
@@ -540,7 +539,3 @@ pub fn try_upsample_2x2_backward_strided(
     dispatch_2x2_s2_vec4(ctx, g, gx, (n * c * h * (w / 2), w / 2), 1.0, dtype == DType::F16, strided)?;
     Ok(true)
 }
-
-/// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] =
-    &[&POOL_IDX, &POOL_BW_IDX, &POOL, &POOL_2X2_S2_VEC4, &AVG_2X2_S2_BWD_VEC4, &ADAPTIVE_GAP_BWD];

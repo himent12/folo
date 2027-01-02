@@ -31,17 +31,17 @@ impl AdamW {
     /// An optimizer over `groups` (no parameter in two groups; all `F32`).
     pub fn new(groups: Vec<ParamGroup>) -> Result<Self> {
         validate_groups(&groups)?;
-        let state = zero_state(&groups)?;
-        let param_steps = groups.iter().map(|g| vec![0; g.params.len()]).collect();
-        let plan = ParamPlan::from_groups(&groups);
+        let (state, param_steps, plan) = (
+            zero_state(&groups)?,
+            groups.iter().map(|g| vec![0; g.params.len()]).collect(),
+            ParamPlan::from_groups(&groups),
+        );
         Ok(AdamW { groups, state, param_steps, loaded_param_steps: None, plan, step: 0 })
     }
-
     /// `(exp_avg, exp_avg_sq)` of a parameter.
     pub fn moments(&self, group: usize, param: usize) -> Option<(&Tensor, &Tensor)> {
         self.state.get(group)?.get(param).map(|(m, v)| (m, v))
     }
-
     /// Number of updates applied to parameter `(group, param)`.
     pub fn param_step(&self, group: usize, param: usize) -> Option<u64> {
         self.param_steps.get(group)?.get(param).copied()
@@ -49,8 +49,7 @@ impl AdamW {
 }
 
 fn params_for(g: &ParamGroup, step_before: u64) -> AdamWParams {
-    let t = step_before.saturating_add(1).min(i32::MAX as u64) as i32;
-    let (b1, b2) = (g.momentum, g.beta2);
+    let (t, b1, b2) = (step_before.saturating_add(1).min(i32::MAX as u64) as i32, g.momentum, g.beta2);
     AdamWParams {
         decay: (g.weight_decay != 0.0).then_some((1.0 - g.lr * g.weight_decay) as f32),
         b1: b1 as f32,
@@ -62,7 +61,6 @@ fn params_for(g: &ParamGroup, step_before: u64) -> AdamWParams {
         eps: g.eps as f32,
     }
 }
-
 fn to_optim_step(c: AdamWParams) -> OptimStep {
     OptimStep::AdamW {
         decay: c.decay,
@@ -75,12 +73,10 @@ fn to_optim_step(c: AdamWParams) -> OptimStep {
         eps: c.eps,
     }
 }
-
 fn zero_state(groups: &[ParamGroup]) -> Result<Vec<Vec<(Tensor, Tensor)>>> {
     let z = |p: &Tensor| Tensor::zeros_with(p.shape(), DType::F32, p.device());
     groups.iter().map(|g| g.params.iter().map(|(_, p)| Ok((z(p)?, z(p)?))).collect()).collect()
 }
-
 fn check_step_bounds(map: &BTreeMap<String, u64>, step: u64, prefix: &str, label: &str) -> Result<()> {
     for (name, &s) in map {
         if s > step {
@@ -91,7 +87,6 @@ fn check_step_bounds(map: &BTreeMap<String, u64>, step: u64, prefix: &str, label
     }
     Ok(())
 }
-
 fn update(p: &Tensor, g: &Tensor, m: &Tensor, v: &Tensor, c: AdamWParams, cautious: bool) -> Result<()> {
     if cpu_fast_disjoint(&[p, m, v], g) {
         let kernel = if cautious { adamw_cautious_slice } else { adamw_slice };

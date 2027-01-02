@@ -28,7 +28,6 @@ pub(super) fn qkv_bias_fits(ctx: &GpuContext, bias: &Tensor, dev: folo_core::Dev
         && bias.dims() == [c3]
         && storage_bytes_fit(ctx, CoreDType::F32, c3).is_some()
 }
-
 pub(super) fn dispatch_qkv_split(
     ctx: &GpuContext,
     qkv: &Tensor,
@@ -45,7 +44,6 @@ pub(super) fn dispatch_qkv_split(
         vit_qkv_split_fwd(ctx, qkv_d.raw(), outs[0], outs[1], outs[2], cfg).core()
     }
 }
-
 pub(super) fn alloc3(ctx: &GpuContext, dt: CoreDType, elems: usize) -> Result<[GpuBuffer; 3]> {
     Ok([
         alloc_poison_min4(ctx, dt, elems)?,
@@ -53,7 +51,6 @@ pub(super) fn alloc3(ctx: &GpuContext, dt: CoreDType, elems: usize) -> Result<[G
         alloc_poison_min4(ctx, dt, elems)?,
     ])
 }
-
 pub(super) fn make_vit_fa_cfg(
     b: usize,
     heads: usize,
@@ -75,7 +72,6 @@ pub(super) fn make_vit_fa_cfg(
         dtype: kdt(dt),
     }
 }
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn empty_qkv_attn_out(
     ctx: &GpuContext,
@@ -97,9 +93,56 @@ pub(super) fn empty_qkv_attn_out(
     Tensor::custom_op_no_saved(op, &[qkv], out, move |g| {
         check_device_eq(op_bwd, dev, g.device())?;
         check_shape_eq(op_bwd, &[b, n, c], g.shape())?;
-        let dqkv = alloc_poison_min4(&ctx_bwd, dt, qkv_elems)?;
-        Ok(vec![Some(tensor_from_buffer(dev, dt, [b, n, 3 * c], dqkv)?)])
+        Ok(vec![Some(tensor_from_buffer(
+            dev,
+            dt,
+            [b, n, 3 * c],
+            alloc_poison_min4(&ctx_bwd, dt, qkv_elems)?,
+        )?)])
     })
+}
+/// Fused differentiable GPU QKV head split: splits `qkv: [B, N, 3*C]` (`F32` or `F16`) into
+/// contiguous `(Q, K, V)` each `[B, heads, N, C / heads]` in 1 single dispatch (`vit_qkv_split`),
+/// with stateless zero-tape-VRAM backward (`custom_op_no_saved`).
+pub fn try_qkv_split_heads(qkv: &Tensor, heads: usize) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    try_qkv_split_impl(qkv, heads, None)
+}
+/// Fused differentiable GPU divisible-window QKV partition + register-token broadcast + head split:
+/// maps `qkv: [B, num_reg + gh*gw, 3*C]` (`F32` or `F16`) directly into `(Q, K, V)` each
+/// `[B * num_win, heads, num_reg + wh*ww, C / heads]` in 1 single dispatch (`vit_qkv_split`), with
+/// stateless zero-tape-VRAM backward (`custom_op_no_saved`) and deterministic ascending-window
+/// register-token gradient reduction.
+#[allow(clippy::too_many_arguments)]
+pub fn try_vit_window_qkv_split(
+    qkv: &Tensor,
+    heads: usize,
+    gh: usize,
+    gw: usize,
+    wh: usize,
+    ww: usize,
+    num_reg: usize,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    try_qkv_split_impl(qkv, heads, Some(VitWindowSpec { gh, gw, wh, ww, num_reg }))
+}
+/// End-to-end fused differentiable ViT QKV split (with optional divisible window partition and
+/// unpartition) and online-softmax FlashAttention over `qkv: [B, total_n, 3*C]` (`F32` or `F16`),
+/// returning `attn: [B, total_n, C]`.
+///
+/// - Global (`window == None`): 2 forward dispatches (`vit_qkv_split` + `flash_attn`) and single-pass
+///   `vit_qkv_pack_bwd` after `flash_attn_backward` (1 pack dispatch, zero 3× `add` buffers).
+/// - Divisible windowed (`window == Some((gh, gw, wh, ww, num_reg))`): 3 forward dispatches
+///   (`vit_qkv_split` + `flash_attn` + `vit_win_unpart_fwd`) and `vit_win_unpart_bwd` +
+///   `flash_attn_backward` + single-pass `vit_qkv_pack_bwd` in backward.
+/// - Saves only `(Q, K, V, O_w, LSE)` via [`Tensor::custom_op_only_saved`] (never `qkv`).
+/// - Under `!is_grad_enabled()` (or detached `qkv`), skips `LSE` and autograd nodes for direct
+///   `ForwardPlans` capture & bit-exact replay.
+pub fn try_vit_qkv_flash_attn(
+    qkv: &Tensor,
+    heads: usize,
+    scale: f32,
+    window: Option<(usize, usize, usize, usize, usize)>,
+) -> Result<Option<Tensor>> {
+    try_vit_qkv_bias_flash_attn(qkv, None, heads, scale, window)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -268,31 +311,6 @@ fn try_qkv_split_impl(
     Ok(Some((q, k, v)))
 }
 
-/// Fused differentiable GPU QKV head split: splits `qkv: [B, N, 3*C]` (`F32` or `F16`) into
-/// contiguous `(Q, K, V)` each `[B, heads, N, C / heads]` in 1 single dispatch (`vit_qkv_split`),
-/// with stateless zero-tape-VRAM backward (`custom_op_no_saved`).
-pub fn try_qkv_split_heads(qkv: &Tensor, heads: usize) -> Result<Option<(Tensor, Tensor, Tensor)>> {
-    try_qkv_split_impl(qkv, heads, None)
-}
-
-/// Fused differentiable GPU divisible-window QKV partition + register-token broadcast + head split:
-/// maps `qkv: [B, num_reg + gh*gw, 3*C]` (`F32` or `F16`) directly into `(Q, K, V)` each
-/// `[B * num_win, heads, num_reg + wh*ww, C / heads]` in 1 single dispatch (`vit_qkv_split`), with
-/// stateless zero-tape-VRAM backward (`custom_op_no_saved`) and deterministic ascending-window
-/// register-token gradient reduction.
-#[allow(clippy::too_many_arguments)]
-pub fn try_vit_window_qkv_split(
-    qkv: &Tensor,
-    heads: usize,
-    gh: usize,
-    gw: usize,
-    wh: usize,
-    ww: usize,
-    num_reg: usize,
-) -> Result<Option<(Tensor, Tensor, Tensor)>> {
-    try_qkv_split_impl(qkv, heads, Some(VitWindowSpec { gh, gw, wh, ww, num_reg }))
-}
-
 /// Fused differentiable GPU divisible-window unpartition + deterministic register-token mean:
 /// maps `out_w: [B * num_win, num_reg + wh*ww, C]` (`F32` or `F16`) directly into
 /// `[B, num_reg + gh*gw, C]` in 1 single dispatch (`vit_win_unpart_fwd`), with stateless
@@ -354,27 +372,6 @@ pub fn try_vit_window_unpartition(
         Ok(vec![Some(tensor_from_buffer(dev, dt, [bw, seq_w, c], din_buf)?)])
     })
     .map(Some)
-}
-
-/// End-to-end fused differentiable ViT QKV split (with optional divisible window partition and
-/// unpartition) and online-softmax FlashAttention over `qkv: [B, total_n, 3*C]` (`F32` or `F16`),
-/// returning `attn: [B, total_n, C]`.
-///
-/// - Global (`window == None`): 2 forward dispatches (`vit_qkv_split` + `flash_attn`) and single-pass
-///   `vit_qkv_pack_bwd` after `flash_attn_backward` (1 pack dispatch, zero 3× `add` buffers).
-/// - Divisible windowed (`window == Some((gh, gw, wh, ww, num_reg))`): 3 forward dispatches
-///   (`vit_qkv_split` + `flash_attn` + `vit_win_unpart_fwd`) and `vit_win_unpart_bwd` +
-///   `flash_attn_backward` + single-pass `vit_qkv_pack_bwd` in backward.
-/// - Saves only `(Q, K, V, O_w, LSE)` via [`Tensor::custom_op_only_saved`] (never `qkv`).
-/// - Under `!is_grad_enabled()` (or detached `qkv`), skips `LSE` and autograd nodes for direct
-///   `ForwardPlans` capture & bit-exact replay.
-pub fn try_vit_qkv_flash_attn(
-    qkv: &Tensor,
-    heads: usize,
-    scale: f32,
-    window: Option<(usize, usize, usize, usize, usize)>,
-) -> Result<Option<Tensor>> {
-    try_vit_qkv_bias_flash_attn(qkv, None, heads, scale, window)
 }
 
 /// [`try_vit_qkv_flash_attn`] of `qkv + bias`, for the `[3 * C]` bias of the layer that made `qkv`.

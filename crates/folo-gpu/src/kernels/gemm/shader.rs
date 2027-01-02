@@ -24,14 +24,14 @@ pub(crate) fn load_dims(vec: bool, trans: bool, rows: u32, cols: u32) -> (u32, u
 
 /// Column-broadcast bias expression `vec4<f32>(...)` for `BIAS_KIND == 2`.
 pub(crate) fn bias_col_vec4(arr: &str, check_n: bool) -> String {
-    let b = |k: u32| {
+    let [b0, b1, b2, b3] = [0, 1, 2, 3].map(|k| {
         if check_n {
             format!("f32({arr}[offBias + min(col + {k}u, N - 1u)])")
         } else {
             format!("f32({arr}[offBias + col + {k}u])")
         }
-    };
-    format!("vec4<f32>({}, {}, {}, {})", b(0), b(1), b(2), b(3))
+    });
+    format!("vec4<f32>({b0}, {b1}, {b2}, {b3})")
 }
 
 /// Decoded specialisation options shared by [`gen_gemm`] and [`crate::kernels::coop::shader::gen_coop`].
@@ -198,12 +198,11 @@ pub(crate) fn conv_setup(c: &CommonSpec, spec: &Spec, b_inner: &str, base_var: &
         _ => ("", String::new(), ""),
     };
     if c.tap_mask {
-        let pfx = if c.cat > 1 { "" } else { "offB + " };
         column.push_str(&conv::tap_mask_setup(
             (kh, kw, dh, dw),
             ("cih0", "ciw0", "+", "IH", "IW"),
             base_var,
-            pfx,
+            if c.cat > 1 { "" } else { "offB + " },
         ));
         consts = "let IHW = IH * IW; let DHIW = DH * IW;";
     } else if c.phase_tap_mask {
@@ -433,15 +432,8 @@ pub(crate) fn gen_gemm(spec: &Spec) -> String {
     let (pa, pb) = (plan_a(&c, threads), plan_b(&c, spec, threads));
 
     let mut s = String::with_capacity(32 * 1024);
-    emit_bindings(
-        &mut s,
-        &c,
-        "",
-        ["A", "B", "BIAS", "C"],
-        [wgsl_ty(f16, c.va), wgsl_ty(f16, vb), "T", wgsl_ty(c_f16, c.vc)],
-        wgsl_ty(f16, vb),
-        "RES",
-    );
+    let tys = [wgsl_ty(f16, c.va), wgsl_ty(f16, vb), "T", wgsl_ty(c_f16, c.vc)];
+    emit_bindings(&mut s, &c, "", ["A", "B", "BIAS", "C"], tys, wgsl_ty(f16, vb), "RES");
     let tx_ty = if wgx == 16 && wgy == 4 {
         "  let warp = tid >> 5u; let lane = tid & 31u; let ty = lane >> 3u; let tx = warp * 8u + (lane & 7u);\n"
     } else if wgx == 16 && wgy >= 8 && wgy.is_multiple_of(4) {
@@ -554,11 +546,10 @@ pub(crate) fn gen_gemm(spec: &Spec) -> String {
                         emit_res_add(&mut s, "      ", "RES", c.vc, c.check_n);
                     }
                     s.push_str("      v = unary4(ACT, v, act_alpha);\n");
-                    let v_expr = if c_f16 { "vec4<f16>(v)" } else { "v" };
                     let s_cast = |k: usize| if c_f16 { format!("f16(v[{k}])") } else { format!("v[{k}]") };
                     emit_c_store(
                         &mut s,
-                        ("      ", "C", v_expr),
+                        ("      ", "C", if c_f16 { "vec4<f16>(v)" } else { "v" }),
                         s_cast,
                         (c.vc, c.check_n, c.phase, c.up2x && !c.split),
                     );

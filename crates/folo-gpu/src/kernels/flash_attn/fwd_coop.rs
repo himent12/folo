@@ -24,24 +24,19 @@ use super::coop_wgsl::{
 use super::{FlashAttnConfig, FwdArgs, bnhd_off, dispatch_flash_fwd, flash_base_spec};
 use crate::context::GpuContext;
 use crate::error::Result;
-use crate::pipeline::{Access, KernelDef, Spec};
+use crate::kernels::kernel_defs;
+use crate::pipeline::{Access, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
-static FLASH_FWD_COOP: KernelDef =
-    KernelDef::generated("flash_attn_fwd_coop", &[R, R, R, RW], |s| gen_fwd_coop(s, false, false));
-static FLASH_FWD_COOP_LSE: KernelDef =
-    KernelDef::generated("flash_attn_fwd_coop_lse", &[R, R, R, RW, RW], |s| gen_fwd_coop(s, true, false));
-static FLASH_FWD_COOP_MASK: KernelDef =
-    KernelDef::generated("flash_attn_fwd_coop_mask", &[R, R, R, R, RW], |s| gen_fwd_coop(s, false, true));
-static FLASH_FWD_COOP_MASK_LSE: KernelDef =
-    KernelDef::generated("flash_attn_fwd_coop_mask_lse", &[R, R, R, R, RW, RW], |s| {
-        gen_fwd_coop(s, true, true)
-    });
-
-/// Cooperative-matrix forward kernel definitions.
-pub(super) static FLASH_FWD_COOP_DEFS: &[&KernelDef] =
-    &[&FLASH_FWD_COOP, &FLASH_FWD_COOP_LSE, &FLASH_FWD_COOP_MASK, &FLASH_FWD_COOP_MASK_LSE];
+kernel_defs! {
+    pub(super) FLASH_FWD_COOP_DEFS = {
+        FLASH_FWD_COOP: "flash_attn_fwd_coop", [R, R, R, RW], |s| gen_fwd_coop(s, false, false);
+        FLASH_FWD_COOP_LSE: "flash_attn_fwd_coop_lse", [R, R, R, RW, RW], |s| gen_fwd_coop(s, true, false);
+        FLASH_FWD_COOP_MASK: "flash_attn_fwd_coop_mask", [R, R, R, R, RW], |s| gen_fwd_coop(s, false, true);
+        FLASH_FWD_COOP_MASK_LSE: "flash_attn_fwd_coop_mask_lse", [R, R, R, R, RW, RW], |s| gen_fwd_coop(s, true, true);
+    }
+}
 
 /// Padded score stride: the forward reads 16-column `P @ V` fragments, which conflict less at 40 than at 36.
 const STRIDE_S: u32 = 40;
@@ -185,19 +180,18 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
     let (causal, out_bnhd) = (spec.get_bool("CAUSAL"), spec.get_bool("OUT_BNHD"));
 
     let mut s = String::with_capacity(12288);
-    let mut reads = vec![("Q", "vec4<f16>"), ("K", "vec4<f16>"), ("V", "vec4<f16>")];
-    if has_key_mask {
-        reads.push(("KEY_MASK", "f32"));
-    }
-    let mut rws = vec![("O", "vec4<f16>")];
-    if save_lse {
-        rws.push(("LSE", "f32"));
-    }
+    let reads: &[(&str, &str)] = if has_key_mask {
+        &[("Q", "vec4<f16>"), ("K", "vec4<f16>"), ("V", "vec4<f16>"), ("KEY_MASK", "f32")]
+    } else {
+        &[("Q", "vec4<f16>"), ("K", "vec4<f16>"), ("V", "vec4<f16>")]
+    };
+    let rws: &[(&str, &str)] =
+        if save_lse { &[("O", "vec4<f16>"), ("LSE", "f32")] } else { &[("O", "vec4<f16>")] };
     t.emit_header(
         &mut s,
         "flash_attn_fwd_coop",
-        &reads,
-        &rws,
+        reads,
+        rws,
         (causal, has_key_mask),
         "",
         ("q0", "q_sg0", "q_row"),

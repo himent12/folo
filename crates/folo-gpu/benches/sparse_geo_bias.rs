@@ -30,10 +30,12 @@ impl GeoBench {
     ) -> Self {
         let mut bv = Vec::with_capacity(b * n * 4);
         for _ in 0..b * n {
-            let cx = rng.uniform(0.0, 640.0);
-            let cy = rng.uniform(0.0, 640.0);
-            let bw = rng.uniform(8.0, 224.0);
-            let bh = rng.uniform(8.0, 224.0);
+            let (cx, cy, bw, bh) = (
+                rng.uniform(0.0, 640.0),
+                rng.uniform(0.0, 640.0),
+                rng.uniform(8.0, 224.0),
+                rng.uniform(8.0, 224.0),
+            );
             bv.extend_from_slice(&[
                 (cx - 0.5 * bw).clamp(0.0, 640.0),
                 (cy - 0.5 * bh).clamp(0.0, 640.0),
@@ -41,15 +43,14 @@ impl GeoBench {
                 (cy + 0.5 * bh).clamp(0.0, 640.0),
             ]);
         }
-        let mut boxes = Tensor::from_vec(bv, [b, n, 4]).unwrap().to_device(dev).unwrap().detach();
-        if boxes_grad {
-            boxes = boxes.requires_grad_();
-        }
+        let boxes = Tensor::from_vec(bv, [b, n, 4]).unwrap().to_device(dev).unwrap().detach();
+        let boxes = if boxes_grad { boxes.requires_grad_() } else { boxes };
         let w1 = common::dev_leaf(dev, &[h_geo, 5], 0.0, 0.25, weight_dt, rng);
         let b1 = common::dev_leaf(dev, &[h_geo], 0.0, 0.1, weight_dt, rng);
         let w2 = common::dev_leaf(dev, &[heads, h_geo], 0.0, 0.25, weight_dt, rng);
-        let u_std = 0.25 / ((b * n) as f32).sqrt();
-        let grad_out = common::dev_randn(dev, &[b, heads, n, n], 0.0, u_std, DType::F32, rng).detach();
+        let grad_out =
+            common::dev_randn(dev, &[b, heads, n, n], 0.0, 0.25 / ((b * n) as f32).sqrt(), DType::F32, rng)
+                .detach();
         Self { boxes, w1, b1, w2, grad_out, boxes_grad }
     }
 
@@ -121,16 +122,11 @@ impl GeoBench {
     }
 
     fn run_fwd(&self, fused: bool) {
-        with_no_grad(|| {
-            let y = self.forward(fused);
-            drop(y);
-        });
+        with_no_grad(|| drop(self.forward(fused)));
     }
 
     fn run_train(&self, fused: bool) {
-        let y = self.forward(fused);
-        let g = y.backward_with_consuming(&self.grad_out).unwrap();
-        drop(g);
+        drop(self.forward(fused).backward_with_consuming(&self.grad_out).unwrap());
     }
 }
 
@@ -173,20 +169,19 @@ fn main() {
         let fwd_err = common::max_abs_err(&o_u, &o_f);
         assert!(fwd_err < 1e-4, "{label}: forward mismatch {fwd_err}");
         if train {
-            let g_u = o_u.backward_with_consuming(&bench.grad_out).unwrap();
-            let g_f = o_f.backward_with_consuming(&bench.grad_out).unwrap();
+            let (g_u, g_f) = (
+                o_u.backward_with_consuming(&bench.grad_out).unwrap(),
+                o_f.backward_with_consuming(&bench.grad_out).unwrap(),
+            );
             let tol = if dt == DType::F16 { 5e-2 } else { 5e-3 };
-            if bench.boxes_grad {
-                let err = common::max_abs_err(g_u.get(&bench.boxes).unwrap(), g_f.get(&bench.boxes).unwrap());
-                assert!(err < tol, "{label}: d_boxes mismatch {err}");
+            for (name, p) in
+                [("boxes", &bench.boxes), ("w1", &bench.w1), ("b1", &bench.b1), ("w2", &bench.w2)]
+            {
+                if name != "boxes" || bench.boxes_grad {
+                    let err = common::max_abs_err(g_u.get(p).unwrap(), g_f.get(p).unwrap());
+                    assert!(err < tol, "{label}: d_{name} mismatch {err}");
+                }
             }
-            for (name, p) in [("w1", &bench.w1), ("b1", &bench.b1), ("w2", &bench.w2)] {
-                let err = common::max_abs_err(g_u.get(p).unwrap(), g_f.get(p).unwrap());
-                assert!(err < tol, "{label}: d_{name} mismatch {err}");
-            }
-            drop((g_u, g_f));
-        } else {
-            drop((o_u, o_f));
         }
         ctx.release_memory().unwrap();
 

@@ -91,7 +91,6 @@ enum TensorKindAvg {
 fn is_quantized_dtype(d: FileDType) -> bool {
     matches!(d, FileDType::I8 | FileDType::F8E5M2 | FileDType::F8E4M3)
 }
-
 fn classify_dtype(name: &str, path: &Path, d: FileDType) -> Result<TensorKindAvg> {
     invalid_if!(
         is_quantized_dtype(d),
@@ -111,7 +110,6 @@ fn classify_dtype(name: &str, path: &Path, d: FileDType) -> Result<TensorKindAvg
         ))),
     }
 }
-
 fn check_not_packed_or_quantized(path: &Path, file: &FoloFile) -> Result<()> {
     ensure_err!(
         !file.is_packed(),
@@ -122,9 +120,17 @@ fn check_not_packed_or_quantized(path: &Path, file: &FoloFile) -> Result<()> {
     ensure_err!(
         !file.file_metadata().extra().contains_key("folo.quant"),
         Invalid,
-        "{}: cannot average int8-quantized weights (`folo.quant` is present); model soup requires \
-         unquantized floating-point checkpoints or weights",
+        "{}: cannot average int8-quantized weights (`folo.quant` is present); model soup requires unquantized floating-point checkpoints or weights",
         path.display()
+    );
+    Ok(())
+}
+fn check_min_inputs(len: usize, min_inputs: usize) -> Result<()> {
+    ensure_err!(
+        len >= min_inputs,
+        Invalid,
+        "model soup requires at least {min_inputs} input .folo {}, got {len}",
+        if min_inputs == 1 { "file" } else { "files" }
     );
     Ok(())
 }
@@ -293,16 +299,6 @@ struct ValidatedInputs {
     plan: Vec<PlanItem>,
     float_tensors: usize,
     non_float_tensors: usize,
-}
-
-fn check_min_inputs(len: usize, min_inputs: usize) -> Result<()> {
-    ensure_err!(
-        len >= min_inputs,
-        Invalid,
-        "model soup requires at least {min_inputs} input .folo {}, got {len}",
-        if min_inputs == 1 { "file" } else { "files" }
-    );
-    Ok(())
 }
 
 fn open_and_validate_inputs(
@@ -531,6 +527,25 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions, min_inputs: usize
 pub fn validate_soup_inputs(inputs: &[PathBuf], opts: &SoupOptions) -> Result<()> {
     open_and_validate_inputs(inputs, opts, 2).map(drop)
 }
+/// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files into an in-memory
+/// `.folo` container (avoiding any temporary files on disk when the caller needs post-processing such as
+/// BatchNorm recalibration before writing the final output).
+///
+/// Follows the exact validation, precision, and provenance rules of [`soup_files`]; [`SoupSummary::output`]
+/// is empty because nothing is written to disk.
+pub fn soup_to_bytes(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<(Vec<u8>, SoupSummary)> {
+    serialize_prepared_to_bytes(prepare_soup(inputs, opts, 2)?)
+}
+/// Variant of [`soup_to_bytes`] that also accepts a single input (`inputs.len() >= 1`), extracting the chosen
+/// namespace (`ema.*` or live model) into a clean `F32` in-memory `weights` container with `folo.soup`
+/// provenance. Used by validation-guided Greedy Model Soup when a single candidate wins or during per-candidate
+/// evaluation.
+pub fn soup_to_bytes_allow_single(
+    inputs: &[(PathBuf, f32)],
+    opts: &SoupOptions,
+) -> Result<(Vec<u8>, SoupSummary)> {
+    serialize_prepared_to_bytes(prepare_soup(inputs, opts, 1)?)
+}
 
 /// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files and write the
 /// resulting `weights` file atomically to `output`.
@@ -572,25 +587,4 @@ fn serialize_prepared_to_bytes(prepared: PreparedSoup) -> Result<(Vec<u8>, SoupS
     safetensors::write_to(&mut bytes, Some(&prepared.meta_map), &prepared.tensors, safetensors::Sink::Own)?;
     let byte_len = bytes.len() as u64;
     Ok((bytes, prepared.into_summary(PathBuf::new(), byte_len)))
-}
-
-/// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files into an in-memory
-/// `.folo` container (avoiding any temporary files on disk when the caller needs post-processing such as
-/// BatchNorm recalibration before writing the final output).
-///
-/// Follows the exact validation, precision, and provenance rules of [`soup_files`]; [`SoupSummary::output`]
-/// is empty because nothing is written to disk.
-pub fn soup_to_bytes(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<(Vec<u8>, SoupSummary)> {
-    serialize_prepared_to_bytes(prepare_soup(inputs, opts, 2)?)
-}
-
-/// Variant of [`soup_to_bytes`] that also accepts a single input (`inputs.len() >= 1`), extracting the chosen
-/// namespace (`ema.*` or live model) into a clean `F32` in-memory `weights` container with `folo.soup`
-/// provenance. Used by validation-guided Greedy Model Soup when a single candidate wins or during per-candidate
-/// evaluation.
-pub fn soup_to_bytes_allow_single(
-    inputs: &[(PathBuf, f32)],
-    opts: &SoupOptions,
-) -> Result<(Vec<u8>, SoupSummary)> {
-    serialize_prepared_to_bytes(prepare_soup(inputs, opts, 1)?)
 }

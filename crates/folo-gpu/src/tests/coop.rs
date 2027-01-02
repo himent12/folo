@@ -154,15 +154,60 @@ fn each_tensor_core_choice_reports_what_it_did() {
 }
 
 #[test]
-fn self_test_passes_and_reports() {
+fn self_test_routing_and_misuse() {
     let ((ctx, _g), plain) = (coop!(), super::ctx().unwrap());
     assert!(ctx.caps().coop_f16 && ctx.experimental_features() && ctx.device().is_none());
     assert!((plain.experimental_features() || plain.device().is_some()) && ctx.tensor_cores_status() == "on");
     assert!(!ctx.set_tensor_cores(false) && !ctx.tensor_cores());
     assert!(ctx.tensor_cores_status().contains("switched off") && ctx.set_tensor_cores(true));
     assert!(CONFIGS.iter().all(|c| c.valid() && c.workgroup_bytes() <= ctx.caps().max_workgroup_storage));
-    assert!(!CC { bm: 48, bn: 128, bk: 32, wgm: 2, wgn: 4 }.valid());
-    assert!(!CC { bm: 64, bn: 64, bk: 24, wgm: 4, wgn: 2 }.valid());
+    let bad = CC { bm: 48, bn: 128, bk: 32, wgm: 2, wgn: 4 };
+    assert!(!bad.valid() && !CC { bm: 64, bn: 64, bk: 24, wgm: 4, wgn: 2 }.valid());
+
+    let (buf, sm, ok) =
+        (zeros(&ctx, 64, DType::F32), zeros(&ctx, 4, DType::F16), zeros(&ctx, 64, DType::F16));
+    let (d8, d32, d64) = (
+        fd(8, 8, 8, false, false, 1),
+        GemmDesc::new(8, 8, 8, false, false, 1),
+        fd(64, 64, 64, false, false, 1),
+    );
+    assert!(coop_k::gemm(&ctx, &d32, DType::F32, buf.raw(), buf.raw(), None, buf.raw(), None).is_err());
+    assert!(coop_k::gemm(&ctx, &d64, DType::F16, sm.raw(), sm.raw(), None, sm.raw(), None).is_err());
+    for bad in [bad, CC { bm: u32::MAX, ..bad }, CC { bn: u32::MAX, ..bad }] {
+        assert!(coop_k::gemm(&ctx, &d8, DType::F16, ok.raw(), ok.raw(), None, ok.raw(), Some(bad)).is_err());
+    }
+    if !plain.caps().coop_f16 {
+        let p = zeros(&plain, 64, DType::F16);
+        assert!(matches!(
+            coop_k::gemm(&plain, &d8, DType::F16, p.raw(), p.raw(), None, p.raw(), None),
+            Err(crate::GpuError::Unsupported(_))
+        ));
+    }
+    let dw = conv_desc((1, 4, 4, 4, 4, 4, sq(3, 1, 1)), UnaryOp::Identity, DType::F16);
+    assert!(coop_k::conv2d(&ctx, &dw, DType::F16, ok.raw(), ok.raw(), None, ok.raw(), None).is_err());
+
+    let dr = GemmDesc { bias: GemmBias::Col, act: UnaryOp::Silu, ..fd(70, 90, 75, false, true, 3) };
+    run_gemm(&ctx, &dr, DType::F16, None, true, 40);
+    let mut rng = Rng::new(41);
+    let up = |n, rng: &mut Rng| upload_tensor(&ctx, &draw(rng, n, 1.0, DType::F16), DType::F16);
+    let (a, b, bias) = (up(70 * 75 * 3, &mut rng), up(90 * 75 * 3, &mut rng), up(90 * 3, &mut rng));
+    let [o0, o1, o2] = [Some(true), None, Some(false)].map(|mode| {
+        let c = zeros(&ctx, 70 * 90 * 3, DType::F16);
+        match mode {
+            Some(on) => {
+                ctx.set_tensor_cores(on);
+                gemm::gemm(&ctx, &dr, a.raw(), b.raw(), Some(bias.raw()), c.raw()).unwrap();
+            }
+            None => coop_k::gemm(&ctx, &dr, DType::F16, a.raw(), b.raw(), Some(bias.raw()), c.raw(), None)
+                .unwrap(),
+        }
+        c.to_vec().unwrap()
+    });
+    ctx.set_tensor_cores(true);
+    assert!(o0 == o1 && o0 != o2);
+    let (x, y) = (tensor(&ctx, &[1.0; 64], &[64]), zeros(&ctx, 64, DType::F32));
+    gemm::gemm(&ctx, &d32, x.raw(), x.raw(), None, y.raw()).unwrap();
+    assert_eq!(y.to_vec().unwrap(), [8.0; 64]);
 }
 
 #[test]
@@ -288,57 +333,6 @@ fn coop_gemm_keeps_non_finite_inputs_in_their_rows() {
             }
         }
     }
-}
-
-#[test]
-fn gemm_routes_f16_to_tensor_cores() {
-    let (ctx, _g) = coop!();
-    let d = GemmDesc { bias: GemmBias::Col, act: UnaryOp::Silu, ..fd(70, 90, 75, false, true, 3) };
-    run_gemm(&ctx, &d, DType::F16, None, true, 40);
-    let mut rng = Rng::new(41);
-    let up = |n, rng: &mut Rng| upload_tensor(&ctx, &draw(rng, n, 1.0, DType::F16), DType::F16);
-    let (a, b, bias) = (up(70 * 75 * 3, &mut rng), up(90 * 75 * 3, &mut rng), up(90 * 3, &mut rng));
-    let run_mode = |mode: Option<bool>| {
-        let c = zeros(&ctx, 70 * 90 * 3, DType::F16);
-        match mode {
-            Some(on) => {
-                ctx.set_tensor_cores(on);
-                gemm::gemm(&ctx, &d, a.raw(), b.raw(), Some(bias.raw()), c.raw()).unwrap();
-            }
-            None => {
-                coop_k::gemm(&ctx, &d, DType::F16, a.raw(), b.raw(), Some(bias.raw()), c.raw(), None).unwrap()
-            }
-        }
-        c.to_vec().unwrap()
-    };
-    let [o0, o1, o2] = [Some(true), None, Some(false)].map(run_mode);
-    ctx.set_tensor_cores(true);
-    assert!(o0 == o1 && o0 != o2);
-    let (x, y) = (tensor(&ctx, &[1.0; 64], &[64]), zeros(&ctx, 64, DType::F32));
-    gemm::gemm(&ctx, &GemmDesc::new(8, 8, 8, false, false, 1), x.raw(), x.raw(), None, y.raw()).unwrap();
-    assert_eq!(y.to_vec().unwrap(), [8.0; 64]);
-}
-
-#[test]
-fn coop_rejects_misuse() {
-    let (ctx, _g) = coop!();
-    let (buf, sm, ok) =
-        (zeros(&ctx, 64, DType::F32), zeros(&ctx, 4, DType::F16), zeros(&ctx, 64, DType::F16));
-    let (d, d32) = (fd(8, 8, 8, false, false, 1), GemmDesc::new(8, 8, 8, false, false, 1));
-    let (d64, bad) = (fd(64, 64, 64, false, false, 1), CC { bm: 48, bn: 128, bk: 32, wgm: 2, wgn: 4 });
-    assert!(coop_k::gemm(&ctx, &d32, DType::F32, buf.raw(), buf.raw(), None, buf.raw(), None).is_err());
-    assert!(coop_k::gemm(&ctx, &d64, DType::F16, sm.raw(), sm.raw(), None, sm.raw(), None).is_err());
-    for bad in [bad, CC { bm: u32::MAX, ..bad }, CC { bn: u32::MAX, ..bad }] {
-        assert!(coop_k::gemm(&ctx, &d, DType::F16, ok.raw(), ok.raw(), None, ok.raw(), Some(bad)).is_err());
-    }
-    let plain = super::ctx().unwrap();
-    if !plain.caps().coop_f16 {
-        let p = zeros(&plain, 64, DType::F16);
-        let r = coop_k::gemm(&plain, &d, DType::F16, p.raw(), p.raw(), None, p.raw(), None);
-        assert!(matches!(r, Err(crate::GpuError::Unsupported(_))));
-    }
-    let dw = conv_desc((1, 4, 4, 4, 4, 4, sq(3, 1, 1)), UnaryOp::Identity, DType::F16);
-    assert!(coop_k::conv2d(&ctx, &dw, DType::F16, ok.raw(), ok.raw(), None, ok.raw(), None).is_err());
 }
 
 #[test]

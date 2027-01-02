@@ -10,8 +10,8 @@ use super::{
 };
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{GpuError, Result, shape_err};
-use crate::kernels::{LayoutCache, cached_layout, check_buf, push_f, wgsl_tree256_sum};
+use crate::error::{GpuError, Result};
+use crate::kernels::{LayoutCache, cached_layout, check_buf, kernel_defs, push_f, wgsl_tree256_sum};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Maximum `(ema, src)` tensor pairs fused into one [`ema_update_many`] dispatch (uniform budget: `4 + 2*30 = 64`).
@@ -26,53 +26,46 @@ pub const HETERO_ADAMW_PER_BC2_MAX_J: usize = 11;
 /// Maximum tensors per dispatch in heterogeneous LLRD `SGD` / `SgdDecoupled` (`4 + 4*15 = 64` words).
 pub const HETERO_SGD_MAX_J: usize = 15;
 
-pub(super) static OPTIM: KernelDef = KernelDef::generated(
-    "optim",
-    &[Access::ReadWrite, Access::Read, Access::ReadWrite, Access::ReadWrite],
-    gen_optim_single,
-);
+use Access::{Read as R, ReadWrite as RW};
+kernel_defs!(pub(super) OPTIM = "optim", &[RW, R, RW, RW], gen_optim_single;);
 
 fn optim_pgs_storage(ns: u32, j: usize) -> Vec<Access> {
-    let (r, rw) = (Access::Read, Access::ReadWrite);
-    (0..j).flat_map(|_| [rw, r].into_iter().chain(std::iter::repeat_n(rw, ns as usize))).collect()
+    (0..j).flat_map(|_| [RW, R].into_iter().chain(std::iter::repeat_n(RW, ns as usize))).collect()
 }
 
 pub(super) fn many_def(ns: u32, j: usize) -> &'static KernelDef {
     static DEFS: LayoutCache<(u32, usize)> = LayoutCache::new();
-    cached_layout(&DEFS, (ns, j), "optim_many defs lock", || {
-        ("optim_many", optim_pgs_storage(ns, j), gen_optim_many)
-    })
+    cached_layout(&DEFS, (ns, j), "optim_many", || ("optim_many", optim_pgs_storage(ns, j), gen_optim_many))
 }
 
 pub(super) fn many_hetero_def(ns: u32, j: usize) -> &'static KernelDef {
     static DEFS: LayoutCache<(u32, usize)> = LayoutCache::new();
-    cached_layout(&DEFS, (ns, j), "optim_many_hetero defs lock", || {
+    cached_layout(&DEFS, (ns, j), "optim_many_hetero", || {
         ("optim_many_hetero", optim_pgs_storage(ns, j), gen_optim_many_hetero)
     })
 }
 
 pub(super) fn cautious_def(apply: bool, ns: u32, j: usize) -> &'static KernelDef {
     static DEFS: LayoutCache<(bool, u32, usize)> = LayoutCache::new();
-    cached_layout(&DEFS, (apply, ns, j), "optim_cautious defs lock", || {
-        let (r, rw) = (Access::Read, Access::ReadWrite);
-        let (pa, sa, ta) = if apply { (rw, r, r) } else { (r, rw, rw) };
+    cached_layout(&DEFS, (apply, ns, j), "optim_cautious", || {
+        let (pa, sa, ta) = if apply { (RW, R, R) } else { (R, RW, RW) };
         let storage = (0..j)
-            .flat_map(|_| [pa, r].into_iter().chain(std::iter::repeat_n(sa, ns as usize)))
+            .flat_map(|_| [pa, R].into_iter().chain(std::iter::repeat_n(sa, ns as usize)))
             .chain([ta])
             .collect();
-        if apply {
-            ("optim_cautious_apply", storage, |s| gen_optim_cautious(s, true))
+        let (n, f): (&'static str, fn(&Spec) -> String) = if apply {
+            ("optim_cautious_apply", |s| gen_optim_cautious(s, true))
         } else {
-            ("optim_cautious_count", storage, |s| gen_optim_cautious(s, false))
-        }
+            ("optim_cautious_count", |s| gen_optim_cautious(s, false))
+        };
+        (n, storage, f)
     })
 }
 
 pub(super) fn ema_def(j: usize) -> &'static KernelDef {
     static DEFS: LayoutCache<usize> = LayoutCache::new();
-    cached_layout(&DEFS, j, "ema_update_many defs lock", || {
-        let storage = (0..j).flat_map(|_| [Access::ReadWrite, Access::Read]).collect();
-        ("ema_update_many", storage, gen_ema_update_many)
+    cached_layout(&DEFS, j, "ema_update_many", || {
+        ("ema_update_many", (0..j).flat_map(|_| [RW, R]).collect(), gen_ema_update_many)
     })
 }
 
@@ -160,36 +153,26 @@ fn gen_optim_many_hetero(spec: &Spec) -> String {
         spec.get_u32("MODE", 2),
         spec.get_bool("PER_BC2"),
     );
-    let (base_off, stride) = match (mode, per_bc2) {
-        (2, false) => (8usize, 4usize),
-        (2, true) => (8, 5),
-        _ => (4, 4),
-    };
+    let (base_off, stride) = if mode == 2 { (8usize, if per_bc2 { 5 } else { 4 }) } else { (4, 4) };
     let mut s = format!("alias V = {};\n", vty(spec.get_bool("VEC4")));
     emit_optim_pgs(&mut s, j, ns, "read_write", "read_write", "V");
     emit_packed_main_hdr(&mut s, j, 256, "", "", &|t| base_off + t * stride);
+    let s_decl = ["", " var s0 = V(0.0);", " var s0 = V(0.0); var s1 = V(0.0);"][ns.min(2) as usize];
+    let u_decl = match (mode == 2, per_bc2) {
+        (true, true) => " var dec = 1.0; var step_sz = 0.0; var bc2 = 1.0;",
+        (true, false) => " var dec = 1.0; var step_sz = 0.0;",
+        (false, _) => " var lr = 0.0; var wd = 0.0;",
+    };
     let _ = writeln!(
         s,
-        "  var i = 0u; var in_b = false; var p = V(0.0); var g = V(0.0);{}{}\n  switch j {{",
-        match ns {
-            0 => "",
-            1 => " var s0 = V(0.0);",
-            _ => " var s0 = V(0.0); var s1 = V(0.0);",
-        },
-        match (mode == 2, per_bc2) {
-            (true, true) => " var dec = 1.0; var step_sz = 0.0; var bc2 = 1.0;",
-            (true, false) => " var dec = 1.0; var step_sz = 0.0;",
-            (false, _) => " var lr = 0.0; var wd = 0.0;",
-        }
+        "  var i = 0u; var in_b = false; var p = V(0.0); var g = V(0.0);{s_decl}{u_decl}\n  switch j {{"
     );
     for t in 0..j {
         let off = base_off + t * stride;
-        let load_s = match ns {
-            0 => String::new(),
-            1 => format!(" s0 = S0_{t}[i];"),
-            _ => format!(" s0 = S0_{t}[i]; s1 = S1_{t}[i];"),
-        };
-        let load_u = if mode == 2 {
+        let ls = [String::new(), format!(" s0 = S0_{t}[i];"), format!(" s0 = S0_{t}[i]; s1 = S1_{t}[i];")]
+            [ns.min(2) as usize]
+            .clone();
+        let lu = if mode == 2 {
             let b = if per_bc2 { format!(" bc2 = pf({}u);", off + 4) } else { String::new() };
             format!(" dec = pf({}u); step_sz = pf({}u);{b}", off + 2, off + 3)
         } else {
@@ -197,7 +180,7 @@ fn gen_optim_many_hetero(spec: &Spec) -> String {
         };
         let _ = writeln!(
             s,
-            "  case {t}u: {{ i = (w - pu({off}u)) * 256u + lid; in_b = i < pu({}u); if (in_b) {{ p = P{t}[i]; g = G{t}[i];{load_s}{load_u} }} }}",
+            "  case {t}u: {{ i = (w - pu({off}u)) * 256u + lid; in_b = i < pu({}u); if (in_b) {{ p = P{t}[i]; g = G{t}[i];{ls}{lu} }} }}",
             off + 1,
         );
     }
@@ -214,12 +197,10 @@ fn gen_optim_many_hetero(spec: &Spec) -> String {
     }
     s.push_str("  switch j {\n");
     for t in 0..j {
-        let store_s = match ns {
-            0 => String::new(),
-            1 => format!(" S0_{t}[i] = s0;"),
-            _ => format!(" S0_{t}[i] = s0; S1_{t}[i] = s1;"),
-        };
-        let _ = writeln!(s, "  case {t}u: {{ P{t}[i] = p;{store_s} }}");
+        let ss = [String::new(), format!(" S0_{t}[i] = s0;"), format!(" S0_{t}[i] = s0; S1_{t}[i] = s1;")]
+            [ns.min(2) as usize]
+            .clone();
+        let _ = writeln!(s, "  case {t}u: {{ P{t}[i] = p;{ss} }}");
     }
     s.push_str("  default: {}\n  }\n}\n");
     s
@@ -347,12 +328,7 @@ pub fn ema_update_many_capped(
         ema_def,
         |x| x.2,
         |j, v4| Spec::new().u32("J", j as u32).bool("VEC4", v4),
-        |chunk, bufs| {
-            for &(ema, src, _) in chunk {
-                bufs.push(ema);
-                bufs.push(src);
-            }
-        },
+        |chunk, bufs| chunk.iter().for_each(|&(e, s, _)| bufs.extend([e, s])),
     )
 }
 
@@ -360,13 +336,12 @@ pub fn ema_update_many_capped(
 /// (or up to [`EMA_MAX_PAIRS`] pairs for [`OptimUpdate::Axpby`]).
 pub fn optimizer_step_many(ctx: &GpuContext, u: &OptimUpdate, items: &[ManyItem<'_>]) -> Result<()> {
     let Some(first) = items.first() else { return Ok(()) };
-    let ns = usize::from(first.s0.is_some()) + usize::from(first.s1.is_some());
-    if items.iter().any(|it| {
-        usize::from(it.s0.is_some()) + usize::from(it.s1.is_some()) != ns
-            || (it.s1.is_some() && it.s0.is_none())
-    }) {
-        return Err(shape_err("optimizer_step_many: tensors with different state buffers"));
-    }
+    let ns_of = |it: &ManyItem<'_>| usize::from(it.s0.is_some()) + usize::from(it.s1.is_some());
+    let ns = ns_of(first);
+    shape_error_if!(
+        items.iter().any(|it| ns_of(it) != ns || (it.s1.is_some() && it.s0.is_none())),
+        "optimizer_step_many: tensors with different state buffers"
+    );
     if let OptimUpdate::Axpby { a, b } = *u {
         shape_error_if!(ns != 0, "optimizer_step_many: Axpby accepts no state buffers");
         let pairs: Vec<_> = items.iter().map(|it| (it.p, it.g, it.n)).collect();
@@ -415,18 +390,17 @@ enum HeteroFamily {
 
 fn exact_update_bits(u: &OptimUpdate) -> (u8, [u32; 8], bool, bool) {
     let b = f32::to_bits;
+    let sgd = |tag, lr, m, w, n, c| (tag, [b(lr), b(m), b(w), 0, 0, 0, 0, 0], n, c);
     match *u {
-        OptimUpdate::Sgd { lr, momentum: m, weight_decay: w, nesterov: n } => {
-            (0, [b(lr), b(m), b(w), 0, 0, 0, 0, 0], n, false)
-        }
+        OptimUpdate::Sgd { lr, momentum: m, weight_decay: w, nesterov: n } => sgd(0, lr, m, w, n, false),
         OptimUpdate::SgdDecoupled { lr, momentum: m, wd_step: w, nesterov: n, cautious: c } => {
-            (1, [b(lr), b(m), b(w), 0, 0, 0, 0, 0], n, c)
+            sgd(1, lr, m, w, n, c)
         }
         OptimUpdate::SgdCautious { lr, momentum: m, weight_decay: w, nesterov: n } => {
-            (2, [b(lr), b(m), b(w), 0, 0, 0, 0, 0], n, false)
+            sgd(2, lr, m, w, n, false)
         }
         OptimUpdate::SgdDecoupledCautious { lr, momentum: m, wd_step: w, nesterov: n, cautious_wd: c } => {
-            (3, [b(lr), b(m), b(w), 0, 0, 0, 0, 0], n, c)
+            sgd(3, lr, m, w, n, c)
         }
         OptimUpdate::AdamW {
             decay,
@@ -448,6 +422,10 @@ fn exact_update_bits(u: &OptimUpdate) -> (u8, [u32; 8], bool, bool) {
 }
 
 fn family_of(u: &OptimUpdate, ns: usize) -> Result<HeteroFamily> {
+    let sgd_fam = |mode: u32, m: f32, n: bool| {
+        shape_error_if!(ns > 1, "optimizer_step_many_hetero: SGD accepts at most one state buffer");
+        Ok(HeteroFamily::Sgd { mode: mode + u32::from(ns > 0), nesterov: ns > 0 && n, ns, mu: m.to_bits() })
+    };
     match *u {
         OptimUpdate::AdamW {
             beta1: b1, one_minus_beta1: ob1, beta2: b2, one_minus_beta2: ob2, eps, ..
@@ -461,23 +439,9 @@ fn family_of(u: &OptimUpdate, ns: usize) -> Result<HeteroFamily> {
                 eps: eps.to_bits(),
             })
         }
-        OptimUpdate::Sgd { momentum, nesterov, .. } => {
-            shape_error_if!(ns > 1, "optimizer_step_many_hetero: SGD accepts at most one state buffer");
-            Ok(HeteroFamily::Sgd {
-                mode: u32::from(ns > 0),
-                nesterov: ns > 0 && nesterov,
-                ns,
-                mu: momentum.to_bits(),
-            })
-        }
+        OptimUpdate::Sgd { momentum, nesterov, .. } => sgd_fam(0, momentum, nesterov),
         OptimUpdate::SgdDecoupled { momentum, nesterov, cautious, .. } => {
-            shape_error_if!(ns > 1, "optimizer_step_many_hetero: SGD accepts at most one state buffer");
-            Ok(HeteroFamily::Sgd {
-                mode: if cautious { 6 } else { 4 } + u32::from(ns > 0),
-                nesterov: ns > 0 && nesterov,
-                ns,
-                mu: momentum.to_bits(),
-            })
+            sgd_fam(if cautious { 6 } else { 4 }, momentum, nesterov)
         }
         OptimUpdate::Axpby { .. } => {
             shape_error_if!(ns != 0, "optimizer_step_many_hetero: Axpby accepts no state buffers");
@@ -780,14 +744,8 @@ pub fn optimizer_step(
         mode == 2 && (s0.is_none() || s1.is_none()),
         "optimizer_step: AdamW needs exp_avg and exp_avg_sq"
     );
-    let k = ctx.kernel(
-        &OPTIM,
-        Spec::new().u32("MODE", mode).bool("FLAG", flag).bool("NESTEROV", nesterov).bool("VEC4", vec4),
-    )?;
-    ctx.dispatch(
-        &k,
-        &[p, g, s0.unwrap_or(ctx.dummy()), s1.unwrap_or(ctx.dummy())],
-        &p_,
-        ctx.grid_1d(units as u64, 256)?,
-    )
+    let spec = Spec::new().u32("MODE", mode).bool("FLAG", flag).bool("NESTEROV", nesterov).bool("VEC4", vec4);
+    let d = ctx.dummy();
+    let k = ctx.kernel(&OPTIM, spec)?;
+    ctx.dispatch(&k, &[p, g, s0.unwrap_or(d), s1.unwrap_or(d)], &p_, ctx.grid_1d(units as u64, 256)?)
 }

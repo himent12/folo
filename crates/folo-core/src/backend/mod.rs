@@ -30,13 +30,9 @@ macro_rules! unsupported_methods {
 pub trait Backend: Send + Sync + 'static {
     /// Short name used in errors (`"cpu"`, `"wgpu"`).
     fn name(&self) -> &'static str;
-    /// Wait for all queued work on this backend and surface any asynchronous error.
-    fn synchronize(&self) -> Result<()> {
-        Ok(())
-    }
-    /// Whether compute ops accept `F16` data (CPU keeps `F16` for storage only).
-    fn computes_f16(&self) -> bool {
-        false
+    crate::short_fns! {
+        fn synchronize(&self) -> Result<()> => Ok(()) => "Wait for all queued work on this backend and surface any asynchronous error.";
+        fn computes_f16(&self) -> bool => false => "Whether compute ops accept `F16` data (CPU keeps `F16` for storage only).";
     }
 
     // ----- Memory (required) -----
@@ -213,12 +209,10 @@ pub trait Backend: Send + Sync + 'static {
             out,
         )
     }
-
     /// [`Backend::max_pool2d`] values alone (may skip index allocation); defaults to dropping indices.
     fn max_pool2d_values(&self, x: View<'_>, p: &Pool2dParams) -> Result<Storage> {
         self.max_pool2d(x, p).map(|(v, _)| v)
     }
-
     /// Gradient of [`Backend::index_select`]; defaults to `index_add` into zeros.
     fn index_select_backward(
         &self,
@@ -230,7 +224,6 @@ pub trait Backend: Send + Sync + 'static {
         let z = self.full(grad.storage.device(), DType::F32, input_shape.numel(), 0.0)?;
         self.index_add(View::new(&z, &Layout::contiguous(input_shape.clone())), dim, idx, grad)
     }
-
     /// Gradient of [`Backend::gather`]; defaults to `scatter_add` into zeros.
     fn gather_backward(
         &self,
@@ -242,7 +235,6 @@ pub trait Backend: Send + Sync + 'static {
         let z = self.full(grad.storage.device(), DType::F32, input_shape.numel(), 0.0)?;
         self.scatter_add(View::new(&z, &Layout::contiguous(input_shape.clone())), dim, idx, grad)
     }
-
     /// Decode anchor-free detection head into `U32 [B, 1 + 7*A]` candidate records without IoU fusion;
     /// defaults to [`Backend::detect_candidates_with_iou`] with `iou_raw = None, iou_alpha = 0.0`.
     fn detect_candidates(
@@ -254,7 +246,6 @@ pub trait Backend: Send + Sync + 'static {
     ) -> Result<Storage> {
         self.detect_candidates_with_iou(box_raw, cls_raw, None, anchors, p, 0.0)
     }
-
     /// Tile-patched [`Backend::conv2d_act_at`] permitting tiled algorithms (e.g. Winograd F(4x4)); defaults to `conv2d_act_at`.
     fn conv2d_act_at_tiles(
         &self,
@@ -360,18 +351,15 @@ pub fn computes_f16(device: Device) -> bool {
         Device::Gpu(_) => backend(device).is_ok_and(|b| b.computes_f16()),
     }
 }
-
 /// Global monotonic counter bumped on every in-place storage write across all tensors.
 #[inline]
 pub fn storage_write_epoch() -> u64 {
     crate::storage::write_epoch()
 }
-
 /// Wait for all queued work on `device` to finish (see [`Backend::synchronize`]).
 pub fn synchronize(device: Device) -> Result<()> {
     backend(device)?.synchronize()
 }
-
 /// Every device with a backend: `Cpu` first, then registered GPUs.
 pub fn available_devices() -> Vec<Device> {
     let reg = GPU_BACKENDS.read().unwrap_or_else(|e| e.into_inner());

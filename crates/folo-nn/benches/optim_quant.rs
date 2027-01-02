@@ -20,45 +20,20 @@ use folo_nn::optim::{
 use folo_nn::{Forward, Linear, ModelEma, Module, TensorKind, init};
 
 /// `(out, in, kernel, count)` of a folo-n-like detector's convs (2.2M weights).
+#[rustfmt::skip]
 const FOLO_N: &[(usize, usize, usize, usize)] = &[
-    (16, 3, 3, 1),
-    (32, 16, 3, 1),
-    (64, 64, 3, 8),
-    (128, 128, 3, 2),
-    (256, 128, 3, 1),
-    (32, 32, 3, 8),
-    (64, 32, 3, 4),
-    (32, 64, 3, 2),
-    (64, 128, 3, 2),
-    (64, 256, 3, 1),
-    (16, 8, 3, 2),
-    (8, 16, 3, 1),
-    (128, 128, 1, 6),
-    (256, 256, 1, 3),
-    (256, 384, 1, 2),
-    (128, 384, 1, 1),
-    (128, 192, 1, 2),
-    (64, 64, 1, 8),
-    (64, 96, 1, 2),
-    (80, 80, 1, 6),
-    (80, 256, 1, 1),
-    (256, 512, 1, 1),
-    (64, 1, 3, 1),
-    (80, 1, 3, 3),
-    (128, 1, 3, 1),
-    (256, 1, 3, 1),
+    (16, 3, 3, 1), (32, 16, 3, 1), (64, 64, 3, 8), (128, 128, 3, 2), (256, 128, 3, 1), (32, 32, 3, 8),
+    (64, 32, 3, 4), (32, 64, 3, 2), (64, 128, 3, 2), (64, 256, 3, 1), (16, 8, 3, 2), (8, 16, 3, 1),
+    (128, 128, 1, 6), (256, 256, 1, 3), (256, 384, 1, 2), (128, 384, 1, 1), (128, 192, 1, 2), (64, 64, 1, 8),
+    (64, 96, 1, 2), (80, 80, 1, 6), (80, 256, 1, 1), (256, 512, 1, 1), (64, 1, 3, 1), (80, 1, 3, 3),
+    (128, 1, 3, 1), (256, 1, 3, 1),
 ];
 
 /// The convs of a folo2-l-like detector (28M weights).
+#[rustfmt::skip]
 const FOLO_L: &[(usize, usize, usize, usize)] = &[
-    (512, 512, 3, 4),
-    (256, 256, 3, 12),
-    (512, 512, 1, 20),
-    (256, 256, 1, 38),
-    (128, 128, 3, 16),
-    (128, 128, 1, 60),
-    (64, 64, 3, 12),
-    (64, 64, 1, 17),
+    (512, 512, 3, 4), (256, 256, 3, 12), (512, 512, 1, 20), (256, 256, 1, 38),
+    (128, 128, 3, 16), (128, 128, 1, 60), (64, 64, 3, 12), (64, 64, 1, 17),
 ];
 
 struct Net(Vec<(String, Tensor, TensorKind)>);
@@ -161,20 +136,10 @@ impl Bench {
 }
 
 /// Every case of [`optimizers`], so that a filter naming none of them skips the set-up.
+#[rustfmt::skip]
 const OPTIM_CASES: [&str; 13] = [
-    "adamw",
-    "sgd",
-    "sgd wd-mask",
-    "adamw cautious",
-    "sgd cautious",
-    "musgd",
-    "musgd cautious+normuon",
-    "accumulate",
-    "clip (below)",
-    "clip (unscale, above)",
-    "agc",
-    "ema",
-    "window",
+    "adamw", "sgd", "sgd wd-mask", "adamw cautious", "sgd cautious", "musgd", "musgd cautious+normuon",
+    "accumulate", "clip (below)", "clip (unscale, above)", "agc", "ema", "window",
 ];
 
 fn optimizers(b: &Bench, tag: &str, net: &Net, muon: bool, rng: &mut Rng) {
@@ -189,41 +154,33 @@ fn optimizers(b: &Bench, tag: &str, net: &Net, muon: bool, rng: &mut Rng) {
             ParamGroup::new("bn", rest).lr(lr).momentum(0.9),
         ]
     };
-    let map = |g: Vec<ParamGroup>, f: fn(ParamGroup) -> ParamGroup| g.into_iter().map(f).collect::<Vec<_>>();
-    type Make<'a> = Box<dyn Fn() -> Box<dyn Optimizer> + 'a>;
+    let map = |f: fn(ParamGroup) -> ParamGroup| group(1e-6).into_iter().map(f).collect::<Vec<_>>();
     let geo = |g| {
-        let w = MuSgdWeights { muon: 0.5, sgd: 0.5 };
-        MuSgd::with_ortho_and_geo(g, w, MuonOrtho::Polar4, MuonGeoMode::Geo).unwrap()
+        MuSgd::with_ortho_and_geo(
+            g,
+            MuSgdWeights { muon: 0.5, sgd: 0.5 },
+            MuonOrtho::Polar4,
+            MuonGeoMode::Geo,
+        )
+        .unwrap()
     };
-    let mut cases: Vec<(&str, Make)> = vec![
-        ("adamw", Box::new(|| Box::new(AdamW::new(group(1e-6)).unwrap()))),
-        ("sgd", Box::new(|| Box::new(Sgd::new(group(1e-6)).unwrap()))),
-        (
-            "sgd wd-mask",
-            Box::new(|| {
-                let g = map(group(1e-6), |g| g.decoupled_wd(true).cautious_wd(true));
-                Box::new(Sgd::new(g).unwrap())
-            }),
-        ),
-        (
-            "adamw cautious",
-            Box::new(|| Box::new(AdamW::new(map(group(1e-6), |g| g.cautious(true))).unwrap())),
-        ),
-        ("sgd cautious", Box::new(|| Box::new(Sgd::new(map(group(1e-6), |g| g.cautious(true))).unwrap()))),
-    ];
-    if muon {
-        cases.push(("musgd", Box::new(|| Box::new(geo(group(1e-6))))));
-        cases.push((
-            "musgd cautious+normuon",
-            Box::new(|| Box::new(geo(map(group(1e-6), |g| g.cautious(true))).with_normuon(0.95).unwrap())),
-        ));
-    }
-    for (name, make) in &cases {
-        let name = format!("{tag} {name}");
-        if b.on(&name) {
+    let run_opt = |name: &str, make: &dyn Fn() -> Box<dyn Optimizer>| {
+        let full = format!("{tag} {name}");
+        if b.on(&full) {
             let mut opt = make();
-            b.run(&name, || opt.step(&grads).unwrap());
+            b.run(&full, || opt.step(&grads).unwrap());
         }
+    };
+    run_opt("adamw", &|| Box::new(AdamW::new(group(1e-6)).unwrap()));
+    run_opt("sgd", &|| Box::new(Sgd::new(group(1e-6)).unwrap()));
+    run_opt("sgd wd-mask", &|| Box::new(Sgd::new(map(|g| g.decoupled_wd(true).cautious_wd(true))).unwrap()));
+    run_opt("adamw cautious", &|| Box::new(AdamW::new(map(|g| g.cautious(true))).unwrap()));
+    run_opt("sgd cautious", &|| Box::new(Sgd::new(map(|g| g.cautious(true))).unwrap()));
+    if muon {
+        run_opt("musgd", &|| Box::new(geo(group(1e-6))));
+        run_opt("musgd cautious+normuon", &|| {
+            Box::new(geo(map(|g| g.cautious(true))).with_normuon(0.95).unwrap())
+        });
     }
 
     let only: Vec<Tensor> = net.params().into_iter().map(|p| p.1).collect();

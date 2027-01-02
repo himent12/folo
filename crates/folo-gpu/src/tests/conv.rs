@@ -171,50 +171,78 @@ fn spatial_tiles_use_32_rows_and_match_the_ordinary_kernel() {
 }
 
 #[test]
-fn conv_implicit_gemm() {
+fn conv_forward_paths_f16_and_api() {
+    let ctx = gpu!();
     let (dil, rect) = (win((3, 3), (1, 1), (2, 2), (2, 2)), win((1, 3), (2, 1), (0, 1), (1, 1)));
-    let cases = [
+    let (p1, k4x8, k4x8_s2) =
+        (sq(1, 1, 0), win((4, 8), (1, 1), (1, 3), (1, 1)), win((4, 8), (2, 2), (2, 4), (1, 1)));
+    let gemm_cases = [
         ((2, 5, 9, 9, 7, 1, sq(3, 1, 1)), UnaryOp::Silu, true),
         ((2, 8, 10, 11, 16, 1, sq(3, 2, 1)), UnaryOp::Identity, true),
         ((1, 4, 12, 9, 6, 1, dil), UnaryOp::Identity, false),
         ((2, 3, 7, 8, 5, 1, rect), UnaryOp::Identity, true),
         ((2, 6, 9, 9, 4, 1, sq(1, 2, 0)), UnaryOp::Identity, true),
         ((1, 3, 17, 17, 8, 1, sq(7, 2, 3)), UnaryOp::Identity, true),
+        ((2, 6, 7, 7, 4, 2, sq(3, 1, 1)), UnaryOp::Identity, true),
+        ((1, 8, 5, 6, 12, 4, sq(3, 2, 0)), UnaryOp::Identity, false),
+        ((2, 16, 7, 7, 24, 1, p1), UnaryOp::Identity, true),
+        ((2, 16, 8, 8, 24, 1, p1), UnaryOp::Identity, true),
+        ((2, 16, 8, 8, 24, 2, p1), UnaryOp::Identity, true),
     ];
-    for (i, &(c, act, bias)) in cases.iter().enumerate() {
+    for (i, &(c, act, bias)) in gemm_cases.iter().enumerate() {
         run(&Conv2dDesc { act, ..dc(c) }, bias, None, 1 + i as u64);
     }
-}
-
-#[test]
-fn conv_tap_mask_windows() {
-    let (k4x8, k4x8_s2) = (win((4, 8), (1, 1), (1, 3), (1, 1)), win((4, 8), (2, 2), (2, 4), (1, 1)));
-    let cases = [
+    for (c, seed) in [
         ((2, 3, 9, 13, 6, 1, k4x8), 80),
         ((1, 4, 11, 12, 8, 1, k4x8_s2), 81),
         ((2, 4, 11, 11, 6, 1, sq(5, 1, 2)), 82),
         ((1, 5, 12, 10, 8, 1, sq(5, 2, 2)), 83),
-    ];
-    for (c, seed) in cases {
+    ] {
         let d = dc(c);
         run(&d, true, None, seed);
         run(&Conv2dDesc { dtype: DType::F16, ..d }, true, Some(TileConfig::MEDIUM), seed + 10);
     }
-}
-
-#[test]
-fn conv_ragged_k_slice_before_nan() {
-    let ctx = gpu!();
     for (dt, cfg, seed) in [(DType::F32, None, 84), (DType::F16, Some(TileConfig::MEDIUM), 85)] {
         if dt == DType::F32 || ctx.caps().shader_f16 {
-            let d = conv_desc((2, 5, 7, 9, 24, 1, sq(3, 1, 1)), UnaryOp::Identity, dt);
-            run_slice(&ctx, &d, (12, 3, true), (cfg, seed, None));
+            run_slice(
+                &ctx,
+                &conv_desc((2, 5, 7, 9, 24, 1, sq(3, 1, 1)), UnaryOp::Identity, dt),
+                (12, 3, true),
+                (cfg, seed, None),
+            );
         }
     }
+    for (c, bias) in [
+        ((2, 8, 10, 10, 16, 1, sq(3, 1, 1)), true),
+        ((1, 5, 9, 9, 7, 1, sq(3, 2, 1)), false),
+        ((2, 16, 8, 8, 24, 1, p1), true),
+        ((2, 8, 9, 9, 8, 8, sq(3, 1, 1)), true),
+        ((2, 8, 13, 11, 8, 8, sq(3, 2, 1)), false),
+        ((1, 6, 7, 18, 12, 6, sq(5, 1, 2)), true),
+    ] {
+        run(&conv_desc(c, UnaryOp::Silu, DType::F16), bias, None, 19);
+    }
+
+    let mut rng = Rng::new(20);
+    let (x, w, b) = (rng.vec(2 * 4 * 36, -1.0, 1.0), rng.vec(8 * 4 * 9, -1.0, 1.0), rng.vec(8, -1.0, 1.0));
+    let (gx, gw, gb) =
+        (tensor(&ctx, &x, &[2, 4, 6, 6]), tensor(&ctx, &w, &[8, 4, 3, 3]), tensor(&ctx, &b, &[8]));
+    let y = gx.conv2d(&gw, Some(&gb), (2, 2), (1, 1), (1, 1), 1, UnaryOp::Silu).unwrap();
+    assert_eq!(y.shape(), &[2, 8, 3, 3]);
+    let d = conv_desc((2, 4, 6, 6, 8, 1, sq(3, 2, 1)), UnaryOp::Silu, DType::F32);
+    close(&y.to_vec().unwrap(), &cpu_conv(&d, &x, &w, Some(&b), false), 1e-4, 1e-5);
+    assert!(gx.conv2d(&gw, None, (1, 1), (0, 0), (1, 1), 2, UnaryOp::Identity).is_err());
+
+    let (zb, bad) = (zeros(&ctx, 4096, DType::F32), TileConfig { bm: 36, bn: 144, bk: 16, tm: 8, tn: 4 });
+    let (d1, d2) =
+        (dc((1, 4, 8, 8, 8, 1, sq(3, 1, 1))), dc((1, 1 << 20, 1 << 20, 1 << 20, 8, 1, sq(3, 1, 1))));
+    assert!(conv::conv2d_with_config(&ctx, &d1, zb.raw(), zb.raw(), None, zb.raw(), Some(bad)).is_err());
+    assert!(conv::conv2d(&ctx, &d2, zb.raw(), zb.raw(), None, zb.raw()).is_err());
 }
 
 #[test]
-fn conv_both_tile_configs() {
+fn conv_tile_configs_regular_and_uneven() {
+    let ctx = gpu!();
     let cases = [
         (conv_desc((2, 16, 12, 12, 20, 1, sq(3, 1, 1)), UnaryOp::Relu, DType::F32), true, 7),
         (dc((1, 8, 16, 16, 128, 1, sq(3, 1, 1))), false, 8),
@@ -230,19 +258,12 @@ fn conv_both_tile_configs() {
     for cfg in cfgs {
         cases.iter().for_each(|(d, bias, seed)| run(d, *bias, Some(cfg), *seed));
     }
-}
-
-/// Tiles whose sides are no powers of two, so that three, five, seven or nine threads share the columns of a `vec4`.
-/// Every device has the memory for the first three.
-#[test]
-fn conv_uneven_tile_configs() {
-    let ctx = gpu!();
     let tiles =
         [(24, 16, 12, 4, 4), (40, 16, 20, 4, 8), (28, 16, 28, 4, 4), (72, 16, 36, 8, 4), (60, 48, 20, 12, 4)]
             .map(|(bm, bn, bk, tm, tn)| TileConfig { bm, bn, bk, tm, tn });
     let fit = |limit| tiles.into_iter().filter(move |t| t.workgroup_bytes() <= limit);
     assert!(fit(16_384).eq(tiles[..3].iter().copied()));
-    let cases = [
+    let uneven = [
         dc((1, 3, 5, 5, 24, 1, sq(2, 1, 0))),
         conv_desc((2, 16, 12, 12, 20, 1, sq(3, 1, 1)), UnaryOp::Relu, DType::F32),
         dc((2, 3, 18, 18, 75, 1, sq(3, 2, 1))),
@@ -250,7 +271,7 @@ fn conv_uneven_tile_configs() {
         dc((2, 12, 6, 6, 9, 1, sq(1, 1, 0))),
     ];
     for cfg in fit(ctx.caps().max_workgroup_storage) {
-        for (d, seed) in cases.iter().zip(90..) {
+        for (d, seed) in uneven.iter().zip(90..) {
             run(d, true, Some(cfg), seed);
             run(&Conv2dDesc { dtype: DType::F16, ..*d }, false, Some(cfg), seed);
         }
@@ -286,19 +307,6 @@ fn conv_split_k() {
     let ds = conv_desc((1, 64, 20, 20, 64, 1, s1), UnaryOp::Silu, DType::F32);
     assert_eq!(rt(&ds, true, ConvPlan::default(), 71), 4);
     run_slice(&ctx, &Conv2dDesc { n: 2, ..ds }, (96, 16, false), (None, 72, Some(4)));
-}
-
-#[test]
-fn conv_groups_and_pointwise() {
-    let p1 = sq(1, 1, 0);
-    let cases = [
-        ((2, 6, 7, 7, 4, 2, sq(3, 1, 1)), true),
-        ((1, 8, 5, 6, 12, 4, sq(3, 2, 0)), false),
-        ((2, 16, 7, 7, 24, 1, p1), true),
-        ((2, 16, 8, 8, 24, 1, p1), true),
-        ((2, 16, 8, 8, 24, 2, p1), true),
-    ];
-    cases.iter().enumerate().for_each(|(i, &(c, bias))| run(&dc(c), bias, None, 10 + i as u64));
 }
 
 #[test]
@@ -343,42 +351,6 @@ fn conv_depthwise() {
             close(&gy.to_vec().unwrap(), &want, 0.0, 0.0);
         }
     }
-}
-
-#[test]
-fn conv_f16() {
-    let cases = [
-        ((2, 8, 10, 10, 16, 1, sq(3, 1, 1)), true),
-        ((1, 5, 9, 9, 7, 1, sq(3, 2, 1)), false),
-        ((2, 16, 8, 8, 24, 1, sq(1, 1, 0)), true),
-        ((2, 8, 9, 9, 8, 8, sq(3, 1, 1)), true),
-        ((2, 8, 13, 11, 8, 8, sq(3, 2, 1)), false),
-        ((1, 6, 7, 18, 12, 6, sq(5, 1, 2)), true),
-    ];
-    cases.iter().for_each(|&(c, bias)| run(&conv_desc(c, UnaryOp::Silu, DType::F16), bias, None, 19));
-}
-
-#[test]
-fn conv_tensor_api() {
-    let (ctx, mut rng) = (gpu!(), Rng::new(20));
-    let (x, w, b) = (rng.vec(2 * 4 * 36, -1.0, 1.0), rng.vec(8 * 4 * 9, -1.0, 1.0), rng.vec(8, -1.0, 1.0));
-    let (gx, gw) = (tensor(&ctx, &x, &[2, 4, 6, 6]), tensor(&ctx, &w, &[8, 4, 3, 3]));
-    let gb = tensor(&ctx, &b, &[8]);
-    let y = gx.conv2d(&gw, Some(&gb), (2, 2), (1, 1), (1, 1), 1, UnaryOp::Silu).unwrap();
-    assert_eq!(y.shape(), &[2, 8, 3, 3]);
-    let d = conv_desc((2, 4, 6, 6, 8, 1, sq(3, 2, 1)), UnaryOp::Silu, DType::F32);
-    close(&y.to_vec().unwrap(), &cpu_conv(&d, &x, &w, Some(&b), false), 1e-4, 1e-5);
-    assert!(gx.conv2d(&gw, None, (1, 1), (0, 0), (1, 1), 2, UnaryOp::Identity).is_err());
-}
-
-#[test]
-fn conv_rejects_bad_configs() {
-    let ctx = gpu!();
-    let (b, bad) = (zeros(&ctx, 4096, DType::F32), TileConfig { bm: 36, bn: 144, bk: 16, tm: 8, tn: 4 });
-    let d1 = dc((1, 4, 8, 8, 8, 1, sq(3, 1, 1)));
-    let d2 = dc((1, 1 << 20, 1 << 20, 1 << 20, 8, 1, sq(3, 1, 1)));
-    assert!(conv::conv2d_with_config(&ctx, &d1, b.raw(), b.raw(), None, b.raw(), Some(bad)).is_err());
-    assert!(conv::conv2d(&ctx, &d2, b.raw(), b.raw(), None, b.raw()).is_err());
 }
 
 /// Checks both gradients of `d` against the CPU reference and returns the weight gradient's tile.

@@ -20,37 +20,11 @@ pub(crate) const BATCH_BYTES: usize = 8 << 20;
 pub(crate) fn nbytes(t: &Tensor) -> usize {
     t.numel().saturating_mul(t.dtype().size_in_bytes())
 }
-
-/// Split `tensors` into host tensors (alone) and runs of device tensors of one device and dtype that hold at most
-/// `limit` bytes (or one larger tensor).
-pub(crate) fn runs(tensors: &[&Tensor], limit: usize) -> Vec<Range<usize>> {
-    let mut out: Vec<Range<usize>> = Vec::new();
-    let mut held = 0usize;
-    for (i, t) in tensors.iter().enumerate() {
-        let bytes = nbytes(t);
-        if let Some(run) = out.last_mut() {
-            let head = tensors[run.start];
-            if !t.device().is_cpu()
-                && (head.device(), head.dtype()) == (t.device(), t.dtype())
-                && held.saturating_add(bytes) <= limit
-            {
-                run.end = i + 1;
-                held += bytes;
-                continue;
-            }
-        }
-        out.push(i..i + 1);
-        held = bytes;
-    }
-    out
-}
-
 /// Elements of the largest of `batches` whose destinations have this dtype.
 fn largest_batch(dsts: &[&Tensor], batches: &[Range<usize>], dtype: DType) -> usize {
     let numel = |r: &Range<usize>| dsts[r.clone()].iter().map(|t| t.numel()).sum::<usize>();
     batches.iter().filter(|r| dsts[r.start].dtype() == dtype).map(numel).max().unwrap_or(0)
 }
-
 /// Copy the host tensor `src` into the host tensor `dst` without leaving this thread, or return `false` for tensors
 /// that need [`Tensor::copy_from`].
 fn copy_here(dst: &Tensor, src: &Tensor) -> Result<bool> {
@@ -64,10 +38,33 @@ fn copy_here(dst: &Tensor, src: &Tensor) -> Result<bool> {
         if host.dtype() != dst.dtype() {
             return Ok(false);
         }
-        let size = host.dtype().size_in_bytes();
-        let bytes = &host.as_bytes()[elements.start * size..elements.end * size];
-        Ok(dst.try_copy_from_float_bytes(bytes, host.dtype())?)
+        let sz = host.dtype().size_in_bytes();
+        Ok(dst.try_copy_from_float_bytes(
+            &host.as_bytes()[elements.start * sz..elements.end * sz],
+            host.dtype(),
+        )?)
     })
+}
+
+/// Split `tensors` into host tensors (alone) and runs of device tensors of one device and dtype that hold at most
+/// `limit` bytes (or one larger tensor).
+pub(crate) fn runs(tensors: &[&Tensor], limit: usize) -> Vec<Range<usize>> {
+    let (mut out, mut held) = (Vec::<Range<usize>>::new(), 0usize);
+    for (i, t) in tensors.iter().enumerate() {
+        let bytes = nbytes(t);
+        if let Some(run) = out.last_mut()
+            && !t.device().is_cpu()
+            && (tensors[run.start].device(), tensors[run.start].dtype()) == (t.device(), t.dtype())
+            && held.saturating_add(bytes) <= limit
+        {
+            run.end = i + 1;
+            held += bytes;
+            continue;
+        }
+        out.push(i..i + 1);
+        held = bytes;
+    }
+    out
 }
 
 /// Copy a value into a tensor for every item. `ends(item)` is the tensor written and, if the value is a tensor
@@ -171,14 +168,18 @@ mod tests {
     use crate::Error;
     use crate::test_device::{DEV, DOWNLOADS, UPLOADS, device, in_threads, values};
 
-    fn tensors(n: usize) -> Vec<Tensor> {
-        (0..n).map(|i| Tensor::full([1 << 17], i as f32)).collect()
+    crate::short_fns! {
+        fn tensors(n: usize) -> Vec<Tensor> => (0..n).map(|i| Tensor::full([1 << 17], i as f32)).collect();
+        fn bits(t: &Tensor) -> Vec<u8> => t.to_cpu_storage().unwrap().as_bytes().to_vec();
     }
-
-    /// Whether `copy_each` left the calling thread for these `(destination, source)` pairs.
+    fn uploads(pairs: &[(Tensor, Tensor)]) -> usize {
+        let before = UPLOADS.load(Ordering::SeqCst);
+        copy_each(pairs, |(d, s)| (d, Some(s)), |_, _| Ok(false), |(d, s)| Ok(s.to_dtype(d.dtype())?))
+            .unwrap();
+        UPLOADS.load(Ordering::SeqCst) - before
+    }
     fn left_the_thread(items: &[(Tensor, Tensor)]) -> bool {
-        let here = std::thread::current().id();
-        let elsewhere = AtomicBool::new(false);
+        let (here, elsewhere) = (std::thread::current().id(), AtomicBool::new(false));
         copy_each(
             items,
             |(d, s)| (d, Some(s)),
@@ -196,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn only_disjoint_host_copies_run_in_parallel() {
+    fn host_parallel_order_errors_and_all_value_kinds() {
         let cores = rayon::current_num_threads() > 1;
         let (dst, src) = (tensors(6), tensors(6));
         let pairs =
@@ -207,29 +208,27 @@ mod tests {
                 .zip(src.iter().rev())
                 .all(|(d, s)| d.to_vec::<f32>().unwrap() == s.to_vec::<f32>().unwrap())
         );
-        // A shared destination, and copies that read what others write, keep their order.
-        assert!(!left_the_thread(&pairs(&[dst[0].clone(), dst[0].detach()], &src)));
-        assert!(!left_the_thread(&pairs(&dst, &dst)));
-        // A device destination or source would block a worker for every transfer.
+        assert!(
+            !left_the_thread(&pairs(&[dst[0].clone(), dst[0].detach()], &src))
+                && !left_the_thread(&pairs(&dst, &dst))
+        );
         {
             let _g = device(None);
             let on: Vec<Tensor> = src.iter().map(|t| t.to_device(DEV).unwrap()).collect();
-            assert!(!left_the_thread(&pairs(&dst, &on)));
-            assert!(!left_the_thread(&pairs(&on, &src)));
-            assert_eq!(dst[0].to_vec::<f32>().unwrap()[0], 5.0);
+            assert!(
+                !left_the_thread(&pairs(&dst, &on))
+                    && !left_the_thread(&pairs(&on, &src))
+                    && dst[0].to_vec::<f32>().unwrap()[0] == 5.0
+            );
         }
-        // Too little data.
         assert!(!left_the_thread(&[
             (Tensor::zeros([4]), Tensor::ones([4])),
             (Tensor::zeros([4]), Tensor::ones([4]))
         ]));
         copy_each(&[] as &[Tensor], |t| (t, None), |_, _| unreachable!(), |_| unreachable!()).unwrap();
-    }
 
-    #[test]
-    fn the_first_error_in_order_is_returned() {
-        let dst = tensors(8);
-        let items: Vec<(usize, &Tensor)> = dst.iter().enumerate().collect();
+        let err_dst = tensors(8);
+        let items: Vec<(usize, &Tensor)> = err_dst.iter().enumerate().collect();
         let err = copy_each(
             &items,
             |&(_, d)| (d, None),
@@ -237,87 +236,7 @@ mod tests {
             |_| unreachable!(),
         );
         assert!(err.unwrap_err().to_string().contains("item 2"));
-    }
 
-    fn bits(t: &Tensor) -> Vec<u8> {
-        t.to_cpu_storage().unwrap().as_bytes().to_vec()
-    }
-
-    /// Copy `pairs` with `copy_each` and return the number of uploads it took.
-    fn uploads(pairs: &[(Tensor, Tensor)]) -> usize {
-        let before = UPLOADS.load(Ordering::SeqCst);
-        let read = |(d, s): &(Tensor, Tensor)| Ok(s.to_dtype(d.dtype())?);
-        copy_each(pairs, |(d, s)| (d, Some(s)), |_, _| Ok(false), read).unwrap();
-        UPLOADS.load(Ordering::SeqCst) - before
-    }
-
-    #[test]
-    fn small_device_tensors_share_an_upload() {
-        let _g = device(None);
-        let mut pairs = Vec::new();
-        for (i, n) in [7usize, 1, 0, 64, 33, 5].into_iter().enumerate() {
-            let src = Tensor::from_vec(values(n, i as u32), [n]).unwrap();
-            pairs.push((Tensor::zeros_with([n], DType::F32, DEV).unwrap(), src));
-        }
-        // A view on the device, a transposed host source, F16 destinations of odd length, and a host destination.
-        let wide = Tensor::zeros_with([4, 6], DType::F32, DEV).unwrap();
-        let src = Tensor::from_vec(values(12, 9), [3, 4]).unwrap().transpose(0, 1).unwrap();
-        pairs.push((wide.narrow(1, 2, 3).unwrap(), src));
-        for n in [3usize, 1, 8] {
-            let src = Tensor::from_vec(values(n, 5), [n]).unwrap();
-            pairs.push((Tensor::zeros_with([n], DType::F16, DEV).unwrap(), src));
-        }
-        pairs.push((Tensor::zeros([5]), Tensor::from_vec(values(5, 1), [5]).unwrap()));
-        // One for the F32 tensors, the empty one among them, and one for the F16 tensors.
-        assert_eq!(uploads(&pairs), 2);
-        for (d, s) in &pairs {
-            assert_eq!(bits(d), bits(&s.to_dtype(d.dtype()).unwrap()));
-        }
-        assert_eq!(
-            bits(&wide.narrow(1, 0, 2).unwrap()),
-            [0; 32],
-            "elements beside the view stay as they are"
-        );
-    }
-
-    #[test]
-    fn device_copies_keep_their_order() {
-        let _g = device(None);
-        let full = |v: f32| Tensor::full([4], v);
-        let on = |v: f32| full(v).to_device(DEV).unwrap();
-        // Two host values for one device tensor: the last wins, as one at a time.
-        let tied = on(0.0);
-        uploads(&[(tied.clone(), full(1.0)), (on(0.0), full(2.0)), (tied.detach(), full(3.0))]);
-        assert_eq!(tied.to_vec::<f32>().unwrap(), [3.0; 4]);
-        // A value read from a tensor that an earlier item writes.
-        let (a, b) = (on(0.0), on(1.0));
-        assert_eq!(uploads(&[(a.clone(), full(5.0)), (b.clone(), a.clone())]), 1);
-        assert_eq!(b.to_vec::<f32>().unwrap(), [5.0; 4]);
-        // A value of the wrong shape is refused before anything is written.
-        let pairs = [(a.clone(), full(7.0)), (b, Tensor::ones([3]))];
-        assert!(copy_each(&pairs, |(d, s)| (d, Some(s)), |_, _| Ok(false), |(_, s)| Ok(s.clone())).is_err());
-        assert_eq!(a.to_vec::<f32>().unwrap(), [5.0; 4]);
-        assert_eq!(DOWNLOADS.load(Ordering::SeqCst), 3);
-    }
-
-    #[test]
-    fn staging_fits_the_largest_batch_of_its_dtype() {
-        let _g = device(None);
-        let on = |n: usize, dtype| Tensor::zeros_with([n], dtype, DEV).unwrap();
-        let dsts = [on(4096, DType::U8), on(4096, DType::U8), on(3, DType::F32), on(5, DType::F32)];
-        let dsts: Vec<&Tensor> = dsts.iter().collect();
-        let batches = runs(&dsts, BATCH_BYTES);
-        assert_eq!(batches, [0..2, 2..4]);
-        assert_eq!(
-            [DType::U8, DType::F32, DType::I64].map(|d| largest_batch(&dsts, &batches, d)),
-            [8192, 8, 0]
-        );
-    }
-
-    /// Values that a parallel run has to leave to `copy_from`: other dtypes, strided and broadcast sources, and
-    /// empty tensors, which are validated on every path.
-    #[test]
-    fn every_kind_of_host_value_is_copied_on_any_thread_count() {
         let big = Tensor::from_vec(values(1 << 19, 1), [1 << 9, 1 << 10]).unwrap();
         let srcs = [
             big.clone(),
@@ -331,22 +250,90 @@ mod tests {
             Tensor::from_vec(vec![2.5f32], Shape::scalar()).unwrap(),
         ];
         for threads in [1, 4] {
-            let pairs: Vec<(Tensor, Tensor)> = srcs
+            let pairs: Vec<_> = srcs
                 .iter()
                 .map(|s| (Tensor::zeros_with(s.shape(), s.dtype(), Device::Cpu).unwrap(), s.clone()))
                 .collect();
-            let copy = |pairs: &[(Tensor, Tensor)]| {
-                let read = |(_, s): &(Tensor, Tensor)| Ok(s.clone());
-                in_threads(threads, || copy_each(pairs, |(d, s)| (d, Some(s)), |_, _| Ok(false), read))
+            let copy = |p: &[(Tensor, Tensor)]| {
+                in_threads(threads, || {
+                    copy_each(p, |(d, s)| (d, Some(s)), |_, _| Ok(false), |(_, s)| Ok(s.clone()))
+                })
             };
             copy(&pairs).unwrap();
             pairs.iter().for_each(|(d, s)| assert_eq!(bits(d), bits(s), "{threads} threads"));
-            let mismatched = |n: usize| (Tensor::zeros([0, 4]), Tensor::zeros([n, 3]));
             for n in [0, 2] {
-                let pairs = [&pairs[..], &[mismatched(n)]].concat();
-                assert!(copy(&pairs).is_err(), "[{n}, 3] into [0, 4], {threads} threads");
+                assert!(
+                    copy(&[&pairs[..], &[(Tensor::zeros([0, 4]), Tensor::zeros([n, 3]))]].concat()).is_err(),
+                    "[{n}, 3] into [0, 4], {threads} threads"
+                );
             }
         }
+    }
+
+    #[test]
+    fn device_batching_ordering_and_staging() {
+        let _g = device(None);
+        let mut pairs: Vec<_> = [7usize, 1, 0, 64, 33, 5]
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| {
+                (
+                    Tensor::zeros_with([n], DType::F32, DEV).unwrap(),
+                    Tensor::from_vec(values(n, i as u32), [n]).unwrap(),
+                )
+            })
+            .collect();
+        let wide = Tensor::zeros_with([4, 6], DType::F32, DEV).unwrap();
+        pairs.push((
+            wide.narrow(1, 2, 3).unwrap(),
+            Tensor::from_vec(values(12, 9), [3, 4]).unwrap().transpose(0, 1).unwrap(),
+        ));
+        for n in [3usize, 1, 8] {
+            pairs.push((
+                Tensor::zeros_with([n], DType::F16, DEV).unwrap(),
+                Tensor::from_vec(values(n, 5), [n]).unwrap(),
+            ));
+        }
+        pairs.push((Tensor::zeros([5]), Tensor::from_vec(values(5, 1), [5]).unwrap()));
+        assert_eq!(uploads(&pairs), 2);
+        pairs.iter().for_each(|(d, s)| assert_eq!(bits(d), bits(&s.to_dtype(d.dtype()).unwrap())));
+        assert_eq!(
+            bits(&wide.narrow(1, 0, 2).unwrap()),
+            [0; 32],
+            "elements beside the view stay as they are"
+        );
+
+        let (full, on) =
+            (|v: f32| Tensor::full([4], v), |v: f32| Tensor::full([4], v).to_device(DEV).unwrap());
+        let tied = on(0.0);
+        let dl0 = DOWNLOADS.load(Ordering::SeqCst);
+        uploads(&[(tied.clone(), full(1.0)), (on(0.0), full(2.0)), (tied.detach(), full(3.0))]);
+        assert_eq!(tied.to_vec::<f32>().unwrap(), [3.0; 4]);
+        let (a, b) = (on(0.0), on(1.0));
+        assert_eq!(uploads(&[(a.clone(), full(5.0)), (b.clone(), a.clone())]), 1);
+        assert_eq!(b.to_vec::<f32>().unwrap(), [5.0; 4]);
+        assert!(
+            copy_each(
+                &[(a.clone(), full(7.0)), (b, Tensor::ones([3]))],
+                |(d, s)| (d, Some(s)),
+                |_, _| Ok(false),
+                |(_, s)| Ok(s.clone())
+            )
+            .is_err()
+        );
+        assert_eq!((a.to_vec::<f32>().unwrap(), DOWNLOADS.load(Ordering::SeqCst) - dl0), (vec![5.0; 4], 3));
+
+        let mk = |n: usize, dt| Tensor::zeros_with([n], dt, DEV).unwrap();
+        let dsts = [mk(4096, DType::U8), mk(4096, DType::U8), mk(3, DType::F32), mk(5, DType::F32)];
+        let refs: Vec<&Tensor> = dsts.iter().collect();
+        let batches = runs(&refs, BATCH_BYTES);
+        assert_eq!(
+            (
+                batches.as_slice(),
+                [DType::U8, DType::F32, DType::I64].map(|d| largest_batch(&refs, &batches, d))
+            ),
+            (&[0..2, 2..4][..], [8192, 8, 0])
+        );
     }
 
     /// Many items read one source while another thread keeps asking for its write lock.
@@ -364,9 +351,10 @@ mod tests {
                     }
                 });
                 for _ in 0..20 {
-                    let read = |(_, s): &(Tensor, Tensor)| Ok(s.clone());
-                    in_threads(4, || copy_each(&pairs, |(d, s)| (d, Some(s)), |_, _| Ok(false), read))
-                        .unwrap();
+                    in_threads(4, || {
+                        copy_each(&pairs, |(d, s)| (d, Some(s)), |_, _| Ok(false), |(_, s)| Ok(s.clone()))
+                    })
+                    .unwrap();
                 }
                 stop.store(true, Ordering::Relaxed);
             });

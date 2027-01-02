@@ -10,14 +10,14 @@ use std::fmt::Write as _;
 
 use super::detect::{DetectDesc, MAX_REG_MAX, MAX_TOPK, common_prelude};
 use super::{
-    WGSL_MAIN_64, check_buf, check_storage_slots, emit_binds, push_uz, scalar_io, spec_f16_flags,
-    use_subgroups, wg256_entry, wg256_reduce_sums,
+    WGSL_MAIN_64, check_buf, check_storage_slots, emit_binds, kernel_defs, push_uz, scalar_io,
+    spec_f16_flags, use_subgroups, wg256_entry, wg256_reduce_sums,
 };
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Spec};
+use crate::pipeline::{Access, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
@@ -208,18 +208,15 @@ fn gen_aux_reduce(spec: &Spec) -> String {
     s
 }
 
-static IOU_FWD: KernelDef =
-    KernelDef::generated("det_iou_fwd", &[R, R, R, R, R, RW], |spec| gen_iou(spec, false));
-static IOU_BWD: KernelDef =
-    KernelDef::generated("det_iou_bwd", &[R, R, R, R, R, R, R, RW], |spec| gen_iou(spec, true));
-static GOLSD_FWD: KernelDef =
-    KernelDef::generated("det_golsd_fwd", &[R, R, R, R, RW], |spec| gen_golsd(spec, false));
-static GOLSD_BWD: KernelDef =
-    KernelDef::generated("det_golsd_bwd", &[R, R, R, R, R, R, RW], |spec| gen_golsd(spec, true));
-static AUX_REDUCE: KernelDef = KernelDef::generated("det_aux_reduce", &[R, R, RW], gen_aux_reduce);
-
-/// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] = &[&IOU_FWD, &IOU_BWD, &GOLSD_FWD, &GOLSD_BWD, &AUX_REDUCE];
+kernel_defs! {
+    pub(crate) DEFS = {
+        IOU_FWD: "det_iou_fwd", [R, R, R, R, R, RW], |s| gen_iou(s, false);
+        IOU_BWD: "det_iou_bwd", [R, R, R, R, R, R, R, RW], |s| gen_iou(s, true);
+        GOLSD_FWD: "det_golsd_fwd", [R, R, R, R, RW], |s| gen_golsd(s, false);
+        GOLSD_BWD: "det_golsd_bwd", [R, R, R, R, R, R, RW], |s| gen_golsd(s, true);
+        AUX_REDUCE: "det_aux_reduce", [R, R, RW], gen_aux_reduce;
+    }
+}
 
 fn check_aux_dtype(ctx: &GpuContext, dtype: DType, op: &'static str) -> Result<()> {
     if !matches!(dtype, DType::F32 | DType::F16) {

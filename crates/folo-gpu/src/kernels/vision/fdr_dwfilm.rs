@@ -19,10 +19,10 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
 use crate::kernels::{
-    WGSL_MAIN_64, check_dtypes, check_storage_slots, emit_binds, prod, push_uz, scalar_io, spec_f16_flags,
-    typed_io, use_subgroups, wg256_entry, wgsl_sh_decls, wgsl_tree256_sum,
+    WGSL_MAIN_64, check_dtypes, check_storage_slots, emit_binds, kernel_defs, prod, push_uz, scalar_io,
+    spec_f16_flags, typed_io, use_subgroups, wg256_entry, wgsl_sh_decls, wgsl_tree256_sum,
 };
-use crate::pipeline::{Access, KernelDef, Params, Spec};
+use crate::pipeline::{Access, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
@@ -31,17 +31,16 @@ pub const DWFILM_PACK_STRIDE: usize = 16;
 const DWFILM_GRADS: usize = 12;
 const TILE: usize = 16;
 
-/// Kernel definition for `fdr_dwfilm_pack`.
-pub(super) static FDR_DWFILM_PACK: KernelDef =
-    KernelDef::generated("fdr_dwfilm_pack", &[R, R, R, R, RW], gen_pack);
-/// Kernel definition for `fdr_dwfilm_fwd`.
-pub(super) static FDR_DWFILM_FWD: KernelDef = KernelDef::generated("fdr_dwfilm_fwd", &[R, R, R, RW], gen_fwd);
-/// Kernel definition for `fdr_dwfilm_bwd`.
-pub(super) static FDR_DWFILM_BWD: KernelDef =
-    KernelDef::generated("fdr_dwfilm_bwd", &[R, R, R, R, RW, RW], gen_bwd);
-/// Kernel definition for `fdr_dwfilm_reduce`.
-pub(super) static FDR_DWFILM_REDUCE: KernelDef =
-    KernelDef::generated("fdr_dwfilm_reduce", &[R, R, RW, RW, RW, RW], gen_reduce);
+kernel_defs!(
+    /// Kernel definition for `fdr_dwfilm_pack`.
+    pub(super) FDR_DWFILM_PACK = "fdr_dwfilm_pack", &[R, R, R, R, RW], gen_pack;
+    /// Kernel definition for `fdr_dwfilm_fwd`.
+    pub(super) FDR_DWFILM_FWD = "fdr_dwfilm_fwd", &[R, R, R, RW], gen_fwd;
+    /// Kernel definition for `fdr_dwfilm_bwd`.
+    pub(super) FDR_DWFILM_BWD = "fdr_dwfilm_bwd", &[R, R, R, R, RW, RW], gen_bwd;
+    /// Kernel definition for `fdr_dwfilm_reduce`.
+    pub(super) FDR_DWFILM_REDUCE = "fdr_dwfilm_reduce", &[R, R, RW, RW, RW, RW], gen_reduce;
+);
 
 const SILU_PAIR: &str = "fn silu_pair(x: f32) -> vec2<f32> { let e = exp(-abs(x)); let r = 1.0 / (1.0 + e); let s = select(e * r, r, x >= 0.0); return vec2<f32>(x * s, s + x * (e * r * r)); }\n";
 const LOAD_WEIGHTS: &str = "  let k0 = PACK[c * 4u]; let k1 = PACK[c * 4u + 1u]; let k2 = PACK[c * 4u + 2u];\n  let w0 = k0.x; let w1 = k0.y; let w2 = k0.z; let w3 = k0.w; let w4 = k1.x; let w5 = k1.y; let w6 = k1.z; let w7 = k1.w; let w8 = k2.x;\n";
@@ -398,10 +397,11 @@ pub fn fdr_dwfilm_fwd(
         &[("ACT_F16", dtype == DType::F16)],
     );
     let k = ctx.kernel(&FDR_DWFILM_FWD, spec)?;
+    let p = push_uz(Params::new(), &[t.groups, h, w, c, t.x, t.y])?;
     ctx.dispatch(
         &k,
         &[pre, cls.unwrap_or(ctx.dummy()), pack, out],
-        &push_uz(Params::new(), &[t.groups, h, w, c, t.x, t.y])?,
+        &p,
         ctx.grid_1d(t.groups as u64 * 64, 64)?,
     )
 }
@@ -463,11 +463,12 @@ pub fn fdr_dwfilm_bwd(
         &[("ACT_F16", dtype == DType::F16)],
     )
     .subgroups(sg);
-    let k = ctx.kernel(&FDR_DWFILM_BWD, spec)?;
+    let (k, p) =
+        (ctx.kernel(&FDR_DWFILM_BWD, spec)?, push_uz(Params::new(), &[t.groups, h, w, c, t.x, t.y, b])?);
     ctx.dispatch(
         &k,
         &[pre, cls.unwrap_or(ctx.dummy()), dy, pack, dz, part.raw()],
-        &push_uz(Params::new(), &[t.groups, h, w, c, t.x, t.y, b])?,
+        &p,
         ctx.grid_1d(t.groups as u64 * 64, 64)?,
     )?;
     let kr = ctx.kernel(&FDR_DWFILM_REDUCE, Spec::new().subgroups(sg))?;
@@ -583,18 +584,8 @@ mod tests {
         let grads = lens.map(|n| alloc_f32(ctx, n));
         let cls = cls.as_ref().map(|t| t.raw());
         fdr_dwfilm_fwd(ctx, pre.raw(), cls, pack.raw(), y.raw(), k.dims, dt).unwrap();
-        fdr_dwfilm_bwd(
-            ctx,
-            pre.raw(),
-            cls,
-            dy.raw(),
-            pack.raw(),
-            dz.raw(),
-            grads.each_ref().map(|p| p.raw()),
-            k.dims,
-            dt,
-        )
-        .unwrap();
+        let gr = grads.each_ref().map(|p| p.raw());
+        fdr_dwfilm_bwd(ctx, pre.raw(), cls, dy.raw(), pack.raw(), dz.raw(), gr, k.dims, dt).unwrap();
         (
             read_dtype(ctx, y.raw(), n, dt),
             read_dtype(ctx, dz.raw(), n, dt),
@@ -686,19 +677,10 @@ mod tests {
         if ctx.caps().shader_f16 {
             let odd = raw_buf(ctx.wgpu_device(), 18, wgpu::BufferUsages::STORAGE);
             let err = |r: Result<()>| assert!(r.unwrap_err().to_string().contains("multiple of 4"));
-            err(fdr_dwfilm_pack(&ctx, [&odd, g[1], g[2], g[3]], pack.raw(), 1, DType::F16));
-            err(fdr_dwfilm_fwd(&ctx, pre.raw(), Some(&odd), pack.raw(), out.raw(), [1, 1, 3, 3], DType::F16));
-            err(fdr_dwfilm_bwd(
-                &ctx,
-                pre.raw(),
-                None,
-                &odd,
-                pack.raw(),
-                out.raw(),
-                g,
-                [1, 1, 3, 3],
-                DType::F16,
-            ));
+            let (pr, pk, or, d1) = (pre.raw(), pack.raw(), out.raw(), [1, 1, 3, 3]);
+            err(fdr_dwfilm_pack(&ctx, [&odd, g[1], g[2], g[3]], pk, 1, DType::F16));
+            err(fdr_dwfilm_fwd(&ctx, pr, Some(&odd), pk, or, d1, DType::F16));
+            err(fdr_dwfilm_bwd(&ctx, pr, None, &odd, pk, or, g, d1, DType::F16));
         }
     }
 }

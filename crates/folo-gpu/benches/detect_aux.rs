@@ -132,25 +132,10 @@ fn legacy_host_iou_and_golsd2(
     total
 }
 
-fn fused_iou_and_golsd2(
-    [iou_raw, box_raw, early0, early1]: [&Tensor; 4],
-    asg: &Assignment,
-    stats: &Tensor,
-    (iou_gain, golsd_temp, golsd_weight): (f32, f32, f32),
-) -> Tensor {
-    let per_w = golsd_weight / 2.0;
-    let l_iou = iou_quality_loss(iou_raw, box_raw, asg, stats, iou_gain).unwrap();
-    let l_g0 = go_lsd_loss(early0, box_raw, asg, stats, golsd_temp, per_w).unwrap();
-    let l_g1 = go_lsd_loss(early1, box_raw, asg, stats, golsd_temp, per_w).unwrap();
-    l_iou.add(&l_g0).unwrap().add(&l_g1).unwrap()
-}
-
 fn main() {
     let Some((dev, ctx)) = common::init_dev("detect_aux") else { return };
-    let dtypes = common::training_dtypes(dev);
-    let seed = Tensor::full_with([], 1.0, DType::F32, dev).unwrap();
-    let reg_max = 16usize;
-
+    let (dtypes, seed, reg_max) =
+        (common::training_dtypes(dev), Tensor::full_with([], 1.0, DType::F32, dev).unwrap(), 16usize);
     println!("\n=== Fused GPU iou_quality_loss + 2x go_lsd_loss vs Legacy Host-Unpack + index_select ===");
     println!(
         "{:<28} {:<4} {:>8} {:>8} {:>7} {:>9} {:>9} {:>9} {:>9} {:>6} {:>6}",
@@ -166,10 +151,9 @@ fn main() {
         "leg_wt",
         "fus_wt"
     );
-
     for &(label, b, imgsz, gts_per_img, repeats) in &[
         ("640p B=64 A=8400 (5 GT/img)", 64usize, 640usize, 5usize, 6usize),
-        ("800p B=64 A=13125 (5 GT/img)", 64usize, 800usize, 5usize, 4usize),
+        ("800p B=64 A=13125 (5 GT/img)", 64, 800, 5, 4),
     ] {
         let (pts, strides) = common::make_anchors(imgsz);
         let (a, nc, mut rng) = (pts.len(), 80usize, Rng::seed(2026 + imgsz as u64));
@@ -179,10 +163,12 @@ fn main() {
             .map(|img| {
                 (0..gts_per_img)
                     .map(|g| {
-                        let cx = ((img * 37 + g * 113) % (imgsz - 120) + 60) as f32;
-                        let cy = ((img * 53 + g * 97) % (imgsz - 120) + 60) as f32;
-                        let hw = 40.0 + ((img + g) % 4) as f32 * 20.0;
-                        let hi = imgsz as f32 - 1.0;
+                        let (cx, cy, hw, hi) = (
+                            ((img * 37 + g * 113) % (imgsz - 120) + 60) as f32,
+                            ((img * 53 + g * 97) % (imgsz - 120) + 60) as f32,
+                            40.0 + ((img + g) % 4) as f32 * 20.0,
+                            imgsz as f32 - 1.0,
+                        );
                         (
                             [(cx - hw).max(1.0), (cy - hw).max(1.0), (cx + hw).min(hi), (cy + hw).min(hi)],
                             ((img + g) % nc) as u32,
@@ -209,11 +195,9 @@ fn main() {
         )
         .unwrap();
         drop(cls_f32);
-
         for &dt in dtypes {
-            let iou_t = common::dev_leaf(dev, &[b, 1, a], 0.0, 1.0, dt, &mut rng);
-            let early0 = common::dev_leaf(dev, &[b, 4 * reg_max, a], 0.0, 1.0, dt, &mut rng);
-            let early1 = common::dev_leaf(dev, &[b, 4 * reg_max, a], 0.0, 1.0, dt, &mut rng);
+            let [iou_t, early0, early1] = [1, 4 * reg_max, 4 * reg_max]
+                .map(|ch| common::dev_leaf(dev, &[b, ch, a], 0.0, 1.0, dt, &mut rng));
             let ins = [&iou_t, &box_f32, &early0, &early1];
             let legacy = || {
                 legacy_host_iou_and_golsd2(
@@ -226,17 +210,22 @@ fn main() {
                     (1.0, 2.0, 0.5),
                 )
             };
-            let fused = || fused_iou_and_golsd2(ins, &asg, &dev_loss.stats, (1.0, 2.0, 0.5));
-
+            let fused = || {
+                let l_iou = iou_quality_loss(&iou_t, &box_f32, &asg, &dev_loss.stats, 1.0).unwrap();
+                let l_g0 = go_lsd_loss(&early0, &box_f32, &asg, &dev_loss.stats, 2.0, 0.25).unwrap();
+                let l_g1 = go_lsd_loss(&early1, &box_f32, &asg, &dev_loss.stats, 2.0, 0.25).unwrap();
+                l_iou.add(&l_g0).unwrap().add(&l_g1).unwrap()
+            };
             let (l_leg, l_fus) = (legacy(), fused());
             let _ = (l_leg.backward_with(&seed).unwrap(), l_fus.backward_with(&seed).unwrap());
             let (vl, vf) = (l_leg.item::<f32>().unwrap(), l_fus.item::<f32>().unwrap());
             assert!((vl - vf).abs() <= 5e-2 * vl.abs() + 1e-2, "{label} {dt:?}: legacy={vl} vs fused={vf}");
             drop((l_leg, l_fus));
             ctx.release_memory().unwrap();
-
-            let (l_tp, l_pk, l_wt) = common::measure_loss_vram(&ctx, legacy, &seed, false);
-            let (f_tp, f_pk, f_wt) = common::measure_loss_vram(&ctx, fused, &seed, false);
+            let ((l_tp, l_pk, l_wt), (f_tp, f_pk, f_wt)) = (
+                common::measure_loss_vram(&ctx, legacy, &seed, false),
+                common::measure_loss_vram(&ctx, fused, &seed, false),
+            );
             let (l_ms, f_ms) = common::time_pair::<5, 2>(
                 &ctx,
                 repeats,

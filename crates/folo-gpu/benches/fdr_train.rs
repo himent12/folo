@@ -34,13 +34,6 @@ fn fdr_film_ref(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Tensor {
     common::to_dt(common::to_f32(h).mul(&scale).unwrap().add(&b).unwrap().silu().unwrap(), dt)
 }
 
-struct LevelInputs {
-    box_logits: Tensor,
-    grad_summary: Tensor,
-    h: Tensor,
-    grad_h: Tensor,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Op {
     Summary,
@@ -49,7 +42,7 @@ enum Op {
 }
 
 struct FdrStepBench {
-    levels: Vec<LevelInputs>, // 6 calls = 3 pyramid levels x 2 loops
+    levels: Vec<[Tensor; 4]>, // [box_logits, grad_summary, h, grad_h] x 6 calls
     step_gamma: [Tensor; 2],
     bias: [Tensor; 2],
     bins: Tensor,
@@ -71,16 +64,23 @@ impl FdrStepBench {
         let levels = [8usize, 16, 32]
             .into_iter()
             .flat_map(|st| [img / st; 2])
-            .map(|s| LevelInputs {
-                box_logits: common::dev_leaf(dev, &[b, 4 * reg_max, s, s], 0.0, 0.5, act_dt, rng),
-                grad_summary: common::dev_randn(dev, &[b, 8, s, s], 0.0, 0.5, act_dt, rng).detach(),
-                h: common::dev_leaf(dev, &[b, c_box, s, s], 0.0, 0.5, act_dt, rng),
-                grad_h: common::dev_randn(dev, &[b, c_box, s, s], 0.0, 0.5, act_dt, rng).detach(),
+            .map(|s| {
+                [
+                    common::dev_leaf(dev, &[b, 4 * reg_max, s, s], 0.0, 0.5, act_dt, rng),
+                    common::dev_randn(dev, &[b, 8, s, s], 0.0, 0.5, act_dt, rng).detach(),
+                    common::dev_leaf(dev, &[b, c_box, s, s], 0.0, 0.5, act_dt, rng),
+                    common::dev_randn(dev, &[b, c_box, s, s], 0.0, 0.5, act_dt, rng).detach(),
+                ]
             })
             .collect();
         let bins = with_no_grad(|| {
-            let v: Vec<f32> = (0..reg_max).map(|r| r as f32 / (reg_max - 1) as f32).collect();
-            Tensor::from_vec(v, [1, 1, reg_max, 1, 1]).unwrap().to_device(dev).unwrap()
+            Tensor::from_vec(
+                (0..reg_max).map(|r| r as f32 / (reg_max - 1) as f32).collect(),
+                [1, 1, reg_max, 1, 1],
+            )
+            .unwrap()
+            .to_device(dev)
+            .unwrap()
         });
         Self {
             levels,
@@ -93,22 +93,21 @@ impl FdrStepBench {
     }
 
     fn forward(&self, op: Op, fused: bool) -> Vec<Tensor> {
-        let outputs = if op == Op::Combined { 2 } else { 1 };
-        let mut outs = Vec::with_capacity(self.levels.len() * outputs);
-        for (i, l) in self.levels.iter().enumerate() {
+        let mut outs = Vec::with_capacity(self.levels.len() * (1 + usize::from(op == Op::Combined)));
+        for (i, [bx, _, h, _]) in self.levels.iter().enumerate() {
             if op != Op::Film {
                 outs.push(if fused {
-                    try_fdr_summary(&l.box_logits, self.reg_max, self.act_dt).unwrap().unwrap()
+                    try_fdr_summary(bx, self.reg_max, self.act_dt).unwrap().unwrap()
                 } else {
-                    fdr_summary_ref(&l.box_logits, self.reg_max, &self.bins, self.act_dt)
+                    fdr_summary_ref(bx, self.reg_max, &self.bins, self.act_dt)
                 });
             }
             if op != Op::Summary {
-                let k = i % 2;
+                let (sg, bi) = (&self.step_gamma[i % 2], &self.bias[i % 2]);
                 outs.push(if fused {
-                    try_fdr_film_silu(&l.h, &self.step_gamma[k], &self.bias[k]).unwrap().unwrap()
+                    try_fdr_film_silu(h, sg, bi).unwrap().unwrap()
                 } else {
-                    fdr_film_ref(&l.h, &self.step_gamma[k], &self.bias[k])
+                    fdr_film_ref(h, sg, bi)
                 });
             }
         }
@@ -122,12 +121,12 @@ impl FdrStepBench {
     ) -> Vec<folo_core::Grads> {
         let mut outs = outs.into_iter();
         let mut grads = Vec::with_capacity(outs.size_hint().0);
-        for level in &self.levels {
+        for [_, gs, _, gh] in &self.levels {
             if op != Op::Film {
-                grads.push(outs.next().unwrap().borrow().backward_with(&level.grad_summary).unwrap());
+                grads.push(outs.next().unwrap().borrow().backward_with(gs).unwrap());
             }
             if op != Op::Summary {
-                grads.push(outs.next().unwrap().borrow().backward_with(&level.grad_h).unwrap());
+                grads.push(outs.next().unwrap().borrow().backward_with(gh).unwrap());
             }
         }
         grads
@@ -135,8 +134,7 @@ impl FdrStepBench {
 
     fn run(&self, op: Op, fused: bool) {
         let outs = self.forward(op, fused);
-        let grads = self.backward(op, &outs);
-        drop((outs, grads));
+        drop((self.backward(op, &outs), outs));
     }
 }
 

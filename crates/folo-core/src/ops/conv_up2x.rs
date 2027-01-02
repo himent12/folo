@@ -12,6 +12,14 @@ use crate::{DType, Error, Result, Shape, Storage, Tensor};
 const CONV3X3_P1: Conv2dParams =
     Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 1 };
 
+struct AutocastConv {
+    on: bool,
+    x: Option<Tensor>,
+    res: Option<Tensor>,
+    w: Option<Tensor>,
+    b: Option<Tensor>,
+}
+
 fn check_conv2d_up2x(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Shape> {
     const OP: &str = "conv2d_up2x";
     x.check_float(OP)?;
@@ -42,11 +50,9 @@ fn check_conv2d_up2x(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Resu
     };
     Ok(Shape::new(&[n, o, oh, ow]))
 }
-
 fn conv2d_up2x_fwd_raw(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, out_shape: &Shape) -> Result<Tensor> {
     const OP: &str = "conv2d_up2x";
-    let (n, c, h, wi) = x.dims4()?;
-    let o = w.dims()[0];
+    let ((n, c, h, wi), o) = (x.dims4()?, w.dims()[0]);
     if n == 0 || o == 0 || h == 0 || wi == 0 {
         return Tensor::zeros_with(out_shape, x.dtype(), x.device());
     }
@@ -66,7 +72,6 @@ fn conv2d_up2x_fwd_raw(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, out_shape:
     }
     crate::with_no_grad(|| x.upsample_nearest2d(2)?.conv2d_with(w, bias, &CONV3X3_P1))
 }
-
 fn conv2d_up2x_bwd_in(g: &Tensor, w: &Tensor, x_shape: &Shape) -> Result<Tensor> {
     const OP: &str = "conv2d_up2x_backward_input";
     let [n, c, h, wi] = *x_shape.dims() else { unreachable!() };
@@ -80,15 +85,17 @@ fn conv2d_up2x_bwd_in(g: &Tensor, w: &Tensor, x_shape: &Shape) -> Result<Tensor>
         return Tensor::wrap(s, x_shape.clone(), OP);
     }
     let up_shape = Shape::new(&[n, c, h * 2, wi * 2]);
-    let s_up = with_views_of([g, w], |[gv, wv]| be.conv2d_backward_input(gv, wv, &up_shape, &CONV3X3_P1))?;
-    let g_up = Tensor::wrap(s_up, up_shape, "conv2d_backward_input")?;
+    let g_up = Tensor::wrap(
+        with_views_of([g, w], |[gv, wv]| be.conv2d_backward_input(gv, wv, &up_shape, &CONV3X3_P1))?,
+        up_shape,
+        "conv2d_backward_input",
+    )?;
     Tensor::wrap(
         g_up.with_view(|gv| be.upsample_nearest2d_backward(gv, [2, 2]))?,
         x_shape.clone(),
         "upsample_nearest2d_backward",
     )
 }
-
 fn conv2d_up2x_bwd_w(
     x: &Tensor,
     g: &Tensor,
@@ -106,10 +113,8 @@ fn conv2d_up2x_bwd_w(
     }))? {
         return Tensor::wrap(s, w_shape.clone(), OP);
     }
-    let x_up = x.upsample_nearest2d(2)?;
-    conv2d_bwd_weight(&x_up, g, w_shape, &CONV3X3_P1, out_dtype, autocast)
+    conv2d_bwd_weight(&x.upsample_nearest2d(2)?, g, w_shape, &CONV3X3_P1, out_dtype, autocast)
 }
-
 fn conv2d_add_kernel(
     x: &Tensor,
     w: &Tensor,
@@ -123,7 +128,6 @@ fn conv2d_add_kernel(
         None => with_views_of([x, w, res], |[xv, wv, rv]| be.conv2d_add(xv, wv, None, rv, p)),
     })
 }
-
 fn finish_conv2d_add(
     out: Tensor,
     x: &Tensor,
@@ -146,15 +150,6 @@ fn finish_conv2d_add(
         move |x, g, s, dt, ac| conv2d_bwd_weight(x, g, s, &p, dt, ac),
     )
 }
-
-struct AutocastConv {
-    on: bool,
-    x: Option<Tensor>,
-    res: Option<Tensor>,
-    w: Option<Tensor>,
-    b: Option<Tensor>,
-}
-
 fn autocast_conv_args(
     x: &Tensor,
     weight: &Tensor,

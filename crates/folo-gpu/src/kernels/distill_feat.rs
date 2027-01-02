@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use super::detect::common_prelude;
 use super::{
     WGSL_ISNAN1, WGSL_ISNAN4, WGSL_MAIN_64, check_buf, check_dtypes, check_storage_slots, check_u32_span,
-    emit_binds, prod, push_f, push_uz, spec_f16_flags, typed_io, use_subgroups, wg_entry, wg256_entry,
-    wg256_reduce_sum_fn, wg256_reduce_sums, wgsl_sh_decls,
+    emit_binds, kernel_defs, prod, push_f, push_uz, spec_f16_flags, typed_io, use_subgroups, wg_entry,
+    wg256_entry, wg256_reduce_sum_fn, wg256_reduce_sums, wgsl_sh_decls,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -30,9 +30,9 @@ pub(crate) const CWD_CACHE_NS: [u32; 4] = [0, 1, 2, 4];
 fn select_cwd_cache_n(units: usize) -> u32 {
     if units <= CWD_WG {
         1
-    } else if units <= 2 * CWD_WG {
+    } else if units <= 512 {
         2
-    } else if units <= 4 * CWD_WG {
+    } else if units <= 1024 {
         4
     } else {
         0
@@ -426,12 +426,14 @@ fn gen_vfm_bwd(spec: &Spec) -> String {
     )
 }
 
-static CWD_FWD: KernelDef = KernelDef::generated("cwd_fwd", &[R, R, RW], |s| gen_cwd(s, false));
-static CWD_COMBINE: KernelDef = KernelDef::generated("cwd_combine", &[R, R, R, RW], gen_cwd_combine);
-static CWD_BWD: KernelDef = KernelDef::generated("cwd_bwd", &[R, R, R, RW], |s| gen_cwd(s, true));
-static VFM_FWD: KernelDef = KernelDef::generated("vfm_fwd", &[R, R, R, RW], gen_vfm_fwd);
-static VFM_COMBINE: KernelDef = KernelDef::generated("vfm_combine", &[R, RW, RW], gen_vfm_combine);
-static VFM_BWD: KernelDef = KernelDef::generated("vfm_bwd", &[R, R, R, R, R, RW], gen_vfm_bwd);
+kernel_defs!(
+    CWD_FWD = "cwd_fwd", &[R, R, RW], |s| gen_cwd(s, false);
+    CWD_COMBINE = "cwd_combine", &[R, R, R, RW], gen_cwd_combine;
+    CWD_BWD = "cwd_bwd", &[R, R, R, RW], |s| gen_cwd(s, true);
+    VFM_FWD = "vfm_fwd", &[R, R, R, RW], gen_vfm_fwd;
+    VFM_COMBINE = "vfm_combine", &[R, RW, RW], gen_vfm_combine;
+    VFM_BWD = "vfm_bwd", &[R, R, R, R, R, RW], gen_vfm_bwd;
+);
 
 #[allow(clippy::too_many_arguments)]
 fn cwd_level_setup(
@@ -446,19 +448,17 @@ fn cwd_level_setup(
     check_storage_slots(ctx, need_slots, op)?;
     check_dtypes(ctx, &[s_dtype, t_dtype], op)?;
     let [b, c, h, w] = dims;
-    let hw = prod(&[h, w])?;
-    let rows = prod(&[b, c])?;
+    let (hw, rows) = (prod(&[h, w])?, prod(&[b, c])?);
     let total = prod(&[rows, hw])?;
     check_u32_span(total, op)?;
     check_buf(student, total, s_dtype, format_args!("{op} student"))?;
     check_buf(teacher, total, t_dtype, format_args!("{op} teacher"))?;
-    let vec4 = hw.is_multiple_of(4);
-    let units = if vec4 { hw / 4 } else { hw };
-    let spec =
-        spec_f16_flags(Spec::new(), &[("S_F16", s_dtype == DType::F16), ("T_F16", t_dtype == DType::F16)])
-            .bool("VEC4", vec4)
-            .u32("CACHE_N", select_cwd_cache_n(units))
-            .subgroups(use_subgroups(ctx));
+    let (vec4, units) = (hw.is_multiple_of(4), if hw.is_multiple_of(4) { hw / 4 } else { hw });
+    let flags = [("S_F16", s_dtype == DType::F16), ("T_F16", t_dtype == DType::F16)];
+    let spec = spec_f16_flags(Spec::new(), &flags)
+        .bool("VEC4", vec4)
+        .u32("CACHE_N", select_cwd_cache_n(units))
+        .subgroups(use_subgroups(ctx));
     Ok((rows, units, total, spec))
 }
 
@@ -477,8 +477,7 @@ fn vfm_setup(
     check_dtypes(ctx, &dtypes, op)?;
     let [b, c, h, w] = dims;
     let hw = prod(&[h, w])?;
-    let cells = prod(&[b, hw])?;
-    let elems = prod(&[b, c, hw])?;
+    let (cells, elems) = (prod(&[b, hw])?, prod(&[b, c, hw])?);
     let bc1 = b
         .checked_mul(c)
         .and_then(|x| x.checked_add(1))
@@ -490,15 +489,12 @@ fn vfm_setup(
     let vec4 = hw.is_multiple_of(4);
     let plane_units = if vec4 { hw / 4 } else { hw };
     let total_units = prod(&[b, plane_units])?;
-    let mut spec = spec_f16_flags(
-        Spec::new(),
-        &[
-            ("P_F16", dtypes[0] == DType::F16),
-            ("T_F16", dtypes[1] == DType::F16),
-            ("M_F16", dtypes[2] == DType::F16),
-        ],
-    )
-    .bool("VEC4", vec4);
+    let flags = [
+        ("P_F16", dtypes[0] == DType::F16),
+        ("T_F16", dtypes[1] == DType::F16),
+        ("M_F16", dtypes[2] == DType::F16),
+    ];
+    let mut spec = spec_f16_flags(Spec::new(), &flags).bool("VEC4", vec4);
     if let Some(sub) = sg {
         spec = spec.subgroups(sub);
     }
@@ -599,14 +595,10 @@ pub fn vfm_cosine_forward(
     let num_wgs = total_units.div_ceil(VFM_WG);
     check_u32_span(num_wgs, "vfm_fwd")?;
     let partials = ctx.alloc(DType::F32.bytes(prod(&[num_wgs, 2])?))?;
-    let k_fwd = ctx.kernel(&VFM_FWD, spec)?;
-    let p_fwd = Params::new().uz(total_units)?.uz(dims[1])?.uz(plane_units)?.uz(num_wgs)?;
-    ctx.dispatch(
-        &k_fwd,
-        &[pred, target, mask, partials.raw()],
-        &p_fwd,
-        ctx.grid_1d(total_units as u64, VFM_WG as u32)?,
-    )?;
+    let (k_fwd, p_fwd) =
+        (ctx.kernel(&VFM_FWD, spec)?, push_uz(Params::new(), &[total_units, dims[1], plane_units, num_wgs])?);
+    let grid = ctx.grid_1d(total_units as u64, VFM_WG as u32)?;
+    ctx.dispatch(&k_fwd, &[pred, target, mask, partials.raw()], &p_fwd, grid)?;
     let k_comb = ctx.kernel(&VFM_COMBINE, Spec::new().subgroups(sg))?;
     ctx.dispatch(
         &k_comb,
@@ -638,8 +630,10 @@ pub fn vfm_cosine_backward(
     if elems == 0 {
         return Ok(());
     }
-    let k = ctx.kernel(&VFM_BWD, spec)?;
-    let p = Params::new().uz(total_units)?.uz(dims[1])?.uz(plane_units)?.f(outer_scale);
+    let (k, p) = (
+        ctx.kernel(&VFM_BWD, spec)?,
+        push_uz(Params::new(), &[total_units, dims[1], plane_units])?.f(outer_scale),
+    );
     ctx.dispatch(
         &k,
         &[pred, target, mask, grad, denom, d_pred],
@@ -669,31 +663,24 @@ mod tests {
                         .u32("CACHE_N", cache_n)
                         .subgroups(sg);
                     for def in [&CWD_FWD, &CWD_BWD] {
-                        let wgsl = render(def, &s);
+                        let w = render(def, &s);
                         assert!(
-                            (sg || !wgsl.contains("subgroup")) && !wgsl.contains("0xff800000u"),
+                            (sg || !w.contains("subgroup")) && !w.contains("0xff800000u"),
                             "{}",
                             def.name
                         );
                     }
                 }
             }
+            let base = Spec::new().flags(&["P_F16", "T_F16", "M_F16"], false).bool("VEC4", vec4);
             for sg in [false, true] {
-                let s =
-                    Spec::new().flags(&["P_F16", "T_F16", "M_F16"], false).bool("VEC4", vec4).subgroups(sg);
-                assert!(sg || !render(&VFM_FWD, &s).contains("subgroup"));
+                assert!(sg || !render(&VFM_FWD, &base.clone().subgroups(sg)).contains("subgroup"));
             }
-            assert!(
-                !portable_wgsl(
-                    &VFM_BWD,
-                    Spec::new().flags(&["P_F16", "T_F16", "M_F16"], false).bool("VEC4", vec4)
-                )
-                .contains("workgroupBarrier")
-            );
+            assert!(!portable_wgsl(&VFM_BWD, base).contains("workgroupBarrier"));
         }
-        for def in [&CWD_COMBINE, &VFM_COMBINE] {
-            portable_wgsl(def, Spec::new());
-        }
+        [&CWD_COMBINE, &VFM_COMBINE].into_iter().for_each(|d| {
+            portable_wgsl(d, Spec::new());
+        });
     }
 
     #[test]

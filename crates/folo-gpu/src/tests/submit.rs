@@ -149,21 +149,15 @@ fn queued_batches_keep_stream_order() {
 }
 
 #[test]
-fn a_batch_can_fill_two_chunks_of_parameters() {
+fn batch_chunks_replays_and_midstream_toggle() {
     for threaded in [false, true] {
         let r = Rig::new(try_private_gpu!(), 1024);
         r.ctx.set_submit_threads(threaded);
         let before = r.ctx.work_stats().submissions;
         (0..1040).for_each(|i| r.step(i));
-        // 16, 32, 64, 128, 256 and 512 dispatches. A chunk of the parameter arena has room for 256.
         assert_eq!(r.ctx.work_stats().submissions - before, 6);
         assert_eq!(r.value(), (0..1040).fold(0, step), "submission threads {threaded}");
-    }
-}
 
-#[test]
-fn replays_keep_step_order_across_submissions() {
-    for threaded in [false, true] {
         let r = Rig::new(try_private_gpu!(), 64);
         r.ctx.set_submit_threads(threaded);
         r.ctx.trace_begin();
@@ -172,12 +166,22 @@ fn replays_keep_step_order_across_submissions() {
         r.ctx.sync().unwrap();
         let before = r.ctx.work_stats().submissions;
         r.ctx.replay_frozen(&frozen);
-        // 16, 32, 64 and 64 dispatches are on their way. The last 24 stay in the open batch.
         assert_eq!(r.ctx.work_stats().submissions - before, 4);
         r.step(7);
-        let want = (0..200).chain(0..200).chain([7]).fold(0, step);
-        assert_eq!(r.value(), want, "submission threads {threaded}");
+        assert_eq!(
+            r.value(),
+            (0..200).chain(0..200).chain([7]).fold(0, step),
+            "submission threads {threaded}"
+        );
     }
+    let r = Rig::new(try_private_gpu!(), 2);
+    let mut want = 0;
+    for i in 0..60 {
+        r.ctx.set_submit_threads(i % 10 < 5);
+        r.step(i);
+        want = step(want, i);
+    }
+    assert_eq!(r.value(), want);
 }
 
 #[test]
@@ -302,21 +306,6 @@ fn threads_share_one_submission_order() {
     }
 }
 
-#[test]
-fn destroying_the_device_drops_queued_batches() {
-    let r = threaded_rig!(1);
-    let held = r.ctx.hold_submits();
-    (0..5).for_each(|i| r.step(i));
-    r.ctx.destroy_device();
-    drop(held);
-    assert_lost(r.ctx.sync());
-    assert_eq!(r.ctx.queued_submits(), 0);
-    let before = r.ctx.work_stats().submissions;
-    r.step(1);
-    r.ctx.flush();
-    assert_eq!(r.ctx.work_stats().submissions, before, "a lost device accepts no batch");
-}
-
 /// Runs `callback` in a submission and encodes batches until the device is lost.
 fn run_until_lost(r: &Rig, callback: impl FnOnce() + Send + 'static) {
     r.on_first_batch(callback);
@@ -329,85 +318,77 @@ fn run_until_lost(r: &Rig, callback: impl FnOnce() + Send + 'static) {
 }
 
 #[test]
-fn callbacks_of_a_queued_batch_can_use_the_context() {
-    let r = threaded_rig!(1);
-    let other = r.ctx.clone();
-    run_until_lost(&r, move || {
-        // On a submission thread `queue` drains from inside a running job.
-        other.queue().submit([]);
-        other.destroy_device();
-    });
-}
-
-#[test]
-fn a_panicking_batch_is_a_lost_device_not_a_hang() {
-    let r = threaded_rig!(1);
-    run_until_lost(&r, || panic!("callback panic (expected by this test)"));
-    assert!(r.ctx.lost_reason().unwrap().contains("callback panic"));
-}
-
-#[test]
-fn a_batch_counts_as_submitted_only_after_its_callback() {
-    let r = threaded_rig!(1);
-    let other = r.ctx.clone();
-    let ((go, gone), (nested, was_nested), (resume, resumed)) = (channel(), channel(), channel::<()>());
-    r.on_first_batch(move || {
-        gone.recv_timeout(WAIT).unwrap();
-        // Submits the later batches from inside the first one.
-        other.queue();
-        nested.send(()).unwrap();
-        _ = resumed.recv_timeout(WAIT);
-    });
-    (1..6).for_each(|i| r.step(i));
-    go.send(()).unwrap();
-    was_nested.recv_timeout(WAIT).unwrap();
-    assert_eq!(r.ctx.queued_submits(), 6, "a drain would return while the callback still runs");
-    resume.send(()).unwrap();
-    r.ctx.sync().unwrap();
-    assert_eq!((r.ctx.queued_submits(), r.value()), (0, (0..6).fold(0, step)));
-}
-
-#[test]
-fn dropping_a_context_submits_its_queued_batches() {
-    let r = threaded_rig!(1);
-    let raw = Raw::new(&r);
-    r.ctx.pause_submit_threads(true);
-    (0..6).for_each(|i| r.step(i));
-    assert_eq!(r.ctx.queued_submits(), 6);
-    drop(r);
-    assert_eq!(raw.value(), (0..6).fold(0, step));
-}
-
-#[test]
-fn a_callback_dropping_the_last_context_submits_its_queued_batches() {
-    let r = threaded_rig!(1);
-    let raw = Raw::new(&r);
-    let ((give, take), (dropped, was_dropped), (resume, resumed)) =
-        (channel::<GpuContext>(), channel(), channel::<()>());
-    r.on_first_batch(move || {
-        drop(take.recv_timeout(WAIT).unwrap());
-        dropped.send(()).unwrap();
-        // Stays on the submission thread, so what the drop left in the queue is missing below.
-        _ = resumed.recv_timeout(WAIT);
-    });
-    (1..6).for_each(|i| r.step(i));
-    assert_eq!(r.ctx.queued_submits(), 6);
-    let Rig { ctx, kernel, x } = r;
-    drop((kernel, x));
-    give.send(ctx).unwrap();
-    was_dropped.recv_timeout(WAIT).unwrap();
-    assert_eq!(raw.value(), (0..6).fold(0, step));
-    resume.send(()).unwrap();
-}
-
-#[test]
-fn switching_the_thread_off_mid_stream_keeps_order() {
-    let r = Rig::new(try_private_gpu!(), 2);
-    let mut want = 0;
-    for i in 0..60 {
-        r.ctx.set_submit_threads(i % 10 < 5);
-        r.step(i);
-        want = step(want, i);
+fn device_loss_callbacks_panics_and_drop_teardown() {
+    {
+        let r = threaded_rig!(1);
+        let held = r.ctx.hold_submits();
+        (0..5).for_each(|i| r.step(i));
+        r.ctx.destroy_device();
+        drop(held);
+        assert_lost(r.ctx.sync());
+        assert_eq!(r.ctx.queued_submits(), 0);
+        let before = r.ctx.work_stats().submissions;
+        r.step(1);
+        r.ctx.flush();
+        assert_eq!(r.ctx.work_stats().submissions, before, "a lost device accepts no batch");
     }
-    assert_eq!(r.value(), want);
+    {
+        let r = threaded_rig!(1);
+        let other = r.ctx.clone();
+        run_until_lost(&r, move || {
+            other.queue().submit([]);
+            other.destroy_device();
+        });
+    }
+    {
+        let r = threaded_rig!(1);
+        run_until_lost(&r, || panic!("callback panic (expected by this test)"));
+        assert!(r.ctx.lost_reason().unwrap().contains("callback panic"));
+    }
+    {
+        let r = threaded_rig!(1);
+        let other = r.ctx.clone();
+        let ((go, gone), (nested, was_nested), (resume, resumed)) = (channel(), channel(), channel::<()>());
+        r.on_first_batch(move || {
+            gone.recv_timeout(WAIT).unwrap();
+            other.queue();
+            nested.send(()).unwrap();
+            _ = resumed.recv_timeout(WAIT);
+        });
+        (1..6).for_each(|i| r.step(i));
+        go.send(()).unwrap();
+        was_nested.recv_timeout(WAIT).unwrap();
+        assert_eq!(r.ctx.queued_submits(), 6);
+        resume.send(()).unwrap();
+        r.ctx.sync().unwrap();
+        assert_eq!((r.ctx.queued_submits(), r.value()), (0, (0..6).fold(0, step)));
+    }
+    {
+        let r = threaded_rig!(1);
+        let raw = Raw::new(&r);
+        r.ctx.pause_submit_threads(true);
+        (0..6).for_each(|i| r.step(i));
+        assert_eq!(r.ctx.queued_submits(), 6);
+        drop(r);
+        assert_eq!(raw.value(), (0..6).fold(0, step));
+    }
+    {
+        let r = threaded_rig!(1);
+        let raw = Raw::new(&r);
+        let ((give, take), (dropped, was_dropped), (resume, resumed)) =
+            (channel::<GpuContext>(), channel(), channel::<()>());
+        r.on_first_batch(move || {
+            drop(take.recv_timeout(WAIT).unwrap());
+            dropped.send(()).unwrap();
+            _ = resumed.recv_timeout(WAIT);
+        });
+        (1..6).for_each(|i| r.step(i));
+        assert_eq!(r.ctx.queued_submits(), 6);
+        let Rig { ctx, kernel, x } = r;
+        drop((kernel, x));
+        give.send(ctx).unwrap();
+        was_dropped.recv_timeout(WAIT).unwrap();
+        assert_eq!(raw.value(), (0..6).fold(0, step));
+        resume.send(()).unwrap();
+    }
 }

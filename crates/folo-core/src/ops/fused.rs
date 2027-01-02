@@ -295,14 +295,8 @@ fn conv2d_act_cat_train_try(
                 let mut parts: SmallVec<[Tensor; 8]> = SmallVec::with_capacity(xs_saved.len());
                 for (x_i, &c_i) in xs_saved.iter().zip(&x_chs) {
                     if c_i > 0 {
-                        parts.push(conv2d_bwd_weight(
-                            x_i,
-                            &dz,
-                            &Shape::new(&[o, c_i, kh, kw]),
-                            &p,
-                            w_dtype,
-                            autocast,
-                        )?);
+                        let sh = Shape::new(&[o, c_i, kh, kw]);
+                        parts.push(conv2d_bwd_weight(x_i, &dz, &sh, &p, w_dtype, autocast)?);
                     }
                 }
                 Some(if parts.len() == 1 { parts.pop().unwrap() } else { Tensor::cat(&parts, 1)? })
@@ -649,17 +643,12 @@ impl Tensor {
                 format!("{} parameters, {} gradients, {} states", params.len(), grads.len(), states.len()),
             ));
         }
-        run_optimizer_step_many(
-            OP,
-            params,
-            grads,
-            states,
-            |ss| {
-                let k = ss[0].len();
-                ss.iter().try_for_each(|s| check_optim_state_len(OP, step, s.len(), Some(k)))
-            },
-            |b, items| b.optimizer_step_many(items, step),
-        )
+        let check = |ss: &[Vec<&Tensor>]| {
+            ss.iter().try_for_each(|s| check_optim_state_len(OP, step, s.len(), Some(ss[0].len())))
+        };
+        run_optimizer_step_many(OP, params, grads, states, check, |b, items| {
+            b.optimizer_step_many(items, step)
+        })
     }
 
     /// Multi-tensor [`Tensor::optimizer_step_`] with per-parameter [`OptimStep`] coefficients (packing
@@ -672,25 +661,18 @@ impl Tensor {
     ) -> Result<bool> {
         const OP: &str = "optimizer_step_many_hetero_";
         if params.len() != grads.len() || params.len() != states.len() || params.len() != steps.len() {
+            let (np, ng, ns, nt) = (params.len(), grads.len(), states.len(), steps.len());
             return Err(Error::invalid_arg(
                 OP,
-                format!(
-                    "{} parameters, {} gradients, {} states, {} steps",
-                    params.len(),
-                    grads.len(),
-                    states.len(),
-                    steps.len()
-                ),
+                format!("{np} parameters, {ng} gradients, {ns} states, {nt} steps"),
             ));
         }
-        run_optimizer_step_many(
-            OP,
-            params,
-            grads,
-            states,
-            |ss| ss.iter().zip(steps).try_for_each(|(s, st)| check_optim_state_len(OP, st, s.len(), None)),
-            |b, items| b.optimizer_step_many_hetero(items, steps),
-        )
+        let check = |ss: &[&[&Tensor]]| {
+            ss.iter().zip(steps).try_for_each(|(s, st)| check_optim_state_len(OP, st, s.len(), None))
+        };
+        run_optimizer_step_many(OP, params, grads, states, check, |b, items| {
+            b.optimizer_step_many_hetero(items, steps)
+        })
     }
 
     /// Single-pass fused unscale (`x *= factor` when `factor != 1.0`) + scaled L2-norm + clip factors

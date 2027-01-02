@@ -16,25 +16,20 @@ use crate::Result;
 pub(crate) fn storage_key(t: &Tensor) -> usize {
     t.with_view(|v| v.storage as *const folo_core::Storage as usize)
 }
-
 /// Above this many parameter elements in one step, parameters are updated in parallel.
 pub(crate) const PAR_THRESHOLD: usize = 1 << 16;
-
 /// Check storage aliasing in O(N): returns `(all_written_unique, no_read_aliases_written)`.
 pub(crate) fn check_aliasing<'a>(
     written: impl IntoIterator<Item = &'a Tensor>,
     read: impl IntoIterator<Item = &'a Tensor>,
 ) -> (bool, bool) {
     let iter = written.into_iter();
-    let mut keys = HashSet::with_capacity(iter.size_hint().0);
-    let mut unique = true;
+    let (mut keys, mut unique) = (HashSet::with_capacity(iter.size_hint().0), true);
     for t in iter {
         unique &= keys.insert(storage_key(t));
     }
-    let clean = read.into_iter().all(|t| !keys.contains(&storage_key(t)));
-    (unique, clean)
+    (unique, read.into_iter().all(|t| !keys.contains(&storage_key(t))))
 }
-
 /// Verify that gradient `g` has the exact same shape as parameter `p`.
 #[inline]
 pub(crate) fn check_grad_shape(what: &str, name: &str, g: &Tensor, p: &Tensor) -> Result<()> {
@@ -46,13 +41,11 @@ pub(crate) fn check_grad_shape(what: &str, name: &str, g: &Tensor, p: &Tensor) -
     );
     Ok(())
 }
-
 /// True if every tensor is a contiguous CPU `F32` tensor (the fused-kernel fast path applies).
 #[inline]
 pub(crate) fn cpu_fast(ts: &[&Tensor]) -> bool {
     ts.iter().all(|t| t.device().is_cpu() && t.dtype() == DType::F32 && t.is_contiguous())
 }
-
 /// True if `rw` are contiguous CPU `F32` tensors, `ro` is a CPU `F32` tensor, and all storages in `rw` are
 /// pairwise disjoint and disjoint from `ro`.
 #[inline]
@@ -60,84 +53,32 @@ pub(crate) fn cpu_fast_disjoint(rw: &[&Tensor], ro: &Tensor) -> bool {
     if !cpu_fast(rw) || !ro.device().is_cpu() || ro.dtype() != DType::F32 {
         return false;
     }
-    for (i, a) in rw.iter().enumerate() {
-        if a.same_storage(ro) || rw[i + 1..].iter().any(|b| a.same_storage(b)) {
-            return false;
-        }
-    }
-    true
+    !rw.iter().enumerate().any(|(i, a)| a.same_storage(ro) || rw[i + 1..].iter().any(|b| a.same_storage(b)))
 }
-
-/// Reusable flat `(group_index, param_index)` schedule so steady-state CPU optimizer steps perform zero heap
-/// allocations even when parallelizing across parameter groups.
-pub(crate) struct ParamPlan {
-    group_lens: Vec<usize>,
-    items: Vec<(usize, usize)>,
-}
-
-impl ParamPlan {
-    pub(crate) fn from_groups(groups: &[ParamGroup]) -> Self {
-        let mut plan = ParamPlan { group_lens: Vec::new(), items: Vec::new() };
-        plan.sync(groups);
-        plan
-    }
-
-    pub(crate) fn sync(&mut self, groups: &[ParamGroup]) {
-        if self.group_lens.len() == groups.len()
-            && self.group_lens.iter().zip(groups).all(|(&len, g)| len == g.params.len())
-        {
-            return;
-        }
-        self.group_lens.clear();
-        self.group_lens.extend(groups.iter().map(|g| g.params.len()));
-        self.items.clear();
-        self.items.reserve(self.group_lens.iter().sum());
-        for (gi, g) in groups.iter().enumerate() {
-            self.items.extend((0..g.params.len()).map(|pi| (gi, pi)));
-        }
-    }
-}
-
 /// True when any two parameters with gradients share storage, any incoming gradient aliases any updated
 /// parameter's storage, or any updated parameter lives off the CPU (where sequential submission preserves
 /// strict canonical group order on the device queue).
 fn needs_serial_order(groups: &[ParamGroup], grads: &dyn GradSource) -> bool {
-    let total_params: usize = groups.iter().map(|g| g.params.len()).sum();
-    let mut written = HashSet::with_capacity(total_params);
-    for grp in groups {
-        for (_, p) in &grp.params {
-            if grads.grad(p).is_none() {
-                continue;
-            }
-            if !p.device().is_cpu() || !written.insert(storage_key(p)) {
-                return true;
-            }
+    let mut written = HashSet::with_capacity(groups.iter().map(|g| g.params.len()).sum());
+    for (_, p) in groups.iter().flat_map(|g| &g.params) {
+        if grads.grad(p).is_some() && (!p.device().is_cpu() || !written.insert(storage_key(p))) {
+            return true;
         }
     }
-    for grp in groups {
-        for (_, p) in &grp.params {
-            if let Some(g) = grads.grad(p)
-                && written.contains(&storage_key(g))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    groups
+        .iter()
+        .flat_map(|g| &g.params)
+        .any(|(_, p)| grads.grad(p).is_some_and(|g| written.contains(&storage_key(g))))
 }
-
 /// Run `f` for every `(group index, param index)` in `plan`, in parallel on the CPU when the step is large
 /// and no storage aliases across parameters or gradients (otherwise serially in strict canonical group order).
 /// `f` runs under `no_grad` on whichever thread executes it.
-pub(crate) fn for_each_param_planned<F>(
+pub(crate) fn for_each_param_planned<F: Fn(usize, usize) -> Result<()> + Sync>(
     plan: &ParamPlan,
     groups: &[ParamGroup],
     grads: &dyn GradSource,
     f: F,
-) -> Result<()>
-where
-    F: Fn(usize, usize) -> Result<()> + Sync,
-{
+) -> Result<()> {
     use rayon::prelude::*;
     let total: usize = groups.iter().flat_map(|g| &g.params).map(|(_, t)| t.numel()).sum();
     if total < PAR_THRESHOLD || needs_serial_order(groups, grads) {
@@ -154,28 +95,6 @@ where
         })
     })
 }
-
-/// Borrowed-or-converted `F32` gradient tensor to avoid cloning `Tensor` handles in the common `F32` case.
-pub(crate) enum GradRef<'a> {
-    Borrowed(&'a Tensor),
-    Owned(Tensor),
-}
-
-impl<'a> GradRef<'a> {
-    #[inline]
-    pub(crate) fn as_f32(g: &'a Tensor) -> Result<Self> {
-        if g.dtype() == DType::F32 { Ok(Self::Borrowed(g)) } else { Ok(Self::Owned(g.to_dtype(DType::F32)?)) }
-    }
-
-    #[inline]
-    pub(crate) fn as_tensor(&self) -> &Tensor {
-        match self {
-            Self::Borrowed(t) => t,
-            Self::Owned(t) => t,
-        }
-    }
-}
-
 /// Bitwise equality on [`OptimStep`] so GPU parameter groups with identical hyperparameters (for example `bn`
 /// and `bias` after warmup) can be coalesced into one [`Tensor::optimizer_step_many_`] call.
 fn optim_step_bits_eq(a: &OptimStep, b: &OptimStep) -> bool {
@@ -218,7 +137,6 @@ fn optim_step_bits_eq(a: &OptimStep, b: &OptimStep) -> bool {
     };
     matches!((key(a), key(b)), (Some(x), Some(y)) if x == y)
 }
-
 /// The multi-tensor device path of an optimizer step: per group with parameters off the CPU, every parameter that
 /// has a gradient is updated by [`Tensor::optimizer_step_many_`] with `step(group)` and the state tensors
 /// `state(group, param)` (the GPU updates 16 parameters per dispatch, against one each). Non-CPU groups sharing
@@ -243,32 +161,6 @@ pub(crate) fn step_many<'a>(
         push_state,
     )
 }
-
-/// Per-parameter completion flags returned by [`step_many`] and [`step_many_resolved`].
-pub(crate) struct StepDone {
-    params: Vec<Vec<bool>>,
-}
-
-impl StepDone {
-    #[inline]
-    pub(crate) fn is_done(&self, gi: usize, pi: usize) -> bool {
-        self.params[gi][pi]
-    }
-
-    #[inline]
-    pub(crate) fn all_done(&self) -> bool {
-        self.params.iter().all(|g| g.iter().all(|&v| v))
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HeteroBucketKey {
-    AdamW { dev: Device, b1: u32, ob1: u32, b2: u32, ob2: u32, eps: u32 },
-    Sgd { dev: Device, arity: usize, mu: u32, nesterov: bool },
-    SgdDecoupled { dev: Device, arity: usize, mu: u32, nesterov: bool, cautious: bool },
-    Exact(Device, usize),
-}
-
 fn hetero_bucket_key(dev: Device, arity: usize, op: &OptimStep) -> HeteroBucketKey {
     match *op {
         OptimStep::AdamW { beta1, one_minus_beta1, beta2, one_minus_beta2, eps, .. } if arity == 2 => {
@@ -295,6 +187,73 @@ fn hetero_bucket_key(dev: Device, arity: usize, op: &OptimStep) -> HeteroBucketK
         }
         _ => HeteroBucketKey::Exact(dev, arity),
     }
+}
+
+/// Reusable flat `(group_index, param_index)` schedule so steady-state CPU optimizer steps perform zero heap
+/// allocations even when parallelizing across parameter groups.
+pub(crate) struct ParamPlan {
+    group_lens: Vec<usize>,
+    items: Vec<(usize, usize)>,
+}
+
+impl ParamPlan {
+    pub(crate) fn from_groups(groups: &[ParamGroup]) -> Self {
+        let mut plan = ParamPlan { group_lens: Vec::new(), items: Vec::new() };
+        plan.sync(groups);
+        plan
+    }
+    pub(crate) fn sync(&mut self, groups: &[ParamGroup]) {
+        if self.group_lens.len() == groups.len()
+            && self.group_lens.iter().zip(groups).all(|(&len, g)| len == g.params.len())
+        {
+            return;
+        }
+        self.group_lens.clear();
+        self.group_lens.extend(groups.iter().map(|g| g.params.len()));
+        self.items.clear();
+        self.items.reserve(self.group_lens.iter().sum());
+        for (gi, g) in groups.iter().enumerate() {
+            self.items.extend((0..g.params.len()).map(|pi| (gi, pi)));
+        }
+    }
+}
+
+/// Borrowed-or-converted `F32` gradient tensor to avoid cloning `Tensor` handles in the common `F32` case.
+pub(crate) enum GradRef<'a> {
+    Borrowed(&'a Tensor),
+    Owned(Tensor),
+}
+impl<'a> GradRef<'a> {
+    #[inline]
+    pub(crate) fn as_f32(g: &'a Tensor) -> Result<Self> {
+        if g.dtype() == DType::F32 { Ok(Self::Borrowed(g)) } else { Ok(Self::Owned(g.to_dtype(DType::F32)?)) }
+    }
+    #[inline]
+    pub(crate) fn as_tensor(&self) -> &Tensor {
+        match self {
+            Self::Borrowed(t) => t,
+            Self::Owned(t) => t,
+        }
+    }
+}
+
+/// Per-parameter completion flags returned by [`step_many`] and [`step_many_resolved`].
+pub(crate) struct StepDone {
+    params: Vec<Vec<bool>>,
+}
+impl StepDone {
+    crate::short_fns! {
+        #[inline] pub(crate) fn is_done(&self, gi: usize, pi: usize) -> bool => self.params[gi][pi];
+        #[inline] pub(crate) fn all_done(&self) -> bool => self.params.iter().all(|g| g.iter().all(|&v| v));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeteroBucketKey {
+    AdamW { dev: Device, b1: u32, ob1: u32, b2: u32, ob2: u32, eps: u32 },
+    Sgd { dev: Device, arity: usize, mu: u32, nesterov: bool },
+    SgdDecoupled { dev: Device, arity: usize, mu: u32, nesterov: bool, cautious: bool },
+    Exact(Device, usize),
 }
 
 /// Multi-tensor device path when parameters within the same group can have different [`OptimStep`] coefficients

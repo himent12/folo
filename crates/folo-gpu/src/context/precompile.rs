@@ -58,10 +58,18 @@ impl Slot {
             false
         }
     }
-
     fn finish(&self, k: Option<Arc<Kernel>>) {
         *lock_unpoison(&self.state) = SlotState::Done(k);
         self.done.notify_all();
+    }
+    fn wait_settled(&self) {
+        let mut s = lock_unpoison(&self.state);
+        while matches!(*s, SlotState::Queued | SlotState::Running) {
+            s = self.wait(s);
+        }
+    }
+    fn is_done(&self) -> bool {
+        matches!(*lock_unpoison(&self.state), SlotState::Done(_))
     }
 
     fn take(&self) -> (Option<Arc<Kernel>>, bool) {
@@ -85,13 +93,6 @@ impl Slot {
         }
     }
 
-    fn wait_settled(&self) {
-        let mut s = lock_unpoison(&self.state);
-        while matches!(*s, SlotState::Queued | SlotState::Running) {
-            s = self.wait(s);
-        }
-    }
-
     fn wait<'a>(&self, s: MutexGuard<'a, SlotState>) -> MutexGuard<'a, SlotState> {
         #[cfg(test)]
         self.waiters.fetch_add(1, Ordering::SeqCst);
@@ -99,10 +100,6 @@ impl Slot {
         #[cfg(test)]
         self.waiters.fetch_sub(1, Ordering::SeqCst);
         s
-    }
-
-    fn is_done(&self) -> bool {
-        matches!(*lock_unpoison(&self.state), SlotState::Done(_))
     }
 }
 
@@ -222,68 +219,55 @@ impl GpuContext {
     pub(super) fn recorded(&self, kernel: &Kernel) -> bool {
         kernel.recorded.load(Ordering::Relaxed) == self.inner.precompile.generation.load(Ordering::Relaxed)
     }
-
     pub(super) fn record_use(&self, key: &KernelKey, kernel: &Kernel) {
         let p = &self.inner.precompile;
-        let recs = lock_unpoison(&p.recordings);
-        for r in recs.iter() {
+        for r in lock_unpoison(&p.recordings).iter() {
             r.used(key);
         }
         kernel.recorded.store(p.generation.load(Ordering::Relaxed), Ordering::Relaxed);
     }
-
     pub(super) fn drop_finished_precompiles(&self) {
         lock_unpoison(&self.inner.precompile.slots).retain(|_, s| !s.is_done());
     }
-
     fn find_recording(&self, kind: &str, shape: &str) -> Option<Arc<Recording>> {
         let tag = format!("{kind} | {shape}");
         lock_unpoison(&self.inner.precompile.recordings).iter().find(|r| r.tag == tag).cloned()
     }
-
     #[cfg(test)]
     pub(crate) fn recorded_kernels(&self, kind: &str, shape: &str) -> Vec<&'static str> {
         self.find_recording(kind, shape).map_or_else(Vec::new, |r| r.keys().iter().map(|k| k.name).collect())
     }
-
     #[cfg(test)]
     pub(crate) fn precompile_slots(&self) -> usize {
         lock_unpoison(&self.inner.precompile.slots).len()
     }
-
     /// List file for `(kind, shape)` once [`GpuContext::precompile`] started one (tests).
     #[doc(hidden)]
     pub fn kernel_list_file(&self, kind: &str, shape: &str) -> Option<std::path::PathBuf> {
         self.find_recording(kind, shape).map(|r| r.path().to_path_buf())
     }
-
     /// Waits for all queued precompile worker slots to settle (tests).
     #[doc(hidden)]
     pub fn precompile_wait(&self) {
-        let slots: Vec<_> = lock_unpoison(&self.inner.precompile.slots).values().cloned().collect();
-        for slot in slots {
+        for slot in lock_unpoison(&self.inner.precompile.slots).values().cloned().collect::<Vec<_>>() {
             slot.wait_settled();
         }
     }
-
     /// Precompile threads of every context that nothing has waited for, finished ones included (tests).
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
     pub fn precompile_workers() -> usize {
         lock_unpoison(&WORKERS).len()
     }
-
     /// Number of first uses satisfied by a precompiled pipeline (tests).
     #[doc(hidden)]
     pub fn precompiled_taken(&self) -> u64 {
         self.inner.precompile.taken.load(Ordering::Relaxed)
     }
-
     /// Writes dirty recordings to disk now (tests).
     #[doc(hidden)]
     pub fn save_kernel_lists(&self) {
-        let recs = lock_unpoison(&self.inner.precompile.recordings).clone();
-        for r in recs {
+        for r in lock_unpoison(&self.inner.precompile.recordings).clone() {
             r.save();
         }
     }
@@ -436,20 +420,22 @@ mod tests {
     }
 
     #[test]
-    fn a_taker_waits_for_the_running_worker() {
+    fn slot_wait_and_claim_lifecycle() {
         let slot = Arc::new(Slot::default());
         assert!(slot.start(), "a worker starts a queued slot");
         let (k, waited) = parked(&slot, Slot::take, |s| s.finish(None));
         assert!(k.is_none() && waited, "the worker's (failed) result, after waiting");
         assert!(!slot.start(), "a finished slot does not start again");
-    }
 
-    #[test]
-    fn a_claim_wakes_precompile_wait() {
         let slot = Arc::new(Slot::default());
         parked(&slot, Slot::wait_settled, |s| assert!(!s.take().1, "claimed without waiting"));
         assert!(!slot.start(), "no worker compiles a claimed slot");
         assert!(matches!(slot.take(), (None, false)), "a claimed slot stays the claimer's");
+
+        let slot = Arc::new(Slot::default());
+        assert!(slot.start());
+        parked(&slot, Slot::wait_settled, |s| s.finish(None));
+        assert!(slot.is_done());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -480,13 +466,5 @@ mod tests {
             drop(compiling);
         });
         assert!(!jobs[1].2.start(), "no worker starts the other one");
-    }
-
-    #[test]
-    fn precompile_wait_waits_for_the_worker() {
-        let slot = Arc::new(Slot::default());
-        assert!(slot.start());
-        parked(&slot, Slot::wait_settled, |s| s.finish(None));
-        assert!(slot.is_done());
     }
 }

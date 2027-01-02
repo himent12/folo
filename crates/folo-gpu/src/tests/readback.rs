@@ -131,148 +131,128 @@ fn dropped_deferred_readback_unmaps_cleanly() {
 }
 
 #[test]
-fn destroy_device_drives_submitted_callbacks() {
-    let ctx = private_gpu!();
-    ctx.sync().unwrap();
-    let check = on_done(&ctx);
-    ctx.destroy_device();
-    assert_lost(ctx.sync());
-    assert!(check.try_recv().is_ok(), "submitted work callback was left queued");
-}
-
-#[test]
-fn destroy_device_waits_for_poll_and_raw_poll_callbacks() {
-    for raw_poll in [false, true] {
+fn destroy_device_readback_and_callback_ordering() {
+    {
         let ctx = private_gpu!();
         ctx.sync().unwrap();
-        let other = ctx.clone();
-        let (done, check) = mpsc::channel();
+        let check = on_done(&ctx);
+        ctx.destroy_device();
+        assert_lost(ctx.sync());
+        assert!(check.try_recv().is_ok(), "submitted work callback was left queued");
+    }
+
+    for raw_poll in [false, true] {
+        let ctx = GpuContext::new().unwrap();
+        ctx.sync().unwrap();
+        let (other, (done, check)) = (ctx.clone(), mpsc::channel());
         ctx.queue().on_submitted_work_done(move || {
             let lock = Arc::new(std::sync::Mutex::new(()));
-            let _held = lock.lock().unwrap();
-            let probe = lock.clone();
-            other.queue().on_submitted_work_done(move || {
-                let _ = done.send(probe.try_lock().is_ok());
-            });
+            let (_held, probe) = (lock.lock().unwrap(), lock.clone());
+            other.queue().on_submitted_work_done(move || _ = done.send(probe.try_lock().is_ok()));
             other.destroy_device();
         });
         if raw_poll {
             let _ = ctx.wgpu_device().poll(wgpu::PollType::wait_indefinitely());
-            assert!(
-                ctx.lost_reason().is_some() && check.try_recv().is_err(),
-                "destruction started another poll"
-            );
+            assert!(ctx.lost_reason().is_some() && check.try_recv().is_err());
         }
         assert_lost(ctx.sync());
-        assert_eq!(check.try_recv(), Ok(true), "teardown re-entered a running callback");
+        assert_eq!(check.try_recv(), Ok(true));
     }
-}
 
-#[test]
-fn destroy_device_waits_for_mapped_callbacks() {
-    let ctx = private_gpu!();
-    let buf = ctx.upload(&[7u8; 64]).unwrap();
-    let other = ctx.clone();
-    let mut check = None;
-    let res = ctx.read_with(buf.raw(), 0, 64, |bytes| {
-        let rx = on_done(&other);
-        other.destroy_device();
-        assert!(other.lost_reason().is_some());
-        assert_lost(other.sync());
-        assert!(rx.try_recv().is_err(), "teardown ran inside the mapped callback");
-        assert_eq!(bytes, [7u8; 64]);
-        check = Some(rx);
-    });
-    assert_deferred_teardown(&ctx, res, check.as_ref().unwrap());
-}
+    let fresh = || {
+        let c = GpuContext::new().unwrap();
+        let b = c.upload(&[7u8; 64]).unwrap();
+        (c, b)
+    };
 
-#[test]
-fn destroy_device_discards_work_during_a_mapped_read() {
-    let ctx = private_gpu!();
-    let buf = ctx.upload(&[7u8; 64]).unwrap();
-    let read = ctx.read_deferred(buf.raw(), 0, 64).unwrap();
-    ctx.sync().unwrap();
-    let before = ctx.work_stats().submissions;
-    let (done, check) = mpsc::channel();
-    let res = read.finish(|bytes| {
-        let probe = ctx.clone();
-        ctx.queue().on_submitted_work_done(move || {
-            let _ = done.send(probe.profile_idle());
+    {
+        let (ctx, buf) = fresh();
+        let (other, mut check) = (ctx.clone(), None);
+        let res = ctx.read_with(buf.raw(), 0, 64, |bytes| {
+            let rx = on_done(&other);
+            other.destroy_device();
+            assert!(other.lost_reason().is_some() && rx.try_recv().is_err() && bytes == [7u8; 64]);
+            assert_lost(other.sync());
+            check = Some(rx);
         });
-        ctx.destroy_device();
-        assert_lost(ctx.write(&buf, 0, &[8u8; 64]));
-        ctx.clear(buf.raw(), 64);
-        ctx.flush();
-        assert_eq!(
-            (ctx.work_stats().submissions, check.try_recv().is_err(), bytes),
-            (before, true, &[7u8; 64][..])
-        );
-    });
-    assert_lost(res);
-    assert!(check.try_recv().is_err());
-    assert_lost(ctx.sync());
-    assert_eq!(check.try_recv(), Ok(true));
-}
-
-#[test]
-fn destroy_device_defers_until_the_outermost_read() {
-    let ctx = private_gpu!();
-    let buf = ctx.upload(&[7u8; 64]).unwrap();
-    let (outer, inner) =
-        (ctx.read_deferred(buf.raw(), 0, 64).unwrap(), ctx.read_deferred(buf.raw(), 0, 64).unwrap());
-    ctx.sync().unwrap();
-    let mut check = None;
-    let res = outer.finish(|outer_bytes| {
-        let nested = pollster::block_on(inner.finish_async(|bytes| {
-            check = Some(on_done(&ctx));
-            ctx.destroy_device();
-            assert_eq!(bytes, outer_bytes);
-        }));
-        assert_lost(nested);
-        ctx.destroy_device();
-        assert!(check.as_ref().unwrap().try_recv().is_err());
-        assert_eq!(outer_bytes, [7u8; 64]);
-    });
-    assert_deferred_teardown(&ctx, res, check.as_ref().unwrap());
-}
-
-#[test]
-fn destroy_device_keeps_upload_bytes_valid() {
-    let ctx = private_gpu!();
-    let mut check = None;
-    let res = ctx.upload_with(64, |mut bytes| {
-        let rx = on_done(&ctx);
-        ctx.destroy_device();
-        assert!(rx.try_recv().is_err());
-        bytes.fill(7);
-        check = Some(rx);
-    });
-    assert_deferred_teardown(&ctx, res, check.as_ref().unwrap());
-}
-
-#[test]
-fn deferred_readback_reports_device_loss() {
-    let ctx = private_gpu!();
-    let buf = ctx.upload(&[7u8; 64]).unwrap();
-    let (mapped, mapped_async) =
-        (ctx.read_deferred(buf.raw(), 0, 64).unwrap(), ctx.read_deferred(buf.raw(), 0, 64).unwrap());
-    ctx.sync().unwrap();
-    assert!(mapped.poll_ready().unwrap() && mapped_async.poll_ready().unwrap());
-    let (rb, rb2) =
-        (ctx.read_deferred(buf.raw(), 0, 64).unwrap(), ctx.read_deferred(buf.raw(), 0, 64).unwrap());
-    ctx.clone().destroy_device();
-    assert!(ctx.lost_reason().is_some());
-    for r in [mapped, rb, rb2] {
-        assert_lost(r.poll_ready());
-        assert_lost(r.into_vec());
+        assert_deferred_teardown(&ctx, res, check.as_ref().unwrap());
     }
-    assert_lost(pollster::block_on(mapped_async.into_vec_async()));
-
-    let ctx2 = GpuContext::new().unwrap();
-    let buf2 = ctx2.upload(&[9u8; 64]).unwrap();
-    ctx2.sync().unwrap();
-    ctx2.destroy_device();
-    assert_lost(ctx2.read_deferred(buf2.raw(), 0, 64).and_then(|r| pollster::block_on(r.into_vec_async())));
+    {
+        let (ctx, buf) = fresh();
+        let read = ctx.read_deferred(buf.raw(), 0, 64).unwrap();
+        ctx.sync().unwrap();
+        let (before, (done, check)) = (ctx.work_stats().submissions, mpsc::channel());
+        let res = read.finish(|bytes| {
+            let probe = ctx.clone();
+            ctx.queue().on_submitted_work_done(move || _ = done.send(probe.profile_idle()));
+            ctx.destroy_device();
+            assert_lost(ctx.write(&buf, 0, &[8u8; 64]));
+            ctx.clear(buf.raw(), 64);
+            ctx.flush();
+            assert_eq!(
+                (ctx.work_stats().submissions, check.try_recv().is_err(), bytes),
+                (before, true, &[7u8; 64][..])
+            );
+        });
+        assert_lost(res);
+        assert!(check.try_recv().is_err());
+        assert_lost(ctx.sync());
+        assert_eq!(check.try_recv(), Ok(true));
+    }
+    {
+        let (ctx, buf) = fresh();
+        let (outer, inner) =
+            (ctx.read_deferred(buf.raw(), 0, 64).unwrap(), ctx.read_deferred(buf.raw(), 0, 64).unwrap());
+        ctx.sync().unwrap();
+        let mut check = None;
+        let res = outer.finish(|outer_bytes| {
+            let nested = pollster::block_on(inner.finish_async(|bytes| {
+                check = Some(on_done(&ctx));
+                ctx.destroy_device();
+                assert_eq!(bytes, outer_bytes);
+            }));
+            assert_lost(nested);
+            ctx.destroy_device();
+            assert!(check.as_ref().unwrap().try_recv().is_err() && outer_bytes == [7u8; 64]);
+        });
+        assert_deferred_teardown(&ctx, res, check.as_ref().unwrap());
+    }
+    {
+        let ctx = GpuContext::new().unwrap();
+        let mut check = None;
+        let res = ctx.upload_with(64, |mut bytes| {
+            let rx = on_done(&ctx);
+            ctx.destroy_device();
+            assert!(rx.try_recv().is_err());
+            bytes.fill(7);
+            check = Some(rx);
+        });
+        assert_deferred_teardown(&ctx, res, check.as_ref().unwrap());
+    }
+    {
+        let (ctx, buf) = fresh();
+        let (mapped, mapped_async) =
+            (ctx.read_deferred(buf.raw(), 0, 64).unwrap(), ctx.read_deferred(buf.raw(), 0, 64).unwrap());
+        ctx.sync().unwrap();
+        assert!(mapped.poll_ready().unwrap() && mapped_async.poll_ready().unwrap());
+        let (rb, rb2) =
+            (ctx.read_deferred(buf.raw(), 0, 64).unwrap(), ctx.read_deferred(buf.raw(), 0, 64).unwrap());
+        ctx.clone().destroy_device();
+        assert!(ctx.lost_reason().is_some());
+        for r in [mapped, rb, rb2] {
+            assert_lost(r.poll_ready());
+            assert_lost(r.into_vec());
+        }
+        assert_lost(pollster::block_on(mapped_async.into_vec_async()));
+    }
+    {
+        let (ctx2, buf2) = fresh();
+        ctx2.sync().unwrap();
+        ctx2.destroy_device();
+        assert_lost(
+            ctx2.read_deferred(buf2.raw(), 0, 64).and_then(|r| pollster::block_on(r.into_vec_async())),
+        );
+    }
 }
 
 #[test]

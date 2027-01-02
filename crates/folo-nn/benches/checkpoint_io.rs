@@ -25,15 +25,10 @@ use folo_nn::{DecayKind, EmaState, LrSchedule, ModelEma, Module, TensorKind};
 use folo_test_support::TestDir;
 
 /// `(out, in, kernel, count)` of the conv and linear weights; each is followed by four BatchNorm tensors.
+#[rustfmt::skip]
 const CONVS: &[(usize, usize, usize, usize)] = &[
-    (512, 512, 3, 4),
-    (256, 256, 3, 12),
-    (512, 512, 1, 20),
-    (256, 256, 1, 38),
-    (128, 128, 3, 16),
-    (128, 128, 1, 60),
-    (64, 64, 3, 12),
-    (64, 64, 1, 17),
+    (512, 512, 3, 4), (256, 256, 3, 12), (512, 512, 1, 20), (256, 256, 1, 38),
+    (128, 128, 3, 16), (128, 128, 1, 60), (64, 64, 3, 12), (64, 64, 1, 17),
 ];
 
 struct Net(Vec<(String, Tensor, TensorKind)>);
@@ -158,17 +153,9 @@ fn main() {
 
     for (tag, device) in [("cpu", Some(Device::Cpu)), ("gpu", gpu)] {
         let Some(device) = device else { continue };
-        let names = [
-            "write memory",
-            "write file",
-            "open",
-            "load strict",
-            "resume",
-            "durable",
-            "soup of 3",
-            "export f16",
-        ]
-        .map(|n| format!("{tag} {n}"));
+        #[rustfmt::skip]
+        let names = ["write memory", "write file", "open", "load strict", "resume", "durable", "soup of 3", "export f16"]
+            .map(|n| format!("{tag} {n}"));
         if !names.iter().any(|n| on(n)) {
             continue;
         }

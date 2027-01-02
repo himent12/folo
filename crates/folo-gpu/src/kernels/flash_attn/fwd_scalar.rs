@@ -16,75 +16,67 @@ use super::{
 };
 use crate::context::GpuContext;
 use crate::error::Result;
-use crate::kernels::emit_binds;
-use crate::pipeline::{Access, KernelDef, Spec};
+use crate::kernels::{emit_binds, kernel_defs};
+use crate::pipeline::{Access, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
-static FLASH_FWD_SCALAR: KernelDef =
-    KernelDef::generated("flash_attn_fwd_scalar", &[R, R, R, RW], |s| gen_fwd_scalar(s, false, false));
-static FLASH_FWD_SCALAR_LSE: KernelDef =
-    KernelDef::generated("flash_attn_fwd_scalar_lse", &[R, R, R, RW, RW], |s| gen_fwd_scalar(s, true, false));
-static FLASH_FWD_SCALAR_MASK: KernelDef =
-    KernelDef::generated("flash_attn_fwd_scalar_mask", &[R, R, R, R, RW], |s| gen_fwd_scalar(s, false, true));
-static FLASH_FWD_SCALAR_MASK_LSE: KernelDef =
-    KernelDef::generated("flash_attn_fwd_scalar_mask_lse", &[R, R, R, R, RW, RW], |s| {
-        gen_fwd_scalar(s, true, true)
-    });
-static FLASH_FWD_GEN: KernelDef =
-    KernelDef::generated("flash_attn_fwd_gen", &[R, R, R, RW], |s| gen_fwd_gen(s, false, false));
-static FLASH_FWD_GEN_LSE: KernelDef =
-    KernelDef::generated("flash_attn_fwd_gen_lse", &[R, R, R, RW, RW], |s| gen_fwd_gen(s, true, false));
-static FLASH_FWD_GEN_MASK: KernelDef =
-    KernelDef::generated("flash_attn_fwd_gen_mask", &[R, R, R, R, RW], |s| gen_fwd_gen(s, false, true));
-static FLASH_FWD_GEN_MASK_LSE: KernelDef =
-    KernelDef::generated("flash_attn_fwd_gen_mask_lse", &[R, R, R, R, RW, RW], |s| {
-        gen_fwd_gen(s, true, true)
-    });
+kernel_defs! {
+    pub(super) DEFS = {
+        FLASH_FWD_SCALAR: "flash_attn_fwd_scalar", [R, R, R, RW], |s| gen_fwd_scalar(s, false, false);
+        FLASH_FWD_SCALAR_LSE: "flash_attn_fwd_scalar_lse", [R, R, R, RW, RW], |s| gen_fwd_scalar(s, true, false);
+        FLASH_FWD_SCALAR_MASK: "flash_attn_fwd_scalar_mask", [R, R, R, R, RW], |s| gen_fwd_scalar(s, false, true);
+        FLASH_FWD_SCALAR_MASK_LSE: "flash_attn_fwd_scalar_mask_lse", [R, R, R, R, RW, RW], |s| gen_fwd_scalar(s, true, true);
+        FLASH_FWD_GEN: "flash_attn_fwd_gen", [R, R, R, RW], |s| gen_fwd_gen(s, false, false);
+        FLASH_FWD_GEN_LSE: "flash_attn_fwd_gen_lse", [R, R, R, RW, RW], |s| gen_fwd_gen(s, true, false);
+        FLASH_FWD_GEN_MASK: "flash_attn_fwd_gen_mask", [R, R, R, R, RW], |s| gen_fwd_gen(s, false, true);
+        FLASH_FWD_GEN_MASK_LSE: "flash_attn_fwd_gen_mask_lse", [R, R, R, R, RW, RW], |s| gen_fwd_gen(s, true, true);
+    }
+}
 
-pub(super) static DEFS: &[&KernelDef] = &[
-    &FLASH_FWD_SCALAR,
-    &FLASH_FWD_SCALAR_LSE,
-    &FLASH_FWD_SCALAR_MASK,
-    &FLASH_FWD_SCALAR_MASK_LSE,
-    &FLASH_FWD_GEN,
-    &FLASH_FWD_GEN_LSE,
-    &FLASH_FWD_GEN_MASK,
-    &FLASH_FWD_GEN_MASK_LSE,
-];
+type BindList<'a> = Vec<(&'a str, &'a str)>;
+
+fn fwd_io(ty: &str, save_lse: bool, has_key_mask: bool) -> (BindList<'_>, BindList<'_>) {
+    let mut reads = vec![("Q", ty), ("K", ty), ("V", ty)];
+    if has_key_mask {
+        reads.push(("KEY_MASK", "f32"));
+    }
+    let mut rws = vec![("O", ty)];
+    if save_lse {
+        rws.push(("LSE", "f32"));
+    }
+    (reads, rws)
+}
+
+fn emit_lse_store(s: &mut String, ind: &str, cond: &str) {
+    let _ = writeln!(
+        s,
+        "{ind}if ({cond}) {{ if (empty) {{ LSE[bh * n_q + q_row] = neg_inf_f(); }} else {{ LSE[bh * n_q + q_row] = m_i + log(l_i); }} }}"
+    );
+}
 
 fn gen_fwd_scalar(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
     if spec.is_subgroups() {
         return scalar_sg::gen_fwd(spec, save_lse, has_key_mask);
     }
-    let regs = clamp_regs(spec);
-    let br = clamp_blk(spec, "BR");
-    let bc = 16;
-    let threads = br * TP;
-    let sh_d = regs * TP;
-    let separate_kv = regs <= 4;
-    let x_f16 = spec.is_f16() && spec.get_bool("X_F16");
-    let causal = spec.get_bool("CAUSAL");
-    let out_bnhd = spec.get_bool("OUT_BNHD");
+    let (regs, br, bc) = (clamp_regs(spec), clamp_blk(spec, "BR"), 16);
+    let (threads, sh_d, separate_kv) = (br * TP, regs * TP, regs <= 4);
+    let (x_f16, causal, out_bnhd) =
+        (spec.is_f16() && spec.get_bool("X_F16"), spec.get_bool("CAUSAL"), spec.get_bool("OUT_BNHD"));
 
-    let mut s = String::with_capacity(6144);
-    s.push_str(&vec4_x_prelude(x_f16));
-    s.push_str(WGSL_FLASH_HELPERS);
-    let reads: &[(&str, &str)] = if has_key_mask {
-        &[("Q", "XV"), ("K", "XV"), ("V", "XV"), ("KEY_MASK", "f32")]
-    } else {
-        &[("Q", "XV"), ("K", "XV"), ("V", "XV")]
-    };
-    let rws: &[(&str, &str)] = if save_lse { &[("O", "XV"), ("LSE", "f32")] } else { &[("O", "XV")] };
-    s.push_str(&emit_binds(reads, rws));
+    let (reads, rws) = fwd_io("XV", save_lse, has_key_mask);
     let kv_len = bc * sh_d;
-    if separate_kv {
-        let _ =
-            writeln!(s, "var<workgroup> Ks: array<XV, {kv_len}>;\nvar<workgroup> Vs: array<XV, {kv_len}>;");
-    } else {
-        let _ = writeln!(s, "var<workgroup> KVs: array<XV, {kv_len}>;");
-    }
-    let _ = writeln!(s, "var<workgroup> sh_dot: array<f32, {}>;", br * bc * TP);
+    let mut s = format!(
+        "{}{WGSL_FLASH_HELPERS}{}{}\nvar<workgroup> sh_dot: array<f32, {}>;\n",
+        vec4_x_prelude(x_f16),
+        emit_binds(&reads, &rws),
+        if separate_kv {
+            format!("var<workgroup> Ks: array<XV, {kv_len}>;\nvar<workgroup> Vs: array<XV, {kv_len}>;")
+        } else {
+            format!("var<workgroup> KVs: array<XV, {kv_len}>;")
+        },
+        br * bc * TP,
+    );
     emit_scalar_main_hdr(&mut s, threads, br, has_key_mask, "q0", "q_row", "");
     for u in 0..regs {
         let _ = writeln!(
@@ -175,37 +167,29 @@ fn gen_fwd_scalar(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
         );
     }
     if save_lse {
-        let _ = writeln!(
-            s,
-            "    if (tp == 0u) {{ if (empty) {{ LSE[bh * n_q + q_row] = neg_inf_f(); }} else {{ LSE[bh * n_q + q_row] = m_i + log(l_i); }} }}"
-        );
+        emit_lse_store(&mut s, "    ", "tp == 0u");
     }
-    let _ = writeln!(s, "  }}\n}}");
+    s.push_str("  }\n}\n");
     s
 }
 
 /// General streaming scalar FlashAttention forward (1 workgroup of 64 threads per query row, arbitrary `hd <= 1024`).
 fn gen_fwd_gen(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
-    let x_f16 = spec.is_f16() && spec.get_bool("X_F16");
-    let causal = spec.get_bool("CAUSAL");
-    let out_bnhd = spec.get_bool("OUT_BNHD");
-    let max_u = (GEN_MAX_HD / 64) as u32;
-
-    let mut s = String::with_capacity(2048);
-    let reads: &[(&str, &str)] = if has_key_mask {
-        &[("Q", "XE"), ("K", "XE"), ("V", "XE"), ("KEY_MASK", "f32")]
-    } else {
-        &[("Q", "XE"), ("K", "XE"), ("V", "XE")]
-    };
-    let rws: &[(&str, &str)] = if save_lse { &[("O", "XE"), ("LSE", "f32")] } else { &[("O", "XE")] };
+    let (x_f16, causal, out_bnhd, max_u) = (
+        spec.is_f16() && spec.get_bool("X_F16"),
+        spec.get_bool("CAUSAL"),
+        spec.get_bool("OUT_BNHD"),
+        (GEN_MAX_HD / 64) as u32,
+    );
+    let (mut s, (reads, rws)) = (String::with_capacity(2048), fwd_io("XE", save_lse, has_key_mask));
     let o_off = bnhd_off(out_bnhd, "q_row", "hd");
     let max_k = if causal { "min(n_kv, past + q_row + 1u)" } else { "n_kv" };
     emit_gen_main_hdr(
         &mut s,
         x_f16,
         has_key_mask,
-        reads,
-        rws,
+        &reads,
+        &rws,
         "var<workgroup> sh: array<f32, 64>;",
         "q_row",
         &format!(
@@ -269,12 +253,9 @@ fn gen_fwd_gen(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
         "if (d < hd) { O[o_row + d] = XOUT(select(o_acc[u] * inv_l, 0.0, empty)); }",
     );
     if save_lse {
-        let _ = writeln!(
-            s,
-            "  if (tid == 0u) {{ if (empty) {{ LSE[bh * n_q + q_row] = neg_inf_f(); }} else {{ LSE[bh * n_q + q_row] = m_i + log(l_i); }} }}"
-        );
+        emit_lse_store(&mut s, "  ", "tid == 0u");
     }
-    let _ = writeln!(s, "}}");
+    s.push_str("}\n");
     s
 }
 

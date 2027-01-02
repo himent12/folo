@@ -10,7 +10,7 @@ use super::{GemmBias, GemmDesc, bias_code, extent, gemm_params};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
-use crate::kernels::{UNARY_FN, use_subgroups};
+use crate::kernels::{UNARY_FN, emit_binds, use_subgroups};
 use crate::pipeline::{Access, KernelDef, Spec, SpecVal};
 
 use Access::{Read as R, ReadWrite as RW};
@@ -53,117 +53,84 @@ fn rows_bucket(m: usize) -> u32 {
 }
 
 fn gen_gemm_thin(spec: &Spec) -> String {
-    let rows = spec.get_u32("ROWS", 1);
-    let warps = spec.get_u32("WARPS", WARPS);
-    let vec = spec.get_bool("VEC");
-    let check_m = spec.get_bool("CHECK_M");
-    let bias = spec.get_u32("BIAS_KIND", 0);
+    let (rows, warps, vec, check_m, bias, sg) = (
+        spec.get_u32("ROWS", 1),
+        spec.get_u32("WARPS", WARPS),
+        spec.get_bool("VEC"),
+        spec.get_bool("CHECK_M"),
+        spec.get_u32("BIAS_KIND", 0),
+        spec.is_subgroups(),
+    );
     let in_f16 = spec.is_f16() && spec.get_bool("IN_F16");
     let out_f16 = in_f16 && spec.get_bool("OUT_F16");
-    let sg = spec.is_subgroups();
-    let threads = warps * LANE_STRIDE;
-
-    let ab_ty = wgsl_ty(in_f16, vec);
-    let ct = if out_f16 { "f16" } else { "f32" };
-    let mut s = String::with_capacity(4096);
-    s.push_str(UNARY_FN);
-    let _ = writeln!(s, "alias CT = {ct};");
-    let _ = writeln!(s, "@group(0) @binding(1) var<storage, read> MA: array<{ab_ty}>;");
-    let _ = writeln!(s, "@group(0) @binding(2) var<storage, read> MB: array<{ab_ty}>;");
-    let _ = writeln!(s, "@group(0) @binding(3) var<storage, read> MBIAS: array<CT>;");
-    let _ = writeln!(s, "@group(0) @binding(4) var<storage, read_write> MC: array<CT>;");
-    if !sg {
-        let _ = writeln!(s, "var<workgroup> sh: array<f32, {threads}>;");
-    }
-    if sg {
-        let _ = writeln!(
-            s,
-            "@compute @workgroup_size({threads})\n\
-             fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {{\n\
-             \x20 let warp = min(sgid, {}u);",
-            warps - 1
-        );
+    let (threads, ab_ty, ct) =
+        (warps * LANE_STRIDE, wgsl_ty(in_f16, vec), if out_f16 { "f16" } else { "f32" });
+    let mut s = format!(
+        "{UNARY_FN}alias CT = {ct};\n{}{}",
+        emit_binds(&[("MA", ab_ty), ("MB", ab_ty), ("MBIAS", "CT")], &[("MC", "CT")]),
+        if sg { String::new() } else { format!("var<workgroup> sh: array<f32, {threads}>;\n") },
+    );
+    let (sig, wl) = if sg {
+        (
+            "@builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32",
+            format!("let warp = min(sgid, {}u);", warps - 1),
+        )
     } else {
-        let _ = writeln!(
-            s,
-            "@compute @workgroup_size({threads})\n\
-             fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
-             \x20 let warp = lid >> 5u; let lane = lid & 31u;"
-        );
-    }
+        ("@builtin(local_invocation_index) lid: u32", "let warp = lid >> 5u; let lane = lid & 31u;".into())
+    };
     let _ = writeln!(
         s,
-        "  let M = pu(0u); let N = pu(1u); let K = pu(2u); let lda = pu(3u); let ldb = pu(4u); let ldc = pu(5u);\n\
+        "@compute @workgroup_size({threads}) fn main(@builtin(workgroup_id) wid: vec3<u32>, {sig}) {{\n\
+         \x20 {wl} let M = pu(0u); let N = pu(1u); let K = pu(2u); let lda = pu(3u); let ldb = pu(4u); let ldc = pu(5u);\n\
          \x20 let b1 = wid.z / pu(6u); let b2 = wid.z % pu(6u);\n\
-         \x20 let offA = pu(8u) + b1 * pu(9u) + b2 * pu(10u);\n\
-         \x20 let offB = pu(11u) + b1 * pu(12u) + b2 * pu(13u);\n\
-         \x20 let offC = pu(14u) + b1 * pu(15u) + b2 * pu(16u);\n\
-         \x20 let offBias = pu(18u) + b1 * pu(19u) + b2 * pu(20u);\n\
-         \x20 let col = wid.x * {warps}u + warp;\n\
-         \x20 let col_ok = col < N;"
+         \x20 let offA = pu(8u) + b1 * pu(9u) + b2 * pu(10u); let offB = pu(11u) + b1 * pu(12u) + b2 * pu(13u);\n\
+         \x20 let offC = pu(14u) + b1 * pu(15u) + b2 * pu(16u); let offBias = pu(18u) + b1 * pu(19u) + b2 * pu(20u);\n\
+         \x20 let col = wid.x * {warps}u + warp; let col_ok = col < N;"
+    );
+    s.push_str(if vec {
+        "  let k_units = K >> 2u; let a_off = offA >> 2u; let a_ld = lda >> 2u; let b_row = (offB + col * ldb) >> 2u;\n"
+    } else {
+        "  let k_units = K; let b_row = offB + col * ldb;\n"
+    });
+    for m in 0..rows {
+        let _ = writeln!(
+            s,
+            "  var acc{m}: f32 = 0.0;{} let a_row{m} = {};",
+            if check_m { format!(" let m_ok{m} = {m}u < M;") } else { String::new() },
+            if vec { format!("a_off + {m}u * a_ld") } else { format!("offA + {m}u * lda") },
+        );
+    }
+    let cast = |e: String| match (vec, in_f16) {
+        (true, true) => format!("vec4<f32>({e})"),
+        (false, true) => format!("f32({e})"),
+        _ => e,
+    };
+    let _ = writeln!(
+        s,
+        "  if (col_ok) {{\n    for (var k = lane; k < k_units; k += 32u) {{\n      let bv = {};",
+        cast("MB[b_row + k]".into())
     );
     for m in 0..rows {
-        let _ = writeln!(s, "  var acc{m}: f32 = 0.0;");
-    }
-    if vec {
-        s.push_str(
-            "  let k_units = K >> 2u;\n\
-             \x20 let a_off = offA >> 2u; let a_ld = lda >> 2u;\n\
-             \x20 let b_row = (offB + col * ldb) >> 2u;\n",
-        );
-    } else {
-        s.push_str("  let k_units = K;\n  let b_row = offB + col * ldb;\n");
-    }
-    for m in 0..rows {
-        if check_m {
-            let _ = writeln!(s, "  let m_ok{m} = {m}u < M;");
-        }
-        if vec {
-            let _ = writeln!(s, "  let a_row{m} = a_off + {m}u * a_ld;");
+        let av = cast(format!("MA[a_row{m} + k]"));
+        let step = if vec {
+            format!("acc{m} += dot({av}, bv);")
         } else {
-            let _ = writeln!(s, "  let a_row{m} = offA + {m}u * lda;");
-        }
+            format!("acc{m} = fma({av}, bv, acc{m});")
+        };
+        let _ = writeln!(s, "      {}", if check_m { format!("if (m_ok{m}) {{ {step} }}") } else { step });
     }
-    s.push_str("  if (col_ok) {\n    for (var k = lane; k < k_units; k += 32u) {\n");
-    if vec {
-        let bv = if in_f16 { "vec4<f32>(MB[b_row + k])" } else { "MB[b_row + k]" };
-        let _ = writeln!(s, "      let bv = {bv};");
-        for m in 0..rows {
-            let av =
-                if in_f16 { format!("vec4<f32>(MA[a_row{m} + k])") } else { format!("MA[a_row{m} + k]") };
-            if check_m {
-                let _ = writeln!(s, "      if (m_ok{m}) {{ acc{m} += dot({av}, bv); }}");
-            } else {
-                let _ = writeln!(s, "      acc{m} += dot({av}, bv);");
-            }
-        }
-    } else {
-        let bv = if in_f16 { "f32(MB[b_row + k])" } else { "MB[b_row + k]" };
-        let _ = writeln!(s, "      let bv = {bv};");
-        for m in 0..rows {
-            let av = if in_f16 { format!("f32(MA[a_row{m} + k])") } else { format!("MA[a_row{m} + k]") };
-            if check_m {
-                let _ = writeln!(s, "      if (m_ok{m}) {{ acc{m} = fma({av}, bv, acc{m}); }}");
-            } else {
-                let _ = writeln!(s, "      acc{m} = fma({av}, bv, acc{m});");
-            }
-        }
-    }
-    s.push_str("    }\n  }\n");
-
-    s.push_str("  let alpha = pf(7u); let act_alpha = pf(17u);\n");
-
-    let emit_epilogue = |s: &mut String, m: u32, sum_expr: &str, ind: &str| {
-        let _ = writeln!(s, "{ind}var v = ({sum_expr}) * alpha;");
-        if bias == 1 {
-            let _ = writeln!(s, "{ind}v += f32(MBIAS[offBias + {m}u]);");
-        } else if bias == 2 {
-            let _ = writeln!(s, "{ind}v += bcol;");
-        }
-        let _ = writeln!(s, "{ind}v = unary1(ACT, v, act_alpha);");
-        let _ = writeln!(s, "{ind}MC[offC + {m}u * ldc + col] = CT(v);");
+    s.push_str("    }\n  }\n  let alpha = pf(7u); let act_alpha = pf(17u);\n");
+    let emit_epi = |s: &mut String, m: u32, sum: &str, ind: &str| {
+        let b_add = match bias {
+            1 => format!(" v += f32(MBIAS[offBias + {m}u]);"),
+            2 => " v += bcol;".into(),
+            _ => String::new(),
+        };
+        let _ = writeln!(
+            s,
+            "{ind}var v = ({sum}) * alpha;{b_add} MC[offC + {m}u * ldc + col] = CT(unary1(ACT, v, act_alpha));"
+        );
     };
-
     if sg {
         for m in 0..rows {
             let _ = writeln!(s, "  let s{m} = subgroupAdd(acc{m});");
@@ -173,15 +140,10 @@ fn gen_gemm_thin(spec: &Spec) -> String {
             s.push_str("    let bcol = f32(MBIAS[offBias + col]);\n");
         }
         for m in 0..rows {
-            if check_m {
-                let _ = writeln!(s, "    if (m_ok{m}) {{");
-                emit_epilogue(&mut s, m, &format!("s{m}"), "      ");
-                s.push_str("    }\n");
-            } else {
-                s.push_str("    {\n");
-                emit_epilogue(&mut s, m, &format!("s{m}"), "      ");
-                s.push_str("    }\n");
-            }
+            let (p, q) = if check_m { (format!("if (m_ok{m}) {{"), "}") } else { ("{".into(), "}") };
+            let _ = writeln!(s, "    {p}");
+            emit_epi(&mut s, m, &format!("s{m}"), "      ");
+            let _ = writeln!(s, "    {q}");
         }
         s.push_str("  }\n");
     } else {
@@ -191,21 +153,14 @@ fn gen_gemm_thin(spec: &Spec) -> String {
             );
         }
         for m in 0..rows {
-            let _ = writeln!(
-                s,
+            s.push_str(&format!(
                 "  sh[lid] = acc{m}; workgroupBarrier();\n\
-                 \x20 if (lane < 16u) {{ sh[lid] += sh[lid + 16u]; }} workgroupBarrier();\n\
-                 \x20 if (lane < 8u)  {{ sh[lid] += sh[lid + 8u];  }} workgroupBarrier();\n\
-                 \x20 if (lane < 4u)  {{ sh[lid] += sh[lid + 4u];  }} workgroupBarrier();\n\
-                 \x20 if (lane < 2u)  {{ sh[lid] += sh[lid + 2u];  }} workgroupBarrier();"
-            );
-            let m_guard = if check_m { format!(" && m_ok{m}") } else { String::new() };
-            let _ = writeln!(s, "  if (lane == 0u && col_ok{m_guard}) {{");
-            emit_epilogue(&mut s, m, "sh[lid] + sh[lid + 1u]", "    ");
-            s.push_str("  }\n");
-            if m + 1 < rows {
-                s.push_str("  workgroupBarrier();\n");
-            }
+                 \x20 for (var step = 16u; step > 1u; step >>= 1u) {{ if (lane < step) {{ sh[lid] += sh[lid + step]; }} workgroupBarrier(); }}\n\
+                 \x20 if (lane == 0u && col_ok{}) {{\n",
+                if check_m { format!(" && m_ok{m}") } else { String::new() }
+            ));
+            emit_epi(&mut s, m, "sh[lid] + sh[lid + 1u]", "    ");
+            s.push_str(if m + 1 < rows { "  }\n  workgroupBarrier();\n" } else { "  }\n" });
         }
     }
     s.push_str("}\n");
@@ -215,27 +170,19 @@ fn gen_gemm_thin(spec: &Spec) -> String {
 /// Returns `true` when `d` should use the thin-`M` warp-per-column GEMM kernel.
 pub(crate) fn thin_eligible(ctx: &GpuContext, d: &GemmDesc, out: DType, will_use_coop: bool) -> bool {
     let max_m = if will_use_coop { MAX_THIN_M_COOP } else { MAX_THIN_M };
+    let Some(batch) = d.batch.0.checked_mul(d.batch.1) else { return false };
     if d.m == 0
         || d.m > max_m
         || d.n == 0
         || d.k < MIN_THIN_K
         || d.trans_a
         || !d.trans_b
-        || d.batch.0 == 0
-        || d.batch.1 == 0
+        || batch == 0
+        || batch > MAX_GRID_DIM
+        || d.n.div_ceil(WARPS as usize) > MAX_GRID_DIM
+        || (out == DType::F16 && d.dtype != DType::F16)
+        || (!use_subgroups(ctx) && ctx.caps().max_workgroup_storage < WARPS * LANE_STRIDE * 4)
     {
-        return false;
-    }
-    let Some(batch) = d.batch.0.checked_mul(d.batch.1) else {
-        return false;
-    };
-    if batch > MAX_GRID_DIM || d.n.div_ceil(WARPS as usize) > MAX_GRID_DIM {
-        return false;
-    }
-    if out == DType::F16 && d.dtype != DType::F16 {
-        return false;
-    }
-    if !use_subgroups(ctx) && ctx.caps().max_workgroup_storage < WARPS * LANE_STRIDE * 4 {
         return false;
     }
     // Guard against u32 index overflow in WGSL address arithmetic.

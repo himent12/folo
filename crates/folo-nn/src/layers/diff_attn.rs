@@ -77,10 +77,14 @@ impl DiffMultiHeadAttentionConfig {
             lambda_init: diff_attn_lambda_init(0),
         }
     }
-
     /// Override the per-subspace query/key head dimension `d_k` (`>= 1`).
     pub fn qk_head_dim(mut self, head_dim: usize) -> Self {
         self.qk_head_dim = Some(head_dim);
+        self
+    }
+    /// Set `λ_init` from a 0-based transformer layer index via [`diff_attn_lambda_init`].
+    pub fn layer_index(mut self, layer_idx: usize) -> Self {
+        self.lambda_init = diff_attn_lambda_init(layer_idx);
         self
     }
 
@@ -95,12 +99,6 @@ impl DiffMultiHeadAttentionConfig {
         out_zero_init: bool;
         /// Set `λ_init` explicitly (`0.0 <= lambda_init < 1.0`).
         lambda_init: f32;
-    }
-
-    /// Set `λ_init` from a 0-based transformer layer index via [`diff_attn_lambda_init`].
-    pub fn layer_index(mut self, layer_idx: usize) -> Self {
-        self.lambda_init = diff_attn_lambda_init(layer_idx);
-        self
     }
 
     fn resolved_dims(&self) -> Result<(usize, usize, usize, usize)> {
@@ -163,6 +161,34 @@ impl DiffMultiHeadAttention {
     /// Initialise a [`DiffMultiHeadAttention`] layer. Panics on invalid `config`.
     pub fn new(config: DiffMultiHeadAttentionConfig, rng: &mut Rng) -> Self {
         Self::try_new(config, rng).expect("DiffMultiHeadAttention::new")
+    }
+    /// Layer configuration.
+    pub fn config(&self) -> &DiffMultiHeadAttentionConfig {
+        &self.config
+    }
+    /// Dimension `d_k` of each paired query/key subspace (`Q1`, `Q2`, `K1`, `K2`).
+    pub fn qk_head_dim(&self) -> usize {
+        self.qk_head_dim
+    }
+    /// Value head dimension (`dim / num_heads`).
+    pub fn v_head_dim(&self) -> usize {
+        self.v_head_dim
+    }
+    /// Whether projected Q/K/V can use the linear-memory inference kernel.
+    #[doc(hidden)]
+    pub fn uses_flash(&self, mask: Option<&Tensor>) -> bool {
+        !folo_core::is_grad_enabled()
+            && mask.is_none()
+            && self.v_head_dim.is_multiple_of(self.qk_head_dim)
+            && self.qk_head_dim <= FLASH_ATTN_MAX_HEAD_DIM
+    }
+    /// Run spatial differential self-attention over an `NCHW` feature map `[B, C, H, W] -> [B, C, H, W]`.
+    ///
+    /// Always returns a contiguous `NCHW` tensor.
+    pub fn forward_2d(&self, x: &Tensor, rope2d: Option<&RoPE2d>) -> Result<Tensor> {
+        forward_2d_spatial("DiffMultiHeadAttention::forward_2d", self.config.dim, x, |tokens, h, w| {
+            self.forward_with(tokens, None, rope2d.map(|r| (r, h, w)), None)
+        })
     }
 
     /// Fallible constructor validating `config`.
@@ -245,21 +271,6 @@ impl DiffMultiHeadAttention {
         })
     }
 
-    /// Layer configuration.
-    pub fn config(&self) -> &DiffMultiHeadAttentionConfig {
-        &self.config
-    }
-
-    /// Dimension `d_k` of each paired query/key subspace (`Q1`, `Q2`, `K1`, `K2`).
-    pub fn qk_head_dim(&self) -> usize {
-        self.qk_head_dim
-    }
-
-    /// Value head dimension (`dim / num_heads`).
-    pub fn v_head_dim(&self) -> usize {
-        self.v_head_dim
-    }
-
     /// Differentiable reparameterised scalar `λ = exp(clamp(λ_q1 · λ_k1)) - exp(clamp(λ_q2 · λ_k2)) + λ_init`
     /// in `F32`.
     ///
@@ -338,15 +349,6 @@ impl DiffMultiHeadAttention {
         let mask = attn_mask.map(pad_mask_to_4d).transpose()?;
         let merged = self.merge_projected(q, k, v, lam, mask.as_ref())?;
         self.out_proj.forward(&merged)
-    }
-
-    /// Whether projected Q/K/V can use the linear-memory inference kernel.
-    #[doc(hidden)]
-    pub fn uses_flash(&self, mask: Option<&Tensor>) -> bool {
-        !folo_core::is_grad_enabled()
-            && mask.is_none()
-            && self.v_head_dim.is_multiple_of(self.qk_head_dim)
-            && self.qk_head_dim <= FLASH_ATTN_MAX_HEAD_DIM
     }
 
     /// Merge normalized, position-encoded Q/K and projected V with an optional validated
@@ -478,41 +480,32 @@ impl DiffMultiHeadAttention {
             Ok(combine_diff_pair(&probs, lam)?.matmul(v_f32)?)
         })
     }
-
-    /// Run spatial differential self-attention over an `NCHW` feature map `[B, C, H, W] -> [B, C, H, W]`.
-    ///
-    /// Always returns a contiguous `NCHW` tensor.
-    pub fn forward_2d(&self, x: &Tensor, rope2d: Option<&RoPE2d>) -> Result<Tensor> {
-        forward_2d_spatial("DiffMultiHeadAttention::forward_2d", self.config.dim, x, |tokens, h, w| {
-            self.forward_with(tokens, None, rope2d.map(|r| (r, h, w)), None)
-        })
-    }
 }
 
 fn combine_diff_pair(pair: &Tensor, lam: &Tensor) -> Result<Tensor> {
-    let a1 = pair.narrow(2, 0, 1)?.squeeze(2)?;
-    let a2 = pair.narrow(2, 1, 1)?.squeeze(2)?;
-    Ok(a1.sub(&a2.mul(lam)?)?)
+    Ok(pair.narrow(2, 0, 1)?.squeeze(2)?.sub(&pair.narrow(2, 1, 1)?.squeeze(2)?.mul(lam)?)?)
 }
-
 fn pad_mask_to_4d(mask: &Tensor) -> Result<Tensor> {
     let dims = mask.dims();
     if dims.len() == 4 {
         return Ok(mask.clone());
     }
-    let mut target = [1usize; 4];
-    target[4 - dims.len()..].copy_from_slice(dims);
-    Ok(mask.reshape(target)?)
+    let mut t = [1usize; 4];
+    t[4 - dims.len()..].copy_from_slice(dims);
+    Ok(mask.reshape(t)?)
 }
 
 impl Module for DiffMultiHeadAttention {
     fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        f("lambda_q1", &self.lambda_q1, TensorKind::Parameter);
-        f("lambda_k1", &self.lambda_k1, TensorKind::Parameter);
-        f("lambda_q2", &self.lambda_q2, TensorKind::Parameter);
-        f("lambda_k2", &self.lambda_k2, TensorKind::Parameter);
+        for (n, t) in [
+            ("lambda_q1", &self.lambda_q1),
+            ("lambda_k1", &self.lambda_k1),
+            ("lambda_q2", &self.lambda_q2),
+            ("lambda_k2", &self.lambda_k2),
+        ] {
+            f(n, t, TensorKind::Parameter);
+        }
     }
-
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         visit_attn_children(
             &self.qkv,

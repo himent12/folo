@@ -27,7 +27,6 @@ impl Linear {
             bias.then(|| Tensor::zeros([output]).requires_grad_()),
         )
     }
-
     /// PyTorch's default init: weight then bias, `U(−b, b)` with `b = 1 / sqrt(in)`.
     pub fn new(in_features: usize, out_features: usize, bias: bool, rng: &mut Rng) -> Self {
         let b = init::default_conv_bound(in_features);
@@ -36,7 +35,6 @@ impl Linear {
             bias: bias.then(|| init::uniform([out_features], b, rng).requires_grad_()),
         }
     }
-
     /// A layer over existing tensors.
     pub fn from_tensors(weight: Tensor, bias: Option<Tensor>) -> Result<Self> {
         let (o, _) = weight.dims2().map_err(|_| {
@@ -251,9 +249,7 @@ impl Activation {
         })
     }
 }
-
 impl Module for Activation {}
-
 impl Forward for Activation {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(match *self {
@@ -289,14 +285,12 @@ pub struct MaxPool2d {
     /// Padding on every side.
     pub padding: usize,
 }
-
 impl MaxPool2d {
     /// A `kernel × kernel` max pool.
     pub fn new(kernel: usize, stride: usize, padding: usize) -> Self {
         Self { kernel, stride, padding }
     }
 }
-
 impl Module for MaxPool2d {}
 impl Forward for MaxPool2d {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -310,14 +304,12 @@ pub struct Upsample {
     /// Scale factor on both axes.
     pub scale: usize,
 }
-
 impl Upsample {
     /// Nearest upsampling by `scale`.
     pub fn nearest(scale: usize) -> Self {
         Self { scale }
     }
 }
-
 impl Module for Upsample {}
 impl Forward for Upsample {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -325,29 +317,13 @@ impl Forward for Upsample {
     }
 }
 
+/// Defines a stateless pixel-rearrangement layer (`PixelShuffle` / `PixelUnshuffle`).
 macro_rules! define_pixel_shuffle {
     ($(#[$doc:meta])* $name:ident, $(#[$fdoc:meta])* $field:ident, $(#[$ndoc:meta])* $op:ident) => {
-        $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub struct $name {
-            $(#[$fdoc])*
-            pub $field: usize,
-        }
-        impl $name {
-            $(#[$ndoc])*
-            pub fn new($field: usize) -> Result<Self> {
-                if $field == 0 {
-                    return Err(Error::Invalid(concat!(stringify!($name), ": ", stringify!($field), " must be >= 1").into()));
-                }
-                Ok(Self { $field })
-            }
-        }
+        $(#[$doc])* #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct $name { $(#[$fdoc])* pub $field: usize }
+        impl $name { $(#[$ndoc])* pub fn new($field: usize) -> Result<Self> { invalid_if!($field == 0, concat!(stringify!($name), ": ", stringify!($field), " must be >= 1")); Ok(Self { $field }) } }
         impl Module for $name {}
-        impl Forward for $name {
-            fn forward(&self, x: &Tensor) -> Result<Tensor> {
-                Ok(x.$op(self.$field)?)
-            }
-        }
+        impl Forward for $name { fn forward(&self, x: &Tensor) -> Result<Tensor> { Ok(x.$op(self.$field)?) } }
     };
 }
 
@@ -359,7 +335,6 @@ define_pixel_shuffle!(
     /// PixelShuffle with spatial upscaling factor `upscale_factor >= 1`.
     pixel_shuffle
 );
-
 define_pixel_shuffle!(
     /// Rearranges `[N, C, H * r, W * r]` into `[N, C * r * r, H, W]` (no tensors).
     PixelUnshuffle,
@@ -375,19 +350,16 @@ pub struct Concat {
     /// Dimension to concatenate along.
     pub dim: usize,
 }
-
 impl Concat {
     /// Concatenate along channels (`dim = 1` of `NCHW`).
     pub fn channels() -> Self {
         Self { dim: 1 }
     }
-
     /// Concatenate `xs` in order.
     pub fn forward<T: Borrow<Tensor>>(&self, xs: &[T]) -> Result<Tensor> {
         Ok(Tensor::cat(xs, self.dim)?)
     }
 }
-
 impl Module for Concat {}
 
 #[cfg(test)]

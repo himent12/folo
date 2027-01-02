@@ -34,13 +34,11 @@ impl Default for ForwardPlans {
         Self::with_enabled(true)
     }
 }
-
 impl std::fmt::Debug for ForwardPlans {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ForwardPlans").field("id", &self.id).finish()
     }
 }
-
 impl Drop for ForwardPlans {
     fn drop(&mut self) {
         self.forget();
@@ -56,7 +54,6 @@ impl ForwardPlans {
     pub fn new() -> Self {
         Self::default()
     }
-
     /// An owner with no plans, enabled or disabled ([`ForwardPlans::set_enabled`]).
     pub fn with_enabled(on: bool) -> Self {
         Self {
@@ -67,13 +64,13 @@ impl ForwardPlans {
             refusal: Mutex::new(None),
         }
     }
-
     fn eligible_many(&self, xs: &[&Tensor]) -> Option<(GpuContext, Device, Vec<wgpu::Buffer>)> {
         let dev = xs.first()?.device();
-        if dev.is_cpu() || is_grad_enabled() || autocast_dtype().is_some() {
-            return None;
-        }
-        if !xs.iter().all(|x| x.device() == dev) {
+        if dev.is_cpu()
+            || is_grad_enabled()
+            || autocast_dtype().is_some()
+            || !xs.iter().all(|x| x.device() == dev)
+        {
             return None;
         }
         let ctx = context_for(dev)?;
@@ -81,12 +78,8 @@ impl ForwardPlans {
             return None;
         }
         let inputs = xs.iter().map(|x| dense_buffer(x)).collect::<Option<Vec<_>>>()?;
-        if (1..inputs.len()).any(|i| inputs[..i].contains(&inputs[i])) {
-            return None;
-        }
-        Some((ctx, dev, inputs))
+        (!(1..inputs.len()).any(|i| inputs[..i].contains(&inputs[i]))).then_some((ctx, dev, inputs))
     }
-
     /// Turns this owner's plans on or off; turning them off drops existing plans.
     pub fn set_enabled(&self, on: bool) {
         self.enabled.store(on, Ordering::Relaxed);
@@ -94,48 +87,38 @@ impl ForwardPlans {
             self.forget();
         }
     }
-
     /// Whether forward plan recording/replay is currently enabled for this owner.
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
     }
-
     /// Sets an optional per-owner LRU cap on cached plans (`None` uses the context-wide [`crate::MAX_PLANS`]
     /// and byte caps). Immediately evicts excess LRU plans belonging to this owner when lowered.
     pub fn set_max_plans(&self, limit: Option<usize>) {
         self.max_plans.store(limit.unwrap_or(usize::MAX), Ordering::Relaxed);
         if let Some(cap) = limit {
-            let ctxs: Vec<_> = lock_unpoison(contexts()).iter().map(|(_, c)| c.clone()).collect();
-            for ctx in ctxs {
-                let evicted = ctx.plans().evict_owner_to(self.id, cap);
-                drop(evicted);
+            for ctx in lock_unpoison(contexts()).iter().map(|(_, c)| c.clone()).collect::<Vec<_>>() {
+                drop(ctx.plans().evict_owner_to(self.id, cap));
             }
         }
     }
-
     /// Active per-owner plan cap, or `None` when bounded only by the context-wide caps.
     pub fn max_plans(&self) -> Option<usize> {
         let v = self.max_plans.load(Ordering::Relaxed);
         (v != usize::MAX).then_some(v)
     }
-
     /// Calls answered from a plan so far.
     pub fn replays(&self) -> u64 {
         self.replays.load(Ordering::Relaxed)
     }
-
     fn forget(&self) {
-        let ctxs: Vec<_> = lock_unpoison(contexts()).iter().map(|(_, c)| c.clone()).collect();
-        for ctx in ctxs {
+        for ctx in lock_unpoison(contexts()).iter().map(|(_, c)| c.clone()).collect::<Vec<_>>() {
             ctx.plans().remove_owner(self.id);
         }
     }
-
     /// Why the last recording of this owner did not become a plan, if it did not.
     pub fn refusal(&self) -> Option<String> {
         lock_unpoison(&self.refusal).clone()
     }
-
     /// Runs `f(x)`, replaying a cached plan for `key` when valid or recording one on the second sighting.
     pub fn run<E: From<folo_core::Error>>(
         &self,
@@ -335,18 +318,13 @@ fn unchanged(plan: &Plan, xs: &[&Tensor], tensors: &Tensors<'_>) -> (bool, bool)
 }
 
 fn write_sig(dst: &mut [u64], key: &[u64], tensor_cores: bool, xs: &[&Tensor], input_bytes: &[u64]) {
-    let mut p = 0;
-    dst[p] = key.len() as u64;
-    p += 1;
-    dst[p..p + key.len()].copy_from_slice(key);
-    p += key.len();
-    dst[p] = tensor_cores as u64;
-    dst[p + 1] = xs.len() as u64;
+    dst[0] = key.len() as u64;
+    let mut p = 1 + key.len();
+    dst[1..p].copy_from_slice(key);
+    (dst[p], dst[p + 1]) = (tensor_cores as u64, xs.len() as u64);
     p += 2;
     for (x, &logical) in xs.iter().zip(input_bytes) {
-        dst[p] = x.dtype() as u64;
-        dst[p + 1] = logical;
-        dst[p + 2] = x.dims().len() as u64;
+        (dst[p], dst[p + 1], dst[p + 2]) = (x.dtype() as u64, logical, x.dims().len() as u64);
         p += 3;
         for &d in x.dims() {
             dst[p] = d as u64;
@@ -354,7 +332,6 @@ fn write_sig(dst: &mut [u64], key: &[u64], tensor_cores: bool, xs: &[&Tensor], i
         }
     }
 }
-
 fn with_buf_refs<T, R>(
     items: &[T],
     as_buf: impl Fn(&T) -> &wgpu::Buffer,
@@ -371,11 +348,9 @@ fn with_buf_refs<T, R>(
         }
         f(&arr[..items.len()])
     } else {
-        let vec: Vec<&wgpu::Buffer> = items.iter().map(as_buf).collect();
-        f(&vec)
+        f(&items.iter().map(as_buf).collect::<Vec<_>>())
     }
 }
-
 fn replay(
     ctx: &GpuContext,
     plan: &Plan,

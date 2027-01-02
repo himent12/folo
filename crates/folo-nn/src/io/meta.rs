@@ -42,9 +42,42 @@ pub(super) fn write_optional_meta(
         }
     }
 }
-
 pub(super) fn drop_checkpoint_keys(extra: &mut BTreeMap<String, String>) {
     extra.retain(|k, _| !CHECKPOINT_KEYS.contains(&k.as_str()));
+}
+pub(super) fn take_req(extra: &mut BTreeMap<String, String>, key: &str) -> Result<String> {
+    extra.remove(key).ok_or_else(|| Error::Metadata(format!("missing required key `{key}`")))
+}
+pub(super) fn parse_kind(extra: &mut BTreeMap<String, String>) -> Result<FileKind> {
+    match take_req(extra, "folo.kind")?.as_str() {
+        "weights" => Ok(FileKind::Weights),
+        "checkpoint" => Ok(FileKind::Checkpoint),
+        k => Err(Error::Metadata(format!("unknown folo.kind `{k}`"))),
+    }
+}
+/// `(depth, width, max_channels)` of a v1 scale (docs/MODEL.md §3).
+pub fn scale_row(scale: &str) -> Option<(f64, f64, u32)> {
+    Some(match scale {
+        "n" => (0.50, 0.25, 1024),
+        "s" => (0.50, 0.50, 1024),
+        "m" => (0.50, 1.00, 512),
+        "l" => (1.00, 1.00, 512),
+        "x" => (1.00, 1.50, 512),
+        _ => return None,
+    })
+}
+/// `(depth, width, max_channels)` of a v2 scale for `spec` (`2` legacy or `3` compact).
+pub fn scale_row_v2_spec(scale: &str, spec: u32) -> Option<(f64, f64, u32)> {
+    scale_row_v2_spec_wide(scale, spec, false)
+}
+/// `(depth, width, max_channels)` of the current compact v2-Iso scale (`spec = 3`).
+pub fn scale_row_v2(scale: &str) -> Option<(f64, f64, u32)> {
+    scale_row_v2_spec(scale, FOLO2_SPEC)
+}
+crate::short_fns! {
+    fn default_bn_eps() -> f64 => crate::BN_EPS;
+    fn default_bn_momentum() -> f64 => crate::BN_MOMENTUM;
+    fn zero_margin(pixels: &u32) -> bool => *pixels == 0;
 }
 
 pub(super) fn parse_format(extra: &mut BTreeMap<String, String>) -> Result<()> {
@@ -61,18 +94,6 @@ pub(super) fn parse_format(extra: &mut BTreeMap<String, String>) -> Result<()> {
         "folo.format `{format}` is not supported (this reader reads version {FORMAT_VERSION})"
     );
     Ok(())
-}
-
-pub(super) fn take_req(extra: &mut BTreeMap<String, String>, key: &str) -> Result<String> {
-    extra.remove(key).ok_or_else(|| Error::Metadata(format!("missing required key `{key}`")))
-}
-
-pub(super) fn parse_kind(extra: &mut BTreeMap<String, String>) -> Result<FileKind> {
-    match take_req(extra, "folo.kind")?.as_str() {
-        "weights" => Ok(FileKind::Weights),
-        "checkpoint" => Ok(FileKind::Checkpoint),
-        k => Err(Error::Metadata(format!("unknown folo.kind `{k}`"))),
-    }
 }
 
 pub(super) struct CommonOpt<M> {
@@ -139,7 +160,6 @@ impl FloatDType {
             Self::F16 => "F16",
         }
     }
-
     /// The core dtype.
     pub fn core(self) -> folo_core::DType {
         match self {
@@ -147,18 +167,6 @@ impl FloatDType {
             Self::F16 => folo_core::DType::F16,
         }
     }
-}
-
-/// `(depth, width, max_channels)` of a v1 scale (docs/MODEL.md §3).
-pub fn scale_row(scale: &str) -> Option<(f64, f64, u32)> {
-    Some(match scale {
-        "n" => (0.50, 0.25, 1024),
-        "s" => (0.50, 0.50, 1024),
-        "m" => (0.50, 1.00, 512),
-        "l" => (1.00, 1.00, 512),
-        "x" => (1.00, 1.50, 512),
-        _ => return None,
-    })
 }
 
 /// Legacy FOLO v2 architecture spec (`folo2` pre-compaction layout).
@@ -192,27 +200,6 @@ pub fn scale_row_v2_spec_wide(scale: &str, spec: u32, wide_p5: bool) -> Option<(
         FOLO2_SPEC => Some((1.00, w, if wide_p5 { m_wide } else { m_compact })),
         _ => None,
     }
-}
-
-/// `(depth, width, max_channels)` of a v2 scale for `spec` (`2` legacy or `3` compact).
-pub fn scale_row_v2_spec(scale: &str, spec: u32) -> Option<(f64, f64, u32)> {
-    scale_row_v2_spec_wide(scale, spec, false)
-}
-
-/// `(depth, width, max_channels)` of the current compact v2-Iso scale (`spec = 3`).
-pub fn scale_row_v2(scale: &str) -> Option<(f64, f64, u32)> {
-    scale_row_v2_spec(scale, FOLO2_SPEC)
-}
-
-fn default_bn_eps() -> f64 {
-    crate::BN_EPS
-}
-fn default_bn_momentum() -> f64 {
-    crate::BN_MOMENTUM
-}
-
-fn zero_margin(pixels: &u32) -> bool {
-    *pixels == 0
 }
 
 /// The model config, `folo.config` (docs/MODEL.md §3 for `"folo"`, §11 for `"folo2"`).
@@ -370,12 +357,10 @@ impl ModelConfig {
             .ok_or_else(|| Error::Metadata(format!("unknown scale `{scale}` (expected n, s, m, l or x)")))?;
         Self::build("folo", 1, scale, row, num_classes)
     }
-
     /// The compact v2-Iso (`folo2-<scale>`) config with `num_classes` classes.
     pub fn new_v2(scale: &str, num_classes: usize) -> Result<Self> {
         Self::new_v2_spec(scale, num_classes, FOLO2_SPEC)
     }
-
     /// The v2-Iso config for an explicit `spec` (`2` legacy or `3` compact).
     pub fn new_v2_spec(scale: &str, num_classes: usize, spec: u32) -> Result<Self> {
         ensure_err!(
@@ -387,15 +372,10 @@ impl ModelConfig {
             .ok_or_else(|| Error::Metadata(format!("unknown scale `{scale}` (expected n, s, m, l or x)")))?;
         Self::build("folo2", spec, scale, row, num_classes)
     }
-
-    /// Whether this config describes a FOLO v2 (`folo2-*`) model.
-    pub fn is_v2(&self) -> bool {
-        self.family == "folo2"
-    }
-
-    /// Whether the model has the one-to-one (NMS-free) branch, `head = "o2o"`.
-    pub fn has_o2o(&self) -> bool {
-        self.head == "o2o"
+    crate::short_fns! {
+        pub fn is_v2(&self) -> bool => self.family == "folo2" => "Whether this config describes a FOLO v2 (`folo2-*`) model.";
+        /// Whether the model has the one-to-one (NMS-free) branch, `head = "o2o"`.
+        pub fn has_o2o(&self) -> bool => self.head == "o2o";
     }
 
     /// Validate against docs/MODEL.md §3 (`"folo"`) or §11 (`"folo2"`).
@@ -624,10 +604,17 @@ impl Metadata {
     pub fn rank_table_json(&self) -> Option<&str> {
         self.extra.get(Self::RANK_TABLE).map(String::as_str)
     }
-
     /// Raw Box-Edges JSON. Only the inference consumer validates the table schema.
     pub fn edge_table_json(&self) -> Option<&str> {
         self.extra.get(Self::EDGE_TABLE).map(String::as_str)
+    }
+    /// Copy as `weights` metadata: current crate version, checkpoint-only keys dropped.
+    pub fn for_weights(&self) -> Self {
+        let mut m = self.clone();
+        m.kind = FileKind::Weights;
+        m.version = Some(env!("CARGO_PKG_VERSION").to_string());
+        drop_checkpoint_keys(&mut m.extra);
+        m
     }
 
     /// Metadata for a file of `kind` (`F32`, unfused, current crate version).
@@ -716,15 +703,6 @@ impl Metadata {
             &self.created,
             &self.version,
         );
-        m
-    }
-
-    /// Copy as `weights` metadata: current crate version, checkpoint-only keys dropped.
-    pub fn for_weights(&self) -> Self {
-        let mut m = self.clone();
-        m.kind = FileKind::Weights;
-        m.version = Some(env!("CARGO_PKG_VERSION").to_string());
-        drop_checkpoint_keys(&mut m.extra);
         m
     }
 }

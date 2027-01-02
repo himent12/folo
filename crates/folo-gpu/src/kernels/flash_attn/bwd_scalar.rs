@@ -15,22 +15,19 @@ use super::{
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
-use crate::kernels::{emit_binds, use_subgroups};
+use crate::kernels::{emit_binds, kernel_defs, use_subgroups};
 use crate::pipeline::{Access, KernelDef, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
-static FLASH_BWD_DQ_SCALAR: KernelDef =
-    KernelDef::generated("flash_attn_bwd_dq_scalar", &[R, R, R, R, R, R, RW], gen_bwd_dq_scalar);
-static FLASH_BWD_DKV_SCALAR: KernelDef =
-    KernelDef::generated("flash_attn_bwd_dkv_scalar", &[R, R, R, R, R, R, RW, RW], gen_bwd_dkv_scalar);
-static FLASH_BWD_DQ_GEN: KernelDef =
-    KernelDef::generated("flash_attn_bwd_dq_gen", &[R, R, R, R, R, R, RW], |s| gen_bwd_gen(s, false));
-static FLASH_BWD_DKV_GEN: KernelDef =
-    KernelDef::generated("flash_attn_bwd_dkv_gen", &[R, R, R, R, R, R, RW, RW], |s| gen_bwd_gen(s, true));
-
-pub(super) static DEFS: &[&KernelDef] =
-    &[&FLASH_BWD_DQ_SCALAR, &FLASH_BWD_DKV_SCALAR, &FLASH_BWD_DQ_GEN, &FLASH_BWD_DKV_GEN];
+kernel_defs! {
+    pub(super) DEFS = {
+        FLASH_BWD_DQ_SCALAR: "flash_attn_bwd_dq_scalar", [R, R, R, R, R, R, RW], gen_bwd_dq_scalar;
+        FLASH_BWD_DKV_SCALAR: "flash_attn_bwd_dkv_scalar", [R, R, R, R, R, R, RW, RW], gen_bwd_dkv_scalar;
+        FLASH_BWD_DQ_GEN: "flash_attn_bwd_dq_gen", [R, R, R, R, R, R, RW], |s| gen_bwd_gen(s, false);
+        FLASH_BWD_DKV_GEN: "flash_attn_bwd_dkv_gen", [R, R, R, R, R, R, RW, RW], |s| gen_bwd_gen(s, true);
+    }
+}
 
 /// Shared memory of a `dK`/`dV` tile of `bq` query rows.
 fn dkv_shared_bytes(sh_d: u32, bq: u32, sg: bool, dtype: DType) -> u32 {
@@ -342,6 +339,7 @@ fn gen_bwd_gen(spec: &Spec, dkv: bool) -> String {
     s
 }
 
+/// Dispatches a scalar or general `dK`/`dV` backward kernel with `NEED_DK`/`NEED_DV` flags.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_bwd_dkv_impl(
     ctx: &GpuContext,
@@ -351,21 +349,11 @@ fn dispatch_bwd_dkv_impl(
     (dk, dv): (Option<&wgpu::Buffer>, Option<&wgpu::Buffer>),
     cfg: FlashAttnConfig,
     num_win: Option<usize>,
-    (dim_p, outer_blocks): (Option<usize>, usize),
+    (dim_p, blocks): (Option<usize>, usize),
 ) -> Result<()> {
     let d = ctx.dummy();
-    let spec = spec.bool("NEED_DK", dk.is_some()).bool("NEED_DV", dv.is_some());
-    dispatch_flash_bwd(
-        ctx,
-        def,
-        spec,
-        bwd_in,
-        &[dk.unwrap_or(d), dv.unwrap_or(d)],
-        cfg,
-        dim_p,
-        num_win,
-        outer_blocks,
-    )
+    let sp = spec.bool("NEED_DK", dk.is_some()).bool("NEED_DV", dv.is_some());
+    dispatch_flash_bwd(ctx, def, sp, bwd_in, &[dk.unwrap_or(d), dv.unwrap_or(d)], cfg, dim_p, num_win, blocks)
 }
 
 pub(super) fn dispatch_bwd_dq_scalar(
@@ -375,18 +363,9 @@ pub(super) fn dispatch_bwd_dq_scalar(
     cfg: FlashAttnConfig,
     num_win: Option<usize>,
 ) -> Result<()> {
-    let (spec, br) = scalar_tile_spec(ctx, cfg, ScalarKernel::Dq);
-    dispatch_flash_bwd(
-        ctx,
-        &FLASH_BWD_DQ_SCALAR,
-        spec,
-        bwd_in,
-        &[dq],
-        cfg,
-        Some(cfg.head_dim / 4),
-        num_win,
-        cfg.n_q.div_ceil(br as usize),
-    )
+    let (sp, br) = scalar_tile_spec(ctx, cfg, ScalarKernel::Dq);
+    let (d4, nb) = (Some(cfg.head_dim / 4), cfg.n_q.div_ceil(br as usize));
+    dispatch_flash_bwd(ctx, &FLASH_BWD_DQ_SCALAR, sp, bwd_in, &[dq], cfg, d4, num_win, nb)
 }
 
 pub(super) fn dispatch_bwd_dkv_scalar(
@@ -397,17 +376,9 @@ pub(super) fn dispatch_bwd_dkv_scalar(
     cfg: FlashAttnConfig,
     num_win: Option<usize>,
 ) -> Result<()> {
-    let (spec, br) = scalar_tile_spec(ctx, cfg, ScalarKernel::Dkv);
-    dispatch_bwd_dkv_impl(
-        ctx,
-        &FLASH_BWD_DKV_SCALAR,
-        spec,
-        bwd_in,
-        (dk, dv),
-        cfg,
-        num_win,
-        (Some(cfg.head_dim / 4), cfg.n_kv.div_ceil(br as usize)),
-    )
+    let (sp, br) = scalar_tile_spec(ctx, cfg, ScalarKernel::Dkv);
+    let nb = (Some(cfg.head_dim / 4), cfg.n_kv.div_ceil(br as usize));
+    dispatch_bwd_dkv_impl(ctx, &FLASH_BWD_DKV_SCALAR, sp, bwd_in, (dk, dv), cfg, num_win, nb)
 }
 
 pub(super) fn dispatch_bwd_dq_gen(
@@ -417,17 +388,8 @@ pub(super) fn dispatch_bwd_dq_gen(
     cfg: FlashAttnConfig,
     num_win: Option<usize>,
 ) -> Result<()> {
-    dispatch_flash_bwd(
-        ctx,
-        &FLASH_BWD_DQ_GEN,
-        flash_base_spec(Spec::new(), cfg, true),
-        bwd_in,
-        &[dq],
-        cfg,
-        Some(cfg.head_dim),
-        num_win,
-        cfg.n_q,
-    )
+    let sp = flash_base_spec(Spec::new(), cfg, true);
+    dispatch_flash_bwd(ctx, &FLASH_BWD_DQ_GEN, sp, bwd_in, &[dq], cfg, Some(cfg.head_dim), num_win, cfg.n_q)
 }
 
 pub(super) fn dispatch_bwd_dkv_gen(
@@ -438,10 +400,11 @@ pub(super) fn dispatch_bwd_dkv_gen(
     cfg: FlashAttnConfig,
     num_win: Option<usize>,
 ) -> Result<()> {
+    let sp = flash_base_spec(Spec::new(), cfg, true);
     dispatch_bwd_dkv_impl(
         ctx,
         &FLASH_BWD_DKV_GEN,
-        flash_base_spec(Spec::new(), cfg, true),
+        sp,
         bwd_in,
         (dk, dv),
         cfg,

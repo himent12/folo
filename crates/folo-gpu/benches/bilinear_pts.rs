@@ -36,28 +36,19 @@ impl SamplerBench {
         let mut px_v = Vec::with_capacity(b * m);
         let mut py_v = Vec::with_capacity(b * m);
         let img_f = img as f32;
-        for _bi in 0..b {
-            for _qi in 0..k {
-                let cx = rng.uniform(0.0, img_f);
-                let cy = rng.uniform(0.0, img_f);
-                let bw = rng.uniform(8.0, img_f * 0.35);
-                let bh = rng.uniform(8.0, img_f * 0.35);
-                let x1 = (cx - 0.5 * bw).clamp(0.0, img_f);
-                let x2 = (cx + 0.5 * bw).clamp(0.0, img_f);
-                let y1 = (cy - 0.5 * bh).clamp(0.0, img_f);
-                let y2 = (cy + 0.5 * bh).clamp(0.0, img_f);
-                let xs = [x1, x2, x1, x2, cx, cx, x1, x2, cx];
-                let ys = [y1, y1, y2, y2, y1, y2, cy, cy, cy];
-                px_v.extend_from_slice(&xs);
-                py_v.extend_from_slice(&ys);
-            }
+        for _ in 0..b * k {
+            let (cx, cy) = (rng.uniform(0.0, img_f), rng.uniform(0.0, img_f));
+            let (bw, bh) = (rng.uniform(8.0, img_f * 0.35), rng.uniform(8.0, img_f * 0.35));
+            let (x1, x2) = ((cx - 0.5 * bw).clamp(0.0, img_f), (cx + 0.5 * bw).clamp(0.0, img_f));
+            let (y1, y2) = ((cy - 0.5 * bh).clamp(0.0, img_f), (cy + 0.5 * bh).clamp(0.0, img_f));
+            px_v.extend_from_slice(&[x1, x2, x1, x2, cx, cx, x1, x2, cx]);
+            py_v.extend_from_slice(&[y1, y1, y2, y2, y1, y2, cy, cy, cy]);
         }
-        let mut px = Tensor::from_vec(px_v, [b, m]).unwrap().to_device(dev).unwrap().detach();
-        let mut py = Tensor::from_vec(py_v, [b, m]).unwrap().to_device(dev).unwrap().detach();
-        if coords_grad {
-            px = px.requires_grad_();
-            py = py.requires_grad_();
-        }
+        let mk_c = |v: Vec<f32>| {
+            let t = Tensor::from_vec(v, [b, m]).unwrap().to_device(dev).unwrap().detach();
+            if coords_grad { t.requires_grad_() } else { t }
+        };
+        let (px, py) = (mk_c(px_v), mk_c(py_v));
         let levels = [8usize, 16, 32]
             .into_iter()
             .map(|st| {
@@ -139,16 +130,11 @@ impl SamplerBench {
     }
 
     fn run_train(&self, fused: bool) {
-        let outs = self.forward(fused);
-        let grads = self.backward(outs);
-        drop(grads);
+        drop(self.backward(self.forward(fused)));
     }
 
     fn run_infer(&self, fused: bool) {
-        with_no_grad(|| {
-            let outs = self.forward(fused);
-            drop(outs);
-        });
+        with_no_grad(|| drop(self.forward(fused)));
     }
 }
 
@@ -163,17 +149,12 @@ fn bench_bucket_sweep(ctx: &GpuContext, dev: Device, rng: &mut Rng) {
         ("folo2-n P4 40x40", 16, 16, 40, 16.0),
         ("folo2-n P5 20x20", 16, 16, 20, 32.0),
     ] {
-        let k = 300usize;
-        let m = k * 9;
-        let px = Tensor::rand_uniform([b, m], 0.0, 640.0, rng).to_device(dev).unwrap();
-        let py = Tensor::rand_uniform([b, m], 0.0, 640.0, rng).to_device(dev).unwrap();
+        let (k, m) = (300usize, 2700usize);
+        let [px, py] = [0, 1].map(|_| Tensor::rand_uniform([b, m], 0.0, 640.0, rng).to_device(dev).unwrap());
         let go = common::dev_randn(dev, &[b, k, 9 * c], 0.0, 0.5, DType::F32, rng).detach();
-        let px_b = folo_gpu::dense_buffer(&px).unwrap();
-        let py_b = folo_gpu::dense_buffer(&py).unwrap();
-        let go_b = folo_gpu::dense_buffer(&go).unwrap();
+        let [px_b, py_b, go_b] = [&px, &py, &go].map(|t| folo_gpu::dense_buffer(t).unwrap());
         let df_b = ctx.alloc((b * c * side * side * 4) as u64).unwrap();
-
-        let times = [64usize, 128, 256, 2048].map(|r_cap| {
+        let ts = [64usize, 128, 256, 2048].map(|r| {
             common::time_us_median(ctx, 3, 7, 8, || {
                 vision::bilinear_pts_bwd_feat_with_buckets(
                     ctx,
@@ -186,12 +167,12 @@ fn bench_bucket_sweep(ctx: &GpuContext, dev: Device, rng: &mut Rng) {
                     9,
                     stride,
                     folo_gpu::DType::F32,
-                    r_cap,
+                    r,
                 )
                 .unwrap();
             })
         });
-        println!("{:<22} {:>9.1} {:>9.1} {:>9.1} {:>9.1}", label, times[0], times[1], times[2], times[3]);
+        println!("{label:<22} {:>9.1} {:>9.1} {:>9.1} {:>9.1}", ts[0], ts[1], ts[2], ts[3]);
     }
 }
 

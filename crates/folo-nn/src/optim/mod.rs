@@ -89,6 +89,34 @@ pub const BIAS_GROUP: &str = "bias";
 pub fn is_bias_group(name: &str) -> bool {
     name == BIAS_GROUP || name.strip_prefix(BIAS_GROUP).is_some_and(|r| r.starts_with('.'))
 }
+pub(crate) fn is_depthwise_conv_shape(shape: &[usize]) -> bool {
+    matches!(shape, &[c, 1, kh, kw] if c > 1 && kh > 0 && kw > 0)
+}
+pub(crate) fn depthwise_mask(params: &[(String, Tensor)], pred: impl Fn(&str) -> bool) -> Vec<bool> {
+    let mask: Vec<bool> = params.iter().map(|(n, _)| pred(n)).collect();
+    if mask.iter().any(|&b| b) { mask } else { Vec::new() }
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+/// Gradient accumulation length, docs/MODEL.md §8.1: `max(round(nbs / batch), 1)`.
+pub fn accumulate_steps(nbs: usize, batch: usize) -> usize {
+    ((nbs as f64 / batch.max(1) as f64).round() as usize).max(1)
+}
+/// Effective weight decay, docs/MODEL.md §8.2: `weight_decay · batch · accumulate / nbs`.
+pub fn effective_weight_decay(weight_decay: f64, batch: usize, accumulate: usize, nbs: usize) -> f64 {
+    weight_decay * batch as f64 * accumulate as f64 / nbs.max(1) as f64
+}
+/// docs/MODEL.md §8.2 `auto`, using [`AUTO_RULE`].
+pub fn auto_optimizer(
+    n_train: usize,
+    batch: usize,
+    nbs: usize,
+    epochs: usize,
+    num_classes: usize,
+) -> AutoChoice {
+    auto_optimizer_rule(AUTO_RULE, n_train, batch, nbs, epochs, num_classes)
+}
 
 /// A named set of parameters sharing hyperparameters (`base_*` for config; `lr`/`momentum` for current step).
 #[derive(Debug, Clone)]
@@ -151,25 +179,21 @@ impl ParamGroup {
     pub fn is_depthwise(&self, i: usize) -> bool {
         self.depthwise.get(i).copied().unwrap_or(false)
     }
-
     /// Set the base (and current) learning rate.
     pub fn lr(mut self, lr: f64) -> Self {
         (self.base_lr, self.lr) = (lr, lr);
         self
     }
-
     /// Set the base (and current) momentum / β1.
     pub fn momentum(mut self, m: f64) -> Self {
         (self.base_momentum, self.momentum) = (m, m);
         self
     }
-
     /// Set AdamW's β2 and ε.
     pub fn adam(mut self, beta2: f64, eps: f64) -> Self {
         (self.beta2, self.eps) = (beta2, eps);
         self
     }
-
     /// Set the per-parameter depthwise conv mask.
     pub fn with_depthwise(mut self, mask: Vec<bool>) -> Self {
         self.depthwise = mask;
@@ -326,15 +350,6 @@ fn group_contract<O: Optimizer + ?Sized>(o: &O) -> OptimContract {
     }
 }
 
-pub(crate) fn is_depthwise_conv_shape(shape: &[usize]) -> bool {
-    matches!(shape, &[c, 1, kh, kw] if c > 1 && kh > 0 && kw > 0)
-}
-
-pub(crate) fn depthwise_mask(params: &[(String, Tensor)], pred: impl Fn(&str) -> bool) -> Vec<bool> {
-    let mask: Vec<bool> = params.iter().map(|(n, _)| pred(n)).collect();
-    if mask.iter().any(|&b| b) { mask } else { Vec::new() }
-}
-
 pub(crate) fn check_optim_contract_fields(c: &OptimContract, err: impl Fn(String) -> Error) -> Result<()> {
     for (field, present, allowed) in [
         ("musgd", c.musgd.is_some(), OptimKind::MuSgd),
@@ -476,10 +491,6 @@ pub struct GroupContract {
     /// Cautious update masking (AdamW / SGD / MuSGD).
     #[serde(default, skip_serializing_if = "is_false")]
     pub cautious: bool,
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
 }
 
 impl GroupContract {
@@ -748,16 +759,6 @@ impl StandardGroups {
     }
 }
 
-/// Gradient accumulation length, docs/MODEL.md §8.1: `max(round(nbs / batch), 1)`.
-pub fn accumulate_steps(nbs: usize, batch: usize) -> usize {
-    ((nbs as f64 / batch.max(1) as f64).round() as usize).max(1)
-}
-
-/// Effective weight decay, docs/MODEL.md §8.2: `weight_decay · batch · accumulate / nbs`.
-pub fn effective_weight_decay(weight_decay: f64, batch: usize, accumulate: usize, nbs: usize) -> f64 {
-    weight_decay * batch as f64 * accumulate as f64 / nbs.max(1) as f64
-}
-
 /// What `optimizer: auto` chooses (docs/MODEL.md §8.2).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AutoChoice {
@@ -795,17 +796,6 @@ pub const AUTO_MUSGD_MOMENTUM: f64 = 0.937;
 pub const AUTO_MUSGD_WARMUP_BIAS_LR: f64 = 0.1;
 /// Rule 2 floor on AdamW `lr0`.
 pub const AUTO_ADAMW_MIN_LR0: f64 = 0.001;
-
-/// docs/MODEL.md §8.2 `auto`, using [`AUTO_RULE`].
-pub fn auto_optimizer(
-    n_train: usize,
-    batch: usize,
-    nbs: usize,
-    epochs: usize,
-    num_classes: usize,
-) -> AutoChoice {
-    auto_optimizer_rule(AUTO_RULE, n_train, batch, nbs, epochs, num_classes)
-}
 
 /// docs/MODEL.md §8.2 `auto` by rule version.
 pub fn auto_optimizer_rule(

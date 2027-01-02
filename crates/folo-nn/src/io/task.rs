@@ -36,12 +36,10 @@ impl TaskKind {
             Self::Other(s) => s.as_str(),
         }
     }
-
     /// True if this task is object detection (`"detect"`).
     pub fn is_detect(&self) -> bool {
         self.as_str() == "detect"
     }
-
     /// Parse and validate a `folo.task` string (`[a-z][a-z0-9_-]*`).
     pub fn parse(s: &str) -> Result<Self> {
         ensure_err!(
@@ -65,7 +63,6 @@ impl fmt::Display for TaskKind {
 
 impl FromStr for TaskKind {
     type Err = Error;
-
     fn from_str(s: &str) -> Result<Self> {
         Self::parse(s)
     }
@@ -73,10 +70,7 @@ impl FromStr for TaskKind {
 
 pub(crate) fn is_valid_task_name(s: &str) -> bool {
     let mut bytes = s.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    first.is_ascii_lowercase()
+    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
@@ -294,7 +288,6 @@ impl FileMetadata {
             Some(_) => CustomMetadata::from_map(map).map(Self::Custom),
         }
     }
-
     /// Copy as `weights` metadata: current crate version, checkpoint-only keys dropped.
     pub fn for_weights(&self) -> Self {
         match self {
@@ -302,7 +295,6 @@ impl FileMetadata {
             Self::Custom(m) => Self::Custom(m.for_weights()),
         }
     }
-
     /// The file's task (`TaskKind::Detect` for detection files).
     pub fn task(&self) -> TaskKind {
         match self {
@@ -310,7 +302,6 @@ impl FileMetadata {
             Self::Custom(m) => m.task.clone(),
         }
     }
-
     /// Detection metadata, if this file is a detection model.
     pub fn as_detect(&self) -> Option<&Metadata> {
         match self {
@@ -318,7 +309,6 @@ impl FileMetadata {
             Self::Custom(_) => None,
         }
     }
-
     /// Custom task metadata, if this file is a non-detection model.
     pub fn as_custom(&self) -> Option<&CustomMetadata> {
         match self {

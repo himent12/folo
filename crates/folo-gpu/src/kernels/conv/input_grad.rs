@@ -12,8 +12,8 @@ use crate::error::Result;
 use crate::kernels::gemm::{
     self, BatchStrides, GEMM, GemmDesc, TileConfig, base_spec, gemm_params, grid_mn, matmul_spec,
 };
-use crate::kernels::{WGSL_MAIN_1D, check_buf, coop, emit_binds, prod, push_uz};
-use crate::pipeline::{Access, KernelDef, Params, Spec};
+use crate::kernels::{WGSL_MAIN_1D, check_buf, coop, emit_binds, kernel_defs, prod, push_uz};
+use crate::pipeline::{Access, Params, Spec};
 
 fn gen_pack(body: &str) -> String {
     format!(
@@ -22,32 +22,22 @@ fn gen_pack(body: &str) -> String {
     )
 }
 
-pub(super) static SUBPIXEL_PACK: KernelDef = KernelDef::generated(
-    "conv2d_subpixel_pack",
-    &[Access::Read, Access::ReadWrite],
-    |_| {
-        gen_pack(
-            "  let cin_g = pu(1u); let cout_g = pu(2u); let t = i & 3u; var q = i >> 2u; let co = q % cout_g; q = q / cout_g;\n\
-             \x20 let sp = q & 3u; q = q >> 2u; let ci = q % cin_g; let g = q / cin_g;\n\
-             \x20 let ky = i32(sp >> 1u) + i32(pu(3u)) - i32((t >> 1u) * 2u); let kx = i32(sp & 1u) + i32(pu(4u)) - i32((t & 1u) * 2u);\n\
-             \x20 var v = T(0.0); if (ky >= 0 && ky < 3 && kx >= 0 && kx < 3) { v = W[(((g * cout_g + co) * cin_g + ci) * 3u + u32(ky)) * 3u + u32(kx)]; }\n\
-             \x20 PK[i] = v;\n",
-        )
-    },
-);
-
-pub(super) static PHASE_PACK: KernelDef = KernelDef::generated(
-    "conv2d_phase_pack",
-    &[Access::Read, Access::ReadWrite],
-    |_| {
-        gen_pack(
-            "  let cin_g = pu(2u); let cout_g = pu(3u); let t = i % TMAX; var q = i / TMAX; let co = q % cout_g; q = q / cout_g;\n\
-             \x20 let ci = q % cin_g; q = q / cin_g; let g = q % pu(1u); let ph = q / pu(1u);\n\
-             \x20 let rh = ph / pu(5u); let rw = ph % pu(5u); if (rh >= KH || rw >= KW) { return; }\n\
-             \x20 let nh = (KH - rh + SH - 1u) / SH; let nw = (KW - rw + SW - 1u) / SW; if (t >= nh * nw) { return; }\n\
-             \x20 PK[ph * pu(4u) + ((g * cin_g + ci) * cout_g + co) * nh * nw + t] = W[(((g * cout_g + co) * cin_g + ci) * KH + (rh + SH * (t / nw))) * KW + (rw + SW * (t % nw))];\n",
-        )
-    },
+use Access::{Read as R, ReadWrite as RW};
+kernel_defs!(
+    pub(super) SUBPIXEL_PACK = "conv2d_subpixel_pack", &[R, RW], |_| gen_pack(
+        "  let cin_g = pu(1u); let cout_g = pu(2u); let t = i & 3u; var q = i >> 2u; let co = q % cout_g; q = q / cout_g;\n\
+         \x20 let sp = q & 3u; q = q >> 2u; let ci = q % cin_g; let g = q / cin_g;\n\
+         \x20 let ky = i32(sp >> 1u) + i32(pu(3u)) - i32((t >> 1u) * 2u); let kx = i32(sp & 1u) + i32(pu(4u)) - i32((t & 1u) * 2u);\n\
+         \x20 var v = T(0.0); if (ky >= 0 && ky < 3 && kx >= 0 && kx < 3) { v = W[(((g * cout_g + co) * cin_g + ci) * 3u + u32(ky)) * 3u + u32(kx)]; }\n\
+         \x20 PK[i] = v;\n",
+    );
+    pub(super) PHASE_PACK = "conv2d_phase_pack", &[R, RW], |_| gen_pack(
+        "  let cin_g = pu(2u); let cout_g = pu(3u); let t = i % TMAX; var q = i / TMAX; let co = q % cout_g; q = q / cout_g;\n\
+         \x20 let ci = q % cin_g; q = q / cin_g; let g = q % pu(1u); let ph = q / pu(1u);\n\
+         \x20 let rh = ph / pu(5u); let rw = ph % pu(5u); if (rh >= KH || rw >= KW) { return; }\n\
+         \x20 let nh = (KH - rh + SH - 1u) / SH; let nw = (KW - rw + SW - 1u) / SW; if (t >= nh * nw) { return; }\n\
+         \x20 PK[ph * pu(4u) + ((g * cin_g + ci) * cout_g + co) * nh * nw + t] = W[(((g * cout_g + co) * cin_g + ci) * KH + (rh + SH * (t / nw))) * KW + (rw + SW * (t % nw))];\n",
+    );
 );
 
 /// Emits the 4-cell pixel-shuffle scatter body (shared by GEMM's 2-row and coop's 1-row epilogues).
@@ -371,23 +361,18 @@ fn conv2d_backward_input_subpixel(
     {
         return Ok(true);
     }
-    let cfg = gemm::pick_config_conv(ctx, &g);
-    let max_wg = ctx.caps().max_workgroups_per_dim as usize;
+    let (cfg, max_wg) = (gemm::pick_config_conv(ctx, &g), ctx.caps().max_workgroups_per_dim as usize);
     if m.div_ceil(cfg.bm as usize) > max_wg || n_cells.div_ceil(cfg.bn as usize) > max_wg {
         return Ok(false);
     }
-    let (spec, p) = subpixel_spec_params(
-        matmul_spec(
-            base_spec(&g, cfg),
-            &g,
-            (cfg.bm, cfg.bn, cfg.bk),
-            (true, false, d.w.is_multiple_of(4)),
-            1,
-        ),
-        d,
+    let ms = matmul_spec(
+        base_spec(&g, cfg),
         &g,
-        (oh, ow, uh, uw, bh, bw),
-    )?;
+        (cfg.bm, cfg.bn, cfg.bk),
+        (true, false, d.w.is_multiple_of(4)),
+        1,
+    );
+    let (spec, p) = subpixel_spec_params(ms, d, &g, (oh, ow, uh, uw, bh, bw))?;
     dispatch_dx_gemm(ctx, &g, cfg, spec, &p, packed.raw(), grad, gx)?;
     Ok(true)
 }
@@ -493,9 +478,10 @@ pub fn conv2d_backward_input(
         }
         return gemm::gemm_with_config(ctx, &g, weight, grad, None, gx, gemm::sparse_config(ctx, &g));
     }
-    let k_dim = cout_g * khkw;
-    let g = dx_gemm_desc(d, (cin_g, hw_in, k_dim), (oh, ow), 0, false);
-    let bufs = (weight, grad, None, gx, split::ConvExtra::None);
+    let (g, bufs) = (
+        dx_gemm_desc(d, (cin_g, hw_in, cout_g * khkw), (oh, ow), 0, false),
+        (weight, grad, None, gx, split::ConvExtra::None),
+    );
     if coop
         && coop::encode_conv_split(
             ctx,

@@ -37,28 +37,27 @@ fn main() {
         elementwise::bias_act(&ctx, a.raw(), Some(bias.raw()), c.raw(), n, 256, 128 * 256, UnaryOp::Silu)
             .unwrap();
     });
-    run("sum over last dim (65536 x 1024)", bytes, &mut || {
-        reduce::reduce(&ctx, reduce::ReduceOp::Sum, a.raw(), c.raw(), 1 << 16, 1024, 1).unwrap();
-    });
-    run("sum over middle dim (64 x 1024 x 1024)", bytes, &mut || {
-        reduce::reduce(&ctx, reduce::ReduceOp::Sum, a.raw(), c.raw(), 64, 1024, 1024).unwrap();
-    });
-    run("max over middle dim (64 x 1024 x 1024)", bytes, &mut || {
-        reduce::reduce(&ctx, reduce::ReduceOp::Max, a.raw(), c.raw(), 64, 1024, 1024).unwrap();
-    });
+    for (name, op, o, r, i) in [
+        ("sum over last dim (65536 x 1024)", reduce::ReduceOp::Sum, 1 << 16, 1024, 1),
+        ("sum over middle dim (64 x 1024 x 1024)", reduce::ReduceOp::Sum, 64, 1024, 1024),
+        ("max over middle dim (64 x 1024 x 1024)", reduce::ReduceOp::Max, 64, 1024, 1024),
+    ] {
+        run(name, bytes, &mut || reduce::reduce(&ctx, op, a.raw(), c.raw(), o, r, i).unwrap());
+    }
     run("sum over middle dim split (4x16384x1024)", bytes, &mut || {
         reduce::reduce_split(&ctx, reduce::ReduceOp::Sum, a.raw(), c.raw(), 4, 16384, 1024, DType::F32)
             .unwrap();
     });
     run("softmax rows (65536 x 1024)", 2.0 * bytes, &mut || {
-        reduce::softmax(&ctx, a.raw(), c.raw(), 1 << 16, 1024, false).unwrap();
+        reduce::softmax(&ctx, a.raw(), c.raw(), 1 << 16, 1024, false).unwrap()
     });
-    run("permute NCHW -> NHWC [8,256,128,256]", 2.0 * bytes, &mut || {
-        layout::permute(&ctx, a.raw(), c.raw(), &x_shape, &[0, 2, 3, 1], DType::F32).unwrap();
-    });
-    run("permute generic [1,0,3,2]", 2.0 * bytes, &mut || {
-        layout::permute(&ctx, a.raw(), c.raw(), &x_shape, &[1, 0, 3, 2], DType::F32).unwrap();
-    });
+    for (name, perm) in
+        [("permute NCHW -> NHWC [8,256,128,256]", [0, 2, 3, 1]), ("permute generic [1,0,3,2]", [1, 0, 3, 2])]
+    {
+        run(name, 2.0 * bytes, &mut || {
+            layout::permute(&ctx, a.raw(), c.raw(), &x_shape, &perm, DType::F32).unwrap()
+        });
+    }
     run("concat half of 8 rows", bytes, &mut || {
         layout::copy_rows(&ctx, a.raw(), c.raw(), 8, n / 16, n / 8, n / 16, DType::F32).unwrap();
     });

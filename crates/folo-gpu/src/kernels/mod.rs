@@ -133,6 +133,32 @@ pub(crate) fn find_def(name: &str, spec: &Spec) -> Option<&'static KernelDef> {
 /// A complete set of related definitions, kept in dispatch order.
 type KernelGroup = &'static [&'static KernelDef];
 
+/// Declares `static` [`KernelDef`] items (generated or `fixed`) and optionally a `DEFS` slice of references.
+macro_rules! kernel_defs {
+    (@one $(#[$m:meta])* $vis:vis $ident:ident : fixed $name:literal, [$($acc:expr),* $(,)?], $wgsl:expr) => {
+        $(#[$m])*
+        $vis static $ident: crate::pipeline::KernelDef =
+            crate::pipeline::KernelDef::fixed($name, &[$($acc),*], $wgsl);
+    };
+    (@one $(#[$m:meta])* $vis:vis $ident:ident : $name:literal, [$($acc:expr),* $(,)?], $gen:expr) => {
+        $(#[$m])*
+        $vis static $ident: crate::pipeline::KernelDef =
+            crate::pipeline::KernelDef::generated($name, &[$($acc),*], $gen);
+    };
+    ($($(#[$m:meta])* $vis:vis $ident:ident : $($kind:ident)? $name:literal, [$($acc:expr),* $(,)?], $src:expr);* $(;)?) => {
+        $(crate::kernels::kernel_defs!(@one $(#[$m])* $vis $ident : $($kind)? $name, [$($acc),*], $src);)*
+    };
+    ($($(#[$m:meta])* $vis:vis $ident:ident = $name:literal, &[$($acc:expr),* $(,)?], $src:expr);* $(;)?) => {
+        $(crate::kernels::kernel_defs!(@one $(#[$m])* $vis $ident : $name, [$($acc),*], $src);)*
+    };
+    ($dvis:vis $defs:ident = { $($(#[$m:meta])* $vis:vis $ident:ident : $($kind:ident)? $name:literal, [$($acc:expr),* $(,)?], $src:expr);* $(;)? } $(+ [$($extra:expr),* $(,)?])?) => {
+        $(crate::kernels::kernel_defs!(@one $(#[$m])* $vis $ident : $($kind)? $name, [$($acc),*], $src);)*
+        /// This module's kernels, for the precompile registry (`kernels::find_def`).
+        $dvis static $defs: &[&crate::pipeline::KernelDef] = &[$(&$ident),* $(, $($extra),*)?];
+    };
+}
+pub(crate) use kernel_defs;
+
 /// Every fixed kernel definition. Modules with several shader files register their
 /// groups as a unit so that adding a shader never requires updating a list of indices.
 pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {

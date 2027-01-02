@@ -14,7 +14,7 @@ use super::{GN_CACHE_MAX, GnAffine, GnGeom, GroupNormAct, split_shader};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
-use crate::kernels::{check_u32_span, prod, push_uz, split_k_plan, use_subgroups};
+use crate::kernels::{check_u32_span, kernel_defs, prod, push_uz, split_k_plan, use_subgroups};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Maximum `N * G` groups for spatial-split two-pass GroupNorm.
@@ -26,49 +26,19 @@ pub(super) const GN_SPLIT_MIN_CHUNK: usize = 256;
 
 use Access::{Read as R, ReadWrite as RW};
 
-static GN_STATS_PART: KernelDef =
-    KernelDef::generated("gn_stats_part", &[R, RW], split_shader::gen_gn_stats_part);
-static GN_APPLY_SPLIT: KernelDef = KernelDef::generated("gn_apply_split", &[R, R, R, R, RW, RW], |s| {
-    split_shader::gen_gn_apply_split(s, false)
-});
-static GN_FILM_APPLY_SPLIT: KernelDef =
-    KernelDef::generated("gn_film_apply_split", &[R, R, R, R, R, R, RW, RW], |s| {
-        split_shader::gen_gn_apply_split(s, true)
-    });
-static GN_BWD_DX_PART: KernelDef = KernelDef::generated("gn_bwd_dx_part", &[R, R, R, R, RW], |s| {
-    split_shader::gen_gn_bwd_dx_split(s, false, false, false)
-});
-static GN_ACT_BWD_DX_PART: KernelDef =
-    KernelDef::generated("gn_act_bwd_dx_part", &[R, R, R, R, R, RW], |s| {
-        split_shader::gen_gn_bwd_dx_split(s, true, false, false)
-    });
-static GN_FILM_BWD_DX_PART: KernelDef =
-    KernelDef::generated("gn_film_bwd_dx_part", &[R, R, R, R, R, R, R, RW], |s| {
-        split_shader::gen_gn_bwd_dx_split(s, true, true, false)
-    });
-static GN_BWD_DX_APPLY: KernelDef = KernelDef::generated("gn_bwd_dx_apply", &[R, R, R, R, RW], |s| {
-    split_shader::gen_gn_bwd_dx_split(s, false, false, true)
-});
-static GN_ACT_BWD_DX_APPLY: KernelDef =
-    KernelDef::generated("gn_act_bwd_dx_apply", &[R, R, R, R, R, RW], |s| {
-        split_shader::gen_gn_bwd_dx_split(s, true, false, true)
-    });
-static GN_FILM_BWD_DX_APPLY: KernelDef =
-    KernelDef::generated("gn_film_bwd_dx_apply", &[R, R, R, R, R, R, R, RW], |s| {
-        split_shader::gen_gn_bwd_dx_split(s, true, true, true)
-    });
-
-pub(super) static SPLIT_DEFS: [&KernelDef; 9] = [
-    &GN_STATS_PART,
-    &GN_APPLY_SPLIT,
-    &GN_FILM_APPLY_SPLIT,
-    &GN_BWD_DX_PART,
-    &GN_ACT_BWD_DX_PART,
-    &GN_FILM_BWD_DX_PART,
-    &GN_BWD_DX_APPLY,
-    &GN_ACT_BWD_DX_APPLY,
-    &GN_FILM_BWD_DX_APPLY,
-];
+kernel_defs! {
+    pub(super) SPLIT_DEFS = {
+        GN_STATS_PART: "gn_stats_part", [R, RW], split_shader::gen_gn_stats_part;
+        GN_APPLY_SPLIT: "gn_apply_split", [R, R, R, R, RW, RW], |s| split_shader::gen_gn_apply_split(s, false);
+        GN_FILM_APPLY_SPLIT: "gn_film_apply_split", [R, R, R, R, R, R, RW, RW], |s| split_shader::gen_gn_apply_split(s, true);
+        GN_BWD_DX_PART: "gn_bwd_dx_part", [R, R, R, R, RW], |s| split_shader::gen_gn_bwd_dx_split(s, false, false, false);
+        GN_ACT_BWD_DX_PART: "gn_act_bwd_dx_part", [R, R, R, R, R, RW], |s| split_shader::gen_gn_bwd_dx_split(s, true, false, false);
+        GN_FILM_BWD_DX_PART: "gn_film_bwd_dx_part", [R, R, R, R, R, R, R, RW], |s| split_shader::gen_gn_bwd_dx_split(s, true, true, false);
+        GN_BWD_DX_APPLY: "gn_bwd_dx_apply", [R, R, R, R, RW], |s| split_shader::gen_gn_bwd_dx_split(s, false, false, true);
+        GN_ACT_BWD_DX_APPLY: "gn_act_bwd_dx_apply", [R, R, R, R, R, RW], |s| split_shader::gen_gn_bwd_dx_split(s, true, false, true);
+        GN_FILM_BWD_DX_APPLY: "gn_film_bwd_dx_apply", [R, R, R, R, R, R, R, RW], |s| split_shader::gen_gn_bwd_dx_split(s, true, true, true);
+    }
+}
 
 /// Minimum per-group units before spatial-split beats single-dispatch execution.
 /// Scales with `ng * 128` (floored at `2048`) so smaller tensors whose `ng` already fills most SMs
@@ -206,7 +176,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_group_norm_portable_emits_no_subgroup_tokens() {
+    fn split_group_norm_portable_and_plan_bounds() {
         let gradient = Spec::new().flags(&["HAS_W", "VEC4", "HW_VEC4"], true);
         let affine = |act| Spec::new().u32("ACT", act).flags(&["HAS_W", "HAS_B", "VEC4"], true);
         let film =
@@ -225,25 +195,14 @@ mod tests {
         ] {
             crate::pipeline::portable_wgsl(def, spec);
         }
-    }
-
-    #[test]
-    fn group_split_plan_respects_bounds() {
-        for (ng, units, want) in [
-            (0, 4096, None),
-            (256, 65536, None),
-            (8, 1024, None),
-            (8, 1536, None),
-            (32, 2048, None),
-            (64, 4096, None),
-            (8, 65536, Some((32, 2048))),
-            (8, 24576, Some((32, 768))),
-            (8, 4096, Some((16, 256))),
-            (32, 16384, Some((16, 1024))),
-            (32, 6144, Some((16, 384))),
-            (64, 16384, Some((8, 2048))),
-            (1, 2049, Some((8, 257))),
-        ] {
+        #[rustfmt::skip]
+        let cases = [
+            (0, 4096, None), (256, 65536, None), (8, 1024, None), (8, 1536, None), (32, 2048, None),
+            (64, 4096, None), (8, 65536, Some((32, 2048))), (8, 24576, Some((32, 768))),
+            (8, 4096, Some((16, 256))), (32, 16384, Some((16, 1024))), (32, 6144, Some((16, 384))),
+            (64, 16384, Some((8, 2048))), (1, 2049, Some((8, 257))),
+        ];
+        for (ng, units, want) in cases {
             assert_eq!(group_split_plan(ng, units), want, "ng={ng} units={units}");
         }
     }

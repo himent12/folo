@@ -130,12 +130,10 @@ impl Tensor {
 fn cast_dev_opt(t: Option<Tensor>, dev: Device, dt: DType) -> Result<Option<Tensor>> {
     t.map(|x| cast_dtype(if x.device() == dev { x } else { x.to_device(dev)? }, dt)).transpose()
 }
-
 fn cast_dev3(gs: [Option<Tensor>; 3], dev: Device, dt: DType) -> Result<[Option<Tensor>; 3]> {
     let [a, b, c] = gs;
     Ok([cast_dev_opt(a, dev, dt)?, cast_dev_opt(b, dev, dt)?, cast_dev_opt(c, dev, dt)?])
 }
-
 fn validate_flash_attn([q, k, v]: [&Tensor; 3], p: FlashAttnParams, op: &'static str) -> Result<()> {
     q.check_same_device_all(&[k, v], op)?;
     if !q.dtype().is_float() {
@@ -161,7 +159,6 @@ fn validate_flash_attn([q, k, v]: [&Tensor; 3], p: FlashAttnParams, op: &'static
     }
     Ok(())
 }
-
 fn flash_attn_raw([q, k, v]: [&Tensor; 3], p: FlashAttnParams) -> Result<(Tensor, Option<Tensor>)> {
     const OP: &str = "flash_attn";
     let ((b, h, nq, hd), (_, _, nkv, _)) = (q.dims4()?, k.dims4()?);
@@ -199,7 +196,6 @@ fn flash_attn_raw([q, k, v]: [&Tensor; 3], p: FlashAttnParams) -> Result<(Tensor
         Ok((cast_dev_opt(Some(o), dev, dt)?.unwrap(), cast_dev_opt(l, dev, DType::F32)?))
     })
 }
-
 fn flash_attn_bwd_raw(
     [q, k, v, o, grad, lse]: [&Tensor; 6],
     p: FlashAttnParams,
@@ -233,8 +229,10 @@ fn flash_attn_bwd_raw(
             cast_dev3(flash_attn_bwd_raw([&f[0], &f[1], &f[2], &f[3], &f[4], lse], p, need)?, dev, dt)
         });
     }
-    let g_al = if grad.dtype() == dt { grad.detach() } else { crate::with_no_grad(|| grad.to_dtype(dt))? };
-    let be = q.backend()?;
+    let (g_al, be) = (
+        if grad.dtype() == dt { grad.detach() } else { crate::with_no_grad(|| grad.to_dtype(dt))? },
+        q.backend()?,
+    );
     if let Some([dqs, dks, dvs]) =
         opt_unsupported(with_views_of([q, k, v, o, &g_al, lse], |[qv, kv, vv, ov, gv, lv]| {
             be.flash_attn_backward(qv, kv, vv, ov, gv, lv, &p, need)

@@ -51,13 +51,11 @@ impl NorMuonConfig {
     pub fn new(beta2: f64) -> Self {
         Self { beta2, eps: NORMUON_DEFAULT_EPS }
     }
-
     /// Override `eps`.
     pub fn eps(mut self, eps: f64) -> Self {
         self.eps = eps;
         self
     }
-
     /// Validate that `beta2` is finite in `[0.0, 1.0)` with `(beta2 as f32) < 1.0` and `eps` is
     /// finite and strictly positive in both `f64` and `f32`.
     pub fn validate(&self) -> Result<()> {
@@ -95,7 +93,6 @@ impl MuonNormMode {
     pub fn is_none(&self) -> bool {
         matches!(self, MuonNormMode::None)
     }
-
     /// The active [`NorMuonConfig`], if NorMuon is enabled.
     pub fn config(&self) -> Option<NorMuonConfig> {
         match *self {
@@ -103,7 +100,6 @@ impl MuonNormMode {
             MuonNormMode::NorMuon(cfg) => Some(cfg),
         }
     }
-
     /// Validate the mode configuration.
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -111,7 +107,6 @@ impl MuonNormMode {
             MuonNormMode::NorMuon(cfg) => cfg.validate(),
         }
     }
-
     /// Canonical lowercase name (`"none"`, `"normuon"`).
     pub fn as_str(&self) -> &'static str {
         match self {

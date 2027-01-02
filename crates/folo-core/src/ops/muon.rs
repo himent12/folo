@@ -87,20 +87,17 @@ impl MuonSettings {
             cautious: false,
         }
     }
-
     /// Enable NorMuon neuron-wise second-moment normalisation with EMA decay `beta2` and stability `eps`.
     pub fn with_normuon(mut self, beta2: f32, eps: f32) -> Self {
         self.normuon_beta2 = Some(beta2);
         self.normuon_eps = eps;
         self
     }
-
     /// Enable or disable Cautious sign-agreement update masking.
     pub fn with_cautious(mut self, cautious: bool) -> Self {
         self.cautious = cautious;
         self
     }
-
     /// Per-step odd-quintic schedule (`len <= MAX_MUON_STEPS`) with optional step-0 Schatten-4 rescaling.
     pub fn from_schedule(
         momentum: f32,
@@ -115,7 +112,6 @@ impl MuonSettings {
         s.step_coeffs[..n].copy_from_slice(&schedule[..n]);
         s
     }
-
     /// Per-step Completed-Square degree-9 schedule (`Polar3-CS9` + step-0 Schatten-8 rescaling).
     pub fn from_cs9(
         momentum: f32,
@@ -142,7 +138,6 @@ impl Tensor {
     ) -> Result<bool> {
         Self::muon_step_many_geo_(params, momenta, grads, scales, &vec![false; params.len()], settings)
     }
-
     /// Extended [`Tensor::muon_step_many_`] with per-parameter `depthwise` flags (`Conv-GeoMuon`).
     pub fn muon_step_many_geo_(
         params: &[&Tensor],

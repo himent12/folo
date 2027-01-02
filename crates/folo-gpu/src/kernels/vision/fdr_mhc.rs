@@ -19,25 +19,23 @@ use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::detect::{MAX_REG_MAX, common_prelude};
 use crate::kernels::strided::{FN_F16_DECODE, FN_F16_ENCODE};
 use crate::kernels::{
-    WGSL_MAIN_1D, WGSL_MAIN_64, check_buf, check_dtypes, check_storage_slots, emit_binds, prod, push_uz,
-    scalar_io, spec_f16_flags, use_subgroups, vec_prelude_for, wg256_entry, wg256_reduce_sums, wgsl_1d,
-    wgsl_packed_f16_load, wgsl_packed_f16_word_main, wgsl_sh_decls,
+    WGSL_MAIN_1D, WGSL_MAIN_64, check_buf, check_dtypes, check_storage_slots, emit_binds, kernel_defs, prod,
+    push_uz, scalar_io, spec_f16_flags, use_subgroups, vec_prelude_for, wg256_entry, wg256_reduce_sums,
+    wgsl_1d, wgsl_packed_f16_load, wgsl_packed_f16_word_main, wgsl_sh_decls,
 };
-use crate::pipeline::{Access, KernelDef, Params, Spec};
+use crate::pipeline::{Access, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
-
-/// Kernel definition for `channel_scale_f32_gate`.
-pub(super) static CHANNEL_SCALE_F32_GATE: KernelDef =
-    KernelDef::generated("channel_scale_f32_gate", &[R, R, RW], gen_channel_scale_f32_gate);
-/// Kernel definition for `channel_scale_f32_gate_bwd`.
-pub(super) static CHANNEL_SCALE_F32_GATE_BWD: KernelDef =
-    KernelDef::generated("channel_scale_f32_gate_bwd", &[R, R, R, RW, RW], gen_channel_scale_f32_gate_bwd);
-/// Kernel definition for `fdr_summary`.
-pub(super) static FDR_SUMMARY: KernelDef = KernelDef::generated("fdr_summary", &[R, RW], gen_fdr_summary);
-/// Kernel definition for `conv1x1_sites_add`.
-pub(super) static CONV1X1_SITES_ADD: KernelDef =
-    KernelDef::generated("conv1x1_sites_add", &[R, R, R, R, R, RW], gen_conv1x1_sites_add);
+kernel_defs!(
+    /// Kernel definition for `channel_scale_f32_gate`.
+    pub(super) CHANNEL_SCALE_F32_GATE = "channel_scale_f32_gate", &[R, R, RW], gen_channel_scale_f32_gate;
+    /// Kernel definition for `channel_scale_f32_gate_bwd`.
+    pub(super) CHANNEL_SCALE_F32_GATE_BWD = "channel_scale_f32_gate_bwd", &[R, R, R, RW, RW], gen_channel_scale_f32_gate_bwd;
+    /// Kernel definition for `fdr_summary`.
+    pub(super) FDR_SUMMARY = "fdr_summary", &[R, RW], gen_fdr_summary;
+    /// Kernel definition for `conv1x1_sites_add`.
+    pub(super) CONV1X1_SITES_ADD = "conv1x1_sites_add", &[R, R, R, R, R, RW], gen_conv1x1_sites_add;
+);
 
 /// Residual base layout for [`conv1x1_sites_add`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -771,25 +769,14 @@ mod tests {
             }
         };
         let dims = [b, ci, co, hw, cap];
-        let f32_ins = [xb.raw(), wb.raw(), bb.raw()];
+        let (xr, wr, br) = (xb.raw(), wb.raw(), bb.raw());
         for (mode, base_opt) in [
             (SitesBaseMode::Map, Some(mb.raw())),
             (SitesBaseMode::None, None),
             (SitesBaseMode::Sites, Some(bsb.raw())),
         ] {
-            conv1x1_sites_add(
-                &ctx,
-                f32_ins[0],
-                f32_ins[1],
-                Some(f32_ins[2]),
-                base_opt,
-                mode,
-                sb.raw(),
-                yb.raw(),
-                dims,
-                DType::F32,
-            )
-            .unwrap();
+            conv1x1_sites_add(&ctx, xr, wr, Some(br), base_opt, mode, sb.raw(), yb.raw(), dims, DType::F32)
+                .unwrap();
             check_sites(&read_pod(&ctx, yb.raw(), b * co * cap), mode, 1e-4, &format!("{mode:?}"));
         }
         let (x16b, w16b, b16b, m16b, y16b) = (
@@ -816,9 +803,9 @@ mod tests {
         assert!(
             conv1x1_sites_add(
                 &ctx,
-                f32_ins[0],
-                f32_ins[1],
-                Some(f32_ins[2]),
+                xr,
+                wr,
+                Some(br),
                 None,
                 SitesBaseMode::None,
                 sb.raw(),

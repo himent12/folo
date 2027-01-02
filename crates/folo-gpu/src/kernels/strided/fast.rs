@@ -8,11 +8,10 @@ use super::{
 };
 use crate::context::GpuContext;
 use crate::error::Result;
-use crate::kernels::{emit_binds, wgsl_1d};
+use crate::kernels::{emit_binds, kernel_defs, wgsl_1d};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
-const RW: &[Access] = &[Access::Read, Access::ReadWrite];
-const RRW: &[Access] = &[Access::Read, Access::Read, Access::ReadWrite];
+use Access::{Read as R, ReadWrite as RW};
 
 /// `encode4(f32 bits) -> packed f16 bits`, with a branchless path for four zero or normal results.
 const FN_ENCODE4: &str = "fn encode4(bx: vec4<u32>) -> vec2<u32> {\n\
@@ -141,26 +140,18 @@ fn gen_gather_vec4(spec: &Spec) -> String {
     wgsl_1d(&[("X", "u32"), ("IDX", "vec4<u32>")], &[("Y", "vec4<u32>")], IDX_FNS, "pu(0u)", &body)
 }
 
-static CAST_F16_VEC4: KernelDef = KernelDef::generated("cast_f16_vec4", RW, gen_cast_f16_vec4);
-static CAST_U8_VEC4: KernelDef = KernelDef::generated("cast_u8_vec4", RW, gen_cast_u8_vec4);
-static FILL_VEC4: KernelDef = KernelDef::generated("fill_vec4", &[Access::ReadWrite], gen_fill_vec4);
-static MOVE_VEC4: KernelDef = KernelDef::generated("move_vec4", RRW, gen_move_vec4);
-static SCATTER_VEC4: KernelDef = KernelDef::generated("scatter_vec4", RW, gen_scatter_vec4);
-static STRIDED_TRANSPOSE: KernelDef = KernelDef::generated("strided_transpose", RW, gen_strided_transpose);
-static CAST_TRANSPOSE_VEC4: KernelDef =
-    KernelDef::generated("cast_transpose_vec4", RW, gen_cast_transpose_vec4);
-static GATHER_VEC4: KernelDef = KernelDef::generated("gather_vec4", RRW, gen_gather_vec4);
-
-pub(super) static FAST_DEFS: &[&KernelDef] = &[
-    &CAST_F16_VEC4,
-    &FILL_VEC4,
-    &MOVE_VEC4,
-    &SCATTER_VEC4,
-    &STRIDED_TRANSPOSE,
-    &CAST_U8_VEC4,
-    &GATHER_VEC4,
-    &CAST_TRANSPOSE_VEC4,
-];
+kernel_defs! {
+    pub(super) FAST_DEFS = {
+        CAST_F16_VEC4: "cast_f16_vec4", [R, RW], gen_cast_f16_vec4;
+        FILL_VEC4: "fill_vec4", [RW], gen_fill_vec4;
+        MOVE_VEC4: "move_vec4", [R, R, RW], gen_move_vec4;
+        SCATTER_VEC4: "scatter_vec4", [R, RW], gen_scatter_vec4;
+        STRIDED_TRANSPOSE: "strided_transpose", [R, RW], gen_strided_transpose;
+        CAST_U8_VEC4: "cast_u8_vec4", [R, RW], gen_cast_u8_vec4;
+        GATHER_VEC4: "gather_vec4", [R, R, RW], gen_gather_vec4;
+        CAST_TRANSPOSE_VEC4: "cast_transpose_vec4", [R, RW], gen_cast_transpose_vec4;
+    }
+}
 
 const fn elems_per_vec4(elem: Elem) -> usize {
     16 / elem.bytes()

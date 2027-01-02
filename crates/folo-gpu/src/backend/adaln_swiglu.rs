@@ -21,7 +21,6 @@ fn is_adaln_shape(p_dims: &[usize], x_dims: &[usize]) -> bool {
             && p_dims[p_dims.len() - 1] == d
             && p_dims[1..p_dims.len() - 1].iter().all(|&m| m == 1))
 }
-
 fn adaln_buf<'a>(
     prepared: &'a Option<(Dense<'a>, usize, usize)>,
     view: &Option<View<'_>>,
@@ -33,11 +32,9 @@ fn adaln_buf<'a>(
         row_stride: *row_stride,
     })
 }
-
 fn as_swiglu<'a>(v: &'a (Dense<'_>, usize, usize)) -> swiglu::SwigluView<'a> {
     swiglu::SwigluView { buf: v.0.raw(), offset: v.1, row_stride: v.2 }
 }
-
 fn try_row_strided_2d(v: &View<'_>, outer: usize, h: usize) -> Option<(usize, usize)> {
     let (dims, strides, off) = (v.layout.dims(), v.layout.strides(), v.layout.offset());
     if dims.is_empty() {
@@ -62,12 +59,9 @@ fn try_row_strided_2d(v: &View<'_>, outer: usize, h: usize) -> Option<(usize, us
     let span = outer.saturating_sub(1).checked_mul(rs)?.checked_add(h)?.checked_add(off)?;
     (span < (1usize << 31)).then_some((off, rs))
 }
-
 fn parse_swiglu_split_dims(shape: &Shape, op: &'static str) -> Result<(usize, usize)> {
     let dims = shape.dims();
-    let Some(&d2) = dims.last() else {
-        return Err(inv_shape(op, shape, "needs rank >= 1"));
-    };
+    let Some(&d2) = dims.last() else { return Err(inv_shape(op, shape, "needs rank >= 1")) };
     if !d2.is_multiple_of(2) {
         return Err(inv_shape(op, shape, format!("last dimension must be even (got {d2})")));
     }
@@ -102,7 +96,6 @@ impl GpuBackend {
         }
         Ok((outer, batch, s_len, d, dtype))
     }
-
     fn validate_swiglu(
         &self,
         gate: &View<'_>,
@@ -130,7 +123,6 @@ impl GpuBackend {
         };
         Ok((outer, h, dtype))
     }
-
     fn swiglu_view<'a>(&self, v: &'a View<'a>, outer: usize, h: usize) -> Result<(Dense<'a>, usize, usize)> {
         if outer == 0 || h == 0 || v.layout.contiguous_range() == Some(0..v.layout.numel()) {
             return Ok((Dense::Borrowed(self.buf(v)?), 0, h));
@@ -140,7 +132,6 @@ impl GpuBackend {
         }
         Ok((self.dense(v)?, 0, h))
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_layer_norm_adaln_fwd(
         &self,
@@ -163,14 +154,16 @@ impl GpuBackend {
         )?;
         check_min_storage_buffers(&self.ctx, 7, OP)?;
         let _p = profile::scope(|| format!("ln_adaln_fwd {batch}x{s_len}x{d} {dtype:?}"));
-        let len = x.layout.numel();
-        let stats_len = checked_mul_shape(OP, x.shape(), outer, 2, "stats size overflow")?;
+        let (len, stats_len) =
+            (x.layout.numel(), checked_mul_shape(OP, x.shape(), outer, 2, "stats size overflow")?);
         let (y, stats) = (self.alloc(dtype, len)?, self.alloc(CoreDType::F32, stats_len)?);
         if len > 0 {
             let vec4 = d.is_multiple_of(4);
             let (xd, wd, bd) = (self.dense(&x)?, self.dense_opt(&weight)?, self.dense_opt(&bias)?);
-            let scd = self.strided_row_opt(&scale, batch, d, true, vec4)?;
-            let shd = self.strided_row_opt(&shift, batch, d, true, vec4)?;
+            let (scd, shd) = (
+                self.strided_row_opt(&scale, batch, d, true, vec4)?,
+                self.strided_row_opt(&shift, batch, d, true, vec4)?,
+            );
             layer_norm::layer_norm_adaln_forward(
                 &self.ctx,
                 xd.raw(),
@@ -190,7 +183,6 @@ impl GpuBackend {
         }
         Ok((self.wrap(dtype, len, y), self.wrap(CoreDType::F32, stats_len, stats)))
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_layer_norm_adaln_bwd(
         &self,
@@ -217,8 +209,7 @@ impl GpuBackend {
         self.check_f32_stats(&stats, stats_len, OP, "stats length mismatch")?;
         check_min_storage_buffers(&self.ctx, 6, OP)?;
         let _p = profile::scope(|| format!("ln_adaln_bwd {batch}x{s_len}x{d} {dtype:?}"));
-        let len = x.layout.numel();
-        let bd = checked_mul_shape(OP, x.shape(), batch, d, "batch * d overflow")?;
+        let (len, bd) = (x.layout.numel(), checked_mul_shape(OP, x.shape(), batch, d, "batch * d overflow")?);
         let outs = self.alloc_outs([
             (need[0], dtype, len),
             (need[1], CoreDType::F32, d),
@@ -257,7 +248,6 @@ impl GpuBackend {
         }
         Ok(self.wrap_outs(outs))
     }
-
     pub(super) fn run_swiglu_fwd(&self, gate: View<'_>, up: View<'_>) -> Result<Storage> {
         let (outer, h, dtype) = self.validate_swiglu(&gate, &[&up], "swiglu")?;
         let _p = profile::scope(|| format!("swiglu_fwd {outer}x{h} {dtype:?}"));
@@ -266,7 +256,6 @@ impl GpuBackend {
             swiglu::swiglu_forward(&self.ctx, as_swiglu(&g), as_swiglu(&u), out, outer, h, kdt(dtype)).core()
         })
     }
-
     pub(super) fn run_swiglu_bwd(
         &self,
         gate: View<'_>,
@@ -300,7 +289,6 @@ impl GpuBackend {
         let [dg, du] = self.wrap_outs([dg, du]);
         Ok((dg, du))
     }
-
     pub(super) fn run_swiglu_split_fwd(&self, gate_up: View<'_>) -> Result<Storage> {
         const OP: &str = "swiglu_split";
         self.buf(&gate_up)?;
@@ -313,7 +301,6 @@ impl GpuBackend {
             swiglu::swiglu_split_forward(&self.ctx, xd.raw(), out, outer, h, kdt(dtype)).core()
         })
     }
-
     pub(super) fn run_swiglu_split_bwd(&self, gate_up: View<'_>, grad: View<'_>) -> Result<Storage> {
         const OP: &str = "swiglu_split_backward";
         self.buf(&gate_up)?;

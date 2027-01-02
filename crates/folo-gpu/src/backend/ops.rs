@@ -21,6 +21,7 @@ use crate::kernels::strided;
 use crate::kernels::{conv, layout, optim, pool_grad, pooling};
 use crate::profile;
 
+/// Generates forwarding [`Backend`] trait methods for [`GpuBackend`].
 macro_rules! delegate_backend {
     () => {};
     (fn $name:ident($($a:ident: $t:ty),* $(,)?) -> $r:ty => $m:ident; $($rest:tt)*) => {
@@ -34,16 +35,6 @@ macro_rules! delegate_backend {
 }
 
 impl Backend for GpuBackend {
-    fn name(&self) -> &'static str {
-        BACKEND_NAME
-    }
-    fn synchronize(&self) -> Result<()> {
-        self.ctx.sync().core()
-    }
-    fn computes_f16(&self) -> bool {
-        self.ctx.caps().shader_f16
-    }
-
     fn full(&self, _device: Device, dtype: CoreDType, len: usize, value: f64) -> Result<Storage> {
         let _p = profile::scope(|| format!("full {len}"));
         let dup = |b: u32| (b, b);
@@ -62,16 +53,6 @@ impl Backend for GpuBackend {
         };
         let words = (elem(dtype).buffer_bytes(len).core()? / 4) as usize;
         self.alloc_wrap(dtype, len, |out| strided::fill_words(&self.ctx, out, words, p0, p1).core())
-    }
-
-    fn alloc_uninit(&self, _device: Device, dtype: CoreDType, len: usize) -> Result<Storage> {
-        Ok(self.wrap(dtype, len, self.alloc(dtype, len)?))
-    }
-
-    fn upload(&self, _device: Device, data: &CpuStorage) -> Result<Storage> {
-        let buf = self.alloc(data.dtype(), data.len())?;
-        self.ctx.write(&buf, 0, data.as_bytes()).core()?;
-        Ok(self.wrap(data.dtype(), data.len(), buf))
     }
 
     fn download(&self, src: View<'_>) -> Result<CpuStorage> {
@@ -139,15 +120,6 @@ impl Backend for GpuBackend {
         })
     }
 
-    fn where_cond(&self, cond: View<'_>, a: View<'_>, b: View<'_>) -> Result<Storage> {
-        let cond_u8 = match cond.storage.dtype() {
-            CoreDType::F32 => false,
-            CoreDType::U8 => true,
-            dtype => return Err(Error::UnsupportedDType { op: "where_cond", dtype }),
-        };
-        self.ew(EwOp::Where { cond_u8 }, a.shape(), [cond, a, b])
-    }
-
     fn reduce(&self, op: ReduceOp, x: View<'_>, dim: usize) -> Result<Storage> {
         let (outer, r, inner) = split3(x.shape().dims(), dim);
         let _p = profile::scope(|| format!("reduce {op:?} {:?} dim {dim}", x.shape().dims()));
@@ -174,61 +146,6 @@ impl Backend for GpuBackend {
             reduce::softmax_dim(&self.ctx, xd.raw(), out, split3(x.shape().dims(), dim), log, kdt(dtype))
                 .core()
         })
-    }
-
-    fn layer_norm(
-        &self,
-        x: View<'_>,
-        w: Option<View<'_>>,
-        b: Option<View<'_>>,
-        eps: f32,
-    ) -> Result<(Storage, Storage, Storage)> {
-        let (y, mean, rstd) = self.run_norm_fwd("layer_norm", x, w, b, eps, true)?;
-        Ok((y, mean.expect("layer_norm mean"), rstd))
-    }
-
-    fn rms_norm(&self, x: View<'_>, w: Option<View<'_>>, eps: f32) -> Result<(Storage, Storage)> {
-        let (y, _, rstd) = self.run_norm_fwd("rms_norm", x, w, None, eps, false)?;
-        Ok((y, rstd))
-    }
-
-    fn rms_norm_backward(
-        &self,
-        x: View<'_>,
-        grad: View<'_>,
-        w: Option<View<'_>>,
-        rstd: View<'_>,
-        need_w: bool,
-    ) -> Result<(Storage, Option<Storage>)> {
-        let (dx, dw, _) = self.run_norm_bwd("rms_norm_backward", x, grad, w, None, rstd, need_w, false)?;
-        Ok((dx, dw))
-    }
-
-    fn group_norm_backward(
-        &self,
-        x: View<'_>,
-        grad: View<'_>,
-        num_groups: usize,
-        w: Option<View<'_>>,
-        stats: View<'_>,
-        need_x: bool,
-        need_w: bool,
-        need_b: bool,
-    ) -> Result<(Option<Storage>, Option<Storage>, Option<Storage>)> {
-        let [dx, dw, db, _, _] = self.run_group_norm_bwd_impl(
-            "group_norm_backward",
-            x,
-            grad,
-            num_groups,
-            w,
-            None,
-            None,
-            None,
-            stats,
-            NormAct::None,
-            [need_x, need_w, need_b, false, false],
-        )?;
-        Ok((dx, dw, db))
     }
 
     fn conv2d_backward_input(
@@ -504,18 +421,6 @@ impl Backend for GpuBackend {
         optim::optimizer_step_many_hetero(&self.ctx, &many).core()
     }
 
-    fn unscale_check_many(
-        &self,
-        xs: &mut [&mut Storage],
-        ns: &[usize],
-        factor: f32,
-        flag: &mut Storage,
-    ) -> Result<()> {
-        let _p = profile::scope(|| "unscale_many".to_string());
-        optim::unscale_check_many(&self.ctx, &self.storage_bufs(xs, ns)?, factor, self.storage_buf(flag)?)
-            .core()
-    }
-
     fn unscale_norm_clip_prepare(
         &self,
         xs: &mut [&mut Storage],
@@ -524,14 +429,12 @@ impl Backend for GpuBackend {
         max_norm: f32,
     ) -> Result<(Storage, Storage, Storage)> {
         let _p = profile::scope(|| "unscale_norm_clip_prepare".to_string());
-        let bufs = self.storage_bufs(xs, ns)?;
-        let n_part = optim::norm_partials_len(ns);
+        let (bufs, n_part) = (self.storage_bufs(xs, ns)?, optim::norm_partials_len(ns));
         let part = self.alloc(CoreDType::F32, n_part.max(1) * 2)?;
         // Allocate the outputs before encoding: a failure here must not leave the gradients already unscaled.
         let (fin, f1, f2) =
             (self.alloc(CoreDType::F32, 1)?, self.alloc(CoreDType::F32, 1)?, self.alloc(CoreDType::F32, 1)?);
-        let write_unscaled = factor != 1.0;
-        optim::unscale_check_and_norm_many(&self.ctx, &bufs, factor, write_unscaled, None, part.raw())
+        optim::unscale_check_and_norm_many(&self.ctx, &bufs, factor, factor != 1.0, None, part.raw())
             .core()?;
         optim::reduce_scaled_norm_clip(
             &self.ctx,
@@ -554,13 +457,12 @@ impl Backend for GpuBackend {
         let _p = profile::scope(|| "scaled_norm_many".to_string());
         let dense = xs.iter().map(|v| self.dense(v)).collect::<Result<Vec<_>>>()?;
         let bufs: Vec<_> = dense.iter().zip(xs).map(|(d, v)| (d.raw(), v.layout.numel())).collect();
-        let ns: Vec<usize> = bufs.iter().map(|b| b.1).collect();
-        let n_part = optim::norm_partials_len(&ns);
+        let n_part = optim::norm_partials_len(&bufs.iter().map(|b| b.1).collect::<Vec<_>>());
         let part = self.alloc(CoreDType::F32, n_part.max(1) * 2)?;
         optim::unscale_check_and_norm_many(&self.ctx, &bufs, 1.0, false, None, part.raw()).core()?;
-        let out = self.alloc(CoreDType::F32, 2)?;
-        optim::reduce_scaled_norm(&self.ctx, part.raw(), n_part, out.raw()).core()?;
-        Ok(self.wrap(CoreDType::F32, 2, out))
+        self.alloc_wrap(CoreDType::F32, 2, |out| {
+            optim::reduce_scaled_norm(&self.ctx, part.raw(), n_part, out).core()
+        })
     }
 
     fn norm_partials_many(&self, xs: &[View<'_>], op: NormReduce, h: Option<View<'_>>) -> Result<Storage> {
@@ -573,11 +475,99 @@ impl Backend for GpuBackend {
         let dense = xs.iter().map(|v| self.dense(v)).collect::<Result<Vec<_>>>()?;
         let bufs: Vec<_> = dense.iter().zip(xs).map(|(d, v)| (d.raw(), v.layout.numel())).collect();
         let hd = self.dense_opt(&h)?;
-        let ns: Vec<usize> = bufs.iter().map(|b| b.1).collect();
-        let n = optim::norm_partials_len(&ns);
+        let n = optim::norm_partials_len(&bufs.iter().map(|b| b.1).collect::<Vec<_>>());
         let out = self.alloc(CoreDType::F32, n.max(1))?;
         optim::norm_partials_many(&self.ctx, op, &bufs, hd.as_ref().map(Dense::raw), out.raw()).core()?;
         Ok(self.wrap(CoreDType::F32, n, out))
+    }
+
+    crate::short_fns! {
+        fn name(&self) -> &'static str => BACKEND_NAME;
+        fn synchronize(&self) -> Result<()> => self.ctx.sync().core();
+        fn computes_f16(&self) -> bool => self.ctx.caps().shader_f16;
+        fn alloc_uninit(&self, _device: Device, dtype: CoreDType, len: usize) -> Result<Storage> => Ok(self.wrap(dtype, len, self.alloc(dtype, len)?));
+    }
+
+    fn upload(&self, _device: Device, data: &CpuStorage) -> Result<Storage> {
+        let buf = self.alloc(data.dtype(), data.len())?;
+        self.ctx.write(&buf, 0, data.as_bytes()).core()?;
+        Ok(self.wrap(data.dtype(), data.len(), buf))
+    }
+
+    fn where_cond(&self, cond: View<'_>, a: View<'_>, b: View<'_>) -> Result<Storage> {
+        let cond_u8 = match cond.storage.dtype() {
+            CoreDType::F32 => false,
+            CoreDType::U8 => true,
+            dtype => return Err(Error::UnsupportedDType { op: "where_cond", dtype }),
+        };
+        self.ew(EwOp::Where { cond_u8 }, a.shape(), [cond, a, b])
+    }
+
+    fn layer_norm(
+        &self,
+        x: View<'_>,
+        w: Option<View<'_>>,
+        b: Option<View<'_>>,
+        eps: f32,
+    ) -> Result<(Storage, Storage, Storage)> {
+        let (y, mean, rstd) = self.run_norm_fwd("layer_norm", x, w, b, eps, true)?;
+        Ok((y, mean.expect("layer_norm mean"), rstd))
+    }
+
+    fn rms_norm(&self, x: View<'_>, w: Option<View<'_>>, eps: f32) -> Result<(Storage, Storage)> {
+        let (y, _, rstd) = self.run_norm_fwd("rms_norm", x, w, None, eps, false)?;
+        Ok((y, rstd))
+    }
+
+    fn rms_norm_backward(
+        &self,
+        x: View<'_>,
+        grad: View<'_>,
+        w: Option<View<'_>>,
+        rstd: View<'_>,
+        need_w: bool,
+    ) -> Result<(Storage, Option<Storage>)> {
+        let (dx, dw, _) = self.run_norm_bwd("rms_norm_backward", x, grad, w, None, rstd, need_w, false)?;
+        Ok((dx, dw))
+    }
+
+    fn group_norm_backward(
+        &self,
+        x: View<'_>,
+        grad: View<'_>,
+        num_groups: usize,
+        w: Option<View<'_>>,
+        stats: View<'_>,
+        need_x: bool,
+        need_w: bool,
+        need_b: bool,
+    ) -> Result<(Option<Storage>, Option<Storage>, Option<Storage>)> {
+        let [dx, dw, db, _, _] = self.run_group_norm_bwd_impl(
+            "group_norm_backward",
+            x,
+            grad,
+            num_groups,
+            w,
+            None,
+            None,
+            None,
+            stats,
+            NormAct::None,
+            [need_x, need_w, need_b, false, false],
+        )?;
+        Ok((dx, dw, db))
+    }
+
+    fn unscale_check_many(
+        &self,
+        xs: &mut [&mut Storage],
+        ns: &[usize],
+        factor: f32,
+        flag: &mut Storage,
+    ) -> Result<()> {
+        let _p = profile::scope(|| "unscale_many".to_string());
+        optim::unscale_check_many(&self.ctx, &self.storage_bufs(xs, ns)?, factor, self.storage_buf(flag)?)
+            .core()
     }
 
     fn scale_many(&self, xs: &mut [&mut Storage], ns: &[usize], f1: View<'_>, f2: View<'_>) -> Result<()> {
@@ -597,83 +587,77 @@ impl Backend for GpuBackend {
             => ew(EwOp::UnaryBackward(op), x.shape(), [x, grad]);
         fn binary(op: BinaryOp, a: View<'_>, b: View<'_>) -> Result<Storage>
             => ew(EwOp::Binary(op), a.shape(), [a, b]);
-        fn reduce_as(op: ReduceOp, x: View<'_>, dim: usize, out: CoreDType) -> Result<Storage>
-            => run_reduce_as;
+        fn reduce_as(op: ReduceOp, x: View<'_>, dim: usize, out: CoreDType) -> Result<Storage> => run_reduce_as;
         fn reduce_var(x: View<'_>, dim: usize, unbiased: bool) -> Result<Storage> => run_reduce_var;
         fn softmax_backward(y: View<'_>, grad: View<'_>, dim: usize, log: bool) -> Result<Storage>
             => run_softmax_backward;
         fn layer_norm_backward(
-            x: View<'_>, grad: View<'_>, w: Option<View<'_>>, mean: View<'_>, rstd: View<'_>, need_w: bool,
-            need_b: bool
+            x: View<'_>, grad: View<'_>, w: Option<View<'_>>, mean: View<'_>, rstd: View<'_>,
+            need_w: bool, need_b: bool,
         ) -> Result<(Storage, Option<Storage>, Option<Storage>)>
             => run_norm_bwd("layer_norm_backward", x, grad, w, Some(mean), rstd, need_w, need_b);
         fn group_norm(
-            x: View<'_>, num_groups: usize, w: Option<View<'_>>, b: Option<View<'_>>, eps: f32
+            x: View<'_>, num_groups: usize, w: Option<View<'_>>, b: Option<View<'_>>, eps: f32,
         ) -> Result<(Storage, Storage)>
             => run_group_norm_fwd_impl("group_norm", x, num_groups, w, b, None, None, eps, NormAct::None);
         fn group_norm_film_act(
-            x: View<'_>, num_groups: usize, w: Option<View<'_>>, b: Option<View<'_>>, fs: Option<View<'_>>,
-            fb: Option<View<'_>>, eps: f32, act: NormAct
+            x: View<'_>, num_groups: usize, w: Option<View<'_>>, b: Option<View<'_>>,
+            fs: Option<View<'_>>, fb: Option<View<'_>>, eps: f32, act: NormAct,
         ) -> Result<(Storage, Storage)>
             => run_group_norm_fwd_impl("group_norm_film_act", x, num_groups, w, b, fs, fb, eps, act);
         fn group_norm_film_act_backward(
             x: View<'_>, grad: View<'_>, num_groups: usize, w: Option<View<'_>>, b: Option<View<'_>>,
-            fs: Option<View<'_>>, fb: Option<View<'_>>, stats: View<'_>, act: NormAct, need: [bool; 5]
+            fs: Option<View<'_>>, fb: Option<View<'_>>, stats: View<'_>, act: NormAct, need: [bool; 5],
         ) -> Result<[Option<Storage>; 5]>
-            => run_group_norm_bwd_impl(
-                "group_norm_film_act_backward", x, grad, num_groups, w, b, fs, fb, stats, act, need
-            );
+            => run_group_norm_bwd_impl("group_norm_film_act_backward", x, grad, num_groups, w, b, fs, fb, stats, act, need);
         fn layer_norm_adaln(
-            x: View<'_>, w: Option<View<'_>>, b: Option<View<'_>>, sc: Option<View<'_>>,
-            sh: Option<View<'_>>, eps: f32
+            x: View<'_>, w: Option<View<'_>>, b: Option<View<'_>>,
+            sc: Option<View<'_>>, sh: Option<View<'_>>, eps: f32,
         ) -> Result<(Storage, Storage)> => run_layer_norm_adaln_fwd;
         fn layer_norm_adaln_backward(
-            x: View<'_>, grad: View<'_>, w: Option<View<'_>>, b: Option<View<'_>>, sc: Option<View<'_>>,
-            sh: Option<View<'_>>, stats: View<'_>, need: [bool; 5]
+            x: View<'_>, grad: View<'_>, w: Option<View<'_>>, b: Option<View<'_>>,
+            sc: Option<View<'_>>, sh: Option<View<'_>>, stats: View<'_>, need: [bool; 5],
         ) -> Result<[Option<Storage>; 5]> => run_layer_norm_adaln_bwd;
         fn swiglu(gate: View<'_>, up: View<'_>) -> Result<Storage> => run_swiglu_fwd;
         fn swiglu_backward(
-            gate: View<'_>, up: View<'_>, grad: View<'_>, need_gate: bool, need_up: bool
+            gate: View<'_>, up: View<'_>, grad: View<'_>, need_gate: bool, need_up: bool,
         ) -> Result<(Option<Storage>, Option<Storage>)> => run_swiglu_bwd;
         fn swiglu_split(gate_up: View<'_>) -> Result<Storage> => run_swiglu_split_fwd;
-        fn swiglu_split_backward(gate_up: View<'_>, grad: View<'_>) -> Result<Storage>
-            => run_swiglu_split_bwd;
+        fn swiglu_split_backward(gate_up: View<'_>, grad: View<'_>) -> Result<Storage> => run_swiglu_split_bwd;
         fn rope2d(
-            x: View<'_>, cos_h: View<'_>, sin_h: View<'_>, cos_w: View<'_>, sin_w: View<'_>, inverse: bool
+            x: View<'_>, cos_h: View<'_>, sin_h: View<'_>, cos_w: View<'_>, sin_w: View<'_>, inverse: bool,
         ) -> Result<Storage> => run_rope2d;
         fn matmul(a: View<'_>, b: View<'_>) -> Result<Storage>
             => encode_matmul("matmul", a, b, 1.0, a.storage.dtype());
-        fn matmul_as(a: View<'_>, b: View<'_>, alpha: f32, out: CoreDType) -> Result<Storage>
-            => run_matmul_as;
+        fn matmul_as(a: View<'_>, b: View<'_>, alpha: f32, out: CoreDType) -> Result<Storage> => run_matmul_as;
         fn conv2d(x: View<'_>, w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams) -> Result<Storage>
             => conv2d_act(x, w, bias, p, None);
         fn conv2d_backward_weight(
-            x: View<'_>, grad: View<'_>, w_shape: &Shape, p: &Conv2dParams
+            x: View<'_>, grad: View<'_>, w_shape: &Shape, p: &Conv2dParams,
         ) -> Result<Storage> => conv2d_backward_weight_as(x, grad, w_shape, p, x.storage.dtype());
         fn conv2d_add(
-            x: View<'_>, w: View<'_>, bias: Option<View<'_>>, res: View<'_>, p: &Conv2dParams
+            x: View<'_>, w: View<'_>, bias: Option<View<'_>>, res: View<'_>, p: &Conv2dParams,
         ) -> Result<Storage> => run_conv2d_add;
-        fn conv2d_up2x(x: View<'_>, w: View<'_>, bias: Option<View<'_>>) -> Result<Storage>
-            => run_conv2d_up2x;
+        fn conv2d_up2x(x: View<'_>, w: View<'_>, bias: Option<View<'_>>) -> Result<Storage> => run_conv2d_up2x;
         fn conv2d_up2x_backward_input(grad: View<'_>, w: View<'_>, input_shape: &Shape) -> Result<Storage>
             => run_conv2d_up2x_backward_input;
         fn conv2d_up2x_backward_weight_as(
-            x: View<'_>, grad: View<'_>, weight_shape: &Shape, out_dtype: CoreDType
+            x: View<'_>, grad: View<'_>, weight_shape: &Shape, out_dtype: CoreDType,
         ) -> Result<Storage> => run_conv2d_up2x_backward_weight_as;
         fn conv2d_act_sites(
-            x: View<'_>, w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams, act: Option<UnaryOp>,
-            sites: View<'_>, to_map: bool
+            x: View<'_>, w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams,
+            act: Option<UnaryOp>, sites: View<'_>, to_map: bool,
         ) -> Result<Storage> => sites_conv;
         fn conv2d_act_cat(
-            xs: &[View<'_>], w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams, act: Option<UnaryOp>
+            xs: &[View<'_>], w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams, act: Option<UnaryOp>,
         ) -> Result<Storage> => run_conv2d_act_cat;
         fn batch_norm_act(
             x: View<'_>, w: View<'_>, b: View<'_>, eps: f32, act: Option<UnaryOp>,
-            running: Option<RunningUpdate<'_>>
+            running: Option<RunningUpdate<'_>>,
         ) -> Result<(Storage, Storage, Storage)> => run_batch_norm_act;
         fn batch_norm_act_backward(
             x: View<'_>, grad: View<'_>, w: View<'_>, b: View<'_>, mean: View<'_>, invstd: View<'_>,
-            act: Option<UnaryOp>
+            act: Option<UnaryOp>,
         ) -> Result<(Storage, Storage, Storage)> => run_batch_norm_act_backward;
         fn upsample_nearest2d_backward(grad: View<'_>, scale: [usize; 2]) -> Result<Storage>
             => run_upsample_nearest2d_backward;
@@ -694,40 +678,39 @@ impl Backend for GpuBackend {
             => run_u8_to_float_scale;
         fn letterbox_rgb8(
             images: &[View<'_>], taps: View<'_>, geoms: &[LetterboxImage], out_hw: [usize; 2],
-            pad_value: u8, scale: f32, dtype: CoreDType
+            pad_value: u8, scale: f32, dtype: CoreDType,
         ) -> Result<Storage> => run_letterbox_rgb8;
         fn detect_candidates_with_iou(
             box_raw: View<'_>, cls_raw: View<'_>, iou_raw: Option<View<'_>>, anchors: View<'_>,
-            p: &DetectDecode, iou_alpha: f32
+            p: &DetectDecode, iou_alpha: f32,
         ) -> Result<Storage> => run_detect_candidates;
-        fn detect_class_sites(cls: View<'_>, p: &ClassSites) -> Result<(Storage, Storage, Storage)>
-            => class_sites;
+        fn detect_class_sites(cls: View<'_>, p: &ClassSites) -> Result<(Storage, Storage, Storage)> => class_sites;
         fn detect_decode_sites(levels: &[SiteLevel<'_>], reg_max: usize) -> Result<Storage> => decode_sites;
         fn rand_uniform_philox(
-            _dev: Device, dtype: CoreDType, len: usize, lo: f32, hi: f32, key: u64, offset: u64
+            _dev: Device, dtype: CoreDType, len: usize, lo: f32, hi: f32, key: u64, offset: u64,
         ) -> Result<Storage> => run_rand_uniform_philox(dtype, len, lo, hi, key, offset);
         fn rand_normal_philox(
-            _dev: Device, dtype: CoreDType, len: usize, mean: f32, std: f32, key: u64, offset: u64
+            _dev: Device, dtype: CoreDType, len: usize, mean: f32, std: f32, key: u64, offset: u64,
         ) -> Result<Storage> => run_rand_normal_philox(dtype, len, mean, std, key, offset);
         fn cast_many_f32_to_f16(srcs: &[View<'_>]) -> Result<Vec<Storage>> => run_cast_many_f32_to_f16;
         fn qkv_qk_norm_rope2d(
-            qkv: View<'_>, p: &QkvNormRopeParams<'_>
+            qkv: View<'_>, p: &QkvNormRopeParams<'_>,
         ) -> Result<(Storage, Storage, Storage, Option<Storage>)> => run_qkv_qk_norm_rope2d;
         fn qkv_qk_norm_rope2d_backward(
             qkv: View<'_>, dq: Option<View<'_>>, dk: Option<View<'_>>, dv: Option<View<'_>>,
-            rstd_qk: Option<View<'_>>, p: &QkvNormRopeParams<'_>, need: [bool; 3]
+            rstd_qk: Option<View<'_>>, p: &QkvNormRopeParams<'_>, need: [bool; 3],
         ) -> Result<(Option<Storage>, Option<Storage>, Option<Storage>)> => run_qkv_qk_norm_rope2d_backward;
         fn flash_attn(
-            q: View<'_>, k: View<'_>, v: View<'_>, p: &FlashAttnParams
+            q: View<'_>, k: View<'_>, v: View<'_>, p: &FlashAttnParams,
         ) -> Result<(Storage, Option<Storage>)> => run_flash_attn;
         fn flash_attn_backward(
             q: View<'_>, k: View<'_>, v: View<'_>, o: View<'_>, grad: View<'_>, lse: View<'_>,
-            p: &FlashAttnParams, need: [bool; 3]
+            p: &FlashAttnParams, need: [bool; 3],
         ) -> Result<[Option<Storage>; 3]> => run_flash_attn_backward;
         fn peak_suppress(cls: View<'_>, alpha: View<'_>, gate: View<'_>) -> Result<Storage>
             => run_peak_suppress;
         fn peak_suppress_backward(
-            cls: View<'_>, alpha: View<'_>, gate: View<'_>, grad: View<'_>, need: [bool; 3]
+            cls: View<'_>, alpha: View<'_>, gate: View<'_>, grad: View<'_>, need: [bool; 3],
         ) -> Result<[Option<Storage>; 3]> => run_peak_suppress_backward;
     }
 }
