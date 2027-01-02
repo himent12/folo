@@ -216,8 +216,9 @@ def _load_resized_rgb(path: Path, input_size: int) -> np.ndarray:
 
 
 def validate_extract_args(args: argparse.Namespace) -> None:
+    if args.input_size < 1: raise ValueError(f"--input-size must be >= 1, got {args.input_size}")
     if args.grid_h < 1 or args.grid_w < 1: raise ValueError(f"--grid-h and --grid-w must be >= 1, got {args.grid_h}x{args.grid_w}")
-    for flag, val, lo in (("--input-size", args.input_size, 1), ("--channels", args.channels, 1), ("--batch-size", args.batch_size, 1), ("--workers", args.workers, 0)):
+    for flag, val, lo in (("--channels", args.channels, 1), ("--batch-size", args.batch_size, 1), ("--workers", args.workers, 0)):
         if val < lo: raise ValueError(f"{flag} must be >= {lo}, got {val}")
     if args.limit is not None and args.limit < 1: raise ValueError(f"--limit must be >= 1, got {args.limit}")
 

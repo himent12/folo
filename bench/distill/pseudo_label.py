@@ -91,7 +91,11 @@ _CLI_SPEC = (
     ("--log-every", {"type": int, "default": 1000, "help": "progress log interval in images"}),
     ("--dry-run", {"action": "store_true", "help": "print the `folo predict` command and exit"}),
     ("--dataset-out", {"type": Path, "default": None, "help": "if set, build a merged dataset here"}),
-    *export_args(), *CONTENT_ARGS,
+    *export_args(help_overrides={
+        "--min-active-conf": "optional active-box confidence threshold >= --min-conf for dual-threshold SSOD (requires --soft-scores and --dataset-out)",
+        "--overwrite": "replace generated files in a non-empty --dataset-out",
+        "--link-mode": "image placement mode for --dataset-out",
+    }), *CONTENT_ARGS,
 )
 
 

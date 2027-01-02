@@ -232,7 +232,7 @@ def build_dataset(
 ) -> dict[str, Any]:
     """Convert teacher predictions (+ optional real train2017) into a clean YOLO or COCO split."""
     if fmt not in ("yolo", "coco"): raise ValueError(f"Unsupported format {fmt!r}; expected 'yolo' or 'coco'")
-    check_unit_float(min_conf, "--min-conf")
+    if isinstance(min_conf, bool) or not math.isfinite(min_conf) or not (0.0 <= min_conf <= 1.0): raise ValueError(f"--min-conf must be finite in [0, 1], got {min_conf}")
     validate_active_conf(min_conf, min_active_conf, soft_scores)
     if not math.isfinite(min_box_px) or min_box_px <= 0.0: raise ValueError(f"--min-box-px must be finite and > 0, got {min_box_px}")
     for flag, val in (("--class-topk", class_topk), ("--max-det-per-image", max_det_per_image)):

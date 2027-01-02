@@ -257,13 +257,17 @@ def convert_state_dict(
             for suffix, cands in _HF_NORM1_KEYS: out[f"{dst}.{suffix}"] = req_any(*(f"{p}.{c}" for c in cands))
             for kind in ("weight", "bias"):
                 out[f"{dst}.qkv.{kind}"] = np.ascontiguousarray(np.concatenate([req_any(f"{p}.attention.attention.{part}.{kind}") for part in ("query", "key", "value")], axis=0), dtype="<f4")
+            for kind in ("weight", "bias"):
                 out[f"{dst}.proj.{kind}"] = req_any(f"{p}.attention.output.dense.{kind}")
-            out[f"{dst}.ls1"], out[f"{dst}.ls2"] = opt_ls(f"{p}.layer_scale1.lambda1"), opt_ls(f"{p}.layer_scale2.lambda1")
+            out[f"{dst}.ls1"] = opt_ls(f"{p}.layer_scale1.lambda1")
             for suffix, cands in _HF_POST_KEYS: out[f"{dst}.{suffix}"] = req_any(*(f"{p}.{c}" for c in cands))
+            out[f"{dst}.ls2"] = opt_ls(f"{p}.layer_scale2.lambda1")
         else:
             p = f"blocks.{i}"
-            for suffix, key in (*_TIMM_PRE_KEYS, *_TIMM_POST_KEYS): out[f"{dst}.{suffix}"] = req_any(f"{p}.{key}")
-            out[f"{dst}.ls1"], out[f"{dst}.ls2"] = opt_ls(f"{p}.ls1.gamma", f"{p}.gamma_1"), opt_ls(f"{p}.ls2.gamma", f"{p}.gamma_2")
+            for suffix, key in _TIMM_PRE_KEYS: out[f"{dst}.{suffix}"] = req_any(f"{p}.{key}")
+            out[f"{dst}.ls1"] = opt_ls(f"{p}.ls1.gamma", f"{p}.gamma_1")
+            for suffix, key in _TIMM_POST_KEYS: out[f"{dst}.{suffix}"] = req_any(f"{p}.{key}")
+            out[f"{dst}.ls2"] = opt_ls(f"{p}.ls2.gamma", f"{p}.gamma_2")
 
     for kind in ("weight", "bias"):
         out[f"backbone.norm.{kind}"] = req_any(f"layernorm.{kind}", f"norm.{kind}") if fmt == "hf" else req_any(f"norm.{kind}")

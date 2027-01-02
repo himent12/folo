@@ -126,9 +126,10 @@ class TestConvertDinov2Backbone(TempDirCase):
         self.assertEqual(len(converted), 5 + int(n_reg > 0) + depth * 14, f"{fmt}/{vit_name}")
         self.assertEqual(
             (converted["backbone.patch_embed.weight"].shape, converted["backbone.pos_embed"].shape,
+             converted["backbone.block0.qkv.weight"].shape, converted["backbone.block0.ls1"].shape,
              converted[f"{last}.qkv.weight"].shape, converted[f"{last}.fc1.weight"].shape,
-             converted[f"{last}.fc2.weight"].shape, converted[f"{last}.ls1"].shape, converted[f"{last}.ls2"].shape),
-            ((16, 3, 16, 16), (1, 36, 16), (48, 16), (64, 16), (16, 64), (16,), (16,)),
+             converted[f"{last}.fc2.weight"].shape, converted[f"{last}.ls2"].shape),
+            ((16, 3, 16, 16), (1, 36, 16), (48, 16), (16,), (48, 16), (64, 16), (16, 64), (16,)),
         )
         if n_reg > 0: self.assertEqual(converted["backbone.register_tokens"].shape, (1, 4, 16))
         else: self.assertNotIn("backbone.register_tokens", converted)

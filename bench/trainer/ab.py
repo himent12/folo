@@ -38,16 +38,17 @@ def run(cmd: list[str], log: Path) -> dict:
     return row
 
 
-def _json_lines(path: Path):
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not (s := line.strip()).startswith("{"): continue
-        try: yield json.loads(s)
+def _json_lines(path: Path, *, strict: bool = False):
+    text = path.read_text(encoding="utf-8") if strict else path.read_text(encoding="utf-8", errors="replace")
+    for line in text.splitlines():
+        if not strict and not (s := line.strip()).startswith("{"): continue
+        try: yield json.loads(line if strict else s)
         except json.JSONDecodeError: continue
 
 
 def train_row(run_dir: Path) -> dict:
     last_step, durations = {}, {}
-    for r in _json_lines(run_dir / "metrics.jsonl"):
+    for r in _json_lines(run_dir / "metrics.jsonl", strict=True):
         if r.get("event") == "step": last_step[r["epoch"]] = r["imgs_per_s"]
         elif r.get("event") == "epoch": durations[r["epoch"]] = r["duration_s"]
     epochs = sorted(last_step)
