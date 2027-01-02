@@ -110,6 +110,51 @@ pub fn gpu_modes(ctx: &GpuContext, dev: Option<Device>) -> Vec<(DType, bool)> {
     modes
 }
 
+/// RAII guard restoring the process-wide storage preflight cap on drop.
+pub struct PreflightCapGuard(Option<u64>);
+impl PreflightCapGuard {
+    /// Set a temporary storage preflight cap in bytes.
+    pub fn set(cap: u64) -> Self {
+        Self(folo_gpu::set_storage_preflight_cap(Some(cap)))
+    }
+}
+impl Drop for PreflightCapGuard {
+    fn drop(&mut self) {
+        folo_gpu::set_storage_preflight_cap(self.0);
+    }
+}
+
+/// RAII guard restoring the process-wide storage slot cap on drop.
+pub struct SlotsCapGuard(Option<u32>);
+impl SlotsCapGuard {
+    /// Set a temporary storage slot cap.
+    pub fn set(cap: Option<u32>) -> Self {
+        Self(folo_gpu::set_storage_slots_cap(cap))
+    }
+}
+impl Drop for SlotsCapGuard {
+    fn drop(&mut self) {
+        folo_gpu::set_storage_slots_cap(self.0);
+    }
+}
+
+/// Copy all named tensors from `src` into `dst` without tracking gradients.
+pub fn copy_module_state(dst: &dyn Module, src: &dyn Module) {
+    let _g = no_grad();
+    dst.named_tensors()
+        .iter()
+        .zip(src.named_tensors())
+        .for_each(|(d, s)| d.tensor.copy_from(&s.tensor).unwrap());
+}
+
+/// Assert that every kernel name in `required` appears in `ops`.
+#[track_caller]
+pub fn assert_has_ops(ops: &[&str], required: &[&str], tag: &str) {
+    for &op in required {
+        assert!(ops.contains(&op), "{tag}: missing {op} in {ops:?}");
+    }
+}
+
 /// Run `f` while tracing GPU kernel dispatches on `ctx`, returning `(output, op_names)`.
 pub fn trace_ops<T>(ctx: &GpuContext, f: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
     ctx.trace_begin();
@@ -127,18 +172,13 @@ pub fn on_dev(t: &Tensor, dev: Device) -> Tensor {
 
 #[track_caller]
 pub fn close_slice(got: &[f32], want: &[f32], atol: f32, rtol: f32, what: &str) {
-    assert!(!got.is_empty(), "{what}: empty slice");
-    assert_eq!(got.len(), want.len(), "{what}: length");
-    let mut worst = (0usize, f32::NEG_INFINITY);
-    for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+    assert!(!got.is_empty() && got.len() == want.len(), "{what}: len {} vs {}", got.len(), want.len());
+    let (i, e) = got.iter().zip(want).enumerate().fold((0usize, f32::NEG_INFINITY), |w, (i, (&a, &b))| {
         assert!(a.is_finite() && b.is_finite(), "{what}[{i}]: {a} vs {b}");
-        let e = (a - b).abs() - rtol * b.abs();
-        if e > worst.1 {
-            worst = (i, e);
-        }
-    }
-    let i = worst.0;
-    assert!(worst.1 <= atol, "{what}[{i}]: {} vs {} (atol {atol}, rtol {rtol})", got[i], want[i]);
+        let d = (a - b).abs() - rtol * b.abs();
+        if d > w.1 { (i, d) } else { w }
+    });
+    assert!(e <= atol, "{what}[{i}]: {} vs {} (atol {atol}, rtol {rtol})", got[i], want[i]);
 }
 
 #[track_caller]
@@ -249,12 +289,19 @@ pub fn assert_f16_predictor_matches_f32(
     let path = TestFile::new(tag, "m.folo");
     folo_model(3, "o2m", Some(0.0)).save(&path).unwrap();
     let cfg = PredictConfig { imgsz: 96, conf: 0.3, max_det: 7, ..PredictConfig::default() };
-    let p32 = Predictor::open_on(&path, cfg.clone(), dev, Precision::F32).unwrap();
-    let p16 = Predictor::open_on(&path, cfg, dev, Precision::F16).unwrap();
-    assert_eq!((p32.precision(), p16.precision()), (Precision::F32, Precision::F16));
-    assert!(p16.fallback().is_none());
-    let data = (0..120u32 * 80 * 3).map(|i| ((i * 37 + i / 360 * 11) % 256) as u8).collect();
-    let img = Image::from_raw(120, 80, data).unwrap();
+    let (p32, p16) = (
+        Predictor::open_on(&path, cfg.clone(), dev, Precision::F32).unwrap(),
+        Predictor::open_on(&path, cfg, dev, Precision::F16).unwrap(),
+    );
+    assert!(
+        p32.precision() == Precision::F32 && p16.precision() == Precision::F16 && p16.fallback().is_none()
+    );
+    let img = Image::from_raw(
+        120,
+        80,
+        (0..120u32 * 80 * 3).map(|i| ((i * 37 + i / 360 * 11) % 256) as u8).collect(),
+    )
+    .unwrap();
     if let Some(c) = ctx {
         c.set_tensor_cores(false);
     }
@@ -265,11 +312,12 @@ pub fn assert_f16_predictor_matches_f32(
     let b = p16.predict(&img).unwrap();
     assert!(!a.detections.is_empty() && a.detections.len() == b.detections.len());
     for w in &a.detections {
-        let hit = b.detections.iter().any(|d| {
-            let ok_box = d.bbox.to_array().iter().zip(w.bbox.to_array()).all(|(g, t)| (g - t).abs() < 2.0);
-            d.class == w.class && (d.score - w.score).abs() < 2e-2 && ok_box
-        });
-        assert!(hit, "{tag}: no f16 detection matches {w:?}");
+        assert!(
+            b.detections.iter().any(|d| d.class == w.class
+                && (d.score - w.score).abs() < 2e-2
+                && d.bbox.to_array().iter().zip(w.bbox.to_array()).all(|(g, t)| (g - t).abs() < 2.0)),
+            "{tag}: no match {w:?}"
+        );
     }
     (p16, img)
 }

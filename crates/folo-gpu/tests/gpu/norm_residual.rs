@@ -1,21 +1,16 @@
 //! Integration tests for fused `norm_res_*`, `gated_res_*`, and `split_col_sum_finish`.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad};
 use folo_gpu::{
     try_gated_residual_add, try_gated_residual_add_nchw, try_norm_residual_adaln, try_norm_residual_affine,
 };
 
-use crate::{
-    PoisonGuard, SlotsCapGuard, TEST_LOCK, assert_all_finite, assert_all_zero, assert_close,
-    assert_deterministic, assert_modified_in_place, assert_ops, assert_registered, assert_vram_less,
-    check_grad, check_named_grads, check_unscaled_grads, f32_bits, float_dtypes, gpu_finite_diff_sampled,
-    leaf, maybe_leaf, maybe_leaf_cpu, op_names, private_dev, private_no_f16_dev, randn, randn_s, rounded,
-    rounded_leaf, shared_gpu_locked, to_dev, to_f32_t, trace_ops, zeros_on,
-};
+use crate::*;
 
 fn nr_aff([x, dl, db, gt, w, b]: [&Tensor; 6], eps: f32, wx: bool, dt: DType) -> (Option<Tensor>, Tensor) {
     try_norm_residual_affine(x, dl, Some(db), Some(gt), Some(w), Some(b), eps, wx, dt).unwrap().unwrap()
+}
+fn gr_add(x: &Tensor, dl: &Tensor, db: Option<&Tensor>, gt: Option<&Tensor>, dt: DType) -> Tensor {
+    try_gated_residual_add(x, dl, db, gt, dt).unwrap().unwrap()
 }
 
 fn unf_gated(x: &Tensor, dl: &Tensor, db: Option<&Tensor>, gt: Option<&Tensor>, dt: DType) -> Tensor {
@@ -99,8 +94,7 @@ fn norm_residual_and_gated_add_poison_zero_dim_and_slot_cap() {
                         }
                     }
                 }
-                let ya = try_gated_residual_add(&xg, &dg, Some(&dbg), Some(&gg), dt).unwrap().unwrap();
-                assert_close(&to_f32_t(&ya), &xref, tol, tol, "add");
+                assert_close(&to_f32_t(&gr_add(&xg, &dg, Some(&dbg), Some(&gg), dt)), &xref, tol, tol, "add");
             }
             let (nx, nd, ng) = (
                 to_dev(&Tensor::randn([2, 12, 3, 5], 0.0, 1.0, &mut rng), dev, dt),
@@ -124,11 +118,7 @@ fn norm_residual_and_gated_add_poison_zero_dim_and_slot_cap() {
             assert_eq!(t1.unwrap().dims(), &sh);
             let gs = n2.backward_with(&g0).unwrap();
             [&db, &gt, &w, &bi].into_iter().for_each(|p| assert_all_zero(gs.get(p).unwrap(), "z nr"));
-            let ga = try_gated_residual_add(&x, &dl, Some(&db), Some(&gt), DType::F32)
-                .unwrap()
-                .unwrap()
-                .backward_with(&g0)
-                .unwrap();
+            let ga = gr_add(&x, &dl, Some(&db), Some(&gt), DType::F32).backward_with(&g0).unwrap();
             [&db, &gt].into_iter().for_each(|p| assert_all_zero(ga.get(p).unwrap(), "z add"));
         }
     }
@@ -168,7 +158,7 @@ fn norm_residual_and_gated_add_poison_zero_dim_and_slot_cap() {
 
 #[test]
 fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
-    let _read = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let _read = read_lock();
     let Some((dev, ctx)) = private_dev() else { return };
     if ctx.caps().max_storage_buffers < 9 {
         return;
@@ -233,7 +223,7 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
 
             let a: [Tensor; 4] = std::array::from_fn(|i| leaf(&srcs[i], dev, dts[i]));
             let (ya, yar) = (
-                try_gated_residual_add(&a[0], &a[1], Some(&a[2]), Some(&a[3]), xd).unwrap().unwrap(),
+                gr_add(&a[0], &a[1], Some(&a[2]), Some(&a[3]), xd),
                 unf_gated(&r[0], &r[1], Some(&r[2]), Some(&r[3]), xd),
             );
             assert_close(&ya, &yar, atol, rtol, "add fwd");
@@ -407,11 +397,7 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
     let gm = mk_nr([1, 4, 16], 14801, (1.0, 1.0, 1.0, 1.0)).map(|t| leaf(&t, dev, DType::F32));
     assert_modified_in_place(
         &gm[1],
-        &try_gated_residual_add(&gm[0], &gm[1], Some(&gm[2]), Some(&gm[3]), DType::F32)
-            .unwrap()
-            .unwrap()
-            .sum_all()
-            .unwrap(),
+        &gr_add(&gm[0], &gm[1], Some(&gm[2]), Some(&gm[3]), DType::F32).sum_all().unwrap(),
     );
     let (t1m, n2m) = nr_aff(gm.each_ref(), 1e-6, true, DType::F32);
     assert_modified_in_place(&t1m.unwrap(), &n2m.sum_all().unwrap());
@@ -421,18 +407,8 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
         leaf(&randn(&[1, 4, 16], 14811), dev_nf, DType::F32),
         leaf(&randn(&[16], 14812), dev_nf, DType::F32),
     );
-    assert_all_finite(
-        try_gated_residual_add(&x32, &d32, None, Some(&g32), DType::F32)
-            .unwrap()
-            .unwrap()
-            .sum_all()
-            .unwrap()
-            .backward()
-            .unwrap()
-            .get(&g32)
-            .unwrap(),
-        "!f16",
-    );
+    let g_nf = gr_add(&x32, &d32, None, Some(&g32), DType::F32).sum_all().unwrap().backward().unwrap();
+    assert_all_finite(g_nf.get(&g32).unwrap(), "!f16");
     let d16 = leaf(&randn(&[1, 4, 16], 14811), dev_nf, DType::F16);
     assert!(try_gated_residual_add(&x32, &d16, None, Some(&g32), DType::F32).unwrap().is_none());
     assert!(

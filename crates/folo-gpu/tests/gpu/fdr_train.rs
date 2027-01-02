@@ -1,18 +1,9 @@
 //! GPU integration tests for differentiable fused FOLO v2 `LoopedFdrHead` training ops:
 //! `try_fdr_summary`, `try_fdr_film_silu`, and `try_fdr_edge_sample`.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Error as CoreError, Tensor, with_no_grad};
 use folo_gpu::{try_fdr_edge_sample, try_fdr_film_silu, try_fdr_summary};
 
-use super::{
-    PoisonGuard, TEST_LOCK, assert_all_finite, assert_close, assert_modified_in_place,
-    assert_nan_pattern_matches, assert_ops, assert_registered, assert_slice_close, assert_vram_less,
-    check_grad, check_named_grads, check_nan_grads, check_replay, close, cpu_leaf, dev_unif, f32_bits, f32s,
-    full_on, gpu_finite_diff_check, gpu_finite_diff_sampled, gpu_vec, leaf, leaf_vec, maybe_leaf, nc_leaf_t,
-    nc_pad_leaf, nc_view_t, private_dev_with_buffers, private_no_f16_dev, rand_u, rounded, rounded_leaf,
-    to_dev, to_f32_t, zeros_on,
-};
+use crate::*;
 
 fn fdr_s(x: &Tensor, rm: usize, dt: DType) -> Tensor {
     try_fdr_summary(x, rm, dt).unwrap().unwrap()
@@ -97,22 +88,12 @@ fn fdr_summary_and_film_parity_fd_noncontig_and_nof16() {
     let (mut rng, f16) = (Rng::seed(3310), ctx.caps().shader_f16);
 
     // 1. fdr_summary parity (dtypes + reg_max + non-contiguous + CPU/!f16).
-    let s_combos: &[(DType, DType, DType)] = if f16 {
-        &[
-            (DType::F32, DType::F32, DType::F32),
-            (DType::F16, DType::F16, DType::F16),
-            (DType::F16, DType::F32, DType::F32),
-            (DType::F32, DType::F16, DType::F16),
-        ]
-    } else {
-        &[(DType::F32, DType::F32, DType::F32)]
-    };
-    for &dts in s_combos {
-        let tols = if dts == (DType::F32, DType::F32, DType::F32) { (2e-5, 2e-5) } else { (2e-3, 3e-3) };
+    for &(id, od) in dt_pairs(f16) {
+        let tols = if (id, od) == (DType::F32, DType::F32) { (2e-5, 2e-5) } else { (2e-3, 3e-3) };
         for &(b, rm, h, w) in &[(2usize, 4usize, 4usize, 4usize), (2, 16, 5, 7), (1, 36, 3, 5)] {
             let (xc, uc) =
                 (rand_u([b, 4 * rm, h, w], -4.5, 4.5, &mut rng), rand_u([b, 8, h, w], -1.5, 1.5, &mut rng));
-            check_summary(dev, (&xc, &uc), rm, dts, tols);
+            check_summary(dev, (&xc, &uc), rm, (id, od, od), tols);
         }
     }
     let (xc, uc) = (rand_u([2, 64, 4, 5], -3.0, 3.0, &mut rng), rand_u([2, 8, 4, 5], -1.0, 1.0, &mut rng));
@@ -433,17 +414,8 @@ fn fdr_edge_sample_diff_parity_edges_plans_and_nof16() {
     let _poison = PoisonGuard::enable();
     let Some((dev, ctx)) = private_dev_with_buffers(5) else { return };
     let (mut rng, f16) = (Rng::seed(4420), ctx.caps().shader_f16);
-    let combos: &[(DType, DType, DType)] = if f16 {
-        &[
-            (DType::F32, DType::F32, DType::F32),
-            (DType::F16, DType::F16, DType::F16),
-            (DType::F16, DType::F32, DType::F16),
-            (DType::F32, DType::F16, DType::F32),
-        ]
-    } else {
-        &[(DType::F32, DType::F32, DType::F32)]
-    };
-    for &(fd, od, ud) in combos {
+    for &(fd, od) in dt_pairs(f16) {
+        let ud = fd;
         let (ft, dft, dot) = if (fd, od, ud) == (DType::F32, DType::F32, DType::F32) {
             (2e-5, 4e-5, 4e-5)
         } else {

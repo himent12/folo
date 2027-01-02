@@ -1,12 +1,8 @@
 //! Integration tests for spatial-split two-pass GroupNorm (+ optional FiLM + GELU/SiLU) fwd & bwd.
 
-use folo_core::{DType, Device, NormAct, Tensor, with_no_grad};
+use folo_core::NormAct;
 
-use super::{
-    TEST_LOCK, assert_all_finite, assert_close, assert_nan_pattern_matches, assert_registered, check_grad,
-    check_replay, close, cpu_leaf, f32s, float_dtypes, full_on, leaf, leaf_vec, quant_f16, randn,
-    shared_gpu_locked, to_dev, trace_groups,
-};
+use crate::*;
 
 #[test]
 fn spatial_split_f32_f16_optional_and_nonsplit_match() {
@@ -253,15 +249,10 @@ fn spatial_split_stability_extremes_and_forward_plans() {
     let mut mp = vec![0.0f32; m];
     (mp[m - 2], mp[m - 1]) = (f32::MIN_POSITIVE, -f32::MIN_POSITIVE);
     let xg = leaf_vec(mp, [1, 1, 1, m], dev, DType::F32);
+    let go_mp = to_dev(&randn(&[1, 1, 1, m], 951).mul_scalar(1e-2).unwrap(), dev, DType::F32);
     let ((yg, dxg), ops) = trace_groups(&ctx, || {
         let y = xg.group_norm(1, None, None, 0.0).unwrap();
-        (
-            y.clone(),
-            y.backward_with(&to_dev(&randn(&[1, 1, 1, m], 951).mul_scalar(1e-2).unwrap(), dev, DType::F32))
-                .unwrap()
-                .remove(&xg)
-                .unwrap(),
-        )
+        (y.clone(), y.backward_with(&go_mp).unwrap().remove(&xg).unwrap())
     });
     let (yv, ws) = (f32s(&yg), ((m / 2) as f32).sqrt());
     assert!(

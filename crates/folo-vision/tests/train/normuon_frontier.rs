@@ -1,29 +1,26 @@
 //! NorMuon + Cautious MuSGD frontier `folo2-n-plus` param-budget, validation, bit-exact resume, and W2 val tests.
 
-use crate::common::{assert_ckpts_eq, log_messages, shapes_cfg, synth_train_data, tiny_v2, train_opts};
-use crate::{opts_stop, resume, run_dir};
+use crate::*;
 use folo_api::RunStatus;
 use folo_data::AugmentConfig;
 use folo_nn::Module;
-use folo_nn::io::{ModelFile, Namespace};
+use folo_nn::io::Namespace;
 use folo_nn::optim::{MuonNormMode, NorMuonConfig};
+use folo_vision::Error;
 use folo_vision::fusion::BoxFusion;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::train::OptimizerChoice;
 use folo_vision::val::{ValConfig, validate_detector};
-use folo_vision::{Error, TrainConfig, Trainer};
 
 #[test]
 fn frontier_nano_normuon_cautious_budget_validation_resume_and_w2_val() {
-    let mut frontier = FoloV2Model::new(
-        FoloV2Config::new("n", 80)
-            .unwrap()
-            .with_plus(true)
-            .with_iou_head(true)
-            .with_fdr_loops(1)
-            .with_mhc_neck(true),
-    )
-    .unwrap();
+    let v2c = FoloV2Config::new("n", 80)
+        .unwrap()
+        .with_plus(true)
+        .with_iou_head(true)
+        .with_fdr_loops(1)
+        .with_mhc_neck(true);
+    let mut frontier = FoloV2Model::new(v2c).unwrap();
     frontier.fuse().unwrap();
     assert!(frontier.num_parameters() < 2_408_932, "fused {} >= YOLO26n", frontier.num_parameters());
 
@@ -49,7 +46,7 @@ fn frontier_nano_normuon_cautious_budget_validation_resume_and_w2_val() {
     let en = serde_json::to_value(frontier_cfg(1)).unwrap();
     assert_eq!(serde_json::from_value::<TrainConfig>(en).unwrap().musgd.normuon_beta2, Some(0.95));
 
-    let td = synth_train_data(&shapes_cfg(2, 2, 64, 23, &["circle", "square"]));
+    let td = shapes_data(2, 2, 23);
     for bad in [1.0, 0.99999999, -0.1, f64::NAN, f64::INFINITY] {
         let mut cfg = frontier_cfg(1);
         cfg.musgd.normuon_beta2 = Some(bad);
@@ -62,25 +59,12 @@ fn frontier_nano_normuon_cautious_budget_validation_resume_and_w2_val() {
     for (opt_choice, auto_rule) in
         [(OptimizerChoice::Adamw, 5), (OptimizerChoice::Sgd, 5), (OptimizerChoice::Auto, 3)]
     {
-        let mut cfg = TrainConfig {
-            auto_rule,
-            epochs: 1,
-            batch: 2,
-            nbs: 2,
-            imgsz: 64,
-            device: "cpu".into(),
-            workers: 0,
-            augment: AugmentConfig::none(),
-            ..TrainConfig::for_arch_and_optimizer("folo2-n", opt_choice)
-        };
+        let mut cfg = TrainConfig::for_arch_and_optimizer("folo2-n", opt_choice);
+        (cfg.auto_rule, cfg.epochs, cfg.batch, cfg.nbs, cfg.imgsz) = (auto_rule, 1, 2, 2, 64);
+        (cfg.device, cfg.workers, cfg.augment) = ("cpu".into(), 0, AugmentConfig::none());
         (cfg.musgd.normuon_beta2, cfg.musgd.cautious) = (Some(0.95), true);
-        assert!(
-            Trainer::new(cfg, td.clone(), train_opts(None).0)
-                .unwrap()
-                .param_groups()
-                .iter()
-                .all(|g| !g.cautious)
-        );
+        let t = Trainer::new(cfg, td.clone(), train_opts(None).0).unwrap();
+        assert!(t.param_groups().iter().all(|g| !g.cautious));
     }
     let mut split_cfg = frontier_cfg(1);
     split_cfg.backbone_lr_scale = 0.25;
@@ -101,7 +85,7 @@ fn frontier_nano_normuon_cautious_budget_validation_resume_and_w2_val() {
     let mut b1 = Trainer::new(frontier_cfg(3), td.clone(), opts_stop(&dir_b, 2)).unwrap();
     assert_eq!((b1.run().unwrap().status, b1.schedule().step()), (RunStatus::Stopped, 2));
     let ckpt_b = dir_b.join("weights/last.folo");
-    let file = ModelFile::open(&ckpt_b).unwrap();
+    let file = mf(&ckpt_b);
     let meta = file.checkpoint().unwrap();
     assert_eq!(
         (meta.optim.step, meta.optim.muon_norm),

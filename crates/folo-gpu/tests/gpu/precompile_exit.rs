@@ -1,15 +1,14 @@
 //! `save_pipeline_caches` ends the background compilation that `GpuContext::precompile` started. No other test of
 //! this program may precompile: the save stops the workers of every context in the process.
 
-use folo_core::DType;
 use folo_gpu::{GpuContext, GpuOptions};
 use folo_test_support::TestDir;
 
-use super::{TEST_LOCK, f32s, gpu_vec, private_dev_opts};
+use crate::*;
 
 #[test]
 fn saving_the_caches_waits_for_every_precompile_worker() {
-    let _lock = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let _lock = read_lock();
     let dir = TestDir::new("gpu-precompile-exit");
     let context = || {
         private_dev_opts(GpuOptions { pipeline_cache_dir: Some(dir.to_path_buf()), ..GpuOptions::from_env() })

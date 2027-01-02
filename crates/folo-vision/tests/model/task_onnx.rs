@@ -67,16 +67,10 @@ fn task_graphs_declare_documented_outputs_and_metadata() {
             ("proto_out", vec![v(1), v(32), v(16), v(24)]),
         ]);
         assert!(outputs(&raw) == want && raw.metadata["folo.task"] == "segment");
-        let seg_dyn = seg.to_onnx_with_axes(&decoded, DynamicAxes::ALL).unwrap();
-        let dout = outputs(&seg_dyn);
-        assert_eq!(
-            (dout[0].0, &dout[0].1[2], &dout[1]),
-            (
-                "det_out",
-                &v(4 + CLASSES + 32),
-                &("proto_out", vec![p("batch"), v(32), p("proto_height"), p("proto_width")])
-            )
-        );
+        let d_exp = seg.to_onnx_with_axes(&decoded, DynamicAxes::ALL).unwrap();
+        let dout = outputs(&d_exp);
+        assert_eq!((dout[0].0, &dout[0].1[2]), ("det_out", &v(4 + CLASSES + 32)));
+        assert_eq!(dout[1], ("proto_out", vec![p("batch"), v(32), p("proto_height"), p("proto_width")]));
 
         let layout = &layouts()[usize::from(iou)];
         let ch: usize = layout.kpt_shape.iter().product();

@@ -2,11 +2,9 @@
 //! window shapes, fuse/IO/partial transfer, FDR edge + sparse refine, and CPU vs GPU F32/AMP/plans parity.
 
 use folo_nn::GradScaler;
-use folo_nn::io::{ModelFile, safetensors};
+use folo_nn::io::safetensors;
 use folo_nn::optim::{MuSgd, MuSgdWeights, MuonGeoMode, MuonOrtho, StandardGroups};
-use folo_test_support::TestDir;
 use folo_vision::model::v2::VitStaBackbone;
-use folo_vision::train::estimate_training_footprint;
 use folo_vision::{Detector, TrainConfig};
 
 use crate::*;
@@ -31,12 +29,7 @@ fn vit_sta_configs_groups_shapes_io_transfer_and_fdr_sparse_composition() {
             v2_vit_backbone: Some(vit.into()),
             ..TrainConfig::for_arch(format!("folo2-{scale}"))
         };
-        assert_eq!(
-            estimate_training_footprint(&auto_batch_req(&tcfg, 80, 16).with_model_config(mc))
-                .unwrap()
-                .model_params,
-            m.num_parameters()
-        );
+        assert_eq!(fp_params(&auto_batch_req(&tcfg, 80, 16).with_model_config(mc)), m.num_parameters());
         m.fuse().unwrap();
         assert!(m.num_parameters() <= max_fused);
     }
@@ -81,8 +74,7 @@ fn vit_sta_configs_groups_shapes_io_transfer_and_fdr_sparse_composition() {
     )
     .unwrap();
     bb.eval();
-    {
-        let _g = no_grad();
+    ng(|| {
         for (h, w) in [(64usize, 64usize), (96, 128), (160, 160)] {
             let (p2, p3, p4, p5, gs) =
                 bb.forward_pyramid(&Tensor::rand_uniform([1, 3, h, w], 0.0, 1.0, &mut rng)).unwrap();
@@ -97,7 +89,7 @@ fn vit_sta_configs_groups_shapes_io_transfer_and_fdr_sparse_composition() {
                 )
             );
         }
-    }
+    });
 
     let dir = TestDir::new("vit-sta-io");
     let full_cfg = vit_cfg("n", 3, "vit_t")
@@ -124,7 +116,7 @@ fn vit_sta_configs_groups_shapes_io_transfer_and_fdr_sparse_composition() {
     safetensors::write_file(&path, Some(&src_vit.metadata().unwrap().to_map()), &vit_only).unwrap();
     let dst = v2_model(vit_cfg("s", 5, "vit_t"), Some(42));
     let pre_sta = f32s(&dst.backbone.as_vit().unwrap().sta_stem.conv.weight);
-    let rep = dst.transfer_from(&ModelFile::open(&path).unwrap()).unwrap();
+    let rep = dst.transfer_from(&mf(&path)).unwrap();
     assert!(rep.loaded.len() == vit_only.len() && rep.skipped.is_empty());
     assert_bits_eq(
         &dst.backbone.as_vit().unwrap().pos_embed,
@@ -141,7 +133,7 @@ fn vit_sta_configs_groups_shapes_io_transfer_and_fdr_sparse_composition() {
         .with_fdr_edge_sample(true)
         .with_sparse_refine_k(16)
         .with_sparse_refine_layers(1);
-    let mut me = v2_model(ecfg.clone(), Some(611));
+    let mut me = v2_model(ecfg, Some(611));
     activate_mhc_fdr(&me, &mut CoreRng::seed(612), 1.2, 0.12);
     let x = rand_img_tensor(1, 64, 64, 613);
     me.train();
@@ -160,15 +152,9 @@ fn vit_sta_configs_groups_shapes_io_transfer_and_fdr_sparse_composition() {
     }
     me.eval();
     assert!(!me.candidates_first_applies(folo_core::Device::Cpu, &NmsConfig::default()));
-    let unfused = {
-        let _g = no_grad();
-        me.forward(&x).unwrap()
-    };
+    let unfused = ng(|| me.forward(&x).unwrap());
     me.fuse().unwrap();
-    let fused = {
-        let _g = no_grad();
-        me.forward(&x).unwrap()
-    };
+    let fused = ng(|| me.forward(&x).unwrap());
     assert_rel_close(&f32s(&unfused.box_raw), &f32s(&fused.box_raw), 1e-4, "vit+sparse+edge box");
 }
 

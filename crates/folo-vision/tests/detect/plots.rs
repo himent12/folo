@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use folo_api::{Epoch, Loss, ValMetrics};
-use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
+use folo_data::synthetic::SyntheticDataset;
 use folo_data::{BBox, Dataset, Image, Sample, Split};
 use folo_nn::Module;
 use folo_test_support::TestDir;
@@ -12,9 +12,10 @@ use folo_vision::model::{Detector, FoloModel, ModelConfig};
 use folo_vision::plots::{self, EpochRecord};
 use folo_vision::preset::COCO_CLASSES;
 use folo_vision::val::{ValConfig, validate, validate_rect_detector};
-use folo_vision::{Detection, Evaluator, Truth, Xyxy};
+use folo_vision::{Evaluator, Truth, Xyxy};
 
 use super::plot_inputs::{Large, evaluate};
+use crate::*;
 
 const EVAL_FILES: [&str; 4] =
     ["PR_curve.png", "F1_curve.png", "confusion_matrix.png", "confusion_matrix_normalized.png"];
@@ -28,32 +29,16 @@ fn names(paths: &[std::path::PathBuf]) -> Vec<&str> {
     paths.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect()
 }
 
-fn shapes(images: usize) -> Arc<dyn Dataset> {
-    Arc::new(
-        SyntheticDataset::new(
-            SyntheticConfig {
-                images,
-                imgsz: 64,
-                classes: vec!["circle".into(), "square".into()],
-                val_fraction: 0.0,
-                ..SyntheticConfig::default()
-            },
-            Split::Train,
-        )
-        .unwrap(),
-    )
-}
-
 struct Unread(Arc<dyn Dataset>);
 impl Dataset for Unread {
     fn len(&self) -> usize {
         self.0.len()
     }
-    fn get(&self, index: usize) -> folo_data::Result<Sample> {
-        panic!("image {index} was read")
+    fn get(&self, i: usize) -> folo_data::Result<Sample> {
+        panic!("image {i} was read")
     }
-    fn boxes(&self, index: usize) -> &[BBox] {
-        self.0.boxes(index)
+    fn boxes(&self, i: usize) -> &[BBox] {
+        self.0.boxes(i)
     }
     fn class_names(&self) -> &[String] {
         self.0.class_names()
@@ -79,24 +64,17 @@ fn eval_run_large_and_validation_plots_with_io_errors() {
 
     let epochs: Vec<EpochRecord> = (1..=6u32)
         .map(|n| {
-            EpochRecord::from(&Epoch {
-                epoch: n,
-                train_loss: Loss {
-                    box_: 2.0 / n as f32,
-                    cls: 1.0 / n as f32,
-                    dfl: 1.0,
-                    total: 4.0 / n as f32,
-                },
-                val: ValMetrics {
-                    map50: 0.1 * n as f32,
-                    map50_95: 0.05 * n as f32,
-                    precision: 0.5,
-                    recall: 0.4,
-                    per_class: vec![],
-                    best_f1_conf: None,
-                },
-                duration_s: 1.0,
-            })
+            let nf = n as f32;
+            let train_loss = Loss { box_: 2. / nf, cls: 1. / nf, dfl: 1., total: 4. / nf };
+            let val = ValMetrics {
+                map50: 0.1 * nf,
+                map50_95: 0.05 * nf,
+                precision: 0.5,
+                recall: 0.4,
+                per_class: vec![],
+                best_f1_conf: None,
+            };
+            EpochRecord::from(&Epoch { epoch: n, train_loss, val, duration_s: 1.0 })
         })
         .collect();
     let run_dir = dir.path().join("run");
@@ -114,25 +92,18 @@ fn eval_run_large_and_validation_plots_with_io_errors() {
         plots::plot_pr_curve(&weak, &COCO_CLASSES[..3]),
         plots::plot_pr_curve(&strong, &COCO_CLASSES[..3])
     );
-    assert!(
-        plots::plot_confusion_matrix(&strong, &COCO_CLASSES[..3], true)
-            .data
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .filter(|p| **p == [0x07, 0x36, 0x57])
-            .count()
-            > 8_000
-    );
+    let cm = plots::plot_confusion_matrix(&strong, &COCO_CLASSES[..3], true);
+    assert!(cm.data.as_chunks::<3>().0.iter().filter(|p| **p == [0x07, 0x36, 0x57]).count() > 8_000);
     for (name, draw) in Large::new().plots() {
         let img = draw();
         assert!((0.001..=1.0).contains(&drawn(&img)) && img == draw(), "{name}");
     }
 
-    // Validation plots + IO error fails before reading images
     let model = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap();
     model.eval();
-    let ds = shapes(3);
+    let ds: Arc<dyn Dataset> = Arc::new(
+        SyntheticDataset::new(shapes_cfg(3, 0, 64, 42, &["circle", "square"]), Split::Train).unwrap(),
+    );
     let ls = |p: &Path| {
         let mut v: Vec<_> = std::fs::read_dir(p).unwrap().map(|f| f.unwrap().path()).collect();
         v.sort();
@@ -155,16 +126,7 @@ fn eval_run_large_and_validation_plots_with_io_errors() {
     std::fs::create_dir_all(blocked.join(plots::F1_CURVE_FILE)).unwrap();
     let unread: Arc<dyn Dataset> = Arc::new(Unread(ds));
     for bad in [out.join(plots::PR_CURVE_FILE), blocked] {
-        assert_eq!(
-            validate_rect_detector(
-                &det,
-                unread.clone(),
-                &ValConfig { plots_dir: Some(bad), ..cfg.clone() },
-                false
-            )
-            .unwrap_err()
-            .code(),
-            "io_error"
-        );
+        let vc = ValConfig { plots_dir: Some(bad), ..cfg.clone() };
+        assert_eq!(validate_rect_detector(&det, unread.clone(), &vc, false).unwrap_err().code(), "io_error");
     }
 }

@@ -3,20 +3,16 @@
 //! causal empty rows, `GradScaler`, FD checks, `ForwardPlans`, `ModifiedInPlace`, `PoisonGuard`,
 //! storage-slot/preflight caps, determinism, VRAM audit, and mixed-dtype/non-contiguous edges.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Error as CoreError, Grads, Tensor, with_no_grad};
 use folo_gpu::{try_flash_attn_key_mask, try_vit_qkv_flash_attn_key_mask};
 
 mod dead_tiles;
 mod empty_rows;
 
-use super::{
-    PoisonGuard, PreflightCapGuard, SlotsCapGuard, TEST_LOCK, TcDevs, assert_all_zero, assert_bwd_coop_ops,
-    assert_deterministic, assert_modified_in_place, assert_plan_replays, assert_registered, check_grad,
-    check_grads, check_unscaled_grads, close, dev_randn, f32_bits, f32s, float_dtypes,
-    gpu_finite_diff_sampled, gpu_vec, leaf, maybe_leaf, measure_vram_delta, private_dev, private_no_f16_dev,
-    to_dev, trace_ops, zeros_on,
-};
+use crate::*;
+
+fn vit_mask(qkv: &Tensor, h: usize, m: &Tensor, sc: f32) -> Tensor {
+    try_vit_qkv_flash_attn_key_mask(qkv, h, m, sc).unwrap().unwrap()
+}
 
 fn vit_window_mask(gh: usize, gw: usize, ws: usize, nreg: usize) -> (usize, usize, Vec<f32>) {
     let (wh, ww) = (ws.min(gh), ws.min(gw));
@@ -279,20 +275,12 @@ fn flash_attn_key_mask_zero_leakage_empty_rows_and_dead_tiles() {
             for b in 0..bt {
                 for hi in 0..h {
                     if b % nw == 3 {
-                        let base = (b * h + hi) * nq * hd;
-                        assert!(
-                            ov[base..base + nq * hd].iter().all(|&x| x == 0.0)
-                                && dqv[base..base + nq * hd].iter().all(|&x| x == 0.0)
-                        );
+                        let r = (b * h + hi) * nq * hd..((b * h + hi) + 1) * nq * hd;
+                        assert!(ov[r.clone()].iter().all(|&x| x == 0.0) && dqv[r].iter().all(|&x| x == 0.0));
                     }
-                    for ki in 0..nkv {
-                        if !ok[(b % nw) * nkv + ki] {
-                            let base = ((b * h + hi) * nkv + ki) * hd;
-                            assert!(
-                                dkv[base..base + hd].iter().all(|&x| x == 0.0)
-                                    && dvv[base..base + hd].iter().all(|&x| x == 0.0)
-                            );
-                        }
+                    for ki in (0..nkv).filter(|&ki| !ok[(b % nw) * nkv + ki]) {
+                        let r = ((b * h + hi) * nkv + ki) * hd..((b * h + hi) * nkv + ki + 1) * hd;
+                        assert!(dkv[r.clone()].iter().all(|&x| x == 0.0) && dvv[r].iter().all(|&x| x == 0.0));
                     }
                 }
             }
@@ -423,15 +411,10 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_vit_qkv_and_edges() {
     let call = |q: &Tensor, m: &Tensor, sc: f32| try_flash_attn_key_mask(q, q, q, m, sc, false, 0, false);
     let (qg, mreq) = (leaf(&qc, tc.dev_tc, DType::F32), leaf(&mc, tc.dev_tc, DType::F32));
     assert!(call(&qc, &mc, 0.25).unwrap().is_none() && call(&qg, &mreq, 0.25).unwrap().is_none());
-    assert!(matches!(
-        call(&qg, &zeros_on([3, 8], DType::F32, tc.dev_tc), 0.25),
-        Err(CoreError::InvalidShape { .. })
-    ));
-    assert!(matches!(
-        call(&qg, &zeros_on([2, 9], DType::F32, tc.dev_tc), 0.25),
-        Err(CoreError::ShapeMismatch { .. })
-    ));
-    assert!(call(&qg, &zeros_on([2, 8], DType::F32, tc.dev_tc), f32::NAN).is_err());
+    let z = |s: [usize; 2]| zeros_on(s, DType::F32, tc.dev_tc);
+    assert!(matches!(call(&qg, &z([3, 8]), 0.25), Err(CoreError::InvalidShape { .. })));
+    assert!(matches!(call(&qg, &z([2, 9]), 0.25), Err(CoreError::ShapeMismatch { .. })));
+    assert!(call(&qg, &z([2, 8]), f32::NAN).is_err());
 
     // 3. Packed ViT QKV masked attention parity + dispatch + plans + inplace + zero-dim + mixed F32 grad + boundary mask.
     let (bt, h, hd, c, sc) = (2 * nw, 6usize, 64usize, 384usize, 0.125f32);
@@ -445,8 +428,7 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_vit_qkv_and_edges() {
     for (lbl, dev, ctx, dt, is_tc) in tc.all_runs(Some((dev_nof16, &*ctx_nof16)), true) {
         let (qg, mg, gog) =
             (leaf(&qkv_c, dev, dt), gpu_vec(mv.clone(), [nw, seq], dev, DType::F32), to_dev(&go_c, dev, dt));
-        let (og, fops) =
-            trace_ops(ctx, || try_vit_qkv_flash_attn_key_mask(&qg, h, &mg, sc).unwrap().unwrap());
+        let (og, fops) = trace_ops(ctx, || vit_mask(&qg, h, &mg, sc));
         let (gg, bops) = trace_ops(ctx, || og.backward_with(&gog).unwrap());
         let tol = if dt == DType::F16 { 2e-2 } else { 5e-4 };
         close(&og, &o_ref, tol, lbl);
@@ -474,20 +456,13 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_vit_qkv_and_edges() {
     for mut_m in [true, false] {
         let qkv = dev_randn([4, 16, 192], 0.5, tc.dev_tc, DType::F32, &mut rng).requires_grad_();
         let m = gpu_vec(rand_mask(2, 16, false, &mut rng), [2, 16], tc.dev_tc, DType::F32);
-        let o = try_vit_qkv_flash_attn_key_mask(&qkv, 4, &m, 0.25).unwrap().unwrap();
+        let o = vit_mask(&qkv, 4, &m, 0.25);
         assert_modified_in_place(if mut_m { &m } else { &o }, &o.sum_all().unwrap());
     }
     let qkv0 = zeros_on([0, 16, 192], dt, tc.dev_tc).requires_grad_();
-    let o0 = try_vit_qkv_flash_attn_key_mask(&qkv0, 4, &zeros_on([0, 16], DType::F32, tc.dev_tc), 0.25)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (
-            o0.numel(),
-            o0.backward_with(&zeros_on([0, 16, 64], dt, tc.dev_tc)).unwrap().get(&qkv0).unwrap().numel()
-        ),
-        (0, 0)
-    );
+    let o0 = vit_mask(&qkv0, 4, &zeros_on([0, 16], DType::F32, tc.dev_tc), 0.25);
+    let g0 = o0.backward_with(&zeros_on([0, 16, 64], dt, tc.dev_tc)).unwrap();
+    assert_eq!((o0.numel(), g0.get(&qkv0).unwrap().numel()), (0, 0));
 
     if tc.has_f16() {
         for (lbl, dev, _, _, _) in tc.all_runs(None, true).into_iter().filter(|r| r.3 == DType::F16) {
@@ -506,9 +481,7 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_vit_qkv_and_edges() {
             let m4 = gpu_vec(vec![0.0, 0.0, -1e9, -1e9], [1, 4], dev, DType::F32);
             let mut g4 = vec![0.0f32; 64];
             g4[..16].fill(65536.0);
-            let grp = try_vit_qkv_flash_attn_key_mask(&qkv, 1, &m4, 0.25)
-                .unwrap()
-                .unwrap()
+            let grp = vit_mask(&qkv, 1, &m4, 0.25)
                 .backward_with(&gpu_vec(g4, [1, 4, 16], dev, DType::F32))
                 .unwrap();
             assert_eq!(grp.get(&qkv).unwrap().dtype(), DType::F16);
@@ -531,24 +504,8 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_vit_qkv_and_edges() {
     }
 
     // Non-contiguous/offset boundary key_mask (`-1e-6`, `-MIN_POSITIVE`, `-0.0`, `+0.0`).
-    let mv_b = vec![
-        -1e-6,
-        -f32::MIN_POSITIVE,
-        -0.0,
-        0.0,
-        1e-6,
-        42.0,
-        -1e9,
-        0.25,
-        0.0,
-        -1e-6,
-        0.5,
-        -f32::MIN_POSITIVE,
-        -0.0,
-        1.0,
-        -1e-3,
-        0.0,
-    ];
+    let mn = -f32::MIN_POSITIVE;
+    let mv_b = vec![-1e-6, mn, -0.0, 0.0, 1e-6, 42.0, -1e9, 0.25, 0.0, -1e-6, 0.5, mn, -0.0, 1.0, -1e-3, 0.0];
     let mut big = vec![-999.0f32; 50];
     for (w, k) in (0..2).flat_map(|w| (0..8).map(move |k| (w, k))) {
         big[(k + 1) * 5 + (w + 2)] = mv_b[w * 8 + k];
@@ -560,8 +517,7 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_vit_qkv_and_edges() {
         .unwrap()
         .transpose(0, 1)
         .unwrap();
-    let m_c = gpu_vec(mv_b.clone(), [2, 8], tc.dev_tc, DType::F32);
-    let sc32 = 32.0f32.powf(-0.5);
+    let (m_c, sc32) = (gpu_vec(mv_b.clone(), [2, 8], tc.dev_tc, DType::F32), 32.0f32.powf(-0.5));
     let (qc, kc, vc, oref, goc, gr) =
         mk_qkv((4, 2, 8, 8, 32), &mv_b, 2, (sc32, false, 0, true), (0.6, 0.5), &mut rng);
     let [qg, kg, vg] = [&qc, &kc, &vc].map(|t| leaf(t, tc.dev_tc, DType::F32));
@@ -576,10 +532,7 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_vit_qkv_and_edges() {
         "boundary bwd",
     );
     let qkvg = dev_randn([4, 8, 192], 0.5, tc.dev_tc, DType::F32, &mut rng).requires_grad_();
-    assert_eq!(
-        f32_bits(&try_vit_qkv_flash_attn_key_mask(&qkvg, 2, &m_nc, sc32).unwrap().unwrap()),
-        f32_bits(&try_vit_qkv_flash_attn_key_mask(&qkvg, 2, &m_c, sc32).unwrap().unwrap())
-    );
+    assert_eq!(f32_bits(&vit_mask(&qkvg, 2, &m_nc, sc32)), f32_bits(&vit_mask(&qkvg, 2, &m_c, sc32)));
     tc.assert_all_registered(&ctx_nof16);
 }
 
@@ -609,13 +562,8 @@ fn flash_attn_key_mask_zero_dim_poison_and_caps() {
 
         let [qb, kb, vb] = [(); 3].map(|_| zeros_on([0, 2, 4, 16], dt, dev).requires_grad_());
         let ob = fa_mask(&qb, &kb, &vb, &zeros_on([0, 4], DType::F32, dev), (0.25, false, 0, false));
-        assert_eq!(
-            (
-                ob.numel(),
-                ob.backward_with(&zeros_on([0, 2, 4, 16], dt, dev)).unwrap().get(&qb).unwrap().numel()
-            ),
-            (0, 0)
-        );
+        let gb = ob.backward_with(&zeros_on([0, 2, 4, 16], dt, dev)).unwrap();
+        assert_eq!((ob.numel(), gb.get(&qb).unwrap().numel()), (0, 0));
 
         let (nw, seq, mv) = vit_window_mask(13, 13, 10, 4);
         let (qc, kc, vc, oref, goc, gr) =
@@ -637,44 +585,43 @@ fn flash_attn_key_mask_zero_dim_poison_and_caps() {
     let [q, k, v] = [(); 3].map(|_| dev_randn([4, 2, 32, 64], 0.6, dev, cdt, &mut rng).requires_grad_());
     let qkv = dev_randn([4, 32, 384], 0.5, dev, cdt, &mut rng).requires_grad_();
     let m = gpu_vec(rand_mask(2, 32, false, &mut rng), [2, 32], dev, DType::F32);
+    let try_fa = |bnhd| try_flash_attn_key_mask(&q, &k, &v, &m, 0.125, false, 0, bnhd).unwrap();
+    let try_vit = || try_vit_qkv_flash_attn_key_mask(&qkv, 2, &m, 0.125).unwrap();
     {
         let _c8 = SlotsCapGuard::set(Some(8));
-        let o = try_flash_attn_key_mask(&q, &k, &v, &m, 0.125, false, 0, true).unwrap().unwrap();
+        let o = try_fa(true).unwrap();
         let g = o.backward_with(&dev_randn(o.dims(), 0.5, dev, cdt, &mut rng)).unwrap();
         assert!(g.get(&q).is_some() && g.get(&k).is_some() && g.get(&v).is_some());
-        let op = try_vit_qkv_flash_attn_key_mask(&qkv, 2, &m, 0.125).unwrap().unwrap();
+        let op = try_vit().unwrap();
         assert!(
             op.backward_with(&dev_randn([4, 32, 128], 0.5, dev, cdt, &mut rng)).unwrap().get(&qkv).is_some()
         );
     }
     {
         let _c7 = SlotsCapGuard::set(Some(7));
-        assert!(try_flash_attn_key_mask(&q, &k, &v, &m, 0.125, false, 0, false).unwrap().is_none());
-        assert!(try_vit_qkv_flash_attn_key_mask(&qkv, 2, &m, 0.125).unwrap().is_none());
+        assert!(try_fa(false).is_none() && try_vit().is_none());
         assert!(
             try_flash_attn_key_mask(&q, &k.detach(), &v.detach(), &m, 0.125, false, 0, false)
                 .unwrap()
                 .is_some()
         );
-        with_no_grad(|| assert!(try_vit_qkv_flash_attn_key_mask(&qkv, 2, &m, 0.125).unwrap().is_some()));
+        with_no_grad(|| assert!(try_vit().is_some()));
     }
     {
         let _c4 = SlotsCapGuard::set(Some(4));
-        with_no_grad(|| {
-            assert!(try_flash_attn_key_mask(&q, &k, &v, &m, 0.125, false, 0, false).unwrap().is_none());
-            assert!(try_vit_qkv_flash_attn_key_mask(&qkv, 2, &m, 0.125).unwrap().is_none());
-        });
+        with_no_grad(|| assert!(try_fa(false).is_none() && try_vit().is_none()));
     }
     if cdt == DType::F16 {
         let bytes = (4 * 2 * 32 * 64 * 2) as u64;
-        let run = || try_flash_attn_key_mask(&q, &k, &v, &m, 0.125, false, 0, false).unwrap();
         {
             let _cap = PreflightCapGuard::set(bytes);
-            assert!(run().is_none() && with_no_grad(run).is_some());
+            assert!(try_fa(false).is_none() && with_no_grad(|| try_fa(false)).is_some());
         }
         let _cap = PreflightCapGuard::set(2 * bytes);
-        let g =
-            run().unwrap().backward_with(&dev_randn([4, 2, 32, 64], 0.5, dev, DType::F32, &mut rng)).unwrap();
+        let g = try_fa(false)
+            .unwrap()
+            .backward_with(&dev_randn([4, 2, 32, 64], 0.5, dev, DType::F32, &mut rng))
+            .unwrap();
         assert!([&q, &k, &v].iter().all(|t| g.get(t).unwrap().dtype() == DType::F16));
     }
 }

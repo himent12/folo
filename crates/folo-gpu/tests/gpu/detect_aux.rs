@@ -1,19 +1,13 @@
 //! Integration tests for fused GPU auxiliary detection losses directly on `folo_gpu::detect::Assignment`:
 //! `iou_quality_loss` and `go_lsd_loss`.
 
-use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
-use folo_core::{DType, Device, Error as CoreError, Tensor};
 use folo_gpu::GpuContext;
 use folo_gpu::detect::{
     AnchorTable, Assignment, ImageGt, detection_loss_with_assignment, go_lsd_loss, iou_quality_loss,
 };
 
-use crate::{
-    TEST_LOCK, assert_all_zero, assert_ops, assert_registered, check_grad, close, cpu_dfl_side, f32s,
-    gpu_vec, leaf, leaf_vec, loss_settings, make_grid_anchors, private_no_f16_dev, quant_f16, rounded,
-    shared_gpu_locked, sigmoid_cpu, to_dev, trace_ops,
-};
+use crate::*;
 
 struct DetFixture {
     b: usize,
@@ -88,19 +82,6 @@ impl DetFixture {
     }
 }
 
-fn dt_pairs(f16: bool) -> &'static [(DType, DType)] {
-    if f16 {
-        &[
-            (DType::F32, DType::F32),
-            (DType::F16, DType::F32),
-            (DType::F32, DType::F16),
-            (DType::F16, DType::F16),
-        ]
-    } else {
-        &[(DType::F32, DType::F32)]
-    }
-}
-
 #[track_caller]
 fn assert_zero_lg(loss: &Tensor, lf: &Tensor) {
     assert_eq!(loss.item::<f32>().unwrap(), 0.0);
@@ -124,8 +105,8 @@ fn check_aux(
     assert_eq!(loss.dtype(), DType::F32);
     let gv = loss.item::<f32>().unwrap();
     assert!((gv - rv).abs() <= vt + 1e-3 * rv.abs(), "{fk}: {gv} vs {rv}");
-    let (gs, bops) =
-        trace_ops(ctx, || loss.backward_with(&Tensor::scalar(up).to_device(dev).unwrap()).unwrap());
+    let up_g = scalar_on(up, dev, DType::F32);
+    let (gs, bops) = trace_ops(ctx, || loss.backward_with(&up_g).unwrap());
     assert!(gs.get(&bg).is_none());
     let da = gs.get(&ag).unwrap();
     assert_eq!(da.dtype(), ad);

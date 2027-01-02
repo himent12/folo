@@ -1,12 +1,8 @@
 //! int8 inference of the v1 backbone and neck (docs/MODEL.md §9.6): fake-quant parity,
 //! thread determinism, selective f32 sensitivity, scratch pool reuse, and fused CPU attention.
 
-use crate::common::{
-    assert_bits_eq, assert_int8_steps_match, assert_slice_bits_eq, calibrate_v1, check_v1_fq_exec, f32s,
-    max_abs_diff, pool, rand_img_tensor, run_cpu_pool,
-};
+use crate::*;
 use folo_core::rng::Rng;
-use folo_core::{Tensor, no_grad};
 use folo_nn::Forward;
 use folo_vision::model::quant::{self, Calibration, FakeQuant, Int8Plan, Method};
 use folo_vision::model::{FoloModel, ModelConfig};
@@ -15,10 +11,7 @@ fn model(seed: u64) -> FoloModel {
     let mut c = ModelConfig::new("n", 4).unwrap();
     c.bn_momentum = 0.999;
     let mut m = FoloModel::with_rng(c, &mut Rng::seed(seed)).unwrap();
-    {
-        let _g = no_grad();
-        m.forward(&rand_img_tensor(2, 64, 64, seed + 100)).unwrap();
-    }
+    ng(|| m.forward(&rand_img_tensor(2, 64, 64, seed + 100)).unwrap());
     m.fuse().unwrap();
     m
 }
@@ -56,36 +49,22 @@ fn int8_fake_quant_parity_mixed_f32_and_metadata_invalidation() {
     let (mut m_det, x_det) = (model(3), rand_img_tensor(1, 96, 64, 4));
     m_det.set_int8(Some(calibrated(&m_det, &x_det))).unwrap();
     assert_thread_det(&m_det, &x_det, (1, 7), "int8 forward");
-    {
-        let _g = no_grad();
+    ng(|| {
         let q = m_det.forward(&x_det).unwrap().box_raw;
         m_det.set_int8(None).unwrap();
         assert!(max_abs_diff(&m_det.forward(&x_det).unwrap().box_raw, &q) > 1e-2);
-    }
+    });
 
     // Mixed f32 subgraphs + all-f32 bit-exact + v1 vs v2 calibration versions
-    for (tag, extra, p5) in [
-        (
-            "psa_p5",
-            &[
-                "backbone.psa.cv1",
-                "backbone.psa.block0.attn.qkv",
-                "backbone.psa.block0.attn.proj",
-                "backbone.psa.cv2",
-            ][..],
-            true,
-        ),
-        (
-            "bottleneck",
-            &[
-                "backbone.stage2.block0.cv1",
-                "backbone.stage2.block0.cv2",
-                "neck.out4.block0.cv1",
-                "neck.out5.cv2",
-            ],
-            false,
-        ),
-    ] {
+    let psa_ex = [
+        "backbone.psa.cv1",
+        "backbone.psa.block0.attn.qkv",
+        "backbone.psa.block0.attn.proj",
+        "backbone.psa.cv2",
+    ];
+    let bn_ex =
+        ["backbone.stage2.block0.cv1", "backbone.stage2.block0.cv2", "neck.out4.block0.cv1", "neck.out5.cv2"];
+    for (tag, extra, p5) in [("psa_p5", &psa_ex[..], true), ("bottleneck", &bn_ex[..], false)] {
         let mut cal = if p5 { base.clone().with_p5_tail_f32(&m) } else { base.clone() };
         cal.f32_convs.extend(extra.iter().map(|s| (*s).to_string()));
         check_v1_fq_exec(&m, &x, &cal, tag);
@@ -98,10 +77,7 @@ fn int8_fake_quant_parity_mixed_f32_and_metadata_invalidation() {
         all_f32.ranges.keys().cloned().chain(["backbone.psa.block0.attn.qkv".into()]).collect();
     let mut m_all = model(1);
     m_all.set_int8(Some(all_f32)).unwrap();
-    {
-        let _g = no_grad();
-        assert_bits_eq(&m.forward(&x).unwrap().box_raw, &m_all.forward(&x).unwrap().box_raw, "all-f32");
-    }
+    ng(|| assert_bits_eq(&m.forward(&x).unwrap().box_raw, &m_all.forward(&x).unwrap().box_raw, "all-f32"));
     let mut cal_v2 = Calibration { u8_stem: false, channel_ranges: Default::default(), ..base };
     if let Some(r) = cal_v2.ranges.get_mut("backbone.stage4.cv2") {
         *r = [r[0] * 4.0, r[1] * 4.0];
@@ -141,10 +117,8 @@ fn int8_fake_quant_parity_mixed_f32_and_metadata_invalidation() {
     )
     .unwrap();
     cal.store(&mut meta).unwrap();
-    assert_eq!(
-        Calibration::from_metadata(&folo_nn::io::Metadata::from_map(&meta.to_map()).unwrap()).unwrap(),
-        Some(cal.clone())
-    );
+    let rt = folo_nn::io::Metadata::from_map(&meta.to_map()).unwrap();
+    assert_eq!(Calibration::from_metadata(&rt).unwrap(), Some(cal.clone()));
 
     let mut other = model(9);
     assert!(other.set_int8(Some(cal.clone())).unwrap_err().to_string().contains("other weights"));
@@ -169,13 +143,8 @@ fn int8_fake_quant_parity_mixed_f32_and_metadata_invalidation() {
     fresh.backbone.down2.conv.bias.as_ref().unwrap().copy_from(&shifted_b).unwrap();
     fresh.set_int8(Some(cal_nw.clone())).unwrap();
     assert_bits_eq(&m5.forward(&x64).unwrap().box_raw, &fresh.forward(&x64).unwrap().box_raw, "repack");
-    assert!(
-        folo_vision::Predictor::with_precision(m5, Default::default(), folo_vision::Precision::F32)
-            .unwrap()
-            .model()
-            .int8()
-            .is_none()
-    );
+    let pf32 = Predictor::with_precision(m5, Default::default(), folo_vision::Precision::F32).unwrap();
+    assert!(pf32.model().int8().is_none());
 }
 
 #[test]

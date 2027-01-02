@@ -1,20 +1,13 @@
 //! GPU integration tests for fused `Tensor::peak_suppress` forward + atomic-free backward.
 
 use folo_core::backend::Backend;
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, with_no_grad};
 use folo_gpu::kernels::peak_suppress::{
     PeakSuppressConfig, PeakSuppressGradOut, peak_suppress_backward as kernel_peak_suppress_backward,
 };
 use folo_gpu::kernels::strided;
 use folo_gpu::{DType as GpuDType, GpuBackend, tensor_from_buffer};
 
-use super::{
-    PoisonGuard, TEST_LOCK, assert_all_zero, assert_nan_pattern_matches, assert_ops, check_grad, check_grads,
-    check_replay, close, cpu_leaf, dev_unif, f32s, float_dtypes, from_storage_t, full_on,
-    gpu_finite_diff_sampled, gpu_vec, leaf, maybe_leaf, private_dev, private_dev_with_buffers,
-    private_no_f16_dev, quant_f16, rand_u, rounded, rounded_leaf, to_dev, trace_ops, zeros_on,
-};
+use crate::*;
 
 fn fd_ps(cls: &Tensor, alpha: &Tensor, gate: &Tensor, label: &str) {
     let w = to_dev(&Tensor::randn(cls.dims(), 0.0, 1.0, &mut Rng::seed(8088)), cls.device(), DType::F32);
@@ -181,21 +174,15 @@ fn peak_suppress_parity_fd_ties_nan_scaler_and_nof16() {
 
     let (cls_ni, dy_1) = (Tensor::full([1, 1, 3, 3], f32::NEG_INFINITY), Tensor::ones([1, 1, 3, 3]));
     let (cc_ni, cg_ni) = (cpu_leaf(&cls_ni), leaf(&cls_ni, dev, DType::F32));
+    let gg_ni = cg_ni
+        .peak_suppress(&at_g, &gate_tie.to_device(dev).unwrap())
+        .unwrap()
+        .backward_with(&dy_1.to_device(dev).unwrap())
+        .unwrap();
+    let gc_ni = cc_ni.peak_suppress(&alpha_tie, &gate_tie).unwrap().backward_with(&dy_1).unwrap();
     assert_nan_pattern_matches(
-        cg_ni
-            .peak_suppress(&at_g, &gate_tie.to_device(dev).unwrap())
-            .unwrap()
-            .backward_with(&dy_1.to_device(dev).unwrap())
-            .unwrap()
-            .get(&cg_ni)
-            .unwrap(),
-        cc_ni
-            .peak_suppress(&alpha_tie, &gate_tie)
-            .unwrap()
-            .backward_with(&dy_1)
-            .unwrap()
-            .get(&cc_ni)
-            .unwrap(),
+        gg_ni.get(&cg_ni).unwrap(),
+        gc_ni.get(&cc_ni).unwrap(),
         1e-5,
         1e-5,
         "all -Inf",

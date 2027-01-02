@@ -1,17 +1,8 @@
 //! GPU integration tests for differentiable fused pairwise geometric relation bias (`try_sparse_geo_bias`).
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Error as CoreError, Tensor, with_no_grad};
 use folo_gpu::try_sparse_geo_bias;
 
-use super::{
-    PoisonGuard, PreflightCapGuard, TEST_LOCK, assert_deterministic, assert_modified_in_place,
-    assert_nan_pattern_matches, assert_ops, assert_registered, assert_slice_close, assert_vram_less,
-    check_grad, check_named_grads, check_nan_grads, check_replay, check_unscaled_grads, cpu_leaf, dev_unif,
-    f32_bits, f32s, full_on, gpu_finite_diff_sampled, leaf, leaf_vec, maybe_leaf, maybe_leaf_cpu, nc_leaf_t,
-    nc_pad_leaf, nc_view_t, private_dev_with_buffers, private_no_f16_dev, rand_u, rounded, to_dev, to_f32_t,
-    trace_ops, zeros_on,
-};
+use crate::*;
 
 fn geo(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor) -> Tensor {
     try_sparse_geo_bias(boxes, w1, b1, w2).unwrap().unwrap()
@@ -172,34 +163,11 @@ fn sparse_geo_bias_parity_dtypes_shapes_noncontig_and_nof16() {
     let ync = geo(&bv.narrow(0, 1, 2).unwrap(), &w1v, &b1v, &w2v);
     let gnc = ync.backward_with(&nc_view_t(&uc, 2, 3, dev)).unwrap();
     assert_slice_close(&f32s(&ync), &f32s(&yr), 5e-5, 5e-5, "nc fwd");
-    assert_slice_close(
-        &f32s(&gnc.get(&bs).unwrap().transpose(1, 2).unwrap().narrow(0, 1, 2).unwrap()),
-        &f32s(gr.get(&br).unwrap()),
-        5e-4,
-        5e-4,
-        "nc db",
-    );
-    assert_slice_close(
-        &f32s(&gnc.get(&w1s).unwrap().narrow(0, 2, 16).unwrap()),
-        &f32s(gr.get(&w1r).unwrap()),
-        1e-3,
-        1e-3,
-        "nc w1",
-    );
-    assert_slice_close(
-        &f32s(&gnc.get(&b1s).unwrap().narrow(0, 3, 16).unwrap()),
-        &f32s(gr.get(&b1r).unwrap()),
-        1e-3,
-        1e-3,
-        "nc b1",
-    );
-    assert_slice_close(
-        &f32s(&gnc.get(&w2s).unwrap().t().unwrap()),
-        &f32s(gr.get(&w2r).unwrap()),
-        1e-3,
-        1e-3,
-        "nc w2",
-    );
+    let chk = |g: Tensor, r: &Tensor, t, l| assert_slice_close(&f32s(&g), &f32s(gr.get(r).unwrap()), t, t, l);
+    chk(gnc.get(&bs).unwrap().transpose(1, 2).unwrap().narrow(0, 1, 2).unwrap(), &br, 5e-4, "nc db");
+    chk(gnc.get(&w1s).unwrap().narrow(0, 2, 16).unwrap(), &w1r, 1e-3, "nc w1");
+    chk(gnc.get(&b1s).unwrap().narrow(0, 3, 16).unwrap(), &b1r, 1e-3, "nc b1");
+    chk(gnc.get(&w2s).unwrap().t().unwrap(), &w2r, 1e-3, "nc w2");
 
     assert!(try_sparse_geo_bias(&bxc, &w1c, &b1c, &w2c).unwrap().is_none());
     let bxg = to_dev(&bxc, dev, DType::F32);

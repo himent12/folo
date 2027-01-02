@@ -2,15 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::common::gpu::{
-    assert_gpu_resume_bit_exact, close_scale, f32s, gpu_train_cfg, gpu_with_tc, log_messages, on_dev,
-    stopping_opts, synth_data, trace_ops,
-};
+use crate::*;
 use folo_api::RunEvent;
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
-use folo_nn::Module;
-use folo_test_support::TestDir;
 use folo_vision::decode::make_anchors;
 use folo_vision::loss::distill::{cwd_loss, distill_loss_fused, fused_supported, vfm_cosine_loss};
 use folo_vision::loss::{
@@ -144,19 +137,14 @@ fn gpu_distill_tensor_and_fused_parity_f16_large_logits_and_dispatch() {
     let ((b, al), ((sbl, scl), (_, tcl))) = ((2, 300), (raw(31, 2, 3, 300), raw(32, 2, 3, 300)));
     for (off, dt, temp) in [(2048.0, DType::F16, 4.0), (16_777_216.0, DType::F32, 3.0)] {
         let pat = |o: f32| {
-            Tensor::from_vec(
-                (0..b * 4 * R * al).map(|i| o - ((i / al + i) % 3) as f32).collect(),
-                [b, 4 * R, al],
-            )
-            .unwrap()
-            .to_dtype(dt)
-            .unwrap()
+            let v: Vec<f32> = (0..b * 4 * R * al).map(|i| o - ((i / al + i) % 3) as f32).collect();
+            Tensor::from_vec(v, [b, 4 * R, al]).unwrap().to_dtype(dt).unwrap()
         };
         let (tcd, cfg) =
             (tcl.to_dtype(dt).unwrap(), DistillConfig { temperature: temp, ..DistillConfig::new("t") });
         same_term(
             &term(dev, true, [&sbl, &scl], [&pat(off), &tcd], &cfg),
-            &term(Device::Cpu, false, [&sbl, &scl], [&pat(0.0), &tcd], &cfg),
+            &term(Device::Cpu, false, [&sbl, &scl], [&pat(0.), &tcd], &cfg),
             1e-5,
             "large offset",
         );
@@ -208,8 +196,8 @@ fn gpu_distill_edge_cases_f16_seed_validation_and_amp_teacher_run() {
     for (temp, gain, se, te, finite, rel) in [
         (0.5, 1.5, vec![], s0(2e38), false, 1e-5),
         (4.0, 1.5, vec![], s0(-3.2e38), true, 1e-5),
-        (4.0, 1.5, vec![(5, 2e38), (69, -2e38)], vec![(5, 0.0), (69, -160.0)], true, 1e-5),
-        (1.0, 1.5, vec![(5, 2e38), (69, -2e38)], vec![(5, 0.0), (69, 0.0)], false, 1e-5),
+        (4.0, 1.5, vec![(5, 2e38), (69, -2e38)], vec![(5, 0.), (69, -160.)], true, 1e-5),
+        (1.0, 1.5, vec![(5, 2e38), (69, -2e38)], vec![(5, 0.), (69, 0.)], false, 1e-5),
         (8e37, 1.2e-38, vec![], vec![(5, 2e38), (69, -2e38)], true, 1e-3),
     ] {
         let edit = |t: &Tensor, e: &[(usize, f32)]| {
@@ -217,11 +205,12 @@ fn gpu_distill_edge_cases_f16_seed_validation_and_amp_teacher_run() {
             e.iter().for_each(|&(i, x)| v[i] = x);
             Tensor::from_vec(v, t.dims()).unwrap()
         };
+        let c = DistillConfig { temperature: temp, dfl_gain: gain, ..DistillConfig::new("t") };
         check_finite_pair(
             dev,
             [&edit(&sbe, &se), &sce],
             [&edit(&tbe, &te), &tce],
-            &DistillConfig { temperature: temp, dfl_gain: gain, ..DistillConfig::new("t") },
+            &c,
             (finite, rel, false),
             "f32 edge",
         );
@@ -232,10 +221,10 @@ fn gpu_distill_edge_cases_f16_seed_validation_and_amp_teacher_run() {
         (
             DistillConfig { cls_gain: 1e38, ..DistillConfig::new("t") },
             [&sb4, &Tensor::zeros([4, 1, 8])],
-            [&tb4, &Tensor::full([4, 1, 8], 1.0)],
+            [&tb4, &Tensor::full([4, 1, 8], 1.)],
         ),
         (
-            DistillConfig { dfl_gain: 1e38, temperature: 1.0, ..DistillConfig::new("t") },
+            DistillConfig { dfl_gain: 1e38, temperature: 1., ..DistillConfig::new("t") },
             [&sb4, &sc4],
             [&near, &tc4],
         ),
@@ -297,11 +286,8 @@ fn gpu_distill_edge_cases_f16_seed_validation_and_amp_teacher_run() {
 
 #[test]
 fn gpu_cwd_vfm_p3_p4_p5_relation_fused_kernels_and_amp_resume() {
-    use crate::common::{shapes_cfg, write_vfm_bank, yolo_data};
-
     let Some((dev, ctx, _g)) = gpu_with_tc(false) else { return };
-    let tc = ctx.caps().coop_f16;
-    let has_f16 = ctx.caps().shader_f16;
+    let (tc, has_f16) = (ctx.caps().coop_f16, ctx.caps().shader_f16);
 
     // 1. Dual-scale VFM P4+P5 parity + v1/v2 F32/AMP trainer runs
     let (mut rng, (b, c4, c5, cv)) = (Rng::seed(901), (2, 12, 16, 8));

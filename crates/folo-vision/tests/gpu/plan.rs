@@ -1,10 +1,7 @@
 //! Recorded GPU forwards (`folo_gpu::ForwardPlans` behind a fused eval-mode `FoloModel`).
 
-use crate::common::gpu::{f32s, gpu_modes, rand_input, with_locked_gpu};
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use crate::*;
 use folo_gpu::GpuContext;
-use folo_nn::Module;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::model::{FoloModel, HeadMode, ImageCandidates, ModelConfig};
 use folo_vision::nms::NmsConfig;
@@ -105,7 +102,6 @@ fn dense_and_candidate_first_forward_plans_retirement_threads_refusals_and_rereg
         }
         ctx.set_tensor_cores(tc);
 
-        // Alternating shapes/models, held output safety, and O2O/O2M switching
         let (a, b) = (model(dev, 4, 0), model(dev, 4, 1));
         let xs =
             [rand_input([1, 3, 64, 64], 1, dev, DType::F32), rand_input([1, 3, 32, 96], 2, dev, DType::F32)];
@@ -130,10 +126,9 @@ fn dense_and_candidate_first_forward_plans_retirement_threads_refusals_and_rereg
                 assert_eq!(bits(&a, &y), wy);
             }
         }
-        assert_eq!(
-            f32s(&held.box_raw).into_iter().chain(f32s(&held.cls_raw)).map(f32::to_bits).collect::<Vec<_>>(),
-            want[0][0]
-        );
+        let hb: Vec<_> =
+            f32s(&held.box_raw).into_iter().chain(f32s(&held.cls_raw)).map(f32::to_bits).collect();
+        assert_eq!(hb, want[0][0]);
 
         let mut cfg = ModelConfig::new("n", 4).unwrap();
         cfg.head = "o2o".into();
@@ -145,10 +140,10 @@ fn dense_and_candidate_first_forward_plans_retirement_threads_refusals_and_rereg
         let o2m = unplanned(&mo, &xs[0]);
         assert_ne!(o2o, o2m);
         for _ in 0..3 {
-            mo.set_head_mode(HeadMode::O2o).unwrap();
-            assert_eq!(bits(&mo, &xs[0]), o2o);
-            mo.set_head_mode(HeadMode::O2m).unwrap();
-            assert_eq!(bits(&mo, &xs[0]), o2m);
+            for (mode, exp) in [(HeadMode::O2o, &o2o), (HeadMode::O2m, &o2m)] {
+                mo.set_head_mode(mode).unwrap();
+                assert_eq!(&bits(&mo, &xs[0]), exp);
+            }
         }
         assert!(mo.plan_replays() >= 2);
 
@@ -214,26 +209,19 @@ fn dense_and_candidate_first_forward_plans_retirement_threads_refusals_and_rereg
         let check_refusal = |setup: &mut dyn FnMut(&mut FoloModel) -> Tensor| {
             let mut m = model(dev, 4, 0);
             let input = setup(&mut m);
-            (0..4).for_each(|_| {
-                let _ = m.forward(&input).unwrap();
-            });
+            (0..4).for_each(|_| drop(m.forward(&input).unwrap()));
             assert_eq!(m.plan_replays(), 0);
         };
         check_refusal(&mut |m| {
             m.train();
             x9.clone()
         });
-        ctx.trace_begin();
-        check_refusal(&mut |_| x9.clone());
-        let _ = ctx.trace_end();
+        trace_ops(&ctx, || check_refusal(&mut |_| x9.clone()));
         folo_core::with_grad(|| check_refusal(&mut |_| x9.detach().requires_grad_()));
         let pred = Predictor::new(bare(dev, 4, 0), PredictConfig::default()).unwrap();
-        (0..4).for_each(|_| {
-            let _ = pred.model().forward(&x9).unwrap();
-        });
+        (0..4).for_each(|_| drop(pred.model().forward(&x9).unwrap()));
         assert!(pred.model().plan_replays() > 0);
 
-        // Candidate-first threshold plans, overflow fallback, and re-registered context refresh
         let (mc, rc) = (scored(model(dev, 4, 0)), scored(bare(dev, 4, 0)));
         let x13 = rand_input([1, 3, 64, 64], 13, dev, DType::F32);
         let (ca, cb) = (low_conf(0.45, BoxFusion::None), low_conf(0.5, BoxFusion::None));
@@ -258,11 +246,8 @@ fn dense_and_candidate_first_forward_plans_retirement_threads_refusals_and_rereg
         let (dev7, nms, mut first) = (Device::Gpu(7), low_conf(0.3, BoxFusion::Dfl), None);
         for _ in 0..2 {
             folo_gpu::register(GpuContext::new().unwrap(), dev7).unwrap();
-            let got = cand_bits(
-                &scored(model(dev7, 4, 0))
-                    .predict_candidates(&rand_input([1, 3, 64, 96], 12, dev7, DType::F32), &nms)
-                    .unwrap(),
-            );
+            let x7 = rand_input([1, 3, 64, 96], 12, dev7, DType::F32);
+            let got = cand_bits(&scored(model(dev7, 4, 0)).predict_candidates(&x7, &nms).unwrap());
             assert!(got[0].len() > 5);
             if let Some(w) = &first {
                 assert_eq!(&got, w);

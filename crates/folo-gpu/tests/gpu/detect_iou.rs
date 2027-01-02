@@ -2,16 +2,11 @@
 //! and `folo_gpu::detect_decode_sites_with_iou`: parity vs CPU across alphas/nc/dtypes/`!shader_f16`,
 //! ties/NaN/Inf/zero/saturated anchors, `ForwardPlans` dispatch checks, and backend validation.
 
+use folo_core::DetectDecode;
 use folo_core::backend::{Backend, DETECT_RECORD_WORDS};
-use folo_core::rng::Rng;
-use folo_core::{DType, DetectDecode, Device, Error as CoreError, Tensor};
 use folo_gpu::{GpuBackend, detect_decode_sites_with_iou};
 
-use super::{
-    TEST_LOCK, assert_ops, check_replay_eq, cpu_dfl_side, dev_unif, expected_detect_winners, f32s,
-    float_dtypes, full_on, gather_site_levels, gpu_vec, make_anchors, private_dev_with_buffers,
-    private_no_f16_dev, rand_u, rounded, site_parts, to_dev, zeros_on,
-};
+use crate::*;
 
 type DetectRec = (u32, u32, f32, [f32; 4]);
 type IouInputs<'a> = (&'a [f32], &'a [f32], Option<&'a [f32]>, &'a [f32]);

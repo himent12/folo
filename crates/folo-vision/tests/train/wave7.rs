@@ -3,19 +3,13 @@
 
 use std::sync::Arc;
 
-use crate::common::{
-    assert_ckpts_eq, assert_close_scale, assert_frontier_v2_gauge_norm_and_fuse, assert_gauge_norms_lifted,
-    close_slice, cpu_tiny_train_cfg, f32s, frontier_v2_gauge_fixture, gauge_channel_norms, gpu_dev, gpu_lock,
-    log_messages, max_abs_diff, on_dev, save_v1_weights, shapes_cfg, synth_train_data, train_opts,
-};
-use crate::resume;
+use crate::*;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
 use folo_data::Split;
 use folo_nn::Module;
 use folo_nn::io::ModelConfig;
 use folo_nn::optim::{GradSource, MuSgd, MuSgdWeights, Optimizer, ParamGroup, Sgd};
-use folo_test_support::{TestDir, TestFile};
 use folo_vision::assign::{TalConfig, assign, nwd_box, nwd_lambda};
 use folo_vision::boxes::Xyxy;
 use folo_vision::decode::make_anchors;
@@ -30,7 +24,6 @@ use folo_vision::loss::{
 use folo_vision::model::FoloModel;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::train::{GAUGE_TARGET_NORM, GaugeNormReport, OptimizerChoice, apply_floor_gauge_norm};
-use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
 
 struct MapGrads(Vec<(folo_core::TensorId, Tensor)>);
 impl GradSource for MapGrads {
@@ -507,17 +500,11 @@ fn wave7_safety_validation_resume_and_gpu_distill_regressions() {
     }
     let (src_w, run_dir) = (TestFile::new("wave7-xfer", "src.folo"), TestDir::new("wave7-resume"));
     save_v1_weights(&src_w, "n", &["circle", "square"]);
-    let w7_cfg = TrainConfig {
-        epochs: 2,
-        optimizer: OptimizerChoice::Musgd,
-        lr0: 0.005,
-        loss: p1_loss_cfg(),
-        decoupled_wd: true,
-        cautious_wd: true,
-        wd_eff: Some(0.004),
-        gauge_norm: true,
-        ..cpu_base.clone()
-    };
+    let mut w7_cfg = cpu_base.clone();
+    (w7_cfg.epochs, w7_cfg.optimizer, w7_cfg.lr0, w7_cfg.loss) =
+        (2, OptimizerChoice::Musgd, 0.005, p1_loss_cfg());
+    (w7_cfg.decoupled_wd, w7_cfg.cautious_wd, w7_cfg.wd_eff, w7_cfg.gauge_norm) =
+        (true, true, Some(0.004), true);
     let tr = Trainer::new(
         w7_cfg,
         make_data(&["circle", "square", "triangle"]),
@@ -574,41 +561,30 @@ fn wave7_safety_validation_resume_and_gpu_distill_regressions() {
     }
     let classes = vec!["circle".into(), "square".into()];
     let two_ds = |split| {
-        Arc::new(folo_data::InMemoryDataset {
-            samples: [255u8, 0]
-                .map(|px| folo_data::Sample {
-                    image: folo_data::Image::new(64, 64, [px; 3]),
-                    boxes: vec![folo_data::BBox::new(0, 0.5, 0.5, 0.4, 0.4)],
-                    weights: None,
-                })
-                .to_vec(),
-            classes: classes.clone(),
-            split,
-        })
+        let samples = [255u8, 0]
+            .map(|px| folo_data::Sample {
+                image: folo_data::Image::new(64, 64, [px; 3]),
+                boxes: vec![folo_data::BBox::new(0, 0.5, 0.5, 0.4, 0.4)],
+                weights: None,
+            })
+            .to_vec();
+        Arc::new(folo_data::InMemoryDataset { samples, classes: classes.clone(), split })
     };
     let distill_cfg = DistillConfig {
         bckd_gamma: 1.5,
         gt_verify: true,
         ..DistillConfig::new(teacher_file.path().to_string_lossy())
     };
-    let sgd_cfg = |dev_str: &str| TrainConfig {
-        batch: 1,
-        nbs: 1,
-        optimizer: OptimizerChoice::Sgd,
-        device: dev_str.into(),
-        distill: Some(distill_cfg.clone()),
-        ..cpu_base.clone()
+    let sgd_cfg = |dev_str: &str| {
+        let mut c = cpu_base.clone();
+        (c.batch, c.nbs, c.optimizer, c.device, c.distill) =
+            (1, 1, OptimizerChoice::Sgd, dev_str.into(), Some(distill_cfg.clone()));
+        c
     };
     let run_nf = |dev_str: &str| {
         let td = TrainData { train: two_ds(Split::Train), val: two_ds(Split::Val), classes: classes.clone() };
-        let sum = Trainer::new(
-            sgd_cfg(dev_str),
-            td,
-            TrainOptions { weights: Some(bad_init.path().to_path_buf()), ..Default::default() },
-        )
-        .unwrap()
-        .run()
-        .unwrap();
+        let opts = TrainOptions { weights: Some(bad_init.path().to_path_buf()), ..Default::default() };
+        let sum = Trainer::new(sgd_cfg(dev_str), td, opts).unwrap().run().unwrap();
         assert!(sum.epochs_completed == 1 && sum.epochs[0].train_loss.total.is_finite());
     };
     run_nf("cpu");
@@ -652,20 +628,15 @@ fn wave7_safety_validation_resume_and_gpu_distill_regressions() {
         tal: TalConfig { topk: 65, ..Default::default() },
         ..Default::default()
     };
-    assert!(
-        Trainer::new(
-            TrainConfig { loss: loss65, ..sgd_cfg("gpu:0") },
-            synth_train_data(&syn),
-            TrainOptions::default()
-        )
-        .unwrap()
-        .run()
-        .unwrap()
-        .epochs[0]
-            .train_loss
-            .total
-            .is_finite()
-    );
+    let s65 = Trainer::new(
+        TrainConfig { loss: loss65, ..sgd_cfg("gpu:0") },
+        synth_train_data(&syn),
+        TrainOptions::default(),
+    )
+    .unwrap()
+    .run()
+    .unwrap();
+    assert!(s65.epochs[0].train_loss.total.is_finite());
     run_nf("gpu:0");
     let _ = detection_loss(&bx, &cl, &anchors, &targets, &cfg).unwrap();
 }

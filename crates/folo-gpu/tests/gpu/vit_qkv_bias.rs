@@ -1,16 +1,11 @@
 //! `try_vit_qkv_bias_flash_attn` & `try_vit_qkv_bias_flash_attn_key_mask` parity, FD checks, and F32-grad edges.
 
-use folo_core::{DType, Tensor, with_no_grad};
 use folo_gpu::{
     try_vit_qkv_bias_flash_attn, try_vit_qkv_bias_flash_attn_key_mask, try_vit_qkv_flash_attn,
     try_vit_qkv_flash_attn_key_mask,
 };
 
-use crate::{
-    TEST_LOCK, TcDevs, assert_close, assert_deterministic, assert_registered, check_grad, f32_bits, f32s,
-    float_dtypes, full_on, gpu_finite_diff_sampled, leaf, op_names, private_dev, private_no_f16_dev, randn,
-    randn_s, rounded, rounded_leaf, to_dev, to_f32_t, trace_ops, zeros_on,
-};
+use crate::*;
 
 type Win = Option<(usize, usize, usize, usize, usize)>;
 
@@ -24,7 +19,7 @@ const CASES: &[(&str, usize, usize, usize, usize, Win)] = &[
 
 #[test]
 fn vit_qkv_bias_matches_a_separate_add() {
-    let _read = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let _read = read_lock();
     let Some(tc) = TcDevs::new() else { return };
     if tc.ctx_tc.caps().max_storage_buffers < 8 {
         return;
@@ -128,7 +123,7 @@ fn vit_qkv_bias_matches_a_separate_add() {
 
 #[test]
 fn vit_qkv_bias_finite_differences_and_edges() {
-    let _read = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let _read = read_lock();
     let Some((dev, ctx)) = private_dev() else { return };
     if ctx.caps().max_storage_buffers < 8 {
         return;
@@ -220,7 +215,7 @@ fn vit_qkv_bias_finite_differences_and_edges() {
 
 #[test]
 fn vit_qkv_bias_key_mask_and_f32_grad_beyond_f16_range() {
-    let _read = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let _read = read_lock();
     let Some(tc) = TcDevs::new() else { return };
     if tc.ctx_tc.caps().max_storage_buffers < 8 {
         return;

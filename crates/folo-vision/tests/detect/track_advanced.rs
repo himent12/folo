@@ -1,21 +1,20 @@
 //! BoT-SORT, OC-SORT, camera motion compensation, appearance, and `MultiObjectTracker`.
 
 use folo_data::Image;
-use folo_vision::model::HeadMode;
+use folo_vision::Xyxy;
 use folo_vision::track::{
     APPEARANCE_DIM, AffineWarp, BotSortConfig, BotSortTracker, ByteTracker, CameraMotion, FrameContext,
     GmcMethod, MultiObjectTracker, OcSortConfig, OcSortTracker, TrackConfig, TrackerConfig, TrackerKind,
     describe,
 };
-use folo_vision::{Detection, PredictConfig, Predictor, Xyxy};
 
-use crate::common::{det, fused_v1};
 use crate::track_scenes::{
     Errors, Frame, Ground, Random, compose, dancers, follow, inverse, moving_camera, view,
 };
+use crate::*;
 
-fn corner_error(got: &AffineWarp, want: &AffineWarp, (w, h): (f64, f64)) -> f64 {
-    [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)]
+fn corner_err(got: &AffineWarp, want: &AffineWarp, (w, h): (f64, f64)) -> f64 {
+    [(0., 0.), (w, 0.), (0., h), (w, h)]
         .map(|(x, y)| {
             let (g, t) = (got.apply(x, y), want.apply(x, y));
             (g.0 - t.0).hypot(g.1 - t.1)
@@ -50,7 +49,7 @@ fn camera_motion_accuracy_tiles_text_and_single_frame_span() {
         }
         let got = cam.estimate(size.0, size.1, &image.data, &[o]).unwrap();
         let want = if i == 0 { AffineWarp::IDENTITY } else { compose(&inverse(&views[i - 1]), v) };
-        assert!(corner_error(&got, &want, (400., 260.)) < 1.0, "frame {i}: {got:?} vs {want:?}");
+        assert!(corner_err(&got, &want, (400., 260.)) < 1.0, "frame {i}: {got:?} vs {want:?}");
     }
     let first = ground.picture(size.0, size.1, &views[0]);
     for im in [
@@ -63,13 +62,12 @@ fn camera_motion_accuracy_tiles_text_and_single_frame_span() {
     }
     assert!(cam.estimate(400, 260, &first.data[1..], &[]).is_err());
 
-    // Narrow picture + repeating tiles + text pan
     let (gn, nsz, mut ncam) = (Ground::new(900, 3), (64u32, 320u32), CameraMotion::new());
     let [_, ngot] = [450.0, 474.0].map(|x| {
         let im = gn.picture(nsz.0, nsz.1, &view(nsz, x, 450., 0.5, 0.0));
         ncam.estimate(nsz.0, nsz.1, &im.data, &[]).unwrap()
     });
-    assert!(corner_error(&ngot, &AffineWarp::translation(-12.0, 0.0), (64., 320.)) < 1.0);
+    assert!(corner_err(&ngot, &AffineWarp::translation(-12.0, 0.0), (64., 320.)) < 1.0);
 
     let (w, h) = (640i64, 480i64);
     for (line, stroke, d) in [(48i64, 3i64, (24i64, 70i64)), (56, 4, (0, 80))] {
@@ -88,12 +86,8 @@ fn camera_motion_accuracy_tiles_text_and_single_frame_span() {
         assert!((g.tx - d.0 as f64).hypot(g.ty - d.1 as f64) < 1.0);
     }
 
-    // Camera motion never spans more than one frame
-    let (g1, sz1, oc) = (
-        Ground::new(700, 3),
-        (192u32, 160u32),
-        OcSortConfig { gmc: GmcMethod::SparseBlockFlow, ..Default::default() },
-    );
+    let oc = OcSortConfig { gmc: GmcMethod::SparseBlockFlow, ..Default::default() };
+    let (g1, sz1) = (Ground::new(700, 3), (192u32, 160u32));
     let ids = |steps: [(f64, f32, bool, Option<f64>); 3]| {
         [TrackerKind::BotSort.into(), TrackerConfig::OcSort(oc.clone())].map(|cfg| {
             let mut tr = MultiObjectTracker::new(cfg).unwrap();
@@ -110,11 +104,9 @@ fn camera_motion_accuracy_tiles_text_and_single_frame_span() {
             })
         })
     };
-    assert_eq!(ids([(0., 0., true, None), (0., 0., false, None), (12., 0., true, None)]), [[1; 3]; 2]);
-    assert_eq!(
-        ids([(0., 0., true, None), (12., 12., true, Some(12.0)), (24., 24., true, None)]),
-        [[1; 3]; 2]
-    );
+    let s1 = [(0., 0., true, None), (0., 0., false, None), (12., 0., true, None)];
+    let s2 = [(0., 0., true, None), (12., 12., true, Some(12.)), (24., 24., true, None)];
+    assert_eq!((ids(s1), ids(s2)), ([[1; 3]; 2], [[1; 3]; 2]));
 }
 
 #[test]
@@ -134,14 +126,8 @@ fn compensation_ocsort_reid_and_multi_object_tracker_contracts() {
         }
         assert!(ids.len() <= 14);
     }
-    assert!(
-        errors(
-            TrackerConfig::OcSort(OcSortConfig { gmc: GmcMethod::SparseBlockFlow, ..Default::default() }),
-            &scene
-        )
-        .switches
-            <= 1
-    );
+    let oc_gmc = OcSortConfig { gmc: GmcMethod::SparseBlockFlow, ..Default::default() };
+    assert!(errors(TrackerConfig::OcSort(oc_gmc), &scene).switches <= 1);
     let (mut db, mut doc) = (Errors::default(), Errors::default());
     for seed in 1..=6 {
         let s = dancers(seed, 140);
@@ -155,8 +141,9 @@ fn compensation_ocsort_reid_and_multi_object_tracker_contracts() {
     let (mut oc, mut seen, mut bt) =
         (OcSortTracker::default(), OcSortTracker::default(), ByteTracker::default());
     for i in 0..12 {
-        oc.update(&[at(100. + 10. * i as f32)]);
-        bt.update(&[at(100. + 10. * i as f32)]);
+        let d = [at(100. + 10. * i as f32)];
+        oc.update(&d);
+        bt.update(&d);
     }
     assert!((oc.track_velocity(1).unwrap().0 - 10.0).abs() < 0.5);
     for _ in 0..9 {
@@ -169,19 +156,12 @@ fn compensation_ocsort_reid_and_multi_object_tracker_contracts() {
     for i in 0..22 {
         seen.update(&[at(if i < 12 { 100. + 10. * i as f32 } else { 210. - 2. * (i - 11) as f32 })]);
     }
-    assert!(
-        oc.forecast(5, false)[0]
-            .bbox
-            .to_array()
-            .iter()
-            .zip(seen.forecast(5, false)[0].bbox.to_array())
-            .all(|(a, b)| (a - b).abs() < 0.01)
-    );
+    let (f_oc, f_seen) =
+        (oc.forecast(5, false)[0].bbox.to_array(), seen.forecast(5, false)[0].bbox.to_array());
+    assert!(f_oc.iter().zip(f_seen).all(|(a, b)| (a - b).abs() < 0.01));
     for (inertia, exp) in [(0.0, 159.0), (0.6, 187.0)] {
         let mut tr = OcSortTracker::new(OcSortConfig { inertia, delta_t: 1, ..Default::default() }).unwrap();
-        for i in 0..8 {
-            tr.update(&[at(100. + 9. * i as f32)]);
-        }
+        (0..8).for_each(|i| drop(tr.update(&[at(100. + 9. * i as f32)])));
         assert_eq!(tr.update(&[at(159.), at(187.)]).iter().find(|t| t.track_id == 1).unwrap().bbox.x1, exp);
     }
 
@@ -192,13 +172,8 @@ fn compensation_ocsort_reid_and_multi_object_tracker_contracts() {
     );
     let looks = [1.0f32, 0.2, 0.0, 0.0, 0.1, 5.0];
     for (painted, with_reid, want) in [(false, false, 0.91), (false, true, 0.92), (true, true, 0.92)] {
-        let mut tr = BotSortTracker::new(BotSortConfig {
-            with_reid,
-            proximity_iou: 0.2,
-            gmc: GmcMethod::None,
-            ..Default::default()
-        })
-        .unwrap();
+        let bc = BotSortConfig { with_reid, proximity_iou: 0.2, gmc: GmcMethod::None, ..Default::default() };
+        let mut tr = BotSortTracker::new(bc).unwrap();
         for ds in [&boxes, &boxes, &boxes, &swapped] {
             let mut im = Image::new(320, 240, [120, 125, 130]);
             for (d, col) in ds.iter().zip([[200, 30, 40], [30, 60, 210]]).rev() {
@@ -212,14 +187,8 @@ fn compensation_ocsort_reid_and_multi_object_tracker_contracts() {
         assert_eq!(tr.active_tracks()[0].score, want);
     }
     let mut im = Image::new(200, 120, [90; 3]);
-    for (x, y, c) in [
-        (10, 10, [210, 40, 40]),
-        (10, 60, [40, 50, 200]),
-        (60, 10, [195, 38, 36]),
-        (60, 60, [38, 46, 186]),
-        (110, 10, [40, 50, 200]),
-        (110, 60, [210, 40, 40]),
-    ] {
+    let (r1, b1, r2, b2) = ([210, 40, 40], [40, 50, 200], [195, 38, 36], [38, 46, 186]);
+    for (x, y, c) in [(10, 10, r1), (10, 60, b1), (60, 10, r2), (60, 60, b2), (110, 10, b1), (110, 60, r1)] {
         im.fill_rect(x, y, x + 40, y + 50, c);
     }
     let look = |x| describe(200, 120, &im.data, &Xyxy::new(x, 10., x + 40., 110.)).unwrap().unwrap();
@@ -227,7 +196,7 @@ fn compensation_ocsort_reid_and_multi_object_tracker_contracts() {
     let (a, darker, flip) = (look(10.), look(60.), look(110.));
     assert!(
         a.len() == APPEARANCE_DIM
-            && (dot(&a, &a) - 1.0).abs() < 1e-5
+            && (dot(&a, &a) - 1.).abs() < 1e-5
             && dot(&a, &darker) > 0.95
             && dot(&a, &flip) < 0.2
     );
@@ -235,9 +204,7 @@ fn compensation_ocsort_reid_and_multi_object_tracker_contracts() {
     let mut dup_tr =
         BotSortTracker::new(BotSortConfig { duplicate_iou: 0.85, ..Default::default() }).unwrap();
     (0..10).for_each(|_| drop(dup_tr.update(&[at(100.)])));
-    for x in [170., 150., 130., 115., 104., 100., 100., 100.] {
-        dup_tr.update(&[at(x)]);
-    }
+    [170., 150., 130., 115., 104., 100., 100., 100.].into_iter().for_each(|x| drop(dup_tr.update(&[at(x)])));
     assert_eq!((dup_tr.active_tracks()[0].track_id, dup_tr.lost_count()), (1, 0));
 
     // MultiObjectTracker reset determinism, NaN filtering, bad warps/configs, and predict_sequence_with
@@ -297,41 +264,18 @@ fn compensation_ocsort_reid_and_multi_object_tracker_contracts() {
     let g = Ground::new(300, 8);
     let seq_imgs: Vec<Image> =
         (0..6).map(|i| g.picture(128, 96, &view((128, 96), 120. + 9. * i as f64, 130., 1., 0.))).collect();
-    let mk_p = |conf| {
-        Predictor::new(
-            fused_v1("n", 2, HeadMode::O2m, 61, true),
-            PredictConfig { imgsz: 64, conf, max_det: 20, ..Default::default() },
-        )
-        .unwrap()
-    };
+    let mk_p = |conf| v1_pred(2, HeadMode::O2m, 61, true, pcfg(64, conf, 20));
     let (pred, low_p) = (mk_p(0.25), mk_p(0.0));
-    let shared =
+    let sh =
         TrackConfig { low_thresh: 0.0, high_thresh: 0.005, new_track_thresh: 0.005, ..Default::default() };
-    for cfg in [
-        TrackerConfig::ByteTrack(shared.clone()),
-        TrackerConfig::BotSort(BotSortConfig {
-            track: shared.clone(),
-            with_reid: true,
-            ..Default::default()
-        }),
-        TrackerConfig::OcSort(OcSortConfig {
-            track: shared,
-            gmc: GmcMethod::SparseBlockFlow,
-            ..Default::default()
-        }),
-    ] {
+    let b_cfg = BotSortConfig { track: sh.clone(), with_reid: true, ..Default::default() };
+    let o_cfg = OcSortConfig { track: sh.clone(), gmc: GmcMethod::SparseBlockFlow, ..Default::default() };
+    for cfg in [TrackerConfig::ByteTrack(sh), TrackerConfig::BotSort(b_cfg), TrackerConfig::OcSort(o_cfg)] {
         let mut manual = MultiObjectTracker::new(cfg.clone()).unwrap();
-        let got = pred.predict_sequence_with(&seq_imgs, &cfg).unwrap();
-        for (f, im) in got.iter().zip(&seq_imgs) {
-            assert_eq!(
-                f.tracks,
-                manual
-                    .update_with(
-                        &low_p.predict(im).unwrap().detections,
-                        &FrameContext::new().with_image(im).unwrap()
-                    )
-                    .unwrap()
-            );
+        for (f, im) in pred.predict_sequence_with(&seq_imgs, &cfg).unwrap().iter().zip(&seq_imgs) {
+            let dets = low_p.predict(im).unwrap().detections;
+            let ctx = FrameContext::new().with_image(im).unwrap();
+            assert_eq!(f.tracks, manual.update_with(&dets, &ctx).unwrap());
         }
     }
 }

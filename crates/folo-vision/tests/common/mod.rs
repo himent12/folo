@@ -42,14 +42,11 @@ pub use gpu::{
 #[track_caller]
 pub fn assert_rel_close(a: &[f32], b: &[f32], rel: f32, what: &str) {
     assert_eq!(a.len(), b.len(), "{what}: length mismatch");
-    let mut worst = (0.0f32, 0usize);
-    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+    let worst = a.iter().zip(b).enumerate().fold((0.0f32, 0usize), |w, (i, (&x, &y))| {
         assert!(x.is_finite() && y.is_finite(), "{what}: non-finite at {i} ({x} vs {y})");
-        let err = (x - y).abs() / x.abs().max(y.abs()).max(1.0);
-        if err > worst.0 {
-            worst = (err, i);
-        }
-    }
+        let e = (x - y).abs() / x.abs().max(y.abs()).max(1.0);
+        if e > w.0 { (e, i) } else { w }
+    });
     assert!(worst.0 <= rel, "{what}: max rel err {:.6e} > {rel:.1e} at {}", worst.0, worst.1);
 }
 
@@ -58,9 +55,11 @@ pub fn assert_close_scale(got: &[f32], want: &[f32], atol: f32, rtol: f32, what:
     assert_eq!(got.len(), want.len(), "{what}: length mismatch");
     let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
     for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
-        assert!(g.is_finite() && w.is_finite(), "{what}[{i}]: non-finite ({g} vs {w})");
         let tol = atol + rtol * scale.max(w.abs());
-        assert!((g - w).abs() <= tol, "{what}[{i}]: got {g}, want {w} (tol {tol:.3e})");
+        assert!(
+            g.is_finite() && w.is_finite() && (g - w).abs() <= tol,
+            "{what}[{i}]: {g} vs {w} (tol {tol:.3e})"
+        );
     }
 }
 
@@ -166,15 +165,17 @@ pub fn truth(x1: f32, y1: f32, x2: f32, y2: f32, class: u32) -> Truth {
 
 #[track_caller]
 pub fn assert_in_bounds(dets: &[Detection], w: u32, h: u32, eps: f32) {
+    let (wf, hf) = (w as f32 + eps, h as f32 + eps);
     for d in dets {
-        assert!(d.score.is_finite() && (0.0..=1.0).contains(&d.score));
+        let b = d.bbox;
         assert!(
-            d.bbox.x1 >= 0.0
-                && d.bbox.y1 >= 0.0
-                && d.bbox.x2 <= w as f32 + eps
-                && d.bbox.y2 <= h as f32 + eps,
-            "bbox {:?} out of {w}x{h}",
-            d.bbox
+            d.score.is_finite()
+                && (0.0..=1.0).contains(&d.score)
+                && b.x1 >= 0.0
+                && b.y1 >= 0.0
+                && b.x2 <= wf
+                && b.y2 <= hf,
+            "bad det {d:?} for {w}x{h}"
         );
     }
 }
@@ -201,13 +202,9 @@ pub fn rect_pattern_image(w: u32, h: u32) -> Image {
 
 pub fn hash_pattern_image(w: u32, h: u32, phase: u32) -> Image {
     let mut data = Vec::with_capacity(w as usize * h as usize * 3);
-    for y in 0..h {
-        for x in 0..w {
-            for (mx, my, mp) in [(7, 3, 19), (5, 11, 31), (13, 2, 17)] {
-                data.push(
-                    (x.wrapping_mul(mx).wrapping_add(y.wrapping_mul(my)).wrapping_add(phase * mp)) as u8,
-                );
-            }
+    for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+        for (mx, my, mp) in [(7, 3, 19), (5, 11, 31), (13, 2, 17)] {
+            data.push((x.wrapping_mul(mx).wrapping_add(y.wrapping_mul(my)).wrapping_add(phase * mp)) as u8);
         }
     }
     Image { width: w, height: h, data }
@@ -359,19 +356,12 @@ pub fn epochs_of(log: &EventLog) -> Vec<Epoch> {
 }
 
 pub fn shapes_cfg(train: usize, val: usize, imgsz: u32, seed: u64, classes: &[&str]) -> SyntheticConfig {
-    SyntheticConfig {
-        images: train + val,
-        classes: classes.iter().map(|&s| s.to_string()).collect(),
-        imgsz,
-        seed,
-        min_objects: 1,
-        max_objects: 3,
-        empty_fraction: 0.0,
-        small_fraction: 0.0,
-        vary_aspect: false,
-        val_fraction: val as f32 / (train + val) as f32,
-        ..SyntheticConfig::default()
-    }
+    let mut c = SyntheticConfig::default();
+    (c.images, c.classes, c.imgsz, c.seed) =
+        (train + val, classes.iter().map(|&s| s.into()).collect(), imgsz, seed);
+    (c.min_objects, c.max_objects, c.empty_fraction, c.small_fraction) = (1, 3, 0.0, 0.0);
+    (c.vary_aspect, c.val_fraction) = (false, val as f32 / (train + val) as f32);
+    c
 }
 
 pub fn synth_train_data(cfg: &SyntheticConfig) -> TrainData {
@@ -384,9 +374,11 @@ pub fn yolo_data(dir: &Path, cfg: SyntheticConfig) -> (TrainData, Vec<String>) {
     let ds = dir.join("ds");
     folo_data::synthetic::write_yolo(&cfg, &ds, folo_data::ImageFormat::Png).unwrap();
     let loaded = folo_data::open(&ds).unwrap();
-    let split = |s| Arc::new(loaded.split(s).clone());
-    let data =
-        TrainData { train: split(Split::Train), val: split(Split::Val), classes: loaded.classes.clone() };
+    let data = TrainData {
+        train: Arc::new(loaded.split(Split::Train).clone()),
+        val: Arc::new(loaded.split(Split::Val).clone()),
+        classes: loaded.classes.clone(),
+    };
     let files = (0..data.train.len())
         .map(|i| data.train.image_path(i).unwrap().file_name().unwrap().to_string_lossy().into_owned())
         .collect();
@@ -402,21 +394,16 @@ pub fn write_vfm_bank(
     value: impl Fn(usize, usize) -> f32,
 ) -> String {
     std::fs::create_dir_all(dir).unwrap();
-    let elems = 4 * 4 * channels;
+    let (elems, scale) = (16 * channels, 1.0f32 / 64.0);
     let record_bytes = 4 + elems;
-    let scale = 1.0f32 / 64.0;
     let mut bin = Vec::with_capacity(files.len() * record_bytes);
     for slot in 0..files.len() {
         bin.extend_from_slice(&scale.to_le_bytes());
-        for i in 0..elems {
-            let q = (value(slot, i) / scale).round().clamp(-127.0, 127.0) as i8;
-            bin.push(q as u8);
-        }
+        bin.extend((0..elems).map(|i| (value(slot, i) / scale).round().clamp(-127.0, 127.0) as i8 as u8));
     }
     let meta = serde_json::json!({
-        "version":1,"model":model,"license":"Apache-2.0",
-        "grid_h":4,"grid_w":4,"channels":channels,"dtype":"i8","layout":"hwc",
-        "count":files.len(),"record_bytes":record_bytes,"files":files,
+        "version":1,"model":model,"license":"Apache-2.0","grid_h":4,"grid_w":4,"channels":channels,
+        "dtype":"i8","layout":"hwc","count":files.len(),"record_bytes":record_bytes,"files":files,
     });
     std::fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
     std::fs::write(dir.join("features.bin"), bin).unwrap();
@@ -425,34 +412,18 @@ pub fn write_vfm_bank(
 
 /// A 64px CPU run retaining the v2 recipe defaults.
 pub fn tiny_v2(epochs: u32, batch: usize) -> TrainConfig {
-    TrainConfig {
-        epochs,
-        batch,
-        nbs: batch,
-        imgsz: 64,
-        device: "cpu".into(),
-        workers: 0,
-        warmup_epochs: 0.0,
-        augment: AugmentConfig::none(),
-        ..TrainConfig::for_arch("folo2-n")
-    }
+    let mut c = TrainConfig::for_arch("folo2-n");
+    (c.epochs, c.batch, c.nbs, c.imgsz, c.device) = (epochs, batch, batch, 64, "cpu".into());
+    (c.workers, c.warmup_epochs, c.augment) = (0, 0.0, AugmentConfig::none());
+    c
 }
 
 pub fn micro_train_cfg(epochs: u32) -> TrainConfig {
-    TrainConfig {
-        epochs,
-        batch: 4,
-        nbs: 8,
-        imgsz: 64,
-        device: "cpu".into(),
-        optimizer: OptimizerChoice::Adamw,
-        lr0: 0.002,
-        momentum: 0.9,
-        warmup_epochs: 0.0,
-        workers: 2,
-        augment: AugmentConfig::none(),
-        ..TrainConfig::default()
-    }
+    let mut c = TrainConfig::default();
+    (c.epochs, c.batch, c.nbs, c.imgsz, c.device) = (epochs, 4, 8, 64, "cpu".into());
+    (c.optimizer, c.lr0, c.momentum, c.warmup_epochs) = (OptimizerChoice::Adamw, 0.002, 0.9, 0.0);
+    (c.workers, c.augment) = (2, AugmentConfig::none());
+    c
 }
 
 pub fn cpu_tiny_train_cfg(epochs: u32) -> TrainConfig {
@@ -503,22 +474,13 @@ pub fn save_v2_iou_seed_checkpoint(path: &Path, cfg: &TrainConfig, data: &TrainD
     .unwrap();
     let mut train_json = serde_json::to_value(cfg).unwrap();
     train_json["train_images"] = serde_json::json!(data.train.len());
-    let opt = folo_nn::optim::AdamW::new(folo_nn::optim::StandardGroups::from_module(&v2).into_groups(
-        cfg.lr0,
-        cfg.momentum,
-        cfg.weight_decay,
-    ))
-    .unwrap();
-    let sched = folo_nn::LrSchedule::new(
-        folo_nn::DecayKind::Linear,
-        cfg.epochs as u64,
-        data.train.len().div_ceil(cfg.batch) as u64,
-        0.01,
-        0.0,
-        0.1,
-        0.8,
-    )
-    .unwrap();
+    let groups =
+        folo_nn::optim::StandardGroups::from_module(&v2).into_groups(cfg.lr0, cfg.momentum, cfg.weight_decay);
+    let opt = folo_nn::optim::AdamW::new(groups).unwrap();
+    let steps = data.train.len().div_ceil(cfg.batch) as u64;
+    let sched =
+        folo_nn::LrSchedule::new(folo_nn::DecayKind::Linear, cfg.epochs as u64, steps, 0.01, 0.0, 0.1, 0.8)
+            .unwrap();
     let ema = folo_nn::ModelEma::with_params(shadow, &v2, 0.9999, 2000.0).unwrap();
     let rng = RngState { seed: cfg.seed, streams: Default::default() };
     let parts = CheckpointParts {
@@ -653,13 +615,9 @@ pub fn activate_v2_attention(m: &FoloV2Model, rng: &mut CoreRng, lim: f32) {
         |t: &Tensor| init::copy_(t, &Tensor::rand_uniform(t.shape().clone(), -lim, lim, rng)).unwrap();
     let bb = m.backbone.cnn();
     if let Some(aa) = &bb.area_attn {
-        fill(&aa.gamma1);
-        fill(&aa.gamma2);
+        [&aa.gamma1, &aa.gamma2].into_iter().for_each(&mut fill);
     }
-    for blk in bb.aifi.items() {
-        fill(&blk.gamma1);
-        fill(&blk.gamma2);
-    }
+    bb.aifi.items().iter().for_each(|b| [&b.gamma1, &b.gamma2].into_iter().for_each(&mut fill));
 }
 
 /// Initialize zero-init FullPad (optional), mHC neck, and Looped-FDR gates in deterministic draw order.
@@ -679,9 +637,7 @@ pub fn activate_v2_mhc_fdr(
         init::copy_(t, &Tensor::rand_uniform(t.shape().clone(), -lim, lim, rng)).unwrap()
     };
     if include_pad {
-        for pad in [&m.neck.pad_p3, &m.neck.pad_p4].into_iter().flatten() {
-            fill(&pad.proj.weight, 0.1);
-        }
+        [&m.neck.pad_p3, &m.neck.pad_p4].into_iter().flatten().for_each(|p| fill(&p.proj.weight, 0.1));
     }
     if let Some(mhc) = &m.neck.mhc_mix {
         fill(&mhc.mix_logits, mix_lim);
@@ -762,15 +718,15 @@ pub fn frontier_v2_gauge_fixture(seed: u64) -> FoloV2Model {
                     let mut vals = f32s(w);
                     let fan = vals.len() / c_out;
                     for c in 0..c_out {
-                        let scale = [0.0, 0.12, 1.9, 0.38, 0.38, 0.38, 0.38, 0.38][c % 8];
-                        vals[c * fan..(c + 1) * fan].iter_mut().for_each(|v| *v *= scale);
+                        let s = [0.0, 0.12, 1.9, 0.38, 0.38, 0.38, 0.38, 0.38][c % 8];
+                        vals[c * fan..(c + 1) * fan].iter_mut().for_each(|v| *v *= s);
                     }
                     w.copy_from(&Tensor::from_vec(vals, w.shape()).unwrap()).unwrap();
                 }
                 if let Some(g) = &b.gamma_id {
-                    let g_vals: Vec<f32> =
+                    let gv: Vec<f32> =
                         (0..c_out).map(|c| [0.0, 0.12, 1.8, -0.35, 0.32, 0.32, 0.32, 0.32][c % 8]).collect();
-                    g.copy_from(&Tensor::from_vec(g_vals, [c_out]).unwrap()).unwrap();
+                    g.copy_from(&Tensor::from_vec(gv, [c_out]).unwrap()).unwrap();
                 }
                 rand_bn(bn, &mut rng);
             }
@@ -784,8 +740,7 @@ pub fn frontier_v2_gauge_fixture(seed: u64) -> FoloV2Model {
 /// (`effective_weight`) inside `model`.
 pub fn gauge_channel_norms(model: &dyn Module) -> (Vec<f32>, Vec<f32>) {
     let push_norms = |dst: &mut Vec<f32>, t: &Tensor, c_out: usize| {
-        let w = f32s(t);
-        let fan = w.len() / c_out;
+        let (w, fan) = (f32s(t), t.numel() / c_out);
         dst.extend((0..c_out).map(|c| {
             w[c * fan..(c + 1) * fan].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt() as f32
         }));
@@ -793,17 +748,17 @@ pub fn gauge_channel_norms(model: &dyn Module) -> (Vec<f32>, Vec<f32>) {
     let (mut cba, mut rep) = (Vec::new(), Vec::new());
     let mut visit = |m: &dyn Module| {
         let any = m as &dyn std::any::Any;
-        if let Some(block) = any.downcast_ref::<folo_nn::ConvBnAct>()
-            && block.conv.bias.is_none()
-            && block.bn.is_some()
+        if let Some(b) = any.downcast_ref::<folo_nn::ConvBnAct>()
+            && b.conv.bias.is_none()
+            && b.bn.is_some()
         {
-            push_norms(&mut cba, &block.conv.weight, block.conv.weight.dims()[0]);
-        } else if let Some(block) = any.downcast_ref::<folo_vision::model::v2::WsQARepConv3x3>()
-            && !block.is_fused()
-            && block.branches.is_some()
-            && block.bn.is_some()
+            push_norms(&mut cba, &b.conv.weight, b.conv.weight.dims()[0]);
+        } else if let Some(b) = any.downcast_ref::<folo_vision::model::v2::WsQARepConv3x3>()
+            && !b.is_fused()
+            && b.branches.is_some()
+            && b.bn.is_some()
         {
-            push_norms(&mut rep, &block.effective_weight().unwrap(), block.out_channels);
+            push_norms(&mut rep, &b.effective_weight().unwrap(), b.out_channels);
         }
     };
     visit(model);
@@ -815,11 +770,13 @@ pub fn gauge_channel_norms(model: &dyn Module) -> (Vec<f32>, Vec<f32>) {
 #[track_caller]
 pub fn assert_gauge_norms_lifted(before: &[f32], after: &[f32], tag: &str) {
     assert_eq!(before.len(), after.len(), "{tag}: len mismatch");
+    let target = folo_vision::train::GAUGE_TARGET_NORM;
     for (i, (&b, &a)) in before.iter().zip(after).enumerate() {
-        assert!(b.is_finite() && a.is_finite(), "{tag}[{i}]: non-finite ({b} -> {a})");
-        let target = folo_vision::train::GAUGE_TARGET_NORM;
         let want = if b <= 1e-4 || b >= target { b } else { (b * 4.0).min(target) };
-        assert!((a - want).abs() <= 1e-4 * want.max(1.0), "{tag}[{i}]: before={b}, after={a}, want={want}");
+        assert!(
+            b.is_finite() && a.is_finite() && (a - want).abs() <= 1e-4 * want.max(1.0),
+            "{tag}[{i}]: {b} -> {a} (want {want})"
+        );
     }
 }
 
@@ -832,13 +789,12 @@ pub fn assert_frontier_v2_gauge_norm_and_fuse(
     x: &Tensor,
     tag: &str,
 ) -> folo_vision::train::GaugeNormReport {
-    let ids: Vec<_> = model.parameters().iter().map(Tensor::id).collect();
-    let device = x.device();
+    let (ids, device) = (model.parameters().iter().map(Tensor::id).collect::<Vec<_>>(), x.device());
     if !device.is_cpu() {
         model.to_device(device).unwrap();
     }
     let fused_before = model.fused_eval_clone().unwrap();
-    let eval_snapshot = |m: &FoloV2Model| {
+    let snap = |m: &FoloV2Model| {
         let _g = no_grad();
         (
             m.forward_head(x, HeadMode::O2m).unwrap(),
@@ -846,34 +802,34 @@ pub fn assert_frontier_v2_gauge_norm_and_fuse(
             gauge_channel_norms(m),
         )
     };
-    let (o2m_before, o2o_before, (cba_before, rep_before)) = eval_snapshot(model);
+    let (o2m_b, o2o_b, (cba_b, rep_b)) = snap(model);
     let report = folo_vision::train::apply_floor_gauge_norm(model).unwrap();
     assert!(
         report.rep_layers_visited >= 22 && report.rep_layers_rescaled == report.rep_layers_visited,
         "{tag}: {report:?}"
     );
-    // The in-place transformation must preserve parameter identity. Fusion below
-    // deliberately replaces parameters, so verify both invariants before fusing.
+    // Preserve parameter identity and device placement before fusion replaces parameters.
     assert_eq!(model.parameters().iter().map(Tensor::id).collect::<Vec<_>>(), ids, "{tag}: parameter IDs");
     assert!(model.named_tensors().iter().all(|nt| nt.tensor.device() == device), "{tag}: device");
-    let (o2m_after, o2o_after, (cba_after, rep_after)) = eval_snapshot(model);
+    let (o2m_a, o2o_a, (cba_a, rep_a)) = snap(model);
     for (name, a, b) in [
-        ("o2m box", &o2m_after.box_raw, &o2m_before.box_raw),
-        ("o2m cls", &o2m_after.cls_raw, &o2m_before.cls_raw),
-        ("o2m iou", o2m_after.iou_raw.as_ref().unwrap(), o2m_before.iou_raw.as_ref().unwrap()),
-        ("o2o cls", &o2o_after.cls_raw, &o2o_before.cls_raw),
+        ("o2m box", &o2m_a.box_raw, &o2m_b.box_raw),
+        ("o2m cls", &o2m_a.cls_raw, &o2m_b.cls_raw),
+        ("o2m iou", o2m_a.iou_raw.as_ref().unwrap(), o2m_b.iou_raw.as_ref().unwrap()),
+        ("o2o cls", &o2o_a.cls_raw, &o2o_b.cls_raw),
     ] {
-        let diff = max_abs_diff(a, b);
-        assert!(diff < 1e-5, "{tag} {name} eval diff {diff:.3e} >= 1e-5");
+        assert!(max_abs_diff(a, b) < 1e-5, "{tag} {name} eval diff >= 1e-5");
     }
-    assert!(!cba_before.is_empty() && !rep_before.is_empty());
-    assert_gauge_norms_lifted(&cba_before, &cba_after, &format!("{tag} ConvBnAct"));
-    assert_gauge_norms_lifted(&rep_before, &rep_after, &format!("{tag} WsQARepConv3x3"));
+    assert!(!cba_b.is_empty() && !rep_b.is_empty());
+    assert_gauge_norms_lifted(&cba_b, &cba_a, &format!("{tag} ConvBnAct"));
+    assert_gauge_norms_lifted(&rep_b, &rep_a, &format!("{tag} WsQARepConv3x3"));
     model.fuse().unwrap();
-    for (before_t, after_t) in fused_before.named_tensors().iter().zip(model.named_tensors()) {
-        assert_eq!(before_t.name, after_t.name);
-        let diff = max_abs_diff(&before_t.tensor, &after_t.tensor);
-        assert!(diff < 1e-5, "{tag} fused tensor `{}` diff {diff:.3e} >= 1e-5", before_t.name);
+    for (bt, at) in fused_before.named_tensors().iter().zip(model.named_tensors()) {
+        assert!(
+            bt.name == at.name && max_abs_diff(&bt.tensor, &at.tensor) < 1e-5,
+            "{tag} fused `{}`",
+            bt.name
+        );
     }
     report
 }
@@ -882,44 +838,37 @@ pub fn assert_frontier_v2_gauge_norm_and_fuse(
 /// `soft_scores.jsonl` marking odd training entries as pseudo with `pseudo_score` and reopen it.
 /// Return both datasets and the counts of pseudo-labeled and total training boxes.
 pub fn write_soft_yolo_dataset(
-    dir: &std::path::Path,
+    dir: &Path,
     images: usize,
     val_fraction: f32,
     seed: u64,
     pseudo_score: f32,
 ) -> (TrainData, TrainData, usize, usize) {
     let to_td = |d: folo_data::LoadedDataset| TrainData {
-        train: std::sync::Arc::new(d.train),
-        val: std::sync::Arc::new(d.val),
+        train: Arc::new(d.train),
+        val: Arc::new(d.val),
         classes: d.classes,
     };
-    folo_data::synthetic::write_yolo(
-        &folo_data::synthetic::SyntheticConfig {
-            images,
-            val_fraction,
-            imgsz: 64,
-            seed,
-            classes: vec!["circle".into(), "square".into()],
-            ..Default::default()
-        },
-        dir,
-        folo_data::ImageFormat::Png,
-    )
-    .unwrap();
+    let scfg = SyntheticConfig {
+        images,
+        val_fraction,
+        imgsz: 64,
+        seed,
+        classes: vec!["circle".into(), "square".into()],
+        ..Default::default()
+    };
+    folo_data::synthetic::write_yolo(&scfg, dir, folo_data::ImageFormat::Png).unwrap();
     let plain = folo_data::open(dir).unwrap();
-    let mut lines = String::new();
-    let (mut pseudo_boxes, mut total) = (0, 0);
+    let (mut lines, mut pseudo_boxes, mut total) = (String::new(), 0, 0);
     for (i, e) in plain.train.entries().iter().enumerate() {
-        let name = e.image.file_name().unwrap().to_str().unwrap();
-        let is_pseudo = i % 2 == 1;
-        total += e.boxes.len();
-        if is_pseudo {
-            pseudo_boxes += e.boxes.len();
-        }
+        let (name, is_pseudo, n) =
+            (e.image.file_name().unwrap().to_str().unwrap(), i % 2 == 1, e.boxes.len());
+        total += n;
+        pseudo_boxes += usize::from(is_pseudo) * n;
         let sc = if is_pseudo { pseudo_score } else { 1.0f32 };
         lines.push_str(&format!(
             "{{\"file\":\"{name}\",\"is_pseudo\":{is_pseudo},\"scores\":{}}}\n",
-            serde_json::to_string(&vec![sc; e.boxes.len()]).unwrap()
+            serde_json::to_string(&vec![sc; n]).unwrap()
         ));
     }
     std::fs::write(dir.join("soft_scores.jsonl"), lines).unwrap();

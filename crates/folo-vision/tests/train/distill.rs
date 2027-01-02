@@ -2,30 +2,25 @@
 
 use std::path::Path;
 
-use super::check_exports;
-use crate::common::{
-    EventLog, StopAfter, log_messages, micro_train_cfg, module_bits, run_and_assert_resume_bit_exact,
-    run_and_assert_resume_bit_exact_with, save_v2_iou_seed_checkpoint, shapes_cfg, synth_train_data,
-    train_opts, weights_hash,
-};
-use crate::resume;
+use crate::*;
 use folo_nn::io::ModelFile;
-use folo_test_support::TestDir;
+use folo_vision::DistillConfig;
 use folo_vision::model::HeadMode;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::train::{OptimizerChoice, ResumeOverrides};
-use folo_vision::{DistillConfig, TrainConfig, TrainData, TrainOptions, Trainer};
 
 /// Exact weights hash of one epoch of [`micro`] without a teacher on AVX2+FMA.
 const NO_TEACHER_HASHES: &[(&str, u64)] =
     &[("x86_64-windows-msvc", 0x9918_848f_6d63_6c94), ("x86_64-linux-gnu", 0x9918_848f_6d63_6c94)];
 
+/// Default 8-train / 2-val synthetic dataset for distillation tests.
 pub(super) fn data() -> TrainData {
-    synth_train_data(&shapes_cfg(8, 2, 64, 3, &["circle", "square"]))
+    shapes_data(8, 2, 3)
 }
 fn micro(epochs: u32) -> TrainConfig {
     TrainConfig { nbs: 4, ..micro_train_cfg(epochs) }
 }
+/// Tiny v2 training config for distillation tests.
 pub(super) fn micro_v2(epochs: u32) -> TrainConfig {
     TrainConfig { arch: "folo2-n".into(), ..micro(epochs) }
 }
@@ -33,7 +28,7 @@ fn b2(base: TrainConfig) -> TrainConfig {
     TrainConfig { batch: 2, nbs: 2, workers: 0, ..base }
 }
 fn tiny_shapes(seed: u64) -> TrainData {
-    synth_train_data(&shapes_cfg(2, 1, 64, seed, &["circle", "square"]))
+    shapes_data(2, 1, seed)
 }
 fn target() -> String {
     let env = if cfg!(target_env = "msvc") {
@@ -61,11 +56,8 @@ fn teacher_classes(nc: usize) -> Vec<String> {
     (0..nc).map(|c| ["circle", "square", "star"][c].to_string()).collect()
 }
 fn teacher_file(dir: &TestDir, nc: usize, seed: u64) -> String {
-    let mut m = folo_vision::FoloModel::with_rng(
-        folo_nn::io::ModelConfig::new("n", nc).unwrap(),
-        &mut folo_core::rng::Rng::seed(seed),
-    )
-    .unwrap();
+    let cfg = folo_nn::io::ModelConfig::new("n", nc).unwrap();
+    let mut m = folo_vision::FoloModel::with_rng(cfg, &mut folo_core::rng::Rng::seed(seed)).unwrap();
     m.set_classes(teacher_classes(nc)).unwrap();
     let path = dir.join(format!("teacher-{nc}-{seed}.folo"));
     m.save(&path).unwrap();
@@ -90,6 +82,7 @@ fn v2_teacher_file(dir: &TestDir, nc: usize, seed: u64, head: HeadMode, iou_head
         false,
     )
 }
+/// Save a fused FOLO v2 O2M teacher model in `dir` and return its path string.
 pub(super) fn fused_teacher(dir: &TestDir, scale: &str, seed: u64, iou_head: bool) -> String {
     save_teacher(
         dir,
@@ -101,22 +94,20 @@ pub(super) fn fused_teacher(dir: &TestDir, scale: &str, seed: u64, iou_head: boo
 fn with_teacher(cfg: TrainConfig, teacher: &str) -> TrainConfig {
     TrainConfig { distill: Some(DistillConfig::new(teacher)), ..cfg }
 }
+/// Run a training config on [`data`] and return `(weights_hash, log_messages)`.
 pub(super) fn train(cfg: TrainConfig) -> (u64, Vec<String>) {
     let (opts, log) = train_opts(None);
     let mut t = Trainer::new(cfg, data(), opts).unwrap();
     t.run().unwrap();
     (weights_hash(&t), log_messages(&log))
 }
+/// Train `cfg` in `dir`, stopping cleanly after epoch 1.
 pub(super) fn stop_at_one(dir: &Path, cfg: TrainConfig, data: TrainData) -> Trainer {
-    let mut t = Trainer::new(
-        cfg,
-        data,
-        TrainOptions { after_epoch: Some(Box::new(StopAfter(1))), ..train_opts(Some(dir)).0 },
-    )
-    .unwrap();
+    let mut t = Trainer::new(cfg, data, opts_stop(dir, 1)).unwrap();
     t.run().unwrap();
     t
 }
+/// Resume training in `dir` with an overridden [`DistillConfig`] and optional stop epoch.
 pub(super) fn resume_with(
     dir: &Path,
     data: TrainData,
@@ -125,22 +116,15 @@ pub(super) fn resume_with(
 ) -> (Trainer, EventLog) {
     let (mut opts, log) = train_opts(Some(dir));
     opts.after_epoch = stop.map(|e| Box::new(StopAfter(e)) as _);
-    (
-        Trainer::resume(
-            dir.join("weights/last.folo"),
-            data,
-            opts,
-            ResumeOverrides { distill: Some(distill), ..Default::default() },
-        )
-        .unwrap(),
-        log,
-    )
+    let over = ResumeOverrides { distill: Some(distill), ..Default::default() };
+    (Trainer::resume(dir.join("weights/last.folo"), data, opts, over).unwrap(), log)
 }
 #[track_caller]
 fn assert_rejected(result: folo_vision::Result<Trainer>, expected: &str) {
     let err = result.err().expect("expected rejection");
     assert!(err.to_string().contains(expected), "expected {expected:?}, got {err}");
 }
+/// Assert that at least one log line in `msgs` contains every substring in `needles`.
 #[track_caller]
 pub(super) fn assert_has_log(msgs: &[String], needles: &[&str]) {
     assert!(msgs.iter().any(|l| needles.iter().all(|n| l.contains(n))), "missing {needles:?} in {msgs:?}");
@@ -224,8 +208,8 @@ fn distill_no_teacher_baseline_determinism_resume_and_validation() {
     assert_ne!(weights_hash(&r_on), weights_hash(&r_plain));
     assert_has_log(&log_messages(&log_on), &["epoch 2: distillation cls"]);
 
-    let three = teacher_file(&dir, 3, 9);
-    let missing = dir.join("nowhere.folo").to_string_lossy().into_owned();
+    let (three, missing) =
+        (teacher_file(&dir, 3, 9), dir.join("nowhere.folo").to_string_lossy().into_owned());
     let set = |d: DistillConfig| TrainConfig { distill: Some(d), ..micro(1) };
     for (cfg, needle) in [
         (with_teacher(micro(1), &three), "nc 3"),
@@ -239,24 +223,16 @@ fn distill_no_teacher_baseline_determinism_resume_and_validation() {
     std::fs::create_dir_all(own_dir.join("weights")).unwrap();
     let own_ckpt = own_dir.join("weights/last.folo");
     std::fs::copy(&teacher, &own_ckpt).unwrap();
-    assert_rejected(
-        Trainer::new(
-            with_teacher(micro(1), &own_ckpt.to_string_lossy()),
-            data(),
-            train_opts(Some(&own_dir)).0,
-        ),
-        "this run's own checkpoint",
-    );
+    let own_cfg = with_teacher(micro(1), &own_ckpt.to_string_lossy());
+    assert_rejected(Trainer::new(own_cfg, data(), train_opts(Some(&own_dir)).0), "this run's own checkpoint");
     std::fs::remove_file(&teacher).unwrap();
-    assert_rejected(
-        Trainer::resume(
-            dir_a.join("weights/last.folo"),
-            data(),
-            train_opts(None).0,
-            ResumeOverrides::default(),
-        ),
-        "does not exist",
+    let r = Trainer::resume(
+        dir_a.join("weights/last.folo"),
+        data(),
+        train_opts(None).0,
+        ResumeOverrides::default(),
     );
+    assert_rejected(r, "does not exist");
 }
 
 #[test]
@@ -403,33 +379,20 @@ fn cwd_cross_kd_cosine_anneal_and_close_scale_resume() {
         }
         ckpt
     };
+    let d_cwd =
+        DistillConfig { cwd_gain: 0.75, cwd_temperature: 3.5, cross_kd_gain: 0.5, ..DistillConfig::new(&tl) };
     let ckpt_v2 = check_cwd(
         "v2-cwd",
-        TrainConfig {
-            distill: Some(DistillConfig {
-                cwd_gain: 0.75,
-                cwd_temperature: 3.5,
-                cross_kd_gain: 0.5,
-                ..DistillConfig::new(&tl)
-            }),
-            ..b2(micro_v2(2))
-        },
+        TrainConfig { distill: Some(d_cwd), ..b2(micro_v2(2)) },
         13,
         &["cwd_gain 0.75 (T=3.5)", "cross_kd_gain 0.5 (1x1 adapted)"],
     );
     check_exports(&ckpt_v2, true, 99);
 
-    let ckpt_v1 = check_cwd(
-        "v1-cwd",
-        TrainConfig {
-            arch: "folo-n".into(),
-            compact_box: Some(true),
-            distill: Some(DistillConfig { cwd_gain: 0.5, cross_kd_gain: 0.5, ..DistillConfig::new(&ts) }),
-            ..b2(micro(2))
-        },
-        17,
-        &["cwd_gain 0.5", "cross_kd_gain 0.5 (1x1 adapted)"],
-    );
+    let d_v1 = DistillConfig { cwd_gain: 0.5, cross_kd_gain: 0.5, ..DistillConfig::new(&ts) };
+    let c_v1 =
+        TrainConfig { arch: "folo-n".into(), compact_box: Some(true), distill: Some(d_v1), ..b2(micro(2)) };
+    let ckpt_v1 = check_cwd("v1-cwd", c_v1, 17, &["cwd_gain 0.5", "cross_kd_gain 0.5 (1x1 adapted)"]);
     let exported = dir.join("v1_compact_exported.folo");
     folo_nn::io::FoloFile::open(&ckpt_v1)
         .unwrap()
@@ -443,22 +406,12 @@ fn cwd_cross_kd_cosine_anneal_and_close_scale_resume() {
         folo_nn::Module::num_parameters(&loaded),
         folo_nn::Module::num_parameters(&folo_vision::FoloModel::new(ref_mc).unwrap())
     );
-    assert!(
-        loaded
-            .forward(&folo_core::Tensor::rand_uniform(
-                [1, 3, 64, 64],
-                0.0,
-                1.0,
-                &mut folo_core::rng::Rng::seed(107)
-            ))
-            .is_ok()
-    );
+    assert!(loaded.forward(&rand_img_tensor(1, 64, 64, 107)).is_ok());
 
     // 2. Cosine annealing resume + fractional close_scale equivalence + close_scale=0 stop at mosaic close
     let t_v1 = teacher_file(&dir, 2, 123);
-    let mut cos_cfg = crate::common::cpu_tiny_train_cfg(3);
-    cos_cfg.augment.mosaic = 0.0;
-    cos_cfg.backbone_layer_decay = 0.75;
+    let mut cos_cfg = cpu_tiny_train_cfg(3);
+    (cos_cfg.augment.mosaic, cos_cfg.backbone_layer_decay) = (0.0, 0.75);
     cos_cfg.distill = Some(DistillConfig {
         anneal: folo_vision::DistillAnneal::Cosine,
         close_scale: 0.0,
@@ -485,7 +438,7 @@ fn cwd_cross_kd_cosine_anneal_and_close_scale_resume() {
 
     let tiny = tiny_shapes(17);
     let run_scale = |scale, cls_gain, dfl_gain| {
-        let mut cfg = crate::common::cpu_tiny_train_cfg(1);
+        let mut cfg = cpu_tiny_train_cfg(1);
         (cfg.augment.mosaic, cfg.augment.close_mosaic_fixed) = (1.0, Some(1));
         cfg.distill =
             Some(DistillConfig { close_scale: scale, cls_gain, dfl_gain, ..DistillConfig::new(&t_v1) });
@@ -502,13 +455,9 @@ fn cwd_cross_kd_cosine_anneal_and_close_scale_resume() {
 
     let mut close_cfg = b2(micro(2));
     (close_cfg.augment.mosaic, close_cfg.augment.close_mosaic) = (1.0, 1);
-    close_cfg.distill = Some(DistillConfig {
-        cwd_gain: 0.5,
-        cross_kd_gain: 0.5,
-        close_scale: 0.0,
-        background_cls_scale: 0.25,
-        ..DistillConfig::new(fused_teacher(&dir, "n", 117, false))
-    });
+    let mut d_cl = DistillConfig::new(fused_teacher(&dir, "n", 117, false));
+    (d_cl.cwd_gain, d_cl.cross_kd_gain, d_cl.close_scale, d_cl.background_cls_scale) = (0.5, 0.5, 0.0, 0.25);
+    close_cfg.distill = Some(d_cl);
     let (cf, cr) =
         check_adapter_resume(close_cfg, &tiny, &dir.join("cl-f"), &dir.join("cl-r"), "close=0", |ad| {
             assert!(ad.has_cwd())
@@ -524,13 +473,13 @@ fn cwd_cross_kd_cosine_anneal_and_close_scale_resume() {
 }
 
 fn vfm_data(dir: &TestDir, seed: u64) -> (TrainData, Vec<String>) {
-    let (data, mut files) = crate::common::yolo_data(dir, shapes_cfg(4, 2, 64, seed, &["circle", "square"]));
+    let (data, mut files) = yolo_data(dir, shapes_cfg(4, 2, 64, seed, &["circle", "square"]));
     assert_eq!(files.len(), 4);
     files.pop(); // omit 4th image to exercise missing-file mask
     (data, files)
 }
 fn vfm_bank(dir: &TestDir, channels: usize, files: &[String]) -> String {
-    crate::common::write_vfm_bank(
+    write_vfm_bank(
         &dir.join(format!("vfm_c{channels}")),
         "vit_large_patch14_reg4_dinov2.lvd142m",
         channels,
@@ -612,14 +561,9 @@ fn vfm_p5_dual_p4_p5_multiscale_relation_lifecycle_and_zero_export_cost() {
 
     // 2. Dual-scale P4+P5 on v1 & v2 + standalone P4-only
     for (tag, base_cfg, is_v2) in [("v1", micro(2), false), ("v2", micro_v2(2), true)] {
-        let dual_cfg = TrainConfig {
-            batch: 2,
-            nbs: 2,
-            workers: 2,
-            save_every_steps: 1,
-            distill: Some(DistillConfig::new_vfm_dual(spec8.clone(), 1.0, 0.5)),
-            ..base_cfg.clone()
-        };
+        let mut dual_cfg = b2(base_cfg.clone());
+        (dual_cfg.workers, dual_cfg.save_every_steps) = (2, 1);
+        dual_cfg.distill = Some(DistillConfig::new_vfm_dual(spec8.clone(), 1.0, 0.5));
         let (da, db) = (dir.join(format!("{tag}-d-a")), dir.join(format!("{tag}-d-b")));
         let (ma, mb) = check_adapter_resume(dual_cfg, &disk_data, &da, &db, tag, |ad| {
             assert!(ad.has_vfm_p5() && ad.has_vfm_p4() && !ad.has_cwd())
@@ -637,15 +581,11 @@ fn vfm_p5_dual_p4_p5_multiscale_relation_lifecycle_and_zero_export_cost() {
 
         let plain_cfg = b2(TrainConfig { epochs: 1, ..base_cfg });
         let (opts_p4, log_p4) = train_opts(None);
-        let mut t_p4 = Trainer::new(
-            TrainConfig {
-                distill: Some(DistillConfig::new_vfm_dual(spec8.clone(), 0.0, 0.75)),
-                ..plain_cfg.clone()
-            },
-            disk_data.clone(),
-            opts_p4,
-        )
-        .unwrap();
+        let p4_cfg = TrainConfig {
+            distill: Some(DistillConfig::new_vfm_dual(spec8.clone(), 0.0, 0.75)),
+            ..plain_cfg.clone()
+        };
+        let mut t_p4 = Trainer::new(p4_cfg, disk_data.clone(), opts_p4).unwrap();
         assert!(t_p4.distill_adapters().is_some_and(|ad| !ad.has_vfm_p5() && ad.has_vfm_p4()));
         t_p4.run().unwrap();
         assert_ne!(run_disk(plain_cfg), weights_hash(&t_p4));
@@ -710,19 +650,13 @@ fn vfm_p5_dual_p4_p5_multiscale_relation_lifecycle_and_zero_export_cost() {
             folo_data::multi_scale_imgsz(96, 0.25, s, 0, 0) != folo_data::multi_scale_imgsz(96, 0.25, s, 0, 1)
         })
         .unwrap();
-    let ms_cfg = TrainConfig {
-        batch: 2,
-        nbs: 2,
-        imgsz: 96,
-        multi_scale: 0.25,
-        seed,
-        distill: Some(DistillConfig {
-            vfm_p3_gain: 0.25,
-            vfm_rel_gain: 0.75,
-            ..DistillConfig::new_vfm_dual(spec8.clone(), 1.0, 0.5)
-        }),
-        ..micro_v2(2)
-    };
+    let mut ms_cfg = micro_v2(2);
+    (ms_cfg.batch, ms_cfg.nbs, ms_cfg.imgsz, ms_cfg.multi_scale, ms_cfg.seed) = (2, 2, 96, 0.25, seed);
+    ms_cfg.distill = Some(DistillConfig {
+        vfm_p3_gain: 0.25,
+        vfm_rel_gain: 0.75,
+        ..DistillConfig::new_vfm_dual(spec8.clone(), 1.0, 0.5)
+    });
     let (mf, mr) = check_adapter_resume(
         ms_cfg,
         &disk_data,

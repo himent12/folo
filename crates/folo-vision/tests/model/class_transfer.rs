@@ -246,7 +246,7 @@ fn v2_v1_and_cross_family_semantic_class_transfer() {
     let f16_p = dir.join("f16.folo");
     f16_m.save(&f16_p).unwrap();
     check_v2(
-        &ModelFile::open(&f16_p).unwrap(),
+        &mf(&f16_p),
         &f16_exp,
         &s(&["tv", "dining table", "bowl", "novel"]),
         72,
@@ -268,15 +268,11 @@ fn v2_v1_and_cross_family_semantic_class_transfer() {
         let (fb, fo) = (state_f32(&dst_bad), state_f32(&dst_ok));
         let (load, done) = dst_bad.transfer_from_with_options(&file, true, true).unwrap();
         assert_eq!(done, Some(ClassTransferReport { tensors_incompatible: 12, ..rep(3, 4, 0) }));
-        assert!(
-            state_f32(&dst_bad).iter().filter(|(n, _)| is_class_output(n)).all(|(n, v)| v == &fb[n])
-                && !load.loaded.iter().any(|n| is_class_output(n))
-        );
+        assert!(state_f32(&dst_bad).iter().filter(|(n, _)| is_class_output(n)).all(|(n, v)| v == &fb[n]));
+        assert!(!load.loaded.iter().any(|n| is_class_output(n)));
         let (_, ok_done) = dst_ok.transfer_from_with_options(&file, true, true).unwrap();
-        assert_eq!(
-            ok_done,
-            Some(ClassTransferReport { sources_sliced: if sh == "o2o" { 12 } else { 6 }, ..rep(3, 4, 12) })
-        );
+        let ss = if sh == "o2o" { 12 } else { 6 };
+        assert_eq!(ok_done, Some(ClassTransferReport { sources_sliced: ss, ..rep(3, 4, 12) }));
         for (n, v) in state_f32(&dst_ok).iter().filter(|(n, _)| is_class_output(n)) {
             let from = smap.get(n).unwrap_or_else(|| &smap[&n.replace("head.o2o.cls.", "head.cls.")]);
             assert_rows(n, v, &fo[n], from, &[(0, 3), (2, 0), (3, 1)]);
@@ -294,14 +290,12 @@ fn v2_v1_and_cross_family_semantic_class_transfer() {
         dst.set_classes(o2.clone()).unwrap();
         let fresh = state_f32(&dst);
         let (_, done) = dst.transfer_from_with_options(&file, false, true).unwrap();
-        assert_eq!(
-            done,
-            Some(if fits {
-                ClassTransferReport { sources_sliced: 6, ..rep(1, 2, 12) }
-            } else {
-                ClassTransferReport { tensors_incompatible: 12, ..rep(1, 2, 0) }
-            })
-        );
+        let want = if fits {
+            ClassTransferReport { sources_sliced: 6, ..rep(1, 2, 12) }
+        } else {
+            ClassTransferReport { tensors_incompatible: 12, ..rep(1, 2, 0) }
+        };
+        assert_eq!(done, Some(want));
         for (n, v) in state_f32(&dst).iter().filter(|(n, _)| n.contains(".out.") && is_class_output(n)) {
             if fits {
                 assert_rows(n, v, &fresh[n], &source[&v2_o2m_fallback(n)], &[(0, 1)]);

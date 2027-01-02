@@ -346,10 +346,14 @@ fn coop_experimental_short_conv_tiles_opt_in_guards_and_parity() {
         );
         assert_slice_close(&gc.to_vec().unwrap(), &want_pw, 2e-2, 2e-2, "gemm_cat parity");
 
-        let cparts = [
-            ConvPart { buf: gb0.raw(), channels: 32, at: ConvInput { offset: 0, n_stride: 32 * 1600 } },
-            ConvPart { buf: gb1.raw(), channels: 32, at: ConvInput { offset: 0, n_stride: 32 * 1600 } },
-        ];
+        fn mk_cparts<'a>(a: &'a GpuTensor, b: &'a GpuTensor, c: usize, hw: usize) -> [ConvPart<'a>; 2] {
+            [a, b].map(|t| ConvPart {
+                buf: t.raw(),
+                channels: c,
+                at: ConvInput { offset: 0, n_stride: c * hw },
+            })
+        }
+        let cparts = mk_cparts(&gb0, &gb1, 32, 1600);
         let gc_s = up_dt(&ctx, &vec![f32::NAN; 32 * 1600], DType::F16);
         check_3modes(
             "conv2d_cat 1x1",
@@ -362,10 +366,7 @@ fn coop_experimental_short_conv_tiles_opt_in_guards_and_parity() {
 
         let [p0_b2, p1_b2, y_b2] =
             [2 * 32 * 1600; 3].map(|l| GpuTensor::zeros(&ctx, &[l], DType::F16).unwrap());
-        let parts_b2 = [
-            ConvPart { buf: p0_b2.raw(), channels: 32, at: ConvInput { offset: 0, n_stride: 32 * 1600 } },
-            ConvPart { buf: p1_b2.raw(), channels: 32, at: ConvInput { offset: 0, n_stride: 32 * 1600 } },
-        ];
+        let parts_b2 = mk_cparts(&p0_b2, &p1_b2, 32, 1600);
         let d_b2 = cdesc([2, 64, 40, 40, 32, 1], p1, si, DType::F16);
         let (_, ops) = trace_ops(&ctx, || {
             conv::conv2d_cat(&ctx, &d_b2, &parts_b2, ga.raw(), Some(gbias.raw()), y_b2.raw()).unwrap()
@@ -383,10 +384,7 @@ fn coop_experimental_short_conv_tiles_opt_in_guards_and_parity() {
         let (want_s1, _, _) = cpu_conv(&d_s1, &cat_x3, &w3_v, &bias_v, None);
         let [gc0, gc1, gw3, gy3] =
             [&c0_v[..], &c1_v, &w3_v, &vec![f32::NAN; 32 * 1600]].map(|v| up_dt(&ctx, v, DType::F16));
-        let ps1 = [
-            ConvPart { buf: gc0.raw(), channels: 16, at: ConvInput { offset: 0, n_stride: 16 * 1600 } },
-            ConvPart { buf: gc1.raw(), channels: 16, at: ConvInput { offset: 0, n_stride: 16 * 1600 } },
-        ];
+        let ps1 = mk_cparts(&gc0, &gc1, 16, 1600);
         check_3modes(
             "conv2d_cat 3x3",
             &["BM=32", "BN=32"],
@@ -398,10 +396,7 @@ fn coop_experimental_short_conv_tiles_opt_in_guards_and_parity() {
 
         let [sp0, sp1, spw, spy] = [128 * 6400, 128 * 6400, 32 * 256 * 9, 32 * 6400]
             .map(|l| GpuTensor::zeros(&ctx, &[l], DType::F16).unwrap());
-        let pspl = [
-            ConvPart { buf: sp0.raw(), channels: 128, at: ConvInput { offset: 0, n_stride: 128 * 6400 } },
-            ConvPart { buf: sp1.raw(), channels: 128, at: ConvInput { offset: 0, n_stride: 128 * 6400 } },
-        ];
+        let pspl = mk_cparts(&sp0, &sp1, 128, 6400);
         let d_sp = cdesc([1, 256, 80, 80, 32, 1], s1, si, DType::F16);
         let (_, ops) = trace_ops(&ctx, || {
             conv::conv2d_cat(&ctx, &d_sp, &pspl, spw.raw(), Some(gbias.raw()), spy.raw()).unwrap()

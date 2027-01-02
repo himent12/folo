@@ -1,16 +1,11 @@
 //! Parity, edge-case, single-dispatch, and `ForwardPlans` tests for WebGPU-portable fused
 //! `GroupNorm + AdaGN/FiLM + GELU/SiLU` (`adagn_act`) and `QK-RMSNorm + 2D-RoPE` (`qk_rmsnorm_rope2d`).
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Error, NormAct, Tensor, with_no_grad};
+use folo_core::{Error, NormAct};
 use folo_gpu::{AdagnAct, GpuContext, GpuTensor, group_norm_film_act, qk_rmsnorm_rope2d};
 use folo_nn::{Forward, Module, RmsNorm, RoPE2d};
 
-use crate::{
-    TEST_LOCK, assert_all_zero, assert_deterministic, assert_nan_pattern_matches, assert_ops,
-    assert_plan_replays, assert_registered, assert_slice_close, f32_bits, f32s, full_on, gpu_vec,
-    private_dev_with_buffers, quant_f16, randn, rounded, to_dev, zeros_on,
-};
+use crate::*;
 
 fn act_f64(x: f64, act: NormAct) -> f64 {
     match act {
@@ -112,7 +107,7 @@ fn cpu_qkr(x: &Tensor, w: Option<Tensor>, r: &RoPE2d, (hd, gh, gw): (usize, usiz
 
 #[test]
 fn adagn_act_parity_edges_plan_and_bit_exact_replay() {
-    let _lk = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let _lk = read_lock();
     let Some((dev, ctx)) = private_dev_with_buffers(7) else { return };
     let dts: &[(DType, f32)] =
         if ctx.caps().shader_f16 { &[(DType::F32, 1e-5), (DType::F16, 2e-3)] } else { &[(DType::F32, 1e-5)] };
@@ -329,7 +324,7 @@ fn adagn_act_parity_edges_plan_and_bit_exact_replay() {
 
 #[test]
 fn qk_rmsnorm_rope2d_parity_edges_plan_and_guards() {
-    let _lk = TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let _lk = read_lock();
     let Some((dev, ctx)) = private_dev_with_buffers(7) else { return };
     let dts: &[(DType, f32)] =
         if ctx.caps().shader_f16 { &[(DType::F32, 1e-5), (DType::F16, 2e-3)] } else { &[(DType::F32, 1e-5)] };

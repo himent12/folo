@@ -1,14 +1,14 @@
 //! `skip_frames`: a tracker that did not see every camera frame.
 
+use folo_vision::Xyxy;
 use folo_vision::boxes::box_iou;
 use folo_vision::obb::{ObbBox, ObbDetection};
 use folo_vision::track::{
     BotSortConfig, ByteTracker, FrameContext, MultiObjectTracker, ObbTracker, OcSortConfig, TrackConfig,
     TrackPriorBox, TrackerConfig, TrackerKind,
 };
-use folo_vision::{Detection, Xyxy};
 
-use crate::common::det;
+use crate::*;
 
 fn configs(track: TrackConfig) -> [TrackerConfig; 3] {
     [
@@ -31,17 +31,14 @@ fn turned(ds: &[Detection]) -> Vec<ObbDetection> {
     ds.iter()
         .map(|d| {
             let b = d.bbox;
-            ObbDetection {
-                bbox: ObbBox {
-                    cx: (b.x1 + b.x2) / 2.,
-                    cy: (b.y1 + b.y2) / 2.,
-                    w: b.y2 - b.y1,
-                    h: b.x2 - b.x1,
-                    angle: 1.2,
-                },
-                score: d.score,
-                class: d.class,
-            }
+            let bbox = ObbBox {
+                cx: (b.x1 + b.x2) / 2.,
+                cy: (b.y1 + b.y2) / 2.,
+                w: b.y2 - b.y1,
+                h: b.x2 - b.x1,
+                angle: 1.2,
+            };
+            ObbDetection { bbox, score: d.score, class: d.class }
         })
         .collect()
 }
@@ -135,10 +132,8 @@ fn skip_frames_equivalence_buffers_and_u32_limits() {
         tr.skip_frames(4);
         let first = tr.update(&still);
         tr.skip_frames(2);
-        assert!(
-            tr.update_with(&still, &FrameContext::new().with_embeddings(&[1., 0., 0., 1.], 2).unwrap())
-                .is_err()
-        );
+        let bad_ctx = FrameContext::new().with_embeddings(&[1., 0., 0., 1.], 2).unwrap();
+        assert!(tr.update_with(&still, &bad_ctx).is_err());
         assert_eq!((tr.frame_id(), tr.active_tracks()), (5, first));
         assert_eq!((tr.update(&still)[0].age, tr.frame_id()), (4, 8));
         tr.skip_frames(u32::MAX);
@@ -155,10 +150,8 @@ fn skip_frames_priors_single_sighting_gating_and_priority() {
     let mut pt = ByteTracker::default();
     (0..3).for_each(|_| drop(pt.update(&[person(100.)])));
     pt.skip_frames(4);
-    pt.update_with_priors(
-        &[],
-        &[TrackPriorBox { track_id: 1, predicted_bbox: Xyxy::new(150., 100., 190., 200.), trust: 1.0 }],
-    );
+    let prior = TrackPriorBox { track_id: 1, predicted_bbox: Xyxy::new(150., 100., 190., 200.), trust: 1.0 };
+    pt.update_with_priors(&[], &[prior]);
     let (vx, vy) = pt.track_velocity(1).unwrap();
     assert!((vx - 10.0).abs() < 1e-3 && vy.abs() < 1e-3);
 
@@ -190,20 +183,13 @@ fn skip_frames_priors_single_sighting_gating_and_priority() {
         assert_eq!(follows(TrackConfig::default(), 10, next), ok);
     }
     for class_aware in [true, false] {
-        assert_eq!(
-            follows(
-                TrackConfig { class_aware, ..Default::default() },
-                10,
-                Detection { class: 1, ..moved(50., 0.) }
-            ),
-            !class_aware
-        );
+        let cfg = TrackConfig { class_aware, ..Default::default() };
+        assert_eq!(follows(cfg, 10, Detection { class: 1, ..moved(50., 0.) }), !class_aware);
     }
     for (skipped, dx, ok) in [(90, 200., true), (91, 200., false), (91, 5., true)] {
         assert_eq!(follows(TrackConfig::default(), skipped, moved(dx, 0.)), ok);
     }
 
-    // Aspect/min_hits boundaries, waiting track, older-track priority, input-order invariance
     for (min_hits, w, h, ok) in [
         (1, 8.1, 100., true),
         (1, 7.9, 100., false),
@@ -215,8 +201,8 @@ fn skip_frames_priors_single_sighting_gating_and_priority() {
         let mut t = ByteTracker::new(TrackConfig { min_hits, ..Default::default() }).unwrap();
         t.update(&[person(200.)]);
         t.skip_frames(10);
-        let ts = t
-            .update(&[det(270. - w / 2., 150. - h / 2., 270. + w / 2., 150. + h / 2., 0.9, 0), person(146.)]);
+        let d0 = det(270. - w / 2., 150. - h / 2., 270. + w / 2., 150. + h / 2., 0.9, 0);
+        let ts = t.update(&[d0, person(146.)]);
         assert_eq!(ts.iter().find(|t| t.track_id == 1).unwrap().bbox.center().0 > 220., ok);
     }
     let mut tm = ByteTracker::default();
@@ -229,11 +215,8 @@ fn skip_frames_priors_single_sighting_gating_and_priority() {
         for (k, x) in [0., 35., 70.].into_iter().enumerate() {
             assert_eq!(ids(&mut t, if k == 0 { 0 } else { 10 }, &[person(x)]), [1]);
         }
-        if hidden {
-            assert_eq!(ids(&mut t, 10, &[person(170.)]), [2]);
-        } else {
-            assert_eq!(ids(&mut t, 10, &[person(105.), person(170.)]), [1, 2]);
-        }
+        let step = if hidden { vec![person(170.)] } else { vec![person(105.), person(170.)] };
+        assert_eq!(ids(&mut t, 10, &step), if hidden { vec![2] } else { vec![1, 2] });
         assert_eq!(ids(&mut t, 10, &[person(145.)]), [1]);
     }
 

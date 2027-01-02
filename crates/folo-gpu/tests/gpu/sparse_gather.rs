@@ -1,16 +1,14 @@
 //! GPU integration tests for opt-in compact shared-index gather (`try_gather_last_shared`)
 //! and its deterministic two-pass bucketed bitmap backward.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Error as CoreError, Tensor, with_no_grad};
 use folo_gpu::kernels::strided::{self, GATHER_SHARED_DEFAULT_BUCKETS};
 use folo_gpu::{set_storage_preflight_cap, try_gather_last_shared};
 
-use super::{
-    PoisonGuard, PreflightCapGuard, TEST_LOCK, assert_deterministic, assert_ops, assert_registered, cpu_leaf,
-    f32_bits, f32s, full_on, gpu_finite_diff_sampled, leaf, measure_vram_delta, private_dev_with_buffers,
-    private_no_f16_dev, to_dev, zeros_on,
-};
+use crate::*;
+
+fn gather_s(x: &Tensor, idx: &Tensor) -> Tensor {
+    try_gather_last_shared(x, idx).unwrap().unwrap()
+}
 
 fn cpu_gather_ref(x: &Tensor, idx: &Tensor) -> Tensor {
     let ((b, d, _), (_, e)) = (x.dims3().unwrap(), idx.dims2().unwrap());
@@ -67,10 +65,7 @@ fn sparse_gather_cpu_vs_gpu_bit_exact_parity_and_edges() {
             Tensor::randn([b, d, e], 0.0, 0.6, &mut rng),
         );
         let (xc, xg) = (cpu_leaf(&x_c), leaf(&x_c, dev, DType::F32));
-        let (yc, yg) = (
-            cpu_gather_ref(&xc, &idx_c),
-            try_gather_last_shared(&xg, &idx_c.to_device(dev).unwrap()).unwrap().unwrap(),
-        );
+        let (yc, yg) = (cpu_gather_ref(&xc, &idx_c), gather_s(&xg, &idx_c.to_device(dev).unwrap()));
         let (gc, gg) =
             (yc.backward_with(&u_c).unwrap(), yg.backward_with(&to_dev(&u_c, dev, DType::F32)).unwrap());
         let tag = format!("b={b} d={d} hw={hw} e={e} {mode}");
@@ -98,7 +93,7 @@ fn sparse_gather_cpu_vs_gpu_bit_exact_parity_and_edges() {
         idx_raw.to_device(dev).unwrap().narrow(0, 1, b).unwrap(),
         to_dev(&u_raw, dev, DType::F32).broadcast_to([b, d, e]).unwrap(),
     );
-    let yg = try_gather_last_shared(&xg_v, &ig_v).unwrap().unwrap();
+    let yg = gather_s(&xg_v, &ig_v);
     let want_dx = f32_bits(gc.get(&xc_l).unwrap());
     assert_eq!(f32_bits(&yg), f32_bits(&yc), "strided fwd");
     assert_eq!(f32_bits(yg.backward_with(&ug_b).unwrap().get(&xg_l).unwrap()), want_dx);
@@ -115,8 +110,7 @@ fn sparse_gather_cpu_vs_gpu_bit_exact_parity_and_edges() {
     );
     let check_f16_up = |td: Device| {
         let xl = leaf(&xc_v.contiguous().unwrap(), td, DType::F32);
-        let out =
-            try_gather_last_shared(&xl, &ic_v.contiguous().unwrap().to_device(td).unwrap()).unwrap().unwrap();
+        let out = gather_s(&xl, &ic_v.contiguous().unwrap().to_device(td).unwrap());
         assert_eq!(
             f32_bits(out.backward_with(&up16_c.to_device(td).unwrap()).unwrap().get(&xl).unwrap()),
             gc16
@@ -190,11 +184,7 @@ fn sparse_gather_cpu_vs_gpu_bit_exact_parity_and_edges() {
         leaf(&Tensor::randn([2, 4, 8], 0.0, 1.0, &mut rng), dev, DType::F32),
         make_indices(3, 12, 8, "edges", &mut rng).to_device(dev).unwrap(),
     );
-    let loss_nv = try_gather_last_shared(&x_nv, &idx_base.narrow(0, 1, 2).unwrap())
-        .unwrap()
-        .unwrap()
-        .sum_all()
-        .unwrap();
+    let loss_nv = gather_s(&x_nv, &idx_base.narrow(0, 1, 2).unwrap()).sum_all().unwrap();
     with_no_grad(|| idx_base.fill_assign(0.0).unwrap());
     assert!(matches!(loss_nv.backward(), Err(CoreError::ModifiedInPlace { .. })));
 
@@ -225,10 +215,7 @@ fn sparse_gather_poison_vram_preflight_fd_dispatch_and_determinism() {
         let (xc_raw, idx_c) =
             (Tensor::randn([2, 8, hw], 0.0, 1.0, &mut rng), make_indices(2, 64, hw, "edges", &mut rng));
         let (xc, xg) = (cpu_leaf(&xc_raw), leaf(&xc_raw, dev, DType::F32));
-        let (yc, yg) = (
-            cpu_gather_ref(&xc, &idx_c),
-            try_gather_last_shared(&xg, &idx_c.to_device(dev).unwrap()).unwrap().unwrap(),
-        );
+        let (yc, yg) = (cpu_gather_ref(&xc, &idx_c), gather_s(&xg, &idx_c.to_device(dev).unwrap()));
         let (dxc, dxg) = (
             yc.backward_with(&Tensor::ones([2, 8, 64])).unwrap().remove(&xc).unwrap(),
             yg.backward_with(&full_on([2, 8, 64], 1.0, DType::F32, dev)).unwrap().remove(&xg).unwrap(),
@@ -329,15 +316,7 @@ fn sparse_gather_poison_vram_preflight_fd_dispatch_and_determinism() {
         let (ig, ug) = (idx_c.to_device(dev).unwrap(), to_dev(&u_c, dev, DType::F32));
         assert_deterministic(16, lbl, || {
             let xg = leaf(&x_c, dev, DType::F32);
-            let bits = f32_bits(
-                try_gather_last_shared(&xg, &ig)
-                    .unwrap()
-                    .unwrap()
-                    .backward_with(&ug)
-                    .unwrap()
-                    .get(&xg)
-                    .unwrap(),
-            );
+            let bits = f32_bits(gather_s(&xg, &ig).backward_with(&ug).unwrap().get(&xg).unwrap());
             assert_eq!(bits, cpu_bits, "{lbl} diverged from CPU");
             bits
         });

@@ -30,7 +30,7 @@ fn attention_only(blk: &VitBlock) {
     });
 }
 fn bits(t: &Tensor) -> Vec<u32> {
-    t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()
+    f32s(&t.to_dtype(DType::F32).unwrap()).into_iter().map(f32::to_bits).collect()
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn v2_vit_qkv_bias_checkpoint_rounding_f32_grad_and_pre_narrow_addition() {
                     Tensor::full([2, n, 64], 2048.0).to_device(dev).unwrap(),
                 );
                 let run = |cap: Option<u32>| {
-                    let _cap = StorageCapGuard(folo_gpu::set_storage_slots_cap(cap));
+                    let _cap = SlotsCapGuard::set(cap);
                     let x = x.detach().requires_grad_();
                     let (y, ops) = trace_ops(&ctx, || {
                         with_autocast(true, || blk.forward_tokens(&x, gh, gw, num_reg, DType::F16)).unwrap()

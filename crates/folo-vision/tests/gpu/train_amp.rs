@@ -5,22 +5,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::common::gpu::{
-    assert_gpu_resume_bit_exact, assert_gpu_resume_bit_exact_with, capture_stem_weight, ckpt_tensors,
-    close_slice, f32s, gpu_train_cfg, on_dev, poison_restore_opts, stopping_opts, synth_data,
-};
-use crate::common::{
-    assert_frontier_v2_gauge_norm_and_fuse, frontier_v2_gauge_fixture, patch_safetensors_meta,
-};
-use crate::{gpu, gpu_tc};
+use crate::*;
 use folo_api::{RunEvent, RunStatus};
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, autocast, no_grad};
+use folo_core::autocast;
 use folo_data::AugmentConfig;
 use folo_nn::io::{FileKind, FloatDType, Metadata, ModelFile, pack_lut1_block, safetensors};
 use folo_nn::optim::{GradAccumulator, GradSource};
-use folo_nn::{EmaMode, GradScaler, Module, RunningStats};
-use folo_test_support::{TestDir, TestFile};
+use folo_nn::{EmaMode, GradScaler, RunningStats};
 use folo_vision::model::{FoloModel, HeadMode, ModelConfig};
 use folo_vision::train::{AMP_KEY, GaugeNormReport, ResumeOverrides, apply_floor_gauge_norm};
 use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
@@ -323,15 +314,10 @@ fn gpu_f32_training_transfers_gauge_norm_learns_resumes_and_recovers() {
     );
     assert!(cont.schedule().step() >= 2);
 
-    // 5. Mid-window non-finite recovery, frozen-param speculative backward error, and MAX_NONFINITE_BATCHES
     let (td12, cfg8) = (synth_data(12, 4, 128, 13, 3), gpu_train_cfg(1, 4, 8, false));
     let (slot, warns) = (Arc::default(), Arc::new(AtomicUsize::new(0)));
-    let mut tn = Trainer::new(
-        cfg8.clone(),
-        td12.clone(),
-        poison_restore_opts(Arc::clone(&slot), Arc::clone(&warns), |_, step| step == 1),
-    )
-    .unwrap();
+    let opts = poison_restore_opts(Arc::clone(&slot), Arc::clone(&warns), |_, step| step == 1);
+    let mut tn = Trainer::new(cfg8.clone(), td12.clone(), opts).unwrap();
     capture_stem_weight(&slot, tn.model());
     assert_eq!(
         (
@@ -364,14 +350,13 @@ fn gpu_f32_training_transfers_gauge_norm_learns_resumes_and_recovers() {
         ..Default::default()
     };
     let mut tf = Trainer::new(cfg8.clone(), td12, fopts).unwrap();
-    {
-        let _g = no_grad();
+    folo_core::with_no_grad(|| {
         let (ps, w) = (tf.model().parameters(), tf.model().backbone.stem.conv.weight.clone());
         let saved = w.mul_scalar(1.0).unwrap();
         w.fill_assign(f32::NAN).unwrap();
         ps.iter().for_each(|p| p.set_requires_grad(false));
         *fslot.lock().unwrap() = Some((w, saved, ps));
-    }
+    });
     assert_eq!(
         (tf.run().unwrap().epochs_completed, fwarns.load(Ordering::SeqCst), tf.schedule().step()),
         (1, 1, 1)
@@ -384,10 +369,7 @@ fn gpu_f32_training_transfers_gauge_norm_learns_resumes_and_recovers() {
     )
     .unwrap();
     let bn_before: Vec<_> = ts.model().named_buffers().iter().map(|(_, b)| f32s(b)).collect();
-    {
-        let _g = no_grad();
-        ts.model().backbone.stem.conv.weight.fill_assign(f32::NAN).unwrap();
-    }
+    folo_core::with_no_grad(|| ts.model().backbone.stem.conv.weight.fill_assign(f32::NAN).unwrap());
     assert_eq!(
         (ts.run().unwrap_err().code(), ts.nonfinite_streak(), ts.schedule().step()),
         ("training_failed", folo_vision::train::MAX_NONFINITE_BATCHES, 0)
@@ -397,15 +379,9 @@ fn gpu_f32_training_transfers_gauge_norm_learns_resumes_and_recovers() {
 
 #[test]
 fn amp_gradients_unscale_clip_o2o_and_v2_autocast_parity() {
+    let cpu_amp = TrainConfig { device: "cpu".into(), ..amp_config() };
     assert_eq!(
-        Trainer::new(
-            TrainConfig { device: "cpu".into(), ..amp_config() },
-            amp_data(),
-            TrainOptions::default()
-        )
-        .err()
-        .unwrap()
-        .code(),
+        Trainer::new(cpu_amp, amp_data(), TrainOptions::default()).err().unwrap().code(),
         "not_supported"
     );
     let (dev, _, _g) = gpu_tc!();
@@ -416,8 +392,7 @@ fn amp_gradients_unscale_clip_o2o_and_v2_autocast_parity() {
         m.to_device(dev).unwrap();
         let q = |t: &Tensor| t.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap();
         if mode == 1 {
-            let _g = no_grad();
-            m.parameters().iter().for_each(|p| p.copy_from(&q(p)).unwrap());
+            folo_core::with_no_grad(|| m.parameters().iter().for_each(|p| p.copy_from(&q(p)).unwrap()));
         }
         let out = {
             let _a = (mode == 2).then(autocast);
@@ -521,17 +496,15 @@ fn amp_gradients_unscale_clip_o2o_and_v2_autocast_parity() {
     let grad_of =
         |n: &str| g_o.get(&mo.named_tensors().into_iter().find(|t| t.name == n).unwrap().tensor).map(f32s);
     assert!(
-        grad_of("head.o2o.cls.p5.out.bias").unwrap().iter().any(|&v| v != 0.0)
-            && grad_of("backbone.stem.conv.weight").is_none_or(|v| v.iter().all(|&x| x == 0.0))
+        grad_of("head.o2o.cls.p5.out.bias").unwrap().iter().any(|&v| v != 0.)
+            && grad_of("backbone.stem.conv.weight").is_none_or(|v| v.iter().all(|&x| x == 0.))
     );
 
-    let mut mv2 = folo_vision::model::v2::FoloV2Model::new(
-        folo_vision::model::v2::FoloV2Config::new("n", 4)
-            .unwrap()
-            .with_head(HeadMode::O2o)
-            .with_iou_head(true),
-    )
-    .unwrap();
+    let v2c = folo_vision::model::v2::FoloV2Config::new("n", 4)
+        .unwrap()
+        .with_head(HeadMode::O2o)
+        .with_iou_head(true);
+    let mut mv2 = folo_vision::model::v2::FoloV2Model::new(v2c).unwrap();
     mv2.to_device(dev).unwrap();
     let ov2 = {
         let _a = autocast();
@@ -556,7 +529,7 @@ fn amp_gradients_unscale_clip_o2o_and_v2_autocast_parity() {
         mv2.forward(&x64).unwrap()
     };
     assert_eq!(
-        (mixed.box_raw.dtype(), mixed.cls_raw.dtype(), mixed.detections(&nms, 0.0).unwrap().len()),
+        (mixed.box_raw.dtype(), mixed.cls_raw.dtype(), mixed.detections(&nms, 0.).unwrap().len()),
         (DType::F16, DType::F32, 2)
     );
     mv2.fuse().unwrap();

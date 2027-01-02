@@ -1,10 +1,7 @@
 //! Extreme `R-PIoU` and `OT-DFL` numerical & Jacobian parity regressions between CPU and GPU.
 
-use crate::common::gpu::{close_slice as close_vec, f32s, on_dev};
-use crate::gpu;
 use crate::loss::{MATH_OPTS, ParityOpts, check_parity, run_parity, side_pattern, single_anchor, single_gt};
-use folo_core::Tensor;
-use folo_core::rng::Rng;
+use crate::*;
 use folo_vision::assign::TalConfig;
 use folo_vision::boxes::Xyxy;
 use folo_vision::decode::make_anchors;
@@ -15,16 +12,16 @@ fn extreme_rpiou_and_ot_dfl_math_and_jacobian_parity() {
     let (dev, _lock) = gpu!();
     let box_opts = ParityOpts { check_asg: false, check_cls: false, ..MATH_OPTS };
     let max_abs = |v: &[f32]| v.iter().fold(0f32, |m, x| m.max(x.abs()));
-    let rpiou_only = |reg_max, beta, kappa, delta, box_gain, nwd| LossConfig {
+    let rpiou_only = |reg_max, rpiou_beta, rpiou_kappa, rpiou_delta, box_gain, nwd_weight| LossConfig {
         reg_max,
         box_loss: BoxLossKind::Rpiou,
-        rpiou_beta: beta,
-        rpiou_kappa: kappa,
-        rpiou_delta: delta,
+        rpiou_beta,
+        rpiou_kappa,
+        rpiou_delta,
         box_gain,
         cls_gain: 0.,
         dfl_gain: 0.,
-        tal: TalConfig { nwd_weight: nwd, ..Default::default() },
+        tal: TalConfig { nwd_weight, ..Default::default() },
         ..Default::default()
     };
     let ot_only = |reg_max, dfl_gain, dfl_ot_weight| LossConfig {
@@ -48,23 +45,9 @@ fn extreme_rpiou_and_ot_dfl_math_and_jacobian_parity() {
         ),
         ("sat_rpiou", 64, 2, -3., single_gt(10., 12., 46., 50.), LossConfig { rpiou_kappa: 3e38, ..rpiou }),
     ] {
-        assert!(
-            check_parity(
-                dev,
-                &anc2,
-                (
-                    &Tensor::randn([1, bx_c, anc2.len()], 0., 1., &mut rng2),
-                    &Tensor::rand_uniform([1, cls_c, anc2.len()], cls_lo, 1., &mut rng2)
-                ),
-                &gt,
-                &c,
-                box_opts,
-                tag
-            )
-            .got
-            .num_fg
-                > 0
-        );
+        let bx = Tensor::randn([1, bx_c, anc2.len()], 0., 1., &mut rng2);
+        let cx = Tensor::rand_uniform([1, cls_c, anc2.len()], cls_lo, 1., &mut rng2);
+        assert!(check_parity(dev, &anc2, (&bx, &cx), &gt, &c, box_opts, tag).got.num_fg > 0);
     }
     let a64 = make_anchors(64, 64, &[8], 0.5);
     let (n64, z_cls, z1, gt24, gt16) = (
@@ -77,17 +60,17 @@ fn extreme_rpiou_and_ot_dfl_math_and_jacobian_parity() {
     let r_ot = run_parity(
         dev,
         &a64,
-        &side_pattern(&[-1e8, -1e8, -1e8, 0.0], n64),
+        &side_pattern(&[-1e8, -1e8, -1e8, 0.], n64),
         &z_cls,
         &single_gt(26., 26., 30., 30.),
-        &ot_only(4, 1.0, 1.0),
+        &ot_only(4, 1., 1.),
     );
     assert!(
         r_ot.got.is_finite()
             && (r_ot.got.total_value - r_ot.want.total_value).abs()
-                <= 1e-4 * r_ot.want.total_value.abs().max(1.0)
+                <= 1e-4 * r_ot.want.total_value.abs().max(1.)
     );
-    close_vec(&r_ot.g_box_gpu, &r_ot.g_box_cpu, 1e-4, 1e-4, "extreme_otdfl");
+    close_slice(&r_ot.g_box_gpu, &r_ot.g_box_cpu, 1e-4, 1e-4, "extreme_otdfl");
     let tgts3 = [ImageTargets {
         boxes: vec![Xyxy::new(4., 4., 20., 20.), Xyxy::new(36., 4., 52., 20.), Xyxy::new(4., 36., 20., 52.)],
         labels: vec![0, 0, 0],
@@ -100,27 +83,27 @@ fn extreme_rpiou_and_ot_dfl_math_and_jacobian_parity() {
             && (r3.got.total_value - ref3).abs() <= 1e-4 * ref3
             && max_abs(&r3.g_box_cpu) > 1e35
     );
-    close_vec(&r3.g_box_gpu, &r3.g_box_cpu, 2e-4 * max_abs(&r3.g_box_cpu), 2e-3, "3pos_otdfl");
+    close_slice(&r3.g_box_gpu, &r3.g_box_cpu, 2e-4 * max_abs(&r3.g_box_cpu), 2e-3, "3pos_otdfl");
     let r_neg = run_parity(
         dev,
         &a64,
-        &side_pattern(&[-1e38, -1e38, -1e38, -1e38, -1e38, 0.0], n64),
+        &side_pattern(&[-1e38, -1e38, -1e38, -1e38, -1e38, 0.], n64),
         &z_cls,
         &gt24,
-        &ot_only(6, 1.0, 0.25),
+        &ot_only(6, 1., 0.25),
     );
     assert!(r_neg.got.is_finite());
-    close_vec(&r_neg.g_box_gpu, &r_neg.g_box_cpu, 1e-4, 1e-3, "neg1e38_otdfl");
+    close_slice(&r_neg.g_box_gpu, &r_neg.g_box_cpu, 1e-4, 1e-3, "neg1e38_otdfl");
 
     let anc_t = single_anchor([3.5, 3.5], 8.0);
     for (tag, tail, w, grad) in [
         ("eq_sum", -1000.0f32, 1e8f32, false),
-        ("small_excl", -20.0, 1e8, true),
-        ("subnorm89", -89.0, 1e38, true),
+        ("small_excl", -20., 1e8, true),
+        ("subnorm89", -89., 1e38, true),
     ] {
-        let bx = side_pattern(&[tail, 0.0, 0.0, -1000.0], 1);
-        let b0 = detection_loss_host(&bx, &z1, &anc_t, &gt16, &ot_only(4, 1.0, 0.0)).unwrap().total_value;
-        let c1 = ot_only(4, 1.0, w);
+        let bx = side_pattern(&[tail, 0., 0., -1000.], 1);
+        let b0 = detection_loss_host(&bx, &z1, &anc_t, &gt16, &ot_only(4, 1., 0.)).unwrap().total_value;
+        let c1 = ot_only(4, 1., w);
         if !grad {
             assert!(
                 (detection_loss(&on_dev(&bx, dev), &on_dev(&z1, dev), &anc_t, &gt16, &c1)
@@ -134,7 +117,7 @@ fn extreme_rpiou_and_ot_dfl_math_and_jacobian_parity() {
             let r = run_parity(dev, &anc_t, &bx, &z1, &gt16, &c1);
             let ot_ref = (w as f64 * (tail as f64 - 2.0f64.ln()).exp().ln_1p()) as f32;
             assert!(((r.got.total_value - b0) - ot_ref).abs() <= 1e-4);
-            close_vec(&r.g_box_gpu, &r.g_box_cpu, 1e-4, 1e-3, tag);
+            close_slice(&r.g_box_gpu, &r.g_box_cpu, 1e-4, 1e-3, tag);
         }
     }
 
@@ -144,33 +127,27 @@ fn extreme_rpiou_and_ot_dfl_math_and_jacobian_parity() {
         &Tensor::zeros([1, 8, n64]),
         &z_cls,
         &gt24,
-        &rpiou_only(2, 0.5, 3e38, 0.5, 7.5, 0.0),
+        &rpiou_only(2, 0.5, 3e38, 0.5, 7.5, 0.),
     );
-    close_vec(&r_ex.g_box_gpu, &r_ex.g_box_cpu, 1e-5, 1e-4, "exact_rpiou");
+    close_slice(&r_ex.g_box_gpu, &r_ex.g_box_cpu, 1e-5, 1e-4, "exact_rpiou");
     let r_d20 = run_parity(
         dev,
         &a64,
         &Tensor::zeros([1, 12, n64]),
         &z_cls,
         &gt24,
-        &rpiou_only(3, 0.5, 3e38, 1e20, 1.0, 0.0),
+        &rpiou_only(3, 0.5, 3e38, 1e20, 1., 0.),
     );
     let ke2_d20 = 3e38f64 * 0.25 / (1.0 + 1e40);
     let ref_d20 = (r_d20.want.target_score_sum as f64 * (0.75 * 1.125 + ke2_d20 / (1.0 + ke2_d20))) as f32;
     assert!(
         (r_d20.want.total_value - ref_d20).abs() <= 1e-5 && (r_d20.got.total_value - ref_d20).abs() <= 1e-5
     );
-    close_vec(&r_d20.g_box_gpu, &r_d20.g_box_cpu, 1e-5, 1e-4, "delta1e20");
+    close_slice(&r_d20.g_box_gpu, &r_d20.g_box_cpu, 1e-5, 1e-4, "delta1e20");
 
     let b1 = Tensor::from_slice(&[1.25e-38f32, 0., 2.5e-20, 1.], [1, 4]).unwrap().requires_grad_();
-    let l_rp = folo_vision::loss::rpiou_loss(
-        &b1,
-        &Tensor::from_slice(&[0f32, 0., 2.5e-20, 1.], [1, 4]).unwrap(),
-        0.5,
-        1e38,
-        1e-30,
-    )
-    .unwrap();
+    let t1 = Tensor::from_slice(&[0f32, 0., 2.5e-20, 1.], [1, 4]).unwrap();
+    let l_rp = folo_vision::loss::rpiou_loss(&b1, &t1, 0.5, 1e38, 1e-30).unwrap();
     let g_rp = f32s(l_rp.backward().unwrap().get(&b1).unwrap());
     let denom = (2.5e-20f64).powi(2) + (1e-30f64).powi(2);
     let ke2 = 1e38f64 * 0.25 * (1.25e-38f64).powi(2) / denom;
@@ -180,21 +157,20 @@ fn extreme_rpiou_and_ot_dfl_math_and_jacobian_parity() {
             && (g_rp[0] - grad_ref).abs() <= 1e-4 * grad_ref
     );
 
-    for (tag, p_left, delta, gain, check_loss) in [
-        ("exp_scaled", 1.25e-38f32, 2.5e-20f32, 1.0f32, true),
-        ("ext_gain", 1e-20f32, 0.1f32, 1e25f32, false),
-    ] {
+    for (tag, p_left, delta, gain, check_loss) in
+        [("exp_scaled", 1.25e-38f32, 2.5e-20f32, 1.0f32, true), ("ext_gain", 1e-20, 0.1, 1e25, false)]
+    {
         let l_left = p_left.ln();
         let d_left = f32s(&Tensor::from_slice(&[0.0f32, l_left], [1, 2]).unwrap().softmax(1).unwrap())[1];
         let ax = 2.0 * d_left;
         let bx_l = Tensor::from_slice(&[0., l_left, 0., 0., 0., -1000., 0., 0.], [1, 8, 1]).unwrap();
         let r = run_parity(
             dev,
-            &single_anchor([ax, 0.5], 1.0),
+            &single_anchor([ax, 0.5], 1.),
             &bx_l,
             &z1,
             &single_gt(0., 0., ax, 1.),
-            &rpiou_only(2, 0.5, 1e38, delta, gain, 1.0),
+            &rpiou_only(2, 0.5, 1e38, delta, gain, 1.),
         );
         let (t_w, d2) = (r.want.target_score_sum as f64, (delta as f64).powi(2));
         let ke2 = 1e38f64 * 0.25 * (d_left as f64).powi(2) / ((ax as f64).powi(2) + d2);
@@ -214,7 +190,7 @@ fn extreme_rpiou_and_ot_dfl_math_and_jacobian_parity() {
                 && (check_loss || (r.g_box_cpu[1] - logit_ref).abs() <= 1e-3 * logit_ref.abs())
                 && (r.g_box_gpu[1] - logit_ref).abs() <= 2e-2 * logit_ref.abs()
         );
-        close_vec(&r.g_box_gpu, &r.g_box_cpu, 2e-2 * max_abs(&r.g_box_cpu).max(1e-12), 2e-2, tag);
+        close_slice(&r.g_box_gpu, &r.g_box_cpu, 2e-2 * max_abs(&r.g_box_cpu).max(1e-12), 2e-2, tag);
     }
 
     let (anc_f, l1) = (single_anchor([0.5, 0.5], 1.0), (1.0f32 / 7.0).ln());
@@ -231,14 +207,14 @@ fn extreme_rpiou_and_ot_dfl_math_and_jacobian_parity() {
             &bx_f,
             &Tensor::zeros([b, 1, 1]),
             &tgts,
-            &rpiou_only(2, 0., 1e-30, 0.5, 2e38, 1.0),
+            &rpiou_only(2, 0., 1e-30, 0.5, 2e38, 1.),
         );
         assert!(
             r.got.is_finite()
                 && (r.got.total_value - r.want.total_value).abs() <= 1e-3 * r.want.total_value
                 && max_abs(&r.g_box_cpu) > 1e36
         );
-        close_vec(&r.g_box_gpu, &r.g_box_cpu, 1e-3 * max_abs(&r.g_box_cpu), 2e-3, tag);
+        close_slice(&r.g_box_gpu, &r.g_box_cpu, 1e-3 * max_abs(&r.g_box_cpu), 2e-3, tag);
     }
 
     for (tag, pt, pat, gt, gain) in [
@@ -249,11 +225,11 @@ fn extreme_rpiou_and_ot_dfl_math_and_jacobian_parity() {
     ] {
         let r = run_parity(
             dev,
-            &single_anchor(pt, 1.0),
+            &single_anchor(pt, 1.),
             &side_pattern(pat, 1),
             &z1,
             &single_gt(gt[0], gt[1], gt[2], gt[3]),
-            &rpiou_only(pat.len(), 0.5, 2.0, 0.5, gain, 0.0),
+            &rpiou_only(pat.len(), 0.5, 2., 0.5, gain, 0.),
         );
         assert!(r.got.is_finite() && r.want.is_finite(), "{tag}");
         match tag {
@@ -285,11 +261,12 @@ fn extreme_rpiou_and_ot_dfl_math_and_jacobian_parity() {
         }
         let lim = 1e-3 * max_abs(&r.g_box_cpu).max(1.0);
         for s in 0..4 {
+            let rng = s * pat.len()..(s + 1) * pat.len();
             assert!(
-                r.g_box_cpu[s * pat.len()..(s + 1) * pat.len()].iter().sum::<f32>().abs() <= lim
-                    && r.g_box_gpu[s * pat.len()..(s + 1) * pat.len()].iter().sum::<f32>().abs() <= lim
+                r.g_box_cpu[rng.clone()].iter().sum::<f32>().abs() <= lim
+                    && r.g_box_gpu[rng].iter().sum::<f32>().abs() <= lim
             );
         }
-        close_vec(&r.g_box_gpu, &r.g_box_cpu, 2e-3 * max_abs(&r.g_box_cpu).max(1e-4), 2e-3, tag);
+        close_slice(&r.g_box_gpu, &r.g_box_cpu, 2e-3 * max_abs(&r.g_box_cpu).max(1e-4), 2e-3, tag);
     }
 }

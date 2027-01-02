@@ -3,23 +3,17 @@
 
 use std::sync::Arc;
 
-use crate::common::{
-    assert_dense_eq_lazy_v2, assert_slice_bits_eq, calibrate_v2, check_v2_fq_exec, f32s, fused_v2,
-    lazy_dets_v2, pool, rand_image, rand_img_tensor, run_cpu_pool, shapes_cfg,
-};
+use crate::*;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device};
 use folo_data::synthetic::SyntheticDataset;
 use folo_data::{Dataset, Image, Split};
 use folo_nn::io::{LoadOptions, ModelFile, Purpose};
 use folo_test_support::TestDir;
+use folo_vision::model::Detector;
 use folo_vision::model::quant::{self, FakeQuant, Int8Plan, Method, SensitivityPolicy, VERSION_V2};
-use folo_vision::model::v2::{
-    DEFAULT_IOU_FUSION_ALPHA, FoloV2Config, FoloV2Model, FullPadGate, HyperContext,
-};
-use folo_vision::model::{Detector, HeadMode};
+use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FullPadGate, HyperContext};
 use folo_vision::nms::NmsConfig;
-use folo_vision::predict::{PredictConfig, Predictor};
 use folo_vision::val::{ValConfig, validate_detector, validate_v2};
 
 fn v2_n(nc: usize) -> FoloV2Config {
@@ -86,8 +80,7 @@ fn folo2_int8_variants_rgb0_sensitivity_fp32_parity_and_io() {
 
     let mut m_q8 = m.fused_eval_clone().unwrap();
     m_q8.set_int8(Some(cal.clone())).unwrap();
-    {
-        let _g = no_grad();
+    ng(|| {
         let (f32_f, q8_f) = (m.forward_features(&x_test).unwrap(), m_q8.forward_features(&x_test).unwrap());
         for l in 0..3 {
             let (fv, qv) = (f32s(&f32_f[l]), f32s(&q8_f[l]));
@@ -99,17 +92,14 @@ fn folo2_int8_variants_rgb0_sensitivity_fp32_parity_and_io() {
             m.forward(&x_test).unwrap().decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap().pop().unwrap();
         let (bq, sq) =
             m_q8.forward(&x_test).unwrap().decode_images(DEFAULT_IOU_FUSION_ALPHA).unwrap().pop().unwrap();
-        assert!(
-            max_diff(&sf, &sq) < 0.05
-                && bf
-                    .iter()
-                    .zip(&bq)
-                    .flat_map(|(a, b)| a.to_array().into_iter().zip(b.to_array()))
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0f32, f32::max)
-                    < 2.0
-        );
-    }
+        let bd = bf
+            .iter()
+            .zip(&bq)
+            .flat_map(|(a, b)| a.to_array().into_iter().zip(b.to_array()))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(max_diff(&sf, &sq) < 0.05 && bd < 2.0);
+    });
     let plan = Int8Plan::new(cal);
     let run_t = |t| {
         run_cpu_pool(t, || {
@@ -134,17 +124,14 @@ fn folo2_int8_variants_rgb0_sensitivity_fp32_parity_and_io() {
     assert!(FoloV2Model::open(&p_q8).unwrap().int8().is_none() && FoloV2Model::open_int8(&p_f16).is_err());
     let loaded = FoloV2Model::open_int8(&p_q8).unwrap();
     assert_eq!(loaded.int8().unwrap().f32_convs, expected_f32);
-    assert!(
-        Detector::open_int8(&p_q8).unwrap().is_v2()
-            && Predictor::open_int8(&p_q8, Default::default()).unwrap().detector().int8().is_some()
-    );
-    {
-        let _g = no_grad();
+    assert!(Detector::open_int8(&p_q8).unwrap().is_v2());
+    assert!(Predictor::open_int8(&p_q8, Default::default()).unwrap().detector().int8().is_some());
+    ng(|| {
         assert_eq!(
             f32s(&mio.forward(&x_cal).unwrap().cls_raw),
             f32s(&loaded.forward(&x_cal).unwrap().cls_raw)
-        );
-    }
+        )
+    });
 
     let p_other = dir.join("other.folo");
     fused_v2(v2_n(4), 59, Some(&x_cal)).save(&p_other).unwrap();
@@ -159,27 +146,18 @@ fn folo2_int8_variants_rgb0_sensitivity_fp32_parity_and_io() {
     let mut tampered = mio.fused_eval_clone().unwrap();
     let shifted = tampered.backbone.first_weight().add_scalar(0.5).unwrap();
     tampered.backbone.first_weight().copy_from(&shifted).unwrap();
-    assert!(
-        tampered
-            .set_int8(Some(loaded.int8().unwrap().clone()))
-            .unwrap_err()
-            .to_string()
-            .contains("other weights")
-    );
+    let terr = tampered.set_int8(Some(loaded.int8().unwrap().clone())).unwrap_err().to_string();
+    assert!(terr.contains("other weights"));
 
-    let ds: Arc<dyn Dataset> = Arc::new(
-        SyntheticDataset::new(shapes_cfg(3, 3, 64, 76, &["circle", "square", "triangle"]), Split::Val)
-            .unwrap(),
-    );
+    let s_cfg = shapes_cfg(3, 3, 64, 76, &["circle", "square", "triangle"]);
+    let ds: Arc<dyn Dataset> = Arc::new(SyntheticDataset::new(s_cfg, Split::Val).unwrap());
     let mut mv = fused_v2(v2_n(3), 77, Some(&x_cal));
     mv.set_int8(Some(calibrate_v2(&mv, &x_cal, Method::MinMax))).unwrap();
     let mut vcfg = ValConfig::new(64, 2);
     vcfg.nms.conf = 0.25;
     let r1 = validate_v2(&mv, Arc::clone(&ds), &vcfg).unwrap();
-    assert_eq!(
-        r1.report.map50,
-        validate_detector(&Detector::V2(Box::new(mv)), ds, &vcfg).unwrap().report.map50
-    );
+    let r2 = validate_detector(&Detector::V2(Box::new(mv)), ds, &vcfg).unwrap();
+    assert_eq!(r1.report.map50, r2.report.map50);
 }
 
 #[test]

@@ -299,19 +299,10 @@ fn obb_tracker_invariance_turning_rotation_and_camera_motion() {
     let cam =
         |t: usize| view((400, 300), 210. + 20. * (t % 3) as f64, 160., 1. + 0.02 * t as f64, 0.25 * t as f64);
     let seen = |b: &ObbBox, w: &AffineWarp| {
-        ObbBox::from_corners_f64(&b.corners_f64().map(|[x, y]| {
-            let (x, y) = w.apply(x, y);
-            [x, y]
-        }))
-        .unwrap()
+        ObbBox::from_corners_f64(&b.corners_f64().map(|[x, y]| <[f64; 2]>::from(w.apply(x, y)))).unwrap()
     };
-    for cfg in [
-        TrackerConfig::from(TrackerKind::BotSort),
-        TrackerConfig::OcSort(OcSortConfig {
-            gmc: folo_vision::GmcMethod::SparseBlockFlow,
-            ..Default::default()
-        }),
-    ] {
+    let oc_gmc = OcSortConfig { gmc: folo_vision::GmcMethod::SparseBlockFlow, ..Default::default() };
+    for cfg in [TrackerConfig::from(TrackerKind::BotSort), TrackerConfig::OcSort(oc_gmc)] {
         let (mut tr, mut owners) = (ObbTracker::new(cfg).unwrap(), Vec::new());
         for t in 0..16 {
             let warp = if t == 0 { AffineWarp::IDENTITY } else { compose(&inverse(&cam(t - 1)), &cam(t)) };
@@ -329,12 +320,8 @@ fn obb_tracker_invariance_turning_rotation_and_camera_motion() {
                 assert!(owners[tk.track_id as usize - 1] == i && rotated_iou(&tk.bbox, &b) > 0.97);
             }
             for lost in tr.coasting_tracks() {
-                assert!(
-                    rotated_iou(
-                        &lost.track.bbox,
-                        &seen(&ground[owners[lost.track.track_id as usize - 1]], &cam(t))
-                    ) > 0.9
-                );
+                let want = seen(&ground[owners[lost.track.track_id as usize - 1]], &cam(t));
+                assert!(rotated_iou(&lost.track.bbox, &want) > 0.9);
             }
         }
     }

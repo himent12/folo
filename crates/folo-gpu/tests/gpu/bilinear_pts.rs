@@ -1,16 +1,8 @@
 //! GPU integration tests for differentiable WebGPU-portable 2-D bilinear point sampling (`try_bilinear_pts_sample`).
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Error as CoreError, Tensor, with_no_grad};
 use folo_gpu::try_bilinear_pts_sample;
 
-use super::{
-    PoisonGuard, PreflightCapGuard, TEST_LOCK, assert_deterministic, assert_modified_in_place,
-    assert_nan_pattern_matches, assert_ops, assert_registered, assert_slice_close, assert_vram_less,
-    check_grad, check_named_grads, check_nan_grads, check_replay, cpu_leaf, dev_unif, f32_bits, f32s,
-    full_on, gpu_finite_diff_sampled, gpu_vec, leaf, leaf_vec, maybe_leaf, nc_leaf_t, nc_pad_leaf, nc_view_t,
-    private_dev_with_buffers, private_no_f16_dev, rand_u, rounded, rounded_leaf, to_dev, to_f32_t, zeros_on,
-};
+use crate::*;
 
 fn bpts(f: &Tensor, px: &Tensor, py: &Tensor, st: f32, pts: usize) -> Tensor {
     try_bilinear_pts_sample(f, px, py, st, pts).unwrap().unwrap()
@@ -110,17 +102,7 @@ fn bilinear_pts_parity_dtypes_shapes_noncontig_and_nof16() {
         check_named_grads(&gg, &gr, &[("dpx", &pxg, &pxr), ("dpy", &pyg, &pyr)], dct, dct, "bpts");
     };
 
-    let combos: &[(DType, DType)] = if f16 {
-        &[
-            (DType::F32, DType::F32),
-            (DType::F16, DType::F16),
-            (DType::F16, DType::F32),
-            (DType::F32, DType::F16),
-        ]
-    } else {
-        &[(DType::F32, DType::F32)]
-    };
-    for &dts in combos {
+    for &dts in dt_pairs(f16) {
         let f32_all = dts == (DType::F32, DType::F32);
         let tols = if f32_all { (2e-5, 1e-4, 1e-4) } else { (1e-4, 3e-2, 5e-3) };
         for &sh in &[
@@ -149,27 +131,12 @@ fn bilinear_pts_parity_dtypes_shapes_noncontig_and_nof16() {
     let ync = bpts(&fv.narrow(0, 1, 2).unwrap(), &pxv, &pyv, 8.0, 9);
     let gnc = ync.backward_with(&nc_view_t(&uc, 1, 2, dev)).unwrap();
     assert_slice_close(&f32s(&ync), &f32s(&yr), 2e-5, 2e-5, "nc fwd");
-    assert_slice_close(
-        &f32s(&gnc.get(&fs).unwrap().transpose(2, 3).unwrap().narrow(0, 1, 2).unwrap()),
-        &f32s(gr.get(&fr).unwrap()),
-        5e-5,
-        5e-5,
-        "nc df",
-    );
-    assert_slice_close(
-        &f32s(&gnc.get(&pxs).unwrap().narrow(1, 3, 36).unwrap()),
-        &f32s(gr.get(&pxr).unwrap()),
-        5e-5,
-        5e-5,
-        "nc dpx",
-    );
-    assert_slice_close(
-        &f32s(&gnc.get(&pys).unwrap().narrow(1, 2, 36).unwrap()),
-        &f32s(gr.get(&pyr).unwrap()),
-        5e-5,
-        5e-5,
-        "nc dpy",
-    );
+    let chk = |g: Tensor, r: &Tensor, lbl| {
+        assert_slice_close(&f32s(&g), &f32s(gr.get(r).unwrap()), 5e-5, 5e-5, lbl)
+    };
+    chk(gnc.get(&fs).unwrap().transpose(2, 3).unwrap().narrow(0, 1, 2).unwrap(), &fr, "nc df");
+    chk(gnc.get(&pxs).unwrap().narrow(1, 3, 36).unwrap(), &pxr, "nc dpx");
+    chk(gnc.get(&pys).unwrap().narrow(1, 2, 36).unwrap(), &pyr, "nc dpy");
 
     assert!(try_bilinear_pts_sample(&fc, &pxc, &pyc, 8.0, 9).unwrap().is_none());
     if let Some((nfd, nfc)) = private_no_f16_dev() {

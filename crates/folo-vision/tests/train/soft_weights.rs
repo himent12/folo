@@ -3,12 +3,12 @@
 
 use std::sync::Arc;
 
+use crate::*;
 use folo_api::{LogLevel, RunEvent};
 use folo_core::Tensor;
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_data::{BBox, FileDataset, ImageEntry, Split};
-use folo_test_support::TestDir;
 use folo_vision::assign::{TalConfig, assign, assign_weighted, is_pseudo_ignore, pseudo_gt_weight};
 use folo_vision::boxes::Xyxy;
 use folo_vision::decode::make_anchors;
@@ -18,12 +18,6 @@ use folo_vision::loss::{
 };
 use folo_vision::model::HeadMode;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model, iou_quality_loss};
-use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
-
-use crate::common::{
-    EventLog, assert_ckpts_eq, f32s, run_and_assert_resume_bit_exact, train_opts, write_soft_yolo_dataset,
-};
-use crate::{micro_config, run_dir};
 
 fn log_lines(log: &EventLog, needle: &str) -> Vec<(LogLevel, String)> {
     log.lock()
@@ -107,20 +101,9 @@ fn soft_weights_contracts_scaling_bit_identity_and_grad_check() {
     let (pts, pd_scores, tal) = (anchors.points_px(), vec![0.6f32; a * nc], TalConfig::default());
     let pd_boxes: Vec<_> =
         pts.iter().map(|&[px, py]| Xyxy::new(px - 10., py - 10., px + 10., py + 10.)).collect();
-    let a_base = assign(&pd_scores, nc, &pd_boxes, &pts, &gt_plain[0].boxes, &gt_plain[0].labels, &tal);
-    let run_aw = |w: &[f32], g| {
-        assign_weighted(
-            &pd_scores,
-            nc,
-            &pd_boxes,
-            &pts,
-            &gt_plain[0].boxes,
-            &gt_plain[0].labels,
-            Some(w),
-            g,
-            &tal,
-        )
-    };
+    let (g0b, g0l) = (&gt_plain[0].boxes, &gt_plain[0].labels);
+    let a_base = assign(&pd_scores, nc, &pd_boxes, &pts, g0b, g0l, &tal);
+    let run_aw = |w, g| assign_weighted(&pd_scores, nc, &pd_boxes, &pts, g0b, g0l, Some(w), g, &tal);
     assert_eq!((run_aw(&[1.0, 1.0], 2.0), run_aw(&[0.2, 0.7], 0.0)), (a_base.clone(), a_base.clone()));
     let a_mix = run_aw(&[1.0, 0.5], 2.0);
     assert_eq!(
@@ -128,13 +111,13 @@ fn soft_weights_contracts_scaling_bit_identity_and_grad_check() {
         (&a_base.fg_mask, &a_base.target_gt, &a_base.target_labels, &a_base.target_bboxes)
     );
     let (mut s0, mut s1) = (false, false);
-    for idx in (0..a).filter(|&i| a_base.fg_mask[i]) {
-        if a_base.target_gt[idx] == 0 {
+    for i in (0..a).filter(|&i| a_base.fg_mask[i]) {
+        if a_base.target_gt[i] == 0 {
             s0 = true;
-            assert_eq!(a_mix.target_scores[idx].to_bits(), a_base.target_scores[idx].to_bits());
+            assert_eq!(a_mix.target_scores[i].to_bits(), a_base.target_scores[i].to_bits());
         } else {
             s1 = true;
-            assert!((a_mix.target_scores[idx] - 0.25 * a_base.target_scores[idx]).abs() < 1e-7);
+            assert!((a_mix.target_scores[i] - 0.25 * a_base.target_scores[i]).abs() < 1e-7);
         }
     }
     assert!(s0 && s1);
@@ -208,51 +191,19 @@ fn soft_weights_contracts_scaling_bit_identity_and_grad_check() {
         &mut Rng::seed(909),
     )
     .unwrap();
-    let out_v2 = v2.forward(&Tensor::rand_uniform([b, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(910))).unwrap();
-    let asg_v2_p =
-        assign_batch(&out_v2.box_raw, &out_v2.cls_raw, &out_v2.anchors, &gt_plain, &cfg_g0).unwrap();
-    let asg_v2_w =
-        assign_batch(&out_v2.box_raw, &out_v2.cls_raw, &out_v2.anchors, &gt_mixed, &o2m_cfg).unwrap();
+    let ov = v2.forward(&Tensor::rand_uniform([b, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(910))).unwrap();
+    let asg_v2_p = assign_batch(&ov.box_raw, &ov.cls_raw, &ov.anchors, &gt_plain, &cfg_g0).unwrap();
+    let asg_v2_w = assign_batch(&ov.box_raw, &ov.cls_raw, &ov.anchors, &gt_mixed, &o2m_cfg).unwrap();
     assert!(asg_v2_w.target_score_sum() < asg_v2_p.target_score_sum());
-    assert!(
-        iou_quality_loss(
-            out_v2.iou_raw.as_ref().unwrap(),
-            &out_v2.box_raw,
-            &out_v2.anchors,
-            &asg_v2_w,
-            out_v2.reg_max,
-            1.0
-        )
-        .unwrap()
-        .item::<f32>()
-        .unwrap()
-        .is_finite()
-    );
-    assert!(
-        go_lsd_loss_for_assignment(
-            &out_v2.aux_box_raw[0],
-            &out_v2.box_raw,
-            &asg_v2_w,
-            out_v2.reg_max,
-            2.0,
-            0.5
-        )
-        .unwrap()
-        .item::<f32>()
-        .unwrap()
-        .is_finite()
-    );
+    let l_iou =
+        iou_quality_loss(ov.iou_raw.as_ref().unwrap(), &ov.box_raw, &ov.anchors, &asg_v2_w, ov.reg_max, 1.0)
+            .unwrap();
+    let l_lsd =
+        go_lsd_loss_for_assignment(&ov.aux_box_raw[0], &ov.box_raw, &asg_v2_w, ov.reg_max, 2.0, 0.5).unwrap();
+    assert!(l_iou.item::<f32>().unwrap().is_finite() && l_lsd.item::<f32>().unwrap().is_finite());
     for bad_w in [vec![0.5], vec![f32::NAN, 0.5]] {
-        assert!(
-            assign_batch(
-                &bx_cpu,
-                &cx_cpu,
-                &anchors,
-                &[ImageTargets { weights: Some(bad_w), ..gt_plain[0].clone() }, gt_plain[1].clone()],
-                &cfg_g1
-            )
-            .is_err()
-        );
+        let bt = [ImageTargets { weights: Some(bad_w), ..gt_plain[0].clone() }, gt_plain[1].clone()];
+        assert!(assign_batch(&bx_cpu, &cx_cpu, &anchors, &bt, &cfg_g1).is_err());
     }
 
     // Finite-difference grad checks across BCE/CIoU, VFL/R-PIoU, QFL/CIoU
@@ -270,27 +221,19 @@ fn soft_weights_contracts_scaling_bit_identity_and_grad_check() {
         ImageTargets { boxes: vec![Xyxy::new(6., 2., 26., 20.)], labels: vec![1], weights: Some(vec![0.6]) },
     ];
     let gc = GradCheck { eps: 2e-3, atol: 5e-3, rtol: 1e-2, max_checks: 0, ..Default::default() };
+    let lc4 = LossConfig { reg_max: 4, ..LossConfig::default() };
     for (tag, cfg) in [
-        ("bce_ciou", LossConfig { reg_max: 4, pseudo_weight_gamma: 1.5, ..LossConfig::default() }),
+        ("bce_ciou", LossConfig { pseudo_weight_gamma: 1.5, ..lc4 }),
         (
             "vfl_rpiou",
             LossConfig {
-                reg_max: 4,
                 cls_loss: ClsLossKind::Vfl,
                 box_loss: BoxLossKind::Rpiou,
                 pseudo_weight_gamma: 1.0,
-                ..LossConfig::default()
+                ..lc4
             },
         ),
-        (
-            "qfl_ciou",
-            LossConfig {
-                reg_max: 4,
-                cls_loss: ClsLossKind::Qfl,
-                pseudo_weight_gamma: 2.0,
-                ..LossConfig::default()
-            },
-        ),
+        ("qfl_ciou", LossConfig { cls_loss: ClsLossKind::Qfl, pseudo_weight_gamma: 2.0, ..lc4 }),
     ] {
         let asg = assign_batch(&bx_g, &cx_g, &a_gc, &tgts_g, &cfg).unwrap();
         assert!(asg.num_fg() > 0, "{tag}");
@@ -325,22 +268,16 @@ fn trainer_soft_weights_startup_warning_fast_path_and_resume() {
         cfg.loss.pseudo_weight_gamma = 2.0;
         let (opts, log) = train_opts(None);
         opts.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        Trainer::new(
-            cfg,
-            TrainData {
-                train: mk_ds(Split::Train, weights),
-                val: mk_ds(Split::Val, Some(vec![0.5])),
-                classes: classes.clone(),
-            },
-            opts,
-        )
-        .unwrap()
-        .run()
-        .unwrap();
+        let td = TrainData {
+            train: mk_ds(Split::Train, weights),
+            val: mk_ds(Split::Val, Some(vec![0.5])),
+            classes: classes.clone(),
+        };
+        run_tr(cfg, td, opts);
         assert!(
             log_lines(&log, "pseudo_weight_gamma")
                 .iter()
-                .any(|(lvl, m)| *lvl == LogLevel::Warn && m.contains("get()"))
+                .any(|(l, m)| *l == LogLevel::Warn && m.contains("get()"))
         );
     }
 
@@ -348,23 +285,12 @@ fn trainer_soft_weights_startup_warning_fast_path_and_resume() {
     let (plain_td, soft_td, soft, total) = write_soft_yolo_dataset(ds_dir.path(), 8, 0.25, 91, 0.35);
     let cfg_g0 = TrainConfig { batch: 2, nbs: 4, ..micro_config(1) };
     let (d_plain, d_soft0) = (run_dir("soft-g0-plain"), run_dir("soft-g0-scored"));
-    let s_plain = Trainer::new(
-        cfg_g0.clone(),
-        plain_td,
-        TrainOptions { run_dir: Some(d_plain.to_path_buf()), ..Default::default() },
-    )
-    .unwrap()
-    .run()
-    .unwrap();
+    let s_plain = run_tr(cfg_g0.clone(), plain_td, dir_opts(d_plain.path()));
     let (opts, log) = train_opts(Some(d_soft0.path()));
-    let s_soft0 = Trainer::new(cfg_g0, soft_td.clone(), opts).unwrap().run().unwrap();
+    let s_soft0 = run_tr(cfg_g0, soft_td.clone(), opts);
     assert!(log_lines(&log, "pseudo_weight_gamma").is_empty());
     assert_eq!(s_plain.epochs[0].train_loss.total.to_bits(), s_soft0.epochs[0].train_loss.total.to_bits());
-    assert_ckpts_eq(
-        &d_plain.join("weights/last.folo"),
-        &d_soft0.join("weights/last.folo"),
-        "gamma=0 fast path",
-    );
+    assert_ckpts_eq(&d_plain.join("weights/last.folo"), &d_soft0.join("weights/last.folo"), "gamma=0");
 
     let mut cfg_v1 = TrainConfig { batch: 2, nbs: 4, head: HeadMode::O2o, ..micro_config(2) };
     cfg_v1.loss.pseudo_weight_gamma = 1.5;
@@ -374,27 +300,13 @@ fn trainer_soft_weights_startup_warning_fast_path_and_resume() {
     assert_logged_count(&[&log_a, &log_res], "pseudo_weight_gamma", soft, total, true);
     let mut cfg_v1_g0 = cfg_v1;
     (cfg_v1_g0.loss.pseudo_weight_gamma, cfg_v1_g0.epochs) = (0.0, 1);
-    let s_g0 = Trainer::new(cfg_v1_g0, soft_td.clone(), TrainOptions::default()).unwrap().run().unwrap();
-    let ep0 = log_a
-        .lock()
-        .unwrap()
-        .iter()
-        .find_map(|ev| match ev {
-            RunEvent::Epoch(e) if e.epoch == 1 => Some(e.train_loss.total),
-            _ => None,
-        })
-        .unwrap();
-    assert_ne!(ep0.to_bits(), s_g0.epochs[0].train_loss.total.to_bits());
+    let s_g0 = run_tr(cfg_v1_g0, soft_td.clone(), TrainOptions::default());
+    assert_ne!(epochs_of(&log_a)[0].train_loss.total.to_bits(), s_g0.epochs[0].train_loss.total.to_bits());
 
     let mut cfg_v2 = TrainConfig { arch: "folo2-n".into(), batch: 2, nbs: 4, ..micro_config(2) };
     cfg_v2.loss.pseudo_weight_gamma = 1.5;
-    run_and_assert_resume_bit_exact(
-        cfg_v2,
-        &soft_td,
-        run_dir("soft-v2-a").path(),
-        run_dir("soft-v2-b").path(),
-        "soft-v2",
-    );
+    let (va, vb) = (run_dir("soft-v2-a"), run_dir("soft-v2-b"));
+    run_and_assert_resume_bit_exact(cfg_v2, &soft_td, va.path(), vb.path(), "soft-v2");
 }
 
 #[test]
@@ -456,15 +368,8 @@ fn pseudo_ignore_below_contracts_gradients_and_trainer_resume() {
     ] {
         let a_fix = assign_batch(&bx, &cx, &anchors, &tgts, &lcfg).unwrap();
         let (bl, cl) = (bx.detach().requires_grad_(), cx.detach().requires_grad_());
-        let dcls = f32s(
-            loss_with_assignment(&bl, &cl, &anchors, &a_fix, &lcfg)
-                .unwrap()
-                .total
-                .backward()
-                .unwrap()
-                .get(&cl)
-                .unwrap(),
-        );
+        let g = loss_with_assignment(&bl, &cl, &anchors, &a_fix, &lcfg).unwrap().total.backward().unwrap();
+        let dcls = f32s(g.get(&cl).unwrap());
         assert!(a_fix.ignore_cls.iter().all(|&idx| dcls[idx] == 0.0), "{tag}");
         grad_check_with(
             |xs| Ok(loss_with_assignment(&xs[0], &xs[1], &anchors, &a_fix, &lcfg)?.total),

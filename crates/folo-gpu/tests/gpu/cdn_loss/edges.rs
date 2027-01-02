@@ -49,7 +49,7 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
     ] {
         gpu_finite_diff_sampled(
             &[leaf(&s_fd.d_cls, dev, DType::F32)],
-            |x| try_sparse_cdn_cls_loss(&cb_f, &x[0], &oh_f, &pw_f, &am_f, &iou_f, cc).unwrap().unwrap(),
+            |x| cls_l(&cb_f, &x[0], &oh_f, &pw_f, &am_f, &iou_f, cc),
             Some(24),
             1e-2,
             tag,
@@ -69,7 +69,7 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
 
     for &(rb, ri) in &[(true, false), (false, true), (true, true), (false, false)] {
         let (db, di) = (maybe_leaf(&s.d_box, dev, DType::F32, rb), maybe_leaf(&s.d_iou, dev, DType::F32, ri));
-        let o = try_sparse_cdn_box_loss(&bb_g, &db, Some(&di), &anc_g, &gt_g, cfg_b).unwrap().unwrap();
+        let o = box_l(&bb_g, &db, Some(&di), &anc_g, &gt_g, cfg_b);
         if !(rb || ri) {
             assert!(!o.loss.requires_grad());
             continue;
@@ -85,23 +85,18 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
     }
     let [db_g, di_g, dc_g] = [&s.d_box, &s.d_iou, &s.d_cls].map(|t| leaf(t, dev, DType::F32));
     let c_no_iou = CdnBoxLossConfig { iou_scale: 0.0, ..cfg_b };
-    let g0 = try_sparse_cdn_box_loss(&bb_g, &db_g, Some(&di_g), &anc_g, &gt_g, c_no_iou)
-        .unwrap()
-        .unwrap()
-        .loss
-        .backward()
-        .unwrap();
+    let g0 = box_l(&bb_g, &db_g, Some(&di_g), &anc_g, &gt_g, c_no_iou).loss.backward().unwrap();
     assert!(g0.get(&db_g).is_some() && g0.get(&di_g).is_none());
 
-    let ob = try_sparse_cdn_box_loss(&bb_g, &db_g, Some(&di_g), &anc_g, &gt_g, cfg_b).unwrap().unwrap();
-    let lc = try_sparse_cdn_cls_loss(&cb_g, &dc_g, &oh_g, &pw_g, &am_g, &iou_g, cfg_c).unwrap().unwrap();
-    let up = gpu_vec(vec![65536.0], &[] as &[usize], dev, DType::F32);
+    let ob = box_l(&bb_g, &db_g, Some(&di_g), &anc_g, &gt_g, cfg_b);
+    let lc = cls_l(&cb_g, &dc_g, &oh_g, &pw_g, &am_g, &iou_g, cfg_c);
+    let up = scalar_on(65536.0, dev, DType::F32);
     let (gb_s, gc_s) = (ob.loss.backward_with(&up).unwrap(), lc.backward_with(&up).unwrap());
     check_unscaled_grads(&gb_s, &gr_b, 65536.0, &[("db", &db_g, &db_r)], 5e-4, "gs");
     check_unscaled_grads(&gb_s, &gr_b, 65536.0, &[("di", &di_g, &di_r)], 2e-4, "gs");
     check_unscaled_grads(&gc_s, &gr_c, 65536.0, &[("dc", &dc_g, &dc_r)], 2e-4, "gs");
     if ctx.caps().shader_f16 {
-        let up16 = gpu_vec(vec![2.5], &[] as &[usize], dev, DType::F16);
+        let up16 = scalar_on(2.5, dev, DType::F16);
         check_unscaled_grads(
             &ob.loss.backward_with(&up16).unwrap(),
             &gr_b,
@@ -150,25 +145,13 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
         leaf(&s.d_cls, dev, DType::F32),
         packed.add_scalar(0.0).unwrap().detach(),
     );
-    assert_modified_in_place(
-        &db_m,
-        &try_sparse_cdn_box_loss(&bb_g, &db_m, Some(&di_g), &anc_g, &gt_g, cfg_b).unwrap().unwrap().loss,
-    );
-    assert_modified_in_place(
-        &dc_m,
-        &try_sparse_cdn_cls_loss(&cb_g, &dc_m, &oh_g, &pw_g, &am_g, &iou_g, cfg_c).unwrap().unwrap(),
-    );
+    assert_modified_in_place(&db_m, &box_l(&bb_g, &db_m, Some(&di_g), &anc_g, &gt_g, cfg_b).loss);
+    assert_modified_in_place(&dc_m, &cls_l(&cb_g, &dc_m, &oh_g, &pw_g, &am_g, &iou_g, cfg_c));
     let bb_m = pk_m.narrow(0, 0, s.box_base.numel()).unwrap().reshape(s.box_base.dims()).unwrap();
-    assert_modified_in_place(
-        &pk_m,
-        &try_sparse_cdn_box_loss(&bb_m, &db_g, None, &anc_g, &gt_g, cfg_b).unwrap().unwrap().loss,
-    );
+    assert_modified_in_place(&pk_m, &box_l(&bb_m, &db_g, None, &anc_g, &gt_g, cfg_b).loss);
 
-    let (nan_g, nan_c) = (
-        gpu_vec(vec![f32::NAN], &[] as &[usize], dev, DType::F32),
-        Tensor::from_slice(&[f32::NAN], &[] as &[usize]).unwrap(),
-    );
-    let ob_n = try_sparse_cdn_box_loss(&bb_g, &db_g, None, &anc_g, &gt_g, cfg_b).unwrap().unwrap();
+    let (nan_g, nan_c) = (scalar_on(f32::NAN, dev, DType::F32), Tensor::scalar(f32::NAN));
+    let ob_n = box_l(&bb_g, &db_g, None, &anc_g, &gt_g, cfg_b);
     let (lb_nr, _, _) = box_loss_ref(&s.box_base, &db_r, None, &s.anc, &s.gt, cfg_b);
     check_nan_grads(
         &ob_n.loss.backward_with(&nan_g).unwrap(),
@@ -192,7 +175,7 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
         let db_c = Tensor::from_vec(v, s.d_box.dims()).unwrap().requires_grad_();
         let db_x = leaf(&db_c.detach(), dev, DType::F32);
         let (lr, ir, pr) = box_loss_ref(&s.box_base, &db_c, None, &s.anc, &s.gt, cfg_b);
-        let o = try_sparse_cdn_box_loss(&bb_g, &db_x, None, &anc_g, &gt_g, cfg_b).unwrap().unwrap();
+        let o = box_l(&bb_g, &db_x, None, &anc_g, &gt_g, cfg_b);
         assert!(f32s(&lr)[0].is_nan());
         assert_nan_pattern_matches(&o.loss, &lr, 2e-3, 1e-4, tag);
         assert_nan_pattern_matches(&o.pd_boxes, &pr, 2e-3, 1e-4, tag);
@@ -200,43 +183,25 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
         check_nan_grads(&o.loss.backward().unwrap(), &lr.backward().unwrap(), &[(&db_x, &db_c)], 5e-4, tag);
     }
 
-    let (z_db, z_di) = (
-        zeros_on([0, 32], DType::F32, dev).requires_grad_(),
-        zeros_on([0], DType::F32, dev).requires_grad_(),
-    );
-    let zc = CdnBoxLossConfig { need_boxes_grad: true, ..cfg_b };
-    let zbo = try_sparse_cdn_box_loss(
-        &zeros_on([0, 32], DType::F32, dev),
+    let z = |sh: &[usize]| zeros_on(sh, DType::F32, dev);
+    let (z_db, z_di) = (z(&[0, 32]).requires_grad_(), z(&[0]).requires_grad_());
+    let zbo = box_l(
+        &z(&[0, 32]),
         &z_db,
         Some(&z_di),
-        &zeros_on([4, 0], DType::F32, dev),
-        &zeros_on([0, 4], DType::F32, dev),
-        zc,
-    )
-    .unwrap()
-    .unwrap();
+        &z(&[4, 0]),
+        &z(&[0, 4]),
+        CdnBoxLossConfig { need_boxes_grad: true, ..cfg_b },
+    );
     assert_eq!(
         (f32s(&zbo.loss), zbo.iou_det.dims(), zbo.pd_boxes.dims()),
         (vec![0.0], &[0][..], &[0, 4][..])
     );
     let zgb = zbo.loss.backward().unwrap();
     assert_eq!((zgb.get(&z_db).unwrap().dims(), zgb.get(&z_di).unwrap().dims()), (&[0, 32][..], &[0][..]));
-    assert_eq!(
-        zbo.pd_boxes.backward_with(&zeros_on([0, 4], DType::F32, dev)).unwrap().get(&z_db).unwrap().dims(),
-        &[0, 32]
-    );
-    let z_dc = zeros_on([4, 0], DType::F32, dev).requires_grad_();
-    let zcl = try_sparse_cdn_cls_loss(
-        &zeros_on([4, 0], DType::F32, dev),
-        &z_dc,
-        &zeros_on([4, 0], DType::F32, dev),
-        &zeros_on([4], DType::F32, dev),
-        &zeros_on([4, 1], DType::F32, dev),
-        &zeros_on([4], DType::F32, dev),
-        cfg_c,
-    )
-    .unwrap()
-    .unwrap();
+    assert_eq!(zbo.pd_boxes.backward_with(&z(&[0, 4])).unwrap().get(&z_db).unwrap().dims(), &[0, 32]);
+    let z_dc = z(&[4, 0]).requires_grad_();
+    let zcl = cls_l(&z(&[4, 0]), &z_dc, &z(&[4, 0]), &z(&[4]), &z(&[4, 1]), &z(&[4]), cfg_c);
     assert_eq!((f32s(&zcl), zcl.backward().unwrap().get(&z_dc).unwrap().dims()), (vec![0.0], &[4, 0][..]));
 
     {
@@ -253,8 +218,8 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
     let pdw_d = dev_unif([200, 4], -0.1, 0.1, dev, DType::F32, &mut rng);
     assert_deterministic(16, "cdn det", || {
         let [db, di, dc] = [&s_det.d_box, &s_det.d_iou, &s_det.d_cls].map(|t| leaf(t, dev, DType::F32));
-        let ob = try_sparse_cdn_box_loss(&bbd, &db, Some(&di), &ancd, &gtd, cbd_cfg).unwrap().unwrap();
-        let lc = try_sparse_cdn_cls_loss(&cbd, &dc, &ohd, &pwd, &amd, &ob.iou_det, ccd_cfg).unwrap().unwrap();
+        let ob = box_l(&bbd, &db, Some(&di), &ancd, &gtd, cbd_cfg);
+        let lc = cls_l(&cbd, &dc, &ohd, &pwd, &amd, &ob.iou_det, ccd_cfg);
         let tot =
             ob.loss.add(&lc).unwrap().add(&ob.pd_boxes.mul(&pdw_d).unwrap().sum_all().unwrap()).unwrap();
         let gs = tot.backward().unwrap();
@@ -269,13 +234,13 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
     let [dbs, dis, dcs] = [&s_sm.d_box, &s_sm.d_iou, &s_sm.d_cls].map(|t| leaf(t, dev, DType::F32));
     let (cb_s, cc_s) =
         (box_cfg(16, 1, 640.0, 0.5, 0.25), CdnClsLossConfig { mal_gamma: 1.5, ..cls_cfg(0.25) });
-    let one = gpu_vec(vec![1.0], &[] as &[usize], dev, DType::F32);
+    let one = scalar_on(1.0, dev, DType::F32);
     let obs = assert_ops(&ctx, &["sparse_cdn_box_fwd"], "box fwd", || {
-        try_sparse_cdn_box_loss(&bbs, &dbs, Some(&dis), &ancs, &gts, cb_s).unwrap().unwrap()
+        box_l(&bbs, &dbs, Some(&dis), &ancs, &gts, cb_s)
     });
     assert_ops(&ctx, &["sparse_cdn_box_bwd"], "box bwd", || obs.loss.backward_with(&one).unwrap());
     let lcs = assert_ops(&ctx, &["sparse_cdn_cls_fwd"], "cls fwd", || {
-        try_sparse_cdn_cls_loss(&cbs, &dcs, &ohs, &pws, &ams, &obs.iou_det, cc_s).unwrap().unwrap()
+        cls_l(&cbs, &dcs, &ohs, &pws, &ams, &obs.iou_det, cc_s)
     });
     assert_ops(&ctx, &["sparse_cdn_cls_bwd"], "cls bwd", || lcs.backward_with(&one).unwrap());
 

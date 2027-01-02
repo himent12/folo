@@ -1,12 +1,8 @@
 //! Fused GPU `eval_clone` single-readback bit-exact parity and v2 export parity.
 
-use crate::common::gpu::{folo_model, gpu_f16, with_locked_gpu};
-use crate::common::randomize_bn_params;
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad};
+use crate::*;
+use folo_nn::init;
 use folo_nn::io::FloatDType;
-use folo_nn::{Module, init};
-use folo_test_support::TestFile;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::model::{Detector, HeadMode};
 
@@ -65,8 +61,7 @@ fn gpu_fused_eval_clone_and_v2_export_single_readback_match_cpu() {
             let want = state(&dm.fused_eval_clone().unwrap());
             dm.to_device(dev).unwrap();
             dm.train();
-            let source = state(&dm);
-            let b0 = waits();
+            let (source, b0) = (state(&dm), waits());
             let clone = dm.fused_eval_clone().unwrap();
             assert_eq!(waits() - b0, 1, "{what}");
             assert!(
@@ -91,7 +86,6 @@ fn gpu_fused_eval_clone_and_v2_export_single_readback_match_cpu() {
             assert!(state(&again) == want && !dm.is_fused() && dm.is_training() && state(&dm) == source);
         }
 
-        // v2 export reads back once and matches CPU bytes
         let mut mv2 = FoloV2Model::with_rng(FoloV2Config::new("n", 2).unwrap(), &mut Rng::seed(3)).unwrap();
         randomize_bn_params(&mv2, 4, (0.3, 1.7), (-0.4, 0.4));
         let (cpu_f, gpu_f) = (TestFile::new("export-cpu", "m.folo"), TestFile::new("export-gpu", "m.folo"));
