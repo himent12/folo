@@ -106,13 +106,6 @@ pub fn assert_fp_bits_eq(a: &FuturePyramid, b: &FuturePyramid, label: &str) {
 }
 
 #[track_caller]
-pub fn assert_fp_close(a: &FuturePyramid, b: &FuturePyramid, atol: f32, rtol: f32, label: &str) {
-    fp_levels(a, b)
-        .into_iter()
-        .for_each(|(ta, tb, l)| assert_close(ta, tb, atol, rtol, &format!("{label}.{l}")));
-}
-
-#[track_caller]
 pub fn assert_named_tensors_close(a: &[NamedTensor], b: &[NamedTensor], atol: f32, label: &str) {
     assert_eq!(a.len(), b.len(), "{label}: tensor count mismatch");
     for (ta, tb) in a.iter().zip(b) {

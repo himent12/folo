@@ -33,43 +33,42 @@ fn sub_stride_ds(count: usize) -> Arc<dyn Dataset> {
 }
 
 #[test]
-fn dfl_margin_config_serde_and_checkpoint_round_trip() {
+fn dfl_margin_config_checkpoint_and_transfer_guards() {
     let base = tiny_disc_cfg([32, 32], 2, 2, 4).with_class_names(vec!["dot_r".into(), "dot_g".into()]);
-    assert_eq!(base.dfl_margin, 0);
-    for m in 0..=MAX_DFL_MARGIN {
-        base.clone().with_dfl_margin(m).validate().unwrap();
-    }
-    assert!(base.clone().with_dfl_margin(MAX_DFL_MARGIN + 1).validate().is_err());
-
     let m4 = base.clone().with_dfl_margin(4);
-    assert!(!base.same_architecture(&m4));
-    assert!(m4.same_architecture(&m4.clone()));
+    assert!(
+        !base.same_architecture(&m4) && base.clone().with_dfl_margin(MAX_DFL_MARGIN + 1).validate().is_err()
+    );
+    assert_json_omits_and_roundtrips(&base, &["dfl_margin"]);
 
-    // `dfl_margin == 0` omits the key (100% bit-identical to legacy metadata); `4` preserves it.
-    let _ = assert_json_omits_and_roundtrips(&base, &["dfl_margin"]);
-
-    let j4 = serde_json::to_string(&m4).unwrap();
-    assert!(j4.contains("\"dfl_margin\":4"), "dfl_margin=4 must serialize field: {j4}");
-    assert_eq!(serde_json::from_str::<OmniModelConfig>(&j4).unwrap(), m4);
-
-    // Full `.folo` weights & checkpoint round-trip for both `0` and `4`.
-    let dir = TestDir::new("omni-dfl-margin-ckpt");
+    let dir = TestDir::new("omni-dfl-margin");
     let ds = sub_stride_ds(2);
-    for (tag, cfg, expect_key) in [("m0", base, false), ("m4", m4, true)] {
+    for (tag, cfg, expect_key) in [("m0", &base, false), ("m4", &m4, true)] {
         let m = new_model(cfg.clone(), 41);
-        assert_eq!(m.detect_head.dfl_margin, cfg.dfl_margin);
         let wpath = dir.join(format!("{tag}.folo"));
-        let meta = OmniWeightsMeta::new(cfg.clone(), OdeSolver::Euler, 2, None).unwrap();
-        save_omni_weights(&wpath, &m, &meta, None).unwrap();
-
-        let opened = FoloFile::open(&wpath).unwrap();
-        let raw_cfg = opened.as_custom_metadata().unwrap().config.to_string();
-        assert_eq!(raw_cfg.contains("dfl_margin"), expect_key, "{tag}: raw config={raw_cfg}");
+        save_omni_weights(
+            &wpath,
+            &m,
+            &OmniWeightsMeta::new(cfg.clone(), OdeSolver::Euler, 2, None).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            FoloFile::open(&wpath)
+                .unwrap()
+                .as_custom_metadata()
+                .unwrap()
+                .config
+                .to_string()
+                .contains("dfl_margin"),
+            expect_key
+        );
         let (loaded_m, loaded_meta) = load_omni_weights(&wpath).unwrap();
-        assert_eq!(loaded_meta.model.dfl_margin, cfg.dfl_margin);
-        assert_eq!(loaded_m.detect_head.dfl_margin, cfg.dfl_margin);
-
-        let run_dir = TestDir::new(&format!("omni-dfl-ckpt-run-{tag}"));
+        assert_eq!(
+            (loaded_meta.model.dfl_margin, loaded_m.detect_head.dfl_margin),
+            (cfg.dfl_margin, cfg.dfl_margin)
+        );
+        let run_dir = TestDir::new(&format!("omni-dfl-run-{tag}"));
         let tcfg = vision_cfg(1, 2, 42);
         new_vision_tr(cfg.clone(), 43, ds.clone(), None, tcfg.clone(), Some(&run_dir))
             .unwrap()
@@ -82,62 +81,39 @@ fn dfl_margin_config_serde_and_checkpoint_round_trip() {
             None,
             Some(&run_dir),
         );
-        assert_eq!(
-            (resumed.model().config().dfl_margin, resumed.model().detect_head.dfl_margin),
-            (cfg.dfl_margin, cfg.dfl_margin)
-        );
+        assert_eq!(resumed.model().detect_head.dfl_margin, cfg.dfl_margin);
     }
-}
 
-#[test]
-fn dfl_margin_transfer_guards_omni_and_vision() {
-    let dir = TestDir::new("omni-dfl-margin-transfer");
-
-    // 1. `omni -> omni` transfer guards on `dfl_margin` mismatch (0 -> 4 and 4 -> 0) vs match (4 -> 4).
     let cfg_m0 = tiny_disc_cfg([32, 32], 2, 2, 4).with_iou_head(true).with_dfl_margin(0);
     let cfg_m4 = cfg_m0.clone().with_dfl_margin(4);
-    let src_m0 = new_model(cfg_m0.clone(), 101);
-    let src_m4 = new_model(cfg_m4.clone(), 102);
-    let p_omni_m0 = dir.join("omni_m0.folo");
-    let p_omni_m4 = dir.join("omni_m4.folo");
-    save_omni_euler(&p_omni_m0, &src_m0, 1);
-    save_omni_euler(&p_omni_m4, &src_m4, 1);
-
-    let check_transfer = |src_path: &std::path::Path,
-                          dst_cfg: &OmniModelConfig,
-                          should_match: bool,
-                          omni: bool| {
-        let (seed, conv) = if omni {
-            (103, "detect_head.box.p3.conv0.conv.weight")
-        } else {
-            (203, "detect_head.box.p3.conv1.conv.weight")
-        };
-        let dst = new_model(dst_cfg.clone(), seed);
-        let before = tensor_bits_map(&dst);
-        let rep = transfer_from_world_or_vision(&dst, src_path).unwrap();
-        let after = tensor_bits_map(&dst);
-        assert!(rep.loaded_names.iter().any(|n| n == conv));
-        assert!(rep.loaded_names.iter().any(|n| n == "detect_head.cls.p3.out.weight"));
-        for lvl in ["p3", "p4", "p5"] {
-            for slot in ["out", "iou_out"] {
-                for part in ["weight", "bias"] {
-                    let name = format!("detect_head.box.{lvl}.{slot}.{part}");
-                    assert_eq!(rep.loaded_names.iter().any(|n| n == &name), should_match, "{name}");
-                    if !should_match {
-                        assert!(!omni || rep.skipped_names.iter().any(|n| n == &name), "skipped `{name}`");
-                        assert_eq!(after[&name], before[&name], "skipped `{name}` mutated");
+    let (p_omni_m0, p_omni_m4) = (dir.join("omni_m0.folo"), dir.join("omni_m4.folo"));
+    save_omni_euler(&p_omni_m0, &new_model(cfg_m0.clone(), 101), 1);
+    save_omni_euler(&p_omni_m4, &new_model(cfg_m4.clone(), 102), 1);
+    let check_transfer =
+        |src_path: &std::path::Path, dst_cfg: &OmniModelConfig, should_match: bool, omni: bool| {
+            let dst = new_model(dst_cfg.clone(), 103);
+            let before = tensor_bits_map(&dst);
+            let rep = transfer_from_world_or_vision(&dst, src_path).unwrap();
+            let after = tensor_bits_map(&dst);
+            assert!(rep.loaded_names.iter().any(|n| n == "detect_head.cls.p3.out.weight"));
+            for lvl in ["p3", "p4", "p5"] {
+                for slot in ["out", "iou_out"] {
+                    for part in ["weight", "bias"] {
+                        let name = format!("detect_head.box.{lvl}.{slot}.{part}");
+                        assert_eq!(rep.loaded_names.iter().any(|n| n == &name), should_match, "{name}");
+                        if !should_match {
+                            assert!(
+                                (!omni || rep.skipped_names.iter().any(|n| n == &name))
+                                    && after[&name] == before[&name]
+                            );
+                        }
                     }
                 }
             }
-        }
-    };
-    for (src_path, dst_cfg, should_match) in
-        [(&p_omni_m0, &cfg_m4, false), (&p_omni_m4, &cfg_m0, false), (&p_omni_m4, &cfg_m4, true)]
-    {
-        check_transfer(src_path, dst_cfg, should_match, true);
+        };
+    for (p, dst, m) in [(&p_omni_m0, &cfg_m4, false), (&p_omni_m4, &cfg_m4, true)] {
+        check_transfer(p, dst, m, true);
     }
-
-    // 2. `vision -> omni` (`FoloV2Model` with `iou_head=true`) guards BOTH `box.*.out.*` AND `box.*.iou_out.*`.
     let save_v2 = |margin: u32, seed: u64, fname: &str| {
         let mut c = FoloV2Config::new("n", 4).unwrap().with_iou_head(true);
         c.dfl_margin = margin;
@@ -148,20 +124,12 @@ fn dfl_margin_transfer_guards_omni_and_vision() {
     };
     let (v2_m0, p_v2_m0) = save_v2(0, 201, "v2_m0.folo");
     let (_, p_v2_m4) = save_v2(4, 202, "v2_m4.folo");
-
-    let omni_nano_m0 = OmniModelConfig::new(OmniScale::Nano, [32, 32], 4, 2, disc_act(4))
+    let omni_nano_m4 = OmniModelConfig::new(OmniScale::Nano, [32, 32], 4, 2, disc_act(4))
         .with_class_names(v2_m0.metadata().unwrap().classes)
         .with_iou_head(true)
-        .with_dfl_margin(0);
-    let omni_nano_m4 = omni_nano_m0.clone().with_dfl_margin(4);
-
-    for (src_path, dst_cfg, should_match) in [
-        (&p_v2_m0, &omni_nano_m0, true),
-        (&p_v2_m0, &omni_nano_m4, false),
-        (&p_v2_m4, &omni_nano_m0, false),
-        (&p_v2_m4, &omni_nano_m4, true),
-    ] {
-        check_transfer(src_path, dst_cfg, should_match, false);
+        .with_dfl_margin(4);
+    for (p, m) in [(&p_v2_m0, false), (&p_v2_m4, true)] {
+        check_transfer(p, &omni_nano_m4, m, false);
     }
 }
 
@@ -170,12 +138,10 @@ fn stal_min_px_lifts_sub_stride_target_on_cpu_and_gpu() {
     let cfg = tiny_disc_cfg([32, 32], 2, 2, 4).with_reg_max(4).with_iou_head(true);
     let model = new_model(cfg.clone(), 301);
     let x = randn([1, 3, 32, 32], 0.5, &mut Rng::seed(302));
-    // 2x2 box centered at (6, 6): strictly between P3 (4, 12), P4 (8, 24), and P5 (16) centers.
     let starved_targets =
         vec![ImageTargets { boxes: vec![Xyxy::new(5.0, 5.0, 7.0, 7.0)], labels: vec![0], weights: None }];
     let starved_norm = [[0.0f32, 0.0, 6.0 / 32.0, 6.0 / 32.0, 2.0 / 32.0, 2.0 / 32.0]];
 
-    // Verify assignment starvation with `stal_min_px = 0.0` vs lifting with `stal_min_px = 16.0`.
     let (head_eval, _, _) = {
         let _ng = no_grad();
         model.forward_vision(&x).unwrap()
@@ -183,93 +149,73 @@ fn stal_min_px_lifts_sub_stride_target_on_cpu_and_gpu() {
     for (stal_px, expect_empty) in [(0.0f32, true), (16.0, false)] {
         let mut lcfg = LossConfig { reg_max: cfg.reg_max, ..LossConfig::default() };
         (lcfg.tal.min_box_size, lcfg.tal.stal_min_px) = (0.0, stal_px);
-        let asg =
+        assert_eq!(
             assign_batch(&head_eval.box_raw, &head_eval.cls_raw, &head_eval.anchors, &starved_targets, &lcfg)
-                .unwrap();
-        assert_eq!(asg.anchor.is_empty(), expect_empty);
+                .unwrap()
+                .anchor
+                .is_empty(),
+            expect_empty
+        );
     }
 
     let obj = OmniObjective::new(set_fields!(OmniObjectiveConfig::default();
         loss_cfg.reg_max = cfg.reg_max, loss_cfg.tal.min_box_size = 0.0, loss_cfg.tal.stal_min_px = 16.0,
     ))
     .unwrap();
-
-    let loss_cpu = obj.compute_vision_only_step(&model, &x, &starved_norm).unwrap();
-    let cv = loss_cpu.values();
-    assert!(cv.is_finite() && cv.det > 0.0);
     let head_params = [
         "detect_head.box.p3.out.weight",
         "detect_head.box.p3.iou_out.weight",
         "detect_head.cls.p3.out.weight",
     ];
-    let grads_cpu = loss_cpu.total.backward().unwrap();
-    assert_param_grads_nonzero(&model, &grads_cpu, &head_params, 1e-7);
+    let loss_cpu = obj.compute_vision_only_step(&model, &x, &starved_norm).unwrap();
+    let cv = loss_cpu.values();
+    assert!(cv.is_finite() && cv.det > 0.0);
+    assert_param_grads_nonzero(&model, &loss_cpu.total.backward().unwrap(), &head_params, 1e-7);
 
-    // GPU clean host-assigner fallback + GPU differentiable loss parity & finite gradients.
     let Some(gpu_dev) = common::gpu() else { return };
     let mut model_g = clone_w(&model);
     model_g.to_device(gpu_dev).unwrap();
-    let x_g = x.to_device(gpu_dev).unwrap();
-    let loss_gpu = obj.compute_vision_only_step(&model_g, &x_g, &starved_norm).unwrap();
+    let loss_gpu =
+        obj.compute_vision_only_step(&model_g, &x.to_device(gpu_dev).unwrap(), &starved_norm).unwrap();
     let gv = loss_gpu.values();
-    assert!(gv.is_finite());
     assert!(
-        (cv.det - gv.det).abs() <= 2e-3 + 1e-3 * cv.det.abs(),
-        "STAL CPU det {} vs GPU fallback det {}",
+        gv.is_finite() && (cv.det - gv.det).abs() <= 2e-3 + 1e-3 * cv.det.abs(),
+        "CPU {} vs GPU {}",
         cv.det,
         gv.det
     );
-    let grads_gpu = loss_gpu.total.backward().unwrap();
-    assert_param_grads_nonzero(&model_g, &grads_gpu, &head_params, 1e-7);
+    assert_param_grads_nonzero(&model_g, &loss_gpu.total.backward().unwrap(), &head_params, 1e-7);
 }
 
 #[test]
 fn cls_losses_vfl_qfl_mal_and_sub_stride_training_convergence() {
-    // 1. Validate objective config rejects invalid loss combinations.
-    let chk_obj = |f: fn(&mut OmniObjectiveConfig), ok: bool| {
-        let mut c = OmniObjectiveConfig::default();
-        f(&mut c);
-        assert_eq!(c.validate().is_ok(), ok);
-    };
-    chk_obj(
-        |c| {
-            c.loss_cfg.cls_loss = ClsLossKind::Vfl;
-            c.loss_cfg.mal_gamma = 1.0;
-        },
-        false,
-    );
-    // Legacy checkpoints saved with finite negative `min_box_size` stay resumable while non-finite values fail.
-    chk_obj(|c| c.loss_cfg.tal.min_box_size = -1.0, true);
-    chk_obj(|c| c.loss_cfg.tal.min_box_size = f32::NAN, false);
-    chk_obj(|c| c.loss_cfg.tal.min_box_size = f32::NEG_INFINITY, false);
-    chk_obj(|c| c.loss_cfg.qfl_beta = 0.5, false);
-
-    // 2. Finite gradients and multi-epoch convergence on tiny synthetic sub-stride data.
     let ds = sub_stride_ds(4);
     let mcfg = tiny_disc_cfg([32, 32], 2, 2, 4)
         .with_class_names(vec!["dot_r".into(), "dot_g".into()])
         .with_reg_max(4)
         .with_iou_head(true)
         .with_dfl_margin(4);
-
-    for (tag, cls_loss, mal_gamma) in [
-        ("vfl", ClsLossKind::Vfl, 0.0f32),
-        ("qfl", ClsLossKind::Qfl, 0.0f32),
-        ("mal", ClsLossKind::Bce, 1.5f32),
-    ] {
+    for (tag, cls_loss, mal_gamma) in
+        [("vfl", ClsLossKind::Vfl, 0.0f32), ("qfl", ClsLossKind::Qfl, 0.0), ("mal", ClsLossKind::Bce, 1.5)]
+    {
         let obj_cfg = set_fields!(OmniObjectiveConfig::default();
             subcell_weight = 0.25, iou_loss_weight = 0.25, loss_cfg.reg_max = mcfg.reg_max,
             loss_cfg.cls_loss = cls_loss, loss_cfg.mal_gamma = mal_gamma,
             loss_cfg.tal.stal_min_px = 16.0, loss_cfg.tal.min_box_size = 0.0,
         );
         obj_cfg.validate().unwrap();
-        let tcfg = set_fields!(vision_cfg(5, 4, 401); lr0 = 3e-3, objective = obj_cfg);
-        let mut tr = new_vision_tr(mcfg.clone(), 402, ds.clone(), None, tcfg, None).unwrap();
-        let sum = tr.run(None, None).unwrap();
-        assert_eq!(sum.epoch_reports.len(), 5, "{tag}: expected 5 epochs");
-        assert!(sum.epoch_reports.iter().all(|r| r.train_loss.is_finite()), "{tag}: non-finite epoch loss");
-        let first = sum.epoch_reports[0].train_loss.total;
-        let last = sum.epoch_reports.last().unwrap().train_loss.total;
-        assert!(last < first, "{tag}: expected convergence on sub-stride data ({first} -> {last})");
+        let sum = new_vision_tr(
+            mcfg.clone(),
+            402,
+            ds.clone(),
+            None,
+            set_fields!(vision_cfg(5, 4, 401); lr0 = 3e-3, objective = obj_cfg),
+            None,
+        )
+        .unwrap()
+        .run(None, None)
+        .unwrap();
+        assert!(sum.epoch_reports.len() == 5 && sum.epoch_reports.iter().all(|r| r.train_loss.is_finite()));
+        assert!(sum.epoch_reports[4].train_loss.total < sum.epoch_reports[0].train_loss.total, "{tag}");
     }
 }

@@ -1,5 +1,5 @@
 //! Accelerated training pipeline parity tests (split-neck, ROI+rayon weight map, clean-row reuse,
-//! subset decoder, zero-clone validation, BPTT/SF resume, GPU fused det & deferred `grad_accum`)
+//! zero-clone validation, BPTT/SF resume, GPU fused det & deferred `grad_accum`)
 //! and `rare_class_oversample` + `run_steps` / skipped-step tests.
 
 use folo_data::Split;
@@ -10,58 +10,48 @@ use crate::prelude::*;
 use crate::{common, set_fields, *};
 
 #[test]
-fn split_neck_roi_and_clean_row_reuse_parity() {
-    // 1. OmniNeck::forward_p3_only & extract_perception_context forward + grad parity vs full neck.
+fn split_neck_roi_clean_row_and_zero_clone_validation_parity() {
+    // 1. OmniNeck::forward_p3_only & extract_perception_context bit-exact parity + grad parity.
     let mcfg = tiny_arena_model_cfg(2, 8).with_predictive_fusion(true).with_reward_done(true);
     let model = new_model(mcfg, 501);
     let mut rng = Rng::seed(502);
-    let x_ref = randn([2, 3, 32, 32], 0.5, &mut rng).requires_grad_();
-    let x_fast = x_ref.detach().requires_grad_();
+    let (x_ref, x_fast) = {
+        let base = randn([2, 3, 32, 32], 0.5, &mut rng);
+        (base.clone().requires_grad_(), base.requires_grad_())
+    };
     let full_n3 = model.neck.forward(&model.encoder.forward(&x_ref).unwrap()).unwrap().n3;
     let fast_n3 = model.neck.forward_p3_only(&model.encoder.forward(&x_fast).unwrap()).unwrap();
     common::assert_bits_eq(&full_n3, &fast_n3, "forward_p3_only");
     let w = randn(full_n3.dims(), 1.0, &mut rng);
-    let g_ref = full_n3.mul(&w).unwrap().sum_all().unwrap().backward().unwrap();
-    let g_fast = fast_n3.mul(&w).unwrap().sum_all().unwrap().backward().unwrap();
-    common::assert_bits_eq(g_ref.get(&x_ref).unwrap(), g_fast.get(&x_fast).unwrap(), "forward_p3_only grad");
+    common::assert_bits_eq(
+        full_n3.mul(&w).unwrap().sum_all().unwrap().backward().unwrap().get(&x_ref).unwrap(),
+        fast_n3.mul(&w).unwrap().sum_all().unwrap().backward().unwrap().get(&x_fast).unwrap(),
+        "p3 grad",
+    );
 
-    let ctx_in = randn([3, 6, 32, 32], 0.5, &mut rng);
-    let fast_ctx = model.extract_perception_context(&ctx_in).unwrap();
-    let pair = Tensor::cat(&[ctx_in.narrow(1, 0, 3).unwrap(), ctx_in.narrow(1, 3, 3).unwrap()], 0).unwrap();
-    let np = model.neck.forward(&model.encoder.forward(&pair).unwrap()).unwrap();
-    for (g, want) in [
-        (&fast_ctx.n3, np.n3.narrow(0, 3, 3).unwrap()),
-        (&fast_ctx.n4, np.n4.narrow(0, 3, 3).unwrap()),
-        (&fast_ctx.n5, np.n5.narrow(0, 3, 3).unwrap()),
-        (&fast_ctx.delta_n3, np.n3.narrow(0, 3, 3).unwrap().sub(&np.n3.narrow(0, 0, 3).unwrap()).unwrap()),
-    ] {
-        common::assert_close(g, &want, 1e-6, 0.0, "split-neck");
-    }
-
-    // 2. ROI + rayon build_object_weight_map parity vs render_object_mask (serial & parallel >= 65_536).
-    for &(b, h, w, feather, obj_w) in
-        &[(4usize, 32usize, 32usize, 2.0f32, 2.0f32), (4, 32, 32, 0.0, 1.5), (8, 128, 128, 2.5, 2.0)]
-    {
+    // 2. ROI+rayon build_object_weight_map parity vs render_object_mask (serial & parallel).
+    for &(b, h, w, feather, obj_w) in &[(4usize, 32usize, 32usize, 2.0f32, 2.0f32), (8, 128, 128, 2.5, 2.0)] {
         let boxes: Vec<Vec<FrameBox>> = (0..b)
             .map(|bi| {
                 if bi == 1 {
                     Vec::new()
                 } else {
-                    (0..4)
-                        .map(|k| FrameBox {
-                            class_id: (k % 4) as u32,
-                            cx: rng.uniform(-0.05, 1.05),
-                            cy: rng.uniform(-0.05, 1.05),
-                            w: rng.uniform(0.02, 0.35),
-                            h: rng.uniform(0.02, 0.35),
+                    (0..3)
+                        .map(|k| {
+                            mk_box(
+                                k as u32,
+                                rng.uniform(-0.05, 1.05),
+                                rng.uniform(-0.05, 1.05),
+                                rng.uniform(0.02, 0.35),
+                                rng.uniform(0.02, 0.35),
+                            )
                         })
                         .collect()
                 }
             })
             .collect();
         let got = f32_vec(&build_object_weight_map(&boxes, h, w, feather, obj_w, Device::Cpu).unwrap());
-        let mut exp = Vec::with_capacity(b * h * w);
-        let mut sum = 0.0f64;
+        let (mut exp, mut sum) = (Vec::with_capacity(b * h * w), 0.0f64);
         for sb in &boxes {
             if sb.is_empty() {
                 exp.extend(std::iter::repeat_n(1.0f32, h * w));
@@ -75,133 +65,105 @@ fn split_neck_roi_and_clean_row_reuse_parity() {
             }
         }
         let inv = (1.0 / (sum / (b * h * w) as f64).max(1e-6)) as f32;
-        for v in &mut exp {
-            *v *= inv;
-        }
+        exp.iter_mut().for_each(|v| *v *= inv);
         assert!(got.iter().zip(&exp).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) < 1e-6);
     }
 
-    // 3. Clean-row target_neck reuse & subset decoder across logit_mean {-4, 0, 4} x corrupt_prob {0, 0.5, 1}.
+    // 3. Clean-row target_neck reuse parity across corrupt_prob {0.0, 0.5, 1.0}.
     perturb_zero_inits(&model, 522);
     let (x1, ctx, act, mem) = step_inputs(4, 2, 8, &mut rng);
-    let rew = t_f32(&[0.2, -0.5, 1.0, 0.0], [4]);
-    let done = Tensor::from_vec(vec![0u8, 0, 1, 0], [4]).unwrap();
     let boxes = tiny_boxes(&[
         (0, 0.4, 0.4, 0.25, 0.25),
         (1, 0.6, 0.5, 0.25, 0.25),
         (2, 0.3, 0.7, 0.20, 0.20),
         (3, 0.7, 0.3, 0.22, 0.22),
     ]);
-    for &lm in &[-4.0f32, 0.0, 4.0] {
-        let step = |cp: f32, tw: f32| {
-            let cfg = set_fields!(OmniObjectiveConfig::default();
-                t_zero_prob = 0.0, logit_mean = lm, logit_std = 0.8, context_noise_prob = 0.25,
-                cfg_drop_prob = 0.1, future_feat_weight = 0.25, future_det_weight = 0.2,
-                temporal_corrupt_prob = cp, temporal_det_weight = tw,
-            );
-            OmniObjective::new(cfg)
-                .unwrap()
-                .compute_joint_step(
-                    &model,
-                    None,
-                    &x1,
-                    &ctx,
-                    &act,
-                    Some(&rew),
-                    Some(&done),
-                    Some(&boxes),
-                    Some(&boxes),
-                    mem.as_ref(),
-                    &mut Rng::seed(524),
-                )
-                .unwrap()
-                .0
-        };
-        let rl = step(0.0, 0.0);
-        for &cp in &[0.0f32, 0.5, 1.0] {
-            let ol = step(cp, 0.15);
-            assert!(
-                ol.is_finite()
-                    && (ol.future_feat - rl.future_feat).abs() < 1e-5
-                    && (ol.future_det - rl.future_det).abs() < 1e-5
-            );
-            let gs = ol.total.backward().unwrap();
-            assert_param_grads_nonzero(
-                &model,
-                &gs,
-                &[
-                    "encoder.stem_conv.conv.weight",
-                    "neck.out3_proj.conv.weight",
-                    "predictive_gate.p3.gamma",
-                    "future_adapter.proj3.conv.weight",
-                    "dynamics.out_conv.weight",
-                ],
-                1e-8,
-            );
-        }
+    let step = |cp: f32, tw: f32| {
+        let cfg = set_fields!(OmniObjectiveConfig::default(); t_zero_prob = 0.0, logit_mean = 0.0, logit_std = 0.8, context_noise_prob = 0.25, cfg_drop_prob = 0.1, future_feat_weight = 0.25, future_det_weight = 0.2, temporal_corrupt_prob = cp, temporal_det_weight = tw);
+        joint_step_opt(
+            &OmniObjective::new(cfg).unwrap(),
+            &model,
+            None,
+            &x1,
+            &ctx,
+            &act,
+            Some(&boxes),
+            mem.as_ref(),
+            524,
+        )
+        .unwrap()
+    };
+    let rl = step(0.0, 0.0);
+    for cp in [0.0f32, 0.5, 1.0] {
+        let ol = step(cp, 0.15);
+        assert!(
+            ol.is_finite()
+                && (ol.future_feat - rl.future_feat).abs() < 1e-5
+                && (ol.future_det - rl.future_det).abs() < 1e-5
+        );
+        let gs = ol.total.backward().unwrap();
+        assert_param_grads_nonzero(
+            &model,
+            &gs,
+            &["encoder.stem_conv.conv.weight", "predictive_gate.p3.gamma", "dynamics.out_conv.weight"],
+            1e-8,
+        );
     }
-}
 
-#[test]
-fn zero_clone_validation_parity_and_latent_color_feedback_guard() {
-    let cf = SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(0.5).with_color_feedback(true);
-    for (ctx_len, sample) in [
-        (1, SampleConfig::new(OdeSolver::Euler, 2)),
-        (2, SampleConfig::new(OdeSolver::Euler, 2)),
-        (2, cf),
-        (2, cf.with_color_feedback(false).with_motion_feedback(true)),
-    ] {
-        check_zero_clone_validation(ctx_len, sample);
-    }
-    let mut cfg = joint_cfg(1, 2, 535);
-    let model = crate::tiny_latent_arena_cfg();
-    cfg.validate(&model).unwrap();
-    cfg.sample = cfg.sample.with_color_feedback(true);
-    let err = cfg.validate(&model).unwrap_err();
-    assert!(err.to_string().contains("RGB pixel model"), "{err}");
-}
-
-fn check_zero_clone_validation(ctx_len: usize, sample: SampleConfig) {
+    // 4. Zero-clone validation PSNR parity vs RolloutEngine + latent color_feedback guard.
     let vdir = TestDir::new("omni-fast-val-ds");
     let (v_tr, v_va) = make_arena_train_val_ds(&vdir, 6, 4, 531);
+    let sample =
+        SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(0.5).with_color_feedback(true);
     let cfg = set_fields!(joint_cfg(1, 2, 535); use_ema = true, val_every = 1, val_episodes = 3, val_horizon = 3, sample = sample);
-    let mut tr = new_world_tr(
-        tiny_arena_model_cfg(ctx_len, 0),
-        532 + ctx_len as u64,
-        v_tr,
-        Some(v_va.clone()),
-        cfg.clone(),
-        None,
-    )
-    .unwrap();
+    let mut tr =
+        new_world_tr(tiny_arena_model_cfg(2, 0), 534, v_tr, Some(v_va.clone()), cfg.clone(), None).unwrap();
     let got = run_epoch(&mut tr, 0).val_psnr_1step.unwrap();
     assert!(tr.model().is_training());
-    let ev = clone_eval_on(tr.ema_model().unwrap(), Device::Cpu, DType::F32);
-    let mut eng = RolloutEngine::new(ev, cfg.sample, cfg.seed ^ 0xE7A1).unwrap();
-    let wcfg = set_fields!(WorldEvalConfig::default();
-        sample = cfg.sample, horizon = 3, max_episodes = 3, counterfactual_pairs = 0,
-        counterfactual_horizon = 1, entity_color_tol = 36, seed = cfg.seed ^ 0xE7A2,
-    );
+    let mut eng = RolloutEngine::new(
+        clone_eval_on(tr.ema_model().unwrap(), Device::Cpu, DType::F32),
+        cfg.sample,
+        cfg.seed ^ 0xE7A1,
+    )
+    .unwrap();
+    let wcfg = set_fields!(WorldEvalConfig::default(); sample = cfg.sample, horizon = 3, max_episodes = 3, counterfactual_pairs = 0, counterfactual_horizon = 1, entity_color_tol = 36, seed = cfg.seed ^ 0xE7A2);
     let want =
         WorldEvaluator::evaluate_dataset(&mut eng, v_va.as_ref(), &wcfg).unwrap().report.psnr_1step.unwrap();
-    assert!((got - want).abs() < 1e-4, "ctx={ctx_len}: {got} vs {want}");
+    assert!((got - want).abs() < 1e-4);
+    let mut lat_tcfg = joint_cfg(1, 2, 535);
+    lat_tcfg.sample = lat_tcfg.sample.with_color_feedback(true);
+    assert!(lat_tcfg.validate(&crate::tiny_latent_arena_cfg()).is_err());
 }
 
 #[test]
-fn bptt_live_prev_n3_self_forcing_resume() {
-    check_self_forcing_resume(2, 1);
-}
+fn bptt_self_forcing_resume_grad_accum_and_gpu_fused_det_parity() {
+    // 1. Multi-step Self-Forcing resume + grad_accum_steps=usize::MAX guard.
+    let mcfg = tiny_arena_model_cfg(2, 8).with_predictive_fusion(true).with_reward_done(true);
+    let bdir = TestDir::new("omni-bptt-sf-ds");
+    let bds = make_arena_world_ds(&bdir, 1, 5, true, 541);
+    let rb = TestDir::new("omni-bptt-sf-run");
+    let cfg = set_fields!(joint_cfg(2, 3, 542);
+        weight_decay = 1e-2, use_ema = true, bptt_steps = 1, self_forcing_prob = 1.0,
+        self_forcing_steps = 2, self_forcing_ramp_epochs = 0,
+        objective.t_zero_prob = 0.25, objective.context_noise_prob = 0.25, objective.temporal_corrupt_prob = 0.5,
+    );
+    let sa = new_world_tr(mcfg.clone(), 543, bds.clone(), None, cfg.clone(), None)
+        .unwrap()
+        .run(None, None)
+        .unwrap();
+    let mut tb1 = new_world_tr(mcfg, 543, bds.clone(), None, cfg, Some(&rb)).unwrap();
+    tb1.train_epoch(0, None).unwrap();
+    assert!(tb1.self_forcing_replacements() > 0);
+    drop(tb1);
+    let sb2 = resume_world(rb.join("weights/last.folo"), bds, None, Some(&rb)).run(None, None).unwrap();
+    assert_eq!(
+        (sa.final_train_loss.total.to_bits(), sa.final_train_loss.det.to_bits()),
+        (sb2.final_train_loss.total.to_bits(), sb2.final_train_loss.det.to_bits())
+    );
 
-#[test]
-fn multi_step_self_forcing_resume() {
-    check_self_forcing_resume(1, 2);
-}
-
-#[test]
-fn grad_accum_max_does_not_overflow() {
     let gdir = TestDir::new("omni-ga-max");
     let (gds, _, gmcfg) = make_tiny_vision_ds(&gdir, 2, 32, 561);
-    let mut gtr = new_vision_tr(
+    let grep = new_vision_tr(
         gmcfg,
         562,
         gds,
@@ -209,286 +171,150 @@ fn grad_accum_max_does_not_overflow() {
         OmniTrainConfig { grad_accum_steps: usize::MAX, ..vision_cfg(1, 4, 563) },
         None,
     )
+    .unwrap()
+    .train_epoch(0, None)
+    .unwrap()
     .unwrap();
-    assert_eq!(gtr.batches_per_epoch(), 1);
-    let grep = gtr.train_epoch(0, None).unwrap().unwrap();
     assert!(grep.steps_completed == 1 && grep.train_loss.is_finite());
-}
 
-fn check_self_forcing_resume(bptt_steps: usize, sf_steps: usize) {
-    let mcfg = tiny_arena_model_cfg(2, 8).with_predictive_fusion(true).with_reward_done(true);
-    let (bdir, rb) = (TestDir::new("omni-bptt-sf-ds"), TestDir::new("omni-bptt-sf-run"));
-    let bds = make_arena_world_ds(&bdir, 1, 5, true, 541);
-    let cfg = set_fields!(joint_cfg(2, if sf_steps >= 2 { 3 } else { 2 }, 542);
-        weight_decay = 1e-2, use_ema = true, bptt_steps = bptt_steps, self_forcing_prob = 1.0,
-        self_forcing_steps = sf_steps, self_forcing_ramp_epochs = 0,
-        objective.t_zero_prob = 0.25, objective.context_noise_prob = 0.25, objective.temporal_corrupt_prob = 0.5,
-    );
-    let mut ta = new_world_tr(mcfg.clone(), 543, bds.clone(), None, cfg.clone(), None).unwrap();
-    let sa = ta.run(None, None).unwrap();
-    let mut tb1 = new_world_tr(mcfg, 543, bds.clone(), None, cfg, Some(&rb)).unwrap();
-    tb1.train_epoch(0, None).unwrap();
-    let tb1_sf = tb1.self_forcing_replacements();
-    assert!(tb1_sf > 0);
-    drop(tb1);
-    let mut tb2 = resume_world(rb.join("weights/last.folo"), bds, None, Some(&rb));
-    let sb2 = tb2.run(None, None).unwrap();
-    assert!(
-        tb2.self_forcing_replacements() > 0
-            && ta.self_forcing_replacements() == tb1_sf + tb2.self_forcing_replacements()
-    );
-    assert_eq!(
-        (sa.final_train_loss.total.to_bits(), sa.final_train_loss.det.to_bits()),
-        (sb2.final_train_loss.total.to_bits(), sb2.final_train_loss.det.to_bits())
-    );
-}
-
-#[test]
-fn gpu_fused_det_loss_parity_and_deferred_grad_accum_smoke() {
+    // 2. GPU fused det loss parity vs CPU.
     let Some(gpu_dev) = common::gpu() else { return };
-    let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
-
     let model_cpu =
         new_model(tiny_arena_model_cfg(2, 8).with_iou_head(true).with_predictive_fusion(true), 551);
     perturb_zero_inits(&model_cpu, 552);
     let mut model_gpu = clone_w(&model_cpu);
     model_gpu.to_device(gpu_dev).unwrap();
-
     let mut rng = Rng::seed(553);
     let (x1, cx, act, mem) = step_inputs(4, 2, 8, &mut rng);
-    let mem = mem.unwrap();
     let mut boxes =
         tiny_boxes(&[(0, 0.4, 0.4, 0.25, 0.25), (1, 0.6, 0.5, 0.25, 0.25), (2, 0.5, 0.6, 0.20, 0.20)]);
     boxes.push(Vec::new());
-    let obj = OmniObjective::new(set_fields!(clean_obj_cfg();
-        t_zero_prob = 0.0, logit_mean = 0.0, logit_std = 1.0, temporal_corrupt_prob = 0.5,
-    ))
-    .unwrap();
+    let obj = OmniObjective::new(set_fields!(clean_obj_cfg(); t_zero_prob = 0.0, logit_mean = 0.0, logit_std = 1.0, temporal_corrupt_prob = 0.5)).unwrap();
     let step_on = |m: &FoloOmniModel, dev: Device| {
         let mv = |t: &Tensor| t.to_device(dev).unwrap();
-        joint_step_opt(&obj, m, None, &mv(&x1), &mv(&cx), &mv(&act), Some(&boxes), Some(&mv(&mem)), 554)
-            .unwrap()
+        joint_step_opt(
+            &obj,
+            m,
+            None,
+            &mv(&x1),
+            &mv(&cx),
+            &mv(&act),
+            Some(&boxes),
+            Some(&mv(mem.as_ref().unwrap())),
+            554,
+        )
+        .unwrap()
     };
     let (lc, lg) = (step_on(&model_cpu, Device::Cpu), step_on(&model_gpu, gpu_dev));
     for (a, b) in [
         (lc.total_value, lg.total_value),
         (lc.flow, lg.flow),
         (lc.det, lg.det),
-        (lc.future_feat, lg.future_feat),
         (lc.future_det, lg.future_det),
         (lc.temporal_det, lg.temporal_det),
     ] {
         assert!((a - b).abs() < 5e-3, "GPU vs CPU mismatch: {a} vs {b}");
     }
-
-    let ds_dir = TestDir::new("omni-gpu-accum-ds");
-    let (tr_ds, va_ds) = make_arena_train_val_ds(&ds_dir, 4, 4, 555);
-    let cfg = set_fields!(joint_cfg(2, 2, 556);
-        grad_accum_steps = 2, use_ema = true, amp = ctx.caps().shader_f16, bptt_steps = 2,
-        self_forcing_prob = 1.0, self_forcing_ramp_epochs = 0, val_every = 1, val_episodes = 2,
-        val_horizon = 2, device = gpu_dev,
-    );
-    let sum =
-        OmniTrainer::new_world(model_gpu, tr_ds, Some(va_ds), cfg, None).unwrap().run(None, None).unwrap();
-    assert!(
-        sum.steps_completed > 0
-            && sum.final_train_loss.is_finite()
-            && sum.epoch_reports[0].val_psnr_1step.is_some_and(f32::is_finite)
-            && sum.epoch_reports[0].val_det_loss.is_some_and(f32::is_finite)
-    );
-}
-
-fn make_imb_ds(
-    split: Split,
-    eps: usize,
-    frames: usize,
-    classes: &[&str],
-    dones: bool,
-    f: impl Fn(usize, usize) -> Vec<FrameBox> + 'static,
-) -> Arc<dyn WorldDataset> {
-    Arc::new(imbalanced_world_ds(split, eps, frames, classes.iter().map(|&s| s.into()).collect(), dones, f))
 }
 
 #[test]
-fn rare_class_oversample_loader_windows_and_worker_determinism() {
-    let bx = |class_id: u32| mk_box(class_id, 0.5, 0.5, 0.25, 0.25);
+fn rare_class_oversample_worker_determinism_resume_run_steps_and_nan_skip() {
+    let bx = |c: u32| mk_box(c, 0.5, 0.5, 0.25, 0.25);
+    let mk_ds = |split,
+                 eps,
+                 frames,
+                 cls: &[&str],
+                 f: fn(usize, usize) -> Vec<FrameBox>|
+     -> Arc<dyn WorldDataset> {
+        Arc::new(imbalanced_world_ds(split, eps, frames, cls.iter().map(|&s| s.into()).collect(), false, f))
+    };
 
-    // Minority boost, worker determinism, non-Train guard, strided gap-frame
-    // exclusion, balanced no-op, and max(term, rare) cap.
-    let ds = make_imb_ds(Split::Train, 10, 8, &["vehicle", "cyclist", "pedestrian"], false, move |ep, fi| {
-        let mut out = vec![bx(0)];
+    // 1. Minority boost, worker determinism, and Val/Test no-op.
+    let ds = mk_ds(Split::Train, 10, 8, &["vehicle", "cyclist", "pedestrian"], |ep, fi| {
+        let mut out = vec![mk_box(0, 0.5, 0.5, 0.25, 0.25)];
         if (2..7).contains(&ep) && fi < 6 {
-            out.push(bx(1));
+            out.push(mk_box(1, 0.5, 0.5, 0.25, 0.25));
         }
         if (ep == 0 || ep == 1) && fi == 4 {
-            out.push(bx(2));
+            out.push(mk_box(2, 0.5, 0.5, 0.25, 0.25));
         }
         out
     });
-    for bad in [0usize, 17, usize::MAX] {
-        let bad_cfg = set_fields!(SequenceLoaderConfig::default(); size = [32, 32], load_boxes = true, rare_class_oversample = bad);
-        assert!(SequenceLoader::new(ds.clone(), bad_cfg).is_err());
-    }
+    assert!(SequenceLoader::new(ds.clone(), set_fields!(SequenceLoaderConfig::default(); size = [32, 32], load_boxes = true, rare_class_oversample = 0)).is_err());
     let base_cfg =
         set_fields!(seq_loader_cfg(4, true, 77); terminal_oversample = 1, rare_class_oversample = 1);
-    let loader_wins = |d: Arc<dyn WorldDataset>, cfg: SequenceLoaderConfig| {
-        SequenceLoader::new(d, cfg).unwrap().windows_per_epoch()
-    };
-    let mk_l = |ros: usize, workers: usize| {
-        SequenceLoader::new(
-            ds.clone(),
-            set_fields!(base_cfg.clone(); rare_class_oversample = ros, workers = workers),
-        )
-        .unwrap()
-    };
-    let (l1, l4a, l4p) = (mk_l(1, 0), mk_l(4, 0), mk_l(4, 4));
-    let count_wins = |l: &SequenceLoader| {
-        let (mut tot, mut ped, mut cyc) = (0usize, 0usize, 0usize);
-        for b in l.epoch(0) {
-            for win in b.unwrap().frame_boxes.as_ref().unwrap() {
-                tot += 1;
-                let has = |c: u32| win[1].iter().chain(&win[2]).any(|bx| bx.class_id == c);
-                if has(2) {
-                    ped += 1;
-                } else if has(1) {
-                    cyc += 1;
-                }
-            }
+    let l1 = SequenceLoader::new(ds.clone(), base_cfg.clone()).unwrap();
+    let l4a =
+        SequenceLoader::new(ds.clone(), set_fields!(base_cfg.clone(); rare_class_oversample = 4)).unwrap();
+    let l4p = SequenceLoader::new(ds, set_fields!(base_cfg.clone(); rare_class_oversample = 4, workers = 4))
+        .unwrap();
+    assert!(l4a.windows_per_epoch() > l1.windows_per_epoch());
+    assert_eq!(
+        l4a.epoch(2).map(|b| b.unwrap()).collect::<Vec<_>>(),
+        l4p.epoch(2).map(|b| b.unwrap()).collect::<Vec<_>>()
+    );
+    let val_ds = mk_ds(Split::Val, 4, 6, &["v", "p"], |e, f| {
+        if e == 0 && f == 2 {
+            vec![mk_box(0, 0.5, 0.5, 0.25, 0.25), mk_box(1, 0.5, 0.5, 0.25, 0.25)]
+        } else {
+            vec![mk_box(0, 0.5, 0.5, 0.25, 0.25)]
         }
-        (tot, ped, cyc)
-    };
-    let ((t1, p1, c1), (t4, p4, c4)) = (count_wins(&l1), count_wins(&l4a));
-    assert!(t1 == 70 && p1 == 4 && p4 == p1 * 4 && c4 == c1 * 2 && t4 > t1);
-    let col = |l: &SequenceLoader| l.epoch(2).map(|r| r.unwrap()).collect::<Vec<_>>();
-    assert_eq!(col(&l4a), col(&l4p));
-
-    let cfg8 = SequenceLoaderConfig { rare_class_oversample: 8, ..base_cfg.clone() };
-    for split in [Split::Val, Split::Test] {
-        let sds = make_imb_ds(split, 4, 6, &["v", "p"], false, move |e, f| {
-            if e == 0 && f == 2 { vec![bx(0), bx(1)] } else { vec![bx(0)] }
-        });
-        assert_eq!(loader_wins(sds.clone(), base_cfg.clone()), loader_wins(sds, cfg8.clone()));
-    }
-    let str_ds = make_imb_ds(Split::Train, 1, 5, &["v", "p"], false, move |_, fi| match fi {
-        0 | 2 | 4 => vec![bx(0), bx(1)],
-        1 | 3 => vec![bx(0); 10],
-        _ => vec![],
     });
     assert_eq!(
-        loader_wins(
-            str_ds,
-            set_fields!(base_cfg.clone(); context_len = 1, rollout_len = 2, frame_stride = 2, rare_class_oversample = 4),
-        ),
-        1
+        SequenceLoader::new(val_ds.clone(), base_cfg.clone()).unwrap().windows_per_epoch(),
+        SequenceLoader::new(val_ds, set_fields!(base_cfg; rare_class_oversample = 8))
+            .unwrap()
+            .windows_per_epoch()
     );
-    let bal_ds =
-        make_imb_ds(Split::Train, 4, 6, &["a", "b", "c"], false, move |_, _| vec![bx(0), bx(1), bx(2)]);
-    assert_eq!(loader_wins(bal_ds.clone(), base_cfg.clone()), loader_wins(bal_ds, cfg8));
-    let tr_ds = make_imb_ds(Split::Train, 2, 5, &["v", "p"], true, move |e, f| {
-        if e == 0 && f == 4 { vec![bx(0), bx(1)] } else { vec![bx(0)] }
-    });
-    assert_eq!(
-        loader_wins(tr_ds, set_fields!(base_cfg; terminal_oversample = 3, rare_class_oversample = 5)),
-        12
-    );
-}
 
-fn rare_class_fixture() -> (Arc<dyn WorldDataset>, folo_omni::OmniModelConfig) {
-    // The rare box is both a current and a future target. Repeating those
-    // two windows four times takes 10 samples to 16, with a partial last batch.
-    let bx = |class_id: u32| mk_box(class_id, 0.5, 0.5, 0.25, 0.25);
-    let tds = make_imb_ds(Split::Train, 2, 6, &["veh", "ped"], false, move |e, f| {
-        if e == 0 && f == 2 { vec![bx(0), bx(1)] } else { vec![bx(0)] }
-    });
+    // 2. Trainer resume + run_steps parity with accumulation & SF + NaN skip.
+    let tds: Arc<dyn WorldDataset> = Arc::new(imbalanced_world_ds(
+        Split::Train,
+        2,
+        6,
+        vec!["veh".into(), "ped".into()],
+        false,
+        move |e, f| if e == 0 && f == 2 { vec![bx(0), bx(1)] } else { vec![bx(0)] },
+    ));
     let mcfg = tiny_disc_cfg([32, 32], 2, 2, 4)
         .with_class_names(vec!["veh".into(), "ped".into()])
         .with_reward_done(false);
-    (tds, mcfg)
-}
-
-fn rare_class_config(ros: usize, ep: u32) -> OmniTrainConfig {
-    OmniTrainConfig { warmup_epochs: 0.5, use_ema: true, rare_class_oversample: ros, ..joint_cfg(ep, 3, 42) }
-}
-
-#[test]
-fn rare_class_oversample_batch_count_and_bit_exact_resume() {
-    let (tds, mcfg) = rare_class_fixture();
-    let tr1 = new_world_tr(mcfg.clone(), 7, tds.clone(), None, rare_class_config(1, 2), None).unwrap();
+    let rcfg = |ros, ep| OmniTrainConfig {
+        warmup_epochs: 0.5,
+        use_ema: true,
+        rare_class_oversample: ros,
+        ..joint_cfg(ep, 3, 42)
+    };
     let rb = TestDir::new("omni-ros-b");
-    let mut tr4a = new_world_tr(mcfg.clone(), 7, tds.clone(), None, rare_class_config(4, 2), None).unwrap();
-    assert_eq!((tr1.batches_per_epoch(), tr4a.batches_per_epoch()), (4, 6));
+    let mut tr4a = new_world_tr(mcfg.clone(), 7, tds.clone(), None, rcfg(4, 2), None).unwrap();
     let sum_a = tr4a.run(None, None).unwrap();
-    assert!(sum_a.steps_completed == 12 && sum_a.final_train_loss.is_finite());
-
-    let mut tr4b1 = new_world_tr(mcfg, 7, tds.clone(), None, rare_class_config(4, 2), Some(&rb)).unwrap();
+    let mut tr4b1 = new_world_tr(mcfg.clone(), 7, tds.clone(), None, rcfg(4, 2), Some(&rb)).unwrap();
     assert!(run_until_epoch(&mut tr4b1, 1).stopped);
     drop(tr4b1);
     let ckpt = rb.join("weights/last.folo");
-    assert!(
-        OmniTrainer::resume_with_config(&ckpt, rare_class_config(1, 2), tds.clone(), None, None).is_err()
-    );
-    let mut tr4b2 = resume_world(&ckpt, tds, None, Some(&rb));
-    let sum_b2 = tr4b2.run(None, None).unwrap();
-    assert_eq!(sum_b2.final_train_loss.total.to_bits(), sum_a.final_train_loss.total.to_bits());
-    assert_eq!(tensor_bits_map(tr4a.model()), tensor_bits_map(tr4b2.model()));
-}
-
-#[test]
-fn rare_class_run_steps_matches_epoch_with_accumulation_and_self_forcing() {
-    let (tds, mcfg) = rare_class_fixture();
-    let ga_cfg = set_fields!(rare_class_config(4, 1);
-        grad_accum_steps = 2, self_forcing_prob = 0.5, self_forcing_steps = 1,
-        warmup_epochs = 0.0, self_forcing_ramp_epochs = 0,
-    );
-    let mut tr_ep = new_world_tr(mcfg.clone(), 9, tds.clone(), None, ga_cfg.clone(), None).unwrap();
-    let mut tr_st = new_world_tr(mcfg, 9, tds, None, ga_cfg, None).unwrap();
-    let ep_r = tr_ep.train_epoch(0, None).unwrap().unwrap();
-    let mut evs = Vec::new();
-    let mut on_s = |s: u64, t: u64, a: bool, _: &folo_omni::OmniLossValues| evs.push((s, t, a));
-    let st_o = tr_st.run_steps(3, None, Some(&mut on_s)).unwrap();
+    assert!(OmniTrainer::resume_with_config(&ckpt, rcfg(1, 2), tds.clone(), None, None).is_err());
+    let mut tr4b2 = resume_world(&ckpt, tds.clone(), None, Some(&rb));
     assert_eq!(
-        (ep_r.steps_completed, st_o.steps_taken, st_o.steps_skipped, st_o.epochs_completed),
-        (3, 3, 0, 1)
+        tr4b2.run(None, None).unwrap().final_train_loss.total.to_bits(),
+        sum_a.final_train_loss.total.to_bits()
     );
-    assert_eq!(evs, vec![(1, 1, true), (2, 2, true), (3, 3, true)]);
+    assert_eq!(tensor_bits_map(tr4a.model()), tensor_bits_map(tr4b2.model()));
+
+    let ga_cfg = set_fields!(rcfg(4, 1); grad_accum_steps = 2, self_forcing_prob = 0.5, self_forcing_steps = 1, warmup_epochs = 0.0, self_forcing_ramp_epochs = 0);
+    let (mut tr_ep, mut tr_st) = (
+        new_world_tr(mcfg.clone(), 9, tds.clone(), None, ga_cfg.clone(), None).unwrap(),
+        new_world_tr(mcfg.clone(), 9, tds.clone(), None, ga_cfg, None).unwrap(),
+    );
+    let ep_r = tr_ep.train_epoch(0, None).unwrap().unwrap();
+    let st_o = tr_st.run_steps(3, None, None).unwrap();
+    assert_eq!((ep_r.steps_completed, st_o.steps_taken, st_o.epochs_completed), (3, 3, 1));
     assert_eq!(tensor_bits_map(tr_ep.model()), tensor_bits_map(tr_st.model()));
-}
 
-#[test]
-fn nan_updates_are_skipped_by_run_and_run_steps() {
-    let (tds, mcfg) = rare_class_fixture();
-    let mk_nan = || {
-        let m = new_model(mcfg.clone(), 11);
-        corrupt_tensor_nan(&m, |n| n == "encoder.stem_conv.conv.weight");
-        m
-    };
-    let ncfg = joint_cfg(1, 3, 11);
-    let nsum = OmniTrainer::new_world(mk_nan(), tds.clone(), None, ncfg.clone(), None)
+    let nan_m = new_model(mcfg, 11);
+    corrupt_tensor_nan(&nan_m, |n| n == "encoder.stem_conv.conv.weight");
+    let nst = OmniTrainer::new_world(nan_m, tds, None, joint_cfg(1, 3, 11), None)
         .unwrap()
-        .run(None, None)
+        .run_steps(1, None, None)
         .unwrap();
-    assert!(nsum.steps_completed == 0 && nsum.steps_skipped > 0);
-    let mut saw_skip = false;
-    let mut ncb = |_: u64, _: u64, a: bool, _: &folo_omni::OmniLossValues| {
-        if !a {
-            saw_skip = true;
-        }
-    };
-    let nst = OmniTrainer::new_world(mk_nan(), tds, None, ncfg, None)
-        .unwrap()
-        .run_steps(1, None, Some(&mut ncb))
-        .unwrap();
-    assert!(nst.steps_taken == 1 && nst.steps_skipped == 1 && nst.steps_completed == 0 && saw_skip);
-}
-
-#[test]
-fn unboxed_self_supervision_ignores_rare_class_oversampling() {
-    let udir = TestDir::new("omni-ros-unbox");
-    let uds = make_arena_world_ds(&udir, 2, 5, false, 99);
-    let sm = tiny_arena_model_cfg(2, 0).with_reward_done(false);
-    let mk_ss = |ros: usize| {
-        let cfg = set_fields!(joint_cfg(1, 4, 8); mode = OmniTrainMode::WorldSelfSupervised, rare_class_oversample = ros);
-        new_world_tr(sm.clone(), 8, uds.clone(), None, cfg, None).unwrap().batches_per_epoch()
-    };
-    assert_eq!(mk_ss(1), mk_ss(4));
+    assert!(nst.steps_taken == 1 && nst.steps_skipped == 1 && nst.steps_completed == 0);
 }

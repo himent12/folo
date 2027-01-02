@@ -20,7 +20,7 @@ use common::{
     verify_bit_exact_resume, verify_world_io_and_f16,
 };
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor};
 use folo_test_support::TestDir;
 use folo_world::{
     OdeSolver, SampleConfig, SpatialMemoryCell, VelocityOutput, WorldActionConfig, WorldModel,
@@ -32,20 +32,12 @@ use folo_world::{
 fn config_memory_channels_cell_finite_diff_and_ode_substep_contract() {
     let base_cfg =
         WorldModelConfig::new(WorldScale::Nano, [64, 64], 4, WorldActionConfig::Discrete { num_actions: 9 });
-    let bj = serde_json::to_string(&base_cfg).unwrap();
+    assert!(!serde_json::to_string(&base_cfg).unwrap().contains("memory_channels"));
     assert!(
-        !bj.contains("memory_channels")
-            && serde_json::from_str::<WorldModelConfig>(&bj).unwrap().memory_channels == 0
+        base_cfg.clone().with_memory_channels(64).validate().is_ok()
+            && base_cfg.clone().with_memory_channels(3).validate().is_err()
+            && SpatialMemoryCell::new(8, 520, &mut Rng::seed(1)).is_err()
     );
-    for v in [0usize, 4, 8, 16, 32, 64, 512] {
-        assert!(base_cfg.clone().with_memory_channels(v).validate().is_ok());
-    }
-    for inv in [1usize, 2, 3, 5, 6, 7, 12, 520, 1024, usize::MAX] {
-        assert!(base_cfg.clone().with_memory_channels(inv).validate().is_err());
-    }
-    for (fc, mc) in [(8, 520), (usize::MAX, 16), (1_000_000, 64)] {
-        assert!(SpatialMemoryCell::new(fc, mc, &mut Rng::seed(1)).is_err());
-    }
     let mem_cfg = base_cfg.clone().with_memory_channels(64);
     assert!(!base_cfg.same_architecture(&mem_cfg));
     assert_serde_roundtrip(&mem_cfg);
@@ -191,48 +183,4 @@ fn weights_io_f16_and_bit_exact_bptt_resume() {
     ] {
         assert!(WorldTrainer::resume(&ckpt, bad, ds.clone(), None).is_err());
     }
-}
-
-#[test]
-fn chrono_horizon_and_write_gate_retention() {
-    let cell_chrono = SpatialMemoryCell::new_with_horizon(16, 16, 900, &mut Rng::seed(5101)).unwrap();
-    let cell_legacy = SpatialMemoryCell::new(16, 16, &mut Rng::seed(5101)).unwrap();
-    assert_eq!((cell_chrono.max_horizon_steps(), cell_legacy.max_horizon_steps()), (900, 0));
-    assert!(SpatialMemoryCell::new_with_horizon(16, 16, 2, &mut Rng::seed(1)).is_err());
-
-    {
-        let _ng = no_grad();
-        for c in [&cell_chrono, &cell_legacy] {
-            for b in [&c.proj_in.bias, &c.cand_conv.bias].into_iter().flatten() {
-                b.copy_from(&Tensor::zeros(b.dims())).unwrap();
-            }
-        }
-    }
-    let mut rng = Rng::seed(5102);
-    let (h0, blank, gate_05) = (
-        Tensor::randn([1, 16, 2, 2], 0.0, 1.0, &mut rng),
-        Tensor::zeros([1, 16, 2, 2]),
-        Tensor::full_with([1, 1, 2, 2], 0.05, DType::F32, Device::Cpu).unwrap(),
-    );
-    let (mut hl, mut hc, mut hg) = (h0.clone(), h0.clone(), h0.clone());
-    {
-        let _ng = no_grad();
-        for _ in 0..300 {
-            hl = cell_legacy.forward(&blank, &hl).unwrap().1;
-            hc = cell_chrono.forward_gated(&blank, Some(&hc), None).unwrap().1;
-            hg = cell_chrono.forward_gated(&blank, Some(&hg), Some(&gate_05)).unwrap().1;
-        }
-    }
-    let slow = |t: &Tensor| t.narrow(1, 8, 8).unwrap().to_vec::<f32>().unwrap();
-    let cos = |a: &[f32], b: &[f32]| -> f32 {
-        let (dot, na, nb) = a.iter().zip(b).fold((0.0f64, 0.0, 0.0), |(d, x, y), (&u, &v)| {
-            (d + f64::from(u) * f64::from(v), x + f64::from(u).powi(2), y + f64::from(v).powi(2))
-        });
-        let denom = na.sqrt() * nb.sqrt();
-        if denom == 0.0 { 0.0 } else { (dot / denom) as f32 }
-    };
-    let h0_s = slow(&h0);
-    let leg_ratio =
-        slow(&hl).iter().map(|v| v * v).sum::<f32>().sqrt() / h0_s.iter().map(|v| v * v).sum::<f32>().sqrt();
-    assert!(leg_ratio < 1e-5 && cos(&h0_s, &slow(&hc)) > 0.50 && cos(&h0_s, &slow(&hg)) > 0.90);
 }

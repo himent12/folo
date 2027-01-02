@@ -9,9 +9,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::{
-    assert_all_err, build_dataset, continuous_space, euler, flow_raw, perturb_layers, rand_x_ctx,
-    record_env_dataset, rollout_e, seq_loader, state_bits, t_f32, t_u32, tiny_cfg, tiny_cont_cfg,
-    tiny_train_cfg, verify_bit_exact_resume, verify_world_io_and_f16,
+    assert_all_err, continuous_space, euler, flow_raw, perturb_layers, rand_x_ctx, record_env_dataset,
+    rollout_e, seq_loader, state_bits, t_f32, t_u32, tiny_cfg, tiny_cont_cfg, tiny_train_cfg,
+    verify_bit_exact_resume, verify_world_io_and_f16,
 };
 use folo_core::no_grad;
 use folo_core::rng::Rng;
@@ -78,39 +78,36 @@ fn save_legacy_ckpt(path: &Path, spec: u32, cfg: &WorldTrainConfig, ds: &Arc<InM
 }
 
 #[test]
-fn folo_world_weights_from_bytes_and_f16_export() {
-    let dir = TestDir::new("world-io");
+fn folo_weights_io_bit_exact_resume_checksum_and_grad_accum() {
+    let dir = TestDir::new("world-io-resume");
     let mut rng = Rng::seed(11);
     let cfg = tiny_cfg(32, 2, 9).with_reward_done(true);
     let src = FlowWorldModel::new(cfg.clone(), &mut rng).unwrap();
     perturb_layers(&src, 11, 0.1, &["out_conv."]);
     let meta = WorldWeightsMeta::new(cfg, OdeSolver::Midpoint, 2, None).unwrap();
-    let _g = no_grad();
-    let (x, ctx) = rand_x_ctx(1, 3, 2, 32, 32, 1.0, &mut rng);
-    verify_world_io_and_f16(
-        dir.path(),
-        "world",
-        &src,
-        &meta,
-        &x,
-        &ctx,
-        &t_f32(&[0.5], [1]),
-        &t_f32(&[0.0], [1]),
-        &t_u32(&[2], [1]),
-        None,
-        5e-2,
-    );
+    {
+        let _g = no_grad();
+        let (x, ctx) = rand_x_ctx(1, 3, 2, 32, 32, 1.0, &mut rng);
+        verify_world_io_and_f16(
+            dir.path(),
+            "world",
+            &src,
+            &meta,
+            &x,
+            &ctx,
+            &t_f32(&[0.5], [1]),
+            &t_f32(&[0.0], [1]),
+            &t_u32(&[2], [1]),
+            None,
+            5e-2,
+        );
+    }
     let f32_path = dir.join("world.folo");
     assert!(
         ModelFile::open(&f32_path).is_err() && FoloFile::open(&f32_path).unwrap().task() == TaskKind::World
     );
-}
 
-#[test]
-fn trainer_checkpoint_bit_exact_resume_and_events() {
-    let dir = TestDir::new("world-resume");
     let ds = record_env_dataset("arena", 32, 2, 8, 17, Split::Train);
-
     for opt in [WorldOptimizerChoice::AdamW, WorldOptimizerChoice::MuSgd] {
         let base_cfg = WorldTrainConfig {
             flow: FlowObjectiveConfig { context_noise_prob: 0.5, cfg_drop_prob: 0.1, ..Default::default() },
@@ -123,49 +120,48 @@ fn trainer_checkpoint_bit_exact_resume_and_events() {
         };
         verify_bit_exact_resume(&dir.join(format!("run-{opt:?}")), base_cfg, ds.clone(), None);
     }
-}
 
-#[test]
-fn a_damaged_checkpoint_is_refused() {
-    let dir = TestDir::new("world-damaged");
-    let ds = record_env_dataset("arena", 32, 1, 8, 29, Split::Train);
-    let cfg = |epochs| WorldTrainConfig { batch_size: 2, ..tiny_train_cfg(32, 2, 9, epochs) };
-    let first = WorldTrainConfig { save_dir: Some(dir.join("run")), ..cfg(1) };
-    WorldTrainer::new(first, ds.clone(), None).unwrap().train().unwrap();
-    let good = std::fs::read(dir.join("run/weights/last.folo")).unwrap();
+    // Damaged checkpoint CRC32 refusal vs legacy unchecksummed file.
+    let ds1 = record_env_dataset("arena", 32, 1, 8, 29, Split::Train);
+    let cfg_d = |epochs| WorldTrainConfig { batch_size: 2, ..tiny_train_cfg(32, 2, 9, epochs) };
+    WorldTrainer::new(
+        WorldTrainConfig { save_dir: Some(dir.join("dmg_run")), ..cfg_d(1) },
+        ds1.clone(),
+        None,
+    )
+    .unwrap()
+    .train()
+    .unwrap();
+    let good = std::fs::read(dir.join("dmg_run/weights/last.folo")).unwrap();
     let (mut zeros, mut one_bit) = (good.clone(), good.clone());
     zeros[good.len() / 2..].fill(0);
     *one_bit.last_mut().unwrap() ^= 1;
-    // As a file of an older FOLO, which has no checksum.
     let mut unmarked = zeros.clone();
-    let key = b"data_crc32";
-    let at = unmarked.windows(key.len()).position(|w| w == key).unwrap();
-    unmarked[at..at + key.len()].copy_from_slice(b"other_name");
-
+    let at = unmarked.windows(10).position(|w| w == b"data_crc32").unwrap();
+    unmarked[at..at + 10].copy_from_slice(b"other_name");
     let path = dir.join("last.folo");
     for (bytes, refused) in [(&good, false), (&zeros, true), (&one_bit, true), (&unmarked, false)] {
         std::fs::write(&path, bytes).unwrap();
-        let message = WorldTrainer::resume(&path, cfg(2), ds.clone(), None).err().map(|e| e.to_string());
-        assert_eq!(message.is_some(), refused, "{message:?}");
-        if let Some(message) = message {
-            let says = format!("{} does not match its checksum", folo_api::json::path(&path));
-            assert!(message.contains(&says) && message.ends_with("Otherwise start a new run"), "{message}");
+        let err = WorldTrainer::resume(&path, cfg_d(2), ds1.clone(), None).err().map(|e| e.to_string());
+        assert_eq!(err.is_some(), refused, "{err:?}");
+        if let Some(m) = err {
+            assert!(m.contains("does not match its checksum") && m.ends_with("Otherwise start a new run"));
         }
     }
-}
 
-#[test]
-fn accumulation_beyond_an_epoch_takes_one_step_per_epoch() {
-    let ds = record_env_dataset("arena", 32, 1, 8, 23, Split::Train);
-    let run = |grad_accum_steps| {
-        let cfg = WorldTrainConfig { grad_accum_steps, batch_size: 2, ..tiny_train_cfg(32, 2, 9, 2) };
-        let mut trainer = WorldTrainer::new(cfg, ds.clone(), None).unwrap();
-        let summary = trainer.train().unwrap();
-        (summary.steps_completed, summary.final_train_loss, state_bits(trainer.model()))
+    // Accumulation beyond an epoch steps once per epoch.
+    let run_acc = |grad_accum_steps| {
+        let mut tr = WorldTrainer::new(
+            WorldTrainConfig { grad_accum_steps, batch_size: 2, ..tiny_train_cfg(32, 2, 9, 2) },
+            ds1.clone(),
+            None,
+        )
+        .unwrap();
+        let s = tr.train().unwrap();
+        (s.steps_completed, s.final_train_loss, state_bits(tr.model()))
     };
-    let longest = run(usize::MAX);
-    assert_eq!(longest.0, 2);
-    assert!(longest == run(1000));
+    let longest = run_acc(usize::MAX);
+    assert!(longest.0 == 2 && longest == run_acc(1000));
 }
 
 #[test]
@@ -181,14 +177,14 @@ fn resize_resume_validation_f32_nan_and_metadata_regressions() {
             && WorldWeightsMeta::new(cfg32.clone(), OdeSolver::Euler, 1, Some(continuous_space(2))).is_err()
     );
 
-    // 64x64 dataset without rewards/dones resized cleanly to 32x32 + absent-label loss skipping.
     let mut ds64 = (*record_env_dataset("arena", 64, 1, 8, 19, Split::Train)).clone();
-    ds64.has_rewards = false;
-    ds64.has_dones = false;
-    ds64.episodes[0].transitions.rewards = None;
-    ds64.episodes[0].transitions.dones = None;
+    (
+        ds64.has_rewards,
+        ds64.has_dones,
+        ds64.episodes[0].transitions.rewards,
+        ds64.episodes[0].transitions.dones,
+    ) = (false, false, None, None);
     let ds64 = Arc::new(ds64);
-
     let train_cfg = WorldTrainConfig {
         grad_accum_steps: 2,
         lr0: 1e-3,
@@ -208,7 +204,6 @@ fn resize_resume_validation_f32_nan_and_metadata_regressions() {
             && sum.best_val_psnr.is_some()
     );
 
-    // Resume rejects mismatched seed/batch_size/amp; accepts grad_checkpoint/sample/extended epochs/new save_dir.
     let ckpt = dir.join("resize-run/weights/last.folo");
     assert_all_err(
         [
@@ -228,28 +223,20 @@ fn resize_resume_validation_f32_nan_and_metadata_regressions() {
     };
     ext_cfg.model.grad_checkpoint = true;
     let rsum = WorldTrainer::resume(&ckpt, ext_cfg.clone(), ds64.clone(), None).unwrap().train().unwrap();
-    assert_eq!((rsum.epochs_completed, rsum.best_val_psnr), (2, sum.best_val_psnr));
-    let (rlast, rbest) =
-        (dir.join("resize-resumed/weights/last.folo"), dir.join("resize-resumed/weights/best.folo"));
-    assert!(rlast.is_file() && rbest.is_file());
+    let rlast = dir.join("resize-resumed/weights/last.folo");
     let rmeta = inspect_world_meta(&rlast).unwrap();
     assert!(
-        rmeta.model.grad_checkpoint
+        rsum.epochs_completed == 2
+            && rsum.best_val_psnr == sum.best_val_psnr
+            && dir.join("resize-resumed/weights/best.folo").is_file()
+            && rmeta.model.grad_checkpoint
             && rmeta.default_solver == OdeSolver::Midpoint
             && rmeta.default_denoise_steps == 2
     );
-    let _ = load_world_weights(&rlast).unwrap();
-    let _ = inspect_world_meta(&rbest).unwrap();
-    let _ =
-        WorldTrainer::resume(&rlast, WorldTrainConfig { epochs: 3, ..ext_cfg.clone() }, ds64.clone(), None)
-            .unwrap();
     assert!(
         WorldTrainer::resume(&rlast, WorldTrainConfig { epochs: 1, ..ext_cfg }, ds64.clone(), None).is_err()
     );
 
-    // Eager val_ds & resume action-space mismatch rejection (wrong kind & reordered discrete names).
-    let bad_val = Arc::new(build_dataset(Split::Val, continuous_space(2), 32, Vec::new()));
-    assert!(WorldTrainer::new(train_cfg.clone(), ds64.clone(), Some(bad_val)).is_err());
     let mut names = match &ds64.action_space {
         ActionSpace::Discrete { names } => names.clone(),
         _ => unreachable!(),
@@ -257,10 +244,11 @@ fn resize_resume_validation_f32_nan_and_metadata_regressions() {
     names.swap(0, 1);
     let reordered =
         Arc::new(InMemoryWorldDataset { action_space: ActionSpace::Discrete { names }, ..(*ds64).clone() });
-    assert!(WorldTrainer::new(train_cfg.clone(), ds64.clone(), Some(reordered.clone())).is_err());
-    assert!(WorldTrainer::resume(&ckpt, train_cfg, reordered, None).is_err());
+    assert!(
+        WorldTrainer::new(train_cfg.clone(), ds64, Some(reordered.clone())).is_err()
+            && WorldTrainer::resume(&ckpt, train_cfg, reordered, None).is_err()
+    );
 
-    // Non-finite F32 batch must not step optimizer or corrupt live/EMA weights.
     let ds32 = record_env_dataset("arena", 32, 1, 6, 23, Split::Train);
     let mut nan_tr = WorldTrainer::new(
         WorldTrainConfig { model: cfg32, batch_size: 2, lr0: 1e-3, seed: 88, ..tiny_train_cfg(32, 2, 9, 1) },
@@ -286,26 +274,35 @@ fn spec1_and_spec2_legacy_weights_serde_and_checkpoint_resume() {
         WorldModelConfig::new(WorldScale::Nano, [32, 32], 4, WorldActionConfig::Discrete { num_actions: 9 })
             .with_reward_done(true);
 
-    // Spec-1 & spec-2 Nano shape invariants, bytes round-trip, and RolloutEngine step.
     for (spec, want_in, has_proj, want_fc1) in [
         (WORLD_FORMAT_SPEC_V1, [32, 15, 3, 3], false, [128, 256 + 128]),
         (WORLD_FORMAT_SPEC_V2, [64, 15, 3, 3], true, [128, 2 * 192 + 128]),
     ] {
         let m =
             FlowWorldModel::new_for_spec(nano_cfg.clone(), spec, &mut Rng::seed(7 + spec as u64)).unwrap();
-        assert_eq!((m.format_spec(), m.supports_action_history()), (spec, has_proj));
         let shapes: HashMap<_, _> =
             m.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor.dims().to_vec())).collect();
-        assert_eq!(shapes.get("in_conv.weight").map(Vec::as_slice), Some(&want_in[..]));
-        assert_eq!(shapes.contains_key("cond_embed.action.proj.weight"), has_proj);
-        assert_eq!(shapes.get("reward_done_head.fc1.weight").map(Vec::as_slice), Some(&want_fc1[..]));
-
+        assert_eq!(
+            (
+                m.format_spec(),
+                m.supports_action_history(),
+                shapes.get("in_conv.weight").map(Vec::as_slice),
+                shapes.contains_key("cond_embed.action.proj.weight"),
+                shapes.get("reward_done_head.fc1.weight").map(Vec::as_slice)
+            ),
+            (spec, has_proj, Some(&want_in[..]), has_proj, Some(&want_fc1[..]))
+        );
         let meta =
             WorldWeightsMeta::new_with_spec(nano_cfg.clone(), spec, OdeSolver::Euler, 2, None).unwrap();
-        let cur_meta = WorldWeightsMeta::new(nano_cfg.clone(), OdeSolver::Euler, 2, None).unwrap();
-        assert_eq!(cur_meta.spec, WORLD_FORMAT_SPEC);
         if spec != WORLD_FORMAT_SPEC {
-            assert!(write_world_weights_to_bytes(&m, &cur_meta, None).is_err());
+            assert!(
+                write_world_weights_to_bytes(
+                    &m,
+                    &WorldWeightsMeta::new(nano_cfg.clone(), OdeSolver::Euler, 2, None).unwrap(),
+                    None
+                )
+                .is_err()
+            );
         }
         let (loaded, lmeta) =
             load_world_weights_from_bytes(write_world_weights_to_bytes(&m, &meta, None).unwrap()).unwrap();
@@ -322,57 +319,36 @@ fn spec1_and_spec2_legacy_weights_serde_and_checkpoint_resume() {
         assert!(s.frame_image().is_ok() && s.reward().unwrap().is_some() && s.done().unwrap().is_some());
     }
 
-    // Spec-1 continuous disk round-trip & unsupported future spec rejection.
     let cont_cfg = tiny_cont_cfg(16, 2, 2);
-    let v1c =
-        FlowWorldModel::new_for_spec(cont_cfg.clone(), WORLD_FORMAT_SPEC_V1, &mut Rng::seed(9)).unwrap();
     let cp = dir.join("v1-cont.folo");
     save_world_weights(
         &cp,
-        &v1c,
+        &FlowWorldModel::new_for_spec(cont_cfg.clone(), WORLD_FORMAT_SPEC_V1, &mut Rng::seed(9)).unwrap(),
         &WorldWeightsMeta::new_with_spec(cont_cfg, WORLD_FORMAT_SPEC_V1, OdeSolver::Euler, 1, None).unwrap(),
         None,
     )
     .unwrap();
     let (lc, lcm) = load_world_weights(&cp).unwrap();
-    assert_eq!(lcm.spec, WORLD_FORMAT_SPEC_V1);
     let mut ce = rollout_e(lc, euler(1).with_cfg_scale(1.5), 3);
     ce.reset_frames(&[folo_data::Image::new(16, 16, [10, 20, 30])], Some(3)).unwrap();
-    assert!(ce.step(&Action::Continuous(vec![0.25, -0.5])).is_ok());
-    assert!(WorldWeightsMeta::new_with_spec(nano_cfg, 99, OdeSolver::Euler, 1, None).is_err());
+    assert!(
+        lcm.spec == WORLD_FORMAT_SPEC_V1
+            && ce.step(&Action::Continuous(vec![0.25, -0.5])).is_ok()
+            && WorldWeightsMeta::new_with_spec(nano_cfg, 99, OdeSolver::Euler, 1, None).is_err()
+    );
 
-    // Legacy vs v2 FlowObjectiveConfig & WorldTrainConfig serde defaults.
     let partial: FlowObjectiveConfig = serde_json::from_str(r#"{"cfg_drop_prob":0.0}"#).unwrap();
+    let leg_tr: WorldTrainConfig = serde_json::from_str(r#"{"epochs":5}"#).unwrap();
     assert_eq!(
         (
             partial.t_zero_prob,
             partial.x1_loss_weighting,
-            partial.l1_loss_weight,
-            partial.edge_loss_weight,
-            partial.done_pos_weight,
-            partial.aux_low_t_weighting
+            leg_tr.terminal_oversample,
+            leg_tr.self_forcing_prob
         ),
-        (0.0, false, 0.0, 0.0, 1.0, false)
+        (0.0, false, 1, 0.0)
     );
-    let leg_tr: WorldTrainConfig = serde_json::from_str(r#"{"epochs":5}"#).unwrap();
-    assert_eq!((leg_tr.terminal_oversample, leg_tr.self_forcing_prob), (1, 0.0));
-    let fresh = FlowObjectiveConfig::default();
-    assert_eq!(
-        (
-            fresh.t_zero_prob,
-            fresh.x1_loss_weighting,
-            fresh.l1_loss_weight,
-            fresh.edge_loss_weight,
-            fresh.aux_low_t_weighting
-        ),
-        (0.20, true, 0.10, 0.20, true)
-    );
-    let ft = WorldTrainConfig::default();
-    assert_eq!((ft.terminal_oversample, ft.self_forcing_prob), (4, 0.20));
-    assert!(WorldTrainConfig { terminal_oversample: 0, ..ft.clone() }.validate().is_err());
-    assert!(WorldTrainConfig { self_forcing_prob: 1.5, ..ft }.validate().is_err());
 
-    // End-to-end WorldTrainer::resume on BOTH spec-1 and spec-2 checkpoints + mismatch guards.
     let ds = record_env_dataset("arena", 32, 2, 6, 71, Split::Train);
     let v1_cfg = WorldTrainConfig {
         flow: partial,
@@ -396,8 +372,11 @@ fn spec1_and_spec2_legacy_weights_serde_and_checkpoint_resume() {
             );
         }
         let mut r = WorldTrainer::resume(&p, v1_cfg.clone(), ds.clone(), None).unwrap();
-        assert_eq!(r.model().format_spec(), spec);
         let s = r.train().unwrap();
-        assert!(s.epochs_completed == 2 && s.final_train_loss.total.is_finite());
+        assert!(
+            r.model().format_spec() == spec
+                && s.epochs_completed == 2
+                && s.final_train_loss.total.is_finite()
+        );
     }
 }

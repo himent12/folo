@@ -16,7 +16,6 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
     let cpu_model = dit_raw(cfg, 12);
     randomize_zero_init_layers(&cpu_model, 73, 0.1);
     let (gpu_model, gbm) = (clone_dit_model(&cpu_model, dev), clone_dit_model(&cpu_model, dev));
-
     assert_gpu_world_model_parity(
         &cpu_model,
         &gpu_model,
@@ -55,10 +54,8 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
         "dit f16",
     );
 
-    let mut gamp = dit_raw(cfg_d1, 84);
+    let mut gamp = prep_gpu(dit_raw(cfg_d1, 84), dev, DType::F32, false);
     randomize_zero_init_layers(&gamp, 85, 0.08);
-    gamp = prep_gpu(gamp, dev, DType::F32, false);
-    let obj = flow_without_cfg_dropout(0.0);
     let (xa_c, ca_c) = rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng);
     let (xa, ca, aa, ra, da, t_g, tau_g) = (
         to_dev(&xa_c, dev),
@@ -69,6 +66,7 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
         to_dev(&t_f32(&[0.25, 0.75], [2]), dev),
         to_dev(&t_f32(&[0.0, 0.25], [2]), dev),
     );
+    let obj = flow_without_cfg_dropout(0.0);
     let run_amp = |m: &folo_world::DiTWorldModel, check_f16: bool| {
         with_autocast(true, || {
             if check_f16 {

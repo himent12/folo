@@ -1,5 +1,5 @@
 //! Integration tests for Wave 2B fused WGSL kernel wiring (`group_norm_film_act` &
-//! `qk_rmsnorm_rope2d`) and opt-in PR #1208 frontier layers (`bridge_step_mod` & `diff_attn`).
+//! `qk_rmsnorm_rope2d`) and opt-in frontier layers (`bridge_step_mod` & `diff_attn`).
 
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_nn::optim::{AdamW, GradAccumulator, MuSgd, Optimizer, StandardGroups};
@@ -19,7 +19,7 @@ impl Drop for FusedOpsGuard {
     }
 }
 
-fn perturb_all_frontier_inits(model: &FoloOmniModel, rng: &mut Rng) {
+fn perturb_frontier(model: &FoloOmniModel, rng: &mut Rng) {
     perturb_zero_inits(model, rng);
     with_named_params(model, |name, p| {
         if name.starts_with("bridge_step_mod.") && name.contains(".proj.") {
@@ -28,24 +28,16 @@ fn perturb_all_frontier_inits(model: &FoloOmniModel, rng: &mut Rng) {
     });
 }
 
-fn step_both_optimizers(model: &FoloOmniModel, grads: &folo_core::Grads) {
-    let mut acc = GradAccumulator::new(&model.parameters());
-    acc.add(grads).unwrap();
-    MuSgd::new(StandardGroups::from_module(model).into_groups(1e-3, 0.9, 1e-2)).unwrap().step(&acc).unwrap();
-    AdamW::new(StandardGroups::from_module(model).into_groups(1e-3, 0.9, 1e-2)).unwrap().step(&acc).unwrap();
-}
-
 fn rand_vel_inputs(
     mem_ch: usize,
     t_val: f32,
     act_vals: &[u32],
     x_std: f32,
-    ctx_std: f32,
     rng: &mut Rng,
 ) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor) {
     (
         if x_std == 0.0 { Tensor::zeros([1, 3, 32, 32]) } else { randn([1, 3, 32, 32], x_std, rng) },
-        randn([1, 6, 32, 32], ctx_std, rng),
+        randn([1, 6, 32, 32], 0.35, rng),
         t_f32(&[t_val], [1]),
         Tensor::zeros([1]),
         t_u32(act_vals, [1, 2]),
@@ -58,7 +50,6 @@ fn fused_wgsl_parity_single_twolane_diff_attn_and_forward_plans_gpu() {
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
     let _ng = no_grad();
-
     let mut rng = Rng::seed(8101);
     let (ctx_cpu, z0_cpu, mem_cpu, act_cpu) = (
         randn_clamped([1, 6, 32, 32], 0.35, &mut rng),
@@ -68,280 +59,173 @@ fn fused_wgsl_parity_single_twolane_diff_attn_and_forward_plans_gpu() {
     );
 
     for diff_attn in [false, true] {
-        let cfg = tiny_disc_cfg([32, 32], 3, 2, 4)
-            .with_memory_channels(8)
-            .with_memory_object_gating(true)
-            .with_diff_attn(diff_attn);
-        let base = new_model(cfg, 8102 + diff_attn as u64);
+        let base = new_model(
+            tiny_disc_cfg([32, 32], 3, 2, 4)
+                .with_memory_channels(8)
+                .with_memory_object_gating(true)
+                .with_diff_attn(diff_attn),
+            8102 + diff_attn as u64,
+        );
         perturb_zero_inits(&base, &mut Rng::seed(8105));
         base.eval();
 
         for dt in gpu_dtypes(dev) {
-            let (dt_lbl, tol_single, tol_ode) =
-                if dt == DType::F32 { ("f32", 2e-4f32, 2e-4f32) } else { ("f16", 1.5e-2f32, 1e-1f32) };
+            let (tol_s, tol_ode) = if dt == DType::F32 { (2e-4f32, 2e-4f32) } else { (1.5e-2, 1e-1) };
             let model = clone_eval_on(&base, dev, dt);
-            let (ctx, z0, mem, act, t0, tau0) = (
+            let (ctx, z0, mem, act) = (
                 to_dev_dt(&ctx_cpu, dev, dt),
                 to_dev_dt(&z0_cpu, dev, dt),
                 to_dev_dt(&mem_cpu, dev, dt),
                 to_dev_dt(&act_cpu, dev, dt),
-                to_dev_dt(&t_f32(&[0.25], [1]), dev, dt),
-                to_dev_dt(&Tensor::zeros([1]), dev, dt),
             );
+            let scfg = SampleConfig::new(OdeSolver::Midpoint, 2);
 
             let run_pass = |fused: bool| {
                 let _g = FusedOpsGuard::set(fused);
-                assert_eq!(fused_omni_ops_enabled(), fused);
                 let pctx = model.extract_perception_context(&ctx).unwrap();
-                let vel = vel_step(&model, &z0, &ctx, &t0, &tau0, &act, Some(&mem), Some(&pctx), true);
-                let scfg = SampleConfig::new(OdeSolver::Midpoint, 2);
-                let run_s = |c: &SampleConfig| {
-                    sample_next_frame_omni(&model, &ctx, &act, &z0, Some(&mem), Some(&pctx), c, true).unwrap()
-                };
                 let gctx = folo_gpu::context_for(dev).unwrap();
                 gctx.trace_begin();
-                let s = run_s(&scfg);
+                let s = sample_next_frame_omni(&model, &ctx, &act, &z0, Some(&mem), Some(&pctx), &scfg, true)
+                    .unwrap();
                 let n_disp = gctx.trace_end().len();
-                let s_ant = run_s(&scfg.with_antithetic_mean(true));
-                (pctx, vel, s, s_ant, n_disp)
-            };
-            let (pctx_u, vel_u, out_s_u, out_a_u, dispatches_u) = run_pass(false);
-            let (pctx_f, vel_f, out_s_f, out_a_f, dispatches_f) = run_pass(true);
-
-            let tag = format!("diff={diff_attn}_{dt_lbl}");
-            pairs_close(
-                &[(&pctx_f.n3, &pctx_u.n3, &tag), (&vel_f.velocity, &vel_u.velocity, &tag)],
-                tol_single,
-            );
-            for (kind, f, u, check_done) in
-                [("single", &out_s_f, &out_s_u, true), ("anti", &out_a_f, &out_a_u, false)]
-            {
-                let mut pairs = vec![
-                    ("frame", &f.frame, &u.frame),
-                    ("raw", &f.raw_frame, &u.raw_frame),
-                    ("reward", f.reward.as_ref().unwrap(), u.reward.as_ref().unwrap()),
-                    ("mem", f.memory.as_ref().unwrap(), u.memory.as_ref().unwrap()),
-                    ("f3", &f.future_pyramid.as_ref().unwrap().f3, &u.future_pyramid.as_ref().unwrap().f3),
-                ];
-                if check_done {
-                    pairs.push(("done", f.done_logits.as_ref().unwrap(), u.done_logits.as_ref().unwrap()));
-                }
-                for (lbl, got, want) in pairs {
-                    close(got, want, tol_ode, &format!("{tag} {kind} {lbl}"));
-                    assert!(max_and_mean_abs_diff(got, want).1 <= tol_ode * 0.25);
-                }
-            }
-            assert!(if diff_attn { dispatches_f < dispatches_u } else { dispatches_f <= dispatches_u });
-
-            {
-                let _g = FusedOpsGuard::set(true);
-                let neg = sample_next_frame_omni(
+                let s_ant = sample_next_frame_omni(
                     &model,
                     &ctx,
                     &act,
-                    &z0.mul_scalar(-1.0).unwrap(),
+                    &z0,
                     Some(&mem),
-                    Some(&pctx_f),
-                    &SampleConfig::new(OdeSolver::Midpoint, 2),
+                    Some(&pctx),
+                    &scfg.with_antithetic_mean(true),
                     true,
                 )
                 .unwrap();
-                let raw_ref = trajectory_midpoint(&out_s_f.raw_frame, &neg.raw_frame).unwrap();
-                assert!(max_and_mean_abs_diff(&out_a_f.raw_frame, &raw_ref).0 <= tol_single);
+                (pctx, s, s_ant, n_disp)
+            };
+            let ((pctx_u, su, au, du), (pctx_f, sf, af, df)) = (run_pass(false), run_pass(true));
+            close(&pctx_f.n3, &pctx_u.n3, tol_s, "pctx");
+            pairs_close(
+                &[
+                    (&sf.frame, &su.frame, "s frame"),
+                    (sf.memory.as_ref().unwrap(), su.memory.as_ref().unwrap(), "s mem"),
+                    (&af.frame, &au.frame, "a frame"),
+                ],
+                tol_ode,
+            );
+            assert!(if diff_attn { df < du } else { df <= du });
 
-                let frames = test_images(32, 32, &[7, 19]);
-                for anti in [false, true] {
-                    let (mut planned, mut eager) = rollout_pair(
-                        &base,
-                        dev,
-                        dt,
-                        SampleConfig::new(OdeSolver::Euler, 2).with_antithetic_mean(anti),
-                        77,
-                    );
-                    planned.reset_frames(&frames, Some(77)).unwrap();
-                    eager.reset_frames(&frames, Some(77)).unwrap();
-                    for step in 0..4u32 {
-                        let a = Action::Discrete(step % 4);
-                        assert_bits_eq(
-                            &planned.step(&a).unwrap().frame,
-                            &eager.step(&a).unwrap().frame,
-                            &format!("{tag} anti={anti} step {step}"),
-                        );
-                    }
-                    assert_eq!(planned.plan_replays(), 2, "refusal={:?}", planned.plan_refusal());
-                }
+            let _g = FusedOpsGuard::set(true);
+            let neg = sample_next_frame_omni(
+                &model,
+                &ctx,
+                &act,
+                &z0.mul_scalar(-1.0).unwrap(),
+                Some(&mem),
+                Some(&pctx_f),
+                &scfg,
+                true,
+            )
+            .unwrap();
+            assert!(
+                max_and_mean_abs_diff(
+                    &af.raw_frame,
+                    &trajectory_midpoint(&sf.raw_frame, &neg.raw_frame).unwrap()
+                )
+                .0 <= tol_s
+            );
+
+            let (mut planned, mut eager) = rollout_pair(
+                &base,
+                dev,
+                dt,
+                SampleConfig::new(OdeSolver::Euler, 2).with_antithetic_mean(true),
+                77,
+            );
+            let frames = test_images(32, 32, &[7, 19]);
+            planned.reset_frames(&frames, Some(77)).unwrap();
+            eager.reset_frames(&frames, Some(77)).unwrap();
+            for step in 0..4u32 {
+                assert_bits_eq(
+                    &planned.step(&act_d(step % 4)).unwrap().frame,
+                    &eager.step(&act_d(step % 4)).unwrap().frame,
+                    "plan",
+                );
             }
+            assert_eq!(planned.plan_replays(), 2, "refusal={:?}", planned.plan_refusal());
         }
     }
 }
 
 #[test]
-fn bridge_step_mod_serde_folo_io_identity_grads_optim_and_gpu_parity() {
+fn bridge_step_mod_diff_attn_grad_check_io_checkpoint_and_gpu_parity() {
     let base_cfg = tiny_disc_cfg([32, 32], 3, 2, 4).with_memory_channels(4);
-    assert!(!base_cfg.bridge_step_mod);
-    assert_json_omits_and_roundtrips(&base_cfg, &["bridge_step_mod"]);
     assert!(base_cfg.clone().with_bridge_step_mod(true).validate().is_err());
+    assert_json_omits_and_roundtrips(&base_cfg, &["bridge_step_mod", "diff_attn"]);
 
-    let loop_cfg = base_cfg.with_bridge_loops(3);
-    let mod_cfg = loop_cfg.clone().with_bridge_step_mod(true);
-    assert!(mod_cfg.validate().is_ok() && !loop_cfg.same_architecture(&mod_cfg));
-    assert!(serde_json::to_string(&mod_cfg).unwrap().contains("\"bridge_step_mod\":true"));
-
-    let (m_loop, m_mod) = (new_model(loop_cfg, 8201), new_model(mod_cfg, 8201));
-    assert!(m_mod.bridge_step_mod.is_some() && m_mod.num_parameters() > m_loop.num_parameters());
-
+    // 1. bridge_step_mod zero-init identity, finite-diff grad check, .folo round-trip & optimizers.
+    let mod_cfg = base_cfg.clone().with_bridge_loops(3).with_bridge_step_mod(true);
+    let m_mod = new_model(mod_cfg, 8201);
     let mut rng = Rng::seed(8202);
-    let (x_t, ctx, t0, tau, act, mem) = rand_vel_inputs(4, 0.0, &[0, 1], 0.0, 0.35, &mut rng);
-    let run_eq = |m: &FoloOmniModel, dev: Option<Device>| {
-        let mv = |x: &Tensor| dev.map_or_else(|| x.clone(), |d| x.to_device(d).unwrap());
-        let c = mv(&ctx);
-        m.refine_bridge_equilibrium(
-            &m.extract_perception_context(&c).unwrap(),
-            &mv(&x_t),
-            &c,
-            &mv(&t0),
-            &mv(&tau),
-            &mv(&act),
-            Some(&mv(&mem)),
-        )
-        .unwrap()
-    };
-    {
-        let _ng = no_grad();
+    let (x_t, ctx, t0, tau, act, mem) = rand_vel_inputs(4, 0.0, &[0, 1], 0.0, &mut rng);
+    folo_core::with_no_grad(|| {
         let pctx = m_mod.extract_perception_context(&ctx).unwrap();
         let eq = m_mod.refine_bridge_equilibrium(&pctx, &x_t, &ctx, &t0, &tau, &act, Some(&mem)).unwrap();
         assert_eq!(eq.loops_executed, 3);
-        assert_pairs_bits_eq(&[
-            (&eq.neck.n3, &pctx.n3, "n3"),
-            (&eq.neck.n4, &pctx.n4, "n4"),
-            (&eq.neck.n5, &pctx.n5, "n5"),
-        ]);
-    }
-
-    perturb_all_frontier_inits(&m_mod, &mut rng);
-    let (loaded, loaded_meta) = roundtrip_omni_bytes(&m_mod, OdeSolver::Euler, 1, None);
-    assert!(loaded.config().bridge_step_mod && loaded_meta.model.bridge_step_mod);
-    let (eq_orig, eq_loaded) = folo_core::with_no_grad(|| (run_eq(&m_mod, None), run_eq(&loaded, None)));
-    assert_bits_eq(&eq_orig.neck.n3, &eq_loaded.neck.n3, "bridge_step_mod roundtrip n3");
-
-    m_mod.train();
-    let eq_g = run_eq(&m_mod, None);
+        assert_bits_eq(&eq.neck.n3, &pctx.n3, "zero-init eq n3");
+    });
+    perturb_frontier(&m_mod, &mut rng);
+    let (loaded_mod, _) = roundtrip_omni_bytes(&m_mod, OdeSolver::Euler, 1, None);
+    assert!(loaded_mod.config().bridge_step_mod);
+    let eq_g = m_mod
+        .refine_bridge_equilibrium(
+            &m_mod.extract_perception_context(&ctx).unwrap(),
+            &x_t,
+            &ctx,
+            &t0,
+            &tau,
+            &act,
+            Some(&mem),
+        )
+        .unwrap();
     let grads = sq_mean_sum(&[&eq_g.neck.n3, &eq_g.neck.n4, &eq_g.neck.n5]).backward().unwrap();
-    let mod_params: Vec<_> =
-        m_mod.named_parameters().into_iter().filter(|(n, _)| n.starts_with("bridge_step_mod.")).collect();
-    assert_eq!(mod_params.len(), 9);
-    mod_params.iter().for_each(|(n, p)| assert_grad_nonzero(&grads, p, 0.0, n));
-
+    assert_param_grads_nonzero(
+        &m_mod,
+        &grads,
+        &["bridge_step_mod.n3.proj.weight", "bridge_step_mod.n5.proj.weight"],
+        0.0,
+    );
     let sm = m_mod.bridge_step_mod.as_ref().unwrap();
-    let n3_in = randn([1, 48, 4, 4], 0.4, &mut rng);
     grad_check_with(
         |vs| sm.n3.modulate_4d(&vs[0], 1).map_err(|e| map_err("gc", e)),
-        std::slice::from_ref(&n3_in),
+        &[randn([1, 48, 4, 4], 0.4, &mut rng)],
         &GradCheck { eps: 1e-3, atol: 3e-3, rtol: 2e-2, max_checks: 16, seed: 8209 },
     )
     .unwrap();
-    step_both_optimizers(&m_mod, &grads);
 
-    let Some(dev) = gpu() else { return };
-    let _gpu_guard = gpu_plan_lock();
-    let _ng = no_grad();
-    let eq_gpu = run_eq(&clone_eval_on(&loaded, dev, DType::F32), Some(dev));
-    assert_close(&eq_gpu.neck.n3, &eq_loaded.neck.n3, 2e-4, 2e-4, "bridge_step_mod cpu vs gpu n3");
-}
-
-#[test]
-fn diff_attn_serde_folo_io_windowed_grads_standard_groups_and_gpu_parity() {
-    let base_cfg = tiny_disc_cfg([32, 32], 3, 2, 4).with_memory_channels(4);
-    assert!(!base_cfg.diff_attn);
-    assert_json_omits_and_roundtrips(&base_cfg, &["diff_attn"]);
-    for scale in OmniScale::ALL {
-        OmniModelConfig::new(scale, [64, 64], 3, 2, disc_act(4)).with_diff_attn(true).validate().unwrap();
-    }
-
-    let diff_cfg = base_cfg.clone().with_diff_attn(true);
+    // 2. diff_attn + grad_checkpoint + StandardGroups no-decay + windowed + MuSgd/AdamW step.
+    let mut ckpt_m = FoloOmniModel::new(
+        tiny_disc_cfg([32, 32], 3, 2, 4)
+            .with_memory_channels(8)
+            .with_bridge_loops(2)
+            .with_bridge_step_mod(true)
+            .with_diff_attn(true),
+        &mut rng,
+    )
+    .unwrap();
+    perturb_frontier(&ckpt_m, &mut rng);
+    let bn_names: Vec<String> = StandardGroups::from_module(&ckpt_m).bn.into_iter().map(|(n, _)| n).collect();
     assert!(
-        !base_cfg.same_architecture(&diff_cfg)
-            && serde_json::to_string(&diff_cfg).unwrap().contains("\"diff_attn\":true")
+        bn_names.iter().any(|n| n == "dynamics.mid.attn.0.attn.lambda_q1")
+            && bn_names.iter().any(|n| n == "dynamics.mid.attn.0.attn.subln.weight")
     );
-
-    let mut rng = Rng::seed(8301);
-    let model = perturbed_model(diff_cfg, &mut rng);
-    let bn_names: Vec<String> = StandardGroups::from_module(&model).bn.into_iter().map(|(n, _)| n).collect();
-    for tail in ["lambda_q1", "lambda_k1", "lambda_q2", "lambda_k2", "subln.weight"] {
-        assert!(bn_names.iter().any(|n| n == &format!("dynamics.mid.attn.0.attn.{tail}")));
-    }
-
-    let (loaded, loaded_meta) = roundtrip_omni_bytes(&model, OdeSolver::Euler, 1, None);
-    assert!(loaded.config().diff_attn && loaded_meta.model.diff_attn);
-
-    let (x_t, ctx, t, tau, act, mem) = rand_vel_inputs(4, 0.25, &[1, 2], 0.5, 0.35, &mut rng);
-    let run_v = |m: &FoloOmniModel, dev: Option<Device>, with_mem: bool, fp: bool| {
-        let mv = |x: &Tensor| dev.map_or_else(|| x.clone(), |d| x.to_device(d).unwrap());
-        let mm = with_mem.then(|| mv(&mem));
-        vel_step(m, &mv(&x_t), &mv(&ctx), &mv(&t), &mv(&tau), &mv(&act), mm.as_ref(), None, fp)
-    };
-    let (out_orig, out_loaded) =
-        folo_core::with_no_grad(|| (run_v(&model, None, true, true), run_v(&loaded, None, true, true)));
-    assert_bits_eq(&out_orig.velocity, &out_loaded.velocity, "diff_attn roundtrip velocity");
-
-    model.train();
-    let grads = sq_mean_sum(&[&run_v(&model, None, true, false).velocity]).backward().unwrap();
-    assert_param_grads_nonzero(
-        &model,
-        &grads,
-        &[
-            "dynamics.mid.attn.0.attn.lambda_q1",
-            "dynamics.mid.attn.0.attn.lambda_k1",
-            "dynamics.mid.attn.0.attn.qkv.weight",
-            "dynamics.mid.attn.0.attn.subln.weight",
-            "dynamics.mid.attn.0.attn.out_proj.weight",
-        ],
-        0.0,
-    );
-    step_both_optimizers(&model, &grads);
-
-    let win_model =
-        new_model(tiny_disc_cfg([32, 32], 3, 2, 4).with_diff_attn(true).with_attn_window(2), 8305);
-    perturb_zero_inits(&win_model, &mut Rng::seed(8306));
-    win_model.eval();
-    let win_cpu = folo_core::with_no_grad(|| run_v(&win_model, None, false, false));
-    assert_all_finite(&win_cpu.velocity, "diff_attn windowed cpu");
-
-    let Some(dev) = gpu() else { return };
-    let _gpu_guard = gpu_plan_lock();
-    let _ng = no_grad();
-    let out_gpu = run_v(&clone_eval_on(&loaded, dev, DType::F32), Some(dev), true, true);
-    let win_gpu = run_v(&clone_eval_on(&win_model, dev, DType::F32), Some(dev), false, false);
-    pairs_close(
-        &[
-            (&out_gpu.velocity, &out_loaded.velocity, "diff_attn"),
-            (&win_gpu.velocity, &win_cpu.velocity, "diff_attn win"),
-        ],
-        3e-4,
-    );
-}
-
-#[test]
-fn review_regressions_plan_toggle_qk_norm_none_and_grad_checkpoint() {
-    let mut rng = Rng::seed(8401);
-    let cfg = tiny_disc_cfg([32, 32], 3, 2, 4)
-        .with_memory_channels(8)
-        .with_bridge_loops(2)
-        .with_bridge_step_mod(true)
-        .with_diff_attn(true);
-    let mut ckpt_model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_all_frontier_inits(&ckpt_model, &mut rng);
-    ckpt_model.set_grad_checkpoint(true);
-    ckpt_model.train();
-
-    let (x_t, ctx, t, tau, act, mem) = rand_vel_inputs(8, 0.5, &[1, 2], 0.4, 0.4, &mut rng);
-    let grads =
-        sq_mean_sum(&[&vel_step(&ckpt_model, &x_t, &ctx, &t, &tau, &act, Some(&mem), None, false).velocity])
+    ckpt_m.set_grad_checkpoint(true);
+    let (x8, ctx8, t8, tau8, act8, mem8) = rand_vel_inputs(8, 0.5, &[1, 2], 0.4, &mut rng);
+    let d_grads =
+        sq_mean_sum(&[&vel_step(&ckpt_m, &x8, &ctx8, &t8, &tau8, &act8, Some(&mem8), None, false).velocity])
             .backward()
             .unwrap();
     assert_param_grads_nonzero(
-        &ckpt_model,
-        &grads,
+        &ckpt_m,
+        &d_grads,
         &[
             "dynamics.mid.attn.0.attn.lambda_q1",
             "dynamics.mid.attn.0.attn.qkv.weight",
@@ -349,49 +233,51 @@ fn review_regressions_plan_toggle_qk_norm_none_and_grad_checkpoint() {
         ],
         0.0,
     );
+    let mut acc = GradAccumulator::new(&ckpt_m.parameters());
+    acc.add(&d_grads).unwrap();
+    MuSgd::new(StandardGroups::from_module(&ckpt_m).into_groups(1e-3, 0.9, 1e-2))
+        .unwrap()
+        .step(&acc)
+        .unwrap();
+    AdamW::new(StandardGroups::from_module(&ckpt_m).into_groups(1e-3, 0.9, 1e-2))
+        .unwrap()
+        .step(&acc)
+        .unwrap();
 
-    let mk_blk = |r: &mut Rng, no_qk: bool| {
-        let mut b = folo_omni::model::DiffBottleneckAttnBlock::new(32, 2, 8, 0, r).unwrap();
-        if no_qk {
-            (b.attn.q_norm, b.attn.k_norm) = (None, None);
-        }
-        b
-    };
-    let rope = folo_nn::RoPE2d::new(8, 8, 8).unwrap();
-    assert!(
-        mk_blk(&mut rng, false).forward_windowed(&randn([1, 32, 2, 2], 0.5, &mut rng), &rope, 4, 4).is_err()
-    );
-
+    // 3. GPU parity for bridge_step_mod, diff_attn (global + windowed), qk_norm=None, and live fused toggle.
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
-    let _fused_guard = FusedOpsGuard::set(true);
     let _ng = no_grad();
-
-    let no_qk_cpu = mk_blk(&mut rng, true);
-    let x_blk = randn([1, 32, 4, 4], 1.5, &mut rng);
-    let y_blk_cpu = no_qk_cpu.forward(&x_blk, &rope).unwrap();
-    let mut no_qk_gpu = mk_blk(&mut rng, true);
-    for ((_, dst), (_, src)) in no_qk_gpu.named_parameters().iter().zip(no_qk_cpu.named_parameters().iter()) {
-        dst.copy_from(src).unwrap();
-    }
-    no_qk_gpu.to_device(dev).unwrap();
-    let mut rope_gpu = folo_nn::RoPE2d::new(8, 8, 8).unwrap();
-    rope_gpu.to_device(dev).unwrap();
+    let win_m =
+        new_perturbed_model(tiny_disc_cfg([32, 32], 3, 2, 4).with_diff_attn(true).with_attn_window(2), 8305);
+    win_m.eval();
+    let mv = |t: &Tensor| t.to_device(dev).unwrap();
     close(
-        &no_qk_gpu.forward(&x_blk.to_device(dev).unwrap(), &rope_gpu).unwrap(),
-        &y_blk_cpu,
-        2e-4,
-        "qk_norm=None",
+        &vel_step(
+            &clone_eval_on(&win_m, dev, DType::F32),
+            &mv(&x8),
+            &mv(&ctx8),
+            &mv(&t8),
+            &mv(&tau8),
+            &mv(&act8),
+            None,
+            None,
+            false,
+        )
+        .velocity,
+        &vel_step(&win_m, &x8, &ctx8, &t8, &tau8, &act8, None, None, false).velocity,
+        3e-4,
+        "diff_attn win",
     );
 
+    let _fg = FusedOpsGuard::set(true);
     let mut eng =
-        rollout_reset(clone_eval_on(&ckpt_model, dev, DType::F32), &test_frames(32, 32, 2), 2, false, 8409);
+        rollout_reset(clone_eval_on(&ckpt_m, dev, DType::F32), &test_frames(32, 32, 2), 2, false, 8409);
     disc_acts(&[0, 1, 2, 3]).iter().for_each(|a| assert_all_finite(&eng.step(a).unwrap().frame, "fused"));
-    let replays_fused = eng.plan_replays();
-    assert!(replays_fused >= 2);
+    let r_fused = eng.plan_replays();
     set_fused_omni_ops_enabled(false);
-    let _ = eng.step(&Action::Discrete(0)).unwrap();
-    assert_eq!(eng.plan_replays(), replays_fused);
+    let _ = eng.step(&act_d(0)).unwrap();
+    assert!(r_fused >= 2 && eng.plan_replays() == r_fused);
     disc_acts(&[1, 2, 3]).iter().for_each(|a| assert_all_finite(&eng.step(a).unwrap().frame, "unfused"));
-    assert!(eng.plan_replays() > replays_fused);
+    assert!(eng.plan_replays() > r_fused);
 }

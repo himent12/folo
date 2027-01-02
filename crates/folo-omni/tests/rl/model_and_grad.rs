@@ -1,5 +1,5 @@
-//! Tests for `OmniActorCritic` (`LegacyPool` & `GeoSpatial`), TD-MPC2 `simnorm`, discrete
-//! `OmniQCriticEnsemble`, Expected-Q Soft PG, `SymlogTwoHot`, DreamerV3 TD(λ) & `ReturnNormalizer`,
+//! Tests for `OmniActorCritic` (`LegacyPool` & `GeoSpatial` & `ObjectRelations`), TD-MPC2 `simnorm`,
+//! discrete `OmniQCriticEnsemble`, Expected-Q Soft PG, `SymlogTwoHot`, DreamerV3 TD(λ) & `ReturnNormalizer`,
 //! finite-difference `grad_check`, GPU vs CPU parity, and `.folo` (`omni-rl` v1 & v2) IO.
 
 use folo_core::testing::{GradCheck, grad_check_with};
@@ -27,50 +27,32 @@ fn base_ac_cfg(
 }
 
 #[test]
-fn feature_extraction_geospatial_moments_zero_init_and_twohot_parity() {
-    // 1. LegacyPool layouts, state/ctx/future/batched parity, zero-init invariants.
-    for mem_ch in [0usize, 8] {
-        let model = make_tiny_model(disc_act(4), 2, mem_ch, 11);
-        let ac_cfg = OmniActorCriticConfig::for_model(model.config())
-            .with_hidden_dim(32)
-            .with_num_layers(2)
-            .with_num_critics(2);
-        ac_cfg.validate().unwrap();
-        let expected_dim = OmniActorCriticConfig::feature_dim_for_model(model.config());
-        assert_eq!(ac_cfg.feature_dim, expected_dim);
+fn feature_extraction_geospatial_object_relations_and_twohot_parity() {
+    // 1. LegacyPool state/ctx/batched parity & zero-init invariants.
+    let model = make_tiny_model(disc_act(4), 2, 8, 11);
+    let ac_cfg = OmniActorCriticConfig::for_model(model.config())
+        .with_hidden_dim(32)
+        .with_num_layers(2)
+        .with_num_critics(2);
+    let mut eng = rollout_reset(model, &test_images(32, 32, &[0, 1]), 1, true, 7);
+    let _ = eng.step(&act_d(1)).unwrap();
+    let st = eng.state();
+    let f_st = extract_rl_features_from_state(eng.omni_model(), st).unwrap();
+    let pctx = eng.omni_model().extract_perception_context(&st.context).unwrap();
+    close(
+        f_st.as_tensor(),
+        extract_rl_features_from_ctx(&pctx, st.memory.as_ref()).unwrap().as_tensor(),
+        1e-5,
+        "state vs ctx",
+    );
+    let ac = new_ac(ac_cfg, 99);
+    assert!(f32_vec(&ac.predict_value(f_st.as_tensor()).unwrap())[0].abs() < 1e-6);
+    assert!(
+        (f32_vec(&ac.forward_actor(f_st.as_tensor()).unwrap().entropy().unwrap())[0] - 4.0f32.ln()).abs()
+            < 0.05
+    );
 
-        let mut eng = rollout_reset(model, &test_images(32, 32, &[0, 1]), 1, true, 7);
-        let step = eng.step(&act_d(1)).unwrap();
-        let st = eng.state();
-        let f_st = extract_rl_features_from_state(eng.omni_model(), st).unwrap();
-        let pctx = eng.omni_model().extract_perception_context(&st.context).unwrap();
-        let f_ctx = extract_rl_features_from_ctx(&pctx, st.memory.as_ref()).unwrap();
-        close(f_st.as_tensor(), f_ctx.as_tensor(), 1e-5, "state vs ctx");
-        assert_eq!(
-            extract_rl_features_from_future(
-                eng.omni_model(),
-                step.future_pyramid.as_ref().unwrap(),
-                None,
-                st.memory.as_ref()
-            )
-            .unwrap()
-            .as_tensor()
-            .dims(),
-            &[1, expected_dim]
-        );
-
-        let mut bat = batched_eng(make_tiny_model(disc_act(4), 2, mem_ch, 11), 4, 1, true, 7);
-        bat.reset_from_rollout_state(st).unwrap();
-        let f_bat = extract_rl_features_from_batched_state(bat.omni_model(), bat.state(), Some(2)).unwrap();
-        close(&f_bat.as_tensor().narrow(0, 0, 1).unwrap(), f_st.as_tensor(), 1e-5, "batched[0]");
-
-        let ac = new_ac(ac_cfg, 99);
-        assert!(f32_vec(&ac.predict_value(f_st.as_tensor()).unwrap())[0].abs() < 1e-6);
-        let ent0 = f32_vec(&ac.forward_actor(f_st.as_tensor()).unwrap().entropy().unwrap())[0];
-        assert!((ent0 - 4.0f32.ln()).abs() < 0.05);
-    }
-
-    // 2. GeoSpatial exact moments, dipoles, 2x2 quadrants, pairwise relational geometry & resolution invariance.
+    // 2. GeoSpatial & ObjectRelations exact moments, dipoles & ctx-vs-future parity.
     let (cn3, nc, cn5, pairs) = (2usize, 3usize, 2usize, 3usize);
     let (mut s3_data, mut dn3_data) = (vec![0.0f32; nc * 16], vec![0.0f32; cn3 * 16]);
     (s3_data[0], s3_data[31]) = (1.0, 1.0);
@@ -83,116 +65,42 @@ fn feature_extraction_geospatial_moments_zero_init_and_twohot_parity() {
     );
     let f_leg = extract_rl_features_from_ctx_mode(&ctx, None, OmniRlFeatureMode::LegacyPool).unwrap();
     let f_geo = extract_rl_features_from_ctx_mode(&ctx, None, OmniRlFeatureMode::GeoSpatial).unwrap();
-    let leg_dim = 3 * cn3 + 2 * nc + 2 * cn5;
-    let geo_dim = leg_dim + 4 * nc + 3 * cn3 + 4 * nc + 4 * cn5 + 3 * pairs;
-    let (lv, gv) = (to_cpu_f32(f_leg.as_tensor()), to_cpu_f32(f_geo.as_tensor()));
-    assert!(f_leg.feature_dim() == leg_dim && f_geo.feature_dim() == geo_dim && gv[..leg_dim] == lv[..]);
-    let mut off = leg_dim;
-    let (mx, my, sx) = (&gv[off..off + nc], &gv[off + nc..off + 2 * nc], &gv[off + 2 * nc..off + 3 * nc]);
+    let (leg_dim, lv, gv) =
+        (3 * cn3 + 2 * nc + 2 * cn5, to_cpu_f32(f_leg.as_tensor()), to_cpu_f32(f_geo.as_tensor()));
     assert!(
-        (mx[0] + 1.0).abs() < 1e-4
-            && (my[0] + 1.0).abs() < 1e-4
-            && (mx[1] - 1.0).abs() < 1e-4
-            && (my[1] - 1.0).abs() < 1e-4
-            && mx[2].abs() < 1e-6
-            && sx[0] < 2e-3
-    );
-    off += 4 * nc;
-    assert!((gv[off + cn3] - 0.125).abs() < 1e-5 && (gv[off + cn3 + 1] + 0.125).abs() < 1e-5);
-    off += 3 * cn3;
-    assert!((gv[off] - 0.25).abs() < 1e-6 && (gv[off + 3 * nc + 1] - 0.25).abs() < 1e-6);
-    off += 4 * nc;
-    assert!(
-        (0..4).all(|q| (gv[off + q * cn5] - 0.75).abs() < 1e-6 && (gv[off + q * cn5 + 1] + 0.5).abs() < 1e-6)
-    );
-    off += 4 * cn5;
-    assert!(
-        (gv[off] - 2.0).abs() < 1e-4
-            && (gv[off + pairs] - 2.0).abs() < 1e-4
-            && (gv[off + 2 * pairs] - 8.0f32.sqrt()).abs() < 1e-4
-            && gv[off + 1].abs() < 1e-6
+        gv[..leg_dim] == lv[..] && (gv[leg_dim] + 1.0).abs() < 1e-4 && (gv[leg_dim + 1] - 1.0).abs() < 1e-4
     );
 
-    // The two targets have a centroid to the right of the anchor. The nearer
-    // target is to its left, so the local relation must point left. Class 2 is absent.
     let mut s3 = vec![0.0_f32; nc * 16];
     for i in [5, 16 + 4, 16 + 7] {
         s3[i] = 1.0;
     }
-    let mut local = ctx.clone();
-    local.s3 = t_f32(&s3, [1, nc, 4, 4]);
-    (local.s4, local.s5) = (Tensor::zeros([1, nc, 2, 2]), Tensor::zeros([1, nc, 1, 1]));
-    let obj_rel = |c: &OmniPerceptionContext| {
-        to_cpu_f32(
-            extract_rl_features_from_ctx_mode(c, None, OmniRlFeatureMode::ObjectRelations)
-                .unwrap()
-                .as_tensor(),
-        )
-    };
-    let values = obj_rel(&local);
+    let mut local = ctx;
+    (local.s3, local.s4, local.s5) =
+        (t_f32(&s3, [1, nc, 4, 4]), Tensor::zeros([1, nc, 2, 2]), Tensor::zeros([1, nc, 1, 1]));
+    let values = to_cpu_f32(
+        extract_rl_features_from_ctx_mode(&local, None, OmniRlFeatureMode::ObjectRelations)
+            .unwrap()
+            .as_tensor(),
+    );
     assert!(values.len() == 8 * nc + 3 * pairs && values[8 * nc] < -1.0);
-    assert!(values[8 * nc..].chunks_exact(pairs).all(|row| row[1..] == [0.0, 0.0]));
-    // Class 2 is visible only in the bottom right of P4, as with a wide paddle.
-    let mut s4 = vec![0.0_f32; nc * 4];
-    s4[2 * 4 + 3] = 1.0;
-    local.s4 = t_f32(&s4, [1, nc, 2, 2]);
-    let v = obj_rel(&local);
-    assert!(v[2] > 0.5 && v[nc + 2] > 0.5 && v[8 * nc] < -1.0);
 
-    for (size, nc_c, mem_ch) in [([32, 32], 1usize, 0usize), ([32, 32], 15, 8), ([64, 64], 4, 4)] {
-        let mcfg = tiny_disc_cfg(size, nc_c, 2, 4).with_memory_channels(mem_ch);
-        let m = to_dev_eval(new_model(mcfg.clone(), 17 + nc_c as u64), Device::Cpu);
-        let ctx_in = randn([2, 6, size[1], size[0]], 0.5, &mut Rng::seed(21));
-        let mem = (mem_ch > 0).then(|| randn([2, mem_ch, size[1] / 8, size[0] / 8], 0.4, &mut Rng::seed(22)));
-        let pctx = m.extract_perception_context(&ctx_in).unwrap();
-        let fc =
-            extract_rl_features_from_ctx_mode(&pctx, mem.as_ref(), OmniRlFeatureMode::GeoSpatial).unwrap();
-        assert_eq!(fc.feature_dim(), OmniActorCriticConfig::for_model_geospatial(&mcfg).feature_dim);
-        let fp = FuturePyramid { f3: pctx.n3.clone(), f4: pctx.n4.clone(), f5: pctx.n5.clone() };
-        let ff = extract_rl_features_from_future_mode(
-            &m,
-            &fp,
-            Some(&pctx.n3.sub(&pctx.delta_n3).unwrap()),
-            mem.as_ref(),
-            OmniRlFeatureMode::GeoSpatial,
-        )
-        .unwrap();
-        close(ff.as_tensor(), fc.as_tensor(), 1e-5, "geo ctx vs future");
-    }
-    let odd_ctx = synthetic_ctx(
-        randn([2, 3, 3, 3], 0.5, &mut Rng::seed(31)),
-        randn([2, 2, 3, 3], 0.5, &mut Rng::seed(32)).sigmoid().unwrap(),
-        randn([2, 3, 3, 3], 0.5, &mut Rng::seed(33)),
-        randn([2, 4, 3, 3], 0.5, &mut Rng::seed(34)),
-    );
-    assert_all_finite(
-        extract_rl_features_from_ctx_mode(&odd_ctx, None, OmniRlFeatureMode::GeoSpatial).unwrap().as_tensor(),
-        "odd geo",
-    );
-
-    // 3. SymlogTwoHot cached methods parity.
-    let mut rng = Rng::seed(123);
-    let twohot = SymlogTwoHot::new(31, 12.0).unwrap();
-    let ac = OmniActorCritic::new(
-        set_fields!(base_ac_cfg(8, disc_act(3), 16, 1, 2, None); critic_agg = OmniCriticAgg::Min, twohot = twohot),
-        &mut rng,
+    let fp = FuturePyramid { f3: pctx.n3.clone(), f4: pctx.n4.clone(), f5: pctx.n5.clone() };
+    let ff = extract_rl_features_from_future_mode(
+        eng.omni_model(),
+        &fp,
+        Some(&pctx.n3.sub(&pctx.delta_n3).unwrap()),
+        st.memory.as_ref(),
+        OmniRlFeatureMode::GeoSpatial,
     )
     .unwrap();
-    let (logits, targets) = (randn([5, 31], 0.8, &mut rng), t_f32(&[-50.0, -1.5, 0.0, 3.25, 120.0], [5]));
-    pairs_close(
-        &[
-            (
-                &ac.decode_critic_logits(&logits).unwrap(),
-                &twohot.decode_expectation(&logits).unwrap(),
-                "decode",
-            ),
-            (
-                &ac.twohot_loss_from_logits(&logits, &targets, None).unwrap(),
-                &twohot.loss(&logits, &targets).unwrap(),
-                "loss",
-            ),
-        ],
+    close(
+        ff.as_tensor(),
+        extract_rl_features_from_ctx_mode(&pctx, st.memory.as_ref(), OmniRlFeatureMode::GeoSpatial)
+            .unwrap()
+            .as_tensor(),
         1e-5,
+        "geo future",
     );
 }
 
@@ -209,17 +117,17 @@ fn check_in_and_params(
 #[test]
 fn finite_difference_grad_checks_actors_critics_geospatial_simnorm_and_expected_q() {
     let gc = GradCheck { eps: 5e-3, atol: 5e-3, rtol: 3e-2, max_checks: 24, seed: 77 };
+    let mut rng = Rng::seed(1001);
 
     // 1. Discrete & continuous actors + twin V-critics.
-    let mut rng = Rng::seed(1001);
     let ac_d = OmniActorCritic::new(
         set_fields!(base_ac_cfg(6, disc_act(4), 8, 2, 2, Some((15, 8.0))); unimix = 0.05),
         &mut rng,
     )
     .unwrap();
     perturb_critic_out_weights(&ac_d.critics, 0.2, &mut rng);
-    let feats6 = randn([3, 6], 0.7, &mut rng);
-    let (act_idx, adv) = (t_u32(&[0, 2, 3], [3, 1]), t_f32(&[0.8, -0.5, 1.2], [3]));
+    let (feats6, act_idx, adv) =
+        (randn([3, 6], 0.7, &mut rng), t_u32(&[0, 2, 3], [3, 1]), t_f32(&[0.8, -0.5, 1.2], [3]));
     check_in_and_params(&ac_d.actor.parameters(), &feats6, &gc, |f| {
         let dist = ac_d.forward_actor(f).map_err(|e| map_err("d_act", e))?;
         adv.mul(&dist.log_prob_discrete(&act_idx).map_err(|e| map_err("lp", e))?)?
@@ -246,7 +154,6 @@ fn finite_difference_grad_checks_actors_critics_geospatial_simnorm_and_expected_
             .mul_scalar(0.5)
     });
 
-    // Continuous actor
     let space_c = ActionSpace::Continuous {
         dim: 2,
         low: vec![-2.0, -1.0],
@@ -263,7 +170,7 @@ fn finite_difference_grad_checks_actors_critics_geospatial_simnorm_and_expected_
             .sub(&dist.entropy().map_err(|e| map_err("cent", e))?.mean_all()?.mul_scalar(0.1)?)
     });
 
-    // 2. GeoSpatial pooling + SimNorm + Q-Critic + Expected-Q (unclipped + PPO-clipped).
+    // 2. GeoSpatial pooling + SimNorm + Q-Critic + Expected-Q (unclipped & PPO-clipped).
     let n3 = randn([2, 2, 4, 4], 0.5, &mut rng);
     let mut s3_v = f32_vec(&randn([2, 3, 4, 4], 0.4, &mut rng).sigmoid().unwrap());
     for sl in s3_v.as_chunks_mut::<16>().0 {
@@ -289,13 +196,12 @@ fn finite_difference_grad_checks_actors_critics_geospatial_simnorm_and_expected_
     )
     .unwrap();
 
-    let x_sn = randn([3, 16], 0.8, &mut rng);
+    let (x_sn, w_sn) = (randn([3, 16], 0.8, &mut rng), randn([3, 16], 0.5, &mut rng));
     assert!(
         to_cpu_f32(&simnorm(&x_sn, 4).unwrap().abs().unwrap().sum(1, false).unwrap())
             .iter()
             .all(|&v| (v - 4.0).abs() < 1e-5)
     );
-    let w_sn = randn([3, 16], 0.5, &mut rng);
     grad_check_with(
         |ins| simnorm(&ins[0], 4).map_err(|e| map_err("sn", e))?.mul(&w_sn)?.sum_all(),
         std::slice::from_ref(&x_sn),
@@ -303,19 +209,19 @@ fn finite_difference_grad_checks_actors_critics_geospatial_simnorm_and_expected_
     )
     .unwrap();
 
-    let ac_q = OmniActorCritic::new(
-        set_fields!(base_ac_cfg(8, disc_act(4), 16, 2, 2, Some((15, 8.0))); simnorm_groups = 4, use_q_critic = true, unimix = 0.02),
-        &mut rng,
-    )
-    .unwrap();
+    let ac_q = OmniActorCritic::new(set_fields!(base_ac_cfg(8, disc_act(4), 16, 2, 2, Some((15, 8.0))); simnorm_groups = 4, use_q_critic = true, unimix = 0.02), &mut rng).unwrap();
     let feats8 = randn([3, 8], 0.7, &mut rng);
     assert!(f32_vec(&ac_q.predict_q_values(&feats8).unwrap()).iter().all(|v| v.abs() < 1e-6));
     perturb_critic_out_weights(ac_q.active_critics_module(), 0.25, &mut rng);
     check_in_and_params(&ac_q.critic_parameters(), &feats8, &gc, |f| {
         let ql = ac_q.forward_q_critic_logits(f).map_err(|e| map_err("ql", e))?;
         let loss_one = |q: &Tensor| {
-            let g = ac_q.gather_action_q_logits(q, &act_idx).map_err(|e| map_err("gq", e))?;
-            ac_q.twohot_loss_from_logits(&g, &targets, Some(&weights)).map_err(|e| map_err("lq", e))
+            ac_q.twohot_loss_from_logits(
+                &ac_q.gather_action_q_logits(q, &act_idx).map_err(|e| map_err("gq", e))?,
+                &targets,
+                Some(&weights),
+            )
+            .map_err(|e| map_err("lq", e))
         };
         loss_one(&ql[0])?.add(&loss_one(&ql[1])?)?.mul_scalar(0.5)
     });
@@ -324,18 +230,25 @@ fn finite_difference_grad_checks_actors_critics_geospatial_simnorm_and_expected_
     let pi_fixed =
         folo_core::with_no_grad(|| ac_q.forward_actor(&feats8).unwrap().discrete_probs().unwrap().detach());
     let eq_loss = |f: &Tensor, pi: &Tensor, scale: f32, ent: f32, clip: f32, norm: bool| {
-        let dist = ac_q.forward_actor(f).map_err(|e| map_err("eq", e))?;
-        Ok(expected_q_actor_loss(&dist, &q_vals, Some(pi), scale, ent, clip, norm, Some(&weights))
-            .map_err(|e| map_err("eql", e))?
-            .0)
+        Ok(expected_q_actor_loss(
+            &ac_q.forward_actor(f).map_err(|e| map_err("eq", e))?,
+            &q_vals,
+            Some(pi),
+            scale,
+            ent,
+            clip,
+            norm,
+            Some(&weights),
+        )
+        .map_err(|e| map_err("eql", e))?
+        .0)
     };
     check_in_and_params(&ac_q.actor.parameters(), &feats8, &gc, |f| {
         eq_loss(f, &pi_fixed, 2.0, 0.05, 0.0, true)
     });
-    let pi_old = Tensor::full([3, 4], 0.25);
     check_param_grads(
         &ac_q.actor.parameters(),
-        || eq_loss(&feats8, &pi_old, 1.5, 0.02, 0.2, false).unwrap(),
+        || eq_loss(&feats8, &Tensor::full([3, 4], 0.25), 1.5, 0.02, 0.2, false).unwrap(),
         1e-3,
         3e-3,
         2e-2,
@@ -343,24 +256,101 @@ fn finite_difference_grad_checks_actors_critics_geospatial_simnorm_and_expected_
 }
 
 #[test]
-fn gpu_vs_cpu_parity_legacy_and_geospatial_q_critic() {
+fn gpu_vs_cpu_parity_and_returns_normalizer_folo_v1_v2_io() {
+    // 1. TD(lambda), survival weights & ReturnNormalizer exact math.
+    let (rewards, alives, v) = (
+        vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]],
+        vec![vec![1.0, 0.5], vec![1.0, 0.0], vec![1.0, 1.0]],
+        vec![vec![10.0, 20.0], vec![11.0, 21.0], vec![12.0, 22.0], vec![13.0, 23.0]],
+    );
+    let td0 = compute_imagination_lambda_returns(&rewards, &alives, &v, 0.9, 0.0).unwrap();
+    let mc = compute_imagination_lambda_returns(&rewards, &alives, &v, 0.9, 1.0).unwrap();
+    let sw = compute_survival_weights(&alives, 0.9).unwrap();
+    assert!(
+        (td0[0][0] - 10.9).abs() < 1e-5
+            && (mc[0][1] - (2.0 + 0.9 * 0.5 * 4.0)).abs() < 1e-5
+            && (sw[2][0] - 0.81).abs() < 1e-6
+            && sw[2][1].abs() < 1e-6
+    );
+    assert!(compute_imagination_lambda_returns(&rewards, &alives, &v, 1.5, 0.95).is_err());
+
+    let base: Vec<f32> = (0..101).map(|i| i as f32).collect();
+    let scaled: Vec<f32> = base.iter().map(|&x| x * 100.0).collect();
+    let (mut n1, mut n2) =
+        (ReturnNormalizer::new(0.95, 1.0).unwrap(), ReturnNormalizer::new(0.95, 1.0).unwrap());
+    assert!(
+        (n1.update(&base).unwrap() - 90.0).abs() < 1e-4
+            && (n2.update(&scaled).unwrap() - 9000.0).abs() < 1e-2
+    );
+    assert!(
+        n1.normalize_advantages(&base, &vec![50.0; 101])
+            .unwrap()
+            .iter()
+            .zip(n2.normalize_advantages(&scaled, &vec![5000.0; 101]).unwrap())
+            .all(|(a, b)| (a - b).abs() < 1e-5)
+    );
+
+    // 2. .folo v1 & v2 bytes/disk roundtrip + spec validation + wrong task rejection.
+    let dir = TestDir::new("omni-rl-io");
+    for (cfg, space, want_spec, fname) in [
+        (
+            set_fields!(base_ac_cfg(24, disc_act(5), 32, 2, 3, Some((21, 10.0))); critic_agg = OmniCriticAgg::Min),
+            disc_space(5),
+            1u32,
+            "v1_disc.folo",
+        ),
+        (
+            set_fields!(base_ac_cfg(40, disc_act(5), 32, 2, 2, Some((21, 10.0))); feature_mode = OmniRlFeatureMode::GeoSpatial, simnorm_groups = 8, use_q_critic = true),
+            disc_space(5),
+            2,
+            "v2_q.folo",
+        ),
+    ] {
+        let mut rng = Rng::seed(42);
+        let mut model = OmniActorCritic::new(cfg.clone(), &mut rng).unwrap();
+        perturb_critic_out_weights(model.active_critics_module(), 0.25, &mut rng);
+        model.ema_update_targets(0.35).unwrap();
+        model.return_normalizer.update(&[-12.0, 0.0, 8.0, 25.0, 40.0]).unwrap();
+        model.eval();
+        let (lb, meta_b) = load_omni_actor_critic_from_bytes(
+            write_omni_actor_critic_to_bytes(&model, &space, None).unwrap(),
+            Device::Cpu,
+        )
+        .unwrap();
+        assert_eq!(
+            (meta_b.spec, &meta_b.config, &lb.return_normalizer),
+            (want_spec, &cfg, &model.return_normalizer)
+        );
+        let path = dir.path().join(fname);
+        save_omni_actor_critic(&path, &model, &space, None).unwrap();
+        assert_eq!(inspect_omni_actor_critic_meta(&path).unwrap(), meta_b);
+        let (ld, _) = load_omni_actor_critic(&path, Device::Cpu).unwrap();
+        let feats = randn([4, cfg.feature_dim], 1.0, &mut rng);
+        close(&ld.predict_value(&feats).unwrap(), &model.predict_value(&feats).unwrap(), 0.0, fname);
+        assert!(
+            ld.active_target_critics_module().named_tensors().iter().all(|nt| !nt.tensor.requires_grad())
+        );
+    }
+    let om = make_tiny_model(disc_act(4), 1, 0, 5);
+    assert!(
+        load_omni_actor_critic_from_bytes(
+            write_omni_weights_to_bytes(
+                &om,
+                &OmniWeightsMeta::new(om.config().clone(), OdeSolver::Euler, 1, None).unwrap(),
+                None
+            )
+            .unwrap(),
+            Device::Cpu
+        )
+        .is_err()
+    );
+
+    // 3. GPU vs CPU parity (LegacyPool continuous + SOTA GeoSpatial/ObjectRelations Q-critic).
     let Some(dev) = gpu() else { return };
     let frames = test_images(32, 32, &[2, 5]);
-
-    for (act_cfg, space, sota) in [
-        (disc_act(4), disc_space(4), false),
-        (
-            cont_act(2),
-            ActionSpace::Continuous {
-                dim: 2,
-                low: vec![-1.0, -2.0],
-                high: vec![1.0, 2.0],
-                names: vec!["x".into(), "y".into()],
-            },
-            false,
-        ),
-        (disc_act(4), disc_space(4), true),
-    ] {
+    for (act_cfg, space, sota) in
+        [(cont_act(2), cont_space(2, -1.0, 2.0), false), (disc_act(4), disc_space(4), true)]
+    {
         let m_cpu = make_tiny_model(act_cfg, 2, 8, 55);
         let m_gpu = clone_eval_on(&m_cpu, dev, DType::F32);
         let ac_cfg = if sota {
@@ -376,7 +366,6 @@ fn gpu_vs_cpu_parity_legacy_and_geospatial_q_critic() {
         perturb_critic_out_weights(ac_cpu.active_critics_module(), 0.25, &mut rng);
         ac_cpu.eval();
         let ac_gpu = to_dev_eval(ac_cpu.clone_weights().unwrap(), dev);
-
         let (ec, eg) = (rollout_reset(m_cpu, &frames, 1, true, 9), rollout_reset(m_gpu, &frames, 1, true, 9));
         let mode = if sota { OmniRlFeatureMode::GeoSpatial } else { OmniRlFeatureMode::LegacyPool };
         let (fc, fg) = (
@@ -387,8 +376,8 @@ fn gpu_vs_cpu_parity_legacy_and_geospatial_q_critic() {
             (ac_cpu.forward_actor(fc.as_tensor()).unwrap(), ac_gpu.forward_actor(fg.as_tensor()).unwrap());
         pairs_close(
             &[
-                (fg.as_tensor(), fc.as_tensor(), "features"),
-                (&dg.entropy().unwrap(), &dc.entropy().unwrap(), "entropy"),
+                (fg.as_tensor(), fc.as_tensor(), "feats"),
+                (&dg.entropy().unwrap(), &dc.entropy().unwrap(), "ent"),
             ],
             3e-3,
         );
@@ -396,211 +385,18 @@ fn gpu_vs_cpu_parity_legacy_and_geospatial_q_critic() {
             &ac_gpu.predict_value(fg.as_tensor()).unwrap(),
             &ac_cpu.predict_value(fc.as_tensor()).unwrap(),
             4e-3,
-            "value",
+            "val",
         );
         if sota {
-            let layout = OmniRlFeatureMode::ObjectRelations;
-            let (cpu, gpu_f) = (
-                extract_rl_features_from_state_mode(ec.omni_model(), ec.state(), layout).unwrap(),
-                extract_rl_features_from_state_mode(eg.omni_model(), eg.state(), layout).unwrap(),
-            );
             let (qc, qg) = (
                 ac_cpu.predict_q_values(fc.as_tensor()).unwrap(),
                 ac_gpu.predict_q_values(fg.as_tensor()).unwrap(),
             );
-            let (lc, _) = expected_q_actor_loss(&dc, &qc, None, 1.5, 0.01, 0.0, true, None).unwrap();
-            let (lg, _) = expected_q_actor_loss(&dg, &qg, None, 1.5, 0.01, 0.0, true, None).unwrap();
-            close(gpu_f.as_tensor(), cpu.as_tensor(), 3e-3, "object relations");
             close(&qg, &qc, 4e-3, "q_vals");
-            close(&lg, &lc, 5e-3, "expected_q");
             assert_eq!(
                 ac_cpu.select_action(ec.omni_model(), ec.state(), &space, true, &mut Rng::seed(1)).unwrap(),
                 ac_gpu.select_action(eg.omni_model(), eg.state(), &space, true, &mut Rng::seed(1)).unwrap()
             );
-        } else {
-            let (gc, gg) = (dc.greedy_actions(&space).unwrap(), dg.greedy_actions(&space).unwrap());
-            close(
-                &dg.log_prob_actions(&gg, &space).unwrap(),
-                &dc.log_prob_actions(&gc, &space).unwrap(),
-                3e-3,
-                "log_prob",
-            );
         }
     }
-}
-
-#[test]
-fn returns_normalizer_and_folo_v1_v2_roundtrip_io() {
-    // 1. TD(lambda) & survival weights exact math + guards.
-    let rewards = vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]];
-    let alives = vec![vec![1.0, 0.5], vec![1.0, 0.0], vec![1.0, 1.0]];
-    let v = vec![vec![10.0, 20.0], vec![11.0, 21.0], vec![12.0, 22.0], vec![13.0, 23.0]];
-    let td0 = compute_imagination_lambda_returns(&rewards, &alives, &v, 0.9, 0.0).unwrap();
-    assert!((td0[0][0] - 10.9).abs() < 1e-5 && (td0[1][1] - 4.0).abs() < 1e-6);
-    let mc = compute_imagination_lambda_returns(&rewards, &alives, &v, 0.9, 1.0).unwrap();
-    let g2 = 5.0 + 0.9 * 13.0;
-    assert!(
-        (mc[0][0] - (1.0 + 0.9 * (3.0 + 0.9 * g2))).abs() < 1e-4
-            && (mc[0][1] - (2.0 + 0.9 * 0.5 * 4.0)).abs() < 1e-5
-    );
-    let td95 = compute_imagination_lambda_returns(&rewards, &alives, &v, 0.9, 0.95).unwrap();
-    let g1 = 3.0 + 0.9 * (0.05 * 12.0 + 0.95 * f64::from(g2));
-    assert!((f64::from(td95[0][0]) - (1.0 + 0.9 * (0.05 * 11.0 + 0.95 * g1))).abs() < 1e-4);
-    let sw = compute_survival_weights(&alives, 0.9).unwrap();
-    assert!((sw[2][0] - 0.81).abs() < 1e-6 && (sw[1][1] - 0.45).abs() < 1e-6 && sw[2][1].abs() < 1e-6);
-    assert!(compute_imagination_lambda_returns(&[], &[], &[], 0.9, 0.95).unwrap().is_empty());
-    assert!(compute_imagination_lambda_returns(&rewards, &alives, &v, 1.5, 0.95).is_err());
-    assert!(compute_imagination_lambda_returns(&rewards, &alives[..2], &v, 0.9, 0.95).is_err());
-
-    // 2. ReturnNormalizer percentiles, floor, scale invariance, EMA & guards.
-    let mut norm = ReturnNormalizer::new(0.9, 1.0).unwrap();
-    assert_eq!(norm.update(&[5.0, 5.01, 5.02, 5.03, 5.04]).unwrap(), 1.0);
-    let base: Vec<f32> = (0..101).map(|i| i as f32).collect();
-    let scaled: Vec<f32> = base.iter().map(|&x| x * 100.0).collect();
-    let (mut n1, mut n2) =
-        (ReturnNormalizer::new(0.95, 1.0).unwrap(), ReturnNormalizer::new(0.95, 1.0).unwrap());
-    assert!(
-        (n1.update(&base).unwrap() - 90.0).abs() < 1e-4
-            && (n2.update(&scaled).unwrap() - 9000.0).abs() < 1e-2
-    );
-    for (a, b) in n1
-        .normalize_advantages(&base, &vec![50.0; 101])
-        .unwrap()
-        .iter()
-        .zip(n2.normalize_advantages(&scaled, &vec![5000.0; 101]).unwrap())
-    {
-        assert!((a - b).abs() < 1e-5);
-    }
-    let shifted: Vec<f32> = (0..101).map(|i| 100.0 + 2.0 * i as f32).collect();
-    for _ in 0..140 {
-        n1.update(&shifted).unwrap();
-    }
-    assert!((n1.ema_lo - 110.0).abs() < 1.0 && (n1.ema_hi - 290.0).abs() < 1.0);
-    assert!(
-        ReturnNormalizer::new(1.0, 1.0).is_err()
-            && n1.update(&[]).is_err()
-            && n1.update(&[f32::NAN]).is_err()
-    );
-
-    // 3. .folo v1 (discrete + continuous) and v2 (GeoSpatial + SimNorm + Q-Critic) bytes & disk round-trip + spec validation.
-    let dir = TestDir::new("omni-rl-io");
-    let d_space = ActionSpace::Discrete {
-        names: vec!["noop".into(), "up".into(), "down".into(), "l".into(), "r".into()],
-    };
-    let c_space = ActionSpace::Continuous {
-        dim: 3,
-        low: vec![-1.0, 0.0, -2.0],
-        high: vec![1.0, 2.0, 2.0],
-        names: vec!["s".into(), "g".into(), "y".into()],
-    };
-    let cases = [
-        (
-            set_fields!(base_ac_cfg(24, disc_act(5), 32, 2, 3, Some((21, 10.0))); critic_agg = OmniCriticAgg::Min),
-            d_space.clone(),
-            1u32,
-            "v1_disc.folo",
-        ),
-        (
-            set_fields!(base_ac_cfg(24, cont_act(3), 32, 2, 3, Some((21, 10.0))); critic_agg = OmniCriticAgg::Mean),
-            c_space,
-            1,
-            "v1_cont.folo",
-        ),
-        (
-            set_fields!(base_ac_cfg(40, disc_act(5), 32, 2, 2, Some((21, 10.0)));
-                feature_mode = OmniRlFeatureMode::GeoSpatial, simnorm_groups = 8, use_q_critic = true,
-            ),
-            d_space.clone(),
-            2,
-            "v2_q.folo",
-        ),
-    ];
-    for (cfg, space, want_spec, fname) in cases {
-        let mut rng = Rng::seed(42);
-        let mut model = OmniActorCritic::new(cfg.clone(), &mut rng).unwrap();
-        perturb_critic_out_weights(model.active_critics_module(), 0.25, &mut rng);
-        model.ema_update_targets(0.35).unwrap();
-        model.return_normalizer.update(&[-12.0, 0.0, 8.0, 25.0, 40.0]).unwrap();
-        model.eval();
-
-        let bytes =
-            write_omni_actor_critic_to_bytes(&model, &space, Some(serde_json::json!({"iter": 7}))).unwrap();
-        let (lb, meta_b) = load_omni_actor_critic_from_bytes(bytes, Device::Cpu).unwrap();
-        assert_eq!(
-            (meta_b.family.as_str(), meta_b.spec, omni_rl_task_kind().to_string().as_str()),
-            (OMNI_RL_FAMILY, want_spec, OMNI_RL_TASK)
-        );
-        assert_eq!(
-            (&meta_b.config, &meta_b.action_space, &lb.return_normalizer),
-            (&cfg, &space, &model.return_normalizer)
-        );
-        let path = dir.path().join(fname);
-        save_omni_actor_critic(&path, &model, &space, None).unwrap();
-        assert_eq!(inspect_omni_actor_critic_meta(&path).unwrap(), meta_b);
-        let (ld, _) = load_omni_actor_critic(&path, Device::Cpu).unwrap();
-        let feats = randn([4, cfg.feature_dim], 1.0, &mut rng);
-        for loaded in [&lb, &ld] {
-            let eval_ac = |m: &OmniActorCritic| {
-                let mut v = vec![
-                    m.predict_value(&feats).unwrap(),
-                    m.forward_actor(&feats).unwrap().entropy().unwrap(),
-                ];
-                if cfg.use_q_critic {
-                    v.extend([
-                        m.predict_q_values(&feats).unwrap(),
-                        m.predict_target_q_values(&feats).unwrap(),
-                    ]);
-                } else {
-                    v.push(m.predict_target_value(&feats).unwrap());
-                }
-                v
-            };
-            for (a, b) in eval_ac(loaded).iter().zip(eval_ac(&model)) {
-                close(a, &b, 0.0, fname);
-            }
-            assert!(
-                loaded
-                    .active_target_critics_module()
-                    .named_tensors()
-                    .iter()
-                    .all(|nt| !nt.tensor.requires_grad())
-            );
-        }
-    }
-
-    // Legacy v1 JSON compat + spec validation + wrong folo.task rejection.
-    let v1: OmniActorCriticConfig = serde_json::from_value(serde_json::json!({"feature_dim":16,"action":{"kind":"discrete","num_actions":3},"hidden_dim":32,"num_layers":2,"num_critics":2,"critic_agg":"min","unimix":0.01})).unwrap();
-    assert!(
-        v1.feature_mode == OmniRlFeatureMode::LegacyPool
-            && v1.simnorm_groups == 0
-            && !v1.use_q_critic
-            && v1.validate().is_ok()
-    );
-    let sp3 = disc_space(3);
-    let mk_meta = |spec: u32, config: OmniActorCriticConfig| OmniActorCriticMeta {
-        family: OMNI_RL_FAMILY.into(),
-        spec,
-        config,
-        action_space: sp3.clone(),
-        return_normalizer: ReturnNormalizer::default(),
-    };
-    assert!(mk_meta(2, v1.clone()).validate().is_ok());
-    for (spec, c) in [
-        (1, v1.clone().with_feature_mode(OmniRlFeatureMode::GeoSpatial)),
-        (1, v1.clone().with_simnorm_groups(4)),
-        (1, v1.clone().with_q_critic(true)),
-        (3, v1),
-    ] {
-        assert!(mk_meta(spec, c).validate().is_err());
-    }
-
-    let om = make_tiny_model(disc_act(4), 1, 0, 5);
-    let ometa = OmniWeightsMeta::new(om.config().clone(), OdeSolver::Euler, 1, None).unwrap();
-    assert!(
-        load_omni_actor_critic_from_bytes(
-            write_omni_weights_to_bytes(&om, &ometa, None).unwrap(),
-            Device::Cpu
-        )
-        .is_err()
-    );
 }

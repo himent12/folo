@@ -36,8 +36,10 @@ fn batched_omni_cpu_parity_shared_crn_independent_select_and_latent() {
         let b_dets = batched
             .decode_branch_detections(bs.future_pyramid.as_ref().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA)
             .unwrap();
-        assert_eq!(b_dets.len(), B);
-        assert!(if t == 0 { bs.frame_images().unwrap().len() == B } else { bs.frames.is_none() });
+        assert!(
+            b_dets.len() == B
+                && if t == 0 { bs.frame_images().unwrap().len() == B } else { bs.frames.is_none() }
+        );
         for br in 0..B {
             let ss = singles[br].step(&acts[br]).unwrap();
             close(&row0(&bs.raw_latents, br), &ss.raw_latent, 1e-4, "raw_latent");
@@ -123,7 +125,7 @@ fn gpu_batched_omni_parity_and_plan_replays() {
         let (sc, sg) = (cpu_eng.step_batch_latents(acts).unwrap(), gpu_eng.step_batch_latents(acts).unwrap());
         pairs_close(
             &[
-                (&sg.raw_latents, &sc.raw_latents, &format!("bat step {t}")),
+                (&sg.raw_latents, &sc.raw_latents, &format!("bat {t}")),
                 (&sg.future_pyramid.as_ref().unwrap().f3, &sc.future_pyramid.as_ref().unwrap().f3, "f3"),
             ],
             6e-3,
@@ -158,18 +160,12 @@ fn gpu_batched_omni_parity_and_plan_replays() {
         let s = gpu_eng.step_batch_latents_with_config(acts, &cfg).unwrap();
         assert!(s.frames.is_none());
         let (frame, raw) = cfg.finish_frame(s.raw_latents.clone(), &prev, true).unwrap();
-        assert_close(
-            &gpu_eng.state().context.narrow(1, 3, 3).unwrap(),
-            &frame,
-            2e-6,
-            0.,
-            "feedback in branch state",
-        );
+        assert_close(&gpu_eng.state().context.narrow(1, 3, 3).unwrap(), &frame, 2e-6, 0., "feedback");
         close(
             &gpu_eng.decode_latents_with_config(&raw, &cfg).unwrap(),
             &raw.clamp(-1., 1.).unwrap(),
             0.,
-            "decode without history",
+            "decode",
         );
     }
     assert!(gpu_eng.plan_replays() > before);

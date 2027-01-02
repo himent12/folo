@@ -11,7 +11,7 @@ use super::*;
 fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     let sample_1 = sample_1_det();
     let frames = test_images(32, 32, &[0, 1]);
-    // 1. Chunked BeamSearch with beam_width (5) > batch_size (2) matches in-place (batch_size=15).
+
     let csp = cont_space(2, -1.0, 1.0);
     let cm = make_tiny_model(cont_act(2), 2, 4, 8101);
     let cac =
@@ -35,7 +35,6 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
         rf.action_sequence == rs.action_sequence && (rf.expected_return - rs.expected_return).abs() < 1e-4
     );
 
-    // 2. Survival weighting prevents dead branches from accumulating step-1 continuous log-density.
     let dmcfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 2, 1, cont_act(1));
     let dm = new_model(dmcfg.clone(), 1105);
     {
@@ -112,17 +111,14 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     };
     assert!(run_surv(false) > 0.0 && run_surv(true) < 0.0);
 
-    // 3. FuturePyramid h=1 without object_prior + terminal curiosity gating + Q-critic root PER.
     let np_cfg = tiny_disc_cfg([32, 32], 2, 2, 3).with_object_prior(false);
-    let np_m = new_perturbed_model(np_cfg.clone(), 9301);
-    let np_ac = new_ac(small_sota_ac_cfg(&np_cfg, 24, 1, 2, 21).with_simnorm_groups(4), 9303);
     assert!(
         OmniRlTrainer::from_episodes(
-            np_m,
-            np_ac,
+            new_perturbed_model(np_cfg.clone(), 9301),
+            new_ac(small_sota_ac_cfg(&np_cfg, 24, 1, 2, 21).with_simnorm_groups(4), 9303),
             disc_space(3),
             rl_sota_cfg(2, 2, 2, 9304).with_use_future_pyramid_features(true),
-            vec![make_synthetic_episode(4, 3, 0.3)]
+            vec![make_synthetic_episode(4, 3, 0.3)],
         )
         .unwrap()
         .train()
@@ -167,7 +163,6 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     };
     assert!(run_done([-20.0, 20.0]).abs() < 1e-3 && run_done([20.0, -20.0]) > 0.2);
 
-    // Q-critic root PER uses |G_0 - Q_target(s_0, a_0)|, not V_target(s_0) == 0.
     let ac_per = new_ac(
         OmniActorCriticConfig::for_model(&m2cfg)
             .with_hidden_dim(16)
@@ -201,7 +196,6 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     tr_per.train().unwrap();
     assert!(tr_per.episode_priorities()[0] > 2.0);
 
-    // 4. GeoSpatial clamps negative s3 & caches grids across GPU release_memory().
     let neg_ctx = synthetic_ctx(
         Tensor::zeros([1, 2, 4, 4]),
         Tensor::full([1, 3, 4, 4], -0.5),

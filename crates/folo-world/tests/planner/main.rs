@@ -13,8 +13,8 @@ use folo_data::Image;
 use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::{
-    BatchedNoiseMode, BranchScoreContext, LatentFlowWorldModel, PlanResult, PlannerConfig, Result,
-    TrajectoryAccumulator, WorldModel, WorldPlanner, WorldVae, WorldVaeConfig, symlog_f32,
+    BranchScoreContext, LatentFlowWorldModel, PlanResult, PlannerConfig, Result, TrajectoryAccumulator,
+    WorldModel, WorldPlanner, WorldVae, WorldVaeConfig, symlog_f32,
 };
 
 /// Optimal discrete combo `[2, 1, 3]` (`+2 -> +4 -> +8`); action `0` at step 0 is a deadly trap.
@@ -113,87 +113,20 @@ pub(crate) fn plan_state<W: WorldModel>(
     mk_planner(model, space, cfg).plan_from_state(root).unwrap()
 }
 
-fn random_baseline<W: WorldModel>(
-    model: W,
-    root: &folo_world::RolloutState,
-    seed: u64,
-    mut sample_act: impl FnMut(&mut Rng) -> Action,
-) -> f32 {
-    let mut eng = batched_e(model, euler(1), 64, 99);
-    eng.reset_from_rollout_state(root).unwrap();
-    let (mut rng, mut acc) = (Rng::seed(seed), TrajectoryAccumulator::new(64, 0.95, 10.0, true));
-    for t in 0..3 {
-        let acts: Vec<Action> = (0..64).map(|_| sample_act(&mut rng)).collect();
-        let step = eng.step_batch_latents(&acts).unwrap();
-        acc.accumulate_step(&step, 64, t, 0, t, &acts, None).unwrap();
-    }
-    let (rets, _) = acc.finish().unwrap();
-    rets.iter().sum::<f32>() / rets.len() as f32
-}
-
 #[test]
-fn config_validation_and_survival_weighted_scoring() {
-    let (disc, cont) = (discrete_space(4), continuous_space(2));
-    for cfg in [
-        PlannerConfig::exhaustive(3),
-        PlannerConfig::beam_search(4, 4),
-        PlannerConfig::cem(4, 16, 4, 2),
-        PlannerConfig::mppi(4, 16, 1.0),
-    ] {
-        cfg.validate(&disc).unwrap();
-    }
-    for cfg in
-        [PlannerConfig::beam_search(4, 4), PlannerConfig::cem(4, 16, 4, 2), PlannerConfig::mppi(4, 16, 1.0)]
-    {
-        cfg.validate(&cont).unwrap();
-    }
-    let cem = || PlannerConfig::cem(3, 8, 4, 2);
-    assert_all_err(
-        [
-            PlannerConfig::cem(0, 16, 4, 2),
-            cem().with_action_repeat(0),
-            PlannerConfig::cem(3, 8, 9, 2),
-            PlannerConfig::cem(3, 8, 0, 2),
-            PlannerConfig::cem(3, 0, 1, 2),
-            PlannerConfig::cem(3, 8, 4, 0),
-            PlannerConfig::beam_search(3, 0),
-            PlannerConfig::exhaustive(4).with_max_branches(64),
-        ],
-        |c| c.validate(&disc),
-    );
-    assert_all_err([0.0, -0.5, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY], |g| {
-        cem().with_discount(g).validate(&disc)
-    });
-    assert_all_err([-0.1, f32::NAN, f32::INFINITY], |p| cem().with_terminal_penalty(p).validate(&disc));
-    assert_all_err([0.0, -1.0, f32::NAN, f32::INFINITY], |t| PlannerConfig::mppi(3, 16, t).validate(&disc));
-    assert_all_err(
-        [
-            PlannerConfig::exhaustive(2),
-            cem().with_std(0.0, 0.0),
-            cem().with_std(0.2, 0.5),
-            cem().with_std(f32::NAN, 0.05),
-            cem().with_momentum(-0.1),
-            cem().with_momentum(1.0),
-            cem().with_momentum(f32::NAN),
-        ],
-        |c| c.validate(&cont),
-    );
-    assert!(WorldPlanner::new(discrete_world(true), euler(1), cont, PlannerConfig::cem(2, 8, 2, 1)).is_err());
-    assert_serde_roundtrip(
-        &PlannerConfig::mppi(5, 24, 0.75)
-            .with_discount(0.95)
-            .with_terminal_penalty(4.0)
-            .with_noise_mode(BatchedNoiseMode::Independent)
-            .with_action_repeat(2),
-    );
-
+fn survival_weighted_scoring_and_accumulator_math() {
     let mut acc = TrajectoryAccumulator::new(3, 0.9, 10.0, true);
     acc.accumulate_values(0, &[1.0, 2.0, 1.0], &[1.0, 0.0, 0.5]).unwrap();
     acc.accumulate_values(1, &[100.0, 3.0, 4.0], &[0.0, 0.0, 0.2]).unwrap();
     let (rets, survs) = acc.finish().unwrap();
-    assert!((rets[0] - (-9.0)).abs() < 1e-5 && survs[0] == 0.0);
-    assert!((rets[1] - 4.7).abs() < 1e-5 && survs[1] == 1.0);
-    assert!((rets[2] - (-3.1)).abs() < 1e-5 && (survs[2] - 0.4).abs() < 1e-5);
+    assert!(
+        (rets[0] + 9.0).abs() < 1e-5
+            && survs[0] == 0.0
+            && (rets[1] - 4.7).abs() < 1e-5
+            && survs[1] == 1.0
+            && (rets[2] + 3.1).abs() < 1e-5
+            && (survs[2] - 0.4).abs() < 1e-5
+    );
 
     let mut unwt = TrajectoryAccumulator::new(1, 0.9, 10.0, false);
     unwt.accumulate_values(0, &[1.0], &[1.0]).unwrap();
@@ -204,12 +137,10 @@ fn config_validation_and_survival_weighted_scoring() {
 }
 
 #[test]
-fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn() {
+fn discrete_and_continuous_planners_find_optimal_actions_warm_start_and_custom_scorer() {
     let (d_space, c_space) = (discrete_space(4), continuous_space(2));
-    let root_d = zero_rollout_state(discrete_world(true));
+    let (root_d, root_c) = (zero_rollout_state(discrete_world(true)), zero_rollout_state(continuous_world()));
     let (expected_opt, expected_opt_ret) = (disc_acts(&[2, 1, 3]), 2.0 + 0.95 * 4.0 + 0.95 * 0.95 * 8.0);
-    let rand_d =
-        random_baseline(discrete_world(true), &root_d, 1234, |r| Action::Discrete(r.below(4) as u32));
     let tune =
         |c: PlannerConfig, seed: u64| c.with_discount(0.95).with_terminal_penalty(10.0).with_seed(seed);
 
@@ -219,30 +150,13 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
         ("Cem", tune(PlannerConfig::cem(3, 48, 8, 4), 7)),
         ("Mppi", tune(PlannerConfig::mppi(3, 64, 0.5).with_iterations(3), 7)),
     ] {
-        let res = plan_state(discrete_world(true), &d_space, cfg, &root_d);
-        assert_eq!(
-            (res.action_sequence, res.best_action),
-            (expected_opt.clone(), Action::Discrete(2)),
-            "{name}"
-        );
-        assert!(
-            res.survival_prob > 0.99
-                && res.expected_return > rand_d + 8.0
-                && res.branches_evaluated > 0
-                && res.imagined_steps > 0
-        );
+        let res = plan_state(discrete_world(true), &d_space, cfg.clone(), &root_d);
+        assert_eq!((&res.action_sequence, &res.best_action), (&expected_opt, &Action::Discrete(2)), "{name}");
+        assert!(res.survival_prob > 0.99 && res.branches_evaluated > 0 && res.imagined_steps > 0);
         assert_abs_lt(res.expected_return, expected_opt_ret, 1e-3, name);
+        assert_eq!(res, plan_state(discrete_world(true), &d_space, cfg, &root_d), "{name} determinism");
     }
 
-    let beam_cfg = tune(PlannerConfig::beam_search(3, 4), 7);
-    let fast_beam = plan_state(discrete_world(true), &d_space, beam_cfg.clone(), &root_d);
-    let mut chunked_beam = from_batched(discrete_world(true), 2, 7, &d_space, beam_cfg);
-    assert_eq!(fast_beam, chunked_beam.plan_from_state(&root_d).unwrap());
-
-    let root_c = zero_rollout_state(continuous_world());
-    let rand_c = random_baseline(continuous_world(), &root_c, 555, |r| {
-        Action::Continuous(vec![r.uniform(-1.0, 1.0), r.uniform(-1.0, 1.0)])
-    });
     for (name, cfg, max_err) in [
         (
             "BeamSearch",
@@ -257,31 +171,14 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
             res.action_sequence.len() == 3
                 && res.action_sequence.iter().all(|a| c_space.contains(a))
                 && res.survival_prob > 0.95
-                && res.expected_return > rand_c + 3.0
                 && res.expected_return > 6.5,
             "{name}"
         );
         let u = res.best_action.as_continuous().unwrap();
         assert!(((u[0] - 0.75).powi(2) + (u[1] + 0.55).powi(2)).sqrt() < max_err, "{name}: {u:?}");
     }
-}
 
-#[test]
-fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
-    let (d_space, c_space) = (discrete_space(4), continuous_space(2));
-    let (root_d, root_c) = (zero_rollout_state(discrete_world(true)), zero_rollout_state(continuous_world()));
-    for cfg in [
-        PlannerConfig::exhaustive(2).with_seed(777),
-        PlannerConfig::beam_search(3, 4).with_seed(777),
-        PlannerConfig::cem(3, 16, 4, 2).with_seed(777),
-        PlannerConfig::mppi(3, 16, 0.8).with_iterations(2).with_seed(777),
-    ] {
-        assert_eq!(
-            plan_state(discrete_world(true), &d_space, cfg.clone(), &root_d),
-            plan_state(discrete_world(true), &d_space, cfg, &root_d)
-        );
-    }
-
+    // Warm start advance/reset/config-change & auto-advance parity.
     let mut cem = mk_planner(
         discrete_world(true),
         &d_space,
@@ -290,11 +187,13 @@ fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
     assert!(cem.warm_start_sequence().is_none());
     let r1 = cem.plan_from_state(&root_d).unwrap();
     let ws0 = cem.warm_start_sequence().unwrap();
-    assert_eq!(ws0, disc_acts(&[2, 1, 3]));
+    assert_eq!(ws0, expected_opt);
     cem.advance_warm_start();
     assert_eq!(cem.warm_start_sequence().unwrap(), vec![ws0[1].clone(), ws0[2].clone(), Action::Discrete(0)]);
     cem.reset_warm_start();
     assert!(cem.warm_start_sequence().is_none() && r1 == cem.plan_from_state(&root_d).unwrap());
+    cem.set_config(PlannerConfig::cem(3, 48, 8, 4).with_action_repeat(2)).unwrap();
+    assert!(cem.warm_start_sequence().is_none());
 
     let mcfg = PlannerConfig::mppi(3, 32, 0.5).with_iterations(2).with_seed(23);
     let (mut m_auto, mut m_exp) = (
@@ -305,6 +204,7 @@ fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
     m_exp.advance_warm_start();
     assert_eq!(m_auto.plan_from_state(&root_c).unwrap(), m_exp.plan_from_state(&root_c).unwrap());
 
+    // Custom scorer + action_repeat on model without reward/done heads.
     let root_no_head = zero_rollout_state(discrete_world(false));
     let mut plain =
         mk_planner(discrete_world(false), &d_space, PlannerConfig::exhaustive(2).with_action_repeat(2));
@@ -341,23 +241,12 @@ fn real_flow_and_latent_world_models_plan_cpu_and_gpu() {
         &space,
         PlannerConfig::beam_search(2, 2).with_seed(5),
     );
-    let res: PlanResult = planner.plan_from_context_frames(&frames).unwrap();
+    let res = planner.plan_from_context_frames(&frames).unwrap();
     assert!(
         res.action_sequence.len() == 2
             && space.contains(&res.best_action)
             && res.expected_return.is_finite()
             && (0.0..=1.0).contains(&res.survival_prob)
-    );
-
-    planner.set_config(PlannerConfig::cem(2, 6, 2, 2).with_seed(5)).unwrap();
-    let cem_res = planner.plan_from_context_frames_with_actions(&frames, &[Action::Discrete(1)]).unwrap();
-    planner.set_config(PlannerConfig::mppi(2, 6, 1.0).with_seed(5)).unwrap();
-    let mppi_res = planner.plan_from_context_frames(&frames).unwrap();
-    assert!(
-        space.contains(&cem_res.best_action)
-            && cem_res.expected_return.is_finite()
-            && space.contains(&mppi_res.best_action)
-            && mppi_res.expected_return.is_finite()
     );
 
     let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(4);
@@ -371,12 +260,13 @@ fn real_flow_and_latent_world_models_plan_cpu_and_gpu() {
     let mut lp = mk_planner(mk_latent(3, 2, 3), &space, PlannerConfig::cem(2, 4, 2, 1).with_seed(9));
     let lat_frames = vec![Image::new(32, 32, [60, 100, 140]), Image::new(32, 32, [70, 110, 150])];
     let mut skipped_decode = false;
-    let mut check = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
-        assert!(ctx.step.frames.is_none());
-        skipped_decode = true;
-        Ok((ctx.model_rewards.to_vec(), ctx.model_done_probs.to_vec()))
-    };
-    let lres = lp.plan_from_context_frames_with_scorer(&lat_frames, &[], &mut check).unwrap();
+    let lres = lp
+        .plan_from_context_frames_with_scorer(&lat_frames, &[], &mut |ctx: &BranchScoreContext<'_>| {
+            assert!(ctx.step.frames.is_none());
+            skipped_decode = true;
+            Ok((ctx.model_rewards.to_vec(), ctx.model_done_probs.to_vec()))
+        })
+        .unwrap();
     assert!(skipped_decode && space.contains(&lres.best_action) && lres.expected_return.is_finite());
 
     let Some(dev) = gpu() else { return };

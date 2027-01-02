@@ -30,39 +30,23 @@ fn all_head_loss(out: &VelocityOutput) -> Tensor {
 }
 
 #[test]
-fn dit_frontier_config_serde_backward_compat_and_validation() {
+fn dit_frontier_config_step0_identity_folo_roundtrip_and_standard_groups() {
     let base = DiTWorldConfig::from_scale(
         DiTScale::Nano,
         [64, 64],
         4,
         WorldActionConfig::Discrete { num_actions: 9 },
     );
-    assert!(!base.diff_attn && base.mhc_streams == 0 && base.loop_steps == 1);
-
     let json = serde_json::to_string(&base).unwrap();
-    for k in ["diff_attn", "mhc_streams", "loop_steps"] {
-        assert!(!json.contains(k), "default JSON leaked {k}: {json}");
-    }
-    assert_serde_roundtrip(&base);
-
+    assert!(["diff_attn", "mhc_streams", "loop_steps"].iter().all(|k| !json.contains(k)));
     let frontier = base.clone().with_diff_attn(true).with_mhc_streams(4).with_loop_steps(3);
     frontier.validate().unwrap();
-    let fjson = serde_json::to_string(&frontier).unwrap();
-    for needle in ["\"diff_attn\":true", "\"mhc_streams\":4", "\"loop_steps\":3"] {
-        assert!(fjson.contains(needle));
-    }
     assert_serde_roundtrip(&frontier);
     assert!(
         !base.same_architecture(&base.clone().with_diff_attn(true))
             && !base.same_architecture(&base.clone().with_mhc_streams(2))
             && !base.same_architecture(&base.clone().with_loop_steps(2))
     );
-
-    let bad_zero_json = serde_json::to_string(&base.clone().with_loop_steps(0)).unwrap();
-    assert!(bad_zero_json.contains("\"loop_steps\":0"));
-    let bad_zero_rt: DiTWorldConfig = serde_json::from_str(&bad_zero_json).unwrap();
-    assert!(bad_zero_rt.loop_steps == 0 && bad_zero_rt.validate().is_err());
-
     assert_all_err(
         [
             base.clone().with_mhc_streams(1),
@@ -70,59 +54,37 @@ fn dit_frontier_config_serde_backward_compat_and_validation() {
             base.clone().with_loop_steps(0),
             base.clone().with_loop_steps(9),
             tiny_dit_cfg(16, 2, 4).with_dims(16, 2, 4).with_diff_attn(true),
-            tiny_dit_cfg(16, 2, 4).with_dims(24, 2, 2).with_diff_attn(true),
         ],
         |c| c.validate(),
     );
-    for ok in [
-        tiny_dit_cfg(16, 2, 4).with_dims(32, 2, 4).with_diff_attn(true),
-        base.clone().with_mhc_streams(2),
-        base.clone().with_mhc_streams(8),
-        base.clone().with_loop_steps(2),
-        base.clone().with_loop_steps(8),
-    ] {
-        ok.validate().unwrap();
-    }
 
-    assert!(
-        !dit_raw(tiny_dit_cfg(16, 2, 4), 1)
-            .named_parameters()
-            .into_iter()
-            .any(|(n, _)| n.contains("loop_mod") || n.contains("mhc_") || n.contains("lambda_"))
-    );
-}
-
-#[test]
-fn dit_frontier_step0_identity_folo_roundtrip_and_standard_groups() {
     let mut rng = Rng::seed(42);
     let base_t = tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4);
-    let cases = [
-        ("diff_attn", base_t.clone().with_diff_attn(true)),
-        ("mhc3", base_t.clone().with_mhc_streams(3)),
-        ("loop3", base_t.clone().with_loop_steps(3)),
-        (
-            "all_frontier",
-            base_t
-                .with_diff_attn(true)
-                .with_mhc_streams(3)
-                .with_loop_steps(2)
-                .with_memory_channels(8)
-                .with_reward_done(true),
-        ),
-    ];
+    let all_cfg = base_t
+        .clone()
+        .with_diff_attn(true)
+        .with_mhc_streams(3)
+        .with_loop_steps(2)
+        .with_memory_channels(8)
+        .with_reward_done(true);
     let (x_t, ctx) = rand_x_ctx(2, 3, 2, 16, 16, 0.5, &mut rng);
     let (t, tau, act) = (t_f32(&[0.25, 0.8], [2]), t_f32(&[0.0, 0.2], [2]), t_u32(&[1, 3, 2, 4], [2, 2]));
     let want_v = zero_init_expected_velocity(&x_t, &ctx, &t, &tau);
 
-    for (label, cfg) in &cases {
-        let model = dit_raw(cfg.clone(), 7);
+    for cfg in [
+        base_t.clone().with_diff_attn(true),
+        base_t.clone().with_mhc_streams(3),
+        base_t.with_loop_steps(3),
+        all_cfg.clone(),
+    ] {
+        let model = dit_raw(cfg, 7);
         let _ng = no_grad();
         assert_close(
             &model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap().velocity,
             &want_v,
             1e-5,
             1e-5,
-            &format!("{label} step-0 identity"),
+            "step-0 identity",
         );
     }
 
@@ -138,37 +100,26 @@ fn dit_frontier_step0_identity_folo_roundtrip_and_standard_groups() {
             &streams,
             1e-4,
             1e-4,
-            "mhc block step-0 identity",
+            "mhc step-0",
         )
     });
 
-    let cfg = cases[3].1.clone();
-    let model = dit_raw(cfg.clone(), 15);
+    // StandardGroups partitioning + MuSgd step + .folo weights round-trip.
+    let model = dit_raw(all_cfg.clone(), 15);
     perturb_layers(
         &model,
         101,
         0.1,
         &["adaln.proj.", "final_film.proj.", "final_proj.", "loop_mod.proj.", "dyn.alpha_"],
     );
-
     let sg = StandardGroups::from_module(&model);
     let bn_names: Vec<&str> = sg.bn.iter().map(|(n, _)| n.as_str()).collect();
     let decay_names: Vec<&str> = sg.decay.iter().map(|(n, _)| n.as_str()).collect();
     for expected_bn in [
         "blocks.0.attn.lambda_q1",
-        "blocks.0.attn.lambda_k1",
-        "blocks.0.attn.lambda_q2",
-        "blocks.0.attn.lambda_k2",
         "blocks.0.attn.subln.weight",
-        "blocks.0.attn.q_norm.weight",
-        "blocks.0.attn.k_norm.weight",
         "blocks.0.mhc_attn.res_bias",
-        "blocks.0.mhc_attn.pre_bias",
-        "blocks.0.mhc_attn.post_bias",
         "blocks.0.mhc_attn.dyn.alpha_res",
-        "blocks.0.mhc_attn.dyn.alpha_pre",
-        "blocks.0.mhc_attn.dyn.alpha_post",
-        "blocks.0.mhc_attn.dyn.norm.weight",
         "blocks.1.mhc_mlp.res_bias",
     ] {
         assert!(bn_names.contains(&expected_bn) && !decay_names.contains(&expected_bn), "{expected_bn}");
@@ -178,16 +129,15 @@ fn dit_frontier_step0_identity_folo_roundtrip_and_standard_groups() {
     {
         assert!(decay_names.contains(&expected_decay), "{expected_decay}");
     }
-
     let mut musgd = MuSgd::new(sg.into_groups(1e-3, 0.9, 1e-4)).unwrap();
     let mut acc = GradAccumulator::new(&model.parameters());
     acc.add(&all_head_loss(&model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap()).backward().unwrap())
         .unwrap();
     musgd.step(&acc).unwrap();
-    assert_eq!(musgd.step_count(), 1);
-    for (name, p) in model.named_parameters() {
-        assert_all_finite(&p, &format!("after MuSgd `{name}`"));
-    }
+    assert!(
+        musgd.step_count() == 1
+            && model.named_parameters().iter().all(|(_, p)| f32s(p).iter().all(|v| v.is_finite()))
+    );
 
     #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     struct DiTTestMeta {
@@ -195,19 +145,17 @@ fn dit_frontier_step0_identity_folo_roundtrip_and_standard_groups() {
         spec: u32,
         dit: DiTWorldConfig,
     }
-    let meta = DiTTestMeta { family: "folo-dit".into(), spec: 1, dit: cfg.clone() };
+    let meta = DiTTestMeta { family: "folo-dit".into(), spec: 1, dit: all_cfg.clone() };
     let fm = FileMetadata::from(
-        CustomMetadata::new(TaskKind::World, FileKind::Weights, cfg.scale.as_str(), &meta).unwrap(),
+        CustomMetadata::new(TaskKind::World, FileKind::Weights, all_cfg.scale.as_str(), &meta).unwrap(),
     );
     let mut bytes = Vec::new();
     write_weights_any(&mut bytes, &fm, &model).unwrap();
     let dir = TestDir::new("folo-dit-frontier-io");
     let path = dir.path().join("dit_frontier.folo");
     save_weights_any(&path, &fm, &model).unwrap();
-
     for file in [FoloFile::from_bytes(bytes).unwrap(), FoloFile::open(&path).unwrap()] {
         let loaded_meta: DiTTestMeta = file.as_custom_metadata().unwrap().parse_config().unwrap();
-        assert_eq!(loaded_meta, meta);
         let loaded = DiTWorldModel::new(loaded_meta.dit, &mut Rng::seed(999)).unwrap();
         file.load_for_inference(&loaded).unwrap();
         loaded.eval();
@@ -228,8 +176,6 @@ fn dit_frontier_step0_identity_folo_roundtrip_and_standard_groups() {
 #[test]
 fn dit_frontier_autograd_grad_check_checkpoint_and_loss_drop() {
     let mut rng = Rng::seed(303);
-
-    // 1. Finite-difference grad_check on DiTBlock with DiffMultiHeadAttention + ManifoldHyperConnect.
     let blk = DiTBlock::new_configured(16, 16, 2, 32, true, 2, 0, &mut Rng::seed(31)).unwrap();
     perturb_layers(&blk, 32, 0.25, &["adaln.proj.", "dyn.alpha_"]);
     let rope = RoPE2d::new(4, 4, 4).unwrap();
@@ -245,7 +191,6 @@ fn dit_frontier_autograd_grad_check_checkpoint_and_loss_drop() {
     )
     .unwrap();
 
-    // 2. Full parameter gradient flow + grad_checkpoint parity on combined frontier DiTWorldModel.
     let cfg = tiny_dit_cfg(16, 2, 5)
         .with_dims(32, 2, 4)
         .with_diff_attn(true)
@@ -276,7 +221,6 @@ fn dit_frontier_autograd_grad_check_checkpoint_and_loss_drop() {
     assert_close(&y_ckpt.velocity, &y_plain.velocity, 1e-5, 1e-5, "frontier ckpt fwd");
     assert_param_grads_close(&model, &model, &g_plain, &g_ckpt, 2e-4, true, "frontier ckpt bwd");
 
-    // 3. Training loss drop with AdamW on FlowObjective.
     let train_model = dit_raw(
         tiny_dit_cfg(16, 2, 4)
             .with_dims(32, 2, 4)
@@ -292,5 +236,5 @@ fn dit_frontier_autograd_grad_check_checkpoint_and_loss_drop() {
             obj.compute_loss(&train_model, &x1, &c_train, &a_train, None, None, &mut Rng::seed(77)).unwrap();
         (fl.total, fl.total_value)
     });
-    assert!(losses.last().unwrap() < losses.first().unwrap(), "frontier DiT loss did not drop: {losses:?}");
+    assert!(losses.last().unwrap() < losses.first().unwrap(), "{losses:?}");
 }

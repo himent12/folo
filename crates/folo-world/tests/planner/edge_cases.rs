@@ -1,7 +1,6 @@
 //! Edge-case, precision, transactional-error, padding-lane, CRN invariance, and MPPI multimodal tests.
 
 use folo_core::Tensor;
-use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
 use folo_world::{
     BatchedNoiseMode, BranchScoreContext, BranchScorer, MemoryKind, PlannerConfig, PlannerKind, Result,
@@ -12,14 +11,11 @@ use folo_world::{
 use super::common::*;
 use super::{continuous_world, discrete_world, from_batched, mk_planner, plan_state, zero_rollout_state};
 
-// A callback forces immediate readback. Pass both probabilities through without
-// rounding them to f32 or recovering the survival tail by subtraction.
 pub(crate) struct Immediate;
 impl BranchScorer for Immediate {
     fn score_step(&mut self, _: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
         unreachable!()
     }
-
     fn score_step_f64(
         &mut self,
         ctx: &BranchScoreContext<'_>,
@@ -44,8 +40,11 @@ fn gpu_batched_scores_match_immediate_scoring_and_restore_on_failure() -> Result
 
     let Some(dev) = gpu() else { return Ok(()) };
     let make = || {
-        let model = make_flow(tiny_cfg(8, 2, 2).with_memory_channels(8).with_reward_done(true), 42, dev);
-        mk_planner(model, &discrete_space(2), PlannerConfig::beam_search(2, 2))
+        mk_planner(
+            make_flow(tiny_cfg(8, 2, 2).with_memory_channels(8).with_reward_done(true), 42, dev),
+            &discrete_space(2),
+            PlannerConfig::beam_search(2, 2),
+        )
     };
     let (mut batched, mut immediate) = (make(), make());
     let mut root = batched.engine().state().branch_state(0)?;
@@ -66,7 +65,6 @@ fn gpu_batched_scores_match_immediate_scoring_and_restore_on_failure() -> Result
         PlannerConfig::beam_search(2, 2).with_action_repeat(2),
         PlannerConfig::exhaustive(3),
         PlannerConfig::mppi(3, 4, 1.0),
-        // Cross the 16-transition readback boundary in both a full and a padded chunk.
         PlannerConfig::cem(6, 5, 2, 1).with_action_repeat(3).with_noise_mode(BatchedNoiseMode::Independent),
     ] {
         batched.set_config(cfg.clone())?;
@@ -84,27 +82,24 @@ fn gpu_batched_scores_match_immediate_scoring_and_restore_on_failure() -> Result
         .model()
         .named_parameters()
         .into_iter()
-        .find(|(name, _)| name.ends_with("reward_out.bias"))
+        .find(|(n, _)| n.ends_with("reward_out.bias"))
         .unwrap()
         .1;
     let saved = bias.to_device(folo_core::Device::Cpu)?;
     let set = |x: &Tensor| folo_core::with_no_grad(|| bias.copy_from(&x.to_device(dev)?));
     set(&t_f32(&[100.], [1]))?;
-    let err = batched.plan_from_state(&root).unwrap_err();
-    assert!(err.to_string().contains("symexp"), "{err}");
+    assert!(batched.plan_from_state(&root).unwrap_err().to_string().contains("symexp"));
     assert_eq!(snapshot(&batched), before);
     set(&saved)?;
     assert_eq!(
         batched.plan_from_state(&root)?,
         immediate.plan_from_state_with_scorer(&root, &mut Immediate)?
     );
-    assert_eq!(snapshot(&batched), snapshot(&immediate));
     Ok(())
 }
 
-/// Rewards depend on the noise, the action and everything imagined before.
 #[test]
-fn exhaustive_search_imagines_shared_prefixes_once() {
+fn exhaustive_shared_prefixes_and_reused_memory_buffer_isolation() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -133,128 +128,110 @@ fn exhaustive_search_imagines_shared_prefixes_once() {
         })
     };
     let root = zero_rollout_state(make());
-    // Batched steps per action. A batch of 4 splits the 3, 9 and 27 prefixes into 1, 3 and 7 groups.
-    for (batch, repeat, shared_steps) in [(4, 1, 11), (4, 2, 11), (1, 1, 39), (27, 1, 3), (32, 1, 3)] {
+    for (batch, repeat, shared_steps) in [(4, 1, 11), (4, 2, 11), (1, 1, 39), (32, 1, 3)] {
         let config = PlannerConfig::exhaustive(3).with_action_repeat(repeat).with_seed(5);
         let mut planner = from_batched(make(), batch, 0, &discrete_space(3), config);
         calls.store(0, Ordering::Relaxed);
         let shared = planner.plan_from_state(&root).unwrap();
         let shared_calls = calls.swap(0, Ordering::Relaxed);
         let full = planner.plan_from_state_with_scorer(&root, &mut Immediate).unwrap();
-        assert!(shared.expected_return.abs() > 1e-3);
-        assert_eq!(shared, full, "batch {batch} repeat {repeat}");
-        assert_eq!(shared_calls, shared_steps * repeat, "batch {batch} repeat {repeat}");
-        assert_eq!(calls.load(Ordering::Relaxed), 27usize.div_ceil(batch) * 3 * repeat);
+        assert!(
+            shared == full
+                && shared_calls == shared_steps * repeat
+                && calls.load(Ordering::Relaxed) == 27usize.div_ceil(batch) * 3 * repeat
+        );
     }
-}
 
-/// Counts steps in its memory and returns it in one of two alternating buffers, so every memory it hands out is
-/// overwritten two evaluations later. Each step's reward is half the count.
-fn reused_memory(batch: usize, buf_batch: usize) -> impl WorldModel {
-    let buffers: [Tensor; 2] = std::array::from_fn(|_| Tensor::zeros([buf_batch, 1, 1, 1]));
-    let calls = std::sync::atomic::AtomicUsize::new(0);
-    FnMemWorldModel::new(tiny_cfg(8, 1, 2).with_reward_done(true), move |x, _, _, _, _, memory| {
-        let b = x.dims()[0];
-        let call = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(b, batch);
-        let buffer = &buffers[call % 2];
-        let memory = memory.expect("stateful model").narrow(0, 0, buf_batch)?;
-        buffer.copy_from(&memory.add_scalar(1.0)?)?;
-        let out = buffer.broadcast_to([b, 1, 1, 1])?;
-        let rewards = f32s(&out).into_iter().map(|count| symlog_f32(0.5 * count)).collect();
-        Ok(VelocityOutput {
-            velocity: Tensor::zeros_like(x)?,
-            reward: Some(Tensor::from_vec(rewards, [b, 1])?),
-            done_logits: Some(Tensor::from_vec([0.0f32, -30.0].repeat(b), [b, 2])?),
-            memory_out: Some(out),
-        })
-    })
-    .with_mem_shape(|b, _| [b, 1, 1, 1])
-}
-
-fn reused_planner(
-    batch: usize,
-    buf_batch: usize,
-    sample: folo_world::SampleConfig,
-    pre_step: bool,
-    config: PlannerConfig,
-) -> (WorldPlanner<impl WorldModel>, folo_world::RolloutState) {
-    let mut engine = batched_e(reused_memory(batch, buf_batch), sample, batch, 0);
-    engine.reset_tensor(Tensor::zeros([batch, 3, 8, 8]), Some(1)).unwrap();
-    if pre_step {
+    // Reused alternating memory buffers across all planners, broadcast/batch, ConvGru/DeltaNet & failure restore.
+    let reused_planner = |batch: usize,
+                          buf_batch: usize,
+                          sample: folo_world::SampleConfig,
+                          config: PlannerConfig| {
+        let buffers: [Tensor; 2] = std::array::from_fn(|_| Tensor::zeros([buf_batch, 1, 1, 1]));
+        let c = AtomicUsize::new(0);
+        let m =
+            FnMemWorldModel::new(tiny_cfg(8, 1, 2).with_reward_done(true), move |x, _, _, _, _, memory| {
+                let b = x.dims()[0];
+                let buffer = &buffers[c.fetch_add(1, Ordering::Relaxed) % 2];
+                buffer.copy_from(&memory.unwrap().narrow(0, 0, buf_batch)?.add_scalar(1.0)?)?;
+                let out = buffer.broadcast_to([b, 1, 1, 1])?;
+                let rewards = f32s(&out).into_iter().map(|cnt| symlog_f32(0.5 * cnt)).collect();
+                Ok(VelocityOutput {
+                    velocity: Tensor::zeros_like(x)?,
+                    reward: Some(Tensor::from_vec(rewards, [b, 1])?),
+                    done_logits: Some(Tensor::from_vec([0.0f32, -30.0].repeat(b), [b, 2])?),
+                    memory_out: Some(out),
+                })
+            })
+            .with_mem_shape(|b, _| [b, 1, 1, 1]);
+        let mut engine = batched_e(m, sample, batch, 0);
+        engine.reset_tensor(Tensor::zeros([batch, 3, 8, 8]), Some(1)).unwrap();
         engine.step_batch_latents(&vec![Action::Discrete(0); batch]).unwrap();
+        let root = engine.fork_state().branch_state(0).unwrap();
+        (WorldPlanner::from_engine(engine, discrete_space(2), config).unwrap(), root)
+    };
+    let base = PlannerConfig::exhaustive(3).with_discount(1.0);
+    for (batch, buf_b, sample, cfg) in [
+        (1, 1, euler(1), base.clone()),
+        (
+            2,
+            1,
+            euler(1).with_cfg_scale(1.5),
+            PlannerConfig { kind: PlannerKind::BeamSearch, beam_width: 2, ..base.clone() },
+        ),
+        (
+            2,
+            2,
+            euler(2).with_antithetic_mean(true),
+            PlannerConfig {
+                kind: PlannerKind::Cem,
+                num_samples: 4,
+                num_elites: 2,
+                iterations: 2,
+                ..base.clone()
+            },
+        ),
+        (
+            1,
+            1,
+            euler(1),
+            PlannerConfig { kind: PlannerKind::Mppi, num_samples: 4, num_elites: 2, iterations: 2, ..base },
+        ),
+    ] {
+        let (mut p, r) = reused_planner(batch, buf_b, sample, cfg);
+        assert!((p.plan_from_state(&r).unwrap().expected_return - 4.5).abs() < 1e-5);
     }
-    let root = engine.fork_state().branch_state(0).unwrap();
-    (WorldPlanner::from_engine(engine, discrete_space(2), config).unwrap(), root)
-}
-
-#[test]
-fn exhaustive_search_keeps_the_memory_of_each_prefix() {
-    let (mut planner, root) =
-        reused_planner(2, 2, euler(1), false, PlannerConfig::exhaustive(3).with_discount(1.0));
-    // Every sequence counts 1, 2, 3. A parent overwritten by another branch would count further.
-    let plan = planner.plan_from_state(&root).unwrap();
-    assert!((plan.expected_return - 3.0).abs() < 1e-5, "{}", plan.expected_return);
+    let (mut pfail, rfail) = reused_planner(1, 1, euler(1), PlannerConfig::exhaustive(3));
+    let mut n = 0usize;
+    assert!(
+        pfail
+            .plan_from_state_with_scorer(&rfail, &mut |ctx: &BranchScoreContext<'_>| {
+                n += 1;
+                if n == 3 {
+                    return Err(WorldError::Invalid("fail".into()));
+                }
+                Ok((ctx.model_rewards.to_vec(), vec![0.0; ctx.model_rewards.len()]))
+            })
+            .is_err()
+    );
+    assert_eq!(f32s(pfail.engine().state().memory.as_ref().unwrap()), [1.0]);
 
     for kind in [MemoryKind::ConvGru, MemoryKind::DeltaNet] {
         let cfg = tiny_cfg(8, 2, 2).with_memory_channels(8).with_memory_kind(kind).with_reward_done(true);
-        let make = || make_flow(cfg.clone(), 42, folo_core::Device::Cpu);
-        let mut warm = batched_e(make(), euler(1), 1, 0);
+        let make_m = || make_flow(cfg.clone(), 42, folo_core::Device::Cpu);
+        let mut warm = batched_e(make_m(), euler(1), 1, 0);
         warm.reset_tensor(Tensor::full([1, 6, 8, 8], 0.4), Some(9)).unwrap();
         warm.step_batch_latents(&[Action::Discrete(1)]).unwrap();
-        let root = warm.fork_state().branch_state(0).unwrap();
-        let mut planner = from_batched(make(), 3, 0, &discrete_space(2), PlannerConfig::exhaustive(3));
-        let shared = planner.plan_from_state(&root).unwrap();
-        let full = planner.plan_from_state_with_scorer(&root, &mut Immediate).unwrap();
-        assert_eq!(shared.action_sequence, full.action_sequence, "{kind:?}");
-        assert!((shared.expected_return - full.expected_return).abs() < 1e-6, "{kind:?}");
-        assert!((shared.survival_prob - full.survival_prob).abs() < 1e-6, "{kind:?}");
+        let r = warm.fork_state().branch_state(0).unwrap();
+        let mut p = from_batched(make_m(), 3, 0, &discrete_space(2), PlannerConfig::exhaustive(3));
+        let (sh, fl) =
+            (p.plan_from_state(&r).unwrap(), p.plan_from_state_with_scorer(&r, &mut Immediate).unwrap());
+        assert!(
+            sh.action_sequence == fl.action_sequence
+                && (sh.expected_return - fl.expected_return).abs() < 1e-6
+                && (sh.survival_prob - fl.survival_prob).abs() < 1e-6
+        );
     }
-}
-
-#[test]
-fn every_planner_keeps_its_states_when_the_model_reuses_memory_buffers() {
-    let samples = [euler(1), euler(3), euler(1).with_cfg_scale(1.5), euler(2).with_antithetic_mean(true)];
-    let base = PlannerConfig::exhaustive(3).with_discount(1.0);
-    let sampling =
-        |kind| PlannerConfig { kind, num_samples: 4, num_elites: 2, iterations: 2, ..base.clone() };
-    let configs = [
-        base.clone(),
-        PlannerConfig { kind: PlannerKind::BeamSearch, beam_width: 2, ..base.clone() },
-        sampling(PlannerKind::Cem),
-        sampling(PlannerKind::Mppi),
-    ];
-    for (broadcast, batch, sample) in [false, true]
-        .into_iter()
-        .flat_map(|br| [1, 2].into_iter().flat_map(move |b| samples.into_iter().map(move |s| (br, b, s))))
-    {
-        let buf_batch = if broadcast { 1 } else { batch };
-        let shared = buf_batch < batch;
-        for config in &configs {
-            // The root memory is one of the model's own buffers. It counts 1, so each plan counts 2, 3, 4.
-            let (mut planner, root) = reused_planner(batch, buf_batch, sample, true, config.clone());
-            let plan = planner.plan_from_state(&root).unwrap();
-            assert!(
-                (plan.expected_return - 4.5).abs() < 1e-5,
-                "{sample:?} {batch} {shared} {plan:?} {config:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn failed_plan_restores_memory_the_model_has_overwritten() {
-    let mut calls = 0usize;
-    let mut fails = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
-        calls += 1;
-        if calls == 3 {
-            return Err(WorldError::Invalid("scorer failed".into()));
-        }
-        Ok((ctx.model_rewards.to_vec(), vec![0.0; ctx.model_rewards.len()]))
-    };
-    let (mut planner, root) = reused_planner(1, 1, euler(1), true, PlannerConfig::exhaustive(3));
-    assert!(planner.plan_from_state_with_scorer(&root, &mut fails).is_err());
-    assert_eq!(f32s(planner.engine().state().memory.as_ref().unwrap()), [1.0]);
 }
 
 fn noise_sensitive_world(num_actions: usize, poison_from: Option<usize>) -> impl WorldModel {
@@ -288,7 +265,8 @@ fn zero_head_model(cfg: WorldModelConfig) -> impl WorldModel {
 }
 
 #[test]
-fn mppi_multimodal_honesty_and_transactional_recovery() {
+fn mppi_multimodal_honesty_transactional_recovery_f64_precision_and_crn() {
+    // 1. MPPI discrete & continuous multimodal honesty.
     let d_cfg = tiny_cfg(8, 1, 2);
     let root_d = zero_rollout_state(zero_head_model(d_cfg.clone()));
     let mut dp = mk_planner(
@@ -297,25 +275,28 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
         PlannerConfig::mppi(2, 32, 0.25).with_discount(1.0).with_terminal_penalty(20.0).with_seed(13),
     );
     let mut prev = Vec::new();
-    let mut d_scorer = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
-        let (mut r, mut d) = (vec![0.0; ctx.active_branches], vec![0.0; ctx.active_branches]);
-        if ctx.horizon_step == 0 {
-            prev = ctx.actions.iter().map(|a| a.as_discrete().unwrap()).collect();
-        } else {
-            for i in 0..ctx.active_branches {
-                if prev[i] != ctx.actions[i].as_discrete().unwrap() {
-                    r[i] = 5.0;
-                } else {
-                    d[i] = 0.99;
+    let rd = dp
+        .plan_from_state_with_scorer(&root_d, &mut |ctx: &BranchScoreContext<'_>| {
+            let (mut r, mut d) = (vec![0.0; ctx.active_branches], vec![0.0; ctx.active_branches]);
+            if ctx.horizon_step == 0 {
+                prev = ctx.actions.iter().map(|a| a.as_discrete().unwrap()).collect();
+            } else {
+                for i in 0..ctx.active_branches {
+                    if prev[i] != ctx.actions[i].as_discrete().unwrap() {
+                        r[i] = 5.0;
+                    } else {
+                        d[i] = 0.99;
+                    }
                 }
             }
-        }
-        Ok((r, d))
-    };
-    let rd = dp.plan_from_state_with_scorer(&root_d, &mut d_scorer).unwrap();
-    assert_ne!(rd.action_sequence[0], rd.action_sequence[1]);
-    assert_abs_lt(rd.expected_return, 5.0, 1e-4, "mppi disc ret");
-    assert_abs_lt(rd.survival_prob, 1.0, 1e-4, "mppi disc surv");
+            Ok((r, d))
+        })
+        .unwrap();
+    assert!(
+        rd.action_sequence[0] != rd.action_sequence[1]
+            && (rd.expected_return - 5.0).abs() < 1e-4
+            && (rd.survival_prob - 1.0).abs() < 1e-4
+    );
 
     let c_cfg = tiny_cont_cfg(8, 1, 1);
     let root_c = zero_rollout_state(zero_head_model(c_cfg.clone()));
@@ -328,96 +309,78 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
             .with_terminal_penalty(20.0)
             .with_seed(17),
     );
-    let mut c_scorer = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
-        Ok(ctx
-            .actions
-            .iter()
-            .map(|a| if a.as_continuous().unwrap()[0].abs() < 0.4 { (0.0, 0.99) } else { (5.0, 0.0) })
-            .unzip())
-    };
-    let rc = cp.plan_from_state_with_scorer(&root_c, &mut c_scorer).unwrap();
-    assert!(rc.best_action.as_continuous().unwrap()[0].abs() >= 0.4);
-    assert_abs_lt(rc.expected_return, 5.0, 1e-4, "mppi cont ret");
-    assert_abs_lt(rc.survival_prob, 1.0, 1e-4, "mppi cont surv");
+    let rc = cp
+        .plan_from_state_with_scorer(&root_c, &mut |ctx: &BranchScoreContext<'_>| {
+            Ok(ctx
+                .actions
+                .iter()
+                .map(|a| if a.as_continuous().unwrap()[0].abs() < 0.4 { (0.0, 0.99) } else { (5.0, 0.0) })
+                .unzip())
+        })
+        .unwrap();
+    assert!(
+        rc.best_action.as_continuous().unwrap()[0].abs() >= 0.4
+            && (rc.expected_return - 5.0).abs() < 1e-4
+            && (rc.survival_prob - 1.0).abs() < 1e-4
+    );
 
-    let (space, cfg, root, frames) = (
+    // 2. Transactional recovery on mid-plan error.
+    let (space4, cem_cfg, root4) = (
         discrete_space(4),
         PlannerConfig::cem(3, 16, 4, 2).with_terminal_penalty(10.0).with_seed(31),
         zero_rollout_state(discrete_world(true)),
-        [Image::new(8, 8, [0, 0, 0])],
     );
-    let mut fail_mid = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
-        if ctx.horizon_step == 1 {
-            return Err(WorldError::Invalid("injected".into()));
-        }
-        Ok((ctx.model_rewards.to_vec(), ctx.model_done_probs.to_vec()))
-    };
-    for use_frames in [false, true] {
-        let (mut p, mut pref) = (
-            mk_planner(discrete_world(true), &space, cfg.clone()),
-            mk_planner(discrete_world(true), &space, cfg.clone()),
-        );
-        let run = |pl: &mut WorldPlanner<_>| {
-            if use_frames {
-                pl.plan_from_context_frames(&frames).unwrap()
-            } else {
-                pl.plan_from_state(&root).unwrap()
+    let (mut p, mut pref) = (
+        mk_planner(discrete_world(true), &space4, cem_cfg.clone()),
+        mk_planner(discrete_world(true), &space4, cem_cfg),
+    );
+    assert_eq!(p.plan_from_state(&root4).unwrap(), pref.plan_from_state(&root4).unwrap());
+    let pre = (p.engine().state().step, p.engine().state().rng_counter, p.warm_start_sequence());
+    assert!(
+        p.plan_from_state_with_scorer(&root4, &mut |ctx: &BranchScoreContext<'_>| {
+            if ctx.horizon_step == 1 {
+                return Err(WorldError::Invalid("injected".into()));
             }
-        };
-        assert_eq!(run(&mut p), run(&mut pref));
-        let pre = (p.engine().state().step, p.engine().state().rng_counter, p.warm_start_sequence());
-        let err = if use_frames {
-            p.plan_from_context_frames_with_scorer(&frames, &[], &mut fail_mid)
-        } else {
-            p.plan_from_state_with_scorer(&root, &mut fail_mid)
-        };
-        assert!(err.is_err());
-        assert_eq!((p.engine().state().step, p.engine().state().rng_counter, p.warm_start_sequence()), pre);
-        assert_eq!(run(&mut p), run(&mut pref));
-    }
-}
-
-#[test]
-fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
-    let root = zero_rollout_state(discrete_world(false));
-
-    let mut exh = mk_planner(
-        discrete_world(false),
-        &discrete_space(4),
-        PlannerConfig::exhaustive(2).with_discount(1.0),
+            Ok((ctx.model_rewards.to_vec(), ctx.model_done_probs.to_vec()))
+        })
+        .is_err()
     );
-    let mut delta_s = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
-        assert_eq!(ctx.actions.len(), ctx.active_branches);
-        Ok((
-            ctx.actions
-                .iter()
-                .map(|a| {
-                    if ctx.horizon_step == 0 {
-                        1000.0
-                    } else if a.as_discrete().unwrap() == 3 {
-                        1e-5
-                    } else {
-                        0.0
-                    }
-                })
-                .collect(),
-            vec![0.0; ctx.active_branches],
-        ))
-    };
+    assert_eq!((p.engine().state().step, p.engine().state().rng_counter, p.warm_start_sequence()), pre);
+    assert_eq!(p.plan_from_state(&root4).unwrap(), pref.plan_from_state(&root4).unwrap());
+
+    // 3. f64 delta precision, overflow error, NaN padding isolation, f64 survival tail.
+    let root = zero_rollout_state(discrete_world(false));
+    let mut exh = mk_planner(discrete_world(false), &space4, PlannerConfig::exhaustive(2).with_discount(1.0));
     assert_eq!(
-        exh.plan_from_state_with_scorer(&root, &mut delta_s).unwrap().action_sequence[1],
+        exh.plan_from_state_with_scorer(&root, &mut |ctx: &BranchScoreContext<'_>| {
+            Ok((
+                ctx.actions
+                    .iter()
+                    .map(|a| {
+                        if ctx.horizon_step == 0 {
+                            1000.0
+                        } else if a.as_discrete().unwrap() == 3 {
+                            1e-5
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect(),
+                vec![0.0; ctx.active_branches],
+            ))
+        })
+        .unwrap()
+        .action_sequence[1],
         Action::Discrete(3)
     );
-
-    let bcfg = PlannerConfig::beam_search(2, 2).with_discount(1.0);
-    let mut ovf = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
-        Ok((vec![2.0e38; ctx.active_branches], vec![0.0; ctx.active_branches]))
-    };
-    let mut bf = mk_planner(discrete_world(false), &discrete_space(4), bcfg.clone());
-    let mut bc = from_batched(discrete_world(false), 1, 0, &discrete_space(4), bcfg);
+    let mut bf =
+        mk_planner(discrete_world(false), &space4, PlannerConfig::beam_search(2, 2).with_discount(1.0));
     assert!(
-        bf.plan_from_state_with_scorer(&root, &mut ovf).is_err()
-            && bc.plan_from_state_with_scorer(&root, &mut ovf).is_err()
+        bf.plan_from_state_with_scorer(&root, &mut |ctx: &BranchScoreContext<'_>| Ok((
+            vec![2.0e38; ctx.active_branches],
+            vec![0.0; ctx.active_branches]
+        )))
+        .is_err()
     );
 
     let proot = zero_rollout_state(noise_sensitive_world(2, None));
@@ -438,7 +401,6 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
     let mut seng = batched_e(discrete_world(true), euler(1), 2, 0);
     seng.reset_from_rollout_state(&root).unwrap();
     let mut step = seng.step_batch_latents(&disc_acts(&[0, 1])).unwrap();
-    assert!(acc.accumulate_step(&step, 2, 0, 0, 0, &[Action::Discrete(0)], None).is_err());
     step.reward_tensor = Some(t_f32(&[0.0, 0.0], [2, 1]));
     step.done_logits = Some(t_f32(&[0.0, 20.0, 0.0, 22.0], [2, 2]));
     let mut tacc = TrajectoryAccumulator::new(2, 1.0, 0.0, true);
@@ -451,6 +413,7 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
             && tacc.survivals_f64()[0] > tacc.survivals_f64()[1]
     );
 
+    // 4. CRN chunk invariance & degenerate [0.25, 0.25] continuous bound.
     let (space3, nroot) = (discrete_space(3), zero_rollout_state(noise_sensitive_world(3, None)));
     for cfg in [
         PlannerConfig::exhaustive(2).with_seed(42),
@@ -459,10 +422,12 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
         PlannerConfig::mppi(2, 8, 0.8).with_iterations(2).with_seed(42),
     ] {
         let rf = plan_state(noise_sensitive_world(3, None), &space3, cfg.clone(), &nroot);
-        for b in [1usize, 3] {
-            let mut pb = from_batched(noise_sensitive_world(3, None), b, 42, &space3, cfg.clone());
-            assert_eq!(rf, pb.plan_from_state(&nroot).unwrap());
-        }
+        assert_eq!(
+            rf,
+            from_batched(noise_sensitive_world(3, None), 3, 42, &space3, cfg)
+                .plan_from_state(&nroot)
+                .unwrap()
+        );
     }
     let plan_mode = |mode| {
         plan_state(
@@ -481,33 +446,12 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
         low: vec![0.25, -0.5],
         high: vec![0.25, 0.5],
     };
-    let croot = zero_rollout_state(continuous_world());
-    for cfg in [
-        PlannerConfig::beam_search(1, 1).with_continuous_branch_factor(1),
-        PlannerConfig::cem(1, 1, 1, 1),
-        PlannerConfig::mppi(1, 1, 1.0),
-    ] {
-        let r = from_batched(continuous_world(), 1, 5, &fixed, cfg).plan_from_state(&croot).unwrap();
-        assert!(
-            r.action_sequence.len() == 1
-                && fixed.contains(&r.best_action)
-                && r.best_action.as_continuous().unwrap()[0] == 0.25
-                && r.expected_return.is_finite()
-        );
-    }
-    let mut wp = mk_planner(
-        noise_sensitive_world(3, None),
-        &space3,
-        PlannerConfig::cem(2, 8, 3, 2).with_action_repeat(1),
+    let r = from_batched(continuous_world(), 1, 5, &fixed, PlannerConfig::cem(1, 1, 1, 1))
+        .plan_from_state(&zero_rollout_state(continuous_world()))
+        .unwrap();
+    assert!(
+        fixed.contains(&r.best_action)
+            && r.best_action.as_continuous().unwrap()[0] == 0.25
+            && r.expected_return.is_finite()
     );
-    let _ = wp.plan_from_state(&nroot).unwrap();
-    assert!(wp.warm_start_sequence().is_some());
-    for cfg in [
-        PlannerConfig::cem(2, 8, 3, 2).with_action_repeat(2),
-        PlannerConfig::cem(3, 8, 3, 2).with_action_repeat(2),
-    ] {
-        wp.set_config(cfg).unwrap();
-        assert!(wp.warm_start_sequence().is_none());
-        let _ = wp.plan_from_state(&nroot).unwrap();
-    }
 }

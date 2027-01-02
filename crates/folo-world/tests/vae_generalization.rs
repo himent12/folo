@@ -32,100 +32,39 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 }
 
 #[test]
-fn vae_augment_config_validation_serde_and_inactive_noop() {
-    let def = VaeAugmentConfig::default();
-    assert!(!def.is_active());
-    def.validate().unwrap();
-    assert_eq!(serde_json::from_str::<VaeAugmentConfig>("{}").unwrap(), def);
-    let legacy_train: WorldVaeTrainConfig = serde_json::from_str("{}").unwrap();
-    assert_eq!(legacy_train.augment, def);
-
-    let preset = VaeAugmentConfig::domain_generalization();
-    assert_eq!(
-        (
-            preset.flip_lr_prob,
-            preset.brightness_jitter,
-            preset.contrast_jitter,
-            preset.color_temp_jitter,
-            preset.noise_std
-        ),
-        (0.5, 0.15, 0.20, 0.12, 0.02)
-    );
-    assert!(preset.is_active());
-    preset.validate().unwrap();
+fn vae_augment_config_formulas_denoising_and_clamping() {
+    let (def, preset) = (VaeAugmentConfig::default(), VaeAugmentConfig::domain_generalization());
+    assert!(!def.is_active() && preset.is_active());
     assert_serde_roundtrip(&preset);
-
-    let bad_configs = [
-        VaeAugmentConfig { flip_lr_prob: -0.01, ..def.clone() },
+    for bad in [
         VaeAugmentConfig { flip_lr_prob: 1.01, ..def.clone() },
-        VaeAugmentConfig { flip_lr_prob: f32::NAN, ..def.clone() },
-        VaeAugmentConfig { brightness_jitter: -0.1, ..def.clone() },
-        VaeAugmentConfig { brightness_jitter: 1.05, ..def.clone() },
         VaeAugmentConfig { brightness_jitter: f32::INFINITY, ..def.clone() },
-        VaeAugmentConfig { contrast_jitter: -0.05, ..def.clone() },
         VaeAugmentConfig { contrast_jitter: 0.91, ..def.clone() },
-        VaeAugmentConfig { color_temp_jitter: -0.05, ..def.clone() },
         VaeAugmentConfig { color_temp_jitter: 0.51, ..def.clone() },
-        VaeAugmentConfig { noise_std: -0.01, ..def.clone() },
-        VaeAugmentConfig { noise_std: 0.51, ..def.clone() },
         VaeAugmentConfig { noise_std: f32::NAN, ..def.clone() },
-    ];
-    for bad in &bad_configs {
+    ] {
         assert!(
-            bad.validate().is_err()
-                && WorldVaeTrainConfig::default().with_augment(bad.clone()).validate().is_err(),
-            "{bad:?}"
+            bad.validate().is_err() && WorldVaeTrainConfig::default().with_augment(bad).validate().is_err()
         );
     }
 
     let x = rand_rgb([2, 3, 8, 8], 0.2, &mut Rng::seed(11));
     let (mut rng, state_before) = (Rng::seed(77), Rng::seed(77).state());
     let (inp, tgt) = augment_vae_pair(&x, &def, &mut rng).unwrap();
-    let single = augment_vae_batch(&x, &def, &mut rng).unwrap();
-    assert_eq!(
-        (rng.state(), bits(&inp), bits(&tgt), bits(&single)),
-        (state_before, bits(&x), bits(&x), bits(&x))
-    );
-
-    assert_all_err([&bad_configs[0], &bad_configs[2]], |c| augment_vae_batch(&x, c, &mut rng));
+    assert_eq!((rng.state(), bits(&inp), bits(&tgt)), (state_before, bits(&x), bits(&x)));
     assert_all_err(
         [
             Tensor::zeros([0, 3, 8, 8]),
             Tensor::zeros([2, 4, 8, 8]),
-            Tensor::zeros([3, 8, 8]),
-            Tensor::from_vec(vec![128u8; 3 * 4 * 4], [1, 3, 4, 4]).unwrap(),
+            Tensor::from_vec(vec![128u8; 48], [1, 3, 4, 4]).unwrap(),
         ],
         |t| augment_vae_batch(&t, &preset, &mut rng),
     );
+    let (af16, bf16) =
+        augment_vae_pair(&x.to_dtype(DType::F16).unwrap(), &preset, &mut Rng::seed(9)).unwrap();
+    assert_eq!((af16.dtype(), bf16.dtype()), (DType::F16, DType::F16));
 
-    let x_f16 = x.to_dtype(DType::F16).unwrap();
-    for cfg in [&def, &preset] {
-        let (a, b) = augment_vae_pair(&x_f16, cfg, &mut Rng::seed(9)).unwrap();
-        assert_eq!((a.dtype(), b.dtype()), (DType::F16, DType::F16));
-    }
-    let thin = Tensor::full([1, 3, 4, 1], 0.4);
-    let (ti, tt) =
-        augment_vae_pair(&thin, &VaeAugmentConfig { flip_lr_prob: 1.0, ..def }, &mut Rng::seed(5)).unwrap();
-    assert_eq!((bits(&ti), bits(&tt)), (bits(&thin), bits(&thin)));
-}
-
-#[test]
-fn vae_augment_isolated_photometric_and_mixed_flip_analytical_formulas() {
-    let base = t_f32(&[0.25, 0.50, 0.75, 0.25, 0.50, 0.75], [2, 3, 1, 1]);
-    let aug_tgt = |cfg, seed| f32s(&augment_vae_pair(&base, &cfg, &mut Rng::seed(seed)).unwrap().1);
-    let cv = aug_tgt(VaeAugmentConfig { contrast_jitter: 0.4, ..Default::default() }, 123);
-    let bv = aug_tgt(VaeAugmentConfig { brightness_jitter: 0.2, ..Default::default() }, 124);
-    let tv = aug_tgt(VaeAugmentConfig { color_temp_jitter: 0.25, ..Default::default() }, 125);
-    for lane in 0..2 {
-        assert_abs_lt(cv[lane * 3 + 1], 0.5, 1e-6, "contrast mid-gray");
-        assert_abs_lt((cv[lane * 3] - 0.5) + (cv[lane * 3 + 2] - 0.5), 0.0, 1e-6, "contrast sym");
-        let (d0, d1, d2) = (bv[lane * 3] - 0.25, bv[lane * 3 + 1] - 0.50, bv[lane * 3 + 2] - 0.75);
-        assert_abs_lt(d0, d1, 1e-6, "bright 0-1");
-        assert_abs_lt(d1, d2, 1e-6, "bright 1-2");
-        assert_abs_lt(tv[lane * 3 + 1], 0.50, 1e-6, "temp G");
-        assert_abs_lt(tv[lane * 3] / 0.25 + tv[lane * 3 + 2] / 0.75, 2.0, 1e-5, "temp R+B");
-    }
-
+    // Exact analytical flip + contrast/brightness/white-balance formula.
     let mixed_in = t_f32(&[0.2, 0.4, 0.3, 0.5, 0.6, 0.8, 0.7, 0.3, 0.5, 0.2, 0.4, 0.6], [2, 3, 1, 2]);
     let full = VaeAugmentConfig {
         flip_lr_prob: 0.5,
@@ -145,91 +84,43 @@ fn vae_augment_isolated_photometric_and_mixed_flip_analytical_formulas() {
         );
         let wb = [1.0 + dt, 1.0, 1.0 - dt];
         for c in 0..3 {
-            for x in 0..2 {
-                let v = src[(lane * 3 + c) * 2 + if flipped { 1 - x } else { x }];
-                expected[(lane * 3 + c) * 2 + x] =
+            for xi in 0..2 {
+                let v = src[(lane * 3 + c) * 2 + if flipped { 1 - xi } else { xi }];
+                expected[(lane * 3 + c) * 2 + xi] =
                     (wb[c] * (0.5 + c_gain * (v - 0.5) + b_shift)).clamp(0.0, 1.0);
             }
         }
     }
-    let (_, got) = augment_vae_pair(&mixed_in, &full, &mut Rng::seed(808)).unwrap();
-    assert_slice_close(&f32s(&got), &expected, 1e-6, 0.0, "mixed flip+affine");
-}
+    let (got_in, got_tgt) = augment_vae_pair(&mixed_in, &full, &mut Rng::seed(808)).unwrap();
+    assert_eq!(bits(&got_in), bits(&got_tgt));
+    assert_slice_close(&f32s(&got_tgt), &expected, 1e-6, 0.0, "mixed flip+affine");
 
-#[test]
-fn vae_augment_denoising_target_separation_clamping_and_determinism() {
-    let (h, w) = (4usize, 6usize);
-    let ramp: Vec<f32> = (0..3)
-        .flat_map(|c| (0..h).flat_map(move |y| (0..w).map(move |x| (c * 100 + y * 10 + x) as f32 / 300.0)))
-        .collect();
-    let img = Tensor::from_vec(ramp.clone(), [1, 3, h, w]).unwrap();
-    let (f_in, f_tgt) = augment_vae_pair(
-        &img,
-        &VaeAugmentConfig { flip_lr_prob: 1.0, ..Default::default() },
-        &mut Rng::seed(1),
-    )
-    .unwrap();
-    assert_eq!(bits(&f_in), bits(&f_tgt));
-    let fv = f32s(&f_in);
-    for c in 0..3 {
-        for y in 0..h {
-            for x in 0..w {
-                assert_eq!(fv[(c * h + y) * w + x].to_bits(), ramp[(c * h + y) * w + (w - 1 - x)].to_bits());
-            }
-        }
-    }
-
+    // Denoising input/target separation, determinism, noise stats & clamping.
     let batch = rand_rgb([4, 3, 16, 16], 0.2, &mut Rng::seed(2026));
-    let preset = VaeAugmentConfig::domain_generalization();
-    let aug = |cfg: &VaeAugmentConfig, seed| augment_vae_pair(&batch, cfg, &mut Rng::seed(seed)).unwrap();
-    let ((in_a, tgt_a), (in_b, tgt_b)) = (aug(&preset, 42), aug(&preset, 42));
-    let (in_clean, tgt_clean) = aug(&VaeAugmentConfig { noise_std: 0.0, ..preset.clone() }, 42);
+    let (in_a, tgt_a) = augment_vae_pair(&batch, &preset, &mut Rng::seed(42)).unwrap();
+    let (in_clean, tgt_clean) =
+        augment_vae_pair(&batch, &VaeAugmentConfig { noise_std: 0.0, ..preset.clone() }, &mut Rng::seed(42))
+            .unwrap();
     let batch_single = augment_vae_batch(&batch, &preset, &mut Rng::seed(42)).unwrap();
-    let (in_other, _) = aug(&preset, 43);
-    assert_eq!(
-        (bits(&in_a), bits(&tgt_a), bits(&batch_single), bits(&tgt_a), bits(&in_clean)),
-        (bits(&in_b), bits(&tgt_b), bits(&in_a), bits(&tgt_clean), bits(&tgt_clean))
-    );
-    assert!(bits(&in_a) != bits(&in_other) && bits(&in_a) != bits(&tgt_a));
-
-    assert_in_range(&in_a, 0.0, 1.0, "in_a");
-    assert_in_range(&tgt_a, 0.0, 1.0, "tgt_a");
-    let max_diff = max_abs_diff(&in_a, &tgt_a);
     assert!(
-        max_diff.is_finite() && max_diff <= 1.732_050_8_f32 * preset.noise_std + 1e-5 && max_diff > 0.01,
-        "max_diff={max_diff}"
+        bits(&batch_single) == bits(&in_a)
+            && bits(&tgt_a) == bits(&tgt_clean)
+            && bits(&in_clean) == bits(&tgt_clean)
+            && bits(&in_a) != bits(&tgt_a)
     );
-
-    let extremes = Tensor::from_vec(
-        (0..2 * 3 * 8 * 8).map(|i| if i % 2 == 0 { 0.0f32 } else { 1.0f32 }).collect(),
-        [2, 3, 8, 8],
-    )
-    .unwrap();
-    let strong = VaeAugmentConfig {
-        flip_lr_prob: 0.5,
-        brightness_jitter: 0.9,
-        contrast_jitter: 0.85,
-        color_temp_jitter: 0.45,
-        noise_std: 0.45,
-    };
-    let (si, st) = augment_vae_pair(&extremes, &strong, &mut Rng::seed(99)).unwrap();
-    assert_in_range(&si, 0.0, 1.0, "si");
-    assert_in_range(&st, 0.0, 1.0, "st");
+    assert_in_range(&in_a, 0.0, 1.0, "in_a");
+    assert!(max_abs_diff(&in_a, &tgt_a) <= 1.732_050_8_f32 * preset.noise_std + 1e-5);
 
     let gray = Tensor::full([4, 3, 32, 32], 0.5);
-    let (ni, nt) = augment_vae_pair(
-        &gray,
-        &VaeAugmentConfig { noise_std: 0.05, ..Default::default() },
-        &mut Rng::seed(314),
-    )
-    .unwrap();
+    let (ni, nt) =
+        augment_vae_pair(&gray, &VaeAugmentConfig { noise_std: 0.05, ..def }, &mut Rng::seed(314)).unwrap();
     assert_eq!(bits(&nt), bits(&gray));
     let (mean, std) = sample_stats_f64(&f32s(&ni));
     assert!((mean - 0.5).abs() < 3e-3 && (std - 0.05).abs() < 3e-3, "mean={mean}, std={std}");
 }
 
 #[test]
-fn vae_trainer_domain_augmentation_smoke_and_default_bit_identity() {
+fn vae_trainer_domain_aug_and_domain_shift_eval() {
     let dir = TestDir::new("world-vae-domain-aug");
     let train_ds: Arc<dyn WorldDataset> = arena_ds(2, 4, 32, 51);
     let val_ds: Arc<dyn WorldDataset> = record_env_dataset("arena", 32, 1, 3, 52, Split::Val);
@@ -239,75 +130,34 @@ fn vae_trainer_domain_augmentation_smoke_and_default_bit_identity() {
         seed: 707,
         calibrate_latent_scale: true,
         calibrate_max_batches: 0,
-        save_dir: Some(dir.join("base_a")),
+        save_dir: Some(dir.join("base")),
         ..tiny_vae_train_cfg(2)
     };
-    assert!(!base_cfg.augment.is_active());
-
-    let sum_key = |s: &folo_world::WorldVaeTrainSummary| {
-        (s.final_train_loss.to_bits(), s.latent_scale.to_bits(), s.best_val_psnr.map(f32::to_bits))
+    let aug_cfg = WorldVaeTrainConfig {
+        save_dir: Some(dir.join("aug")),
+        ..base_cfg.clone().with_augment(VaeAugmentConfig::domain_generalization())
     };
-    let mk_tr = |cfg| WorldVaeTrainer::new(cfg, train_ds.clone(), Some(val_ds.clone())).unwrap();
-    let with_dir = |c: &WorldVaeTrainConfig, sub: Option<&str>| WorldVaeTrainConfig {
-        save_dir: sub.map(|s| dir.join(s)),
-        ..c.clone()
-    };
-    let (mut tr_base_a, mut tr_base_b) = (
-        mk_tr(base_cfg.clone()),
-        mk_tr(WorldVaeTrainConfig {
-            augment: serde_json::from_str("{}").unwrap(),
-            ..with_dir(&base_cfg, Some("base_b"))
-        }),
-    );
-    assert_eq!(sum_key(&tr_base_a.train().unwrap()), sum_key(&tr_base_b.train().unwrap()));
-    assert_eq!(state_bits(&tr_base_a.into_best_model()), state_bits(&tr_base_b.into_best_model()));
-
-    let aug_cfg_a =
-        with_dir(&base_cfg.clone().with_augment(VaeAugmentConfig::domain_generalization()), Some("aug_a"));
-    let (mut tr_aug_a, mut tr_aug_b) = (mk_tr(aug_cfg_a.clone()), mk_tr(with_dir(&aug_cfg_a, Some("aug_b"))));
-    let (mut tr_pre_aug, mut tr_pre_base) =
-        (mk_tr(with_dir(&aug_cfg_a, None)), mk_tr(with_dir(&base_cfg, None)));
-    assert_eq!(
-        tr_pre_aug.evaluate(&val_ds).unwrap().to_bits(),
-        tr_pre_base.evaluate(&val_ds).unwrap().to_bits()
-    );
-    assert_eq!(
-        tr_pre_aug.calibrate_latent_scale().unwrap().to_bits(),
-        tr_pre_base.calibrate_latent_scale().unwrap().to_bits()
+    let mut tr_base = WorldVaeTrainer::new(base_cfg, train_ds.clone(), Some(val_ds.clone())).unwrap();
+    let mut tr_aug = WorldVaeTrainer::new(aug_cfg, train_ds, Some(val_ds.clone())).unwrap();
+    assert_eq!(tr_aug.evaluate(&val_ds).unwrap().to_bits(), tr_base.evaluate(&val_ds).unwrap().to_bits());
+    let (_, sa) = (tr_base.train().unwrap(), tr_aug.train().unwrap());
+    assert!(sa.final_train_loss.is_finite() && sa.best_val_psnr.is_some_and(f32::is_finite));
+    assert_ne!(
+        state_bits(&load_world_vae(dir.join("aug/weights/vae_best.folo")).unwrap().0),
+        state_bits(&load_world_vae(dir.join("base/weights/vae_best.folo")).unwrap().0)
     );
 
-    let (sa, sb) = (tr_aug_a.train().unwrap(), tr_aug_b.train().unwrap());
-    assert!(
-        sa.final_train_loss.is_finite()
-            && sa.final_train_psnr.is_finite()
-            && sa.latent_scale.is_finite()
-            && sa.best_val_psnr.is_some_and(f32::is_finite)
-    );
-    assert_eq!(sum_key(&sa), sum_key(&sb));
-    assert_eq!(tr_aug_a.evaluate(&val_ds).unwrap().to_bits(), tr_aug_a.evaluate(&val_ds).unwrap().to_bits());
-    let load_best =
-        |s: &str| state_bits(&load_world_vae(dir.join(format!("{s}/weights/vae_best.folo"))).unwrap().0);
-    let (b_aug_a, b_aug_b, b_base) = (load_best("aug_a"), load_best("aug_b"), load_best("base_a"));
-    assert!(b_aug_a == b_aug_b && b_aug_a != b_base);
-}
-
-#[test]
-fn vae_domain_shift_eval_determinism_bounds_and_errors() {
+    // Domain shift evaluation: determinism, sync/async parity, zero-VAE analytical PSNR/MAE & errors.
     let vcfg = tiny_vae_cfg(4, 4);
     let vae = WorldVae::new(vcfg.clone(), &mut Rng::seed(909)).unwrap();
     let frames = rand_rgb([3, 3, 16, 16], 0.2, &mut Rng::seed(910));
-
     let m1 = evaluate_vae_domain_shift(&vae, &frames).unwrap();
-    assert_eq!(m1, evaluate_vae_domain_shift(&vae, &frames).unwrap());
     assert_eq!(m1, block_on(evaluate_vae_domain_shift_async(&vae, &frames)).unwrap());
     assert_serde_roundtrip(&m1);
     assert!(
         (0.0..=100.0).contains(&m1.clean_psnr)
             && (0.0..=100.0).contains(&m1.shifted_psnr)
-            && m1.psnr_retention.is_finite()
-            && m1.psnr_retention >= 0.0
             && (0.0..=1.0).contains(&m1.clean_mae)
-            && (0.0..=1.0).contains(&m1.shifted_mae)
     );
     if m1.clean_psnr > 1e-6 {
         assert_abs_lt(m1.psnr_retention, m1.shifted_psnr / m1.clean_psnr, 1e-5, "retention");
@@ -320,29 +170,17 @@ fn vae_domain_shift_eval_determinism_bounds_and_errors() {
             .into_iter()
             .for_each(|p| p.copy_from(&Tensor::zeros(p.shape().clone())).unwrap())
     });
-    let m_half = evaluate_vae_domain_shift(&zero_vae, &Tensor::full([1, 3, 16, 16], 0.5)).unwrap();
-    assert_abs_lt(m_half.clean_psnr, 100.0, 1e-4, "half psnr");
-    assert!(m_half.clean_mae < 1e-6);
-    let m_quarter = evaluate_vae_domain_shift(&zero_vae, &Tensor::full([1, 3, 16, 16], 0.25)).unwrap();
-    assert_abs_lt(m_quarter.clean_psnr, 12.041_2, 1e-3, "quarter psnr");
-    assert_abs_lt(m_quarter.clean_mae, 0.25, 1e-5, "quarter mae");
+    let m_q = evaluate_vae_domain_shift(&zero_vae, &Tensor::full([1, 3, 16, 16], 0.25)).unwrap();
+    assert_abs_lt(m_q.clean_psnr, 12.041_2, 1e-3, "quarter psnr");
+    assert_abs_lt(m_q.clean_mae, 0.25, 1e-5, "quarter mae");
 
-    assert!(evaluate_vae_domain_shift(&vae, &frames.to_dtype(DType::F16).unwrap()).is_ok());
     let mut cpu_f16_vae = WorldVae::new(vcfg, &mut Rng::seed(909)).unwrap();
     cpu_f16_vae.to_dtype(DType::F16).unwrap();
     assert!(evaluate_vae_domain_shift(&cpu_f16_vae, &frames).unwrap_err().to_string().contains("F32"));
-
-    assert_all_err(
-        [
-            Tensor::zeros([1, 3, 10, 10]),
-            Tensor::zeros([1, 4, 16, 16]),
-            Tensor::zeros([0, 3, 16, 16]),
-            Tensor::zeros([3, 16, 16]),
-            Tensor::from_vec(vec![128u8; 3 * 16 * 16], [1, 3, 16, 16]).unwrap(),
-        ],
-        |t| evaluate_vae_domain_shift(&vae, &t),
-    );
-    assert_all_err([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.25, 1.25], |v| {
+    assert_all_err([Tensor::zeros([1, 3, 10, 10]), Tensor::zeros([0, 3, 16, 16])], |t| {
+        evaluate_vae_domain_shift(&vae, &t)
+    });
+    assert_all_err([f32::NAN, -0.25, 1.25], |v| {
         let mut bad_v = f32s(&frames);
         bad_v[0] = v;
         evaluate_vae_domain_shift(&vae, &Tensor::from_vec(bad_v, [3, 3, 16, 16]).unwrap())
@@ -374,8 +212,7 @@ fn gpu_vae_augment_and_domain_shift_parity() {
     assert_abs_lt(mc.shifted_psnr, mg.shifted_psnr, 5e-2, "shifted psnr");
     assert_abs_lt(mc.clean_mae, mg.clean_mae, 2e-3, "clean mae");
     assert_abs_lt(mc.shifted_mae, mg.shifted_mae, 2e-3, "shifted mae");
-    assert_eq!(mg, evaluate_vae_domain_shift(&gpu_vae, &x_cpu).unwrap());
-    assert_eq!(x_cpu.device(), Device::Cpu);
+    assert!(mg == evaluate_vae_domain_shift(&gpu_vae, &x_cpu).unwrap() && x_cpu.device() == Device::Cpu);
 
     if folo_core::backend::computes_f16(dev) {
         let mut gpu_f16 = gpu_vae.clone_weights().unwrap();

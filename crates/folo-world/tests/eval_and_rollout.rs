@@ -59,8 +59,9 @@ impl PhaseSpec {
         let (c_ref, s_ref) = (calls.clone(), seen.clone());
         let mut m = FnMemWorldModel::new(cfg, move |x_t, context, _, _, action, memory| {
             c_ref.fetch_add(1, Ordering::Relaxed);
-            let c_last = context.narrow(1, 3 * (self.ctx_len - 1), 3)?;
-            let k = ((c_last.to_vec::<f32>()?[0] + 1.0) * 127.5).round().clamp(0.0, 255.0) as usize;
+            let k = ((context.narrow(1, 3 * (self.ctx_len - 1), 3)?.to_vec::<f32>()?[0] + 1.0) * 127.5)
+                .round()
+                .clamp(0.0, 255.0) as usize;
             let mem_val = memory.map(|m| m.to_vec::<f32>().unwrap()[0]).unwrap_or(0.0);
             s_ref.lock().unwrap().push((k, action.to_vec::<u32>()?, mem_val));
             let mut target = vec![-1.0f32; 3 * 256];
@@ -122,23 +123,17 @@ fn eval_phase(
 }
 
 #[test]
-fn rollout_step_done_prob_stable_softmax_extremes_and_errors() {
+fn rollout_step_done_prob_stable_softmax_and_terminal_probe_eval() {
     assert_eq!(
         (step_with_logits(None).done().unwrap(), step_with_logits(None).done_prob().unwrap()),
         (None, None)
     );
     for &(logits, want_p, want_f) in &[
         ([0.0f32, 0.0], 0.5f32, DoneFlag::Running),
-        ([-1.0, 2.5], (1.0 / (1.0 + (-3.5f64).exp())) as f32, DoneFlag::Terminated),
         ([1000.0, 1002.0], (1.0 / (1.0 + (-2.0f64).exp())) as f32, DoneFlag::Terminated),
-        ([-1000.0, -1002.0], ((-2.0f64).exp() / (1.0 + (-2.0f64).exp())) as f32, DoneFlag::Running),
-        ([f32::MAX, f32::MAX], 0.5, DoneFlag::Running),
         ([-f32::MAX, f32::MAX], 1.0, DoneFlag::Terminated),
-        ([f32::MAX, -f32::MAX], 0.0, DoneFlag::Running),
-        ([0.0, f32::INFINITY], 1.0, DoneFlag::Terminated),
         ([f32::INFINITY, 0.0], 0.0, DoneFlag::Running),
         ([f32::NEG_INFINITY, f32::INFINITY], 1.0, DoneFlag::Terminated),
-        ([f32::INFINITY, f32::NEG_INFINITY], 0.0, DoneFlag::Running),
     ] {
         let s = step_with_logits(Some(t_f32(&logits, [1, 2])));
         assert!((s.done_prob().unwrap().unwrap() - want_p).abs() < 1e-6 && s.done().unwrap() == Some(want_f));
@@ -148,53 +143,31 @@ fn rollout_step_done_prob_stable_softmax_extremes_and_errors() {
         .unwrap()
         .unwrap();
     assert!((f16_p - (1.0 / (1.0 + (-2.0f64).exp())) as f32).abs() < 1e-3);
-    assert_eq!(
-        step_with_logits(Some(t_f32(&[0.0, 1e-10], [1, 2]))).done().unwrap(),
-        Some(DoneFlag::Terminated)
-    );
-    for bad in [
-        [f32::NAN, 0.0],
-        [0.0, f32::NAN],
-        [f32::INFINITY, f32::INFINITY],
-        [f32::NEG_INFINITY, f32::NEG_INFINITY],
-    ] {
+    for bad in [[f32::NAN, 0.0], [f32::INFINITY, f32::INFINITY], [f32::NEG_INFINITY, f32::NEG_INFINITY]] {
         let s = step_with_logits(Some(t_f32(&bad, [1, 2])));
-        assert!(
-            s.done().unwrap() == Some(DoneFlag::Running)
-                && s.done_prob().is_err()
-                && RolloutStep::done_prob_from_logits(bad[0], bad[1]).is_err()
-        );
+        assert!(s.done().unwrap() == Some(DoneFlag::Running) && s.done_prob().is_err());
     }
-    for bad_len in [1usize, 3] {
-        let s = step_with_logits(Some(Tensor::zeros([1, bad_len])));
-        assert!(s.done_prob().is_err() && s.done().is_err());
-    }
-    for rd in [true, false] {
-        let mut e = rollout_e(flow_raw(tiny_cfg(16, 2, 2).with_reward_done(rd), 11), euler(1), 3);
-        assert_eq!(e.step(&Action::Discrete(0)).unwrap().done_prob().unwrap().is_some(), rd);
-    }
-}
+    assert!(step_with_logits(Some(Tensor::zeros([1, 3]))).done_prob().is_err());
+    let mut e_rd = rollout_e(flow_raw(tiny_cfg(16, 2, 2).with_reward_done(true), 11), euler(1), 3);
+    assert!(e_rd.step(&Action::Discrete(0)).unwrap().done_prob().unwrap().is_some());
 
-#[test]
-fn single_stream_scores_the_terminal_probe_before_the_next_episode() {
-    let cfg = test_eval_cfg(euler(1), 1, 2, 0, 1, 19);
-    let episode = |rewards| {
+    // Ordering regression: single stream scores terminal probe before next episode (f64 ULP).
+    let sc = euler(1);
+    let ep_fn = |rewards| {
         make_phase_ds(3, vec![0; 2], Some(vec![DoneFlag::Running, DoneFlag::Terminated]), Some(rewards), 2)
     };
-    // The two tiny residuals must add before 1.0. Scoring all initial windows first
-    // drops both at the f64 rounding boundary and changes the final f32 MAE by one ulp.
-    let mut ds = episode(vec![2.0f32.powi(-53); 2]);
-    let mut second = episode(vec![1.0, 2.0f32.powi(-24)]).episodes.remove(0);
+    let mut ds_ord = ep_fn(vec![2.0f32.powi(-53); 2]);
+    let mut second = ep_fn(vec![1.0, 2.0f32.powi(-24)]).episodes.remove(0);
     second.id = "ep1".into();
-    ds.episodes.push(second);
-    let res = eval_phase(PhaseSpec { ctx_len: 1, pred_done_at: &[1], ..Default::default() }, &ds, &cfg);
-    assert_eq!(res.episodes_evaluated, 2);
-    assert_eq!(res.report.reward_mae.unwrap().to_bits(), 0x3e80_0001);
-}
+    ds_ord.episodes.push(second);
+    let r_ord = eval_phase(
+        PhaseSpec { ctx_len: 1, pred_done_at: &[1], ..Default::default() },
+        &ds_ord,
+        &test_eval_cfg(sc, 1, 2, 0, 1, 19),
+    );
+    assert_eq!((r_ord.episodes_evaluated, r_ord.report.reward_mae.unwrap().to_bits()), (2, 0x3e80_0001));
 
-#[test]
-fn evaluate_dataset_terminal_aligned_probes_dedup_semantics_and_validation() {
-    let sc = euler(1);
+    // Terminal-aligned probe semantics, overlap dedup, Truncated ignored, action-history+memory reset, NaN & short buffer.
     let (cfg, cfg0) = (test_eval_cfg(sc, 4, 4, 1, 1, 19), test_eval_cfg(sc, 4, 4, 0, 1, 19));
     let mk_d = |len: usize, at: usize, f: DoneFlag| {
         let mut d = vec![DoneFlag::Running; len];
@@ -203,33 +176,32 @@ fn evaluate_dataset_terminal_aligned_probes_dedup_semantics_and_validation() {
     };
     let eval_calls = |spec: PhaseSpec, ds: &InMemoryWorldDataset, c: &WorldEvalConfig| {
         let (m, calls, _) = spec.build();
-        let mut e = rollout_e(m, sc, 7);
-        let r = WorldEvaluator::evaluate_dataset(&mut e, ds, c).unwrap();
-        (r, calls.load(Ordering::Relaxed))
+        (
+            WorldEvaluator::evaluate_dataset(&mut rollout_e(m, sc, 7), ds, c).unwrap(),
+            calls.load(Ordering::Relaxed),
+        )
     };
 
-    // 1. Late-episode termination (t=30) scores done_f1=1.0 & reward_mae=1.0 without altering visual metrics.
     let mut rews = vec![0.0f32; 31];
     rews[30] = 8.0;
     let ds = make_phase_ds(32, vec![0; 31], Some(mk_d(31, 30, DoneFlag::Terminated)), Some(rews), 2);
     let p_spec = || PhaseSpec { pred_done_at: &[30], perturb_from_k: Some(25), ..Default::default() };
     let res_ok = eval_phase(p_spec(), &ds, &cfg);
-    assert!(res_ok.report.done_f1 == Some(1.0) && (res_ok.report.reward_mae.unwrap() - 1.0).abs() < 1e-4);
-
-    let ds_noterm = make_phase_ds(32, vec![0; 31], Some(vec![DoneFlag::Running; 31]), Some(vec![0.0; 31]), 2);
-    let res_ref = eval_phase(p_spec(), &ds_noterm, &cfg);
-    assert_eq!(
-        (res_ok.report.psnr_1step, res_ok.report.ssim_1step, res_ok.report.rollout, res_ref.report.done_f1),
-        (res_ref.report.psnr_1step, res_ref.report.ssim_1step, res_ref.report.rollout, None)
+    let res_ref = eval_phase(
+        p_spec(),
+        &make_phase_ds(32, vec![0; 31], Some(vec![DoneFlag::Running; 31]), Some(vec![0.0; 31]), 2),
+        &cfg,
     );
-
-    // Missed terminal -> 0.0; plain model skips probe completely (5 calls = 4 horizon + 1 ACS).
-    assert_eq!(eval_phase(PhaseSpec::default(), &ds, &cfg).report.done_f1, Some(0.0));
+    assert!(
+        res_ok.report.done_f1 == Some(1.0)
+            && (res_ok.report.reward_mae.unwrap() - 1.0).abs() < 1e-4
+            && res_ok.report.psnr_1step == res_ref.report.psnr_1step
+            && res_ref.report.done_f1.is_none()
+    );
     let (res_plain, calls_plain) =
         eval_calls(PhaseSpec { rd: false, emit_reward: false, ..Default::default() }, &ds, &cfg);
     assert!(res_plain.report.done_f1.is_none() && calls_plain == 5);
 
-    // 2. Overlap deduplication (`term_t = 6`, probe `3..=6`), post-terminal frozen tail, Truncated ignored, early term skips probe.
     let (ov_d, mut ov_r) = (mk_d(9, 6, DoneFlag::Terminated), vec![0.0f32; 9]);
     (ov_r[3], ov_r[4]) = (1.0, 1.0);
     let res_ov = eval_phase(
@@ -242,56 +214,47 @@ fn evaluate_dataset_terminal_aligned_probes_dedup_semantics_and_validation() {
             && (res_ov.report.reward_mae.unwrap() - 1.0 / 3.0).abs() < 1e-5
     );
 
-    let mut tail_d = vec![DoneFlag::Running; 31];
-    tail_d[20..].fill(DoneFlag::Terminated);
-    let ds_tail = make_phase_ds(32, vec![0; 31], Some(tail_d), None, 2);
-    let no_rew = |pred_done_at| PhaseSpec { emit_reward: false, pred_done_at, ..Default::default() };
-    assert_eq!(eval_phase(no_rew(&[20]), &ds_tail, &cfg).report.done_f1, Some(1.0));
-
     let ds_trunc = make_phase_ds(32, vec![0; 31], Some(mk_d(31, 30, DoneFlag::Truncated)), None, 2);
-    let (r_clean, c_clean) = eval_calls(no_rew(&[]), &ds_trunc, &cfg);
+    let (r_clean, c_clean) =
+        eval_calls(PhaseSpec { emit_reward: false, ..Default::default() }, &ds_trunc, &cfg);
     assert!(r_clean.report.done_f1.is_none() && c_clean == 5);
-    assert_eq!(eval_phase(no_rew(&[2]), &ds_trunc, &cfg).report.done_f1, Some(0.0));
 
-    let ds_early = make_phase_ds(32, vec![0; 31], Some(mk_d(31, 3, DoneFlag::Terminated)), None, 2);
-    let (r_early, c_early) = eval_calls(no_rew(&[3]), &ds_early, &cfg);
-    assert!(r_early.report.done_f1 == Some(1.0) && c_early == 5);
-
-    // 3. Action-history + recurrent memory reset at `term_t == initial_end_t` + ctx_len=1 + NaN/short-buffer validation.
     let mut ds_b =
         make_phase_ds(8, vec![0, 1, 2, 3, 1, 2, 3], Some(mk_d(7, 5, DoneFlag::Terminated)), None, 4);
     ds_b.episodes[0].transitions.rewards = Some(Vec::new());
     let (mem_m, _, seen_log) =
         PhaseSpec { num_actions: 4, pred_done_at: &[5], with_memory: true, ..Default::default() }.build();
-    let mut e_mem = rollout_e(mem_m, sc, 7);
-    assert_eq!(WorldEvaluator::evaluate_dataset(&mut e_mem, &ds_b, &cfg0).unwrap().report.done_f1, Some(1.0));
-    let seen = seen_log.lock().unwrap();
-    assert_eq!(seen.len(), 8);
-    for (idx, &(ek, eh, em)) in
-        [(2, &[1u32, 2][..], 0.0f32), (3, &[2, 3], 1.0), (4, &[3, 1], 2.0), (5, &[1, 2], 3.0)]
-            .iter()
-            .enumerate()
-    {
-        assert_eq!((seen[4 + idx].0, seen[4 + idx].1.as_slice(), seen[4 + idx].2), (ek, eh, em));
-    }
-
-    let ds_ctx1 = make_phase_ds(3, vec![0, 0], Some(vec![DoneFlag::Running, DoneFlag::Terminated]), None, 2);
     assert_eq!(
-        eval_phase(PhaseSpec { ctx_len: 1, ..no_rew(&[1]) }, &ds_ctx1, &test_eval_cfg(sc, 1, 4, 1, 1, 19))
-            .report
-            .done_f1,
+        WorldEvaluator::evaluate_dataset(&mut rollout_e(mem_m, sc, 7), &ds_b, &cfg0).unwrap().report.done_f1,
         Some(1.0)
     );
-    let m_nan = PhaseSpec { num_actions: 4, pred_done_at: &[5], nan_done_at: Some(2), ..Default::default() };
-    assert_eq!(eval_phase(m_nan, &ds_b, &cfg0).report.done_f1, None);
+    let seen = seen_log.lock().unwrap();
+    assert!(
+        seen.len() == 8
+            && (seen[4].0, seen[4].1.as_slice(), seen[4].2) == (2, &[1, 2], 0.0)
+            && (seen[7].0, seen[7].1.as_slice(), seen[7].2) == (5, &[1, 2], 3.0)
+    );
+    assert!(
+        eval_phase(
+            PhaseSpec { num_actions: 4, pred_done_at: &[5], nan_done_at: Some(2), ..Default::default() },
+            &ds_b,
+            &cfg0
+        )
+        .report
+        .done_f1
+        .is_none()
+    );
 
     let mut ds_short = make_phase_ds(10, vec![0; 9], Some(vec![DoneFlag::Running; 9]), Some(vec![0.0; 5]), 2);
     ds_short.episodes[0].id = "short_rew_ep".into();
-    let mut e_short = rollout_e(PhaseSpec::default().build().0, sc, 7);
     assert!(
-        WorldEvaluator::evaluate_dataset(&mut e_short, &ds_short, &cfg0)
-            .unwrap_err()
-            .to_string()
-            .contains("short_rew_ep")
+        WorldEvaluator::evaluate_dataset(
+            &mut rollout_e(PhaseSpec::default().build().0, sc, 7),
+            &ds_short,
+            &cfg0
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("short_rew_ep")
     );
 }

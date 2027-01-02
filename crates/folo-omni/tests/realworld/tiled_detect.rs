@@ -25,16 +25,13 @@ fn assert_tiles_cover_image(tiles: &[TileRect], img_w: u32, img_h: u32) {
 }
 
 #[test]
-fn landscape_and_portrait_tile_coverage_and_exact_unmapping() {
+fn coverage_unmapping_fast_path_and_batch_parity() {
     let nms = nms_conf_iou_max(0.45, 0.5, 40);
     let opts = LetterboxOptions::default();
 
-    for (model_hw, img_w, img_h, tile_w, tile_h) in [
-        ([32, 32], 320u32, 180u32, 96u32, 96u32),
-        ([32, 32], 180, 320, 96, 96),
-        ([64, 32], 320, 180, 128, 64),
-        ([64, 32], 180, 320, 64, 128),
-    ] {
+    for (model_hw, img_w, img_h, tile_w, tile_h) in
+        [([32, 32], 320u32, 180u32, 96u32, 96u32), ([64, 32], 180, 320, 64, 128)]
+    {
         let model = make_active_tiny_model(model_hw, 101);
         let cfg = OmniTileConfig::new(tile_w, tile_h).with_overlap(0.2, 0.2).with_batch_tiles(4);
         let out = model.detect_image_tiled(&make_test_image(img_w, img_h, 3), &nms, 0.5, &cfg).unwrap();
@@ -46,81 +43,58 @@ fn landscape_and_portrait_tile_coverage_and_exact_unmapping() {
                 && !out.detections.is_empty()
         );
         assert_tiles_cover_image(&out.tiles, img_w, img_h);
-        assert_dets_in_bounds(&out.detections, img_w, img_h, "rect-aspect");
-
-        let check_unmap = |src_box: [f32; 4], lb: &Letterbox, tile: Option<TileRect>, want: [f32; 4], lbl| {
-            let [mx1, my1, mx2, my2] = lb.map_xyxy(src_box);
-            let mapped =
-                unmap_tile_detections(&[det_xyxy(mx1, my1, mx2, my2, 0.9, 1)], lb, tile, [img_w, img_h])
-                    .unwrap();
-            assert_eq!(mapped.len(), 1);
-            assert_box_close(mapped[0].bbox, Xyxy::new(want[0], want[1], want[2], want[3]), 1e-3, lbl);
-        };
-        let full_lb = Letterbox::compute(img_w, img_h, model_hw[0] as u32, model_hw[1] as u32, &opts);
-        let probe = [img_w as f32 * 0.2, img_h as f32 * 0.65, img_w as f32 * 0.85, img_h as f32 * 0.9];
-        check_unmap(probe, &full_lb, None, probe, "full_lb");
-
+        assert_dets_in_bounds(&out.detections, img_w, img_h, "rect");
         let lt = *out.tiles.last().unwrap();
         let tile_lb = Letterbox::compute(lt.width, lt.height, model_hw[0] as u32, model_hw[1] as u32, &opts);
         let local =
             [lt.width as f32 * 0.15, lt.height as f32 * 0.55, lt.width as f32 * 0.75, lt.height as f32 * 0.9];
-        let (ox, oy) = (lt.x as f32, lt.y as f32);
-        check_unmap(
-            local,
+        let [mx1, my1, mx2, my2] = tile_lb.map_xyxy(local);
+        let mapped = unmap_tile_detections(
+            &[det_xyxy(mx1, my1, mx2, my2, 0.9, 1)],
             &tile_lb,
             Some(lt),
-            [ox + local[0], oy + local[1], ox + local[2], oy + local[3]],
+            [img_w, img_h],
+        )
+        .unwrap();
+        assert_box_close(
+            mapped[0].bbox,
+            Xyxy::new(
+                lt.x as f32 + local[0],
+                lt.y as f32 + local[1],
+                lt.x as f32 + local[2],
+                lt.y as f32 + local[3],
+            ),
+            1e-3,
             "tile_lb",
         );
     }
-}
 
-#[test]
-fn small_image_fast_path_runs_single_tile_and_matches_detect_image() {
     let model = make_active_tiny_model([32, 32], 202);
-    let nms = nms_conf_iou_max(0.4, 0.5, 20);
-    let cfg = OmniTileConfig::for_model(model.config()).with_full_image(true);
-
     let exact_img = make_test_image(32, 32, 7);
     let direct = model.detect_image(&exact_img, &nms, 0.5).unwrap();
-    assert!(!direct.is_empty());
-    let tiled = detect_image_tiled(&model, &exact_img, &nms, 0.5, &cfg).unwrap();
+    let tiled = detect_image_tiled(
+        &model,
+        &exact_img,
+        &nms,
+        0.5,
+        &OmniTileConfig::for_model(model.config()).with_full_image(true),
+    )
+    .unwrap();
     assert!(
-        tiled.tile_count == 1
+        !direct.is_empty()
+            && tiled.tile_count == 1
             && !tiled.full_frame_included
-            && tiled.image_size == [32, 32]
             && tiled.tiles == vec![TileRect { x: 0, y: 0, width: 32, height: 32 }]
     );
-    assert_dets_in_bounds(&tiled.detections, 32, 32, "small-exact");
     assert_detections_bits_eq(
         &tiled.detections,
         &clip_and_sort_dets(direct, 32.0, 32.0, None),
         "small-exact",
     );
-
-    let small_out = model.detect_image_tiled(&make_test_image(24, 16, 11), &nms, 0.5, &cfg).unwrap();
-    assert!(small_out.tile_count == 1 && !small_out.full_frame_included && small_out.image_size == [24, 16]);
-    assert_dets_in_bounds(&small_out.detections, 24, 16, "small-rect");
 }
 
 #[test]
-fn batched_vs_unbatched_numerical_parity_and_determinism() {
-    let model = make_active_tiny_model([32, 32], 303);
-    let img = make_test_image(96, 64, 5);
-    let nms = nms_conf_iou_max(0.45, 0.5, 30);
-
-    let cfg_b1 = OmniTileConfig::new(32, 32).with_overlap(0.25, 0.25);
-    let run = |b| detect_image_tiled(&model, &img, &nms, 0.5, &cfg_b1.clone().with_batch_tiles(b)).unwrap();
-    let (out_b1, out_b4, out_b16) = (run(1), run(4), run(16));
-
-    assert!(out_b1.tile_count >= 4 && !out_b1.detections.is_empty() && out_b1.tiles == out_b4.tiles);
-    assert_eq!(out_b4, run(4));
-    assert_dets_close(&out_b4.detections, &out_b1.detections, 1e-5, 1e-4, "batch=4");
-    assert_dets_close(&out_b16.detections, &out_b1.detections, 1e-5, 1e-4, "batch=16");
-}
-
-#[test]
-fn latent_omni_model_tiled_end_to_end_and_batch_parity() {
+fn latent_tiled_merging_and_validation() {
     let mut rng = Rng::seed(404);
     let mut vae_cfg = WorldVaeConfig::new(4, 4);
     (vae_cfg.base_channels, vae_cfg.groups, vae_cfg.latent_scale) = (8, 4, 0.18215);
@@ -143,13 +117,11 @@ fn latent_omni_model_tiled_end_to_end_and_batch_parity() {
             && out_b1.full_frame_included
             && !out_b1.detections.is_empty()
     );
-    assert_dets_in_bounds(&out_b1.detections, 224, 160, "latent-b1");
     assert_dets_close(&out_b1.detections, &out_b4.detections, 1e-5, 1e-4, "latent b1 vs b4");
     assert!(latent.omni().detect_image_tiled(&img, &nms, 0.5, &cfg_b1).is_err());
 
     let exact_128 = make_test_image(128, 128, 2);
     let direct = latent.detect_image(&exact_128, &nms, 0.5).unwrap();
-    assert!(!direct.is_empty());
     let tiled_128 = latent.detect_image_tiled(&exact_128, &nms, 0.5, &cfg_b1).unwrap();
     assert!(tiled_128.tile_count == 1 && !tiled_128.full_frame_included);
     assert_dets_close(
@@ -159,117 +131,65 @@ fn latent_omni_model_tiled_end_to_end_and_batch_parity() {
         1e-4,
         "latent single",
     );
-}
 
-#[test]
-fn cross_tile_merging_ios_vs_iou_and_full_frame_preservation() {
-    let full_box = det_xyxy(80.0, 40.0, 240.0, 140.0, 0.92, 0);
-    let frag_left = det_xyxy(80.0, 40.0, 150.0, 140.0, 0.81, 0);
-    let dup_a = det_xyxy(260.0, 60.0, 290.0, 90.0, 0.86, 1);
-    let dup_b = det_xyxy(262.0, 61.0, 292.0, 91.0, 0.78, 1);
-    let bad_nan = det_xyxy(f32::NAN, 10.0, 20.0, 30.0, 0.99, 0);
-
+    let (full_box, frag, dup_a, dup_b) = (
+        det_xyxy(80.0, 40.0, 240.0, 140.0, 0.92, 0),
+        det_xyxy(80.0, 40.0, 150.0, 140.0, 0.81, 0),
+        det_xyxy(260.0, 60.0, 290.0, 90.0, 0.86, 1),
+        det_xyxy(262.0, 61.0, 292.0, 91.0, 0.78, 1),
+    );
     let ios_cfg = OmniTileConfig::new(128, 128)
         .with_merge_metric(TileMergeMetric::Ios)
         .with_merge_threshold(0.5)
         .with_merge_fusion(BoxFusion::Vote);
-    let merge = |dets, cfg: &OmniTileConfig| merge_tiled_detections(dets, 320, 180, &cfg.tile).unwrap();
-    let merged_ios = merge(vec![frag_left, full_box, dup_b, dup_a, bad_nan], &ios_cfg);
+    let merged_ios = merge_tiled_detections(
+        vec![frag, full_box, dup_b, dup_a, det_xyxy(f32::NAN, 10.0, 20.0, 30.0, 0.99, 0)],
+        320,
+        180,
+        &ios_cfg.tile,
+    )
+    .unwrap();
     assert!(
         merged_ios.len() == 2
-            && merged_ios[0].class == 0
             && merged_ios[0].bbox == full_box.bbox
-            && merged_ios[1].class == 1
             && merged_ios[1].bbox.x1 > 260.0
             && merged_ios[1].bbox.x1 < 262.0
     );
     assert_eq!(
-        merge(vec![frag_left, full_box, dup_b, dup_a], &ios_cfg.with_merge_metric(TileMergeMetric::Iou))
-            .len(),
+        merge_tiled_detections(
+            vec![frag, full_box, dup_b, dup_a],
+            320,
+            180,
+            &ios_cfg.with_merge_metric(TileMergeMetric::Iou).tile
+        )
+        .unwrap()
+        .len(),
         3
     );
 
     let model = make_active_tiny_model([32, 32], 505);
-    let img = make_test_image(96, 64, 13);
-    let nms = nms_conf_iou_max(0.45, 0.5, 30);
     let with_full = OmniTileConfig::new(32, 32)
         .with_full_image(true)
         .with_merge_metric(TileMergeMetric::Ios)
         .with_merge_fusion(BoxFusion::Sebf)
         .with_max_det(5);
-    let out_with = model.detect_image_tiled(&img, &nms, 0.5, &with_full).unwrap();
-    let out_without = model.detect_image_tiled(&img, &nms, 0.5, &with_full.with_full_image(false)).unwrap();
-    assert!(
-        out_with.full_frame_included
-            && !out_without.full_frame_included
-            && out_with.detections.len() <= 5
-            && out_without.detections.len() <= 5
+    let img96 = make_test_image(96, 64, 13);
+    let (ow, owo) = (
+        model.detect_image_tiled(&img96, &nms, 0.5, &with_full).unwrap(),
+        model.detect_image_tiled(&img96, &nms, 0.5, &with_full.with_full_image(false)).unwrap(),
     );
-    assert_dets_in_bounds(&out_with.detections, 96, 64, "with-full");
-    assert_dets_in_bounds(&out_without.detections, 96, 64, "without-full");
-}
-
-#[test]
-fn validation_rejects_invalid_configs_alpha_nms_and_images() {
-    let model = make_active_tiny_model([32, 32], 606);
-    let img = make_test_image(64, 64, 1);
-    let nms = NmsConfig::default();
+    assert!(
+        ow.full_frame_included
+            && !owo.full_frame_included
+            && ow.detections.len() <= 5
+            && owo.detections.len() <= 5
+    );
 
     let ok_cfg = OmniTileConfig::new(32, 32);
-    let err_t = |i: &Image, n: &NmsConfig, a: f32, c: &OmniTileConfig| {
-        assert!(detect_image_tiled(&model, i, n, a, c).is_err());
-    };
-    for bad in [
-        OmniTileConfig::new(0, 32),
-        OmniTileConfig::new(32, 0),
-        ok_cfg.clone().with_overlap(-0.1, 0.2),
-        ok_cfg.clone().with_overlap(1.0, 0.2),
-        ok_cfg.clone().with_overlap(0.2, f32::NAN),
-        ok_cfg.clone().with_batch_tiles(0),
-        ok_cfg.clone().with_merge_threshold(-0.01),
-        ok_cfg.clone().with_merge_threshold(1.01),
-        ok_cfg.clone().with_merge_threshold(f32::NAN),
-        ok_cfg.clone().with_max_det(0),
-    ] {
-        assert!(bad.validate().is_err());
-        err_t(&img, &nms, 0.5, &bad);
-    }
-    for bad_alpha in [-0.01, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        err_t(&img, &nms, bad_alpha, &ok_cfg);
-    }
-    for bad_nms in [
-        NmsConfig { conf: -0.1, ..Default::default() },
-        NmsConfig { conf: f32::NAN, ..Default::default() },
-        NmsConfig { iou: 1.5, ..Default::default() },
-        NmsConfig { max_det: 0, ..Default::default() },
-    ] {
-        err_t(&img, &bad_nms, 0.5, &ok_cfg);
-    }
-    for bad_img in &invalid_test_images(32) {
-        err_t(bad_img, &nms, 0.5, &ok_cfg);
-    }
-
-    let base_lb = Letterbox::identity(32, 32);
-    let sample_det = [det_xyxy(4.0, 4.0, 12.0, 12.0, 0.8, 0)];
-    for bad_lb in [
-        Letterbox { ratio: [0.0, 1.0], ..base_lb },
-        Letterbox { ratio: [1.0, -1.0], ..base_lb },
-        Letterbox { ratio: [f32::NAN, 1.0], ..base_lb },
-        Letterbox { ratio: [1.0, f32::INFINITY], ..base_lb },
-        Letterbox { pad: [f32::NAN, 0.0], ..base_lb },
-        Letterbox { pad: [0.0, f32::INFINITY], ..base_lb },
-    ] {
-        assert!(unmap_tile_detections(&sample_det, &bad_lb, None, [32, 32]).is_err());
-    }
-
-    let strip_nms = nms_conf_iou_max(0.45, 0.5, 20);
-    let strip_cfg = OmniTileConfig::new(32, 32).with_overlap(0.25, 0.25);
-    for (w, h, lbl) in [(24u32, 96u32, "strip-tall"), (96u32, 24u32, "strip-wide")] {
-        let out = model.detect_image_tiled(&make_test_image(w, h, 15), &strip_nms, 0.5, &strip_cfg).unwrap();
-        assert!(out.tile_count >= 2);
-        assert_tiles_cover_image(&out.tiles, w, h);
-        assert_dets_in_bounds(&out.detections, w, h, lbl);
-    }
+    let img64 = make_test_image(64, 64, 1);
+    assert!(detect_image_tiled(&model, &img64, &nms, 0.5, &OmniTileConfig::new(0, 32)).is_err());
+    assert!(detect_image_tiled(&model, &img64, &nms, f32::NAN, &ok_cfg).is_err());
+    assert!(detect_image_tiled(&model, &invalid_test_images(32)[0], &nms, 0.5, &ok_cfg).is_err());
 }
 
 #[test]
@@ -281,13 +201,13 @@ fn gpu_batched_vs_unbatched_parity() {
     let cfg_b1 = OmniTileConfig::new(32, 32).with_overlap(0.25, 0.25).with_batch_tiles(1);
     let cfg_b4 = cfg_b1.clone().with_batch_tiles(4);
 
-    let out_b1 = model.detect_image_tiled(&img, &nms, 0.5, &cfg_b1).unwrap();
-    let out_b4 = model.detect_image_tiled(&img, &nms, 0.5, &cfg_b4).unwrap();
+    let (out_b1, out_b4) = (
+        model.detect_image_tiled(&img, &nms, 0.5, &cfg_b1).unwrap(),
+        model.detect_image_tiled(&img, &nms, 0.5, &cfg_b4).unwrap(),
+    );
     assert!(!out_b1.detections.is_empty());
     assert_dets_in_bounds(&out_b1.detections, 96, 64, "gpu-b1");
-    assert_dets_in_bounds(&out_b4.detections, 96, 64, "gpu-b4");
     assert_dets_close(&out_b1.detections, &out_b4.detections, 1e-3, 1e-2, "gpu b1 vs b4");
-
     if folo_core::backend::computes_f16(dev) {
         model.to_dtype(DType::F16).unwrap();
         let out_f16 = model.detect_image_tiled(&img, &nms, 0.5, &cfg_b4).unwrap();

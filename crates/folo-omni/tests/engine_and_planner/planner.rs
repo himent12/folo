@@ -9,49 +9,30 @@ use super::*;
 fn object_aware_branch_scorer_analytical_and_validation() {
     let classes: Vec<String> = ["actor", "target", "hazard"].iter().map(|s| (*s).into()).collect();
     let hw = [100usize, 100usize];
-    let mk_s = |objs| ObjectAwareBranchScorer::new(objs, &classes, 3).unwrap();
-
-    let s_nr = mk_s(vec![OmniPlanObjective::NeuralReward { weight: 2.5 }]);
+    let mk = |objs| ObjectAwareBranchScorer::new(objs, &classes, 3).unwrap();
+    let dets = vec![
+        det_center(0, 0.9, 20.0, 20.0, 2.0),
+        det_center(1, 0.7, 50.0, 60.0, 2.0),
+        det_center(2, 0.8, 30.0, 20.0, 2.0),
+    ];
+    let s_nr = mk(vec![OmniPlanObjective::NeuralReward { weight: 2.5 }]);
     assert!(
         !s_nr.needs_detections()
             && s_nr.uses_neural_reward()
             && (s_nr.score_branch(&[], hw, 3.0).unwrap() - 7.5).abs() < 1e-12
     );
-
-    let dets = vec![
-        det_center(0, 0.4, 90.0, 90.0, 2.0),
-        det_center(0, 0.9, 20.0, 20.0, 2.0),
-        det_center(1, 0.8, 80.0, 80.0, 2.0),
-        det_center(1, 0.7, 50.0, 60.0, 2.0),
-    ];
-    let s_app = mk_s(vec![OmniPlanObjective::Approach {
-        actor_class: "actor".into(),
-        target_class: "target".into(),
-        weight: 4.0,
-    }]);
-    assert!(s_app.needs_detections() && !s_app.uses_neural_reward());
-    assert!(
-        (s_app.score_branch(&dets, hw, 0.0).unwrap() - 4.0 * (1.0 - 0.5 / std::f64::consts::SQRT_2)).abs()
-            < 1e-12
-    );
-    assert_eq!(s_app.score_branch(&[det_center(0, 0.9, 20.0, 20.0, 2.0)], hw, 0.0).unwrap(), 0.0);
-
-    let dets_avoid = vec![
-        det_center(0, 0.9, 50.0, 50.0, 2.0),
-        det_center(2, 0.8, 60.0, 50.0, 2.0),
-        det_center(2, 0.7, 50.0, 75.0, 2.0),
-        det_center(2, 0.9, 95.0, 95.0, 2.0),
-    ];
-    let s_avoid = mk_s(vec![OmniPlanObjective::Avoid {
-        actor_class: "actor".into(),
-        hazard_class: "hazard".into(),
-        min_dist_norm: 0.5,
-        penalty: -5.0,
-    }]);
-    assert!((s_avoid.score_branch(&dets_avoid, hw, 0.0).unwrap() - (-6.5)).abs() < 1e-12);
-
-    let dets_align = vec![det_center(0, 0.9, 20.0, 80.0, 2.0), det_center(1, 0.9, 50.0, 70.0, 2.0)];
-    let s_ax = mk_s(vec![
+    let s_all = mk(vec![
+        OmniPlanObjective::Approach {
+            actor_class: "actor".into(),
+            target_class: "target".into(),
+            weight: 4.0,
+        },
+        OmniPlanObjective::Avoid {
+            actor_class: "actor".into(),
+            hazard_class: "hazard".into(),
+            min_dist_norm: 0.5,
+            penalty: -5.0,
+        },
         OmniPlanObjective::AlignAxis {
             actor_class: "actor".into(),
             target_class: "target".into(),
@@ -64,13 +45,15 @@ fn object_aware_branch_scorer_analytical_and_validation() {
             axis: OmniAxis::Y,
             weight: 3.0,
         },
+        OmniPlanObjective::KeepVisible { class_name: "target".into(), bonus: 1.75 },
     ]);
-    assert!((s_ax.score_branch(&dets_align, hw, 0.0).unwrap() - (2.0 * 0.7 + 3.0 * 0.9)).abs() < 1e-12);
-
-    let s_vis = mk_s(vec![OmniPlanObjective::KeepVisible { class_name: "target".into(), bonus: 1.75 }]);
-    assert!((s_vis.score_branch(&dets_align, hw, 0.0).unwrap() - 1.75).abs() < 1e-12);
-    assert_eq!(s_vis.score_branch(&[det_center(0, 0.9, 20.0, 20.0, 2.0)], hw, 0.0).unwrap(), 0.0);
-
+    let want = 4.0 * (1.0 - 0.5 / std::f64::consts::SQRT_2) - 4.0 + 2.0 * 0.7 + 3.0 * 0.6 + 1.75;
+    assert!(
+        s_all.needs_detections()
+            && !s_all.uses_neural_reward()
+            && (s_all.score_branch(&dets, hw, 0.0).unwrap() - want).abs() < 1e-12
+    );
+    assert_eq!(s_all.score_branch(&[det_center(0, 0.9, 20.0, 20.0, 2.0)], hw, 0.0).unwrap(), 0.0);
     for bad in [
         OmniPlanObjective::KeepVisible { class_name: "unknown".into(), bonus: 1.0 },
         OmniPlanObjective::Avoid {

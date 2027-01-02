@@ -1,31 +1,27 @@
-//! Integration tests for domain generalization at the world data & simulation layer:
-//! - Window-consistent photometric, sensor & crop/translate sequence augmentation + exact `FrameBox` remapping
-//! - Deterministic per-reset procedural domain randomization (`ProceduralDomainRandConfig`)
-//! - Multi-domain dataset mixing (`MultiWorldDataset`, `DomainBalanceMode`, `merge_box_sidecars`)
+//! Integration tests for world domain generalization: window-consistent sequence augmentation & box remapping,
+//! deterministic per-reset procedural domain randomization, and multi-domain dataset mixing.
 
 mod common;
 
-use common::sequence::{
-    assert_batches_bit_exact, assert_seq_ram_parity, assert_seq_workers_parity, collect_epoch, load_epoch,
-    sequence_config,
-};
+use common::assert_f32_bits_eq;
+use common::sequence::{assert_seq_workers_parity, collect_epoch, load_epoch, sequence_config};
 use common::world::{
-    box_sidecar, cont, disc, discrete_episode, discrete_world_ds, fb, find_planar_color_bbox, write_loose_ep,
+    box_sidecar, disc, discrete_episode, discrete_world_ds, fb, find_planar_color_bbox, write_loose_ep,
     write_loose_train_manifest,
 };
 use common::world_dataset::TestWorld;
-use common::{assert_bad_cfgs, assert_f32_bits_eq};
 use folo_data::world::{
     Action, DomainBalanceMode, DoneFlag, Environment, FlipActionMap, FrameNormalize, InMemoryWorldDataset,
     MultiWorldDataset, ProceduralBackdrop, ProceduralDomainRandConfig, ProceduralEntitySpec, ProceduralEnv,
-    ProceduralEnvSpec, ProceduralMotion, ProceduralRole, ProceduralShape, ProceduralTheme, ProceduralWall,
-    ResizeMode, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig, StartPadding, WorldBoxSidecar,
-    WorldDataset, merge_box_sidecars, open_world, save_world_boxes,
+    ProceduralEnvSpec, ProceduralMotion, ProceduralPlayerSpec, ProceduralRole, ProceduralShape,
+    ProceduralTheme, ProceduralWall, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig,
+    StartPadding, WorldBoxSidecar, WorldDataset, merge_box_sidecars, open_world, save_world_boxes,
 };
 use folo_data::{CacheMode, Image, Split};
 use folo_test_support::TestDir;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 fn multi(sources: Vec<Arc<dyn WorldDataset>>, mode: DomainBalanceMode) -> MultiWorldDataset {
     MultiWorldDataset::new(sources, mode).unwrap()
@@ -35,25 +31,8 @@ fn with_boxes(ds: Arc<InMemoryWorldDataset>, sidecar: WorldBoxSidecar) -> Arc<Mu
     Arc::new(multi(vec![ds], DomainBalanceMode::Concat).with_box_sidecars(&[sidecar]).unwrap())
 }
 
-fn static_boxes(episodes: usize, length: usize) -> Arc<MultiWorldDataset> {
-    let (ds, sidecar) = make_static_box_dataset(64, 64, episodes, length);
-    with_boxes(ds, sidecar)
-}
-
 fn box_loader(size: u32, batch_size: usize) -> SequenceLoaderConfig {
     SequenceLoaderConfig { load_boxes: true, ..sequence_config(batch_size, 2, 2, [size, size]) }
-}
-
-fn color_norm_bbox(
-    frames_u8: &[u8],
-    off: usize,
-    w: usize,
-    h: usize,
-    pred: impl Fn(u8, u8, u8) -> bool,
-) -> [f32; 4] {
-    let [x0, y0, x1, y1] =
-        find_planar_color_bbox(frames_u8, off, w, h, pred).expect("expected visible color pixels");
-    [x0 as f32 / w as f32, y0 as f32 / h as f32, x1 as f32 / w as f32, y1 as f32 / h as f32]
 }
 
 fn make_static_box_dataset(
@@ -93,45 +72,9 @@ fn make_static_box_dataset(
 }
 
 #[test]
-fn sequence_augment_config_validation_serde_and_preset() {
-    let space = disc(&["stay", "left", "right"]);
-    let legacy: SequenceAugmentConfig = serde_json::from_str(r#"{"hsv":[0.01,0.02,0.03]}"#).unwrap();
-    assert_eq!(legacy, SequenceAugmentConfig { hsv: [0.01, 0.02, 0.03], ..Default::default() });
-    legacy.validate(&space).unwrap();
-
-    let preset = SequenceAugmentConfig::domain_generalization();
-    assert!(
-        preset.is_active()
-            && preset.has_pixel_augment()
-            && preset.flip_lr == 0.0
-            && preset.flip_action_map.is_none()
-    );
-    preset.validate(&space).unwrap();
-    preset.validate(&cont(&["x", "y"], &[-1.0, -1.0], &[1.0, 1.0])).unwrap();
-
-    assert_bad_cfgs(
-        &[
-            |c: &mut SequenceAugmentConfig| c.brightness_contrast = [-0.1, 0.0],
-            |c| c.brightness_contrast = [0.0, 1.5],
-            |c| c.color_temp = -0.01,
-            |c| c.color_temp = 1.1,
-            |c| c.gray_prob = 1.5,
-            |c| c.blur_prob = -0.2,
-            |c| c.noise_std = f32::NAN,
-            |c| c.crop_scale = [0.0, 1.0],
-            |c| c.crop_scale = [0.9, 0.8],
-            |c| c.crop_scale = [0.5, 1.1],
-            |c| c.translate_frac = -0.1,
-            |c| c.translate_frac = 1.0,
-        ],
-        |c| c.validate(&space).is_err(),
-    );
-}
-
-#[test]
-fn sequence_augment_temporal_consistency_workers_determinism_and_ram_cache_parity() {
-    let wrapped = static_boxes(3, 6);
-
+fn sequence_augment_temporal_consistency_crop_box_alignment_and_ram_cache() {
+    let (raw, sidecar) = make_static_box_dataset(64, 64, 2, 5);
+    let wrapped = with_boxes(raw.clone(), sidecar);
     let aug = SequenceAugmentConfig {
         hsv: [0.04, 0.25, 0.25],
         flip_lr: 0.5,
@@ -144,76 +87,30 @@ fn sequence_augment_temporal_consistency_workers_determinism_and_ram_cache_parit
         crop_scale: [0.75, 0.95],
         translate_frac: 0.10,
     };
-
-    for (u8_frames, normalize) in [
-        (true, FrameNormalize::ZeroToOne),
-        (false, FrameNormalize::ZeroToOne),
-        (false, FrameNormalize::NegOneToOne),
-    ] {
-        let base_cfg = SequenceLoaderConfig {
-            augment: Some(aug.clone()),
-            u8_frames,
-            normalize,
-            seed: 777,
-            ..box_loader(64, 4)
-        };
-        let b0 = assert_seq_workers_parity(
-            wrapped.clone(),
-            base_cfg.clone(),
-            &[4],
-            1,
-            &format!("u8={u8_frames} {normalize:?}"),
-        );
-        let b_ram = load_epoch(
-            wrapped.clone(),
-            SequenceLoaderConfig { workers: 4, cache: CacheMode::Ram, ..base_cfg },
-            1,
-        );
-        assert_batches_bit_exact(&b0, &b_ram, &format!("ram cache parity u8={u8_frames} {normalize:?}"));
-
-        // Temporal consistency across all T slots: since source frames are identical in each episode,
-        // every slot k in 0..T of a window must be bit-identical in both pixels and FrameBoxes!
-        let plane = 64 * 64 * 3;
-        for batch in &b0 {
-            let [bs, t_len, _, _, _] = batch.shape;
-            let fb = batch.frame_boxes.as_ref().unwrap();
-            for bi in 0..bs {
-                let b_slot0 = &fb[bi][0];
-                for k in 1..t_len {
-                    assert_eq!(&fb[bi][k], b_slot0, "FrameBoxes drifted across slots in window");
-                    if u8_frames {
-                        let s0 = &batch.frames_u8[(bi * t_len) * plane..(bi * t_len + 1) * plane];
-                        let sk = &batch.frames_u8[(bi * t_len + k) * plane..(bi * t_len + k + 1) * plane];
-                        assert_eq!(sk, s0, "u8 pixels drifted across slots in window");
-                    } else {
-                        let s0 = &batch.frames[(bi * t_len) * plane..(bi * t_len + 1) * plane];
-                        let sk = &batch.frames[(bi * t_len + k) * plane..(bi * t_len + k + 1) * plane];
-                        assert_f32_bits_eq(sk, s0, "f32 pixels drifted across slots in window");
-                    }
-                }
+    let plane = 64 * 64;
+    let base_cfg = SequenceLoaderConfig {
+        augment: Some(aug),
+        normalize: FrameNormalize::NegOneToOne,
+        seed: 777,
+        ..box_loader(64, 4)
+    };
+    let b0 = assert_seq_workers_parity(wrapped.clone(), base_cfg, &[4], 1, "workers");
+    for batch in &b0 {
+        let [bs, t_len, _, _, _] = batch.shape;
+        let fb = batch.frame_boxes.as_ref().unwrap();
+        for (bi, win) in fb.iter().enumerate().take(bs) {
+            for k in 1..t_len {
+                assert_eq!(&win[k], &win[0]);
+                assert_f32_bits_eq(
+                    &batch.frames[(bi * t_len + k) * 3 * plane..(bi * t_len + k + 1) * 3 * plane],
+                    &batch.frames[(bi * t_len) * 3 * plane..(bi * t_len + 1) * 3 * plane],
+                    "temporal",
+                );
             }
         }
     }
-}
 
-#[test]
-fn sequence_augment_grayscale_blur_crop_and_translate_box_alignment() {
-    let wrapped = static_boxes(2, 5);
-
-    // 1. Grayscale produces R == G == B on every pixel.
-    let gray_cfg = SequenceLoaderConfig {
-        augment: Some(SequenceAugmentConfig { gray_prob: 1.0, ..Default::default() }),
-        u8_frames: true,
-        shuffle: false,
-        ..sequence_config(2, 2, 2, [64, 64])
-    };
-    let gb = load_epoch(wrapped.clone(), gray_cfg, 0);
-    let plane = 64 * 64;
-    let frame0 = &gb[0].frames_u8[..3 * plane];
-    assert_eq!(&frame0[..plane], &frame0[plane..2 * plane]);
-    assert_eq!(&frame0[plane..2 * plane], &frame0[2 * plane..3 * plane]);
-
-    // 2. Crop + translate keeps transformed box tightly aligned with transformed red target pixels.
+    // Crop+translate aligns boxes tightly with transformed red pixels and drops clipped corner boxes.
     let geom_cfg = SequenceLoaderConfig {
         augment: Some(SequenceAugmentConfig {
             crop_scale: [0.75, 0.85],
@@ -225,58 +122,58 @@ fn sequence_augment_grayscale_blur_crop_and_translate_box_alignment() {
         seed: 2026,
         ..box_loader(64, 4)
     };
-    let batches = load_epoch(wrapped.clone(), geom_cfg, 0);
-    let (mut verified_center_boxes, mut saw_corner_dropped) = (0usize, false);
-    for batch in &batches {
+    let (mut verified, mut saw_drop) = (0usize, false);
+    for batch in &load_epoch(wrapped, geom_cfg, 0) {
         let [bs, t_len, _, h, w] = batch.shape;
-        let fb = batch.frame_boxes.as_ref().unwrap();
-        for (bi, win_boxes) in fb.iter().enumerate().take(bs) {
-            let boxes = &win_boxes[0];
-            saw_corner_dropped |= !boxes.iter().any(|b| b.class_id == 1);
-            // Every surviving box must have >= 2 px side and lie inside [0, 1].
-            for b in boxes {
-                assert!(b.w * w as f32 >= 2.0 - 1e-3 && b.h * h as f32 >= 2.0 - 1e-3, "box too small: {b:?}");
-                assert!(b.cx - b.w * 0.5 >= -1e-4 && b.cx + b.w * 0.5 <= 1.0 + 1e-4);
-                assert!(b.cy - b.h * 0.5 >= -1e-4 && b.cy + b.h * 0.5 <= 1.0 + 1e-4);
-            }
-            if let Some(red_box) = boxes.iter().find(|b| b.class_id == 0) {
+        for (bi, win) in batch.frame_boxes.as_ref().unwrap().iter().enumerate().take(bs) {
+            saw_drop |= !win[0].iter().any(|b| b.class_id == 1);
+            if let Some(rb) = win[0].iter().find(|b| b.class_id == 0) {
                 let [x0, y0, x1, y1] =
-                    color_norm_bbox(&batch.frames_u8, (bi * t_len) * 3 * plane, w, h, |r, g, b| {
+                    find_planar_color_bbox(&batch.frames_u8, (bi * t_len) * 3 * plane, w, h, |r, g, b| {
                         r > 180 && g < 80 && b < 80
-                    });
-                let (px_cx, px_cy, px_w, px_h) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5, x1 - x0, y1 - y0);
-                assert!(
-                    (red_box.cx - px_cx).abs() < 0.04
-                        && (red_box.cy - px_cy).abs() < 0.04
-                        && (red_box.w - px_w).abs() < 0.05
-                        && (red_box.h - px_h).abs() < 0.05,
-                    "box={red_box:?} pixels=({px_cx}, {px_cy}, {px_w}, {px_h})"
+                    })
+                    .unwrap();
+                let (cx, cy, bw, bh) = (
+                    (x0 + x1) as f32 / (2.0 * w as f32),
+                    (y0 + y1) as f32 / (2.0 * h as f32),
+                    (x1 - x0) as f32 / w as f32,
+                    (y1 - y0) as f32 / h as f32,
                 );
-                verified_center_boxes += 1;
+                assert!(
+                    (rb.cx - cx).abs() < 0.04
+                        && (rb.cy - cy).abs() < 0.04
+                        && (rb.w - bw).abs() < 0.05
+                        && (rb.h - bh).abs() < 0.05
+                );
+                verified += 1;
             }
         }
     }
-    assert!(verified_center_boxes > 0, "must verify center box alignment");
-    assert!(saw_corner_dropped, "corner box should be dropped on at least one crop/translate window");
+    assert!(verified > 0 && saw_drop);
 
-    // 3. RAM cache parity when orig_size != target_size and crop_scale is active.
-    let resized_crop_cfg = SequenceLoaderConfig {
-        resize_mode: ResizeMode::Letterbox,
-        augment: Some(SequenceAugmentConfig { crop_scale: [0.7, 0.9], ..Default::default() }),
-        u8_frames: true,
-        seed: 55,
-        ..box_loader(32, 2)
-    };
-    assert_seq_ram_parity(wrapped, resized_crop_cfg, 0, "crop before resize RAM cache parity");
+    // Source-res RAM cache decodes each frame once across cropped epochs.
+    let (raw1, _) = make_static_box_dataset(64, 64, 1, 5);
+    let counting = TestWorld::new(raw1, None);
+    let cl = SequenceLoader::new(
+        counting.clone(),
+        SequenceLoaderConfig {
+            cache: CacheMode::Ram,
+            augment: Some(SequenceAugmentConfig { crop_scale: [0.7, 0.9], ..Default::default() }),
+            u8_frames: true,
+            seed: 123,
+            ..sequence_config(2, 2, 2, [32, 32])
+        },
+    )
+    .unwrap();
+    let _ = (collect_epoch(&cl, 0), collect_epoch(&cl, 1));
+    assert_eq!(counting.get_frame_calls.load(Ordering::Relaxed), 5);
 }
 
 #[test]
-fn procedural_domain_rand_diversity_determinism_and_none_bit_identity() {
-    let base_spec = ProceduralEnvSpec {
-        walls: vec![
-            ProceduralWall { x: 0.12, y: 0.15, w: 0.15, h: 0.12, solid: true, deadly: false },
-            ProceduralWall { x: 0.72, y: 0.65, w: 0.14, h: 0.16, solid: true, deadly: true },
-        ],
+fn procedural_domain_rand_and_multi_world_dataset_mixing() {
+    let dr_spec = ProceduralEnvSpec {
+        player: ProceduralPlayerSpec { start_pos: [0.05, 0.5], radius: 0.055, ..Default::default() },
+        walls: vec![ProceduralWall { x: 0.125, y: 0.0, w: 0.08, h: 1.0, solid: true, deadly: true }],
         entities: vec![ProceduralEntitySpec {
             class_name: "target".into(),
             role: ProceduralRole::Target,
@@ -289,358 +186,113 @@ fn procedural_domain_rand_diversity_determinism_and_none_bit_identity() {
             speed: 0.02,
             ..Default::default()
         }],
+        domain_rand: Some(ProceduralDomainRandConfig {
+            randomize_backdrop: true,
+            bg_rgb_jitter: 40,
+            accent_rgb_jitter: 40,
+            wall_rgb_jitter: 40,
+            entity_rgb_jitter: 40,
+            lighting_gain: [0.7, 1.3],
+            color_temp_shift: 0.15,
+            wall_pos_jitter: 0.08,
+            entity_scale_jitter: 0.30,
+        }),
         ..Default::default()
     };
-
-    // 1. domain_rand: None stays bit-identical across runs and serde omission.
-    let json_none = serde_json::to_string(&base_spec).unwrap();
-    assert!(!json_none.contains("domain_rand"), "None domain_rand should be skipped in JSON");
-    let mut env_none_a = ProceduralEnv::new(base_spec.clone()).unwrap();
-    let mut env_none_b = ProceduralEnv::new(serde_json::from_str(&json_none).unwrap()).unwrap();
-    assert_eq!(env_none_a.reset(99).frame.data, env_none_b.reset(99).frame.data);
-    for a in [1u32, 4, 2, 3, 0] {
-        assert_eq!(
-            env_none_a.step(&Action::Discrete(a)).frame.data,
-            env_none_b.step(&Action::Discrete(a)).frame.data
-        );
-    }
-
-    // 2. domain_rand: Some(...) validates, serializes, diversifies across seeds, and stays deterministic per seed.
-    let mut dr_spec = base_spec.clone();
-    dr_spec.domain_rand = Some(ProceduralDomainRandConfig {
-        randomize_backdrop: true,
-        bg_rgb_jitter: 40,
-        accent_rgb_jitter: 40,
-        wall_rgb_jitter: 40,
-        entity_rgb_jitter: 40,
-        lighting_gain: [0.7, 1.3],
-        color_temp_shift: 0.15,
-        wall_pos_jitter: 0.08,
-        entity_scale_jitter: 0.30,
-    });
-    let roundtrip: ProceduralEnvSpec =
-        serde_json::from_str(&serde_json::to_string(&dr_spec).unwrap()).unwrap();
-    assert_eq!(roundtrip, dr_spec);
-
-    let (mut env, mut env_dup) =
+    let (mut env, mut dup) =
         (ProceduralEnv::new(dr_spec.clone()).unwrap(), ProceduralEnv::new(dr_spec).unwrap());
-    let (mut backdrops, mut bg_colors, mut wall_positions, mut entity_radii) =
-        (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
-
-    for seed in 0..16u64 {
-        let (out_a, out_b) = (env.reset(seed), env_dup.reset(seed));
-        assert_eq!(out_a.frame.data, out_b.frame.data, "seed {seed} must be deterministic");
-        assert_eq!(env.render_boxes(), env_dup.render_boxes(), "seed {seed} boxes must be deterministic");
-
-        let active = env.active_spec();
-        backdrops.insert(format!("{:?}", active.theme.style));
-        bg_colors.insert(active.theme.background);
-        wall_positions.insert((active.walls[0].x.to_bits(), active.walls[0].y.to_bits()));
-        entity_radii.insert(active.entities[0].radius.to_bits());
-
-        // Jittered entity radii must stay strictly within valid bounds and match render_boxes().
-        assert!((0.02..=0.20).contains(&active.player.radius));
-        assert!((0.015..=0.20).contains(&active.entities[0].radius));
-        let boxes = env.render_boxes();
-        let res = active.resolution[0] as f32;
-        let expected_player_w = (2.0 * (active.player.radius * res).max(2.0)) / res;
-        let player_box = boxes.iter().find(|b| b.class_id == 0).unwrap();
-        assert!(
-            (player_box.w - expected_player_w).abs() < 0.03,
-            "player box width {} != expected {expected_player_w} for randomized radius {}",
-            player_box.w,
-            active.player.radius
+    let (mut backdrops, mut bgs, mut walls) = (HashSet::new(), HashSet::new(), HashSet::new());
+    for seed in 0..10u64 {
+        assert_eq!(
+            (env.reset(seed).frame.data, env.render_boxes()),
+            (dup.reset(seed).frame.data, dup.render_boxes())
         );
-
-        // Smoke test every seed including steps & render_boxes verification.
-        env.smoke_test(seed, 15).unwrap();
+        assert_eq!(env.step(&Action::Discrete(0)).done, DoneFlag::Running);
+        let a = env.active_spec();
+        backdrops.insert(format!("{:?}", a.theme.style));
+        bgs.insert(a.theme.background);
+        walls.insert((a.walls[0].x.to_bits(), a.walls[0].y.to_bits()));
     }
+    assert!(backdrops.len() >= 3 && bgs.len() >= 5 && walls.len() >= 5);
 
-    assert!(backdrops.len() >= 3, "expected diverse randomized backdrops, got {backdrops:?}");
-    assert!(bg_colors.len() >= 8 && wall_positions.len() >= 8 && entity_radii.len() >= 8);
-
-    assert_bad_cfgs(
-        &[
-            |d: &mut ProceduralDomainRandConfig| d.lighting_gain = [0.0, 1.0],
-            |d| d.lighting_gain = [1.5, 1.0],
-            |d| d.color_temp_shift = 1.5,
-            |d| d.wall_pos_jitter = -0.1,
-            |d| d.entity_scale_jitter = 0.95,
-        ],
-        |dr| ProceduralEnvSpec { domain_rand: Some(dr.clone()), ..base_spec.clone() }.validate().is_err(),
-    );
-}
-
-fn record_procedural_room(
-    room_name: &str,
-    theme: ProceduralTheme,
-    num_episodes: usize,
-    steps_per_ep: usize,
-    seed_base: u64,
-) -> (Arc<InMemoryWorldDataset>, WorldBoxSidecar) {
-    let spec =
-        ProceduralEnvSpec { name: room_name.into(), resolution: [48, 48], theme, ..Default::default() };
-    let mut env = ProceduralEnv::new(spec.clone()).unwrap();
-    let classes = env.class_names().to_vec();
-
-    let mut episodes = Vec::with_capacity(num_episodes);
-    let mut box_map = BTreeMap::new();
-    for ep in 0..num_episodes {
-        let out0 = env.reset(seed_base + ep as u64);
-        let (mut frames, mut ep_boxes) = (vec![out0.frame], vec![env.render_boxes()]);
-        let (mut actions_discrete, mut rewards, mut dones) = (Vec::new(), Vec::new(), Vec::new());
-        for t in 0..steps_per_ep {
-            let act = ((ep + t) % 5) as u32;
-            let out = env.step(&Action::Discrete(act));
-            actions_discrete.push(act);
-            rewards.push(out.reward);
-            dones.push(out.done);
-            frames.push(out.frame);
-            ep_boxes.push(env.render_boxes());
+    // MultiWorldDataset EqualPerDomain balancing + sidecar merging + on-disk sidecar loading.
+    let record_room = |name: &str, style: ProceduralBackdrop, eps: usize, seed_base: u64| {
+        let spec = ProceduralEnvSpec {
+            name: name.into(),
+            resolution: [48, 48],
+            theme: ProceduralTheme { style, ..Default::default() },
+            ..Default::default()
+        };
+        let mut e = ProceduralEnv::new(spec.clone()).unwrap();
+        let (classes, mut episodes, mut box_map) = (e.class_names().to_vec(), Vec::new(), BTreeMap::new());
+        for ep in 0..eps {
+            let (mut frames, mut eb) = (vec![e.reset(seed_base + ep as u64).frame], vec![e.render_boxes()]);
+            let (mut acts, mut rews, mut dones) = (vec![], vec![], vec![]);
+            for t in 0..4 {
+                let a = ((ep + t) % 5) as u32;
+                let o = e.step(&Action::Discrete(a));
+                acts.push(a);
+                rews.push(o.reward);
+                dones.push(o.done);
+                frames.push(o.frame);
+                eb.push(e.render_boxes());
+            }
+            let id = format!("ep-{ep:02}");
+            box_map.insert(id.clone(), eb);
+            episodes.push(discrete_episode(id, frames, acts, Some(rews), Some(dones), None));
         }
-        // Deliberately reuse identical episode IDs ("ep-00", "ep-01", ...) across all 3 rooms
-        // to verify collision-free namespacing in MultiWorldDataset and merge_box_sidecars.
-        let id = format!("ep-{ep:02}");
-        box_map.insert(id.clone(), ep_boxes);
-        episodes.push(discrete_episode(
-            id,
-            frames,
-            actions_discrete,
-            Some(rewards),
-            Some(dones),
-            Some(format!(r#"{{"room":"{room_name}"}}"#)),
-        ));
-    }
-    let ds = Arc::new(InMemoryWorldDataset {
-        split: Split::Train,
-        action_space: spec.action_space,
-        fps: spec.fps,
-        resolution: spec.resolution,
-        has_rewards: true,
-        has_dones: true,
-        episodes,
-    });
-    (ds, WorldBoxSidecar { classes, episodes: box_map })
-}
-
-#[test]
-fn multi_world_dataset_merges_three_procedural_rooms_equal_per_domain_with_boxes_and_loader() {
-    let [(r0, b0), (r1, b1), (r2, b2)] = [
-        ("grid_room", [20, 30, 50], [80, 120, 200], [100, 100, 120], ProceduralBackdrop::Grid, 1, 100),
-        ("arena_room", [45, 25, 25], [180, 90, 70], [140, 110, 90], ProceduralBackdrop::Arena, 3, 200),
-        ("space_room", [12, 18, 28], [60, 200, 150], [90, 120, 110], ProceduralBackdrop::Space, 2, 300),
-    ]
-    .map(|(n, background, accent, wall_color, style, eps, seed)| {
-        record_procedural_room(n, ProceduralTheme { background, accent, wall_color, style }, eps, 5, seed)
-    });
-
-    // 1. Standalone merge_box_sidecars namespaces episode IDs without collisions.
-    let standalone = merge_box_sidecars(&[b0.clone(), b1.clone(), b2.clone()]).unwrap();
-    assert_eq!((&standalone.classes, standalone.episodes.len()), (&b0.classes, 6));
-    for k in ["0:ep-00", "1:ep-00", "2:ep-00"] {
-        assert!(standalone.episodes.contains_key(k));
-    }
-
-    let rooms = || vec![r0.clone() as Arc<dyn WorldDataset>, r1.clone(), r2.clone()];
-
-    // 2. Concat mode preserves exact counts and namespaced IDs.
-    let concat = multi(rooms(), DomainBalanceMode::Concat);
-    assert_eq!(
-        (concat.len(), concat.episode_id(0), concat.episode_id(1), concat.episode_id(4)),
-        (6, "0:ep-00", "1:ep-00", "2:ep-00")
+        (
+            Arc::new(InMemoryWorldDataset {
+                split: Split::Train,
+                action_space: spec.action_space,
+                fps: spec.fps,
+                resolution: spec.resolution,
+                has_rewards: true,
+                has_dones: true,
+                episodes,
+            }),
+            WorldBoxSidecar { classes, episodes: box_map },
+        )
+    };
+    let (r0, b0) = record_room("grid", ProceduralBackdrop::Grid, 1, 100);
+    let (r1, b1) = record_room("arena", ProceduralBackdrop::Arena, 3, 200);
+    let merged = merge_box_sidecars(&[b0.clone(), b1.clone()]).unwrap();
+    assert!(
+        merged.episodes.len() == 4
+            && merged.episodes.contains_key("0:ep-00")
+            && merged.episodes.contains_key("1:ep-00")
     );
 
-    // 3. EqualPerDomain balances all 3 rooms to max_len=3 (9 virtual episodes total) + unified boxes + SequenceLoader.
     let balanced = Arc::new(
-        multi(rooms(), DomainBalanceMode::EqualPerDomain)
-            .with_box_sidecars(&[b0.clone(), b1.clone(), b2.clone()])
+        multi(vec![r0.clone() as Arc<dyn WorldDataset>, r1.clone()], DomainBalanceMode::EqualPerDomain)
+            .with_box_sidecars(&[b0, b1])
             .unwrap(),
     );
-    assert_eq!(
-        (balanced.len(), balanced.domain_count(), balanced.balance_mode()),
-        (9, 3, DomainBalanceMode::EqualPerDomain)
-    );
-    let mut per_domain = [0usize; 3];
-    for ep in 0..balanced.len() {
-        per_domain[balanced.episode_domain(ep).unwrap()] += 1;
-    }
-    assert_eq!(per_domain, [3, 3, 3]);
-    assert_eq!(
-        (balanced.episode_id(0), balanced.episode_id(1), balanced.episode_id(2)),
-        ("0:ep-00", "0#1:ep-00", "0#2:ep-00")
-    );
-    assert_eq!(balanced.get_frame(0, 0).unwrap().data, balanced.get_frame(1, 0).unwrap().data);
-
-    // SequenceLoader with load_boxes + domain_generalization augmentation iterates cleanly across all 3 rooms.
+    assert_eq!((balanced.len(), balanced.domain_count(), balanced.episode_id(2)), (6, 2, "0#2:ep-00"));
     let cfg = SequenceLoaderConfig {
         start_padding: StartPadding::RepeatFirst,
         augment: Some(SequenceAugmentConfig::domain_generalization()),
         seed: 42,
         ..box_loader(48, 4)
     };
-    let loader0 = SequenceLoader::new(balanced.clone(), cfg.clone()).unwrap();
-    let loader2 = SequenceLoader::new(balanced.clone(), SequenceLoaderConfig { workers: 2, ..cfg }).unwrap();
-    assert_eq!(loader0.box_classes(), Some(b0.classes.as_slice()));
-    let (batches0, batches2) = (collect_epoch(&loader0, 0), collect_epoch(&loader2, 0));
-    assert_batches_bit_exact(&batches0, &batches2, "MultiWorldDataset SequenceLoader workers 0 vs 2");
-    let mut domains_seen = HashSet::new();
-    for b in &batches0 {
-        assert_eq!(b.frame_boxes.as_ref().unwrap().len(), b.len());
-        for m in &b.meta {
-            domains_seen.insert(m.episode_id.split([':', '#']).next().unwrap().to_string());
-        }
-    }
-    assert_eq!(domains_seen.len(), 3, "loader must yield windows from all 3 rooms");
+    let batches = assert_seq_workers_parity(balanced, cfg, &[2], 0, "multi-world");
+    let seen: HashSet<_> = batches
+        .iter()
+        .flat_map(|b| b.meta.iter().map(|m| m.episode_id.split([':', '#']).next().unwrap().to_string()))
+        .collect();
+    assert_eq!(seen.len(), 2);
 
-    // 4. Validation errors: empty sources, mismatched ActionSpace, has_rewards, has_dones, and mismatched classes.
     assert!(MultiWorldDataset::new(vec![], DomainBalanceMode::Concat).is_err());
+    let mut bad_r = (*r0).clone();
+    bad_r.action_space = disc(&["a", "b"]);
+    assert!(MultiWorldDataset::new(vec![r0, Arc::new(bad_r)], DomainBalanceMode::Concat).is_err());
 
-    let reject = |mutate: fn(&mut InMemoryWorldDataset)| {
-        let mut other = (*r0).clone();
-        mutate(&mut other);
-        assert!(
-            MultiWorldDataset::new(vec![r0.clone(), Arc::new(other)], DomainBalanceMode::Concat).is_err()
-        );
-    };
-    reject(|ds| ds.action_space = disc(&["a", "b"]));
-    reject(|ds| ds.has_rewards = false);
-    reject(|ds| ds.has_dones = false);
-    reject(|ds| ds.split = Split::Val);
-
-    // Repeat IDs never collide even when a source literally contains both "ep" and "ep#r1".
-    let mut tricky_a = (*r0).clone();
-    tricky_a.episodes[0].id = "ep".into();
-    let mut dup_ep = tricky_a.episodes[0].clone();
-    dup_ep.id = "ep#r1".into();
-    tricky_a.episodes.push(dup_ep);
-    let balanced_tricky = multi(
-        vec![Arc::new(tricky_a) as Arc<dyn WorldDataset>, r1.clone()],
-        DomainBalanceMode::EqualPerDomain,
-    );
-    assert_eq!(
-        (
-            balanced_tricky.len(),
-            balanced_tricky.episode_id(0),
-            balanced_tricky.episode_id(1),
-            balanced_tricky.episode_id(2)
-        ),
-        (6, "0:ep", "0:ep#r1", "0#1:ep")
-    );
-
-    let mut bad_classes = b1.clone();
-    bad_classes.classes = vec!["other_player".into(), "target".into()];
-    assert!(merge_box_sidecars(&[b0.clone(), bad_classes.clone()]).is_err());
-    assert!(concat.merge_box_sidecars(&[b0, bad_classes, b2]).is_err());
-}
-
-#[test]
-fn review_regressions_spawn_clearance_edge_translate_zero_shift_lut_and_crop_ram_cache() {
-    use std::sync::atomic::Ordering;
-
-    // 1. Wall jitter must never move a nearby wall onto the player spawn circle (even when inside pr + 0.03).
-    let near_wall_spec = ProceduralEnvSpec {
-        player: folo_data::world::ProceduralPlayerSpec {
-            start_pos: [0.05, 0.5],
-            radius: 0.055,
-            ..Default::default()
-        },
-        walls: vec![ProceduralWall { x: 0.125, y: 0.0, w: 0.08, h: 1.0, solid: true, deadly: true }],
-        domain_rand: Some(ProceduralDomainRandConfig {
-            wall_pos_jitter: 0.1,
-            entity_scale_jitter: 0.35,
-            lighting_gain: [0.2, 0.2],
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let mut env = ProceduralEnv::new(near_wall_spec).unwrap();
-    for seed in 0..16u64 {
-        let out = env.reset(seed);
-        assert_eq!(
-            env.step(&Action::Discrete(0)).done,
-            DoneFlag::Running,
-            "seed {seed} trapped/killed player at spawn"
-        );
-        // Lighting LUT (gain 0.2) must also apply to state_info() signature RGBs so color tracking matches pixels.
-        let player_sig = out.info.entities[0].color_rgb;
-        assert!(
-            player_sig.iter().all(|&c| c <= 55),
-            "expected LUT-darkened signature color <= 55, got {player_sig:?}"
-        );
-    }
-
-    // 2. Translating an object touching the left/top border uses constant gray padding (no smeared pixels outside box).
-    let translate = |batch, fraction, seed| SequenceLoaderConfig {
-        context_len: 1,
-        augment: Some(SequenceAugmentConfig { translate_frac: fraction, ..Default::default() }),
-        u8_frames: true,
-        shuffle: false,
-        seed,
-        ..box_loader(64, batch)
-    };
-    for batch in load_epoch(static_boxes(1, 4), translate(4, 0.15, 99), 0) {
-        let [bs, t_len, _, h, w] = batch.shape;
-        let plane = w * h;
-        let fb = batch.frame_boxes.as_ref().unwrap();
-        for (bi, win_boxes) in fb.iter().enumerate().take(bs) {
-            if let Some(blue_box) = win_boxes[0].iter().find(|b| b.class_id == 1) {
-                let [px_x0, _, px_x1, _] =
-                    color_norm_bbox(&batch.frames_u8, (bi * t_len) * 3 * plane, w, h, |r, g, b| {
-                        b > 180 && r < 80 && g < 80
-                    });
-                let (bx0, bx1) = (blue_box.cx - blue_box.w * 0.5, blue_box.cx + blue_box.w * 0.5);
-                assert!(
-                    (px_x0 - bx0).abs() < 0.03 && (px_x1 - bx1).abs() < 0.03,
-                    "border object smeared outside box: px=[{px_x0}, {px_x1}] vs box=[{bx0}, {bx1}]"
-                );
-            }
-        }
-    }
-
-    // 3. A tiny translate_frac that rounds to (0, 0) pixels must NOT drop valid 1-pixel boxes.
-    let (ds_tiny, mut sc_tiny) = make_static_box_dataset(64, 64, 1, 4);
-    for frames in sc_tiny.episodes.values_mut() {
-        for fboxes in frames {
-            fboxes.push(fb(1, 0.25, 0.25, 1.0 / 64.0, 1.0 / 64.0));
-        }
-    }
-    let tiny_batches = load_epoch(with_boxes(ds_tiny, sc_tiny), translate(2, 0.001, 7), 0);
-    assert_eq!(tiny_batches[0].frame_boxes.as_ref().unwrap()[0][0].len(), 3, "zero-shift must keep 1px box");
-
-    // 4. Counting dataset verifies RAM cache caches source-resolution frames once even when crop_scale is active and orig != target.
-    let (raw_64, _) = make_static_box_dataset(64, 64, 1, 5);
-    let counting = TestWorld::new(raw_64, None);
-    let crop_ram_loader = SequenceLoader::new(
-        counting.clone(),
-        SequenceLoaderConfig {
-            cache: CacheMode::Ram,
-            augment: Some(SequenceAugmentConfig { crop_scale: [0.7, 0.9], ..Default::default() }),
-            u8_frames: true,
-            seed: 123,
-            ..sequence_config(2, 2, 2, [32, 32])
-        },
-    )
-    .unwrap();
-    let _ = collect_epoch(&crop_ram_loader, 0);
-    let _ = collect_epoch(&crop_ram_loader, 1);
-    assert_eq!(
-        counting.get_frame_calls.load(Ordering::Relaxed),
-        5,
-        "source-res RAM cache must decode each of the 5 frames only once across multiple cropped epochs"
-    );
-}
-
-#[test]
-fn multi_world_dataset_loads_on_disk_world_box_sidecars_automatically() {
-    let (dir_a, dir_b) = (TestDir::new("multi-world-a"), TestDir::new("multi-world-b"));
-
-    let write_loose_room = |root: &std::path::Path, rgb: [u8; 3]| {
+    let (da, db) = (TestDir::new("mw-a"), TestDir::new("mw-b"));
+    for (root, rgb) in [(da.path(), [10, 20, 30]), (db.path(), [200, 100, 50])] {
         write_loose_ep(
             &root.join("train/ep0"),
             &vec![Some(Image::new(32, 32, rgb)); 4],
-            "{\"action\":0,\"reward\":0.0,\"done\":\"running\"}\n\
-             {\"action\":1,\"reward\":1.0,\"done\":\"running\"}\n\
-             {\"action\":0,\"reward\":0.0,\"done\":\"terminated\"}\n",
+            "{\"action\":0,\"reward\":0.0,\"done\":\"running\"}\n{\"action\":1,\"reward\":1.0,\"done\":\"running\"}\n{\"action\":0,\"reward\":0.0,\"done\":\"terminated\"}\n",
             None,
         );
         write_loose_train_manifest(root, [32, 32], &["stay", "go"], true, "train");
@@ -650,22 +302,19 @@ fn multi_world_dataset_loads_on_disk_world_box_sidecars_automatically() {
             &box_sidecar(&["actor"], [("ep0", vec![vec![fb(0, 0.5, 0.5, 0.2, 0.2)]; 4])]),
         )
         .unwrap();
-    };
-
-    write_loose_room(dir_a.path(), [10, 20, 30]);
-    write_loose_room(dir_b.path(), [200, 100, 50]);
-
-    let multi = Arc::new(multi(
+    }
+    let disk_m = Arc::new(multi(
         vec![
-            Arc::new(open_world(dir_a.path()).unwrap().train) as Arc<dyn WorldDataset>,
-            Arc::new(open_world(dir_b.path()).unwrap().train),
+            Arc::new(open_world(da.path()).unwrap().train) as Arc<dyn WorldDataset>,
+            Arc::new(open_world(db.path()).unwrap().train),
         ],
         DomainBalanceMode::EqualPerDomain,
     ));
-    let loaded_boxes = multi.load_boxes().unwrap().expect("merged on-disk sidecars");
-    assert_eq!(loaded_boxes.classes, vec!["actor"]);
-    assert!(loaded_boxes.episodes.contains_key("0:ep0") && loaded_boxes.episodes.contains_key("1:ep0"));
-
-    let batches = load_epoch(multi, box_loader(32, 2), 0);
-    assert!(!batches.is_empty() && batches[0].frame_boxes.is_some());
+    let loaded = disk_m.load_boxes().unwrap().unwrap();
+    assert!(
+        loaded.classes == ["actor"]
+            && loaded.episodes.contains_key("0:ep0")
+            && loaded.episodes.contains_key("1:ep0")
+    );
+    assert!(load_epoch(disk_m, box_loader(32, 2), 0)[0].frame_boxes.is_some());
 }

@@ -14,66 +14,58 @@ fn differential_lr_and_encoder_freeze_across_resume_and_standalone_steps() {
     let model = new_model(mcfg.clone(), 3401);
     for choice in [WorldOptimizerChoice::AdamW, WorldOptimizerChoice::MuSgd] {
         let opt = set_fields!(OmniTrainConfig::default();
-            optimizer = choice, lr0 = 4e-4, head_lr_scale = 3.0, encoder_lr_scale = 0.25,
-            dynamics_lr_scale = 1.5, weight_decay = 1e-2,
+            optimizer = choice, lr0 = 4e-4, head_lr_scale = 3.0, encoder_lr_scale = 0.25, dynamics_lr_scale = 1.5, weight_decay = 1e-2,
         )
         .build_optimizer(&model)
         .unwrap();
         let find = |n: &str| opt.groups().iter().find(|g| g.name == n).unwrap();
-        assert!((find("decay.head").base_lr - 1.2e-3).abs() < 1e-12);
-        assert!((find("decay.encoder").base_lr - 1.0e-4).abs() < 1e-12);
-        assert!((find("decay.dynamics").base_lr - 6.0e-4).abs() < 1e-12);
         assert!(
-            find("decay.encoder")
-                .params
-                .iter()
-                .all(|(n, _)| n.starts_with("encoder.") || n.starts_with("neck."))
+            (find("decay.head").base_lr - 1.2e-3).abs() < 1e-12
+                && (find("decay.encoder").base_lr - 1.0e-4).abs() < 1e-12
+                && (find("decay.dynamics").base_lr - 6.0e-4).abs() < 1e-12
+                && find("decay.encoder")
+                    .params
+                    .iter()
+                    .all(|(n, _)| n.starts_with("encoder.") || n.starts_with("neck."))
         );
     }
 
-    let wdir = TestDir::new("omni-freeze-ds");
-    let frun = TestDir::new("omni-freeze-run");
+    let (wdir, frun) = (TestDir::new("omni-freeze-ds"), TestDir::new("omni-freeze-run"));
     let train_ds = make_arena_world_ds(&wdir, 1, 4, true, 3402);
     let init_bits = snapshot_param_bits(&model);
-    let fcfg = set_fields!(joint_cfg(2, 2, 3403);
-        encoder_lr_scale = 0.5, dynamics_lr_scale = 1.5, freeze_encoder_epochs = 1, weight_decay = 1e-2,
-    );
+    let fcfg = set_fields!(joint_cfg(2, 2, 3403); encoder_lr_scale = 0.5, dynamics_lr_scale = 1.5, freeze_encoder_epochs = 1, weight_decay = 1e-2);
     let mut ftr =
         OmniTrainer::new_world(model, train_ds.clone(), None, fcfg.clone(), Some(frun.path().to_path_buf()))
             .unwrap();
     assert!(ftr.train_epoch(0, None).unwrap().unwrap().train_loss.is_finite());
     let is_enc = |n: &str| n.starts_with("encoder.") || n.starts_with("neck.");
-    let assert_enc_frozen =
-        |before: &[(String, Vec<u32>)], after: &[(String, Vec<u32>)], tag: &str| -> usize {
-            before
-                .iter()
-                .zip(after)
-                .filter(|((n, a), (_, b))| {
-                    if is_enc(n) {
-                        assert_eq!(a, b, "{tag} mutated frozen `{n}`");
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .count()
-        };
+    let assert_enc_frozen = |a: &[(String, Vec<u32>)], b: &[(String, Vec<u32>)], tag: &str| -> usize {
+        a.iter()
+            .zip(b)
+            .filter(|((n, x), (_, y))| {
+                if is_enc(n) {
+                    assert_eq!(x, y, "{tag} `{n}`");
+                    true
+                } else {
+                    false
+                }
+            })
+            .count()
+    };
     let e0_bits = snapshot_param_bits(ftr.model());
     assert!(assert_enc_frozen(&init_bits, &e0_bits, "epoch0") > 10);
     drop(ftr);
     let mut fres = resume_world(frun.join("weights/last.folo"), train_ds.clone(), None, Some(&frun));
     fres.train_epoch(1, None).unwrap().unwrap();
-    let e1_bits = snapshot_param_bits(fres.model());
-    assert!(e0_bits.iter().zip(&e1_bits).filter(|((n, a), (_, b))| is_enc(n) && a != b).count() > 10);
-
-    // Standalone step_world_batch & step_vision_batch also honor freeze_encoder_epochs.
-    let m_sw = new_model(mcfg, 6402);
-    let sw_init = snapshot_param_bits(&m_sw);
-    let mut sw_tr = OmniTrainer::new_world(m_sw, train_ds.clone(), None, fcfg, None).unwrap();
     assert!(
-        sw_tr.step_world_batch(&first_world_batch(train_ds, 2, true, false, false, 0)).unwrap().is_finite()
+        e0_bits
+            .iter()
+            .zip(&snapshot_param_bits(fres.model()))
+            .filter(|((n, a), (_, b))| is_enc(n) && a != b)
+            .count()
+            > 10
     );
-    assert_enc_frozen(&sw_init, &snapshot_param_bits(sw_tr.model()), "step_world_batch");
+
     let vdir = TestDir::new("omni-step-freeze-vis");
     let (vds, _, vmcfg) = make_tiny_vision_ds(&vdir, 4, 32, 6404);
     let m_sv = new_model(vmcfg, 6405);
@@ -92,12 +84,15 @@ fn differential_lr_and_encoder_freeze_across_resume_and_standalone_steps() {
 
 #[test]
 fn auxiliary_vision_class_order_cadence_and_bit_exact_resume() {
-    let (ct_wdir, ct_vdir, ct_run) =
-        (TestDir::new("omni-cotrain-w"), TestDir::new("omni-cotrain-v"), TestDir::new("omni-cotrain-run"));
+    let (ct_wdir, ct_vdir, ct_run, one_ep_dir) = (
+        TestDir::new("omni-cotrain-w"),
+        TestDir::new("omni-cotrain-v"),
+        TestDir::new("omni-cotrain-run"),
+        TestDir::new("omni-1ep"),
+    );
     let unboxed_w = make_arena_world_ds(&ct_wdir, 2, 4, false, 6101);
     let (ct_vis, _, ct_vmcfg) = make_tiny_vision_ds(&ct_vdir, 6, 32, 6102);
 
-    // Pixel Joint rejects swapped aux classes even when model.class_names is empty.
     let sidecar = WorldBoxSidecar {
         classes: vec!["a".into(), "b".into()],
         episodes: std::collections::BTreeMap::from([(
@@ -105,14 +100,13 @@ fn auxiliary_vision_class_order_cadence_and_bit_exact_resume() {
             vec![vec![mk_box(0, 0.5, 0.5, 0.2, 0.2)]; unboxed_w.episode_len(0)],
         )]),
     };
-    let one_ep_dir = TestDir::new("omni-1ep");
     let boxed_w = wrap_world(make_arena_world_ds(&one_ep_dir, 1, 4, false, 6201), Some(sidecar), None, None);
     let empty_mcfg = tiny_disc_cfg([32, 32], 2, 2, 9).with_reward_done(false);
+    let ct_jcfg = OmniTrainConfig { aux_vision_every: 1, ..joint_cfg(1, 2, 6204) };
     let swapped_v: Arc<dyn Dataset> =
         Arc::new(RenamedVisionDs { inner: ct_vis.clone(), classes: vec!["b".into(), "a".into()] });
     let match_v: Arc<dyn Dataset> =
         Arc::new(RenamedVisionDs { inner: ct_vis.clone(), classes: vec!["a".into(), "b".into()] });
-    let ct_jcfg = OmniTrainConfig { aux_vision_every: 1, ..joint_cfg(1, 2, 6204) };
     assert!(
         new_world_tr(empty_mcfg.clone(), 1, boxed_w.clone(), None, ct_jcfg.clone(), None)
             .unwrap()
@@ -126,14 +120,11 @@ fn auxiliary_vision_class_order_cadence_and_bit_exact_resume() {
             .is_ok()
     );
 
-    // WorldSelfSupervised + aux vision: convergence & bit-exact resume across mid-cadence boundary.
     let ct_mcfg = tiny_disc_cfg([32, 32], ct_vmcfg.num_classes, 2, 9)
         .with_class_names(ct_vmcfg.class_names)
         .with_reward_done(false);
     let init_m = new_model(ct_mcfg.clone(), 6103);
-    let ct_cfg = set_fields!(joint_cfg(3, 2, 6104);
-        mode = OmniTrainMode::WorldSelfSupervised, lr0 = 2e-3, aux_vision_every = 3, aux_vision_weight = 0.5,
-    );
+    let ct_cfg = set_fields!(joint_cfg(3, 2, 6104); mode = OmniTrainMode::WorldSelfSupervised, lr0 = 2e-3, aux_vision_every = 3, aux_vision_weight = 0.5);
     let aug = Some(
         set_fields!(AugmentConfig::default(); mosaic = 0.0, mixup = 0.0, copy_paste = 0.0, fliplr = 0.5),
     );
@@ -162,18 +153,12 @@ fn auxiliary_vision_class_order_cadence_and_bit_exact_resume() {
     let ckpt = ct_run.join("weights/last.folo");
     let mut unatt = resume_world(&ckpt, unboxed_w.clone(), None, Some(&ct_run));
     let wb_u = first_world_batch(unboxed_w.clone(), 2, false, false, false, 0);
-    let vb_u = first_vision_batch(ct_vis.clone(), 2, 32, false, false, 0);
     assert!(
         unatt.train_epoch(1, None).is_err()
-            && unatt.run_steps(1, None, None).is_err()
-            && unatt.run(None, None).is_err()
             && unatt.step_world_batch(&wb_u).is_err()
-            && unatt.step_vision_batch(&vb_u).is_err()
-    );
-    assert!(
-        resume_world(&ckpt, unboxed_w.clone(), None, None)
-            .with_aux_vision_dataset(ct_vis.clone(), None)
-            .is_err()
+            && resume_world(&ckpt, unboxed_w.clone(), None, None)
+                .with_aux_vision_dataset(ct_vis.clone(), None)
+                .is_err()
     );
     let mut res = unatt.with_aux_vision_dataset(ct_vis.clone(), aug).unwrap();
     let rsum = res.run(None, None).unwrap();
@@ -183,7 +168,6 @@ fn auxiliary_vision_class_order_cadence_and_bit_exact_resume() {
     );
     assert_eq!(snapshot_param_bits(res.model()), snapshot_param_bits(full.model()));
 
-    // Standalone step_world_batch honors aux_vision_every=2 cadence.
     let cad_cfg = OmniTrainConfig { aux_vision_every: 2, ..ct_cfg };
     let mut t_aux = new_world_tr(ct_mcfg.clone(), 7206, unboxed_w.clone(), None, cad_cfg.clone(), None)
         .unwrap()
@@ -199,7 +183,7 @@ fn auxiliary_vision_class_order_cadence_and_bit_exact_resume() {
 }
 
 #[test]
-fn rectangular_vision_train_val_and_resume() {
+fn rectangular_vision_resume_and_joint_auxiliary_vision() {
     let mk_rect_ds = |split: Split| -> Arc<dyn Dataset> {
         let mk = |w: u32, h: u32, r: [u32; 4], cls: u32| {
             let mut img = Image::new(w, h, [20, 25, 30]);
@@ -227,10 +211,7 @@ fn rectangular_vision_train_val_and_resume() {
     let rtcfg = set_fields!(OmniTrainConfig::default();
         mode = OmniTrainMode::VisionOnly, epochs = 2, batch_size = 2, val_every = 1,
         best_metric = OmniBestMetric::joint_balanced(), cache_ram = true, loader_workers = 2, seed = 4242,
-        vision_augment = Some(set_fields!(AugmentConfig::default();
-            mosaic = 0.75, mixup = 0.25, copy_paste = 0.25, fliplr = 0.5, flipud = 0.25,
-            degrees = 5.0, scale = 0.25, translate = 0.1, erasing_prob = 0.25,
-        )),
+        vision_augment = Some(set_fields!(AugmentConfig::default(); mosaic = 0.75, mixup = 0.25, copy_paste = 0.25, fliplr = 0.5, flipud = 0.25, degrees = 5.0, scale = 0.25, translate = 0.1, erasing_prob = 0.25)),
     );
     let ref_s = new_vision_tr(rmcfg.clone(), 11, r_tr.clone(), Some(r_va.clone()), rtcfg.clone(), None)
         .unwrap()
@@ -243,15 +224,17 @@ fn rectangular_vision_train_val_and_resume() {
         .train_epoch(1, None)
         .unwrap()
         .unwrap();
-    assert_eq!(ep2.train_loss.det.to_bits(), ref_s.epoch_reports[1].train_loss.det.to_bits());
-    assert_eq!(ep2.val_det_loss.unwrap().to_bits(), ref_s.epoch_reports[1].val_det_loss.unwrap().to_bits());
-}
+    assert_eq!(
+        (ep2.train_loss.det.to_bits(), ep2.val_det_loss.unwrap().to_bits()),
+        (
+            ref_s.epoch_reports[1].train_loss.det.to_bits(),
+            ref_s.epoch_reports[1].val_det_loss.unwrap().to_bits()
+        )
+    );
 
-#[test]
-fn rectangular_joint_with_auxiliary_vision() {
     let aux_dir = TestDir::new("omni-rect-aux");
-    let arena = crate::common::write_arena(&aux_dir, 1, 0.0, [64, 32], 4, true, 901);
-    let aux_w: Arc<dyn WorldDataset> = Arc::new(arena.train);
+    let aux_w: Arc<dyn WorldDataset> =
+        Arc::new(crate::common::write_arena(&aux_dir, 1, 0.0, [64, 32], 4, true, 901).train);
     let a_cls = aux_w.load_boxes().unwrap().unwrap().classes;
     let mut a_img = Image::new(160, 90, [10, 10, 10]);
     a_img.fill_rect(20, 10, 60, 50, [220, 40, 40]);

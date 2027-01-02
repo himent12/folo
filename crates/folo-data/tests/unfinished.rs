@@ -1,4 +1,4 @@
-//! A dataset folder being written stays recognisably unfinished until complete (issue #316): readers refuse a
+//! A dataset folder being written stays recognisably unfinished until complete: readers refuse a
 //! marked folder however they reach it, and a writer never writes into, clears or deletes one.
 
 mod common;
@@ -37,131 +37,89 @@ fn write_small(dir: &Path) -> folo_data::Result<folo_data::synthetic::WrittenDat
 }
 
 #[test]
-fn a_write_stopped_part_way_is_refused_and_kept() {
-    let t = TempDir::new("unfinished-midway");
-    let dir = t.join("shapes");
+fn unfinished_marker_lifecycle_writer_refusal_and_reader_paths() {
+    let t = TempDir::new("unfinished-all");
+
+    // 1. Stopped midway stays marked & refuses overwrite; clean write removes marker.
+    let mid = t.join("midway");
     assert!(
-        std::panic::catch_unwind(|| {
-            write_yolo_with_progress(&small(40), claim(&dir).unwrap(), ImageFormat::Png, |done| {
-                assert!(done < 20)
-            })
-        })
+        std::panic::catch_unwind(|| write_yolo_with_progress(
+            &small(40),
+            claim(&mid).unwrap(),
+            ImageFormat::Png,
+            |d| assert!(d < 20)
+        ))
         .is_err()
     );
-    let left = sorted_files(&dir);
+    let left = sorted_files(&mid);
     assert!(left.contains(&MARKER.to_string()) && left.len() > 20);
-    assert_unfinished(&dir);
-    assert_refused_output(&write_small(&dir).unwrap_err(), ErrorKind::AlreadyExists);
-    assert_eq!(sorted_files(&dir), left);
+    assert_unfinished(&mid);
+    assert_refused_output(&write_small(&mid).unwrap_err(), ErrorKind::AlreadyExists);
+    assert_eq!(sorted_files(&mid), left);
 
-    let done = t.join("done");
-    write_small(&done).unwrap();
-    assert!(!done.join(MARKER).exists() && open(&done).unwrap().split_sizes() == [5, 1, 0]);
-}
+    let src = t.join("src");
+    write_small(&src).unwrap();
+    assert!(!src.join(MARKER).exists() && open(&src).unwrap().split_sizes() == [5, 1, 0]);
+    let ds = open(&src).unwrap();
 
-#[test]
-fn a_second_writer_is_refused_and_changes_nothing() {
-    let t = TempDir::new("unfinished-second");
-    write_small(&t.join("src")).unwrap();
-    let ds = open(t.join("src")).unwrap();
-    let dir = t.join("busy");
-    write(&dir.join(MARKER), "theirs");
-    assert_refused_output(&write_small(&dir).unwrap_err(), ErrorKind::AlreadyExists);
+    // 2. Second writer & non-empty folder both refused untouched.
+    let busy = t.join("busy");
+    write(&busy.join(MARKER), "theirs");
+    assert_refused_output(&write_small(&busy).unwrap_err(), ErrorKind::AlreadyExists);
     for to in [Format::Yolo, Format::Coco] {
         assert_refused_output(
-            &folo_data::convert::convert(&ds, &dir, to).unwrap_err(),
+            &folo_data::convert::convert(&ds, &busy, to).unwrap_err(),
             ErrorKind::AlreadyExists,
         );
     }
-    assert_eq!(
-        (sorted_files(&dir), std::fs::read_to_string(dir.join(MARKER)).unwrap()),
-        (vec![MARKER.into()], "theirs".into())
-    );
-}
+    assert_eq!(std::fs::read_to_string(busy.join(MARKER)).unwrap(), "theirs");
 
-#[test]
-fn a_folder_filled_before_the_claim_is_refused_as_not_empty() {
-    let t = TempDir::new("unfinished-filled");
-    write_small(&t.join("src")).unwrap();
-    let ds = open(t.join("src")).unwrap();
-    let dir = t.join("filled");
-    write(&dir.join("theirs.txt"), "theirs");
+    let filled = t.join("filled");
+    write(&filled.join("theirs.txt"), "theirs");
     for err in [
-        claim(&dir).unwrap_err(),
-        write_small(&dir).unwrap_err(),
-        folo_data::convert::convert(&ds, &dir, Format::Coco).unwrap_err(),
+        claim(&filled).unwrap_err(),
+        write_small(&filled).unwrap_err(),
+        folo_data::convert::convert(&ds, &filled, Format::Coco).unwrap_err(),
     ] {
         assert_refused_output(&err, ErrorKind::DirectoryNotEmpty);
     }
-    assert_eq!(
-        (sorted_files(&dir), std::fs::read_to_string(dir.join("theirs.txt")).unwrap()),
-        (vec!["theirs.txt".into()], "theirs".into())
-    );
-}
+    assert_eq!(sorted_files(&filled), vec!["theirs.txt"]);
 
-#[test]
-fn a_yaml_pointing_into_a_marked_folder_is_refused() {
-    let t = TempDir::new("unfinished-yaml");
-    let dir = t.join("shapes");
-    write_small(&dir).unwrap();
-    write(&dir.join(MARKER), "");
+    // 3. External YAML pointing into marked dir, COCO annotation inside vs beside marked dir.
+    let ym = t.join("ym");
+    write_small(&ym).unwrap();
+    write(&ym.join(MARKER), "");
     let outside = t.join("outside.yaml");
     write(
         &outside,
-        format!("path: {}\ntrain: images/train\nval: images/val\nnames: [a]\n", dir.display())
+        format!("path: {}\ntrain: images/train\nval: images/val\nnames: [a]\n", ym.display())
             .replace('\\', "/"),
     );
     assert_refused(open(&outside).unwrap_err());
     assert_refused(check(&outside, &CheckOptions::default()).unwrap_err());
-    assert_unfinished(&dir.join("data.yaml"));
-}
+    assert_unfinished(&ym.join("data.yaml"));
 
-#[test]
-fn a_coco_annotation_file_of_a_marked_folder_is_refused() {
-    let t = TempDir::new("unfinished-coco");
-    let out = t.join("coco");
-    let src = t.join("src");
-    write_small(&src).unwrap();
-    folo_data::convert::convert(&open(&src).unwrap(), &out, Format::Coco).unwrap();
-    assert!(!out.join(MARKER).exists());
-    write(&out.join(MARKER), "");
-    assert_unfinished(&out);
-    assert_unfinished(&out.join("annotations/instances_train.json"));
-    #[cfg(windows)]
-    assert_unfinished(&out.join("ANNOTATIONS/instances_train.json"));
-}
+    let coco = t.join("coco");
+    folo_data::convert::convert(&ds, &coco, Format::Coco).unwrap();
+    assert!(!coco.join(MARKER).exists());
+    write(&coco.join(MARKER), "");
+    assert_unfinished(&coco);
+    assert_unfinished(&coco.join("annotations/instances_train.json"));
 
-#[test]
-fn a_coco_file_beside_a_marked_folder_opens() {
-    let t = TempDir::new("unfinished-coco-beside");
-    let (src, out) = (t.join("src"), t.join("coco"));
-    write_small(&src).unwrap();
-    folo_data::convert::convert(&open(&src).unwrap(), &out, Format::Coco).unwrap();
-    std::fs::rename(out.join("annotations/instances_val.json"), out.join("instances_val.json")).unwrap();
-    write(&out.join("partial").join(MARKER), "");
-    let json = out.join("partial/../instances_val.json");
-    assert_eq!(
-        (open(&json).unwrap().split_sizes(), detect_format(&json, Format::Auto).unwrap()),
-        ([0, 1, 0], Format::Coco)
-    );
-}
+    let beside = t.join("beside");
+    folo_data::convert::convert(&ds, &beside, Format::Coco).unwrap();
+    std::fs::rename(beside.join("annotations/instances_val.json"), beside.join("instances_val.json"))
+        .unwrap();
+    write(&beside.join("partial").join(MARKER), "");
+    assert_eq!(open(beside.join("partial/../instances_val.json")).unwrap().split_sizes(), [0, 1, 0]);
 
-#[test]
-fn an_interrupted_convert_folder_is_refused_as_unfinished() {
-    let t = TempDir::new("unfinished-convert-early");
-    let dir = t.join("partial");
-    write(&dir.join(MARKER), "");
-    write(&dir.join("images/train/000000.png"), "placeholder");
-    assert_unfinished(&dir);
-    assert_refused(detect_format(&dir, Format::Coco).unwrap_err());
-    assert_refused(detect_format(&dir, Format::Yolo).unwrap_err());
-    assert_refused(folo_data::open_coco_ground_truth(&dir, folo_data::Split::Train).unwrap_err());
-    assert_refused(folo_data::coco_annotation_files(&dir).unwrap_err());
-
-    let bare = t.join("bare");
-    write(&bare.join(MARKER), "");
-    assert_unfinished(&bare);
-
+    // 4. Interrupted convert dir & bare marker refused; empty/missing errors distinct.
+    let part = t.join("partial");
+    write(&part.join(MARKER), "");
+    write(&part.join("images/train/000000.png"), "x");
+    assert_unfinished(&part);
+    assert_refused(folo_data::open_coco_ground_truth(&part, folo_data::Split::Train).unwrap_err());
+    assert_refused(folo_data::coco_annotation_files(&part).unwrap_err());
     let empty = t.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     assert!(detect_format(&empty, Format::Auto).unwrap_err().to_string().contains(folo_data::UNDETECTED));

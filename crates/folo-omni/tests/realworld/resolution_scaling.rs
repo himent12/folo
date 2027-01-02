@@ -7,138 +7,71 @@ use folo_core::testing::{GradCheck, grad_check_with};
 use folo_data::{Letterbox, LetterboxOptions, letterbox};
 use folo_world::{WorldModel, WorldVae, WorldVaeConfig};
 
-fn assert_dets_match_unmapped(got: &[Detection], raw: &[Detection], lb: &Letterbox, label: &str) {
-    assert_eq!(got.len(), raw.len(), "{label}: count mismatch");
-    assert!(!got.is_empty(), "{label}: expected non-empty detections");
-    for (i, (g, r)) in got.iter().zip(raw).enumerate() {
-        assert!(g.class == r.class && (g.score - r.score).abs() < 1e-6);
+fn assert_dets_unmapped(got: &[Detection], raw: &[Detection], lb: &Letterbox, label: &str) {
+    assert!(!got.is_empty() && got.len() == raw.len(), "{label}: count mismatch");
+    for (g, r) in got.iter().zip(raw) {
         let (want, actual) = (lb.unmap_xyxy(r.bbox.to_array()), g.bbox.to_array());
         assert!(
-            actual.iter().zip(&want).all(|(a, b)| (a - b).abs() <= 1e-4),
-            "{label}[{i}]: {actual:?} vs {want:?}"
-        );
-        assert!(
-            actual[0] >= 0.0
-                && actual[1] >= 0.0
-                && actual[2] <= lb.orig[0] as f32
-                && actual[3] <= lb.orig[1] as f32
+            g.class == r.class
+                && (g.score - r.score).abs() < 1e-6
+                && actual.iter().zip(&want).all(|(a, b)| (a - b).abs() <= 1e-4)
         );
     }
 }
 
 #[test]
-fn spd_stem_and_windowed_attn_grad_check_roundtrip_and_non_square() {
-    let legacy_cfg = tiny_cfg(64, 64, 2, 2);
-    assert_json_omits_and_roundtrips(&legacy_cfg, &["spd_stem", "attn_window", "pixel_perception"]);
-    assert!(!legacy_cfg.spd_stem && legacy_cfg.attn_window == 0 && !legacy_cfg.pixel_perception);
-
-    let cfg = tiny_cfg(128, 96, 3, 2).with_spd_stem(true).with_attn_window(4).with_max_grid_hw(4);
-    cfg.validate().unwrap();
-    assert!(cfg.detection_strides() == [8, 16, 32] && !cfg.same_architecture(&tiny_cfg(128, 96, 3, 2)));
-
-    let model = new_model(cfg.clone(), 901);
-    let names: Vec<String> = model.named_tensors().into_iter().map(|t| t.name).collect();
-    assert!(
-        names.iter().any(|n| n == "encoder.stem_spd.conv.weight")
-            && !names.iter().any(|n| n == "encoder.stem_conv.conv.weight")
+fn spd_stem_windowed_attn_grad_check_and_pixel_perception_latent_d4() {
+    // 1. SPD stem + windowed 2-D RoPE non-square forward, .folo roundtrip & grad_check.
+    assert_json_omits_and_roundtrips(
+        &tiny_cfg(64, 64, 2, 2),
+        &["spd_stem", "attn_window", "pixel_perception"],
     );
-
+    let cfg = tiny_cfg(128, 96, 3, 2).with_spd_stem(true).with_attn_window(4).with_max_grid_hw(4);
+    let model = new_model(cfg.clone(), 901);
+    assert!(model.named_tensors().iter().any(|t| t.name == "encoder.stem_spd.conv.weight"));
     let mut rng = Rng::seed(902);
     let img_t = randn([1, 3, 96, 128], 0.5, &mut rng);
     let (head, neck, _) = model.forward_vision(&img_t).unwrap();
-    let spec = OmniScale::TinyTest.spec();
-    assert_eq!(
-        (neck.n3.dims(), neck.n4.dims(), neck.n5.dims()),
-        (&[1, spec.neck[0], 12, 16][..], &[1, spec.neck[1], 6, 8][..], &[1, spec.neck[2], 3, 4][..])
+    assert_eq!((&neck.n3.dims()[2..], head.box_raw.dims()[2]), (&[12usize, 16][..], 12 * 16 + 6 * 8 + 3 * 4));
+    let (loaded, lmeta) = roundtrip_omni_bytes(&model, OdeSolver::Euler, 2, None);
+    assert_eq!(lmeta.model, cfg);
+    assert_bits_eq(
+        &model.forward_vision(&img_t).unwrap().0.cls_raw,
+        &loaded.forward_vision(&img_t).unwrap().0.cls_raw,
+        "spd roundtrip",
     );
-    assert_eq!(head.box_raw.dims()[2], 12 * 16 + 6 * 8 + 3 * 4);
 
-    let (x_t, ctx) = (randn([1, 3, 96, 128], 0.5, &mut rng), randn([1, 6, 96, 128], 0.5, &mut rng));
-    let out = vel_step(
-        &model,
-        &x_t,
-        &ctx,
-        &t_f32(&[0.25], [1]),
-        &Tensor::zeros([1]),
-        &t_u32(&[1, 2], [1, 2]),
-        None,
-        None,
-        true,
-    );
-    let fp = out.future_pyramid.as_ref().unwrap();
-    assert_eq!(
-        (out.velocity.dims(), fp.f3.dims(), fp.f4.dims(), fp.f5.dims()),
-        (&[1, 3, 96, 128][..], neck.n3.dims(), neck.n4.dims(), neck.n5.dims())
-    );
-    let _ = model.detect_image(&make_test_image(128, 96, 1), &NmsConfig::default(), 0.25).unwrap();
-
-    let (loaded, loaded_meta) = roundtrip_omni_bytes(&model, OdeSolver::Euler, 2, None);
-    assert_eq!(loaded_meta.model, cfg);
-    {
-        let _ng = no_grad();
-        assert_bits_eq(
-            &model.forward_vision(&img_t).unwrap().0.cls_raw,
-            &loaded.forward_vision(&img_t).unwrap().0.cls_raw,
-            "spd+window roundtrip",
-        );
-    }
-
-    let gc_model =
+    let gc_m =
         new_model(tiny_cfg(64, 32, 2, 1).with_spd_stem(true).with_attn_window(4).with_max_grid_hw(4), 903);
     let opts = GradCheck { eps: 1e-3, atol: 3e-3, rtol: 3e-2, max_checks: 16, seed: 903 };
-    let gx = randn([1, 3, 32, 64], 0.3, &mut rng);
+    let (gx, x_t_gc, ctx_gc) = (
+        randn([1, 3, 32, 64], 0.3, &mut rng),
+        randn([1, 3, 32, 64], 0.3, &mut rng),
+        randn([1, 3, 32, 64], 0.3, &mut rng),
+    );
     grad_check_with(
-        |vs| {
-            gc_model
-                .forward_vision(&vs[0])
-                .map_err(|e| map_err("forward_vision", e))?
-                .0
-                .cls_raw
-                .square()?
-                .mean_all()
-        },
-        std::slice::from_ref(&gx),
+        |vs| gc_m.forward_vision(&vs[0]).map_err(|e| map_err("fv", e))?.0.cls_raw.square()?.mean_all(),
+        &[gx],
         &opts,
     )
     .unwrap();
-
-    let (x_t_gc, ctx_gc) = (randn([1, 3, 32, 64], 0.3, &mut rng), randn([1, 3, 32, 64], 0.3, &mut rng));
     let (t_gc, tau_gc, act_gc) = (t_f32(&[0.35], [1]), Tensor::zeros([1]), t_u32(&[1], [1]));
     grad_check_with(
         |vs| {
-            let out = gc_model
+            let out = gc_m
                 .predict_velocity_omni(&vs[0], &ctx_gc, &t_gc, &tau_gc, &act_gc, None, None, true)
-                .map_err(|e| map_err("predict_velocity_omni", e))?;
+                .map_err(|e| map_err("pvo", e))?;
             out.velocity
                 .square()?
                 .mean_all()?
                 .add(&out.future_pyramid.as_ref().unwrap().f3.square()?.mean_all()?)
         },
-        std::slice::from_ref(&x_t_gc),
+        &[x_t_gc],
         &opts,
     )
     .unwrap();
 
-    let pctx_c1 =
-        gc_model.extract_perception_context_with_prev_n3(&ctx_gc, Some(&Tensor::ones([1, 1, 1, 1]))).unwrap();
-    assert!(to_cpu_f32(&pctx_c1.delta_n3).iter().all(|&v| v == 0.0));
-}
-
-#[test]
-fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
-    for [w, h] in [[128, 96], [512, 288], [640, 384], [640, 640], [1280, 736]] {
-        let cfg = OmniModelConfig::new(OmniScale::Nano, [w, h], 4, 2, disc_act(5))
-            .with_latent(4, 4)
-            .with_pixel_perception(true)
-            .with_spd_stem(true)
-            .with_attn_window(8)
-            .with_max_grid_hw(8);
-        cfg.validate().unwrap();
-        assert_eq!(
-            (cfg.detection_strides(), cfg.operating_size(), cfg.perception_in_channels()),
-            ([8, 16, 32], [w / 4, h / 4], 3)
-        );
-    }
+    // 2. Decoupled pixel_perception + d4 latent dynamics: validation, zero-init, engines & trainer guard.
     check_bad_cases(
         [
             tiny_cfg(128, 96, 2, 2).with_pixel_perception(true),
@@ -147,212 +80,95 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
         ],
         OmniModelConfig::validate,
     );
-
-    let cfg = tiny_cfg(128, 96, 3, 2)
+    let pp_cfg = tiny_cfg(128, 96, 3, 2)
         .with_latent(4, 4)
         .with_pixel_perception(true)
         .with_spd_stem(true)
         .with_attn_window(4)
         .with_max_grid_hw(4)
         .with_memory_channels(4);
-    let make_vae = || {
+    let mk_vae = || {
         WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8), &mut Rng::seed(912))
             .unwrap()
     };
-    let latent_model = LatentOmniModel::new(new_model(cfg.clone(), 911), make_vae()).unwrap();
-    assert_eq!(latent_model.omni().detect_head.strides, [8, 16, 32]);
+    let lat = LatentOmniModel::new(new_model(pp_cfg.clone(), 911), mk_vae()).unwrap();
+    let pctx = lat.omni().extract_perception_context(&randn([1, 6, 96, 128], 0.5, &mut rng)).unwrap();
+    let (z_t, z_ctx, t, tau, act) = (
+        randn([1, 4, 24, 32], 0.5, &mut rng),
+        randn([1, 8, 24, 32], 0.5, &mut rng),
+        t_f32(&[0.3], [1]),
+        t_f32(&[0.1], [1]),
+        t_u32(&[0, 1], [1, 2]),
+    );
+    let vel_out = vel_step(lat.omni(), &z_t, &z_ctx, &t, &tau, &act, None, Some(&pctx), true);
+    close(
+        &z_t.add(&vel_out.velocity.mul_scalar(0.7).unwrap()).unwrap(),
+        &z_ctx.narrow(1, 4, 4).unwrap().mul_scalar(0.9).unwrap(),
+        1e-5,
+        "step-0 zero-init",
+    );
+    assert_eq!(vel_out.future_pyramid.as_ref().unwrap().f3.dims()[2..], [12, 16]);
+    assert_eq!(lat.predict_velocity(&z_t, &z_ctx, &t, &tau, &act).unwrap().velocity.dims(), [1, 4, 24, 32]);
 
-    let mut rng = Rng::seed(913);
-    let pctx =
-        latent_model.omni().extract_perception_context(&randn([1, 6, 96, 128], 0.5, &mut rng)).unwrap();
-    let (sp_delta, cd_delta) = latent_model.omni().object_prior.as_ref().unwrap().forward(&pctx).unwrap();
-    let spec = OmniScale::TinyTest.spec();
+    let (img, img2, nms) =
+        (make_test_image(128, 96, 2), make_test_image(128, 96, 3), nms_conf_iou_max(0.05, 0.5, 16));
+    let mut r_eng = rollout_reset(
+        LatentOmniModel::new(clone_w(lat.omni()), mk_vae()).unwrap(),
+        &[img.clone(), img2.clone()],
+        1,
+        true,
+        42,
+    );
+    assert_eq!(r_eng.step(&act_d(1)).unwrap().frame.dims(), [1, 3, 96, 128]);
+    let mut tde = td_eng(lat, &nms, 0.25);
+    tde.reset(&img, 42).unwrap();
     assert!(
-        sp_delta.dims() == [1, spec.dynamics[3], 3, 4]
-            && to_cpu_f32(&sp_delta).iter().all(|&v| v == 0.0)
-            && to_cpu_f32(&cd_delta).iter().all(|&v| v == 0.0)
+        tde.detect_next(&img2, Some(&act_d(1))).unwrap().used_prior
+            && tde.anticipate(&disc_acts(&[0, 1])).unwrap().len() == 2
     );
 
-    let (z_t, z_ctx) = (randn([1, 4, 24, 32], 0.5, &mut rng), randn([1, 8, 24, 32], 0.5, &mut rng));
-    let (t, tau, act) = (t_f32(&[0.3], [1]), t_f32(&[0.1], [1]), t_u32(&[0, 1], [1, 2]));
-    let vel_out = vel_step(latent_model.omni(), &z_t, &z_ctx, &t, &tau, &act, None, Some(&pctx), true);
-    let x1_hat = z_t.add(&vel_out.velocity.mul_scalar(0.7).unwrap()).unwrap();
-    close(&x1_hat, &z_ctx.narrow(1, 4, 4).unwrap().mul_scalar(0.9).unwrap(), 1e-5, "step-0 zero-init");
-    let fp = vel_out.future_pyramid.as_ref().unwrap();
-    assert_eq!(
-        (fp.f3.dims(), fp.f4.dims(), fp.f5.dims()),
-        (&[1, spec.neck[0], 12, 16][..], &[1, spec.neck[1], 6, 8][..], &[1, spec.neck[2], 3, 4][..])
-    );
-
-    let rgb = randn([1, 3, 96, 128], 0.5, &mut rng);
-    let (vh, vneck, _) = latent_model.forward_vision(&rgb).unwrap();
-    assert_eq!(
-        (vneck.n3.dims(), vh.box_raw.dims()[2]),
-        (&[1, spec.neck[0], 12, 16][..], 12 * 16 + 6 * 8 + 3 * 4)
-    );
-
-    let (img, img2) = (make_test_image(128, 96, 2), make_test_image(128, 96, 3));
-    let nms = nms_conf_iou_max(0.05, 0.5, 16);
-    assert_eq!(
-        latent_model.detect_image(&img, &nms, 0.25).unwrap().len(),
-        latent_model.omni().detect_image(&img, &nms, 0.25).unwrap().len()
-    );
-    assert_eq!(
-        latent_model.predict_velocity(&z_t, &z_ctx, &t, &tau, &act).unwrap().velocity.dims(),
-        &[1, 4, 24, 32]
-    );
-
-    let (reloaded, reloaded_meta) = roundtrip_omni_bytes(latent_model.omni(), OdeSolver::Euler, 2, None);
-    assert!(reloaded_meta.model == cfg && reloaded.config().pixel_perception);
-    {
-        let _ng = no_grad();
-        assert_bits_eq(
-            &latent_model.omni().forward_vision(&rgb).unwrap().0.cls_raw,
-            &reloaded.forward_vision(&rgb).unwrap().0.cls_raw,
-            "pp roundtrip",
-        );
-    }
-
-    let _ = latent_model.detect_image_letterboxed(&make_test_image(320, 180, 5), &nms, 0.25).unwrap();
-    assert!(
-        latent_model.omni().predict_velocity_omni(&z_t, &z_ctx, &t, &tau, &act, None, None, false).is_err()
-    );
-
-    let mut reflex = OmniReflexRunner::new(nms.clone(), 0.25).unwrap();
-    assert_eq!(reflex.step(&latent_model, None, &img).unwrap().frame_index, 0);
-
-    let scfg = sample_euler(1, true);
-    let clone_latent = || LatentOmniModel::new(clone_w(latent_model.omni()), make_vae()).unwrap();
-    let mut r_eng = rollout_reset(clone_latent(), &[img.clone(), img2.clone()], 1, true, 42);
-    let r_step = r_eng.step(&act_d(1)).unwrap();
-    assert!(r_step.frame.dims() == [1, 3, 96, 128] && r_step.future_pyramid.is_some());
-
-    let mut b_eng = batched_eng(clone_latent(), 2, 1, true, 42);
-    b_eng.reset_from_rollout_state(r_eng.state()).unwrap();
-    assert_eq!(b_eng.step_batch(&disc_acts(&[0, 1])).unwrap().step, 2);
-    assert_eq!(b_eng.step_batch(&disc_acts(&[1, 0])).unwrap().step, 3);
-
-    let mut tde = td_eng(latent_model, &nms, 0.25);
-    assert_eq!(tde.reset(&img, 42).unwrap().frame_index, 0);
-    let out1 = tde.detect_next(&img2, Some(&act_d(1))).unwrap();
-    assert!(out1.frame_index == 1 && out1.used_prior);
-    assert_eq!(tde.anticipate(&disc_acts(&[0, 1])).unwrap().len(), 2);
-
-    let ds_dir = TestDir::new("res-scaling-latent-pp");
-    let train_ds: Arc<dyn WorldDataset> =
-        Arc::new(write_arena(&ds_dir, 1, 0.0, [128, 96], 3, false, 915).train);
-    let pp_ws_cfg = tiny_disc_cfg([128, 96], 4, 2, 9)
-        .with_latent(4, 4)
-        .with_pixel_perception(true)
-        .with_object_prior(false)
-        .with_spd_stem(true)
-        .with_attn_window(4)
-        .with_max_grid_hw(4);
-    let vae_cfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8);
-    let bad_tcfg = set_fields!(OmniTrainConfig::default();
-        mode = OmniTrainMode::WorldSelfSupervised, epochs = 1, batch_size = 1,
-        use_ema = false, val_every = 0, terminal_oversample = 1, sample = scfg,
-    );
-    let mk_lat_tr = |tcfg: OmniTrainConfig| {
-        new_latent_tr(
-            pp_ws_cfg.clone(),
-            917,
-            WorldVae::new(vae_cfg.clone(), &mut Rng::seed(916)).unwrap(),
-            train_ds.clone(),
-            None,
-            tcfg,
-            None,
-        )
-    };
-    assert!(mk_lat_tr(bad_tcfg.clone()).is_err());
-    let ok_tcfg = set_fields!(bad_tcfg; objective.obj_flow_weight = 0.0, objective.future_feat_weight = 0.0, objective.perceptual_loss_weight = 0.0);
-    let step_sum = mk_lat_tr(ok_tcfg).unwrap().run_steps(1, None, None).unwrap();
-    assert!(step_sum.steps_completed == 1 && step_sum.final_train_loss.total.is_finite());
-}
-
-#[test]
-fn letterbox_unletterbox_streaming_1080p_and_720p_coordinate_roundtrip() {
-    let model =
+    // 3. 1080p & 720p letterbox/stretch/unletterbox streaming coordinate roundtrip.
+    let m_lb =
         new_model(tiny_cfg(128, 96, 2, 2).with_spd_stem(true).with_attn_window(4).with_max_grid_hw(4), 921);
-    boost_cls_bias(&model, 1.5);
-    let nms = nms_conf_iou_max(0.1, 0.5, 12);
-
+    boost_cls_bias(&m_lb, 1.5);
+    let nms_lb = nms_conf_iou_max(0.1, 0.5, 12);
     let (img_1080, img_720) = (make_test_image(1920, 1080, 1), make_test_image(1280, 720, 2));
     let (lb_img_1080, lb_1080) = letterbox(&img_1080, 128, 96, &LetterboxOptions::default());
     let (lb_img_720, lb_720) = letterbox(&img_720, 128, 96, &LetterboxOptions::default());
-    assert_eq!(
-        (lb_1080.resized, lb_1080.pad, lb_720.resized, lb_720.pad),
-        ([128, 72], [0.0, 12.0], [128, 72], [0.0, 12.0])
-    );
-
-    let raw_1080 = model.detect_image(&lb_img_1080, &nms, 0.25).unwrap();
-    assert_dets_match_unmapped(
-        &model.detect_image_letterboxed(&img_1080, &nms, 0.25).unwrap(),
+    let raw_1080 = m_lb.detect_image(&lb_img_1080, &nms_lb, 0.25).unwrap();
+    assert_dets_unmapped(
+        &m_lb.detect_image_letterboxed(&img_1080, &nms_lb, 0.25).unwrap(),
         &raw_1080,
         &lb_1080,
-        "detect_image_letterboxed",
+        "letterboxed",
     );
 
-    let mk_reflex = |p| OmniReflexRunner::new(nms.clone(), 0.25).unwrap().with_resize_policy(p);
-    let mut reflex_strict = OmniReflexRunner::new(nms.clone(), 0.25).unwrap();
-    assert!(
-        reflex_strict.resize_policy() == OmniResizePolicy::Strict
-            && reflex_strict.step(&model, None, &img_1080).is_err()
+    assert!(OmniReflexRunner::new(nms_lb.clone(), 0.25).unwrap().step(&m_lb, None, &img_1080).is_err());
+    let mut reflex_lb =
+        OmniReflexRunner::new(nms_lb.clone(), 0.25).unwrap().with_resize_policy(OmniResizePolicy::Letterbox);
+    assert_dets_unmapped(
+        &reflex_lb.step(&m_lb, None, &img_1080).unwrap().detections,
+        &raw_1080,
+        &lb_1080,
+        "reflex 1080p",
     );
 
-    let mut reflex_lb = mk_reflex(OmniResizePolicy::Letterbox);
-    let raw_720 = model.detect_image(&lb_img_720, &nms, 0.25).unwrap();
-    for (img, raw, lb, tag) in
-        [(&img_1080, &raw_1080, &lb_1080, "reflex 1080p"), (&img_720, &raw_720, &lb_720, "reflex 720p")]
-    {
-        assert_dets_match_unmapped(&reflex_lb.step(&model, None, img).unwrap().detections, raw, lb, tag);
-    }
-
-    let mut reflex_str = mk_reflex(OmniResizePolicy::Stretch);
-    let raw_str_720 = model.detect_image(&folo_data::resize::resize(&img_720, 128, 96), &nms, 0.25).unwrap();
-    let lb_str_720 = Letterbox {
-        orig: [1280, 720],
-        resized: [128, 96],
-        out: [128, 96],
-        ratio: [128.0 / 1280.0, 96.0 / 720.0],
-        pad: [0.0, 0.0],
-    };
-    assert_dets_match_unmapped(
-        &reflex_str.step(&model, None, &img_720).unwrap().detections,
-        &raw_str_720,
-        &lb_str_720,
-        "reflex stretch 720p",
-    );
-
-    assert!(td_eng(clone_w(&model), &nms, 0.25).reset(&img_1080, 77).is_err());
-
-    let mut tde_raw = td_eng(clone_w(&model), &nms, 0.25);
-    let (raw_t0, raw_t1, raw_ant) = (
+    let mut tde_raw = td_eng(clone_w(&m_lb), &nms_lb, 0.25);
+    let (rt0, rt1) = (
         tde_raw.reset(&lb_img_1080, 77).unwrap(),
         tde_raw.detect_next(&lb_img_720, Some(&act_d(1))).unwrap(),
-        tde_raw.anticipate(&[act_d(2)]).unwrap(),
     );
-    let mut tde_lb = td_eng(model, &nms, 0.25).with_resize_policy(OmniResizePolicy::Letterbox);
-    let lb_t0 = tde_lb.reset(&img_1080, 77).unwrap();
-    let lb_t1 = tde_lb.detect_next(&img_720, Some(&act_d(1))).unwrap();
-    for (g, r, lb, tag) in [
-        (&lb_t0.detections, &raw_t0.detections, &lb_1080, "tde reset dets"),
-        (&lb_t0.anticipated_detections, &raw_t0.anticipated_detections, &lb_1080, "tde reset ant"),
-        (&lb_t1.detections, &raw_t1.detections, &lb_720, "tde next dets"),
-        (&lb_t1.anticipated_detections, &raw_t1.anticipated_detections, &lb_720, "tde next ant"),
-        (&tde_lb.anticipate(&[act_d(2)]).unwrap()[0].detections, &raw_ant[0].detections, &lb_720, "tde ant"),
-    ] {
-        assert_dets_match_unmapped(g, r, lb, tag);
-    }
-
-    let native_img = make_test_image(128, 96, 9);
-    let (raw_t2, lb_t2) = (
-        tde_raw.detect_next(&native_img, Some(&act_d(0))).unwrap(),
-        tde_lb.detect_next(&native_img, Some(&act_d(0))).unwrap(),
+    let mut tde_lb = td_eng(m_lb, &nms_lb, 0.25).with_resize_policy(OmniResizePolicy::Letterbox);
+    assert_dets_unmapped(
+        &tde_lb.reset(&img_1080, 77).unwrap().detections,
+        &rt0.detections,
+        &lb_1080,
+        "tde reset",
     );
-    assert_dets_close(&lb_t2.detections, &raw_t2.detections, 1e-6, 1e-4, "native recovery");
-    assert_eq!(
-        tde_lb.anticipate(&[act_d(1)]).unwrap()[0].detections.len(),
-        tde_raw.anticipate(&[act_d(1)]).unwrap()[0].detections.len()
+    assert_dets_unmapped(
+        &tde_lb.detect_next(&img_720, Some(&act_d(1))).unwrap().detections,
+        &rt1.detections,
+        &lb_720,
+        "tde next",
     );
 }

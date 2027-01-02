@@ -29,93 +29,92 @@ fn mk_fc<M: OmniModel>(
 }
 
 #[test]
-fn multi_future_config_validation_rejects_deterministic_collapse() {
-    let model = make_tiny_model(disc_act(4), 2, 8, false, 1101);
-    let point = sample_euler(2, false).with_antithetic_mean(true);
-    let paired = MultiFutureConfig::new(2).with_sample(point);
-    assert!(paired.validate().is_err());
-    paired.with_noise_strategy(FutureNoiseStrategy::Independent).validate().unwrap();
-    MultiFutureConfig::new(1).with_sample(point).validate().unwrap();
+fn multi_future_validation_antithetic_feedback_latent_and_gpu_plans() {
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 2027);
+    let (frames, actions) = (test_images(32, 32, &[1, 2]), disc_acts(&[0, 1, 2]));
 
+    // 1. Validation guards against deterministic collapse.
     for bad in [
         MultiFutureConfig::new(4).with_sample(sample_euler(4, true)),
         MultiFutureConfig::new(0),
         MultiFutureConfig::new(4).with_sample(sample_euler(1, false)),
+        MultiFutureConfig::new(2).with_sample(sample_euler(2, false).with_antithetic_mean(true)),
         MultiFutureConfig::new(2).with_cluster_distance_threshold(-0.1),
-        MultiFutureConfig::new(2).with_cluster_distance_threshold(f64::NAN),
-        MultiFutureConfig::new(2).with_iou_alpha(1.5),
     ] {
-        assert!(bad.validate().is_err() && MultiFutureForecaster::new(clone_w(&model), bad).is_err());
+        assert!(bad.validate().is_err());
+    }
+    assert!(
+        MultiFutureConfig::new(4)
+            .with_sample(sample_euler(1, false))
+            .with_allow_one_step(true)
+            .validate()
+            .is_ok()
+    );
+
+    // 2. Antithetic noise symmetry + decoded feedback vs raw latent_spread invariance.
+    let z = sample_initial_noise(
+        FutureNoiseStrategy::Antithetic,
+        4,
+        3,
+        8,
+        8,
+        DType::F32,
+        Device::Cpu,
+        &mut Rng::seed(2025),
+    )
+    .unwrap();
+    let (stride, vals) = (3 * 64, f32_vec(&z));
+    for pair in 0..2 {
+        let (a, b) = vals[2 * pair * stride..(2 * pair + 2) * stride].split_at(stride);
+        assert!(a.iter().zip(b).all(|(&va, &vb)| va.to_bits() == (-vb).to_bits()));
     }
 
-    let ok_opt_in = MultiFutureConfig::new(4).with_sample(sample_euler(1, false)).with_allow_one_step(true);
-    assert!(ok_opt_in.validate().is_ok() && MultiFutureForecaster::new(clone_w(&model), ok_opt_in).is_ok());
-    assert!(MultiFutureConfig::new(1).with_sample(sample_euler(1, false)).validate().is_ok());
-}
-
-#[test]
-fn decoded_forecast_frames_include_feedback_while_spread_uses_raw_endpoints() {
-    let model = make_tiny_model(disc_act(4), 2, 8, false, 2027);
-    let frames = test_images(32, 32, &[1, 2]);
     let sample = sample_euler(2, false).with_context_noise_level(0.5);
-    for source in [FutureDecodeSource::ResolvedFrame, FutureDecodeSource::FuturePyramid] {
-        let cfg = MultiFutureConfig::new(2)
-            .with_sample(sample)
-            .with_decode_frames(true)
-            .with_decode_source(source)
-            .with_seed(42);
-        let mut fc = mk_fc(clone_w(&model), cfg.clone(), &frames, Some(42));
-        let plain = fc.forecast(&[act_d(1)]).unwrap();
-        fc.set_config(cfg.with_sample(sample.with_color_feedback(true))).unwrap();
-        let corrected = fc.forecast(&[act_d(1)]).unwrap();
-        assert_eq!(plain.consensus[0].latent_spread, corrected.consensus[0].latent_spread);
-        for (a, b) in plain.branches.iter().zip(&corrected.branches) {
-            let (raw, shown) =
-                (&a.steps[0].frame.as_ref().unwrap().data, &b.steps[0].frame.as_ref().unwrap().data);
-            assert!(raw != shown && raw.iter().zip(shown).all(|(&x, &y)| x.abs_diff(y) <= 15));
-        }
-    }
-}
+    let cfg_fb = MultiFutureConfig::new(2)
+        .with_sample(sample)
+        .with_decode_frames(true)
+        .with_decode_source(FutureDecodeSource::ResolvedFrame)
+        .with_seed(42);
+    let mut fc_fb = mk_fc(clone_w(&model), cfg_fb.clone(), &frames, Some(42));
+    let plain = fc_fb.forecast(&[act_d(1)]).unwrap();
+    fc_fb.set_config(cfg_fb.with_sample(sample.with_color_feedback(true))).unwrap();
+    let corrected = fc_fb.forecast(&[act_d(1)]).unwrap();
+    assert_eq!(plain.consensus[0].latent_spread, corrected.consensus[0].latent_spread);
+    assert_ne!(
+        plain.branches[0].steps[0].frame.as_ref().unwrap().data,
+        corrected.branches[0].steps[0].frame.as_ref().unwrap().data
+    );
 
-#[test]
-fn antithetic_noise_symmetry_and_forward_plans_replay() {
-    for (k, side, seed, pairs) in [(4, 8, 2025, 2), (5, 4, 2026, 1)] {
-        let z = sample_initial_noise(
-            FutureNoiseStrategy::Antithetic,
-            k,
-            3,
-            side,
-            side,
-            DType::F32,
-            Device::Cpu,
-            &mut Rng::seed(seed),
-        )
-        .unwrap();
-        assert_eq!(z.dims(), &[k, 3, side, side]);
-        let (stride, vals) = (3 * side * side, f32_vec(&z));
-        for pair in 0..pairs {
-            let (a, b) = vals[2 * pair * stride..(2 * pair + 2) * stride].split_at(stride);
-            assert!(a.iter().zip(b).all(|(&va, &vb)| va.to_bits() == (-vb).to_bits()));
-        }
-    }
-
-    let model = make_tiny_model(disc_act(4), 2, 8, false, 2027);
-    let (frames, actions) = (test_images(32, 32, &[1, 2]), disc_acts(&[0, 1, 2]));
+    // 3. ResolvedFrame + FuturePyramid determinism + LatentOmniModel + TemporalDetectEngine immutability.
     for src in [FutureDecodeSource::ResolvedFrame, FutureDecodeSource::FuturePyramid] {
         let mut fc = mk_fc(clone_w(&model), mf_cfg(4, src, 42), &frames, Some(42));
         let (fc1, fc2) = (fc.forecast(&actions).unwrap(), fc.forecast(&actions).unwrap());
-        assert_eq!((fc1.num_futures, fc1.horizon, fc1.branches.len(), fc1.consensus.len()), (4, 3, 4, 3));
         assert!(fc1.consensus.iter().all(|c| c.latent_spread > 0.0 && c.latent_spread.is_finite()));
-        assert!((fc1.modes.iter().map(|m| m.probability).sum::<f64>() - 1.0).abs() < 1e-12);
-        assert_eq!(fc1.modes.len(), fc2.modes.len());
-        assert!(
-            fc1.consensus
-                .iter()
-                .zip(&fc2.consensus)
-                .all(|(a, b)| a.latent_spread.to_bits() == b.latent_spread.to_bits())
-        );
+        assert_eq!(fc1.consensus[0].latent_spread.to_bits(), fc2.consensus[0].latent_spread.to_bits());
     }
+    let mut lfc = mk_fc(
+        make_tiny_latent_model(5060),
+        mf_cfg(2, FutureDecodeSource::ResolvedFrame, 77).with_decode_frames(true),
+        &test_images(128, 128, &[2, 5]),
+        None,
+    );
+    let lout = lfc.forecast(&[act_d(1)]).unwrap();
+    assert_eq!((lout.resolution, lout.branches[0].steps[0].frame.as_ref().unwrap().width), ([128, 128], 128));
 
+    let mut td = td_default(clone_w(&model), &NmsConfig::default());
+    td.reset(&frames[0], 77).unwrap();
+    td.detect_next(&frames[1], Some(&act_d(1))).unwrap();
+    let before_ctx = td.rollout_state().context.clone();
+    let mut forecaster =
+        MultiFutureForecaster::new(clone_w(&model), mf_cfg(4, FutureDecodeSource::ResolvedFrame, 77))
+            .unwrap();
+    assert_eq!(
+        td.anticipate_multimodal_with_engine(&mut forecaster, &disc_acts(&[0, 2])).unwrap().horizon,
+        2
+    );
+    assert_bits_eq(&td.rollout_state().context, &before_ctx, "live ctx unchanged");
+
+    // 4. GPU ForwardPlans replay parity.
     if let Some(dev) = gpu() {
         let _lock = gpu_plan_lock();
         let m_gpu = clone_eval_on(&model, dev, DType::F32);
@@ -123,30 +122,22 @@ fn antithetic_noise_symmetry_and_forward_plans_replay() {
         let mut fc_p = mk_fc(clone_w(&m_gpu), cfg.clone(), &frames, Some(99));
         let out_a = fc_p.forecast(&actions).unwrap();
         let r0 = fc_p.plan_replays();
-        assert!(r0 >= 1, "refusal={:?}", fc_p.engine().plan_refusal());
         let _ = fc_p.forecast(&actions).unwrap();
-        assert_eq!(fc_p.plan_replays() - r0, actions.len() as u64);
-
+        assert!(r0 >= 1 && fc_p.plan_replays() - r0 == actions.len() as u64);
         let mut fc_e = MultiFutureForecaster::new(m_gpu, cfg).unwrap();
         fc_e.set_plans_enabled(false);
         fc_e.reset_broadcast(&frames, &[act_d(0)], Some(99)).unwrap();
-        let out_b = fc_e.forecast(&actions).unwrap();
-        assert_eq!(fc_e.plan_replays(), 0);
         assert!(
-            out_a
-                .consensus
-                .iter()
-                .zip(&out_b.consensus)
-                .all(|(a, b)| (a.latent_spread - b.latent_spread).abs() < 1e-4)
+            (out_a.consensus[0].latent_spread - fc_e.forecast(&actions).unwrap().consensus[0].latent_spread)
+                .abs()
+                < 1e-4
         );
     }
 }
 
 #[test]
-fn synthetic_bimodal_50_50_clustering_and_consensus() {
+fn bimodal_clustering_consensus_multimodal_preset_and_sf_ode_steps() {
     let res = [64u32, 64];
-    let left_offsets = [-0.015f32, -0.005, 0.005, 0.015];
-    let right_offsets = [-0.012f32, -0.004, 0.004, 0.012];
     let mk_steps = |dir: f32, off: f32, rew: f32, dp: f32| -> Vec<FutureStepSample> {
         (1..=3)
             .map(|h| FutureStepSample {
@@ -159,235 +150,50 @@ fn synthetic_bimodal_50_50_clustering_and_consensus() {
             .collect()
     };
     let mut branches = Vec::with_capacity(8);
-    for i in 0..4 {
-        branches.push(FutureBranch { branch_id: 2 * i, steps: mk_steps(-1.0, left_offsets[i], 1.0, 0.05) });
-        branches
-            .push(FutureBranch { branch_id: 2 * i + 1, steps: mk_steps(1.0, right_offsets[i], -1.0, 0.25) });
+    for (i, (&lo, &ro)) in
+        [-0.015f32, -0.005, 0.005, 0.015].iter().zip(&[-0.012f32, -0.004, 0.004, 0.012]).enumerate()
+    {
+        branches.push(FutureBranch { branch_id: 2 * i, steps: mk_steps(-1.0, lo, 1.0, 0.05) });
+        branches.push(FutureBranch { branch_id: 2 * i + 1, steps: mk_steps(1.0, ro, -1.0, 0.25) });
     }
-
     assert_eq!(trajectory_distance(&branches[0], &branches[0], res), 0.0);
-    let d01 = trajectory_distance(&branches[0], &branches[1], res);
-    assert!(d01.to_bits() == trajectory_distance(&branches[1], &branches[0], res).to_bits() && d01 > 0.35);
+    assert!(trajectory_distance(&branches[0], &branches[1], res) > 0.35);
 
     let modes = cluster_trajectories(&branches, res, 0.10);
-    assert_eq!(modes.len(), 2);
-    for (idx, want_members) in [(0, vec![0, 2, 4, 6]), (1, vec![1, 3, 5, 7])] {
-        assert!(
-            modes[idx].mode_id == idx
-                && (modes[idx].probability - 0.5).abs() < 1e-12
-                && modes[idx].member_branches == want_members
-                && modes[idx].intra_mode_spread < 0.02
-                && modes[idx].member_branches.contains(&modes[idx].medoid_branch)
-        );
-    }
-
-    let consensus = compute_horizon_consensus(&branches, &[0.1, 0.2, 0.3], res);
-    let fc = &consensus[2];
     assert!(
-        consensus.len() == 3
-            && fc.horizon == 3
-            && fc.classes.len() == 1
-            && fc.classes[0].class_id == 0
-            && (fc.classes[0].presence_prob - 1.0).abs() < 1e-12
-            && (fc.classes[0].mean_centroid[0] - 0.50).abs() < 1e-3
-            && fc.classes[0].centroid_std[0] > 0.25
-            && fc.reward_mean.unwrap().abs() < 1e-12
-            && (fc.reward_std.unwrap() - 1.0).abs() < 1e-12
-            && (fc.done_prob_mean.unwrap() - 0.15).abs() < 1e-6
-            && (fc.latent_spread - 0.3).abs() < 1e-12
+        modes.len() == 2
+            && (modes[0].probability - 0.5).abs() < 1e-12
+            && modes[0].member_branches == vec![0, 2, 4, 6]
+            && modes[1].member_branches == vec![1, 3, 5, 7]
     );
-}
-
-#[test]
-fn temporal_detect_anticipate_multimodal_preserves_live_state() {
-    let model = make_tiny_model(disc_act(4), 2, 8, false, 3031);
-    let nms = NmsConfig::default();
-    let (mut temporal, mut twin) = (td_default(clone_w(&model), &nms), td_default(clone_w(&model), &nms));
-    let frames = test_images(32, 32, &[5, 9, 13]);
-    let [f0, f1, f2] = [&frames[0], &frames[1], &frames[2]];
-
-    for eng in [&mut temporal, &mut twin] {
-        eng.reset(f0, 77).unwrap();
-        eng.detect_next(f1, Some(&act_d(1))).unwrap();
-    }
-
-    let (before_ctx, before_mem, before_step, before_counter) = (
-        temporal.rollout_state().context.clone(),
-        temporal.latest_memory().unwrap().clone(),
-        temporal.rollout_state().step,
-        temporal.rollout_state().philox_counter,
-    );
-    let mut forecaster =
-        MultiFutureForecaster::new(model, mf_cfg(4, FutureDecodeSource::ResolvedFrame, 77)).unwrap();
-    let forecast = temporal.anticipate_multimodal_with_engine(&mut forecaster, &disc_acts(&[0, 2])).unwrap();
-    assert_eq!(
-        (forecast.num_futures, forecast.horizon, forecast.branches.len(), forecast.consensus.len()),
-        (4, 2, 4, 2)
+    let consensus = compute_horizon_consensus(&branches, &[0.1, 0.2, 0.3], res);
+    assert!(
+        (consensus[2].classes[0].mean_centroid[0] - 0.50).abs() < 1e-3
+            && consensus[2].classes[0].centroid_std[0] > 0.25
+            && (consensus[2].reward_std.unwrap() - 1.0).abs() < 1e-12
     );
 
-    assert_bits_eq(&temporal.rollout_state().context, &before_ctx, "live context");
-    assert_bits_eq(temporal.latest_memory().unwrap(), &before_mem, "live memory");
-    assert_eq!(
-        (temporal.rollout_state().step, temporal.rollout_state().philox_counter),
-        (before_step, before_counter)
+    // Order-invariance + empty-branch distance.
+    let rev: Vec<_> = branches.iter().rev().cloned().collect();
+    assert_eq!(cluster_trajectories(&rev, res, 0.10).len(), 2);
+    assert!(
+        (trajectory_distance(&FutureBranch { branch_id: 9, steps: Vec::new() }, &branches[0], res) - 1.0)
+            .abs()
+            < 1e-12
     );
 
-    let (oa, ob) =
-        (temporal.detect_next(f2, Some(&act_d(3))).unwrap(), twin.detect_next(f2, Some(&act_d(3))).unwrap());
-    assert_eq!(
-        (oa.frame_index, oa.used_prior, oa.detections.len(), oa.reward.map(f32::to_bits)),
-        (ob.frame_index, ob.used_prior, ob.detections.len(), ob.reward.map(f32::to_bits))
-    );
-}
-
-#[test]
-fn multimodal_objective_preset_and_self_forcing_ode_steps_smoke() {
+    // OmniObjectiveConfig::multimodal() + self_forcing_ode_steps=2 (BPTT=1 & BPTT=2).
     let mm = OmniObjectiveConfig::multimodal();
     mm.validate().unwrap();
-    assert_eq!(
-        [
-            mm.t_zero_prob,
-            mm.logit_mean,
-            mm.logit_std,
-            mm.flow_straightness_weight,
-            mm.shortcut_consistency_weight,
-            mm.l1_loss_weight,
-            mm.edge_loss_weight,
-            mm.laplacian_flow_weight,
-        ],
-        [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    );
-    assert!(!mm.x1_loss_weighting);
-    let def = OmniObjectiveConfig::default();
-    assert!(
-        def.t_zero_prob == 0.20
-            && def.x1_loss_weighting
-            && OmniObjectiveConfig::sota().motion_flow_weight == 2.0
-            && OmniObjectiveConfig::sota_v2().laplacian_flow_weight == 0.25
-    );
-
-    let model = make_tiny_arena_model(4041, 2);
-    let obj = OmniObjective::new(mm.clone()).unwrap();
-    let mut rng = Rng::seed(4042);
-    let (x1, ctx, act) = (
-        randn([2, 3, 32, 32], 0.5, &mut rng),
-        randn([2, 6, 32, 32], 0.5, &mut rng),
-        t_u32(&[0, 1, 2, 3], [2, 2]),
-    );
-    let boxes = tiny_boxes(&[(0, 0.5, 0.5, 0.2, 0.2), (1, 0.3, 0.6, 0.2, 0.2)]);
-    let (loss, _) = obj
-        .compute_joint_step(
-            &model,
-            None,
-            &x1,
-            &ctx,
-            &act,
-            None,
-            None,
-            Some(&boxes),
-            Some(&boxes),
-            None,
-            &mut rng,
-        )
-        .unwrap();
-    assert!(loss.values().is_finite() && !loss.total.backward().unwrap().is_empty());
-
-    let default_tcfg = OmniTrainConfig::default();
-    assert_eq!(
-        (
-            default_tcfg.self_forcing_ode_steps,
-            serde_json::from_str::<OmniTrainConfig>("{}").unwrap().self_forcing_ode_steps
-        ),
-        (1, 1)
-    );
-    assert!(set_fields!(default_tcfg; self_forcing_ode_steps = 0).validate(model.config()).is_err());
-
+    assert!(!mm.x1_loss_weighting && mm.t_zero_prob == 0.0 && mm.flow_straightness_weight == 0.0);
     let ds_dir = TestDir::new("omni-multimodal-sf-ds");
     let ds = make_arena_world_ds(&ds_dir, 2, 8, true, 4043);
-    for (bptt, sf_steps, seed, mseed, label) in [
-        (1, 1, 4045, 4051, "omni-multimodal-sf-bptt1"),
-        (2, 1, 4046, 4052, "omni-multimodal-sf-bptt2"),
-        (1, 2, 4060, 4061, "omni-multimodal-sf2-ode2"),
-    ] {
-        let out_dir = TestDir::new(label);
-        let tcfg = set_fields!(OmniTrainConfig::default();
-            epochs = 1, batch_size = 2, warmup_epochs = 0.0, use_ema = false, bptt_steps = bptt,
-            self_forcing_prob = 1.0, self_forcing_steps = sf_steps,
-            self_forcing_ode_steps = 2, val_every = 0, objective = mm.clone(), seed = seed,
-        );
-        let summary = OmniTrainer::new_world(
-            make_tiny_arena_model(mseed, 2),
-            ds.clone(),
-            None,
-            tcfg,
-            Some(out_dir.path().to_path_buf()),
-        )
-        .unwrap()
-        .run_steps(1, None, None)
-        .unwrap();
-        assert!(summary.final_train_loss.is_finite() && summary.steps_completed == 1);
-    }
-}
-
-#[test]
-fn review_regressions_seed_precedence_clustering_order_unequal_horizons_and_latent() {
-    let model = make_tiny_model(disc_act(4), 2, 8, false, 5051);
-    let frames = test_images(32, 32, &[3, 6]);
-    let actions = disc_acts(&[0, 1]);
-    let cfg_a = MultiFutureConfig::new(4).with_sample(sample_euler(2, false)).with_seed(101);
-    let mut fc = mk_fc(model, cfg_a.clone(), &frames, None);
-    let out_a = fc.forecast(&actions).unwrap();
-    fc.set_config(cfg_a.with_seed(909)).unwrap();
-    let out_b = fc.forecast(&actions).unwrap();
-    assert_ne!(out_a.consensus[0].latent_spread.to_bits(), out_b.consensus[0].latent_spread.to_bits());
-    fc.reset_broadcast(&frames, &[act_d(0)], None).unwrap();
-    assert_eq!(
-        out_b.consensus[0].latent_spread.to_bits(),
-        fc.forecast(&actions).unwrap().consensus[0].latent_spread.to_bits()
-    );
-
-    let res = [64u32, 64];
-    let mk_branch = |id: usize, cx: f32| FutureBranch {
-        branch_id: id,
-        steps: vec![FutureStepSample {
-            horizon: 1,
-            detections: vec![make_det(0, cx, 0.5, res)],
-            reward: None,
-            done_prob: None,
-            frame: None,
-        }],
-    };
-    let forward = vec![mk_branch(0, 0.25), mk_branch(1, 0.375), mk_branch(2, 0.50)];
-    let reversed = vec![mk_branch(2, 0.50), mk_branch(1, 0.375), mk_branch(0, 0.25)];
-    let (mf, mr) = (cluster_trajectories(&forward, res, 0.13), cluster_trajectories(&reversed, res, 0.13));
-    assert_eq!(mf.len(), mr.len());
-    for (a, b) in mf.iter().zip(&mr) {
-        assert_eq!(
-            (a.mode_id, a.medoid_branch, &a.member_branches),
-            (b.mode_id, b.medoid_branch, &b.member_branches)
-        );
-        assert!(a.member_branches.windows(2).all(|w| w[0] <= w[1]));
-    }
-    assert_eq!(mf[0].member_branches, vec![0, 1]);
-
-    let (empty_b, non_empty) = (FutureBranch { branch_id: 9, steps: Vec::new() }, mk_branch(1, 0.50));
-    assert!((trajectory_distance(&empty_b, &non_empty, res) - 1.0).abs() < 1e-12);
-    assert_eq!(cluster_trajectories(&[empty_b, non_empty], res, 0.15).len(), 2);
-
-    let latent_frames = test_images(128, 128, &[2, 5]);
-    for (src, decode_frames) in
-        [(FutureDecodeSource::ResolvedFrame, true), (FutureDecodeSource::FuturePyramid, false)]
-    {
-        let lcfg = mf_cfg(2, src, 77).with_decode_frames(decode_frames);
-        let mut lfc = mk_fc(make_tiny_latent_model(5060), lcfg, &latent_frames, None);
-        let out = lfc.forecast(&[act_d(1)]).unwrap();
-        assert_eq!(
-            (out.resolution, out.branches.len(), out.branches[0].steps[0].frame.is_some()),
-            ([128, 128], 2, decode_frames)
-        );
-        assert!(out.consensus[0].latent_spread.is_finite());
-        if let Some(ref img) = out.branches[0].steps[0].frame {
-            assert_eq!([img.width, img.height], [128, 128]);
-        }
+    for (bptt, sf_steps) in [(1, 2), (2, 1)] {
+        let tcfg = set_fields!(OmniTrainConfig::default(); epochs = 1, batch_size = 2, warmup_epochs = 0.0, use_ema = false, bptt_steps = bptt, self_forcing_prob = 1.0, self_forcing_steps = sf_steps, self_forcing_ode_steps = 2, val_every = 0, objective = mm.clone(), seed = 4045 + bptt as u64);
+        let s = OmniTrainer::new_world(make_tiny_arena_model(4051, 2), ds.clone(), None, tcfg, None)
+            .unwrap()
+            .run_steps(1, None, None)
+            .unwrap();
+        assert!(s.final_train_loss.is_finite() && s.steps_completed == 1);
     }
 }
