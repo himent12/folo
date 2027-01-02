@@ -429,8 +429,9 @@ impl Gcp {
                 GuestState::Failed
             } else if let Some(pem) = items
                 .into_iter()
-                .find(|i| i.key == GUEST_ATTR_CERT_KEY && i.value.contains("BEGIN CERTIFICATE"))
+                .find(|i| i.key == GUEST_ATTR_CERT_KEY)
                 .map(|i| i.value)
+                .filter(|v| v.contains("BEGIN CERTIFICATE"))
             {
                 GuestState::Ready(pem)
             } else {

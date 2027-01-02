@@ -140,47 +140,51 @@ pub(crate) fn quota_headers(quota_project: Option<&str>) -> Vec<(&'static str, &
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+#[derive(Deserialize)]
 pub(crate) struct Subscription {
+    #[serde(default)]
     pub tier: String,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Operation {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub done: bool,
     pub error: Option<RpcStatus>,
     pub response: Option<serde_json::Value>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+#[derive(Deserialize)]
 pub(crate) struct RpcStatus {
+    #[serde(default)]
     pub code: i32,
+    #[serde(default)]
     pub message: String,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Runtime {
+    #[serde(default)]
     pub name: String,
     pub connection_info: Option<ConnectionInfo>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ConnectionInfo {
-    #[serde(alias = "baseUrl")]
+    #[serde(default, alias = "baseUrl")]
     pub url: String,
-    #[serde(alias = "proxyToken")]
+    #[serde(default, alias = "proxyToken")]
     pub token: String,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+#[derive(Deserialize)]
 pub(crate) struct ListRuntimesResponse {
+    #[serde(default)]
     pub runtimes: Vec<Runtime>,
 }
 
@@ -189,9 +193,9 @@ pub(crate) struct TerminalReply {
     pub name: String,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+#[derive(Deserialize)]
 pub(crate) struct ContentsReply {
+    #[serde(default)]
     pub content: Option<String>,
 }
 

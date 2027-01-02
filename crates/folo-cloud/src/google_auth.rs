@@ -475,7 +475,7 @@ mod tests {
     const SECRET: &str = "GOCSPX-CLIENT_SECRET_12345678";
 
     fn adc_json(extra: &str) -> String {
-        mk_adc(SECRET, REFRESH, extra)
+        mk_adc("cid-123", SECRET, REFRESH, extra)
     }
 
     #[test]
@@ -510,7 +510,10 @@ mod tests {
             (Some("application/x-www-form-urlencoded"), None)
         );
         let body = String::from_utf8_lossy(&req.body);
-        assert!(body.contains("grant_type=refresh_token") && body.contains("client_id=cid"));
+        assert!(
+            body.split('&').any(|p| p == "grant_type=refresh_token")
+                && body.split('&').any(|p| p == "client_id=cid-123")
+        );
 
         let err = TokenCache::default()
             .access_token(

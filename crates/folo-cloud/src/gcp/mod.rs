@@ -147,38 +147,43 @@ impl Gcp {
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+#[derive(Deserialize)]
 pub(crate) struct GceOperation {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub status: String,
     pub error: Option<GceOpError>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+#[derive(Deserialize)]
 pub(crate) struct GceOpError {
+    #[serde(default)]
     pub errors: Vec<GceOpErrorItem>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+#[derive(Deserialize)]
 pub(crate) struct GceOpErrorItem {
+    #[serde(default)]
     pub code: String,
+    #[serde(default)]
     pub message: String,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Instance {
     pub name: String,
+    #[serde(default)]
     pub status: String,
+    #[serde(default)]
     pub network_interfaces: Vec<InstanceNet>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct InstanceNet {
+    #[serde(default)]
     pub access_configs: Vec<InstanceAccess>,
 }
 
@@ -199,9 +204,9 @@ impl Instance {
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+#[derive(Deserialize)]
 pub(crate) struct InstanceList {
+    #[serde(default)]
     pub items: Vec<Instance>,
 }
 
@@ -211,9 +216,9 @@ pub(crate) struct GuestAttributes {
     pub query_value: Option<GuestQueryValue>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+#[derive(Deserialize)]
 pub(crate) struct GuestQueryValue {
+    #[serde(default)]
     pub items: Vec<GuestAttrItem>,
 }
 

@@ -19,7 +19,7 @@ const OFFICIAL: &str =
     concat!("https://github.com/himent12/folo/releases/download/v", env!("CARGO_PKG_VERSION"));
 
 fn adc_values() -> crate::Values {
-    let credentials = adc_json(CLIENT_SECRET, REFRESH, r#","quota_project_id":"my-quota-proj""#);
+    let credentials = adc_json("cid", CLIENT_SECRET, REFRESH, r#","quota_project_id":"my-quota-proj""#);
     kv(&[("credentials_key", &credentials), ("worker_base_url", OFFICIAL)])
 }
 

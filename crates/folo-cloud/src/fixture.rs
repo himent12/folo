@@ -21,9 +21,9 @@ pub fn values(pairs: &[(&str, &str)]) -> Values {
 }
 
 /// Builds an `authorized_user` ADC JSON payload for tests.
-pub fn adc_json(client_secret: &str, refresh: &str, extra: &str) -> String {
+pub fn adc_json(client_id: &str, client_secret: &str, refresh: &str, extra: &str) -> String {
     format!(
-        r#"{{"type":"authorized_user","client_id":"cid","client_secret":"{client_secret}","refresh_token":"{refresh}"{extra}}}"#
+        r#"{{"type":"authorized_user","client_id":"{client_id}","client_secret":"{client_secret}","refresh_token":"{refresh}"{extra}}}"#
     )
 }
 
@@ -246,6 +246,7 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
     Some(Request { method, path, headers, body })
 }
 
+/// Writes an HTTP/1.1 response for `answer` to `stream` and flushes it.
 pub fn write_answer(stream: &mut TcpStream, answer: &Answer) {
     use std::fmt::Write as _;
     let mut head = format!("HTTP/1.1 {} Fixture\r\nConnection: close\r\n", answer.status);
