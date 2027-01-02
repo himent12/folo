@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use common::{
     Cli, DEFAULT_TIMEOUT, Served, assert_contains_all, assert_match, assert_mcp_mode, described_arg,
-    folo_cmd, json_lines, mcp_folo_info, read_json, run_cmd_json, s, serve_cmd, varr, vs, vu,
+    folo_cmd, json_lines, mcp_folo_info, read_json, s, serve_cmd, varr, vs, vu,
 };
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
@@ -40,8 +40,7 @@ fn describe_json_is_one_object() {
 #[test]
 fn train_multi_gpu_device_validation_and_missing_gpus() {
     let t = Cli::new("train-multi-gpu-device").env("FOLO_GPU_BACKEND", "webgpu");
-    let (code, _, stderr) = t.run("dataset synth @synth --images 6 --imgsz 64 --classes circle,square");
-    assert_eq!(code, 0, "{stderr}");
+    t.ok("dataset synth @synth --images 6 --imgsz 64 --classes circle,square");
 
     // Syntax / duplicate / mixed device errors exit 2 (`invalid_config`).
     for bad in ["gpu:0,0", "cpu,gpu:0", "gpu:0,", "gpu:all,0"] {
@@ -109,8 +108,7 @@ fn train_multi_gpu_device_validation_and_missing_gpus() {
     // `--device auto` without a GPU also continues all workers on the CPU, and says so.
     for (args, note) in [("@cpu-swarm-run", false), ("@auto-swarm-run", true)] {
         let device = if note { " --device auto" } else { "" };
-        let (code, lines, stderr) = t.run(&format!("train --resume {args}/weights/last.folo{device}"));
-        assert_eq!(code, 0, "{stderr}");
+        let (lines, stderr) = t.both(&format!("train --resume {args}/weights/last.folo{device}"));
         let done = lines.iter().rfind(|v| v["event"] == "done").expect("done record");
         assert_eq!(done["status"], "completed");
         assert_eq!(done["epochs_completed"], 2);
@@ -469,10 +467,7 @@ fn serve_bind_errors_distinguish_occupied_port_from_bad_host() {
     drop(busy);
     assert!(vs(&e1["hint"]).contains("--port") && !vs(&e1["hint"]).contains("--host"));
 
-    let (code, lines, stderr) =
-        run_cmd_json(t.cmd("serve --mock --port 0", true).args(["--host", "bad host"]));
-    let e2 = &lines.last().unwrap()["error"];
-    assert_eq!((code, e2["code"].as_str()), (1, Some("bind_failed")), "{stderr}");
+    let e2 = t.err_extra(1, "bind_failed", "serve --mock --port 0", &["--host", "bad host"]);
     assert!(vs(&e2["hint"]).contains("resolve --host") && !vs(&e2["hint"]).contains("--port"));
 
     if std::net::TcpListener::bind("203.0.113.1:0").is_err() {

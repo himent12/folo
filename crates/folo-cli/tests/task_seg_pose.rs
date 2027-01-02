@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use common::{
     Cli, assert_annotated, assert_contains_all, assert_files, assert_match, assert_no_temp_files,
-    assert_omits, assert_scores_desc, events_of, first_event, read_json, save_tiny_model, tiny_model, varr,
-    vf, vmap_str, vs, vstrs, vu, wait_exit_within,
+    assert_omits, assert_scores_desc, events_of, first_event, log_messages, read_json, save_tiny_model,
+    tiny_model, varr, vf, vmap_str, vs, vstrs, vu, wait_exit_within, warn_messages,
 };
 use folo_core::rng::Rng;
 use folo_data::ImageFormat;
@@ -53,11 +53,6 @@ fn segment_file_with(path: &Path, changes: &[(&str, Value)]) {
     save_weights_any(path, &FileMetadata::Custom(meta), &model).unwrap();
 }
 
-fn warnings(lines: &[Value]) -> Vec<String> {
-    let logs = events_of(lines, "log");
-    logs.iter().filter(|l| l["level"] == "warn").map(|l| vs(&l["message"]).into()).collect()
-}
-
 /// What differs between the tasks.
 struct Expected {
     task: &'static str,
@@ -76,7 +71,7 @@ fn from_training_to_export(t: &Cli, want: &Expected, check_object: impl Fn(&Valu
     let run = t.join(format!("runs/data-n-{task}"));
     let status: Vec<_> = events_of(&lines, "status").iter().map(|s| vs(&s["status"])).collect();
     assert_eq!(status, ["running", "completed"]);
-    assert!(warnings(&lines)[0].contains("only 2 optimizer steps"), "{:?}", warnings(&lines));
+    assert!(warn_messages(&lines)[0].contains("only 2 optimizer steps"), "{:?}", warn_messages(&lines));
     let epochs = events_of(&lines, "epoch");
     assert_eq!(epochs.iter().map(|e| vu(&e["epoch"])).collect::<Vec<_>>(), [1, 2]);
     for e in &epochs {
@@ -232,8 +227,8 @@ fn training_starts_from_a_detector_or_a_model_of_the_task() {
     save_tiny_model(&t.join("detector.folo"), &["cat", "dog"], Some(64), 1);
     segment_file(&t.join("segment.folo"));
     let count = |lines: &[Value]| {
-        let logs = events_of(lines, "log");
-        let line = logs.iter().map(|l| vs(&l["message"])).find(|m| m.contains("tensors come from")).unwrap();
+        let msgs = log_messages(lines);
+        let line = msgs.iter().find(|m| m.contains("tensors come from")).unwrap();
         let mut numbers = line.split_whitespace().filter_map(|w| w.parse::<usize>().ok());
         (numbers.next().unwrap(), numbers.next().unwrap())
     };
@@ -244,7 +239,7 @@ fn training_starts_from_a_detector_or_a_model_of_the_task() {
     let (loaded, total) = count(&lines);
     assert_eq!(total - loaded, 6);
     // Only a run from scratch is too short to learn from.
-    let warned = warnings(&lines);
+    let warned = warn_messages(&lines);
     assert!(warned.len() == 1 && warned[0].contains("validating on the training split"), "{warned:?}");
     assert_eq!(first_event(&lines, "epoch")["val"]["masks"]["per_class"].as_array().map(Vec::len), Some(2));
 

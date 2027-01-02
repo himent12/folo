@@ -4,21 +4,17 @@
 use serde_json::{Value, json};
 
 use super::common::{
-    Cli, assert_match, described_arg, events_of, first_event, folo_cmd, read_folo_meta, run_cmd, varr, vf,
-    vmap_str, vs, vu, write_synth_yolo,
+    Cli, assert_match, described_arg, events_of, first_event, read_folo_meta, varr, vf, vmap_str, vs, vu,
+    write_synth_yolo,
 };
 use super::{UNSTOPPED_EPOCHS, assert_no_f32_noise, first_file, train_until_stopped};
 
 #[test]
 fn describe_surfaces_folo2_architectures() {
-    let ((cj, tj, _), (ch, th, _)) = (
-        run_cmd(folo_cmd().args(["describe", "--json", "--no-mcp-tools"])),
-        run_cmd(folo_cmd().args(["describe", "--no-mcp-tools"])),
-    );
-    assert!(cj == 0 && ch == 0 && tj.lines().count() == 1 && th.lines().count() > 20);
-    let (doc_j, doc_h): (Value, Value) =
-        (serde_json::from_str(&tj).unwrap(), serde_json::from_str(&th).unwrap());
-    assert_eq!(doc_h, doc_j);
+    let c = Cli::bare();
+    let (doc_j, th) = (c.one("describe --no-mcp-tools"), c.text("describe --no-mcp-tools"));
+    assert!(th.lines().count() > 20);
+    assert_eq!(serde_json::from_str::<Value>(&th).unwrap(), doc_j);
 
     let archs = varr(&doc_j["architectures"]);
     let names = vmap_str(&doc_j["architectures"], "arch");

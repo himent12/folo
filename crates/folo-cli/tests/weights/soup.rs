@@ -330,8 +330,7 @@ fn weights_soup_recalibration_errors_and_temp_hygiene() {
         "--imgsz 32",
         "--imgsz 65",
     ]);
-    let (code, lines, _) = crate::common::run_cmd_json(base.cmd("", true).args(["--recalibrate-data", ""]));
-    assert_eq!((code, lines[0]["error"]["code"].as_str()), (2, Some("usage")));
+    base.err_extra(2, "usage", "", &["--recalibrate-data", ""]);
 
     for (needle, inputs, data) in [
         ("LUT-packed", "@lut1_init.folo @m2.folo", "@no-such-dataset"),

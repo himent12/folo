@@ -197,6 +197,23 @@ pub(crate) fn output_exists(dir: &Path, unfinished: bool) -> CliError {
     )
 }
 
+/// Returns normalized-unique class names from `names` that are absent from `known`, preserving order.
+pub(super) fn unmatched_class_names<'a>(
+    known: &std::collections::HashSet<String>,
+    names: impl IntoIterator<Item = &'a str>,
+    normalize: folo_data::ClassNormalize,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    names
+        .into_iter()
+        .filter(|name| {
+            let key = normalize.key(name);
+            !known.contains(&key) && seen.insert(key)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 pub(super) fn rel(p: &Path, root: &Path) -> String {
     folo_data::paths::relative_to(p, root)
 }

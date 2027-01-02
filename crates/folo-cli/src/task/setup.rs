@@ -11,7 +11,7 @@ use folo_data::dataset::task::Unreadable;
 use folo_nn::io::{FoloFile, ModelConfig, ModelFile, Purpose};
 use folo_nn::{DecayKind, LrSchedule, Module};
 use folo_vision::TrainConfig;
-use folo_vision::train::{SHORT_RUN_STEPS, can_place, is_all_gpus_spec, resolve_device, schedule_warnings};
+use folo_vision::train::{SHORT_RUN_STEPS, is_all_gpus_spec, schedule_warnings};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -19,7 +19,7 @@ use super::run::{LogLines, Plan};
 use super::{Evaluation, Task, a};
 use crate::bench::{rt_err, usage_err};
 use crate::cli::{BatchArg, FormatArg, SplitArg, TrainArgs};
-use crate::engine::{dataset_name, engine_error, init_device, no_images, weights_error};
+use crate::engine::{dataset_name, engine_error, no_images, weights_error};
 use crate::output::{CliError, invalid_config};
 use crate::train::absolute;
 
@@ -78,11 +78,7 @@ pub(super) fn data_arg(args: &TrainArgs) -> &str {
 
 /// The device of `--device`, ready to train on.
 pub(super) fn device(args: &TrainArgs) -> Result<Device, CliError> {
-    let eng = |e| engine_error("train", e);
-    init_device(&args.device);
-    let device = resolve_device(&args.device).map_err(eng)?;
-    can_place(device).map_err(eng)?;
-    Ok(device)
+    crate::world::resolve_world_device("train", &args.device)
 }
 
 /// Converts a task's training config (`TaskTrainConfig` or `DepthTrainConfig`) into a [`TrainConfig`] for

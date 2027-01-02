@@ -4,8 +4,8 @@
 //! `--freeze-encoder-epochs`, `--aux-vision`, `--vae` latent training & resume), and `detect --no-anticipate`.
 
 use crate::common::{
-    Cli, OmniOptions, assert_match, events_of, first_event, run_cmd_json, save_tiny_omni, save_tiny_policy,
-    save_tiny_vae, tiny_omni, varr, vu, write_rgb,
+    Cli, OmniOptions, assert_match, events_of, first_event, save_tiny_omni, save_tiny_policy, save_tiny_vae,
+    tiny_omni, varr, vu, write_rgb,
 };
 use folo_data::ImageFormat;
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
@@ -129,9 +129,7 @@ fn omni_rl_train_path_alias_empty_flags_survive_zero_and_deferred_output_dir() {
         "--dataset @arena_ds --output @arena_ds/world.yaml",
     ]);
     for flag in ["--vae", "--resume"] {
-        let (c, lines, err) =
-            run_cmd_json(rl.cmd("--dataset @arena_ds --output @out.folo", true).args([flag, ""]));
-        assert_eq!((c, lines.last().unwrap()["error"]["code"].as_str()), (2, Some("usage")), "{flag}: {err}");
+        rl.err_extra(2, "usage", "--dataset @arena_ds --output @out.folo", &[flag, ""]);
     }
     if cfg!(windows) {
         rl.usages(&[

@@ -17,9 +17,7 @@ use folo_nn::io::{
     soup_to_bytes, soup_to_bytes_allow_single,
 };
 use folo_vision::Detector;
-use folo_vision::train::{
-    BnRecalReport, Reads, can_place, check_weights, default_workers, recalibrate_bn_stats, resolve_device,
-};
+use folo_vision::train::{BnRecalReport, Reads, check_weights, default_workers, recalibrate_bn_stats};
 use serde_json::{Value, json};
 
 use crate::bench::{io_err, rt_err, usage_err};
@@ -263,14 +261,6 @@ pub(super) fn finalize_and_save_detector(
     (summary.output, summary.tensors_written, summary.fused, summary.bytes) =
         (output.to_path_buf(), named.len(), detector.is_fused(), bytes);
     Ok(())
-}
-
-/// Initialize the requested backend and verify that the detector can be placed on it.
-pub(super) fn resolve_soup_device(spec: &str) -> Result<Device, CliError> {
-    crate::engine::init_device(spec);
-    let device = resolve_device(spec).map_err(|e| engine_error("weights soup", e))?;
-    can_place(device).map_err(|e| engine_error("weights soup", e))?;
-    Ok(device)
 }
 
 /// Load just the requested split and reject it if no examples are available.
@@ -520,7 +510,7 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
         let rc = recal_cfg.expect("recalibrate_data present");
         let resolved = resolve_inputs(&args.inputs, use_ema)?;
         precheck_detectors(&resolved, true, "--recalibrate-data")?;
-        let device = resolve_soup_device(device_spec)?;
+        let device = crate::world::resolve_world_device("weights soup", device_spec)?;
         let weighted: Vec<(PathBuf, f32)> = resolved.iter().cloned().zip(raw_weights).collect();
         let (summary, recal, elapsed) = run_with_recalibration(&weighted, &args, &rc, batch, device)?;
         emit_done(&resolved, &summary, use_ema, elapsed, Some(&recal), None, out);

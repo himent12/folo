@@ -31,9 +31,7 @@ fn train_keeps_its_images_for_the_next_run() {
         (epoch["train_loss"].clone(), epoch["val"].clone())
     };
     let logged = |lines: &[Value], text: &str| {
-        events_of(lines, "log")
-            .iter()
-            .any(|l| vs(&l["message"]).starts_with("disk cache ") && vs(&l["message"]).contains(text))
+        common::log_messages(lines).iter().any(|m| m.starts_with("disk cache ") && m.contains(text))
     };
 
     let (code, plain, stderr) = train("plain", "", "0");

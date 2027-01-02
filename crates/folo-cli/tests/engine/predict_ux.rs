@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::common::{
     Cli, DirLink, assert_described_args, assert_match, assert_no_temp_files, assert_omits, events_of,
-    http_response, run_cmd_json, s, spawn_http_once, tiny_model, varr, vf, vs, vu,
+    http_response, s, spawn_http_once, tiny_model, varr, vf, vs, vu,
 };
 use super::infer::save_fixture;
 use super::video::FakeFfmpeg;
@@ -326,18 +326,14 @@ fn a_number_opens_the_webcam_through_ffmpeg() {
     let (_, img0, img1) = tiny.validation_pair();
     let root = TestDir::new("cli-predict-webcam");
     let fake = FakeFfmpeg::create(&root);
-    let (frames, log, out) = (root.join("frames.rgb24"), root.join("webcam.log"), root.join("out"));
+    let (frames, log) = (root.join("frames.rgb24"), root.join("webcam.log"));
     std::fs::write(&frames, [&img0.data[..], &img1.data[..], &img0.data[..]].concat()).unwrap();
     let listing =
         "[dshow @ 01] \"First\" (video)\n[dshow @ 01] \"Desk Camera\" (video)\n[dshow @ 01] \"Mic\" (audio)";
-    let (code, lines, stderr) = run_cmd_json(
-        fake.video(&tiny.best, &["1"], &frames)
-            .args(["--every-frame", "--max-frames", "2", "--conf", "0.001", "--classes", "square"])
-            .args(["--save", s(&out), "--save-txt", "--save-crop"])
-            .env("FAKE_FFMPEG_PROBE_STDERR", listing)
-            .env("FAKE_FFMPEG_LOG", &log),
+    let cam = fake.cli_video(&root, &tiny.best, &frames).env("FAKE_FFMPEG_PROBE_STDERR", listing);
+    let lines = cam.sub("").env("FAKE_FFMPEG_LOG", s(&log)).lines(
+        "1 --every-frame --max-frames 2 --conf 0.001 --classes square --save @out --save-txt --save-crop",
     );
-    assert_eq!(code, 0, "{stderr}");
     let predictions = events_of(&lines, "prediction");
     assert_eq!(predictions.len(), 2);
     for (i, record) in predictions.iter().enumerate() {
@@ -367,11 +363,7 @@ fn a_number_opens_the_webcam_through_ffmpeg() {
     assert!(decode.contains(want) && !decode.contains("-protocol_whitelist"), "{calls}");
 
     if cfg!(windows) {
-        let (code, lines, _) =
-            run_cmd_json(fake.video(&tiny.best, &["2"], &frames).env("FAKE_FFMPEG_PROBE_STDERR", listing));
-        let e = &lines.last().unwrap()["error"];
-        assert_eq!((code, vs(&e["code"])), (3, "path_not_found"), "{e}");
-        assert!(vs(&e["message"]).contains("0 First, 1 Desk Camera"), "{e}");
+        cam.err_msg(3, "path_not_found", "0 First, 1 Desk Camera", "2");
     }
     tiny.bare().usage("predict --model {0} 0 {2}");
 }

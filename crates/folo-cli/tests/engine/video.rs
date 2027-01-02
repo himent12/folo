@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 
 use super::common::{
     Cli, assert_contains_all, assert_files, assert_match, assert_near, assert_no_temp_files, events_of,
-    http_response, run_cmd_json, s, spawn_http_once, varr, vs, vu,
+    http_response, s, spawn_http_once, varr, vs, vu, write_script,
 };
-use super::{TRACK_FLAGS, predict_cmd, tiny_run};
+use super::{TRACK_FLAGS, tiny_run};
 
 const PROBE_30: &str =
     r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"30/1","r_frame_rate":"30/1"}]}"#;
@@ -32,18 +32,6 @@ pub(super) struct FakeFfmpeg {
 }
 
 impl FakeFfmpeg {
-    pub(super) fn predict(&self, model: &Path, sources: &[&str]) -> Command {
-        let mut cmd = predict_cmd(model);
-        cmd.args(sources).arg("--ffmpeg").arg(&self.ffmpeg);
-        cmd
-    }
-
-    pub(super) fn video(&self, model: &Path, sources: &[&str], frames: &Path) -> Command {
-        let mut cmd = self.predict(model, sources);
-        cmd.env("FAKE_FFPROBE_JSON", PROBE_30).env("FAKE_FFMPEG_FRAMES", frames);
-        cmd
-    }
-
     fn cli(&self, root: &TestDir, model: &Path) -> Cli {
         Cli::at(&**root)
             .cpu()
@@ -51,7 +39,7 @@ impl FakeFfmpeg {
             .prefix("predict --model {0}")
     }
 
-    fn cli_video(&self, root: &TestDir, model: &Path, frames: &Path) -> Cli {
+    pub(super) fn cli_video(&self, root: &TestDir, model: &Path, frames: &Path) -> Cli {
         self.cli(root, model)
             .sub("--ffmpeg {1}")
             .env("FAKE_FFPROBE_JSON", PROBE_30)
@@ -71,7 +59,7 @@ impl FakeFfmpeg {
 #[cfg(windows)]
 fn write_fake_ffprobe(dir: &Path) {
     let script = "@echo off\r\nif not \"%FAKE_FFPROBE_FAIL%\"==\"\" (>&2 echo %FAKE_FFPROBE_FAIL% & exit /b 1)\r\nif not \"%FAKE_FFPROBE_JSON_2%\"==\"\" (echo %* | findstr /I \"clip2.mp4\" >nul && (echo %FAKE_FFPROBE_JSON_2% & exit /b 0))\r\necho %FAKE_FFPROBE_JSON%\r\nexit /b 0\r\n";
-    std::fs::write(dir.join("fake_ffprobe.cmd"), script).unwrap();
+    write_script(&dir.join("fake_ffprobe.cmd"), script);
 }
 
 #[cfg(windows)]
@@ -116,15 +104,12 @@ if ($args -contains 'pipe:0') {
 
 #[cfg(unix)]
 fn write_fake_ffprobe(dir: &Path) {
-    let probe = dir.join("fake_ffprobe.sh");
     let script = "#!/bin/sh\n[ -n \"$FAKE_FFPROBE_FAIL\" ] && { printf '%s\\n' \"$FAKE_FFPROBE_FAIL\" >&2; exit 1; }\nif [ -n \"$FAKE_FFPROBE_JSON_2\" ]; then case \"$*\" in *clip2.mp4*) printf '%s\\n' \"$FAKE_FFPROBE_JSON_2\"; exit 0 ;; esac; fi\nprintf '%s\\n' \"$FAKE_FFPROBE_JSON\"\n";
-    std::fs::write(&probe, script).unwrap();
-    super::common::make_exec(&probe);
+    write_script(&dir.join("fake_ffprobe.sh"), script);
 }
 
 #[cfg(unix)]
 fn write_fake_ffmpeg(dir: &Path) -> PathBuf {
-    let bin = dir.join("fake_ffmpeg.sh");
     let script = r#"#!/bin/sh
 [ -n "$FAKE_FFMPEG_LOG" ] && printf '%s\n' "$*" >> "$FAKE_FFMPEG_LOG"
 v=0; po=0; pi=0; last=""
@@ -153,9 +138,7 @@ fi
 printf '%s\n' "${FAKE_FFMPEG_PROBE_STDERR:-Stream #0:0: Video: h264, yuv420p, 64x64, 25 fps, 25 tbr}" >&2
 exit 1
 "#;
-    std::fs::write(&bin, script).unwrap();
-    super::common::make_exec(&bin);
-    bin
+    write_script(&dir.join("fake_ffmpeg.sh"), script)
 }
 
 fn is_pid_alive(pid: u32) -> bool {
@@ -291,9 +274,9 @@ fn predict_video_file_rtsp_http_video_and_save_video_export() {
     // 5. `--stdin-rgb24` with odd dimensions (`63x63`) + `--save-video` injects even-dimension `yuv420p` padding.
     let (odd_out, odd_log) = (out_dir.join("odd.mp4"), root.join("odd.log"));
     let mut odd_child = ChildGuard::new(
-        fake.predict(best, &["--stdin-rgb24", "63x63"])
-            .args(["--save-video", s(&odd_out)])
-            .env("FAKE_FFMPEG_LOG", &odd_log)
+        base.sub("--ffmpeg {1}")
+            .env("FAKE_FFMPEG_LOG", s(&odd_log))
+            .cmd("--stdin-rgb24 63x63 --save-video @out-mp4/odd.mp4", true)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -389,8 +372,7 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
         "clip.mp4 --save-video clip.mp4",
         "@clip.mp4 --save-video @as-dir",
     ]);
-    let (code, lines, _) = run_cmd_json(missing.cmd("", true).args(["--ffmpeg", "", "a.jpg"]));
-    assert_eq!((code, lines.last().and_then(|v| v["error"]["code"].as_str())), (2, Some("usage")));
+    missing.err_extra(2, "usage", "", &["--ffmpeg", "", "a.jpg"]);
 
     // 2. Missing video file / missing ffmpeg / oversized dimensions.
     let v = c.sub("predict --model {0}");
@@ -492,10 +474,11 @@ fn predict_video_errors_cleanup_and_zero_orphan_processes() {
     {
         let (sig_pid_file, sig_out) = (root.join("sig-reader.pid"), root.join("interrupted.mp4"));
         let pipe = super::common::JsonPipe::with_stdin(
-            fake.video(best, &[s(&clip)], &one_frame)
-                .args(["--save-video", s(&sig_out)])
+            &mut v1
+                .sub("")
                 .env("FAKE_FFMPEG_HANG_AFTER", "1")
-                .env("FAKE_FFMPEG_PID", &sig_pid_file),
+                .env("FAKE_FFMPEG_PID", s(&sig_pid_file))
+                .cmd("@clip.mp4 --save-video @interrupted.mp4", true),
             Stdio::null(),
         );
         assert!(vs(&pipe.interrupt_prediction()["saved_video"]).ends_with("/interrupted.mp4"));
