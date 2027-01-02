@@ -60,6 +60,11 @@ pub(crate) fn match_dtype(
     if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) }
 }
 
+/// Multiply `a * b`, returning an overflow error prefixed by `op` and `what`.
+pub(super) fn mul_checked(op: &str, a: usize, b: usize, what: &str) -> crate::Result<usize> {
+    a.checked_mul(b).ok_or_else(|| crate::Error::Invalid(format!("{op}: {what} overflow")))
+}
+
 /// Check that a contiguous F32 buffer fits the allocator's byte and pointer-offset limits.
 fn check_f32_alloc(op: &str, what: &str, elems: usize) -> crate::Result<()> {
     invalid_if!(elems > isize::MAX as usize / size_of::<f32>(), "{op}: {what} exceeds allocation limit");

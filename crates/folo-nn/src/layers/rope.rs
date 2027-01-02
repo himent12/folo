@@ -6,7 +6,7 @@
 
 use folo_core::{DType, Tensor};
 
-use crate::layers::match_dtype;
+use crate::layers::{match_dtype, mul_checked};
 use crate::module::{Module, TensorKind};
 use crate::{Error, Result};
 
@@ -24,8 +24,7 @@ fn build_cos_sin_table(max_len: usize, rot_dim: usize, base: f32) -> Result<(Ten
     let base_f64 = base as f64;
     let inv_freqs: Vec<f64> =
         (0..half).map(|i| 1.0 / base_f64.powf((2 * i) as f64 / (rot_dim as f64))).collect();
-    let total =
-        max_len.checked_mul(half).ok_or_else(|| Error::Invalid("RoPE: table size overflow".into()))?;
+    let total = mul_checked("RoPE", max_len, half, "table size")?;
     let mut cos_v = Vec::with_capacity(total);
     let mut sin_v = Vec::with_capacity(total);
     for pos in 0..max_len {

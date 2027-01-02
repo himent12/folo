@@ -13,9 +13,10 @@ use folo_nn::*;
 mod common;
 
 pub(crate) use common::{
-    TensorModule, assert_all_finite, assert_bits_eq, clone_leaf, close_or_nan_tol, close_tol as close, f32s,
-    gpu, gpu_zeros, grads_map, mk_opt, no_grad_run, paired_grads, paired_leaves, randomize_bn, refs,
-    step_opt_pair, t_f32, to_dev, to_gpu_leaf,
+    TensorModule, assert_all_finite, assert_bits_eq, assert_pair_close, clone_leaf, close_or_nan_tol,
+    close_tol as close, f32s, gpu, gpu_zeros, grads_map, mk_opt, no_grad_run, paired_grads, paired_leaves,
+    randomize_bn, refs, step_one_pair, step_opt_pair, t_f32, to_dev, to_gpu_leaf, to_gpu_leaves,
+    weighted_bwd,
 };
 
 macro_rules! gpu {
@@ -89,13 +90,7 @@ impl Net {
     }
 }
 
-impl Module for Net {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("a", &self.a);
-        f("b", &self.b);
-        f("head", &self.head);
-    }
-}
+impl_module_children!(Net => a, b, head);
 
 #[test]
 fn device_movement_and_training_steps_match_cpu() {
@@ -200,8 +195,7 @@ fn composite_bn(x: &Tensor, g: &Tensor, b: &Tensor, eps: f64) -> Tensor {
 }
 
 fn check_bn_bwd(y: &Tensor, want: &Tensor, w: &Tensor, leaves: [&Tensor; 3], tol: f32, what: &str) {
-    let g1 = y.mul(w).unwrap().sum_all().unwrap().backward().unwrap();
-    let g2 = want.mul(w).unwrap().sum_all().unwrap().backward().unwrap();
+    let (g1, g2) = (weighted_bwd(y, w), weighted_bwd(want, w));
     for t in leaves {
         close(g1.get(t).unwrap(), g2.get(t).unwrap(), tol, tol * 5.0, what);
     }
@@ -297,7 +291,7 @@ fn fused_batch_norm_and_conv_bn_act_parity() {
     let rv_want = 0.5 + 0.5 * var * 8.0 / 7.0;
     assert!((f32s(&rvh)[0] as f64 - rv_want).abs() <= 1e-3 * rv_want);
     let wh = t_f32(&[1.0, -2.0, 0.5, 3.0, -1.0, 2.0, 0.25, -0.5], [2, 1, 2, 2]);
-    let g_h = yh.mul(&to_dev(&wh, dev)).unwrap().sum_all().unwrap().backward().unwrap();
+    let g_h = weighted_bwd(&yh, &to_dev(&wh, dev));
     assert!(f32s(g_h.get(&xh).unwrap()).iter().all(|d| d.is_finite() && d.abs() < 1e-13));
     let wv = f32s(&wh);
     assert!((f32s(g_h.get(&bh).unwrap())[0] - wv.iter().sum::<f32>()).abs() < 1e-3);
@@ -315,13 +309,11 @@ fn fused_batch_norm_and_conv_bn_act_parity() {
     let run_1k = |d: Device| {
         let (x, g, b) = (to_gpu_leaf(&x1k, d), to_gpu_leaf(&g1k, d), to_gpu_leaf(&b1k, d));
         let y = unit_bn(g.clone(), b.clone(), d, 0.1).forward_act(&x, Activation::Silu).unwrap();
-        let gr = y.mul(&to_dev(&wh, d)).unwrap().sum_all().unwrap().backward().unwrap();
+        let gr = weighted_bwd(&y, &to_dev(&wh, d));
         (y, gr.get(&x).unwrap().clone(), gr.get(&g).unwrap().clone(), gr.get(&b).unwrap().clone())
     };
     let ((yc, dxc, dgc, dbc), (yg, dxg, dgg, dbg)) = (run_1k(Device::Cpu), run_1k(dev));
-    for (got, want, tag) in [(&yg, &yc, "y"), (&dxg, &dxc, "dx"), (&dgg, &dgc, "dg"), (&dbg, &dbc, "db")] {
-        close(got, want, 1e-4, 1e-4, &format!("1000 silu {tag}"));
-    }
+    assert_pair_close(&[yg, dxg, dgg, dbg], &[yc, dxc, dgc, dbc], 1e-4, 1e-4, "1000 silu");
 
     let inputs = [
         Tensor::randn([2, 3, 5, 4], 0.3, 1.5, rng),
@@ -436,7 +428,7 @@ fn fused_optimizer_and_multi_tensor_kernels() {
         };
         let ((pa, sa), (pb, sb)) = ((copy(&p0), mk_s()), (copy(&p0), mk_s()));
         for i in 0..sizes.len() {
-            assert!(pa[i].optimizer_step_(&g[i], &sa[i].iter().collect::<Vec<_>>(), &step).unwrap());
+            assert!(pa[i].optimizer_step_(&g[i], &refs(&sa[i]), &step).unwrap());
         }
         let ss: Vec<Vec<&Tensor>> = sb.iter().map(|s| refs(s)).collect();
         assert!(Tensor::optimizer_step_many_(&refs(&pb), &refs(&g), &ss, &step).unwrap());
@@ -471,10 +463,7 @@ fn fused_optimizer_and_multi_tensor_kernels() {
                 x.copy_from(&to_dev(&Tensor::full([sizes[20]], 3e38f32), dev)).unwrap();
             }
         }
-        let (fa, fb) = (
-            Tensor::zeros_with([1], DType::U32, dev).unwrap(),
-            Tensor::zeros_with([1], DType::U32, dev).unwrap(),
-        );
+        let [fa, fb] = [0; 2].map(|_| Tensor::zeros_with([1], DType::U32, dev).unwrap());
         for x in &xa {
             assert!(x.unscale_check_(4.0, &fa).unwrap());
         }
@@ -497,7 +486,7 @@ fn grad_accumulator_running_stats_and_clip_reductions_on_gpu() {
     let shapes: [&[usize]; 3] = [&[8, 3, 3, 3], &[8], &[5, 7]];
     let params: Vec<Tensor> =
         shapes.iter().map(|s| Tensor::randn(*s, 0.0, 1.0, rng).requires_grad_()).collect();
-    let dparams: Vec<Tensor> = params.iter().map(|p| to_gpu_leaf(p, dev)).collect();
+    let dparams = to_gpu_leaves(&params, dev);
     let passes: Vec<Vec<Tensor>> =
         (0..3).map(|_| shapes.iter().map(|s| Tensor::randn(*s, 0.0, 2.0, rng)).collect()).collect();
 
@@ -641,7 +630,7 @@ fn fused_batch_norm_checks_what_its_backward_reads() {
         randomize_bn(&bn, 4, rng);
         bn.to_device(dev).unwrap();
         let seed = to_dev(&Tensor::randn([2, 4, 5, 5], 0.0, 1.0, rng), dev);
-        let zero = |t: &Tensor| folo_core::with_no_grad(|| t.fill_assign(0.0)).unwrap();
+        let zero = |t: &Tensor| no_grad_run(|| t.fill_assign(0.0).unwrap());
 
         let y = bn.forward_act(&x, act).unwrap();
         assert_eq!(y.grad_fn_name(), Some("batch_norm2d_act"), "{act:?}");

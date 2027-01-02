@@ -293,11 +293,11 @@ fn rejects_non_finite_inputs_f64_overflow_and_corrupt_bn_fusion() {
 
     let (bn_a, bn_b) = (dir.join("bn_a.folo"), dir.join("bn_b.folo"));
     let bn_tensors = vec![
-        ("stem.conv.weight".into(), Tensor::from_vec(vec![1.0f32; 9], [1, 1, 3, 3]).unwrap()),
-        ("stem.bn.weight".into(), Tensor::from_vec(vec![1.0f32], [1]).unwrap()),
-        ("stem.bn.bias".into(), Tensor::from_vec(vec![0.0f32], [1]).unwrap()),
-        ("stem.bn.running_mean".into(), Tensor::from_vec(vec![0.0f32], [1]).unwrap()),
-        ("stem.bn.running_var".into(), Tensor::from_vec(vec![-1.0f32], [1]).unwrap()),
+        ("stem.conv.weight".into(), Tensor::ones([1, 1, 3, 3])),
+        ("stem.bn.weight".into(), Tensor::ones([1])),
+        ("stem.bn.bias".into(), Tensor::zeros([1])),
+        ("stem.bn.running_mean".into(), Tensor::zeros([1])),
+        ("stem.bn.running_var".into(), Tensor::full([1], -1.0f32)),
     ];
     for p in [&bn_a, &bn_b] {
         safetensors::write_file(p, Some(&meta.to_map()), &bn_tensors).unwrap();
@@ -536,11 +536,8 @@ fn every_opening_finds_a_damaged_checkpoint() {
         validate_soup_inputs(&paths, &opts).unwrap();
         // The file changes after the first look at it.
         flip(&paths[1], name);
-        let errors = [validate_soup_inputs(&paths, &opts).err(), soup_to_bytes(&inputs, &opts).err()];
-        for error in errors {
-            let message = error.expect("refused").to_string();
-            assert!(message.contains("b.folo does not match its checksum"), "{message}");
-        }
+        assert_err(validate_soup_inputs(&paths, &opts), "b.folo does not match its checksum");
+        assert_err(soup_to_bytes(&inputs, &opts), "b.folo does not match its checksum");
         flip(&paths[1], name);
         soup_to_bytes(&inputs, &opts).unwrap();
     }

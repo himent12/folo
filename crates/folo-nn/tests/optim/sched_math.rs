@@ -8,19 +8,21 @@ use folo_nn::optim::{
 };
 use folo_nn::{
     Conv2d, Conv2dConfig, DEFAULT_ONE_CYCLE_DIV_FACTOR, DEFAULT_ONE_CYCLE_PCT_START, DecayKind, Forward,
-    LrSchedule, Module, SchedContract,
+    LrSchedule, Module,
 };
+
+use crate::json_round_trip;
 
 fn sched(kind: DecayKind, epochs: u64, lrf: f64, warmup_mom: f64) -> LrSchedule {
     LrSchedule::with_warmup_iters(kind, epochs, 1, lrf, 0, 0.0, warmup_mom).unwrap()
 }
 
 fn assert_contract_round_trip(s: &LrSchedule, needles: &[&str]) {
-    let json = serde_json::to_string(s.contract()).unwrap();
+    let (parsed, json) = json_round_trip(s.contract());
     for needle in needles {
         assert!(json.contains(needle), "missing {needle} in {json}");
     }
-    assert_eq!(LrSchedule::from_contract(serde_json::from_str::<SchedContract>(&json).unwrap()).unwrap(), *s);
+    assert_eq!(LrSchedule::from_contract(parsed).unwrap(), *s);
 }
 
 #[test]

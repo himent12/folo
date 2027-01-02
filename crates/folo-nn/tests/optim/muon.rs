@@ -4,7 +4,10 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor};
 use folo_nn::optim::*;
 
-use crate::{G1, G2, bits, close, f32s, grads_map, no_grad_run, param, sgd_ref_f64, t_f32};
+use crate::{
+    G1, G2, bits, close, f32s, grads_map, muon_mom_step_f64, no_grad_run, param, param_names, sgd_ref_f64,
+    t_f32, thread_pool, to_f64,
+};
 
 /// Newton–Schulz / Polar-FOLO in `f64` on a row-major `rows x cols` matrix.
 pub(super) fn ortho_f64(m: &[f64], rows: usize, cols: usize, ortho: MuonOrtho) -> Vec<f64> {
@@ -61,7 +64,7 @@ pub(super) fn ortho_f64(m: &[f64], rows: usize, cols: usize, ortho: MuonOrtho) -
 
 fn scaled_ortho_ref(t: &Tensor, ortho: MuonOrtho) -> Vec<f64> {
     let d = t.dims();
-    let v: Vec<f64> = f32s(t).into_iter().map(f64::from).collect();
+    let v = to_f64(&f32s(t));
     let scale = muon_scale(d) as f64;
     ortho_f64(&v, d[0], t.numel() / d[0], ortho).into_iter().map(|x| x * scale).collect()
 }
@@ -87,7 +90,7 @@ fn ortho_schedules_match_f64_overflow_nan_and_contract() {
             } else {
                 orthogonalize_with(t, ortho).unwrap()
             };
-            close(&f32s(&single), &ov.iter().map(|&x| x as f64).collect::<Vec<_>>(), 1e-5);
+            close(&f32s(&single), &to_f64(&ov), 1e-5);
         }
     }
     assert_eq!(
@@ -151,17 +154,16 @@ fn ortho_schedules_match_f64_overflow_nan_and_contract() {
     let grp =
         |t: &Tensor| vec![ParamGroup::new("decay", vec![("w".into(), t.clone())]).lr(0.01).momentum(0.9)];
     let mut opt = MuSgd::with_ortho(grp(&w), MuSgdWeights::default(), MuonOrtho::Polar3Cs9).unwrap();
-    let js = serde_json::to_string(&opt.contract()).unwrap();
+    let (c, js) = crate::json_round_trip(&opt.contract());
     assert!(js.contains("\"polar3_cs9\""));
     let mut opt2 = MuSgd::new(grp(&w)).unwrap();
-    opt2.apply_contract(&serde_json::from_str(&js).unwrap()).unwrap();
+    opt2.apply_contract(&c).unwrap();
     assert_eq!(opt2.ortho(), MuonOrtho::Polar3Cs9);
-    let leg_js = serde_json::to_string(
+    let (leg_c, leg_js) = crate::json_round_trip(
         &MuSgd::with_ortho(grp(&w), MuSgdWeights::default(), MuonOrtho::Ns5).unwrap().contract(),
-    )
-    .unwrap();
+    );
     assert!(!leg_js.contains("muon_ortho"));
-    opt.apply_contract(&serde_json::from_str(&leg_js).unwrap()).unwrap();
+    opt.apply_contract(&leg_c).unwrap();
     assert_eq!(opt.ortho(), MuonOrtho::Ns5);
 
     // Input immutability & cross-aliasing safety.
@@ -205,7 +207,7 @@ fn cpu_directions_do_not_depend_on_companions_or_threads() {
         &[0, 64],
     ];
     let us: Vec<Tensor> = shapes.iter().map(|s| Tensor::randn(*s, 0.0, 0.3, &mut rng)).collect();
-    let pools = [1, 4].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
+    let pools = [1, 4].map(thread_pool);
     for ortho in [MuonOrtho::Ns5, MuonOrtho::Polar4, MuonOrtho::Polar5, MuonOrtho::Polar3Cs9] {
         let alone: Vec<_> = us.iter().map(|u| orthogonalize_with(u, ortho).unwrap()).collect();
         for (u, o) in us.iter().zip(&alone).filter(|(u, _)| u.numel() > 0) {
@@ -266,15 +268,11 @@ fn musgd_matches_reference_steps() {
         let gw = [[0.1f32, -0.3, 0.2, 0.05, 0.4, -0.1], [-0.2, 0.1, 0.3, 0.2, -0.05, 0.15]];
         let gh = [[0.3f32, 0.1, -0.2, 0.4], [0.1, -0.1, 0.2, 0.05]];
         let gb = [G1, G2];
-        let f = |v: &[f32]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
-        let (mut rw, mut rh, mut rb) = (f(&f32s(&w)), f(&f32s(&h)), vec![1.0, 0.9]);
+        let (mut rw, mut rh, mut rb) = (to_f64(&f32s(&w)), to_f64(&f32s(&h)), vec![1.0, 0.9]);
         let (mut mw, mut mh, mut sw, mut sh, mut sb) =
             (vec![0.0; 6], vec![0.0; 4], vec![0.0; 6], vec![0.0; 4], vec![0.0; 2]);
         let muon = |p: &mut [f64], m: &mut [f64], s: &mut [f64], g: &[f64], lr: f64| {
-            for (mi, gi) in m.iter_mut().zip(g) {
-                *mi = mu * *mi + (1.0 - mu) * gi;
-            }
-            let u: Vec<f64> = m.iter().zip(g).map(|(mi, gi)| mu * mi + (1.0 - mu) * gi).collect();
+            let u = muon_mom_step_f64(m, g, mu);
             for (pi, oi) in p.iter_mut().zip(&ortho_f64(&u, 2, u.len() / 2, ortho)) {
                 *pi -= weights.muon * lr * oi;
             }
@@ -294,15 +292,15 @@ fn musgd_matches_reference_steps() {
                     .unwrap(),
             )
             .unwrap();
-            muon(&mut rw, &mut mw, &mut sw, &f(&gw[k]), lr);
-            muon(&mut rh, &mut mh, &mut sh, &f(&gh[k]), 3.0 * lr);
-            sgd_ref_f64(&mut rb, &mut sb, &f(&gb[k]), lr, mu, 0.0, false);
+            muon(&mut rw, &mut mw, &mut sw, &to_f64(&gw[k]), lr);
+            muon(&mut rh, &mut mh, &mut sh, &to_f64(&gh[k]), 3.0 * lr);
+            sgd_ref_f64(&mut rb, &mut sb, &to_f64(&gb[k]), lr, mu, 0.0, false);
             close(&f32s(&w), &rw, 1e-5);
             close(&f32s(&h), &rh, 1e-5);
             close(&f32s(&bn), &rb, 1e-6);
         }
         assert_eq!(
-            opt.state_tensors().unwrap().iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            param_names(&opt.state_tensors().unwrap()),
             [
                 "w.momentum_buffer",
                 "h.momentum_buffer",

@@ -33,13 +33,17 @@ fn write_raw(h: &BTreeMap<String, String>, entries: &[(String, Tensor)]) -> Vec<
     buf
 }
 
-fn bytes(h: BTreeMap<String, String>, name: &str, data: Vec<u8>) -> Vec<u8> {
+fn u8_t(data: Vec<u8>) -> Tensor {
     let n = data.len();
+    Tensor::from_vec(data, [n]).unwrap()
+}
+
+fn bytes(h: BTreeMap<String, String>, name: &str, data: Vec<u8>) -> Vec<u8> {
     write_raw(
         &h,
         &[
             ("layer.bias".into(), Tensor::from_vec(vec![f16::ONE, f16::NEG_ONE], [2]).unwrap()),
-            (name.into(), Tensor::from_vec(data, [n]).unwrap()),
+            (name.into(), u8_t(data)),
         ],
     )
 }
@@ -178,15 +182,9 @@ fn initializer_preserves_unfused_metadata_and_rebuilds_zero_strips_in_any_order(
         data.extend_from_slice(&f16::ONE.to_le_bytes());
     }
     data.extend([0; 9]);
-    let n = data.len();
     assert!(ModelFile::from_bytes(bytes(header(), "a.w3x3", data.clone())).is_err());
-    let strip = |s: &str| (s.to_owned(), Tensor::from_vec(Vec::<u8>::new(), [0]).unwrap());
-    let entries = [
-        strip("a.w3x1"),
-        strip("a.w1x1"),
-        ("a.w3x3".into(), Tensor::from_vec(data, [n]).unwrap()),
-        strip("a.w1x3"),
-    ];
+    let strip = |s: &str| (s.to_owned(), u8_t(Vec::new()));
+    let entries = [strip("a.w3x1"), strip("a.w1x1"), ("a.w3x3".into(), u8_t(data)), strip("a.w1x3")];
     let f = ModelFile::from_bytes(write_raw(&init_header(), &entries)).unwrap();
     assert!(!f.metadata().fused && !f.metadata().to_map().contains_key(MARKER));
     assert_eq!(f.tensor("a.w3x3").unwrap().to_vec::<f16>().unwrap(), [f16::NEG_ONE; 18]);
@@ -218,11 +216,7 @@ fn initializer_rejects_wrong_fusion_status_and_unbacked_zero_extents() {
         let w = Tensor::from_vec(vec![f16::ONE; shape.iter().product()], shape).unwrap();
         let buf = write_raw(
             &init_header(),
-            &[
-                (name.into(), Tensor::from_vec(Vec::<u8>::new(), [0]).unwrap()),
-                (kernel.into(), w),
-                ("b.weight".into(), Tensor::from_vec(d.clone(), [d.len()]).unwrap()),
-            ],
+            &[(name.into(), u8_t(Vec::new())), (kernel.into(), w), ("b.weight".into(), u8_t(d.clone()))],
         );
         assert!(ModelFile::from_bytes(buf).is_err(), "{name}");
     }
@@ -596,7 +590,7 @@ fn parallel_validation_reports_the_first_bad_block_and_writes_nothing() {
                 for &(_, at) in bad.iter().filter(|b| b.0 == i) {
                     data[at..at + 2].copy_from_slice(&f16::NAN.to_le_bytes());
                 }
-                (name.clone(), Tensor::from_vec(data, [good.len()]).unwrap())
+                (name.clone(), u8_t(data))
             })
             .collect();
         let file = ModelFile::from_bytes(write_raw(&header(), &entries)).unwrap();
@@ -627,10 +621,7 @@ fn packed_weights_load_the_same_in_parallel_and_on_a_device() {
     let packed = [("a.weight", 4, true), ("b.weight", 8, false), ("c.weight", 3, true)];
     let mut entries: Vec<(String, Tensor)> = packed
         .iter()
-        .map(|&(name, bits, escape)| {
-            let data = matrix(bits, escape, 40_000);
-            (name.to_string(), Tensor::from_slice(&data, [data.len()]).unwrap())
-        })
+        .map(|&(name, bits, escape)| (name.to_string(), u8_t(matrix(bits, escape, 40_000))))
         .collect();
     entries.push(("d.bias".into(), Tensor::from_vec(vec![f16::ONE, f16::NEG_ONE], [2]).unwrap()));
     let file = ModelFile::from_bytes(write_raw(&header(), &entries)).unwrap();

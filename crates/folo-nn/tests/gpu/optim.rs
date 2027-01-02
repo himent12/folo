@@ -63,9 +63,7 @@ fn multi_group_coalescing_alias_agc_and_cautious_gpu_parity() {
                 Some(Tensor::randn(p.shape().clone(), 0.0, 0.2, &mut rng))
             });
         }
-        for (i, (c, g)) in cp.iter().zip(&gp).enumerate() {
-            close(g, c, 1e-5, 1e-5, &format!("{kind:?}[{i}]"));
-        }
+        assert_pair_close(&gp, &cp, 1e-5, 1e-5, &format!("{kind:?}"));
     }
 
     run_alias_sgd(
@@ -113,15 +111,7 @@ fn multi_group_coalescing_alias_agc_and_cautious_gpu_parity() {
         };
         let (mut oc, mut og) = (mk(&pc), mk(&pg));
         for g in &gs_c {
-            let gt = t_f32(g, [2, 3]);
-            step_opt_pair(
-                &mut *oc,
-                &mut *og,
-                std::slice::from_ref(&pc),
-                std::slice::from_ref(&pg),
-                dev,
-                |_, _| Some(gt.clone()),
-            );
+            step_one_pair((&mut *oc, &mut *og), (&pc, &pg), dev, t_f32(g, [2, 3]));
             close(&pg, &pc, 1e-5, 1e-5, &format!("cautious {mode}"));
         }
     }
@@ -181,13 +171,17 @@ fn deferred_unscale_clip_and_live_finite_probe_match_sync() {
             && nan_acc.unscale_clip_device_prepare(inv, 0.0).unwrap().is_none()
     );
 
+    let assert_acc_bits =
+        |ps_s: &[Tensor], acc_s: &GradAccumulator, ps_d: &[Tensor], acc_d: &GradAccumulator, tag| {
+            for (a, b) in ps_s.iter().zip(ps_d) {
+                assert_bits_eq(acc_s.grad(a).unwrap(), acc_d.grad(b).unwrap(), tag);
+            }
+        };
     for (passes, max_norm) in [(1, 1.0), (1, 1e9), (3, 1.0)] {
         let (ps_s, mut acc_s) = build_acc(passes, None, &mut Rng::seed(3100 + passes as u64));
         let (ps_d, mut acc_d) = build_acc(passes, None, &mut Rng::seed(3100 + passes as u64));
         assert!(acc_s.unscale_clip(inv, max_norm).unwrap() && run_def(&mut acc_d, max_norm));
-        for (a, b) in ps_s.iter().zip(&ps_d) {
-            assert_bits_eq(acc_s.grad(a).unwrap(), acc_d.grad(b).unwrap(), "deferred clip");
-        }
+        assert_acc_bits(&ps_s, &acc_s, &ps_d, &acc_d, "deferred clip");
     }
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert!(!run_def(&mut build_acc(2, Some(bad), &mut rng).1, 10.0));
@@ -196,9 +190,7 @@ fn deferred_unscale_clip_and_live_finite_probe_match_sync() {
     let (ps_s, mut acc_s) = build_acc(2, None, &mut Rng::seed(3200));
     let (ps_d, mut acc_d) = build_acc(2, None, &mut Rng::seed(3200));
     assert!(acc_s.unscale_clip(inv, 0.0).unwrap() && unscale_flag(&mut acc_d) == 0);
-    for (a, b) in ps_s.iter().zip(&ps_d) {
-        assert_bits_eq(acc_s.grad(a).unwrap(), acc_d.grad(b).unwrap(), "unscale no-clip");
-    }
+    assert_acc_bits(&ps_s, &acc_s, &ps_d, &acc_d, "unscale no-clip");
 
     let mut m = Sequential::new().push(BatchNorm2d::new(3)).push(BatchNorm2d::new(4));
     m.to_device(dev).unwrap();
@@ -225,9 +217,9 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
     use folo_core::autocast;
     let dev = gpu!();
     let mut rng = Rng::seed(2029);
-    let init: Vec<Tensor> =
-        [32, 32, 16, 16].iter().map(|&n| Tensor::randn([n], 0.0, 0.5, &mut rng)).collect();
-    let (cp, gp) = paired_leaves(&init, dev);
+    let cp: Vec<Tensor> =
+        [32, 32, 16, 16].iter().map(|&n| Tensor::randn([n], 0.0, 0.5, &mut rng).requires_grad_()).collect();
+    let gp = to_gpu_leaves(&cp, dev);
     let mk_adam = |ps: &[Tensor]| {
         AdamW::new(vec![
             ParamGroup::new("decay", vec![("bb_w".into(), ps[0].clone()), ("hd_w".into(), ps[1].clone())])
@@ -247,9 +239,7 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
         });
     }
     assert_eq!((og.param_step(0, 0), og.param_step(0, 1)), (Some(5), Some(25)));
-    for (i, (c, g)) in cp.iter().zip(&gp).enumerate() {
-        close(g, c, 1e-5, 1e-5, &format!("mixed-step {i}"));
-    }
+    assert_pair_close(&gp, &cp, 1e-5, 1e-5, "mixed-step");
 
     let (bp0, bm0) = (f32s(&gp[0]), f32s(og.moments(0, 0).unwrap().0));
     let bad =
@@ -261,10 +251,12 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
     );
 
     // Non-uniform mixed-step cross-group alias: g1's grad aliases g0's p0 while g0 has distinct per-param steps.
-    let (ac, ag) = paired_leaves(
-        &[Tensor::full([8], 0.1f32), Tensor::full([8], -0.2f32), Tensor::full([8], 0.3f32)],
-        dev,
-    );
+    let ac = vec![
+        Tensor::full([8], 0.1f32).requires_grad_(),
+        Tensor::full([8], -0.2f32).requires_grad_(),
+        Tensor::full([8], 0.3f32).requires_grad_(),
+    ];
+    let ag = to_gpu_leaves(&ac, dev);
     let mk_ma = |p: &[Tensor]| {
         AdamW::new(vec![
             ParamGroup::new("g0", vec![("p0".into(), p[0].clone()), ("p1".into(), p[1].clone())]).lr(0.5),
@@ -285,9 +277,7 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
     oac.step(&g_al_c).unwrap();
     oag.step(&g_al_g).unwrap();
     assert!(f32s(&ag[0])[0] < 0.0, "p0 write must flip sign of aliased grad");
-    for i in 0..3 {
-        close(&ag[i], &ac[i], 1e-5, 1e-5, &format!("mixed-step alias {i}"));
-    }
+    assert_pair_close(&ag, &ac, 1e-5, 1e-5, "mixed-step alias");
 
     // Mixed empty CPU + GPU global_grad_norm uses host f64.
     let (p_cpu, p_gpu) = (Tensor::zeros([0]).requires_grad_(), gpu_zeros(&[2], dev).requires_grad_());
@@ -404,11 +394,11 @@ fn heterogeneous_llrd_amp_unscale_clip_and_ema_gpu_parity() {
     let mut rng = Rng::seed(2031);
 
     // 14 LLRD depths x {decay, bn, bias} = 42 heterogeneous groups mixing aligned and odd shapes.
-    let init: Vec<Tensor> = (0..14usize)
+    let cp: Vec<Tensor> = (0..14usize)
         .flat_map(|d| [vec![8, 4, 3, 3], if d % 4 == 0 { vec![17] } else { vec![16] }, vec![3]])
-        .map(|sh| Tensor::randn(sh.as_slice(), 0.0, 0.4, &mut rng))
+        .map(|sh| Tensor::randn(sh.as_slice(), 0.0, 0.4, &mut rng).requires_grad_())
         .collect();
-    let (cp, gp) = paired_leaves(&init, dev);
+    let gp = to_gpu_leaves(&cp, dev);
     let mk_groups = |ps: &[Tensor]| -> Vec<ParamGroup> {
         (0..14usize)
             .flat_map(|d| {
@@ -461,9 +451,7 @@ fn heterogeneous_llrd_amp_unscale_clip_and_ema_gpu_parity() {
         }
         oc.step(&acc_c).unwrap();
         og.step(&acc_g).unwrap();
-        for (i, (c, g)) in cp.iter().zip(&gp).enumerate() {
-            close(g, c, 1e-5, 1e-5, &format!("step {step} 14-LLRD AdamW[{i}]"));
-        }
+        assert_pair_close(&gp, &cp, 1e-5, 1e-5, &format!("step {step} 14-LLRD AdamW"));
     }
     assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
 }

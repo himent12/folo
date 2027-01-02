@@ -62,7 +62,7 @@ fn a_starts_kaiming_uniform_and_b_at_zero() {
     let layer = LoraConv2d::new(base, &LoraConfig::new(8), &mut Rng::seed(1)).unwrap();
     let (a, b) = layer.factors();
     assert_eq!((a.dims(), b.dims()), ([8, 32, 3, 3].as_slice(), [16, 8, 1, 1].as_slice()));
-    assert!(f32s(b).iter().all(|v| *v == 0.0));
+    assert_all_zero(b, "lora_b");
     let bound = 1.0 / (32.0f32 * 9.0).sqrt();
     let v = f32s(a);
     assert!(v.iter().all(|v| v.abs() <= bound) && v.iter().any(|v| v.abs() > 0.95 * bound));
@@ -74,12 +74,12 @@ fn a_starts_kaiming_uniform_and_b_at_zero() {
 fn gradients_match_finite_differences_and_the_base_gets_none() {
     for (what, layer, _, x) in cases(&LoraConfig::new(2).alpha(3.0)) {
         let params = layer.named_parameters();
-        assert_eq!(params.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["lora_a", "lora_b"]);
+        assert_eq!(param_names(&params), ["lora_a", "lora_b"]);
         randomize(&params, &mut Rng::seed(7));
         let x = x.requires_grad_();
         let y = layer.forward(&x).unwrap();
         let w = randn(y.dims(), &mut Rng::seed(8));
-        let grads = y.mul(&w).unwrap().sum_all().unwrap().backward().unwrap();
+        let grads = weighted_bwd(&y, &w);
         for (name, t) in layer.named_buffers() {
             assert!(!t.requires_grad() && grads.get(&t).is_none(), "{what}: {name} is frozen");
         }
@@ -211,7 +211,7 @@ fn only_factors_reach_the_optimizer() {
         net.named_tensors().into_iter().filter(|t| t.tensor.requires_grad()).map(|t| t.name).collect();
     assert_eq!(trained, ["a.lora_a", "a.lora_b"]);
     let groups = StandardGroups::from_module(&net);
-    assert_eq!(groups.decay.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a.lora_a", "a.lora_b"]);
+    assert_eq!(param_names(&groups.decay), ["a.lora_a", "a.lora_b"]);
 }
 
 #[test]

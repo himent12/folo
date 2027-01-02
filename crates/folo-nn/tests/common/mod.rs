@@ -2,10 +2,14 @@
 
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{DType, Device, Grads, Tensor, autocast, no_grad};
-use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, save_weights_any};
+use folo_nn::io::{
+    CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, safetensors, save_weights_any,
+};
 use folo_nn::optim::{AdamW, MuSgd, OptimKind, Optimizer, ParamGroup, Sgd};
 use folo_nn::{BatchNorm2d, Error, Module, Result, TensorKind};
 use folo_test_support::TestDir;
@@ -309,9 +313,14 @@ pub fn clone_leaf(t: &Tensor) -> Tensor {
     Tensor::from_vec(f32s(t), t.shape().clone()).unwrap().requires_grad_()
 }
 
+/// Upload each tensor in `cpu` into a fresh leaf tensor on `dev`.
+pub fn to_gpu_leaves(cpu: &[Tensor], dev: Device) -> Vec<Tensor> {
+    cpu.iter().map(|t| to_gpu_leaf(t, dev)).collect()
+}
+
 /// Clone each tensor in `init` into paired CPU and `dev` leaf tensors.
 pub fn paired_leaves(init: &[Tensor], dev: Device) -> (Vec<Tensor>, Vec<Tensor>) {
-    (init.iter().map(clone_leaf).collect(), init.iter().map(|t| to_gpu_leaf(t, dev)).collect())
+    (init.iter().map(clone_leaf).collect(), to_gpu_leaves(init, dev))
 }
 
 /// Assert `res` is `Err` and its display message contains `needle`.
@@ -350,4 +359,64 @@ pub fn step_opt_pair(
     let (gc, gg) = paired_grads(cp, gp, dev, mk_g);
     oc.step(&gc).unwrap();
     og.step(&gg).unwrap();
+}
+
+/// Step paired CPU/GPU optimizers on a single paired parameter with gradient `g`.
+pub fn step_one_pair(
+    (oc, og): (&mut dyn Optimizer, &mut dyn Optimizer),
+    (pc, pg): (&Tensor, &Tensor),
+    dev: Device,
+    g: Tensor,
+) {
+    step_opt_pair(oc, og, std::slice::from_ref(pc), std::slice::from_ref(pg), dev, |_, _| Some(g.clone()));
+}
+
+/// Assert every element of `t` is exactly `0.0`.
+#[track_caller]
+pub fn assert_all_zero(t: &Tensor, label: &str) {
+    assert!(f32s(t).iter().all(|&v| v == 0.0), "{label}: expected all zeros");
+}
+
+/// Compute gradients of `sum(y * w)` with respect to its leaf inputs.
+pub fn weighted_bwd(y: &Tensor, w: &Tensor) -> Grads {
+    y.mul(w).unwrap().sum_all().unwrap().backward().unwrap()
+}
+
+/// Assert corresponding tensors in `got` and `want` match within `atol + rtol * |want|`.
+#[track_caller]
+pub fn assert_pair_close(got: &[Tensor], want: &[Tensor], atol: f32, rtol: f32, label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: len mismatch");
+    for (i, (g, c)) in got.iter().zip(want).enumerate() {
+        close_tol(g, c, atol, rtol, &format!("{label}[{i}]"));
+    }
+}
+
+/// Serialize `val` to JSON, deserialize it back, assert equality, and return `(deserialized, json)`.
+#[track_caller]
+pub fn json_round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(
+    val: &T,
+) -> (T, String) {
+    let json = serde_json::to_string(val).unwrap();
+    let back: T = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, *val, "json round-trip: {json}");
+    (back, json)
+}
+
+/// Serialize `meta` and `tensors` to an in-memory safetensors byte buffer.
+pub fn safetensors_bytes(meta: Option<&BTreeMap<String, String>>, tensors: &[(String, Tensor)]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    safetensors::write(&mut buf, meta, tensors).unwrap();
+    buf
+}
+
+/// Assert that `f()` returns an error containing `needle` without modifying any tensor of `m`.
+#[track_caller]
+pub fn assert_unchanged_err<T, E: std::fmt::Display>(
+    m: &dyn Module,
+    needle: &str,
+    f: impl FnOnce() -> std::result::Result<T, E>,
+) {
+    let before = state_bits(m);
+    assert_err_contains(f(), needle);
+    assert_eq!(state_bits(m), before, "module tensors changed on error `{needle}`");
 }

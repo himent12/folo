@@ -11,8 +11,8 @@ use folo_nn::*;
 use serde_json::Value;
 
 use crate::{
-    assert_err_contains, assert_optim_err, assert_snapshots_eq, bits, classes, meta, mk_opt, net,
-    parse_independently, patch_optim, rewrite, state_bits, tmp,
+    assert_err_contains, assert_optim_err, assert_snapshots_eq, bits, classes, json_round_trip, meta, mk_opt,
+    net, parse_independently, patch_optim, rewrite, state_bits, tmp,
 };
 
 pub(crate) struct Run {
@@ -58,13 +58,33 @@ pub(crate) fn build_opt(
     }
 }
 
+impl Run {
+    /// Assemble a training `Run` with default schedule and a seeded `"data"` RNG stream.
+    pub(crate) fn build(
+        model: Sequential,
+        ema: ModelEma<Sequential>,
+        opt: Box<dyn Optimizer>,
+        params: &[Tensor],
+        seed: u64,
+        stream_xor: u64,
+    ) -> Self {
+        Self {
+            acc: GradAccumulator::new(params),
+            model,
+            opt,
+            sched: default_sched(),
+            ema,
+            rng: RngState { seed, streams: [("data".into(), Rng::seed(seed ^ stream_xor))].into() },
+        }
+    }
+}
+
 pub(crate) fn new_run_with(kind: OptimKind, seed: u64, weights: MuSgdWeights) -> Run {
     let model = net(3, &mut Rng::seed(seed));
     let ema = ModelEma::new(net(3, &mut Rng::seed(seed + 100)), &model).unwrap();
     let opt = build_opt(kind, &model, weights, true);
-    let acc = GradAccumulator::new(&model.parameters());
-    let rng = RngState { seed, streams: [("data".to_string(), Rng::seed(seed ^ 0xda7a))].into() };
-    Run { model, opt, sched: default_sched(), ema, acc, rng }
+    let params = model.parameters();
+    Run::build(model, ema, opt, &params, seed, 0xda7a)
 }
 
 pub(crate) fn train_steps_shape(r: &mut Run, shape: [usize; 4], micro: usize, n: usize) {
@@ -192,7 +212,7 @@ fn checkpoint_resume_and_scaled_ema_are_bit_identical() {
         assert_eq!((back.decay.to_bits(), back.tau.to_bits()), (d.to_bits(), t.to_bits()));
     }
     let p_c = EmaContract { decay: EMA_DECAY, tau: EMA_TAU, power: Some(EmaPowerConfig::new(12.0)) };
-    assert_eq!(serde_json::from_str::<EmaContract>(&serde_json::to_string(&p_c).unwrap()).unwrap(), p_c);
+    json_round_trip(&p_c);
     assert!(serde_json::from_str::<EmaContract>(r#"{"decay":0.99,"tau":1e400}"#).is_err());
 }
 
@@ -367,14 +387,7 @@ impl<L: Layer> ExtraRun<L> {
         } else {
             mk_opt(kind, gs)
         };
-        let run = Run {
-            acc: GradAccumulator::new(&params),
-            model,
-            opt,
-            sched: default_sched(),
-            ema,
-            rng: RngState { seed, streams: [("data".to_string(), Rng::seed(seed ^ 0xda7a))].into() },
-        };
+        let run = Run::build(model, ema, opt, &params, seed, 0xda7a);
         Self { run, extra }
     }
 
@@ -418,28 +431,24 @@ impl<L: Layer> ExtraRun<L> {
 
     fn resume(&mut self, f: &ModelFile, is_aux: bool, allow_change: bool) -> Result<Resumed> {
         let extra = self.extra.as_ref().map(|e| e as &dyn Module);
+        let (m, opt, ema, cls) = (
+            &self.run.model,
+            self.run.opt.as_mut(),
+            Some(&mut self.run.ema as &mut dyn EmaState),
+            Some(classes(3)),
+        );
         let res = if is_aux {
-            f.resume_with_extras(
-                &self.run.model,
-                None,
-                extra,
-                self.run.opt.as_mut(),
-                Some(&mut self.run.ema),
-                Some(classes(3)),
-                allow_change,
-            )?
+            f.resume_with_extras(m, None, extra, opt, ema, cls, allow_change)?
         } else {
-            f.resume_with_distill_adapters(
-                &self.run.model,
-                extra,
-                self.run.opt.as_mut(),
-                Some(&mut self.run.ema),
-                Some(classes(3)),
-                allow_change,
-            )?
+            f.resume_with_distill_adapters(m, extra, opt, ema, cls, allow_change)?
         };
         (self.run.sched, self.run.rng) = (res.schedule.clone(), res.rng.clone());
         Ok(res)
+    }
+
+    fn assert_resume_toggle(&mut self, f: &ModelFile) {
+        assert!(self.resume(f, false, false).is_err());
+        self.resume(f, false, true).unwrap();
     }
 }
 
@@ -532,9 +541,7 @@ fn distill_adapters_checkpoint_resume_and_export_exclusion() {
         .collect();
     assert!(rewrite(&bad_w, &adapter_only).is_err());
 
-    let mut r3 = mk(88, false);
-    assert!(r3.resume(&file, false, false).is_err());
-    r3.resume(&file, false, true).unwrap();
+    mk(88, false).assert_resume_toggle(&file);
 }
 
 #[test]
@@ -557,8 +564,7 @@ fn musgd_distill_adapters_checkpoint_resume_strict_and_change() {
         "musgd distill adapter strict resume",
     );
     let mut r_drop = mk(88, false, 0.9);
-    assert!(r_drop.resume(&f_ad, false, false).is_err());
-    r_drop.resume(&f_ad, false, true).unwrap();
+    r_drop.assert_resume_toggle(&f_ad);
     r_drop.step(1);
 
     for (tag, mom) in [("mom", 0.9), ("zero-mom", 0.0)] {
@@ -568,8 +574,7 @@ fn musgd_distill_adapters_checkpoint_resume_strict_and_change() {
         rp.save(&p, false);
         let fp = ModelFile::open(&p).unwrap();
         let mut ra = mk(99, true, mom);
-        assert!(ra.resume(&fp, false, false).is_err());
-        ra.resume(&fp, false, true).unwrap();
+        ra.assert_resume_toggle(&fp);
         ra.step(2);
     }
 }

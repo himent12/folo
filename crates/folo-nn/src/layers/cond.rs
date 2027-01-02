@@ -2,15 +2,20 @@
 
 use folo_core::{Shape, Tensor};
 
-use crate::layers::match_dtype;
 use crate::layers::simple::Linear;
+use crate::layers::{match_dtype, mul_checked};
 use crate::module::Forward;
 use crate::{Error, Result};
 
-fn zero_cond_linear(op: &str, cond_dim: usize, dim: usize, mult: usize) -> Result<Linear> {
+fn zero_cond_linear(
+    op: &str,
+    cond_dim: usize,
+    dim: usize,
+    mult: usize,
+    what: &'static str,
+) -> Result<Linear> {
     invalid_if!(cond_dim == 0 || dim == 0, "{op}: cond_dim ({cond_dim}) and dim ({dim}) must be > 0");
-    let out_f =
-        dim.checked_mul(mult).ok_or_else(|| Error::Invalid(format!("{op}: {mult} * dim overflow")))?;
+    let out_f = mul_checked(op, dim, mult, what)?;
     Linear::zeros(cond_dim, out_f, true)
 }
 
@@ -54,7 +59,7 @@ pub struct FiLM {
 impl FiLM {
     /// Zero-initialised `FiLM` mapping `[B, cond_dim]` to `(scale, shift)` for `channels`.
     pub fn new(cond_dim: usize, channels: usize) -> Result<Self> {
-        Ok(Self { proj: zero_cond_linear("FiLM", cond_dim, channels, 2)?, channels })
+        Ok(Self { proj: zero_cond_linear("FiLM", cond_dim, channels, 2, "2 * dim")?, channels })
     }
 
     /// Wrap an existing `Linear(cond_dim, 2 * channels)` projection.
@@ -151,7 +156,7 @@ pub struct AdaLNZero {
 impl AdaLNZero {
     /// Zero-initialised `AdaLNZero` mapping `[B, cond_dim]` to six `[B, 1, dim]` modulation tensors.
     pub fn new(cond_dim: usize, dim: usize) -> Result<Self> {
-        Ok(Self { proj: zero_cond_linear("AdaLNZero", cond_dim, dim, 6)?, dim })
+        Ok(Self { proj: zero_cond_linear("AdaLNZero", cond_dim, dim, 6, "6 * dim")?, dim })
     }
 
     /// Wrap an existing `Linear(cond_dim, 6 * dim)` projection.
