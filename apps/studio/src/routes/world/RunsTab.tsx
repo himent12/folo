@@ -7,6 +7,7 @@ import Plus from '$icons/plus';
 import Trash2 from '$icons/trash-2';
 import { bindable, computed, css, effect, For, onCleanup, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
+import { isActiveRunStatus } from '$lib/api/progress';
 import type { SystemInfo, WorldDataset, WorldEpoch, WorldModel, WorldRun, WorldSample, WorldStep } from '$lib/api/types';
 import { deviceName, pct } from '$lib/format';
 import Badge from '$lib/ui/Badge';
@@ -25,7 +26,6 @@ interface RunsTabProps {
   system: SystemInfo | undefined; loading: boolean; error: unknown; onRefresh: () => void; onOpenPlayground: (target: WorldPlaygroundTarget) => void;
 }
 
-const ACTIVE_STATUS = new Set(['queued', 'running', 'stopping']);
 const TERMINAL_STATUS = new Set(['completed', 'failed', 'stopped']);
 
 const mergeBy = <T, K>(existing: T[], incoming: T[], key: (x: T) => K, cmp: (a: T, b: T) => number): T[] => {
@@ -194,7 +194,7 @@ export default function RunsTab(props: RunsTabProps) {
                         <td class="r" onclick={(e) => e.stopPropagation()}>
                           <div class="row-acts">
                             {playable() ? <Button size="sm" variant="ghost" icon={Play} aria-label={`Test ${r().name} in Playground`} title="Test in Playground" onclick={() => openWorldRunPlayground(r(), props.onOpenPlayground)} /> : null}
-                            {ACTIVE_STATUS.has(r().status)
+                            {isActiveRunStatus(r().status)
                               ? <Button size="sm" variant="ghost" icon={CircleStop} aria-label={`Stop ${r().name}`} onclick={() => void stopRun(r())} />
                               : <Button size="sm" variant="ghost" icon={Trash2} aria-label={`Delete ${r().name}`} onclick={() => void removeRun(r())} />}
                           </div>

@@ -26,6 +26,13 @@ const sel = (t: HTMLElement, suffix: string) => q<HTMLSelectElement>(`select[id$
 const evalVals = (t: HTMLElement) => ['ds', 'before', 'after'].map((k) => sel(t, k).value);
 const goTab = (t: HTMLElement, re: RegExp) => click(btn(t, re, '[role="tab"]'));
 const waitExportReady = (t: HTMLElement, what: string) => until(() => q('[data-split-preview]', t) && !expBtn(t).disabled, what);
+async function openRandomSplit(api: MockApi, job: LabelJob) {
+  const t = openJob(api, job);
+  await until(() => q('[data-split-preview]', t), 'preview loaded');
+  click(btn(t, /^Random$/, '[role="radio"]'));
+  await until(() => !expBtn(t).disabled, 'Random enabled');
+  return t;
+}
 async function confirmFt(t: HTMLElement, dialogSel = 'dialog[open]') {
   click(openFtBtn(t)); await until(() => q(dialogSel, t), 'confirm dialog'); click(qBtn(t, 'data-confirm-finetune'));
 }
@@ -234,10 +241,7 @@ describe('Video active learning: Reset, hub.epoch isolation, legacy servers, and
     const jobA = await api.createLabelJob({ name: 'reordered-job', classes: ['nut', 'bolt'] }), jobB = await api.createLabelJob({ name: 'other-job', classes: ['nut', 'bolt'] });
     await addFrame(api, jobA.id, 'ja', 40, { inset: 5 }); await addFrame(api, jobB.id, 'jb', 140, { inset: 5 });
 
-    const target = openJob(api, jobA);
-    await until(() => q('[data-split-preview]', target), 'job A preview loaded');
-    click(btn(target, /^Random$/, '[role="radio"]'));
-    await until(() => !expBtn(target).disabled, 'Random enabled');
+    const target = await openRandomSplit(api, jobA);
     await addFrame(api, jobA.id, 'sneak-test', 210, { split: 'test', inset: 5 });
     const createDsSpy = vi.spyOn(api, 'createLabelDataset');
     click(expBtn(target));
@@ -269,10 +273,7 @@ describe('Video active learning: Reset, hub.epoch isolation, legacy servers, and
   it('enforces atomic refuse_discarding_test_holdout during preview race, rejects stale refresh hydration after export, aborts in-flight eval on openRunEvaluation, and seeds compatible eval pairs jointly on Reset', async () => {
     stubDialogEnv();
     const api = new MockApi('normal', 0), job = await trainingJob(api, 'toctou-job', ['bolt', 'nut'], { file: 'train0', clip: 't', shade: 80 });
-    const target = openJob(api, job);
-    await until(() => q('[data-split-preview]', target), 'initial preview');
-    click(btn(target, /^Random$/, '[role="radio"]'));
-    await until(() => !expBtn(target).disabled, 'Random enabled');
+    const target = await openRandomSplit(api, job);
 
     const realPreview = api.previewLabelDataset.bind(api);
     let injected = false;
@@ -401,14 +402,10 @@ describe('Video active learning: Reset, hub.epoch isolation, legacy servers, and
 
     teardownRoute();
     const api2 = new MockApi('normal', 0), [dsList, modelList] = await Promise.all([api2.datasets(), api2.models()]);
-    const dsTrain = { ...dsList[0]!, id: 'ds_ft_target', name: 'ft-target-ds', classes: ['bolt', 'nut'], splits: { train: 10, val: 4, test: 4 } };
-    const dsOther = { ...dsList[0]!, id: 'ds_other_eval', name: 'other-eval-ds', classes: ['bolt', 'nut'], splits: { train: 10, val: 4, test: 4 } };
-    const [mBase, mTrained, mOtherA, mOtherB] = [
-      { ...modelList[0]!, id: 'm_base_ft', name: 'base-ft', classes: ['bolt', 'nut'], imgsz: 640 },
-      { ...modelList[1]!, id: 'm_after_ft', name: 'after-ft', classes: ['bolt', 'nut'], imgsz: 640 },
-      { ...modelList[0]!, id: 'm_other_a', name: 'other-a', classes: ['bolt', 'nut'], imgsz: 320 },
-      { ...modelList[1]!, id: 'm_other_b', name: 'other-b', classes: ['bolt', 'nut'], imgsz: 320 },
-    ];
+    const [dsTrain, dsOther] = ([['ds_ft_target', 'ft-target-ds'], ['ds_other_eval', 'other-eval-ds']] as const).map(([id, name]) => ({ ...dsList[0]!, id, name, classes: ['bolt', 'nut'], splits: { train: 10, val: 4, test: 4 } })) as [Dataset, Dataset];
+    const [mBase, mTrained, mOtherA, mOtherB] = ([
+      [0, 'm_base_ft', 'base-ft', 640], [1, 'm_after_ft', 'after-ft', 640], [0, 'm_other_a', 'other-a', 320], [1, 'm_other_b', 'other-b', 320],
+    ] as const).map(([i, id, name, imgsz]) => ({ ...modelList[i]!, id, name, classes: ['bolt', 'nut'], imgsz })) as [Model, Model, Model, Model];
     vi.spyOn(api2, 'datasets').mockResolvedValue([dsTrain, dsOther]);
     vi.spyOn(api2, 'dataset').mockImplementation(async (id) => (id === dsOther.id ? dsOther : dsTrain));
     vi.spyOn(api2, 'models').mockResolvedValue([mBase, mTrained, mOtherA, mOtherB]);

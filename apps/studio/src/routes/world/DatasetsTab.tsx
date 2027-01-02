@@ -261,16 +261,15 @@ export default function DatasetsTab(props: DatasetsTabProps) {
 }
 
 css`
-  .world-ds { display: flex; flex-direction: column; gap: var(--space-4); }
+  .world-ds, .dialog-form { display: flex; flex-direction: column; gap: var(--space-4); }
   .catalog td:first-child { white-space: normal; overflow-wrap: anywhere; }
   .catalog .compact-facts { display: none; }
   .ep-controls, .episode-name, .budget { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
   .ep-controls { justify-content: space-between; margin-bottom: var(--space-4); }
   .dataset-name { font-size: var(--type-md-size); font-weight: var(--weight-semibold); overflow-wrap: anywhere; }
   .name { font-weight: var(--weight-medium); color: var(--text-primary); }
-  .row-acts { display: inline-flex; align-items: center; gap: var(--space-1); }
+  .row-acts, .ep-pager { display: inline-flex; align-items: center; gap: var(--space-1); }
   .ep-head-acts { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; max-width: 100%; }
-  .ep-pager { display: inline-flex; align-items: center; gap: var(--space-1); }
   .ep-page-num { font-size: var(--type-sm-size); color: var(--text-secondary); padding: 0 var(--space-1); }
   .ep-pick { min-width: 240px; max-width: 100%; }
   .inspector { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: var(--space-6); align-items: center; }
@@ -284,8 +283,6 @@ css`
   .step-facts dd::first-letter { text-transform: uppercase; }
   .step-facts dt, .muted-note, .budget, .error { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .step-facts dd { margin: var(--space-1) 0 0; font-weight: var(--weight-medium); font-size: var(--type-md-size); overflow-wrap: anywhere; }
-  .dialog-form { display: flex; flex-direction: column; gap: var(--space-4); }
-  .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); align-items: start; }
   .generation { padding-top: var(--space-4); border-top: 1px solid var(--line-subtle); }
   .budget { padding: var(--space-3); background: var(--bg-inset); border-radius: var(--radius-md); justify-content: space-between; }
   .budget.over, .error { color: var(--danger-text); }

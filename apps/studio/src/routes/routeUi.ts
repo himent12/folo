@@ -3,11 +3,13 @@ import { computed, effect, onCleanup, signal, untrack, type ReadSignal, type Sig
 import { ApiError, hub } from '$lib/api/index';
 import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
-import type { LabelJob, SystemInfo } from '$lib/api/types';
+import type { CloudConnection, CloudProvider, LabelJob, SystemInfo } from '$lib/api/types';
+import { providerName } from '$lib/cloud';
 import { LABEL_FEATURE } from '$lib/label';
 import { probeWasm, servedBy, wasmFromFeatures, wasmFromSystem } from '$lib/inference/browser';
 import { router } from '$lib/router';
 import { gChord } from '$lib/shell/shortcuts';
+import { DialogStatus } from '$lib/ui/feedback';
 import { hasOpenPopover, usePhone } from '$lib/ui/internal';
 import type { MenuItem } from '$lib/ui/Menu';
 import { toast } from '$lib/ui/toast';
@@ -287,14 +289,93 @@ export function useSyncedList<S extends object>(opts: {
 export function useFilterStatus(opts: {
   isFiltered: () => boolean; total: () => number | undefined; shown: () => number;
   one: string; many: string; skip?: () => boolean; requireNonEmpty?: boolean;
-  formatAll?: (all: number) => string;
+  formatAll?: (all: number) => string; clearSeq?: () => number; clearPrefix?: string;
 }) {
   const hasFiltered = signal(false);
-  effect(() => { if (opts.isFiltered() && !hasFiltered.peek()) hasFiltered.set(true); });
+  let lastClear = untrack(() => opts.clearSeq?.() ?? 0);
+  const cleared = signal(false);
+  effect(() => {
+    const c = opts.clearSeq?.() ?? 0, didClear = c !== lastClear;
+    lastClear = c;
+    if (opts.isFiltered() || didClear) hasFiltered.set(true);
+    cleared.set(didClear);
+  });
   return computed(() => {
     const all = opts.total();
     if (all === undefined || (opts.requireNonEmpty && !all) || !hasFiltered.get() || opts.skip?.()) return '';
     const n = opts.shown(), totalText = opts.formatAll ? opts.formatAll(all) : `${all} ${all === 1 ? opts.one : opts.many}`;
-    return n < all ? `Showing ${n} of ${totalText}.` : `Showing all ${totalText}.`;
+    const summary = n < all ? `Showing ${n} of ${totalText}.` : `Showing all ${totalText}.`;
+    return cleared.get() && opts.clearPrefix ? `${opts.clearPrefix} ${summary}` : summary;
   });
+}
+
+/** Managed submit/touched/error/busy state with stale-response and unmount guards. */
+export function useDialogForm() {
+  const busy = signal(false), error = signal<unknown>(undefined), touched = signal(false);
+  let alive = true, seq = 0;
+  onCleanup(() => { alive = false; seq++; });
+  const reset = () => { seq++; busy.set(false); error.set(undefined); touched.set(false); };
+  const show = (e: string | null) => (touched.get() ? e : null);
+  const showNow = (text: string, e: string | null) => (touched.get() || text.trim() ? e : null);
+  async function run<T>(task: () => Promise<T>, opts?: { onSuccess?: (result: T, current: boolean) => void; onError?: (err: unknown) => void; guard?: () => boolean }): Promise<void> {
+    const mySeq = ++seq, epoch = hub.epoch;
+    busy.set(true);
+    try {
+      const res = await task();
+      if (hub.epoch !== epoch || opts?.guard?.() === false) return;
+      opts?.onSuccess?.(res, alive && mySeq === seq);
+    } catch (err) {
+      if (!alive || mySeq !== seq || hub.epoch !== epoch || opts?.guard?.() === false) return;
+      if (opts?.onError) opts.onError(err);
+      else error.set(err);
+    } finally {
+      if (alive && mySeq === seq) busy.set(false);
+    }
+  }
+  return { busy, error, touched, show, showNow, reset, isAlive: () => alive, run };
+}
+
+/** Guarded confirmation action state (`open`/`busy`/`status`) with stale-epoch, context-change, and unmount safety. */
+export function useConfirmAction<T = boolean>(initial: T, contextKey: () => string) {
+  const open = signal<T>(initial), busy = signal(false), status = new DialogStatus();
+  let alive = true, seq = 0;
+  onCleanup(() => { alive = false; seq++; });
+  const reset = () => { seq++; open.set(initial); busy.set(false); status.clear(); };
+  async function run(opts: { errTitle: string; checkPath?: boolean; isOpen: () => boolean; task: (epoch: number) => Promise<void | ((same: boolean, startPath: string) => void)> }) {
+    if (busy.peek() || (opts.checkPath && router.location.path !== router.route.path)) return;
+    const epoch = hub.epoch, my = ++seq, startPath = router.location.path, startCtx = contextKey();
+    const isSame = () => alive && contextKey() === startCtx && hub.epoch === epoch && hub.mode !== 'connecting';
+    busy.set(true);
+    try {
+      const after = await opts.task(epoch);
+      if (hub.epoch === epoch && hub.mode !== 'connecting') after?.(isSame(), startPath);
+    } catch (err) {
+      if (isSame() && opts.isOpen()) status.error(err, opts.errTitle);
+      // page-level: confirm dialog is already closed, unmounted, or on another item.
+      else if (hub.epoch === epoch && hub.mode !== 'connecting') toast.error(err, opts.errTitle);
+    } finally {
+      if (my === seq) busy.set(false);
+    }
+  }
+  return { open, busy, status, reset, run, isAlive: () => alive };
+}
+
+/** Shared cloud connections, providers, and target-scoped GPU offers resources with derived selection helpers. */
+export function useCloudResources(enabled: () => boolean, target: ReadSignal<string>, offerId: ReadSignal<string | null>, local = 'local') {
+  let wantFresh = false;
+  const connections = new Resource<CloudConnection[] | null>((s) => (enabled() ? hub.api.cloudConnections(s) : Promise.resolve(null)));
+  const providers = new Resource<CloudProvider[] | null>((s) => (enabled() ? hub.api.cloudProviders(s) : Promise.resolve(null)));
+  const offers = new Resource(async (s) => {
+    const id = target.get();
+    if (!enabled() || id === local) return null;
+    const fresh = wantFresh; wantFresh = false;
+    return { id, ...(await hub.api.cloudOffers(id, s, fresh)) };
+  });
+  const connection = computed(() => (target.get() === local ? undefined : connections.data?.find((c) => c.id === target.get())));
+  const offerList = computed(() => (offers.data?.id === target.get() ? offers.data.offers : null));
+  const offer = computed(() => offerList.get()?.find((o) => o.id === offerId.get()));
+  const provider = computed(() => { const c = connection.get(); return c ? providerName(c.provider, providers.data ?? undefined) : ''; });
+  const provisions = computed(() => { const c = connection.get(); return !!c && !!providers.data?.find((p) => p.id === c.provider)?.provisions; });
+  const retryOffers = () => { wantFresh = true; void offers.refresh(); };
+  return { connections, providers, offers, connection, offerList, offer, provider, provisions, retryOffers };
 }

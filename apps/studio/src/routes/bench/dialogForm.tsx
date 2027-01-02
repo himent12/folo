@@ -1,7 +1,7 @@
 // Shared bench support, dialog form lifecycle, confirm/action guards, live bench shell/loaders, query sync, and interval plot.
 import ArrowLeft from '$icons/arrow-left';
 import Target from '$icons/target';
-import { computed, css, defaults, effect, onCleanup, signal } from 'fw';
+import { computed, css, defaults, effect } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
 import { LiveBench } from '$lib/api/liveBench';
 import { loadDetectors } from '$lib/api/models';
@@ -10,21 +10,19 @@ import { Resource } from '$lib/api/resource';
 import type { BenchEntry, LabelAgent, SystemInfo } from '$lib/api/types';
 import { BENCH_FEATURE } from '$lib/bench/rules';
 import { metric } from '$lib/format';
-import { href, router } from '$lib/router';
+import { href } from '$lib/router';
 import Page from '$lib/shell/Page';
 import Button from '$lib/ui/Button';
 import { ConfirmDialog, DialogFooter } from '$lib/ui/Dialog';
 import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
-import { DialogStatus } from '$lib/ui/feedback';
 import Panel from '$lib/ui/Panel';
-import { toast } from '$lib/ui/toast';
 import { labelUnavailable } from '../label/Dialogs';
-import { isEscapeBlocked, isNotImplemented, useAddParamDialog, useAnnounce, useSystem } from '../routeUi';
+import { isEscapeBlocked, isNotImplemented, useAddParamDialog, useAnnounce, useConfirmAction, useDialogForm, useSystem } from '../routeUi';
 import type { EntryKind } from './AddEntryDialog';
 import { along } from './charts';
 
-export { ConfirmDialog, DialogFooter, isEscapeBlocked as isBenchEscapeBlocked, useAnnounce };
+export { ConfirmDialog, DialogFooter, isEscapeBlocked as isBenchEscapeBlocked, useAnnounce, useConfirmAction, useDialogForm };
 
 /** True when `system` or a 501 error indicates the server lacks vision benchmarks. */
 export const cannotBench = (system: SystemInfo | undefined, error?: unknown): boolean =>
@@ -57,57 +55,6 @@ export const agentMissingWhy = (agent: LabelAgent | undefined, agents: readonly 
 
 /** Formats 0..1 chart ticks cleanly as `0`, `1`, or two decimals. */
 export const unitTick = (v: number) => (v === 0 || v === 1 ? String(v) : v.toFixed(2));
-
-/** Managed submit/touched/error/busy state with stale-response and unmount guards. */
-export function useDialogForm() {
-  const busy = signal(false), error = signal<unknown>(undefined), touched = signal(false);
-  let alive = true, seq = 0;
-  onCleanup(() => { alive = false; seq++; });
-  const reset = () => { seq++; busy.set(false); error.set(undefined); touched.set(false); };
-  const show = (e: string | null) => (touched.get() ? e : null);
-  const showNow = (text: string, e: string | null) => (touched.get() || text.trim() ? e : null);
-  async function run<T>(task: () => Promise<T>, opts?: { onSuccess?: (result: T, current: boolean) => void; onError?: (err: unknown) => void; guard?: () => boolean }): Promise<void> {
-    const mySeq = ++seq, epoch = hub.epoch;
-    busy.set(true);
-    try {
-      const res = await task();
-      if (hub.epoch !== epoch || opts?.guard?.() === false) return;
-      opts?.onSuccess?.(res, alive && mySeq === seq);
-    } catch (err) {
-      if (!alive || mySeq !== seq || hub.epoch !== epoch || opts?.guard?.() === false) return;
-      if (opts?.onError) opts.onError(err);
-      else error.set(err);
-    } finally {
-      if (alive && mySeq === seq) busy.set(false);
-    }
-  }
-  return { busy, error, touched, show, showNow, reset, isAlive: () => alive, run };
-}
-
-/** Guarded confirmation action state (`open`/`busy`/`status`) with stale-epoch, context-change, and unmount safety. */
-export function useConfirmAction<T = boolean>(initial: T, contextKey: () => string) {
-  const open = signal<T>(initial), busy = signal(false), status = new DialogStatus();
-  let alive = true, seq = 0;
-  onCleanup(() => { alive = false; seq++; });
-  const reset = () => { seq++; open.set(initial); busy.set(false); status.clear(); };
-  async function run(opts: { errTitle: string; checkPath?: boolean; isOpen: () => boolean; task: (epoch: number) => Promise<void | ((same: boolean, startPath: string) => void)> }) {
-    if (busy.peek() || (opts.checkPath && router.location.path !== router.route.path)) return;
-    const epoch = hub.epoch, my = ++seq, startPath = router.location.path, startCtx = contextKey();
-    const isSame = () => alive && contextKey() === startCtx && hub.epoch === epoch && hub.mode !== 'connecting';
-    busy.set(true);
-    try {
-      const after = await opts.task(epoch);
-      if (hub.epoch === epoch && hub.mode !== 'connecting') after?.(isSame(), startPath);
-    } catch (err) {
-      if (isSame() && opts.isOpen()) status.error(err, opts.errTitle);
-      // page-level: confirm dialog is already closed, unmounted, or on another item.
-      else if (hub.epoch === epoch && hub.mode !== 'connecting') toast.error(err, opts.errTitle);
-    } finally {
-      if (my === seq) busy.set(false);
-    }
-  }
-  return { open, busy, status, reset, run, isAlive: () => alive };
-}
 
 /** Shared stop + delete confirmation guards for bench entry/loop detail routes. */
 export function useBenchRouteActions<T>(benchId: { get(): string; peek(): string }, subId: { get(): string; peek(): string }, getItem: () => T | undefined) {

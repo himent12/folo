@@ -6,7 +6,7 @@ import { HttpApi } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { mockEffectiveInference } from '$lib/api/mock/server';
 import { MockApi } from '$lib/api/mock';
-import { jsonRes, stubFetchCalls } from '$lib/api/testHelpers.testing';
+import { jsonRes, makeConfig, stubFetchCalls } from '$lib/api/testHelpers.testing';
 import type { InferencePreset, PredictOptions } from '$lib/api/types';
 import { BrowserEngine, DEFAULT_INFERENCE_CONFIG, effectiveSummary } from '$lib/inference/browser';
 import ImagePanel from './ImagePanel';
@@ -307,10 +307,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
       await expect(mock.profileModel('folo-n', bad)).rejects.toMatchObject({ status: 400, code: 'invalid_body' });
     }
     await expect(mock.profileModel('missing', { imgsz: 2048, repeats: 100 })).rejects.toMatchObject({ status: 400 });
-    const run = await mock.createRun({
-      name: 'active-local', dataset_id: 'ds_fasteners', arch: 'folo-n', epochs: 5, batch: 8, imgsz: 640, device: 'gpu:0', optimizer: 'auto', lr0: 0.01, weights: null,
-      augment: { mosaic: 1, close_mosaic: 1, mixup: 0, hsv: [0.015, 0.7, 0.4], fliplr: 0.5, scale: 0.5, translate: 0.1 }, seed: 0,
-    });
+    const run = await mock.createRun(makeConfig({ name: 'active-local', arch: 'folo-n', epochs: 5, batch: 8, augment: { ...makeConfig().augment, close_mosaic: 1 } }));
     await expect(mock.profileModel('folo-n', {})).rejects.toMatchObject({ status: 409, code: 'run_active' });
     await mock.stopRun(run.id);
     await expect(mock.profileModel('folo-n', { override_preset: 'accurate' })).resolves.toMatchObject({ selected: 'accurate', overridden: true });

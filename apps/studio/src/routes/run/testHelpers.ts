@@ -1,5 +1,6 @@
 // Shared fixtures, download spies, and routeTestHarness wrappers for `routes/run/`, `routes/runs/`, and `routes/compare/` tests.
 import { flush as flushSync } from 'fw';
+import { makeConfig, makeDataset as baseDataset, makeModel as baseModel, makeRun as baseRun } from '$lib/api/testHelpers.testing';
 import type { Dataset, Epoch, LogLine, Model, Run, RunCloud, Step, TrainConfig } from '$lib/api/types';
 import {
   captureDownloads, mountView, saveRouteState, setupHub, stubDialogEnv, stubMatchMedia, stubResizeObserver, textOf, unmountViews, withClientWidth,
@@ -43,14 +44,11 @@ export function mountRunView(code: () => JSX.Element, opts: { mock?: boolean; ma
   return res;
 }
 
-export const makeConfig = (over: Partial<TrainConfig> = {}): TrainConfig => ({
-  name: 'fasteners-s', dataset_id: 'ds_fasteners', arch: 'folo-s', epochs: 100, batch: 16, imgsz: 640, device: 'gpu:0', optimizer: 'auto', lr0: 0.01, weights: null,
-  augment: { mosaic: 1, mixup: 0, hsv: [0.015, 0.7, 0.4], fliplr: 0.5, scale: 0.5, translate: 0.1, close_mosaic: 10 }, seed: 0, ...over,
-});
-export const makeRun = ({ config, ...rest }: Partial<Omit<Run, 'config'>> & { config?: Partial<TrainConfig> } = {}): Run => ({
-  id: 'run_a2f0', name: 'shapes-hard-m', status: 'failed', config: makeConfig({ name: 'shapes-hard-m', dataset_id: 'ds_shapes_hard', arch: 'folo-m', batch: 32, imgsz: 960, ...config }),
-  created: '2026-11-07T06:00:00Z', started: '2026-11-07T06:00:03Z', finished: '2026-11-07T06:16:00Z', epoch: 23, epochs: 100, step: 2875, steps_per_epoch: 125, eta_s: null,
-  best: { epoch: 22, map50_95: 0.41 }, device: 'NVIDIA GeForce RTX 4080 SUPER (vulkan)', model_id: null, error: null, ...rest,
+export { makeConfig };
+export const makeRun = ({ config, ...rest }: Partial<Omit<Run, 'config'>> & { config?: Partial<TrainConfig> } = {}): Run => baseRun({
+  id: 'run_a2f0', name: 'shapes-hard-m', status: 'failed', created: '2026-11-07T06:00:00Z', started: '2026-11-07T06:00:03Z', finished: '2026-11-07T06:16:00Z',
+  epoch: 23, epochs: 100, step: 2875, steps_per_epoch: 125, eta_s: null, best: { epoch: 22, map50_95: 0.41 }, device: 'NVIDIA GeForce RTX 4080 SUPER (vulkan)',
+  ...rest, config: { name: 'shapes-hard-m', dataset_id: 'ds_shapes_hard', arch: 'folo-m', batch: 32, imgsz: 960, device: 'gpu:0', ...config },
 });
 export const makeStep = (n: number, spe = 50, over: Partial<Step> = {}): Step => ({
   epoch: Math.ceil(n / spe), step: n, lr: 1e-3, loss: { box: 1, cls: 1, dfl: 1, total: 3 }, imgs_per_s: 40, eta_s: 200, steps_per_epoch: spe, epochs: 5, ...over,
@@ -63,10 +61,10 @@ export const makeCloud = (over: Partial<RunCloud> = {}): RunCloud => ({
   instance_id: 'ci_1', phase: 'syncing', progress: { done_bytes: 1.2 * GiB, total_bytes: 4.8 * GiB }, max_hours: 12, deadline: new Date(Date.now() + 3_600_000).toISOString(), cost_usd: 0.42, synced: null, ...over,
 });
 export const makeLog = (message: string, level: LogLine['level'] = 'info', t = '2026-11-12T10:00:00Z'): LogLine => ({ t, level, message });
-export const makeModel = (over: Partial<Model> = {}): Model => ({
-  id: 'm_fast_s', name: 'fasteners-s-best', arch: 'folo-s', classes: ['bolt', '=nut'], imgsz: 640, path: "D:/O'Brien/models/fasteners-s best.folo",
+export const makeModel = (over: Partial<Model> = {}): Model => baseModel({
+  id: 'm_fast_s', name: 'fasteners-s-best', classes: ['bolt', '=nut'], path: "D:/O'Brien/models/fasteners-s best.folo",
   params: 9_000_000, flops_g: 21.4, bytes: 18_000_000, created: '2026-11-20T00:05:00Z', run_id: 'run_exp1', metrics: { map50: 0.78, map50_95: 0.512, precision: 0.81, recall: 0.74 }, ...over,
 });
-export const makeDataset = (over: Partial<Dataset> = {}): Dataset => ({
-  id: 'ds_fasteners', name: 'fasteners', path: 'D:/my data/fasteners', format: 'yolo', classes: ['bolt', '=nut'], created: '2026-11-01T00:00:00Z', splits: { train: 100, val: 20, test: 0 }, ...over,
+export const makeDataset = (over: Partial<Dataset> = {}): Dataset => baseDataset({
+  id: 'ds_fasteners', name: 'fasteners', path: 'D:/my data/fasteners', classes: ['bolt', '=nut'], splits: { train: 100, val: 20, test: 0 }, ...over,
 });

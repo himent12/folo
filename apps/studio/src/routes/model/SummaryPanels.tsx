@@ -254,7 +254,6 @@ css`
   .kg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line-subtle); }
   .kg-cell { display: grid; grid-template-rows: 16px 32px; gap: 2px; padding: var(--space-2) var(--space-4); background: var(--bg-panel); min-width: 0; }
   .kg dt { display: flex; align-items: center; gap: var(--space-1); font-size: var(--type-sm-size); line-height: 16px; color: var(--text-tertiary); white-space: nowrap; }
-  .kg .hero dt { color: var(--text-secondary); }
   .kg dd { min-width: 0; overflow-wrap: anywhere; text-align: left; padding-top: 6px; font-size: var(--type-lg-size); line-height: 26px; letter-spacing: var(--type-lg-tracking); font-weight: var(--weight-semibold); }
   .kg .hero dd { padding-top: 0; font-size: var(--type-2xl-size); line-height: var(--type-2xl-line); letter-spacing: var(--type-2xl-tracking); }
   .kpi-grid .k-body, .kpi-line + .kg { border-top: 1px solid var(--line-subtle); }
@@ -267,9 +266,9 @@ css`
   .kpi-line[aria-expanded='true'] .kl-verb :global(svg) { transform: rotate(180deg); }
   .thr-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-top: 1px solid var(--line-subtle); background: var(--bg-panel); }
   .thr-info { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-3); min-width: 0; }
-  .thr-title, .thr-meta, .thr-hint { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
+  .thr-title, .thr-meta, .thr-hint, .evald .faint, .latency .faint, .latency :global(.figs) { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .thr-title { font-weight: var(--weight-medium); color: var(--text-primary); }
-  .thr-meta, .thr-hint .mono, .latency :global(.figs) { color: var(--text-secondary); }
+  .kg .hero dt, .thr-meta, .thr-hint .mono, .latency :global(.figs) { color: var(--text-secondary); }
   .thr-hint { flex-basis: 100%; color: var(--text-tertiary); }
   .thr-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
   .link { color: var(--text-primary); }
@@ -283,7 +282,6 @@ css`
   .pub { display: inline-flex; align-items: center; gap: var(--space-1); }
   .about { max-inline-size: var(--measure); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); text-wrap: pretty; }
   .evald { display: grid; justify-items: start; }
-  .evald .faint, .latency .faint, .latency :global(.figs) { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .details dd.latency { display: grid; justify-items: start; gap: 2px; text-align: left; overflow-wrap: normal; }
   .classes, .classes-more { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
   .classes-more { flex-basis: 100%; }

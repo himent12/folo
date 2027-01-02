@@ -258,6 +258,4 @@ css`
   .panel { display: grid; gap: var(--space-4); min-width: 0; margin: 0; padding: 0; border: 0; }
   .row { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); }
   .panel :global(.seg) { justify-self: start; }
-  .panel :global(.mono-input input) { font-family: var(--font-mono); font-size: var(--type-sm-size); }
-  .panel :global(.mono-input input::placeholder) { font-family: var(--font-sans); font-size: var(--type-base-size); color: var(--text-tertiary); }
 `;

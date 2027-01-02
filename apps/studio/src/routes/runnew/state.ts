@@ -6,9 +6,9 @@ import { isDetector } from '$lib/api/models';
 import { closeMosaicEpochs } from '$lib/api/progress';
 import { Resource } from '$lib/api/resource';
 import { runsChanged } from '$lib/api/runs';
-import type { Arch, Augment, CloudConnection, CloudProvider, Compute, DatasetImage, Device, Model, Optimizer, SystemInfo, TrainConfig } from '$lib/api/types';
+import type { Arch, Augment, Compute, DatasetImage, Device, Model, Optimizer, SystemInfo, TrainConfig } from '$lib/api/types';
 import { archFromCli, archNameSuffix, archScale, archWithFamily, isFolo2Arch, supportsFolo2 } from '$lib/arch';
-import { COLAB_SWARM_FEATURE, MAX_SWARM_SIZE, validSwarmSize, DEFAULT_HOURS, DEFAULT_MAX_PREEMPT_RETRIES, defaultMaxHours, hasCloud, hasCloudSpotResume, MAX_HOURS, MAX_PREEMPT_RETRIES, MIN_HOURS, pickOffer, providerName, validPreemptRetries } from '$lib/cloud';
+import { COLAB_SWARM_FEATURE, MAX_SWARM_SIZE, validSwarmSize, DEFAULT_HOURS, DEFAULT_MAX_PREEMPT_RETRIES, defaultMaxHours, hasCloud, hasCloudSpotResume, MAX_HOURS, MAX_PREEMPT_RETRIES, MIN_HOURS, pickOffer, validPreemptRetries } from '$lib/cloud';
 import { sentence } from '$lib/format';
 import { isTyping } from '$lib/keys';
 import { fitFix, isOom, oomCalibration, vramForecaster, type OomFix } from '$lib/oom';
@@ -22,7 +22,7 @@ import { hasFeature } from '$lib/throughput';
 import { cliServerUrl, serverCommand, splitCliFlags, trainCommand } from '$lib/trainCli';
 import { errorDetail, toast } from '$lib/ui/toast';
 import { queueToastKey } from '../run/queueState';
-import { useSystem } from '../routeUi';
+import { useCloudResources, useSystem } from '../routeUi';
 import {
   ampBlockOf, canonicalDevice, clipName, copiedSeed, DEFAULT_AUGMENT, deviceLabelOf, deviceMessage, errorCount,
   firstError, formErrors, initialDraftState, isInt, landOn, MAX_RUN_NAME, missingDevice, parseInitialQuery,
@@ -49,15 +49,15 @@ export class CloudPick {
   readonly preemptRetries = signal<number | null>(DEFAULT_MAX_PREEMPT_RETRIES);
   readonly refused = signal<{ field: CloudField; value: string; message: string } | null>(null);
   readonly lost = signal<string | null>(null);
-  readonly connections: Resource<CloudConnection[] | null>;
-  readonly providers: Resource<CloudProvider[] | null>;
-  readonly offers;
-  #fresh = false;
+  readonly #res;
   #wanted = signal<{ compute: Compute; gpu: string; draft?: boolean } | null>(null);
 
-  readonly connection = computed(() => (this.target.get() === LOCAL ? undefined : this.connections.data?.find((c) => c.id === this.target.get())));
-  readonly offerList = computed(() => (this.offers.data?.id === this.target.get() ? this.offers.data.offers : null));
-  readonly offer = computed(() => this.offerList.get()?.find((o) => o.id === this.offerId.get()));
+  get connections() { return this.#res.connections; }
+  get providers() { return this.#res.providers; }
+  get offers() { return this.#res.offers; }
+  get connection() { return this.#res.connection; }
+  get offerList() { return this.#res.offerList; }
+  get offer() { return this.#res.offer; }
   get canSwarm(): boolean { return this.connection.get()?.provider === 'colab' && !!this.system()?.features?.includes(COLAB_SWARM_FEATURE); }
   get width(): number { const n = this.swarmSize.get(); return this.canSwarm && validSwarmSize(n) ? n : 1; }
   readonly compute = computed((): Compute | null => {
@@ -79,15 +79,7 @@ export class CloudPick {
   });
 
   constructor(readonly system: () => SystemInfo | undefined) {
-    const on = () => hasCloud(system());
-    this.connections = new Resource((s) => (on() ? hub.api.cloudConnections(s) : Promise.resolve(null)));
-    this.providers = new Resource((s) => (on() ? hub.api.cloudProviders(s) : Promise.resolve(null)));
-    this.offers = new Resource(async (s) => {
-      const id = this.target.get();
-      if (!on() || id === LOCAL) return null;
-      const fresh = this.#fresh; this.#fresh = false;
-      return { id, ...(await hub.api.cloudOffers(id, s, fresh)) };
-    });
+    this.#res = useCloudResources(() => hasCloud(system()), this.target, this.offerId, LOCAL);
     effect(() => {
       const want = this.#wanted.get(), list = this.connections.data;
       if (!want || !list) return;
@@ -104,8 +96,8 @@ export class CloudPick {
     });
   }
 
-  get provider(): string { const c = this.connection.get(); return c ? providerName(c.provider, this.providers.data ?? undefined) : ''; }
-  get provisions(): boolean { const c = this.connection.get(); return !!c && !!this.providers.data?.find((p) => p.id === c.provider)?.provisions; }
+  get provider(): string { return this.#res.provider.get(); }
+  get provisions(): boolean { return this.#res.provisions.get(); }
   get cloud(): boolean { return this.target.get() !== LOCAL; }
   get draft(): CloudDraft { return { target: this.target.get(), offerId: this.offerId.get(), offerChosen: this.offerChosen.get(), hours: this.hours.get(), hoursEdited: this.hoursEdited.get(), preemptRetries: this.preemptRetries.get(), swarmSize: this.swarmSize.get() }; }
   choose(target: string) { this.swarmSize.set(1); this.target.set(target); this.offerId.set(null); this.offerChosen.set(false); this.lost.set(null); this.#wanted.set(null); }
@@ -143,7 +135,7 @@ export class CloudPick {
     if (field === 'runon') void this.connections.refresh();
     return field;
   }
-  retryOffers() { this.#fresh = true; void this.offers.refresh(); }
+  retryOffers() { this.#res.retryOffers(); }
 }
 
 function bindStartKeys(form: () => HTMLFormElement | undefined, onCancel: () => void) {

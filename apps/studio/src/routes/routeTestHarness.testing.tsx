@@ -276,9 +276,7 @@ export function openRoute(
   const api = opts.api !== undefined
     ? setupHub(opts.api, { mode: opts.mode, features: opts.features, bumpEpoch: opts.bumpEpoch })
     : (opts.mode !== undefined && (hub.mode = opts.mode), opts.features !== undefined && (hub.features = opts.features), opts.bumpEpoch && hub.epoch++, hub.api as MockApi);
-  const hash = path.startsWith('#') ? path : `#${path}`;
-  if (opts.syncHistory !== false) history.replaceState(history.state, '', hash);
-  router.route = parse(hash);
+  setHashRoute(path, opts.syncHistory !== false);
   if (['playground', 'label-video', 'world'].includes(router.route.name)) stubWasmAssetChecks();
   else if (opts.replace !== false) releaseWasmAssetChecks();
   return { ...mountView(code, { flush: opts.flush }), api };
@@ -341,7 +339,13 @@ export function btn<T extends HTMLElement = HTMLButtonElement>(root: ParentNode,
 }
 export const click = (el: HTMLElement): void => { el.click(); flush(); };
 export const clickBtn = (match: string | RegExp, root: ParentNode = document): void => click(button(match, root)!);
-export const goRoute = (path: string): void => { router.route = parse(path.startsWith('#') ? path : `#${path}`); flush(); };
+/** Update `router.route` (and optionally `location.hash`) to `path`. */
+export function setHashRoute(path: string, syncHistory = true): void {
+  const hash = path.startsWith('#') ? path : `#${path}`;
+  if (syncHistory) history.replaceState(history.state, '', hash);
+  router.route = parse(hash);
+}
+export const goRoute = (path: string): void => { setHashRoute(path, false); flush(); };
 export const stubRouterGo = () => vi.spyOn(router, 'go').mockImplementation((path) => void (router.route = parse(`#${path}`)));
 export function selectFiles(input: HTMLInputElement, files: File[]): void {
   Object.defineProperty(input, 'files', { value: files, configurable: true });

@@ -337,12 +337,11 @@ css`
   .tag { display: inline-block; white-space: nowrap; } .two .tag { white-space: normal; }
   .chg-row { display: block; position: relative; }
   .chg { position: absolute; left: -10px; /* grid-ok: a 6 px dot 4 px before the text */ top: 8px; width: 6px; height: 6px; border-radius: 50%; background: var(--text-primary); }
-  .k, td.same { color: var(--text-tertiary); }
+  .k, td.same, .pr-at { color: var(--text-tertiary); }
   td.cfg.base { color: var(--text-primary); }
   td.diff { color: var(--text-primary); font-weight: var(--weight-medium); }
   .winner { color: var(--text-primary); font-weight: var(--weight-semibold); }
   .k-sub, .pr-at { display: block; font-size: var(--type-sm-size); }
-  .pr-at { color: var(--text-tertiary); }
   .v-about { font-weight: var(--weight-regular); color: var(--text-tertiary); }
   .fold td { padding-top: 0; padding-bottom: 0; }
   .fold button { height: 32px; font-size: var(--type-sm-size); color: var(--text-secondary); }

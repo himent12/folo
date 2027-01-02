@@ -354,9 +354,8 @@ css`
   .copy-json { display: inline-flex; flex-shrink: 0; }
   .conf-summary { display: grid; gap: 6px; padding: var(--space-2) var(--space-4); border-bottom: 1px solid var(--line-subtle); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .conf-meta { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
-  .conf-summary b { color: var(--text-primary); font-weight: var(--weight-medium); }
+  .conf-summary b, .inline { color: var(--text-primary); font-weight: var(--weight-medium); }
   .conf-range, .bucket { display: inline-flex; align-items: center; gap: var(--space-1); }
-  .conf-range .sep { color: var(--text-tertiary); }
   .conf-bar { display: flex; gap: 2px; height: 4px; border-radius: var(--radius-full); overflow: hidden; background: var(--bg-active); }
   .seg-high, .dot.high { background: var(--success-solid); }
   .seg-mid, .dot.mid { background: var(--warning-solid); }
@@ -364,7 +363,6 @@ css`
   .conf-buckets { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-3); color: var(--text-tertiary); }
   .dot { width: 6px; height: 6px; border-radius: var(--radius-full); flex-shrink: 0; }
   .placeholder { padding: var(--space-4); color: var(--text-tertiary); }
-  .inline { color: var(--text-primary); font-weight: var(--weight-medium); }
   .inline:hover { text-decoration: underline; text-underline-offset: 3px; }
   .json-wrap { padding: var(--space-3); }
   .scroll { overflow: auto; max-height: 420px; }
@@ -398,9 +396,9 @@ css`
   .counts button:hover { background: var(--bg-hover); }
   .counts button.off { opacity: 0.4; }
   .vis { display: flex; flex: none; color: var(--text-secondary); }
-  .off .vis { color: var(--text-tertiary); }
+  .conf-range .sep, .off .vis { color: var(--text-tertiary); }
   .counts button.off .c-name { text-decoration: line-through; }
-  .counts button:focus-visible { outline-offset: -2px; }
+  .counts button:focus-visible, .json pre:focus-visible { outline-offset: -2px; }
   .c-name { flex: 1; min-width: 0; text-align: left; }
   .c-conf { flex: none; padding: 0 var(--space-1); border-radius: var(--radius-sm); background: var(--accent-muted); color: var(--accent-text); font-size: var(--type-sm-size); font-variant-numeric: tabular-nums; }
   .c-n { min-width: 24px; text-align: right; font-size: var(--type-sm-size); }
@@ -417,7 +415,6 @@ css`
   .json pre:global([data-more-x]), .json pre:global([data-more-x-start]) { mask-image: linear-gradient(90deg, var(--fade-l-end), #000 var(--fade-l), #000 calc(100% - var(--fade-r)), var(--fade-r-end)); }
   .json pre:global([data-more-y][data-more-x]), .json pre:global([data-more-y][data-more-x-start]) { mask-image: linear-gradient(#000 calc(100% - var(--fade-b)), transparent), linear-gradient(90deg, var(--fade-l-end), #000 var(--fade-l), #000 calc(100% - var(--fade-r)), var(--fade-r-end)); mask-composite: intersect; }
   @media (max-width: 1023px) { .json pre { white-space: pre-wrap; overflow-wrap: anywhere; } .json :global(.ln) { padding-left: calc(var(--ind) + 4ch); text-indent: calc(-1 * (var(--ind) + 4ch)); } }
-  .json pre:focus-visible { outline-offset: -2px; }
   .json :global(.key) { color: var(--text-primary); } .json :global(.str) { color: var(--chart-text-2); }
   .json :global(.num) { color: var(--chart-text-4); } .json :global(.lit) { color: var(--chart-text-3); } .json :global(.punct) { color: var(--text-tertiary); }
 `;

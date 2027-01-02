@@ -1,14 +1,15 @@
 // Dataset(s) test helpers built on the shared throw-safe LIFO `routeTestHarness`, plus fixtures and download mocks.
 import type { Api } from '$lib/api/client';
 import type { Scenario } from '$lib/api/mock';
-import type { Dataset, DatasetImage, DatasetImagesQuery, DatasetStats } from '$lib/api/types';
+import { makeDataset } from '$lib/api/testHelpers.testing';
+import type { DatasetImage, DatasetImagesQuery, DatasetStats } from '$lib/api/types';
 import {
   button, captureDownloads as baseCaptureDownloads, clearToasts, click, deferred, pressKey, qa, qMust as q, radio,
   stubClientSize, stubClipboard as stubClip, stubMatchMedia, submitFormSync, typeIn as typeInput, until, useRouteDom,
 } from '../routeTestHarness.testing';
 import { PAGE } from './ImageGrid';
 
-export { button, clearToasts, click, deferred, pressKey, q, qa, radio, stubClientSize, typeInput, until };
+export { button, clearToasts, click, deferred, makeDataset, pressKey, q, qa, radio, stubClientSize, typeInput, until };
 
 type DatasetDomEnv = ReturnType<typeof useDatasetDom>;
 
@@ -23,10 +24,6 @@ export const submitForm = (form: HTMLFormElement = q<HTMLFormElement>('form')) =
 export const captureDownloads = (_env?: DatasetDomEnv) => baseCaptureDownloads('blob:test/', { strictDownload: true });
 export const stubClipboard = (_env?: DatasetDomEnv) => stubClip();
 
-export const makeDataset = (over: Partial<Dataset> = {}): Dataset => ({
-  id: 'ds_test', name: 'test-ds', path: '/data/test-ds', format: 'yolo', classes: ['bolt', 'nut', 'washer'],
-  created: '2026-11-01T00:00:00Z', splits: { train: 800, val: 150, test: 50 }, ...over,
-});
 export const makeStats = (over: Partial<DatasetStats> = {}): DatasetStats => ({
   boxes: 3000, empty_images: 0, broken_labels: 0, class_counts: [1100, 1000, 900],
   box_size_hist: { edges: [0, 0.05, 0.2, 1], counts: [50, 950, 2000] },

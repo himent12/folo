@@ -206,7 +206,6 @@ css`
   .arch.on .a-size { color: var(--accent-text); }
   .a-size { font-size: var(--type-md-size); line-height: var(--type-md-line); font-weight: var(--weight-semibold); }
   .arch :global(.a-name) { font-size: var(--type-sm-size); color: var(--text-tertiary); }
-  .arch.on :global(.a-name) { color: var(--text-secondary); }
   @media (min-width: 768px) and (max-width: 1279px) {
     .arch { grid-template-rows: auto auto; row-gap: 0; padding-block: 6px; }
     .a-size, .a-v, .arch .tick { grid-row: 1 / 3; }
@@ -214,8 +213,8 @@ css`
     .a-note { grid-column: 2 / 4; grid-row: 2; }
   }
   .a-v { font-size: var(--type-sm-size); text-align: right; white-space: nowrap; }
-  .a-v.num, .lat .num { color: var(--text-secondary); }
-  .arch.on .a-v.num, .arch.on .lat .num, .lat .num.here { color: var(--text-primary); }
+  .arch.on :global(.a-name), .a-v.num, .lat .num { color: var(--text-secondary); }
+  .arch.on .a-v.num, .arch.on .lat .num, .lat .num.here, .advanced summary:hover { color: var(--text-primary); }
   .a-src { display: inline-block; min-width: 10ch; margin-left: var(--space-2); text-align: left; color: var(--text-tertiary); }
   .ref { margin-top: var(--space-2); font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .row2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--space-5); margin-top: var(--space-4); }
@@ -232,7 +231,6 @@ css`
   .advanced summary { display: flex; align-items: center; gap: var(--space-2); height: var(--control-md); color: var(--text-secondary); font-weight: var(--weight-medium); cursor: pointer; list-style: none; border-radius: var(--radius-sm); }
   .advanced summary :global(svg) { transition: transform var(--dur-fast) var(--ease-standard); }
   .advanced[open] summary :global(svg) { transform: rotate(90deg); }
-  .advanced summary:hover { color: var(--text-primary); }
   .advanced summary .faint { font-weight: var(--weight-regular); }
   @media (pointer: coarse) { .advanced summary { height: 44px; } }
   @media (max-width: 767px) {

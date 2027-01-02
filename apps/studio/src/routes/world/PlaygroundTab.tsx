@@ -356,9 +356,8 @@ css`
     .cf-branch { grid-template-columns: minmax(0, 1fr); }
     .cf-branch-head { flex-direction: row; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
     .cf-strip { gap: var(--space-1); }
-    .cf-head-acts { width: 100%; }
+    .cf-head-acts, .cf-label { width: 100%; }
     .cf-head-acts :global(.btn), .cf-head-acts :global(.seg), .cf-head-acts :global(.seg button) { flex: 1 1 auto; }
-    .cf-label { width: 100%; }
     .cf-picker { width: 100%; gap: var(--space-1); }
     .cf-chip { min-width: 44px; flex: 1 1 auto; }
     .cf-chip:not(.on) :global(svg) { display: none; }

@@ -163,7 +163,7 @@ css`
   :global(.s-row.fact) { align-items: baseline; }
   .s-text { flex: 1 1 240px; min-width: 0; display: grid; gap: 2px; }
   .s-name { font-weight: var(--weight-medium); color: var(--text-primary); }
-  .s-desc { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .s-desc, .tech { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .s-ctl { flex-shrink: 0; display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); min-width: 0; max-width: 100%; }
   .s-below { flex: 1 0 100%; min-width: 0; }
   .s-title { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
@@ -176,8 +176,6 @@ css`
   .url-row { display: flex; gap: var(--space-2); width: 360px; max-width: 100%; }
   .url-row :global(.input) { flex: 1; }
   .url-row :global(.input input) { width: 0; }
-  .url-row :global(.mono-input input) { font-family: var(--font-mono); font-size: var(--type-sm-size); }
-  .url-row :global(.mono-input input::placeholder) { font-family: var(--font-sans); font-size: var(--type-base-size); }
   .msg.error, .test { display: flex; align-items: center; padding-bottom: var(--space-2); font-size: var(--type-sm-size); color: var(--danger-text); }
   .msg.error { gap: var(--space-1-5); }
   .test { gap: var(--space-2); }
@@ -186,7 +184,6 @@ css`
   .test.ok > span:not(.faint) { color: var(--text-primary); }
   .test .faint { margin-left: auto; }
   .x { font-weight: var(--weight-semibold); }
-  .tech { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .tech summary { display: flex; align-items: center; gap: var(--space-1); width: max-content; cursor: pointer; list-style: none; }
   .tech summary::before { content: ''; width: 5px; height: 5px; margin: 0 2px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform var(--dur-fast) var(--ease-standard); }
   .tech[open] summary::before { transform: rotate(45deg); }
