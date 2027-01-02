@@ -1,7 +1,6 @@
 /** Framed surface panel with optional header band, actions, phone InfoRegion slot, and body padding. */
 import { createUniqueId, css, defaults, Dynamic } from 'fw';
-import InfoRegion from './InfoRegion';
-import { provideInfoSlot } from './infoSlot';
+import InfoRegion, { provideInfoSlot } from './InfoRegion';
 
 export interface PanelProps { title?: string; meta?: string; actions?: JSX.Element; children?: JSX.Element; pad?: 'none' | 'sm' | 'md'; divided?: boolean; class?: string; id?: string; as?: 'h2' | 'h3'; }
 

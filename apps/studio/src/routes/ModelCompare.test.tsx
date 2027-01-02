@@ -10,8 +10,7 @@ import { parse, router, section } from '$lib/router';
 import { modelChoices, type ScoreContext } from '$lib/scoreSummary';
 import { backPath } from '$lib/shell/shortcuts';
 import ModelCompare from './ModelCompare';
-import { comparison, delta, pickModels, type Column } from './modelCompare/data';
-import { report } from './modelCompare/report';
+import { comparison, delta, pickModels, report, type Column } from './modelCompare/data';
 import Models from './Models';
 import {
   btn, captureDownloads, chooseOpt, click, deferred, flushMicro, openRoute, paletteItems, pressKey, q, qa, setViewportWidth,

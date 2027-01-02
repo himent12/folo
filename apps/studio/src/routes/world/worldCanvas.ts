@@ -6,13 +6,13 @@ import { toast } from '$lib/ui/toast';
 import { onRowSelectKey } from '../routeUi';
 
 export { onRowSelectKey as rowSelectKey };
+export interface RunCheckpointTarget { runId: string; checkpoint: WorldCheckpointKind; }
 export type WorldPlaygroundTarget = { kind: 'model'; modelId: string } | { kind: 'run'; runId: string; checkpoint: WorldCheckpointKind };
 
 /** Opens a world run's checkpoint (or trained model fallback) in the World Playground. */
 export function openWorldRunPlayground(r: WorldRun, onOpen: (target: WorldPlaygroundTarget) => void, preferred?: WorldCheckpointKind) {
-  if (r.has_best || r.has_checkpoint) {
-    onOpen({ kind: 'run', runId: r.id, checkpoint: preferred && r.has_best && r.has_checkpoint ? preferred : r.has_best ? 'best' : 'last' });
-  } else if (r.model_id) onOpen({ kind: 'model', modelId: r.model_id });
+  if (r.has_best || r.has_checkpoint) onOpen({ kind: 'run', runId: r.id, checkpoint: preferred && r.has_best && r.has_checkpoint ? preferred : r.has_best ? 'best' : 'last' });
+  else if (r.model_id) onOpen({ kind: 'model', modelId: r.model_id });
 }
 
 export const SOLVER_OPTIONS: { value: WorldOdeSolver; label: string }[] = [
@@ -81,8 +81,7 @@ export function drawRgbaToCanvas(canvas: HTMLCanvasElement, rgba: Uint8Array, wi
 export function drawUrlToCanvas(canvas: HTMLCanvasElement, src: string, width: number, height: number, signal: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
     if (signal.aborted) return resolve(false);
-    const img = new Image();
-    const cancel = () => { img.onload = img.onerror = null; cancelImage(img); resolve(false); };
+    const img = new Image(), cancel = () => { img.onload = img.onerror = null; cancelImage(img); resolve(false); };
     signal.addEventListener('abort', cancel, { once: true });
     img.onload = () => {
       signal.removeEventListener('abort', cancel);
@@ -104,8 +103,7 @@ export function drawUrlToCanvas(canvas: HTMLCanvasElement, src: string, width: n
 export function rgbaToDataUrl(rgba: Uint8Array, width: number, height: number): string {
   if (typeof document === 'undefined' || width <= 0 || height <= 0) return '';
   try {
-    const c = document.createElement('canvas');
-    c.width = width; c.height = height;
+    const c = document.createElement('canvas'); c.width = width; c.height = height;
     const ctx = c.getContext('2d');
     if (!ctx || typeof ImageData === 'undefined') return '';
     ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
@@ -119,7 +117,6 @@ export function formatAction(space: WorldActionSpace | null | undefined, action:
   const names = space?.kind === 'continuous' ? (space.names ?? []) : [];
   return action.map((v, i) => `${names[i] ? `${names[i]} ` : ''}${v.toFixed(2)}`).join(', ');
 }
-
 /** Summarizes an action space into a concise human-readable label. */
 export const formatActionSpace = (space: WorldActionSpace): string =>
   space.kind === 'discrete' ? `Discrete (${space.names.length})` : space.kind === 'continuous' ? `Continuous (${space.dim}D)` : 'Unknown';
@@ -128,26 +125,22 @@ const KEY_RES: [string[], RegExp][] = [
   [['arrowup', 'w'], /^(up|north|forward|accelerate)$/i], [['arrowdown', 's'], /^(down|south|back|backward|brake)$/i],
   [['arrowleft', 'a'], /^(left|west|steer_left)$/i], [['arrowright', 'd'], /^(right|east|steer_right)$/i],
 ];
-
 /** Maps a keyboard event key to a discrete action index based on action names (`up`/`down`/`left`/`right`/`noop`). */
 export function keyToDiscreteAction(key: string, names: readonly string[]): number | null {
   const k = key.toLowerCase();
   for (const [ks, re] of KEY_RES) if (ks.includes(k)) { const i = names.findIndex((n) => re.test(n)); return i >= 0 ? i : null; }
   if (key === ' ' || k === 'spacebar') { const i = names.findIndex((n) => /^(noop|fire|action|stay|idle|brake)$/i.test(n)); return i >= 0 ? i : 0; }
   const digit = /^[1-9]$/.exec(k);
-  if (digit) { const idx = Number(digit[0]) - 1; return idx < names.length ? idx : null; }
-  return null;
+  return digit && Number(digit[0]) - 1 < names.length ? Number(digit[0]) - 1 : null;
 }
 
 const diagonal = /^(up|down)_(left|right)$/;
 /** Keep custom action names intact while spelling out the built-in Arena controls. */
 export const actionLabel = (name: string): string => (name === 'noop' ? 'No-op' : diagonal.test(name) ? name.replace('_', ' ') : name);
-
 const PAD_BINDINGS = [
   { key: 'ArrowUp', hint: 'W', slot: 'up' }, { key: 'ArrowLeft', hint: 'A', slot: 'left' },
   { key: ' ', hint: 'Space', slot: 'center' }, { key: 'ArrowRight', hint: 'D', slot: 'right' }, { key: 'ArrowDown', hint: 'S', slot: 'down' },
 ];
-
 /** Position the pad without changing the action indexes sent to the session. */
 export function actionKeys(names: readonly string[]) {
   const keys = PAD_BINDINGS.map((b) => ({ ...b, index: keyToDiscreteAction(b.key, names) }));
@@ -155,10 +148,7 @@ export function actionKeys(names: readonly string[]) {
   const pad = names.map((name, index) => {
     const match = keys.find((k) => k.index === index && k.slot !== 'center') ?? keys.find((k) => k.index === index);
     const slot = match?.slot ?? (vertical && diagonal.test(name) && names.indexOf(name) === index ? name : undefined);
-    return {
-      name: actionLabel(name), index, slot, hint: match?.hint ?? (index < 9 ? String(index + 1) : ''),
-      row: !vertical || slot?.startsWith('up') ? 1 : slot?.startsWith('down') ? 3 : 2,
-    };
+    return { name: actionLabel(name), index, slot, hint: match?.hint ?? (index < 9 ? String(index + 1) : ''), row: !vertical || slot?.startsWith('up') ? 1 : slot?.startsWith('down') ? 3 : 2 };
   });
   const col = (slot?: string) => (slot?.endsWith('left') ? 1 : slot?.endsWith('right') ? 3 : 2);
   return pad.every((k) => k.slot) ? pad.sort((a, b) => a.row - b.row || col(a.slot) - col(b.slot)) : pad;

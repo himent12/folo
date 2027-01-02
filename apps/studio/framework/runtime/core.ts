@@ -50,7 +50,6 @@ class SignalNode<T> implements Source, Signal<T> {
     for (let node = this._targets; node !== undefined; node = node._nt) node._t._notify();
   }
 }
-
 class WatchedSignalNode<T> extends SignalNode<T> {
   constructor(value: T, public _watch: (on: boolean) => void, public _check?: () => boolean) { super(value, undefined); }
   override _refresh() { return this._targets !== undefined || this._check === undefined || this._check(); }
@@ -62,7 +61,9 @@ class WatchedSignalNode<T> extends SignalNode<T> {
 export const watchedSignal = <T>(value: T, watch: (on: boolean) => void, check?: () => boolean): Signal<T> => new WatchedSignalNode(value, watch, check);
 /** A writable reactive value (port of `$state` for primitives and `$state.raw`). */
 export function signal<T>(value: T, options?: SignalOptions<T>): Signal<T>;
+/** A writable reactive value (port of `$state` for primitives and `$state.raw`). */
 export function signal<T = undefined>(): Signal<T | undefined>;
+/** A writable reactive value (port of `$state` for primitives and `$state.raw`). */
 export function signal<T>(value?: T, options?: SignalOptions<T>): Signal<T> { return new SignalNode(value as T, options?.equals); }
 /** Alias of `signal`, to read like the `$state` it replaces. */
 export const state: typeof signal = signal;
@@ -91,13 +92,10 @@ class ComputedNode<T> implements Source, Target, ReadSignal<T> {
       try {
         prepareSources(this); listener = this; owner = null;
         const value = this._fn();
-        if (this._flags & HAS_ERROR || this._version === 0 || this._equals === false || !this._equals(this._value, value)) {
-          this._value = value; this._flags &= ~HAS_ERROR; this._version++;
-        }
+        if (this._flags & HAS_ERROR || this._version === 0 || this._equals === false || !this._equals(this._value, value)) { this._value = value; this._flags &= ~HAS_ERROR; this._version++; }
       } catch (err) { this._value = err as T; this._flags |= HAS_ERROR; this._version++; }
       finally { listener = prevListener; owner = prevOwner; activeRun = prevRun; }
-      cleanupSources(this);
-      return true;
+      cleanupSources(this); return true;
     } catch (err) { this._flags |= OUTDATED; this._globalVersion = -1; throw err; }
     finally { this._flags &= ~RUNNING; }
   }
@@ -118,8 +116,7 @@ class ComputedNode<T> implements Source, Target, ReadSignal<T> {
   }
   get(): T {
     if (this._flags & RUNNING) throw new Error('fw: cycle detected in a computed');
-    const node = addDependency(this);
-    this._refresh();
+    const node = addDependency(this); this._refresh();
     if (node !== undefined) node._v = this._version;
     if (this._flags & HAS_ERROR) throw this._value;
     return this._value;
@@ -138,12 +135,8 @@ export class Owner {
   _ctx: Map<unknown, unknown> | null = null; _flags = 0; _id = nextId++;
   constructor(parent: Owner | null = null) { this._parent = parent; this._depth = parent === null ? 0 : parent._depth + 1; }
 }
-
 /** Internal: marks `c` as an owning computed flushed at its tree position in the render phase. */
-export function owning(c: ReadSignal<unknown>): void {
-  const n = c as ComputedNode<unknown>;
-  n._flags |= OWNING; n._parent = owner; n._depth = owner === null ? 0 : owner._depth + 1;
-}
+export function owning(c: ReadSignal<unknown>): void { const n = c as ComputedNode<unknown>; n._flags |= OWNING; n._parent = owner; n._depth = owner === null ? 0 : owner._depth + 1; }
 
 function attach(parent: Owner | null, child: Owner): void {
   child._parent = parent; child._depth = parent === null ? 0 : parent._depth + 1;
@@ -178,20 +171,19 @@ function cleanOwner(node: Owner): void {
   } finally { owner = prevOwner; listener = prevListener; }
   if (hasErr) throw err;
 }
-
 function disposeTree(node: Owner): void {
   if (node._flags & DISPOSED) return;
   node._flags |= DISPOSED;
   let err: unknown, hasErr = false;
   try { cleanOwner(node); } catch (e) { err = e; hasErr = true; }
-  if (node instanceof EffectNode && !(node._flags & RUNNING)) { try { unsubscribeTarget(node); } catch (e) { if (!hasErr) { err = e; hasErr = true; } } }
+  if (node instanceof EffectNode && !(node._flags & RUNNING)) { try { unsubscribeTarget(node); } catch (e) { if (!hasErr) { hasErr = true; err = e; } } }
   if (hasErr) throw err;
 }
 
 /** Disposes an owner and everything under it, and unlinks it from its parent. */
 export function dispose(node: Owner): void { detach(node); disposeTree(node); }
 /** Internal: disposes `node`, swallowing secondary cleanup errors to preserve a primary error. */
-export function disposeSafe(node: Owner): void { try { dispose(node); } catch { /* keep the primary error */ } }
+export function disposeSafe(node: Owner): void { try { dispose(node); } catch {} }
 /** The current owner (to restore later with `runWithOwner`). */
 export const getOwner = (): Owner | null => owner;
 /** Runs `fn` with `o` as the owner and no tracking. */
@@ -206,7 +198,6 @@ export function createRoot<T>(fn: (dispose: () => void) => T, parent?: Owner | n
 }
 /** Registers `fn` to run when the current owner is disposed or re-runs. */
 export const onCleanup = (fn: Cleanup): void => { if (owner !== null) { if (owner._flags & DISPOSED) runWithOwner(null, fn); else addCleanup(owner, fn); } };
-
 /** A function that only reads (a memo or list accessor), safe to call inside a consuming effect. */
 export type Reader<T> = (() => T) & { $$r: 1 };
 /** Internal: marks `fn` as a reader. */
@@ -227,8 +218,7 @@ export function memo<T>(fn: () => T, options?: SignalOptions<T> & { raw?: boolea
         throw e;
       }
     }
-    const r = new Owner(), dead = parent !== null && (parent._flags & DISPOSED) !== 0;
-    r._id = c._id;
+    const r = new Owner(), dead = parent !== null && (parent._flags & DISPOSED) !== 0; r._id = c._id;
     if (dead) r._flags |= DISPOSED; else { root = r; attach(parent, r); }
     owner = r;
     try { const v = fn(); return (!options?.raw && typeof v === 'function' && !isReader(v) ? memo(v as () => unknown) : v) as T; }
@@ -244,16 +234,9 @@ export function memo<T>(fn: () => T, options?: SignalOptions<T> & { raw?: boolea
 export const ownedRoot = (parent: Owner | null): Owner => { const root = new Owner(); attach(parent, root); return root; };
 /** Internal: swaps the active owner for a zero-closure `try/finally` scope. */
 export const swapOwner = (next: Owner | null): Owner | null => { const prev = owner; owner = next; return prev; };
-
 /** Sets a context value for the current component and its subtree (port of `setContext`). */
-export function setContext<T>(key: unknown, value: T): T {
-  if (owner === null) throw new Error('fw: setContext outside a component');
-  return ((owner._ctx ??= new Map()).set(key, value), value);
-}
-function findContext(key: unknown): Map<unknown, unknown> | null {
-  for (let o = owner; o !== null; o = o._parent) if (o._ctx !== null && o._ctx.has(key)) return o._ctx;
-  return null;
-}
+export function setContext<T>(key: unknown, value: T): T { if (owner === null) throw new Error('fw: setContext outside a component'); return ((owner._ctx ??= new Map()).set(key, value), value); }
+function findContext(key: unknown): Map<unknown, unknown> | null { for (let o = owner; o !== null; o = o._parent) if (o._ctx !== null && o._ctx.has(key)) return o._ctx; return null; }
 /** The nearest context value for `key` above the current owner (port of `getContext`). */
 export const getContext = <T>(key: unknown): T | undefined => findContext(key)?.get(key) as T | undefined;
 /** Whether a context value for `key` is set above the current owner. */
@@ -261,7 +244,9 @@ export const hasContext = (key: unknown): boolean => findContext(key) !== null;
 export interface Context<T> { readonly key: symbol; readonly defaultValue: T; set(value: T): T; get(): T }
 /** A typed context (port of Svelte's `createContext`). */
 export function createContext<T>(defaultValue: T): Context<T>;
+/** A typed context (port of Svelte's `createContext`). */
 export function createContext<T>(): Context<T | undefined>;
+/** A typed context (port of Svelte's `createContext`). */
 export function createContext<T>(defaultValue?: T): Context<T | undefined> {
   const key = Symbol('context');
   return { key, defaultValue, set: (v) => setContext(key, v), get: () => { const ctx = findContext(key); return ctx ? (ctx.get(key) as T) : defaultValue; } };
@@ -281,8 +266,7 @@ class EffectNode extends Owner implements Target {
     cleanOwner(this);
     if (this._flags & DISPOSED) return;
     const prevListener = listener, prevOwner = owner, prevRun = activeRun;
-    activeRun = ++runSeq; prepareSources(this); listener = this; owner = this;
-    this._flags = (this._flags | RUNNING) & ~FRESH;
+    activeRun = ++runSeq; prepareSources(this); listener = this; owner = this; this._flags = (this._flags | RUNNING) & ~FRESH;
     let threw = false;
     try {
       if (this._flags & USER) { const r = this._fn(undefined); if (typeof r === 'function') { if (this._flags & DISPOSED) runWithOwner(null, r); else addCleanup(this, r); } }
@@ -291,10 +275,8 @@ class EffectNode extends Owner implements Target {
     finally {
       listener = prevListener; owner = prevOwner; activeRun = prevRun; this._flags &= ~RUNNING;
       try { cleanupSources(this); } finally {
-        if (this._flags & DISPOSED) {
-          try { cleanOwner(this); } catch (e) { if (!threw) throw e; }
-          finally { try { unsubscribeTarget(this); } catch (e) { if (!threw) throw e; } }
-        } else if (threw) try { cleanOwner(this); } catch { /* keep the effect's own error */ }
+        if (this._flags & DISPOSED) { try { cleanOwner(this); } catch (e) { if (!threw) throw e; } finally { try { unsubscribeTarget(this); } catch (e) { if (!threw) throw e; } } }
+        else if (threw) try { cleanOwner(this); } catch {}
       }
     }
   }
@@ -307,8 +289,7 @@ const recordFlushError = (err: unknown) => { if (!hasFlushError) { hasFlushError
 export const deferFlushError = (err: unknown): void => { if (!flushing) throw err; recordFlushError(err); };
 
 function drain(idx: 0 | 1): void {
-  const q = queues[idx];
-  if (q.length === 0) return;
+  const q = queues[idx]; if (q.length === 0) return;
   queues[idx] = spares[idx];
   try { sortJobs(q); for (let i = 0; i < q.length; i++) try { q[i]!._update(); } catch (e) { recordFlushError(e); } }
   finally { spares[idx] = q.length <= MAX_SPARE_QUEUE ? ((q.length = 0), q) : []; }
@@ -319,8 +300,7 @@ export function flush(): void {
   if (flushing) return;
   if (batchDepth > 0) { batchFlush = true; return; }
   flushing = true;
-  const prevFlushError = flushError, prevHasFlushError = hasFlushError;
-  flushError = undefined; hasFlushError = false;
+  const prevFlushError = flushError, prevHasFlushError = hasFlushError; flushError = undefined; hasFlushError = false;
   let hasErr = false, err: unknown, rounds = 0;
   try {
     while (queues[0].length > 0 || queues[1].length > 0) {
@@ -351,7 +331,6 @@ export function untrack<T>(fn: () => T): T {
 }
 /** Whether code runs inside an effect or computed that tracks reads. */
 export const isTracking = (): boolean => listener !== undefined;
-
 /** Internal: a DOM binding that runs synchronously now and in the render phase on updates. */
 export function renderEffect<T>(fn: (prev: T) => T, init?: T): void {
   if (owner !== null && (owner._flags & DISPOSED) !== 0) return;
@@ -364,17 +343,12 @@ export function effect(fn: () => void | Cleanup): void {
 /** Internal: a user effect created immediately without component-mount deferral. */
 export function effectNow(fn: () => void | Cleanup): void {
   if (owner !== null && (owner._flags & DISPOSED) !== 0) return;
-  const e = new EffectNode(fn, undefined, USER); attach(owner, e);
-  queues[1].push(e); e._flags |= NOTIFIED; schedule();
+  const e = new EffectNode(fn, undefined, USER); attach(owner, e); queues[1].push(e); e._flags |= NOTIFIED; schedule();
 }
 
 /** Internal: `[stableOwner, siteKey, runId, computedKey]` for `propJsx`. */
 export function propScope(): readonly [Owner | null, object | null, number, object | null] {
-  if (owner === null) {
-    let p = listener instanceof ComputedNode ? listener._parent : null;
-    while (p !== null && (p._flags & DISPOSED) !== 0) p = p._parent;
-    return [p, null, activeRun, listener ?? null];
-  }
+  if (owner === null) { let p = listener instanceof ComputedNode ? listener._parent : null; while (p !== null && (p._flags & DISPOSED) !== 0) p = p._parent; return [p, null, activeRun, listener ?? null]; }
   if ((owner as unknown) === listener) return [owner._parent, owner, activeRun, null];
   if (listener instanceof ComputedNode && isBranchOwnerOf(owner, listener)) return [owner._parent, listener, activeRun, null];
   return [owner, owner, activeRun, null];
@@ -397,8 +371,6 @@ export function runComponent<P>(Comp: (props: P) => JSX.Element, props: P): JSX.
   } catch (e) { disposeSafe(o); throw e; }
   finally { owner = prevOwner; listener = prevListener; }
 }
-
-/** Like `effect`, but runs synchronously and before DOM bindings (port of `$effect.pre`). */
 effect.pre = (fn: () => void | Cleanup) => renderEffect<unknown>(() => { const r = fn(); if (typeof r === 'function') onCleanup(r); return undefined; });
 /** Runs `fn` once after the component is in the DOM, untracked (port of `onMount`). */
 export const onMount = (fn: () => void | Cleanup): void => effect(() => untrack(fn));

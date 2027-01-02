@@ -9,7 +9,7 @@ import { bindable, computed, css, effect, For, MediaQuery, signal, tick } from '
 import { trainingSeconds } from '$lib/api/progress';
 import type { Resource } from '$lib/api/resource';
 import type { Dataset, Run, RunMetrics } from '$lib/api/types';
-import { bestMark, bestWord } from '$lib/bestMark';
+import { bestMark, bestWord } from '$lib/scoreSummary';
 import { media } from '$lib/design/tokens';
 import { conf, count, deviceName, duration, metric } from '$lib/format';
 import { FROM_SCRATCH } from '$lib/lineage';

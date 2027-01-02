@@ -16,8 +16,10 @@ import Stat from '$lib/ui/Stat';
 import StatusBadge from '$lib/ui/StatusBadge';
 import { toast } from '$lib/ui/toast';
 import Callout from '../run/Callout';
-import { ContinuePolicy, DownloadPolicy } from './Controls';
-import { BASE_KIND_LABEL, isRlTerminal, mapRlEventStatus, mergeRlIterations, PHASE_LABEL, PHASE_ORDER, rlPhaseTier, rlRunBadgeState, rlStatusRank } from './state';
+import {
+  BASE_KIND_LABEL, ContinuePolicy, DownloadPolicy, isRlTerminal, mapRlEventStatus, mergeRlIterations, PHASE_LABEL,
+  PHASE_ORDER, rlPhaseTier, rlRunBadgeState, rlStatusRank,
+} from './Controls';
 
 const sparkCard = (title: string, values: ReadSignal<number[]>, value: () => string, color: string) => (
   <div class="spark-card">
@@ -54,92 +56,84 @@ export default function LiveRunMonitor(props: { run: RlRun; onRefresh: () => voi
     };
     recordPhase(initial.phase);
     let terminalClosed = false, terminalNotified = isRlTerminal(initial.status), backfilledIter = terminalNotified ? initial.iteration : 0;
-    const isLive = () => seq === loadSeq && !terminalClosed;
-    const isCurrent = () => seq === loadSeq && !ac.signal.aborted;
+    const isLive = () => seq === loadSeq && !terminalClosed, isCurrent = () => seq === loadSeq && !ac.signal.aborted;
     const currentIteration = () => Math.max(runIteration.peek(), iterations.peek().at(-1)?.iteration ?? 0);
     const isPhaseRegressed = (cur: RlRunPhase, next: RlRunPhase) => {
       const [ct, nt] = [rlPhaseTier(cur), rlPhaseTier(next)];
       return nt < ct || (nt === ct && next !== cur && seenPhases.has(next));
     };
     const stopStream = () => { terminalClosed = true; closeStream?.(); closeStream = null; };
-    const notifyTerminalRefresh = () => { if (!terminalNotified) { terminalNotified = true; props.onRefresh(); } };
+    const notifyTerminal = () => { if (!terminalNotified) { terminalNotified = true; props.onRefresh(); } };
 
-    const applyMetricsSnapshot = (m: RlRunMetrics, allowReturnFill = false) => {
-      const prevIter = currentIteration(), metricsIter = m.iterations.at(-1)?.iteration ?? 0;
+    const applyMetrics = (m: RlRunMetrics, fillReturn = false) => {
+      const prevIter = currentIteration(), mIter = m.iterations.at(-1)?.iteration ?? 0;
       iterations.set((prev) => mergeRlIterations(prev, m.iterations));
-      if (m.env_scores.length && (scores.peek().length === 0 || metricsIter >= prevIter)) scores.set(m.env_scores);
-      if (allowReturnFill && m.iterations.length) {
-        const last = m.iterations.at(-1)!;
-        if (meanReturn.peek() === null) meanReturn.set(last.mean_return);
+      if (m.env_scores.length && (!scores.peek().length || mIter >= prevIter)) scores.set(m.env_scores);
+      if (fillReturn && m.iterations.length) {
+        if (meanReturn.peek() === null) meanReturn.set(m.iterations.at(-1)!.mean_return);
         raiseBest(Math.max(...m.iterations.map((x) => x.mean_return)));
       }
     };
 
-    const applyRunSnapshot = (r: RlRun) => {
+    const applyRun = (r: RlRun) => {
       const curStatus = status.peek(), curPhase = phase.peek(), curIter = currentIteration();
-      const curTerminal = isRlTerminal(curStatus), incTerminal = isRlTerminal(r.status);
-      const nextPhase: RlRunPhase = incTerminal ? (r.status as RlRunPhase) : r.phase;
+      const curTerm = isRlTerminal(curStatus), incTerm = isRlTerminal(r.status), nextPhase: RlRunPhase = incTerm ? (r.status as RlRunPhase) : r.phase;
       const [curRank, incRank] = [rlStatusRank(curStatus), rlStatusRank(r.status)];
-      const lockedTerminal = curTerminal && (!incTerminal || r.status !== curStatus);
-      const statusRegressed = incRank < curRank, statusAdvanced = !lockedTerminal && incRank > curRank;
-      const [curTier, incTier] = [rlPhaseTier(curPhase), rlPhaseTier(nextPhase)];
-      const phaseRegressed = !statusAdvanced && !incTerminal && isPhaseRegressed(curPhase, nextPhase);
-      const phaseAdvanced = !lockedTerminal && !statusRegressed && (incTier > curTier || (incTier === curTier && nextPhase !== curPhase && !seenPhases.has(nextPhase)));
-      const iterRegressed = r.iteration < curIter, iterAdvanced = r.iteration > curIter, transferRegressed = transfer.peek() !== null && !r.transfer;
-
+      const lockedTerm = curTerm && (!incTerm || r.status !== curStatus), statusReg = incRank < curRank, statusAdv = !lockedTerm && incRank > curRank;
+      const [ct, nt] = [rlPhaseTier(curPhase), rlPhaseTier(nextPhase)];
+      const phaseReg = !statusAdv && !incTerm && isPhaseRegressed(curPhase, nextPhase);
+      const phaseAdv = !lockedTerm && !statusReg && (nt > ct || (nt === ct && nextPhase !== curPhase && !seenPhases.has(nextPhase)));
+      const iterReg = r.iteration < curIter;
       runIteration.set((prev) => Math.max(prev, r.iteration));
       if (r.transfer) transfer.set(r.transfer);
       if (r.best_return != null) raiseBest(r.best_return);
-
-      if (lockedTerminal || statusRegressed) {
+      if (lockedTerm || statusReg) {
         if (r.mean_return != null && meanReturn.peek() === null) meanReturn.set(r.mean_return);
-        if (r.env_scores.length && scores.peek().length === 0) scores.set(r.env_scores);
-        if (!lockedTerminal && r.error != null && errorMsg.peek() === null) errorMsg.set(r.error);
+        if (r.env_scores.length && !scores.peek().length) scores.set(r.env_scores);
+        if (!lockedTerm && r.error != null && errorMsg.peek() === null) errorMsg.set(r.error);
         return;
       }
-
       if (r.policy_id) policyId.set(r.policy_id);
-      const staleProgress = !statusAdvanced && (phaseRegressed || iterRegressed);
-      if (statusAdvanced || !staleProgress) {
+      const stale = !statusAdv && (phaseReg || iterReg);
+      if (statusAdv || !stale) {
         status.set(r.status);
-        if (statusAdvanced || phaseAdvanced) { phase.set(nextPhase); recordPhase(nextPhase); phaseDetail.set(incTerminal && r.phase !== r.status ? null : (r.phase_detail ?? null)); }
-        else if (incTerminal) { phase.set(nextPhase); recordPhase(nextPhase); if (r.phase === r.status && r.phase_detail !== undefined) phaseDetail.set(r.phase_detail ?? null); }
-        else if (!transferRegressed && (iterAdvanced || r.phase_detail)) phaseDetail.set(r.phase_detail ?? null);
+        if (statusAdv || phaseAdv) { phase.set(nextPhase); recordPhase(nextPhase); phaseDetail.set(incTerm && r.phase !== r.status ? null : (r.phase_detail ?? null)); }
+        else if (incTerm) { phase.set(nextPhase); recordPhase(nextPhase); if (r.phase === r.status && r.phase_detail !== undefined) phaseDetail.set(r.phase_detail ?? null); }
+        else if (!(transfer.peek() !== null && !r.transfer) && (r.iteration > curIter || r.phase_detail)) phaseDetail.set(r.phase_detail ?? null);
       }
-
-      const behindLive = staleProgress || iterRegressed;
-      if (r.env_scores.length && (!behindLive || scores.peek().length === 0)) scores.set(r.env_scores);
-      if (r.mean_return != null && (!behindLive || meanReturn.peek() === null)) meanReturn.set(r.mean_return);
+      const behind = stale || iterReg;
+      if (r.env_scores.length && (!behind || !scores.peek().length)) scores.set(r.env_scores);
+      if (r.mean_return != null && (!behind || meanReturn.peek() === null)) meanReturn.set(r.mean_return);
       if (r.error != null) errorMsg.set(r.error);
-      else if (r.error === null && r.status !== 'failed' && !staleProgress) errorMsg.set(null);
+      else if (r.error === null && r.status !== 'failed' && !stale) errorMsg.set(null);
     };
 
-    const fetchMetrics = (allowReturnFill: boolean) => void hub.api.rlRunMetrics(id, ac.signal).then((m) => isCurrent() && applyMetricsSnapshot(m, allowReturnFill)).catch(() => {});
-    const reconcile = (notifyOnTerminal: boolean) => {
+    const fetchMetrics = (fill: boolean) => void hub.api.rlRunMetrics(id, ac.signal).then((m) => isCurrent() && applyMetrics(m, fill)).catch(() => {});
+    const reconcile = (notify: boolean) => {
       if (hub.mode === 'connecting') return;
-      void Promise.all([hub.api.rlRun(id, ac.signal).catch(() => null), hub.api.rlRunMetrics(id, ac.signal).catch(() => null)]).then(([runSnap, metricsSnap]) => {
+      void Promise.all([hub.api.rlRun(id, ac.signal).catch(() => null), hub.api.rlRunMetrics(id, ac.signal).catch(() => null)]).then(([rs, ms]) => {
         if (!isCurrent()) return;
-        if (metricsSnap) applyMetricsSnapshot(metricsSnap, true);
-        if (runSnap) { applyRunSnapshot(runSnap); if (isRlTerminal(runSnap.status)) { stopStream(); if (notifyOnTerminal) notifyTerminalRefresh(); } }
+        if (ms) applyMetrics(ms, true);
+        if (rs) { applyRun(rs); if (isRlTerminal(rs.status)) { stopStream(); if (notify) notifyTerminal(); } }
       });
     };
-    const applyExternal = (incoming: RlRun, notifyOnTerminal = true) => {
+    const applyExternal = (incoming: RlRun, notify = true) => {
       if (!isCurrent()) return;
-      const wasTerminal = isRlTerminal(status.peek());
-      applyRunSnapshot(incoming);
+      const wasTerm = isRlTerminal(status.peek());
+      applyRun(incoming);
       if (!isRlTerminal(incoming.status)) return;
       stopStream();
-      if (notifyOnTerminal && !wasTerminal && isRlTerminal(status.peek())) notifyTerminalRefresh(); else terminalNotified = true;
+      if (notify && !wasTerm && isRlTerminal(status.peek())) notifyTerminal(); else terminalNotified = true;
       stopping.set(false);
-      const missingMetrics = incoming.iteration > (iterations.peek().at(-1)?.iteration ?? 0) || iterations.peek().length < incoming.iteration;
-      if (!connecting && hub.mode !== 'connecting' && incoming.iteration > backfilledIter && missingMetrics) { backfilledIter = incoming.iteration; fetchMetrics(true); }
+      const missing = incoming.iteration > (iterations.peek().at(-1)?.iteration ?? 0) || iterations.peek().length < incoming.iteration;
+      if (!connecting && hub.mode !== 'connecting' && incoming.iteration > backfilledIter && missing) { backfilledIter = incoming.iteration; fetchMetrics(true); }
     };
     const session = (activeSession = { id, lastInitial: initial as RlRun | null, applyExternal });
     if (!connecting) fetchMetrics(false);
     if (!connecting && !isRlTerminal(initial.status)) {
       const finish = (next: 'done' | 'failed' | 'stopped', apply?: () => void) => {
         if (!isLive()) return;
-        status.set(next); phase.set(next); recordPhase(next); phaseDetail.set(null); apply?.(); stopStream(); notifyTerminalRefresh();
+        status.set(next); phase.set(next); recordPhase(next); phaseDetail.set(null); apply?.(); stopStream(); notifyTerminal();
       };
       const unsub = hub.api.rlRunEvents(id, {
         status: (ev) => {
@@ -148,17 +142,17 @@ export default function LiveRunMonitor(props: { run: RlRun; onRefresh: () => voi
           if (rlStatusRank(next) < rlStatusRank(cur) || (isRlTerminal(cur) && next !== cur)) return;
           status.set(next);
           if (ev.error != null) errorMsg.set(ev.error);
-          if (isRlTerminal(next)) { phase.set(next); recordPhase(next); phaseDetail.set(null); stopStream(); reconcile(false); notifyTerminalRefresh(); }
+          if (isRlTerminal(next)) { phase.set(next); recordPhase(next); phaseDetail.set(null); stopStream(); reconcile(false); notifyTerminal(); }
         },
         phase: (ev) => {
           if (!isLive() || isRlTerminal(status.peek())) return;
           if (isPhaseRegressed(phase.peek(), ev.phase)) { if (ev.transfer && !transfer.peek()) transfer.set(ev.transfer); return; }
-          const terminalPhase = isRlTerminal(ev.phase);
-          if (!terminalPhase && status.peek() === 'queued' && ev.phase !== 'queued') status.set('running');
+          const term = isRlTerminal(ev.phase);
+          if (!term && status.peek() === 'queued' && ev.phase !== 'queued') status.set('running');
           phase.set(ev.phase); recordPhase(ev.phase);
           if (ev.detail !== undefined) phaseDetail.set(ev.detail ?? null);
           if (ev.transfer) transfer.set(ev.transfer);
-          if (terminalPhase) reconcile(true);
+          if (term) reconcile(true);
         },
         iteration: (it) => {
           if (!isLive()) return;
@@ -225,8 +219,7 @@ export default function LiveRunMonitor(props: { run: RlRun; onRefresh: () => voi
             <Meta>
               <span>{`${BASE_KIND_LABEL[props.run.base_model_kind]}: ${props.run.base_model_name}`}</span>
               <span class="num">{`${props.run.env_ids.length} ${props.run.env_ids.length === 1 ? 'env' : 'envs'}`}</span>
-              <span>{`Preset: ${props.run.config.preset ?? 'balanced'}`}</span>
-              <span>{`Device: ${props.run.config.device ?? 'auto'}`}</span>
+              <span>{`Preset: ${props.run.config.preset ?? 'balanced'}`}</span><span>{`Device: ${props.run.config.device ?? 'auto'}`}</span>
             </Meta>
             {transfer.get() ? (
               <div class="transfer-row">
@@ -287,10 +280,10 @@ export default function LiveRunMonitor(props: { run: RlRun; onRefresh: () => voi
 }
 
 css`
-  .mon-acts { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
-  .mon-body { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .mon-meta { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); padding: var(--space-3) var(--space-4); font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .transfer-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
+  .mon-acts, .transfer-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+  .transfer-row { min-width: 0; }
+  .mon-body, .mon-meta { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .mon-meta { gap: var(--space-2); padding: var(--space-3) var(--space-4); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .transfer-row :global(.badge) { max-width: 100%; height: auto; min-height: 20px; padding-block: 2px; line-height: var(--type-sm-line); white-space: normal; overflow-wrap: anywhere; }
   .transfer-note { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .phase-steps { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); padding: var(--space-3) var(--space-4); border-top: 1px solid var(--line-subtle); }
@@ -301,12 +294,13 @@ css`
   .phase-step.active { color: var(--accent-text); font-weight: var(--weight-semibold); }
   .phase-step.active .dot { background: var(--accent-solid); }
   .prog-row { display: grid; gap: var(--space-2); padding: var(--space-3) var(--space-4) var(--space-4); border-top: 1px solid var(--line-subtle); }
-  .prog-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-1) var(--space-3); font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .prog-head, .spark-head { display: flex; justify-content: space-between; gap: var(--space-2); font-size: var(--type-sm-size); }
+  .prog-head { flex-wrap: wrap; gap: var(--space-1) var(--space-3); color: var(--text-secondary); }
   .err-pad { padding: 0 var(--space-4) var(--space-4); }
   .sparks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); padding: var(--space-4); border-top: 1px solid var(--line-subtle); }
   .spark-card { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
   .spark-card :global(svg) { max-width: 100%; height: auto; }
-  .spark-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-2); font-size: var(--type-sm-size); }
+  .spark-head { align-items: baseline; }
   .spark-title { color: var(--text-secondary); }
   .spark-val { font-weight: var(--weight-semibold); color: var(--text-primary); }
   .env-scores { border-top: 1px solid var(--line-subtle); min-width: 0; }
@@ -314,9 +308,8 @@ css`
   .scores-title { padding: var(--space-3) var(--space-4) var(--space-2); font-size: var(--type-sm-size); font-weight: var(--weight-semibold); color: var(--text-secondary); }
   @media (max-width: 767px) {
     .sparks { grid-template-columns: minmax(0, 1fr); }
-    .env-scores .table :is(th, td) { padding-inline: var(--space-2); }
+    .env-scores .table :is(th, td), .mon-body :global(.kpi-strip .stat) { padding-inline: var(--space-2); }
     .mon-body :global(.kpi-strip) { --kpi-columns: repeat(2, minmax(0, 1fr)); }
-    .mon-body :global(.kpi-strip .stat) { padding-inline: var(--space-2); }
     .mon-body :global(.kpi-strip .value) { font-size: var(--type-xl-size); height: auto; }
   }
 `;

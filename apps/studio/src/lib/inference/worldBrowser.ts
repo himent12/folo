@@ -1,7 +1,7 @@
 // In-browser `FoloWorld` bridge over `folo-wasm` (WebGPU or WASM SIMD128 CPU) matching `docs/WASM.md`.
 import { signal } from 'fw';
 import { ApiError } from '$lib/api/client';
-import type { WorldAction, WorldActionSpace, WorldOdeSolver } from '$lib/api/worldTypes';
+import type { WorldAction, WorldActionSpace, WorldOdeSolver } from '$lib/api/types';
 import { BUILD_WASM_HINT, hasWebGpu, loadFoloWasm, probeWasm, type Backend, type Phase } from './browser';
 
 export type WorldPrecisionChoice = 'auto' | 'f32' | 'f16';
@@ -36,29 +36,22 @@ export interface LoadWorldRequest {
 }
 
 export const NO_WORLD_WASM = 'This browser runtime build does not include FoloWorld.';
+export { hasWebGpu };
 let cachedHasWorld: boolean | null = null;
+const toUint8 = (d: ArrayBuffer | Uint8Array): Uint8Array => (d instanceof Uint8Array ? d : new Uint8Array(d));
+const abort = (msg: string) => new DOMException(msg, 'AbortError'), tryFree = (fn: () => void) => { try { fn(); } catch { /* ignore */ } };
 
 async function loadWorldWasm(): Promise<WorldWasmModule> {
   const m = (await loadFoloWasm()) as unknown as WorldWasmModule;
-  cachedHasWorld = typeof m.FoloWorld?.load === 'function';
-  return m;
+  return ((cachedHasWorld = typeof m.FoloWorld?.load === 'function'), m);
 }
 
 /** Checks whether `folo-wasm` is present and exports `FoloWorld`. Safe when `public/folo-wasm/` is absent. */
 export async function hasBrowserWorld(loader: () => Promise<WorldWasmModule> = loadWorldWasm): Promise<boolean> {
   if (cachedHasWorld !== null && loader === loadWorldWasm) return cachedHasWorld;
   if (loader === loadWorldWasm && (await probeWasm()) === false) return false;
-  try {
-    const ok = typeof (await loader()).FoloWorld?.load === 'function';
-    if (loader === loadWorldWasm) cachedHasWorld = ok;
-    return ok;
-  } catch { return false; }
+  try { const ok = typeof (await loader()).FoloWorld?.load === 'function'; if (loader === loadWorldWasm) cachedHasWorld = ok; return ok; } catch { return false; }
 }
-
-export { hasWebGpu };
-const toUint8 = (data: ArrayBuffer | Uint8Array): Uint8Array => (data instanceof Uint8Array ? data : new Uint8Array(data));
-const abort = (msg: string) => new DOMException(msg, 'AbortError');
-const tryFree = (fn: () => void) => { try { fn(); } catch { /* ignore */ } };
 
 /** Manages one active in-browser `FoloWorld` instance, lifecycle phase, stepping, and O(1) fork/restore rollouts. */
 export class BrowserWorldEngine {
@@ -82,29 +75,21 @@ export class BrowserWorldEngine {
   get latentSpace(): boolean { return this.#info.get()?.latentSpace ?? false; }
   get memoryChannels(): number { return this.#info.get()?.memoryChannels ?? 0; }
 
-  #isHandleLive = (h: FoloWorldHandle) => this.#handle === h && !this.#pendingFree.has(h);
-  #requireHandle = (): FoloWorldHandle => { if (!this.#handle) throw new Error('No browser world model loaded.'); return this.#handle; };
-  #requireIdleHandle = (): FoloWorldHandle => { const h = this.#requireHandle(); if (this.#activeOps.has(h)) throw new Error('Browser world model operation already in progress.'); return h; };
+  #isLive = (h: FoloWorldHandle) => this.#handle === h && !this.#pendingFree.has(h);
+  #req = (): FoloWorldHandle => { if (!this.#handle) throw new Error('No browser world model loaded.'); return this.#handle; };
+  #reqIdle = (): FoloWorldHandle => { const h = this.#req(); if (this.#activeOps.has(h)) throw new Error('Browser world model operation already in progress.'); return h; };
   #beginOp = (h: FoloWorldHandle) => { if (this.#activeOps.has(h) || this.#pendingFree.has(h)) throw new Error('Browser world model operation already in progress.'); this.#activeOps.add(h); };
   #endOp = (h: FoloWorldHandle) => { this.#activeOps.delete(h); if (this.#pendingFree.delete(h)) tryFree(() => h.free()); };
-  #releaseHandle = (h: FoloWorldHandle) => { if (this.#activeOps.has(h)) this.#pendingFree.add(h); else tryFree(() => h.free()); };
-  #assertLive = (h: FoloWorldHandle) => { if (!this.#isHandleLive(h)) throw abort('Disposed'); };
+  #assertLive = (h: FoloWorldHandle) => { if (!this.#isLive(h)) throw abort('Disposed'); };
 
   async load(req: LoadWorldRequest): Promise<FoloWorldHandle> {
     const seq = ++this.#loadSeq;
-    this.#loadCtrl?.abort();
-    this.#loadCtrl = null;
-    const precision = req.precision ?? 'auto', hasVae = Boolean(req.vaeBytes || req.downloadVae);
-    const vaeCacheable = !hasVae || Boolean(req.vaeId) || Boolean(req.vaeBytes);
-    const key = `${req.modelId}|${hasVae ? 1 : 0}|${req.vaeId ?? ''}|${req.backend}|${precision}`;
-    const vaeRef = req.vaeBytes ?? null;
+    this.#loadCtrl?.abort(); this.#loadCtrl = null;
+    const precision = req.precision ?? 'auto', hasVae = Boolean(req.vaeBytes || req.downloadVae), vaeCacheable = !hasVae || Boolean(req.vaeId) || Boolean(req.vaeBytes);
+    const key = `${req.modelId}|${hasVae ? 1 : 0}|${req.vaeId ?? ''}|${req.backend}|${precision}`, vaeRef = req.vaeBytes ?? null;
     if (this.#handle && vaeCacheable && this.#key === key && this.#vaeBytesRef === vaeRef && !this.#activeOps.has(this.#handle)) {
-      if (req.solver || req.denoiseSteps !== undefined) {
-        this.#handle.setSampleConfig({ solver: req.solver, denoiseSteps: req.denoiseSteps });
-        this.#info.set(this.#handle.info());
-      }
-      this.#phase.set('ready');
-      return this.#handle;
+      if (req.solver || req.denoiseSteps !== undefined) (this.#handle.setSampleConfig({ solver: req.solver, denoiseSteps: req.denoiseSteps }), this.#info.set(this.#handle.info()));
+      return (this.#phase.set('ready'), this.#handle);
     }
     const ctrl = (this.#loadCtrl = new AbortController());
     try {
@@ -113,63 +98,57 @@ export class BrowserWorldEngine {
       if (seq !== this.#loadSeq) throw abort('Superseded');
       if (typeof mod.FoloWorld?.load !== 'function') throw new ApiError(501, 'world_wasm_unsupported', NO_WORLD_WASM, `Rebuild folo-wasm with ${BUILD_WASM_HINT}.`);
       this.#phase.set('weights');
-      const [buf, vaeBuf] = await Promise.all([
-        req.download(ctrl.signal),
-        req.vaeBytes ? Promise.resolve(req.vaeBytes) : req.downloadVae ? req.downloadVae(ctrl.signal) : Promise.resolve(null),
-      ]);
+      const [buf, vaeBuf] = await Promise.all([req.download(ctrl.signal), req.vaeBytes ? Promise.resolve(req.vaeBytes) : req.downloadVae ? req.downloadVae(ctrl.signal) : Promise.resolve(null)]);
       if (seq !== this.#loadSeq) throw abort('Superseded');
       this.#phase.set('compile');
-      const loadOpts: WorldLoadOptions = { backend: req.backend, precision, solver: req.solver, denoiseSteps: req.denoiseSteps, seed: req.seed ?? 0 };
+      const opts: WorldLoadOptions = { backend: req.backend, precision, solver: req.solver, denoiseSteps: req.denoiseSteps, seed: req.seed ?? 0 };
       const modelBytes = toUint8(buf), vaeBytes = vaeBuf ? toUint8(vaeBuf) : null;
       const world = vaeBytes
-        ? (typeof mod.FoloWorld.loadWithVae === 'function' ? await mod.FoloWorld.loadWithVae(modelBytes, vaeBytes, loadOpts) : await mod.FoloWorld.load(modelBytes, { ...loadOpts, vaeBytes }))
-        : await mod.FoloWorld.load(modelBytes, loadOpts);
+        ? (typeof mod.FoloWorld.loadWithVae === 'function' ? await mod.FoloWorld.loadWithVae(modelBytes, vaeBytes, opts) : await mod.FoloWorld.load(modelBytes, { ...opts, vaeBytes }))
+        : await mod.FoloWorld.load(modelBytes, opts);
       if (seq !== this.#loadSeq) { world.free(); throw abort('Superseded'); }
       this.#freeCurrent();
       this.#handle = world; this.#key = vaeCacheable ? key : null; this.#vaeBytesRef = vaeCacheable ? vaeRef : null;
       this.#info.set(world.info()); this.#phase.set('ready');
       return world;
     } catch (err) {
-      if (seq === this.#loadSeq) { this.#freeCurrent(); this.#info.set(null); this.#phase.set('idle'); }
+      if (seq === this.#loadSeq) (this.#freeCurrent(), this.#info.set(null), this.#phase.set('idle'));
       throw err;
     } finally { if (this.#loadCtrl === ctrl) this.#loadCtrl = null; }
   }
 
-  resetEnv(envId: string, seed = 0): Uint8Array { const h = this.#requireIdleHandle(), rgba = h.resetEnv(envId, seed); this.#info.set(h.info()); return rgba; }
-  resetRgba(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number, seed = 0): void { const h = this.#requireIdleHandle(); h.resetRgba(rgba, width, height, seed); this.#info.set(h.info()); }
+  resetEnv(envId: string, seed = 0): Uint8Array { const h = this.#reqIdle(), rgba = h.resetEnv(envId, seed); return (this.#info.set(h.info()), rgba); }
+  resetRgba(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number, seed = 0): void { const h = this.#reqIdle(); h.resetRgba(rgba, width, height, seed); this.#info.set(h.info()); }
   async step(action: WorldAction, options?: WorldStepOptions): Promise<WorldStepJsResult> {
-    const h = this.#requireHandle(); this.#beginOp(h);
+    const h = this.#req(); this.#beginOp(h);
     try { const res = await h.step(action, options); this.#assertLive(h); return res; } finally { this.#endOp(h); }
   }
-  setSampleConfig(options: WorldStepOptions): void { const h = this.#handle; if (h && !this.#activeOps.has(h)) { h.setSampleConfig(options); this.#info.set(h.info()); } }
-  fork(): number { return this.#requireIdleHandle().fork(); }
-  restore(snap: number): void { this.#requireIdleHandle().restore(snap); }
+  setSampleConfig(options: WorldStepOptions): void { const h = this.#handle; if (h && !this.#activeOps.has(h)) (h.setSampleConfig(options), this.#info.set(h.info())); }
+  fork(): number { return this.#reqIdle().fork(); }
+  restore(snap: number): void { this.#reqIdle().restore(snap); }
   dropSnapshot(snap: number): void { this.#handle?.dropSnapshot(snap); }
 
   /** Runs counterfactual branches using O(1) `fork()`/`restore()` without mutating the live session state. */
   async rollout(branches: WorldAction[][], options?: WorldStepOptions): Promise<{ branches: BrowserRolloutBranch[]; latencyMs: number }> {
-    const h = this.#requireHandle();
-    this.#beginOp(h);
+    const h = this.#req(); this.#beginOp(h);
     let snap: number | null = null;
     const t0 = performance.now(), out: BrowserRolloutBranch[] = [];
     try {
       snap = h.fork();
       for (let i = 0; i < branches.length; i++) {
-        this.#assertLive(h);
-        h.restore(snap);
+        this.#assertLive(h); h.restore(snap);
         const frames: { width: number; height: number; rgba: Uint8Array }[] = [], rewards: (number | null)[] = [], dones: (boolean | null)[] = [];
         for (const action of branches[i]!) {
           this.#assertLive(h);
           const res = await h.step(action, options);
           this.#assertLive(h);
-          frames.push({ width: res.width, height: res.height, rgba: res.rgba });
-          rewards.push(res.reward); dones.push(res.done);
+          frames.push({ width: res.width, height: res.height, rgba: res.rgba }); rewards.push(res.reward); dones.push(res.done);
         }
         out.push({ index: i, frames, rewards, dones });
       }
       return { branches: out, latencyMs: performance.now() - t0 };
     } finally {
-      try { if (snap !== null && this.#isHandleLive(h)) tryFree(() => h.restore(snap!)); }
+      try { if (snap !== null && this.#isLive(h)) tryFree(() => h.restore(snap!)); }
       finally { if (snap !== null) tryFree(() => h.dropSnapshot(snap!)); this.#endOp(h); }
     }
   }
@@ -177,14 +156,10 @@ export class BrowserWorldEngine {
   #freeCurrent(): void {
     const h = this.#handle;
     if (!h) return;
-    this.#handle = null; this.#key = null; this.#vaeBytesRef = null;
-    this.#releaseHandle(h);
+    this.#handle = this.#key = this.#vaeBytesRef = null;
+    if (this.#activeOps.has(h)) this.#pendingFree.add(h); else tryFree(() => h.free());
   }
-  dispose(): void {
-    this.#loadSeq++;
-    this.#loadCtrl?.abort(); this.#loadCtrl = null;
-    this.#freeCurrent(); this.#info.set(null); this.#phase.set('idle');
-  }
+  dispose(): void { this.#loadSeq++; this.#loadCtrl?.abort(); this.#loadCtrl = null; this.#freeCurrent(); this.#info.set(null); this.#phase.set('idle'); }
 }
 
 export { BrowserWorldEngine as WorldBrowserEngine };

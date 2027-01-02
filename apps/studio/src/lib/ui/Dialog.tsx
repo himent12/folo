@@ -1,7 +1,6 @@
 /** Native modal `<dialog>` with backdrop dismiss, focus return, dialog status region, and phone bottom-sheet drag. */
 import X from '$icons/x';
 import { bindable, createUniqueId, css, defaults, effect, onCleanup, signal, untrack } from 'fw';
-import { backdropClose } from './backdrop';
 import Button, { type ButtonProps } from './Button';
 import DialogStatusRegion from './DialogStatus';
 import { DialogStatus, provideStatus } from './feedback';
@@ -10,6 +9,29 @@ import Gate from './Gate';
 import { usePhone } from './internal';
 import { sheetDrag } from './sheetDrag';
 import SheetHandle from './SheetHandle';
+
+export const OPEN_GRACE_MS = 500, DOUBLE_CLICK_SLOP_PX = 16;
+let lastPtr: { x: number; y: number; up: number } | null = null, ptrBound = false;
+/** Modal `<dialog>` backdrop close handler that ignores drags starting inside and double-click opener spillovers. */
+export function backdropClose(dialog: () => HTMLDialogElement, close: () => void) {
+  if (!ptrBound && typeof document !== 'undefined') {
+    ptrBound = true;
+    const opts = { capture: true, passive: true };
+    document.addEventListener('pointerdown', (e) => (lastPtr = { x: e.clientX, y: e.clientY, up: Number.POSITIVE_INFINITY }), opts);
+    document.addEventListener('pointerup', () => lastPtr && (lastPtr.up = performance.now()), opts);
+  }
+  let opener: { x: number; y: number; at: number } | null = null, down = false, continuing = false;
+  return {
+    opened() { const now = performance.now(); opener = lastPtr && now - Math.min(lastPtr.up, now) < 250 ? { x: lastPtr.x, y: lastPtr.y, at: now } : null; },
+    onpointerdown(e: PointerEvent) {
+      const o = opener; opener = null;
+      continuing = !!o && performance.now() - o.at < OPEN_GRACE_MS && Math.hypot(e.clientX - o.x, e.clientY - o.y) <= DOUBLE_CLICK_SLOP_PX;
+      down = e.target === dialog() && !continuing;
+    },
+    onmousedown(e: MouseEvent) { if (continuing) e.preventDefault(); continuing = false; },
+    onclick(e: MouseEvent) { if (e.target === dialog() && down) close(); down = false; },
+  };
+}
 
 /** Standard dialog footer with optional hint/custom left slot, Cancel button, and gated primary action. */
 export function DialogFooter(props: {

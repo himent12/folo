@@ -7,9 +7,8 @@ import { motion } from '$lib/ui/motion';
 import { nearest, type Pt } from './downsample';
 import { logMinors, MAX_TICKS } from './domain';
 import { END_LABELS_MIN, memoPlaceEndLabels, MORE_ID, textMeasurer } from './endLabels';
-import { finiteXGrown } from './grown';
 import {
-  capInPlotOf, dashOf, endMarkInk, endRadius, endsOf, eventOf, futureOf, inkOf, latest, LIVE_GROW, marginOf,
+  capInPlotOf, dashOf, endMarkInk, endRadius, endsOf, eventOf, finiteXGrown, futureOf, inkOf, latest, LIVE_GROW, marginOf,
   markOf, memoPathsOf, mergesOf, paintOrder, patternOf, placedEndsOf, seriesSummary, strokeWidth, swatchDash,
   xExtentOf, xTicksOf, yExtentOf, yFormatOf, yTicksOf,
   type Future, type Marker, type Scale, type Series, type XMark,

@@ -1,5 +1,4 @@
-// Live benchmark view (`LiveBench`): subscribes to SSE before loading benchmark/entries/loops and keeps leaderboard
-// and loop ordering consistent across concurrent events, resyncs, and mutations.
+// Live benchmark view (`LiveBench`): subscribes to SSE before loading benchmark/entries/loops and keeps leaderboard ordering consistent.
 import { signal, untrack } from 'fw';
 import { BENCH_FEATURE, rankEntries } from '../bench/rules';
 import { hub } from './index';
@@ -13,17 +12,10 @@ const byCreatedDesc = (a: BenchLoop, b: BenchLoop) => b.created.localeCompare(a.
 
 /** Reactive live view of a vision benchmark, its ranked entries, and its self-improvement loops. */
 export class LiveBench extends LiveBase {
-  #bench = signal<Bench | undefined>(undefined);
-  #entries = signal<BenchEntry[]>([]);
-  #loops = signal<BenchLoop[]>([]);
-  #resyncError = signal<unknown>(undefined);
-  #listed = signal(false);
-
-  get bench(): Bench | undefined { return this.#bench.get(); }
-  get entries(): BenchEntry[] { return this.#entries.get(); }
-  get loops(): BenchLoop[] { return this.#loops.get(); }
-  get resyncError(): unknown { return this.#resyncError.get(); }
-  get listed(): boolean { return this.#listed.get(); }
+  #bench = signal<Bench | undefined>(undefined); #entries = signal<BenchEntry[]>([]); #loops = signal<BenchLoop[]>([]);
+  #resyncError = signal<unknown>(undefined); #listed = signal(false);
+  get bench(): Bench | undefined { return this.#bench.get(); } get entries(): BenchEntry[] { return this.#entries.get(); }
+  get loops(): BenchLoop[] { return this.#loops.get(); } get resyncError(): unknown { return this.#resyncError.get(); } get listed(): boolean { return this.#listed.get(); }
 
   #seq = 0; #loaded = 0; #heard = new Map<string, number>();
   #inflight = new Set<{ sent: number; entries: Map<string, BenchEntry | null>; loops: Map<string, BenchLoop | null> }>();
@@ -45,8 +37,7 @@ export class LiveBench extends LiveBase {
 
         const load = async () => {
           if (sess.closed) return;
-          const [my, seq] = [++issued, this.entitySeq];
-          const flight = { sent: ++this.#seq, entries: new Map<string, BenchEntry | null>(), loops: new Map<string, BenchLoop | null>() };
+          const [my, seq] = [++issued, this.entitySeq], flight = { sent: ++this.#seq, entries: new Map<string, BenchEntry | null>(), loops: new Map<string, BenchLoop | null>() };
           this.#inflight.add(flight);
           try {
             const [bench, entries, loops] = await Promise.all([api.bench(benchId, sess.signal), api.benchEntries(benchId, sess.signal), api.benchLoops(benchId, sess.signal)]);
@@ -55,8 +46,7 @@ export class LiveBench extends LiveBase {
             if (this.entitySeq === seq || !this.bench) this.#bench.set(bench);
             this.#entries.set(rankEntries(applyById(entries, flight.entries)));
             this.#loops.set(applyById(loops, flight.loops).sort(byCreatedDesc));
-            this.#loaded = flight.sent; this.loading = false; this.#listed.set(true); this.error = undefined; this.#resyncError.set(undefined);
-            sess.noteLoaded();
+            this.#loaded = flight.sent; this.loading = false; this.#listed.set(true); this.error = undefined; this.#resyncError.set(undefined); sess.noteLoaded();
           } catch (e) { if (!sess.closed && my >= applied) throw e; } finally { this.#inflight.delete(flight); }
         };
 
@@ -90,7 +80,6 @@ export class LiveBench extends LiveBase {
 
   mark = (): number => this.#seq;
   act = (call: () => Promise<Bench>): Promise<Bench> => this.actItem(call, () => this.bench, (b) => this.#bench.set(b));
-
   #put<T extends { id: string }>(kind: 'entries' | 'loops', sig: { get(): T[]; set(v: T[]): void }, sort: (xs: T[]) => T[], item: T, since: number) {
     for (const f of this.#inflight) { const m = f[kind] as Map<string, T | null>; if (f.sent <= since && !m.has(item.id)) m.set(item.id, item); }
     if ((this.#heard.get(item.id) ?? 0) <= since && this.#loaded <= since) sig.set(sort(applyById(sig.get(), [[item.id, item]])));

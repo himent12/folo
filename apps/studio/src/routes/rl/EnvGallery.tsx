@@ -17,8 +17,7 @@ import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import { toast } from '$lib/ui/toast';
-import { CardClasses, CardSkeletons, cardList } from './Controls';
-import { DIFFICULTY_LABEL, DIFFICULTY_TONE, formatActionSpace, type EnvSourceFilter } from './state';
+import { CardClasses, CardSkeletons, cardList, DIFFICULTY_LABEL, DIFFICULTY_TONE, formatActionSpace, type EnvSourceFilter } from './Controls';
 
 const FILTER_OPTIONS: { value: EnvSourceFilter; label: string }[] = [
   { value: 'all', label: 'All' }, { value: 'agent', label: 'Agent-generated' }, { value: 'builtin', label: 'Built-in' },

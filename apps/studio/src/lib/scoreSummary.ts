@@ -83,3 +83,16 @@ export function modelChoices<M extends Pick<Model, 'id' | 'name' | 'created' | '
   const rest = unranked.map((m) => ({ m, c: ctxOf(m) })).sort((a, b) => order(a.c) - order(b.c) || groupKey(a.c).localeCompare(groupKey(b.c)) || a.m.name.localeCompare(b.m.name));
   return [...groups.flatMap((g) => g.items.map((m) => choice(m, g.ctx))), ...rest.map(({ m, c }) => choice(m, c))];
 }
+
+/** Identifies best / joint-best values in comparable groups and expands decimals to distinguish runners-up. */
+export interface BestMark { best: Set<number>; joint: boolean; decimals: number }
+export function bestMark(values: readonly (number | null | undefined)[], decimals = 3, max = 6): BestMark {
+  const finite = values.flatMap((v, i) => (v != null && Number.isFinite(v) ? [{ v, i }] : []));
+  const top = finite.length >= 2 ? Math.max(...finite.map((f) => f.v)) : 0;
+  if (!(top > 0)) return { best: new Set(), joint: false, decimals };
+  const best = new Set(finite.filter((f) => f.v === top).map((f) => f.i)), rest = finite.filter((f) => f.v !== top).map((f) => f.v);
+  let d = decimals;
+  while (d < max && rest.some((v) => v.toFixed(d) === top.toFixed(d))) d++;
+  return { best, joint: best.size > 1, decimals: d };
+}
+export const bestWord = (m: Pick<BestMark, 'joint'>) => (m.joint ? 'joint best' : 'best');

@@ -38,7 +38,7 @@ import Viewfinder from '$lib/ui/Viewfinder';
 import { NAME_RE, suggestName, uniqueName } from '../datasets/AddDatasetDialog';
 import { labelUnavailable, usePhone } from '../routeUi';
 import { distinctClips, hasModelProposals, hasVideoProvenance } from './Provenance';
-import { whyNothingAdded, type Uploads } from './UploadStatus';
+import { whyNothingAdded, type Uploads } from './ImagesArea';
 import { images, leftOutText } from './words';
 
 export { labelUnavailable };

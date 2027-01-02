@@ -7,8 +7,7 @@ import { computed, createUniqueId, css, defaults, effect, Index, onCleanup, sign
 import { classColor } from '$lib/design/tokens';
 import { prefs } from '$lib/prefs';
 import { observeResize } from '$lib/ui/internal';
-import { FLOOR, rampShare, sharePct } from './confusionInk';
-import { rampFlip } from './rampInk';
+import { FLOOR, rampFlip, rampShare, sharePct } from './rampInk';
 import { canDismissChartOnEscape } from './pin';
 
 interface OverviewGeometry { cell: number; gap: number; size: number }

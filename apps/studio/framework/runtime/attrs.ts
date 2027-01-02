@@ -6,16 +6,10 @@ import { eventOf } from './names';
 
 const UNSET = {}, XLINK_NS = 'http://www.w3.org/1999/xlink', HTML_NS = 'http://www.w3.org/1999/xhtml';
 const isXlink = (k: string) => k.startsWith('xlink:'), isEventKey = (k: string) => k.length > 2 && k[0] === 'o' && k[1] === 'n';
-const ALIASES: Record<string, string> = Object.assign(
-  Object.create(null),
-  Object.fromEntries('formNoValidate isMap noModule playsInline readOnly defaultValue defaultChecked srcObject noValidate allowFullscreen disablePictureInPicture disableRemotePlayback'.split(' ').map((p) => [p.toLowerCase(), p])),
-);
-
+const ALIASES: Record<string, string> = Object.assign(Object.create(null), Object.fromEntries('formNoValidate isMap noModule playsInline readOnly defaultValue defaultChecked srcObject noValidate allowFullscreen disablePictureInPicture disableRemotePlayback'.split(' ').map((p) => [p.toLowerCase(), p])));
 const settersCache = new Map<string, Set<string>>();
 function setters(el: Element): Set<string> {
-  const key = el.getAttribute('is') || el.nodeName;
-  let set = settersCache.get(key);
-  if (set !== undefined) return set;
+  const key = el.getAttribute('is') || el.nodeName; let set = settersCache.get(key); if (set !== undefined) return set;
   settersCache.set(key, (set = new Set()));
   for (let proto: object | null = el; proto !== null && proto !== Element.prototype; proto = Object.getPrototypeOf(proto)) {
     const desc = Object.getOwnPropertyDescriptors(proto);
@@ -36,15 +30,10 @@ export function setValue(el: Element, value: unknown): void {
   if (e.__value === (e.__value = value ?? undefined) || ((e.value as unknown) === value && (value !== 0 || el.nodeName !== 'PROGRESS'))) return;
   e.value = (value ?? '') as string;
 }
-export function setChecked(el: Element, value: unknown): void {
-  const e = el as HTMLInputElement & { __checked?: unknown };
-  if (e.__checked !== (e.__checked = value ?? undefined)) e.checked = value as boolean;
-}
+export function setChecked(el: Element, value: unknown): void { const e = el as HTMLInputElement & { __checked?: unknown }; if (e.__checked !== (e.__checked = value ?? undefined)) e.checked = value as boolean; }
 export const attr = (el: Element, name: string, fn: () => unknown) => renderEffect<unknown>((prev) => { const v = fn(); if (v !== prev) setAttribute(el, name, v); return v; }, UNSET);
 export const prop = (el: Element, name: string, fn: () => unknown) => renderEffect<unknown>((prev) => {
-  const v = fn();
-  if (v !== prev) { if (name === 'value') setValue(el, v); else if (name === 'checked') setChecked(el, v); else (el as any)[name] = v; }
-  return v;
+  const v = fn(); if (v !== prev) { if (name === 'value') setValue(el, v); else if (name === 'checked') setChecked(el, v); else (el as any)[name] = v; } return v;
 }, UNSET);
 
 /** `class` values as Svelte 5 takes them: strings, numbers, arrays, and clsx-style objects. */
@@ -74,7 +63,6 @@ export function toClass(value: unknown, scope: string | undefined, directives?: 
   }
   return c === '' ? null : c;
 }
-
 function classUpdater(el: Element, scope: string | undefined) {
   let prevValue: string | undefined, prevDirs: Record<string, unknown> | undefined;
   return (raw: unknown, d: Record<string, unknown> | undefined) => {
@@ -95,10 +83,8 @@ type Styles = Record<string, unknown>;
 type StyleCached = HTMLElement & { $$style?: unknown };
 const kebab = new Map<string, string>();
 const cssName = (k: string) => k.charCodeAt(0) === 45 || !/[A-Z]/.test(k) ? k : (kebab.get(k) ?? (kebab.set(k, k.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())), kebab.get(k)!));
-const hasStyleValue = (v: unknown) => v != null && v !== '';
-const toCssName = (name: string) => (name[0] !== '-' || name[1] !== '-' ? name.toLowerCase() : name);
-const appendStyles = (styles: Styles | undefined, imp: boolean) =>
-  !styles ? '' : Object.keys(styles).filter((k) => hasStyleValue(styles[k])).map((k) => ` ${k}: ${styles[k]}${imp ? ' !important;' : ';'}`).join('');
+const hasStyleValue = (v: unknown) => v != null && v !== '', toCssName = (name: string) => (name[0] !== '-' || name[1] !== '-' ? name.toLowerCase() : name);
+const appendStyles = (styles: Styles | undefined, imp: boolean) => !styles ? '' : Object.keys(styles).filter((k) => hasStyleValue(styles[k])).map((k) => ` ${k}: ${styles[k]}${imp ? ' !important;' : ';'}`).join('');
 
 function toStyle(value: unknown, styles?: Styles, important?: Styles): string | null {
   if (!styles && !important) return value == null ? null : String(value);
@@ -122,57 +108,39 @@ function toStyle(value: unknown, styles?: Styles, important?: Styles): string | 
   out = (out + appendStyles(styles, false) + appendStyles(important, true)).trim();
   return out === '' ? null : out;
 }
-
 function updateStyles(el: HTMLElement, prev?: Styles, next?: Styles, prevImp?: Styles, nextImp?: Styles): void {
   const s = el.style, hasImp = !!(prevImp || nextImp);
   const drop = (k: string) => { if (!hasStyleValue(next?.[k]) && !hasStyleValue(nextImp?.[k])) s.removeProperty(k); };
   const dropPrev = () => { if (prev) for (const k in prev) if ((hasImp || next === undefined || !(k in next)) && hasStyleValue(prev[k])) drop(k); };
   if (hasImp) { dropPrev(); if (prevImp) for (const k in prevImp) if (hasStyleValue(prevImp[k])) drop(k); }
   if (next) for (const k in next) {
-    const v = next[k];
-    if (hasStyleValue(nextImp?.[k])) continue;
+    const v = next[k]; if (hasStyleValue(nextImp?.[k])) continue;
     if (!hasStyleValue(v)) { if (!hasImp && prev?.[k] !== v) drop(k); continue; }
     if (hasStyleValue(prevImp?.[k]) || !hasStyleValue(prev?.[k]) || prev![k] !== v) s.setProperty(k, String(v), undefined);
   }
   if (nextImp) for (const k in nextImp) if (hasStyleValue(nextImp[k]) && (!hasStyleValue(prevImp?.[k]) || prevImp![k] !== nextImp[k])) s.setProperty(k, String(nextImp[k]), 'important');
   if (!hasImp) dropPrev();
 }
-
 /** Svelte's `set_style`: writes `cssText` on first apply or base change, `setProperty` for directive updates. */
 export function setStyle(el: Element, value: unknown, prev: Styles | undefined, next: Styles | undefined, prevImportant?: Styles, nextImportant?: Styles): void {
   const e = el as StyleCached;
-  if (!('$$style' in e) || e.$$style !== value) {
-    const text = toStyle(value, next, nextImportant);
-    if (text == null) el.removeAttribute('style'); else e.style.cssText = text;
-    e.$$style = value; return;
-  }
+  if (!('$$style' in e) || e.$$style !== value) { const text = toStyle(value, next, nextImportant); if (text == null) el.removeAttribute('style'); else e.style.cssText = text; e.$$style = value; return; }
   if (prev || next || prevImportant || nextImportant) updateStyles(e, prev, next, prevImportant, nextImportant);
 }
 export const setStyleProp = (el: Element, prop: string, value: unknown, important?: boolean) => { if (hasStyleValue(value)) (el as HTMLElement).style.setProperty(prop, String(value), important ? 'important' : undefined); };
 export function styleProp(el: Element, prop: string, fn: () => unknown, important?: boolean): void {
   const style = (el as HTMLElement).style, priority = important ? 'important' : undefined;
-  renderEffect<string | null>((prev) => {
-    const raw = fn(), v = hasStyleValue(raw) ? String(raw) : null;
-    if (v !== prev) { if (v === null) style.removeProperty(prop); else style.setProperty(prop, v, priority); }
-    return v;
-  }, null);
+  renderEffect<string | null>((prev) => { const raw = fn(), v = hasStyleValue(raw) ? String(raw) : null; if (v !== prev) { if (v === null) style.removeProperty(prop); else style.setProperty(prop, v, priority); } return v; }, null);
 }
-
 function styleUpdater(el: Element) {
   let prev: Styles | undefined, prevImp: Styles | undefined;
   return (raw: unknown, dirs: Styles | undefined, imp: Styles | undefined) => {
     let value: unknown = raw === false ? null : raw, next = dirs;
-    if (raw !== null && typeof raw === 'object') {
-      const o: Styles = {};
-      for (const k in raw as Styles) { const v = (raw as Styles)[k]; o[cssName(k)] = v === false ? undefined : v; }
-      value = ''; next = dirs === undefined ? o : Object.assign(o, dirs);
-    }
+    if (raw !== null && typeof raw === 'object') { const o: Styles = {}; for (const k in raw as Styles) { const v = (raw as Styles)[k]; o[cssName(k)] = v === false ? undefined : v; } value = ''; next = dirs === undefined ? o : Object.assign(o, dirs); }
     setStyle(el, value, prev, next, prevImp, imp); prev = next; prevImp = imp;
   };
 }
-export const bindStyle = (el: Element, value: (() => StyleValue) | string | null, dirs?: () => Styles, important?: () => Styles) => {
-  const apply = styleUpdater(el); renderEffect(() => apply(typeof value === 'function' ? value() : value, dirs?.(), important?.()));
-};
+export const bindStyle = (el: Element, value: (() => StyleValue) | string | null, dirs?: () => Styles, important?: () => Styles) => { const apply = styleUpdater(el); renderEffect(() => apply(typeof value === 'function' ? value() : value, dirs?.(), important?.())); };
 
 const SKIP = new Set(['children', 'ref', '$$scope']);
 const STANDARD_EVENTS = new Set('compositionstart compositionupdate compositionend touchcancel transitionstart transitionrun transitioncancel animationiteration gotpointercapture lostpointercapture'.split(' '));
@@ -180,9 +148,7 @@ function normalizePropKey(el: Element, key: string): string {
   if (isEventKey(key)) { const low = key.slice(2).toLowerCase(), ev = eventOf(low); if (DELEGATED.has(ev.type) || STANDARD_EVENTS.has(ev.type) || 'on' + ev.type in el) return 'on' + low; }
   return key;
 }
-const clearDelegated = (el: Element, type: string, handler: unknown) => {
-  if (handler !== undefined && (el as unknown as Record<string, unknown>)['$$' + type] === handler) setDelegated(el, type, undefined);
-};
+const clearDelegated = (el: Element, type: string, handler: unknown) => { if (handler !== undefined && (el as unknown as Record<string, unknown>)['$$' + type] === handler) setDelegated(el, type, undefined); };
 
 /** Internal: reactively applies `{...props}` to `el`, preserving scope class and `class:`/`style:` directives. */
 export function spread(el: Element, props: object | (() => object), scope?: string, dirs?: () => Record<string, unknown> | undefined, styleDirs?: () => Record<string, unknown>, styleImportant?: () => Record<string, unknown>): void {
@@ -214,10 +180,8 @@ export function spread(el: Element, props: object | (() => object), scope?: stri
       if ((key === 'value' && el.nodeName !== 'OPTION') || key === 'checked') {
         const inp = el as HTMLInputElement & { __value?: unknown }, isVal = key === 'value';
         if (value == null) {
-          const def = isVal ? inp.defaultValue : inp.defaultChecked;
-          inp.removeAttribute(key); (inp as any)[isVal ? 'defaultValue' : 'defaultChecked'] = def;
-          (inp as any)[key] = prev[key] === undefined ? def : isVal ? '' : false;
-          if (isVal) inp.__value = undefined;
+          const def = isVal ? inp.defaultValue : inp.defaultChecked; inp.removeAttribute(key); (inp as any)[isVal ? 'defaultValue' : 'defaultChecked'] = def;
+          (inp as any)[key] = prev[key] === undefined ? def : isVal ? '' : false; if (isVal) inp.__value = undefined;
         } else if (isVal) setValue(el, value); else inp.checked = !!value;
         continue;
       }
@@ -236,17 +200,12 @@ export function spread(el: Element, props: object | (() => object), scope?: stri
 export interface Bindable<T> { get(): T; set(v: T): void }
 /** A ref: a callback or a signal-like object set to the element (and cleared to `undefined` on teardown). */
 export type Ref<T> = ((el: T) => void) | { set(v: T | undefined): void; peek?(): unknown } | null | undefined;
-export function ref<T>(el: T, r: Ref<T>): void {
-  if (typeof r === 'function') r(el);
-  else if (r != null) { r.set(el); onCleanup(() => { if (r.peek === undefined || r.peek() === el) r.set(undefined); }); }
-}
-
+export function ref<T>(el: T, r: Ref<T>): void { if (typeof r === 'function') r(el); else if (r != null) { r.set(el); onCleanup(() => { if (r.peek === undefined || r.peek() === el) r.set(undefined); }); } }
 /** A Svelte action: `(node, param) => { update?(param), destroy?() }`. */
 export type Action<E extends Element = HTMLElement, P = undefined> = (node: E, param: P) => void | ActionReturn<P>;
 export interface ActionReturn<P = undefined> { update?: (param: P) => void; destroy?: () => void }
 // eslint-disable-next-line no-self-compare
 const safeNotEqual = (a: unknown, b: unknown) => (a != a ? b == b : a !== b || (a !== null && typeof a === 'object') || typeof a === 'function');
-
 export function use<E extends Element, P>(el: E, action: Action<E, P>, param?: () => P): void {
   effectNow(() => {
     const payload = untrack(() => action(el, param?.() as P)) || {};
@@ -269,7 +228,6 @@ const isNumberLike = (i: HTMLInputElement) => i.type === 'number' || i.type === 
 const readInput = (i: HTMLInputElement) => (isNumberLike(i) ? toNumber(i.value) : i.value);
 const optionValue = (o: HTMLOptionElement) => ('__value' in o ? (o as HTMLOptionElement & { __value: unknown }).__value : o.value);
 type SelectEl = HTMLSelectElement & { __value?: unknown };
-
 function selectOption(select: HTMLSelectElement, value: unknown, mounting = false): void {
   if (select.multiple) { if (Array.isArray(value)) for (const o of select.options) o.selected = value.includes(optionValue(o)); return; }
   for (const o of select.options) if (Object.is(optionValue(o), value)) { o.selected = true; return; }
@@ -281,7 +239,6 @@ function initSelect(select: SelectEl): void {
   observer.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ['value'] });
   onCleanup(() => observer.disconnect());
 }
-
 export function bindValue(el: Element, sig: Bindable<unknown>): void {
   if (el.nodeName === 'SELECT') {
     const select = el as SelectEl; let mounting = true;
@@ -291,8 +248,7 @@ export function bindValue(el: Element, sig: Bindable<unknown>): void {
       sig.set(value); select.__value = value;
     });
     effectNow(() => {
-      let value = sig.get();
-      selectOption(select, value, mounting);
+      let value = sig.get(); selectOption(select, value, mounting);
       if (mounting && value === undefined) { const o = select.options[select.selectedIndex]; if (o) { value = optionValue(o); untrack(() => sig.set(value)); } }
       select.__value = value; mounting = false;
     });
@@ -304,8 +260,7 @@ export function bindValue(el: Element, sig: Bindable<unknown>): void {
   renderEffect(() => {
     const value = sig.get();
     if ((isNumberLike(input) && value === toNumber(input.value)) || (input.type === 'date' && !value && !input.value)) return;
-    const next = value == null ? '' : String(value);
-    if (next !== input.value) input.value = next;
+    const next = value == null ? '' : String(value); if (next !== input.value) input.value = next;
   });
 }
 export function selectValue(select: Element, fn: () => unknown): void {
@@ -314,24 +269,21 @@ export function selectValue(select: Element, fn: () => unknown): void {
   initSelect(el);
 }
 export function bindChecked(el: Element, sig: Bindable<boolean>): void {
-  const input = el as HTMLInputElement;
-  on(input, 'change', () => sig.set(input.checked));
+  const input = el as HTMLInputElement; on(input, 'change', () => sig.set(input.checked));
   if (untrack(() => sig.get()) == null) sig.set(input.checked);
   renderEffect(() => { input.checked = !!sig.get(); });
 }
 export function bindGroup(el: Element, sig: Bindable<unknown>, value: () => unknown): void {
   const input = el as HTMLInputElement, isCheckbox = input.type === 'checkbox';
   on(input, 'change', () => {
-    const v = value();
-    if (!isCheckbox) { if (input.checked) sig.set(v); return; }
+    const v = value(); if (!isCheckbox) { if (input.checked) sig.set(v); return; }
     const list = (untrack(() => sig.get()) as unknown[] | undefined) ?? [];
     sig.set(input.checked ? (list.includes(v) ? list : [...list, v]) : list.filter((x) => x !== v));
   });
   renderEffect(() => { const g = sig.get(), v = value(); input.checked = isCheckbox ? Array.isArray(g) && g.includes(v) : Object.is(g, v); });
 }
 export function bindOpen(el: Element, sig: Bindable<boolean>): void {
-  const e = el as HTMLDetailsElement;
-  on(e, el.nodeName === 'DIALOG' ? 'close' : 'toggle', () => sig.set(e.open));
+  const e = el as HTMLDetailsElement; on(e, el.nodeName === 'DIALOG' ? 'close' : 'toggle', () => sig.set(e.open));
   renderEffect(() => { const open = !!sig.get(); if (e.open !== open) e.open = open; });
 }
 

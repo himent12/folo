@@ -21,11 +21,9 @@ import ModelsTab from './world/ModelsTab';
 import PlaygroundTab from './world/PlaygroundTab';
 import RlLab from './world/RlLab';
 import RunsTab from './world/RunsTab';
-import type { WorldPlaygroundTarget } from './world/WorldRunDetail';
-import type { RunCheckpointTarget } from './world/playgroundState';
+import type { RunCheckpointTarget, WorldPlaygroundTarget } from './world/worldCanvas';
 
 type WorldTab = 'playground' | 'datasets' | 'runs' | 'models' | 'rl';
-
 const VALID_TABS: readonly WorldTab[] = ['playground', 'datasets', 'runs', 'models', 'rl'];
 const TERMINAL_RUN_STATUS = new Set(['completed', 'failed', 'stopped']);
 const parseTab = (raw: string | null): WorldTab => readEnum(raw, VALID_TABS, 'playground');
@@ -36,7 +34,6 @@ const parseRunTarget = (q: URLSearchParams): RunCheckpointTarget | null => {
 
 export default function World() {
   setCrumbs({ label: 'World Models' });
-
   const tab = signal<WorldTab>(parseTab(untrack(() => router.route.query.get('tab'))));
   const queryModelId = signal<string | null>(untrack(() => router.route.query.get('model')));
   const queryRunTarget = signal<RunCheckpointTarget | null>(untrack(() => parseRunTarget(router.route.query)));
@@ -95,14 +92,12 @@ export default function World() {
 
   const onPlaygroundModelSelect = (id: string) => { if (queryRunTarget.peek() !== null || (queryModelId.peek() !== null && queryModelId.peek() !== id)) selectTab('playground', { kind: 'model', modelId: id }); };
   const onPlaygroundRunCheckpointSelect = (checkpoint: WorldCheckpointKind) => { const cur = queryRunTarget.peek(); if (cur && cur.checkpoint !== checkpoint) selectTab('playground', { kind: 'run', runId: cur.runId, checkpoint }); };
-
   const unsupported = computed(() => lacksFeature.get() || [envs.error, datasets.error, runs.error, models.error].some(isFeatureUnsupported));
   const facts = computed<string[] | null>(() => {
     if (unsupported.get() || !models.data || !datasets.data || !runs.data) return null;
     const active = runs.data.filter((x) => x.status === 'running' || x.status === 'queued').length;
     return [count(models.data.length, 'model'), count(datasets.data.length, 'dataset'), count(runs.data.length, 'run'), active ? `${active} active` : ''].filter(Boolean);
   });
-
   const tabs = computed<Tab<WorldTab>[]>(() => [
     { value: 'playground', label: 'Playground' },
     { value: 'datasets', label: 'Datasets', meta: datasets.data ? String(datasets.data.length) : undefined },
@@ -112,11 +107,9 @@ export default function World() {
   ]);
 
   return (
-    <Page
-      title="World Models"
+    <Page title="World Models"
       sub={tab.get() === 'rl' ? 'Train a policy in a learned world and compare it on held-out simulator episodes.' : facts.get() ? () => <span class="num">{facts.get()!.join(' · ')}</span> : undefined}
-      subPhone={tab.get() === 'rl' ? 'Train a policy and replay its decisions.' : facts.get() ? () => <span class="num">{facts.get()!.slice(0, 2).join(' · ')}</span> : undefined}
-    >
+      subPhone={tab.get() === 'rl' ? 'Train a policy and replay its decisions.' : facts.get() ? () => <span class="num">{facts.get()!.slice(0, 2).join(' · ')}</span> : undefined}>
       {unsupported.get() ? (
         <Panel pad="none"><EmptyState icon={Globe} title="World models are not enabled on this server" description="Connect to a server that supports the `world_models` feature." actions={() => <Button icon={ArrowLeft} href={href('/playground')}>Back to Playground</Button>} /></Panel>
       ) : (

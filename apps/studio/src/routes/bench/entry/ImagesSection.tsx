@@ -22,11 +22,11 @@ import Select from '$lib/ui/Select';
 import Skeleton from '$lib/ui/Skeleton';
 import { dominantAspect } from '$lib/ui/TileGrid';
 import { tooltip } from '$lib/ui/tooltip';
-import { bestF1Conf, imagesShownText, imagesText } from '../words';
 import {
   exportBenchErrorsCsv, exportBenchErrorsJson, filterAndSortImages, hasBenchErrorRows, summarizeGalleryErrors,
   type ErrorFilter, type ErrorSort, type ImageDiagnostics, type Outcome,
-} from './errorExport';
+} from '../export';
+import { bestF1Conf, imagesShownText, imagesText } from '../words';
 import { usePhone } from '../../routeUi';
 
 export const GALLERY_PAGE = 24;

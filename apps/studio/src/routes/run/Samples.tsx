@@ -6,6 +6,7 @@ import { batch, computed, css, effect, For, Index, MediaQuery, signal, untrack }
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { Box, RunSamples, Sample, ScoredBox } from '$lib/api/types';
+import { matchImage } from '$lib/bench/match';
 import { media } from '$lib/design/tokens';
 import DatasetImage from '$lib/detect/DatasetImage';
 import { scoresTitle } from '$lib/evaluated';
@@ -18,8 +19,31 @@ import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select.tsx';
 import Skeleton from '$lib/ui/Skeleton';
 import Slider from '$lib/ui/Slider';
-import { reviewSample, sampleOrders, selectSamples, type ReviewedSample, type SampleFilter, type SampleSort } from './sampleErrors';
 import { usePhone } from '../routeUi';
+
+export type SampleFilter = 'all' | 'fp' | 'fn' | 'tp';
+export type SampleSort = 'order' | 'worst' | 'fp' | 'fn';
+export type ReviewedSample = Sample & { fp: number; fn: number; tp: number; meanIou: number | null };
+export const sampleOrders: { value: SampleSort; label: string }[] = [
+  { value: 'order', label: 'Original order' }, { value: 'worst', label: 'Worst errors' },
+  { value: 'fp', label: 'Most false positives' }, { value: 'fn', label: 'Most misses' },
+];
+const validBox = (b: Box) => Number.isFinite(b.x1) && Number.isFinite(b.y1) && Number.isFinite(b.x2) && Number.isFinite(b.y2) && b.x2 > b.x1 && b.y2 > b.y1;
+
+/** Scores one validation sample at `confidence` (malformed predictions above threshold still count as FP). */
+export function reviewSample(sample: Sample, confidence: number): ReviewedSample {
+  const truth = sample.truth.filter(validBox), kept = sample.pred.filter((p) => Number.isFinite(p.score) && p.score >= confidence), pred = kept.filter(validBox);
+  const { missed, detections } = matchImage(truth, pred), tp = truth.length - missed;
+  return { ...sample, truth, pred, tp, fp: kept.length - tp, fn: missed, meanIou: tp ? detections.reduce((sum, box) => sum + box.iou, 0) / tp : null };
+}
+
+/** Filters and sorts reviewed samples worst-first (misses then lower IoU break ties), preserving server order on ties. */
+export function selectSamples(samples: ReviewedSample[], filter: SampleFilter, sort: SampleSort) {
+  const selected = samples.filter((s) => filter === 'all' || s[filter] > 0), errors = (s: ReviewedSample) => s.fp + s.fn, iouKey = (s: ReviewedSample) => s.meanIou ?? (errors(s) ? 0 : 2);
+  if (sort === 'worst') return selected.sort((a, b) => errors(b) - errors(a) || b.fn - a.fn || iouKey(a) - iouKey(b));
+  if (sort === 'fp' || sort === 'fn') return selected.sort((a, b) => b[sort] - a[sort] || errors(b) - errors(a));
+  return selected;
+}
 
 interface SamplesProps {
   runId: string; classes: string[]; epochsDone: number; title?: string;

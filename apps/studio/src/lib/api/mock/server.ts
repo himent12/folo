@@ -1,8 +1,7 @@
 // Mock server base: scenarios, throughput table, shared state, scheduler, and System / Datasets / Models / Cloud endpoints.
-
 import { ApiError, f16FileName, onnxFileName } from '../client';
 import {
-  FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE,
+  FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE, FEATURE_WORLD_MODELS, RL_FEATURE,
   type Arch, type BenchmarkReport, type BenchmarkRequest, type Capabilities, type CloudConnection, type CloudInstance,
   type CloudOffer, type CloudOfferList, type CloudProvider, type Confidence, type ConnectCloud, type CreateDataset,
   type CreateSyntheticDataset, type Dataset, type DatasetImages, type DatasetImagesQuery, type DatasetIssues,
@@ -17,8 +16,6 @@ import { f1 } from '../../bench/score';
 import { CLOUD_SPOT_RESUME_FEATURE, COLAB_SWARM_FEATURE } from '../../cloud';
 import { LABEL_FEATURE } from '../../label';
 import { closeMosaicEpochs, isActiveRunStatus } from '../progress';
-import { RL_FEATURE } from '../rlTypes';
-import { FEATURE_WORLD_MODELS } from '../worldTypes';
 import { compute, REF_CPU, REF_STARTUP_S, referenceRates, referenceSpread, referenceVram } from '$lib/reference';
 import { MockBench } from './bench';
 import { COLAB_OFFERS, GCP_OFFERS, instanceAt, parseRemoteUrl, PROVIDERS, REMOTE_OFFER, RUNPOD_OFFERS, secretHint, seedConnection } from './cloud';
@@ -34,15 +31,12 @@ import { MockWorld } from './world';
 
 export { sleep } from './util';
 
-// ---------- scenarios & capabilities ----------
-
 export type Scenario =
   | 'normal' | 'empty' | 'error' | 'loading' | 'oom' | 'gpu-unplugged' | 'short-run'
   | 'tensor-cores-off' | 'no-tensor-cores' | 'finishing' | 'train-split' | 'long-dataset-name' | 'no-throughput'
   | 'amp-refused' | 'stale' | 'stale-lists' | 'no-wasm' | 'no-labeling' | 'all-agents'
   | 'no-bench' | 'bench-agent-fails' | 'bench-loop-gen0' | 'bench-failed-only'
-  | 'no-world' | 'no-rl'
-  | 'cloud-none' | 'cloud-off' | 'cloud-trouble' | 'cloud-training' | 'cloud-upload';
+  | 'no-world' | 'no-rl' | 'cloud-none' | 'cloud-off' | 'cloud-trouble' | 'cloud-training' | 'cloud-upload';
 
 /** The `stale` scenario: how long the server answers before it stops. */
 export const STALE_AFTER = 3000;
@@ -52,53 +46,30 @@ export function capabilities(scenario: Scenario): Capabilities {
   const status = scenario === 'tensor-cores-off' ? 'off (not requested: FOLO_GPU_TENSOR_CORES=1 or --tensor-cores)'
     : scenario === 'no-tensor-cores' ? `off: ${GPU_NAME} (Dx12) has no cooperative matrices in wgpu` : null;
   return {
-    device: 'gpu:0', shader_f16: true,
-    tensor_cores: { available: scenario !== 'no-tensor-cores', enabled: status === null, reason: status },
-    amp: status === null ? { available: true, reason: null } : {
-      available: false,
-      reason: `mixed-precision training (amp) needs a GPU with tensor cores (f16 cooperative matrices): gpu:0 has tensor cores ${status}; train without amp (f32), or on such a GPU (\`folo train --amp\` asks for them; start \`folo serve\` or \`folo mcp\` with \`--tensor-cores\`)`,
-    },
+    device: 'gpu:0', shader_f16: true, tensor_cores: { available: scenario !== 'no-tensor-cores', enabled: status === null, reason: status },
+    amp: status === null ? { available: true, reason: null } : { available: false, reason: `mixed-precision training (amp) needs a GPU with tensor cores (f16 cooperative matrices): gpu:0 has tensor cores ${status}; train without amp (f32), or on such a GPU (\`folo train --amp\` asks for them; start \`folo serve\` or \`folo mcp\` with \`--tensor-cores\`)` },
   };
 }
 
-// ---------- throughput & run estimation ----------
-
 const CPU_NAME = 'AMD Ryzen 9 7950X 16-Core Processor', ARCHES: Arch[] = ['folo-n', 'folo-s', 'folo-m', 'folo-l', 'folo-x'];
 const refNote = (what: string, cpu: boolean) => `docs/BENCHMARKS.md: ${what} on ${cpu ? 'an i7-14700KF, scaled by compute; not measured on this device' : 'an RTX 4080 SUPER, scaled by compute to other sizes'}`;
-const REF_NOTES = {
-  trainGpu: refNote('FOLO trainer, COCO train2017 (50 epochs, batch 16)', false), trainCpu: refNote('FOLO trainer', true),
-  inferGpu: refNote('end to end, batch 1', false), inferCpu: refNote('end to end, batch 1', true),
-};
-const REF_E2E_640: Record<Arch, number> = {
-  'folo-n': 5.18, 'folo-s': 7.87, 'folo-m': 11.4, 'folo-l': 12.4, 'folo-x': 16.0,
-  'folo2-n': 4.85, 'folo2-s': 7.42, 'folo2-m': 10.15, 'folo2-l': 12.2, 'folo2-x': 14.1,
-};
+const REF_NOTES = { trainGpu: refNote('FOLO trainer, COCO train2017 (50 epochs, batch 16)', false), trainCpu: refNote('FOLO trainer', true), inferGpu: refNote('end to end, batch 1', false), inferCpu: refNote('end to end, batch 1', true) };
+const REF_E2E_640: Record<Arch, number> = { 'folo-n': 5.18, 'folo-s': 7.87, 'folo-m': 11.4, 'folo-l': 12.4, 'folo-x': 16.0, 'folo2-n': 4.85, 'folo2-s': 7.42, 'folo2-m': 10.15, 'folo2-l': 12.2, 'folo2-x': 14.1 };
 const refTrainRate = (arch: Arch, imgsz: number, amp: boolean, cpu: boolean) => referenceRates(arch, imgsz, amp, cpu).mosaic;
-const refLatency = (arch: Arch, imgsz: number, f16: boolean, cpu: boolean): number =>
-  cpu ? 26.9 * (compute(arch, imgsz) / compute('folo-n', 640)) ** 0.9 : REF_E2E_640[arch] * ((imgsz / 640) ** 2) ** 0.35 * (f16 ? 0.8 : 1);
+const refLatency = (arch: Arch, imgsz: number, f16: boolean, cpu: boolean): number => cpu ? 26.9 * (compute(arch, imgsz) / compute('folo-n', 640)) ** 0.9 : REF_E2E_640[arch] * ((imgsz / 640) ** 2) ** 0.35 * (f16 ? 0.8 : 1);
 const rate = (imgs: number, lo: number, hi: number, samples: number): Rate => ({ imgs_per_s: r1(imgs), low: r1(imgs * lo), high: r1(imgs * hi), samples });
 const isoSec = (t: number) => iso(t).replace(/\.\d{3}Z$/, 'Z');
 const checkImgsz = (imgsz: number, err = badBody) => { if (imgsz % 32 !== 0 || imgsz < 64 || imgsz > 1280) throw err('`imgsz` must be a multiple of 32 in 64..=1280.'); };
 
-function refTrainRow(device: string, arch: Arch, imgsz: number, amp: boolean): TrainThroughput {
+const refTrainRow = (device: string, arch: Arch, imgsz: number, amp: boolean): TrainThroughput => {
   const cpu = device === 'cpu', v = referenceRates(arch, imgsz, amp, cpu);
-  return {
-    device, measured_on: cpu ? REF_CPU : GPU_NAME, arch, imgsz, batch: 16, amp, imgs_per_s: r1(v.mosaic),
-    mosaic: rate(v.mosaic, 1 / 1.6, 1 / 0.7, 0), close_mosaic: rate(v.close, 1 / 1.6, 1 / 0.7, 0), val: rate(v.val, 1 / 1.6, 1 / 0.7, 0),
-    startup_s: REF_STARTUP_S, peak_vram_bytes: cpu ? null : Math.round(referenceVram(arch, imgsz, 16, amp)),
-    source: 'reference', samples: 0, probes: 0, updated: null, note: cpu ? REF_NOTES.trainCpu : REF_NOTES.trainGpu,
-  };
-}
-function refInferRow(device: string, arch: Arch, imgsz: number, f16: boolean): InferThroughput {
+  return { device, measured_on: cpu ? REF_CPU : GPU_NAME, arch, imgsz, batch: 16, amp, imgs_per_s: r1(v.mosaic), mosaic: rate(v.mosaic, 1 / 1.6, 1 / 0.7, 0), close_mosaic: rate(v.close, 1 / 1.6, 1 / 0.7, 0), val: rate(v.val, 1 / 1.6, 1 / 0.7, 0), startup_s: REF_STARTUP_S, peak_vram_bytes: cpu ? null : Math.round(referenceVram(arch, imgsz, 16, amp)), source: 'reference', samples: 0, probes: 0, updated: null, note: cpu ? REF_NOTES.trainCpu : REF_NOTES.trainGpu };
+};
+const refInferRow = (device: string, arch: Arch, imgsz: number, f16: boolean): InferThroughput => {
   const cpu = device === 'cpu', ms = refLatency(arch, imgsz, f16, cpu);
-  return {
-    device, measured_on: cpu ? REF_CPU : GPU_NAME, arch, imgsz, batch: 1, precision: f16 ? 'f16' : 'f32', tensor_cores: f16,
-    latency_ms: r2(ms), latency_ms_low: r2(ms * 0.85), latency_ms_high: r2(ms * 1.3), inference_ms: r2(ms * 0.55),
-    imgs_per_s: r1(1000 / ms), source: 'reference', samples: 0, updated: null, note: cpu ? REF_NOTES.inferCpu : REF_NOTES.inferGpu,
-  };
-}
-const sameBase = (a: { device: string; measured_on: string; arch: Arch; imgsz: number }, b: { device: string; measured_on: string; arch: Arch; imgsz: number }) =>
-  a.device === b.device && a.measured_on === b.measured_on && a.arch === b.arch && a.imgsz === b.imgsz;
+  return { device, measured_on: cpu ? REF_CPU : GPU_NAME, arch, imgsz, batch: 1, precision: f16 ? 'f16' : 'f32', tensor_cores: f16, latency_ms: r2(ms), latency_ms_low: r2(ms * 0.85), latency_ms_high: r2(ms * 1.3), inference_ms: r2(ms * 0.55), imgs_per_s: r1(1000 / ms), source: 'reference', samples: 0, updated: null, note: cpu ? REF_NOTES.inferCpu : REF_NOTES.inferGpu };
+};
+const sameBase = (a: { device: string; measured_on: string; arch: Arch; imgsz: number }, b: { device: string; measured_on: string; arch: Arch; imgsz: number }) => a.device === b.device && a.measured_on === b.measured_on && a.arch === b.arch && a.imgsz === b.imgsz;
 const sameTrain = (a: TrainThroughput, b: Pick<TrainThroughput, 'device' | 'measured_on' | 'arch' | 'imgsz' | 'batch' | 'amp'>) => sameBase(a, b) && a.batch === b.batch && a.amp === b.amp;
 const sameInfer = (a: InferThroughput, b: Pick<InferThroughput, 'device' | 'measured_on' | 'arch' | 'imgsz' | 'precision'>) => sameBase(a, b) && a.precision === b.precision;
 
@@ -106,21 +77,18 @@ class MockThroughput {
   #training: TrainThroughput[];
   #inference: InferThroughput[];
   constructor(t0: number) {
-    const gpuTrain = (o: Partial<TrainThroughput> & Pick<TrainThroughput, 'arch' | 'imgsz' | 'amp' | 'imgs_per_s'>): TrainThroughput =>
-      ({ device: 'gpu:0', measured_on: GPU_NAME, batch: 16, mosaic: null, close_mosaic: null, val: null, startup_s: 5.4, peak_vram_bytes: null, source: 'measured', samples: 0, probes: 0, updated: null, note: null, ...o });
-    const gpuInfer = (o: Partial<InferThroughput> & Pick<InferThroughput, 'arch' | 'latency_ms' | 'latency_ms_low' | 'latency_ms_high' | 'inference_ms' | 'imgs_per_s' | 'samples' | 'updated'>): InferThroughput =>
-      ({ device: 'gpu:0', measured_on: GPU_NAME, imgsz: 640, batch: 1, precision: 'f32', tensor_cores: false, source: 'measured', note: null, ...o });
+    const gt = (o: Partial<TrainThroughput> & Pick<TrainThroughput, 'arch' | 'imgsz' | 'amp' | 'imgs_per_s'>): TrainThroughput => ({ device: 'gpu:0', measured_on: GPU_NAME, batch: 16, mosaic: null, close_mosaic: null, val: null, startup_s: 5.4, peak_vram_bytes: null, source: 'measured', samples: 0, probes: 0, updated: null, note: null, ...o });
+    const gi = (o: Partial<InferThroughput> & Pick<InferThroughput, 'arch' | 'latency_ms' | 'latency_ms_low' | 'latency_ms_high' | 'inference_ms' | 'imgs_per_s' | 'samples' | 'updated'>): InferThroughput => ({ device: 'gpu:0', measured_on: GPU_NAME, imgsz: 640, batch: 1, precision: 'f32', tensor_cores: false, source: 'measured', note: null, ...o });
     this.#training = [
-      gpuTrain({ arch: 'folo-n', imgsz: 640, amp: false, imgs_per_s: 212.4, peak_vram_bytes: 3_652_000_000, samples: 99, updated: isoSec(t0 - 40 * MIN), mosaic: { imgs_per_s: 212.4, low: 205.1, high: 219.8, samples: 81 }, close_mosaic: { imgs_per_s: 221.2, low: 214.6, high: 226.0, samples: 18 }, val: { imgs_per_s: 281.9, low: 270.3, high: 290.4, samples: 99 } }),
-      gpuTrain({ arch: 'folo-s', imgsz: 640, amp: false, imgs_per_s: 124.6, peak_vram_bytes: 5_918_000_000, samples: 226, updated: isoSec(t0 - 5 * HOUR), mosaic: { imgs_per_s: 124.6, low: 119.8, high: 129.1, samples: 196 }, close_mosaic: { imgs_per_s: 129.3, low: 125.0, high: 133.2, samples: 30 }, val: { imgs_per_s: 171.5, low: 165.2, high: 176.9, samples: 226 } }),
-      gpuTrain({ arch: 'folo-n', imgsz: 320, amp: true, imgs_per_s: 905.3, startup_s: null, peak_vram_bytes: 1_206_000_000, samples: 3, probes: 3, updated: isoSec(t0 - 2 * DAY), mosaic: { imgs_per_s: 905.3, low: 871.0, high: 931.8, samples: 3 } }),
+      gt({ arch: 'folo-n', imgsz: 640, amp: false, imgs_per_s: 212.4, peak_vram_bytes: 3_652_000_000, samples: 99, updated: isoSec(t0 - 40 * MIN), mosaic: { imgs_per_s: 212.4, low: 205.1, high: 219.8, samples: 81 }, close_mosaic: { imgs_per_s: 221.2, low: 214.6, high: 226.0, samples: 18 }, val: { imgs_per_s: 281.9, low: 270.3, high: 290.4, samples: 99 } }),
+      gt({ arch: 'folo-s', imgsz: 640, amp: false, imgs_per_s: 124.6, peak_vram_bytes: 5_918_000_000, samples: 226, updated: isoSec(t0 - 5 * HOUR), mosaic: { imgs_per_s: 124.6, low: 119.8, high: 129.1, samples: 196 }, close_mosaic: { imgs_per_s: 129.3, low: 125.0, high: 133.2, samples: 30 }, val: { imgs_per_s: 171.5, low: 165.2, high: 176.9, samples: 226 } }),
+      gt({ arch: 'folo-n', imgsz: 320, amp: true, imgs_per_s: 905.3, startup_s: null, peak_vram_bytes: 1_206_000_000, samples: 3, probes: 3, updated: isoSec(t0 - 2 * DAY), mosaic: { imgs_per_s: 905.3, low: 871.0, high: 931.8, samples: 3 } }),
     ];
     this.#inference = [
-      gpuInfer({ arch: 'folo-n', latency_ms: 5.9, latency_ms_low: 5.5, latency_ms_high: 6.4, inference_ms: 3.1, imgs_per_s: 169.5, samples: 214, updated: isoSec(t0 - 12 * MIN) }),
-      gpuInfer({ measured_on: 'NVIDIA GeForce RTX 3060', arch: 'folo-s', latency_ms: 14.8, latency_ms_low: 13.9, latency_ms_high: 16.2, inference_ms: 9.6, imgs_per_s: 67.6, samples: 57, updated: isoSec(t0 - 19 * DAY) }),
+      gi({ arch: 'folo-n', latency_ms: 5.9, latency_ms_low: 5.5, latency_ms_high: 6.4, inference_ms: 3.1, imgs_per_s: 169.5, samples: 214, updated: isoSec(t0 - 12 * MIN) }),
+      gi({ measured_on: 'NVIDIA GeForce RTX 3060', arch: 'folo-s', latency_ms: 14.8, latency_ms_low: 13.9, latency_ms_high: 16.2, inference_ms: 9.6, imgs_per_s: 67.6, samples: 57, updated: isoSec(t0 - 19 * DAY) }),
     ];
   }
-
   table(): ThroughputTable {
     const byNew = <T extends { updated: string | null }>(a: T, b: T) => (b.updated ?? '').localeCompare(a.updated ?? '');
     const training = [...this.#training].sort(byNew), inference = [...this.#inference].sort(byNew);
@@ -134,13 +102,11 @@ class MockThroughput {
     }
     return { device: 'gpu:0', device_name: GPU_NAME, training, inference };
   }
-
   estimate(c: TrainConfig, trainImages: number, valImages: number, cloudGpu?: string): RunEstimate {
     if (!Number.isInteger(c.epochs) || c.epochs < 1) throw badConfig('`epochs` must be at least 1.');
     checkImgsz(c.imgsz, badConfig);
     if (c.batch < 1) throw badConfig('`batch` must be at least 1.');
-    const device = cloudGpu ? 'cloud' : c.device === 'auto' ? 'gpu:0' : c.device, cpu = device === 'cpu';
-    const here = cloudGpu ?? (cpu ? CPU_NAME : GPU_NAME), amp = !!c.amp && !cpu;
+    const device = cloudGpu ? 'cloud' : c.device === 'auto' ? 'gpu:0' : c.device, cpu = device === 'cpu', here = cloudGpu ?? (cpu ? CPU_NAME : GPU_NAME), amp = !!c.amp && !cpu;
     const rows = this.#training.filter((r) => r.source === 'measured' && r.device === device && r.measured_on === here && r.mosaic);
     const exact = rows.find((r) => r.arch === c.arch && r.imgsz === c.imgsz && r.batch === c.batch && r.amp === amp);
     let row: TrainThroughput, factor = 1, confidence: Confidence, spread: [number, number], source: ThroughputSource = 'measured', note: string;
@@ -150,18 +116,15 @@ class MockThroughput {
       spread = exact.samples >= 3 ? [Math.min(-0.1, m.imgs_per_s / m.high - 1), Math.max(0.1, m.imgs_per_s / m.low - 1)] : [-0.2, 0.3];
       note = `measured on this device with these settings: ${exact.samples} ${exact.probes === exact.samples ? 'probes' : 'epochs of runs'}`;
     } else {
-      const target = compute(c.arch, c.imgsz);
-      const dist = (r: TrainThroughput) => Math.abs(Math.log(compute(r.arch, r.imgsz) / target)) + (r.amp === amp ? 0 : 10) + Math.abs(Math.log(r.batch / c.batch)) * 0.01;
+      const target = compute(c.arch, c.imgsz), dist = (r: TrainThroughput) => Math.abs(Math.log(compute(r.arch, r.imgsz) / target)) + (r.amp === amp ? 0 : 10) + Math.abs(Math.log(r.batch / c.batch)) * 0.01;
       const near = [...rows].sort((a, b) => dist(a) - dist(b))[0];
       if (near) {
         row = near; factor = refTrainRate(c.arch, c.imgsz, amp, cpu) / refTrainRate(near.arch, near.imgsz, near.amp, cpu);
-        const close = Math.max(target / compute(near.arch, near.imgsz), compute(near.arch, near.imgsz) / target) <= 4 && near.amp === amp;
-        [confidence, spread] = close ? ['medium', [-0.25, 0.4]] : ['low', [-0.4, 0.8]];
+        [confidence, spread] = Math.max(target / compute(near.arch, near.imgsz), compute(near.arch, near.imgsz) / target) <= 4 && near.amp === amp ? ['medium', [-0.25, 0.4]] : ['low', [-0.4, 0.8]];
         note = `carried over from ${near.arch} at ${near.imgsz} px, batch ${near.batch}${near.amp ? ', amp' : ''}, measured on this device, by the reference's ratio`;
       } else {
         row = refTrainRow(device, c.arch, c.imgsz, amp); [source, confidence, spread] = ['reference', 'low', referenceSpread(!cpu && !cloudGpu)];
-        note = cloudGpu ? `FOLO's reference benchmarks (RTX 4080 SUPER), scaled to these settings; the ${cloudGpu} may be faster or slower`
-          : cpu ? 'reference figures, not measured on this device' : 'reference figures (docs/BENCHMARKS.md) for this GPU model';
+        note = cloudGpu ? `FOLO's reference benchmarks (RTX 4080 SUPER), scaled to these settings; the ${cloudGpu} may be faster or slower` : cpu ? 'reference figures, not measured on this device' : 'reference figures (docs/BENCHMARKS.md) for this GPU model';
       }
     }
     const ref = referenceRates(c.arch, c.imgsz, amp, cpu);
@@ -177,51 +140,32 @@ class MockThroughput {
       epochs: c.epochs, phases, val_imgs_per_s: r1(valRate), startup_s: startup, est_epoch_s: r2((totalS - startup) / c.epochs),
       est_total_s: r1(totalS), est_total_s_low: r1(totalS * (1 + spread[0])), est_total_s_high: r1(totalS * (1 + spread[1])),
       source, confidence, basis: { source, arch: row.arch, imgsz: row.imgsz, batch: row.batch, amp: row.amp, measured_on: row.measured_on, samples: row.samples, updated: row.updated, exact: !!exact, note },
-      val_source: row.val && row.val.samples > 0 ? 'measured' : 'reference',
-      est_peak_vram_bytes: vram === null ? null : Math.round(vram), vram_source: cpu ? null : vramRow ? 'measured' : 'reference', close_mosaic: cappedClose,
+      val_source: row.val && row.val.samples > 0 ? 'measured' : 'reference', est_peak_vram_bytes: vram === null ? null : Math.round(vram), vram_source: cpu ? null : vramRow ? 'measured' : 'reference', close_mosaic: cappedClose,
     };
   }
-
   probe(req: BenchmarkRequest, now: number, elapsedS: number) {
     const arch = req.arch ?? 'folo-n', imgsz = req.imgsz ?? 320, batch = req.batch ?? 16, amp = req.amp ?? false, budget = req.budget_s ?? 4;
-    checkImgsz(imgsz);
-    checkInt(batch, 1, 64, '`batch` must be in 1..=64.');
+    checkImgsz(imgsz); checkInt(batch, 1, 64, '`batch` must be in 1..=64.');
     if (budget < 1 || budget > 10) throw badBody('`budget_s` must be in 1..=10.');
-    const key = { device: 'gpu:0', measured_on: GPU_NAME, arch, imgsz, batch, amp };
-    let t = this.#training.find((r) => sameTrain(r, key));
+    let t = this.#training.find((r) => sameTrain(r, { device: 'gpu:0', measured_on: GPU_NAME, arch, imgsz, batch, amp }));
     const jitter = 1 + 0.03 * Math.sin(((t?.samples ?? 0) + 1) * 2.1), trainRate = refTrainRate(arch, imgsz, amp, false) * jitter, updated = isoSec(now);
     if (!t) { t = { ...refTrainRow('gpu:0', arch, imgsz, amp), batch, source: 'measured', samples: 0, probes: 0, note: null, startup_s: null, close_mosaic: null, val: null }; this.#training.unshift(t); }
     const prev = t.mosaic && t.samples > 0 ? t.mosaic : null;
     t.mosaic = { imgs_per_s: r1(prev ? (prev.imgs_per_s * prev.samples + trainRate) / (prev.samples + 1) : trainRate), low: r1(Math.min(prev?.low ?? trainRate, trainRate)), high: r1(Math.max(prev?.high ?? trainRate, trainRate)), samples: (prev?.samples ?? 0) + 1 };
     Object.assign(t, { imgs_per_s: t.mosaic.imgs_per_s, samples: t.samples + 1, probes: t.probes + 1, updated });
-
-    const ikey = { device: 'gpu:0', measured_on: GPU_NAME, arch, imgsz, precision: amp ? 'f16' : 'f32' } as const;
-    let inf = this.#inference.find((r) => sameInfer(r, ikey));
+    let inf = this.#inference.find((r) => sameInfer(r, { device: 'gpu:0', measured_on: GPU_NAME, arch, imgsz, precision: amp ? 'f16' : 'f32' }));
     const lat = refLatency(arch, imgsz, amp, false) * (2 - jitter);
     if (!inf) { inf = { ...refInferRow('gpu:0', arch, imgsz, amp), source: 'measured', samples: 0, note: null, latency_ms_low: r2(lat), latency_ms_high: r2(lat) }; this.#inference.unshift(inf); }
     const predictions = Math.round(((budget * 0.4) / lat) * 1000);
     inf.latency_ms = r2(((inf.samples > 0 ? inf.latency_ms : lat) * inf.samples + lat * predictions) / (inf.samples + predictions));
     Object.assign(inf, { latency_ms_low: r2(Math.min(inf.latency_ms_low, lat * 0.94)), latency_ms_high: r2(Math.max(inf.latency_ms_high, lat * 1.08)), imgs_per_s: r1(1000 / inf.latency_ms), samples: inf.samples + predictions, updated });
-    return {
-      device: 'gpu:0', device_name: GPU_NAME, train_imgs_per_s: r1(trainRate),
-      train_batches: Math.round((budget * 0.6 * 0.7 * trainRate) / batch), latency_ms: r2(lat),
-      predictions, elapsed_s: r1(elapsedS), training: { ...t }, inference: { ...inf },
-    };
+    return { device: 'gpu:0', device_name: GPU_NAME, train_imgs_per_s: r1(trainRate), train_batches: Math.round((budget * 0.6 * 0.7 * trainRate) / batch), latency_ms: r2(lat), predictions, elapsed_s: r1(elapsedS), training: { ...t }, inference: { ...inf } };
   }
 }
 
-// ---------- server state & base ----------
-
 const NANO_ABOUT = 'Nano trained on COCO · 640 px · compact box head · predict or fine-tune';
 const SMALL_ABOUT = 'Small trained on COCO · 640 px · v2 Plus · predict or fine-tune';
-const COCO80: readonly string[] = (
-  'person,bicycle,car,motorcycle,airplane,bus,train,truck,boat,traffic light,fire hydrant,stop sign,parking meter,bench,bird,cat,dog,horse,sheep,cow,' +
-  'elephant,bear,zebra,giraffe,backpack,umbrella,handbag,tie,suitcase,frisbee,skis,snowboard,sports ball,kite,baseball bat,baseball glove,skateboard,' +
-  'surfboard,tennis racket,bottle,wine glass,cup,fork,knife,spoon,bowl,banana,apple,sandwich,orange,broccoli,carrot,hot dog,pizza,donut,cake,chair,' +
-  'couch,potted plant,bed,dining table,toilet,tv,laptop,mouse,remote,keyboard,cell phone,microwave,oven,toaster,sink,refrigerator,book,clock,vase,' +
-  'scissors,teddy bear,hair drier,toothbrush'
-).split(',');
-
+const COCO80: readonly string[] = ('person,bicycle,car,motorcycle,airplane,bus,train,truck,boat,traffic light,fire hydrant,stop sign,parking meter,bench,bird,cat,dog,horse,sheep,cow,elephant,bear,zebra,giraffe,backpack,umbrella,handbag,tie,suitcase,frisbee,skis,snowboard,sports ball,kite,baseball bat,baseball glove,skateboard,surfboard,tennis racket,bottle,wine glass,cup,fork,knife,spoon,bowl,banana,apple,sandwich,orange,broccoli,carrot,hot dog,pizza,donut,cake,chair,couch,potted plant,bed,dining table,toilet,tv,laptop,mouse,remote,keyboard,cell phone,microwave,oven,toaster,sink,refrigerator,book,clock,vase,scissors,teddy bear,hair drier,toothbrush').split(',');
 const OFFERS_BY_PROVIDER: Record<string, CloudOffer[]> = { runpod: RUNPOD_OFFERS, colab: COLAB_OFFERS, gcp: GCP_OFFERS, remote: [REMOTE_OFFER] };
 const isLiveInstance = (i: CloudInstance) => i.status !== 'terminated' && i.status !== 'lost';
 
@@ -233,14 +177,10 @@ interface MockState {
 
 export function mockEffectiveInference(
   m: Model, task: InferenceTask,
-  opts: {
-    preset?: InferencePreset | null; conf?: number; iou?: number; max_det?: number; imgsz?: number; rect?: boolean;
-    fusion?: string; fusion_iou?: number; score?: string; nms_kind?: string; nms_sigma?: number | null;
-    iou_alpha?: number; refine_edges?: boolean; multi_view?: 'sahi' | 'tta' | null;
-  } = {},
+  opts: { preset?: InferencePreset | null; conf?: number; iou?: number; max_det?: number; imgsz?: number; rect?: boolean; fusion?: string; fusion_iou?: number; score?: string; nms_kind?: string; nms_sigma?: number | null; iou_alpha?: number; refine_edges?: boolean; multi_view?: 'sahi' | 'tta' | null } = {},
 ): EffectiveInference {
-  const hasLegacy = opts.iou !== undefined || opts.fusion !== undefined || opts.fusion_iou !== undefined || opts.score !== undefined || opts.nms_kind !== undefined || opts.iou_alpha !== undefined || opts.refine_edges !== undefined;
-  const rawLegacy = opts.preset == null && hasLegacy, preset: InferencePreset | undefined = rawLegacy ? undefined : (opts.preset ?? 'balanced');
+  const rawLegacy = opts.preset == null && [opts.iou, opts.fusion, opts.fusion_iou, opts.score, opts.nms_kind, opts.iou_alpha, opts.refine_edges].some((v) => v !== undefined);
+  const preset: InferencePreset | undefined = rawLegacy ? undefined : (opts.preset ?? 'balanced');
   const isCoco = m.classes.length === 80 && m.classes[0] === 'person' && m.classes[79] === 'toothbrush' && m.source === 'published';
   const isO2o = m.head === 'o2o', iouHead = m.arch.startsWith('folo2-'), tier = isO2o ? 'o2o' : iouHead ? 'iou_head' : isCoco ? 'coco_o2m' : 'custom_o2m';
   const defaultIou = (tier === 'coco_o2m' && preset === 'balanced') || ((tier === 'coco_o2m' || tier === 'custom_o2m') && preset === 'accurate') ? 0.78 : 0.7;
@@ -269,19 +209,16 @@ export function mockEffectiveInference(
     opts.refine_edges !== undefined && 'refine_edges',
   ].filter(Boolean) as string[];
   return {
-    ...(preset !== undefined ? { preset } : {}), task, imgsz: opts.imgsz ?? m.imgsz, rect, conf, iou, max_det: maxDet,
-    multi_label: task === 'val', head: isO2o ? 'o2o' : 'o2m', fusion, fusion_iou: fusionIou, score, nms_kind: nmsKind,
-    ...(nmsSigma !== undefined ? { nms_sigma: nmsSigma } : {}), iou_alpha: iouAlpha, refine_edges: refineEdges, checkpoint_profile: tier,
-    ...(overrides.length ? { overrides } : {}), ...(notes.length ? { notes } : {}),
+    ...(preset !== undefined ? { preset } : {}), task, imgsz: opts.imgsz ?? m.imgsz, rect, conf, iou, max_det: maxDet, multi_label: task === 'val',
+    head: isO2o ? 'o2o' : 'o2m', fusion, fusion_iou: fusionIou, score, nms_kind: nmsKind, ...(nmsSigma !== undefined ? { nms_sigma: nmsSigma } : {}),
+    iou_alpha: iouAlpha, refine_edges: refineEdges, checkpoint_profile: tier, ...(overrides.length ? { overrides } : {}), ...(notes.length ? { notes } : {}),
   };
 }
 
 export class MockServer {
   readonly mock = true;
   protected readonly state: MockState;
-  #images = new UrlCache(900);
-  #thumbnails = new ThumbnailPool();
-  #probing = false;
+  #images = new UrlCache(900); #thumbnails = new ThumbnailPool(); #probing = false;
 
   constructor(readonly scenario: Scenario = 'normal', readonly latency = 140) {
     const t0 = Date.now(), runs = scenario === 'empty' ? [] : profiles(t0, scenario), label = new MockLabeling(t0, scenario !== 'empty', scenario === 'all-agents');
@@ -296,15 +233,11 @@ export class MockServer {
       connections: cloudOn && !['empty', 'cloud-none'].includes(scenario) ? [seedConnection(t0, scenario === 'cloud-trouble')] : [], unplugged: false, ampRefused: false,
     };
   }
-
   protected schedule(now: number) {
-    if (!this.state.queue.length) return;
-    if (this.state.runs.some((p) => !p.cloud && !this.state.queue.includes(p.id) && ((p.startedAt !== null && p.startedAt > now) || ['running', 'stopping'].includes(progressAt(p, now).status)))) return;
-    const p = this.state.runs.find((r) => r.id === this.state.queue[0]);
-    this.state.queue.shift();
+    if (!this.state.queue.length || this.state.runs.some((p) => !p.cloud && !this.state.queue.includes(p.id) && ((p.startedAt !== null && p.startedAt > now) || ['running', 'stopping'].includes(progressAt(p, now).status)))) return;
+    const id = this.state.queue.shift(), p = this.state.runs.find((r) => r.id === id);
     if (p) p.startedAt = Math.max(now + 1500, p.createdAt + 1500);
   }
-
   protected async call<T>(fn: () => T | Promise<T>, latency?: number): Promise<T> {
     if (this.scenario === 'loading') return new Promise<T>(() => {});
     const ms = latency ?? this.latency;
@@ -313,13 +246,10 @@ export class MockServer {
     this.schedule(Date.now());
     return fn();
   }
-
   protected gated<T>(enabled: boolean, path: string, err: (() => ApiError) | null, fn: () => T | Promise<T>, latency?: number): Promise<T> {
     return this.call(() => { if (this.scenario === 'no-throughput') throw this.noRoute(path); if (!enabled) throw err ? err() : this.noRoute(path); return fn(); }, latency);
   }
-  protected featureCall = <T>(enabled: boolean, path: string, msg: string, hint: string, fn: () => T | Promise<T>, latency?: number): Promise<T> =>
-    this.gated(enabled, path, () => notImpl(msg, hint), fn, latency);
-
+  protected featureCall = <T>(enabled: boolean, path: string, msg: string, hint: string, fn: () => T | Promise<T>, latency?: number): Promise<T> => this.gated(enabled, path, () => notImpl(msg, hint), fn, latency);
   protected spec = (id: string): MockDatasetSpec => mustFind(this.state.datasets, (d) => d.id === id, 'dataset_not_found', `No dataset with id ${id}.`, 'List datasets with GET /api/datasets.');
   protected findModel = (id: string): Model => mustFind(this.allModels(), (x) => x.id === id, 'model_not_found', `No model with id ${id}.`);
   protected noRoute = (path: string) => new ApiError(404, 'not_found', `No route for ${path}.`);
@@ -329,7 +259,6 @@ export class MockServer {
   protected worldOn = () => this.scenario !== 'no-world' && this.scenario !== 'no-throughput';
   protected rlOn = () => this.scenario !== 'no-rl' && this.scenario !== 'no-throughput';
 
-  // ---------- system ----------
   health(): Promise<Health> { return this.call(() => ({ status: 'ok' as const, version: '0.1.0', api: 'v1', mock: true }), 20); }
   #trainingHere = () => this.state.runs.some((p) => !p.cloud && progressAt(p, Date.now()).status === 'running');
   protected gpus(): SystemInfo['gpus'] {
@@ -362,7 +291,6 @@ export class MockServer {
     }, 60);
   }
   throughput(): Promise<ThroughputTable> { return this.call(() => { if (this.scenario === 'no-throughput') throw this.noRoute('GET /api/system/throughput'); return this.state.throughput.table(); }, 80); }
-
   async benchmark(body: BenchmarkRequest = {}): Promise<BenchmarkReport> {
     if (this.scenario === 'no-throughput') return this.call(() => Promise.reject(this.noRoute('POST /api/system/benchmark')));
     const now = Date.now(), active = this.state.runs.find((p) => this.state.created.has(p.id) && !p.cloud && isActiveRunStatus(progressAt(p, now).status));
@@ -377,11 +305,8 @@ export class MockServer {
     } finally { this.#probing = false; }
   }
 
-  // ---------- datasets ----------
-
   datasets(): Promise<Dataset[]> { return this.call(() => this.state.datasets.map((s) => toDataset(s, this.state.t0, false))); }
   dataset(id: string): Promise<Dataset> { return this.call(() => toDataset(this.spec(id), this.state.t0, true)); }
-
   createDataset(body: CreateDataset): Promise<Dataset> {
     return this.call(() => {
       const path = body.path.trim().replace(/^(["'])(.*)\1$/s, '$2').trim();
@@ -391,7 +316,6 @@ export class MockServer {
       throw new ApiError(400, 'dataset_not_found_on_disk', `No YOLO or COCO dataset found at ${path}.`, 'The mock server cannot read your disk; connect to folo serve to register folders.');
     }, 400);
   }
-
   createSyntheticDataset(body: CreateSyntheticDataset): Promise<Dataset> {
     return this.call(() => {
       const n = body.images;
@@ -407,7 +331,6 @@ export class MockServer {
       return toDataset(spec, this.state.t0, true);
     }, 900);
   }
-
   datasetImages(id: string, q: DatasetImagesQuery): Promise<DatasetImages> {
     return this.call(() => {
       const s = this.spec(id), idx = indices(s, q.split, q.class), count = idx ? idx.length : total(s);
@@ -415,7 +338,6 @@ export class MockServer {
       return { total: count, images: Array.from({ length: Math.max(0, end - offset) }, (_, k) => image(s, idx ? idx[offset + k]! : offset + k)) };
     }, 90);
   }
-
   datasetIssues(id: string, q: DatasetIssuesQuery): Promise<DatasetIssues> {
     return this.call(() => {
       const all = issues(this.spec(id)), counts: IssueCounts = { error: 0, warning: 0, info: 0, by_kind: {} };
@@ -424,23 +346,18 @@ export class MockServer {
       return { total: matching.length, issues: pageSlice(matching, q.offset, q.limit, 1000), counts };
     }, 120);
   }
-
   imageUrl(datasetId: string, imageId: string, thumb?: number, signal?: AbortSignal): Promise<string> {
     return this.#images.get(`${datasetId}/${imageId}/${thumb ?? 0}`, async (wanted, drop) => {
       const spec = this.spec(datasetId), index = imageIndex(imageId);
-      if (thumb) return this.#thumbnails.render({ spec, index, thumb }, wanted, drop);
-      return renderImage(spec, image(spec, index), index);
+      return thumb ? this.#thumbnails.render({ spec, index, thumb }, wanted, drop) : renderImage(spec, image(spec, index), index);
     }, signal);
   }
-
   deleteDataset(id: string, opts: { files?: boolean } = {}): Promise<void> {
     return this.call(() => {
       if (opts.files) throw new ApiError(400, 'invalid_query', "this dataset's folder is not one this server wrote; its files are never deleted");
       this.spec(id); this.state.datasets = this.state.datasets.filter((d) => d.id !== id);
     });
   }
-
-  // ---------- models ----------
 
   protected allModels(): Model[] {
     const now = Date.now(), out: Model[] = [];
@@ -450,8 +367,7 @@ export class MockServer {
       metrics, head: 'o2m', trained_with: null, precision: 'f32', fused: false, source: 'file', ...extra,
     });
     for (const p of this.state.runs) {
-      const run = toRun(p, now);
-      if (!run.model_id) continue;
+      const run = toRun(p, now); if (!run.model_id) continue;
       const best = bestOf(p, Math.floor(progressAt(p, now).done)), ep = best ? epochAt(p, best.epoch - 1) : null, info = archInfo[p.config.arch];
       out.push({
         id: run.model_id, name: `${p.name}-${p.terminal?.status === 'stopped' ? 'last' : 'best'}`, arch: p.config.arch, imgsz: p.config.imgsz, classes: [...p.classNames],
@@ -471,17 +387,14 @@ export class MockServer {
     );
     return out.sort(byCreatedDesc);
   }
-
   models(): Promise<Model[]> { return this.call(() => this.allModels()); }
   model(id: string): Promise<Model> { return this.call(() => this.findModel(id)); }
-
   #evalFor(m: Model, ds: MockDatasetSpec | undefined, split: Split) {
     const p = m.run_id ? this.state.runs.find((r) => r.id === m.run_id) : undefined, best = p ? bestOf(p, Math.floor(progressAt(p, Date.now()).done)) : null;
     const perClass = best ? epochAt(p!, best.epoch - 1).val.per_class : null, images = ds ? ds.splits[split] : 500;
     const instances = ds ? stats(ds).class_counts.map((c) => c * (images / Math.max(1, total(ds)))) : null;
     return { images, evaluation: toModelEval(synthEvaluation({ seed: m.id, classes: m.classes, metrics: m.metrics, perClass, instances }), images) };
   }
-
   modelEval(id: string): Promise<ModelEval> {
     return this.call(() => {
       const m = this.findModel(id), p = m.run_id ? this.state.runs.find((r) => r.id === m.run_id) : undefined;
@@ -495,7 +408,6 @@ export class MockServer {
       };
     }, 180);
   }
-
   valModel(body: ValRequest): Promise<ValReport> {
     return this.call(() => {
       const m = this.findModel(body.model_id), ds = this.spec(body.dataset_id), split: Split = body.split ?? 'val', images = ds.splits[split];
@@ -526,10 +438,8 @@ export class MockServer {
       };
     }, 180);
   }
-
   onnxFile(id: string, switches: OnnxSwitches): Promise<File> { return this.call(() => new File([], onnxFileName(this.findModel(id).name, !!switches.half, !!switches.decode), { type: 'application/octet-stream' }), 1200); }
   f16File(id: string): Promise<File> { return this.call(() => new File([], f16FileName(this.findModel(id).name), { type: 'application/octet-stream' }), 1200); }
-
   exportModel(id: string, format: ExportFormat, switches?: OnnxSwitches): Promise<ExportResult> {
     return this.call(() => {
       const m = this.findModel(id), on = { decode: !!switches?.decode, dynamic: !!switches?.dynamic, dynamic_batch: switches?.dynamic_batch, dynamic_hw: switches?.dynamic_hw, half: !!switches?.half };
@@ -540,23 +450,18 @@ export class MockServer {
     }, 1200);
   }
 
-  // ---------- cloud ----------
-
   #cloudCall = <T>(path: string, fn: () => T, latency?: number): Promise<T> => this.gated(this.state.cloudOn, path, null, fn, latency);
   protected cloudConnection = (id: string): CloudConnection => mustFind(this.state.connections, (x) => x.id === id, 'connection_not_found', `no cloud connection '${id}'`, 'GET /api/cloud/connections lists them.');
   protected cloudOffersOf = (c: CloudConnection): CloudOffer[] => (Object.hasOwn(OFFERS_BY_PROVIDER, c.provider) ? OFFERS_BY_PROVIDER[c.provider]! : [REMOTE_OFFER]);
-
   #instances(now: number): { instance: CloudInstance; run: RunProfile }[] {
     const out: { instance: CloudInstance; run: RunProfile }[] = [];
     for (const p of this.state.runs) { const instance = p.cloud ? instanceAt(p.cloud, p.id, trainEnd(p), now) : null; if (instance) out.push({ instance, run: p }); }
     return out.sort((a, b) => Number(isLiveInstance(b.instance)) - Number(isLiveInstance(a.instance)) || b.instance.created.localeCompare(a.instance.created));
   }
-
   cloudProviders(): Promise<CloudProvider[]> { return this.#cloudCall('GET /api/cloud/providers', () => structuredClone(PROVIDERS), 60); }
   cloudConnections(): Promise<CloudConnection[]> { return this.#cloudCall('GET /api/cloud/connections', () => structuredClone(this.state.connections), 80); }
   checkCloudConnection(id: string): Promise<CloudConnection> { return this.#cloudCall(`POST /api/cloud/connections/${id}/check`, () => { const c = this.cloudConnection(id); c.checked = iso(Date.now()); return structuredClone(c); }, 900); }
   cloudInstances(): Promise<CloudInstance[]> { return this.#cloudCall('GET /api/cloud/instances', () => this.#instances(Date.now()).map((x) => x.instance), 100); }
-
   connectCloud(body: ConnectCloud): Promise<CloudConnection> {
     return this.#cloudCall('POST /api/cloud/connections', () => {
       const provider = mustFind(PROVIDERS, (x) => x.id === body.provider, 'provider_not_found', `no cloud provider '${body.provider}'`, 'GET /api/cloud/providers lists them.');
@@ -578,7 +483,6 @@ export class MockServer {
       return structuredClone(conn);
     }, 1200);
   }
-
   disconnectCloud(id: string): Promise<void> {
     return this.#cloudCall(`DELETE /api/cloud/connections/${id}`, () => {
       const c = this.cloudConnection(id), now = Date.now();
@@ -588,7 +492,6 @@ export class MockServer {
       this.state.connections = this.state.connections.filter((x) => x.id !== id);
     }, 300);
   }
-
   cloudOffers(id: string): Promise<CloudOfferList> {
     return this.#cloudCall(`GET /api/cloud/connections/${id}/offers`, () => {
       const c = this.cloudConnection(id);
@@ -596,7 +499,6 @@ export class MockServer {
       return { offers: structuredClone(this.cloudOffersOf(c)), fetched: iso(Date.now()) };
     }, 400);
   }
-
   terminateCloudInstance(id: string): Promise<CloudInstance> {
     return this.#cloudCall(`DELETE /api/cloud/instances/${id}`, () => {
       const now = Date.now(), { instance, run: p } = mustFind(this.#instances(now), (x) => x.instance.id === id, 'instance_not_found', `no cloud instance '${id}'`, 'GET /api/cloud/instances lists them.');

@@ -24,7 +24,7 @@ import { ago, duration, exactTime, metric } from '$lib/format';
 import { FROM_SCRATCH, origin, type Origin } from '$lib/lineage';
 import { failureCause } from '$lib/oom';
 import { href, router } from '$lib/router';
-import { runDatasetLabel } from '$lib/runDataset';
+import { runDatasetLabel } from '$lib/api/runs';
 import { ownCreateAction, setCrumbs } from '$lib/shell/crumbs';
 import Page from '$lib/shell/Page';
 import { watched } from '$lib/shell/runList';

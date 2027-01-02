@@ -17,7 +17,6 @@ type Item = { kind: 'text'; text: string } | { kind: 'el' | 'dyn'; node: Node } 
 interface TNode { kind: 'el' | 'text' | 'comment'; parent: TNode | null; children: TNode[]; v?: string; jsx?: Node }
 interface AttrFlags { hasSpread: boolean; classDyn: boolean; hasClassDir: boolean; hasStyleAttr: boolean; hasStyleDir: boolean; dupStyleDir: boolean; hasValueAttr: boolean; needsGroup: boolean }
 type ShapeMap = Map<Node, { t: TNode; markers: Map<Node, TNode | null | undefined>; flags: AttrFlags }>;
-
 export interface JsxResult { code: string; map: ReturnType<MagicString['generateMap']>; css?: string }
 export interface JsxOptions { scope?: string; runtime?: string }
 class CompileError extends Error {}
@@ -30,12 +29,8 @@ const SIZE_BINDS = set('clientWidth clientHeight offsetWidth offsetHeight');
 const BIND_HELPERS = new Map([['this', 'ref'], ['value', 'bindValue'], ['checked', 'bindChecked'], ['open', 'bindOpen']]);
 const TRANSITION_FLAGS: Record<string, string> = { transition: ', 3', in: ', 1', out: ', 2' };
 const NOT_IN_P = set('address article aside blockquote details dialog div dl fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr main menu nav ol p pre section table ul');
-
 const isLit = (v: Node) => v.type === 'Literal' || v.type === 'StringLiteral';
-const propOnly = (a: Node, name: string, svg: boolean): boolean => {
-  const prop = svg ? undefined : PROPS.get(name.toLowerCase());
-  return prop !== undefined && (a.value?.type === 'JSXExpressionContainer' || TEMPLATE_CANNOT_SET.has(prop));
-};
+const propOnly = (a: Node, name: string, svg: boolean): boolean => { const prop = svg ? undefined : PROPS.get(name.toLowerCase()); return prop !== undefined && (a.value?.type === 'JSXExpressionContainer' || TEMPLATE_CANNOT_SET.has(prop)); };
 const dirObj = (list: [string, string][]) => (list.length ? `() => ({ ${list.map(([k, v]) => `${J(k)}: ${v}`).join(', ')} })` : null);
 const joinChunks = (parts: Chunk[][], sep = ', '): Chunk[] => parts.flatMap((p, i) => (i ? [sep, ...p] : p));
 const trimArgs = (args: (string | null | undefined)[]) => { while (args.length && args[args.length - 1] == null) args.pop(); return args.map((a) => a ?? 'undefined').join(', '); };
@@ -43,24 +38,20 @@ const trimArgs = (args: (string | null | undefined)[]) => { while (args.length &
 class Template {
   html = ''; readonly decls: string[] = []; readonly ops: Chunk[][] = []; root!: TNode;
   constructor(readonly c: Compiler, readonly wrapSvg: boolean) {}
-
   ref(t: TNode): string {
     if (t.v) return t.v;
     const parent = t.parent!, i = parent.children.indexOf(t);
     this.decls.push(`${(t.v = `_el$${++this.c.uid}`)} = ${i > 0 ? `${this.ref(parent.children[i - 1]!)}.nextSibling` : `${this.ref(parent)}.firstChild`}`);
     return t.v;
   }
-
   build(n: Node, svg: boolean): Chunk[] {
     const shapes: ShapeMap = new Map();
-    this.root = this.shape(n, null, svg, shapes);
-    this.root.v = `_el$${++this.c.uid}`;
+    this.root = this.shape(n, null, svg, shapes); this.root.v = `_el$${++this.c.uid}`;
     const tmpl = this.c.template(this.html, this.wrapSvg);
     this.emit(n, svg, shapes);
     if (!this.ops.length) return [`${tmpl}()`];
     return [`(() => { const ${[`${this.root.v} = ${tmpl}()`, ...this.decls].join(', ')}; `, ...this.ops.flatMap((op) => [...op, ' ']), `return ${this.root.v}; })()`];
   }
-
   shape(n: Node, parent: TNode | null, svgCtx: boolean, shapes: ShapeMap): TNode {
     const c = this.c, opening = n.openingElement, tag = opening.name.name as string, svg = svgCtx || tag === 'svg';
     const t: TNode = { kind: 'el', parent, children: [], jsx: n }, markers = new Map<Node, TNode | null | undefined>(), styleKeys = new Set<string>();
@@ -76,7 +67,6 @@ class Template {
       else if (ns === 'bind' && name === 'group') flags.needsGroup = true;
     }
     shapes.set(n, { t, markers, flags });
-
     let html = `<${tag}`, staticClass: string[] = [];
     for (const a of opening.attributes) {
       if (a.type === 'JSXSpreadAttribute') continue;
@@ -93,7 +83,6 @@ class Template {
     if (!flags.classDyn && !flags.hasSpread) { const cls = [...staticClass, ...(c.scope ? [c.scope] : [])].join(' '); if (cls) html += ` class="${escapeAttr(cls)}"`; }
     this.html += `${html}>`;
     if (VOID.has(tag)) { if (n.children.length) c.fail(n, `<${tag}> cannot have children`); return t; }
-
     const items = c.items(n.children);
     if (RAW_TEXT.has(tag) || tag === 'template') for (const it of items) if (it.kind !== 'text' && (RAW_TEXT.has(tag) || it.kind === 'dyn' || it.kind === 'run')) c.fail(n, `<${tag}> takes static content only`);
     let lastTemplate: TNode | null = null, pending: Node[] = [];
@@ -108,17 +97,14 @@ class Template {
         if (tag === 'table' && ctag === 'tr') c.fail(it.node, '<tr> must be inside <thead>, <tbody> or <tfoot> (the HTML parser inserts one)');
         if (tag === 'p' && NOT_IN_P.has(ctag)) c.fail(it.node, `<${ctag}> cannot be inside <p> (the HTML parser closes the <p>)`);
         if (tag === 'a' && ctag === 'a') c.fail(it.node, '<a> cannot be inside <a>');
-        const node = this.shape(it.node, null, svg && tag !== 'foreignObject', shapes);
-        node.parent = t; place(node);
+        const node = this.shape(it.node, null, svg && tag !== 'foreignObject', shapes); node.parent = t; place(node);
       } else if (items.length === 1) markers.set(it.node, undefined);
       else if (items[i + 1] === undefined) markers.set(it.node, null);
       else if (items[i + 1]!.kind === 'dyn' || (items[i + 1]!.kind === 'text' && lastTemplate?.kind === 'text')) { this.html += '<!>'; const cm = mk('comment'); place(cm); markers.set(it.node, cm); }
       else pending.push(it.node);
     });
-    this.html += `</${tag}>`;
-    return t;
+    this.html += `</${tag}>`; return t;
   }
-
   staticValue(a: Node): unknown {
     if (a.value == null) return true;
     if (isLit(a.value)) return this.c.decode(a.value, a.value.value);
@@ -128,24 +114,20 @@ class Template {
     }
     return undefined;
   }
-
   emit(n: Node, svgCtx: boolean, shapes: ShapeMap): void {
     const c = this.c, { t, markers, flags } = shapes.get(n)!, opening = n.openingElement, tag = opening.name.name as string, svg = svgCtx || tag === 'svg';
     const el = () => this.ref(t), op = (chunks: Chunk[]) => this.ops.push(chunks), p = (x: Node) => c.paren(x, svg), h = (k: string) => c.h(k);
     const call = (k: string, ...args: Chunk[]) => op([`${h(k)}(${el()}, `, ...args, ');']);
     const tmp = (pfx: string, rhs: Chunk[]) => { const v = `_${pfx}$${++c.uid}`; op([`const ${v} = `, ...rhs, ';']); return v; };
-    const accessor = (x: Node) => tmp('v', ['() => ', ...p(x)]);
-    const dirValue = (x: Node) => (isDynamic(x) ? `${accessor(x)}()` : tmp('v', p(x)));
+    const accessor = (x: Node) => tmp('v', ['() => ', ...p(x)]), dirValue = (x: Node) => (isDynamic(x) ? `${accessor(x)}()` : tmp('v', p(x)));
     const inlineStyle = !flags.hasSpread && !flags.hasStyleAttr && !flags.dupStyleDir;
     const spreadParts: string[] = [], classDirs: [string, string][] = [], styleDirs: [string, string][] = [], styleImportant: [string, string][] = [];
     let classAccessor: string | null = null, styleAccessor: string | null = null, groupValue: string | null = null, groupSig: string | null = null;
-
     for (const a of opening.attributes) {
       if (a.type === 'JSXSpreadAttribute') { spreadParts.push(tmp('p', isDynamic(a.argument) ? ['() => ', ...p(a.argument)] : p(a.argument))); continue; }
       const { ns, name } = attrName(a), expr = a.value?.type === 'JSXExpressionContainer' ? a.value.expression : null;
       if (expr?.type === 'JSXEmptyExpression') c.fail(a, 'empty attribute expression');
       const needExpr = (msg: string) => expr ?? c.fail(a, msg);
-
       if (ns === 'class') {
         const dynClass = flags.hasSpread || flags.classDyn;
         if (a.value == null || (expr && literal(expr)?.value === true)) { if (dynClass) classDirs.push([name, 'true']); continue; }
@@ -175,8 +157,7 @@ class Template {
       else if (name === 'ref') call('ref', ...p(needExpr('ref takes an expression')));
       else if (name === 'use') {
         const ex = needExpr('use takes an expression'), x = bare(ex);
-        if (x.type === 'ArrayExpression' && x.elements.length === 2 && x.elements[0] && x.elements[0].type !== 'ArrayExpression' && x.elements[0].type !== 'SpreadElement' && x.elements[1]?.type !== 'SpreadElement')
-          call('use', ...p(x.elements[0]), ', () => ', ...p(x.elements[1]));
+        if (x.type === 'ArrayExpression' && x.elements.length === 2 && x.elements[0] && x.elements[0].type !== 'ArrayExpression' && x.elements[0].type !== 'SpreadElement' && x.elements[1]?.type !== 'SpreadElement') call('use', ...p(x.elements[0]), ', () => ', ...p(x.elements[1]));
         else call('useValue', ...p(ex));
       } else if (name === 'key') c.fail(a, 'key is not supported (use <For key={...}>)');
       else if (name === 'children') c.fail(a, 'pass children as JSX children');
@@ -193,9 +174,8 @@ class Template {
       } else if (name === 'style') {
         const sv = this.staticValue(a);
         if (sv === undefined) styleAccessor = accessor(expr); else if (flags.hasStyleDir) styleAccessor = sv === null || sv === false ? 'null' : J(String(sv));
-      } else if (tag === 'select' && name === 'value') {
-        call('selectValue', ...(expr ? ['() => ', ...p(expr)] : [`() => ${J(this.staticValue(a))}`]));
-      } else {
+      } else if (tag === 'select' && name === 'value') call('selectValue', ...(expr ? ['() => ', ...p(expr)] : [`() => ${J(this.staticValue(a))}`]));
+      else {
         const sv = this.staticValue(a), prop = !svg ? PROPS.get(name.toLowerCase()) : undefined;
         if (typeof sv === 'boolean' && a.value != null && !BOOLEAN_ATTRS.has(name.toLowerCase())) { call('setAttribute', `${J(name)}, ${sv}`); continue; }
         if (sv !== undefined && !(tag === 'textarea' && name === 'value')) { if (flags.needsGroup && name === 'value') groupValue ??= `() => ${J(sv)}`; if (!propOnly(a, name, svg)) continue; }
@@ -205,7 +185,6 @@ class Template {
         else call(dyn ? 'attr' : 'setAttribute', `${J(name)}, ${dyn ? '() => ' : ''}`, ...val);
       }
     }
-
     if (groupSig !== null) call('bindGroup', `${groupSig}, ${groupValue ?? '() => undefined'}`);
     const dirs = dirObj(classDirs), sdirs = dirObj(styleDirs), simp = dirObj(styleImportant), scopeArg = c.scope ? J(c.scope) : undefined;
     if (!spreadParts.length && (styleAccessor !== null || sdirs !== null || simp !== null)) op([`${h('bindStyle')}(${trimArgs([el(), styleAccessor ?? '""', sdirs, simp])});`]);
@@ -213,7 +192,6 @@ class Template {
     else if (classAccessor !== null || (dirs && flags.classDyn)) op([`${h('className')}(${trimArgs([el(), classAccessor ?? '() => undefined', scopeArg ?? 'undefined', dirs])});`]);
     for (const child of n.children as Node[]) this.emitChild(child, t, markers, svg && tag !== 'foreignObject', shapes);
   }
-
   emitChild(child: Node, t: TNode, markers: Map<Node, TNode | null | undefined>, svg: boolean, shapes: ShapeMap): void {
     const c = this.c;
     if (child.type === 'JSXFragment') { for (const x of child.children) this.emitChild(x, t, markers, svg, shapes); return; }
@@ -230,7 +208,6 @@ class Compiler {
   readonly helpers = new Set<string>(); readonly templates: string[] = []; readonly templateIds = new Map<string, string>();
   readonly events = new Set<string>(); readonly runs = new Map<Node, RunPart[]>(); readonly runMembers = new Set<Node>(); uid = 0;
   constructor(readonly code: string, readonly scope: string | undefined, readonly known: Knowledge) {}
-
   isBlock(n: Node): boolean {
     const b = bare(n);
     if (!b || typeof b !== 'object') return false;
@@ -243,18 +220,15 @@ class Compiler {
     if (b.type === 'SequenceExpression') return this.isBlock(b.expressions[b.expressions.length - 1]);
     return this.known.snippetProps.has(memberName(b) ?? '');
   }
-
   branchValue(n: Node, svg: boolean): Chunk[] {
     const b = bare(n);
     if (isJsx(b)) return this.jsx(b, svg);
     if (b.type === 'ConditionalExpression' || (b.type === 'LogicalExpression' && b.operator === '&&')) return this.childValue(b, svg);
     return isDynamic(n) ? ['() => ', ...this.paren(n, svg)] : this.paren(n, svg);
   }
-
   h(name: string): string { this.helpers.add(name); return `_$${name}`; }
   template(html: string, wrapSvg: boolean): string {
-    const key = `${wrapSvg ? '1' : '0'}:${html}`;
-    let id = this.templateIds.get(key);
+    const key = `${wrapSvg ? '1' : '0'}:${html}`; let id = this.templateIds.get(key);
     if (id === undefined) { id = `_tmpl$${this.templates.length + 1}`; this.templateIds.set(key, id); this.templates.push(`const ${id} = /*#__PURE__*/${this.h('template')}(${J(html)}${wrapSvg ? ', 1' : ''});`); }
     return id;
   }
@@ -273,7 +247,6 @@ class Compiler {
     if (n.openingElement.name.type !== 'JSXIdentifier') this.fail(n, `<${tagName(n.openingElement.name)}> is not supported`);
     return this.element(n, svg);
   }
-
   items(children: Node[]): Item[] {
     const out: Item[] = [], flat = this.rawItems(children);
     const textLike = (it: Item) => it.kind === 'text' || (it.kind === 'dyn' && it.node.type !== 'JSXElement' && !this.isBlock(it.node));
@@ -291,7 +264,6 @@ class Compiler {
     return out;
   }
   runParts(parts: RunPart[], svg: boolean): Chunk[] { return ['[', ...joinChunks(parts.map((pt) => ('text' in pt ? [J(pt.text)] : ['() => ', ...this.paren(pt.node, svg)]))), ']']; }
-
   rawItems(children: Node[]): Item[] {
     const out: Item[] = [], pushText = (t: string) => { const last = out[out.length - 1]; if (last?.kind === 'text') last.text += t; else out.push({ kind: 'text', text: t }); };
     for (const c of children) {
@@ -311,12 +283,10 @@ class Compiler {
     if (bad) this.fail(n, `unknown HTML entity ${bad} (write the character, or {'\\u....'})`);
     return decodeEntities(raw);
   }
-
   condMemo(test: Node, consequent: Chunk[], alternate: Chunk[], svg: boolean, lets: string[] = []): Chunk[] {
     const c = `_c$${++this.uid}`;
     return [`(() => { ${lets.length ? `let ${lets.join(', ')}; ` : ''}const ${c} = ${this.h('cond')}(() => `, ...this.paren(test, svg), `); return ${this.h('memo')}(() => ${c}() ? `, ...consequent, ' : ', ...alternate, '); })()'];
   }
-
   childValue(n: Node, svg: boolean): Chunk[] {
     const e = bare(n);
     if (isJsx(e)) return this.jsx(e, svg);
@@ -332,27 +302,19 @@ class Compiler {
     }
     return isDynamic(n) ? ['() => ', ...this.paren(n, svg)] : this.paren(n, svg);
   }
-
   conditional(e: Node, svg: boolean): Chunk[] {
     const lets: string[] = [];
     const branch = (n: Node): Chunk[] => {
       const b = bare(n);
-      if (b.type === 'ConditionalExpression' && isDynamic(b.test)) {
-        const c = `_c$${++this.uid}`; lets.push(c);
-        return [`(${c} ??= ${this.h('cond')}(() => `, ...this.paren(b.test, svg), `))() ? `, ...branch(b.consequent), ' : ', ...branch(b.alternate)];
-      }
+      if (b.type === 'ConditionalExpression' && isDynamic(b.test)) { const c = `_c$${++this.uid}`; lets.push(c); return [`(${c} ??= ${this.h('cond')}(() => `, ...this.paren(b.test, svg), `))() ? `, ...branch(b.consequent), ' : ', ...branch(b.alternate)]; }
       return this.branchValue(n, svg);
     };
     return this.condMemo(e.test, branch(e.consequent), branch(e.alternate), svg, lets);
   }
-
   fragment(children: Node[], svg: boolean): Chunk[] {
-    const parts = this.items(children).map((it): Chunk[] =>
-      it.kind === 'text' ? [J(it.text)] : it.kind === 'el' ? this.element(it.node, svg)
-        : it.kind === 'run' ? [`${this.h('runNode')}(`, ...this.runParts(it.parts, svg), ')'] : this.childValue(it.node, svg));
+    const parts = this.items(children).map((it): Chunk[] => it.kind === 'text' ? [J(it.text)] : it.kind === 'el' ? this.element(it.node, svg) : it.kind === 'run' ? [`${this.h('runNode')}(`, ...this.runParts(it.parts, svg), ')'] : this.childValue(it.node, svg));
     return parts.length === 1 ? parts[0]! : ['[', ...joinChunks(parts), ']'];
   }
-
   component(n: Node, svg: boolean): Chunk[] {
     const opening = n.openingElement, segments: Chunk[][] = [], name = tagName(opening.name);
     let obj: Chunk[] | null = null;
@@ -366,10 +328,7 @@ class Compiler {
         continue;
       }
       const { ns, name: key } = attrName(a);
-      if (ns === 'bind') {
-        if (a.value?.type !== 'JSXExpressionContainer') this.fail(a, 'bind: takes an expression: bind:x={signal}');
-        close(); segments.push([`${this.h('bound')}(${J(key)}, `, ...this.paren(a.value.expression, svg), ')']); continue;
-      }
+      if (ns === 'bind') { if (a.value?.type !== 'JSXExpressionContainer') this.fail(a, 'bind: takes an expression: bind:x={signal}'); close(); segments.push([`${this.h('bound')}(${J(key)}, `, ...this.paren(a.value.expression, svg), ')']); continue; }
       if (ns !== null) this.fail(a, `${ns}:${key} is not supported on a component`);
       if (key === 'children') this.fail(a, 'pass children as JSX children');
       if (key === 'ref' && name !== 'Dynamic') this.fail(a, 'ref is not supported on a component (pass a callback prop)');
@@ -378,8 +337,7 @@ class Compiler {
       else if (isLit(a.value)) prop([`${k}: ${J(this.decode(a.value, a.value.value))}`]);
       else if (isJsx(a.value)) getter(k, [`${this.h('propJsx')}(this, ${J(key)}, () => `, ...this.jsx(a.value, svg), ')']);
       else if (a.value.type === 'JSXExpressionContainer') {
-        const x = a.value.expression;
-        if (x.type === 'JSXEmptyExpression') this.fail(a, 'empty attribute expression');
+        const x = a.value.expression; if (x.type === 'JSXEmptyExpression') this.fail(a, 'empty attribute expression');
         const wrap = evaluatesJsx(x) ? 'propJsx' : isDynamic(x) && !containsJsx(x) && needsDerived(x) ? 'propMemo' : null;
         if (wrap) getter(k, [`${this.h(wrap)}(this, ${J(key)}, () => `, ...this.paren(x, svg), ')']);
         else if (isDynamic(x)) getter(k, this.paren(x, svg));
@@ -387,28 +345,18 @@ class Compiler {
       }
     }
     if (name === 'Dynamic' && this.scope) prop([`$$scope: ${J(this.scope)}`]);
-    const kids = this.componentChildren(n, svg);
-    if (kids) prop(['children: ', ...kids]);
-    close();
+    const kids = this.componentChildren(n, svg); if (kids) prop(['children: ', ...kids]); close();
     const props: Chunk[] = !segments.length ? ['{}'] : segments.length === 1 && segments[0]![0] === '{ ' ? segments[0]! : [`${this.h('mergeProps')}(`, ...joinChunks(segments), ')'];
     return [`${this.h('createComponent')}(`, { s: opening.name.start, e: opening.name.end }, ', ', ...props, ')'];
   }
-
   componentChildren(n: Node, svg: boolean): Chunk[] | null {
-    const kids = n.children as Node[];
-    const meaningful = kids.filter((c) => !(c.type === 'JSXText' && !cleanJsxText(c.value)) && !(c.type === 'JSXExpressionContainer' && c.expression.type === 'JSXEmptyExpression'));
+    const kids = n.children as Node[], meaningful = kids.filter((c) => !(c.type === 'JSXText' && !cleanJsxText(c.value)) && !(c.type === 'JSXExpressionContainer' && c.expression.type === 'JSXEmptyExpression'));
     if (!meaningful.length) return null;
-    if (meaningful.length === 1 && meaningful[0].type === 'JSXExpressionContainer') {
-      const x = bare(meaningful[0].expression);
-      if (isFunctionExpr(x) || x.type === 'Identifier') return this.paren(meaningful[0].expression, svg);
-    }
+    if (meaningful.length === 1 && meaningful[0].type === 'JSXExpressionContainer') { const x = bare(meaningful[0].expression); if (isFunctionExpr(x) || x.type === 'Identifier') return this.paren(meaningful[0].expression, svg); }
     const items = this.items(kids);
     return items.length === 1 && items[0]!.kind === 'text' ? [J(items[0]!.text)] : ['() => (', ...this.fragment(kids, svg), ')'];
   }
-  element(n: Node, svgCtx: boolean): Chunk[] {
-    const tag = n.openingElement.name.name as string, svg = svgCtx || (SVG.has(tag) && tag !== 'svg');
-    return new Template(this, svg && tag !== 'svg').build(n, svgCtx || tag === 'svg' || SVG.has(tag));
-  }
+  element(n: Node, svgCtx: boolean): Chunk[] { const tag = n.openingElement.name.name as string, svg = svgCtx || (SVG.has(tag) && tag !== 'svg'); return new Template(this, svg && tag !== 'svg').build(n, svgCtx || tag === 'svg' || SVG.has(tag)); }
 }
 
 function extractCss(program: Node, code: string, s: MagicString, runtime: string): string | undefined {
@@ -427,25 +375,21 @@ function extractCss(program: Node, code: string, s: MagicString, runtime: string
   }
   return parts.length ? parts.join('\n') : undefined;
 }
-
 function apply(s: MagicString, start: number, end: number, chunks: Chunk[]): void {
   let pos = start, buf = '';
   const flush = (to: number) => { if (to > pos) buf ? s.overwrite(pos, to, buf) : s.remove(pos, to); else if (buf) s.appendLeft(to, buf); buf = ''; };
   for (const ch of chunks) { if (typeof ch === 'string') { buf += ch; continue; } if (ch.s < pos) throw new CompileError('internal: out-of-order chunk'); flush(ch.s); pos = ch.e; }
   flush(end);
 }
-
 /** Compiles the JSX and `css` tags of a `.tsx` module. */
 export function transformJsx(code: string, id: string, options: JsxOptions = {}): JsxResult {
-  const runtime = options.runtime ?? 'fw/internal';
-  const parsed = parseSync(id, code, { sourceType: 'module', lang: 'tsx' } as any);
+  const runtime = options.runtime ?? 'fw/internal', parsed = parseSync(id, code, { sourceType: 'module', lang: 'tsx' } as any);
   if (parsed.errors.length) throw new CompileError(`${id}: ${(parsed.errors[0] as any).message}`);
   const program = parsed.program as Node, s = new MagicString(code), css = extractCss(program, code, s, runtime);
   const c = new Compiler(code, css !== undefined ? options.scope : undefined, analyze(program));
   try {
     const roots: Node[] = [], visit = (n: Node) => (isJsx(n) ? roots.push(n) : eachChild(n, visit));
-    eachChild(program, visit);
-    for (const r of roots) apply(s, r.start, r.end, c.jsx(r, false));
+    eachChild(program, visit); for (const r of roots) apply(s, r.start, r.end, c.jsx(r, false));
   } catch (e) { if (e instanceof CompileError) throw new Error(`${id}: ${e.message}`); throw e; }
   const head: string[] = [];
   if (c.helpers.size || c.events.size) {

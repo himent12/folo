@@ -14,9 +14,8 @@ import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
 import Switch from '$lib/ui/Switch';
 import { toast } from '$lib/ui/toast';
-import { SubmitAction, formRequest } from './Controls';
+import { BASE_KIND_LABEL, PRESET_DEFAULTS, SubmitAction, formRequest } from './Controls';
 import LiveRunMonitor from './LiveRunMonitor';
-import { BASE_KIND_LABEL, PRESET_DEFAULTS } from './state';
 
 const PRESET_OPTIONS: { value: RlPreset; label: string }[] = [
   { value: 'fast', label: 'Fast' }, { value: 'balanced', label: 'Balanced' }, { value: 'sota', label: 'SOTA' },

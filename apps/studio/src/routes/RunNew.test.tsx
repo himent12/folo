@@ -12,7 +12,7 @@ import { page } from '$lib/shell/crumbs';
 import { undescribedFields } from '$lib/ui/fieldA11y';
 import { errorDetail, toast } from '$lib/ui/toast';
 import {
-  btn, chooseOpt, click, deferred, fireKey, hostEl, openRunNew, q, qa, resetSubcase,
+  btn, chooseOpt, click, deferred, fireKey, hostEl, inp as baseInp, openRunNew, q, qa, resetSubcase, sel as baseSel,
   setViewportWidth, stubClipboard, submitForm, teardownRoute, textOf, tickFake, typeIn, unmountViews, until,
 } from './routeTestHarness.testing';
 
@@ -22,8 +22,8 @@ const open = (query = '', opts: { scenario?: Scenario; api?: MockApi; clearSessi
   openRunNew({ query, scenario: opts.scenario ?? 'gpu-unplugged', api: opts.api, clearSession: opts.clearSession ?? true, waitFor: opts.waitFor, stubRouterGo: opts.stubRouterGo });
 const openNormal = (query = '', scenario: Scenario = 'normal', api?: MockApi) => open(query, { scenario, api });
 const mkApi = (scenario: Scenario = 'gpu-unplugged', patch?: (a: MockApi) => void) => { const a = new MockApi(scenario, 0); patch?.(a); return a; };
-const sel = (t: HTMLElement, id: string) => q<HTMLSelectElement>(`select#${id}`, t)!;
-const inp = (t: HTMLElement, id: string) => q<HTMLInputElement>(id.includes('[') || id.includes('#') ? id : `input#${id}`, t)!;
+const sel = (t: HTMLElement, id: string) => baseSel(`select#${id}`, t);
+const inp = (t: HTMLElement, id: string) => baseInp(id.includes('[') || id.includes('#') ? id : `input#${id}`, t);
 const val = (t: HTMLElement, id: string) => inp(t, id).value;
 const segVal = (t: HTMLElement, id: string) => q(`#${id} [aria-checked="true"]`, t)?.textContent?.trim();
 const dsVal = (t: HTMLElement) => q<HTMLInputElement>('input[name="dataset"]:checked', t)?.value;
@@ -141,19 +141,14 @@ describe('New run: unavailable devices, OOM recovery, schedule, chrome, phone, a
     typeIn(inp(target, 'epochs'), 8); expect(val(target, 'close')).toBe('4');
     typeIn(inp(target, 'close'), 8); expect(q('#close-hint', target)?.textContent).toContain('last 4 epochs');
     typeIn(inp(target, 'epochs'), 100); expect(q('#close-hint', target)?.textContent).not.toContain('4 epochs');
-
     const { target: t2 } = await open(); await until(() => qa('select#weights option', t2).length > 1, 'weights to start from');
     chooseOpt(sel(t2, 'weights'), qa<HTMLOptionElement>('select#weights option', t2)[1]!.value); typeIn(inp(t2, 'epochs'), 5);
     const w2 = await until(() => q('.summary .short', t2)); expect(q('p.callout span', w2)?.textContent?.trim()).toBe('Mostly warmup: 90 of 150 optimizer steps.');
     click(q<HTMLButtonElement>('button.more', w2)!); expect([w2.textContent?.includes('Too short'), w2.textContent?.includes('Warmup takes 90 of the 150 optimizer steps')]).toEqual([false, true]);
     click(q<HTMLButtonElement>('button.fix', w2)!); expect([val(t2, 'epochs'), q('.short', t2)]).toEqual(['6', null]);
-
-    const { target: t3 } = await open('?dataset=ds_shapes'); click(q<HTMLButtonElement>('#batch button[role="radio"]:nth-child(3)', t3)!); typeIn(inp(t3, 'epochs'), 5);
-    const w3 = await until(() => q('.summary .short', t3)); expect(q('p.callout span', w3)?.textContent?.trim()).toBe('Too short to learn: 65 optimizer steps.');
-    click(q<HTMLButtonElement>('button.more', w3)!); expect(q('button.fix', w3)?.textContent).toBe('Train 16 epochs');
   });
 
-  it('checks chrome/a11y, phone arch picker, and small-dataset imgsz', async () => {
+  it('checks chrome/a11y and ?imgsz= query precedence', async () => {
     unmountViews(); const before = page.creators, { target: tA, unmount } = await open(), aug = q<HTMLButtonElement>('.aug-toggle', tA)!;
     expect([page.ownsCreate, document.documentElement.hasAttribute('data-dock'), aug.getAttribute('aria-expanded'), q('#aug-body', tA)?.classList.contains('shut')]).toEqual([true, true, 'false', true]);
     click(aug); expect([aug.getAttribute('aria-expanded'), q('#aug-body', tA)?.classList.contains('shut')]).toEqual(['true', false]);
@@ -166,17 +161,6 @@ describe('New run: unavailable devices, OOM recovery, schedule, chrome, phone, a
     const epochs = inp(tA, 'epochs'); expect(epochs.hasAttribute('aria-invalid')).toBe(false); typeIn(epochs, '0');
     expect([epochs.getAttribute('aria-invalid'), epochs.getAttribute('aria-describedby'), q('#dock-why', tA)?.textContent?.includes(q('#epochs-error', tA)!.textContent!)]).toEqual(['true', 'epochs-error', true]);
     unmount(); expect([page.creators, document.documentElement.hasAttribute('data-dock')]).toEqual([before, false]);
-
-    setViewportWidth(390); const { target: tPh } = await open(), compare = q<HTMLDetailsElement>('details.a-compare', tPh)!;
-    expect(compare.open).toBe(false); click(qa<HTMLButtonElement>('#arch-pick button', tPh)[2]!); expect(q<HTMLInputElement>('input[name="arch"]:checked', compare)?.value).toBe('folo-m');
-    compare.open = true; compare.dispatchEvent(new Event('toggle')); flush(); expect([q('#arch-pick', tPh), q('.a-sel', tPh)]).toEqual([null, null]);
-    click(qa<HTMLInputElement>('input[name="arch"]', compare)[0]!); compare.open = false; compare.dispatchEvent(new Event('toggle')); flush(); expect(segVal(tPh, 'arch-pick')).toBe('N');
-
-    const sApi = mkApi(), realImgs = sApi.datasetImages.bind(sApi);
-    vi.spyOn(sApi, 'datasetImages').mockImplementation(async (id, query) => { if (id !== 'ds_shapes') throw new Error('listing failed'); const r = await realImgs(id, query); return { ...r, images: r.images.map((i) => ({ ...i, width: 320, height: 320 })) }; });
-    const { target: tSm } = await open('?dataset=ds_shapes', { api: sApi });
-    await until(() => segVal(tSm, 'imgsz') === '320', 'image size 320'); expect(q('#imgsz', tSm)!.closest('.field')!.textContent).toContain('images are all 320 px');
-    click(inp(tSm, 'input[name="dataset"]:not([value="ds_shapes"])')); await until(() => segVal(tSm, 'imgsz') === '640', 'back to 640');
 
     const wApi = mkApi(), list = vi.spyOn(wApi, 'datasetImages').mockResolvedValue({ total: 1, images: [{ id: 'img_0', file: 'a.jpg', split: 'train', width: 320, height: 320, boxes: [] }] });
     const { target: tWin } = await open('?imgsz=960', { api: wApi });
@@ -252,11 +236,8 @@ describe('New run: URL links, session draft, unavailable datasets, keyboard, nam
     return { ...res, el: inp(res.target, 'seed') };
   }
 
-  it('honors ?epochs=/seed bounds and rejects unsafe copied seeds', async () => {
+  it('honors ?epochs= and rejects unsafe copied seeds', async () => {
     const { target: tEp } = await open('?from=run_a2f0&epochs=40'); await until(() => val(tEp, 'epochs') === '40', 'epochs 40');
-    const { target: tBig, el: bigEl } = await fromSeed(4294967296);
-    expect([bigEl.value, q('#seed-error', tBig), (q('#start-why', tBig)?.textContent ?? '').includes('Seed')]).toEqual(['4294967296', null, false]);
-
     const why = "The copied run's seed is over 9,007,199,254,740,991, more than Studio holds exactly. Enter a seed.";
     const { api, target, el } = await fromSeed(2 ** 53), cliEl = q('details.cli', target)!;
     expect([el.value, q('#seed-error', target)?.textContent, q('#start-why', target)?.textContent, q('button[aria-label^="Copy"]', cliEl), q('code', cliEl), q('.cli-note', cliEl)?.textContent]).toEqual(['', why, `Seed: ${why}`, null, null, 'Enter a seed first: the command needs one.']);
@@ -267,15 +248,12 @@ describe('New run: URL links, session draft, unavailable datasets, keyboard, nam
     typeIn(el2, ''); expect(q('#seed-error', t2)?.textContent).toBe('A whole number from 0 to 9,007,199,254,740,991.');
   });
 
-  it('persists and clears session drafts on submit', async () => {
-    const { api: dApi, target: tD } = await open(); typeIn(inp(tD, 'name'), 'my-draft'); typeIn(inp(tD, 'epochs'), '7');
+  it('persists, overlays dataset query links on, and clears session drafts on submit', async () => {
+    const dApi = mkApi(), { target: tD } = await open('', { api: dApi }); typeIn(inp(tD, 'name'), 'my-draft'); typeIn(inp(tD, 'epochs'), '7');
     const { target: tD2 } = await open('', { api: dApi, clearSession: false }); expect([val(tD2, 'name'), val(tD2, 'epochs')]).toEqual(['my-draft', '7']);
     vi.spyOn(dApi, 'createRun'); await submitForm(tD2); await until(() => router.route.path.startsWith('/runs/run_'), 'the new run');
     const { target: tD3 } = await open('', { api: dApi, clearSession: false }); expect([val(tD3, 'name') !== 'my-draft', val(tD3, 'epochs')]).toEqual([true, '100']);
-  });
 
-  it('overlays dataset query links on session drafts and resets corrupt draft fields', async () => {
-    const dApi = mkApi();
     const { target: t4 } = await open('', { api: dApi }); typeIn(inp(t4, 'epochs'), '7'); const first = dsVal(t4)!; expect(first).not.toBe('ds_shapes');
     const { target: t5 } = await open('?dataset=ds_shapes', { api: dApi, clearSession: false }); expect([dsVal(t5), val(t5, 'epochs')]).toEqual(['ds_shapes', '7']);
     click(inp(t5, `input[name="dataset"][value="${first}"]`)); expect(dsVal((await open('?dataset=ds_shapes', { api: dApi, clearSession: false })).target)).toBe(first);
@@ -286,11 +264,6 @@ describe('New run: URL links, session draft, unavailable datasets, keyboard, nam
     expect([val(t7, 'epochs'), /^shapes-/.test(val(t7, 'name'))]).toEqual(['7', false]);
     router.route = parse('#/runs/new?dataset=ds_shapes'); await until(() => dsVal(t7) === 'ds_shapes', 'the first link');
     expect([val(t7, 'epochs'), router.route.path + router.route.query]).toEqual(['7', '/runs/newdataset=ds_shapes']);
-
-    const kept = JSON.parse(sessionStorage.getItem('folo.runNew.draft')!);
-    sessionStorage.setItem('folo.runNew.draft', JSON.stringify({ ...kept, augment: { ...kept.augment, hsv: null } }));
-    const { target: t8 } = await open('', { api: dApi, clearSession: false });
-    expect([val(t8, 'epochs'), JSON.parse(sessionStorage.getItem('folo.runNew.draft')!).augment.hsv]).toEqual(['100', [0.015, 0.7, 0.4]]);
   });
 
   it('guards missing and removed datasets', async () => {

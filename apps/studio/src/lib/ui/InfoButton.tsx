@@ -1,7 +1,7 @@
 /** Help disclosure button (ⓘ): top-layer popover by default, inline region via `controls`, or in-place chart region on phones. */
 import Info from '$icons/info';
 import { bindable, computed, createUniqueId, css, defaults, effect, Key, signal, untrack } from 'fw';
-import { infoSlot } from './infoSlot';
+import { infoSlot } from './InfoRegion';
 import { isOccludedByDialog, on, usePhone } from './internal';
 import { boundsFor, placeTip, popovers, type Side } from './tooltip';
 

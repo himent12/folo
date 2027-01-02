@@ -1,48 +1,26 @@
-// Reactive async data loader (`Resource`) with same-turn read sharing, shared poll timers, structural reuse,
-// `startFrom` lending, hub epoch reset, and automatic outage recovery.
+// Reactive async data loader (`Resource`) with same-turn read sharing, shared poll timers, structural reuse, and outage recovery.
 import { batch, effect, onCleanup, signal, untrack } from 'fw';
 import { hub } from './index';
 import { copy, pollTogether, raceAbort, reuse, together } from './share';
 
 let nextSeq = 0;
-export const currentResourceSeq = (): number => nextSeq;
-export const START_FRESH = 2000;
+export const currentResourceSeq = (): number => nextSeq, START_FRESH = 2000;
 export interface ResourceOptions<T = unknown> { poll?: number; startFrom?: () => Resource<T> | null | undefined; }
 
 /** Reactive async data container tied to the active component's reactive owner. */
 export class Resource<T> {
-  #data = signal<T | undefined>(undefined);
-  #error = signal<unknown>(undefined);
-  #loading = signal(true);
-  #refreshing = signal(false);
-  #stale = signal<unknown>(undefined);
-  #updated = signal<number | null>(null);
-  #committed = signal(0);
+  #data = signal<T | undefined>(undefined); #error = signal<unknown>(undefined); #loading = signal(true);
+  #refreshing = signal(false); #stale = signal<unknown>(undefined); #updated = signal<number | null>(null); #committed = signal(0);
+  get data(): T | undefined { return this.#data.get(); } set data(v: T | undefined) { this.#data.set(v); }
+  get error(): unknown { return this.#error.get(); } set error(v: unknown) { this.#error.set(v); }
+  get loading(): boolean { return this.#loading.get(); } set loading(v: boolean) { this.#loading.set(v); }
+  get refreshing(): boolean { return this.#refreshing.get(); } set refreshing(v: boolean) { this.#refreshing.set(v); }
+  get stale(): unknown { return this.#stale.get(); } set stale(v: unknown) { this.#stale.set(v); }
+  get updated(): number | null { return this.#updated.get(); } set updated(v: number | null) { this.#updated.set(v); }
+  get requestSeq(): number { return this.#seq; } get committedSeq(): number { return this.#committed.get(); }
 
-  get data(): T | undefined { return this.#data.get(); }
-  set data(v: T | undefined) { this.#data.set(v); }
-  get error(): unknown { return this.#error.get(); }
-  set error(v: unknown) { this.#error.set(v); }
-  get loading(): boolean { return this.#loading.get(); }
-  set loading(v: boolean) { this.#loading.set(v); }
-  get refreshing(): boolean { return this.#refreshing.get(); }
-  set refreshing(v: boolean) { this.#refreshing.set(v); }
-  get stale(): unknown { return this.#stale.get(); }
-  set stale(v: unknown) { this.#stale.set(v); }
-  get updated(): number | null { return this.#updated.get(); }
-  set updated(v: number | null) { this.#updated.set(v); }
-  get requestSeq(): number { return this.#seq; }
-  get committedSeq(): number { return this.#committed.get(); }
-
-  #fetcher: (signal: AbortSignal) => Promise<T>;
-  #ctrl: AbortController | null = null;
-  #seq = 0;
-  #epoch: number | null = null;
-  #started = false;
-  #loadingRead: Promise<T> | null = null;
-  #following: AbortController | null = null;
-  #invalidated = false;
-  #disposed = false;
+  #fetcher: (signal: AbortSignal) => Promise<T>; #ctrl: AbortController | null = null; #seq = 0; #epoch: number | null = null;
+  #started = false; #loadingRead: Promise<T> | null = null; #following: AbortController | null = null; #invalidated = false; #disposed = false;
 
   constructor(fetcher: (signal: AbortSignal) => Promise<T>, opts: ResourceOptions<T> = {}) {
     this.#fetcher = fetcher;
@@ -57,16 +35,11 @@ export class Resource<T> {
         untrack(() => batch(() => { this.refreshing = false; if (this.data === undefined) { this.error = err ?? undefined; this.loading = err === null; } }));
         return;
       }
-      const first = !this.#started;
-      this.#started = true; this.#epoch = epoch;
+      const first = !this.#started; this.#started = true; this.#epoch = epoch;
       const ctrl = new AbortController(), ask = () => this.#ask(ctrl.signal);
       const from = first ? untrack(() => opts.startFrom?.()) : null, start = from ? untrack(() => from.#lend()) : null;
-      if (start && 'data' in start) {
-        untrack(() => batch(() => { this.data = copy(start.data); this.error = this.stale = undefined; this.updated = start.updated; this.loading = this.refreshing = false; }));
-      } else {
-        const promise = start ? this.#follow(start.read, ctrl, ask) : ask();
-        untrack(() => void this.#settle(promise, ctrl, false));
-      }
+      if (start && 'data' in start) untrack(() => batch(() => { this.data = copy(start.data); this.error = this.stale = undefined; this.updated = start.updated; this.loading = this.refreshing = false; }));
+      else { const promise = start ? this.#follow(start.read, ctrl, ask) : ask(); untrack(() => void this.#settle(promise, ctrl, false)); }
       return () => { this.#seq = ++nextSeq; this.#ctrl?.abort(); ctrl.abort(); };
     });
     if (opts.poll) {
@@ -79,8 +52,7 @@ export class Resource<T> {
     }
     let back = untrack(() => hub.back);
     effect(() => {
-      const now = hub.back;
-      if (now === back) return;
+      const now = hub.back; if (now === back) return;
       back = now;
       untrack(() => { if (hub.mode !== 'connecting' && (this.error !== undefined || this.data !== undefined)) void this.refresh(); });
     });
@@ -106,7 +78,6 @@ export class Resource<T> {
     const [data, updated] = [this.#data.peek(), this.#updated.peek()];
     return data !== undefined && updated !== null && this.#stale.peek() === undefined && Date.now() - updated < START_FRESH ? { data, updated } : null;
   }
-
   async #follow(read: Promise<T>, ctrl: AbortController, ask: () => Promise<T>): Promise<T> {
     this.#following = ctrl;
     try { return copy(await raceAbort(read, ctrl.signal)); }
@@ -114,7 +85,6 @@ export class Resource<T> {
     finally { if (this.#following === ctrl) this.#following = null; }
     return ask();
   }
-
   async #settle(promise: Promise<T>, ctrl: AbortController, quiet: boolean, poll = false): Promise<void> {
     if (this.#disposed) { void promise.catch(() => {}); ctrl.abort(); return; }
     this.#ctrl?.abort(); this.#ctrl = ctrl; this.#loadingRead = null;

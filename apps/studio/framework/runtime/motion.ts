@@ -9,17 +9,13 @@ export type TransitionFn<P = unknown> = (node: Element, params: P, options: { di
 export const linear: EasingFunction = (t) => t;
 export const cubicOut: EasingFunction = (t) => (t - 1) ** 3 + 1;
 export const cubicInOut: EasingFunction = (t) => (t < 0.5 ? 4 * t ** 3 : 0.5 * (2 * t - 2) ** 3 + 1);
-const splitUnit = (value: number | string): [number, string] => {
-  const m = typeof value === 'string' && value.match(/^\s*(-?[\d.]+)([^\s]*)\s*$/);
-  return m ? [parseFloat(m[1]!), m[2] || 'px'] : [value as number, 'px'];
-};
+const splitUnit = (value: number | string): [number, string] => { const m = typeof value === 'string' && value.match(/^\s*(-?[\d.]+)([^\s]*)\s*$/); return m ? [parseFloat(m[1]!), m[2] || 'px'] : [value as number, 'px']; };
 
 export interface FadeParams { delay?: number; duration?: number; easing?: EasingFunction }
 export interface FlyParams extends FadeParams { x?: number | string; y?: number | string; opacity?: number }
 /** Fades opacity from 0 (port of svelte/transition `fade`). */
 export function fade(node: Element, { delay = 0, duration = 400, easing = linear }: FadeParams = {}): TransitionConfig {
-  const o = +getComputedStyle(node).opacity;
-  return { delay, duration, easing, css: (t) => `opacity: ${t * o}` };
+  const o = +getComputedStyle(node).opacity; return { delay, duration, easing, css: (t) => `opacity: ${t * o}` };
 }
 /** Slides from an offset while fading (port of svelte/transition `fly`). */
 export function fly(node: Element, { delay = 0, duration = 400, easing = cubicOut, x = 0, y = 0, opacity = 0 }: FlyParams = {}): TransitionConfig {
@@ -32,7 +28,6 @@ interface Manager { out?: (done: () => void) => (() => void) | void }
 export type BranchTransitions = Manager[] | null;
 const savedActive: boolean[] = [], savedManagers: BranchTransitions[] = [], savedIntro: boolean[] = [];
 let branchDepth = 0, branchActive = false, branchManagers: BranchTransitions = null, intro = false;
-
 /** Internal: starts a zero-allocation transition-tracking scope for a control-flow branch. */
 export function enterBranch(introOk: boolean, track = true): void {
   savedActive[branchDepth] = branchActive; savedManagers[branchDepth] = branchManagers; savedIntro[branchDepth] = intro;
@@ -50,22 +45,15 @@ function collect(value: unknown, out: Node[], inRun = false): void {
   else if (Array.isArray(value)) for (const v of value) collect(v, out, inRun);
   else if (isReader(value) && (inRun || (value as { $$run?: 1 }).$$run === 1)) collect(untrack(value), out, true);
 }
-
 /** Internal: holds `value`'s top nodes in the DOM until all outro transitions in `list` finish. */
 export function leaveBranch(list: BranchTransitions, value: unknown): boolean {
-  const outs = list?.filter((m) => m.out) ?? [];
-  if (!outs.length) return false;
-  const nodes: Node[] = []; collect(value, nodes);
-  if (!nodes.length) return false;
+  const outs = list?.filter((m) => m.out) ?? []; if (!outs.length) return false;
+  const nodes: Node[] = []; collect(value, nodes); if (!nodes.length) return false;
   let remaining = outs.length, started = false, finished = false, cancelled = false;
   const dones: (() => void)[] = [], aborts: (() => void)[] = [];
   const start = () => {
-    if (started || cancelled) return;
-    started = true;
-    for (const m of outs) {
-      const abort = m.out!(() => { if (!cancelled && --remaining === 0) { finished = true; for (const d of dones) d(); } });
-      if (typeof abort === 'function') aborts.push(abort);
-    }
+    if (started || cancelled) return; started = true;
+    for (const m of outs) { const abort = m.out!(() => { if (!cancelled && --remaining === 0) { finished = true; for (const d of dones) d(); } }); if (typeof abort === 'function') aborts.push(abort); }
   };
   const cancel = () => { if (finished || cancelled) return; cancelled = true; for (const a of aborts) a(); aborts.length = 0; };
   for (const n of nodes) setLeave(n, (done) => { if (finished) done(); else dones.push(done); start(); return cancel; });
@@ -76,23 +64,15 @@ interface Animation { abort(): void; deactivate(): void; t(): number }
 const noop = () => {};
 function toKeyframe(css: string): Keyframe {
   const keyframe: Keyframe = {};
-  for (const part of css.split(';')) {
-    const colon = part.indexOf(':'), prop = colon > 0 ? part.slice(0, colon).trim() : '';
-    if (prop) keyframe[prop.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())] = part.slice(colon + 1).trim();
-  }
+  for (const part of css.split(';')) { const colon = part.indexOf(':'), prop = colon > 0 ? part.slice(0, colon).trim() : ''; if (prop) keyframe[prop.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())] = part.slice(colon + 1).trim(); }
   return keyframe;
 }
-
 function animate(el: Element, options: TransitionConfig, counterpart: Animation | undefined, t2: number, onFinish: () => void, shouldAbort?: () => boolean): Animation {
-  let aborted = false;
-  counterpart?.deactivate();
+  let aborted = false; counterpart?.deactivate();
   if (!options.duration && !options.delay) { onFinish(); return { abort: noop, deactivate: noop, t: () => t2 }; }
   const { delay = 0, css, tick, easing = linear } = options;
   let animation: globalThis.Animation | undefined, getT = () => 1 - t2, finish = onFinish;
-  const play = (frames: Keyframe[], duration: number, onEnd: () => void) => {
-    animation = el.animate(frames, { duration, fill: 'forwards' });
-    animation.finished?.catch(noop); animation.onfinish = () => { if (!aborted) onEnd(); };
-  };
+  const play = (frames: Keyframe[], duration: number, onEnd: () => void) => { animation = el.animate(frames, { duration, fill: 'forwards' }); animation.finished?.catch(noop); animation.onfinish = () => { if (!aborted) onEnd(); }; };
   queueMicrotask(() => {
     if (aborted || shouldAbort?.()) { aborted = true; return; }
     if (typeof el.animate !== 'function') { getT = () => t2; tick?.(t2, 1 - t2); finish(); return; }
@@ -107,10 +87,7 @@ function animate(el: Element, options: TransitionConfig, counterpart: Animation 
       play(frames, duration, () => { getT = () => t2; tick?.(t2, 1 - t2); finish(); });
     });
   });
-  return {
-    abort() { aborted = true; if (animation) { animation.cancel(); animation.effect = null; animation.onfinish = noop; } },
-    deactivate() { finish = noop; }, t: () => getT(),
-  };
+  return { abort() { aborted = true; if (animation) { animation.cancel(); animation.effect = null; animation.onfinish = noop; } }, deactivate() { finish = noop; }, t: () => getT() };
 }
 
 const IN = 1, OUT = 2;
@@ -118,8 +95,7 @@ const IN = 1, OUT = 2;
 export function transition<P>(el: Element, fn: TransitionFn<P>, params: (() => P) | undefined, flags: number): void {
   const direction = flags === (IN | OUT) ? 'both' : flags & IN ? 'in' : 'out', html = el as HTMLElement, inert = html.inert;
   let options: TransitionConfig | undefined, introAnim: Animation | undefined, outroAnim: Animation | undefined;
-  const getOptions = () => (options ??= untrack(() => fn(el, (params?.() ?? {}) as P, { direction })));
-  const manager: Manager = {};
+  const getOptions = () => (options ??= untrack(() => fn(el, (params?.() ?? {}) as P, { direction }))), manager: Manager = {};
   if (flags & OUT) manager.out = (done) => {
     html.inert = true;
     const anim = (outroAnim = animate(el, getOptions(), introAnim, 0, () => { el.dispatchEvent(new CustomEvent('outroend')); done(); }));
@@ -130,10 +106,7 @@ export function transition<P>(el: Element, fn: TransitionFn<P>, params: (() => P
     const stopIntro = () => { introAnim?.abort(); introAnim = options = undefined; };
     effectNow(() => {
       let disposed = false;
-      untrack(() => {
-        html.inert = inert; introAnim?.abort();
-        introAnim = animate(el, getOptions(), outroAnim, 1, () => { el.dispatchEvent(new CustomEvent('introend')); stopIntro(); }, flags & OUT ? () => disposed && outroAnim === undefined : undefined);
-      });
+      untrack(() => { html.inert = inert; introAnim?.abort(); introAnim = animate(el, getOptions(), outroAnim, 1, () => { el.dispatchEvent(new CustomEvent('introend')); stopIntro(); }, flags & OUT ? () => disposed && outroAnim === undefined : undefined); });
       return !(flags & OUT) ? stopIntro : () => { disposed = true; queueMicrotask(() => { if (outroAnim === undefined) stopIntro(); }); };
     });
   }
@@ -144,32 +117,18 @@ interface Task { c: (now: number) => boolean; f: () => void }
 interface TaskHandle { promise: Promise<void>; abort(): void }
 const tasks = new Set<Task>(), now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 let scheduled: number | ReturnType<typeof setTimeout> | null = null, scheduledWithRaf = false, running = false;
-
-function schedule(): void {
-  if (scheduled !== null || running) return;
-  scheduledWithRaf = typeof requestAnimationFrame === 'function';
-  scheduled = scheduledWithRaf ? requestAnimationFrame(runTasks) : setTimeout(runTasks, 16);
-}
+function schedule(): void { if (scheduled !== null || running) return; scheduledWithRaf = typeof requestAnimationFrame === 'function'; scheduled = scheduledWithRaf ? requestAnimationFrame(runTasks) : setTimeout(runTasks, 16); }
 function runTasks(): void {
-  scheduled = null; running = true;
-  let error: unknown, hasError = false;
-  try {
-    const t = now();
-    for (const task of tasks) {
-      try { if (!task.c(t) && tasks.delete(task)) task.f(); }
-      catch (e) { tasks.delete(task); if (!hasError) { hasError = true; error = e; } }
-    }
-  } finally { running = false; if (tasks.size !== 0) schedule(); }
+  scheduled = null; running = true; let error: unknown, hasError = false;
+  try { const t = now(); for (const task of tasks) { try { if (!task.c(t) && tasks.delete(task)) task.f(); } catch (e) { tasks.delete(task); if (!hasError) { hasError = true; error = e; } } } }
+  finally { running = false; if (tasks.size !== 0) schedule(); }
   if (hasError) throw error;
 }
 function loop(c: (now: number) => boolean): TaskHandle {
-  let task: Task;
-  const promise = new Promise<void>((f) => tasks.add((task = { c, f })));
-  schedule();
+  let task: Task; const promise = new Promise<void>((f) => tasks.add((task = { c, f }))); schedule();
   return { promise, abort() {
     if (!tasks.delete(task) || tasks.size !== 0 || scheduled === null || (scheduledWithRaf && typeof cancelAnimationFrame !== 'function')) return;
-    const id = scheduled; scheduled = null;
-    scheduledWithRaf ? cancelAnimationFrame(id as number) : clearTimeout(id);
+    const id = scheduled; scheduled = null; scheduledWithRaf ? cancelAnimationFrame(id as number) : clearTimeout(id);
   } };
 }
 
@@ -194,24 +153,20 @@ export class Tween<T> {
   #current: Signal<T>; #target: Signal<T>; #defaults: TweenOptions<T>; #task: TaskHandle | null = null;
   constructor(value: T, options: TweenOptions<T> = {}) { this.#current = signal(value); this.#target = signal(value); this.#defaults = options; onCleanup(() => this.#abort()); }
   #abort(): void { const task = this.#task; this.#task = null; task?.abort(); }
-  /** A tween that follows `fn()` (port of `Tween.of`). */
   static of<U>(fn: () => U, options?: TweenOptions<U>): Tween<U> {
     let init!: U, initSeq = 0, disposed = false, tween: Tween<U> | undefined;
     onCleanup(() => { disposed = true; });
     renderEffect(() => { const seq = ++initSeq, v = fn(); if (tween === undefined) { if (seq === initSeq) init = v; } else if (!disposed) void tween.set(v); });
     return (tween = new Tween(init, options));
   }
-  /** Eases to `value`; resolves when settled. */
   set(value: T, options?: TweenOptions<T>): Promise<void> {
     const prevTarget = this.#target.peek(); this.#target.set(value);
     const o = options ? { ...this.#defaults, ...options } : this.#defaults;
     if (this.#task === null && o.interpolate === undefined && Object.is(this.#current.peek(), value)) return Promise.resolve();
     if (this.#task !== null && options === undefined && Object.is(prevTarget, value)) return this.#task.promise;
-    const easing = o.easing ?? linear, interpolate = o.interpolate ?? interpolator;
-    let duration = o.duration ?? 400;
+    const easing = o.easing ?? linear, interpolate = o.interpolate ?? interpolator; let duration = o.duration ?? 400;
     if (typeof duration === 'number' && !(duration > 0)) { this.#abort(); this.#current.set(value); return Promise.resolve(); }
-    const start = now() + (o.delay ?? 0);
-    let fn: (t: number) => T, started = false, aborted = false, activePrev = this.#task;
+    const start = now() + (o.delay ?? 0); let fn: (t: number) => T, started = false, aborted = false, activePrev = this.#task;
     const abortPrev = () => { const p = activePrev; activePrev = null; p?.abort(); };
     const complete = () => { this.#current.set(value); if (this.#task === handle) this.#task = null; return false; };
     const raw = loop((t) => {
@@ -221,26 +176,19 @@ export class Tween<T> {
         if (!started) {
           started = true; const prev = this.#current.peek();
           if (typeof duration === 'function') duration = duration(prev, value);
-          if (aborted) return false;
-          abortPrev();
-          if (aborted) return false;
+          if (aborted) return false; abortPrev(); if (aborted) return false;
           if (!(t - start < (duration as number))) return complete();
           fn = interpolate(prev, value);
         }
-        const elapsed = t - start;
-        if (aborted) return false;
+        const elapsed = t - start; if (aborted) return false;
         if (!(elapsed < (duration as number))) return complete();
-        const p = easing(elapsed / (duration as number));
-        if (aborted) return false;
-        const next = fn(p);
-        if (aborted) return false;
+        const p = easing(elapsed / (duration as number)); if (aborted) return false;
+        const next = fn(p); if (aborted) return false;
         this.#current.set(next); return true;
       } catch (e) { if (this.#task === handle) this.#task = null; handle.abort(); throw e; }
     });
     const handle: TaskHandle = { promise: raw.promise, abort() { aborted = true; raw.abort(); abortPrev(); } };
     return (this.#task = handle).promise;
   }
-  get current(): T { return this.#current.get(); }
-  get target(): T { return this.#target.get(); }
-  set target(v: T) { void this.set(v); }
+  get current(): T { return this.#current.get(); } get target(): T { return this.#target.get(); } set target(v: T) { void this.set(v); }
 }

@@ -12,7 +12,7 @@ import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import Panel from '$lib/ui/Panel';
-import { roughBytes } from './runnew/estimate';
+import { roughBytes } from './runnew/draft';
 import ModelSection, { DatasetSection } from './runnew/ModelSection';
 import { runNewState, type RunNewState } from './runnew/state';
 import { StartDock, SummaryRail, SummarySheet } from './runnew/SummaryRail';

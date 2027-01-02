@@ -6,7 +6,7 @@ import { reduceConfusion, type Evaluation } from '$lib/api/evaluation';
 import type { Resource } from '$lib/api/resource';
 import type { Model, ModelEval } from '$lib/api/types';
 import ConfusionMatrix, { type ConfusionMatrixApi } from '$lib/charts/ConfusionMatrix';
-import { sharePct } from '$lib/charts/confusionInk';
+import { sharePct } from '$lib/charts/rampInk';
 import { classInk } from '$lib/design/classInk';
 import { matrixCounted, matrixVsPr, type EvalSource } from '$lib/evaluated';
 import { num } from '$lib/format';
