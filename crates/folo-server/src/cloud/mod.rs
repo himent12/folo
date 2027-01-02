@@ -156,9 +156,18 @@ impl Core {
         })
     }
 
-    crate::util::delegate_methods! {
-        pub fn connected(&self, id: &str) -> Result<Connected> => { let connection = self.connections.get(id)?; let provider = self.provider(&connection.provider)?; Ok(Connected { connection, provider }) };
-        pub fn run_dir(&self, id: &str) -> PathBuf => if id.starts_with("wrun_") { self.data_dir.join("world").join("runs").join(id) } else { self.data_dir.join("runs").join(id) };
+    pub fn connected(&self, id: &str) -> Result<Connected> {
+        let connection = self.connections.get(id)?;
+        let provider = self.provider(&connection.provider)?;
+        Ok(Connected { connection, provider })
+    }
+
+    pub fn run_dir(&self, id: &str) -> PathBuf {
+        if id.starts_with("wrun_") {
+            self.data_dir.join("world").join("runs").join(id)
+        } else {
+            self.data_dir.join("runs").join(id)
+        }
     }
 
     fn offers(&self, c: &Connected, refresh: bool) -> Result<CloudOfferList> {
@@ -227,18 +236,9 @@ pub struct Cloud {
 }
 
 impl Cloud {
-    crate::util::delegate_methods! {
-        /// Opens the control plane with default providers and timings.
-        pub fn open(data_dir: &Path) -> Cloud => Cloud::with(data_dir, folo_cloud::providers(), Tuning::default());
-        pub fn providers(&self) -> Vec<CloudProvider> => self.core.providers.iter().map(|p| p.info()).collect();
-        pub fn connections(&self) -> Result<Vec<CloudConnection>> => Ok(self.core.connections.list()?.iter().map(|c| self.api(c)).collect());
-        pub fn instances(&self) -> Vec<CloudInstance> => self.core.ledger.list();
-        pub fn terminate(&self, id: &str) -> Result<CloudInstance> => self.core.terminate_once(id);
-        pub fn offers(&self, id: &str, refresh: bool) -> Result<CloudOfferList> => self.core.offers(&self.core.connected(id)?, refresh);
-        fn api(&self, c: &Stored) -> CloudConnection => c.api(self.core.provider(&c.provider).ok().map(|p| p.info()).as_ref());
-        fn track_thread(&self, thread: Background) => { let mut threads = self.threads.lock().unwrap(); threads.retain(|t| !t.has_ended()); threads.push(thread); };
-        pub fn disconnect(&self, id: &str) -> Result<()> => { self.core.connections.remove(id, || self.core.in_use(id))?; self.core.offers.lock().unwrap().remove(id); Ok(()) };
-        pub(crate) fn start_world(&self, job: WorldJob) -> Result<()> => { let lock = files::try_lock_run_io(job.entry.dir(), job.entry.id())?; let h = world::spawn(self.core.clone(), job, lock).map_err(|e| Error::internal(format!("could not start the cloud world run's thread: {e}")))?; self.track_thread(h); Ok(()) };
+    /// Opens the control plane with default providers and timings.
+    pub fn open(data_dir: &Path) -> Cloud {
+        Cloud::with(data_dir, folo_cloud::providers(), Tuning::default())
     }
 
     /// Opens the control plane with custom `providers` and `tuning`.
@@ -257,6 +257,21 @@ impl Cloud {
             halt: Halt::default(),
         };
         Cloud { core: Arc::new(core), threads: Mutex::default() }
+    }
+
+    crate::util::delegate_methods! {
+        pub fn providers(&self) -> Vec<CloudProvider> => self.core.providers.iter().map(|p| p.info()).collect();
+        pub fn connections(&self) -> Result<Vec<CloudConnection>> => Ok(self.core.connections.list()?.iter().map(|c| self.api(c)).collect());
+        pub fn instances(&self) -> Vec<CloudInstance> => self.core.ledger.list();
+        pub fn terminate(&self, id: &str) -> Result<CloudInstance> => self.core.terminate_once(id);
+        pub fn offers(&self, id: &str, refresh: bool) -> Result<CloudOfferList> => self.core.offers(&self.core.connected(id)?, refresh);
+        fn api(&self, c: &Stored) -> CloudConnection => c.api(self.core.provider(&c.provider).ok().map(|p| p.info()).as_ref());
+    }
+
+    fn track_thread(&self, thread: Background) {
+        let mut threads = self.threads.lock().unwrap();
+        threads.retain(|t| !t.has_ended());
+        threads.push(thread);
     }
 
     pub fn connect(&self, req: ConnectCloud) -> Result<CloudConnection> {
@@ -282,6 +297,12 @@ impl Cloud {
         };
         let stored = self.core.connections.update(id, |c| c.checked(result, info.as_ref()))?;
         Ok(stored.api(info.as_ref()))
+    }
+
+    pub fn disconnect(&self, id: &str) -> Result<()> {
+        self.core.connections.remove(id, || self.core.in_use(id))?;
+        self.core.offers.lock().unwrap().remove(id);
+        Ok(())
     }
 
     pub(crate) fn preemption_status(
@@ -318,6 +339,14 @@ impl Cloud {
         }
         let handle = executor::spawn(self.core.clone(), job, lock, mode)
             .map_err(|e| Error::internal(format!("could not start the cloud run's thread: {e}")))?;
+        self.track_thread(handle);
+        Ok(())
+    }
+
+    pub(crate) fn start_world(&self, job: WorldJob) -> Result<()> {
+        let lock = files::try_lock_run_io(job.entry.dir(), job.entry.id())?;
+        let handle = world::spawn(self.core.clone(), job, lock)
+            .map_err(|e| Error::internal(format!("could not start the cloud world run's thread: {e}")))?;
         self.track_thread(handle);
         Ok(())
     }
@@ -483,11 +512,38 @@ pub(crate) mod test_util {
 
     use super::Cloud;
 
-    crate::util::delegate_methods! {
-        pub(crate) fn test_field(key: &str, secret: bool, required: bool) -> CloudField => CloudField { key: key.into(), label: key.into(), secret, required, placeholder: None, help: None };
-        pub(crate) fn test_provider_info(id: &str, name: &str) -> CloudProvider => CloudProvider { id: id.into(), name: name.into(), about: String::new(), docs_url: None, fields: vec![test_field("api_key", true, true)], provisions: true, self_terminates: false };
-        pub(crate) fn test_offer(price: Option<f64>) -> CloudOffer => CloudOffer { id: "o".into(), gpu: "G".into(), gpu_count: 1, vram_bytes: 0, price_per_hour: price, region: None, detail: None, availability: CloudAvailability::High };
-        pub(crate) fn connect_test(cloud: &Cloud, provider: &str) -> folo_api::CloudConnection => cloud.connect(ConnectCloud { provider: provider.into(), name: String::new(), values: [("api_key".into(), "key-0123456789".into())].into_iter().collect() }).unwrap();
+    pub(crate) fn test_field(key: &str, secret: bool, required: bool) -> CloudField {
+        CloudField { key: key.into(), label: key.into(), secret, required, placeholder: None, help: None }
+    }
+
+    pub(crate) fn test_provider_info(id: &str, name: &str) -> CloudProvider {
+        CloudProvider {
+            id: id.into(),
+            name: name.into(),
+            about: String::new(),
+            docs_url: None,
+            fields: vec![test_field("api_key", true, true)],
+            provisions: true,
+            self_terminates: false,
+        }
+    }
+
+    pub(crate) fn test_offer(price: Option<f64>) -> CloudOffer {
+        CloudOffer {
+            id: "o".into(),
+            gpu: "G".into(),
+            gpu_count: 1,
+            vram_bytes: 0,
+            price_per_hour: price,
+            region: None,
+            detail: None,
+            availability: CloudAvailability::High,
+        }
+    }
+
+    pub(crate) fn connect_test(cloud: &Cloud, provider: &str) -> folo_api::CloudConnection {
+        let values = [("api_key".into(), "key-0123456789".into())].into_iter().collect();
+        cloud.connect(ConnectCloud { provider: provider.into(), name: String::new(), values }).unwrap()
     }
 
     pub(crate) struct StubProvider;

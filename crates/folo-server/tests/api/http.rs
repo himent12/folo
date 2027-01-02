@@ -23,11 +23,30 @@ const VITE_PAGE: &str = r#"<!doctype html><title>Studio</title><script type="mod
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const SECRET: &str = "s3cret-Token_42";
 
-crate::test_fns! {
-    fn web_app(dir: &std::path::Path) -> Http => Http::mock_opts(Options { web: WebSource::Dir(dir.to_path_buf()), ..Options::default() });
-    fn web_dir(tag: &str, html: &str, files: &[(&str, &str)]) -> (TestDir, Http) => { let dir = TestDir::new(tag); std::fs::create_dir_all(dir.join("assets")).unwrap(); std::fs::write(dir.join("index.html"), html).unwrap(); write_files(&dir, files); let c = web_app(&dir); (dir, c) };
-    fn cache_of(h: &HeaderMap) -> &str => hdr(h, header::CACHE_CONTROL);
-    fn post_with(uri: &str, origin: &str, host: &str, ct: &str, body: &str) -> Request<Body> => req_h("POST", uri, &[(header::ORIGIN, origin), (header::HOST, host), (header::CONTENT_TYPE, ct)], body.to_string());
+fn web_app(dir: &std::path::Path) -> Http {
+    Http::mock_opts(Options { web: WebSource::Dir(dir.to_path_buf()), ..Options::default() })
+}
+
+fn web_dir(tag: &str, html: &str, files: &[(&str, &str)]) -> (TestDir, Http) {
+    let dir = TestDir::new(tag);
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("index.html"), html).unwrap();
+    write_files(&dir, files);
+    let c = web_app(&dir);
+    (dir, c)
+}
+
+fn cache_of(h: &HeaderMap) -> &str {
+    hdr(h, header::CACHE_CONTROL)
+}
+
+fn post_with(uri: &str, origin: &str, host: &str, ct: &str, body: &str) -> Request<Body> {
+    req_h(
+        "POST",
+        uri,
+        &[(header::ORIGIN, origin), (header::HOST, host), (header::CONTENT_TYPE, ct)],
+        body.to_string(),
+    )
 }
 
 #[tokio::test]

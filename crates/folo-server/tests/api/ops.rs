@@ -62,11 +62,23 @@ async fn scrape(c: &Http) -> BTreeMap<String, f64> {
     samples
 }
 
-crate::test_fns! {
-    fn requests(method: &str, route: &str, status: u16) -> String => format!(r#"folo_http_requests_total{{method="{method}",route="{route}",status="{status}"}}"#);
-    fn duration(part: &str, method: &str, route: &str) -> String => format!(r#"folo_http_request_duration_seconds_{part}{{method="{method}",route="{route}"}}"#);
-    fn inference(endpoint: &str, outcome: &str) -> String => format!(r#"folo_inference_requests_total{{endpoint="{endpoint}",outcome="{outcome}"}}"#);
-    fn id(h: &HeaderMap) -> String => { let mut all = h.get_all(REQUEST_ID).iter(); let id = all.next().expect("x-request-id").to_str().unwrap().to_string(); assert!(all.next().is_none(), "one id per response"); id };
+fn requests(method: &str, route: &str, status: u16) -> String {
+    format!(r#"folo_http_requests_total{{method="{method}",route="{route}",status="{status}"}}"#)
+}
+
+fn duration(part: &str, method: &str, route: &str) -> String {
+    format!(r#"folo_http_request_duration_seconds_{part}{{method="{method}",route="{route}"}}"#)
+}
+
+fn inference(endpoint: &str, outcome: &str) -> String {
+    format!(r#"folo_inference_requests_total{{endpoint="{endpoint}",outcome="{outcome}"}}"#)
+}
+
+fn id(h: &HeaderMap) -> String {
+    let mut all = h.get_all(REQUEST_ID).iter();
+    let id = all.next().expect("x-request-id").to_str().unwrap().to_string();
+    assert!(all.next().is_none(), "one id per response");
+    id
 }
 
 #[tokio::test]

@@ -16,9 +16,31 @@ use crate::common::{
     write_shapes,
 };
 
+fn write_coco(yolo: &Path, coco: &Path, images: usize) {
+    write_shapes(yolo, images, 5);
+    folo_data::convert::convert(&folo_data::open(yolo).unwrap(), coco, folo_data::Format::Coco).unwrap();
+}
+
+fn write_run(home: &Path, id: &str, ds: &Dataset) {
+    let body = json!({
+        "run": {
+            "id": id,
+            "name": id,
+            "status": "completed",
+            "config": { "dataset_id": ds.id },
+            "created": "2026-11-01T00:00:00Z",
+            "epoch": 1,
+            "epochs": 1,
+            "step": 1,
+            "steps_per_epoch": 1,
+            "device": "cpu"
+        },
+        "dataset": { "id": ds.id, "name": ds.name, "path": ds.path, "format": ds.format }
+    });
+    write_files(&home.join("runs").join(id), &[("run.json", &body.to_string())]);
+}
+
 crate::test_fns! {
-    fn write_coco(yolo: &Path, coco: &Path, images: usize) => { write_shapes(yolo, images, 5); folo_data::convert::convert(&folo_data::open(yolo).unwrap(), coco, folo_data::Format::Coco).unwrap(); };
-    fn write_run(home: &Path, id: &str, ds: &Dataset) => write_files(&home.join("runs").join(id), &[("run.json", &json!({ "run": { "id": id, "name": id, "status": "completed", "config": { "dataset_id": ds.id }, "created": "2026-11-01T00:00:00Z", "epoch": 1, "epochs": 1, "step": 1, "steps_per_epoch": 1, "device": "cpu" }, "dataset": { "id": ds.id, "name": ds.name, "path": ds.path, "format": ds.format } }).to_string())]);
     fn count_kind(page: &IssuePage, kind: &str) -> usize => page.issues.iter().filter(|i| i.kind == kind).count();
     async fn issues(app: &Http, id: &str, q: &str) -> IssuePage => app.get(&format!("/api/datasets/{id}/issues{q}")).await;
     fn has_issue(p: &IssuePage, kind: &str, needle: &str) -> bool => p.issues.iter().any(|i| i.kind == kind && i.message.contains(needle));

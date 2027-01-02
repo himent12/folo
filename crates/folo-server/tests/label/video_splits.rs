@@ -19,9 +19,16 @@ crate::test_fns! {
     pub(super) fn patterned_png(seed: u32) -> Vec<u8> => patterned_frame(seed, 0);
     /// Slightly perturb one pixel so file bytes differ but perceptual dHash stays within distance 1.
     fn near_duplicate_png(seed: u32) -> Vec<u8> => patterned_frame(seed, 3);
-    pub(super) fn frame_meta(file: &str, clip: &str, timestamp_ms: u64, split: &str, boxes: &Value) -> Value => json!({ "file": file, "boxes": boxes, "provenance": { "clip": clip, "timestamp_ms": timestamp_ms, "split_hint": split } });
     pub(super) fn reviewed_temporal(extra: Value) -> Value => common::merge(json!({ "reviewed_only": true, "split_strategy": "temporal_blocks" }), extra);
     fn temporal_split(gap: f64) -> Value => reviewed_temporal(json!({ "guard_gap_s": gap, "dedup_dhash_distance": 6 }));
+}
+
+pub(super) fn frame_meta(file: &str, clip: &str, timestamp_ms: u64, split: &str, boxes: &Value) -> Value {
+    json!({
+        "file": file,
+        "boxes": boxes,
+        "provenance": { "clip": clip, "timestamp_ms": timestamp_ms, "split_hint": split }
+    })
 }
 
 fn patterned_frame(seed: u32, first_pixel_delta: u8) -> Vec<u8> {
@@ -56,11 +63,20 @@ fn upload_with_meta(job: &str, files: &[(impl AsRef<str>, Vec<u8>)], meta: &Valu
 }
 
 impl Fixture {
-    crate::test_fns! {
-        pub(super) async fn video_job(&self, name: &str, classes: &[&str]) -> LabelJob => self.new_job(json!({ "name": name, "classes": classes })).await;
-        pub(super) async fn preview(&self, job: &str, body: Value) -> LabelSplitSummary => self.app.post(&format!("/api/label/jobs/{job}/dataset/preview"), body).await;
-        pub(super) async fn export(&self, job: &str, body: Value) -> Dataset => self.mk_dataset(job, body).await;
-        pub(super) async fn reject_export(&self, job: &str, body: Value) => { self.app.err_post(&format!("/api/label/jobs/{job}/dataset"), body, 400, "invalid_dataset").await; };
+    pub(super) async fn video_job(&self, name: &str, classes: &[&str]) -> LabelJob {
+        self.new_job(json!({ "name": name, "classes": classes })).await
+    }
+
+    pub(super) async fn preview(&self, job: &str, body: Value) -> LabelSplitSummary {
+        self.app.post(&format!("/api/label/jobs/{job}/dataset/preview"), body).await
+    }
+
+    pub(super) async fn export(&self, job: &str, body: Value) -> Dataset {
+        self.mk_dataset(job, body).await
+    }
+
+    pub(super) async fn reject_export(&self, job: &str, body: Value) {
+        self.app.err_post(&format!("/api/label/jobs/{job}/dataset"), body, 400, "invalid_dataset").await;
     }
 
     pub(super) async fn upload_frames(

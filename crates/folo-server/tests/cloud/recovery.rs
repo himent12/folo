@@ -14,7 +14,7 @@ use folo_server::{RealStore, Store};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use super::common::{Http, dir_names_opt, write_files};
+use super::common::{Http, dir_names_opt};
 use super::harness::{
     Call, Env, Fault, TestCloud, cloud_run, connect, dataset, epochs, fast, finished, log_of, logged, no_gpu,
     offer, patch_json, phase, plane, record, rfc3339, run_of, steps, unix_now, until, wait_lock,
@@ -23,9 +23,29 @@ use super::harness::{
 const WATCHDOG_AFTER_DEADLINE: f64 =
     900.0 + (folo_cloud::bootstrap::GRACE_S + folo_cloud::bootstrap::TERMINATE_TRIES_S) as f64;
 
-crate::test_fns! {
-    fn crash_after_epoch1(store: Arc<RealStore>, cloud: &TestCloud, home: &Path, ds: &Dataset, conn: &str) -> String => { cloud.hold_epochs(true); let run = store.create_run(cloud_run(ds, conn, 2)).unwrap(); until("epoch 1 here", || run_of(&store, &run.id).best); drop(store); wait_lock(home, &run.id); run.id };
-    fn lost_launch(home: &Path, conn: &str, id: &str, name: &str, age: f64, deadline_in: f64) => { let now = unix_now(); let i = json!({ "id": id, "connection_id": conn, "provider": "test", "provider_ref": null, "name": name, "run_id": null, "offer": offer("cpu@test", CloudAvailability::High), "status": "launching", "created": rfc3339(now - age), "deadline": rfc3339(now + deadline_in) }); write_files(&home.join("cloud/instances"), &[(&format!("{id}.json"), &i.to_string())]); };
+fn crash_after_epoch1(
+    store: Arc<RealStore>,
+    cloud: &TestCloud,
+    home: &Path,
+    ds: &Dataset,
+    conn: &str,
+) -> String {
+    cloud.hold_epochs(true);
+    let run = store.create_run(cloud_run(ds, conn, 2)).unwrap();
+    until("epoch 1 here", || run_of(&store, &run.id).best);
+    drop(store);
+    wait_lock(home, &run.id);
+    run.id
+}
+
+fn lost_launch(home: &Path, conn: &str, id: &str, name: &str, age: f64, deadline_in: f64) {
+    let now = unix_now();
+    let i = json!({ "id": id, "connection_id": conn, "provider": "test", "provider_ref": null, "name": name,
+                    "run_id": null, "offer": offer("cpu@test", CloudAvailability::High), "status": "launching",
+                    "created": rfc3339(now - age), "deadline": rfc3339(now + deadline_in) });
+    let dir = home.join("cloud/instances");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{id}.json")), i.to_string()).unwrap();
 }
 
 fn copy_dir_without_locks(src: &Path, dst: &Path) {

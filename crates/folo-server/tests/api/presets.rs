@@ -57,10 +57,14 @@ fn save_detector(home: &Path, name: &str, classes: &[&str], seed: u64, v2: bool,
     path
 }
 
-crate::test_fns! {
-    fn save_coco_model(home: &Path, name: &str, seed: u64, v2: bool, coco_fit: bool) -> PathBuf => save_detector(home, name, &COCO_CLASSES, seed, v2, coco_fit);
-    #[track_caller]
-    fn assert_capped(view: &str, response: PredictResponse) => { assert_eq!(response.effective.as_ref().expect(view).max_det, 2, "{view}"); assert!(response.boxes.len() <= 2, "{view} returned {} boxes", response.boxes.len()); };
+fn save_coco_model(home: &Path, name: &str, seed: u64, v2: bool, coco_fit: bool) -> PathBuf {
+    save_detector(home, name, &COCO_CLASSES, seed, v2, coco_fit)
+}
+
+#[track_caller]
+fn assert_capped(view: &str, response: PredictResponse) {
+    assert_eq!(response.effective.as_ref().expect(view).max_det, 2, "{view}");
+    assert!(response.boxes.len() <= 2, "{view} returned {} boxes", response.boxes.len());
 }
 
 /// The boxes of the Rust API at a confidence of 0.01. Checks first that a wrong image or shape gives others, because a
@@ -208,7 +212,7 @@ async fn mock_presets_compatibility_and_profile_endpoint() {
     let run: folo_api::Run =
         c.post("/api/runs", json!({ "dataset_id": "ds_5a1e", "epochs": 1, "batch": 4 })).await;
     c.err_post("/api/models/m_31aa/profile", json!({}), 409, "run_active").await;
-    c.run_stop(&run.id).await;
+    let _: folo_api::Run = c.post(&format!("/api/runs/{}/stop", run.id), json!({})).await;
 
     // Validation & unsupported combinations.
     let turbo = image(json!({ "preset": "turbo" }));

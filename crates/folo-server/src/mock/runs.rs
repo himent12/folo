@@ -282,12 +282,13 @@ impl SimRun {
         pub(super) fn hub_state(&self) -> (usize, bool) => { let hub = self.hub.lock().unwrap(); (hub.receiver_count(), hub.ticking) };
         fn log(msg: (LogLevel, String)) -> RunEvent => RunEvent::Log(LogLine { t: rfc3339(unix_now()), level: msg.0, message: msg.1 });
         fn msg_stopping() -> (LogLevel, String) => (LogLevel::Warn, "stop requested; finishing the current step".into());
-        fn epoch_s(&self) -> f64 => match &self.timeline { Timeline::Static { .. } => self.curve.real_epoch_s(), Timeline::Live(c) => c.lock().unwrap().epoch_s };
-        pub(super) fn instance(&self) -> Option<CloudInstance> => { let snap = self.snap(); let cloud = self.cloud_at(&snap)?; self.cloud.as_ref().map(|c| c.instance(&self.id, &snap, &cloud)) };
-        pub(super) fn note(&self, level: LogLevel, message: String) => { let line = LogLine { t: rfc3339(unix_now()), level, message }; self.notes.lock().unwrap().push(line.clone()); self.hub.lock().unwrap().broadcast(RunEvent::Log(line)); };
-        fn error(&self, status: RunStatus) -> Option<String> => match &self.timeline { Timeline::Static { error, .. } if status == RunStatus::Failed => error.clone(), Timeline::Live(_) if status == RunStatus::Failed => Some(LOST.into()), _ => None };
-        fn error_code(&self, status: RunStatus) -> Option<String> => self.error(status).map(|_| if matches!(self.timeline, Timeline::Live(_)) { "cloud_instance_lost" } else { "training_failed" }.into());
-        pub(super) fn current_model(&self, snap: &Snap) -> Option<String> => { let saved = matches!(snap.status, RunStatus::Completed) || (snap.status == RunStatus::Stopped && self.epochs_done(snap) >= 1); if self.user && !saved { None } else { self.model_id.clone() } };
+    }
+
+    fn epoch_s(&self) -> f64 {
+        match &self.timeline {
+            Timeline::Static { .. } => self.curve.real_epoch_s(),
+            Timeline::Live(c) => c.lock().unwrap().epoch_s,
+        }
     }
 
     pub(super) fn cloud_at(&self, snap: &Snap) -> Option<RunCloud> {
@@ -301,6 +302,12 @@ impl SimRun {
         ))
     }
 
+    pub(super) fn instance(&self) -> Option<CloudInstance> {
+        let snap = self.snap();
+        let cloud = self.cloud_at(&snap)?;
+        self.cloud.as_ref().map(|c| c.instance(&self.id, &snap, &cloud))
+    }
+
     pub(super) fn lose(&self) -> bool {
         let alive = self.instance().is_some_and(|i| i.status.is_alive());
         if alive && let Timeline::Live(c) = &self.timeline {
@@ -308,6 +315,12 @@ impl SimRun {
             c.lost_at = Some(Instant::now().saturating_duration_since(c.origin).as_secs_f64());
         }
         alive
+    }
+
+    pub(super) fn note(&self, level: LogLevel, message: String) {
+        let line = LogLine { t: rfc3339(unix_now()), level, message };
+        self.notes.lock().unwrap().push(line.clone());
+        self.hub.lock().unwrap().broadcast(RunEvent::Log(line));
     }
 
     pub(super) fn snap(&self) -> Snap {
@@ -330,6 +343,27 @@ impl SimRun {
             }
             Timeline::Live(clock) => clock.lock().unwrap().snap(&self.curve, Instant::now()),
         }
+    }
+
+    fn error(&self, status: RunStatus) -> Option<String> {
+        match &self.timeline {
+            Timeline::Static { error, .. } if status == RunStatus::Failed => error.clone(),
+            Timeline::Live(_) if status == RunStatus::Failed => Some(LOST.into()),
+            _ => None,
+        }
+    }
+
+    fn error_code(&self, status: RunStatus) -> Option<String> {
+        self.error(status).map(|_| {
+            if matches!(self.timeline, Timeline::Live(_)) { "cloud_instance_lost" } else { "training_failed" }
+                .into()
+        })
+    }
+
+    pub(super) fn current_model(&self, snap: &Snap) -> Option<String> {
+        let saved = matches!(snap.status, RunStatus::Completed)
+            || (snap.status == RunStatus::Stopped && self.epochs_done(snap) >= 1);
+        if self.user && !saved { None } else { self.model_id.clone() }
     }
 
     pub(super) fn build_model(

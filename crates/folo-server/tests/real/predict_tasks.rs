@@ -29,17 +29,12 @@ const IMGSZ: u32 = 96;
 /// The fields that only models of other tasks than detection return.
 const TASK_FIELDS: [&str; 5] = ["task", "masks", "keypoints", "obb", "probs"];
 
-crate::test_fns! {
-    fn names() -> Vec<String> => NAMES.map(String::from).to_vec();
-    fn config() -> ModelConfig => ModelConfig::new("n", NAMES.len()).unwrap();
-    pub fn save_segmenter(path: &Path) => { let mut m = FoloSegmentModel::new(&config(), &mut Rng::seed(5)).unwrap(); m.detector.set_classes(names()).unwrap(); m.detector.set_imgsz(IMGSZ); randomize(&m, 5, ""); m.save(path).unwrap(); };
-    pub fn save_pose_model(path: &Path) => { let mut m = FoloPoseModel::new(&config(), KeypointLayout::new([5, 3], None).unwrap(), &mut Rng::seed(7)).unwrap(); m.detector.set_classes(names()).unwrap(); m.detector.set_imgsz(IMGSZ); randomize(&m, 7, ""); m.save(path).unwrap(); };
-    pub fn save_obb_model(path: &Path) => { let mut m = FoloObbModel::with_rng(&config(), &mut Rng::seed(9)).unwrap(); m.set_classes(names()).unwrap(); m.set_imgsz(IMGSZ); randomize(&m, 9, "angle."); m.save(path).unwrap(); };
-    pub fn save_classifier(path: &Path) => { let mut m = FoloClassifier::with_rng(&ModelConfig::new("n", FLOWERS.len()).unwrap(), ClassifyHeadConfig { embed: 64, dropout: 0.0 }, &mut Rng::seed(12)).unwrap(); m.set_classes(FLOWERS.map(String::from).to_vec()).unwrap(); m.set_imgsz(IMGSZ); randomize(&m, 12, "head.linear"); m.save(path).unwrap(); };
-    pub fn save_detector(path: &Path) => { let m = build_model("n", &["circle", "square"], 64, 3); randomize(&m, 3, ""); m.save(path).unwrap(); };
-    async fn model_id(c: &Http) -> String => c.models_list().await[0].id.clone();
-    async fn predict(c: &Http, fields: &[(&str, &str)]) -> PredictResponse => c.ok(upload(c, fields).await).await;
-    fn assert_box(got: &ScoredBox, want: &folo_vision::Detection) => { let b = want.bbox; assert_eq!((got.class, got.name.as_str()), (want.class, NAMES[want.class as usize])); assert_eq!((got.score, [got.x1, got.y1, got.x2, got.y2]), (want.score, [b.x1, b.y1, b.x2, b.y2])); };
+fn names() -> Vec<String> {
+    NAMES.map(String::from).to_vec()
+}
+
+fn config() -> ModelConfig {
+    ModelConfig::new("n", NAMES.len()).unwrap()
 }
 
 /// Gives a new model random batch statistics and class outputs, so that what it finds differs from place to place, as
@@ -60,6 +55,47 @@ fn randomize(m: &dyn Module, seed: u64, strong: &str) {
     }
 }
 
+pub fn save_segmenter(path: &Path) {
+    let mut m = FoloSegmentModel::new(&config(), &mut Rng::seed(5)).unwrap();
+    m.detector.set_classes(names()).unwrap();
+    m.detector.set_imgsz(IMGSZ);
+    randomize(&m, 5, "");
+    m.save(path).unwrap();
+}
+
+pub fn save_pose_model(path: &Path) {
+    let layout = KeypointLayout::new([5, 3], None).unwrap();
+    let mut m = FoloPoseModel::new(&config(), layout, &mut Rng::seed(7)).unwrap();
+    m.detector.set_classes(names()).unwrap();
+    m.detector.set_imgsz(IMGSZ);
+    randomize(&m, 7, "");
+    m.save(path).unwrap();
+}
+
+pub fn save_obb_model(path: &Path) {
+    let mut m = FoloObbModel::with_rng(&config(), &mut Rng::seed(9)).unwrap();
+    m.set_classes(names()).unwrap();
+    m.set_imgsz(IMGSZ);
+    randomize(&m, 9, "angle.");
+    m.save(path).unwrap();
+}
+
+pub fn save_classifier(path: &Path) {
+    let config = ModelConfig::new("n", FLOWERS.len()).unwrap();
+    let head = ClassifyHeadConfig { embed: 64, dropout: 0.0 };
+    let mut m = FoloClassifier::with_rng(&config, head, &mut Rng::seed(12)).unwrap();
+    m.set_classes(FLOWERS.map(String::from).to_vec()).unwrap();
+    m.set_imgsz(IMGSZ);
+    randomize(&m, 12, "head.linear");
+    m.save(path).unwrap();
+}
+
+pub fn save_detector(path: &Path) {
+    let m = build_model("n", &["circle", "square"], 64, 3);
+    randomize(&m, 3, "");
+    m.save(path).unwrap();
+}
+
 /// A server with a model file that `save` writes, and the file read back for inference.
 fn serve(t: &TestDir, save: impl FnOnce(&Path)) -> (Http, FoloFile) {
     let path = t.join("models/m.folo");
@@ -75,12 +111,20 @@ fn picture() -> Image {
     Image::from_raw(w, h, data).unwrap()
 }
 
+async fn model_id(c: &Http) -> String {
+    c.get::<ModelList>("/api/models").await.models[0].id.clone()
+}
+
 /// A request to run the server's only model on [`picture`].
 async fn upload(c: &Http, fields: &[(&str, &str)]) -> Request<Body> {
     let id = model_id(c).await;
     let fields = [&[("model_id", id.as_str())], fields].concat();
     let png = folo_data::encode(&picture(), folo_data::ImageFormat::Png).unwrap();
     multipart("/api/predict", &fields, &[("image", "a.png", None, &png)])
+}
+
+async fn predict(c: &Http, fields: &[(&str, &str)]) -> PredictResponse {
+    c.ok(upload(c, fields).await).await
 }
 
 /// What a response of `task` always has. It carries its own field and no other task's.
@@ -91,6 +135,12 @@ fn check_common(r: &PredictResponse, task: &str, field: &str) {
     let v = serde_json::to_value(r).unwrap();
     let has: Vec<_> = TASK_FIELDS.into_iter().filter(|f| v.get(f).is_some()).collect();
     assert_eq!(has, ["task", field]);
+}
+
+fn assert_box(got: &ScoredBox, want: &folo_vision::Detection) {
+    let b = want.bbox;
+    assert_eq!((got.class, got.name.as_str()), (want.class, NAMES[want.class as usize]));
+    assert_eq!((got.score, [got.x1, got.y1, got.x2, got.y2]), (want.score, [b.x1, b.y1, b.x2, b.y2]));
 }
 
 fn mask_of(m: &Mask) -> BitMask {

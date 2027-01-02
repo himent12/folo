@@ -34,8 +34,11 @@ async fn records(f: &Fixture, bench: &str, shift: f32) -> Vec<Value> {
     out
 }
 
-crate::test_fns! {
-    fn comparable(r: Value) -> Value => { let mut r = r; for k in ["id", "name", "created", "finished"] { r["entry"].as_object_mut().unwrap().remove(k); } r };
+fn comparable(mut r: Value) -> Value {
+    for k in ["id", "name", "created", "finished"] {
+        r["entry"].as_object_mut().unwrap().remove(k);
+    }
+    r
 }
 
 async fn pool_job(c: &Http, ds: &Dataset, ids: &[String], copies: &[Vec<u8>]) -> LabelJob {
@@ -463,7 +466,13 @@ async fn self_improvement_loops_and_threshold_chaining() {
     assert!(silent.hint.is_some() && silent.generations[1].run_id.is_none());
 
     f.store.hold_runs_after_epochs(true);
-    let second = f.post_loop(&b.id, json!({ "teacher": teacher, "pool": psrc, "min_confidence": 0.001, "student": { "epochs": 3, "imgsz": 64, "batch": 4, "device": "cpu" } })).await;
+    let second_body = json!({
+        "teacher": teacher,
+        "pool": psrc,
+        "min_confidence": 0.001,
+        "student": { "epochs": 3, "imgsz": 64, "batch": 4, "device": "cpu" }
+    });
+    let second = f.post_loop(&b.id, second_body).await;
     let run_id = wait_async("gen 1 run_id", TIMEOUT, || async {
         let l = f.loop_get(&b.id, &second.id).await;
         assert!(l.status.is_active(), "{l:?}");

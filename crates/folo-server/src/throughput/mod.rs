@@ -45,14 +45,22 @@ impl Series {
         self.count += 1;
     }
 
-    crate::util::delegate_methods! {
-        /// True when no values have been recorded.
-        pub fn is_empty(&self) -> bool => self.values.is_empty();
-        fn sorted(&self) -> Vec<f64> => { let mut v = self.values.clone(); v.sort_by(f64::total_cmp); v };
-        /// Median of the recent values.
-        pub fn median(&self) -> Option<f64> => { let v = self.sorted(); let n = v.len(); (n > 0).then(|| if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }) };
-        /// The API [`Rate`] summary.
-        pub fn rate(&self) -> Option<Rate> => { let (low, high) = self.spread()?; Some(Rate { imgs_per_s: r1(self.median()?), low: r1(low), high: r1(high), samples: self.count }) };
+    /// True when no values have been recorded.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    fn sorted(&self) -> Vec<f64> {
+        let mut v = self.values.clone();
+        v.sort_by(f64::total_cmp);
+        v
+    }
+
+    /// Median of the recent values.
+    pub fn median(&self) -> Option<f64> {
+        let v = self.sorted();
+        let n = v.len();
+        (n > 0).then(|| if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 })
     }
 
     /// 10th and 90th percentiles (nearest rank), or min/max with fewer than 10 samples.
@@ -68,12 +76,20 @@ impl Series {
             }
         })
     }
+
+    /// The API [`Rate`] summary.
+    pub fn rate(&self) -> Option<Rate> {
+        let (low, high) = self.spread()?;
+        Some(Rate { imgs_per_s: r1(self.median()?), low: r1(low), high: r1(high), samples: self.count })
+    }
 }
 
-crate::util::delegate_methods! {
-    fn r1(x: f64) -> f64 => (x * 10.0).round() / 10.0;
-    fn r2(x: f64) -> f64 => (x * 100.0).round() / 100.0;
-    fn version() -> u32 => 1;
+fn r1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+fn r2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
 }
 
 /// A device as the table keys it (`gpu:<n>` or `cpu` plus adapter/CPU name).
@@ -152,6 +168,10 @@ pub struct TableFile {
     pub training: Vec<TrainRecord>,
     #[serde(default)]
     pub inference: Vec<InferRecord>,
+}
+
+fn version() -> u32 {
+    1
 }
 
 /// One measured epoch (or probe) of training.

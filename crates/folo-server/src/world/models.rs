@@ -290,22 +290,22 @@ impl WorldModels {
             .flatten();
         let (out_path, ()) = self.publish_staged(&base_stem, |tmp| {
             let bytes = read_model_bytes(&mref.path, id)?;
-            match (&mref.kind, f16) {
-                (WorldWeightsKind::Flow(_), true) => {
+            match &mref.kind {
+                WorldWeightsKind::Flow(_) => {
                     let (m, meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
-                    export_world_f16(tmp, &m, &meta, None)
+                    if f16 {
+                        export_world_f16(tmp, &m, &meta, None)
+                    } else {
+                        save_world_weights(tmp, &m, &meta, None)
+                    }
                 }
-                (WorldWeightsKind::Flow(_), false) => {
-                    let (m, meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
-                    save_world_weights(tmp, &m, &meta, None)
-                }
-                (WorldWeightsKind::Vae, true) => {
+                WorldWeightsKind::Vae => {
                     let (v, meta) = load_world_vae_from_bytes(bytes).map_err(world_error)?;
-                    export_world_vae_f16(tmp, &v, &meta, None)
-                }
-                (WorldWeightsKind::Vae, false) => {
-                    let (v, meta) = load_world_vae_from_bytes(bytes).map_err(world_error)?;
-                    save_world_vae(tmp, &v, &meta, None)
+                    if f16 {
+                        export_world_vae_f16(tmp, &v, &meta, None)
+                    } else {
+                        save_world_vae(tmp, &v, &meta, None)
+                    }
                 }
             }
             .map_err(world_error)
@@ -519,9 +519,16 @@ impl WorldModels {
         })
     }
 
-    crate::util::delegate_methods! {
-        fn read_cached_eval(&self, id: &str, stamp: (u64, u128)) -> Option<WorldEvalReport> => read_json::<CachedEval>(&self.eval_dir.join(format!("{id}.json"))).filter(|c| (c.bytes, c.mtime_ns) == stamp).map(|c| c.report);
-        fn write_cached_eval(&self, id: &str, stamp: (u64, u128), report: &WorldEvalReport) => write_pretty_warn(&self.eval_dir.join(format!("{id}.json")), &CachedEval { bytes: stamp.0, mtime_ns: stamp.1, report: report.clone() });
+    fn read_cached_eval(&self, id: &str, stamp: (u64, u128)) -> Option<WorldEvalReport> {
+        let cached: CachedEval = read_json(&self.eval_dir.join(format!("{id}.json")))?;
+        ((cached.bytes, cached.mtime_ns) == stamp).then_some(cached.report)
+    }
+
+    fn write_cached_eval(&self, id: &str, stamp: (u64, u128), report: &WorldEvalReport) {
+        write_pretty_warn(
+            &self.eval_dir.join(format!("{id}.json")),
+            &CachedEval { bytes: stamp.0, mtime_ns: stamp.1, report: report.clone() },
+        );
     }
 
     fn set_vae_link(&self, fname: &str, vae_id: &str) -> Result<()> {

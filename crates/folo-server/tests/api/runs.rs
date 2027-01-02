@@ -17,9 +17,15 @@ use super::common::{Http, empty_req, merge, patch_folo_header, wait_async};
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
-crate::test_fns! {
-    async fn assert_arch(c: &Http, id: &str, arch: &str) -> Value => { let (h, b) = c.bytes(&format!("/api/models/{id}")).await; assert_eq!(h.get("x-folo-arch").and_then(|v| v.to_str().ok()), Some(arch)); serde_json::from_slice(&b).unwrap() };
-    fn mock_cloud(cloud: MockCloud) -> (Arc<MockStore>, Http) => { let store = Arc::new(MockStore::with_cloud(cloud)); (store.clone(), Http::from_store(store)) };
+async fn assert_arch(c: &Http, id: &str, arch: &str) -> Value {
+    let (h, b) = c.bytes(&format!("/api/models/{id}")).await;
+    assert_eq!(h.get("x-folo-arch").and_then(|v| v.to_str().ok()), Some(arch));
+    serde_json::from_slice(&b).unwrap()
+}
+
+fn mock_cloud(cloud: MockCloud) -> (Arc<MockStore>, Http) {
+    let store = Arc::new(MockStore::with_cloud(cloud));
+    (store.clone(), Http::from_store(store))
 }
 
 #[tokio::test]

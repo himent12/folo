@@ -7,22 +7,34 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 
-pub(crate) struct RunLock {
-    _file: File,
-}
-
-crate::util::delegate_methods! {
-    pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> => crate::util::write_atomic_file(path, bytes, true);
-    pub(crate) fn lock(path: &Path) -> std::io::Result<File> => { if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; } let f = OpenOptions::new().create(true).truncate(false).write(true).open(path)?; f.lock()?; Ok(f) };
-    pub(crate) fn lock_io(path: &Path) -> Result<File> => lock(path).map_err(|e| Error::io(format!("locking {}: {e}", path.display())));
-    pub(crate) fn run_lock_path(run_dir: &Path) -> PathBuf => run_dir.join("cloud.lock");
-    pub(crate) fn try_lock_run_io(run_dir: &Path, run_id: &str) -> Result<RunLock> => try_lock_run(run_dir).map_err(|e| Error::io(format!("locking {}: {e}", run_lock_path(run_dir).display())))?.ok_or_else(|| crate::runs::followed_elsewhere(run_id));
-    pub(crate) fn random_hex(n: usize) -> std::io::Result<String> => { let mut bytes = vec![0u8; n]; getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(format!("no random bytes: {e}")))?; Ok(bytes.iter().map(|b| format!("{b:02x}")).collect()) };
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::util::write_atomic_file(path, bytes, true)
 }
 
 pub(crate) fn write_json_private<T: Serialize>(path: &Path, val: &T) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(val).expect("cloud files serialize");
     write_private(path, &bytes).map_err(|e| Error::io(format!("writing {}: {e}", path.display())))
+}
+
+pub(crate) fn lock(path: &Path) -> std::io::Result<File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+pub(crate) fn lock_io(path: &Path) -> Result<File> {
+    lock(path).map_err(|e| Error::io(format!("locking {}: {e}", path.display())))
+}
+
+pub(crate) struct RunLock {
+    _file: File,
+}
+
+pub(crate) fn run_lock_path(run_dir: &Path) -> PathBuf {
+    run_dir.join("cloud.lock")
 }
 
 pub(crate) fn try_lock_run(run_dir: &Path) -> std::io::Result<Option<RunLock>> {
@@ -32,6 +44,18 @@ pub(crate) fn try_lock_run(run_dir: &Path) -> std::io::Result<Option<RunLock>> {
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
+}
+
+pub(crate) fn try_lock_run_io(run_dir: &Path, run_id: &str) -> Result<RunLock> {
+    try_lock_run(run_dir)
+        .map_err(|e| Error::io(format!("locking {}: {e}", run_lock_path(run_dir).display())))?
+        .ok_or_else(|| crate::runs::followed_elsewhere(run_id))
+}
+
+pub(crate) fn random_hex(n: usize) -> std::io::Result<String> {
+    let mut bytes = vec![0u8; n];
+    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(format!("no random bytes: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[cfg(test)]

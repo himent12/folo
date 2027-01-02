@@ -23,12 +23,52 @@ use serde_json::{Value, json};
 
 use common::{Http, hdr, merge, png_bytes, wait_async};
 
-test_fns! {
-    pub(crate) fn real_world(tag: &str) -> (TestDir, Arc<RealStore>, Http) => { let dir = TestDir::new(tag); let store = Arc::new(RealStore::open(dir.to_path_buf()).device("cpu").tiny_world_scale(true)); let c = Http::from_store(store.clone() as Arc<dyn Store>); (dir, store, c) };
-    pub(crate) async fn synth_world(c: &Http, name: &str, env: &str, extra: Value) -> WorldDataset => c.created("/api/world/datasets/synthetic", merge(json!({ "name": name, "env": env, "episodes": 3, "steps": 5, "resolution": 32, "val_fraction": 0.34, "seed": 17 }), extra)).await;
-    pub(crate) async fn start_world_run(c: &Http, ds_id: &str, extra: Value) -> WorldRun => c.created("/api/world/runs", merge(json!({ "dataset_id": ds_id, "epochs": 1, "batch": 4, "imgsz": 32, "context_frames": 2, "rollout_horizon": 2, "denoise_steps": 1, "device": "cpu" }), extra)).await;
-    fn env_session(model_id: &str, env: &str, seed: u64, extra: Value) -> Value => merge(json!({ "model_id": model_id, "init": { "kind": "env_seed", "env": env, "seed": seed } }), extra);
-    pub(crate) async fn wait_wrun_done(c: &Http, id: &str) -> WorldRun => wait_wrun(c, id, id, |r| !r.status.is_active()).await;
+pub(crate) fn real_world(tag: &str) -> (TestDir, Arc<RealStore>, Http) {
+    let dir = TestDir::new(tag);
+    let store = Arc::new(RealStore::open(dir.to_path_buf()).device("cpu").tiny_world_scale(true));
+    let c = Http::from_store(store.clone() as Arc<dyn Store>);
+    (dir, store, c)
+}
+
+pub(crate) async fn synth_world(c: &Http, name: &str, env: &str, extra: Value) -> WorldDataset {
+    let body = merge(
+        json!({
+            "name": name,
+            "env": env,
+            "episodes": 3,
+            "steps": 5,
+            "resolution": 32,
+            "val_fraction": 0.34,
+            "seed": 17
+        }),
+        extra,
+    );
+    c.created("/api/world/datasets/synthetic", body).await
+}
+
+pub(crate) async fn start_world_run(c: &Http, ds_id: &str, extra: Value) -> WorldRun {
+    let body = merge(
+        json!({
+            "dataset_id": ds_id,
+            "epochs": 1,
+            "batch": 4,
+            "imgsz": 32,
+            "context_frames": 2,
+            "rollout_horizon": 2,
+            "denoise_steps": 1,
+            "device": "cpu"
+        }),
+        extra,
+    );
+    c.created("/api/world/runs", body).await
+}
+
+fn env_session(model_id: &str, env: &str, seed: u64, extra: Value) -> Value {
+    merge(json!({ "model_id": model_id, "init": { "kind": "env_seed", "env": env, "seed": seed } }), extra)
+}
+
+pub(crate) async fn wait_wrun_done(c: &Http, id: &str) -> WorldRun {
+    wait_wrun(c, id, id, |r| !r.status.is_active()).await
 }
 
 impl Http {
@@ -53,7 +93,10 @@ impl Http {
         async fn wmodels(&self) -> Vec<WorldModel> => self.get::<WorldModelList>("/api/world/models").await.models;
         async fn wmodel_get(&self, id: &str) -> WorldModel => self.get(&format!("/api/world/models/{id}")).await;
         async fn wmodel_del(&self, id: &str) => self.del(&format!("/api/world/models/{id}")).await;
-        async fn wmodel_export(&self, id: &str, fmt: &str) -> WorldExportResult => self.post_ok(&format!("/api/world/models/{id}/export"), json!({ "format": fmt })).await;
+    }
+
+    async fn wmodel_export(&self, id: &str, fmt: &str) -> WorldExportResult {
+        self.post_ok(&format!("/api/world/models/{id}/export"), json!({ "format": fmt })).await
     }
 }
 

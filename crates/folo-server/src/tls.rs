@@ -164,7 +164,14 @@ fn describe_pem_error(e: &rustls_pki_types::pem::Error) -> &'static str {
 fn parse_certs(pem: &[u8], label: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {
     let cert_err = |msg, hint| TlsError::new(TlsErrorKind::InvalidCert, msg, hint);
     let certs: Vec<_> = CertificateDer::pem_slice_iter(pem)
-        .map(|item| item.map_err(|e| cert_err(format!("invalid PEM certificate in '{label}': {}", describe_pem_error(&e)), "provide a valid PEM-encoded X.509 certificate chain (-----BEGIN CERTIFICATE-----) to --tls-cert")))
+        .map(|item| {
+            item.map_err(|e| {
+                cert_err(
+                    format!("invalid PEM certificate in '{label}': {}", describe_pem_error(&e)),
+                    "provide a valid PEM-encoded X.509 certificate chain (-----BEGIN CERTIFICATE-----) to --tls-cert",
+                )
+            })
+        })
         .collect::<Result<_, _>>()?;
     if certs.is_empty() {
         return Err(cert_err(

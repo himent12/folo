@@ -110,14 +110,36 @@ impl Http {
         pub async fn ds_del(&self, id: &str) => self.del(&format!("/api/datasets/{id}")).await;
         /// DELETE `/api/runs/{id}`.
         pub async fn run_del(&self, id: &str) => self.del(&format!("/api/runs/{id}")).await;
-        /// Assert each `(uri, status, code)` GET error case.
-        pub async fn err_gets(&self, cases: &[(&str, u16, &str)]) => for &(uri, st, code) in cases { self.err_get(uri, st, code).await; };
-        /// Assert each `(uri, status, code)` DELETE error case.
-        pub async fn err_dels(&self, cases: &[(&str, u16, &str)]) => for &(uri, st, code) in cases { self.err_del(uri, st, code).await; };
-        /// Assert each `(body, status, code, needle)` POST error case on `uri`.
-        pub async fn err_posts(&self, uri: &str, cases: &[(Value, u16, &str, &str)]) => for (b, st, code, n) in cases { let e = self.err_post(uri, b.clone(), *st, code).await; assert!(e.message.contains(n), "{} / {n}", e.message); };
-        /// Assert each `(body, status, code, needle)` PUT error case on `uri`.
-        pub async fn err_puts(&self, uri: &str, cases: &[(Value, u16, &str, &str)]) => for (b, st, code, n) in cases { let e = self.err_put(uri, b.clone(), *st, code).await; assert!(e.message.contains(n), "{} / {n}", e.message); };
+    }
+
+    /// Assert each `(uri, status, code)` GET error case.
+    pub async fn err_gets(&self, cases: &[(&str, u16, &str)]) {
+        for &(uri, st, code) in cases {
+            self.err_get(uri, st, code).await;
+        }
+    }
+
+    /// Assert each `(uri, status, code)` DELETE error case.
+    pub async fn err_dels(&self, cases: &[(&str, u16, &str)]) {
+        for &(uri, st, code) in cases {
+            self.err_del(uri, st, code).await;
+        }
+    }
+
+    /// Assert each `(body, status, code, needle)` POST error case on `uri`.
+    pub async fn err_posts(&self, uri: &str, cases: &[(Value, u16, &str, &str)]) {
+        for (b, st, code, n) in cases {
+            let e = self.err_post(uri, b.clone(), *st, code).await;
+            assert!(e.message.contains(n), "{} / {n}", e.message);
+        }
+    }
+
+    /// Assert each `(body, status, code, needle)` PUT error case on `uri`.
+    pub async fn err_puts(&self, uri: &str, cases: &[(Value, u16, &str, &str)]) {
+        for (b, st, code, n) in cases {
+            let e = self.err_put(uri, b.clone(), *st, code).await;
+            assert!(e.message.contains(n), "{} / {n}", e.message);
+        }
     }
 
     pub async fn send(&self, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
@@ -293,9 +315,23 @@ impl Scripted {
     }
 }
 
-test_fns! {
-    pub fn boxes_reply(images: usize, label: &str) -> String => json!({ "images": (1..=images).map(|i| json!({ "image": i, "boxes": [{ "label": label, "box": [50, 10, 150, 60] }] })).collect::<Vec<_>>() }).to_string();
-    pub fn paid() -> LabelUsage => LabelUsage { calls: 1, input_tokens: 300, cached_input_tokens: 0, output_tokens: 0, cost_usd: Some(0.002) };
+/// Builds a synthetic JSON label-agent reply with one box per image.
+pub fn boxes_reply(images: usize, label: &str) -> String {
+    let items: Vec<Value> = (1..=images)
+        .map(|i| json!({ "image": i, "boxes": [{ "label": label, "box": [50, 10, 150, 60] }] }))
+        .collect();
+    json!({ "images": items }).to_string()
+}
+
+/// Returns a sample non-zero [`LabelUsage`] record for scripted agent failures.
+pub fn paid() -> LabelUsage {
+    LabelUsage {
+        calls: 1,
+        input_tokens: 300,
+        cached_input_tokens: 0,
+        output_tokens: 0,
+        cost_usd: Some(0.002),
+    }
 }
 
 impl Agent for Scripted {
@@ -389,14 +425,50 @@ test_fns! {
     pub fn read_json(path: &Path) -> Value => serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     pub fn dir_names(dir: &Path) -> Vec<String> => read_dir_names(dir, std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())));
     pub fn png_bytes(n: u8, width: u32, height: u32) -> Vec<u8> => folo_data::encode(&folo_data::Image::new(width, height, [n.wrapping_mul(37), 120, 255 - n]), folo_data::ImageFormat::Png).unwrap();
-    /// Writes `(rel_path, bytes)` entries under `root`, creating parent directories automatically.
-    pub fn write_files(root: &Path, files: &[(&str, impl AsRef<[u8]>)]) => for (rel, data) in files { let p = root.join(rel); if let Some(d) = p.parent() { std::fs::create_dir_all(d).unwrap(); } std::fs::write(p, data.as_ref()).unwrap(); };
-    /// Creates `dir` (and parents) with `images/` and `labels/` subdirectories.
-    pub fn empty_yolo(dir: &Path) => { std::fs::create_dir_all(dir.join("images")).unwrap(); std::fs::create_dir_all(dir.join("labels")).unwrap(); };
-    pub fn merge(base: Value, extra: Value) -> Value => { let (mut base, mut extra) = (base, extra); base.as_object_mut().unwrap().extend(std::mem::take(extra.as_object_mut().unwrap())); base };
-    pub fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) => { let mut v = read_json(path); f(&mut v); std::fs::write(path, v.to_string()).unwrap(); };
-    pub fn save_model_at(path: &Path, size: &str, classes: &[&str], imgsz: u32, seed: u64) => { if let Some(p) = path.parent() { std::fs::create_dir_all(p).unwrap(); } build_model(size, classes, imgsz, seed).save(path).unwrap(); };
-    pub fn write_shapes(dir: &Path, images: usize, seed: u64) => { let _ = folo_data::synthetic::write_yolo(&folo_data::synthetic::SyntheticConfig { images, imgsz: 64, seed, ..Default::default() }, dir, folo_data::ImageFormat::Png).unwrap(); };
+}
+
+/// Creates `dir` (and parents) with `images/` and `labels/` subdirectories.
+pub fn empty_yolo(dir: &Path) {
+    std::fs::create_dir_all(dir.join("images")).unwrap();
+    std::fs::create_dir_all(dir.join("labels")).unwrap();
+}
+
+/// Writes `(rel_path, bytes)` entries under `root`, creating parent directories automatically.
+pub fn write_files(root: &Path, files: &[(&str, impl AsRef<[u8]>)]) {
+    for (rel, data) in files {
+        let p = root.join(rel);
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(p, data.as_ref()).unwrap();
+    }
+}
+
+/// Merges JSON object fields from `extra` into `base`.
+pub fn merge(mut base: Value, mut extra: Value) -> Value {
+    base.as_object_mut().unwrap().extend(std::mem::take(extra.as_object_mut().unwrap()));
+    base
+}
+
+/// Loads JSON from `path`, applies `f`, and writes it back.
+pub fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) {
+    let mut v = read_json(path);
+    f(&mut v);
+    std::fs::write(path, v.to_string()).unwrap();
+}
+
+/// Builds a synthetic detector model and saves it at `path`, creating parent directories.
+pub fn save_model_at(path: &Path, size: &str, classes: &[&str], imgsz: u32, seed: u64) {
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    build_model(size, classes, imgsz, seed).save(path).unwrap();
+}
+
+/// Generates a synthetic 64px YOLO PNG dataset in `dir`.
+pub fn write_shapes(dir: &Path, images: usize, seed: u64) {
+    let cfg = folo_data::synthetic::SyntheticConfig { images, imgsz: 64, seed, ..Default::default() };
+    folo_data::synthetic::write_yolo(&cfg, dir, folo_data::ImageFormat::Png).unwrap();
 }
 
 pub fn req_h(

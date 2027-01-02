@@ -279,13 +279,20 @@ impl<Job> Pending<Job> {
 }
 
 impl<Job, Entry> TrainingQueue<Job, Entry> {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Mutex::new(Pending { runs: VecDeque::new(), shutdown: false }),
+            wake: Condvar::new(),
+            active: Mutex::new(None),
+            idle: Condvar::new(),
+            started: Mutex::new(false),
+        }
+    }
+
     crate::util::delegate_methods! {
-        pub(crate) fn new() -> Self => Self { pending: Mutex::new(Pending { runs: VecDeque::new(), shutdown: false }), wake: Condvar::new(), active: Mutex::new(None), idle: Condvar::new(), started: Mutex::new(false) };
         pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Pending<Job>> => crate::util::lock_m(&self.pending);
         pub(crate) fn notify(&self) => self.wake.notify_all();
         pub(crate) fn finish(&self) => { *crate::util::lock_m(&self.active) = None; self.idle.notify_all(); };
-        pub(crate) fn close(&self) -> Vec<Job> => { let queued = { let mut q = self.lock(); q.shutdown = true; q.runs.drain(..).collect() }; self.notify(); queued };
-        pub(crate) fn stop_active(&self, stop: impl FnOnce(&Entry)) => if let Some(e) = crate::util::lock_m(&self.active).clone() { stop(&e); };
     }
 
     pub(crate) fn ensure_worker<S: Send + Sync + 'static>(
@@ -318,6 +325,22 @@ impl<Job, Entry> TrainingQueue<Job, Entry> {
             q = self.wake.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         None
+    }
+
+    pub(crate) fn close(&self) -> Vec<Job> {
+        let queued = {
+            let mut q = self.lock();
+            q.shutdown = true;
+            q.runs.drain(..).collect()
+        };
+        self.notify();
+        queued
+    }
+
+    pub(crate) fn stop_active(&self, stop: impl FnOnce(&Entry)) {
+        if let Some(e) = crate::util::lock_m(&self.active).clone() {
+            stop(&e);
+        }
     }
 
     pub(crate) fn wait_idle(&self, wait: Option<Duration>) {

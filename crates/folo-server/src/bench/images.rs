@@ -33,12 +33,30 @@ struct FlightLruState<V> {
 }
 
 impl<V> FlightLru<V> {
-    crate::util::delegate_methods! {
-        fn new(max_bytes: usize, size_of: fn(&V) -> usize) -> Self => Self { state: Mutex::new(FlightLruState { lru: VecDeque::new(), in_flight: HashMap::new() }), max_bytes, size_of };
-        fn touch(lru: &mut VecDeque<(String, Arc<V>)>, key: &str) -> Option<Arc<V>> => { let hit = lru.remove(lru.iter().position(|(k, _)| k == key)?).expect("found"); let val = hit.1.clone(); lru.push_front(hit); Some(val) };
-        #[cfg(test)]
-        fn get_cached(&self, key: &str) -> Option<Arc<V>> => Self::touch(&mut lock(&self.state).lru, key);
-        fn forget_prefix(&self, prefix: &str) => { let mut st = lock(&self.state); st.lru.retain(|(k, _)| !k.starts_with(prefix)); st.in_flight.retain(|k, _| !k.starts_with(prefix)); };
+    fn new(max_bytes: usize, size_of: fn(&V) -> usize) -> Self {
+        Self {
+            state: Mutex::new(FlightLruState { lru: VecDeque::new(), in_flight: HashMap::new() }),
+            max_bytes,
+            size_of,
+        }
+    }
+
+    fn touch(lru: &mut VecDeque<(String, Arc<V>)>, key: &str) -> Option<Arc<V>> {
+        let hit = lru.remove(lru.iter().position(|(k, _)| k == key)?).expect("found");
+        let val = hit.1.clone();
+        lru.push_front(hit);
+        Some(val)
+    }
+
+    #[cfg(test)]
+    fn get_cached(&self, key: &str) -> Option<Arc<V>> {
+        Self::touch(&mut lock(&self.state).lru, key)
+    }
+
+    fn forget_prefix(&self, prefix: &str) {
+        let mut st = lock(&self.state);
+        st.lru.retain(|(k, _)| !k.starts_with(prefix));
+        st.in_flight.retain(|k, _| !k.starts_with(prefix));
     }
 
     fn get_or_compute(&self, key: String, compute: impl FnMut() -> Result<Arc<V>>) -> Result<Arc<V>> {

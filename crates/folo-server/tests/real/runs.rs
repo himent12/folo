@@ -15,12 +15,33 @@ use sha2::{Digest, Sha256};
 use crate::common::{Http, dir_names, merge, multipart, patch_folo_header, save_model_at, write_files};
 use crate::{TIMEOUT, tiny};
 
-crate::test_fns! {
-    fn count_ev(events: &[(String, Value)], name: &str) -> usize => events.iter().filter(|(n, _)| n == name).count();
-    fn with_metadata(bytes: &[u8], key: &str, value: Option<&str>) -> Vec<u8> => patch_folo_header(bytes, |h| { let m = h["__metadata__"].as_object_mut().unwrap(); match value { Some(v) => m.insert(key.into(), v.into()), None => m.remove(key) }; });
-    fn write_run(home: &Path, id: &str, data: &Path, weights: Option<&str>, train: Option<&Value>) -> PathBuf => write_run_with(home, id, data, json!({ "dataset_id": "ds_legacy", "epochs": 3, "imgsz": 64, "weights": weights }), None, None, train);
-    fn write_checkpoint(path: &Path, train: &Value) => { let meta = BTreeMap::from([("folo.train".to_string(), train.to_string())]); folo_nn::io::safetensors::write_file(path, Some(&meta), &[("w".into(), folo_core::Tensor::from_vec(vec![0f32], [1]).unwrap())]).unwrap(); };
-    fn sets(c: &CliCommand) -> Vec<String> => c.argv.windows(2).filter(|w| w[0] == "--set").map(|w| w[1].clone()).collect();
+fn count_ev(events: &[(String, Value)], name: &str) -> usize {
+    events.iter().filter(|(n, _)| n == name).count()
+}
+
+fn with_metadata(bytes: &[u8], key: &str, value: Option<&str>) -> Vec<u8> {
+    patch_folo_header(bytes, |h| {
+        let m = h["__metadata__"].as_object_mut().unwrap();
+        match value {
+            Some(v) => m.insert(key.into(), v.into()),
+            None => m.remove(key),
+        };
+    })
+}
+
+fn write_run(home: &Path, id: &str, data: &Path, weights: Option<&str>, train: Option<&Value>) -> PathBuf {
+    let cfg = json!({ "dataset_id": "ds_legacy", "epochs": 3, "imgsz": 64, "weights": weights });
+    write_run_with(home, id, data, cfg, None, None, train)
+}
+
+fn write_checkpoint(path: &Path, train: &Value) {
+    let meta = BTreeMap::from([("folo.train".to_string(), train.to_string())]);
+    let w = folo_core::Tensor::from_vec(vec![0f32], [1]).unwrap();
+    folo_nn::io::safetensors::write_file(path, Some(&meta), &[("w".into(), w)]).unwrap();
+}
+
+fn sets(c: &CliCommand) -> Vec<String> {
+    c.argv.windows(2).filter(|w| w[0] == "--set").map(|w| w[1].clone()).collect()
 }
 
 fn write_run_with(

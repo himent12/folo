@@ -17,9 +17,21 @@ use crate::{Fixture, Http, Step, boxes_reply, fixture, fixture_with, paid, png, 
 const OVERLOADED: &str =
     r#"API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
 
-crate::test_fns! {
-    fn seq() -> Value => json!({ "agent": "claude", "batch": 1, "parallel": 1 });
-    async fn run_script(tag: &str, steps: Vec<Step>, n: u8, body: Value) -> (TestDir, Fixture, LabelJob, LabelJob) => { let t = TestDir::new(tag); let f = fixture(&t.join("home"), steps); let job = f.job_with_images(n).await; let done = f.run_idle(&job.id, body).await; (t, f, job, done) };
+fn seq() -> Value {
+    json!({ "agent": "claude", "batch": 1, "parallel": 1 })
+}
+
+async fn run_script(
+    tag: &str,
+    steps: Vec<Step>,
+    n: u8,
+    body: Value,
+) -> (TestDir, Fixture, LabelJob, LabelJob) {
+    let t = TestDir::new(tag);
+    let f = fixture(&t.join("home"), steps);
+    let job = f.job_with_images(n).await;
+    let done = f.run_idle(&job.id, body).await;
+    (t, f, job, done)
 }
 
 async fn job_with_copy(home: &Path, start: bool) -> (LabelJob, PathBuf, PathBuf, Vec<u8>) {

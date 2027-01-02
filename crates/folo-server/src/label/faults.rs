@@ -82,14 +82,10 @@ pub fn is_transient(message: &str, status: Option<u16>) -> bool {
     c.statuses.iter().any(|s| PASSING_STATUS.contains(s)) || PASSING.iter().any(|w| c.lower.contains(w))
 }
 
-crate::util::delegate_methods! {
-    /// Whether a failure reports a limit: the account's usage, the provider's rate limit, or a long wait.
-    pub fn is_limit(message: &str, status: Option<u16>) -> bool => { let c = Classified::new(message, status); c.usage || c.rate || c.long_wait() };
-    fn has_word(lower: &str, words: &str) -> bool => lower.match_indices(words).any(|(at, _)| !lower[..at].chars().next_back().is_some_and(char::is_alphanumeric));
-    /// How long a `message` says to wait before trying again, when stated in numbers and units.
-    pub fn retry_after(message: &str) -> Option<Duration> => longest_wait(message).map(|w| w.wait);
-    /// When a limit that `message` reports passes, in the CLI's own words.
-    pub fn reset_time(message: &str) -> Option<String> => stated_reset(message, true);
+/// Whether a failure reports a limit: the account's usage, the provider's rate limit, or a long wait.
+pub fn is_limit(message: &str, status: Option<u16>) -> bool {
+    let c = Classified::new(message, status);
+    c.usage || c.rate || c.long_wait()
 }
 
 fn is_usage_limit(lower: &str, wait: Option<Duration>) -> bool {
@@ -107,6 +103,12 @@ fn is_usage_limit(lower: &str, wait: Option<Duration>) -> bool {
     SOFT_USAGE_LIMIT.iter().any(|w| has_word(lower, w))
 }
 
+fn has_word(lower: &str, words: &str) -> bool {
+    lower
+        .match_indices(words)
+        .any(|(at, _)| !lower[..at].chars().next_back().is_some_and(char::is_alphanumeric))
+}
+
 fn statuses(lower: &str) -> Vec<u16> {
     let mut found = Vec::new();
     for marker in ["status code", "status", "api error", "http/1.1", "http/2"] {
@@ -121,6 +123,11 @@ fn statuses(lower: &str) -> Vec<u16> {
         }
     }
     found
+}
+
+/// How long a `message` says to wait before trying again, when stated in numbers and units.
+pub fn retry_after(message: &str) -> Option<Duration> {
+    longest_wait(message).map(|w| w.wait)
 }
 
 struct Wait<'m> {
@@ -207,6 +214,11 @@ fn read_wait(clause: &str, bare: bool) -> Option<(Duration, &str)> {
         (total, read, rest) = (total + amount * millis, true, &after[letters..]);
     }
     (read && total.is_finite() && total < 1e12).then(|| (Duration::from_millis(total.round() as u64), rest))
+}
+
+/// When a limit that `message` reports passes, in the CLI's own words.
+pub fn reset_time(message: &str) -> Option<String> {
+    stated_reset(message, true)
 }
 
 fn stated_reset(message: &str, waits: bool) -> Option<String> {

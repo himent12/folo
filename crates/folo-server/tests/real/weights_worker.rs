@@ -116,8 +116,13 @@ async fn check_ranges(app: &Http, uri: &str, body: &[u8], etag: &str) {
     assert_eq!((s, b.len(), hdr(&h, header::CONTENT_LENGTH)), (StatusCode::PARTIAL_CONTENT, 0, "10"));
 }
 
+fn load_model(bytes: &[u8]) -> ModelFile {
+    let file = ModelFile::from_bytes(bytes.to_vec()).unwrap();
+    FoloModel::from_file(&file, Purpose::Inference).unwrap();
+    file
+}
+
 crate::test_fns! {
-    fn load_model(bytes: &[u8]) -> ModelFile => { let file = ModelFile::from_bytes(bytes.to_vec()).unwrap(); FoloModel::from_file(&file, Purpose::Inference).unwrap(); file };
     fn is_onnx(b: &[u8]) -> bool => b.len() > 1 << 20 && b.windows(6).any(|w| w == b"images");
     fn disp(h: &HeaderMap, name: &str) => assert_eq!(hdr(h, header::CONTENT_DISPOSITION), format!("attachment; filename=\"{name}\""));
 }

@@ -302,12 +302,6 @@ impl Job {
         pub fn save(&self, state: &State) -> Result<()> => if state.deleted { Ok(()) } else { write_json(&self.dir.join("job.json"), &state.file) };
         pub fn subscribe(&self) -> broadcast::Receiver<LabelEvent> => self.events.subscribe();
         pub fn subscribe_sse(&self) -> broadcast::Receiver<SseFrame> => self.sse.subscribe();
-        pub fn emit(&self, event: LabelEvent) => {
-            if self.sse.receiver_count() > 0 { let _ = self.sse.send(SseFrame::label(&event)); }
-            if self.events.receiver_count() > 0 { let _ = self.events.send(event); }
-        };
-        pub fn emit_images(&self, images: &[LabelImage]) => if images.len() > BULK_IMAGES { self.emit(LabelEvent::Reload); } else { for image in images { self.emit(LabelEvent::Image(image.clone())); } };
-        pub fn emit_job(&self, state: &State) => if self.sse.receiver_count() > 0 || self.events.receiver_count() > 0 { self.emit(LabelEvent::Job(Box::new(state.job()))); };
     }
 
     pub fn sweep(&self) {
@@ -325,6 +319,29 @@ impl Job {
             if !sig_names.contains(entry.file_name().to_string_lossy().as_ref()) {
                 let _ = std::fs::remove_file(entry.path());
             }
+        }
+    }
+
+    pub fn emit(&self, event: LabelEvent) {
+        if self.sse.receiver_count() > 0 {
+            let _ = self.sse.send(SseFrame::label(&event));
+        }
+        if self.events.receiver_count() > 0 {
+            let _ = self.events.send(event);
+        }
+    }
+    pub fn emit_images(&self, images: &[LabelImage]) {
+        if images.len() > BULK_IMAGES {
+            self.emit(LabelEvent::Reload);
+        } else {
+            for image in images {
+                self.emit(LabelEvent::Image(image.clone()));
+            }
+        }
+    }
+    pub fn emit_job(&self, state: &State) {
+        if self.sse.receiver_count() > 0 || self.events.receiver_count() > 0 {
+            self.emit(LabelEvent::Job(Box::new(state.job())));
         }
     }
 

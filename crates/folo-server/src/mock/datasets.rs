@@ -71,10 +71,20 @@ fn kind_for(class: u32, name: &str) -> ShapeKind {
     }
 }
 
-crate::util::delegate_methods! {
-    fn soft_color(r: &mut Rng) -> Rgb => hsv(r.range(0.0, 360.0), r.range(0.05, 0.35), r.range(0.25, 0.85));
-    fn poly_box(pts: &[(f32, f32)]) -> [f32; 4] => pts.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, &(x, y)| [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]);
-    fn shadow_poly(c: &mut Canvas, pts: &[(f32, f32)], off: f32, shadow: Rgb, color: Rgb) => { let sh: Vec<_> = pts.iter().map(|&(x, y)| (x + off, y + off)).collect(); c.polygon(&sh, shadow); c.polygon(pts, color); };
+fn soft_color(r: &mut Rng) -> Rgb {
+    hsv(r.range(0.0, 360.0), r.range(0.05, 0.35), r.range(0.25, 0.85))
+}
+
+fn poly_box(pts: &[(f32, f32)]) -> [f32; 4] {
+    pts.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, &(x, y)| {
+        [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
+    })
+}
+
+fn shadow_poly(c: &mut Canvas, pts: &[(f32, f32)], off: f32, shadow: Rgb, color: Rgb) {
+    let sh: Vec<_> = pts.iter().map(|&(x, y)| (x + off, y + off)).collect();
+    c.polygon(&sh, shadow);
+    c.polygon(pts, color);
 }
 
 fn regular_poly(
@@ -358,10 +368,23 @@ impl ProcDataset {
         ProcDataset { meta, theme, w, h, seed, labels, stats: sb.finish() }
     }
 
-    crate::util::delegate_methods! {
-        fn split_of(&self, i: u64) -> Split => { let s = self.meta.splits; if i < s.train { Split::Train } else if i < s.train + s.val { Split::Val } else { Split::Test } };
-        fn index(&self, image_id: &str) -> Result<u64> => image_id.parse::<u64>().ok().filter(|&i| (i as usize) < self.labels.len() && format!("{i:06}") == image_id).ok_or_else(|| Error::not_found("image", image_id));
-        fn info(&self, i: u64) -> ImageInfo => { let split = self.split_of(i); ImageInfo { id: format!("{i:06}"), file: format!("images/{}/{i:06}.jpg", split.as_str()), split, width: self.w, height: self.h, boxes: self.labels[i as usize].clone() } };
+    fn split_of(&self, i: u64) -> Split {
+        let s = self.meta.splits;
+        if i < s.train {
+            Split::Train
+        } else if i < s.train + s.val {
+            Split::Val
+        } else {
+            Split::Test
+        }
+    }
+
+    fn index(&self, image_id: &str) -> Result<u64> {
+        image_id
+            .parse::<u64>()
+            .ok()
+            .filter(|&i| (i as usize) < self.labels.len() && format!("{i:06}") == image_id)
+            .ok_or_else(|| Error::not_found("image", image_id))
     }
 
     fn issues(&self) -> Vec<DatasetIssue> {
@@ -425,6 +448,18 @@ impl ProcDataset {
         }
         out
     }
+
+    fn info(&self, i: u64) -> ImageInfo {
+        let split = self.split_of(i);
+        ImageInfo {
+            id: format!("{i:06}"),
+            file: format!("images/{}/{i:06}.jpg", split.as_str()),
+            split,
+            width: self.w,
+            height: self.h,
+            boxes: self.labels[i as usize].clone(),
+        }
+    }
 }
 
 pub(super) enum DatasetEntry {
@@ -433,11 +468,19 @@ pub(super) enum DatasetEntry {
 }
 
 impl DatasetEntry {
-    crate::util::delegate_methods! {
-        pub(super) fn meta(&self) -> &Dataset => match self { DatasetEntry::Proc(d) => &d.meta, DatasetEntry::Disk(m, _, _) => m };
-        pub(super) fn with_stats(&self) -> Dataset => { let (m, s) = match self { DatasetEntry::Proc(d) => (&d.meta, &d.stats), DatasetEntry::Disk(m, idx, _) => (m, &idx.stats) }; Dataset { stats: Some(s.clone()), ..m.clone() } };
-        pub(super) fn truth(&self, image_id: &str) -> Result<(u32, u32, Vec<BBox>)> => match self { DatasetEntry::Disk(_, idx, _) => idx.truth(image_id), DatasetEntry::Proc(d) => Ok((d.w, d.h, d.labels[d.index(image_id)? as usize].clone())) };
-        pub(super) fn list_issues(&self, q: &IssueQuery) -> IssuePage => match self { DatasetEntry::Disk(_, idx, _) => idx.list_issues(q), DatasetEntry::Proc(d) => q.page(d.issues().iter()) };
+    pub(super) fn meta(&self) -> &Dataset {
+        match self {
+            DatasetEntry::Proc(d) => &d.meta,
+            DatasetEntry::Disk(m, _, _) => m,
+        }
+    }
+
+    pub(super) fn with_stats(&self) -> Dataset {
+        let (meta, stats) = match self {
+            DatasetEntry::Proc(d) => (&d.meta, &d.stats),
+            DatasetEntry::Disk(m, idx, _) => (m, &idx.stats),
+        };
+        Dataset { stats: Some(stats.clone()), ..meta.clone() }
     }
 
     pub(super) fn list_images(&self, q: &ImageQuery) -> ImagePage {
@@ -472,6 +515,20 @@ impl DatasetEntry {
         }
     }
 
+    pub(super) fn truth(&self, image_id: &str) -> Result<(u32, u32, Vec<BBox>)> {
+        match self {
+            DatasetEntry::Disk(_, idx, _) => idx.truth(image_id),
+            DatasetEntry::Proc(d) => Ok((d.w, d.h, d.labels[d.index(image_id)? as usize].clone())),
+        }
+    }
+
+    pub(super) fn list_issues(&self, q: &IssueQuery) -> IssuePage {
+        match self {
+            DatasetEntry::Disk(_, idx, _) => idx.list_issues(q),
+            DatasetEntry::Proc(d) => q.page(d.issues().iter()),
+        }
+    }
+
     pub(super) fn sample_ids(&self, n: usize) -> Vec<String> {
         let split = if self.meta().splits.val > 0 { Split::Val } else { Split::Train };
         let all =
@@ -482,9 +539,24 @@ impl DatasetEntry {
 }
 
 impl MockStore {
-    crate::util::delegate_methods! {
-        pub(super) fn dataset(&self, id: &str) -> Result<Arc<DatasetEntry>> => self.datasets.read().unwrap().iter().find(|d| d.meta().id == id).cloned().ok_or_else(|| Error::not_found("dataset", id));
-        fn next_ds_id(list: &[Arc<DatasetEntry>], retired: &[(Option<std::path::PathBuf>, DatasetFormat, String)], seed: u64) -> String => unique_id("ds", seed, |id| list.iter().any(|d| d.meta().id == id) || retired.iter().any(|r| r.2 == id));
+    pub(super) fn dataset(&self, id: &str) -> Result<Arc<DatasetEntry>> {
+        self.datasets
+            .read()
+            .unwrap()
+            .iter()
+            .find(|d| d.meta().id == id)
+            .cloned()
+            .ok_or_else(|| Error::not_found("dataset", id))
+    }
+
+    fn next_ds_id(
+        list: &[Arc<DatasetEntry>],
+        retired: &[(Option<std::path::PathBuf>, DatasetFormat, String)],
+        seed: u64,
+    ) -> String {
+        unique_id("ds", seed, |id| {
+            list.iter().any(|d| d.meta().id == id) || retired.iter().any(|r| r.2 == id)
+        })
     }
 
     pub(super) fn register_dataset_impl(&self, mut req: RegisterDataset) -> Result<Dataset> {

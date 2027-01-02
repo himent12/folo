@@ -396,7 +396,12 @@ async fn restart_recovery_stopping_order_and_backup_copies() {
             (BenchEntryStatus::Stopped, None, true)
         );
         f.store.hold_bench_entries(true);
-        let l = f.post_loop(&b2.id, json!({ "teacher": teacher, "pool": ds_src(&ds.id, Some("train")), "student": { "epochs": 1, "imgsz": 64, "batch": 4, "device": "cpu" } })).await;
+        let loop_body = json!({
+            "teacher": teacher,
+            "pool": ds_src(&ds.id, Some("train")),
+            "student": { "epochs": 1, "imgsz": 64, "batch": 4, "device": "cpu" }
+        });
+        let l = f.post_loop(&b2.id, loop_body).await;
         let gen0 = wait_async("gen0", TIMEOUT, || async {
             f.loop_get(&b2.id, &l.id).await.generations.first().and_then(|g| g.entry_id.clone())
         })

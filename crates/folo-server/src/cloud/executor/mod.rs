@@ -149,14 +149,15 @@ pub(crate) trait CloudHost {
 pub(crate) fn retry_worker<H: CloudHost, T>(
     host: &H,
     what: &str,
-    check_interrupted: bool,
+    check_before_call: bool,
+    check_before_wait: bool,
     mut call: impl FnMut() -> folo_client::Result<T>,
     mut recover: impl FnMut() -> std::result::Result<Option<T>, H::Halt>,
     on_exhausted: impl FnOnce(String) -> H::Halt,
 ) -> std::result::Result<T, H::Halt> {
     let mut attempt = 1;
     loop {
-        if check_interrupted {
+        if check_before_call {
             host.interrupted()?;
         }
         match call() {
@@ -168,7 +169,7 @@ pub(crate) fn retry_worker<H: CloudHost, T>(
                 if attempt >= ATTEMPTS {
                     return Err(on_exhausted(format!("{what}: {e}")));
                 }
-                if check_interrupted {
+                if check_before_wait {
                     host.interrupted()?;
                 }
                 attempt += 1;

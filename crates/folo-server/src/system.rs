@@ -113,10 +113,12 @@ pub fn host_info() -> HostInfo {
     }
 }
 
-crate::util::delegate_methods! {
-    fn cpu_name(sys: &System) -> String => sys.cpus().first().map(|c| c.brand().trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".into());
-    fn new_system() -> (System, Instant) => (System::new_with_specifics(RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_cpu_usage()).with_memory(MemoryRefreshKind::nothing().with_ram())), Instant::now());
-    fn ready(p: (System, Instant)) -> Probe => Probe::Ready { sys: Box::new(p.0), measured_from: p.1, last: None };
+fn cpu_name(sys: &System) -> String {
+    sys.cpus()
+        .first()
+        .map(|c| c.brand().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
 }
 
 /// Stateful host CPU and memory sampler initialized off-thread to avoid startup stalls.
@@ -164,6 +166,19 @@ enum Probe {
     Unset,
     Starting(std::thread::JoinHandle<(System, Instant)>),
     Ready { sys: Box<System>, measured_from: Instant, last: Option<(f32, Duration)> },
+}
+
+fn new_system() -> (System, Instant) {
+    let sys = System::new_with_specifics(
+        RefreshKind::nothing()
+            .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
+            .with_memory(MemoryRefreshKind::nothing().with_ram()),
+    );
+    (sys, Instant::now())
+}
+
+fn ready((sys, measured_from): (System, Instant)) -> Probe {
+    Probe::Ready { sys: Box::new(sys), measured_from, last: None }
 }
 
 impl Default for SystemProbe {

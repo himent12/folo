@@ -182,7 +182,9 @@ impl Exec {
         call: impl FnMut() -> folo_client::Result<T>,
         recover: impl FnMut() -> std::result::Result<Option<T>, Halt>,
     ) -> std::result::Result<T, Halt> {
-        retry_worker(self, what, check_interrupted, call, recover, |m| self.sync_or_preempted(m))
+        retry_worker(self, what, check_interrupted, check_interrupted, call, recover, |m| {
+            self.sync_or_preempted(m)
+        })
     }
 }
 

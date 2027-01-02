@@ -366,7 +366,7 @@ impl WorldExec {
         call: impl FnMut() -> folo_client::Result<T>,
         recover: impl FnMut() -> std::result::Result<Option<T>, WorldHalt>,
     ) -> std::result::Result<T, WorldHalt> {
-        retry_worker(self, what, true, call, recover, |m| failed("cloud_sync_failed", m))
+        retry_worker(self, what, true, false, call, recover, |m| failed("cloud_sync_failed", m))
     }
 
     fn stop_remote_on_halt(&self, client: &Client, remote_id: &str) {

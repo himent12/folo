@@ -45,21 +45,29 @@ impl Fixture {
         self.app.ok(upload(&format!("/api/label/jobs/{id}/images"), files)).await
     }
     test_fns! {
+        /// Creates a new labeling job.
         pub(crate) async fn new_job(&self, body: Value) -> LabelJob => self.app.post("/api/label/jobs", body).await;
+        /// Lists all labeling jobs.
         pub(crate) async fn jobs(&self) -> Vec<LabelJob> => self.app.get::<LabelJobList>("/api/label/jobs").await.jobs;
         pub(crate) async fn start(&self, id: &str, body: Value) -> LabelJob => self.app.post(&format!("/api/label/jobs/{id}/start"), body).await;
+        /// Requests stop for labeling job `id`.
         pub(crate) async fn stop(&self, id: &str) -> LabelJob => self.app.post(&format!("/api/label/jobs/{id}/stop"), json!({})).await;
         pub(crate) async fn run_idle(&self, id: &str, body: Value) -> LabelJob => { self.start(id, body).await; self.idle(id).await };
         pub(crate) async fn claude(&self, id: &str) -> LabelJob => self.run_idle(id, json!({ "agent": "claude" })).await;
         pub(crate) async fn job(&self, id: &str) -> LabelJob => self.app.get(&format!("/api/label/jobs/{id}")).await;
+        /// Updates labeling job `id`.
         pub(crate) async fn put_job(&self, id: &str, body: Value) -> LabelJob => self.app.put(&format!("/api/label/jobs/{id}"), body).await;
+        /// Deletes labeling job `id`.
         pub(crate) async fn del_job(&self, id: &str) => self.app.del(&format!("/api/label/jobs/{id}")).await;
         pub(crate) async fn images(&self, id: &str, q: &str) -> LabelImagePage => self.app.get(&format!("/api/label/jobs/{id}/images{q}")).await;
+        /// Adds local paths to labeling job `id`.
         pub(crate) async fn add_path(&self, id: &str, body: Value) -> LabelImagesAdded => self.app.post(&format!("/api/label/jobs/{id}/images"), body).await;
         pub(crate) async fn logs(&self, id: &str) -> RunLogs => self.app.get(&format!("/api/label/jobs/{id}/logs")).await;
         pub(crate) async fn put_img(&self, job: &str, img: &str, body: Value) -> LabelImage => self.app.put(&format!("/api/label/jobs/{job}/images/{img}"), body).await;
+        /// Deletes image `img` from labeling job `job`.
         pub(crate) async fn del_img(&self, job: &str, img: &str) => self.app.del(&format!("/api/label/jobs/{job}/images/{img}")).await;
         pub(crate) async fn review(&self, job: &str, body: Value) -> LabelReviewResult => self.app.post(&format!("/api/label/jobs/{job}/review"), body).await;
+        /// Exports labeling job `id` into a registered dataset.
         pub(crate) async fn mk_dataset(&self, id: &str, body: Value) -> Dataset => self.app.created(&format!("/api/label/jobs/{id}/dataset"), body).await;
     }
     pub(crate) async fn idle(&self, id: &str) -> LabelJob {

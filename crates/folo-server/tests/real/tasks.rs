@@ -25,8 +25,10 @@ fn write_task(home: &Path, task: &str, arch: &str, keys: Value) {
     safetensors::write_file(&path, Some(&meta.to_map()), &tensors).unwrap();
 }
 
-crate::test_fns! {
-    async fn by_name(c: &Http, name: &str) -> Value => { let list: Value = c.get("/api/models").await; list["models"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap_or_else(|| panic!("no {name} in {list}")).clone() };
+async fn by_name(c: &Http, name: &str) -> Value {
+    let list: Value = c.get("/api/models").await;
+    let models = list["models"].as_array().unwrap();
+    models.iter().find(|m| m["name"] == name).unwrap_or_else(|| panic!("no {name} in {list}")).clone()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -51,7 +53,8 @@ async fn models_of_every_vision_task_are_inspected() {
     save_model(&t, "detector", &["a", "b"], 64, 3, false);
 
     let (c, _store) = Http::real_cpu(&t);
-    assert_eq!(c.models_list().await.len(), 7);
+    let listed = c.models_list().await;
+    assert_eq!(listed.len(), 7, "{listed:#?}");
     for (task, arch_name, arch, classes, imgsz, flops) in [
         ("segment", "folo-s-segment", Arch::S, 3, 320, 5.33),
         ("pose", "folo-s-pose", Arch::S, 1, 320, 5.33),

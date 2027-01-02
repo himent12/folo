@@ -41,9 +41,19 @@ fn save_tiny_world(path: &Path, actions: &[&str], res: u32, latent: bool) {
     save_world_weights(path, &model, &meta, None).unwrap();
 }
 
-crate::test_fns! {
-    fn transfer_config() -> Value => json!({ "iterations": 2, "episodes_per_env": 2, "adapt_epochs": 1 });
-    fn scripted_rl(dir: &Path) -> (Http, Arc<Scripted>) => { let claude = Scripted::new(LabelAgentId::Claude, true, vec![]); let store = Arc::new(RealStore::open(dir.to_path_buf()).recheck_every(Duration::ZERO).device("cpu").label_agents(vec![claude.clone()])); (Http::from_store(store), claude) };
+fn transfer_config() -> Value {
+    json!({ "iterations": 2, "episodes_per_env": 2, "adapt_epochs": 1 })
+}
+
+fn scripted_rl(dir: &Path) -> (Http, Arc<Scripted>) {
+    let claude = Scripted::new(LabelAgentId::Claude, true, vec![]);
+    let store = Arc::new(
+        RealStore::open(dir.to_path_buf())
+            .recheck_every(Duration::ZERO)
+            .device("cpu")
+            .label_agents(vec![claude.clone()]),
+    );
+    (Http::from_store(store), claude)
 }
 
 #[tokio::test]

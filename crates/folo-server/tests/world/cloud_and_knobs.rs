@@ -375,14 +375,60 @@ struct FakeProvisioningProvider {
 }
 
 impl folo_cloud::Provider for FakeProvisioningProvider {
-    crate::test_fns! {
-        fn info(&self) -> CloudProvider => CloudProvider { id: "fakeprov".into(), name: "FakeProv".into(), about: "test".into(), docs_url: None, fields: vec![CloudField { key: "api_key".into(), label: "API key".into(), secret: true, required: true, placeholder: None, help: None }], provisions: true, self_terminates: false };
-        fn check(&self, _v: &folo_cloud::Values) -> folo_cloud::Result<folo_cloud::Account> => Ok(Default::default());
-        fn offers(&self, _v: &folo_cloud::Values) -> folo_cloud::Result<Vec<CloudOffer>> => Ok(vec![CloudOffer { id: "fake-gpu".into(), gpu: "Fake GPU".into(), gpu_count: 1, vram_bytes: 0, price_per_hour: Some(0.5), region: None, detail: None, availability: CloudAvailability::High }]);
-        fn launch(&self, _v: &folo_cloud::Values, _s: &folo_cloud::LaunchSpec) -> folo_cloud::Result<String> => Ok("pod-world-1".into());
-        fn state(&self, _v: &folo_cloud::Values, _id: &str) -> folo_cloud::Result<folo_cloud::InstanceState> => Ok(folo_cloud::InstanceState::running(self.worker_url.clone()));
-        fn find(&self, _v: &folo_cloud::Values, _p: &str) -> folo_cloud::Result<Vec<String>> => Ok(vec!["pod-world-1".into()]);
-        fn terminate(&self, _v: &folo_cloud::Values, _id: &str) -> folo_cloud::Result<()> => { self.terminations.fetch_add(1, Ordering::SeqCst); if self.live_flag.load(Ordering::SeqCst) { self.live_terminations.fetch_add(1, Ordering::SeqCst); } Ok(()) };
+    fn info(&self) -> CloudProvider {
+        CloudProvider {
+            id: "fakeprov".into(),
+            name: "FakeProv".into(),
+            about: "test".into(),
+            docs_url: None,
+            fields: vec![CloudField {
+                key: "api_key".into(),
+                label: "API key".into(),
+                secret: true,
+                required: true,
+                placeholder: None,
+                help: None,
+            }],
+            provisions: true,
+            self_terminates: false,
+        }
+    }
+
+    fn check(&self, _v: &folo_cloud::Values) -> folo_cloud::Result<folo_cloud::Account> {
+        Ok(Default::default())
+    }
+
+    fn offers(&self, _v: &folo_cloud::Values) -> folo_cloud::Result<Vec<CloudOffer>> {
+        Ok(vec![CloudOffer {
+            id: "fake-gpu".into(),
+            gpu: "Fake GPU".into(),
+            gpu_count: 1,
+            vram_bytes: 0,
+            price_per_hour: Some(0.5),
+            region: None,
+            detail: None,
+            availability: CloudAvailability::High,
+        }])
+    }
+
+    fn launch(&self, _v: &folo_cloud::Values, _s: &folo_cloud::LaunchSpec) -> folo_cloud::Result<String> {
+        Ok("pod-world-1".into())
+    }
+
+    fn state(&self, _v: &folo_cloud::Values, _id: &str) -> folo_cloud::Result<folo_cloud::InstanceState> {
+        Ok(folo_cloud::InstanceState::running(self.worker_url.clone()))
+    }
+
+    fn find(&self, _v: &folo_cloud::Values, _p: &str) -> folo_cloud::Result<Vec<String>> {
+        Ok(vec!["pod-world-1".into()])
+    }
+
+    fn terminate(&self, _v: &folo_cloud::Values, _id: &str) -> folo_cloud::Result<()> {
+        self.terminations.fetch_add(1, Ordering::SeqCst);
+        if self.live_flag.load(Ordering::SeqCst) {
+            self.live_terminations.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
     }
 }
 
