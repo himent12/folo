@@ -99,10 +99,10 @@ impl Win {
         self.with(|w, _| w.focus(handle));
         self.frame();
     }
-    /// Asserts that running `f` on this window panics.
+    /// Asserts that running `f` on this window panics without unwinding out of `update_window`.
     #[track_caller]
     fn assert_panics(&mut self, msg: &str, f: impl FnOnce(&mut Window, &mut App)) {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.with(f)));
+        let res = self.with(|w, cx| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(w, cx))));
         assert!(res.is_err(), "{msg}");
     }
     fn open_with<S: Clone + 'static, E: IntoElement>(

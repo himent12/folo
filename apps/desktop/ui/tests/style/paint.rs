@@ -32,11 +32,13 @@ fn card() -> Style {
     })
 }
 
+#[track_caller]
 fn as_quad(p: &Primitive) -> &Quad {
     let Primitive::Quad(q) = p else { panic!("expected Quad") };
     q
 }
 
+#[track_caller]
 fn as_shadow(p: &Primitive) -> &Shadow {
     let Primitive::Shadow(s) = p else { panic!("expected Shadow") };
     s

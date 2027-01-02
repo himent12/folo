@@ -399,7 +399,11 @@ fn quit_callbacks_and_app_drop_cleanup() {
             })
         })
         .unwrap();
-        spawn_on_quit(cx, move || aq2.set(aq2.get() + 1));
+        cx.on_app_quit(move |_| {
+            aq2.set(aq2.get() + 1);
+            async {}
+        })
+        .detach();
         cx.on_window_closed(|cx| cx.quit()).detach();
     });
     a2.platform().windows.borrow()[0].callbacks.borrow_mut().close.take().unwrap()();

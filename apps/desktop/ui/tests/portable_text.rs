@@ -19,6 +19,7 @@ fn text_system() -> CosmicTextSystem {
     ts
 }
 
+#[track_caller]
 fn fid(ts: &CosmicTextSystem, f: &Font) -> FontId {
     ts.font_id(f).unwrap()
 }
