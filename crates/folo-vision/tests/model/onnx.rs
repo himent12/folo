@@ -45,6 +45,24 @@ pub(super) fn python_or_skip() -> Option<std::path::PathBuf> {
     py
 }
 
+pub(super) fn rand_images(dims: [usize; 4], seed: u64) -> Tensor {
+    Tensor::rand_uniform(dims, 0.0, 1.0, &mut CoreRng::seed(seed))
+}
+
+/// A fused model with varied weights and batch statistics that fit them. `new` builds it with a config.
+pub(super) fn calibrated<M: Module>(
+    cfg: &ModelConfig,
+    seed: u64,
+    new: impl Fn(&ModelConfig) -> M,
+    forward: impl Fn(&M, &Tensor),
+    fuse: impl FnOnce(&mut M),
+) -> M {
+    let (cal, mut m) = (new(&ModelConfig { bn_momentum: 0.999, ..cfg.clone() }), new(cfg));
+    randomize_and_copy(&cal, &m, seed, false, || forward(&cal, &rand_images([4, 3, 128, 128], seed + 500)));
+    fuse(&mut m);
+    m
+}
+
 #[test]
 fn onnx_dynamic_axes_v2_scales_variants_and_file_metadata() {
     // V1 independent DynamicAxes

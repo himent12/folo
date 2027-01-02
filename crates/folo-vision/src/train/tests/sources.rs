@@ -34,12 +34,7 @@ fn distilled(teachers: &[&Path]) -> TrainConfig {
 
 /// Options of a run in `dir` that stops after `epoch`.
 fn until(epoch: u32, dir: &Path, weights: Option<PathBuf>) -> TrainOptions {
-    TrainOptions {
-        run_dir: Some(dir.into()),
-        after_epoch: Some(Box::new(StopAfter(epoch))),
-        weights,
-        ..TrainOptions::default()
-    }
+    TrainOptions { weights, ..opts_stop(dir, epoch) }
 }
 
 fn resume(dir: &Path, epoch: u32, overrides: ResumeOverrides) -> Result<Trainer> {
@@ -49,8 +44,10 @@ fn resume(dir: &Path, epoch: u32, overrides: ResumeOverrides) -> Result<Trainer>
 /// The records in `last.folo` and in `config.json`.
 fn stored(dir: &Path) -> [Value; 2] {
     let file = ModelFile::open(dir.join("weights/last.folo")).unwrap();
-    let config: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
-    [file.checkpoint().unwrap().train[SOURCES_KEY].clone(), config[SOURCES_KEY].clone()]
+    [
+        file.checkpoint().unwrap().train[SOURCES_KEY].clone(),
+        read_json(dir.join("config.json"))[SOURCES_KEY].clone(),
+    ]
 }
 
 /// Changes the record in `last.folo` (`None` removes it).

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::common::gpu::{
     det_bits, f32s, folo_infer, gpu_modes, gpu_train_cfg, gpu_with_tc, on_dev, rand_input, synth_data,
+    trace_ops,
 };
 use crate::common::{
     assert_batch_det_bits_eq, assert_bits_eq, assert_dets_close, lazy_dets_v2 as finish_v2,
@@ -267,13 +268,6 @@ fn v1_gpu_candidates_first_fusion_dfl_stats_per_class_and_mixed_overflow() {
 
     ctx.set_tensor_cores(true);
     assert!(ctx.kernels_without_registry().is_empty());
-}
-
-fn trace_ops<T>(ctx: &folo_gpu::GpuContext, f: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
-    ctx.trace_begin();
-    let out = f();
-    let ops = ctx.trace_end().into_iter().map(|o| o.name).collect();
-    (out, ops)
 }
 
 // ---- FOLO v2-Iso GPU parity ----

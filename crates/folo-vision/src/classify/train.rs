@@ -6,9 +6,9 @@ use folo_nn::Module;
 use serde::{Deserialize, Serialize};
 
 use super::{ClassifyEvaluator, ClassifyReport, FoloClassifier, classification_loss};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::task_head::BatchLoss;
-use crate::tasks::fit::{FitConfig, Fitter};
+use crate::tasks::fit::{FitConfig, Fitter, check_class_count, fitter_accessors};
 use crate::tasks::host_f32;
 
 /// Settings of a classification training run.
@@ -68,7 +68,7 @@ impl ClassifyTrainer {
             cfg.label_smoothing
         );
         config_error_if!(model.is_fused(), "a fused classifier cannot be trained; load the unfused weights");
-        check_class_count(&model, loader)?;
+        check_class_count(model.num_classes(), loader.source().class_names().len())?;
         let device = model.device();
         let batch = loader.config().batch_size.min(loader.source().len());
         let mut fitter = Fitter::new(model, FoloClassifier::twin, cfg.fit, batch, loader.num_batches())?;
@@ -76,10 +76,7 @@ impl ClassifyTrainer {
         Ok(ClassifyTrainer { fitter, label_smoothing: cfg.label_smoothing, device })
     }
 
-    /// The model being trained.
-    pub fn model(&self) -> &FoloClassifier {
-        self.fitter.model()
-    }
+    fitter_accessors!("ClassifyTrainer", FoloClassifier, ClassifyLoader, ClassifyEpochReport);
 
     /// Learns from one batch and returns its loss. The weights change once enough batches have been seen
     /// ([`FitConfig::nominal_batch`]). Call [`ClassifyTrainer::end_epoch`] after the last batch of an epoch.
@@ -99,12 +96,6 @@ impl ClassifyTrainer {
         })
     }
 
-    /// Ends an epoch of [`ClassifyTrainer::train_step`]s: learns from the batches that still wait for more, and counts
-    /// the epoch. [`ClassifyTrainer::train_epoch`] and [`ClassifyTrainer::fit`] do this themselves.
-    pub fn end_epoch(&mut self) -> Result<()> {
-        self.fitter.end_epoch()
-    }
-
     /// Trains on every batch of the next epoch and returns the mean loss.
     pub fn train_epoch(&mut self, loader: &ClassifyLoader) -> Result<f32> {
         let (mut sum, mut n) = (0.0f64, 0usize);
@@ -117,43 +108,16 @@ impl ClassifyTrainer {
         Ok((sum / n.max(1) as f64) as f32)
     }
 
-    /// Runs `f` on the model that [`ClassifyTrainer::into_model`] would give now, in evaluation mode: the averaged
-    /// weights, or the trained ones without averaging. To save or test it during a run.
-    pub fn with_averaged<R>(&self, f: impl FnOnce(&FoloClassifier) -> Result<R>) -> Result<R> {
-        self.fitter.evaluate(f)
-    }
-
     /// Metrics of the averaged weights (or of the model itself without averaging).
     pub fn validate(&self, loader: &ClassifyLoader) -> Result<ClassifyReport> {
         self.with_averaged(|m| evaluate_classifier(m, loader))
-    }
-
-    /// Trains the remaining epochs, validating after each when `val` is given, and calls `on_epoch` with the results.
-    pub fn fit(
-        &mut self,
-        train: &ClassifyLoader,
-        val: Option<&ClassifyLoader>,
-        mut on_epoch: impl FnMut(&ClassifyEpochReport),
-    ) -> Result<()> {
-        while self.fitter.epoch() < self.fitter.cfg.epochs {
-            let epoch = self.fitter.epoch();
-            let loss = self.train_epoch(train)?;
-            let val = val.map(|v| self.validate(v)).transpose()?;
-            on_epoch(&ClassifyEpochReport { epoch, loss, val });
-        }
-        Ok(())
-    }
-
-    /// The trained model in evaluation mode, with the averaged weights when averaging was on.
-    pub fn into_model(self) -> Result<FoloClassifier> {
-        self.fitter.into_model()
     }
 }
 
 /// Metrics of `model` on every batch of `loader`. The model must be in evaluation mode.
 pub fn evaluate_classifier(model: &FoloClassifier, loader: &ClassifyLoader) -> Result<ClassifyReport> {
     config_error_if!(model.is_training(), "put the model in evaluation mode before validating it");
-    check_class_count(model, loader)?;
+    check_class_count(model.num_classes(), loader.source().class_names().len())?;
     let _g = no_grad();
     let mut eval = ClassifyEvaluator::new(model.num_classes());
     for batch in loader.epoch(0) {
@@ -165,12 +129,4 @@ pub fn evaluate_classifier(model: &FoloClassifier, loader: &ClassifyLoader) -> R
         }
     }
     Ok(eval.compute())
-}
-
-fn check_class_count(model: &FoloClassifier, loader: &ClassifyLoader) -> Result<()> {
-    let (ours, theirs) = (model.num_classes(), loader.source().class_names().len());
-    if ours != theirs {
-        return Err(Error::Dataset(format!("the model has {ours} classes and the dataset {theirs}")));
-    }
-    Ok(())
 }

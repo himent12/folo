@@ -14,15 +14,10 @@ use std::sync::RwLock;
 use folo_core::{DType, Device, Tensor};
 use folo_nn::{Error, Forward, LayerNorm, Linear, Module, Result, TensorKind};
 
+use super::token_ops::{layer_norm_f32, layerscale_add, lin_cast, lru_get_or_insert};
 use super::{active_attn_dtype, cast_if_no_autocast, linear_no_bias_gpu, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Fuse, Init};
 use crate::model::init::LayerInit;
-
-fn layer_norm_f32(norm: &LayerNorm, x: &Tensor) -> Result<Tensor> {
-    let w = norm.weight.as_ref().map(|t| to_f32(t.clone())).transpose()?;
-    let b = norm.bias.as_ref().map(|t| to_f32(t.clone())).transpose()?;
-    Ok(x.layer_norm(w.as_ref(), b.as_ref(), norm.epsilon() as f32)?)
-}
 
 /// Choose a valid head count dividing `channels`, targeting `head_dim = 64` (preferring `head_dim % 16 == 0`).
 pub fn default_aifi_heads(channels: usize) -> usize {
@@ -61,14 +56,6 @@ pub fn build_2d_sincos_pe_vec(h: usize, w: usize, c: usize) -> Vec<f32> {
 
 type PeCacheKey = (Device, DType, usize, usize);
 type PeCacheEntry = (PeCacheKey, Tensor);
-
-fn promote_lru(cache: &mut Vec<PeCacheEntry>, key: PeCacheKey) -> Option<Tensor> {
-    let pos = cache.iter().rposition(|(k, _)| *k == key)?;
-    let entry = cache.remove(pos);
-    let existing = entry.1.clone();
-    cache.push(entry);
-    Some(existing)
-}
 
 /// Bounded LRU cache capacity for [`AifiBlock`] 2-D sinusoidal PE tensors: large enough for multi-shape
 /// inference (`--rect`, TTA, 4-view pyramids) without invalidating GPU `ForwardPlans`, while preventing
@@ -137,35 +124,10 @@ impl AifiBlock {
 
     /// Return the cached analytical 2-D sinusoidal PE `[1, H·W, C]` in `dt` on `dev`.
     pub(crate) fn cached_pe(&self, dev: Device, dt: DType, h: usize, w: usize) -> Result<Tensor> {
-        let key = (dev, dt, h, w);
-        let hit = {
-            let cache = self.pe_cache.read().expect("pe_cache poisoned");
-            cache
-                .iter()
-                .rposition(|(k, _)| *k == key)
-                .map(|pos| (cache[pos].1.clone(), pos + 1 == cache.len()))
-        };
-        if let Some((pe, is_mru)) = hit {
-            return Ok(if is_mru {
-                pe
-            } else {
-                promote_lru(&mut self.pe_cache.write().expect("pe_cache poisoned"), key).unwrap_or(pe)
-            });
-        }
-        let pe = {
-            let _g = folo_core::no_grad();
+        lru_get_or_insert(&self.pe_cache, (dev, dt, h, w), PE_CACHE_CAPACITY, || {
             let data = build_2d_sincos_pe_vec(h, w, self.channels);
-            to_dtype_if_needed(Tensor::from_vec(data, [1, h * w, self.channels])?, dt)?.to_device(dev)?
-        };
-        let mut cache = self.pe_cache.write().expect("pe_cache poisoned");
-        if let Some(existing) = promote_lru(&mut cache, key) {
-            return Ok(existing);
-        }
-        if cache.len() >= PE_CACHE_CAPACITY {
-            cache.remove(0);
-        }
-        cache.push((key, pe.clone()));
-        Ok(pe)
+            Ok(to_dtype_if_needed(Tensor::from_vec(data, [1, h * w, self.channels])?, dt)?.to_device(dev)?)
+        })
     }
 }
 
@@ -199,19 +161,11 @@ impl Forward for AifiBlock {
         let hd = self.head_dim();
         let scale = (hd as f64).powf(-0.5) as f32;
 
-        let lin =
-            |layer: &Linear, inp: &Tensor| layer.forward(&cast_if_no_autocast(inp, layer.weight.dtype())?);
-        let res_scale = |base: &Tensor, delta: &Tensor, gamma: &Tensor| -> Result<Tensor> {
-            Ok(folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-                base.add(&delta.mul(&to_f32(gamma.clone())?.reshape([1, 1, c])?)?)
-            })?)
-        };
-
         // Flatten [B, C, H, W] → tokens [B, N, C] in F32 (Pre-Norm and LayerScale residuals stay F32).
         let t0 = to_f32(x.reshape([b, c, n])?.transpose(1, 2)?.contiguous()?)?;
 
         // Pre-Norm 1 + QKV projection in `attn_dt`.
-        let qkv = to_dtype_if_needed(lin(&self.qkv, &layer_norm_f32(&self.norm1, &t0)?)?, attn_dt)?;
+        let qkv = to_dtype_if_needed(lin_cast(&self.qkv, &layer_norm_f32(&self.norm1, &t0)?)?, attn_dt)?;
 
         // Add deterministic 2-D sinusoidal PE to Q and K (not V) and run FlashAttention in `attn_dt`
         // (`F16` under AMP / F16 inference for Tensor-Core `coop_f16` with online `F32` softmax).
@@ -248,12 +202,12 @@ impl Forward for AifiBlock {
                     Some(b) => proj_d.add(b)?,
                     None => proj_d,
                 };
-                let t1 = res_scale(&t0, &to_f32(p_out)?, &self.gamma1)?;
+                let t1 = layerscale_add(&t0, &to_f32(p_out)?, &self.gamma1)?;
                 let n2 = cast_if_no_autocast(&layer_norm_f32(&self.norm2, &t1)?, self.ffn1.weight.dtype())?;
                 (t1, n2)
             }
         } else {
-            let t1 = res_scale(&t0, &to_f32(lin(&self.proj, &attn)?)?, &self.gamma1)?;
+            let t1 = layerscale_add(&t0, &to_f32(lin_cast(&self.proj, &attn)?)?, &self.gamma1)?;
             let n2 = cast_if_no_autocast(&layer_norm_f32(&self.norm2, &t1)?, self.ffn1.weight.dtype())?;
             (t1, n2)
         };
@@ -272,10 +226,13 @@ impl Forward for AifiBlock {
                     Some(b) => ffn2_d.add(b)?,
                     None => ffn2_d,
                 };
-                to_dtype_if_needed(res_scale(&t1, &to_f32(f2_out)?, &self.gamma2)?, out_dtype)?
+                to_dtype_if_needed(layerscale_add(&t1, &to_f32(f2_out)?, &self.gamma2)?, out_dtype)?
             }
         } else {
-            to_dtype_if_needed(res_scale(&t1, &to_f32(lin(&self.ffn2, &f1)?)?, &self.gamma2)?, out_dtype)?
+            to_dtype_if_needed(
+                layerscale_add(&t1, &to_f32(lin_cast(&self.ffn2, &f1)?)?, &self.gamma2)?,
+                out_dtype,
+            )?
         };
 
         Ok(t2_out.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?)

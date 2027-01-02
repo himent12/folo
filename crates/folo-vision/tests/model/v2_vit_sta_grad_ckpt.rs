@@ -9,7 +9,6 @@
 //! - GPU F32, GPU F16 AMP gradient parity, and bit-exact `ForwardPlans` eval replay.
 
 use folo_api::RunStatus;
-use folo_nn::GradScaler;
 use folo_nn::io::ModelFile;
 use folo_test_support::TestDir;
 use folo_vision::model::v2::{VitBackboneSpec, VitStaBackbone};
@@ -29,11 +28,10 @@ fn vit_sta_grad_checkpoint_cpu_parity_frozen_and_footprint() {
     assert!(ckpt_json.contains("\"grad_checkpoint\":true"));
     assert_eq!(serde_json::from_str::<TrainConfig>(&ckpt_json).unwrap(), ckpt_tcfg);
 
-    let req_off = AutoBatchRequest::from_train_config(&base_tcfg, 80, 1000, None, None, None).unwrap();
+    let req_off = auto_batch_req(&base_tcfg, 80, 1000);
     assert!(!req_off.grad_checkpoint);
     assert!(!serde_json::to_string(&req_off).unwrap().contains("grad_checkpoint"));
-    let req_on = AutoBatchRequest::from_train_config(&ckpt_tcfg, 80, 1000, None, None, None).unwrap();
-    assert!(req_on.grad_checkpoint);
+    assert!(auto_batch_req(&ckpt_tcfg, 80, 1000).grad_checkpoint);
 
     // 2. Detector::set_grad_checkpoint is a no-op on v1 and CNN v2, and toggles on ViT v2.
     let mut det_v1: Detector = FoloModel::new(ModelConfig::new("n", 4).unwrap()).unwrap().into();
@@ -61,26 +59,17 @@ fn vit_sta_grad_checkpoint_cpu_parity_frozen_and_footprint() {
 
         let mut rng = CoreRng::seed(seed + 10);
         let x_base = Tensor::rand_uniform([1, 3, 32, 64], 0.0, 1.0, &mut rng);
-        let x_ref = x_base.detach().requires_grad_();
-        let x_ckpt = x_base.detach().requires_grad_();
-
-        let o_ref = m_ref.forward(&x_ref).unwrap();
-        let o_ckpt = m_ckpt.forward(&x_ckpt).unwrap();
-        assert!(
-            max_abs_diff(&f32s(&o_ref.box_raw), &f32s(&o_ckpt.box_raw)) < 1e-5,
-            "{vit} CPU box_raw mismatch"
+        check_v2_ckpt_parity(
+            &m_ref,
+            &m_ckpt,
+            &x_base,
+            false,
+            1e-5,
+            Some(2e-4),
+            2e-4,
+            false,
+            &format!("{vit} CPU"),
         );
-        assert!(
-            max_abs_diff(&f32s(&o_ref.cls_raw), &f32s(&o_ckpt.cls_raw)) < 1e-5,
-            "{vit} CPU cls_raw mismatch"
-        );
-
-        let (g_ref, g_ckpt) =
-            (v2_loss(&o_ref, false).backward().unwrap(), v2_loss(&o_ckpt, false).backward().unwrap());
-
-        let dx_diff = max_abs_diff(&f32s(g_ref.get(&x_ref).unwrap()), &f32s(g_ckpt.get(&x_ckpt).unwrap()));
-        assert!(dx_diff < 2e-4, "{vit} CPU dx grad diff={dx_diff}");
-        assert_grad_parity(&m_ref, &m_ckpt, &g_ref, &g_ckpt, 1.0, 2e-4, true, &format!("{vit} CPU"));
         let vit_block_params =
             m_ref.named_parameters().into_iter().filter(|(n, _)| n.starts_with("backbone.block")).count();
         assert_eq!(vit_block_params, 12 * 14, "{vit}: expected all 12*14 VitBlock params");
@@ -183,8 +172,8 @@ fn vit_sta_grad_checkpoint_cpu_parity_frozen_and_footprint() {
                 ..TrainConfig::for_arch("folo2-l")
             };
             let tcfg_on = TrainConfig { grad_checkpoint: true, ..tcfg_off.clone() };
-            let req_off = AutoBatchRequest::from_train_config(&tcfg_off, 80, 1000, None, None, None).unwrap();
-            let req_on = AutoBatchRequest::from_train_config(&tcfg_on, 80, 1000, None, None, None).unwrap();
+            let req_off = auto_batch_req(&tcfg_off, 80, 1000);
+            let req_on = auto_batch_req(&tcfg_on, 80, 1000);
             assert_eq!(
                 req_off.model_config.as_ref().and_then(|m| m.vit_backbone.as_deref()),
                 Some("dinov2_s_reg4"),
@@ -322,57 +311,29 @@ fn vit_sta_grad_checkpoint_gpu_f32_amp_and_forward_plans() {
         let x_base = Tensor::rand_uniform([1, 3, 64, 96], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
 
         // GPU F32 forward + ALL-parameter + input gradient parity.
-        let (x_ref, x_ckpt) = (x_base.detach().requires_grad_(), x_base.detach().requires_grad_());
-        let o_ref = m_ref.forward(&x_ref).unwrap();
-        let o_ckpt = m_ckpt.forward(&x_ckpt).unwrap();
-        assert!(
-            max_abs_diff(&f32_host(&o_ref.box_raw), &f32_host(&o_ckpt.box_raw)) < 1e-4,
-            "{vit} GPU F32 box_raw diff"
+        check_v2_ckpt_parity(
+            &m_ref,
+            &m_ckpt,
+            &x_base,
+            false,
+            1e-4,
+            Some(1e-4),
+            2e-4,
+            false,
+            &format!("{vit} GPU F32"),
         );
-        assert!(
-            max_abs_diff(&f32_host(&o_ref.cls_raw), &f32_host(&o_ckpt.cls_raw)) < 1e-4,
-            "{vit} GPU F32 cls_raw diff"
-        );
-        let (g_ref, g_ckpt) =
-            (v2_loss(&o_ref, false).backward().unwrap(), v2_loss(&o_ckpt, false).backward().unwrap());
-        assert!(
-            max_abs_diff(&f32_host(g_ref.get(&x_ref).unwrap()), &f32_host(g_ckpt.get(&x_ckpt).unwrap()))
-                < 1e-4,
-            "{vit} GPU F32 dx grad diff"
-        );
-        assert_grad_parity(&m_ref, &m_ckpt, &g_ref, &g_ckpt, 1.0, 2e-4, true, &format!("{vit} GPU F32"));
 
         // GPU F16 AMP forward + ALL-parameter + input gradient parity.
         if ctx.caps().shader_f16 {
-            let scale = GradScaler::new().scale() as f32;
-            let (xa_ref, xa_ckpt) = (x_base.detach().requires_grad_(), x_base.detach().requires_grad_());
-            let oa_ref = folo_core::with_autocast(true, || m_ref.forward(&xa_ref)).unwrap();
-            let oa_ckpt = folo_core::with_autocast(true, || m_ckpt.forward(&xa_ckpt)).unwrap();
-            assert!(
-                max_abs_diff(&f32_host(&oa_ref.box_raw), &f32_host(&oa_ckpt.box_raw)) < 1e-3
-                    && max_abs_diff(&f32_host(&oa_ref.cls_raw), &f32_host(&oa_ckpt.cls_raw)) < 1e-3,
-                "{vit} GPU AMP fwd diff"
-            );
-            let (ga_ref, ga_ckpt) = (
-                v2_loss(&oa_ref, true).mul_scalar(scale).unwrap().backward().unwrap(),
-                v2_loss(&oa_ckpt, true).mul_scalar(scale).unwrap().backward().unwrap(),
-            );
-            let unscale = |t: &Tensor| f32_host(t).into_iter().map(|v| v / scale).collect::<Vec<_>>();
-            assert!(
-                max_abs_diff(
-                    &unscale(ga_ref.get(&xa_ref).unwrap()),
-                    &unscale(ga_ckpt.get(&xa_ckpt).unwrap())
-                ) < 1e-4,
-                "{vit} GPU AMP unscaled dx grad diff"
-            );
-            assert_grad_parity(
+            check_v2_ckpt_parity(
                 &m_ref,
                 &m_ckpt,
-                &ga_ref,
-                &ga_ckpt,
-                scale,
-                1e-4,
+                &x_base,
                 true,
+                1e-3,
+                Some(1e-4),
+                1e-4,
+                false,
                 &format!("{vit} GPU AMP"),
             );
 

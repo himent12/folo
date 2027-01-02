@@ -311,21 +311,16 @@ fn bench_semseg() {
 }
 
 fn main() {
-    if env_flag("FOLO_BENCH_SEMSEG") {
-        bench_semseg();
-        return;
-    }
-    if env_flag("FOLO_BENCH_MASK") {
-        bench_mask();
-        return;
-    }
-    if env_flag("FOLO_BENCH_GPU_IGNORE") {
-        bench_gpu_ignore();
-        return;
-    }
-    if env_flag("FOLO_BENCH_GPU_STAL") {
-        bench_gpu_stal();
-        return;
+    let modes: [(&str, fn()); 4] = [
+        ("FOLO_BENCH_SEMSEG", bench_semseg),
+        ("FOLO_BENCH_MASK", bench_mask),
+        ("FOLO_BENCH_GPU_IGNORE", bench_gpu_ignore),
+        ("FOLO_BENCH_GPU_STAL", bench_gpu_stal),
+    ];
+    for (flag, f) in modes {
+        if env_flag(flag) {
+            return f();
+        }
     }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     println!("folo-vision loss bench, {threads} threads available");

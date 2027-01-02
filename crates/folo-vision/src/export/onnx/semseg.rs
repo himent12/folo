@@ -1,11 +1,12 @@
 //! Semantic segmentation models as ONNX graphs.
 
-use folo_nn::Module;
+use folo_nn::io::FileMetadata;
 
 use super::graph::Graph;
-use super::proto::{AttrValue, DataType, Dim};
-use super::{DynamicAxes, INPUT, OnnxExport, OnnxOptions, add_graph_metadata, check_mapped, onnx_val};
-use crate::error::{Error, Result};
+use super::obb_classify::{MetaFilter, TaskGraph};
+use super::proto::{AttrValue, Dim};
+use super::{DynamicAxes, INPUT, OnnxExport, OnnxOptions, onnx_val};
+use crate::error::Result;
 use crate::model::Detector;
 use crate::semseg::FoloSemSegModel;
 
@@ -33,14 +34,17 @@ impl FoloSemSegModel {
 
     /// [`FoloSemSegModel::to_onnx`] with independent [`DynamicAxes`].
     pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-        if !self.is_fused() {
-            return Err(Error::Unsupported(
-                "ONNX export needs a fused model (Conv+BN folded): call FoloSemSegModel::fuse first".into(),
-            ));
-        }
-        opts.validate(*self.detector.strides().iter().max().expect("three strides"))?;
-        let elem = if opts.half { DataType::Float16 } else { DataType::Float };
-        let mut g = Graph::new(elem);
+        let max_stride = *self.detector.strides().iter().max().expect("three strides");
+        let mut task = TaskGraph::new(
+            self,
+            self.is_fused(),
+            max_stride,
+            self.detector.in_channels(),
+            opts,
+            axes,
+            Some("ONNX export needs a fused model (Conv+BN folded): call FoloSemSegModel::fuse first"),
+        )?;
+        let g = &mut task.g;
         let feats = match &self.detector {
             Detector::V1(m) => g.body(m, INPUT, false)?,
             Detector::V2(m) => g.body_v2(m, INPUT, false)?,
@@ -67,40 +71,34 @@ impl FoloSemSegModel {
             output = g.softmax("scores", &full, 1);
             stride = 1;
         }
-        check_mapped(&g, self.named_tensors(), |_| false)?;
 
-        let (batch, height, width) = axes.input_dims(opts);
-        let side = |input: &Dim, name: &str| match input {
-            Dim::Value(v) => Dim::Value(v / stride as usize),
-            Dim::Param(_) if stride > 1 => Dim::Param(name.into()),
-            Dim::Param(_) => input.clone(),
+        let side = |pixels: u32, in_name: &str, out_name: &str| {
+            if !axes.hw {
+                Dim::Value((pixels / stride) as usize)
+            } else if stride > 1 {
+                Dim::Param(out_name.into())
+            } else {
+                Dim::Param(in_name.into())
+            }
         };
         let shape = vec![
-            batch.clone(),
+            task.take_batch(),
             Dim::Value(self.num_classes()),
-            side(&height, "logits_height"),
-            side(&width, "logits_width"),
+            side(opts.height, "height", "logits_height"),
+            side(opts.width, "width", "logits_width"),
         ];
-        let outputs = vec![onnx_val(output, elem, shape)];
-        let channels = Dim::Value(self.detector.in_channels());
-        let input = onnx_val(INPUT, elem, vec![batch, channels, height, width]);
-
-        let mut own = self.metadata()?;
-        own.dtype = if opts.half { folo_nn::io::FloatDType::F16 } else { folo_nn::io::FloatDType::F32 };
-        let mut metadata = opts.metadata.clone();
-        let owned = ["folo.classes", "folo.imgsz", "folo.onnx.", "folo.v2."];
-        metadata.retain(|k, _| !owned.iter().any(|o| k.starts_with(o)));
-        metadata.extend(own.to_map());
+        let outputs = vec![onnx_val(output, task.elem, shape)];
         let kind = if opts.decode { "decoded" } else { "raw" };
-        add_graph_metadata(
-            &mut metadata,
-            opts,
-            axes,
+        let extra = vec![("folo.onnx.strides", serde_json::json!([self.stride()]).to_string())];
+        task.finish(
+            self,
+            || Ok(FileMetadata::Custom(self.metadata()?)),
+            MetaFilter::SemSeg,
+            Some(self.detector.classes()),
+            outputs,
             kind,
-            &[self.stride()],
-            self.detector.classes(),
-            &outputs,
-        );
-        g.finish(input, outputs, metadata)
+            |_| false,
+            extra,
+        )
     }
 }

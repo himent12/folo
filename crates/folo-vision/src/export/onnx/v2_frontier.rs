@@ -106,6 +106,18 @@ impl Graph {
         Ok(self.cast_if_half(&format!("{p}.{gname}_out"), &sum, DataType::Float16))
     }
 
+    /// Slice `[H]` and `[W]` (1-D and scalar) from a 4-D `Shape` tensor using `{p}.{tag}` value names.
+    fn spatial_hw_dims(&mut self, p: &str, tag: &str, shape: &str) -> (String, String, String, String) {
+        let (i2, i3, i4) =
+            (self.i64_const(&[2], false), self.i64_const(&[3], false), self.i64_const(&[4], false));
+        let h_1d = self.op("Slice", &format!("{p}.{tag}h_1d"), &[shape, &i2, &i3]);
+        let w_1d = self.op("Slice", &format!("{p}.{tag}w_1d"), &[shape, &i3, &i4]);
+        let empty = self.i64_const(&[], false);
+        let h_sc = self.op("Reshape", &format!("{p}.{tag}h_sc"), &[&h_1d, &empty]);
+        let w_sc = self.op("Reshape", &format!("{p}.{tag}w_sc"), &[&w_1d, &empty]);
+        (h_1d, w_1d, h_sc, w_sc)
+    }
+
     /// Emit dynamic ONNX opset-17 analytical 2-D sinusoidal PE `[1, H·W, C]` (`F32`) matching
     /// [`crate::model::v2::build_2d_sincos_pe_vec`] for any static or dynamic `(H, W)` (`channels` must be a
     /// positive multiple of 4).
@@ -122,13 +134,7 @@ impl Graph {
         let omega = self.f32_init(&format!("{p}.omega"), &[1, 1, pos_dim], &omega_vals);
 
         let shape = self.op("Shape", &format!("{p}.shape"), &[x]);
-        let (i2, i3, i4) =
-            (self.i64_const(&[2], false), self.i64_const(&[3], false), self.i64_const(&[4], false));
-        let h_1d = self.op("Slice", &format!("{p}.h_1d"), &[&shape, &i2, &i3]);
-        let w_1d = self.op("Slice", &format!("{p}.w_1d"), &[&shape, &i3, &i4]);
-        let empty = self.i64_const(&[], false);
-        let h_sc = self.op("Reshape", &format!("{p}.h_sc"), &[&h_1d, &empty]);
-        let w_sc = self.op("Reshape", &format!("{p}.w_sc"), &[&w_1d, &empty]);
+        let (h_1d, w_1d, h_sc, w_sc) = self.spatial_hw_dims(p, "", &shape);
 
         let zero = self.i64_const(&[0], true);
         let one = self.i64_const(&[1], true);
@@ -239,16 +245,7 @@ impl Graph {
         let ef_f32 = self.cast_if_half(&format!("{p}.ef_f32"), edge_feat, DataType::Float);
         let ef_flat = self.reshape(&format!("{p}.ef_flat"), &ef_f32, &[0, ce, -1]);
 
-        let (i2, i3, i4, empty) = (
-            self.i64_const(&[2], false),
-            self.i64_const(&[3], false),
-            self.i64_const(&[4], false),
-            self.i64_const(&[], false),
-        );
-        let h_1d = self.op("Slice", &format!("{p}.eh_1d"), &[feat_shape, &i2, &i3]);
-        let w_1d = self.op("Slice", &format!("{p}.ew_1d"), &[feat_shape, &i3, &i4]);
-        let h_sc = self.op("Reshape", &format!("{p}.eh_sc"), &[&h_1d, &empty]);
-        let w_sc = self.op("Reshape", &format!("{p}.ew_sc"), &[&w_1d, &empty]);
+        let (h_1d, w_1d, h_sc, w_sc) = self.spatial_hw_dims(p, "e", feat_shape);
 
         let zero_i = self.i64_const(&[0], true);
         let one_i = self.i64_const(&[1], true);

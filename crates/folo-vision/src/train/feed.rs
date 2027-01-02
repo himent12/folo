@@ -232,18 +232,23 @@ mod tests {
     use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
     use folo_data::{DataLoader, LoaderConfig, Split};
 
+    fn test_gpu_ctx() -> Option<GpuContext> {
+        let Ok(ctx) = GpuContext::new() else {
+            eprintln!("note: skipping GPU test, no adapter");
+            return None;
+        };
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            eprintln!("note: skipping GPU test on a software adapter");
+            return None;
+        }
+        Some(ctx)
+    }
+
     /// A batch staged on a lost device comes out of the feeder as a folo-core error that folo-gpu recognises as
     /// device loss (so the trainer names the checkpoint to resume from), not as a generic failure.
     #[test]
     fn feeder_reports_a_lost_device() {
-        let Ok(ctx) = GpuContext::new() else {
-            eprintln!("note: skipping GPU test, no adapter");
-            return;
-        };
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            eprintln!("note: skipping GPU test on a software adapter");
-            return;
-        }
+        let Some(ctx) = test_gpu_ctx() else { return };
         let cfg = SyntheticConfig { images: 4, imgsz: 64, ..SyntheticConfig::default() };
         let ds = std::sync::Arc::new(SyntheticDataset::new(cfg, Split::Train).unwrap());
         let lc =
@@ -265,24 +270,22 @@ mod tests {
 
     #[test]
     fn stage_depth_scales_with_memory_budget() {
-        assert_eq!(stage_depth_for_bytes(0), FEED_STAGE_MAX_DEPTH);
-        // 640px bs=24 (~28.1 MiB -> 32 MiB class): 256/32 - 2 = 6 -> capped at 2 (4 live = STAGING_KEEP).
-        assert_eq!(stage_depth_for_bytes(24 * 3 * 640 * 640), 2);
-        // 800px bs=24 (~43.9 MiB -> 48 MiB class): 256/48 - 2 = 3 -> capped at 2.
-        assert_eq!(stage_depth_for_bytes(24 * 3 * 800 * 800), 2);
-        // Exact 64 MiB class boundary: 4 * 64 MiB = 256 MiB -> depth 2.
-        assert_eq!(stage_depth_for_bytes(64 << 20), 2);
-        // Buffers of that size have no unused bytes, so four of them take exactly the budget.
+        // Buffers of 64 MiB have no unused bytes, so four of them take exactly the budget.
         assert_eq!(4 * padded(64 << 20), FEED_STAGE_MAX_BYTES as u64);
-        // Just over 64 MiB rounds to 80 MiB class: 256/80 = 3 -> 3 - 2 = 1.
-        assert_eq!(stage_depth_for_bytes((64 << 20) + 1), 1);
-        assert_eq!(stage_depth_for_bytes(80 << 20), 1);
-        // Just over 80 MiB rounds to 96 MiB class: 256/96 = 2 -> 2 - 2 = 0 (rendezvous).
-        assert_eq!(stage_depth_for_bytes((80 << 20) + 1), 0);
-        // Oversized batches use rendezvous (`sync_channel(0)`) instead of exceeding the budget.
-        assert_eq!(stage_depth_for_bytes(100 << 20), 0);
-        assert_eq!(stage_depth_for_bytes(200 << 20), 0);
-        assert_eq!(stage_depth_for_bytes(512 << 20), 0);
+        for (bytes, want) in [
+            (0, FEED_STAGE_MAX_DEPTH),
+            (24 * 3 * 640 * 640, 2),
+            (24 * 3 * 800 * 800, 2),
+            (64 << 20, 2),
+            ((64 << 20) + 1, 1),
+            (80 << 20, 1),
+            ((80 << 20) + 1, 0),
+            (100 << 20, 0),
+            (200 << 20, 0),
+            (512 << 20, 0),
+        ] {
+            assert_eq!(stage_depth_for_bytes(bytes), want, "bytes={bytes}");
+        }
     }
 
     #[test]
@@ -314,14 +317,7 @@ mod tests {
 
     #[test]
     fn feeder_preserves_order_recycles_and_stops_cleanly_on_early_drop() {
-        let Ok(ctx) = GpuContext::new() else {
-            eprintln!("note: skipping GPU test, no adapter");
-            return;
-        };
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            eprintln!("note: skipping GPU test on a software adapter");
-            return;
-        }
+        let Some(ctx) = test_gpu_ctx() else { return };
         let cfg = SyntheticConfig { images: 12, imgsz: 64, val_fraction: 0.0, ..SyntheticConfig::default() };
         let ds = std::sync::Arc::new(SyntheticDataset::new(cfg, Split::Train).unwrap());
         let lc = LoaderConfig {

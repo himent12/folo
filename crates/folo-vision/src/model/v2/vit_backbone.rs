@@ -26,10 +26,10 @@ mod window;
 pub use block::VitBlock;
 pub use rich_sta::{RichSta, RichStaBlock, RichStaInject};
 pub use spec::VitBackboneSpec;
-use window::{WindowPlan, cached_window_mask, new_window_mask_cache, promote_lru};
+use window::{WindowPlan, cached_window_mask, new_window_mask_cache};
 pub use window::{build_window_attn_mask, resolve_window_grid};
 
-use super::token_ops::{align_input_dtype, layer_norm_f32, scene_vector};
+use super::token_ops::{align_input_dtype, layer_norm_f32, lru_get_or_insert, scene_vector};
 use super::{active_attn_dtype, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Init, impl_fuse};
 use crate::model::init::LayerInit;
@@ -207,36 +207,10 @@ impl VitStaBackbone {
     }
 
     fn cached_interp_1d(&self, dev: Device, src_len: usize, dst_len: usize) -> Result<Tensor> {
-        let key = (dev, src_len, dst_len);
-        let hit = {
-            let cache = self.interp_cache.read().expect("interp_cache poisoned");
-            cache
-                .iter()
-                .rposition(|(k, _)| *k == key)
-                .map(|pos| (cache[pos].1.clone(), pos + 1 == cache.len()))
-        };
-        if let Some((mat, is_mru)) = hit {
-            return Ok(if is_mru {
-                mat
-            } else {
-                promote_lru(&mut self.interp_cache.write().expect("interp_cache poisoned"), &key)
-                    .unwrap_or(mat)
-            });
-        }
-        let mat = {
-            let _g = folo_core::no_grad();
-            Tensor::from_vec(build_bilinear_matrix_1d(src_len, dst_len), [dst_len, src_len])?
-                .to_device(dev)?
-        };
-        let mut cache = self.interp_cache.write().expect("interp_cache poisoned");
-        if let Some(existing) = promote_lru(&mut cache, &key) {
-            return Ok(existing);
-        }
-        if cache.len() >= INTERP_CACHE_CAPACITY {
-            cache.remove(0);
-        }
-        cache.push((key, mat.clone()));
-        Ok(mat)
+        lru_get_or_insert(&self.interp_cache, (dev, src_len, dst_len), INTERP_CACHE_CAPACITY, || {
+            Ok(Tensor::from_vec(build_bilinear_matrix_1d(src_len, dst_len), [dst_len, src_len])?
+                .to_device(dev)?)
+        })
     }
 
     /// Pre-populate and collect cached bilinear interpolation & padded window mask tensors for GPU

@@ -12,7 +12,10 @@ use super::layer::GEO_MLP_MAX_ROWS;
 use super::sample::{
     box_geometry_embedding, build_anchor_table, decode_topk_boxes, pairwise_box_relations_xyxy,
 };
-use super::tests::{assert_plan_replays, randomize_sparse, sq_mean_loss, tiny_train_data, tiny_v2_train_cfg};
+use super::tests::{
+    assert_plan_replays, randomize_sparse, save_v2, sparse_v2_cfg, sq_mean_loss, tiny_train_data,
+    tiny_v2_train_cfg,
+};
 use super::*;
 use crate::boxes::Xyxy;
 use crate::model::HeadMode;
@@ -286,19 +289,9 @@ fn sparse_refine_disable_override_clears_layers_on_transfer() {
 
     // Disabling sparse refine via v2_sparse_refine_k = Some(0) during transfer clears source layers cleanly.
     let tmp = TestDir::new("folo-sparse-disable-override");
-    let save_src = |name: &str, cfg: FoloV2Config, seed: u64| {
-        let mut s = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap();
-        s.set_classes(vec!["circle".into(), "square".into()]).unwrap();
-        let p = tmp.join(name);
-        s.save(&p).unwrap();
-        p
-    };
-    let src_path = save_src(
-        "src_sparse.folo",
-        FoloV2Config::new("n", 2).unwrap().with_sparse_refine_k(32).with_sparse_refine_layers(2),
-        3,
-    );
-    let plain_path = save_src("src_plain.folo", FoloV2Config::new("n", 2).unwrap(), 4);
+    let cls = &["circle", "square"];
+    let src_path = save_v2(&tmp, "src_sparse.folo", sparse_v2_cfg("n", 2, 32, 2), cls, 3);
+    let plain_path = save_v2(&tmp, "src_plain.folo", FoloV2Config::new("n", 2).unwrap(), cls, 4);
 
     let mk_trainer = |cfg: TrainConfig, name: &str, seed: u64, weights: std::path::PathBuf| {
         let run_dir = tmp.join(name);
@@ -310,10 +303,8 @@ fn sparse_refine_disable_override_clears_layers_on_transfer() {
         .map(|t| (t, run_dir))
     };
 
-    let mut cfg = tiny_v2_train_cfg();
-    cfg.v2_sparse_refine_k = Some(0);
+    let cfg = TrainConfig { v2_sparse_refine_k: Some(0), ..tiny_v2_train_cfg() };
     assert!(cfg.validate().is_ok());
-
     let (mut trainer, run_dir) = mk_trainer(cfg, "run_disable", 51, src_path.clone()).unwrap();
     let _ = trainer.run().unwrap();
     let loaded = FoloV2Model::open(run_dir.join("weights/last.folo")).unwrap();
@@ -321,8 +312,7 @@ fn sparse_refine_disable_override_clears_layers_on_transfer() {
     assert!(loaded.head.sparse.is_none());
 
     // Fine-tuning a k=32, layers=2 checkpoint with ONLY v2_sparse_refine_layers=Some(1) inherits k=32 cleanly.
-    let mut cfg_layers_only = tiny_v2_train_cfg();
-    cfg_layers_only.v2_sparse_refine_layers = Some(1);
+    let cfg_layers_only = TrainConfig { v2_sparse_refine_layers: Some(1), ..tiny_v2_train_cfg() };
     let (mut trainer_inherit, run_inherit) =
         mk_trainer(cfg_layers_only.clone(), "run_inherit", 53, src_path).unwrap();
     let _ = trainer_inherit.run().unwrap();
@@ -338,57 +328,42 @@ fn sparse_refine_disable_override_clears_layers_on_transfer() {
 
 #[test]
 fn sparse_refine_footprint_exact_param_parity_and_activations() {
+    let fp_of = |scale: &str, k: usize, layers: usize, iou_head: bool, head: HeadMode| {
+        let cfg = sparse_v2_cfg(scale, 80, k, layers).with_head(head).with_iou_head(iou_head);
+        let tc = TrainConfig {
+            head,
+            v2_iou_head: Some(iou_head),
+            v2_sparse_refine_k: Some(k),
+            v2_sparse_refine_layers: Some(layers),
+            ..TrainConfig::for_arch(format!("folo2-{scale}"))
+        };
+        let req = AutoBatchRequest::from_train_config(&tc, 80, 100, None, None, None)
+            .unwrap()
+            .with_model_config(cfg.to_model_config().unwrap());
+        (cfg, estimate_training_footprint(&req).unwrap())
+    };
     for (scale, layers, iou_head, head) in [
         ("n", 0, false, HeadMode::O2m),
         ("n", 2, true, HeadMode::O2m),
         ("s", 2, true, HeadMode::O2o),
         ("l", 2, false, HeadMode::O2m),
     ] {
-        let cfg = FoloV2Config::new(scale, 80)
+        let (cfg, fp) = fp_of(scale, 300, layers, iou_head, head);
+        let actual: usize = FoloV2Model::with_rng(cfg, &mut Rng::seed(1))
             .unwrap()
-            .with_head(head)
-            .with_iou_head(iou_head)
-            .with_sparse_refine_k(300)
-            .with_sparse_refine_layers(layers);
-        let m = FoloV2Model::with_rng(cfg.clone(), &mut Rng::seed(1)).unwrap();
-        let actual: usize = m.parameters().iter().map(Tensor::numel).sum();
-
-        let mut tc = TrainConfig::for_arch(format!("folo2-{scale}"));
-        tc.head = head;
-        tc.v2_iou_head = Some(iou_head);
-        tc.v2_sparse_refine_k = Some(300);
-        tc.v2_sparse_refine_layers = Some(layers);
-        let req = AutoBatchRequest::from_train_config(&tc, 80, 100, None, None, None)
-            .unwrap()
-            .with_model_config(cfg.to_model_config().unwrap());
-        let fp = estimate_training_footprint(&req).unwrap();
-        assert_eq!(
-            fp.model_params, actual,
-            "footprint param mismatch for scale={scale} layers={layers} iou={iou_head} head={head:?}"
-        );
+            .parameters()
+            .iter()
+            .map(Tensor::numel)
+            .sum();
+        assert_eq!(fp.model_params, actual, "scale={scale} layers={layers} iou={iou_head} head={head:?}");
     }
 
     // layers == 0 must not charge quadratic K^2 geometry activations; layers == 1 adds quadratic cost.
-    let fp_of = |k: usize, layers: usize, head: HeadMode| {
-        let cfg = FoloV2Config::new("n", 80)
-            .unwrap()
-            .with_head(head)
-            .with_sparse_refine_k(k)
-            .with_sparse_refine_layers(layers);
-        let mut tc = TrainConfig::for_arch("folo2-n");
-        tc.head = head;
-        tc.v2_sparse_refine_k = Some(k);
-        tc.v2_sparse_refine_layers = Some(layers);
-        let req = AutoBatchRequest::from_train_config(&tc, 80, 100, None, None, None)
-            .unwrap()
-            .with_model_config(cfg.to_model_config().unwrap());
-        estimate_training_footprint(&req).unwrap()
-    };
-    let fp_l0_k32 = fp_of(32, 0, HeadMode::O2m);
-    let fp_l0_k512 = fp_of(512, 0, HeadMode::O2m);
-    let fp_l1_k512 = fp_of(512, 1, HeadMode::O2m);
-    let fp_l2_o2m = fp_of(300, 2, HeadMode::O2m);
-    let fp_l2_o2o = fp_of(300, 2, HeadMode::O2o);
+    let fp_l0_k32 = fp_of("n", 32, 0, false, HeadMode::O2m).1;
+    let fp_l0_k512 = fp_of("n", 512, 0, false, HeadMode::O2m).1;
+    let fp_l1_k512 = fp_of("n", 512, 1, false, HeadMode::O2m).1;
+    let fp_l2_o2m = fp_of("n", 300, 2, false, HeadMode::O2m).1;
+    let fp_l2_o2o = fp_of("n", 300, 2, false, HeadMode::O2o).1;
     assert!(fp_l1_k512.per_sample_bytes > fp_l0_k512.per_sample_bytes + 50_000_000);
     assert!(fp_l0_k512.per_sample_bytes - fp_l0_k32.per_sample_bytes < 50_000_000);
     assert!(fp_l2_o2o.per_sample_bytes > fp_l2_o2m.per_sample_bytes);

@@ -9,12 +9,12 @@ use folo_nn::io::{ModelFile, Namespace};
 use folo_nn::optim::{MuonNormMode, NorMuonConfig};
 use folo_vision::fusion::BoxFusion;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
-use folo_vision::train::{OptimizerChoice, ResumeOverrides};
+use folo_vision::train::OptimizerChoice;
 use folo_vision::val::{ValConfig, validate_detector};
 use folo_vision::{Error, TrainConfig, Trainer};
 
-use crate::common::{StopAfter, assert_ckpts_eq, log_messages, shapes_cfg, synth_train_data, train_opts};
-use crate::run_dir;
+use crate::common::{assert_ckpts_eq, log_messages, shapes_cfg, synth_train_data, train_opts};
+use crate::{opts_stop, resume, run_dir};
 
 /// YOLO26n fused parameter count (`docs/BENCHMARKS.md`).
 const YOLO26N_FUSED_PARAMS: usize = 2_408_932;
@@ -137,9 +137,7 @@ fn frontier_nano_normuon_cautious_resume_bit_exact_and_w2_val() {
     assert_eq!((sum_a.status, sum_a.epochs_completed, a.schedule().step()), (RunStatus::Completed, 3, 3));
     assert!(log_messages(&log_a).iter().any(|m| m.contains("normuon 0.95") && m.contains("cautious")));
 
-    let (mut opts_b1, _) = train_opts(Some(&dir_b));
-    opts_b1.after_epoch = Some(Box::new(StopAfter(2)));
-    let mut b1 = Trainer::new(cfg, td.clone(), opts_b1).unwrap();
+    let mut b1 = Trainer::new(cfg, td.clone(), opts_stop(&dir_b, 2)).unwrap();
     let sum_b1 = b1.run().unwrap();
     assert_eq!((sum_b1.status, sum_b1.epochs_completed, b1.schedule().step()), (RunStatus::Stopped, 2, 2));
 
@@ -159,8 +157,7 @@ fn frontier_nano_normuon_cautious_resume_bit_exact_and_w2_val() {
         assert!(file.names(Namespace::Optim).iter().any(|n| n.ends_with(".normuon_v")));
     }
 
-    let mut b2 =
-        Trainer::resume(&ckpt_b, td.clone(), train_opts(Some(&dir_b)).0, ResumeOverrides::default()).unwrap();
+    let mut b2 = resume(&ckpt_b, td.clone(), train_opts(Some(&dir_b)).0);
     assert!(b2.schedule().step() == 2 && b2.param_groups().iter().all(|g| g.cautious));
     let sum_b2 = b2.run().unwrap();
     assert_eq!((sum_b2.status, sum_b2.epochs_completed, b2.schedule().step()), (RunStatus::Completed, 3, 3));

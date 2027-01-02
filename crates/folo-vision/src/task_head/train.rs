@@ -7,8 +7,7 @@ use folo_data::Image;
 use folo_data::dataset::task::{
     TaskBatch, TaskDataset, TaskLabel, TaskLoaderConfig, Unreadable, epoch_batches,
 };
-use folo_nn::optim::{OptimKind, accumulate_steps, effective_weight_decay};
-use folo_nn::{DecayKind, Module};
+use folo_nn::Module;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -150,15 +149,7 @@ impl Default for TaskTrainConfig {
 impl TaskTrainConfig {
     /// Checks the settings for a model with this largest stride.
     pub(crate) fn check(&self, stride: u32) -> Result<()> {
-        config_error_if!(
-            self.epochs == 0 || self.batch == 0 || self.nbs == 0,
-            "epochs, batch and nbs must be positive"
-        );
-        config_error_if!(
-            self.imgsz == 0 || !self.imgsz.is_multiple_of(stride),
-            "imgsz {} must be a positive multiple of {stride}",
-            self.imgsz
-        );
+        check_train_grid(self.epochs, self.batch, self.nbs, self.imgsz, stride)?;
         config_error_if!(
             self.clip_grad_norm.is_nan() || self.clip_grad_norm < 0.0,
             "clip_grad_norm must be 0 or more, got {}",
@@ -167,34 +158,74 @@ impl TaskTrainConfig {
         Ok(())
     }
 
+    /// Loader settings for one shuffled training epoch.
+    pub(crate) fn loader(&self) -> TaskLoaderConfig {
+        TaskLoaderConfig {
+            batch_size: self.batch,
+            imgsz: self.imgsz,
+            seed: self.seed,
+            shuffle: true,
+            flip_lr: self.flip_lr,
+        }
+    }
+
     /// The optimizer and schedule for `num_images` images per epoch. With `mean`, a step follows the mean gradient of
     /// its images. Without, it follows their sum, which grows with the number of images, and so does the weight decay
     /// that competes with it.
     pub(crate) fn recipe(&self, num_images: usize, mean: bool) -> Result<Recipe> {
         config_error_if!(num_images == 0, "the training split has no images");
-        let accumulate = accumulate_steps(self.nbs, self.batch);
-        Ok(Recipe {
-            optimizer: if self.adamw { OptimKind::AdamW } else { OptimKind::Sgd },
-            lr0: self.lr0,
-            lrf: self.lrf,
-            decay: DecayKind::Linear,
-            momentum: self.momentum,
-            weight_decay: if mean {
-                self.weight_decay
-            } else {
-                effective_weight_decay(self.weight_decay, self.batch, accumulate, self.nbs)
-            },
-            epochs: self.epochs as u64,
-            batches: num_images.div_ceil(self.batch),
-            accumulate,
-            warmup_epochs: self.warmup_epochs,
-            warmup_bias_lr: self.warmup_bias_lr,
-            warmup_momentum: self.warmup_momentum,
-            clip_grad_norm: self.clip_grad_norm,
-            ema: self.ema,
-        })
+        Ok(train_config_recipe!(self, num_images, mean))
     }
 }
+
+/// Checks positive `epochs`/`batch`/`nbs` and stride-aligned `imgsz` for task/depth training configs.
+pub(crate) fn check_train_grid(
+    epochs: usize,
+    batch: usize,
+    nbs: usize,
+    imgsz: u32,
+    stride: u32,
+) -> Result<()> {
+    config_error_if!(epochs == 0 || batch == 0 || nbs == 0, "epochs, batch and nbs must be positive");
+    config_error_if!(
+        imgsz == 0 || !imgsz.is_multiple_of(stride),
+        "imgsz {imgsz} must be a positive multiple of {stride}"
+    );
+    Ok(())
+}
+
+/// Builds a [`Recipe`] from a training config struct carrying the shared optimizer/schedule fields.
+macro_rules! train_config_recipe {
+    ($cfg:expr, $num_images:expr, $mean:expr) => {{
+        let cfg = $cfg;
+        let accumulate = folo_nn::optim::accumulate_steps(cfg.nbs, cfg.batch);
+        crate::task_head::Recipe {
+            optimizer: if cfg.adamw {
+                folo_nn::optim::OptimKind::AdamW
+            } else {
+                folo_nn::optim::OptimKind::Sgd
+            },
+            lr0: cfg.lr0,
+            lrf: cfg.lrf,
+            decay: folo_nn::DecayKind::Linear,
+            momentum: cfg.momentum,
+            weight_decay: if $mean {
+                cfg.weight_decay
+            } else {
+                folo_nn::optim::effective_weight_decay(cfg.weight_decay, cfg.batch, accumulate, cfg.nbs)
+            },
+            epochs: cfg.epochs as u64,
+            batches: ($num_images).div_ceil(cfg.batch),
+            accumulate,
+            warmup_epochs: cfg.warmup_epochs,
+            warmup_bias_lr: cfg.warmup_bias_lr,
+            warmup_momentum: cfg.warmup_momentum,
+            clip_grad_norm: cfg.clip_grad_norm,
+            ema: cfg.ema,
+        }
+    }};
+}
+pub(crate) use train_config_recipe;
 
 /// Means over one epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -328,13 +359,7 @@ impl<M: TaskModel> TaskTrainer<M> {
         let classes = train.class_names();
         check_val_classes(classes, val.map(TaskDataset::class_names))?;
         self.stepper.configure(|m| Ok(m.detector_mut().set_classes(classes.to_vec())?))?;
-        let loader = TaskLoaderConfig {
-            batch_size: self.cfg.batch,
-            imgsz: self.cfg.imgsz,
-            seed: self.cfg.seed,
-            shuffle: true,
-            flip_lr: self.cfg.flip_lr,
-        };
+        let loader = self.cfg.loader();
         for epoch in 0..self.cfg.epochs {
             let mut items = TaskLossItems::default();
             for batch in epoch_batches(train, &loader, epoch)? {

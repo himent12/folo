@@ -1,10 +1,7 @@
 use super::*;
 use crate::metrics::Evaluator;
+use crate::test_util::det;
 use folo_core::rng::Rng;
-
-fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection {
-    Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class }
-}
 
 fn gt(x1: f32, y1: f32, x2: f32, y2: f32, class: u32) -> Truth {
     Truth { bbox: Xyxy::new(x1, y1, x2, y2), class }

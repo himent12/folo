@@ -11,7 +11,7 @@ use folo_vision::segment::FoloSegmentModel;
 use folo_vision::semseg::FoloSemSegModel;
 use serde_json::{Value, json};
 
-use crate::onnx::{dump, push_case, python_or_skip, randomize_and_copy, run_onnx_check};
+use crate::onnx::{calibrated, dump, push_case, python_or_skip, rand_images, run_onnx_check};
 use crate::*;
 
 const CLASSES: usize = 3;
@@ -19,24 +19,6 @@ const CLASSES: usize = 3;
 fn configs() -> [ModelConfig; 2] {
     let v2 = v2_cfg("n", CLASSES).with_iou_head(true).to_model_config().unwrap();
     [ModelConfig::new("n", CLASSES).unwrap(), v2]
-}
-
-fn images(dims: [usize; 4], seed: u64) -> Tensor {
-    Tensor::rand_uniform(dims, 0.0, 1.0, &mut CoreRng::seed(seed))
-}
-
-/// A fused model with varied weights and batch statistics that fit them. `new` builds it with a config.
-fn calibrated<M: Module>(
-    cfg: &ModelConfig,
-    seed: u64,
-    new: impl Fn(&ModelConfig) -> M,
-    forward: impl Fn(&M, &Tensor),
-    fuse: impl FnOnce(&mut M),
-) -> M {
-    let (cal, mut m) = (new(&ModelConfig { bn_momentum: 0.999, ..cfg.clone() }), new(cfg));
-    randomize_and_copy(&cal, &m, seed, false, || forward(&cal, &images([4, 3, 128, 128], seed + 500)));
-    fuse(&mut m);
-    m
 }
 
 fn segment(cfg: &ModelConfig, seed: u64) -> FoloSegmentModel {
@@ -210,8 +192,8 @@ fn task_graphs_match_folo_in_onnxruntime() {
     let fixed = OnnxOptions::new(64);
     let decode = OnnxOptions { decode: true, ..fixed.clone() };
     let half = OnnxOptions { half: true, ..decode.clone() };
-    let one = [images([1, 3, 64, 64], 3)];
-    let any = [images([1, 3, 64, 96], 4), images([3, 3, 96, 32], 5)];
+    let one = [rand_images([1, 3, 64, 64], 3)];
+    let any = [rand_images([1, 3, 64, 96], 4), rand_images([3, 3, 96, 32], 5)];
     let runs = [
         ("raw", &fixed, DynamicAxes::STATIC, &one[..]),
         ("decoded", &decode, DynamicAxes::ALL, &any[..]),

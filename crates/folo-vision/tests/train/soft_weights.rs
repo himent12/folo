@@ -347,15 +347,7 @@ fn trainer_soft_weights_end_to_end_determinism_fast_path_and_resume() {
         d_v1_b.path(),
         "soft-v1-o2o",
     );
-    for log in [&log_a, &log_resumed] {
-        let logs = log_lines(log, "pseudo_weight_gamma");
-        assert!(
-            logs.len() == 1
-                && logs[0].0 == LogLevel::Info
-                && logs[0].1.contains(&format!("{soft}/{total} training boxes")),
-            "{logs:?}"
-        );
-    }
+    assert_logged_count(&[&log_a, &log_resumed], "pseudo_weight_gamma", soft, total, true);
     let mut cfg_v1_g0 = cfg_v1;
     (cfg_v1_g0.loss.pseudo_weight_gamma, cfg_v1_g0.epochs) = (0.0, 1);
     let s_v1_g0 = Trainer::new(cfg_v1_g0, soft_td.clone(), TrainOptions::default()).unwrap().run().unwrap();
@@ -374,6 +366,19 @@ fn trainer_soft_weights_end_to_end_determinism_fast_path_and_resume() {
     cfg_v2.loss.pseudo_weight_gamma = 1.5;
     let (d_v2_a, d_v2_b) = (run_dir("soft-v2-a"), run_dir("soft-v2-b"));
     run_and_assert_resume_bit_exact(cfg_v2, &soft_td, d_v2_a.path(), d_v2_b.path(), "soft-v2");
+}
+
+#[track_caller]
+fn assert_logged_count(logs: &[&EventLog], needle: &str, soft: usize, total: usize, exact_info: bool) {
+    let want = format!("{soft}/{total} training boxes");
+    for log in logs {
+        let msgs = log_lines(log, needle);
+        if exact_info {
+            assert!(msgs.len() == 1 && msgs[0].0 == LogLevel::Info && msgs[0].1.contains(&want), "{msgs:?}");
+        } else {
+            assert!(msgs.iter().any(|(_, m)| m.contains(&want)), "missing count log: {msgs:?}");
+        }
+    }
 }
 
 #[test]
@@ -482,11 +487,5 @@ fn pseudo_ignore_below_contracts_gradients_and_trainer_resume() {
     let (d_a, d_b) = (run_dir("ign-a"), run_dir("ign-b"));
     let (log_a, log_b) =
         run_and_assert_resume_bit_exact(tcfg, &soft_td, d_a.path(), d_b.path(), "pseudo-ign");
-    for log in [&log_a, &log_b] {
-        let msgs = log_lines(log, "pseudo_ignore_below");
-        assert!(
-            msgs.iter().any(|(_, m)| m.contains(&format!("{soft}/{total} training boxes"))),
-            "missing ignore count log: {msgs:?}"
-        );
-    }
+    assert_logged_count(&[&log_a, &log_b], "pseudo_ignore_below", soft, total, false);
 }

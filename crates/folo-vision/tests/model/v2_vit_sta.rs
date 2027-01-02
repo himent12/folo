@@ -16,7 +16,7 @@ use folo_nn::io::{ModelFile, safetensors};
 use folo_nn::optim::{MuSgd, MuonGeoMode, StandardGroups};
 use folo_test_support::TestDir;
 use folo_vision::model::v2::VitStaBackbone;
-use folo_vision::train::{AutoBatchRequest, estimate_training_footprint};
+use folo_vision::train::estimate_training_footprint;
 use folo_vision::{Detector, TrainConfig};
 
 use crate::*;
@@ -60,9 +60,7 @@ fn vit_sta_params_serde_groups_and_auto_batch_footprint() {
             v2_vit_backbone: Some(vit.into()),
             ..TrainConfig::for_arch(format!("folo2-{scale}"))
         };
-        let req = AutoBatchRequest::from_train_config(&tcfg, 80, 16, None, None, None)
-            .unwrap()
-            .with_model_config(mc);
+        let req = auto_batch_req(&tcfg, 80, 16).with_model_config(mc);
         assert_eq!(
             estimate_training_footprint(&req).unwrap().model_params,
             unfused_params,
@@ -196,18 +194,13 @@ fn vit_sta_multiscale_shapes_fuse_io_and_partial_transfer() {
             v2_vit_backbone: Some("dinov2_s_reg4".into()),
             ..TrainConfig::for_arch("folo2-l")
         };
-        let req_off = AutoBatchRequest::from_train_config(&base, 80, 1000, None, None, None).unwrap();
-        let req_on = AutoBatchRequest::from_train_config(
+        let fp_off = estimate_training_footprint(&auto_batch_req(&base, 80, 1000)).unwrap();
+        let fp_on = estimate_training_footprint(&auto_batch_req(
             &TrainConfig { grad_checkpoint: true, ..base },
             80,
             1000,
-            None,
-            None,
-            None,
-        )
+        ))
         .unwrap();
-        let fp_off = estimate_training_footprint(&req_off).unwrap();
-        let fp_on = estimate_training_footprint(&req_on).unwrap();
         assert_eq!(fp_off.model_params, fp_on.model_params);
         assert!(
             fp_off.per_sample_bytes > fp_on.per_sample_bytes * 2,
@@ -400,8 +393,7 @@ fn fdr_edge_sample_composes_with_vit_backbone_and_sparse_refine() {
 
     let mut m = v2_model(cfg.clone(), Some(611));
     activate_mhc_fdr(&m, &mut CoreRng::seed(612), 1.2, 0.12);
-    let req =
-        AutoBatchRequest::from_train_config(&tc, 2, 16, None, None, None).unwrap().with_model_config(mc);
+    let req = auto_batch_req(&tc, 2, 16).with_model_config(mc);
     assert_eq!(estimate_training_footprint(&req).unwrap().model_params, m.num_parameters());
 
     let x = rand_img_tensor(1, 64, 64, 613);
@@ -474,16 +466,9 @@ fn vit_sta_padded_windows_cpu_gpu_amp_ckpt_and_forward_plans_parity() {
             gpu_bb.train();
             gpu_bb.set_grad_checkpoint(false);
             let (xc_in, xg_in) = (x_c.detach().requires_grad_(), x_g.detach().requires_grad_());
-            let (p2c, p3c, p4c, p5c, gsc) = cpu_bb.forward_pyramid(&xc_in).unwrap();
-            let (p2g, p3g, p4g, p5g, gsg) = gpu_bb.forward_pyramid(&xg_in).unwrap();
-            assert_pyr_close(
-                &[&p2c, &p3c, &p4c, &p5c, &gsc],
-                &[&p2g, &p3g, &p4g, &p5g, &gsg],
-                2e-3,
-                &format!("padded GPU F32 {lbl}"),
-            );
-            let gc = pyr_mean_sq(&[&p2c, &p3c, &p4c, &p5c, &gsc], false).backward().unwrap();
-            let gg = pyr_mean_sq(&[&p2g, &p3g, &p4g, &p5g, &gsg], false).backward().unwrap();
+            let (pc, gc) = bb_pyr_grads(&cpu_bb, &xc_in, false, 1.0);
+            let (pg, gg) = bb_pyr_grads(&gpu_bb, &xg_in, false, 1.0);
+            assert_pyr_close(&pc.each_ref(), &pg.each_ref(), 2e-3, &format!("padded GPU F32 {lbl}"));
             assert!(
                 max_abs_diff(&f32s(gc.get(&xc_in).unwrap()), &f32_host(gg.get(&xg_in).unwrap())) < 2e-3,
                 "padded GPU F32 dx diff {lbl}"
@@ -493,8 +478,7 @@ fn vit_sta_padded_windows_cpu_gpu_amp_ckpt_and_forward_plans_parity() {
             // grad_checkpoint = true parity on GPU F32.
             gpu_bb.set_grad_checkpoint(true);
             let xg_ck = x_g.detach().requires_grad_();
-            let (p2k, p3k, p4k, p5k, gsk) = gpu_bb.forward_pyramid(&xg_ck).unwrap();
-            let gk = pyr_mean_sq(&[&p2k, &p3k, &p4k, &p5k, &gsk], false).backward().unwrap();
+            let (_, gk) = bb_pyr_grads(&gpu_bb, &xg_ck, false, 1.0);
             assert!(
                 max_abs_diff(&f32_host(gg.get(&xg_in).unwrap()), &f32_host(gk.get(&xg_ck).unwrap())) < 2e-4,
                 "padded GPU ckpt dx diff {lbl}"
@@ -516,15 +500,8 @@ fn vit_sta_padded_windows_cpu_gpu_amp_ckpt_and_forward_plans_parity() {
                 let scale = GradScaler::new().scale() as f32;
                 let mut run_amp = |ckpt: bool| {
                     gpu_bb.set_grad_checkpoint(ckpt);
-                    let x = x_g.detach().requires_grad_();
-                    let (p2, p3, p4, p5, gs) =
-                        folo_core::with_autocast(true, || gpu_bb.forward_pyramid(&x)).unwrap();
-                    let g = pyr_mean_sq(&[&p2, &p3, &p4, &p5, &gs], true)
-                        .mul_scalar(scale)
-                        .unwrap()
-                        .backward()
-                        .unwrap();
-                    (p5, g)
+                    let (p, g) = bb_pyr_grads(&gpu_bb, &x_g.detach().requires_grad_(), true, scale);
+                    (p[3].clone(), g)
                 };
                 let ((p5a, ga), (p5b, gb)) = (run_amp(false), run_amp(true));
                 gpu_bb.set_grad_checkpoint(false);
@@ -581,17 +558,7 @@ fn vit_sta_padded_windows_cpu_gpu_amp_ckpt_and_forward_plans_parity() {
         let x_g = x_c.to_device(dev).unwrap();
 
         // AMP forward + backward + grad_checkpoint parity with GradScaler.
-        let scaler = GradScaler::new();
-        let scale = scaler.scale() as f32;
-        let (x_a, x_b) = (x_g.detach().requires_grad_(), x_g.detach().requires_grad_());
-        let oa = folo_core::with_autocast(true, || m_gpu.forward(&x_a)).unwrap();
-        let ob = folo_core::with_autocast(true, || m_ckpt.forward(&x_b)).unwrap();
-        assert!(max_abs_diff(&f32_host(&oa.box_raw), &f32_host(&ob.box_raw)) < 1e-3);
-        let (ga, gb) = (
-            v2_loss(&oa, true).mul_scalar(scale).unwrap().backward().unwrap(),
-            v2_loss(&ob, true).mul_scalar(scale).unwrap().backward().unwrap(),
-        );
-        assert_grad_parity(&m_gpu.backbone, &m_ckpt.backbone, &ga, &gb, scale, 2e-4, true, "padded AMP ckpt");
+        check_v2_ckpt_parity(&m_gpu, &m_ckpt, &x_g, true, 1e-3, None, 2e-4, true, "padded AMP ckpt");
 
         // Fused F16 inference + ForwardPlans bit-exact replay on padded `192×192`, `192×224`, and global `160×160`.
         check_f16_plans(&m_cpu, &[(192, 192), (192, 224), (160, 160)], dev, 960, true, "padded");

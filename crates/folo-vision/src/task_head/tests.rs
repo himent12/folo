@@ -209,6 +209,125 @@ pub(crate) fn statistics(m: &dyn Module) -> Vec<f32> {
     m.named_tensors().iter().filter(|t| t.name.contains("running_")).flat_map(|t| f32v(&t.tensor)).collect()
 }
 
+/// Generates the four shared `FitConfig`-based trainer tests (step-loop parity, GPU parity, refused
+/// batches, and malformed-batch rollback) for classify and OBB trainer test modules.
+macro_rules! fit_trainer_tests {
+    (
+        trainer: $trainer:ty,
+        model: $model:ty,
+        new_model: $new_model:expr,
+        new_loop_model: $new_loop_model:expr,
+        data: $data:expr,
+        step_data: $step_data:expr,
+        malformed_data: $malformed_data:expr,
+        cfg: $cfg:expr,
+        weight: |$m:ident| $weight:expr,
+        loss_val: |$r:ident| $loss_val:expr,
+        val_images: $val_images:expr,
+        check_training: $check_training:expr $(,)?
+    ) => {
+        #[test]
+        fn a_loop_of_steps_trains_like_train_epoch() {
+            let data = $step_data;
+            let mut cfg = ($cfg)(2);
+            (cfg.fit.ema, cfg.fit.nominal_batch) = (true, data.source().len().min(4).max(2));
+            let make = || <$trainer>::new($new_loop_model, cfg, &data).unwrap();
+            let (mut whole, mut steps) = (make(), make());
+            for epoch in 0..2 {
+                whole.train_epoch(&data).unwrap();
+                for batch in data.epoch(epoch) {
+                    steps.train_step(&batch.unwrap()).unwrap();
+                }
+                steps.end_epoch().unwrap();
+            }
+            let weights = |$m: &$model| f32v($weight);
+            let averaged = steps
+                .with_averaged(|m| {
+                    assert!(!$check_training || !folo_nn::Module::is_training(m));
+                    Ok(weights(m))
+                })
+                .unwrap();
+            assert!(!$check_training || folo_nn::Module::is_training(steps.model()));
+            assert_ne!(averaged, weights(steps.model()));
+            for trainer in [whole, steps] {
+                assert_eq!(weights(&trainer.into_model().unwrap()), averaged);
+            }
+        }
+
+        #[test]
+        fn gpu_training_follows_the_cpu() {
+            let Some(gpu) = test_gpu() else { return };
+            let data = $data;
+            let mut cfg = ($cfg)(2);
+            (cfg.fit.ema, cfg.fit.optimizer, cfg.fit.lr0) = (true, OptimKind::MuSgd, 0.01);
+            let run = |device| {
+                let mut m = $new_model;
+                m.to_device(device).unwrap();
+                let weights = |$m: &$model| f32v($weight);
+                let start = weights(&m);
+                let mut t = <$trainer>::new(m, cfg, &data).unwrap();
+                let mut losses = Vec::new();
+                t.fit(&data, None, |$r| losses.push($loss_val)).unwrap();
+                assert_ne!(weights(t.model()), start, "the weights did not change");
+                assert_eq!(t.validate(&data).unwrap().images, $val_images);
+                assert_eq!(t.into_model().unwrap().device(), device);
+                losses
+            };
+            let (want, got) = (run(Device::Cpu), run(gpu));
+            assert!(want.iter().zip(&got).all(|(w, g)| (w - g).abs() < 0.05 * w), "{got:?} {want:?}");
+        }
+
+        #[test]
+        fn a_refused_batch_leaves_the_norms_as_they_were() {
+            let data = $data;
+            let good = data.epoch(0).next().unwrap().unwrap();
+            for device in [Some(Device::Cpu), test_gpu()].into_iter().flatten() {
+                for (value, ema) in [(f32::NAN, false), (1e25, false), (1e25, true)] {
+                    let mut cfg = ($cfg)(2);
+                    cfg.fit.ema = ema;
+                    let mut m = $new_model;
+                    m.to_device(device).unwrap();
+                    let mut t = <$trainer>::new(m, cfg, &data).unwrap();
+                    t.train_step(&good).unwrap();
+                    let before = statistics(t.model());
+                    let mut bad = good.clone();
+                    bad.images[100] = value;
+                    assert!(t.train_step(&bad).is_err());
+                    assert!(statistics(t.model()) == before, "{device:?}, {value}, average {ema}");
+                    t.train_step(&good).unwrap();
+                    assert!(statistics(&t.into_model().unwrap()).iter().all(|v| v.is_finite()));
+                }
+            }
+        }
+
+        #[test]
+        fn a_malformed_batch_takes_the_batches_before_it_along() {
+            let data = $malformed_data;
+            let good = data.epoch(0).next().unwrap().unwrap();
+            let mut bad = good.clone();
+            bad.images.pop();
+            let mut cfg = ($cfg)(2);
+            (cfg.fit.warmup_epochs, cfg.fit.ema) = (0.0, false);
+            let make = || <$trainer>::new($new_model, cfg, &data).unwrap();
+            let weights = |$m: &$model| f32v($weight);
+            let state = |t: &$trainer| (weights(t.model()), statistics(t.model()));
+            let (mut clean, mut t) = (make(), make());
+            let start = state(&t);
+            t.train_step(&good).unwrap();
+            assert!(t.train_step(&bad).is_err());
+            assert!(state(&t) == start, "back to the last update");
+            for t in [&mut clean, &mut t] {
+                t.train_step(&good).unwrap();
+                assert!(state(t).0 == start.0, "an update with one batch");
+                t.train_step(&good).unwrap();
+                assert!(state(t).0 != start.0, "no update with two batches");
+            }
+            assert!(state(&t) == state(&clean));
+        }
+    };
+}
+pub(crate) use fit_trainer_tests;
+
 /// A batch that cannot be used leaves the norms of a model as they were after the last step, with and without an
 /// average.
 pub(crate) fn check_refused_batches<M: TaskModel>(

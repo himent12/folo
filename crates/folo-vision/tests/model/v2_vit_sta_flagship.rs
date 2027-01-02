@@ -142,7 +142,7 @@ fn dinov2_base_and_large_specs_params_groups_and_footprint() {
     let x_out_ch = out_ch_of("x", "dinov2_l_reg4");
 
     // Anchor neck+head param count on folo2-l using dinov2_s so any drift in flagship backbone math fails.
-    let req_ls = AutoBatchRequest::from_train_config(
+    let req_ls = auto_batch_req(
         &TrainConfig {
             imgsz: 640,
             v2_vit_backbone: Some("dinov2_s".into()),
@@ -150,11 +150,7 @@ fn dinov2_base_and_large_specs_params_groups_and_footprint() {
         },
         80,
         1000,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    );
     let l_neck_head_params = estimate_training_footprint(&req_ls).unwrap().model_params
         - expected_vit_sta_params(spec_s, 3, l_out_ch);
 
@@ -193,10 +189,8 @@ fn dinov2_base_and_large_specs_params_groups_and_footprint() {
             };
             tcfg_off.validate().unwrap();
             let tcfg_on = TrainConfig { grad_checkpoint: true, ..tcfg_off.clone() };
-            let req_off = AutoBatchRequest::from_train_config(&tcfg_off, 80, 1000, None, None, None).unwrap();
-            let req_on = AutoBatchRequest::from_train_config(&tcfg_on, 80, 1000, None, None, None).unwrap();
-            let fp_off = estimate_training_footprint(&req_off).unwrap();
-            let fp_on = estimate_training_footprint(&req_on).unwrap();
+            let fp_off = estimate_training_footprint(&auto_batch_req(&tcfg_off, 80, 1000)).unwrap();
+            let fp_on = estimate_training_footprint(&auto_batch_req(&tcfg_on, 80, 1000)).unwrap();
             assert_eq!(fp_off.model_params, exact_total, "folo2-{scale} + {vit} amp={amp}");
             assert_eq!(fp_on.model_params, exact_total);
             assert!(fp_off.model_params > bb_params);
@@ -253,12 +247,17 @@ fn compact_24_block_vit_sta_forward_fuse_roundtrip_and_grad_checkpoint_parity() 
         let _g = no_grad();
         bb.forward_pyramid(&x_rect).unwrap()
     };
-    assert_eq!(unfused.0.dims(), [1, out_ch[0], 8, 16]);
-    assert_eq!(unfused.1.dims(), [1, out_ch[1], 4, 8]);
-    assert_eq!(unfused.2.dims(), [1, out_ch[2], 2, 4]);
-    assert_eq!(unfused.3.dims(), [1, out_ch[3], 1, 2]);
-    assert_eq!(unfused.4.dims(), [1, out_ch[3] / 2]);
-    for t in [&unfused.0, &unfused.1, &unfused.2, &unfused.3, &unfused.4] {
+    fn as_arr(p: &(Tensor, Tensor, Tensor, Tensor, Tensor)) -> [&Tensor; 5] {
+        [&p.0, &p.1, &p.2, &p.3, &p.4]
+    }
+    for (t, want) in as_arr(&unfused).into_iter().zip([
+        &[1, out_ch[0], 8, 16][..],
+        &[1, out_ch[1], 4, 8],
+        &[1, out_ch[2], 2, 4],
+        &[1, out_ch[3], 1, 2],
+        &[1, out_ch[3] / 2],
+    ]) {
+        assert_eq!(t.dims(), want);
         assert!(f32s(t).iter().all(|v| v.is_finite()));
     }
 
@@ -276,13 +275,9 @@ fn compact_24_block_vit_sta_forward_fuse_roundtrip_and_grad_checkpoint_parity() 
         let _g = no_grad();
         loaded.forward_pyramid(&x_rect).unwrap()
     };
-    for (tag, a, b) in [
-        ("p2", &unfused.0, &rt.0),
-        ("p3", &unfused.1, &rt.1),
-        ("p4", &unfused.2, &rt.2),
-        ("p5", &unfused.3, &rt.3),
-        ("g", &unfused.4, &rt.4),
-    ] {
+    for (tag, (a, b)) in
+        ["p2", "p3", "p4", "p5", "g"].into_iter().zip(as_arr(&unfused).into_iter().zip(as_arr(&rt)))
+    {
         assert_eq!(f32s(a), f32s(b), "24-block .folo round-trip {tag}");
     }
 
@@ -293,13 +288,9 @@ fn compact_24_block_vit_sta_forward_fuse_roundtrip_and_grad_checkpoint_parity() 
         let _g = no_grad();
         bb.forward_pyramid(&x_rect).unwrap()
     };
-    for (tag, a, b) in [
-        ("p2", &unfused.0, &fused.0),
-        ("p3", &unfused.1, &fused.1),
-        ("p4", &unfused.2, &fused.2),
-        ("p5", &unfused.3, &fused.3),
-        ("g", &unfused.4, &fused.4),
-    ] {
+    for (tag, (a, b)) in
+        ["p2", "p3", "p4", "p5", "g"].into_iter().zip(as_arr(&unfused).into_iter().zip(as_arr(&fused)))
+    {
         assert_rel_close(&f32s(a), &f32s(b), 1e-4, &format!("24-block fuse {tag}"));
     }
 
@@ -311,18 +302,10 @@ fn compact_24_block_vit_sta_forward_fuse_roundtrip_and_grad_checkpoint_parity() 
     bb_ckpt.set_grad_checkpoint(true);
 
     let x_base = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut CoreRng::seed(42));
-    let xr = x_base.detach().requires_grad_();
-    let xc = x_base.detach().requires_grad_();
-    let (p2r, p3r, p4r, p5r, gr_s) = bb_ref.forward_pyramid(&xr).unwrap();
-    let (p2c, p3c, p4c, p5c, gc_s) = bb_ckpt.forward_pyramid(&xc).unwrap();
-    assert_pyr_close(
-        &[&p2r, &p3r, &p4r, &p5r, &gr_s],
-        &[&p2c, &p3c, &p4c, &p5c, &gc_s],
-        1e-5,
-        "24-block ckpt",
-    );
-    let grad_r = pyr_mean_sq(&[&p2r, &p3r, &p4r, &p5r, &gr_s], false).backward().unwrap();
-    let grad_c = pyr_mean_sq(&[&p2c, &p3c, &p4c, &p5c, &gc_s], false).backward().unwrap();
+    let (xr, xc) = (x_base.detach().requires_grad_(), x_base.detach().requires_grad_());
+    let (pr, grad_r) = bb_pyr_grads(&bb_ref, &xr, false, 1.0);
+    let (pc, grad_c) = bb_pyr_grads(&bb_ckpt, &xc, false, 1.0);
+    assert_pyr_close(&pr.each_ref(), &pc.each_ref(), 1e-5, "24-block ckpt");
     assert!(
         max_abs_diff(&f32s(grad_r.get(&xr).unwrap()), &f32s(grad_c.get(&xc).unwrap())) < 2e-4,
         "24-block ckpt input grad mismatch"

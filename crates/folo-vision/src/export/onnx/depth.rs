@@ -1,13 +1,14 @@
 //! Depth models as ONNX graphs.
 
-use folo_nn::Module;
+use folo_nn::io::FileMetadata;
 
 use super::graph::Graph;
+use super::obb_classify::{MetaFilter, TaskGraph};
 use super::proto::{DataType, Dim};
-use super::{DynamicAxes, INPUT, OnnxExport, OnnxOptions, add_common_onnx_props, check_mapped, onnx_val};
+use super::{DynamicAxes, INPUT, OnnxExport, OnnxOptions, onnx_val};
+use crate::Result;
 use crate::depth::{DEPTH_STRIDE, DepthDecoder, FoloDepthModel};
 use crate::model::Detector;
-use crate::{Error, Result};
 
 /// The output's name.
 const OUTPUT: &str = "depth";
@@ -43,20 +44,22 @@ impl FoloDepthModel {
 
     /// [`FoloDepthModel::to_onnx`] with independent [`DynamicAxes`].
     pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-        if !self.is_fused() {
-            return Err(Error::Unsupported(
-                "ONNX export needs a fused model (Conv+BN folded): call FoloDepthModel::fuse first".into(),
-            ));
-        }
-        opts.validate(self.stride())?;
+        let mut task = TaskGraph::new(
+            self,
+            self.is_fused(),
+            self.stride(),
+            self.detector().in_channels(),
+            opts,
+            axes,
+            Some("ONNX export needs a fused model (Conv+BN folded): call FoloDepthModel::fuse first"),
+        )?;
         let range = self.range();
         config_error_if!(
             opts.half && range.max_depth > f32::from(folo_core::f16::MAX),
             "a max_depth of {} does not fit into F16: export without `half`",
             range.max_depth
         );
-        let elem = if opts.half { DataType::Float16 } else { DataType::Float };
-        let mut g = Graph::new(elem);
+        let (g, elem) = (&mut task.g, task.elem);
         let ([p3, p4, p5], p2) = match self.detector() {
             Detector::V1(m) => (g.body(m, INPUT, false)?, None),
             Detector::V2(m) => {
@@ -78,29 +81,27 @@ impl FoloDepthModel {
         } else {
             g.add(OUTPUT, &scaled, &min);
         }
-        check_mapped(&g, self.named_tensors(), |_| false)?;
 
-        let (batch, height, width) = axes.input_dims(opts);
         let side = |pixels: u32, name: &str| {
             if axes.hw { Dim::Param(name.into()) } else { Dim::Value((pixels / DEPTH_STRIDE) as usize) }
         };
         let shape = vec![
-            batch.clone(),
+            task.take_batch(),
             Dim::Value(1),
             side(opts.height, "depth_height"),
             side(opts.width, "depth_width"),
         ];
-        let channels = Dim::Value(self.detector().in_channels());
-        let input = onnx_val(INPUT, elem, vec![batch, channels, height, width]);
-
-        let mut meta = self.metadata()?;
-        meta.dtype = if opts.half { folo_nn::io::FloatDType::F16 } else { folo_nn::io::FloatDType::F32 };
-        let mut m = opts.metadata.clone();
-        m.retain(|k, _| k != "folo.classes" && k != "folo.imgsz" && !k.starts_with("folo.onnx."));
-        m.extend(meta.to_map());
         let outputs = vec![onnx_val(OUTPUT, elem, shape)];
-        add_common_onnx_props(&mut m, opts, axes, OUTPUT, &outputs);
-        m.insert("folo.onnx.depth_stride".into(), DEPTH_STRIDE.to_string());
-        g.finish(input, outputs, m)
+        let extra = vec![("folo.onnx.depth_stride", DEPTH_STRIDE.to_string())];
+        task.finish(
+            self,
+            || Ok(FileMetadata::Custom(self.metadata()?)),
+            MetaFilter::Depth,
+            None,
+            outputs,
+            OUTPUT,
+            |_| false,
+            extra,
+        )
     }
 }

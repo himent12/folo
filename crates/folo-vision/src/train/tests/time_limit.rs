@@ -20,11 +20,7 @@ fn data() -> TrainData {
 /// 4 batches per epoch.
 fn trainer(cfg: TrainConfig, dir: &Path) -> (Trainer, Receiver<RunEvent>) {
     let (tx, rx) = channel();
-    let opts = TrainOptions {
-        run_dir: Some(dir.to_path_buf()),
-        events: Some(channel_sink(tx)),
-        ..TrainOptions::default()
-    };
+    let opts = TrainOptions { events: Some(channel_sink(tx)), ..opts_dir(dir) };
     (Trainer::new(cfg, data(), opts).unwrap(), rx)
 }
 
@@ -84,9 +80,7 @@ fn a_resumed_run_ends_its_first_epoch_too() {
     let dir = TestDir::new("time-limit-resumed");
     trainer(cfg(Some(1e-9)), &dir).0.run().unwrap();
     // The limit is stored, so it is over again at once.
-    let opts = || TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() };
-    let last = dir.join("weights/last.folo");
-    let mut t = Trainer::resume(&last, data(), opts(), ResumeOverrides::default()).unwrap();
+    let mut t = resume_plain(dir.join("weights/last.folo"), data(), opts_dir(&dir)).unwrap();
     let s = t.run().unwrap();
     assert_eq!((s.status, s.time_limit, s.epochs_completed), (RunStatus::Stopped, true, 2));
     resumes_like_an_uninterrupted_run(&dir);
@@ -148,9 +142,9 @@ fn a_run_that_ends_in_time_is_completed() {
 #[test]
 fn a_swarm_stops_together() {
     let dir = TestDir::new("time-limit-swarm");
-    let opts = TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() };
     let mut swarm =
-        LocalSwarmTrainer::new(cfg(Some(1e-9)), vec![Device::Cpu, Device::Cpu], data(), opts).unwrap();
+        LocalSwarmTrainer::new(cfg(Some(1e-9)), vec![Device::Cpu, Device::Cpu], data(), opts_dir(&dir))
+            .unwrap();
     let s = swarm.run().unwrap();
     assert_eq!((s.status, s.time_limit, s.epochs_completed), (RunStatus::Stopped, true, 1));
     assert!(swarm.trainers().iter().all(|t| t.epochs_completed() == 1 && t.time.reached));

@@ -760,31 +760,18 @@ fn checked_config<'a>(
         n.max_det,
         n.max_candidates
     );
-    config_error_if!(
-        n.iou_rank_blend > 0.0 && cfg.iou_alpha > 0.0,
-        "iou_rank_blend ({}) requires iou_alpha == 0.0, got iou_alpha = {}",
+    crate::predict::validate_ranking(
+        n.fusion_iou,
+        cfg.iou_alpha,
         n.iou_rank_blend,
-        cfg.iou_alpha
+        n.score,
+        n.rank_table.as_deref(),
+    )?;
+    config_error_if!(
+        n.rank_table.as_deref().is_some_and(crate::fusion::LoadedRankTable::is_iou_aware)
+            && !model.has_iou_head(),
+        "27-feature IoU rank_table requires a FOLO v2 model with an iou_head"
     );
-    if let Some(table) = &n.rank_table {
-        config_error_if!(
-            n.score != crate::fusion::ScoreRule::DflRank,
-            "rank_table requires score == ScoreRule::DflRank, got {}",
-            n.score.as_str()
-        );
-        if table.is_iou_aware() {
-            config_error_if!(
-                cfg.iou_alpha > 0.0,
-                "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {}",
-                cfg.iou_alpha
-            );
-            if !model.has_iou_head() {
-                return Err(Error::Config(
-                    "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
-                ));
-            }
-        }
-    }
     crate::edges::validate_edge_max_area_frac(cfg.edge_max_area_frac)?;
     if let Some(table) = &cfg.edge_table {
         table.validate()?;
@@ -853,6 +840,27 @@ pub fn val_metrics(r: &EvalReport) -> folo_api::ValMetrics {
                 recall: c.recall,
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn empty_batch(shape: [usize; 4]) -> folo_data::Batch {
+    folo_data::Batch {
+        shape,
+        images: Vec::new(),
+        images_u8: Vec::new(),
+        meta: Vec::new(),
+        targets: Vec::new(),
+        target_weights: None,
+        vfm_target: None,
+        vfm_mask: None,
+        vfm_shape: None,
+        vfm_p4_target: None,
+        vfm_p4_mask: None,
+        vfm_p4_shape: None,
+        vfm_p3_target: None,
+        vfm_p3_mask: None,
+        vfm_p3_shape: None,
     }
 }
 

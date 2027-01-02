@@ -87,6 +87,13 @@ fn run_forward_and_predictor(bytes: Vec<u8>) -> (ModelFile, Detector) {
     (file, det)
 }
 
+fn condense_and_verify(src_bytes: &[u8], opts: CondenseOptions) -> (CondenseReport, ModelFile, Detector) {
+    let (bytes, report) = condense_bytes(src_bytes.to_vec(), &opts).unwrap();
+    let (file, det) = run_forward_and_predictor(bytes);
+    assert_eq!(report.after_params, det.num_parameters());
+    (report, file, det)
+}
+
 #[test]
 fn condense_v2_all_combinations_preserve_validity_and_forward_pass() {
     let dir = TestDir::new("vision-condense-combos");
@@ -95,152 +102,129 @@ fn condense_v2_all_combinations_preserve_validity_and_forward_pass() {
     let src_path = dir.join("inflated.folo");
     save_with_tables(&orig, &src_path);
     let src_bytes = std::fs::read(&src_path).unwrap();
+    let both_tables: Vec<String> = vec![Metadata::RANK_TABLE.into(), Metadata::EDGE_TABLE.into()];
 
     // 1. sparse_layers = 1 (prune outer layer1, keep layer0 + projections + residual heads)
-    let (b_sl1, r_sl1) = condense_bytes(
-        src_bytes.clone(),
-        &CondenseOptions { sparse_layers: Some(1), ..CondenseOptions::default() },
-    )
-    .unwrap();
-    assert_eq!(r_sl1.arch, "folo2-n");
-    assert_eq!(r_sl1.before_params, orig_params);
+    let (r_sl1, f_sl1, _) =
+        condense_and_verify(&src_bytes, CondenseOptions { sparse_layers: Some(1), ..Default::default() });
+    assert_eq!(
+        (r_sl1.arch.as_str(), r_sl1.before_params, r_sl1.fused, r_sl1.dtype.as_str()),
+        ("folo2-n", orig_params, false, "f32")
+    );
     assert!(r_sl1.after_params < orig_params);
-    assert!(!r_sl1.fused && r_sl1.dtype == "f32");
-    assert_eq!(r_sl1.operations, vec!["sparse_layers:2->1"]);
-    assert_eq!(r_sl1.stripped_tables, vec![Metadata::RANK_TABLE, Metadata::EDGE_TABLE]);
-    let (f_sl1, d_sl1) = run_forward_and_predictor(b_sl1);
-    assert_eq!(r_sl1.after_params, d_sl1.num_parameters());
-    assert_eq!(f_sl1.metadata().config.sparse_refine_k, Some(32));
-    assert_eq!(f_sl1.metadata().config.sparse_refine_layers, Some(1));
+    assert_eq!(
+        (&r_sl1.operations, &r_sl1.stripped_tables),
+        (&vec!["sparse_layers:2->1".into()], &both_tables)
+    );
+    assert_eq!(
+        (f_sl1.metadata().config.sparse_refine_k, f_sl1.metadata().config.sparse_refine_layers),
+        (Some(32), Some(1))
+    );
     assert!(f_sl1.metadata().rank_table_json().is_none() && f_sl1.metadata().edge_table_json().is_none());
-    assert!(!f_sl1.metadata().extra.contains_key(quant::META_KEY));
-    assert!(f_sl1.metadata().extra.contains_key(CONDENSE_META_KEY));
+    assert!(
+        !f_sl1.metadata().extra.contains_key(quant::META_KEY)
+            && f_sl1.metadata().extra.contains_key(CONDENSE_META_KEY)
+    );
 
     // 2. sparse_layers = 0 (keep SparseQueryRefiner projections/heads, drop all decoder layers)
-    let (b_sl0, r_sl0) = condense_bytes(
-        src_bytes.clone(),
-        &CondenseOptions { sparse_layers: Some(0), ..CondenseOptions::default() },
-    )
-    .unwrap();
+    let (r_sl0, f_sl0, _) =
+        condense_and_verify(&src_bytes, CondenseOptions { sparse_layers: Some(0), ..Default::default() });
     assert!(r_sl0.after_params < r_sl1.after_params);
-    let (f_sl0, d_sl0) = run_forward_and_predictor(b_sl0);
-    assert_eq!(r_sl0.after_params, d_sl0.num_parameters());
-    assert_eq!(f_sl0.metadata().config.sparse_refine_k, Some(32));
-    assert_eq!(f_sl0.metadata().config.sparse_refine_layers, None);
+    assert_eq!(
+        (f_sl0.metadata().config.sparse_refine_k, f_sl0.metadata().config.sparse_refine_layers),
+        (Some(32), None)
+    );
 
     // 3. sparse_k = 16 (runtime top-K reduction, zero weight/param change)
-    let (b_sk16, r_sk16) = condense_bytes(
-        src_bytes.clone(),
-        &CondenseOptions { sparse_k: Some(16), ..CondenseOptions::default() },
-    )
-    .unwrap();
-    assert_eq!(r_sk16.after_params, orig_params);
-    assert_eq!(r_sk16.operations, vec!["sparse_k:32->16"]);
-    assert_eq!(r_sk16.stripped_tables, vec![Metadata::RANK_TABLE, Metadata::EDGE_TABLE]);
-    let (f_sk16, d_sk16) = run_forward_and_predictor(b_sk16);
+    let (r_sk16, f_sk16, _) =
+        condense_and_verify(&src_bytes, CondenseOptions { sparse_k: Some(16), ..Default::default() });
+    assert_eq!(
+        (r_sk16.after_params, &r_sk16.operations, &r_sk16.stripped_tables),
+        (orig_params, &vec!["sparse_k:32->16".into()], &both_tables)
+    );
     assert_eq!(f_sk16.metadata().config.sparse_refine_k, Some(16));
-    assert_eq!(d_sk16.num_parameters(), orig_params);
 
     // 4. sparse_k = 0 (drop SparseQueryRefiner completely)
-    let (b_sk0, r_sk0) = condense_bytes(
-        src_bytes.clone(),
-        &CondenseOptions { sparse_k: Some(0), ..CondenseOptions::default() },
-    )
-    .unwrap();
-    assert!(r_sk0.after_params < r_sl0.after_params);
-    assert_eq!(r_sk0.operations, vec!["sparse_k:32->0"]);
-    let (f_sk0, d_sk0) = run_forward_and_predictor(b_sk0);
-    assert_eq!(r_sk0.after_params, d_sk0.num_parameters());
-    assert_eq!(f_sk0.metadata().config.sparse_refine_k, None);
-    assert_eq!(f_sk0.metadata().config.sparse_refine_layers, None);
+    let (r_sk0, f_sk0, _) =
+        condense_and_verify(&src_bytes, CondenseOptions { sparse_k: Some(0), ..Default::default() });
+    assert!(r_sk0.after_params < r_sl0.after_params && r_sk0.operations == vec!["sparse_k:32->0"]);
+    assert_eq!(
+        (f_sk0.metadata().config.sparse_refine_k, f_sk0.metadata().config.sparse_refine_layers),
+        (None, None)
+    );
     assert!(f_sk0.names(Namespace::Model).iter().all(|n| !n.starts_with("head.sparse.")));
 
-    // 5. fdr_loops = 1 (keep shared FDR weights + step0, drop step1)
-    let (b_fdr1, r_fdr1) = condense_bytes(
-        src_bytes.clone(),
-        &CondenseOptions { fdr_loops: Some(1), ..CondenseOptions::default() },
-    )
-    .unwrap();
-    // Pruning 1 FdrStepFilm removes step_gamma[c_box] + bias[c_box] = 2 * 32 = 64 params on folo2-n.
+    // 5. fdr_loops = 1 (keep shared FDR weights + step0, drop step1: 2 * 32 = 64 params on folo2-n)
+    let (r_fdr1, f_fdr1, _) =
+        condense_and_verify(&src_bytes, CondenseOptions { fdr_loops: Some(1), ..Default::default() });
     assert_eq!(orig_params - r_fdr1.after_params, 64);
-    let (f_fdr1, d_fdr1) = run_forward_and_predictor(b_fdr1);
-    assert_eq!(r_fdr1.after_params, d_fdr1.num_parameters());
-    assert_eq!(f_fdr1.metadata().config.fdr_loops, Some(1));
-    assert_eq!(f_fdr1.metadata().config.fdr_edge_sample, Some(true));
-    assert_eq!(f_fdr1.metadata().config.fdr_cls_ctx, Some(true));
+    assert_eq!(
+        (
+            f_fdr1.metadata().config.fdr_loops,
+            f_fdr1.metadata().config.fdr_edge_sample,
+            f_fdr1.metadata().config.fdr_cls_ctx
+        ),
+        (Some(1), Some(true), Some(true))
+    );
 
     // 6. fdr_loops = 0 (strip LoopedFdrHead + fdr_edge_sample + fdr_cls_ctx cleanly)
-    let (b_fdr0, r_fdr0) = condense_bytes(
-        src_bytes.clone(),
-        &CondenseOptions { fdr_loops: Some(0), ..CondenseOptions::default() },
-    )
-    .unwrap();
+    let (r_fdr0, f_fdr0, _) =
+        condense_and_verify(&src_bytes, CondenseOptions { fdr_loops: Some(0), ..Default::default() });
     assert!(r_fdr0.after_params < r_fdr1.after_params);
-    let (f_fdr0, d_fdr0) = run_forward_and_predictor(b_fdr0);
-    assert_eq!(r_fdr0.after_params, d_fdr0.num_parameters());
-    assert_eq!(f_fdr0.metadata().config.fdr_loops, None);
-    assert_eq!(f_fdr0.metadata().config.fdr_edge_sample, None);
-    assert_eq!(f_fdr0.metadata().config.fdr_cls_ctx, None);
+    assert_eq!(
+        (
+            f_fdr0.metadata().config.fdr_loops,
+            f_fdr0.metadata().config.fdr_edge_sample,
+            f_fdr0.metadata().config.fdr_cls_ctx
+        ),
+        (None, None, None)
+    );
     assert!(f_fdr0.names(Namespace::Model).iter().all(|n| !n.starts_with("head.fdr.")));
 
     // 7. drop_o2o (drop head.o2o.* and switch head to o2m)
-    let (b_o2m, r_o2m) =
-        condense_bytes(src_bytes.clone(), &CondenseOptions { drop_o2o: true, ..CondenseOptions::default() })
-            .unwrap();
-    assert!(r_o2m.after_params < orig_params);
-    assert_eq!(r_o2m.operations, vec!["drop_o2o"]);
-    let (f_o2m, d_o2m) = run_forward_and_predictor(b_o2m);
-    assert_eq!(r_o2m.after_params, d_o2m.num_parameters());
+    let (r_o2m, f_o2m, d_o2m) =
+        condense_and_verify(&src_bytes, CondenseOptions { drop_o2o: true, ..Default::default() });
+    assert!(r_o2m.after_params < orig_params && r_o2m.operations == vec!["drop_o2o"]);
     assert_eq!(f_o2m.metadata().config.head, "o2m");
-    assert!(!d_o2m.has_o2o());
-    assert!(f_o2m.names(Namespace::Model).iter().all(|n| !n.starts_with("head.o2o.")));
+    assert!(!d_o2m.has_o2o() && f_o2m.names(Namespace::Model).iter().all(|n| !n.starts_with("head.o2o.")));
 
     // 8. fuse_bn only (folds Conv+BN + WsQARepConv3x3, preserves embedded tables!)
-    let (b_fuse, r_fuse) =
-        condense_bytes(src_bytes.clone(), &CondenseOptions { fuse_bn: true, ..CondenseOptions::default() })
-            .unwrap();
-    assert!(r_fuse.fused && r_fuse.after_params < orig_params);
-    assert!(r_fuse.stripped_tables.is_empty());
-    let (f_fuse, d_fuse) = run_forward_and_predictor(b_fuse);
+    let (r_fuse, f_fuse, d_fuse) =
+        condense_and_verify(&src_bytes, CondenseOptions { fuse_bn: true, ..Default::default() });
+    assert!(r_fuse.fused && r_fuse.after_params < orig_params && r_fuse.stripped_tables.is_empty());
     assert!(f_fuse.metadata().fused && d_fuse.is_fused());
-    assert_eq!(r_fuse.after_params, d_fuse.num_parameters());
     assert!(f_fuse.metadata().rank_table_json().is_some() && f_fuse.metadata().edge_table_json().is_some());
 
     // 9. dtype = F16 only (~50% smaller storage, preserves tables)
-    let (b_f16, r_f16) = condense_bytes(
-        src_bytes.clone(),
-        &CondenseOptions { dtype: Some(DType::F16), ..CondenseOptions::default() },
-    )
-    .unwrap();
-    assert!(!r_f16.fused && r_f16.dtype == "f16");
-    assert_eq!(r_f16.after_params, orig_params);
+    let (r_f16, f_f16, _) =
+        condense_and_verify(&src_bytes, CondenseOptions { dtype: Some(DType::F16), ..Default::default() });
+    assert!(!r_f16.fused && r_f16.dtype == "f16" && r_f16.after_params == orig_params);
     assert!(r_f16.after_bytes * 10 < r_f16.before_bytes * 6, "expected ~50% smaller f16 file");
-    let (f_f16, _) = run_forward_and_predictor(b_f16);
     assert_eq!(f_f16.metadata().dtype, FloatDType::F16);
 
     // 10. Full composition: sparse_k=0 + fdr_loops=0 + drop_o2o + fuse_bn + dtype=F16
-    let (b_all, r_all) = condense_bytes(
-        src_bytes,
-        &CondenseOptions {
+    let (r_all, f_all, _) = condense_and_verify(
+        &src_bytes,
+        CondenseOptions {
             sparse_k: Some(0),
             fdr_loops: Some(0),
             drop_o2o: true,
             fuse_bn: true,
             dtype: Some(DType::F16),
-            ..CondenseOptions::default()
+            ..Default::default()
         },
-    )
-    .unwrap();
-    assert!(r_all.fused && r_all.dtype == "f16");
-    assert!(r_all.after_params < r_fuse.after_params);
-    assert!(r_all.after_bytes * 10 < r_all.before_bytes * 4);
-    assert_eq!(r_all.stripped_tables, vec![Metadata::RANK_TABLE, Metadata::EDGE_TABLE]);
-    let (f_all, d_all) = run_forward_and_predictor(b_all);
-    assert_eq!(r_all.after_params, d_all.num_parameters());
+    );
+    assert!(r_all.fused && r_all.dtype == "f16" && r_all.after_params < r_fuse.after_params);
+    assert!(r_all.after_bytes * 10 < r_all.before_bytes * 4 && r_all.stripped_tables == both_tables);
     assert!(f_all.metadata().fused && f_all.metadata().dtype == FloatDType::F16);
-    assert_eq!(f_all.metadata().config.head, "o2m");
-    assert_eq!(f_all.metadata().config.fdr_loops, None);
-    assert_eq!(f_all.metadata().config.sparse_refine_k, None);
+    assert_eq!(
+        (
+            f_all.metadata().config.head.as_str(),
+            f_all.metadata().config.fdr_loops,
+            f_all.metadata().config.sparse_refine_k
+        ),
+        ("o2m", None, None)
+    );
 }
 
 #[test]
@@ -403,14 +387,18 @@ fn condense_supports_fused_inputs_and_v1_models_and_rejects_invalid_targets() {
     let v1_path = dir.join("v1.folo");
     v1.save(&v1_path).unwrap();
 
-    for bad_v1 in [
-        CondenseOptions { sparse_k: Some(0), ..CondenseOptions::default() },
-        CondenseOptions { sparse_layers: Some(0), ..CondenseOptions::default() },
-        CondenseOptions { fdr_loops: Some(0), ..CondenseOptions::default() },
-    ] {
-        let e = condense_file(&v1_path, &dir.join("bad-v1.folo"), &bad_v1).unwrap_err();
-        assert_eq!(e.code(), "invalid_config", "{e}");
-    }
+    let assert_invalid = |src: &Path, dst: &Path, opts: &[CondenseOptions]| {
+        for opt in opts {
+            let e = condense_file(src, dst, opt).unwrap_err();
+            assert_eq!(e.code(), "invalid_config", "{opt:?} => {e}");
+        }
+    };
+    let v2_only = [
+        CondenseOptions { sparse_k: Some(0), ..Default::default() },
+        CondenseOptions { sparse_layers: Some(0), ..Default::default() },
+        CondenseOptions { fdr_loops: Some(0), ..Default::default() },
+    ];
+    assert_invalid(&v1_path, &dir.join("bad-v1.folo"), &v2_only);
     let v1_out = dir.join("v1-slim.folo");
     let rv1 = condense_file(
         &v1_path,
@@ -425,21 +413,21 @@ fn condense_supports_fused_inputs_and_v1_models_and_rejects_invalid_targets() {
     assert!(!d_v1.has_o2o());
 
     // Invalid option & target checks on v2.
-    let bad_opts = [
-        CondenseOptions::default(),
-        CondenseOptions { sparse_layers: Some(3), ..Default::default() },
-        CondenseOptions { sparse_layers: Some(5), ..Default::default() },
-        CondenseOptions { sparse_k: Some(64), ..Default::default() },
-        CondenseOptions { sparse_k: Some(8), ..Default::default() },
-        CondenseOptions { sparse_k: Some(0), sparse_layers: Some(1), ..Default::default() },
-        CondenseOptions { fdr_loops: Some(3), ..Default::default() },
-        CondenseOptions { fdr_loops: Some(9), ..Default::default() },
-        CondenseOptions { dtype: Some(DType::U8), ..Default::default() },
-    ];
-    for opt in bad_opts {
-        let e = condense_file(&v2_path, &dir.join("bad.folo"), &opt).unwrap_err();
-        assert_eq!(e.code(), "invalid_config", "{opt:?} => {e}");
-    }
+    assert_invalid(
+        &v2_path,
+        &dir.join("bad.folo"),
+        &[
+            CondenseOptions::default(),
+            CondenseOptions { sparse_layers: Some(3), ..Default::default() },
+            CondenseOptions { sparse_layers: Some(5), ..Default::default() },
+            CondenseOptions { sparse_k: Some(64), ..Default::default() },
+            CondenseOptions { sparse_k: Some(8), ..Default::default() },
+            CondenseOptions { sparse_k: Some(0), sparse_layers: Some(1), ..Default::default() },
+            CondenseOptions { fdr_loops: Some(3), ..Default::default() },
+            CondenseOptions { fdr_loops: Some(9), ..Default::default() },
+            CondenseOptions { dtype: Some(DType::U8), ..Default::default() },
+        ],
+    );
 
     // Reject dropping non-existent o2o / sparse / fdr on plain v2-o2m.
     let mut plain_v2 = FoloV2Model::with_rng(FoloV2Config::new("n", 2).unwrap(), &mut Rng::seed(4)).unwrap();
@@ -447,34 +435,22 @@ fn condense_supports_fused_inputs_and_v1_models_and_rejects_invalid_targets() {
     plain_v2.set_imgsz(64);
     let plain_path = dir.join("plain-v2.folo");
     plain_v2.save(&plain_path).unwrap();
-    for opt in [
-        CondenseOptions { drop_o2o: true, ..Default::default() },
-        CondenseOptions { sparse_k: Some(0), ..Default::default() },
-        CondenseOptions { sparse_layers: Some(0), ..Default::default() },
-        CondenseOptions { fdr_loops: Some(0), ..Default::default() },
-    ] {
-        let e = condense_file(&plain_path, &dir.join("bad-plain.folo"), &opt).unwrap_err();
-        assert_eq!(e.code(), "invalid_config", "{opt:?} => {e}");
-    }
+    assert_invalid(
+        &plain_path,
+        &dir.join("bad-plain.folo"),
+        &[CondenseOptions { drop_o2o: true, ..Default::default() }],
+    );
+    assert_invalid(&plain_path, &dir.join("bad-plain.folo"), &v2_only);
 
     // Reject overwriting source file (direct and via `missing/../v2.folo`).
-    let e_same = condense_file(&v2_path, &v2_path, &CondenseOptions { drop_o2o: true, ..Default::default() })
-        .unwrap_err();
-    assert_eq!(e_same.code(), "invalid_config", "{e_same}");
-    let e_alias = condense_file(
-        &v2_path,
-        &dir.join("sub/../v2.folo"),
-        &CondenseOptions { drop_o2o: true, ..Default::default() },
-    )
-    .unwrap_err();
-    assert_eq!(e_alias.code(), "invalid_config", "{e_alias}");
+    let drop_o2o = [CondenseOptions { drop_o2o: true, ..Default::default() }];
+    assert_invalid(&v2_path, &v2_path, &drop_o2o);
+    assert_invalid(&v2_path, &dir.join("sub/../v2.folo"), &drop_o2o);
 }
 
 #[test]
 fn condense_sparse_refine_iter_handles_layer_pruning_and_full_strip() {
-    assert_eq!(parse_ascii_uint("+1"), None);
-    assert_eq!(parse_ascii_uint(""), None);
-    assert_eq!(parse_ascii_uint("0"), Some(0));
+    assert_eq!((parse_ascii_uint("+1"), parse_ascii_uint(""), parse_ascii_uint("0")), (None, None, Some(0)));
     assert_eq!(parse_indexed_prefix("layer+1.norm1.weight", "layer"), None);
 
     let dir = TestDir::new("vision-condense-sparse-iter");
@@ -493,58 +469,57 @@ fn condense_sparse_refine_iter_handles_layer_pruning_and_full_strip() {
     assert_eq!(gammas.len(), 2);
     folo_nn::init::constant_(&gammas[0], 0.25).unwrap();
     folo_nn::init::constant_(&gammas[1], 0.75).unwrap();
-    let orig_params = orig.num_parameters();
     let src_path = dir.join("iter3.folo");
     orig.save(&src_path).unwrap();
     let src_bytes = std::fs::read(&src_path).unwrap();
 
-    // 3 -> 2: keeps sparse_refine_iter = true and iter_gamma0, drops layer2.* and iter_gamma1.
-    let (b2, r2) =
-        condense_bytes(src_bytes.clone(), &CondenseOptions { sparse_layers: Some(2), ..Default::default() })
-            .unwrap();
-    assert_eq!(r2.before_params, orig_params);
-    assert!(r2.after_params < orig_params);
-    let (f2, d2) = run_forward_and_predictor(b2);
-    assert_eq!(r2.after_params, d2.num_parameters());
-    assert_eq!(f2.metadata().config.sparse_refine_layers, Some(2));
-    assert_eq!(f2.metadata().config.sparse_refine_iter, Some(true));
-    assert!(f2.info("head.sparse.iter_gamma0").is_some());
-    assert!(f2.info("head.sparse.iter_gamma1").is_none());
-    assert_eq!(f2.tensor("head.sparse.iter_gamma0").unwrap().to_vec::<f32>().unwrap(), vec![0.25; 64]);
-
-    // 3 -> 1: clears sparse_refine_iter and drops both iter_gamma0 and iter_gamma1.
-    let (b1, r1) =
-        condense_bytes(src_bytes.clone(), &CondenseOptions { sparse_layers: Some(1), ..Default::default() })
-            .unwrap();
-    assert!(r1.after_params < r2.after_params);
-    let (f1, d1) = run_forward_and_predictor(b1);
-    assert_eq!(r1.after_params, d1.num_parameters());
-    assert_eq!(f1.metadata().config.sparse_refine_layers, Some(1));
-    assert_eq!(f1.metadata().config.sparse_refine_iter, None);
-    assert!(f1.names(Namespace::Model).iter().all(|n| !n.starts_with("head.sparse.iter_gamma")));
-
-    // 3 -> 0: clears sparse_refine_iter and drops all decoder layers and iter_gammas.
-    let (b0, r0) =
-        condense_bytes(src_bytes.clone(), &CondenseOptions { sparse_layers: Some(0), ..Default::default() })
-            .unwrap();
-    assert!(r0.after_params < r1.after_params);
-    let (f0, d0) = run_forward_and_predictor(b0);
-    assert_eq!(r0.after_params, d0.num_parameters());
-    assert_eq!(f0.metadata().config.sparse_refine_k, Some(32));
-    assert_eq!(f0.metadata().config.sparse_refine_layers, None);
-    assert_eq!(f0.metadata().config.sparse_refine_iter, None);
-    assert!(f0.names(Namespace::Model).iter().all(|n| !n.starts_with("head.sparse.iter_gamma")));
-
-    // sparse_k = 0: strips SparseQueryRefiner and clears sparse_refine_iter cleanly.
-    let (bk0, rk0) =
-        condense_bytes(src_bytes, &CondenseOptions { sparse_k: Some(0), ..Default::default() }).unwrap();
-    assert!(rk0.after_params < r0.after_params);
-    let (fk0, dk0) = run_forward_and_predictor(bk0);
-    assert_eq!(rk0.after_params, dk0.num_parameters());
-    assert_eq!(fk0.metadata().config.sparse_refine_k, None);
-    assert_eq!(fk0.metadata().config.sparse_refine_layers, None);
-    assert_eq!(fk0.metadata().config.sparse_refine_iter, None);
-    assert!(fk0.names(Namespace::Model).iter().all(|n| !n.starts_with("head.sparse.")));
+    // Progressive pruning: 3->2 keeps iter_gamma0, 3->1 and 3->0 clear iter_gammas, sparse_k=0 strips all sparse.
+    let mut prev_params = orig.num_parameters();
+    for (opts, want_k, want_layers, want_iter, absent_prefix) in [
+        (
+            CondenseOptions { sparse_layers: Some(2), ..Default::default() },
+            Some(32),
+            Some(2),
+            Some(true),
+            None,
+        ),
+        (
+            CondenseOptions { sparse_layers: Some(1), ..Default::default() },
+            Some(32),
+            Some(1),
+            None,
+            Some("head.sparse.iter_gamma"),
+        ),
+        (
+            CondenseOptions { sparse_layers: Some(0), ..Default::default() },
+            Some(32),
+            None,
+            None,
+            Some("head.sparse.iter_gamma"),
+        ),
+        (CondenseOptions { sparse_k: Some(0), ..Default::default() }, None, None, None, Some("head.sparse.")),
+    ] {
+        let (r, f, _) = condense_and_verify(&src_bytes, opts);
+        assert_eq!(r.before_params, orig.num_parameters());
+        assert!(r.after_params < prev_params);
+        prev_params = r.after_params;
+        assert_eq!(
+            (
+                f.metadata().config.sparse_refine_k,
+                f.metadata().config.sparse_refine_layers,
+                f.metadata().config.sparse_refine_iter
+            ),
+            (want_k, want_layers, want_iter)
+        );
+        if let Some(prefix) = absent_prefix {
+            assert!(f.names(Namespace::Model).iter().all(|n| !n.starts_with(prefix)));
+        } else {
+            assert!(
+                f.info("head.sparse.iter_gamma0").is_some() && f.info("head.sparse.iter_gamma1").is_none()
+            );
+            assert_eq!(f.tensor("head.sparse.iter_gamma0").unwrap().to_vec::<f32>().unwrap(), vec![0.25; 64]);
+        }
+    }
 }
 
 #[test]
@@ -553,26 +528,28 @@ fn condense_nonfinite_and_f16_overflow_return_actionable_error_codes() {
     let dst = dir.join("existing.folo");
     std::fs::write(&dst, b"preserve-me").unwrap();
 
-    // Non-finite retained weight -> invalid_weights (never "internal"), existing output preserved.
-    let nan_model = make_inflated_v2_model(51);
-    folo_nn::init::constant_(nan_model.head.levels[0].box_branch.out.bias.as_ref().unwrap(), f32::NAN)
-        .unwrap();
-    let nan_path = dir.join("nan.folo");
-    nan_model.save(&nan_path).unwrap();
-    let err_nan = condense_file(&nan_path, &dst, &CondenseOptions { drop_o2o: true, ..Default::default() })
-        .unwrap_err();
-    assert_eq!(err_nan.code(), "invalid_weights", "{err_nan}");
-    assert_eq!(std::fs::read(&dst).unwrap(), b"preserve-me");
-
-    // F16 overflow on retained weight -> invalid_config (never "internal"), existing output preserved.
-    let big_model = make_inflated_v2_model(52);
-    folo_nn::init::constant_(big_model.head.levels[0].box_branch.out.bias.as_ref().unwrap(), 100_000.0)
-        .unwrap();
-    let big_path = dir.join("big.folo");
-    big_model.save(&big_path).unwrap();
-    let err_ovf =
-        condense_file(&big_path, &dst, &CondenseOptions { dtype: Some(DType::F16), ..Default::default() })
-            .unwrap_err();
-    assert_eq!(err_ovf.code(), "invalid_config", "{err_ovf}");
-    assert_eq!(std::fs::read(&dst).unwrap(), b"preserve-me");
+    for (seed, name, val, opts, want_code) in [
+        (
+            51,
+            "nan.folo",
+            f32::NAN,
+            CondenseOptions { drop_o2o: true, ..Default::default() },
+            "invalid_weights",
+        ),
+        (
+            52,
+            "big.folo",
+            100_000.0,
+            CondenseOptions { dtype: Some(DType::F16), ..Default::default() },
+            "invalid_config",
+        ),
+    ] {
+        let m = make_inflated_v2_model(seed);
+        folo_nn::init::constant_(m.head.levels[0].box_branch.out.bias.as_ref().unwrap(), val).unwrap();
+        let src = dir.join(name);
+        m.save(&src).unwrap();
+        let err = condense_file(&src, &dst, &opts).unwrap_err();
+        assert_eq!(err.code(), want_code, "{err}");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"preserve-me");
+    }
 }

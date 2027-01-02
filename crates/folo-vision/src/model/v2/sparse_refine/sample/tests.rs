@@ -18,6 +18,32 @@ fn deep_copy(t: &Tensor) -> Tensor {
     Tensor::from_vec(t.to_vec::<f32>().unwrap(), t.shape().clone()).unwrap()
 }
 
+fn copy_grads(f: &Tensor, px: &Tensor, py: &Tensor) -> (Tensor, Tensor, Tensor) {
+    (deep_copy(f).requires_grad_(), deep_copy(px).requires_grad_(), deep_copy(py).requires_grad_())
+}
+
+fn run_fifo<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static, msg: &str) -> R {
+    #[allow(deprecated)]
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+    let (tx, rx) = mpsc::channel();
+    pool.spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(5)).expect(msg)
+}
+
+fn check_sib_grad(out: &Tensor, leaf: &Tensor) -> (bool, Option<Vec<f32>>) {
+    let req = out.requires_grad();
+    let grad =
+        req.then(|| out.sum_all().unwrap().backward().unwrap().get(leaf).unwrap().to_vec::<f32>().unwrap());
+    (req, grad)
+}
+
+fn scale_neg2(t: &Tensor) {
+    let _g = no_grad();
+    t.mul_scalar_assign(-2.0).unwrap();
+}
+
 #[test]
 fn sample_9pt_cpu_fifo_queued_writer_concurrent_and_reverse_scale_many_no_deadlock() {
     let mut rng = Rng::seed(8411);
@@ -40,11 +66,7 @@ fn sample_9pt_cpu_fifo_queued_writer_concurrent_and_reverse_scale_many_no_deadlo
     assert_ne!(y_before, y_after);
 
     let grad_bits = |up: &Tensor| {
-        let (f, px, py) = (
-            deep_copy(&feat_0).requires_grad_(),
-            deep_copy(&px_0).requires_grad_(),
-            deep_copy(&py_0).requires_grad_(),
-        );
+        let (f, px, py) = copy_grads(&feat_0, &px_0, &py_0);
         let gs = sample_9pt_level(&f, &px, &py, stride, k).unwrap().backward_with(up).unwrap();
         (bits(gs.get(&f).unwrap()), bits(gs.get(&px).unwrap()), bits(gs.get(&py).unwrap()))
     };
@@ -65,50 +87,42 @@ fn sample_9pt_cpu_fifo_queued_writer_concurrent_and_reverse_scale_many_no_deadlo
     });
     assert_ne!(y16_before, y16_after);
 
-    #[allow(deprecated)]
-    let fifo = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
-    let (tx_f, rx_f) = mpsc::channel();
     let (f_fifo, fb_fifo, px_fifo, py_fifo, up_fifo) =
         (deep_copy(&feat_0), deep_copy(&feat_0), deep_copy(&px_0), deep_copy(&py_0), deep_copy(&up_0));
-    fifo.spawn(move || {
-        let (y_got, _) = rayon::join(
-            || folo_core::with_no_grad(|| sample_9pt_level(&f_fifo, &px_fifo, &py_fifo, stride, k).unwrap()),
-            || {
-                let _g = no_grad();
-                f_fifo.mul_scalar_assign(-2.0).unwrap();
-            },
-        );
-        let (y16_got, _) = rayon::join(
-            || {
-                folo_core::with_no_grad(|| {
-                    sample_9pt_level(&f16_large, &px_fifo, &py_fifo, stride, k).unwrap()
-                })
-            },
-            || {
-                let _g = no_grad();
-                f16_large.copy_from(&f16_large_after).unwrap();
-            },
-        );
-        let (fb, pxb, pyb) = (
-            fb_fifo.requires_grad_(),
-            deep_copy(&px_fifo).requires_grad_(),
-            deep_copy(&py_fifo).requires_grad_(),
-        );
-        let y_bwd = sample_9pt_level(&fb, &pxb, &pyb, stride, k).unwrap();
-        let (g_got, _) = rayon::join(
-            || {
-                let gs = y_bwd.backward_with(&up_fifo).unwrap();
-                (bits(gs.get(&fb).unwrap()), bits(gs.get(&pxb).unwrap()), bits(gs.get(&pyb).unwrap()))
-            },
-            || {
-                let _g = no_grad();
-                up_fifo.mul_scalar_assign(-2.0).unwrap();
-            },
-        );
-        let _ = tx_f.send((bits(&y_got), bits(&y16_got), g_got));
-    });
-    let (fifo_y, fifo_y16, fifo_g) =
-        rx_f.recv_timeout(Duration::from_secs(5)).expect("1-worker FIFO Rayon pool deadlocked");
+    let (fifo_y, fifo_y16, fifo_g) = run_fifo(
+        move || {
+            let (y_got, _) = rayon::join(
+                || {
+                    folo_core::with_no_grad(|| {
+                        sample_9pt_level(&f_fifo, &px_fifo, &py_fifo, stride, k).unwrap()
+                    })
+                },
+                || scale_neg2(&f_fifo),
+            );
+            let (y16_got, _) = rayon::join(
+                || {
+                    folo_core::with_no_grad(|| {
+                        sample_9pt_level(&f16_large, &px_fifo, &py_fifo, stride, k).unwrap()
+                    })
+                },
+                || {
+                    let _g = no_grad();
+                    f16_large.copy_from(&f16_large_after).unwrap();
+                },
+            );
+            let (fb, pxb, pyb) = copy_grads(&fb_fifo, &px_fifo, &py_fifo);
+            let y_bwd = sample_9pt_level(&fb, &pxb, &pyb, stride, k).unwrap();
+            let (g_got, _) = rayon::join(
+                || {
+                    let gs = y_bwd.backward_with(&up_fifo).unwrap();
+                    (bits(gs.get(&fb).unwrap()), bits(gs.get(&pxb).unwrap()), bits(gs.get(&pyb).unwrap()))
+                },
+                || scale_neg2(&up_fifo),
+            );
+            (bits(&y_got), bits(&y16_got), g_got)
+        },
+        "1-worker FIFO Rayon pool deadlocked",
+    );
     assert!(fifo_y == y_before || fifo_y == y_after, "FIFO F32 forward produced a torn snapshot");
     assert!(
         fifo_y16 == y16_before || fifo_y16 == y16_after,
@@ -177,25 +191,13 @@ fn sample_9pt_cpu_fifo_queued_writer_concurrent_and_reverse_scale_many_no_deadlo
 
     // 3. Reversed writer-first nested FIFO join: `up_fifo.mul_scalar_assign(-2.0)` holds the write
     //    lock across Rayon; nested backward must return a clean bounded contention error (no hang).
-    let (tx_rev, rx_rev) = mpsc::channel();
-    let fb_r = deep_copy(&feat_0).requires_grad_();
-    let pxb_r = deep_copy(&px_0).requires_grad_();
-    let pyb_r = deep_copy(&py_0).requires_grad_();
+    let (fb_r, pxb_r, pyb_r) = copy_grads(&feat_0, &px_0, &py_0);
     let y_r = sample_9pt_level(&fb_r, &pxb_r, &pyb_r, stride, k).unwrap();
     let up_r = deep_copy(&up_0);
-    #[allow(deprecated)]
-    let fifo_rev = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
-    fifo_rev.spawn(move || {
-        let (_, res) = rayon::join(
-            || {
-                let _g = no_grad();
-                up_r.mul_scalar_assign(-2.0).unwrap();
-            },
-            || y_r.backward_with(&up_r),
-        );
-        let _ = tx_rev.send(res.map(|_| ()));
-    });
-    let rev_res = rx_rev.recv_timeout(Duration::from_secs(5)).expect("reversed writer-first FIFO deadlocked");
+    let rev_res = run_fifo(
+        move || rayon::join(|| scale_neg2(&up_r), || y_r.backward_with(&up_r)).1.map(|_| ()),
+        "reversed writer-first FIFO deadlocked",
+    );
     assert!(
         matches!(rev_res, Err(CoreError::Backend { backend: "cpu", .. })),
         "reversed writer-first nested FIFO join must return clean Backend timeout error, got {rev_res:?}"
@@ -206,28 +208,20 @@ fn sample_9pt_cpu_fifo_queued_writer_concurrent_and_reverse_scale_many_no_deadlo
     let pool2 = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
     let (f2, px2, py2, up2) = (deep_copy(&feat_0), deep_copy(&px_0), deep_copy(&py_0), deep_copy(&up_0));
     let y2 = pool2.install(|| {
-        let (y_res, _) = rayon::join(
-            || folo_core::with_no_grad(|| sample_9pt_level(&f2, &px2, &py2, stride, k).unwrap()),
-            || {
-                let _g = no_grad();
-                f2.mul_scalar_assign(-2.0).unwrap();
-            },
-        );
-        bits(&y_res)
+        bits(
+            &rayon::join(
+                || folo_core::with_no_grad(|| sample_9pt_level(&f2, &px2, &py2, stride, k).unwrap()),
+                || scale_neg2(&f2),
+            )
+            .0,
+        )
     });
     assert!(y2 == y_before || y2 == y_after, "2-worker forward produced a torn snapshot");
 
-    let (fb2, pxb2, pyb2) = (
-        deep_copy(&feat_0).requires_grad_(),
-        deep_copy(&px2).requires_grad_(),
-        deep_copy(&py2).requires_grad_(),
-    );
+    let (fb2, pxb2, pyb2) = copy_grads(&feat_0, &px2, &py2);
     let yb2 = sample_9pt_level(&fb2, &pxb2, &pyb2, stride, k).unwrap();
     let up2_w = up2.clone();
-    let up_writer = std::thread::spawn(move || {
-        let _g = no_grad();
-        up2_w.mul_scalar_assign(-2.0).unwrap();
-    });
+    let up_writer = std::thread::spawn(move || scale_neg2(&up2_w));
     let gs2 = yb2.backward_with(&up2).unwrap();
     up_writer.join().unwrap();
     let g2 = (bits(gs2.get(&fb2).unwrap()), bits(gs2.get(&pxb2).unwrap()), bits(gs2.get(&pyb2).unwrap()));
@@ -280,28 +274,21 @@ fn sample_9pt_cpu_fifo_does_not_leak_no_grad_to_sibling_task() {
     let x_sib = Tensor::from_vec(vec![1.5f32, -2.5, 3.0, 4.0], [4]).unwrap().requires_grad_();
     let x_sib16 = Tensor::from_vec(vec![-1.0f32, 2.0, -3.5, 0.5], [4]).unwrap().requires_grad_();
 
-    #[allow(deprecated)]
-    let fifo = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
-    let (tx, rx) = mpsc::channel();
-    fifo.spawn(move || {
-        let (sample_out, sib_out) =
-            rayon::join(|| sample_9pt_level(&feat, &px, &py, stride, k).unwrap(), || x_sib.square().unwrap());
-        let (sample16_out, sib16_out) = rayon::join(
-            || sample_9pt_level(&feat_f16, &px, &py, stride, k).unwrap(),
-            || x_sib16.square().unwrap(),
-        );
-        assert!(sample_out.requires_grad() && sample16_out.requires_grad());
-        let check = |out: &Tensor, leaf: &Tensor| {
-            let req = out.requires_grad();
-            let grad = req.then(|| {
-                out.sum_all().unwrap().backward().unwrap().get(leaf).unwrap().to_vec::<f32>().unwrap()
-            });
-            (req, grad)
-        };
-        let _ = tx.send((check(&sib_out, &x_sib), check(&sib16_out, &x_sib16)));
-    });
-    let ((sib_req, sib_grad), (sib16_req, sib16_grad)) =
-        rx.recv_timeout(Duration::from_secs(5)).expect("FIFO sibling test timed out");
+    let ((sib_req, sib_grad), (sib16_req, sib16_grad)) = run_fifo(
+        move || {
+            let (sample_out, sib_out) = rayon::join(
+                || sample_9pt_level(&feat, &px, &py, stride, k).unwrap(),
+                || x_sib.square().unwrap(),
+            );
+            let (sample16_out, sib16_out) = rayon::join(
+                || sample_9pt_level(&feat_f16, &px, &py, stride, k).unwrap(),
+                || x_sib16.square().unwrap(),
+            );
+            assert!(sample_out.requires_grad() && sample16_out.requires_grad());
+            (check_sib_grad(&sib_out, &x_sib), check_sib_grad(&sib16_out, &x_sib16))
+        },
+        "FIFO sibling test timed out",
+    );
     assert!(sib_req, "queued FIFO sibling (F32) lost its autograd graph");
     assert_eq!(sib_grad.unwrap(), vec![3.0f32, -5.0, 6.0, 8.0]);
     assert!(sib16_req, "queued FIFO sibling (F16) lost its autograd graph");
@@ -332,36 +319,30 @@ fn sample_9pt_cpu_fifo_does_not_leak_no_grad_to_sibling_task() {
     let xb_sib16 = Tensor::from_vec(vec![-1.0f32, 2.0, -3.5, 0.5], [4]).unwrap().requires_grad_();
     let xb_sib0 = Tensor::from_vec(vec![2.0f32, -1.5, 0.5, -3.0], [4]).unwrap().requires_grad_();
 
-    #[allow(deprecated)]
-    let fifo_bwd = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
-    let (tx_b, rx_b) = mpsc::channel();
-    fifo_bwd.spawn(move || {
-        let (gs_f32, sib_b) =
-            rayon::join(|| y_bwd_f32.backward_with(&up_f32).unwrap(), || xb_sib.square().unwrap());
-        let (gs_f16, sib_b16) =
-            rayon::join(|| y_bwd_f16.backward_with(&up_f32).unwrap(), || xb_sib16.square().unwrap());
-        // Warm this worker's TLS CPU buffer pool with a 131,072-float (> 65,536) buffer right before
-        // the zero-size join so `Tensor::zeros` would hit `alloc_filled`'s Rayon `par_chunks_mut`.
-        {
-            let warm = Tensor::from_vec(vec![1.0f32; 2 * 32 * 32 * 64], [2, 32, 32, 64]).unwrap();
-            drop(warm);
-        }
-        let (gs_zero, sib_b0) =
-            rayon::join(|| y_bwd_zero.backward_with(&up_zero).unwrap(), || xb_sib0.square().unwrap());
-        assert!(
-            gs_f32.get(&fb_f32).is_some() && gs_f16.get(&fb_f16).is_some() && gs_zero.get(&fb_zero).is_some()
-        );
-        let check = |out: &Tensor, leaf: &Tensor| {
-            let req = out.requires_grad();
-            let grad = req.then(|| {
-                out.sum_all().unwrap().backward().unwrap().get(leaf).unwrap().to_vec::<f32>().unwrap()
-            });
-            (req, grad)
-        };
-        let _ = tx_b.send((check(&sib_b, &xb_sib), check(&sib_b16, &xb_sib16), check(&sib_b0, &xb_sib0)));
-    });
-    let ((b_req, b_grad), (b16_req, b16_grad), (b0_req, b0_grad)) =
-        rx_b.recv_timeout(Duration::from_secs(5)).expect("FIFO backward sibling test timed out");
+    let ((b_req, b_grad), (b16_req, b16_grad), (b0_req, b0_grad)) = run_fifo(
+        move || {
+            let (gs_f32, sib_b) =
+                rayon::join(|| y_bwd_f32.backward_with(&up_f32).unwrap(), || xb_sib.square().unwrap());
+            let (gs_f16, sib_b16) =
+                rayon::join(|| y_bwd_f16.backward_with(&up_f32).unwrap(), || xb_sib16.square().unwrap());
+            // Warm this worker's TLS CPU buffer pool with a 131,072-float (> 65,536) buffer right before
+            // the zero-size join so `Tensor::zeros` would hit `alloc_filled`'s Rayon `par_chunks_mut`.
+            drop(Tensor::from_vec(vec![1.0f32; 2 * 32 * 32 * 64], [2, 32, 32, 64]).unwrap());
+            let (gs_zero, sib_b0) =
+                rayon::join(|| y_bwd_zero.backward_with(&up_zero).unwrap(), || xb_sib0.square().unwrap());
+            assert!(
+                gs_f32.get(&fb_f32).is_some()
+                    && gs_f16.get(&fb_f16).is_some()
+                    && gs_zero.get(&fb_zero).is_some()
+            );
+            (
+                check_sib_grad(&sib_b, &xb_sib),
+                check_sib_grad(&sib_b16, &xb_sib16),
+                check_sib_grad(&sib_b0, &xb_sib0),
+            )
+        },
+        "FIFO backward sibling test timed out",
+    );
     assert!(b_req, "queued FIFO backward sibling (F32) lost its autograd graph");
     assert_eq!(b_grad.unwrap(), vec![3.0f32, -5.0, 6.0, 8.0]);
     assert!(b16_req, "queued FIFO backward sibling (F16) lost its autograd graph");

@@ -13,14 +13,15 @@ use folo_nn::{GradScaler, Module};
 use folo_test_support::TestDir;
 use folo_vision::model::{Detector, DetectorOutput};
 use folo_vision::nms::NmsConfig;
+use folo_vision::train::OptimizerChoice;
 use folo_vision::train::swarm::{Block, Boundary, Exchange, Swarm};
-use folo_vision::train::{OptimizerChoice, ResumeOverrides};
 use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
 
 use super::common::{
-    StopAfter, assert_batch_det_bits_eq, assert_ckpts_eq, epochs_of, gpu_dev, gpu_lock, log_messages,
-    micro_train_cfg, module_bits, rand_img_tensor, shapes_cfg, synth_train_data, train_opts,
+    assert_batch_det_bits_eq, assert_ckpts_eq, epochs_of, gpu_dev, gpu_lock, log_messages, micro_train_cfg,
+    module_bits, rand_img_tensor, shapes_cfg, synth_train_data, train_opts,
 };
+use super::{opts_stop, resume};
 
 type Bits = Vec<(String, Vec<usize>, Vec<u32>)>;
 
@@ -52,6 +53,14 @@ fn with_weights(dir: &Path, weights: &Path) -> TrainOptions {
 
 fn without_head(bits: Bits) -> Bits {
     bits.into_iter().filter(|(n, ..)| !n.starts_with("head.")).collect()
+}
+
+#[track_caller]
+fn assert_adapter_matches_best(base: &Path, run: &Path) -> Detector {
+    let merged = Detector::open_with_lora(base, run.join("weights/best.lora.folo")).unwrap();
+    let best = ModelFile::open(run.join("weights/best.folo")).unwrap();
+    assert_eq!(module_bits(&merged), module_bits(&averaged(&best)));
+    merged
 }
 
 /// The tensors of a detector that differ from `before`, without those of the head.
@@ -116,11 +125,8 @@ fn check_run(device: &str, tag: &str) {
 
     // The pretrained file and the small adapter file make the same model as best.folo.
     let (best, adapter) = (run.join("weights/best.folo"), run.join("weights/best.lora.folo"));
-    let full = ModelFile::open(&best).unwrap();
-    assert!(!full.names(Namespace::Lora).is_empty());
-    let from_adapter = Detector::open_with_lora(&base, &adapter).unwrap();
-    let from_best = averaged(&full);
-    assert_eq!(module_bits(&from_adapter), module_bits(&from_best));
+    assert!(!ModelFile::open(&best).unwrap().names(Namespace::Lora).is_empty());
+    let from_adapter = assert_adapter_matches_best(&base, &run);
     assert_eq!(from_adapter.classes(), ["triangle", "ring", "cross"]);
     let size = |p: &Path| std::fs::metadata(p).unwrap().len();
     assert!(size(&adapter) * 4 < size(&best), "{} of {}", size(&adapter), size(&best));
@@ -175,13 +181,12 @@ fn check_resume(cfg: TrainConfig, tag: &str) {
     let (whole, parts) = (dir.join("whole"), dir.join("parts"));
     let mut t = Trainer::new(cfg.clone(), new_domain(), with_weights(&whole, &base)).unwrap();
     assert_eq!(t.run().unwrap().epochs_completed, cfg.epochs);
-    let opts = TrainOptions { after_epoch: Some(Box::new(StopAfter(1))), ..with_weights(&parts, &base) };
+    let opts = TrainOptions { weights: Some(base.clone()), ..opts_stop(&parts, 1) };
     assert_eq!(Trainer::new(cfg.clone(), new_domain(), opts).unwrap().run().unwrap().epochs_completed, 1);
     let last = parts.join("weights/last.folo");
     // A resumed run does not need the pretrained file again.
     std::fs::remove_file(&base).unwrap();
-    let opts = train_opts(Some(&parts)).0;
-    Trainer::resume(&last, new_domain(), opts, ResumeOverrides::default()).unwrap().run().unwrap();
+    resume(&last, new_domain(), train_opts(Some(&parts)).0).run().unwrap();
     for name in ["last.folo", "best.folo"] {
         assert_ckpts_eq(&whole.join("weights").join(name), &parts.join("weights").join(name), tag);
     }
@@ -229,9 +234,7 @@ fn batchnorm_trains_on_request() {
     let rest: Vec<_> = changed.iter().filter(|n| !n.contains("bn.")).collect();
     assert_eq!(rest.len(), t.lora_adapters().unwrap().factors().0.len());
     // The adapter file has the BatchNorm weights and statistics too.
-    let merged = Detector::open_with_lora(&base, run.join("weights/best.lora.folo")).unwrap();
-    let best = ModelFile::open(run.join("weights/best.folo")).unwrap();
-    assert_eq!(module_bits(&merged), module_bits(&averaged(&best)));
+    assert_adapter_matches_best(&base, &run);
 }
 
 #[test]
@@ -265,9 +268,7 @@ fn targets_choose_layers_in_both_families() {
     t.run().unwrap();
     let want: Vec<String> = points.iter().map(|l| format!("{l}.weight")).collect();
     assert_eq!(changed(&before, module_bits(t.detector())), want);
-    let merged = Detector::open_with_lora(&base, run.join("weights/best.lora.folo")).unwrap();
-    let best = ModelFile::open(run.join("weights/best.folo")).unwrap();
-    assert_eq!(module_bits(&merged), module_bits(&averaged(&best)));
+    assert_adapter_matches_best(&base, &run);
 }
 
 /// Published weights are not in `F32`. Training converts them, and the adapter must find the same base again.
@@ -281,9 +282,7 @@ fn a_half_precision_base_is_accepted() {
     let meta = FileMetadata::Detect(meta);
     export_module_any(&base, &meta, &full, FloatDType::F16, false).unwrap();
     Trainer::new(lora_cfg(1), new_domain(), with_weights(&run, &base)).unwrap().run().unwrap();
-    let merged = Detector::open_with_lora(&base, run.join("weights/best.lora.folo")).unwrap();
-    let best = ModelFile::open(run.join("weights/best.folo")).unwrap();
-    assert_eq!(module_bits(&merged), module_bits(&averaged(&best)));
+    assert_adapter_matches_best(&base, &run);
 }
 
 /// The averaged weights are brought up to date at the end of an epoch, and also when the run stops before it.

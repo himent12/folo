@@ -144,11 +144,22 @@ mod tests {
         };
         use folo_test_support::TestDir;
 
-        // 1. Scratch ViT run built from `TrainConfig::for_arch` (which defaults to cautious_wd=true, wd=0.004)
-        //    automatically switches to AdamW + wd=0.05 + LLRD (0.5, 0.85) without failing on cautious_wd.
-        let scratch_cfg = TrainConfig {
-            arch: "folo2-s".into(),
-            v2_vit_backbone: Some("vit_t".into()),
+        let patch_lr = |tr: &Trainer| {
+            tr.param_groups()
+                .iter()
+                .find(|g| g.params.iter().any(|(n, _)| n.starts_with("backbone.patch_embed.")))
+                .unwrap()
+                .base_lr
+        };
+        let build = |cfg, weights| {
+            Trainer::new(
+                cfg,
+                synthetic_data(4, &["circle"], 1, 0.5),
+                TrainOptions { weights, ..Default::default() },
+            )
+            .unwrap()
+        };
+        let base_cfg = TrainConfig {
             epochs: 1,
             batch: 2,
             nbs: 2,
@@ -159,88 +170,47 @@ mod tests {
             augment: folo_data::AugmentConfig::none(),
             ..TrainConfig::for_arch("folo2-s")
         };
-        let t = Trainer::new(scratch_cfg, synthetic_data(4, &["circle"], 1, 0.5), TrainOptions::default())
-            .unwrap();
+
+        // 1. Scratch ViT run built from `TrainConfig::for_arch` (which defaults to cautious_wd=true, wd=0.004)
+        //    automatically switches to AdamW + wd=0.05 + LLRD (0.5, 0.85) without failing on cautious_wd.
+        let t = build(TrainConfig { v2_vit_backbone: Some("vit_t".into()), ..base_cfg.clone() }, None);
         assert_eq!((t.optimizer().kind, t.optimizer().lr0), (OptimKind::AdamW, AUTO_VIT_LR0));
         let non_bb_decay = t.param_groups().iter().find(|g| g.name == "decay").unwrap();
         assert!((non_bb_decay.weight_decay - AUTO_VIT_WEIGHT_DECAY).abs() < 1e-12);
         assert!(!non_bb_decay.cautious_wd && !non_bb_decay.decoupled_wd);
-        let patch_group = t
-            .param_groups()
-            .iter()
-            .find(|g| g.params.iter().any(|(n, _)| n.starts_with("backbone.patch_embed.")))
-            .unwrap();
         let want_patch_lr =
             AUTO_VIT_LR0 * (AUTO_VIT_BACKBONE_LR_SCALE * AUTO_VIT_BACKBONE_LAYER_DECAY.powi(13));
-        assert!((patch_group.base_lr - want_patch_lr).abs() < 1e-12);
+        assert!((patch_lr(&t) - want_patch_lr).abs() < 1e-12);
 
         // Save ViT weights and verify `--weights` transfer inherits `vit_backbone` and auto-selects AdamW + LLRD.
         let dir = TestDir::new("auto-vit-transfer");
         let ckpt = dir.join("vit.folo");
         t.model_v2().unwrap().save(&ckpt).unwrap();
 
-        let transfer_cfg = TrainConfig {
-            epochs: 1,
-            batch: 2,
-            nbs: 2,
-            imgsz: 64,
-            device: "cpu".into(),
-            workers: 0,
-            ema: false,
-            augment: folo_data::AugmentConfig::none(),
-            ..TrainConfig::for_arch("folo2-s")
-        };
-        let t_xfer = Trainer::new(
-            transfer_cfg.clone(),
-            synthetic_data(4, &["circle"], 1, 0.5),
-            TrainOptions { weights: Some(ckpt.clone()), ..Default::default() },
-        )
-        .unwrap();
+        let t_xfer = build(base_cfg.clone(), Some(ckpt.clone()));
         assert_eq!(t_xfer.config().v2_vit_backbone.as_deref(), Some("vit_t"));
         assert_eq!((t_xfer.optimizer().kind, t_xfer.optimizer().lr0), (OptimKind::AdamW, AUTO_VIT_LR0));
-        let xfer_patch = t_xfer
-            .param_groups()
-            .iter()
-            .find(|g| g.params.iter().any(|(n, _)| n.starts_with("backbone.patch_embed.")))
-            .unwrap();
-        assert!((xfer_patch.base_lr - want_patch_lr).abs() < 1e-12);
+        assert!((patch_lr(&t_xfer) - want_patch_lr).abs() < 1e-12);
 
         // Explicit `backbone_lr_scale` override on transfer is respected (no default 0.85 decay injected).
-        let t_ov = Trainer::new(
-            TrainConfig { backbone_lr_scale: 0.2, ..transfer_cfg.clone() },
-            synthetic_data(4, &["circle"], 1, 0.5),
-            TrainOptions { weights: Some(ckpt.clone()), ..Default::default() },
-        )
-        .unwrap();
+        let t_ov = build(TrainConfig { backbone_lr_scale: 0.2, ..base_cfg.clone() }, Some(ckpt.clone()));
         assert_eq!(t_ov.optimizer().kind, OptimKind::AdamW);
-        let ov_patch = t_ov
-            .param_groups()
-            .iter()
-            .find(|g| g.params.iter().any(|(n, _)| n.starts_with("backbone.patch_embed.")))
-            .unwrap();
-        assert!((ov_patch.base_lr - AUTO_VIT_LR0 * 0.2).abs() < 1e-12);
+        assert!((patch_lr(&t_ov) - AUTO_VIT_LR0 * 0.2).abs() < 1e-12);
 
         // Explicit `weight_decay = 0.0005` and explicit `(1.0, 1.0)` LLRD disable auto substitution on transfer too.
-        let t_explicit = Trainer::new(
+        let t_explicit = build(
             TrainConfig {
                 weight_decay: 0.0005,
                 weight_decay_explicit: true,
                 backbone_lr_scale: 1.0,
                 backbone_layer_decay: 1.0,
                 backbone_lr_explicit: true,
-                ..transfer_cfg
+                ..base_cfg
             },
-            synthetic_data(4, &["circle"], 1, 0.5),
-            TrainOptions { weights: Some(ckpt), ..Default::default() },
-        )
-        .unwrap();
+            Some(ckpt),
+        );
         let exp_decay = t_explicit.param_groups().iter().find(|g| g.name == "decay").unwrap();
         assert!((exp_decay.weight_decay - 0.0005).abs() < 1e-12);
-        let exp_patch = t_explicit
-            .param_groups()
-            .iter()
-            .find(|g| g.params.iter().any(|(n, _)| n.starts_with("backbone.patch_embed.")))
-            .unwrap();
-        assert!((exp_patch.base_lr - AUTO_VIT_LR0).abs() < 1e-12);
+        assert!((patch_lr(&t_explicit) - AUTO_VIT_LR0).abs() < 1e-12);
     }
 }

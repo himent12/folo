@@ -514,75 +514,6 @@ impl<const LONGEST: u64> Warp for KalmanArea<LONGEST> {
 mod tests {
     use super::*;
 
-    struct RefKalman8 {
-        x: [f64; 8],
-        p: [[f64; 8]; 8],
-    }
-
-    impl RefKalman8 {
-        fn from_bbox(b: Xyxy) -> Self {
-            let [cx, cy, a, h] = xyah(center_size(b));
-            let (sp, sv) = (2.0 * STD_WEIGHT_POS * h, 10.0 * STD_WEIGHT_VEL * h);
-            let stds = [sp, sp, 1e-2, sp, sv, sv, 1e-5, sv];
-            let mut p = [[0.0; 8]; 8];
-            for i in 0..8 {
-                p[i][i] = stds[i] * stds[i];
-            }
-            RefKalman8 { x: [cx, cy, a, h, 0.0, 0.0, 0.0, 0.0], p }
-        }
-
-        fn predict(&mut self, coasting: bool) {
-            if coasting || self.x[3] + self.x[7] <= 1e-3 {
-                self.x[7] = 0.0;
-            }
-            let h_ref = self.x[3].max(1.0);
-            let (qp, qv) = (STD_WEIGHT_POS * h_ref, STD_WEIGHT_VEL * h_ref);
-            let q_stds = [qp, qp, 1e-2, qp, qv, qv, 1e-5, qv];
-            let mut f = [[0.0; 8]; 8];
-            for (i, row) in f.iter_mut().enumerate() {
-                row[i] = 1.0;
-                if i < 4 {
-                    row[i + 4] = 1.0;
-                }
-            }
-            let (mut nx, mut fp, mut np) = ([0.0; 8], [[0.0; 8]; 8], [[0.0; 8]; 8]);
-            for i in 0..8 {
-                for j in 0..8 {
-                    nx[i] += f[i][j] * self.x[j];
-                    fp[i][j] = (0..8).map(|k| f[i][k] * self.p[k][j]).sum();
-                }
-            }
-            for i in 0..8 {
-                for j in 0..8 {
-                    np[i][j] = (0..8).map(|k| fp[i][k] * f[j][k]).sum();
-                }
-                np[i][i] += q_stds[i] * q_stds[i];
-            }
-            (self.x, self.p) = (nx, np);
-        }
-
-        fn update(&mut self, b: Xyxy) {
-            let (z, r) = (xyah(center_size(b)), STD_WEIGHT_POS * self.x[3].max(1.0));
-            let r_stds = [r, r, 1e-1, r];
-            let mut k = [[0.0; 4]; 8];
-            for j in 0..4 {
-                let s_jj = self.p[j][j] + r_stds[j] * r_stds[j];
-                for i in 0..8 {
-                    k[i][j] = self.p[i][j] / s_jj;
-                }
-            }
-            let innov: [f64; 4] = std::array::from_fn(|j| z[j] - self.x[j]);
-            let mut np = self.p;
-            for i in 0..8 {
-                self.x[i] += (0..4).map(|j| k[i][j] * innov[j]).sum::<f64>();
-                for j in 0..8 {
-                    np[i][j] -= (0..4).map(|m| k[i][m] * self.p[m][j]).sum::<f64>();
-                }
-            }
-            self.p = np;
-        }
-    }
-
     #[test]
     fn decoupled_kalman_matches_full_8x8_matrix_reference_across_steps() {
         let obs: Vec<Xyxy> = (0..7)
@@ -591,12 +522,27 @@ mod tests {
                 Xyxy::new(70.0 + dx, 60.0 + dy, 130.0 + dx, 140.0 + dy)
             })
             .collect();
-        let (mut fast, mut ref8) = (KalmanBox::from_bbox(obs[0]), RefKalman8::from_bbox(obs[0]));
+        let mut fast = KalmanBox::from_bbox(obs[0]);
+        let z0 = xyah(center_size(obs[0]));
+        let (sp, sv) = (2.0 * STD_WEIGHT_POS * z0[3], 10.0 * STD_WEIGHT_VEL * z0[3]);
+        let mut ref8 = Dense::<8, 4>::new(z0, [sp, sp, 1e-2, sp, sv, sv, 1e-5, sv]);
+        let step = |f: &mut KalmanBox, r: &mut Dense<8, 4>, coasting: bool| {
+            f.predict(coasting);
+            if coasting || r.x[3] + r.x[7] <= 1e-3 {
+                r.x[7] = 0.0;
+            }
+            let h = r.x[3].max(1.0);
+            let (qp, qv) = (STD_WEIGHT_POS * h, STD_WEIGHT_VEL * h);
+            r.predict([qp, qp, 1e-2, qp, qv, qv, 1e-5, qv]);
+        };
+        let meas = |f: &mut KalmanBox, r: &mut Dense<8, 4>, z: Xyxy| {
+            f.update(z);
+            let s = STD_WEIGHT_POS * r.x[3].max(1.0);
+            r.update(xyah(center_size(z)), [s, s, 1e-1, s]);
+        };
         for &z in &obs[1..] {
-            fast.predict(false);
-            ref8.predict(false);
-            fast.update(z);
-            ref8.update(z);
+            step(&mut fast, &mut ref8, false);
+            meas(&mut fast, &mut ref8, z);
             for (idx, k1d) in fast.dims.iter().enumerate() {
                 assert!((k1d.pos - ref8.x[idx]).abs() < 1e-10 && (k1d.vel - ref8.x[idx + 4]).abs() < 1e-10);
                 assert!(
@@ -606,14 +552,10 @@ mod tests {
                 );
             }
         }
-        fast.predict(false);
-        ref8.predict(false);
+        step(&mut fast, &mut ref8, false);
         assert!((fast.dims[0].pos - ref8.x[0]).abs() < 1e-10 && (fast.dims[0].pos - 168.02).abs() < 0.05);
-        fast.predict(true);
-        ref8.predict(true);
-        let z2 = Xyxy::new(145.0, 68.0, 205.0, 148.0);
-        fast.update(z2);
-        ref8.update(z2);
+        step(&mut fast, &mut ref8, true);
+        meas(&mut fast, &mut ref8, Xyxy::new(145.0, 68.0, 205.0, 148.0));
         let cx = fast.dims[0];
         assert!(
             (cx.pos - ref8.x[0]).abs() < 1e-10

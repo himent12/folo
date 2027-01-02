@@ -30,17 +30,13 @@ pub mod vit_backbone;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
 use folo_nn::{ConvBnAct, Error, Forward, Mode, Module, ModuleList, Result};
 
 use crate::decode::Anchors;
-use crate::model::blocks::{Init, Sppf, impl_fuse, impl_module_children};
+use crate::model::blocks::{Sppf, impl_fuse, impl_module_children};
 use crate::model::init::LayerInit;
-use crate::model::{
-    HeadMode, clone_active_int8, copy_for_fusing, copy_named_tensors, finalize_eval_clone,
-    impl_detector_common, quant, validate_set_int8,
-};
+use crate::model::{HeadMode, impl_detector_common, quant, run_in_pool_if_cpu, validate_set_int8};
 
 pub use aifi::{AifiBlock, build_2d_sincos_pe_vec, default_aifi_heads};
 pub use area_attn::{AreaAttentionBlock, DEFAULT_AREA_ATTN_AREAS, default_area_heads, effective_areas};
@@ -226,17 +222,6 @@ pub struct FoloV2Model {
 }
 
 impl FoloV2Model {
-    /// Build a FOLO v2 model from `config` using seed `0`.
-    pub fn new(config: FoloV2Config) -> Result<Self> {
-        Self::with_rng(config, &mut Rng::seed(0))
-    }
-
-    /// Build a FOLO v2 model from `config`, drawing initial weights deterministically from `rng`.
-    pub fn with_rng(config: FoloV2Config, rng: &mut Rng) -> Result<Self> {
-        let init = Init { rng, bn_eps: config.bn_eps, bn_momentum: config.bn_momentum };
-        Self::build(config, &mut LayerInit::Seeded(init))
-    }
-
     pub(super) fn build(config: FoloV2Config, i: &mut LayerInit) -> Result<Self> {
         config.validate()?;
         let s = ScalingV2::of(&config);
@@ -366,24 +351,6 @@ impl FoloV2Model {
         })
     }
 
-    /// Detection head strides `[8, 16, 32]`.
-    pub fn strides(&self) -> [u32; 3] {
-        self.config.strides
-    }
-
-    /// Channel widths `[C_P3, C_P4, C_P5]` of the three neck feature maps entering the detection head.
-    pub fn neck_channels(&self) -> [usize; 3] {
-        let s = ScalingV2::of(&self.config);
-        [s.ch(256), s.ch(512), s.ch(1024)]
-    }
-
-    /// Channel widths `[C_P3, C_P4, C_P5]` of the three backbone feature maps (`stage3`,
-    /// `stage4`/`area_attn`, `stage5`/`sppf`/`hyper`/`aifi`) entering the neck.
-    pub fn backbone_channels(&self) -> [usize; 3] {
-        let s = ScalingV2::of(&self.config);
-        [s.ch(512), s.ch(512), s.ch(1024)]
-    }
-
     /// Whether the model has the one-to-one (`PeakSuppress`) head branch.
     pub fn has_o2o(&self) -> bool {
         self.head.o2o_cls.is_some()
@@ -406,47 +373,6 @@ impl FoloV2Model {
     /// Whether per-block gradient checkpointing is active on the backbone (`false` on CNN models).
     pub fn grad_checkpoint(&self) -> bool {
         self.backbone.grad_checkpoint()
-    }
-
-    fn clone_fused_eval(&self, to_cpu_f32: bool, ctx: &str) -> Result<Self> {
-        let mut clone = FoloV2Model::new(self.config.clone())?;
-        clone.classes = self.classes.clone();
-        clone.imgsz = self.imgsz;
-        clone.set_coco_fit(self.coco_fit());
-        *clone.tables.get_mut().unwrap() = self.embedded_tables();
-        clone.head_mode = self.head_mode;
-        clone.head.o2o_detach = self.head.o2o_detach;
-        if self.fused {
-            clone.fuse()?;
-        }
-        let (dev, dtype) = (self.device(), self.dtype());
-        if to_cpu_f32 {
-            copy_named_tensors(self, &clone, ctx, true)?;
-            clone.fuse()?;
-        } else if self.fused {
-            clone.to_dtype(dtype)?;
-            clone.to_device(dev)?;
-            copy_named_tensors(self, &clone, ctx, false)?;
-        } else {
-            if dev.is_cpu() {
-                clone.to_dtype(dtype)?;
-                copy_named_tensors(self, &clone, ctx, false)?;
-                clone.to_dtype(DType::F32)?;
-            } else {
-                copy_for_fusing(self, &clone, ctx)?;
-            }
-            clone.fuse()?;
-            clone.to_dtype(dtype)?;
-            clone.to_device(dev)?;
-        }
-        clone.int8 = clone_active_int8(&clone, self.active_int8());
-        finalize_eval_clone(&clone);
-        Ok(clone)
-    }
-
-    /// Return a detached, eval-mode, fused clone on the same device and dtype without mutating `self`.
-    pub fn fused_eval_clone(&self) -> Result<Self> {
-        self.clone_fused_eval(false, "FoloV2Model::fused_eval_clone")
     }
 
     /// Return a detached, eval-mode, fused CPU `F32` clone without mutating `self`.
@@ -473,23 +399,6 @@ impl FoloV2Model {
             |c, x| quant::FakeQuant::new(c).features_v2(self, x).map(|_| ()),
         )?;
         Ok(())
-    }
-
-    /// Forward pass reading a pre-packed `[b, h, w]` `u32` `[R, G, B, 0]` canvas straight into the direct `u8`
-    /// int8 stem using an already-validated [`quant::Int8Plan`].
-    pub(crate) fn forward_rgb0_u8_with_plan(
-        &self,
-        plan: &quant::Int8Plan,
-        rgb0: &[u32],
-        b: usize,
-        h: usize,
-        w: usize,
-    ) -> Result<HeadOutputV2> {
-        self.check_hw(b, h, w)?;
-        folo_core::cpu::in_pool(|| {
-            let feats = quant::exec::features_v2_rgb0_u8(self, plan, rgb0, b, h, w)?;
-            self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, self.head_mode)
-        })
     }
 
     /// Compute the three head-input feature maps `[P3_head, P4_head, P5_head]`.
@@ -629,8 +538,7 @@ impl FoloV2Model {
         } else {
             (self.head.forward_with_cross_features_and_aux(feats, false)?, None)
         };
-        let mut sparse_out = SparseTrainOutputs::default();
-        let (active_mode, box_raw, cls_raw, iou_raw, o2o) = if self.is_training() {
+        if self.is_training() {
             let (b_ref, c_ref, i_ref, o2o_ref, sp_out) = self.apply_sparse_train_with_ctx(
                 feats,
                 b_raw,
@@ -642,34 +550,26 @@ impl FoloV2Model {
                 w,
                 sparse_ctx,
             )?;
-            sparse_out = sp_out;
-            (HeadMode::O2m, b_ref, c_ref, i_ref, o2o_ref)
-        } else if self.head_mode == HeadMode::O2o {
-            let shared = (!self.head.fdr.as_ref().is_some_and(|f| f.cls_proj.is_some())).then_some(&b_raw);
-            if let Some((ob, oc, oi)) = self.head.forward_o2o(feats, shared)? {
-                let (ob, oc, oi) = self.apply_sparse_eval(feats, ob, oc, oi.or(i_raw), h, w)?;
-                (HeadMode::O2o, ob, oc, oi, None)
-            } else {
-                let (b_raw, c_raw, i_raw) = self.apply_sparse_eval(feats, b_raw, c_raw, i_raw, h, w)?;
-                (HeadMode::O2m, b_raw, c_raw, i_raw, None)
-            }
-        } else {
-            let (b_raw, c_raw, i_raw) = self.apply_sparse_eval(feats, b_raw, c_raw, i_raw, h, w)?;
-            (HeadMode::O2m, b_raw, c_raw, i_raw, None)
-        };
-        Ok((
-            self.make_head_output_with_aux(
-                box_raw,
-                cls_raw,
-                iou_raw,
+            let out = self.make_head_output_with_aux(
+                b_ref,
+                c_ref,
+                i_ref,
                 aux_box_raw,
-                active_mode,
-                o2o,
+                HeadMode::O2m,
+                o2o_ref,
                 self.anchors(h, w),
-            ),
-            cross,
-            sparse_out,
-        ))
+            );
+            return Ok((out, cross, sp_out));
+        }
+        let shared = (!self.head.fdr.as_ref().is_some_and(|f| f.cls_proj.is_some())).then_some(&b_raw);
+        let (mode, b, c, i) = if self.head_mode == HeadMode::O2o
+            && let Some((ob, oc, oi)) = self.head.forward_o2o(feats, shared)?
+        {
+            (HeadMode::O2o, ob, oc, oi.or(i_raw))
+        } else {
+            (HeadMode::O2m, b_raw, c_raw, i_raw)
+        };
+        Ok((self.finish_eval_head(feats, h, w, mode, b, c, i)?, cross, SparseTrainOutputs::default()))
     }
 
     fn cross_head_from_features(
@@ -695,7 +595,7 @@ impl FoloV2Model {
                 self.cross_head_from_features([&pyramid[0], &pyramid[1], &pyramid[2]], h, w)?;
             Ok((out, pyramid, cross))
         };
-        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
+        run_in_pool_if_cpu(x.device(), run)
     }
 
     /// Run the detector forward pass in one pass, returning [`TrainingTapsV2`] with backbone `[P3, P4, P5]`
@@ -715,7 +615,7 @@ impl FoloV2Model {
             };
             Ok(TrainingTapsV2 { output, neck_pyramid, backbone_taps, cross_features })
         };
-        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
+        run_in_pool_if_cpu(x.device(), run)
     }
 
     /// Run this frozen teacher model's `o2m` head tail (`box.conv1 -> box.out` and `cls.conv0 -> cls.out`)
@@ -736,7 +636,7 @@ impl FoloV2Model {
             }
             Ok(self.make_head_output(box_raw, cls_raw, None, HeadMode::O2m, None, anchors))
         };
-        if feats.box_feats[0].device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
+        run_in_pool_if_cpu(feats.box_feats[0].device(), run)
     }
 
     /// Run the full detector forward pass on `[B, in_channels, H, W]` (`H, W` positive multiples of 32).
@@ -779,7 +679,7 @@ impl FoloV2Model {
             let out = self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, mode)?;
             Ok((out, with_pyramid.then_some(feats)))
         };
-        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
+        run_in_pool_if_cpu(x.device(), run)
     }
 
     /// Pre-populate and collect every inference-only cached tensor (`AifiBlock` 2-D sinusoidal PE,
@@ -904,6 +804,21 @@ impl FoloV2Model {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn finish_eval_head(
+        &self,
+        feats: [&Tensor; 3],
+        h: usize,
+        w: usize,
+        mode: HeadMode,
+        b_raw: Tensor,
+        c_raw: Tensor,
+        i_raw: Option<Tensor>,
+    ) -> Result<HeadOutputV2> {
+        let (b, c, i) = self.apply_sparse_eval(feats, b_raw, c_raw, i_raw, h, w)?;
+        Ok(self.make_head_output(b, c, i, mode, None, self.anchors(h, w)))
+    }
+
     pub(super) fn head_from_features_with_sparse(
         &self,
         feats: [&Tensor; 3],
@@ -912,36 +827,22 @@ impl FoloV2Model {
         mode: HeadMode,
         sparse_ctx: Option<&SparseTrainContext<'_>>,
     ) -> Result<(HeadOutputV2, SparseTrainOutputs)> {
-        let mut sparse_out = SparseTrainOutputs::default();
-        let (active_mode, box_raw, cls_raw, iou_raw, aux_box_raw, o2o) = if self.is_training() {
+        if self.is_training() {
             let ((b_raw, c_raw, i_raw, mut aux), o2o) =
                 self.head.forward_train(feats, self.head.fdr.is_some())?;
-            let (b_ref, c_ref, i_ref, o2o_ref, sp_out) = self
+            let (b, c, i, o2o, sp_out) = self
                 .apply_sparse_train_with_ctx(feats, b_raw, c_raw, i_raw, &mut aux, o2o, h, w, sparse_ctx)?;
-            sparse_out = sp_out;
-            (HeadMode::O2m, b_ref, c_ref, i_ref, aux, o2o_ref)
-        } else if mode == HeadMode::O2o
-            && let Some((b_raw, c_raw, i_raw)) = self.head.forward_o2o(feats, None)?
+            let out = self.make_head_output_with_aux(b, c, i, aux, HeadMode::O2m, o2o, self.anchors(h, w));
+            return Ok((out, sp_out));
+        }
+        let (mode, (b, c, i)) = if mode == HeadMode::O2o
+            && let Some(o) = self.head.forward_o2o(feats, None)?
         {
-            let (b_raw, c_raw, i_raw) = self.apply_sparse_eval(feats, b_raw, c_raw, i_raw, h, w)?;
-            (HeadMode::O2o, b_raw, c_raw, i_raw, Vec::new(), None)
+            (HeadMode::O2o, o)
         } else {
-            let (b_raw, c_raw, i_raw) = self.head.forward(feats)?;
-            let (b_raw, c_raw, i_raw) = self.apply_sparse_eval(feats, b_raw, c_raw, i_raw, h, w)?;
-            (HeadMode::O2m, b_raw, c_raw, i_raw, Vec::new(), None)
+            (HeadMode::O2m, self.head.forward(feats)?)
         };
-        Ok((
-            self.make_head_output_with_aux(
-                box_raw,
-                cls_raw,
-                iou_raw,
-                aux_box_raw,
-                active_mode,
-                o2o,
-                self.anchors(h, w),
-            ),
-            sparse_out,
-        ))
+        Ok((self.finish_eval_head(feats, h, w, mode, b, c, i)?, SparseTrainOutputs::default()))
     }
 
     fn head_from_features(
@@ -958,10 +859,13 @@ impl FoloV2Model {
 impl_detector_common!(
     FoloV2Model,
     cfg: FoloV2Config,
+    scaling: ScalingV2,
     out: HeadOutputV2,
     prefix: "folo2",
     stem_name: "backbone.stem.conv",
     fwd_label: "FoloV2Model::forward",
+    clone_ctx: "FoloV2Model::fused_eval_clone",
+    is_v2: true,
     candidate_requirements: ("eval-mode model (CPU F32 or GPU)", "CPU F32 eval-mode model"),
     weight: |s| s.backbone.first_weight(),
     features_fn: |s, x| s.forward_features(x),

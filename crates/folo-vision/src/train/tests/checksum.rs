@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-use folo_data::{BBox, CacheMode, Sample, Split};
+use folo_data::{CacheMode, Sample};
 use folo_nn::io::{DATA_CRC_KEY, EMA_CRC_KEY, ModelFile};
 use folo_test_support::TestDir;
 
@@ -15,13 +15,12 @@ fn data() -> TrainData {
 /// Trains one more epoch in `dir` and returns its `last.folo`.
 fn one_epoch(dir: &Path) -> Vec<u8> {
     let last = dir.join("weights/last.folo");
-    let opts = TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() };
     // A time limit that is over at once ends the run after the epoch.
     let mut t = if last.is_file() {
-        Trainer::resume(&last, data(), opts, ResumeOverrides::default()).unwrap()
+        resume_plain(&last, data(), opts_dir(dir)).unwrap()
     } else {
         let cfg = TrainConfig { epochs: 3, max_time_secs: Some(1e-9), ..small_cfg(OptimizerChoice::Adamw) };
-        Trainer::new(cfg, data(), opts).unwrap()
+        Trainer::new(cfg, data(), opts_dir(dir)).unwrap()
     };
     t.run().unwrap();
     std::fs::read(last).unwrap()
@@ -29,9 +28,8 @@ fn one_epoch(dir: &Path) -> Vec<u8> {
 
 /// The message of a resume on one device. One on two devices has to say the same.
 fn refused(path: &Path) -> String {
-    let (opts, over) = (TrainOptions::default, ResumeOverrides::default);
-    let one = Trainer::resume(path, data(), opts(), over()).err().expect("refused");
-    let two = LocalSwarmTrainer::resume(path, vec![Device::Cpu; 2], data(), opts(), over()).err().unwrap();
+    let one = resume_plain(path, data(), TrainOptions::default()).err().expect("refused");
+    let two = swarm_resume(path, vec![Device::Cpu; 2], data(), TrainOptions::default()).err().unwrap();
     assert_eq!((one.code(), one.summary()), ("invalid_weights", two.summary()));
     one.summary()
 }
@@ -106,7 +104,7 @@ fn a_checkpoint_with_other_tensors_than_it_was_written_with_is_refused() {
 
     // A file of an older FOLO has no checksum, so nothing is checked.
     std::fs::write(&last, &without).unwrap();
-    Trainer::resume(&last, data(), TrainOptions::default(), ResumeOverrides::default()).unwrap();
+    resume_plain(&last, data(), TrainOptions::default()).unwrap();
 }
 
 /// Training images whose first size lookup puts the file `from` in the place of `to`.
@@ -115,21 +113,12 @@ struct Replaces {
     files: Mutex<Option<(PathBuf, PathBuf)>>,
 }
 
-impl Dataset for Replaces {
+delegate_dataset!(Replaces, images {
     fn len(&self) -> usize {
         self.images.len()
     }
     fn get(&self, index: usize) -> folo_data::Result<Sample> {
         self.images.get(index)
-    }
-    fn boxes(&self, index: usize) -> &[BBox] {
-        self.images.boxes(index)
-    }
-    fn class_names(&self) -> &[String] {
-        self.images.class_names()
-    }
-    fn split(&self) -> Split {
-        self.images.split()
     }
     fn image_size(&self, index: usize) -> Option<(u32, u32)> {
         if let Some((from, to)) = self.files.lock().unwrap().take() {
@@ -137,7 +126,7 @@ impl Dataset for Replaces {
         }
         self.images.image_size(index)
     }
-}
+});
 
 /// A local swarm reads the checkpoint, prepares the RAM cache, and builds its workers only then.
 #[test]
@@ -166,7 +155,7 @@ fn a_checkpoint_replaced_before_the_workers_load_it_is_refused() {
         let files = Mutex::new(Some((new.clone(), last.clone())));
         let data = TrainData { train: Arc::new(Replaces { images: data.train, files }), ..data };
         let opts = TrainOptions { cache: CacheMode::Ram, ..TrainOptions::default() };
-        let resumed = LocalSwarmTrainer::resume(&last, workers(), data, opts, ResumeOverrides::default());
+        let resumed = swarm_resume(&last, workers(), data, opts);
         assert!(!new.exists(), "the file was not replaced");
         match says {
             Some(why) => {

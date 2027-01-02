@@ -222,34 +222,29 @@ impl DistillAdapters {
         self.has_vfm_p5() || self.has_vfm_p4() || self.has_vfm_p3()
     }
 
+    fn project_vfm(conv: &Option<Conv2d>, x: &Tensor, level: &str) -> Result<Tensor> {
+        let Some(conv) = conv else {
+            return Err(Error::Invalid(format!(
+                "DistillAdapters::project_vfm_{level}: VFM {} adapter is not enabled",
+                level.to_ascii_uppercase()
+            )));
+        };
+        forward_adapter_conv(conv, x)
+    }
+
     /// Project student P5 features (`[B, C_P5, H/32, W/32]`) into VFM channel space `[B, C_vfm, H/32, W/32]`.
     pub fn project_vfm_p5(&self, p5: &Tensor) -> Result<Tensor> {
-        let Some(conv) = &self.vfm_p5 else {
-            return Err(Error::Invalid(
-                "DistillAdapters::project_vfm_p5: VFM P5 adapter is not enabled".into(),
-            ));
-        };
-        forward_adapter_conv(conv, p5)
+        Self::project_vfm(&self.vfm_p5, p5, "p5")
     }
 
     /// Project student P4 features (`[B, C_P4, H/16, W/16]`) into VFM channel space `[B, C_vfm, H/16, W/16]`.
     pub fn project_vfm_p4(&self, p4: &Tensor) -> Result<Tensor> {
-        let Some(conv) = &self.vfm_p4 else {
-            return Err(Error::Invalid(
-                "DistillAdapters::project_vfm_p4: VFM P4 adapter is not enabled".into(),
-            ));
-        };
-        forward_adapter_conv(conv, p4)
+        Self::project_vfm(&self.vfm_p4, p4, "p4")
     }
 
     /// Project student P3 features into the VFM channel space at stride 8.
     pub fn project_vfm_p3(&self, p3: &Tensor) -> Result<Tensor> {
-        let Some(conv) = &self.vfm_p3 else {
-            return Err(Error::Invalid(
-                "DistillAdapters::project_vfm_p3: VFM P3 adapter is not enabled".into(),
-            ));
-        };
-        forward_adapter_conv(conv, p3)
+        Self::project_vfm(&self.vfm_p3, p3, "p3")
     }
 
     /// Project student `[P3, P4, P5]` neck features into teacher neck channel widths for [`super::cwd_loss`].

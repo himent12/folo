@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use super::{
     FoloObbModel, ObbEvaluator, ObbLossConfig, ObbLossItems, ObbNmsConfig, ObbReport, obb_training_loss,
 };
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::task_head::BatchLoss;
-use crate::tasks::fit::{FitConfig, Fitter};
+use crate::tasks::fit::{FitConfig, Fitter, check_class_count, fitter_accessors};
 
 /// Settings of an OBB training run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -66,12 +66,8 @@ impl ObbTrainer {
     /// A trainer for batches like `loader`'s.
     pub fn new(model: FoloObbModel, cfg: ObbTrainConfig, loader: &ObbLoader) -> Result<Self> {
         cfg.loss.validate()?;
-        if model.is_fused() {
-            return Err(Error::Config(
-                "a fused OBB model cannot be trained; load the unfused weights".into(),
-            ));
-        }
-        check_class_count(&model, loader)?;
+        config_error_if!(model.is_fused(), "a fused OBB model cannot be trained; load the unfused weights");
+        check_class_count(model.num_classes(), loader.source().class_names().len())?;
         let device = model.device();
         let batch = loader.config().batch_size.min(loader.source().len());
         let mut fitter = Fitter::new(model, FoloObbModel::twin, cfg.fit, batch, loader.num_batches())?;
@@ -79,10 +75,7 @@ impl ObbTrainer {
         Ok(ObbTrainer { fitter, loss: cfg.loss, device })
     }
 
-    /// The model being trained.
-    pub fn model(&self) -> &FoloObbModel {
-        self.fitter.model()
-    }
+    fitter_accessors!("ObbTrainer", FoloObbModel, ObbLoader, ObbEpochReport);
 
     /// Learns from one batch and returns its loss terms. The weights change once enough batches have been seen
     /// ([`FitConfig::nominal_batch`]). Call [`ObbTrainer::end_epoch`] after the last batch of an epoch.
@@ -100,12 +93,6 @@ impl ObbTrainer {
         })
     }
 
-    /// Ends an epoch of [`ObbTrainer::train_step`]s: learns from the batches that still wait for more, and counts the
-    /// epoch. [`ObbTrainer::train_epoch`] and [`ObbTrainer::fit`] do this themselves.
-    pub fn end_epoch(&mut self) -> Result<()> {
-        self.fitter.end_epoch()
-    }
-
     /// Trains on every batch of the next epoch and returns the mean loss terms.
     pub fn train_epoch(&mut self, loader: &ObbLoader) -> Result<ObbLossItems> {
         let (mut sum, mut n) = (ObbLossItems::default(), 0u32);
@@ -117,45 +104,19 @@ impl ObbTrainer {
         Ok(sum.zip(sum, |a, _| a / n.max(1) as f32))
     }
 
-    /// Runs `f` on the model that [`ObbTrainer::into_model`] would give now, in evaluation mode: the averaged weights,
-    /// or the trained ones without averaging. To save or test it during a run.
-    pub fn with_averaged<R>(&self, f: impl FnOnce(&FoloObbModel) -> Result<R>) -> Result<R> {
-        self.fitter.evaluate(f)
-    }
-
     /// Rotated mAP of the averaged weights (or of the model itself without averaging).
     pub fn validate(&self, loader: &ObbLoader) -> Result<ObbReport> {
         self.with_averaged(|m| evaluate_obb(m, loader, &ObbNmsConfig::eval()))
-    }
-
-    /// Trains the remaining epochs, validating after each when `val` is given, and calls `on_epoch` with the results.
-    pub fn fit(
-        &mut self,
-        train: &ObbLoader,
-        val: Option<&ObbLoader>,
-        mut on_epoch: impl FnMut(&ObbEpochReport),
-    ) -> Result<()> {
-        while self.fitter.epoch() < self.fitter.cfg.epochs {
-            let epoch = self.fitter.epoch();
-            let loss = self.train_epoch(train)?;
-            let val = val.map(|v| self.validate(v)).transpose()?;
-            on_epoch(&ObbEpochReport { epoch, loss, val });
-        }
-        Ok(())
-    }
-
-    /// The trained model in evaluation mode, with the averaged weights when averaging was on.
-    pub fn into_model(self) -> Result<FoloObbModel> {
-        self.fitter.into_model()
     }
 }
 
 /// Rotated mAP of `model` on every batch of `loader`, measured in input pixels. The model must be in evaluation mode.
 pub fn evaluate_obb(model: &FoloObbModel, loader: &ObbLoader, nms: &ObbNmsConfig) -> Result<ObbReport> {
-    if model.mode().is_some_and(|m| m.is_training()) {
-        return Err(Error::Config("put the model in evaluation mode before validating it".into()));
-    }
-    check_class_count(model, loader)?;
+    config_error_if!(
+        model.mode().is_some_and(|m| m.is_training()),
+        "put the model in evaluation mode before validating it"
+    );
+    check_class_count(model.num_classes(), loader.source().class_names().len())?;
     let _g = no_grad();
     let mut eval = ObbEvaluator::new(model.num_classes());
     for batch in loader.epoch(0) {
@@ -166,12 +127,4 @@ pub fn evaluate_obb(model: &FoloObbModel, loader: &ObbLoader, nms: &ObbNmsConfig
         }
     }
     Ok(eval.compute())
-}
-
-fn check_class_count(model: &FoloObbModel, loader: &ObbLoader) -> Result<()> {
-    let (ours, theirs) = (model.num_classes(), loader.source().class_names().len());
-    if ours != theirs {
-        return Err(Error::Dataset(format!("the model has {ours} classes and the dataset {theirs}")));
-    }
-    Ok(())
 }

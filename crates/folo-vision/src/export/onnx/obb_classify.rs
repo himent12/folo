@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::f32::consts::PI;
 
-use folo_nn::Module;
-use folo_nn::io::{FileMetadata, ModelConfig};
+use folo_nn::io::FileMetadata;
+use folo_nn::{Module, NamedTensor};
 
 use super::graph::Graph;
 use super::proto::{DataType, Dim};
@@ -31,8 +31,11 @@ impl FoloObbModel {
 
     /// [`FoloObbModel::to_onnx`] with independent dynamic axes.
     pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-        let mut task = TaskGraph::new(self, self.is_fused(), &self.config()?, opts, axes)?;
-        let (g, cfg, mode) = (&mut task.g, self.config()?, self.head_mode());
+        let cfg = self.config()?;
+        let max_stride = *cfg.strides.iter().max().expect("three strides");
+        let mut task = TaskGraph::new(self, self.is_fused(), max_stride, cfg.in_channels, opts, axes, None)?;
+        let (b, elem) = (task.take_batch(), task.elem);
+        let (g, mode) = (&mut task.g, self.head_mode());
         let (feats, head) = match &self.detector {
             Detector::V1(m) => {
                 let feats = g.body(m, INPUT, false)?;
@@ -61,7 +64,6 @@ impl FoloObbModel {
         let anchors =
             (!axes.hw).then(|| crate::decode::make_anchors(opts.height, opts.width, &cfg.strides, 0.5));
         let a = anchors.as_ref().map_or(Dim::Param("anchors".into()), |a| Dim::Value(a.len()));
-        let (b, elem) = (task.batch.clone(), task.elem);
         let outputs = if opts.decode {
             let dist = g.distances(reg_max, &head.boxes);
             let (points, strides) = g.anchors(&cfg.strides, anchors.as_ref(), &feats);
@@ -106,7 +108,16 @@ impl FoloObbModel {
             (true, false) => "decoded",
             (true, true) => "end2end",
         };
-        task.finish(self, self.metadata()?, self.classes(), outputs, kind, unused, extra)
+        task.finish(
+            self,
+            || Ok(self.metadata()?),
+            MetaFilter::KeepAll,
+            Some(self.classes()),
+            outputs,
+            kind,
+            unused,
+            extra,
+        )
     }
 }
 
@@ -119,7 +130,9 @@ impl FoloClassifier {
 
     /// [`FoloClassifier::to_onnx`] with independent dynamic axes.
     pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-        let mut task = TaskGraph::new(self, self.is_fused(), self.config(), opts, axes)?;
+        let cfg = self.config();
+        let max_stride = *cfg.strides.iter().max().expect("three strides");
+        let mut task = TaskGraph::new(self, self.is_fused(), max_stride, cfg.in_channels, opts, axes, None)?;
         let g = &mut task.g;
         let p5 = match &self.backbone {
             ClassifierBackbone::V1(b) => {
@@ -140,9 +153,18 @@ impl FoloClassifier {
         } else {
             g.op("Identity", name, &[&y]);
         }
-        let shape = vec![task.batch.clone(), Dim::Value(self.num_classes())];
+        let shape = vec![task.take_batch(), Dim::Value(self.num_classes())];
         let outputs = vec![onnx_val(name, DataType::Float, shape)];
-        task.finish(self, self.metadata()?, self.classes(), outputs, kind, |_| false, Vec::new())
+        task.finish(
+            self,
+            || Ok(self.metadata()?),
+            MetaFilter::KeepAll,
+            Some(self.classes()),
+            outputs,
+            kind,
+            |_| false,
+            Vec::new(),
+        )
     }
 }
 
@@ -174,52 +196,115 @@ impl Graph {
     }
 }
 
+/// Which caller-supplied `opts.metadata` keys a task ONNX exporter strips before merging model metadata.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MetaFilter {
+    /// Keep all caller metadata keys (OBB and classifier exporters).
+    KeepAll,
+    /// Strip `folo.classes`, `folo.imgsz`, and `folo.onnx.*` (depth exporter).
+    Depth,
+    /// Strip `folo.classes*`, `folo.imgsz*`, `folo.onnx.*`, and `folo.v2.*` (semseg exporter).
+    SemSeg,
+}
+
 /// A graph being built for a task model, with what every export writes around it.
-struct TaskGraph<'a> {
-    g: Graph,
+pub(super) struct TaskGraph<'a> {
+    /// Underlying ONNX graph builder.
+    pub(super) g: Graph,
     opts: &'a OnnxOptions,
     axes: DynamicAxes,
     input: OnnxValue,
-    batch: Dim,
-    elem: DataType,
+    /// Cached model tensors when `new` already enumerated them for BN validation.
+    tensors: Option<Vec<NamedTensor>>,
+    /// Batch dimension of the graph input, moved out once via [`Self::take_batch`] to avoid an extra clone.
+    batch: Option<Dim>,
+    /// Element dtype (`Float` or `Float16`) of the graph tensors.
+    pub(super) elem: DataType,
 }
 
 impl<'a> TaskGraph<'a> {
-    fn new(
+    /// Validate fusion and ONNX options and initialize the input value and graph builder.
+    ///
+    /// When `unfused_err` is `None`, also verifies no `.bn.` tensors remain and caches the tensor list for
+    /// [`Self::finish`]; when `Some(msg)`, checks `fused` only and returns `msg` if unfused.
+    pub(super) fn new(
         model: &dyn Module,
         fused: bool,
-        cfg: &ModelConfig,
+        max_stride: u32,
+        in_channels: usize,
         opts: &'a OnnxOptions,
         axes: DynamicAxes,
+        unfused_err: Option<&str>,
     ) -> Result<Self> {
-        if !fused || model.named_tensors().iter().any(|t| t.name.contains(".bn.")) {
-            return Err(Error::Unsupported("ONNX export needs a fused model: call fuse first".into()));
-        }
-        opts.validate(*cfg.strides.iter().max().expect("three strides"))?;
+        let tensors = match unfused_err {
+            Some(msg) => {
+                if !fused {
+                    return Err(Error::Unsupported(msg.into()));
+                }
+                None
+            }
+            None => {
+                let ts = if fused { Some(model.named_tensors()) } else { None };
+                if ts.as_ref().is_none_or(|ts| ts.iter().any(|t| t.name.contains(".bn."))) {
+                    return Err(Error::Unsupported(
+                        "ONNX export needs a fused model: call fuse first".into(),
+                    ));
+                }
+                ts
+            }
+        };
+        opts.validate(max_stride)?;
         let elem = if opts.half { DataType::Float16 } else { DataType::Float };
         let (batch, h, w) = axes.input_dims(opts);
-        let input = onnx_val(INPUT, elem, vec![batch.clone(), Dim::Value(cfg.in_channels), h, w]);
-        Ok(TaskGraph { g: Graph::new(elem), opts, axes, input, batch, elem })
+        let input = onnx_val(INPUT, elem, vec![batch.clone(), Dim::Value(in_channels), h, w]);
+        Ok(TaskGraph { g: Graph::new(elem), opts, axes, input, tensors, batch: Some(batch), elem })
     }
 
-    /// Checks that every tensor of the model is in the graph or `unused`, and adds the metadata.
+    /// Move out the batch dimension once for output shapes without cloning a dynamic `Dim::Param` a second time.
+    pub(super) fn take_batch(&mut self) -> Dim {
+        self.batch.take().expect("TaskGraph::take_batch called once")
+    }
+
+    /// Checks that every tensor of the model is in the graph or `unused`, then builds and merges metadata.
     #[allow(clippy::too_many_arguments)]
-    fn finish(
+    pub(super) fn finish(
         self,
         model: &dyn Module,
-        meta: FileMetadata,
-        classes: &[String],
+        meta: impl FnOnce() -> Result<FileMetadata>,
+        filter: MetaFilter,
+        classes: Option<&[String]>,
         outputs: Vec<OnnxValue>,
         kind: &str,
         unused: impl Fn(&str) -> bool,
         extra: Vec<(&str, String)>,
     ) -> Result<OnnxExport> {
         let (opts, axes) = (self.opts, self.axes);
-        check_mapped(&self.g, model.named_tensors(), unused)?;
+        let tensors = self.tensors.unwrap_or_else(|| model.named_tensors());
+        check_mapped(&self.g, tensors, unused)?;
+        let mut meta = meta()?;
         let mut m: BTreeMap<String, String> = opts.metadata.clone();
+        match filter {
+            MetaFilter::KeepAll => {}
+            MetaFilter::Depth => {
+                m.retain(|k, _| k != "folo.classes" && k != "folo.imgsz" && !k.starts_with("folo.onnx."));
+            }
+            MetaFilter::SemSeg => {
+                let owned = ["folo.classes", "folo.imgsz", "folo.onnx.", "folo.v2."];
+                m.retain(|k, _| !owned.iter().any(|o| k.starts_with(o)));
+            }
+        }
+        if filter != MetaFilter::KeepAll
+            && let FileMetadata::Custom(c) = &mut meta
+        {
+            c.dtype = if opts.half { folo_nn::io::FloatDType::F16 } else { folo_nn::io::FloatDType::F32 };
+        }
         m.extend(meta.to_map());
-        add_class_names(&mut m, classes);
-        m.insert("folo.dtype".into(), if opts.half { "F16" } else { "F32" }.into());
+        if let Some(classes) = classes {
+            add_class_names(&mut m, classes);
+        }
+        if filter == MetaFilter::KeepAll {
+            m.insert("folo.dtype".into(), if opts.half { "F16" } else { "F32" }.into());
+        }
         add_common_onnx_props(&mut m, opts, axes, kind, &outputs);
         m.extend(extra.into_iter().map(|(k, v)| (k.to_string(), v)));
         self.g.finish(self.input, outputs, m)

@@ -726,10 +726,14 @@ fn batched_validation_with_diagnostics_matches_batch_one() {
     );
 }
 
+fn batched_val_cfg(hflip: bool) -> ValConfig {
+    let cfg = val_cfg(64, 2, 2, 0.001, Some(12));
+    if hflip { cfg.with_tta_hflip(true) } else { cfg }
+}
+
 #[test]
 fn batched_hflip_validation_matches_batch_one() {
-    let cfg = val_cfg(64, 2, 2, 0.001, Some(12)).with_tta_hflip(true);
-    batch_parity(4, &cfg, |m, ds, cfg| {
+    batch_parity(4, &batched_val_cfg(true), |m, ds, cfg| {
         let r = validate_detector(m, ds, cfg).unwrap();
         (r.report, r.detections)
     });
@@ -737,7 +741,7 @@ fn batched_hflip_validation_matches_batch_one() {
 
 #[test]
 fn batched_edge_validation_matches_batch_one() {
-    batch_parity(4, &val_cfg(64, 2, 2, 0.001, Some(12)), |m, ds, cfg| {
+    batch_parity(4, &batched_val_cfg(false), |m, ds, cfg| {
         let r = validate_refined_edges_detector(m, ds, cfg).unwrap();
         (r.report, r.detections)
     });
@@ -745,8 +749,7 @@ fn batched_edge_validation_matches_batch_one() {
 
 #[test]
 fn batched_adaptive_pyramid_validation_matches_batch_one() {
-    let cfg = val_cfg(64, 2, 2, 0.001, Some(12)).with_tta_hflip(true);
-    batch_parity(4, &cfg, |m, ds, cfg| {
+    batch_parity(4, &batched_val_cfg(true), |m, ds, cfg| {
         let (r, full) = validate_adaptive_pyramid_detector(m, ds, cfg, [32, 64, 96, 128]).unwrap();
         (r.report, r.detections, full)
     });
@@ -754,8 +757,7 @@ fn batched_adaptive_pyramid_validation_matches_batch_one() {
 
 #[test]
 fn batched_adaptive_pair_validation_matches_batch_one() {
-    let cfg = val_cfg(64, 2, 2, 0.001, Some(12)).with_tta_hflip(true);
-    batch_parity(4, &cfg, |m, ds, cfg| {
+    batch_parity(4, &batched_val_cfg(true), |m, ds, cfg| {
         let (r, used) = validate_adaptive_pair_detector(m, ds, cfg, [32, 64, 96, 128]).unwrap();
         (r.report, r.detections, used)
     });

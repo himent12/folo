@@ -307,16 +307,12 @@ pub(super) fn unpack_device_assignment(
 ) -> Result<BatchAssignment> {
     let want_ignore = pseudo_ignore_below > 0.0 && targets.iter().any(|t| t.weights.is_some());
     let (picks, slots, dense) = if let Some(ctx) = folo_gpu::context_for(asg.picks.device()) {
-        if want_ignore {
-            let mut dl = folo_gpu::download_many(&ctx, &[&asg.picks, &asg.slots, &asg.dense])?;
-            let dense = dl.pop().expect("dense").to_vec::<u32>()?;
-            let slots = dl.pop().expect("slots").to_vec::<u32>()?;
-            (dl.pop().expect("picks").to_vec::<u32>()?, slots, Some(dense))
-        } else {
-            let mut dl = folo_gpu::download_many(&ctx, &[&asg.picks, &asg.slots])?;
-            let slots = dl.pop().expect("slots").to_vec::<u32>()?;
-            (dl.pop().expect("picks").to_vec::<u32>()?, slots, None)
-        }
+        let reqs: &[&Tensor] =
+            if want_ignore { &[&asg.picks, &asg.slots, &asg.dense] } else { &[&asg.picks, &asg.slots] };
+        let mut dl = folo_gpu::download_many(&ctx, reqs)?;
+        let dense = want_ignore.then(|| dl.pop().expect("dense").to_vec::<u32>()).transpose()?;
+        let slots = dl.pop().expect("slots").to_vec::<u32>()?;
+        (dl.pop().expect("picks").to_vec::<u32>()?, slots, dense)
     } else {
         (
             asg.picks.to_vec::<u32>()?,

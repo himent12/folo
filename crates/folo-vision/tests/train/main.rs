@@ -52,6 +52,14 @@ pub(crate) fn run_dir(name: &str) -> TestDir {
 pub(crate) fn resume(p: impl AsRef<Path>, td: TrainData, opts: TrainOptions) -> Trainer {
     Trainer::resume(p, td, opts, ResumeOverrides::default()).unwrap()
 }
+/// Build [`TrainOptions`] targeting `dir` and stopping cleanly after `after_epoch`.
+pub(crate) fn opts_stop(dir: &Path, after_epoch: u32) -> TrainOptions {
+    TrainOptions { after_epoch: Some(Box::new(StopAfter(after_epoch))), ..train_opts(Some(dir)).0 }
+}
+/// Read and parse a JSON file at `p`.
+pub(crate) fn read_json(p: impl AsRef<Path>) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+}
 
 // Compare the initial parameters with the state restored after the first epoch.
 #[track_caller]
@@ -248,8 +256,6 @@ fn micro_run_learns_checkpoints_and_resumes_bit_exactly() {
         epochs.len() == 2 && epochs.iter().all(|e| e.train_loss.total.is_finite() && e.val.map50.is_finite())
     );
 
-    let read_json =
-        |p| -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap() };
     let cfg_j = read_json(dir_a.join("config.json"));
     assert_eq!(
         (&cfg_j["optimizer"]["type"], &cfg_j["accumulate"]),
@@ -296,8 +302,14 @@ fn micro_run_learns_checkpoints_and_resumes_bit_exactly() {
             .all(|(t1, t2)| t1.name == t2.name && f32s(&t1.tensor) == f32s(&t2.tensor))
     );
 
-    let opts = TrainOptions { after_epoch: Some(Box::new(StopAfter(1))), ..train_opts(Some(&dir_b)).0 };
-    assert_eq!(Trainer::new(resume_config(), data(&ds), opts).unwrap().run().unwrap().epochs_completed, 1);
+    assert_eq!(
+        Trainer::new(resume_config(), data(&ds), opts_stop(&dir_b, 1))
+            .unwrap()
+            .run()
+            .unwrap()
+            .epochs_completed,
+        1
+    );
     let (opts, log_b2) = train_opts(Some(&dir_b));
     let mut b = resume(dir_b.join("weights/last.folo"), data(&ds), opts);
     assert_eq!((b.epochs_completed(), b.schedule().step()), (1, 3));
@@ -695,7 +707,7 @@ fn ema_window_resume_and_pc_pema_bit_exact_resume() {
         |dir: &Path| TrainOptions { weights: Some(start.path().to_path_buf()), ..train_opts(Some(dir)).0 };
     let (dir_a, dir_b) = (run_dir("ema-a"), run_dir("ema-b"));
     Trainer::new(cfg_ft.clone(), data(&ds), opts(&dir_a)).unwrap().run().unwrap();
-    let opts_b = TrainOptions { after_epoch: Some(Box::new(StopAfter(1))), ..opts(&dir_b) };
+    let opts_b = TrainOptions { weights: Some(start.path().to_path_buf()), ..opts_stop(&dir_b, 1) };
     Trainer::new(cfg_ft, data(&ds), opts_b).unwrap().run().unwrap();
     let knob = dir_b.join("knob.folo");
     patch_safetensors_meta(&dir_b.join("weights/last.folo"), &knob, |map| {

@@ -20,7 +20,7 @@ use folo_vision::model::quant;
 use folo_vision::model::v2::{
     DEFAULT_AREA_ATTN_AREAS, DEFAULT_IOU_FUSION_ALPHA, FoloBlock, HyperContext, LoopedFdrHead, ScalingV2,
 };
-use folo_vision::train::{AutoBatchRequest, estimate_training_footprint, forward_gflops};
+use folo_vision::train::{estimate_training_footprint, forward_gflops};
 use folo_vision::{Detector, TrainConfig};
 
 use crate::*;
@@ -28,6 +28,35 @@ use crate::*;
 const YOLO26N_FUSED_PARAMS: usize = 2_408_932;
 const YOLO26S_FUSED_PARAMS: usize = 9_500_000;
 const FOLO2L_FRONTIER_MAX_PARAMS: usize = 29_000_000;
+
+fn frontier_train_cfg(base: TrainConfig, aifi: usize) -> TrainConfig {
+    TrainConfig {
+        v2_wide_p5: Some(true),
+        v2_spatial_pe: Some(true),
+        v2_area_attn: Some(true),
+        v2_aifi_layers: Some(aifi),
+        v2_fdr_loops: Some(1),
+        v2_fdr_cls_ctx: Some(true),
+        v2_mhc_neck: Some(true),
+        ..base
+    }
+}
+
+fn active_fused_frontier(cfg: FoloV2Config, seed: u64, bn_hi: f32) -> FoloV2Model {
+    let mut m = v2_model(cfg, Some(seed));
+    randomize_bn_params(&m, seed + 1, (0.8, bn_hi), (-0.1, 0.1));
+    activate_frontier(&m, seed + 2, false);
+    m.fuse().unwrap();
+    m.eval();
+    m
+}
+
+fn hardware_gpu_ready() -> Option<(folo_gpu::GpuContext, Device)> {
+    folo_gpu::GpuContext::shared()
+        .ok()
+        .filter(|ctx| ctx.summary().device_type != "Cpu")
+        .and_then(|ctx| folo_gpu::init().ok().map(|dev| (ctx, dev)))
+}
 
 /// Compute exact fused GFLOPs (2 × MACs / 1e9) at `imgsz × imgsz` for a fused [`FoloV2Model`].
 fn v2_fused_gflops(m: &FoloV2Model, imgsz: usize) -> f64 {
@@ -212,19 +241,10 @@ fn folo2_frontier_params_gflops_serde_groups_and_footprint() {
     assert_eq!(FoloV2Config::from_model_config(&mc_full).unwrap(), full_cfg);
     let tcfg = TrainConfig {
         imgsz: 640,
-        v2_wide_p5: Some(true),
-        v2_spatial_pe: Some(true),
-        v2_area_attn: Some(true),
-        v2_aifi_layers: Some(2),
-        v2_fdr_loops: Some(1),
-        v2_fdr_cls_ctx: Some(true),
-        v2_mhc_neck: Some(true),
         v2_iou_head: Some(true),
-        ..TrainConfig::for_arch("folo2-n")
+        ..frontier_train_cfg(TrainConfig::for_arch("folo2-n"), 2)
     };
-    let req = AutoBatchRequest::from_train_config(&tcfg, 80, 16, None, None, None)
-        .unwrap()
-        .with_model_config(mc_full);
+    let req = auto_batch_req(&tcfg, 80, 16).with_model_config(mc_full);
     assert_eq!(estimate_training_footprint(&req).unwrap().model_params, m_full.num_parameters());
 }
 
@@ -317,17 +337,8 @@ fn frontier_fuse_parity_io_roundtrip_legacy_transfer_and_trainer_wiring() {
 
     // 3. Trainer::new wiring: fresh frontier TrainConfig (1 epoch run) + transfer inheritance.
     let ds_cfg = shapes_cfg(4, 2, 64, 12, &["circle", "square"]);
-    let tcfg = TrainConfig {
-        v2_wide_p5: Some(true),
-        v2_spatial_pe: Some(true),
-        v2_area_attn: Some(true),
-        v2_aifi_layers: Some(1),
-        v2_fdr_loops: Some(1),
-        v2_fdr_cls_ctx: Some(true),
-        v2_mhc_neck: Some(true),
-        ..tiny_v2(1, 2)
-    };
-    let (ckpt_mc, t_inh) = run_v2_train_and_inherit(&dir, tcfg, Some(unfused_path), &ds_cfg);
+    let (ckpt_mc, t_inh) =
+        run_v2_train_and_inherit(&dir, frontier_train_cfg(tiny_v2(1, 2), 1), Some(unfused_path), &ds_cfg);
     assert_eq!(
         (ckpt_mc.wide_p5, ckpt_mc.spatial_pe, ckpt_mc.area_attn, ckpt_mc.aifi_layers, ckpt_mc.fdr_cls_ctx),
         (Some(true), Some(true), Some(true), Some(1), Some(true))
@@ -341,11 +352,7 @@ fn frontier_fuse_parity_io_roundtrip_legacy_transfer_and_trainer_wiring() {
 
 #[test]
 fn frontier_int8_walk_calibration_and_fake_quant_parity() {
-    let mut m = v2_model(frontier_cfg("n", 4, 1), Some(404));
-    randomize_bn_params(&m, 405, (0.8, 1.2), (-0.1, 0.1));
-    activate_frontier(&m, 406, false);
-    m.fuse().unwrap();
-    m.eval();
+    let mut m = active_fused_frontier(frontier_cfg("n", 4, 1), 404, 1.2);
 
     let (imgs, x) =
         ([rand_img_tensor(1, 64, 64, 407), rand_img_tensor(1, 64, 64, 408)], rand_img_tensor(1, 64, 64, 409));
@@ -418,11 +425,7 @@ fn push_v2_onnx_quad(
 fn frontier_onnx_export_static_dynamic_o2o_half_and_ort_parity() {
     let dir = TestDir::new("v2-frontier-onnx");
     let cfg = frontier_cfg("n", 4, 2).with_head(HeadMode::O2o).with_iou_head(true);
-    let mut m = v2_model(cfg, Some(501));
-    randomize_bn_params(&m, 502, (0.8, 1.25), (-0.1, 0.1));
-    activate_frontier(&m, 503, false);
-    m.fuse().unwrap();
-    m.eval();
+    let mut m = active_fused_frontier(cfg, 501, 1.25);
 
     let (opts, exps) = export_v2_onnx_quad(&mut m);
     for (k, v) in [
@@ -449,11 +452,7 @@ fn frontier_onnx_export_static_dynamic_o2o_half_and_ort_parity() {
 
 #[test]
 fn frontier_cpu_vs_gpu_forward_backward_plans_and_lazy_parity() {
-    let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
-    if ctx.summary().device_type == "Cpu" {
-        return;
-    }
-    let Ok(dev) = folo_gpu::init() else { return };
+    let Some((ctx, dev)) = hardware_gpu_ready() else { return };
 
     let cfg = frontier_cfg("n", 4, 1).with_head(HeadMode::O2o).with_iou_head(true);
     let (m_cpu, mut m_gpu) = (v2_model(cfg.clone(), Some(601)), v2_model(cfg.clone(), Some(601)));
@@ -634,18 +633,16 @@ fn fdr_edge_sample_end_to_end_io_train_lazy_gpu_and_onnx() {
 
     // 1. Config validation, param budget (< 5.2K), GFLOPs overhead (< 0.1), and auto_batch accounting.
     assert!(v2_cfg("n", 80).with_fdr_edge_sample(true).validate().is_err());
-    assert!(
-        TrainConfig { v2_fdr_edge_sample: Some(true), ..TrainConfig::for_arch("folo-n") }.validate().is_err()
-    );
-    assert!(
+    for bad in [
+        TrainConfig { v2_fdr_edge_sample: Some(true), ..TrainConfig::for_arch("folo-n") },
         TrainConfig {
             v2_fdr_loops: Some(0),
             v2_fdr_edge_sample: Some(true),
             ..TrainConfig::for_arch("folo2-n")
-        }
-        .validate()
-        .is_err()
-    );
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
     for (scale, want_delta) in [("n", 1_280usize), ("s", 1_280)] {
         let mut without = v2_model(v2_cfg(scale, 80).with_fdr_loops(1), Some(81));
         let mut with = v2_model(v2_cfg(scale, 80).with_fdr_loops(1).with_fdr_edge_sample(true), Some(81));
@@ -685,9 +682,7 @@ fn fdr_edge_sample_end_to_end_io_train_lazy_gpu_and_onnx() {
                 v2_fdr_edge_sample: Some(edge),
                 ..TrainConfig::for_arch(format!("folo2-{scale}"))
             };
-            let req = AutoBatchRequest::from_train_config(&tc, 80, 16, None, None, None)
-                .unwrap()
-                .with_model_config(mc);
+            let req = auto_batch_req(&tc, 80, 16).with_model_config(mc);
             estimate_training_footprint(&req).unwrap()
         };
         assert_eq!(fp(true).model_params - fp(false).model_params, want_delta, "footprint scale={scale}");
@@ -702,9 +697,7 @@ fn fdr_edge_sample_end_to_end_io_train_lazy_gpu_and_onnx() {
     };
     let tcfg_json = serde_json::to_string(&tcfg_rt).unwrap();
     assert_eq!(serde_json::from_str::<TrainConfig>(&tcfg_json).unwrap(), tcfg_rt);
-    let req = AutoBatchRequest::from_train_config(&tcfg_rt, 80, 16, None, None, None)
-        .unwrap()
-        .with_model_config(edge_mc);
+    let req = auto_batch_req(&tcfg_rt, 80, 16).with_model_config(edge_mc);
     let edge_model = v2_model(edge_cfg, Some(82));
     assert_eq!(estimate_training_footprint(&req).unwrap().model_params, edge_model.num_parameters());
     let sg = folo_nn::optim::StandardGroups::from_module(&edge_model);
@@ -784,10 +777,7 @@ fn fdr_edge_sample_end_to_end_io_train_lazy_gpu_and_onnx() {
 
     // 6. GPU forward/backward parity, native F16 parity, ForwardPlans replay, lazy parity, and AMP.
     let _glk = gpu_lock();
-    let gpu_ready = folo_gpu::GpuContext::shared()
-        .ok()
-        .filter(|ctx| ctx.summary().device_type != "Cpu")
-        .and_then(|ctx| folo_gpu::init().ok().map(|dev| (ctx, dev)));
+    let gpu_ready = hardware_gpu_ready();
 
     if let Some(py) = onnx_python() {
         let mut cases = Vec::new();

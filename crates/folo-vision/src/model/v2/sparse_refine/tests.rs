@@ -20,6 +20,46 @@ use crate::test_util::{
 };
 use crate::train::{EpochHook, TrainConfig, TrainData, TrainOptions, Trainer};
 
+pub(super) fn sparse_v2_cfg(scale: &str, nc: usize, k: usize, layers: usize) -> FoloV2Config {
+    FoloV2Config::new(scale, nc).unwrap().with_sparse_refine_k(k).with_sparse_refine_layers(layers)
+}
+
+pub(super) fn save_v2(
+    dir: &TestDir,
+    name: &str,
+    cfg: FoloV2Config,
+    classes: &[&str],
+    seed: u64,
+) -> std::path::PathBuf {
+    let mut m = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap();
+    m.set_classes(classes.iter().map(|&s| s.into()).collect()).unwrap();
+    let path = dir.join(name);
+    m.save(&path).unwrap();
+    path
+}
+
+#[track_caller]
+pub(super) fn assert_head_eq(
+    a: &super::super::HeadOutputV2,
+    b: &super::super::HeadOutputV2,
+    expect_iou: bool,
+    expect_o2o: bool,
+    tag: &str,
+) {
+    assert_eq!(f32v(&a.box_raw), f32v(&b.box_raw), "{tag} box_raw");
+    assert_eq!(f32v(&a.cls_raw), f32v(&b.cls_raw), "{tag} cls_raw");
+    assert_eq!((a.iou_raw.is_some(), b.iou_raw.is_some()), (expect_iou, expect_iou), "{tag} iou presence");
+    if expect_iou {
+        assert_eq!(f32v(a.iou_raw.as_ref().unwrap()), f32v(b.iou_raw.as_ref().unwrap()), "{tag} iou_raw");
+    }
+    assert_eq!((a.o2o.is_some(), b.o2o.is_some()), (expect_o2o, expect_o2o), "{tag} o2o presence");
+    if expect_o2o {
+        let (ab, ac) = a.o2o.as_ref().unwrap();
+        let (bb, bc) = b.o2o.as_ref().unwrap();
+        assert_eq!((f32v(ab), f32v(ac)), (f32v(bb), f32v(bc)), "{tag} o2o");
+    }
+}
+
 pub(super) fn param_count(m: &dyn Module) -> usize {
     m.parameters().iter().map(Tensor::numel).sum()
 }
@@ -118,6 +158,24 @@ pub(super) fn sample_targets_32() -> Vec<ImageTargets> {
     ]
 }
 
+pub(super) fn cdn_input<'a>(
+    targets: &'a [ImageTargets],
+    groups: usize,
+    loss_cfg: &'a LossConfig,
+    iou_loss_gain: f32,
+    cdn_gain: f32,
+    seed: u64,
+) -> SparseCdnInput<'a> {
+    SparseCdnInput {
+        targets,
+        cdn_cfg: CdnConfig::with_groups(groups),
+        loss_cfg,
+        iou_loss_gain,
+        cdn_gain,
+        seed,
+    }
+}
+
 pub(super) fn cdn_ctx<'a>(
     targets: &'a [ImageTargets],
     groups: usize,
@@ -129,14 +187,7 @@ pub(super) fn cdn_ctx<'a>(
 ) -> SparseTrainContext<'a> {
     SparseTrainContext {
         want_aux_layers,
-        cdn: Some(SparseCdnInput {
-            targets,
-            cdn_cfg: CdnConfig::with_groups(groups),
-            loss_cfg,
-            iou_loss_gain,
-            cdn_gain,
-            seed,
-        }),
+        cdn: Some(cdn_input(targets, groups, loss_cfg, iou_loss_gain, cdn_gain, seed)),
     }
 }
 
@@ -224,42 +275,33 @@ fn sparse_refine_param_budgets_and_config_validation() {
         assert!(FoloV2Config::new("n", 4).unwrap().with_sparse_refine_k(bad_k).validate().is_err());
     }
     assert!(FoloV2Config::new("n", 4).unwrap().with_sparse_refine_layers(1).validate().is_err());
+    assert!(sparse_v2_cfg("n", 4, 32, 5).validate().is_err());
+    assert!(sparse_v2_cfg("n", 4, 32, 0).validate().is_ok());
+
+    let default_cfg = FoloV2Config::new("n", 80).unwrap();
+    for json in [
+        serde_json::to_string(&default_cfg).unwrap(),
+        serde_json::to_string(&default_cfg.to_model_config().unwrap()).unwrap(),
+    ] {
+        assert!(!json.contains("sparse_refine_k") && !json.contains("sparse_refine_layers"));
+    }
+
+    // TrainConfig rejects v2_sparse_refine_* on v1 models and out-of-range values on v2 models.
     assert!(
-        FoloV2Config::new("n", 4)
-            .unwrap()
-            .with_sparse_refine_k(32)
-            .with_sparse_refine_layers(5)
+        TrainConfig { v2_sparse_refine_k: Some(300), ..TrainConfig::for_arch("folo-n") }.validate().is_err()
+    );
+    let v2 = TrainConfig::for_arch("folo2-n");
+    assert!(TrainConfig { v2_sparse_refine_k: Some(8), ..v2.clone() }.validate().is_err());
+    assert!(
+        TrainConfig { v2_sparse_refine_k: Some(300), v2_sparse_refine_layers: Some(5), ..v2.clone() }
             .validate()
             .is_err()
     );
     assert!(
-        FoloV2Config::new("n", 4)
-            .unwrap()
-            .with_sparse_refine_k(32)
-            .with_sparse_refine_layers(0)
+        TrainConfig { v2_sparse_refine_k: Some(300), v2_sparse_refine_layers: Some(2), ..v2 }
             .validate()
             .is_ok()
     );
-
-    let default_cfg = FoloV2Config::new("n", 80).unwrap();
-    let default_json = serde_json::to_string(&default_cfg).unwrap();
-    assert!(!default_json.contains("sparse_refine_k") && !default_json.contains("sparse_refine_layers"));
-    let mc = default_cfg.to_model_config().unwrap();
-    let mc_json = serde_json::to_string(&mc).unwrap();
-    assert!(!mc_json.contains("sparse_refine_k") && !mc_json.contains("sparse_refine_layers"));
-
-    // TrainConfig rejects v2_sparse_refine_* on v1 models and out-of-range values on v2 models.
-    let mut v1_tc = TrainConfig::for_arch("folo-n");
-    v1_tc.v2_sparse_refine_k = Some(300);
-    assert!(v1_tc.validate().is_err());
-    let mut v2_bad = TrainConfig::for_arch("folo2-n");
-    v2_bad.v2_sparse_refine_k = Some(8);
-    assert!(v2_bad.validate().is_err());
-    v2_bad.v2_sparse_refine_k = Some(300);
-    v2_bad.v2_sparse_refine_layers = Some(5);
-    assert!(v2_bad.validate().is_err());
-    v2_bad.v2_sparse_refine_layers = Some(2);
-    assert!(v2_bad.validate().is_ok());
 }
 
 #[test]
@@ -290,19 +332,9 @@ fn sparse_refine_step0_exact_identity_cpu_and_gpu() {
 
         // Training mode step-0 identity + aux_box_raw pre-refinement tap.
         let (out_b_tr, out_s_tr) = (base.forward(&x).unwrap(), sp.forward(&x).unwrap());
-        assert_eq!(f32v(&out_b_tr.box_raw), f32v(&out_s_tr.box_raw), "train box_raw {mode:?}");
-        assert_eq!(f32v(&out_b_tr.cls_raw), f32v(&out_s_tr.cls_raw), "train cls_raw {mode:?}");
+        assert_head_eq(&out_b_tr, &out_s_tr, iou_head, mode == HeadMode::O2o, &format!("train {mode:?}"));
         assert_eq!(out_s_tr.aux_box_raw.len(), fdr_loops + 1);
         assert_eq!(f32v(out_s_tr.aux_box_raw.last().unwrap()), f32v(&out_b_tr.box_raw));
-        if iou_head {
-            assert_eq!(f32v(out_b_tr.iou_raw.as_ref().unwrap()), f32v(out_s_tr.iou_raw.as_ref().unwrap()));
-        }
-        if mode == HeadMode::O2o {
-            let (bo, co) = out_b_tr.o2o.as_ref().unwrap();
-            let (so, sco) = out_s_tr.o2o.as_ref().unwrap();
-            assert_eq!(f32v(bo), f32v(so));
-            assert_eq!(f32v(co), f32v(sco));
-        }
 
         // Eval mode step-0 identity (empty aux_box_raw).
         base.eval();
@@ -310,11 +342,7 @@ fn sparse_refine_step0_exact_identity_cpu_and_gpu() {
         let _g = no_grad();
         let (out_b_ev, out_s_ev) = (base.forward(&x).unwrap(), sp.forward(&x).unwrap());
         assert!(out_s_ev.aux_box_raw.is_empty());
-        assert_eq!(f32v(&out_b_ev.box_raw), f32v(&out_s_ev.box_raw), "eval box_raw {mode:?}");
-        assert_eq!(f32v(&out_b_ev.cls_raw), f32v(&out_s_ev.cls_raw), "eval cls_raw {mode:?}");
-        if iou_head {
-            assert_eq!(f32v(out_b_ev.iou_raw.as_ref().unwrap()), f32v(out_s_ev.iou_raw.as_ref().unwrap()));
-        }
+        assert_head_eq(&out_b_ev, &out_s_ev, iou_head, false, &format!("eval {mode:?}"));
     }
 
     // GPU step-0 exact identity (F32 + F16 when supported).
@@ -326,31 +354,17 @@ fn sparse_refine_step0_exact_identity_cpu_and_gpu() {
     base.to_device(dev).unwrap();
     sp.to_device(dev).unwrap();
     let x_gpu = x.to_device(dev).unwrap();
-    {
+    let dtypes: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    for &dt in dtypes {
+        if dt == DType::F16 {
+            base.to_dtype(DType::F16).unwrap();
+            sp.to_dtype(DType::F16).unwrap();
+        }
+        let xi = if dt == DType::F16 { x_gpu.to_dtype(DType::F16).unwrap() } else { x_gpu.clone() };
         let _g = no_grad();
-        let (ob, os) = (base.forward(&x_gpu).unwrap(), sp.forward(&x_gpu).unwrap());
-        assert_eq!(f32v(&ob.box_raw), f32v(&os.box_raw), "gpu f32 step-0 box_raw");
-        assert_eq!(f32v(&ob.cls_raw), f32v(&os.cls_raw), "gpu f32 step-0 cls_raw");
-        assert_eq!(
-            f32v(ob.iou_raw.as_ref().unwrap()),
-            f32v(os.iou_raw.as_ref().unwrap()),
-            "gpu f32 step-0 iou_raw"
-        );
-    }
-    if ctx.caps().shader_f16 {
-        base.to_dtype(DType::F16).unwrap();
-        sp.to_dtype(DType::F16).unwrap();
-        let x16 = x_gpu.to_dtype(DType::F16).unwrap();
-        let _g = no_grad();
-        let (ob, os) = (base.forward(&x16).unwrap(), sp.forward(&x16).unwrap());
-        assert_eq!((os.box_raw.dtype(), os.cls_raw.dtype()), (DType::F16, DType::F16));
-        assert_eq!(f32v(&ob.box_raw), f32v(&os.box_raw), "gpu f16 step-0 box_raw");
-        assert_eq!(f32v(&ob.cls_raw), f32v(&os.cls_raw), "gpu f16 step-0 cls_raw");
-        assert_eq!(
-            f32v(ob.iou_raw.as_ref().unwrap()),
-            f32v(os.iou_raw.as_ref().unwrap()),
-            "gpu f16 step-0 iou_raw"
-        );
+        let (ob, os) = (base.forward(&xi).unwrap(), sp.forward(&xi).unwrap());
+        assert_eq!((os.box_raw.dtype(), os.cls_raw.dtype()), (dt, dt));
+        assert_head_eq(&ob, &os, true, false, &format!("gpu {dt:?} step-0"));
     }
 }
 
@@ -437,21 +451,12 @@ fn sparse_refine_grad_check_all_paths() {
         .unwrap();
     let grads = loss.backward().unwrap();
     assert_all_params_finite_nonzero(&sp, &grads, 1e-8);
-    for (i, l) in leaves.iter().enumerate() {
-        let gv = f32v(grads.get(l).expect("input grad"));
-        assert!(
-            gv.iter().all(|v| v.is_finite()) && gv.iter().any(|v| v.abs() > 1e-8),
-            "input {i} grad zero or non-finite"
-        );
-    }
+    let named_leaves: Vec<_> = ["p3", "p4", "p5", "box", "cls", "iou"].into_iter().zip(&leaves).collect();
+    assert_leaves_nonzero(&grads, &named_leaves, 1e-8, "grad_check");
 
     // End-to-end full FoloV2Model backward into backbone, neck, dense head, and every head.sparse.* param.
-    let cfg = FoloV2Config::new("n", 3)
-        .unwrap()
-        .with_iou_head(true)
-        .with_sparse_refine_k(32)
-        .with_sparse_refine_layers(1);
-    let m = FoloV2Model::with_rng(cfg, &mut Rng::seed(88)).unwrap();
+    let m =
+        FoloV2Model::with_rng(sparse_v2_cfg("n", 3, 32, 1).with_iou_head(true), &mut Rng::seed(88)).unwrap();
     randomize_sparse(m.head.sparse.as_ref().unwrap(), &mut rng);
     let img = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut rng);
     let out = m.forward(&img).unwrap();
@@ -600,10 +605,7 @@ fn sparse_refine_save_load_and_serde_backward_compat() {
 
     let x = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut rng);
     let _g = no_grad();
-    let (o1, o2) = (m.forward(&x).unwrap(), loaded.forward(&x).unwrap());
-    assert_eq!(f32v(&o1.box_raw), f32v(&o2.box_raw));
-    assert_eq!(f32v(&o1.cls_raw), f32v(&o2.cls_raw));
-    assert_eq!(f32v(o1.iou_raw.as_ref().unwrap()), f32v(o2.iou_raw.as_ref().unwrap()));
+    assert_head_eq(&m.forward(&x).unwrap(), &loaded.forward(&x).unwrap(), true, false, "save/load");
 
     // Legacy ModelConfig JSON without sparse_refine_* fields deserializes cleanly to 0, 0.
     let legacy_mc = ModelConfig::new_v2("n", 4).unwrap();

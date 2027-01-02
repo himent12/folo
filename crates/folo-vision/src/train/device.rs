@@ -430,33 +430,26 @@ mod tests {
 
     #[test]
     fn parse_device_list_handles_single_multi_all_and_rejects_invalid() {
-        assert_eq!(parse_device_list("cpu").unwrap(), vec![Device::Cpu]);
-        assert_eq!(parse_device_list(" CPU ").unwrap(), vec![Device::Cpu]);
-        assert_eq!(parse_device_list("gpu").unwrap(), vec![Device::Gpu(0)]);
-        assert_eq!(parse_device_list("cuda").unwrap(), vec![Device::Gpu(0)]);
-        assert_eq!(parse_device_list("gpu:0").unwrap(), vec![Device::Gpu(0)]);
-        assert_eq!(parse_device_list("cuda:3").unwrap(), vec![Device::Gpu(3)]);
-        assert_eq!(parse_device_list("gpu:0,1").unwrap(), vec![Device::Gpu(0), Device::Gpu(1)]);
-        assert_eq!(
-            parse_device_list("gpu:0,1,2,3").unwrap(),
-            vec![Device::Gpu(0), Device::Gpu(1), Device::Gpu(2), Device::Gpu(3)]
-        );
-        assert_eq!(
-            parse_device_list("cuda:0, 2, 1").unwrap(),
-            vec![Device::Gpu(0), Device::Gpu(2), Device::Gpu(1)]
-        );
-        assert_eq!(
-            parse_device_list("gpu:0,gpu:1,cuda:2").unwrap(),
-            vec![Device::Gpu(0), Device::Gpu(1), Device::Gpu(2)]
-        );
+        let g = Device::Gpu;
+        for (spec, want) in [
+            ("cpu", vec![Device::Cpu]),
+            (" CPU ", vec![Device::Cpu]),
+            ("gpu", vec![g(0)]),
+            ("cuda", vec![g(0)]),
+            ("gpu:0", vec![g(0)]),
+            ("cuda:3", vec![g(3)]),
+            ("gpu:0,1", vec![g(0), g(1)]),
+            ("gpu:0,1,2,3", vec![g(0), g(1), g(2), g(3)]),
+            ("cuda:0, 2, 1", vec![g(0), g(2), g(1)]),
+            ("gpu:0,gpu:1,cuda:2", vec![g(0), g(1), g(2)]),
+        ] {
+            assert_eq!(parse_device_list(spec).unwrap(), want, "{spec}");
+        }
 
         // `gpu:all` / `cuda:all` resolution across 0..=9 discovered GPUs.
         assert!(matches!(parse_device_list_for("gpu:all", 0), Err(Error::DeviceNotFound(_))));
-        assert_eq!(parse_device_list_for("gpu:all", 1).unwrap(), vec![Device::Gpu(0)]);
-        assert_eq!(
-            parse_device_list_for("CUDA:ALL", 4).unwrap(),
-            vec![Device::Gpu(0), Device::Gpu(1), Device::Gpu(2), Device::Gpu(3)]
-        );
+        assert_eq!(parse_device_list_for("gpu:all", 1).unwrap(), vec![g(0)]);
+        assert_eq!(parse_device_list_for("CUDA:ALL", 4).unwrap(), vec![g(0), g(1), g(2), g(3)]);
         assert_eq!(parse_device_list_for("gpu:all", 8).unwrap().len(), 8);
         assert!(matches!(parse_device_list_for("gpu:all", 9), Err(Error::Config(_))));
 
@@ -498,79 +491,58 @@ mod tests {
 
     #[test]
     fn select_hardware_adapters_deduplicates_backends_and_preserves_multi_gpu() {
+        let a = fake_adapter;
+        let hw = |xs: &[folo_gpu::AdapterSummary]| {
+            select_hardware_adapters(xs, None).iter().map(|x| x.index).collect::<Vec<_>>()
+        };
+        let all = |xs: &[folo_gpu::AdapterSummary]| {
+            select_all_hardware_adapters(xs, None).iter().map(|(_, x)| x.index).collect::<Vec<_>>()
+        };
+
         // Windows 1x discrete + 1x iGPU exposed on both Vulkan and DX12, plus software CPU driver.
-        let win_1gpu = vec![
-            fake_adapter(0, "RTX 4080 SUPER", "DiscreteGpu", "Vulkan"),
-            fake_adapter(1, "Intel UHD 770", "IntegratedGpu", "Vulkan"),
-            fake_adapter(2, "RTX 4080 SUPER", "DiscreteGpu", "Dx12"),
-            fake_adapter(3, "Intel UHD 770", "IntegratedGpu", "Dx12"),
-            fake_adapter(4, "Microsoft Basic Render Driver", "Cpu", "Dx12"),
+        let win_1gpu = [
+            a(0, "RTX 4080 SUPER", "DiscreteGpu", "Vulkan"),
+            a(1, "Intel UHD 770", "IntegratedGpu", "Vulkan"),
+            a(2, "RTX 4080 SUPER", "DiscreteGpu", "Dx12"),
+            a(3, "Intel UHD 770", "IntegratedGpu", "Dx12"),
+            a(4, "Microsoft Basic Render Driver", "Cpu", "Dx12"),
         ];
-        assert_eq!(
-            select_hardware_adapters(&win_1gpu, None).iter().map(|a| a.index).collect::<Vec<_>>(),
-            vec![0, 1]
-        );
-        assert_eq!(
-            select_all_hardware_adapters(&win_1gpu, None).iter().map(|(_, a)| a.index).collect::<Vec<_>>(),
-            vec![0]
-        );
+        assert_eq!((hw(&win_1gpu), all(&win_1gpu)), (vec![0, 1], vec![0]));
 
         // Linux 4x identical RTX 5090 + llvmpipe software adapter.
-        let linux_4gpu = vec![
-            fake_adapter(0, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
-            fake_adapter(1, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
-            fake_adapter(2, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
-            fake_adapter(3, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
-            fake_adapter(4, "llvmpipe", "Cpu", "Vulkan"),
+        let linux_4gpu = [
+            a(0, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
+            a(1, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
+            a(2, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
+            a(3, "NVIDIA RTX 5090", "DiscreteGpu", "Vulkan"),
+            a(4, "llvmpipe", "Cpu", "Vulkan"),
         ];
-        assert_eq!(
-            select_all_hardware_adapters(&linux_4gpu, None).iter().map(|(_, a)| a.index).collect::<Vec<_>>(),
-            vec![0, 1, 2, 3]
-        );
+        assert_eq!(all(&linux_4gpu), vec![0, 1, 2, 3]);
 
         // Windows 2x discrete + 1x iGPU -> `gpu:all` picks only the 2 discrete GPUs.
-        let win_2gpu = vec![
-            fake_adapter(0, "Intel UHD", "IntegratedGpu", "Vulkan"),
-            fake_adapter(1, "RTX 4090", "DiscreteGpu", "Vulkan"),
-            fake_adapter(2, "RTX 4090", "DiscreteGpu", "Vulkan"),
-            fake_adapter(3, "RTX 4090", "DiscreteGpu", "Dx12"),
-            fake_adapter(4, "RTX 4090", "DiscreteGpu", "Dx12"),
+        let win_2gpu = [
+            a(0, "Intel UHD", "IntegratedGpu", "Vulkan"),
+            a(1, "RTX 4090", "DiscreteGpu", "Vulkan"),
+            a(2, "RTX 4090", "DiscreteGpu", "Vulkan"),
+            a(3, "RTX 4090", "DiscreteGpu", "Dx12"),
+            a(4, "RTX 4090", "DiscreteGpu", "Dx12"),
         ];
-        assert_eq!(
-            select_hardware_adapters(&win_2gpu, None).iter().map(|a| a.index).collect::<Vec<_>>(),
-            vec![1, 2, 0]
-        );
-        assert_eq!(
-            select_all_hardware_adapters(&win_2gpu, None).iter().map(|(_, a)| a.index).collect::<Vec<_>>(),
-            vec![1, 2]
-        );
+        assert_eq!((hw(&win_2gpu), all(&win_2gpu)), (vec![1, 2, 0], vec![1, 2]));
 
         // Windows mixed-backend discrete GPUs: Card A on Vulkan+DX12 and Card B only on DX12.
-        let mut dx12_only = fake_adapter(3, "Intel Arc A770", "DiscreteGpu", "Dx12");
-        dx12_only.vendor = 0x8086;
-        dx12_only.device = 0x56a0;
-        let win_mixed_discrete = vec![
-            fake_adapter(0, "RTX 4090", "DiscreteGpu", "Vulkan"),
-            fake_adapter(1, "RTX 4090", "DiscreteGpu", "Dx12"),
-            fake_adapter(2, "Intel UHD", "IntegratedGpu", "Dx12"),
+        let mut dx12_only = a(3, "Intel Arc A770", "DiscreteGpu", "Dx12");
+        (dx12_only.vendor, dx12_only.device) = (0x8086, 0x56a0);
+        let win_mixed = [
+            a(0, "RTX 4090", "DiscreteGpu", "Vulkan"),
+            a(1, "RTX 4090", "DiscreteGpu", "Dx12"),
+            a(2, "Intel UHD", "IntegratedGpu", "Dx12"),
             dx12_only,
         ];
-        assert_eq!(
-            select_hardware_adapters(&win_mixed_discrete, None).iter().map(|a| a.index).collect::<Vec<_>>(),
-            vec![0, 3, 2]
-        );
-        assert_eq!(
-            select_all_hardware_adapters(&win_mixed_discrete, None)
-                .iter()
-                .map(|(_, a)| a.index)
-                .collect::<Vec<_>>(),
-            vec![0, 3]
-        );
+        assert_eq!((hw(&win_mixed), all(&win_mixed)), (vec![0, 3, 2], vec![0, 3]));
 
         // CPU-only runner: no hardware GPUs.
-        let cpu_only = vec![fake_adapter(0, "llvmpipe", "Cpu", "Vulkan")];
-        assert!(select_hardware_adapters(&cpu_only, None).is_empty());
-        assert!(select_all_hardware_adapters(&cpu_only, None).is_empty());
+        let cpu_only = [a(0, "llvmpipe", "Cpu", "Vulkan")];
+        assert!(hw(&cpu_only).is_empty() && all(&cpu_only).is_empty());
     }
 
     #[test]

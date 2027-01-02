@@ -110,6 +110,13 @@ pub fn gpu_modes(ctx: &GpuContext, dev: Option<Device>) -> Vec<(DType, bool)> {
     modes
 }
 
+/// Run `f` while tracing GPU kernel dispatches on `ctx`, returning `(output, op_names)`.
+pub fn trace_ops<T>(ctx: &GpuContext, f: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
+    ctx.trace_begin();
+    let out = f();
+    (out, ctx.trace_end().into_iter().map(|o| o.name).collect())
+}
+
 pub fn f32s(t: &Tensor) -> Vec<f32> {
     t.to_vec::<f32>().unwrap()
 }
@@ -329,6 +336,7 @@ pub fn assert_ckpts_eq(a: &Path, b: &Path, msg: &str) {
     }
 }
 
+/// Run an uninterrupted 2-epoch GPU training run and a 1+1 resumed run, asserting bit-exact final checkpoints.
 #[track_caller]
 pub fn assert_gpu_resume_bit_exact(
     dev: Device,
@@ -337,13 +345,32 @@ pub fn assert_gpu_resume_bit_exact(
     root: &Path,
     tag: &str,
 ) -> (Trainer, Trainer, PathBuf, PathBuf, Vec<String>) {
+    assert_gpu_resume_bit_exact_with(dev, cfg, td, root, tag, None, |_| {}, |_| {})
+}
+
+/// Run an uninterrupted 2-epoch GPU training run and a 1+1 resumed run with optional initial
+/// weights and trainer inspection hooks, asserting bit-exact final checkpoints.
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+pub fn assert_gpu_resume_bit_exact_with(
+    dev: Device,
+    cfg: TrainConfig,
+    td: TrainData,
+    root: &Path,
+    tag: &str,
+    weights: Option<PathBuf>,
+    check_init: impl FnOnce(&Trainer),
+    check_resumed: impl FnOnce(&Trainer),
+) -> (Trainer, Trainer, PathBuf, PathBuf, Vec<String>) {
     let log: Arc<Mutex<Vec<RunEvent>>> = Arc::default();
     let is_amp = cfg.amp;
-    let mut a = Trainer::new(cfg.clone(), td.clone(), stopping_opts(None, Some(Arc::clone(&log)))).unwrap();
+    let opts = |stop, l| TrainOptions { weights: weights.clone(), ..stopping_opts(stop, l) };
+    let mut a = Trainer::new(cfg.clone(), td.clone(), opts(None, Some(Arc::clone(&log)))).unwrap();
     assert_eq!(a.device(), dev);
     if is_amp {
         assert_eq!(a.loss_scaler().map(GradScaler::scale), Some(65536.0));
     }
+    check_init(&a);
     let sa = a.run().unwrap();
     assert_eq!((sa.status, sa.epochs_completed), (RunStatus::Completed, 2));
     assert!(sa.epochs.iter().all(|e| e.train_loss.total.is_finite() && e.val.map50.is_finite()));
@@ -355,13 +382,14 @@ pub fn assert_gpu_resume_bit_exact(
     );
     a.save_checkpoint(&pa).unwrap();
 
-    let mut b = Trainer::new(cfg, td.clone(), stopping_opts(Some(1), None)).unwrap();
+    let mut b = Trainer::new(cfg, td.clone(), opts(Some(1), None)).unwrap();
     let sb = b.run().unwrap();
     assert_eq!((sb.status, sb.epochs_completed), (RunStatus::Stopped, 1));
     b.save_checkpoint(&ckpt).unwrap();
     let over = ResumeOverrides { device: Some("gpu:0".into()), ..Default::default() };
     let mut r = Trainer::resume(&ckpt, td, stopping_opts(None, None), over).unwrap();
     assert_eq!((r.device(), r.epochs_completed()), (dev, 1));
+    check_resumed(&r);
     assert_eq!(r.run().unwrap().epochs_completed, 2);
     r.save_checkpoint(&pb).unwrap();
     assert_ckpts_eq(&pa, &pb, tag);

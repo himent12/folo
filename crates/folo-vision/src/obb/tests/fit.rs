@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::model::ModelConfig;
 use crate::obb::*;
-use crate::task_head::tests::statistics;
+use crate::task_head::tests::{fit_trainer_tests, statistics};
 use crate::test_util::{f32v, test_gpu, test_gpu_context};
 
 /// Two synthetic 64-pixel images with rotated shapes, in one batch without augmentation.
@@ -111,97 +111,20 @@ fn trainer_steps_average_and_check_their_input() {
     assert_eq!(m.twin().unwrap().head_mode(), crate::model::HeadMode::O2m);
 }
 
-#[test]
-fn a_loop_of_steps_trains_like_train_epoch() {
-    let source = loader(2).source().clone();
-    let data = ObbLoader::new(source, ObbLoaderConfig::val(1, 64)).unwrap();
-    // One-to-one training weighs its two branches by the number of finished epochs.
-    let cfg =
-        ObbTrainConfig { fit: FitConfig { ema: true, ..fit_config(2) }, loss: ObbLossConfig::default() };
-    let trainer = || ObbTrainer::new(FoloObbModel::new(&config(true)).unwrap(), cfg, &data).unwrap();
-    let (mut whole, mut steps) = (trainer(), trainer());
-    for epoch in 0..2 {
-        whole.train_epoch(&data).unwrap();
-        for batch in data.epoch(epoch) {
-            steps.train_step(&batch.unwrap()).unwrap();
-        }
-        steps.end_epoch().unwrap();
-    }
-    let weights = |m: &FoloObbModel| f32v(&m.angle.levels[0].out.weight);
-    let averaged = steps.with_averaged(|m| Ok(weights(m))).unwrap();
-    assert_ne!(averaged, weights(steps.model()));
-    for trainer in [whole, steps] {
-        assert_eq!(weights(&trainer.into_model().unwrap()), averaged);
-    }
-}
-
-#[test]
-fn gpu_training_follows_the_cpu() {
-    let Some(gpu) = test_gpu() else { return };
-    let data = loader(2);
-    let fit = FitConfig { ema: true, optimizer: OptimKind::MuSgd, lr0: 0.01, ..fit_config(2) };
-    let cfg = ObbTrainConfig { fit, loss: ObbLossConfig::default() };
-    let run = |device| {
-        let mut m = FoloObbModel::new(&config(false)).unwrap();
-        m.to_device(device).unwrap();
-        let start = f32v(&m.angle.levels[0].out.weight);
-        let mut t = ObbTrainer::new(m, cfg, &data).unwrap();
-        let mut losses = Vec::new();
-        t.fit(&data, None, |r| losses.push(r.loss.total())).unwrap();
-        assert_ne!(f32v(&t.model().angle.levels[0].out.weight), start, "the weights did not change");
-        assert_eq!(t.validate(&data).unwrap().images, 2);
-        assert_eq!(t.into_model().unwrap().device(), device);
-        losses
-    };
-    let (want, got) = (run(Device::Cpu), run(gpu));
-    assert!(want.iter().zip(&got).all(|(w, g)| (w - g).abs() < 0.05 * w), "{got:?} {want:?}");
-}
-
-#[test]
-fn a_refused_batch_leaves_the_norms_as_they_were() {
-    let data = loader(2);
-    let good = data.epoch(0).next().unwrap().unwrap();
-    for device in [Some(Device::Cpu), test_gpu()].into_iter().flatten() {
-        for (value, ema) in [(f32::NAN, false), (1e25, false), (1e25, true)] {
-            let cfg =
-                ObbTrainConfig { fit: FitConfig { ema, ..fit_config(2) }, loss: ObbLossConfig::default() };
-            let mut m = FoloObbModel::new(&config(false)).unwrap();
-            m.to_device(device).unwrap();
-            let mut t = ObbTrainer::new(m, cfg, &data).unwrap();
-            t.train_step(&good).unwrap();
-            let before = statistics(t.model());
-            // Dividing by the infinite deviation of 1e25 gives zeros, so the loss does not show it.
-            let mut bad = good.clone();
-            bad.images[100] = value;
-            let refused = t.train_step(&bad).is_err();
-            assert!(statistics(t.model()) == before, "{device:?}, {value}, average {ema}");
-            assert!(refused);
-            t.train_step(&good).unwrap();
-            assert!(statistics(&t.into_model().unwrap()).iter().all(|v| v.is_finite()));
-        }
-    }
-}
-
-#[test]
-fn a_malformed_batch_takes_the_batches_before_it_along() {
-    // Two batches per update.
-    let data = ObbLoader::new(loader(2).source().clone(), ObbLoaderConfig::val(1, 64)).unwrap();
-    let good = data.epoch(0).next().unwrap().unwrap();
-    let mut bad = good.clone();
-    bad.images.pop();
-    let fit = FitConfig { warmup_epochs: 0.0, ema: false, ..fit_config(2) };
-    let cfg = ObbTrainConfig { fit, loss: ObbLossConfig::default() };
-    let mut t = ObbTrainer::new(FoloObbModel::new(&config(false)).unwrap(), cfg, &data).unwrap();
-    let state = |t: &ObbTrainer| (f32v(&t.model().angle.levels[0].out.weight), statistics(t.model()));
-    let start = state(&t);
-    t.train_step(&good).unwrap();
-    assert!(t.train_step(&bad).is_err());
-    assert!(state(&t) == start, "back to the last update");
-    t.train_step(&good).unwrap();
-    assert!(state(&t).0 == start.0, "an update with one batch");
-    t.train_step(&good).unwrap();
-    assert!(state(&t).0 != start.0, "no update with two batches");
-}
+fit_trainer_tests!(
+    trainer: ObbTrainer,
+    model: FoloObbModel,
+    new_model: FoloObbModel::new(&config(false)).unwrap(),
+    new_loop_model: FoloObbModel::new(&config(true)).unwrap(),
+    data: loader(2),
+    step_data: ObbLoader::new(loader(2).source().clone(), ObbLoaderConfig::val(1, 64)).unwrap(),
+    malformed_data: ObbLoader::new(loader(2).source().clone(), ObbLoaderConfig::val(1, 64)).unwrap(),
+    cfg: |epochs| ObbTrainConfig { fit: fit_config(epochs), loss: ObbLossConfig::default() },
+    weight: |m| &m.angle.levels[0].out.weight,
+    loss_val: |r| r.loss.total(),
+    val_images: 2,
+    check_training: false,
+);
 
 #[test]
 fn half_precision_takes_the_same_images() {

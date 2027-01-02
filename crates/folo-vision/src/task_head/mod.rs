@@ -32,6 +32,19 @@ pub(crate) use select::{Selected, network_input, select, to_image};
 pub(crate) use step::{BatchLoss, Recipe, Stepper};
 pub use train::{EpochLoss, TaskLoss, TaskLossItems, TaskModel, TaskTrainConfig, TaskTrainer};
 pub(crate) use train::{
-    batch_size, check_dataset, check_detector, check_train_len, check_val_classes, for_each_batch, join_loss,
-    read_batches, stepper_accessors,
+    batch_size, check_dataset, check_detector, check_train_grid, check_train_len, check_val_classes,
+    for_each_batch, join_loss, read_batches, stepper_accessors, train_config_recipe,
 };
+
+/// Sums `a[i] * b[i]` in eight lanes so the compiler can vectorise.
+#[inline(always)]
+pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let mut lanes = [0.0f32; 8];
+    for (a, b) in a.iter().zip(b) {
+        for i in 0..8 {
+            lanes[i] += a[i] * b[i];
+        }
+    }
+    lanes.iter().sum::<f32>() + a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum::<f32>()
+}

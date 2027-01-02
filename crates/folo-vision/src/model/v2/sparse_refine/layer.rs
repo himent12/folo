@@ -1,8 +1,10 @@
 //! Geometry-biased multi-head self-attention + 2× SiLU FFN decoder layer for [`super::SparseQueryRefiner`].
 
 use folo_core::{DType, Tensor};
-use folo_nn::{Error, Forward, LayerNorm, Linear, Module, Result, TensorKind};
+use folo_nn::{Error, LayerNorm, Linear, Module, Result, TensorKind};
 
+pub(super) use super::super::token_ops::layer_norm_f32;
+use super::super::token_ops::{gpu_proj_gated_res, gpu_proj_res_norm, layerscale_add, lin_cast};
 use super::super::{cast_if_no_autocast, linear_no_bias_gpu, to_f32};
 use super::sample::{TopkBoxes, pairwise_box_relations, pairwise_box_relations_xyxy};
 use crate::model::blocks::{Fuse, Init};
@@ -17,17 +19,9 @@ pub(super) const GEO_HIDDEN: usize = 16;
 /// never exceeds wgpu's 65,535 workgroup-per-dimension dispatch cap.
 pub(super) const GEO_MLP_MAX_ROWS: usize = 65_520;
 
-/// Apply `LayerNorm` strictly in `F32` (casting 1-D weight/bias from `F16` when needed).
-pub(super) fn layer_norm_f32(norm: &LayerNorm, x: &Tensor) -> Result<Tensor> {
-    let w = norm.weight.as_ref().map(|t| to_f32(t.clone())).transpose()?;
-    let b = norm.bias.as_ref().map(|t| to_f32(t.clone())).transpose()?;
-    Ok(x.layer_norm(w.as_ref(), b.as_ref(), norm.epsilon() as f32)?)
-}
-
 /// Apply a `Linear` layer with active-precision/weight-dtype casting and return `F32`.
 pub(super) fn lin_f32(layer: &Linear, inp: &Tensor) -> Result<Tensor> {
-    let y = layer.forward(&cast_if_no_autocast(inp, layer.weight.dtype())?)?;
-    Ok(to_f32(y)?)
+    Ok(to_f32(lin_cast(layer, inp)?)?)
 }
 
 /// One Geometry-Biased Query Self-Attention + 2× SiLU FFN decoder layer with zero-init LayerScale.
@@ -279,47 +273,11 @@ impl SparseRefineLayer {
             probs.matmul(&v)?.transpose(1, 2)?.contiguous()?.reshape([b, k, d_q])
         })?;
 
-        let res_scale = |base: &Tensor, delta: &Tensor, gamma: &Tensor| -> Result<Tensor> {
-            Ok(folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-                base.add(&delta.mul(&to_f32(gamma.clone())?.reshape([1, 1, d_q])?)?)
-            })?)
-        };
-        let finish_res =
-            |base: &Tensor, d: Tensor, b_opt: Option<&Tensor>, gamma: &Tensor| -> Result<Tensor> {
-                if let Some(y) = folo_gpu::try_gated_residual_add(base, &d, b_opt, Some(gamma), DType::F32)? {
-                    return Ok(y);
-                }
-                let d32 = match b_opt {
-                    Some(bi) => folo_core::with_autocast(false, || to_f32(d)?.add(&to_f32(bi.clone())?))?,
-                    None => to_f32(d)?,
-                };
-                res_scale(base, &d32, gamma)
-            };
-
         // Output projection + F32 LayerScale residual 1 + Pre-LN 2.
         let (t1, h2) = if gpu_fused {
-            let (proj_d, proj_b) =
-                linear_no_bias_gpu(&self.proj, &cast_if_no_autocast(&attn_out, self.proj.weight.dtype())?)?;
-            if let Some((Some(t1_f), h2_f)) = folo_gpu::try_norm_residual_affine(
-                x,
-                &proj_d,
-                proj_b,
-                Some(&self.gamma1),
-                self.norm2.weight.as_ref(),
-                self.norm2.bias.as_ref(),
-                self.norm2.epsilon() as f32,
-                true,
-                DType::F32,
-            )? {
-                (t1_f, h2_f)
-            } else {
-                let t1 = finish_res(x, proj_d, proj_b, &self.gamma1)?;
-                let h2 = layer_norm_f32(&self.norm2, &t1)?;
-                (t1, h2)
-            }
+            gpu_proj_res_norm(x, &self.proj, &attn_out, &self.gamma1, &self.norm2, DType::F32)?
         } else {
-            let attn_proj = lin_f32(&self.proj, &attn_out)?;
-            let t1 = res_scale(x, &attn_proj, &self.gamma1)?;
+            let t1 = layerscale_add(x, &lin_f32(&self.proj, &attn_out)?, &self.gamma1)?;
             let h2 = layer_norm_f32(&self.norm2, &t1)?;
             (t1, h2)
         };
@@ -341,12 +299,9 @@ impl SparseRefineLayer {
             lin_f32(&self.ffn1, &h2)?.silu()?
         };
         if gpu_fused {
-            let (f2_d, f2_b) =
-                linear_no_bias_gpu(&self.ffn2, &cast_if_no_autocast(&f1, self.ffn2.weight.dtype())?)?;
-            return finish_res(&t1, f2_d, f2_b, &self.gamma2);
+            return gpu_proj_gated_res(&t1, &self.ffn2, &f1, &self.gamma2, DType::F32);
         }
-        let f2 = lin_f32(&self.ffn2, &f1)?;
-        res_scale(&t1, &f2, &self.gamma2)
+        layerscale_add(&t1, &lin_f32(&self.ffn2, &f1)?, &self.gamma2)
     }
 }
 

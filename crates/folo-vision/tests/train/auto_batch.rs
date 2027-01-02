@@ -97,19 +97,20 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
         assert_eq!(req.distill_cwd, expected, "cwd_gain={gain}");
     }
 
-    // Standalone VFM P5 and dual-scale P4+P5 distillation add adapter fixed bytes & working memory without a teacher.
-    let vfm = |p5, p4| {
-        let req = req_with("folo2-l", |r| {
-            r.amp = true;
-            r.distill_vfm_channels = p5;
-            r.distill_vfm_p4_channels = p4;
-        });
-        estimate_training_footprint(&req).unwrap()
+    // Standalone VFM P5/P4/P3/rel distillation add adapter fixed bytes & working memory without a teacher.
+    let vfm = |p5, p4, p3, rel| {
+        estimate_training_footprint(&req_with("folo2-l", |r| {
+            (r.amp, r.distill_vfm_channels, r.distill_vfm_p4_channels) = (true, p5, p4);
+            (r.distill_vfm_p3_channels, r.distill_vfm_rel_channels) = (p3, rel);
+        }))
+        .unwrap()
     };
-    let no_vfm = vfm(None, None);
-    let with_vfm = vfm(Some(384), None);
-    let with_vfm_p4 = vfm(None, Some(384));
-    let with_vfm_dual = vfm(Some(384), Some(384));
+    let (no_vfm, with_vfm, with_vfm_p4, with_vfm_dual) = (
+        vfm(None, None, None, None),
+        vfm(Some(384), None, None, None),
+        vfm(None, Some(384), None, None),
+        vfm(Some(384), Some(384), None, None),
+    );
     assert!(with_vfm.fixed_bytes > no_vfm.fixed_bytes && with_vfm.per_sample_bytes > no_vfm.per_sample_bytes);
     assert!(
         with_vfm_p4.fixed_bytes > no_vfm.fixed_bytes
@@ -117,17 +118,7 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
             && with_vfm_dual.fixed_bytes > with_vfm.fixed_bytes
             && with_vfm_dual.per_sample_bytes > with_vfm_p4.per_sample_bytes
     );
-
-    let extra = |p3, rel| {
-        estimate_training_footprint(&req_with("folo2-l", |r| {
-            r.amp = true;
-            r.distill_vfm_p3_channels = p3;
-            r.distill_vfm_rel_channels = rel;
-        }))
-        .unwrap()
-    };
-    let p3 = extra(Some(384), None);
-    let rel = extra(None, Some(384));
+    let (p3, rel) = (vfm(None, None, Some(384), None), vfm(None, None, None, Some(384)));
     assert!(p3.per_sample_bytes > with_vfm_p4.per_sample_bytes && p3.fixed_bytes > no_vfm.fixed_bytes);
     assert!(rel.per_sample_bytes > no_vfm.per_sample_bytes && rel.fixed_bytes == no_vfm.fixed_bytes);
 
@@ -239,24 +230,25 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
     );
 
     // Validation & legacy config serde
-    for bad in [
-        AutoBatchRequest { arch: "folo-z".into(), ..req.clone() },
-        AutoBatchRequest { imgsz: 100, ..req.clone() },
-        AutoBatchRequest { num_classes: 0, ..req.clone() },
-        AutoBatchRequest { num_classes: MAX_AUTO_BATCH_CLASSES + 1, ..req.clone() },
-        AutoBatchRequest { requested_batch: 0, ..req.clone() },
-        AutoBatchRequest { target_utilization: MIN_AUTO_BATCH_UTILIZATION - 0.01, ..req.clone() },
-        AutoBatchRequest { target_utilization: MAX_AUTO_BATCH_UTILIZATION + 0.01, ..req.clone() },
-        AutoBatchRequest { target_utilization: f64::NAN, ..req.clone() },
-        AutoBatchRequest { max_batch: Some(0), ..req.clone() },
-        AutoBatchRequest { distill_vfm_channels: Some(0), ..req.clone() },
-        AutoBatchRequest { distill_vfm_p4_channels: Some(0), ..req.clone() },
-        AutoBatchRequest { distill_vfm_p3_channels: Some(0), ..req.clone() },
-        AutoBatchRequest { distill_vfm_rel_channels: Some(0), ..req.clone() },
-        AutoBatchRequest { val_batch: 4097, ..req.clone() },
-        AutoBatchRequest { teacher_arch: Some("folo-q".into()), ..req },
-    ] {
-        assert!(estimate_training_footprint(&bad).is_err());
+    let bad_edits: [fn(&mut AutoBatchRequest); 15] = [
+        |r| r.arch = "folo-z".into(),
+        |r| r.imgsz = 100,
+        |r| r.num_classes = 0,
+        |r| r.num_classes = MAX_AUTO_BATCH_CLASSES + 1,
+        |r| r.requested_batch = 0,
+        |r| r.target_utilization = MIN_AUTO_BATCH_UTILIZATION - 0.01,
+        |r| r.target_utilization = MAX_AUTO_BATCH_UTILIZATION + 0.01,
+        |r| r.target_utilization = f64::NAN,
+        |r| r.max_batch = Some(0),
+        |r| r.distill_vfm_channels = Some(0),
+        |r| r.distill_vfm_p4_channels = Some(0),
+        |r| r.distill_vfm_p3_channels = Some(0),
+        |r| r.distill_vfm_rel_channels = Some(0),
+        |r| r.val_batch = 4097,
+        |r| r.teacher_arch = Some("folo-q".into()),
+    ];
+    for edit in bad_edits {
+        assert!(estimate_training_footprint(&req_with("folo-n", edit)).is_err());
     }
     let legacy: TrainConfig = serde_json::from_str(r#"{"arch":"folo-n","epochs":10}"#).unwrap();
     assert!(!legacy.auto_batch && (legacy.auto_batch_target - DEFAULT_AUTO_BATCH_UTILIZATION).abs() < 1e-12);

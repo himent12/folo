@@ -70,21 +70,7 @@ fn v2_vit_padded_window_key_mask_flash_attn_parity_amp_ckpt_and_plans() {
         }
 
         // 2. VitStaBackbone (`dim=128, heads=2 -> hd=64, ws=10, num_reg=4`) on non-divisible `192×224`.
-        let spec = VitBackboneSpec {
-            name: "test_pad_reg4",
-            dim: 128,
-            depth: 2,
-            heads: 2,
-            mlp_ratio: 2,
-            patch_size: 16,
-            base_grid: 8,
-            window_size: 10,
-            global_layers: [1, 1, 1, 1],
-            num_global_layers: 1,
-            tap_layers: [0, 1, 1],
-            sta_channels: [16, 32, 32],
-            num_register_tokens: 4,
-        };
+        let spec = test_vit_spec("test_pad_reg4", 128, 2, 2, 8, 10, [1, 1, 1, 1], 1, [0, 1, 1]);
         let x_img =
             Tensor::rand_uniform([2, 3, 192, 224], 0.0, 1.0, &mut Rng::seed(9512)).to_device(dev).unwrap();
 

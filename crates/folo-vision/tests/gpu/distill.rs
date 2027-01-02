@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::common::gpu::{
     assert_gpu_resume_bit_exact, close_scale, f32s, gpu_train_cfg, gpu_with_tc, log_messages, on_dev,
-    stopping_opts, synth_data,
+    stopping_opts, synth_data, trace_ops,
 };
 use folo_api::RunEvent;
 use folo_core::rng::Rng;
@@ -23,13 +23,7 @@ type Term = ([f32; 3], Vec<f32>, Vec<f32>);
 macro_rules! gpu_kd {
     () => {
         match gpu_with_tc(false) {
-            Some((d, ctx, g)) => {
-                let tc = ctx.caps().coop_f16;
-                if tc {
-                    ctx.set_tensor_cores(true);
-                }
-                (d, tc, g)
-            }
+            Some((d, ctx, g)) => (d, ctx.caps().coop_f16, g),
             None => return,
         }
     };
@@ -408,9 +402,6 @@ fn gpu_cwd_and_vfm_loss_route_to_fused_kernels_in_f32_and_f16() {
             let y = on_dev(x, dev);
             if dt == DType::F16 { y.to_dtype(DType::F16).unwrap() } else { y }
         };
-        let trace_names = |want: &[&str]| {
-            assert_eq!(ctx.trace_end().iter().map(|o| o.name).collect::<Vec<_>>(), want);
-        };
         let cs = s_cpu.each_ref().map(|t| q(t).requires_grad_());
         let ct = t_cpu.each_ref().map(q);
         let l_cpu = cwd_loss(&cs, &ct, 4.0, 0.75).unwrap();
@@ -418,15 +409,13 @@ fn gpu_cwd_and_vfm_loss_route_to_fused_kernels_in_f32_and_f16() {
 
         let gs = s_cpu.each_ref().map(|t| to_g(t).detach().requires_grad_());
         let gt = t_cpu.each_ref().map(to_g);
-        ctx.trace_begin();
-        let l_gpu = cwd_loss(&gs, &gt, 4.0, 0.75).unwrap();
-        trace_names(&["cwd_fwd", "cwd_fwd", "cwd_fwd", "cwd_combine"]);
+        let (l_gpu, fwd_ops) = trace_ops(&ctx, || cwd_loss(&gs, &gt, 4.0, 0.75).unwrap());
+        assert_eq!(fwd_ops, ["cwd_fwd", "cwd_fwd", "cwd_fwd", "cwd_combine"]);
         let tol = if dt == DType::F16 { 3e-3 } else { 1e-4 };
         assert!((l_gpu.item::<f32>().unwrap() - l_cpu.item::<f32>().unwrap()).abs() < tol);
         let seed = Tensor::full_with([], 1.0, DType::F32, dev).unwrap();
-        ctx.trace_begin();
-        let g_gpu = l_gpu.backward_with(&seed).unwrap();
-        trace_names(&["cwd_bwd"; 3]);
+        let (g_gpu, bwd_ops) = trace_ops(&ctx, || l_gpu.backward_with(&seed).unwrap());
+        assert_eq!(bwd_ops, ["cwd_bwd"; 3]);
         let check_grad = |gg: &Tensor, gc: &Tensor, tag: &str| {
             assert_eq!(gg.dtype(), dt, "{tag}");
             close_scale(&f32s(&gg.to_dtype(DType::F32).unwrap()), &f32s(gc), tol, tol, false, tag);
@@ -448,13 +437,11 @@ fn gpu_cwd_and_vfm_loss_route_to_fused_kernels_in_f32_and_f16() {
         let vg_cpu = vl_cpu.backward().unwrap();
 
         let (vpg, vtg, vmg) = (to_g(&vp_cpu).detach().requires_grad_(), to_g(&vt_cpu), to_g(&vm_cpu));
-        ctx.trace_begin();
-        let vl_gpu = vfm_cosine_loss(&vpg, &vtg, &vmg, 1.0).unwrap();
-        trace_names(&["vfm_fwd", "vfm_combine"]);
+        let (vl_gpu, vfwd_ops) = trace_ops(&ctx, || vfm_cosine_loss(&vpg, &vtg, &vmg, 1.0).unwrap());
+        assert_eq!(vfwd_ops, ["vfm_fwd", "vfm_combine"]);
         assert!((vl_gpu.item::<f32>().unwrap() - vl_cpu.item::<f32>().unwrap()).abs() < tol);
-        ctx.trace_begin();
-        let vg_gpu = vl_gpu.backward_with(&seed).unwrap();
-        trace_names(&["vfm_bwd"]);
+        let (vg_gpu, vbwd_ops) = trace_ops(&ctx, || vl_gpu.backward_with(&seed).unwrap());
+        assert_eq!(vbwd_ops, ["vfm_bwd"]);
         check_grad(vg_gpu.get(&vpg).unwrap(), vg_cpu.get(&vpc).unwrap(), "vision vfm");
     }
     assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());

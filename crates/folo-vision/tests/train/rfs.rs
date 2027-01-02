@@ -7,9 +7,10 @@ use folo_data::{AugmentConfig, BBox, Image, InMemoryDataset, Sample, Split};
 use folo_nn::io::ModelFile;
 use folo_test_support::TestDir;
 use folo_vision::train::ResumeOverrides;
-use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
+use folo_vision::{TrainConfig, TrainData, Trainer};
 
-use super::common::{StopAfter, assert_ckpts_eq, epochs_of, log_messages, train_opts};
+use super::common::{assert_ckpts_eq, epochs_of, log_messages, train_opts};
+use super::{opts_stop, read_json, resume};
 
 fn imbalanced_train_data() -> TrainData {
     // N = 9 at imgsz = 64:
@@ -110,24 +111,23 @@ fn repeat_factor_sampling_trains_increases_batches_logs_and_resumes_bit_exactly(
         }),
         "expected RFS startup log in {msgs:?}"
     );
-    let cfg_json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir_full.join("config.json")).unwrap()).unwrap();
+    let cfg_json = read_json(dir_full.join("config.json"));
     assert_eq!(
         (&cfg_json["train_images"], &cfg_json["batches_per_epoch"], &cfg_json["total_iters"]),
         (&serde_json::json!(9), &serde_json::json!(4), &serde_json::json!(8))
     );
 
     // 3. Pause after epoch 1 and `--resume`: must preserve repeat_factor_t, schedule contract, and match bit-for-bit.
-    let first_opts =
-        TrainOptions { after_epoch: Some(Box::new(StopAfter(1))), ..train_opts(Some(&dir_res)).0 };
     assert_eq!(
-        Trainer::new(rfs_cfg(2, 0.5), data.clone(), first_opts).unwrap().run().unwrap().epochs_completed,
+        Trainer::new(rfs_cfg(2, 0.5), data.clone(), opts_stop(&dir_res, 1))
+            .unwrap()
+            .run()
+            .unwrap()
+            .epochs_completed,
         1
     );
     let (opts_res2, log_res2) = train_opts(Some(&dir_res));
-    let mut resumed =
-        Trainer::resume(dir_res.join("weights/last.folo"), data, opts_res2, ResumeOverrides::default())
-            .unwrap();
+    let mut resumed = resume(dir_res.join("weights/last.folo"), data, opts_res2);
     assert_eq!(resumed.config().repeat_factor_t, 0.5);
     assert_eq!(
         (resumed.batches_per_epoch(), resumed.schedule().step(), resumed.schedule().total_iters()),
@@ -208,12 +208,11 @@ fn rfs_legacy_checkpoint_keeps_counting_masks_across_saves() {
         train["loss"]["pseudo_ignore_below"] = serde_json::json!(0.3);
         map.insert("folo.train".into(), train.to_string());
     });
-    let opts = TrainOptions { after_epoch: Some(Box::new(StopAfter(1))), ..train_opts(Some(&dir)).0 };
-    let mut first = super::resume(legacy, data.clone(), opts);
+    let mut first = resume(legacy, data.clone(), opts_stop(&dir, 1));
     assert_eq!(first.config().loss.pseudo_ignore_below, 0.3);
     assert_eq!(first.batches_per_epoch(), 3);
     assert_eq!(first.run().unwrap().epochs_completed, 1);
-    let second = super::resume(dir.join("weights/last.folo"), data, train_opts(None).0);
+    let second = resume(dir.join("weights/last.folo"), data, train_opts(None).0);
     assert_eq!(
         (second.batches_per_epoch(), second.schedule().step(), second.schedule().total_iters()),
         (3, 3, 6)

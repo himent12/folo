@@ -47,27 +47,22 @@ fn predict_config_validates_iou_alpha_and_nms_kind_and_runs_v2_iou_head() {
     let back: PredictConfig = serde_json::from_str("{}").unwrap();
     assert_eq!(back, def);
 
+    let check_bad = |cfg: PredictConfig, tag: &str| {
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))), "{tag}");
+    };
     for bad_alpha in [-0.01, 1.0, 1.01, f32::NAN, f32::INFINITY] {
-        let cfg = PredictConfig { iou_alpha: bad_alpha, ..def.clone() };
-        assert!(matches!(cfg.validate(), Err(Error::Config(_))), "alpha={bad_alpha}");
+        check_bad(PredictConfig { iou_alpha: bad_alpha, ..def.clone() }, &format!("alpha={bad_alpha}"));
     }
     for bad_sigma in [0.0, -0.5, f32::NAN, f32::INFINITY] {
         for nms_kind in
             [NmsKind::SoftGaussian { sigma: bad_sigma }, NmsKind::MatrixGaussian { sigma: bad_sigma }]
         {
-            let cfg = PredictConfig { nms_kind, ..def.clone() };
-            assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+            check_bad(PredictConfig { nms_kind, ..def.clone() }, "sigma");
         }
     }
     for nms_kind in [NmsKind::SoftLinear, NmsKind::MatrixLinear] {
-        assert!(matches!(
-            (PredictConfig { nms_kind, score: ScoreRule::DflCgr, ..def.clone() }).validate(),
-            Err(Error::Config(_))
-        ));
-        assert!(matches!(
-            (PredictConfig { nms_kind, fusion: BoxFusion::Sebf, ..def.clone() }).validate(),
-            Err(Error::Config(_))
-        ));
+        check_bad(PredictConfig { nms_kind, score: ScoreRule::DflCgr, ..def.clone() }, "score");
+        check_bad(PredictConfig { nms_kind, fusion: BoxFusion::Sebf, ..def.clone() }, "fusion");
     }
 
     // FOLO v2 with `iou_head = true`: `iou_alpha` controls fusion between class and IoU logits.

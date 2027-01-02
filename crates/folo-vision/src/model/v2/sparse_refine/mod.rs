@@ -40,6 +40,7 @@ use folo_nn::{
     Conv2d, Conv2dConfig, Error, Forward, LayerNorm, Linear, Module, ModuleList, Result, TensorKind,
 };
 
+use super::token_ops::{cached_device_tensor, lru_get_or_insert};
 use super::{cast_if_no_autocast, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Fuse, Init};
 use crate::model::init::LayerInit;
@@ -87,14 +88,6 @@ pub fn default_sparse_heads(d_q: usize) -> usize {
 fn conv_f32(conv: &Conv2d, x: &Tensor) -> Result<Tensor> {
     let y = conv.forward(&cast_if_no_autocast(x, conv.weight.dtype())?)?;
     Ok(to_f32(y)?)
-}
-
-fn promote_lru(cache: &mut Vec<AnchorCacheEntry>, key: AnchorCacheKey) -> Option<Tensor> {
-    let pos = cache.iter().rposition(|(k, _)| *k == key)?;
-    let entry = cache.remove(pos);
-    let existing = entry.1.clone();
-    cache.push(entry);
-    Some(existing)
 }
 
 /// Top-K Sparse Multi-Scale Box-Edge + Geometry-Biased Cross-Object Query Refiner (`head.sparse.*`).
@@ -304,53 +297,20 @@ impl SparseQueryRefiner {
 
     /// Return the cached `[1, 1, reg_max, 1]` DFL bin ramp on `dev` in `F32`.
     pub(crate) fn bins_on(&self, dev: Device) -> Result<Tensor> {
-        {
-            let guard = self.bins_cache.read().expect("bins_cache poisoned");
-            if guard.device() == dev {
-                return Ok(guard.clone());
-            }
-        }
-        let mut guard = self.bins_cache.write().expect("bins_cache poisoned");
-        if guard.device() != dev {
-            let _g = folo_core::no_grad();
-            *guard = guard.to_device(dev)?;
-        }
-        Ok(guard.clone())
+        let reg_max = self.reg_max;
+        cached_device_tensor(&self.bins_cache, dev, || {
+            let bins_data: Vec<f32> = (0..reg_max).map(|r| r as f32).collect();
+            Ok(Tensor::from_vec(bins_data, [1, 1, reg_max, 1])?)
+        })
     }
 
     /// Return the cached `[3, A]` anchor table `(ax_px, ay_px, stride_px)` on `dev` in `F32`.
     pub(crate) fn cached_anchors(&self, dev: Device, level_hw: [(usize, usize); 3]) -> Result<Tensor> {
-        let key = (dev, level_hw);
-        let hit = {
-            let cache = self.anchor_cache.read().expect("anchor_cache poisoned");
-            cache
-                .iter()
-                .rposition(|(k, _)| *k == key)
-                .map(|pos| (cache[pos].1.clone(), pos + 1 == cache.len()))
-        };
-        if let Some((tbl, is_mru)) = hit {
-            return Ok(if is_mru {
-                tbl
-            } else {
-                promote_lru(&mut self.anchor_cache.write().expect("anchor_cache poisoned"), key)
-                    .unwrap_or(tbl)
-            });
-        }
-        let tbl = {
-            let _g = folo_core::no_grad();
+        lru_get_or_insert(&self.anchor_cache, (dev, level_hw), ANCHOR_CACHE_CAPACITY, || {
             let total: usize = level_hw.iter().map(|&(h, w)| h * w).sum();
             let data = build_anchor_table(level_hw, self.strides);
-            Tensor::from_vec(data, [3, total])?.to_device(dev)?
-        };
-        let mut cache = self.anchor_cache.write().expect("anchor_cache poisoned");
-        if let Some(existing) = promote_lru(&mut cache, key) {
-            return Ok(existing);
-        }
-        if cache.len() >= ANCHOR_CACHE_CAPACITY {
-            cache.remove(0);
-        }
-        cache.push((key, tbl.clone()));
-        Ok(tbl)
+            Ok(Tensor::from_vec(data, [3, total])?.to_device(dev)?)
+        })
     }
 
     /// Refine dense head outputs `(box_raw, cls_raw, iou_raw)` using `[P3, P4, P5]` pyramid features
@@ -510,27 +470,24 @@ impl SparseQueryRefiner {
         // 3. Differentiable top-K DFL decode + 9-point multi-scale bilinear sampling + geometry embedding.
         let bins = self.bins_on(dev)?;
         let anchors_tbl = self.cached_anchors(dev, level_hw)?;
-        let (boxes, q_in) = folo_core::with_autocast(false, || -> Result<_> {
-            let boxes = decode_topk_boxes(
-                &topk_box_raw,
-                &anchors_tbl,
-                &idx_u32,
-                &bins,
-                self.reg_max,
-                self.dfl_margin,
-                img_hf,
-                img_wf,
-            )?;
-            let q_in = self.sample_query_inputs(
-                [&p3, &p4, &p5],
-                &boxes,
-                &topk_max_cls,
-                &topk_iou,
-                k_eff,
-                (img_hf, img_wf),
-            )?;
-            Ok((boxes, q_in))
-        })?;
+        let decode_sample = |box_k: &Tensor, pyr: [&Tensor; 3]| -> Result<_> {
+            folo_core::with_autocast(false, || -> Result<_> {
+                let b = decode_topk_boxes(
+                    box_k,
+                    &anchors_tbl,
+                    &idx_u32,
+                    &bins,
+                    self.reg_max,
+                    self.dfl_margin,
+                    img_hf,
+                    img_wf,
+                )?;
+                let q =
+                    self.sample_query_inputs(pyr, &b, &topk_max_cls, &topk_iou, k_eff, (img_hf, img_wf))?;
+                Ok((b, q))
+            })
+        };
+        let (boxes, q_in) = decode_sample(&topk_box_raw, [&p3, &p4, &p5])?;
 
         // 3b. Training-only Contrastive Denoising branch reusing compressed [p3, p4, p5].
         let cdn_loss = active_cdn
@@ -572,28 +529,8 @@ impl SparseQueryRefiner {
                         }
                         let (rp3, rp4, rp5) =
                             iter_feats.as_ref().expect("iterative keeps compressed pyramid");
-                        let (next_q_in, next_boxes) = folo_core::with_autocast(false, || -> Result<_> {
-                            let cur_box_k = topk_box_raw.add(&d_box_mid)?;
-                            let next_boxes = decode_topk_boxes(
-                                &cur_box_k,
-                                &anchors_tbl,
-                                &idx_u32,
-                                &bins,
-                                self.reg_max,
-                                self.dfl_margin,
-                                img_hf,
-                                img_wf,
-                            )?;
-                            let next_q_in = self.sample_query_inputs(
-                                [rp3, rp4, rp5],
-                                &next_boxes,
-                                &topk_max_cls,
-                                &topk_iou,
-                                k_eff,
-                                (img_hf, img_wf),
-                            )?;
-                            Ok((next_q_in, next_boxes))
-                        })?;
+                        let cur_box_k = folo_core::with_autocast(false, || topk_box_raw.add(&d_box_mid))?;
+                        let (next_boxes, next_q_in) = decode_sample(&cur_box_k, [rp3, rp4, rp5])?;
                         let q_ref = lin_f32(&self.query_proj, &next_q_in)?;
                         q = self.apply_iter_gamma(li, &q, &q_ref)?;
                         cur_boxes = next_boxes;
@@ -801,6 +738,6 @@ impl super::FoloV2Model {
                 cross_features,
             })
         };
-        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
+        crate::model::run_in_pool_if_cpu(x.device(), run)
     }
 }

@@ -120,21 +120,22 @@ fn initial_ema_is_an_independent_copy_of_the_seeded_detector() {
     use crate::model::HeadMode;
 
     let data = synthetic_data(4, &["square", "circle"], 13, 0.5);
-    let mut v1 = small_cfg(OptimizerChoice::Sgd);
-    v1.compact_box = Some(true);
-    v1.cls_channels = Some(80);
-    let mut v2 = tiny_v2_cfg();
-    v2.v2_iou_head = Some(true);
-    v2.v2_fdr_loops = Some(1);
-    v2.v2_fdr_cls_ctx = Some(true);
-    v2.v2_fdr_edge_sample = Some(true);
-    v2.v2_mhc_neck = Some(true);
-    v2.v2_spatial_pe = Some(true);
-    v2.v2_area_attn = Some(true);
-    v2.v2_aifi_layers = Some(1);
-    v2.v2_sparse_refine_k = Some(16);
-    v2.v2_sparse_refine_layers = Some(1);
-    v2.ema_mode = folo_nn::EmaMode::Power;
+    let v1 =
+        TrainConfig { compact_box: Some(true), cls_channels: Some(80), ..small_cfg(OptimizerChoice::Sgd) };
+    let v2 = TrainConfig {
+        v2_iou_head: Some(true),
+        v2_fdr_loops: Some(1),
+        v2_fdr_cls_ctx: Some(true),
+        v2_fdr_edge_sample: Some(true),
+        v2_mhc_neck: Some(true),
+        v2_spatial_pe: Some(true),
+        v2_area_attn: Some(true),
+        v2_aifi_layers: Some(1),
+        v2_sparse_refine_k: Some(16),
+        v2_sparse_refine_layers: Some(1),
+        ema_mode: folo_nn::EmaMode::Power,
+        ..tiny_v2_cfg()
+    };
     for mut cfg in [v1, v2] {
         cfg.seed = 77123;
         cfg.head = HeadMode::O2o;
@@ -347,52 +348,36 @@ fn cls_channels_training_resumes_transfers_and_validates() {
 
     // Transfer to 2-class dataset (default c_cls=64 != 80) inherits Some(80) unless overridden.
     for setting in [None, Some(64)] {
-        let mut tcfg = cfg.clone();
-        tcfg.cls_channels = setting;
-        let tr = Trainer::new(
-            tcfg,
-            data.clone(),
-            TrainOptions { weights: Some(path.clone()), ..Default::default() },
-        )
-        .unwrap();
+        let tr =
+            trainer_with_weights(TrainConfig { cls_channels: setting, ..cfg.clone() }, data.clone(), &path);
         assert_eq!(tr.model().config().cls_channels, setting.or(Some(80)));
         assert_eq!(tr.ema_model().unwrap().config(), tr.model().config());
     }
     // Transfer to 80-class dataset keeps canonical cls_channels=None while matching head.c_cls == 80.
-    let mut coco_data = data.clone();
-    coco_data.classes = (0..80).map(|i| format!("c{i}")).collect();
-    let mut t80 = cfg.clone();
-    t80.cls_channels = None;
-    let tr80 =
-        Trainer::new(t80, coco_data, TrainOptions { weights: Some(path.clone()), ..Default::default() })
-            .unwrap();
-    assert_eq!(tr80.model().config().cls_channels, None);
-    assert_eq!(tr80.model().head.c_cls, 80);
+    let coco_data = TrainData { classes: (0..80).map(|i| format!("c{i}")).collect(), ..data.clone() };
+    let tr80 = trainer_with_weights(TrainConfig { cls_channels: None, ..cfg.clone() }, coco_data, &path);
+    assert_eq!((tr80.model().config().cls_channels, tr80.model().head.c_cls), (None, 80));
     // Cross-scale transfer (folo-n -> folo-s) does not inherit folo-n's cls_channels.
-    let mut s_cfg = cfg.clone();
-    s_cfg.arch = "folo-s".into();
-    s_cfg.compact_box = None;
-    s_cfg.cls_channels = None;
-    let tr_s =
-        Trainer::new(s_cfg, data.clone(), TrainOptions { weights: Some(path.clone()), ..Default::default() })
-            .unwrap();
-    assert_eq!(tr_s.model().config().cls_channels, None);
-    assert_eq!(tr_s.model().head.c_cls, 128);
+    let tr_s = trainer_with_weights(
+        TrainConfig { arch: "folo-s".into(), compact_box: None, cls_channels: None, ..cfg.clone() },
+        data.clone(),
+        &path,
+    );
+    assert_eq!((tr_s.model().config().cls_channels, tr_s.model().head.c_cls), (None, 128));
     // Empty-class dataset still surfaces Error::Dataset rather than ModelConfig's Error::Nn.
-    let mut empty_data = data.clone();
-    empty_data.classes.clear();
-    let mut t_empty = cfg.clone();
-    t_empty.cls_channels = None;
-    let err = Trainer::new(t_empty, empty_data, TrainOptions { weights: Some(path), ..Default::default() })
-        .err()
-        .expect("empty classes must fail");
+    let empty_data = TrainData { classes: Vec::new(), ..data };
+    let err = Trainer::new(
+        TrainConfig { cls_channels: None, ..cfg.clone() },
+        empty_data,
+        TrainOptions { weights: Some(path), ..Default::default() },
+    )
+    .err()
+    .expect("empty classes must fail");
     assert!(matches!(err, crate::error::Error::Dataset(_)), "expected Error::Dataset, got {err:?}");
     // Validation rejects out-of-range and folo2.
     for (arch, val) in [("folo-n", 0), ("folo-n", 4097), ("folo2-n", 80)] {
-        let mut bad = cfg.clone();
-        bad.arch = arch.into();
-        bad.compact_box = None;
-        bad.cls_channels = Some(val);
+        let bad =
+            TrainConfig { arch: arch.into(), compact_box: None, cls_channels: Some(val), ..cfg.clone() };
         assert!(bad.validate().unwrap_err().to_string().contains("cls_channels"));
     }
 }

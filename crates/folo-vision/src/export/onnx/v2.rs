@@ -357,18 +357,16 @@ impl Graph {
     fn prepare_fdr_inits(&mut self, fdr: &LoopedFdrHead, e2e: bool) -> Result<FdrOnnxInits> {
         let p = "head.fdr";
         let in_proj = self.conv2d_inits(&format!("{p}.in_proj"), &fdr.in_proj)?;
-        let cls_proj =
-            fdr.cls_proj.as_ref().map(|c| self.conv2d_inits(&format!("{p}.cls_proj"), c)).transpose()?;
-        let edge_in =
-            fdr.edge_in.as_ref().map(|c| self.conv2d_inits(&format!("{p}.edge_in"), c)).transpose()?;
-        let edge_proj =
-            fdr.edge_proj.as_ref().map(|c| self.conv2d_inits(&format!("{p}.edge_proj"), c)).transpose()?;
         let dw_conv = self.conv2d_inits(&format!("{p}.dw_conv"), &fdr.dw_conv)?;
         let box_delta = self.conv2d_inits(&format!("{p}.box_delta"), &fdr.box_delta)?;
-        let cls_delta =
-            (!e2e).then(|| self.conv2d_inits(&format!("{p}.cls_delta"), &fdr.cls_delta)).transpose()?;
-        let iou_delta =
-            fdr.iou_delta.as_ref().map(|c| self.conv2d_inits(&format!("{p}.iou_delta"), c)).transpose()?;
+        let mut opt_conv = |name: &str, c: Option<&folo_nn::Conv2d>| {
+            c.map(|c| self.conv2d_inits(&format!("{p}.{name}"), c)).transpose()
+        };
+        let cls_proj = opt_conv("cls_proj", fdr.cls_proj.as_ref())?;
+        let edge_in = opt_conv("edge_in", fdr.edge_in.as_ref())?;
+        let edge_proj = opt_conv("edge_proj", fdr.edge_proj.as_ref())?;
+        let cls_delta = opt_conv("cls_delta", (!e2e).then_some(&fdr.cls_delta))?;
+        let iou_delta = opt_conv("iou_delta", fdr.iou_delta.as_ref())?;
         let one = self.f32_init(&format!("{p}.one"), &[], &[1.0]);
         let mut steps = Vec::with_capacity(fdr.loops);
         for (k, st) in fdr.steps.items().iter().enumerate() {

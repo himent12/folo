@@ -1,10 +1,12 @@
 //! Token-stream helpers shared by [`super::VitStaBackbone`] and [`super::ConvNeXtBackbone`]: `F32` LayerNorm, the
 //! LayerScale residual and the `Linear → GELU → Linear` tail that a ViT MLP and a ConvNeXt block have in common.
 
+use std::sync::RwLock;
+
 use folo_core::{DType, Tensor};
 use folo_nn::{Forward, LayerNorm, Linear, Result};
 
-use super::{linear_no_bias_gpu, to_dtype_if_needed, to_f32};
+use super::{cast_if_no_autocast, linear_no_bias_gpu, to_dtype_if_needed, to_f32};
 
 /// Cast `x` to `target` unless autocast picks the operand dtypes itself.
 pub(super) fn align_input_dtype(x: &Tensor, target: DType) -> folo_core::Result<Tensor> {
@@ -34,7 +36,26 @@ pub(super) fn layerscale_add(base: &Tensor, delta: &Tensor, ls: &Tensor) -> Resu
     })?)
 }
 
-/// `base + (d + b) ⊙ ls`, in one GPU dispatch when `fuse_add` allows it.
+/// `base + (d + b) ⊙ ls`, in one GPU dispatch when `fuse_add` allows it, cast to `out_dtype`.
+pub(super) fn layerscale_add_fused_as(
+    base: &Tensor,
+    d: Tensor,
+    b: Option<&Tensor>,
+    ls: &Tensor,
+    fuse_add: bool,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    if fuse_add && let Some(y) = folo_gpu::try_gated_residual_add(base, &d, b, Some(ls), out_dtype)? {
+        return Ok(y);
+    }
+    let d32 = match b {
+        Some(b) => folo_core::with_autocast(false, || to_f32(d)?.add(&to_f32(b.clone())?))?,
+        None => to_f32(d)?,
+    };
+    Ok(to_dtype_if_needed(layerscale_add(base, &d32, ls)?, out_dtype)?)
+}
+
+/// `base + (d + b) ⊙ ls` in `F32`, in one GPU dispatch when `fuse_add` allows it.
 pub(super) fn layerscale_add_fused(
     base: &Tensor,
     d: Tensor,
@@ -42,14 +63,52 @@ pub(super) fn layerscale_add_fused(
     ls: &Tensor,
     fuse_add: bool,
 ) -> Result<Tensor> {
-    if fuse_add && let Some(y) = folo_gpu::try_gated_residual_add(base, &d, b, Some(ls), DType::F32)? {
-        return Ok(y);
+    layerscale_add_fused_as(base, d, b, ls, fuse_add, DType::F32)
+}
+
+/// Apply a `Linear` layer with active-precision/weight-dtype casting.
+pub(super) fn lin_cast(layer: &Linear, inp: &Tensor) -> Result<Tensor> {
+    layer.forward(&cast_if_no_autocast(inp, layer.weight.dtype())?)
+}
+
+/// Fused GPU `proj + bias + gamma * res + norm2` with exact unfused fallback.
+pub(super) fn gpu_proj_res_norm(
+    base: &Tensor,
+    proj: &Linear,
+    inp: &Tensor,
+    gamma: &Tensor,
+    norm2: &LayerNorm,
+    next_dtype: DType,
+) -> Result<(Tensor, Tensor)> {
+    let (d, b) = linear_no_bias_gpu(proj, &cast_if_no_autocast(inp, proj.weight.dtype())?)?;
+    if let Some((Some(t1), n2)) = folo_gpu::try_norm_residual_affine(
+        base,
+        &d,
+        b,
+        Some(gamma),
+        norm2.weight.as_ref(),
+        norm2.bias.as_ref(),
+        norm2.epsilon() as f32,
+        true,
+        next_dtype,
+    )? {
+        return Ok((t1, n2));
     }
-    let d32 = match b {
-        Some(b) => folo_core::with_autocast(false, || to_f32(d)?.add(&to_f32(b.clone())?))?,
-        None => to_f32(d)?,
-    };
-    layerscale_add(base, &d32, ls)
+    let t1 = layerscale_add_fused(base, d, b, gamma, true)?;
+    let n2 = cast_if_no_autocast(&layer_norm_f32(norm2, &t1)?, next_dtype)?;
+    Ok((t1, n2))
+}
+
+/// Fused GPU `linear + bias + gamma * res` (cast to `out_dtype`) with exact unfused fallback.
+pub(super) fn gpu_proj_gated_res(
+    base: &Tensor,
+    layer: &Linear,
+    inp: &Tensor,
+    gamma: &Tensor,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    let (d, b) = linear_no_bias_gpu(layer, &cast_if_no_autocast(inp, layer.weight.dtype())?)?;
+    layerscale_add_fused_as(base, d, b, gamma, true, out_dtype)
 }
 
 /// Which fused GPU kernels a token block may use.
@@ -118,4 +177,69 @@ pub(super) fn scene_vector(p5: &Tensor) -> Result<Tensor> {
         let gap = to_f32(p5.clone())?.reshape([b, c, h * w])?.mean(2, false)?;
         gap.reshape([b, c / 2, 2])?.mean(2, false)
     })?)
+}
+
+fn promote_lru<K: PartialEq>(cache: &mut Vec<(K, Tensor)>, key: &K) -> Option<Tensor> {
+    let pos = cache.iter().rposition(|(k, _)| k == key)?;
+    let entry = cache.remove(pos);
+    let existing = entry.1.clone();
+    cache.push(entry);
+    Some(existing)
+}
+
+/// Bounded read-heavy LRU tensor cache lookup/insert, running `build` under `no_grad()`.
+pub(super) fn lru_get_or_insert<K: PartialEq>(
+    lock: &RwLock<Vec<(K, Tensor)>>,
+    key: K,
+    capacity: usize,
+    build: impl FnOnce() -> Result<Tensor>,
+) -> Result<Tensor> {
+    let hit = {
+        let cache = lock.read().expect("lru cache poisoned");
+        cache.iter().rposition(|(k, _)| *k == key).map(|pos| (cache[pos].1.clone(), pos + 1 == cache.len()))
+    };
+    if let Some((val, is_mru)) = hit {
+        return Ok(if is_mru {
+            val
+        } else {
+            promote_lru(&mut lock.write().expect("lru cache poisoned"), &key).unwrap_or(val)
+        });
+    }
+    let val = {
+        let _g = folo_core::no_grad();
+        build()?
+    };
+    let mut cache = lock.write().expect("lru cache poisoned");
+    if let Some(existing) = promote_lru(&mut cache, &key) {
+        return Ok(existing);
+    }
+    if cache.len() >= capacity {
+        cache.remove(0);
+    }
+    cache.push((key, val.clone()));
+    Ok(val)
+}
+
+/// Return a cached tensor on `dev`, regenerating via `build_cpu` under `no_grad()` on device switch so
+/// switching devices never reads back a GPU tensor or holds the write lock across transfer.
+pub(super) fn cached_device_tensor(
+    cache: &RwLock<Tensor>,
+    dev: folo_core::Device,
+    build_cpu: impl FnOnce() -> Result<Tensor>,
+) -> Result<Tensor> {
+    {
+        let guard = cache.read().expect("device tensor cache poisoned");
+        if guard.device() == dev {
+            return Ok(guard.clone());
+        }
+    }
+    let fresh = {
+        let _g = folo_core::no_grad();
+        build_cpu()?.to_device(dev)?
+    };
+    let mut guard = cache.write().expect("device tensor cache poisoned");
+    if guard.device() != dev {
+        *guard = fresh;
+    }
+    Ok(guard.clone())
 }

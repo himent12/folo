@@ -39,34 +39,41 @@ fn fixture(dir: &Path) -> Options {
     fixture_with_margin(dir, 0)
 }
 
+fn write_dump_files(
+    dir: &Path,
+    dump: Value,
+    lb: &Letterbox,
+    anchor_records: u32,
+    pair_records: usize,
+    anchors: Vec<u32>,
+    pairs: Vec<u32>,
+) {
+    for (file, value) in [
+        ("dump.json", dump),
+        (
+            "images.jsonl",
+            json!({
+                "index":0, "file":"sample.jpg", "orig":lb.orig, "ratio":lb.ratio, "pad":lb.pad,
+                "anchor_start":0, "anchors":anchor_records, "pair_start":0, "pairs":pair_records
+            }),
+        ),
+        (
+            "split.json",
+            json!({
+                "images":[{"id":95,"file_name":"sample.jpg","width":lb.orig[0],"height":lb.orig[1]}],
+                "categories":[{"id":3,"name":"dog"},{"id":42,"name":"cat"}]
+            }),
+        ),
+    ] {
+        fs::write(dir.join(file), value.to_string()).unwrap();
+    }
+    for (file, words) in [("anchors.bin", anchors), ("pairs.bin", pairs)] {
+        fs::write(dir.join(file), words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()).unwrap();
+    }
+}
+
 fn fixture_with_margin(dir: &Path, margin: u32) -> Options {
     let (image, lb) = source();
-    let write = |file: &str, value: Value| fs::write(dir.join(file), value.to_string()).unwrap();
-    write(
-        "dump.json",
-        json!({
-            "imgsz":64, "reg_max":3, "anchor_words":24, "num_classes":2, "classes":["cat","dog"],
-            "conf":0.001, "iou_alpha":0, "has_iou_head":true, "input":true, "aug":null, "dfl_margin":margin,
-            "images":1, "anchor_records":2, "pair_records":3, "levels":[
-                {"stride":8,"height":8,"width":8,"start":0},
-                {"stride":16,"height":4,"width":4,"start":64},
-                {"stride":32,"height":2,"width":2,"start":80}]
-        }),
-    );
-    write(
-        "images.jsonl",
-        json!({
-            "index":0, "file":"sample.jpg", "orig":lb.orig, "ratio":lb.ratio, "pad":lb.pad,
-            "anchor_start":0, "anchors":2, "pair_start":0, "pairs":3
-        }),
-    );
-    write(
-        "split.json",
-        json!({
-            "images":[{"id":95,"file_name":"sample.jpg","width":51,"height":27}],
-            "categories":[{"id":3,"name":"dog"},{"id":42,"name":"cat"}]
-        }),
-    );
     let mut anchors = Vec::new();
     let decoded = boxes(margin);
     for (i, (id, score)) in IDS.into_iter().zip([0.8f32, 0.7]).enumerate() {
@@ -74,29 +81,20 @@ fn fixture_with_margin(dir: &Path, margin: u32) -> Options {
         anchors.extend([id as u32, score.to_bits(), IOU[i].to_bits(), 0]);
         anchors.extend(b.into_iter().chain(lb.unmap_xyxy(b)).chain(LOGITS[i]).map(f32::to_bits));
     }
-    let pairs = [0, 0, 0.8f32.to_bits(), 0, 1, 0.4f32.to_bits(), 1, 0, 0.7f32.to_bits()];
-    fs::write(dir.join("anchors.bin"), anchors.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>())
-        .unwrap();
-    fs::write(dir.join("pairs.bin"), pairs.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>())
-        .unwrap();
+    let pairs = vec![0, 0, 0.8f32.to_bits(), 0, 1, 0.4f32.to_bits(), 1, 0, 0.7f32.to_bits()];
+    let dump = json!({
+        "imgsz":64, "reg_max":3, "anchor_words":24, "num_classes":2, "classes":["cat","dog"],
+        "conf":0.001, "iou_alpha":0, "has_iou_head":true, "input":true, "aug":null, "dfl_margin":margin,
+        "images":1, "anchor_records":2, "pair_records":3, "levels":[
+            {"stride":8,"height":8,"width":8,"start":0},
+            {"stride":16,"height":4,"width":4,"start":64},
+            {"stride":32,"height":2,"width":2,"start":80}]
+    });
+    write_dump_files(dir, dump, &lb, 2, 3, anchors, pairs);
     let canvas = lb.apply(&image, 114);
     let planar: Vec<_> = (0..3).flat_map(|i| canvas.data[i..].iter().step_by(3).copied()).collect();
     fs::write(dir.join("input.bin"), planar).unwrap();
-    parse(
-        [
-            "--dump",
-            dir.to_str().unwrap(),
-            "--annotations",
-            dir.join("split.json").to_str().unwrap(),
-            "--out",
-            dir.join("result.json").to_str().unwrap(),
-            "--iou-rank-blend",
-            "0.2",
-        ]
-        .into_iter()
-        .map(String::from),
-    )
-    .unwrap()
+    options(dir, &["--iou-rank-blend", "0.2"]).unwrap()
 }
 
 #[test]
@@ -330,36 +328,13 @@ fn write_dump(dir: &Path, out: &DetectorOutput, iou_alpha: f32) {
     let levels: Vec<_> = levels
         .map(|l| json!({"stride":l.stride, "height":l.height, "width":l.width, "start":l.start}))
         .collect();
-    for (file, value) in [
-        (
-            "dump.json",
-            json!({
-                "imgsz":SIDE, "reg_max":BINS, "anchor_words":12 + 4 * BINS, "num_classes":2,
-                "classes":["cat","dog"], "conf":0.001, "iou_alpha":iou_alpha, "has_iou_head":iou.is_some(),
-                "dfl_margin":0, "input":false, "aug":null, "images":1, "anchor_records":kept,
-                "pair_records":pairs.len() / 3, "levels":levels
-            }),
-        ),
-        (
-            "images.jsonl",
-            json!({
-                "index":0, "file":"sample.jpg", "orig":lb.orig, "ratio":lb.ratio, "pad":lb.pad,
-                "anchor_start":0, "anchors":kept, "pair_start":0, "pairs":pairs.len() / 3
-            }),
-        ),
-        (
-            "split.json",
-            json!({
-                "images":[{"id":95,"file_name":"sample.jpg","width":SIDE,"height":SIDE}],
-                "categories":[{"id":3,"name":"dog"},{"id":42,"name":"cat"}]
-            }),
-        ),
-    ] {
-        fs::write(dir.join(file), value.to_string()).unwrap();
-    }
-    for (file, words) in [("anchors.bin", anchors), ("pairs.bin", pairs)] {
-        fs::write(dir.join(file), words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()).unwrap();
-    }
+    let dump = json!({
+        "imgsz":SIDE, "reg_max":BINS, "anchor_words":12 + 4 * BINS, "num_classes":2,
+        "classes":["cat","dog"], "conf":0.001, "iou_alpha":iou_alpha, "has_iou_head":iou.is_some(),
+        "dfl_margin":0, "input":false, "aug":null, "images":1, "anchor_records":kept,
+        "pair_records":pairs.len() / 3, "levels":levels
+    });
+    write_dump_files(dir, dump, &lb, kept, pairs.len() / 3, anchors, pairs);
 }
 
 fn options(dir: &Path, flags: &[&str]) -> Result<Options> {

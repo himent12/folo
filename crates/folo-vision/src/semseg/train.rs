@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use folo_core::Tensor;
 use folo_data::dataset::semseg::{SemSegBatch, SemSegDataset, epoch_batches};
-use folo_data::dataset::task::TaskLoaderConfig;
 use folo_nn::Module;
 use serde::Serialize;
 
@@ -89,13 +88,7 @@ impl SemSegTrainer {
         let classes = train.class_names();
         check_val_classes(classes, val.map(SemSegDataset::class_names))?;
         self.stepper.configure(|m| Ok(m.detector.set_classes(classes.to_vec())?))?;
-        let loader = TaskLoaderConfig {
-            batch_size: self.cfg.batch,
-            imgsz: self.cfg.imgsz,
-            seed: self.cfg.seed,
-            shuffle: true,
-            flip_lr: self.cfg.flip_lr,
-        };
+        let loader = self.cfg.loader();
         for epoch in 0..self.cfg.epochs {
             let mut loss = SemSegLossItems::default();
             for batch in epoch_batches(train, &loader, epoch)? {

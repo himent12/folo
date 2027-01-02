@@ -100,16 +100,26 @@ fn assert_both_err<A: std::fmt::Debug, B: std::fmt::Debug>(
     }
 }
 
+fn pop2() -> (Arc<LocalExchange>, Arc<LocalExchange>) {
+    let mut g = LocalExchange::group(2).unwrap();
+    let ex1 = g.pop().unwrap();
+    (g.pop().unwrap(), ex1)
+}
+
+fn avg_pair(ex: &LocalExchange, st: &AtomicBool, vals: &mut [f32]) -> crate::Result<()> {
+    ex.average(test_block(1, 0, 0, 4), vals, st)
+}
+
+fn fin_ep(ex: &LocalExchange, st: &AtomicBool, ep: u32) -> crate::Result<()> {
+    ex.finish(&mut test_boundary(ep, None), st)
+}
 fn expected_weighted_mean(block: Block, inputs: &[Vec<f32>]) -> Vec<f32> {
     let size = inputs.len();
     let len = inputs[0].len();
     (0..len)
         .map(|j| {
-            let mut acc = 0.0_f64;
-            for (r, v) in inputs.iter().enumerate() {
-                acc += f64::from(v[j]) * block.weight(r, size);
-            }
-            acc as f32
+            inputs.iter().enumerate().map(|(r, v)| f64::from(v[j]) * block.weight(r, size)).sum::<f64>()
+                as f32
         })
         .collect()
 }
@@ -234,29 +244,21 @@ fn local_exchange_peer_scalers_and_finish_broadcast() {
             let (ex0, ex1, ex2) = (Arc::clone(&group[0]), Arc::clone(&group[1]), Arc::clone(&group[2]));
             let want_boundary = leader_boundary.clone();
             let (stop0, stop1, stop2) = (stop.clone(), stop.clone(), stop.clone());
-            let (s1_json, s2_json) = (s1.to_json(), s2.to_json());
-
-            let h1 = s.spawn(move || {
-                let mut b = test_boundary(2, Some(s1_json));
-                ex1.finish(&mut b, &stop1).unwrap();
+            let follow = |ex: Arc<LocalExchange>, st: Arc<AtomicBool>, sj| {
+                let mut b = test_boundary(2, Some(sj));
+                ex.finish(&mut b, &st).unwrap();
                 b
-            });
-            let h2 = s.spawn(move || {
-                let mut b = test_boundary(2, Some(s2_json));
-                ex2.finish(&mut b, &stop2).unwrap();
-                b
-            });
+            };
+            let (j1, j2) = (s1.to_json(), s2.to_json());
+            let (h1, h2) = (s.spawn(move || follow(ex1, stop1, j1)), s.spawn(move || follow(ex2, stop2, j2)));
             let h0 = s.spawn(move || {
                 let peers = ex0.peer_scalers(2, &stop0).unwrap();
-                assert_eq!(peers.len(), 2);
-                assert_eq!(peers[0].scale(), s1.scale());
-                assert_eq!(peers[1].scale(), s2.scale());
+                assert_eq!((peers.len(), peers[0].scale(), peers[1].scale()), (2, s1.scale(), s2.scale()));
                 let mut b = leader_boundary;
                 ex0.finish(&mut b, &stop0).unwrap();
             });
             h0.join().unwrap();
-            assert_eq!(h1.join().unwrap(), want_boundary);
-            assert_eq!(h2.join().unwrap(), want_boundary);
+            assert_eq!((h1.join().unwrap(), h2.join().unwrap()), (want_boundary.clone(), want_boundary));
         });
 
         // Valid async overlap: leader publishes finish(1) and already enters average(epoch 2)
@@ -318,21 +320,19 @@ fn local_exchange_cross_collective_and_bidirectional_epoch_mismatches_never_dead
     run_with_timeout(SYNC_TIMEOUT, "cross_collective_and_epoch_mismatches", || {
         let stop = Arc::new(AtomicBool::new(false));
         let scaler_json = Some(GradScaler::new().to_json());
-        let avg = |ex: Arc<LocalExchange>, st: Arc<AtomicBool>| {
-            ex.average(test_block(1, 0, 0, 4), &mut [1.0, 2.0], &st)
-        };
+        let avg = |ex: Arc<LocalExchange>, st: Arc<AtomicBool>| avg_pair(&ex, &st, &mut [1.0, 2.0]);
 
-        // 1a. Rank 0 waits in average(), then Rank 1 calls finish() -> both fail fast.
+        // 1a/1b/2a/2b/3. Cross-collective mismatches in both arrival orders fail fast without deadlock.
+        let cm = |rank| Some((rank, "collective mismatch"));
+        let wait_avg = |ex: &LocalExchange| ex.wait_for_average_arrivals(1);
         assert_both_err(
             two_ranks(&stop, avg, |ex, st| {
-                ex.wait_for_average_arrivals(1);
-                ex.finish(&mut test_boundary(1, None), &st)
+                wait_avg(&ex);
+                fin_ep(&ex, &st, 1)
             }),
-            Some((1, "collective mismatch")),
+            cm(1),
             "1a",
         );
-
-        // 1b. Reverse arrival: Rank 1 waits in finish(), then Rank 0 calls average() -> both fail fast.
         assert_both_err(
             two_ranks(
                 &stop,
@@ -340,13 +340,11 @@ fn local_exchange_cross_collective_and_bidirectional_epoch_mismatches_never_dead
                     ex.wait_for_follower_finish(1, 1);
                     avg(ex, st)
                 },
-                |ex, st| ex.finish(&mut test_boundary(1, None), &st),
+                |ex, st| fin_ep(&ex, &st, 1),
             ),
-            Some((0, "collective mismatch")),
+            cm(0),
             "1b",
         );
-
-        // 2a. Rank 0 waits in peer_scalers(), then Rank 1 calls average() -> both fail fast.
         assert_both_err(
             two_ranks(
                 &stop,
@@ -356,31 +354,27 @@ fn local_exchange_cross_collective_and_bidirectional_epoch_mismatches_never_dead
                     avg(ex, st)
                 },
             ),
-            Some((1, "collective mismatch")),
+            cm(1),
             "2a",
         );
-
-        // 2b. Reverse arrival: Rank 1 waits in average(), then Rank 0 calls peer_scalers() -> both fail fast.
         assert_both_err(
             two_ranks(
                 &stop,
                 |ex, st| {
-                    ex.wait_for_average_arrivals(1);
+                    wait_avg(&ex);
                     ex.peer_scalers(1, &st)
                 },
                 avg,
             ),
-            Some((0, "collective mismatch")),
+            cm(0),
             "2b",
         );
-
-        // 3. Rank 1 waits in average(), then Rank 0 calls finish() -> both fail fast.
         assert_both_err(
             two_ranks(
                 &stop,
                 |ex, st| {
-                    ex.wait_for_average_arrivals(1);
-                    ex.finish(&mut test_boundary(1, None), &st)
+                    wait_avg(&ex);
+                    fin_ep(&ex, &st, 1)
                 },
                 avg,
             ),
@@ -395,18 +389,16 @@ fn local_exchange_cross_collective_and_bidirectional_epoch_mismatches_never_dead
                     &stop,
                     |ex, st| {
                         ex.wait_for_follower_finish(foll_ep, 1);
-                        ex.finish(&mut test_boundary(lead_ep, None), &st)
+                        fin_ep(&ex, &st, lead_ep)
                     },
-                    |ex, st| ex.finish(&mut test_boundary(foll_ep, None), &st),
+                    |ex, st| fin_ep(&ex, &st, foll_ep),
                 ),
                 None,
                 &format!("foll-first ({lead_ep},{foll_ep})"),
             );
-
-            // Leader publishes first, then follower arrives with mismatched epoch.
-            let group = LocalExchange::group(2).unwrap();
-            group[0].finish(&mut test_boundary(lead_ep, None), &stop).unwrap();
-            let err = group[1].finish(&mut test_boundary(foll_ep, None), &stop).unwrap_err();
+            let (ex0, ex1) = pop2();
+            fin_ep(&ex0, &stop, lead_ep).unwrap();
+            let err = fin_ep(&ex1, &stop, foll_ep).unwrap_err();
             assert!(err.to_string().contains("epoch boundary mismatch"), "{err}");
         }
 
@@ -437,12 +429,12 @@ fn local_exchange_cross_collective_and_bidirectional_epoch_mismatches_never_dead
         // 6. Follower-to-follower epoch mismatch in a 3-rank group.
         let group = LocalExchange::group(3).unwrap();
         std::thread::scope(|s| {
-            let (ex1, ex2) = (Arc::clone(&group[1]), Arc::clone(&group[2]));
-            let (st1, st2) = (stop.clone(), stop.clone());
-            let h1 = s.spawn(move || ex1.finish(&mut test_boundary(1, None), &st1));
+            let (ex1, ex2, st1, st2) =
+                (Arc::clone(&group[1]), Arc::clone(&group[2]), stop.clone(), stop.clone());
+            let h1 = s.spawn(move || fin_ep(&ex1, &st1, 1));
             let h2 = s.spawn(move || {
                 ex2.wait_for_follower_finish(1, 1);
-                ex2.finish(&mut test_boundary(2, None), &st2)
+                fin_ep(&ex2, &st2, 2)
             });
             assert!(h1.join().unwrap().is_err() && h2.join().unwrap().is_err());
         });
@@ -454,72 +446,61 @@ fn local_exchange_abort_panic_stop_and_leader_drop_never_deadlock() {
     run_with_timeout(SYNC_TIMEOUT, "abort_panic_stop_leader_drop", || {
         let stop = Arc::new(AtomicBool::new(false));
 
+        fn while_waiting(
+            s0: Arc<AtomicBool>,
+            on_wait: impl FnOnce(&Arc<LocalExchange>),
+        ) -> (Arc<LocalExchange>, crate::Result<()>) {
+            let (ex0, ex1) = pop2();
+            let res = std::thread::scope(|s| {
+                let e0 = Arc::clone(&ex0);
+                let h0 = s.spawn(move || avg_pair(&e0, &s0, &mut [1.0, 2.0]));
+                ex1.wait_for_average_arrivals(1);
+                on_wait(&ex1);
+                h0.join().unwrap()
+            });
+            drop(ex1);
+            (ex0, res)
+        }
+
         // Explicit abort wakes waiting peer immediately and sets `Exchange::is_aborted`.
-        let group = LocalExchange::group(2).unwrap();
-        std::thread::scope(|s| {
-            let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-            let st0 = stop.clone();
-            let h0 = s.spawn(move || ex0.average(test_block(1, 0, 0, 4), &mut [1.0, 2.0], &st0));
-            ex1.wait_for_average_arrivals(1);
-            ex1.abort("simulated rank 1 failure");
-            let err = h0.join().unwrap().unwrap_err();
-            assert!(err.to_string().contains("simulated rank 1 failure"), "{err}");
-            assert!(group[0].is_aborted());
-            assert!(Exchange::is_aborted(group[0].as_ref()));
-            assert_eq!(
-                Exchange::abort_reason(group[0].as_ref()).as_deref(),
-                Some("simulated rank 1 failure")
-            );
-        });
+        let (ex0, res) = while_waiting(stop.clone(), |ex1| ex1.abort("simulated rank 1 failure"));
+        let err = res.unwrap_err();
+        assert!(
+            err.to_string().contains("simulated rank 1 failure")
+                && ex0.is_aborted()
+                && Exchange::is_aborted(ex0.as_ref()),
+            "{err}"
+        );
+        assert_eq!(Exchange::abort_reason(ex0.as_ref()).as_deref(), Some("simulated rank 1 failure"));
 
         // Panic on rank 1 unwinds and drops LocalExchange, waking waiting rank 0 with an error.
-        let mut group = LocalExchange::group(2).unwrap();
-        let ex1 = group.pop().unwrap();
-        let ex0 = group.pop().unwrap();
+        let (ex0, ex1) = pop2();
         let st0 = stop.clone();
-        let h0 = std::thread::spawn(move || ex0.average(test_block(1, 0, 0, 4), &mut [1.0, 2.0], &st0));
+        let h0 = std::thread::spawn(move || avg_pair(&ex0, &st0, &mut [1.0, 2.0]));
         let h1 = std::thread::spawn(move || {
             ex1.wait_for_average_arrivals(1);
             panic!("boom on rank 1");
         });
         assert!(h1.join().is_err());
-        let err = h0.join().unwrap().unwrap_err();
-        assert!(err.to_string().contains("panicked"), "{err}");
+        assert!(h0.join().unwrap().unwrap_err().to_string().contains("panicked"));
 
         // Shared stop flag cancels waiting rank cleanly without setting aborted.
-        let group = LocalExchange::group(2).unwrap();
         let shared_stop = Arc::new(AtomicBool::new(false));
-        std::thread::scope(|s| {
-            let ex0 = Arc::clone(&group[0]);
-            let st0 = shared_stop.clone();
-            let h0 = s.spawn(move || ex0.average(test_block(1, 0, 0, 4), &mut [1.0, 2.0], &st0));
-            group[1].wait_for_average_arrivals(1);
-            shared_stop.store(true, Ordering::Relaxed);
-            assert!(h0.join().unwrap().is_ok());
-            assert!(!group[0].is_aborted());
-        });
+        let ss = shared_stop.clone();
+        let (ex0, res) = while_waiting(shared_stop, move |_| ss.store(true, Ordering::Relaxed));
+        assert!(res.is_ok() && !ex0.is_aborted());
 
         // Disjoint stop flag on one rank wakes the other rank cleanly instead of hanging.
-        let group = LocalExchange::group(2).unwrap();
-        let stop0 = Arc::new(AtomicBool::new(false));
-        let stop1 = Arc::new(AtomicBool::new(false));
-        std::thread::scope(|s| {
-            let (ex0, ex1) = (Arc::clone(&group[0]), Arc::clone(&group[1]));
-            let (s0, s1) = (stop0.clone(), stop1.clone());
-            let h0 = s.spawn(move || ex0.average(test_block(1, 0, 0, 4), &mut [1.0, 2.0], &s0));
-            ex1.wait_for_average_arrivals(1);
+        let (s0, s1) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (_, res) = while_waiting(s0, move |ex1| {
             s1.store(true, Ordering::Relaxed);
-            assert!(ex1.average(test_block(1, 0, 0, 4), &mut [3.0, 4.0], &s1).is_ok());
-            assert!(h0.join().unwrap().is_err());
+            assert!(avg_pair(ex1, &s1, &mut [3.0, 4.0]).is_ok());
         });
+        assert!(res.is_err());
 
         // Leader publishing `finish(1)` and dropping immediately still lets follower read `finish(1)`.
-        let mut group = LocalExchange::group(2).unwrap();
-        let ex1 = group.pop().unwrap();
-        let ex0 = group.pop().unwrap();
-        let mut expected = test_boundary(1, None);
-        expected.early_stop = true;
-        expected.step = 7;
+        let (ex0, ex1) = pop2();
+        let expected = Boundary { early_stop: true, step: 7, ..test_boundary(1, None) };
         let mut leader_b = expected.clone();
         ex0.finish(&mut leader_b, &stop).unwrap();
         drop(ex0);
@@ -528,29 +509,24 @@ fn local_exchange_abort_panic_stop_and_leader_drop_never_deadlock() {
         assert_eq!(follower_b, expected);
 
         // Leader dropping BEFORE publishing `finish(1)` wakes waiting follower with an error.
-        let mut group = LocalExchange::group(2).unwrap();
-        let ex1 = group.pop().unwrap();
-        let ex0 = group.pop().unwrap();
+        let (ex0, ex1) = pop2();
         let st1 = stop.clone();
-        let h1 = std::thread::spawn(move || ex1.finish(&mut test_boundary(1, None), &st1));
+        let h1 = std::thread::spawn(move || fin_ep(&ex1, &st1, 1));
         ex0.wait_for_follower_finish(1, 1);
         drop(ex0);
         assert!(h1.join().unwrap().is_err());
 
-        // Invalid group sizes rejected.
-        assert!(LocalExchange::group(0).is_err());
-        assert!(LocalExchange::group(1).is_err());
-        assert!(LocalExchange::group(folo_api::MAX_SWARM_SIZE as usize + 1).is_err());
+        for n in [0, 1, folo_api::MAX_SWARM_SIZE as usize + 1] {
+            assert!(LocalExchange::group(n).is_err());
+        }
     });
 }
 
 #[test]
 fn partition_workers_and_heterogeneous_swarm_auto_batch_preserve_limits_and_wd_eff() {
-    assert_eq!(partition_workers(0, 4), 0);
-    assert_eq!(partition_workers(16, 4), 4);
-    assert_eq!(partition_workers(16, 8), 2);
-    assert_eq!(partition_workers(3, 8), 1);
-    assert_eq!(partition_workers(1, 2), 1);
+    for (total, ranks, want) in [(0, 4, 0), (16, 4, 4), (16, 8, 2), (3, 8, 1), (1, 2, 1)] {
+        assert_eq!(partition_workers(total, ranks), want);
+    }
 
     let budget = |vram_gib: u64, max_buf_gib: u64| MemoryBudget {
         limits: MemoryLimits {

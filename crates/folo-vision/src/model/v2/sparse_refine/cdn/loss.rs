@@ -13,6 +13,11 @@ const EPS: f32 = 1e-7;
 
 pub(in super::super) type DecodedDnBoxes = (Tensor, Tensor, Tensor, Tensor);
 
+fn split4(t: &Tensor) -> folo_core::Result<(Tensor, Tensor, Tensor, Tensor)> {
+    let col = |i| t.narrow(1, i, 1)?.squeeze(1);
+    Ok((col(0)?, col(1)?, col(2)?, col(3)?))
+}
+
 /// Differentiably decode `[N, 4 * reg_max]` DFL logits anchored at `(ax, ay, st)` (each `[N]`)
 /// into input-pixel coordinates `(x1, y1, x2, y2)` (each `[N]`), applying `remove_dfl_margin`
 /// when `dfl_margin > 0`.
@@ -28,22 +33,14 @@ pub(in super::super) fn decode_dn_boxes_raw(
 ) -> Result<DecodedDnBoxes> {
     let n = ax.numel();
     let dist = box_logits.reshape([n, 4, reg_max])?.softmax(2)?.mul(bins_1d)?.sum(2, false)?;
-    let dl = dist.narrow(1, 0, 1)?.squeeze(1)?.mul(st)?;
-    let dt = dist.narrow(1, 1, 1)?.squeeze(1)?.mul(st)?;
-    let dr = dist.narrow(1, 2, 1)?.squeeze(1)?.mul(st)?;
-    let db = dist.narrow(1, 3, 1)?.squeeze(1)?.mul(st)?;
-    let mut x1 = ax.sub(&dl)?;
-    let mut y1 = ay.sub(&dt)?;
-    let mut x2 = ax.add(&dr)?;
-    let mut y2 = ay.add(&db)?;
+    let (dl, dt, dr, db) = split4(&dist)?;
+    let (mut x1, mut y1, mut x2, mut y2) =
+        (ax.sub(&dl.mul(st)?)?, ay.sub(&dt.mul(st)?)?, ax.add(&dr.mul(st)?)?, ay.add(&db.mul(st)?)?);
     if dfl_margin > 0 {
         let mf = dfl_margin as f32;
         let dx = x2.sub(&x1)?.relu()?.sub_scalar(0.5)?.mul_scalar(0.5)?.clamp(0.0, mf)?;
         let dy = y2.sub(&y1)?.relu()?.sub_scalar(0.5)?.mul_scalar(0.5)?.clamp(0.0, mf)?;
-        x1 = x1.add(&dx)?;
-        y1 = y1.add(&dy)?;
-        x2 = x2.sub(&dx)?;
-        y2 = y2.sub(&dy)?;
+        (x1, y1, x2, y2) = (x1.add(&dx)?, y1.add(&dy)?, x2.sub(&dx)?, y2.sub(&dy)?);
     }
     Ok((x1, y1, x2, y2))
 }
@@ -58,10 +55,7 @@ fn dn_box_ciou_l1(
     img_h: f32,
     img_w: f32,
 ) -> folo_core::Result<(Tensor, Tensor)> {
-    let gt_x1 = gt_boxes.narrow(1, 0, 1)?.squeeze(1)?;
-    let gt_y1 = gt_boxes.narrow(1, 1, 1)?.squeeze(1)?;
-    let gt_x2 = gt_boxes.narrow(1, 2, 1)?.squeeze(1)?;
-    let gt_y2 = gt_boxes.narrow(1, 3, 1)?.squeeze(1)?;
+    let (gt_x1, gt_y1, gt_x2, gt_y2) = split4(gt_boxes)?;
 
     let w1 = pd_x2.sub(pd_x1)?.relu()?.add_scalar(EPS)?;
     let h1 = pd_y2.sub(pd_y1)?.relu()?.add_scalar(EPS)?;
@@ -161,6 +155,18 @@ fn dn_cls_loss(
     neg_loss.add(&pos_loss)?.sum_all()
 }
 
+fn dn_cls_loss_scaled(
+    dn: &DnBatch,
+    d_cls: &Tensor,
+    iou_det: &Tensor,
+    loss_cfg: &LossConfig,
+    inv_norm: f32,
+) -> folo_core::Result<Tensor> {
+    let cls_logits = dn.dn_cls_base.add(d_cls)?.reshape([dn.b * dn.n_dn, dn.dn_cls_base.dims()[2]])?;
+    dn_cls_loss(&cls_logits, &dn.pos_onehot, &dn.pos_weight, &dn.active_mask, iou_det, loss_cfg)?
+        .mul_scalar(loss_cfg.cls_gain * inv_norm)
+}
+
 /// Unfused tensor-composite reference implementation of one decoder layer's CDN loss (`box + cls +
 /// optional iou`) strictly in `F32` (used on CPU, as GPU fallback, and for GPU-vs-reference tests).
 #[allow(clippy::too_many_arguments)]
@@ -177,32 +183,22 @@ pub(in super::super) fn cdn_layer_loss_ref(
     loss_cfg: &LossConfig,
     iou_loss_gain: f32,
 ) -> Result<(Tensor, DecodedDnBoxes)> {
-    let n_tot = dn.b * dn.n_dn;
-    let ch_box = 4 * reg_max;
-    let nc = dn.dn_cls_base.dims()[2];
-    let inv_norm = 1.0 / dn.norm_pos;
-
+    let (n_tot, inv_norm) = (dn.b * dn.n_dn, 1.0 / dn.norm_pos);
     folo_core::with_autocast(false, || -> Result<(Tensor, DecodedDnBoxes)> {
-        let box_logits = dn.dn_box_base.add(d_box)?.reshape([n_tot, ch_box])?;
+        let box_logits = dn.dn_box_base.add(d_box)?.reshape([n_tot, 4 * reg_max])?;
         let (pd_x1, pd_y1, pd_x2, pd_y2) =
             decode_dn_boxes_raw(&box_logits, &dn.dn_ax, &dn.dn_ay, &dn.dn_st, bins_1d, reg_max, dfl_margin)?;
         let (box_per_q, iou) = dn_box_ciou_l1(&pd_x1, &pd_y1, &pd_x2, &pd_y2, &dn.gt_boxes, img_h, img_w)?;
         let l_box = box_per_q.mul(&dn.pos_weight)?.sum_all()?.mul_scalar(loss_cfg.box_gain * inv_norm)?;
-
         let iou_det = folo_core::with_no_grad(|| iou.clamp(0.0, 1.0))?;
-        let cls_logits = dn.dn_cls_base.add(d_cls)?.reshape([n_tot, nc])?;
-        let l_cls =
-            dn_cls_loss(&cls_logits, &dn.pos_onehot, &dn.pos_weight, &dn.active_mask, &iou_det, loss_cfg)?
-                .mul_scalar(loss_cfg.cls_gain * inv_norm)?;
-
-        let mut total = l_box.add(&l_cls)?;
+        let mut total = l_box.add(&dn_cls_loss_scaled(dn, d_cls, &iou_det, loss_cfg, inv_norm)?)?;
         if let Some(di) = d_iou
             && iou_loss_gain > 0.0
         {
             let iou_logits = di.reshape([n_tot])?;
             let bce_iou = iou_logits.softplus()?.sub(&iou_logits.mul(&iou_det)?)?;
-            let l_iou = bce_iou.mul(&dn.pos_weight)?.sum_all()?.mul_scalar(iou_loss_gain * inv_norm)?;
-            total = total.add(&l_iou)?;
+            total =
+                total.add(&bce_iou.mul(&dn.pos_weight)?.sum_all()?.mul_scalar(iou_loss_gain * inv_norm)?)?;
         }
         Ok((total, (pd_x1, pd_y1, pd_x2, pd_y2)))
     })
@@ -277,27 +273,9 @@ pub(in super::super) fn cdn_layer_loss(
                 cls_cfg,
             )? {
                 Some(l) => l,
-                None => {
-                    let n_tot = dn.b * dn.n_dn;
-                    let nc = dn.dn_cls_base.dims()[2];
-                    let cls_logits = dn.dn_cls_base.add(d_cls)?.reshape([n_tot, nc])?;
-                    dn_cls_loss(
-                        &cls_logits,
-                        &dn.pos_onehot,
-                        &dn.pos_weight,
-                        &dn.active_mask,
-                        &box_out.iou_det,
-                        loss_cfg,
-                    )?
-                    .mul_scalar(loss_cfg.cls_gain * inv_norm)?
-                }
+                None => dn_cls_loss_scaled(dn, d_cls, &box_out.iou_det, loss_cfg, inv_norm)?,
             };
-            let total = box_out.loss.add(&l_cls)?;
-            let pd_x1 = box_out.pd_boxes.narrow(1, 0, 1)?.squeeze(1)?;
-            let pd_y1 = box_out.pd_boxes.narrow(1, 1, 1)?.squeeze(1)?;
-            let pd_x2 = box_out.pd_boxes.narrow(1, 2, 1)?.squeeze(1)?;
-            let pd_y2 = box_out.pd_boxes.narrow(1, 3, 1)?.squeeze(1)?;
-            Ok(Some((total, (pd_x1, pd_y1, pd_x2, pd_y2))))
+            Ok(Some((box_out.loss.add(&l_cls)?, split4(&box_out.pd_boxes)?)))
         })? {
             return Ok(res);
         }

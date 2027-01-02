@@ -116,6 +116,58 @@ pub(super) fn micro_on(device: &str, epochs: u32, patience: u32, opts: TrainOpti
     Trainer::new(cfg, synthetic_data(10, &["circle", "square"], 3, 0.2), opts).unwrap()
 }
 
+/// Build [`TrainOptions`] targeting `dir` with default settings.
+pub(in crate::train) fn opts_dir(dir: &Path) -> TrainOptions {
+    TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() }
+}
+
+/// Build [`TrainOptions`] targeting `dir` and stopping cleanly after `after_epoch`.
+pub(in crate::train) fn opts_stop(dir: &Path, after_epoch: u32) -> TrainOptions {
+    TrainOptions { after_epoch: Some(Box::new(StopAfter(after_epoch))), ..opts_dir(dir) }
+}
+
+/// Resume a [`Trainer`] from `path` with default [`ResumeOverrides`].
+pub(in crate::train) fn resume_plain(
+    path: impl AsRef<Path>,
+    data: TrainData,
+    opts: TrainOptions,
+) -> Result<Trainer> {
+    Trainer::resume(path, data, opts, ResumeOverrides::default())
+}
+
+/// Resume a [`LocalSwarmTrainer`] from `path` with default [`ResumeOverrides`].
+pub(in crate::train) fn swarm_resume(
+    path: impl AsRef<Path>,
+    devices: Vec<Device>,
+    data: TrainData,
+    opts: TrainOptions,
+) -> Result<LocalSwarmTrainer> {
+    LocalSwarmTrainer::resume(path, devices, data, opts, ResumeOverrides::default())
+}
+
+/// Read and parse a JSON file at `path`.
+pub(in crate::train) fn read_json(path: impl AsRef<Path>) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+macro_rules! delegate_dataset {
+    ($ty:ty, $inner:tt { $($body:item)* }) => {
+        impl folo_data::Dataset for $ty {
+            fn boxes(&self, index: usize) -> &[folo_data::BBox] {
+                self.$inner.boxes(index)
+            }
+            fn class_names(&self) -> &[String] {
+                self.$inner.class_names()
+            }
+            fn split(&self) -> folo_data::Split {
+                self.$inner.split()
+            }
+            $($body)*
+        }
+    };
+}
+pub(super) use delegate_dataset;
+
 pub(super) struct StopAfter(pub(super) u32);
 impl EpochHook for StopAfter {
     fn pauses(&mut self, epoch: u32) -> bool {
@@ -136,25 +188,10 @@ pub(super) fn assert_bit_exact_resume(
     let mut cont = Trainer::new(cfg.clone(), data.clone(), TrainOptions::default()).unwrap();
     assert_eq!(cont.run().unwrap().epochs_completed, 2);
     let dir = folo_test_support::TestDir::new(dir_tag);
-    let mut part = Trainer::new(
-        cfg,
-        data.clone(),
-        TrainOptions {
-            run_dir: Some(dir.to_path_buf()),
-            after_epoch: Some(Box::new(StopAfter(1))),
-            ..TrainOptions::default()
-        },
-    )
-    .unwrap();
+    let mut part = Trainer::new(cfg, data.clone(), opts_stop(&dir, 1)).unwrap();
     assert_eq!(part.run().unwrap().epochs_completed, 1);
     mid_check(&part);
-    let mut res = Trainer::resume(
-        dir.join("weights/last.folo"),
-        data,
-        TrainOptions::default(),
-        ResumeOverrides::default(),
-    )
-    .unwrap();
+    let mut res = resume_plain(dir.join("weights/last.folo"), data, TrainOptions::default()).unwrap();
     assert_eq!(res.run().unwrap().epochs_completed, 2);
     assert_eq!(snap_bytes(cont.model(), ""), snap_bytes(res.model(), ""));
     cont
@@ -271,9 +308,8 @@ fn resuming_from_an_unreadable_checkpoint_names_the_file() {
         (&packed, "copy it again (invalid LUT1 weight block)", true),
         (&newer, "folo.format `2` is not supported", false),
     ] {
-        let (opts, over, cpus) = (TrainOptions::default, ResumeOverrides::default, vec![Device::Cpu; 2]);
-        let single = Trainer::resume(path, data.clone(), opts(), over());
-        let swarm = LocalSwarmTrainer::resume(path, cpus, data.clone(), opts(), over());
+        let single = resume_plain(path, data.clone(), TrainOptions::default());
+        let swarm = swarm_resume(path, vec![Device::Cpu; 2], data.clone(), TrainOptions::default());
         for err in [single.err().unwrap(), swarm.err().unwrap()] {
             assert_eq!(err.code(), "invalid_weights");
             let (message, shown) = (err.summary(), folo_api::json::path(path));

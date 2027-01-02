@@ -6,7 +6,8 @@ use folo_test_support::TestDir;
 
 use super::super::*;
 use super::{
-    StopAfter, gpu_device_or_skip, micro, micro_on, rewrite_checkpoint_meta, small_cfg, synthetic_data,
+    gpu_device_or_skip, micro, micro_on, opts_stop, resume_plain, rewrite_checkpoint_meta, small_cfg,
+    synthetic_data,
 };
 
 fn assert_nonfinite_step_skipped(
@@ -131,13 +132,7 @@ fn vfl_and_qfl_initialize_focal_bias_prior() {
     let t_ck = Trainer::new(vfl_cfg, make_data(&["circle", "square"]), TrainOptions::default()).unwrap();
     set_v1(&t_ck, -2.5);
     t_ck.save_checkpoint(&ckpt).unwrap();
-    let t_res = Trainer::resume(
-        &ckpt,
-        make_data(&["circle", "square"]),
-        TrainOptions::default(),
-        ResumeOverrides::default(),
-    )
-    .unwrap();
+    let t_res = resume_plain(&ckpt, make_data(&["circle", "square"]), TrainOptions::default()).unwrap();
     assert_biases(&t_res, false, &|_| -2.5);
 }
 
@@ -215,9 +210,7 @@ fn wiou_v3_o2o_tracks_independent_ema_and_round_trips_checkpoint() {
         (dir.join("last.folo"), dir.join("legacy.folo"), dir.join("o2m.folo"));
     t.save_checkpoint(&ckpt).unwrap();
     check_o2o_keys(&ckpt, true);
-    let resume = |p: &std::path::Path| {
-        Trainer::resume(p, make_data(), TrainOptions::default(), ResumeOverrides::default()).unwrap()
-    };
+    let resume = |p: &std::path::Path| resume_plain(p, make_data(), TrainOptions::default()).unwrap();
     let res = resume(&ckpt);
     assert_eq!(
         (res.wiou_iou_mean.to_bits(), res.wiou_iou_mean_o2o.to_bits()),
@@ -285,12 +278,7 @@ fn naming_musgd_points_to_the_step_weights_auto_would_take() {
 fn the_step_weight_hint_follows_the_first_line_of_a_new_run_only() {
     let dir = TestDir::new("step-weight-hint");
     let data = synthetic_data(5, &["circle", "square"], 3, 0.2);
-    let options = |run: &str, epoch, weights| TrainOptions {
-        run_dir: Some(dir.join(run)),
-        after_epoch: Some(Box::new(StopAfter(epoch))),
-        weights,
-        ..TrainOptions::default()
-    };
+    let options = |run: &str, epoch, weights| TrainOptions { weights, ..opts_stop(&dir.join(run), epoch) };
     // For every hint in the log of a run: does the line before it name the optimizer?
     let hints = |run: &str| -> Vec<bool> {
         let log = std::fs::read_to_string(dir.join(run).join("metrics.jsonl")).unwrap();
@@ -304,8 +292,7 @@ fn the_step_weight_hint_follows_the_first_line_of_a_new_run_only() {
 
     // A resumed run from scratch has no start weights either, but its step weights are decided.
     let last = dir.join("new/weights/last.folo");
-    let mut resumed =
-        Trainer::resume(&last, data.clone(), options("new", 2, None), ResumeOverrides::default()).unwrap();
+    let mut resumed = resume_plain(&last, data.clone(), options("new", 2, None)).unwrap();
     assert!(!resumed.cfg.transfer);
     resumed.run().unwrap();
     assert_eq!(hints("new"), [true]);
@@ -316,8 +303,7 @@ fn the_step_weight_hint_follows_the_first_line_of_a_new_run_only() {
         .unwrap()
         .save_checkpoint(&start)
         .unwrap();
-    let mut resumed =
-        Trainer::resume(&start, data.clone(), options("start", 1, None), ResumeOverrides::default()).unwrap();
+    let mut resumed = resume_plain(&start, data.clone(), options("start", 1, None)).unwrap();
     assert_eq!(resumed.epoch, 0);
     resumed.run().unwrap();
     assert!(hints("start").is_empty());

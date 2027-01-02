@@ -7,20 +7,30 @@ use folo_core::{Result, Tensor};
 
 use super::{DistillConfig, DistillLoss, check_inv_normaliser};
 
-fn kd_settings(
-    box_raw: &Tensor,
-    cfg: &DistillConfig,
+fn run_fused(
+    student: [&Tensor; 2],
+    teacher: [&Tensor; 2],
     normaliser: f32,
-) -> Result<folo_gpu::distill::KdSettings> {
-    let (_, ch, _) = box_raw.dims3()?;
-    Ok(folo_gpu::distill::KdSettings {
+    cfg: &DistillConfig,
+    gt_asg: Option<&folo_gpu::detect::Assignment>,
+) -> Result<folo_gpu::distill::DeviceKd> {
+    let (_, ch, _) = student[0].dims3()?;
+    let s = folo_gpu::distill::KdSettings {
         reg_max: ch / 4,
         cls_gain: cfg.cls_gain,
         dfl_gain: cfg.dfl_gain,
         temperature: cfg.temperature,
         normaliser,
         bckd_gamma: cfg.bckd_gamma,
-    })
+    };
+    folo_gpu::distill::distill_loss_with_background_scale(
+        student,
+        teacher,
+        &s,
+        gt_asg,
+        cfg.gt_verify,
+        cfg.background_cls_scale,
+    )
 }
 
 /// Whether [`distill_loss_fused`] runs for a class head `cls_raw: [B, nc, A]` with `reg_max` bins per side: on a
@@ -58,15 +68,8 @@ pub fn distill_loss_fused_with_context(
     gt_asg: Option<&folo_gpu::detect::Assignment>,
 ) -> Result<DistillLoss> {
     // `f32::max` ignores a NaN: a non-finite supervised loss (skipped anyway) still gives a finite normaliser.
-    let s = kd_settings(box_raw, cfg, target_score_sum.max(1.0))?;
-    let kd = folo_gpu::distill::distill_loss_with_background_scale(
-        [box_raw, cls_raw],
-        [teacher_box, teacher_cls],
-        &s,
-        gt_asg,
-        cfg.gt_verify,
-        cfg.background_cls_scale,
-    )?;
+    let kd =
+        run_fused([box_raw, cls_raw], [teacher_box, teacher_cls], target_score_sum.max(1.0), cfg, gt_asg)?;
     let v = kd.stats.to_vec::<f32>()?;
     Ok(DistillLoss { total: kd.total, cls: v[0], dfl: v[1] })
 }
@@ -87,14 +90,6 @@ pub fn distill_loss_fused_device(
     gt_asg: Option<&folo_gpu::detect::Assignment>,
 ) -> Result<(Tensor, Tensor)> {
     check_inv_normaliser("distill_loss_fused_device", box_raw.device(), inv_normaliser)?;
-    let s = kd_settings(box_raw, cfg, 1.0)?;
-    let kd = folo_gpu::distill::distill_loss_with_background_scale(
-        [box_raw, cls_raw],
-        [teacher_box, teacher_cls],
-        &s,
-        gt_asg,
-        cfg.gt_verify,
-        cfg.background_cls_scale,
-    )?;
+    let kd = run_fused([box_raw, cls_raw], [teacher_box, teacher_cls], 1.0, cfg, gt_asg)?;
     Ok((kd.total.mul(&inv_normaliser.detach())?, kd.stats))
 }

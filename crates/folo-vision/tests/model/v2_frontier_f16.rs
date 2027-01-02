@@ -205,41 +205,30 @@ fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
     let set_gammas = |g1: &Tensor, g2: &Tensor, c, rng: &mut CoreRng| {
         [g1, g2].into_iter().for_each(|g| init::copy_(g, &unif(rng, [c], 0.25)).unwrap());
     };
-    let (c, aa_cpu) = (
-        64usize,
-        AreaAttentionBlock::new(
-            64,
-            default_area_heads(64),
-            DEFAULT_AREA_ATTN_AREAS,
-            &mut Init::new(&mut rng),
-        )
-        .unwrap(),
-    );
+    let mk_aa = |r: &mut CoreRng| {
+        AreaAttentionBlock::new(64, default_area_heads(64), DEFAULT_AREA_ATTN_AREAS, &mut Init::new(r))
+            .unwrap()
+    };
+    let aa_cpu = mk_aa(&mut rng);
     assert_eq!(aa_cpu.head_dim(), 32);
-    set_gammas(&aa_cpu.gamma1, &aa_cpu.gamma2, c, &mut rng);
-    let aa_gpu = AreaAttentionBlock::new(
-        c,
-        default_area_heads(c),
-        DEFAULT_AREA_ATTN_AREAS,
-        &mut Init::new(&mut CoreRng::seed(911)),
-    )
-    .unwrap();
+    set_gammas(&aa_cpu.gamma1, &aa_cpu.gamma2, 64, &mut rng);
+    let aa_gpu = mk_aa(&mut CoreRng::seed(911));
     check_attention(
         "AreaAttention",
         aa_cpu,
         aa_gpu,
-        [2, c, 8, 8],
+        [2, 64, 8, 8],
         &mut rng,
         (dev, &ctx),
         Some(|m| m.fuse_().unwrap()),
     );
 
-    let (c, aifi_cpu) =
-        (128usize, AifiBlock::new(128, default_aifi_heads(128), &mut Init::new(&mut rng)).unwrap());
+    let aifi_cpu = AifiBlock::new(128, default_aifi_heads(128), &mut Init::new(&mut rng)).unwrap();
     assert_eq!(aifi_cpu.head_dim(), 64);
-    set_gammas(&aifi_cpu.gamma1, &aifi_cpu.gamma2, c, &mut rng);
-    let aifi_gpu = AifiBlock::new(c, default_aifi_heads(c), &mut Init::new(&mut CoreRng::seed(912))).unwrap();
-    check_attention("AifiBlock", aifi_cpu, aifi_gpu, [2, c, 4, 4], &mut rng, (dev, &ctx), None);
+    set_gammas(&aifi_cpu.gamma1, &aifi_cpu.gamma2, 128, &mut rng);
+    let aifi_gpu =
+        AifiBlock::new(128, default_aifi_heads(128), &mut Init::new(&mut CoreRng::seed(912))).unwrap();
+    check_attention("AifiBlock", aifi_cpu, aifi_gpu, [2, 128, 4, 4], &mut rng, (dev, &ctx), None);
 }
 
 #[test]
