@@ -83,7 +83,7 @@ impl Http {
         pub async fn models_list(&self) -> Vec<Model> => self.get::<ModelList>("/api/models").await.models;
         pub async fn model_id(&self, name: &str) -> String => self.models_list().await.into_iter().find(|m| m.name == name).unwrap_or_else(|| panic!("model {name}")).id;
         pub async fn runs_list(&self) -> Vec<Run> => self.get::<RunList>("/api/runs").await.runs;
-        pub async fn has_feature(&self, feat: &str) -> bool => self.get::<Value>("/api/system").await["features"].as_array().unwrap().iter().any(|f| f == feat);
+        pub async fn has_feature(&self, feat: &str) -> bool => self.get::<SystemResponse>("/api/system").await.features.iter().any(|f| f == feat);
         /// Apply a queue operation and return the updated run.
         pub async fn run_queue(&self, id: &str, body: Value) -> Run => self.post(&format!("/api/runs/{id}/queue"), body).await;
         pub async fn run_get(&self, id: &str) -> Run => self.get(&format!("/api/runs/{id}")).await;

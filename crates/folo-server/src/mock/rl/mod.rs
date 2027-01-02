@@ -162,10 +162,10 @@ impl MockRl {
     }
 
     fn all_base_models(&self, store: &dyn Store) -> Vec<RlBaseModel> {
-        let mut out = read_rw(&self.base_models).clone();
+        let mut out = self.base_models.read().unwrap().clone();
         let mut seen: std::collections::HashSet<String> = out.iter().map(|m| m.id.clone()).collect();
         append_store_base_models(store, &mut seen, &mut out);
-        for p in read_rw(&self.policies).iter() {
+        for p in self.policies.read().unwrap().iter() {
             let id = format!("omni-rl:{}", p.policy.id);
             if seen.insert(id.clone()) {
                 out.push(RlBaseModel {
@@ -231,7 +231,7 @@ impl RlStore for MockRl {
 
     fn create_env(&self, req: CreateRlEnvRequest) -> Result<RlEnv> {
         let validated = validate_custom_env(req)?;
-        let mut guard = write_rw(&self.envs);
+        let mut guard = self.envs.write().unwrap();
         let id = unique_id("rlenv", fnv1a(validated.name.as_bytes()) ^ unix_now().to_bits(), |c| {
             guard.iter().any(|e| e.id == c)
         });
@@ -353,7 +353,7 @@ impl RlStore for MockRl {
             .unwrap_or_else(|| format!("{}-rl-{}", base.name, config.preset.as_str()));
         config.name = Some(run_name.clone());
 
-        let mut guard = write_rw(&self.runs);
+        let mut guard = self.runs.write().unwrap();
         let id = unique_id("rlrun", fnv1a(run_name.as_bytes()) ^ unix_now().to_bits(), |c| {
             guard.iter().any(|r| r.id == c)
         });

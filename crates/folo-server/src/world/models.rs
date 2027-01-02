@@ -29,8 +29,8 @@ use crate::error::{Error, Result};
 use crate::index::{requested_path, write_atomic};
 use crate::store::{Weights, WeightsFormat, check_run_name, weights_file_name};
 use crate::util::{
-    file_stamp, fnv1a, lock_m, mtime_secs, read_json, remove_file_if_exists, rfc3339, slug, sort_newest,
-    unique_id, write_pretty, write_pretty_warn,
+    file_stamp, fnv1a, lock_m, mtime_secs, read_json, remove_file_if_exists, rfc3339, slug, unique_id,
+    write_pretty, write_pretty_warn,
 };
 
 use super::datasets::WorldDatasets;
@@ -99,7 +99,7 @@ impl WorldModels {
     /// Lists all world models (from finished runs and `<data_dir>/world/models/`), newest first.
     pub fn list(&self) -> Vec<WorldModel> {
         let mut all: Vec<WorldModel> = self.all_refs().into_iter().map(|r| r.model).collect();
-        sort_newest(&mut all, |m| (&m.created, &m.id));
+        all.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
         all
     }
 
@@ -277,8 +277,11 @@ impl WorldModels {
                 .hint("export `folo-f16` or `folo-f32` instead"));
         }
         let mref = self.resolve(id)?;
-        let f16 = spec.format == WorldExportFormat::FoloF16;
-        let suffix = if f16 { "f16" } else { "f32" };
+        let (f16, suffix) = match spec.format {
+            WorldExportFormat::FoloF16 => (true, "f16"),
+            WorldExportFormat::FoloF32 => (false, "f32"),
+            WorldExportFormat::Onnx => unreachable!(),
+        };
         let base_stem =
             format!("{}-{}-{suffix}", slug(&mref.model.name, "world-model"), slug(&mref.model.id, "model"));
         let is_latent = matches!(&mref.kind, WorldWeightsKind::Flow(meta) if meta.model.latent_space);
@@ -901,4 +904,38 @@ fn matching_builtin_env(action_cfg: &WorldActionConfig) -> Option<&'static str> 
             .and_then(|env| WorldActionConfig::from_action_space(&env.action_space()).ok())
             .is_some_and(|cfg| &cfg == action_cfg)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use folo_test_support::TestDir;
+    use folo_world::{WorldVae, WorldVaeConfig, WorldVaeMeta, save_world_vae};
+
+    use crate::{RealStore, Store};
+
+    #[test]
+    fn list_breaks_equal_created_timestamps_by_id_ascending() {
+        let dir = TestDir::new("world-models-tiebreak");
+        let models_dir = dir.join("world/models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let cfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4);
+        let vae = WorldVae::new(cfg, &mut folo_core::rng::Rng::seed(1)).unwrap();
+        let meta = WorldVaeMeta::from_model(&vae).unwrap();
+        let same = SystemTime::UNIX_EPOCH + Duration::from_secs(1_760_000_000);
+        let older = SystemTime::UNIX_EPOCH + Duration::from_secs(1_759_000_000);
+        for (name, mtime) in [("m1.folo", same), ("m2.folo", same), ("m3.folo", same), ("old.folo", older)] {
+            let p = models_dir.join(name);
+            save_world_vae(&p, &vae, &meta, None).unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(mtime).unwrap();
+        }
+        let store = RealStore::open(dir.to_path_buf());
+        let listed = store.worlds().unwrap().list_models().unwrap();
+        assert_eq!(listed.len(), 4);
+        assert_eq!(listed[3].name, "old");
+        let tied = &listed[..3];
+        assert!(tied.iter().all(|m| m.created == tied[0].created));
+        assert!(tied.windows(2).all(|w| w[0].id < w[1].id), "expected id ASC tie-break: {tied:?}");
+    }
 }

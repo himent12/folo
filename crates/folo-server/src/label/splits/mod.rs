@@ -149,9 +149,10 @@ pub(super) fn plan_dataset_split(
         } else {
             "No labeled images yet.".into()
         });
-        unmatched_test_clips =
-            collect_unmatched(&clips.test, &HashSet::new(), "untouched test", &mut warnings);
-        unmatched_val_clips = collect_unmatched(&clips.val, &HashSet::new(), "held-out", &mut warnings);
+        warn_unmatched(&clips.test, "untouched test", &mut warnings);
+        warn_unmatched(&clips.val, "held-out", &mut warnings);
+        unmatched_test_clips = clips.test;
+        unmatched_val_clips = clips.val;
     } else {
         had_video_provenance = eligible.iter().any(|c| c.provenance.is_some());
         let part = match req.split_strategy {
@@ -316,19 +317,20 @@ crate::util::delegate_methods! {
     fn distinct_clips(items: &[SplitCandidate]) -> Vec<String> => items.iter().filter_map(|c| clip_of(c).map(str::to_string)).collect::<BTreeSet<_>>().into_iter().collect();
 }
 
+fn warn_unmatched(clips: &[String], kind: &str, warnings: &mut Vec<String>) {
+    for clip in clips {
+        warnings.push(format!("Requested {kind} clip '{clip}' has no eligible images."));
+    }
+}
+
 fn collect_unmatched(
     clips: &[String],
     matched: &HashSet<&str>,
     kind: &str,
     warnings: &mut Vec<String>,
 ) -> Vec<String> {
-    let mut unmatched = Vec::new();
-    for clip in clips {
-        if !matched.contains(clip.as_str()) {
-            unmatched.push(clip.clone());
-            warnings.push(format!("Requested {kind} clip '{clip}' has no eligible images."));
-        }
-    }
+    let unmatched: Vec<String> = clips.iter().filter(|c| !matched.contains(c.as_str())).cloned().collect();
+    warn_unmatched(&unmatched, kind, warnings);
     unmatched
 }
 

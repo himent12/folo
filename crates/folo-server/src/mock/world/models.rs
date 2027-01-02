@@ -19,7 +19,7 @@ use folo_world::{
 use crate::error::{Error, Result};
 use crate::index::requested_path;
 use crate::store::{Weights, WeightsBody, WeightsFormat, weights_file_name};
-use crate::util::{fnv1a, lock_m, read_rw, rfc3339, slug, sort_newest, unique_id, unix_now, write_rw};
+use crate::util::{fnv1a, lock_m, read_rw, rfc3339, slug, unique_id, unix_now, write_rw};
 use crate::world::models::{
     ValidatedWorldWeights, build_flow_model, build_vae_model, check_guard, check_vae_compat,
     empty_split_eval_err, invalid_weights_err, open_regular_file, parse_vae_id_opt, resolve_display_name,
@@ -35,7 +35,7 @@ use super::{MockModelEntry, MockWorlds};
 impl MockWorlds {
     pub(super) fn list_models_impl(&self) -> Result<Vec<WorldModel>> {
         let mut out: Vec<WorldModel> = read_rw(&self.models).iter().map(|m| m.model.clone()).collect();
-        sort_newest(&mut out, |m| (&m.created, &m.id));
+        out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
         Ok(out)
     }
 
@@ -243,5 +243,34 @@ impl MockWorlds {
         write_rw(&self.models).retain(|m| m.model.id != id);
         lock_m(&self.weights_cache).remove(id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_models_breaks_equal_created_timestamps_by_id_ascending() {
+        let worlds = MockWorlds::new();
+        {
+            let mut models = write_rw(&worlds.models);
+            models.clear();
+            for (id, created) in [
+                ("wm_z", "2026-11-15T12:00:00Z"),
+                ("wm_a", "2026-11-15T12:00:00Z"),
+                ("wm_m", "2026-11-15T12:00:00Z"),
+                ("wm_old", "2026-11-14T12:00:00Z"),
+            ] {
+                models.push(MockModelEntry {
+                    model: build_vae_model(id.into(), id.into(), 1, 1, created.into(), None, None),
+                    env_name: "arena".into(),
+                    is_vae: true,
+                    vae_config: None,
+                });
+            }
+        }
+        let ids: Vec<String> = worlds.list_models_impl().unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["wm_a", "wm_m", "wm_z", "wm_old"]);
     }
 }

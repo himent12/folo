@@ -76,7 +76,7 @@ struct ValResponse {
 }
 
 macro_rules! spec_from {
-    ($b:expr) => {
+    ($b:ident) => {
         InferenceSpec {
             preset: $b.preset,
             conf: $b.conf,
