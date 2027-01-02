@@ -6,7 +6,7 @@ use crate::error::{DataError, Result};
 use crate::rng::Rng;
 use crate::world::boxes::FrameBox;
 use crate::world::dataset::WorldDataset;
-use crate::world::{bail_cfg, checked_rgb_bytes};
+use crate::world::{bail_cfg, checked_rgb_bytes, ensure_cfg};
 
 /// Maximum supported rare-class window repeat factor (`1..=16`).
 const MAX_RARE_CLASS_OVERSAMPLE: usize = 16;
@@ -49,40 +49,27 @@ fn check_batch_alloc(factors: &[usize], what: &str) -> Result<()> {
         .iter()
         .try_fold(1usize, |acc, &n| acc.checked_mul(n))
         .ok_or_else(|| DataError::Config(format!("sequence batch {what} allocation size overflows usize")))?;
-    if bytes > isize::MAX as usize {
-        bail_cfg!("sequence batch {what} allocation exceeds isize::MAX");
-    }
+    ensure_cfg!(bytes <= isize::MAX as usize, "sequence batch {what} allocation exceeds isize::MAX");
     Ok(())
 }
 
 /// Validates `cfg` against `ds` before loading sidecars or allocating buffers.
 pub(super) fn validate_config(ds: &dyn WorldDataset, cfg: &SequenceLoaderConfig) -> Result<ValidatedLayout> {
-    if cfg.batch_size == 0 {
-        bail_cfg!("batch_size must be at least 1");
-    }
-    if cfg.context_len == 0 || cfg.rollout_len == 0 {
-        bail_cfg!("context_len and rollout_len must each be at least 1");
-    }
-    if cfg.frame_stride == 0 {
-        bail_cfg!("frame_stride must be at least 1");
-    }
+    ensure_cfg!(cfg.batch_size > 0, "batch_size must be at least 1");
+    let (ctx, roll) = (cfg.context_len, cfg.rollout_len);
+    ensure_cfg!(ctx > 0 && roll > 0, "context_len and rollout_len must each be at least 1");
+    ensure_cfg!(cfg.frame_stride > 0, "frame_stride must be at least 1");
     for (name, v, max) in [
         ("terminal_oversample", cfg.terminal_oversample, 64),
         ("rare_class_oversample", cfg.rare_class_oversample, MAX_RARE_CLASS_OVERSAMPLE),
     ] {
-        if v == 0 || v > max {
-            bail_cfg!("{name} must be in 1..={max}, got {v}");
-        }
+        ensure_cfg!(v > 0 && v <= max, "{name} must be in 1..={max}, got {v}");
     }
-    if cfg.size[0] == 0 || cfg.size[1] == 0 {
-        bail_cfg!("invalid target size {:?}", cfg.size);
-    }
+    ensure_cfg!(cfg.size[0] > 0 && cfg.size[1] > 0, "invalid target size {:?}", cfg.size);
     if let Some(ref aug) = cfg.augment {
         aug.validate(ds.action_space())?;
     }
-    if ds.is_empty() {
-        bail_cfg!("world dataset split has zero episodes");
-    }
+    ensure_cfg!(!ds.is_empty(), "world dataset split has zero episodes");
     let stride = cfg.frame_stride;
     let t_len = cfg
         .context_len

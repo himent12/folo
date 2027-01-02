@@ -23,7 +23,7 @@ use crate::world::import::log::{ParsedLog, parse_action_log};
 use crate::world::import::writer::{StagedEpisode, sanitize_episode_id, write_world_dataset_into};
 use crate::world::manifest::{FrameCodec, WorldManifest, WorldStorage};
 use crate::world::types::ActionSpace;
-use crate::world::{bail_cfg, bail_fmt, guard_io};
+use crate::world::{bail_cfg, bail_fmt, ensure_cfg, ensure_fmt, guard_io};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
@@ -62,34 +62,26 @@ crate::data_structs! {
 impl WorldImportConfig {
     /// Validates importer settings.
     pub fn validate(&self) -> Result<()> {
-        if !self.fps.is_finite() || self.fps <= 0.0 {
-            bail_cfg!("fps must be positive and finite, got {}", self.fps);
-        }
+        let (fps, q) = (self.fps, self.jpeg_quality);
+        ensure_cfg!(fps.is_finite() && fps > 0.0, "fps must be positive and finite, got {fps}");
         if self.storage == WorldStorage::Frames && self.codec == FrameCodec::RawRgb24 {
             bail_cfg!("loose `frames` storage requires `png` or `jpeg` codec (use `packed` for `raw_rgb24`)");
         }
-        if !(1..=100).contains(&self.jpeg_quality) {
-            bail_cfg!("jpeg_quality must be in 1..=100, got {}", self.jpeg_quality);
-        }
-        if self.max_shard_bytes == 0 {
-            bail_cfg!("max_shard_bytes must be > 0");
-        }
-        if let Some([w, h]) = self.target_size
-            && (w == 0 || h == 0)
-        {
-            bail_cfg!("target_size must be non-zero, got [{w}, {h}]");
+        ensure_cfg!((1..=100).contains(&q), "jpeg_quality must be in 1..=100, got {q}");
+        ensure_cfg!(self.max_shard_bytes > 0, "max_shard_bytes must be > 0");
+        if let Some([w, h]) = self.target_size {
+            ensure_cfg!(w > 0 && h > 0, "target_size must be non-zero, got [{w}, {h}]");
         }
         crate::synthetic::check_unit_fractions(&[
             ("val_fraction", self.val_fraction),
             ("test_fraction", self.test_fraction),
         ])?;
-        if self.val_fraction + self.test_fraction > 1.0 + 1e-5 {
-            bail_cfg!(
-                "val_fraction ({}) + test_fraction ({}) must be <= 1.0",
-                self.val_fraction,
-                self.test_fraction
-            );
-        }
+        ensure_cfg!(
+            self.val_fraction + self.test_fraction <= 1.0 + 1e-5,
+            "val_fraction ({}) + test_fraction ({}) must be <= 1.0",
+            self.val_fraction,
+            self.test_fraction
+        );
         if let Some(space) = &self.action_space {
             space.validate()?;
         }
@@ -285,9 +277,7 @@ pub(crate) fn finalize_raw_episodes(
     out_dir: &Path,
     cfg: &WorldImportConfig,
 ) -> Result<WorldImportReport> {
-    if raws.is_empty() {
-        bail_fmt!("no episodes found to import");
-    }
+    ensure_fmt!(!raws.is_empty(), "no episodes found to import");
     let logs: Vec<_> = raws.iter().map(|r| &r.log).collect();
     let (has_rewards, has_dones) = (logs.iter().any(|l| l.has_rewards), logs.iter().any(|l| l.has_dones));
     let (space, transitions) =
@@ -355,9 +345,7 @@ fn load_episodes<T>(
     if ep_dirs.is_empty() && guarded_is_dir(&episodes_sub) {
         ep_dirs = collect_eps(&episodes_sub)?;
     }
-    if ep_dirs.is_empty() {
-        bail_fmt!("no {description} found in {}", crate::paths::shown(src_dir));
-    }
+    ensure_fmt!(!ep_dirs.is_empty(), "no {description} found in {}", crate::paths::shown(src_dir));
     ep_dirs.iter().enumerate().map(|(i, d)| load(d, i)).collect()
 }
 

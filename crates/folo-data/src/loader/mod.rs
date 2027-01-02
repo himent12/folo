@@ -30,7 +30,7 @@ use workers::WorkerPool;
 use crate::augment::{FetchedSample, ProducedMeta, TrainTransform};
 use crate::dataset::{Dataset, Issue, IssueKind};
 use crate::disk_cache::{DiskCacheNeed, DiskImageCache, LoaderCache};
-use crate::error::{DataError, Result, bail_cfg};
+use crate::error::{DataError, Result, bail_cfg, ensure_cfg};
 use crate::jpeg::RowStarts;
 use crate::ram_cache::{CacheMode, RamCache};
 use crate::rng::Rng;
@@ -192,11 +192,7 @@ impl DataLoader {
         cfg: LoaderConfig,
         ignore_below: f32,
     ) -> Result<Self> {
-        if !(0.0..1.0).contains(&ignore_below) {
-            bail_cfg!("RFS ignore threshold must be finite and in [0, 1), got {ignore_below}");
-        }
-        let imgsz = cfg.imgsz;
-        Self::new_inner(ds, cfg, [imgsz, imgsz], None, ignore_below, None)
+        Self::new_with_rfs_and_ram(ds, cfg, ignore_below, None)
     }
 
     /// Like [`Self::new_with_rfs_ignore_below`], sharing an existing [`RamCache`] across loaders
@@ -207,14 +203,27 @@ impl DataLoader {
         ignore_below: f32,
         ram: Arc<RamCache>,
     ) -> Result<Self> {
-        if !(0.0..1.0).contains(&ignore_below) {
-            bail_cfg!("RFS ignore threshold must be finite and in [0, 1), got {ignore_below}");
-        }
-        if ram.len() != ds.len() || !ram.matches(&cfg) {
-            bail_cfg!("shared RAM cache does not match dataset size or loader resolution");
+        Self::new_with_rfs_and_ram(ds, cfg, ignore_below, Some(ram))
+    }
+
+    fn new_with_rfs_and_ram(
+        ds: Arc<dyn Dataset>,
+        cfg: LoaderConfig,
+        ignore_below: f32,
+        ram: Option<Arc<RamCache>>,
+    ) -> Result<Self> {
+        ensure_cfg!(
+            (0.0..1.0).contains(&ignore_below),
+            "RFS ignore threshold must be finite and in [0, 1), got {ignore_below}"
+        );
+        if let Some(ref r) = ram {
+            ensure_cfg!(
+                r.len() == ds.len() && r.matches(&cfg),
+                "shared RAM cache does not match dataset size or loader resolution"
+            );
         }
         let imgsz = cfg.imgsz;
-        Self::new_inner(ds, cfg, [imgsz, imgsz], None, ignore_below, Some(ram))
+        Self::new_inner(ds, cfg, [imgsz, imgsz], None, ignore_below, ram)
     }
 
     /// Letterbox validation samples to preferred `[width, height]` canvases in dataset order.
@@ -262,9 +271,7 @@ impl DataLoader {
         rfs_ignore_below: f32,
         shared_ram: Option<Arc<RamCache>>,
     ) -> Result<Self> {
-        if cfg.batch_size == 0 {
-            bail_cfg!("batch_size must be at least 1");
-        }
+        ensure_cfg!(cfg.batch_size > 0, "batch_size must be at least 1");
         let [ow, oh] = output_size;
         if ow.min(oh) < 8 {
             if ow == oh {
@@ -272,32 +279,24 @@ impl DataLoader {
             }
             bail_cfg!("output size sides must be at least 8, got {ow}x{oh}");
         }
-        if !(cfg.multi_scale.is_finite() && (0.0..=0.5).contains(&cfg.multi_scale)) {
-            bail_cfg!("multi_scale must be finite and in [0, 0.5], got {}", cfg.multi_scale);
+        let ms = cfg.multi_scale;
+        if !ms.is_finite() || !(0.0..=0.5).contains(&ms) {
+            bail_cfg!("multi_scale must be finite and in [0, 0.5], got {ms}");
         }
-        if cfg.multi_scale_interval == 0 {
-            bail_cfg!("multi_scale_interval must be at least 1");
+        ensure_cfg!(cfg.multi_scale_interval > 0, "multi_scale_interval must be at least 1");
+        let rft = cfg.repeat_factor_t;
+        if !rft.is_finite() || !(0.0..=1.0).contains(&rft) {
+            bail_cfg!("repeat_factor_t must be finite and in [0, 1], got {rft}");
         }
-        if !(cfg.repeat_factor_t.is_finite() && (0.0..=1.0).contains(&cfg.repeat_factor_t)) {
-            bail_cfg!("repeat_factor_t must be finite and in [0, 1], got {}", cfg.repeat_factor_t);
-        }
-        if ow != oh && cfg.multi_scale > 0.0 {
-            bail_cfg!("multi_scale requires a square output, got {ow}x{oh}");
-        }
-        if ow != oh && ow.max(oh) > u32::MAX / 2 {
-            bail_cfg!("output {ow}x{oh} exceeds the mosaic size limit");
-        }
+        ensure_cfg!(ow == oh || ms == 0.0, "multi_scale requires a square output, got {ow}x{oh}");
+        ensure_cfg!(ow == oh || ow.max(oh) <= u32::MAX / 2, "output {ow}x{oh} exceeds the mosaic size limit");
         if let Some(a) = &cfg.augment {
             a.validate().map_err(DataError::Config)?;
         }
-        if ds.is_empty() {
-            bail_cfg!("dataset is empty");
-        }
-        if cfg.vfm_p3 && cfg.vfm.is_none() {
-            bail_cfg!("LoaderConfig::vfm_p3 requires LoaderConfig::vfm to be set");
-        }
-        if cfg.vfm_p4 && cfg.vfm.is_none() {
-            bail_cfg!("LoaderConfig::vfm_p4 requires LoaderConfig::vfm to be set");
+        ensure_cfg!(!ds.is_empty(), "dataset is empty");
+        let has_vfm = cfg.vfm.is_some();
+        for (flag, name) in [(cfg.vfm_p3, "vfm_p3"), (cfg.vfm_p4, "vfm_p4")] {
+            ensure_cfg!(!flag || has_vfm, "LoaderConfig::{name} requires LoaderConfig::vfm to be set");
         }
         if cfg.vfm.is_some() {
             check_vfm_output_size(output_size)?;

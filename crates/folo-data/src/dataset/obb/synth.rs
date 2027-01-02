@@ -3,7 +3,7 @@
 use super::{ObbBox, ObbLabel, ObbSample, ObbSource, ObbTarget, format_obb_labels, quad_intersection_area};
 use crate::convert::{format_yolo_yaml, mkdir};
 use crate::dataset::Split;
-use crate::error::{DataError, Result, bail_cfg};
+use crate::error::{DataError, Result, bail_cfg, ensure_cfg};
 use crate::image::{ImageFormat, write_image};
 use crate::rng::Rng;
 use crate::synthetic::math::sin_cos;
@@ -41,16 +41,10 @@ impl SyntheticObbConfig {
     }
 
     fn kinds(&self) -> Result<Vec<usize>> {
-        if self.classes.is_empty() {
-            bail_cfg!("synthetic dataset needs at least one class");
-        }
+        ensure_cfg!(!self.classes.is_empty(), "synthetic dataset needs at least one class");
         crate::synthetic::check_names(&self.classes)?;
-        if self.imgsz < 32 {
-            bail_cfg!("synthetic imgsz must be at least 32, got {}", self.imgsz);
-        }
-        if self.min_objects > self.max_objects {
-            bail_cfg!("min_objects must not exceed max_objects");
-        }
+        ensure_cfg!(self.imgsz >= 32, "synthetic imgsz must be at least 32, got {}", self.imgsz);
+        ensure_cfg!(self.min_objects <= self.max_objects, "min_objects must not exceed max_objects");
         let ([lo, hi], [a0, a1]) = (self.long_side, self.aspect);
         if !(lo > 0.0 && lo <= hi && hi <= 0.9) {
             bail_cfg!("long_side must be a range inside (0, 0.9], got {lo}..{hi}");

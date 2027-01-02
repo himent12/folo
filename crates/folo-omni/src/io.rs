@@ -8,7 +8,8 @@ use folo_core::rng::Rng;
 use folo_data::world::ActionSpace;
 use folo_nn::Module;
 use folo_nn::io::safetensors::{Container, TensorInfo};
-use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, write_weights_any};
+use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind};
+use folo_world::io::{build_custom_metadata, write_module_to_bytes};
 use folo_world::{OdeSolver, WorldActionConfig};
 use serde::{Deserialize, Serialize};
 
@@ -122,9 +123,7 @@ impl OmniWeightsMeta {
         metrics: Option<serde_json::Value>,
     ) -> Result<CustomMetadata> {
         self.validate()?;
-        let mut cm = CustomMetadata::new(omni_task_kind(), kind, self.model.scale.as_str(), self)?;
-        cm.metrics = metrics;
-        Ok(cm)
+        Ok(build_custom_metadata(omni_task_kind(), kind, self.model.scale.as_str(), self, metrics)?)
     }
 }
 
@@ -146,11 +145,8 @@ pub fn write_omni_weights_to_bytes(
     metrics: Option<serde_json::Value>,
 ) -> Result<Vec<u8>> {
     check_meta_matches_model(model, meta)?;
-    let cm = meta.to_custom_metadata(FileKind::Weights, metrics)?;
-    let fm = FileMetadata::from(cm);
-    let mut buf = Vec::new();
-    write_weights_any(&mut buf, &fm, model)?;
-    Ok(buf)
+    let fm = FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?);
+    Ok(write_module_to_bytes(&fm, model)?)
 }
 
 /// Parse an in-memory `.folo` (`folo.task = "omni"`) weights or checkpoint buffer into an eval-mode
@@ -209,12 +205,12 @@ fn validate_omni_sentinels<'a>(
                 "omni .folo file is missing required sentinel tensor `{name}` (expected shape {want_shape:?})"
             ))
         })?;
-        if info.shape.as_slice() != want_shape {
-            return Err(OmniError::Invalid(format!(
-                "omni tensor `{name}` has shape {:?}, expected {want_shape:?} for {:?}",
-                info.shape, meta.model
-            )));
-        }
+        ensure_omni!(
+            info.shape.as_slice() == want_shape,
+            "omni tensor `{name}` has shape {:?}, expected {want_shape:?} for {:?}",
+            info.shape,
+            meta.model
+        );
         Ok(())
     };
     for (name, want_shape) in sentinels {

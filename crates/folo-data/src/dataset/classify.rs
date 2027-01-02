@@ -38,7 +38,7 @@ pub use synth::{SyntheticClassify, SyntheticClassifyConfig, write_synthetic_imag
 use super::batching::probe_images;
 use super::labels::MAX_CLASSES;
 use super::{IssueKind, LoadReport, Split, guarded_is_dir};
-use crate::error::{DataError, Result, bail_fmt};
+use crate::error::{DataError, Result, bail_fmt, ensure_fmt};
 use crate::image::{IMAGE_EXTENSIONS, Image, read_image};
 use crate::paths::shown;
 use std::path::{Path, PathBuf};
@@ -204,9 +204,7 @@ pub fn open_image_folder(root: impl AsRef<Path>) -> Result<LoadedClassifyDataset
         Ok(ClassifyDataset { split, classes: classes.clone(), entries })
     };
     let train = load(Split::Train, Some(&train_dir))?;
-    if train.entries.is_empty() {
-        bail_fmt!("{} has no readable images", shown(&train_dir));
-    }
+    ensure_fmt!(!train.entries.is_empty(), "{} has no readable images", shown(&train_dir));
     let val = load(Split::Val, val_dir.as_deref().or(test_dir.as_deref()))?;
     let test = load(Split::Test, val_dir.is_some().then_some(test_dir.as_deref()).flatten())?;
     Ok(LoadedClassifyDataset { root: root.to_path_buf(), classes, train, val, test, report })

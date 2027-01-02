@@ -28,16 +28,12 @@ use crate::error::{
 };
 
 use super::helpers::{
-    check_wasm_gpu_readback, checked_shape_bytes, done_and_alive_probs_f64, empty_action_history,
-    encode_context_frames, encode_prev_n3_from_context, future_pyramid_pixel_hw, init_memory,
-    neg_one_f32_slice_to_images, null_action_batch_tensor, prepare_action_batch_tensor, tile_batch,
-    validate_omni_model_codec,
+    check_wasm_gpu_readback, checked_shape_bytes, empty_action_history, encode_context_frames,
+    encode_prev_n3_from_context, future_pyramid_pixel_hw, init_memory, neg_one_f32_slice_to_images,
+    null_action_batch_tensor, prepare_action_batch_tensor, tile_batch, validate_omni_model_codec,
 };
 use super::sampler::sample_next_frame_omni_cached_cfg;
-use super::{
-    OmniModel, cast_dtype_device, decode_symlog_rewards, download_pair_f32, to_cpu_f32_vec,
-    validate_memory_out,
-};
+use super::{OmniModel, cast_dtype_device, download_pair_f32, to_cpu_f32_vec, validate_memory_out};
 
 /// Minimum L2 norm accepted before redrawing or falling back to an orthogonal standard basis vector.
 const ORTHO_NORM_EPS: f64 = 1e-12;
@@ -650,30 +646,20 @@ pub fn sample_diverse_futures<M: OmniModel>(
                 let rews = rew_host.ok_or_else(|| {
                     OmniError::Invalid(format!("{CALLER}: reward head omitted output at step {step_idx}"))
                 })?;
-                let decoded = decode_symlog_rewards(&rews, CALLER)?;
-                ensure_omni!(
-                    decoded.len() == k,
-                    "{CALLER}: expected {k} reward values, got {}",
-                    decoded.len()
-                );
-                let rew_dst = branch_rewards.as_mut().expect("reward vec allocated");
-                for (branch, r) in decoded.into_iter().enumerate() {
-                    rew_dst[branch].push(r);
-                }
-
                 let dones = done_host.ok_or_else(|| {
                     OmniError::Invalid(format!("{CALLER}: done head omitted output at step {step_idx}"))
                 })?;
-                ensure_omni!(
-                    dones.len() == k * 2,
-                    "{CALLER}: expected {} done logits, got {}",
-                    k * 2,
-                    dones.len()
-                );
-                let done_dst = branch_done_probs.as_mut().expect("done vec allocated");
-                for (branch, &[l0, l1]) in dones.as_chunks::<2>().0.iter().enumerate() {
-                    let (p_done, _) = done_and_alive_probs_f64(l0, l1, CALLER)?;
-                    done_dst[branch].push(p_done as f32);
+                let (decoded_rews, decoded_dones) =
+                    super::decode_batch_rewards_and_dones(Some(&rews), Some(&dones), k, CALLER)?;
+                if let (Some(dsts), Some(vals)) = (branch_rewards.as_mut(), decoded_rews) {
+                    for (dst, r) in dsts.iter_mut().zip(vals) {
+                        dst.push(r);
+                    }
+                }
+                if let (Some(dsts), Some(vals)) = (branch_done_probs.as_mut(), decoded_dones) {
+                    for (dst, p) in dsts.iter_mut().zip(vals) {
+                        dst.push(p);
+                    }
                 }
             }
 

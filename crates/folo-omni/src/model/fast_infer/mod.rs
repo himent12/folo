@@ -13,7 +13,7 @@ use folo_vision::model::HeadMode;
 use folo_vision::model::v2::HeadOutputV2;
 use folo_vision::nms::{Detection, NmsConfig};
 
-use crate::error::{OmniError, Result, check_mul_usize, ensure_omni};
+use crate::error::{OmniError, Result, bail_omni, check_mul_usize, ensure_omni};
 use crate::model::dynamics::{DynamicsInput, EncoderMidOutput, ObjGrounding, TrunkPath};
 use crate::model::ops::{match_dtype, spatial_max_safe};
 use crate::model::{
@@ -472,7 +472,7 @@ impl FoloOmniModel {
     ) -> Result<HeadOutputV2> {
         let iou_raw = if self.detect_head.has_iou_head { outs.pop() } else { None };
         let (Some(cls_raw), Some(box_raw)) = (outs.pop(), outs.pop()) else {
-            return Err(OmniError::Invalid(format!("{caller}: missing head outputs")));
+            bail_omni!("{caller}: missing head outputs");
         };
         let mut anchors = make_anchors(pixel_hw[0] as u32, pixel_hw[1] as u32, strides, 0.5);
         anchors.dfl_margin = self.detect_head.dfl_margin;

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use folo_data::world::{ActionSpace, WorldDataset};
-use folo_nn::{EmaState, LrSchedule, Module};
+use folo_nn::{EmaState, Module};
 
 use super::WorldTrainer;
 use crate::error::{Result, WorldError};
@@ -96,51 +96,15 @@ impl WorldTrainer {
 
         check_saved_action_space(resumed.meta.action_space.as_ref(), train_space)?;
 
-        let want_sched = self.schedule.contract();
-        let got_sched = resumed.resumed.schedule.contract();
-        invalid_if!(
-            want_sched.steps_per_epoch != got_sched.steps_per_epoch || want_sched.kind != got_sched.kind,
-            "cannot resume: checkpoint schedule ({} epochs x {} steps, {:?}) does not match dataset/config ({} epochs x {} steps, {:?})",
-            got_sched.epochs,
-            got_sched.steps_per_epoch,
-            got_sched.kind,
-            want_sched.epochs,
-            want_sched.steps_per_epoch,
-            want_sched.kind
-        );
-        invalid_if!(
-            want_sched.epochs < got_sched.epochs,
-            "cannot resume: requested epochs ({}) is smaller than checkpoint schedule epochs ({})",
-            want_sched.epochs,
-            got_sched.epochs
-        );
-
-        self.scaler = match (self.cfg.amp, resumed.scaler) {
-            (true, Some(sc)) => Some(sc),
-            (false, None) => None,
-            (true, None) => {
-                return Err(WorldError::Invalid(
-                    "checkpoint was saved with amp=true but is missing folo.amp scaler state".into(),
-                ));
-            }
-            (false, Some(_)) => {
-                return Err(WorldError::Invalid(
-                    "checkpoint contains folo.amp scaler state and cannot be resumed with amp=false".into(),
-                ));
-            }
-        };
+        let next_schedule =
+            crate::train::validate_resume_schedule_and_extend(&self.schedule, resumed.resumed.schedule)?;
+        self.scaler = crate::train::resolve_resume_amp_scaler(self.cfg.amp, resumed.scaler)?;
         invalid_if!(
             !resumed.resumed.rng.streams.contains_key("flow"),
             "checkpoint folo.rng is missing required `flow` stream"
         );
 
-        self.schedule = if want_sched.epochs > got_sched.epochs {
-            let mut extended = got_sched.clone();
-            extended.epochs = want_sched.epochs;
-            LrSchedule::from_contract(extended)?
-        } else {
-            resumed.resumed.schedule
-        };
+        self.schedule = next_schedule;
         self.meta = resumed.meta;
         self.meta.model.grad_checkpoint = self.cfg.model.grad_checkpoint;
         self.meta.default_solver = self.cfg.sample.solver;

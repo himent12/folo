@@ -16,8 +16,8 @@ use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::BatchedNoiseMode;
 
 use crate::engine::helpers::init_memory;
-use crate::engine::{BatchedOmniRolloutEngine, OmniModel, OmniRolloutState};
-use crate::error::{OmniError, Result, ensure_omni, pub_accessors};
+use crate::engine::{BatchedOmniRolloutEngine, OmniModel, OmniRolloutState, delta_n3_or_zeros};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni, pub_accessors};
 use crate::model::FoloOmniModel;
 use crate::planner::{ObjectAwareBranchScorer, OmniPlannerConfig, plan_with_borrowed_engine};
 
@@ -758,9 +758,9 @@ fn validate_collected_action(action: &Action, action_space: &ActionSpace) -> Res
             }
             Ok(())
         }
-        _ => Err(OmniError::Invalid(format!(
+        _ => bail_omni!(
             "OmniRlTrainer::collect_env_episodes: action {action:?} does not match action_space {action_space:?}"
-        ))),
+        ),
     }
 }
 
@@ -783,14 +783,7 @@ fn eval_collect_frame(
             return Ok((object_relations(&s3, neck.n3.dtype())?, None, dets_opt));
         }
         let has_temporal = omni.config().context_len >= 2;
-        let delta_n3 = if has_temporal {
-            match prev_n3 {
-                Some(prev) => neck.n3.sub(prev)?,
-                None => neck.n3.sub(&neck.n3)?,
-            }
-        } else {
-            Tensor::zeros_with(neck.n3.dims(), neck.n3.dtype(), neck.n3.device())?
-        };
+        let delta_n3 = delta_n3_or_zeros(&neck.n3, has_temporal.then(|| prev_n3.unwrap_or(&neck.n3)))?;
         let feats =
             extract_rl_features_from_parts(&neck.n3, &s3, &delta_n3, &neck.n5, zero_mem, feature_mode)?;
         Ok((feats, has_temporal.then_some(neck.n3), dets_opt))

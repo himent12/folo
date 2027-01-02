@@ -7,7 +7,7 @@ use crate::world::boxes::{WorldBoxSidecar, save_world_boxes};
 use crate::world::dataset::{LoadedWorldDataset, WorldDataset};
 use crate::world::manifest::{FrameCodec, WorldManifest, WorldSplits};
 use crate::world::shard::{FepHeader, ShardRoller, finalize_packed_manifest, prepare_shards_dir};
-use crate::world::{bail_cfg, bail_fmt};
+use crate::world::{bail_fmt, ensure_cfg, ensure_fmt};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -36,9 +36,7 @@ impl WorldSplitConfig {
             ("test_ratio", self.test_ratio),
         ])?;
         let sum = self.train_ratio + self.val_ratio + self.test_ratio;
-        if (sum - 1.0).abs() > 1e-4 {
-            bail_cfg!("split ratios must sum to 1.0, got {sum}");
-        }
+        ensure_cfg!((sum - 1.0).abs() <= 1e-4, "split ratios must sum to 1.0, got {sum}");
         Ok(())
     }
 }
@@ -75,9 +73,7 @@ pub fn split_world_dataset(
     cfg.validate()?;
     let pool: Vec<(Split, usize)> =
         Split::ALL.into_iter().flat_map(|s| (0..ds.split(s).len()).map(move |ep| (s, ep))).collect();
-    if pool.is_empty() {
-        bail_cfg!("cannot split an empty world dataset");
-    }
+    ensure_cfg!(!pool.is_empty(), "cannot split an empty world dataset");
 
     // Load and validate any existing `<split>_boxes.json` sidecars upfront before claiming `out_dir`.
     let mut src_sidecars: [Option<WorldBoxSidecar>; 3] = [None, None, None];
@@ -112,9 +108,10 @@ pub fn split_world_dataset(
             let src = ds.split(s);
             for ep in 0..src.len() {
                 let ep_id = src.episode_id(ep);
-                if !seen_ids.insert(ep_id) {
-                    bail_fmt!("cannot split box-annotated world dataset with duplicate episode id {ep_id:?}");
-                }
+                ensure_fmt!(
+                    seen_ids.insert(ep_id),
+                    "cannot split box-annotated world dataset with duplicate episode id {ep_id:?}"
+                );
             }
             sc.align_to_dataset(src, Some(s.as_str()))?;
         }

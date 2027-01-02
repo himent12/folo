@@ -26,7 +26,7 @@ pub(crate) use warp::{
 };
 pub use warp::{VFM_P3_STRIDE, VFM_P4_STRIDE, VFM_P5_STRIDE, VfmSample};
 
-use crate::error::{DataError, Result, bail_cfg, bail_fmt};
+use crate::error::{DataError, Result, bail_fmt, ensure_cfg, ensure_fmt};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -113,9 +113,8 @@ impl VfmBank {
         if slot >= self.meta.count {
             return Err(DataError::OutOfRange { index: slot, len: self.meta.count });
         }
-        if buf.len() != self.meta.record_bytes {
-            bail_cfg!("VFM record buffer has {} bytes, expected {}", buf.len(), self.meta.record_bytes);
-        }
+        let (got, want) = (buf.len(), self.meta.record_bytes);
+        ensure_cfg!(got == want, "VFM record buffer has {got} bytes, expected {want}");
         let offset = (slot as u64) * (self.meta.record_bytes as u64);
         let bin_path = self.dir.join("features.bin");
         self.read_exact_at(buf, offset).map_err(|e| DataError::io(&bin_path, e))?;
@@ -183,15 +182,9 @@ impl VfmBank {
 
 fn validate_meta(meta: &VfmMeta, path: &Path) -> Result<()> {
     let shown = crate::paths::shown(path);
-    if meta.version != 1 {
-        bail_fmt!("{shown}: unsupported VFM version {} (expected 1)", meta.version);
-    }
-    if meta.dtype != "i8" {
-        bail_fmt!("{shown}: unsupported VFM dtype `{}` (expected `i8`)", meta.dtype);
-    }
-    if meta.layout != "hwc" {
-        bail_fmt!("{shown}: unsupported VFM layout `{}` (expected `hwc`)", meta.layout);
-    }
+    ensure_fmt!(meta.version == 1, "{shown}: unsupported VFM version {} (expected 1)", meta.version);
+    ensure_fmt!(meta.dtype == "i8", "{shown}: unsupported VFM dtype `{}` (expected `i8`)", meta.dtype);
+    ensure_fmt!(meta.layout == "hwc", "{shown}: unsupported VFM layout `{}` (expected `hwc`)", meta.layout);
     if meta.grid_h == 0 || meta.grid_w == 0 || meta.channels == 0 {
         bail_fmt!(
             "{shown}: VFM dimensions ({}×{}×{}) must all be > 0",
@@ -200,9 +193,8 @@ fn validate_meta(meta: &VfmMeta, path: &Path) -> Result<()> {
             meta.channels
         );
     }
-    if meta.count != meta.files.len() {
-        bail_fmt!("{shown}: VFM count ({}) does not match files.len() ({})", meta.count, meta.files.len());
-    }
+    let (c, f) = (meta.count, meta.files.len());
+    ensure_fmt!(c == f, "{shown}: VFM count ({c}) does not match files.len() ({f})");
     let payload = meta
         .grid_h
         .checked_mul(meta.grid_w)
@@ -268,18 +260,14 @@ impl VfmStore {
     /// rejecting empty items.
     pub fn parse_spec(spec: &str) -> Result<Vec<PathBuf>> {
         let trimmed = spec.trim();
-        if trimmed.is_empty() {
-            bail_cfg!("vfm_dir must not be empty");
-        }
+        ensure_cfg!(!trimmed.is_empty(), "vfm_dir must not be empty");
         if Path::new(trimmed).is_dir() {
             return Ok(vec![PathBuf::from(trimmed)]);
         }
         if trimmed.starts_with('[')
             && let Ok(items) = serde_json::from_str::<Vec<String>>(trimmed)
         {
-            if items.is_empty() {
-                bail_cfg!("vfm_dir must not be empty");
-            }
+            ensure_cfg!(!items.is_empty(), "vfm_dir must not be empty");
             return parse_dir_list(items.iter().map(String::as_str), spec, "directory list");
         }
         if trimmed.contains(',') {
@@ -314,9 +302,7 @@ impl VfmStore {
 
     /// Open and validate one or more `.fvfm` directories, requiring identical `(grid_h, grid_w, channels)`.
     pub fn open_dirs<P: AsRef<Path>>(dirs: &[P]) -> Result<Self> {
-        if dirs.is_empty() {
-            bail_cfg!("VfmStore requires at least one directory");
-        }
+        ensure_cfg!(!dirs.is_empty(), "VfmStore requires at least one directory");
         let mut banks: Vec<VfmBank> = Vec::with_capacity(dirs.len());
         let mut total_count = 0usize;
         for dir in dirs {
@@ -467,9 +453,7 @@ fn parse_dir_list<'a>(
         .into_iter()
         .map(|item| {
             let p = item.trim();
-            if p.is_empty() {
-                bail_cfg!("vfm_dir `{spec}` contains an empty entry in its {kind}");
-            }
+            ensure_cfg!(!p.is_empty(), "vfm_dir `{spec}` contains an empty entry in its {kind}");
             Ok(PathBuf::from(p))
         })
         .collect()

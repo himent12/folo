@@ -4,14 +4,14 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+use folo_core::{Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::{Action, DoneFlag};
 
 use crate::batched_rollout::helpers::{
-    RolloutPlanRunner, build_single_action_history, empty_batched_action_history, encode_context_rgb,
-    encode_single_action_tensor, init_batched_memory, sample_step_z0, validate_context_actions_len,
-    validate_full_state, validate_rollout_model,
+    RolloutPlanRunner, build_discrete_action_cache, build_single_action_history,
+    empty_batched_action_history, encode_context_rgb, encode_single_action_tensor, init_batched_memory,
+    sample_step_z0, validate_context_actions_len, validate_full_state, validate_rollout_model,
 };
 use crate::codec::{
     images_to_context_tensor, neg_one_tensor_to_image, neg_one_tensor_to_image_checked, tensor_all_finite,
@@ -203,7 +203,7 @@ impl<W: WorldModel> RolloutEngine<W> {
         let action_history = empty_batched_action_history(&cfg.action, 1, cfg.context_len, dtype, device)?;
         let memory = init_batched_memory(&model, 1, [latent_h, latent_w], dtype, device)?;
         let use_history = model.supports_action_history() && cfg.context_len > 1;
-        let discrete_actions = build_discrete_action_cache(&cfg.action, use_history, device)?;
+        let discrete_actions = build_discrete_action_cache(&cfg.action, use_history, false, device)?;
 
         Ok(Self {
             model,
@@ -447,14 +447,4 @@ fn built_in_model<W: WorldModel>() -> bool {
         || model == TypeId::of::<crate::DiTWorldModel>()
         || model == TypeId::of::<crate::LatentFlowWorldModel>()
         || model == TypeId::of::<crate::LatentDiTWorldModel>()
-}
-
-fn build_discrete_action_cache(
-    cfg: &WorldActionConfig,
-    use_history: bool,
-    device: Device,
-) -> Result<Vec<Tensor>> {
-    let WorldActionConfig::Discrete { num_actions } = *cfg else { return Ok(Vec::new()) };
-    let shape: &[usize] = if use_history { &[1, 1] } else { &[1] };
-    (0..num_actions).map(|i| Ok(Tensor::full_with(shape, i as f64, DType::U32, device)?)).collect()
 }

@@ -39,6 +39,8 @@ pub use latent::{
     validate_sidecar_episodes,
 };
 #[doc(hidden)]
+pub use memory::mask_boundary_lanes;
+#[doc(hidden)]
 pub use source::prepare_frozen_vae;
 pub use trainer::{WorldTrainSummary, WorldTrainer};
 pub use value::{
@@ -152,6 +154,52 @@ pub fn build_wsd_schedule(
     let warmup = warmup_iters.min(total);
     LrSchedule::with_warmup_iters(folo_nn::DecayKind::Wsd, epochs as u64, spe, lrf, warmup, 0.0, 0.9)?
         .with_wsd(wsd_decay_fraction, wsd_tail)
+}
+
+/// Validate that a resumed checkpoint schedule matches the active dataset/config and extend
+/// the epoch budget when `want` requests additional epochs.
+#[doc(hidden)]
+pub fn validate_resume_schedule_and_extend(want: &LrSchedule, got: LrSchedule) -> Result<LrSchedule> {
+    let want_sched = want.contract();
+    let got_sched = got.contract();
+    invalid_if!(
+        want_sched.steps_per_epoch != got_sched.steps_per_epoch || want_sched.kind != got_sched.kind,
+        "cannot resume: checkpoint schedule ({} epochs x {} steps, {:?}) does not match dataset/config ({} epochs x {} steps, {:?})",
+        got_sched.epochs,
+        got_sched.steps_per_epoch,
+        got_sched.kind,
+        want_sched.epochs,
+        want_sched.steps_per_epoch,
+        want_sched.kind
+    );
+    invalid_if!(
+        want_sched.epochs < got_sched.epochs,
+        "cannot resume: requested epochs ({}) is smaller than checkpoint schedule epochs ({})",
+        want_sched.epochs,
+        got_sched.epochs
+    );
+    if want_sched.epochs > got_sched.epochs {
+        let mut extended = got_sched.clone();
+        extended.epochs = want_sched.epochs;
+        Ok(LrSchedule::from_contract(extended)?)
+    } else {
+        Ok(got)
+    }
+}
+
+/// Validate that the restored AMP [`GradScaler`] matches the requested `amp` flag.
+#[doc(hidden)]
+pub fn resolve_resume_amp_scaler(amp: bool, saved: Option<GradScaler>) -> Result<Option<GradScaler>> {
+    match (amp, saved) {
+        (true, Some(sc)) => Ok(Some(sc)),
+        (false, None) => Ok(None),
+        (true, None) => Err(crate::error::WorldError::Invalid(
+            "checkpoint was saved with amp=true but is missing folo.amp scaler state".into(),
+        )),
+        (false, Some(_)) => Err(crate::error::WorldError::Invalid(
+            "checkpoint contains folo.amp scaler state and cannot be resumed with amp=false".into(),
+        )),
+    }
 }
 
 pub(crate) fn shuffle_slice<T>(slice: &mut [T], rng: &mut Rng) {

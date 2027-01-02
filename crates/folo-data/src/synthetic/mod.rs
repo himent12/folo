@@ -13,7 +13,7 @@ pub mod stick;
 use crate::bbox::BBox;
 use crate::convert::{format_yolo_yaml, mkdir};
 use crate::dataset::{Dataset, Split};
-use crate::error::{DataError, Result, bail_cfg};
+use crate::error::{DataError, Result, bail_cfg, ensure_cfg};
 use crate::image::{Image, ImageFormat, Sample, write_image};
 use crate::rng::Rng;
 use raster::{Background, Canvas, Paint, Prim, bounds_of, hsv_to_rgb, luma};
@@ -53,15 +53,9 @@ impl SyntheticConfig {
     }
 
     fn kinds(&self) -> Result<Vec<usize>> {
-        if self.classes.is_empty() {
-            bail_cfg!("synthetic dataset needs at least one class");
-        }
-        if self.imgsz < 32 {
-            bail_cfg!("synthetic imgsz must be at least 32, got {}", self.imgsz);
-        }
-        if self.min_objects > self.max_objects {
-            bail_cfg!("min_objects must not exceed max_objects");
-        }
+        ensure_cfg!(!self.classes.is_empty(), "synthetic dataset needs at least one class");
+        ensure_cfg!(self.imgsz >= 32, "synthetic imgsz must be at least 32, got {}", self.imgsz);
+        ensure_cfg!(self.min_objects <= self.max_objects, "min_objects must not exceed max_objects");
         check_unit_fractions(&[
             ("empty_fraction", self.empty_fraction),
             ("small_fraction", self.small_fraction),
@@ -71,9 +65,8 @@ impl SyntheticConfig {
         ])?;
         let kinds = resolve_shape_kinds(&self.classes, &SHAPES, "synthetic class", true)?;
         if !self.names.is_empty() {
-            if self.names.len() != self.classes.len() {
-                bail_cfg!("{} names for {} classes", self.names.len(), self.classes.len());
-            }
+            let (nn, nc) = (self.names.len(), self.classes.len());
+            ensure_cfg!(nn == nc, "{nn} names for {nc} classes");
             check_names(&self.names)?;
         }
         Ok(kinds)
@@ -114,9 +107,7 @@ pub(crate) fn split_range(images: usize, val_fraction: f32, split: Split) -> std
 /// Validates that every named `(field, value)` pair lies within `[0.0, 1.0]`.
 pub(crate) fn check_unit_fractions(fields: &[(&str, f32)]) -> Result<()> {
     for &(name, f) in fields {
-        if !(0.0..=1.0).contains(&f) {
-            bail_cfg!("{name} must be in [0, 1], got {f}");
-        }
+        ensure_cfg!((0.0..=1.0).contains(&f), "{name} must be in [0, 1], got {f}");
     }
     Ok(())
 }
@@ -133,9 +124,7 @@ pub(crate) fn resolve_shape_kinds(
         let k = known.iter().position(|s| s.eq_ignore_ascii_case(c)).ok_or_else(|| {
             DataError::Config(format!("unknown {kind_label} {c:?}; available: {}", known.join(", ")))
         })?;
-        if dedup_kinds && kinds.contains(&k) {
-            bail_cfg!("class {c:?} is listed twice");
-        }
+        ensure_cfg!(!(dedup_kinds && kinds.contains(&k)), "class {c:?} is listed twice");
         kinds.push(k);
     }
     Ok(kinds)
@@ -144,21 +133,15 @@ pub(crate) fn resolve_shape_kinds(
 pub(crate) fn check_names(names: &[impl AsRef<str>]) -> Result<()> {
     for (i, n) in names.iter().enumerate() {
         let n = n.as_ref();
-        if n.trim().is_empty() {
-            bail_cfg!("class names must not be empty");
-        }
-        if names[..i].iter().any(|m| m.as_ref() == n) {
-            bail_cfg!("class {n:?} is listed twice");
-        }
+        ensure_cfg!(!n.trim().is_empty(), "class names must not be empty");
+        ensure_cfg!(!names[..i].iter().any(|m| m.as_ref() == n), "class {n:?} is listed twice");
     }
     Ok(())
 }
 
 /// Shapes for arbitrary class names, for [`SyntheticConfig::classes`].
 pub fn shapes_for(names: &[impl AsRef<str>]) -> Result<Vec<String>> {
-    if names.is_empty() {
-        bail_cfg!("synthetic dataset needs at least one class");
-    }
+    ensure_cfg!(!names.is_empty(), "synthetic dataset needs at least one class");
     if names.len() > SHAPES.len() {
         bail_cfg!(
             "a synthetic dataset has at most {} classes (one per shape), got {}",
@@ -170,9 +153,7 @@ pub fn shapes_for(names: &[impl AsRef<str>]) -> Result<Vec<String>> {
     let shape_of = |n: &str| SHAPES.iter().position(|s| s.eq_ignore_ascii_case(n.trim()));
     let mut taken = [false; SHAPES.len()];
     for k in names.iter().filter_map(|n| shape_of(n.as_ref())) {
-        if taken[k] {
-            bail_cfg!("two classes name the shape {:?}", SHAPES[k]);
-        }
+        ensure_cfg!(!taken[k], "two classes name the shape {:?}", SHAPES[k]);
         taken[k] = true;
     }
     Ok(names

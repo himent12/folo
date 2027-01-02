@@ -6,12 +6,12 @@ use folo_core::{DType, Device, Tensor, is_grad_enabled};
 use folo_world::sampler::{OdeEndpoint, trajectory_midpoint};
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
 
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, bail_omni, ensure_omni, world_to_omni_err};
 use crate::model::dynamics::{DynamicsInput, OdePairMode, PreparedOdeCond, midpoint_two_lanes};
 use crate::model::{FuturePyramid, OmniPerceptionContext, OmniVelocityOutput, PreparedObjectPrior};
 
 use super::helpers::{extract_perception_context_for_model, tile_batch};
-use super::{OmniModel, cast_dtype};
+use super::{OmniModel, cast_dtype, map_future_pyramid};
 
 const FUTURE_PYRAMID_MAX_T: f32 = 0.5;
 const FUTURE_PYRAMID_T_EPS: f32 = 1e-6;
@@ -130,29 +130,8 @@ fn validate_sampler_inputs<M: OmniModel + ?Sized>(
     z0: &Tensor,
     cfg: &SampleConfig,
 ) -> Result<usize> {
-    let codec = model.codec();
-    cfg.validate_for_codec(codec)?;
-    let c_z = codec.latent_channels();
-    let world_cfg = model.config();
-    ensure_omni!(
-        c_z == world_cfg.latent_channels,
-        "sample_next_frame_omni: codec latent_channels ({c_z}) != model.config().latent_channels ({})",
-        world_cfg.latent_channels
-    );
-    ensure_omni!(
-        !(world_cfg.latent_space && codec.is_pixel_identity()),
-        "sample_next_frame_omni: latent-space model cannot run with PixelIdentityCodec; pair it with WorldVae via LatentOmniModel"
-    );
-    let expected_ctx_c = c_z * world_cfg.context_len;
-    let (b, cz, hz, wz) = expect_dims!(z0, dims4, "sample_next_frame_omni: z0 must be [B, {c_z}, H, W]")?;
-    ensure_omni!(cz == c_z, "sample_next_frame_omni: z0 must have {c_z} latent channels, got {cz}");
-    let (bc, cc, hc, wc) =
-        expect_dims!(context, dims4, "sample_next_frame_omni: context must be [B, {expected_ctx_c}, H, W]")?;
-    ensure_omni!(
-        (bc, cc, hc, wc) == (b, expected_ctx_c, hz, wz),
-        "sample_next_frame_omni: z0 [{b}, {c_z}, {hz}, {wz}] incompatible with context [{bc}, {cc}, {hc}, {wc}] (expected {expected_ctx_c} context channels)"
-    );
-    Ok(b)
+    folo_world::sampler::validate_sampler_inputs(model, context, z0, cfg, "sample_next_frame_omni")
+        .map_err(world_to_omni_err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -240,15 +219,7 @@ fn sample_next_frame_omni_cached_inner<M: OmniModel + ?Sized>(
                 } else {
                     let prior_1 = omni.prepare_object_prior(&pctx_1, want_grounding)?;
                     drop(pctx_1);
-                    prior_1
-                        .map(|p| -> Result<PreparedObjectPrior> {
-                            Ok(PreparedObjectPrior {
-                                spatial: tile_batch(&p.spatial, b)?,
-                                cond: tile_batch(&p.cond, b)?,
-                                grounding: p.grounding.as_ref().map(|g| tile_batch(g, b)).transpose()?,
-                            })
-                        })
-                        .transpose()?
+                    prior_1.map(|p| p.tile_batch(b)).transpose()?
                 };
                 (tiled_prior, np3)
             }
@@ -288,6 +259,15 @@ struct CfgPreparedInputs {
 struct CfgRescaleConsts {
     eps: Tensor,
     one: Tensor,
+}
+
+impl CfgRescaleConsts {
+    fn new(device: Device) -> Result<Self> {
+        Ok(Self {
+            eps: Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, device)?,
+            one: Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, device)?,
+        })
+    }
 }
 
 enum OdeEvalState<'a> {
@@ -348,14 +328,8 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
     } else {
         OdePairMode::Single
     };
-    let rescale_consts = (is_cfg && cfg.cfg_rescale > 0.0)
-        .then(|| -> Result<CfgRescaleConsts> {
-            Ok(CfgRescaleConsts {
-                eps: Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, device)?,
-                one: Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, device)?,
-            })
-        })
-        .transpose()?;
+    let rescale_consts =
+        (is_cfg && cfg.cfg_rescale > 0.0).then(|| CfgRescaleConsts::new(device)).transpose()?;
 
     let eval_state = if !is_grad_enabled() {
         let action_2b =
@@ -435,11 +409,7 @@ pub(crate) fn sample_next_frame_omni_prepared_opts<M: OmniModel + ?Sized>(
                     f5: trajectory_midpoint(&a.f5, &b.f5)?,
                 }),
                 (None, None) => None,
-                _ => {
-                    return Err(OmniError::Invalid(
-                        "antithetic trajectories disagree on future features".into(),
-                    ));
-                }
+                _ => bail_omni!("antithetic trajectories disagree on future features"),
             };
         }
         (ep, fp)
@@ -570,10 +540,7 @@ fn apply_cfg_guidance(
     let consts = match rescale_consts {
         Some(c) => c,
         None => {
-            owned_consts = CfgRescaleConsts {
-                eps: Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, velocity_2b.device())?,
-                one: Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, velocity_2b.device())?,
-            };
+            owned_consts = CfgRescaleConsts::new(velocity_2b.device())?;
             &owned_consts
         }
     };
@@ -625,11 +592,7 @@ fn eval_velocity_omni(
                     let cond = dyn_out.cond_eff_cond.as_ref().expect("cond_eff_cond when emit_future");
                     let fp = omni.future_adapter.forward(d3, cond)?;
                     if prepared.pair_mode == OdePairMode::Antithetic {
-                        Ok(FuturePyramid {
-                            f3: midpoint_two_lanes(&fp.f3)?,
-                            f4: midpoint_two_lanes(&fp.f4)?,
-                            f5: midpoint_two_lanes(&fp.f5)?,
-                        })
+                        map_future_pyramid(&fp, midpoint_two_lanes)
                     } else {
                         Ok(fp)
                     }
@@ -729,11 +692,9 @@ fn make_cfg_action_pair(
             let null_act = match action.dims() {
                 [b] if *b == batch => Tensor::full_with([batch], num_actions as f64, act_dt, device)?,
                 [b, l] if *b == batch => Tensor::full_with([batch, *l], num_actions as f64, act_dt, device)?,
-                dims => {
-                    return Err(OmniError::Invalid(format!(
-                        "sample_next_frame_omni: discrete action must have shape [{batch}] or [{batch}, L], got {dims:?}"
-                    )));
-                }
+                dims => bail_omni!(
+                    "sample_next_frame_omni: discrete action must have shape [{batch}] or [{batch}, L], got {dims:?}"
+                ),
             };
             Ok(Tensor::cat(&[action.clone(), null_act], 0)?)
         }
@@ -758,11 +719,11 @@ fn make_cfg_action_pair(
                 [b, l, d] if b == batch && (d == dim || d == dim + 1) => {
                     pad_and_null(&[batch, l, 1], &[batch, l, dim + 1], d, 2)
                 }
-                ref dims => Err(OmniError::Invalid(format!(
+                ref dims => bail_omni!(
                     "sample_next_frame_omni: continuous action must have shape [{batch}, {dim}|{}] or [{batch}, L, {dim}|{}], got {dims:?}",
                     dim + 1,
                     dim + 1
-                ))),
+                ),
             }
         }
     }
@@ -819,10 +780,7 @@ mod tests {
         .unwrap();
         for dev in std::iter::once(Device::Cpu).chain(crate::test_util::gpu()) {
             let v = v_cpu.to_device(dev).unwrap();
-            let consts = CfgRescaleConsts {
-                eps: Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, dev).unwrap(),
-                one: Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, dev).unwrap(),
-            };
+            let consts = CfgRescaleConsts::new(dev).unwrap();
             for (rescale, r1) in [(0.7f32, [1.3f32, 3.9, 1.3, 3.9]), (1.0f32, [1.0, 3.0, 1.0, 3.0])] {
                 let got = apply_cfg_guidance(&v, 2, DType::F32, 2.0, rescale, Some(&consts))
                     .unwrap()

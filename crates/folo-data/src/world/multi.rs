@@ -6,7 +6,7 @@ use crate::image::Image;
 use crate::world::boxes::WorldBoxSidecar;
 use crate::world::dataset::{EpisodeTransitions, WorldDataset, impl_world_dataset_meta};
 use crate::world::types::ActionSpace;
-use crate::world::{bail_cfg, bail_fmt};
+use crate::world::{bail_cfg, ensure_cfg, ensure_fmt};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -31,13 +31,12 @@ fn validate_matching_sidecar_classes(sidecars: &[WorldBoxSidecar]) -> Result<Vec
     let classes = sidecars[0].classes.clone();
     for (domain_idx, sc) in sidecars.iter().enumerate().skip(1) {
         sc.validate()?;
-        if sc.classes != classes {
-            bail_cfg!(
-                "domain {domain_idx} box sidecar classes {:?} != domain 0 classes {:?}",
-                sc.classes,
-                classes
-            );
-        }
+        ensure_cfg!(
+            sc.classes == classes,
+            "domain {domain_idx} box sidecar classes {:?} != domain 0 classes {:?}",
+            sc.classes,
+            classes
+        );
     }
     Ok(classes)
 }
@@ -45,17 +44,16 @@ fn validate_matching_sidecar_classes(sidecars: &[WorldBoxSidecar]) -> Result<Vec
 /// Merges multiple [`WorldBoxSidecar`]s across domains with namespaced episode IDs (`"{domain_idx}:{ep_id}"`),
 /// validating that every sidecar is well-formed and shares identical ordered `classes`.
 pub fn merge_box_sidecars(sidecars: &[WorldBoxSidecar]) -> Result<WorldBoxSidecar> {
-    if sidecars.is_empty() {
-        bail_cfg!("merge_box_sidecars requires at least one box sidecar");
-    }
+    ensure_cfg!(!sidecars.is_empty(), "merge_box_sidecars requires at least one box sidecar");
     let classes = validate_matching_sidecar_classes(sidecars)?;
     let mut episodes = BTreeMap::new();
     for (domain_idx, sc) in sidecars.iter().enumerate() {
         for (ep_id, frames) in &sc.episodes {
             let namespaced = format!("{domain_idx}:{ep_id}");
-            if episodes.insert(namespaced.clone(), frames.clone()).is_some() {
-                bail_fmt!("duplicate namespaced episode id {namespaced:?} while merging box sidecars");
-            }
+            ensure_fmt!(
+                episodes.insert(namespaced.clone(), frames.clone()).is_none(),
+                "duplicate namespaced episode id {namespaced:?} while merging box sidecars"
+            );
         }
     }
     Ok(WorldBoxSidecar { classes, episodes })
@@ -77,30 +75,24 @@ impl MultiWorldDataset {
     /// Validates that `sources` is non-empty, every source has at least one episode, all sources share the same
     /// [`Split`] and identical [`ActionSpace`], and all sources agree on `has_rewards` and `has_dones`.
     pub fn new(sources: Vec<Arc<dyn WorldDataset>>, mode: DomainBalanceMode) -> Result<Self> {
-        if sources.is_empty() {
-            bail_cfg!("MultiWorldDataset requires at least one source dataset");
-        }
+        ensure_cfg!(!sources.is_empty(), "MultiWorldDataset requires at least one source dataset");
         let first = &sources[0];
         let mut max_len = 0usize;
         for (i, src) in sources.iter().enumerate() {
-            if src.is_empty() {
-                bail_cfg!("MultiWorldDataset source {i} has 0 episodes");
-            }
+            ensure_cfg!(!src.is_empty(), "MultiWorldDataset source {i} has 0 episodes");
             if i > 0 {
-                if src.split() != first.split() {
-                    bail_cfg!(
-                        "MultiWorldDataset source {i} split {:?} != source 0 split {:?}",
-                        src.split(),
-                        first.split()
-                    );
-                }
-                if src.action_space() != first.action_space() {
-                    bail_cfg!(
-                        "MultiWorldDataset source {i} action_space {:?} != source 0 {:?}",
-                        src.action_space(),
-                        first.action_space()
-                    );
-                }
+                ensure_cfg!(
+                    src.split() == first.split(),
+                    "MultiWorldDataset source {i} split {:?} != source 0 split {:?}",
+                    src.split(),
+                    first.split()
+                );
+                ensure_cfg!(
+                    src.action_space() == first.action_space(),
+                    "MultiWorldDataset source {i} action_space {:?} != source 0 {:?}",
+                    src.action_space(),
+                    first.action_space()
+                );
                 for (name, got, want) in [
                     ("has_rewards", src.has_rewards(), first.has_rewards()),
                     ("has_dones", src.has_dones(), first.has_dones()),
@@ -141,11 +133,10 @@ impl MultiWorldDataset {
                 } else {
                     format!("{domain_idx}#{rep}:{base_id}")
                 };
-                if !seen_ids.insert(id.clone()) {
-                    crate::error::bail_fmt!(
-                        "MultiWorldDataset produced duplicate namespaced episode id {id:?}"
-                    );
-                }
+                ensure_fmt!(
+                    seen_ids.insert(id.clone()),
+                    "MultiWorldDataset produced duplicate namespaced episode id {id:?}"
+                );
                 entries.push(VirtualEpisode { domain_idx, local_ep, id });
             }
         }
@@ -179,13 +170,12 @@ impl MultiWorldDataset {
     ///
     /// Validates matching ordered `classes`, valid boxes, and exact per-episode frame counts.
     pub fn merge_box_sidecars(&self, sidecars: &[WorldBoxSidecar]) -> Result<WorldBoxSidecar> {
-        if sidecars.len() != self.sources.len() {
-            bail_cfg!(
-                "MultiWorldDataset::merge_box_sidecars expected {} sidecars, got {}",
-                self.sources.len(),
-                sidecars.len()
-            );
-        }
+        ensure_cfg!(
+            sidecars.len() == self.sources.len(),
+            "MultiWorldDataset::merge_box_sidecars expected {} sidecars, got {}",
+            self.sources.len(),
+            sidecars.len()
+        );
         let classes = validate_matching_sidecar_classes(sidecars)?;
         let mut episodes = BTreeMap::new();
         for entry in &self.entries {
@@ -198,13 +188,12 @@ impl MultiWorldDataset {
                 ))
             })?;
             let expected_len = src.episode_len(entry.local_ep);
-            if frames.len() != expected_len {
-                bail_fmt!(
-                    "domain {} box sidecar episode {local_id:?} has {} frames, expected {expected_len}",
-                    entry.domain_idx,
-                    frames.len()
-                );
-            }
+            ensure_fmt!(
+                frames.len() == expected_len,
+                "domain {} box sidecar episode {local_id:?} has {} frames, expected {expected_len}",
+                entry.domain_idx,
+                frames.len()
+            );
             episodes.insert(entry.id.clone(), frames.clone());
         }
         Ok(WorldBoxSidecar { classes, episodes })

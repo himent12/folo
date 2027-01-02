@@ -14,7 +14,7 @@ use folo_world::planner::{
 };
 
 use crate::engine::{BatchedOmniState, OmniModel, OmniRolloutState};
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, bail_omni};
 use crate::rl::OmniPolicyDist;
 
 use super::mixed::{extract_batched_slots_rl_features, extract_states_rl_features};
@@ -40,7 +40,7 @@ use super::{OmniPlanReport, PlanCtx};
 /// [`BatchedOmniRolloutEngine::select_branches`]: crate::engine::BatchedOmniRolloutEngine::select_branches
 pub(super) fn plan_exhaustive<M: OmniModel>(ctx: &mut PlanCtx<'_, M>) -> Result<OmniPlanReport> {
     let ActionSpace::Discrete { names } = ctx.action_space else {
-        return Err(OmniError::Invalid("Exhaustive planner requires ActionSpace::Discrete".into()));
+        bail_omni!("Exhaustive planner requires ActionSpace::Discrete");
     };
     let config = &ctx.config.planner;
     let sequences =

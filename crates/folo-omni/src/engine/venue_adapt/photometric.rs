@@ -9,7 +9,9 @@ use folo_data::Image;
 use serde::{Deserialize, Serialize};
 
 use super::super::helpers::validate_rgb24_image;
-use crate::error::{OmniError, Result, check_prob_f32, check_unit_open_lo_f32, ensure_omni, pub_accessors};
+use crate::error::{
+    OmniError, Result, check_ge_f32, check_prob_f32, check_unit_open_lo_f32, ensure_omni, pub_accessors,
+};
 
 /// Minimum target channel standard deviation below which a channel is treated as flat/constant
 /// during [`VenueColorCalibrator::fit`] (preventing division by zero or noise amplification).
@@ -131,10 +133,7 @@ impl VenueColorCalibrator {
     ) -> Result<Self> {
         source.validate()?;
         check_unit_open_lo_f32("VenueColorCalibrator::fit", "blend_alpha", blend_alpha)?;
-        ensure_omni!(
-            max_gain.is_finite() && max_gain >= 1.0,
-            "VenueColorCalibrator::fit: max_gain ({max_gain}) must be finite and >= 1.0"
-        );
+        check_ge_f32("VenueColorCalibrator::fit", "max_gain", max_gain, 1.0)?;
         let (target_mean_f64, target_std_f64) = VenueColorProfile::from_frames_f64(target_frames)?;
         let target = VenueColorProfile {
             mean: target_mean_f64.map(|v| v as f32),

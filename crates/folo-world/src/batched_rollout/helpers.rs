@@ -185,8 +185,9 @@ pub(crate) fn validate_step_memory(
 }
 
 /// Generate initial noise for one rollout step from its seed and counter.
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sample_step_z0(
+pub fn sample_step_z0(
     batch: usize,
     c_z: usize,
     h: usize,
@@ -228,7 +229,8 @@ pub(crate) fn select_state_rows(
 /// Ensure `t` is a detached, contiguous, zero-offset tensor whose backing storage length matches
 /// `t.numel()` exactly (avoiding GPU `ForwardPlans` replay misses or `B×` VRAM retention when a
 /// tensor originates from a `narrow()` slice).
-pub(crate) fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> {
+#[doc(hidden)]
+pub fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> {
     let tight =
         t.is_contiguous() && t.layout().offset() == 0 && t.with_view(|v| v.storage.len()) == t.numel();
     if tight {
@@ -256,7 +258,8 @@ pub(crate) fn own_memory(memory: &mut Option<Tensor>) -> Result<()> {
 
 /// Validate that `dims` element count and byte size for `dtype` do not exceed `isize::MAX`
 /// (Rust's `Vec` / slice byte limit, crucial on 32-bit `wasm32`).
-pub(super) fn checked_shape_bytes(dims: &[usize], dtype: DType, label: &str) -> Result<usize> {
+#[doc(hidden)]
+pub fn checked_shape_bytes(dims: &[usize], dtype: DType, label: &str) -> Result<usize> {
     let numel = dims
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))
@@ -274,7 +277,8 @@ pub(super) fn checked_shape_bytes(dims: &[usize], dtype: DType, label: &str) -> 
 
 /// Broadcast a `[1, d1, ...]` tensor to a tight, contiguous `[batch_size, d1, ...]` tensor on the
 /// same device without host transfers.
-pub(super) fn tile_batch(single: &Tensor, batch_size: usize) -> Result<Tensor> {
+#[doc(hidden)]
+pub fn tile_batch(single: &Tensor, batch_size: usize) -> Result<Tensor> {
     let dims = single.dims();
     invalid_if!(dims.is_empty() || dims[0] != 1, "tile_batch: expected leading batch dim 1, got {dims:?}");
     if batch_size == 1 {
@@ -286,6 +290,27 @@ pub(super) fn tile_batch(single: &Tensor, batch_size: usize) -> Result<Tensor> {
     Ok(single.broadcast_to(target)?.contiguous()?)
 }
 
+/// Allocate a zero-initialised recurrent memory tensor with explicit `mem_dtype` when `shape` is `Some`.
+#[doc(hidden)]
+pub fn init_memory_with_dtype(
+    shape: Option<[usize; 4]>,
+    batch_size: usize,
+    latent_hw: [usize; 2],
+    mem_dtype: DType,
+    device: Device,
+    caller: &str,
+) -> Result<Option<Tensor>> {
+    let Some(shape) = shape else {
+        return Ok(None);
+    };
+    invalid_if!(
+        shape.contains(&0),
+        "{caller}: invalid memory_shape {shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
+    );
+    checked_shape_bytes(&shape, mem_dtype, caller)?;
+    Ok(Some(Tensor::zeros_with(shape, mem_dtype, device)?))
+}
+
 pub(crate) fn init_batched_memory<W: WorldModel>(
     model: &W,
     batch_size: usize,
@@ -293,16 +318,30 @@ pub(crate) fn init_batched_memory<W: WorldModel>(
     dtype: DType,
     device: Device,
 ) -> Result<Option<Tensor>> {
-    let Some(shape) = model.memory_shape(batch_size, latent_hw) else {
-        return Ok(None);
+    init_memory_with_dtype(
+        model.memory_shape(batch_size, latent_hw),
+        batch_size,
+        latent_hw,
+        model.memory_dtype(dtype),
+        device,
+        "BatchedRolloutEngine memory",
+    )
+}
+
+/// Pre-cache discrete action tensors `0..num_actions` (plus optional null token at `num_actions`) on `device`.
+#[doc(hidden)]
+pub fn build_discrete_action_cache(
+    cfg: &WorldActionConfig,
+    use_history: bool,
+    include_null: bool,
+    device: Device,
+) -> Result<Vec<Tensor>> {
+    let WorldActionConfig::Discrete { num_actions } = *cfg else {
+        return Ok(Vec::new());
     };
-    invalid_if!(
-        shape.contains(&0),
-        "BatchedRolloutEngine: invalid memory_shape {shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
-    );
-    let mem_dtype = model.memory_dtype(dtype);
-    checked_shape_bytes(&shape, mem_dtype, "BatchedRolloutEngine memory")?;
-    Ok(Some(Tensor::zeros_with(shape, mem_dtype, device)?))
+    let shape: &[usize] = if use_history { &[1, 1] } else { &[1] };
+    let count = num_actions + usize::from(include_null);
+    (0..count).map(|i| Ok(Tensor::full_with(shape, i as f64, DType::U32, device)?)).collect()
 }
 
 /// Build an initial batched action-history tensor filled with null tokens.
@@ -337,7 +376,9 @@ pub fn empty_batched_action_history(
     })
 }
 
-pub(crate) fn build_single_action_history(
+/// Build a single-episode (`B = 1`) right-aligned action history tensor from chronological `context_actions`.
+#[doc(hidden)]
+pub fn build_single_action_history(
     cfg: &WorldActionConfig,
     context_len: usize,
     context_actions: &[Action],
@@ -415,6 +456,28 @@ pub(super) fn build_batched_action_history(
     }
 }
 
+/// Build a batched null action token tensor on `(dtype, device)`.
+#[doc(hidden)]
+pub fn null_action_batch_tensor(
+    cfg: &WorldActionConfig,
+    batch_size: usize,
+    use_history: bool,
+    dtype: DType,
+    device: Device,
+) -> Result<Tensor> {
+    Ok(match *cfg {
+        WorldActionConfig::Discrete { num_actions } => {
+            let shape: &[usize] = if use_history { &[batch_size, 1] } else { &[batch_size] };
+            Tensor::full_with(shape, num_actions as f64, DType::U32, device)?
+        }
+        WorldActionConfig::Continuous { dim } => {
+            let shape: &[usize] =
+                if use_history { &[batch_size, 1, dim + 1] } else { &[batch_size, dim + 1] };
+            Tensor::zeros_with(shape, dtype, device)?
+        }
+    })
+}
+
 /// Build a single-item (`B = 1`) null action token on `(dtype, device)`.
 #[doc(hidden)]
 pub fn null_action_step_tensor(
@@ -423,22 +486,37 @@ pub fn null_action_step_tensor(
     dtype: DType,
     device: Device,
 ) -> Result<Tensor> {
-    Ok(match *cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            if use_history {
-                Tensor::full_with([1, 1], num_actions as f64, DType::U32, device)?
-            } else {
-                Tensor::full_with([1], num_actions as f64, DType::U32, device)?
+    null_action_batch_tensor(cfg, 1, use_history, dtype, device)
+}
+
+/// Validate a slice of actions against `action_cfg`.
+#[doc(hidden)]
+pub fn validate_action_slice(action_cfg: &WorldActionConfig, actions: &[Action], caller: &str) -> Result<()> {
+    for (idx, act) in actions.iter().enumerate() {
+        match (action_cfg, act) {
+            (WorldActionConfig::Discrete { num_actions }, Action::Discrete(a)) => {
+                invalid_if!(
+                    (*a as usize) >= *num_actions,
+                    "{caller}: actions[{idx}] discrete action {a} out of range 0..{num_actions}"
+                );
+            }
+            (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
+                invalid_if!(
+                    vals.len() != *dim,
+                    "{caller}: actions[{idx}] continuous action length {} != expected dim {dim}",
+                    vals.len()
+                );
+                invalid_if!(
+                    vals.iter().any(|v| !v.is_finite()),
+                    "{caller}: actions[{idx}] continuous action contains non-finite value"
+                );
+            }
+            (cfg, other) => {
+                invalid_if!(true, "{caller}: actions[{idx}] {other:?} does not match {cfg:?}");
             }
         }
-        WorldActionConfig::Continuous { dim } => {
-            if use_history {
-                Tensor::zeros_with([1, 1, dim + 1], dtype, device)?
-            } else {
-                Tensor::zeros_with([1, dim + 1], dtype, device)?
-            }
-        }
-    })
+    }
+    Ok(())
 }
 
 /// Validate and pack a single (`B = 1`) step action on `(dtype, device)`.
@@ -450,7 +528,60 @@ pub fn encode_single_action_tensor(
     dtype: DType,
     device: Device,
 ) -> Result<Tensor> {
-    prepare_action_batch_tensor(action_cfg, std::slice::from_ref(action), 1, use_history, dtype, device)
+    prepare_action_batch_tensor_for(
+        action_cfg,
+        std::slice::from_ref(action),
+        1,
+        use_history,
+        dtype,
+        device,
+        "encode_single_action_tensor",
+    )
+}
+
+/// Validate and pack the actions for one step on the rollout device with an explicit caller label.
+#[doc(hidden)]
+pub fn prepare_action_batch_tensor_for(
+    action_cfg: &WorldActionConfig,
+    actions: &[Action],
+    batch_size: usize,
+    use_history: bool,
+    dtype: DType,
+    device: Device,
+    caller: &str,
+) -> Result<Tensor> {
+    invalid_if!(
+        actions.len() != batch_size,
+        "{caller}: got {} actions for batch_size {batch_size}",
+        actions.len()
+    );
+    validate_action_slice(action_cfg, actions, caller)?;
+    match *action_cfg {
+        WorldActionConfig::Discrete { .. } => {
+            let ids: Vec<u32> = actions
+                .iter()
+                .map(|a| match *a {
+                    Action::Discrete(idx) => idx,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let shape: &[usize] = if use_history { &[batch_size, 1] } else { &[batch_size] };
+            to_device_if_needed(Tensor::from_vec(ids, shape)?, device)
+        }
+        WorldActionConfig::Continuous { dim } => {
+            let stride = dim + usize::from(use_history);
+            let mut buf = Vec::with_capacity(batch_size * stride);
+            for act in actions {
+                let Action::Continuous(vals) = act else { unreachable!() };
+                buf.extend_from_slice(vals);
+                if use_history {
+                    buf.push(1.0);
+                }
+            }
+            let shape: &[usize] = if use_history { &[batch_size, 1, dim + 1] } else { &[batch_size, dim] };
+            to_device_dtype(Tensor::from_vec(buf, shape)?, device, dtype)
+        }
+    }
 }
 
 /// Validate and pack the actions for one step on the rollout device.
@@ -462,68 +593,20 @@ pub(crate) fn prepare_action_batch_tensor(
     dtype: DType,
     device: Device,
 ) -> Result<Tensor> {
-    invalid_if!(
-        actions.len() != batch_size,
-        "BatchedRolloutEngine::step_batch: got {} actions for batch_size {batch_size}",
-        actions.len()
-    );
-    match *action_cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            let mut ids = Vec::with_capacity(batch_size);
-            for (branch, act) in actions.iter().enumerate() {
-                match *act {
-                    Action::Discrete(idx) if (idx as usize) < num_actions => ids.push(idx),
-                    Action::Discrete(idx) => invalid_if!(
-                        true,
-                        "actions[{branch}] discrete action {idx} out of range 0..{num_actions}"
-                    ),
-                    ref other => invalid_if!(
-                        true,
-                        "actions[{branch}] {other:?} does not match Discrete({num_actions})"
-                    ),
-                }
-            }
-            let t = if use_history {
-                Tensor::from_vec(ids, [batch_size, 1])?
-            } else {
-                Tensor::from_vec(ids, [batch_size])?
-            };
-            to_device_if_needed(t, device)
-        }
-        WorldActionConfig::Continuous { dim } => {
-            let stride = dim + usize::from(use_history);
-            let mut buf = Vec::with_capacity(batch_size * stride);
-            for (branch, act) in actions.iter().enumerate() {
-                let Action::Continuous(vals) = act else {
-                    return Err(WorldError::Invalid(format!(
-                        "actions[{branch}] {act:?} does not match Continuous({dim})"
-                    )));
-                };
-                invalid_if!(
-                    vals.len() != dim,
-                    "actions[{branch}] continuous action length {} != expected dim {dim}",
-                    vals.len()
-                );
-                invalid_if!(
-                    vals.iter().any(|v| !v.is_finite()),
-                    "actions[{branch}] continuous action contains non-finite value"
-                );
-                buf.extend_from_slice(vals);
-                if use_history {
-                    buf.push(1.0);
-                }
-            }
-            let t = if use_history {
-                Tensor::from_vec(buf, [batch_size, 1, dim + 1])?
-            } else {
-                Tensor::from_vec(buf, [batch_size, dim])?
-            };
-            to_device_dtype(t, device, dtype)
-        }
-    }
+    prepare_action_batch_tensor_for(
+        action_cfg,
+        actions,
+        batch_size,
+        use_history,
+        dtype,
+        device,
+        "BatchedRolloutEngine::step_batch",
+    )
 }
 
-pub(crate) fn validate_action_history(
+/// Validate an action-history tensor's shape, device, and dtype.
+#[doc(hidden)]
+pub fn validate_action_history(
     action_history: &Tensor,
     action_cfg: &WorldActionConfig,
     batch_size: usize,
@@ -550,6 +633,44 @@ pub(crate) fn validate_action_history(
     Ok(())
 }
 
+/// Validate an optional recurrent memory tensor against `expected_shape`, `device`, and `mem_dtype`.
+#[doc(hidden)]
+pub fn validate_memory_with_dtype(
+    expected_shape: Option<[usize; 4]>,
+    memory: &Option<Tensor>,
+    batch_size: usize,
+    latent_hw: [usize; 2],
+    device: Device,
+    mem_dtype: DType,
+    caller: &str,
+) -> Result<()> {
+    match (expected_shape, memory) {
+        (None, None) => Ok(()),
+        (Some(exp), _) if exp.contains(&0) => Err(WorldError::Invalid(format!(
+            "{caller}: invalid memory_shape {exp:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
+        ))),
+        (Some(exp), Some(mem)) => {
+            invalid_if!(
+                mem.dims() != exp || mem.device() != device || mem.dtype() != mem_dtype,
+                "{caller}: invalid memory ({:?}, {:?}, {}), expected ({exp:?}, {:?}, {})",
+                mem.dims(),
+                mem.device(),
+                mem.dtype(),
+                device,
+                mem_dtype,
+            );
+            Ok(())
+        }
+        (Some(exp), None) => {
+            Err(WorldError::Invalid(format!("{caller}: missing recurrent memory tensor (expected {exp:?})")))
+        }
+        (None, Some(mem)) => Err(WorldError::Invalid(format!(
+            "{caller}: unexpected recurrent memory tensor {:?} for stateless model",
+            mem.dims()
+        ))),
+    }
+}
+
 pub(crate) fn validate_memory<W: WorldModel>(
     model: &W,
     memory: &Option<Tensor>,
@@ -559,32 +680,15 @@ pub(crate) fn validate_memory<W: WorldModel>(
     dtype: DType,
     caller: &str,
 ) -> Result<()> {
-    let mem_dtype = model.memory_dtype(dtype);
-    match (model.memory_shape(batch_size, latent_hw), memory) {
-        (None, None) => Ok(()),
-        (Some(expected_shape), _) if expected_shape.contains(&0) => Err(WorldError::Invalid(format!(
-            "{caller}: invalid memory_shape {expected_shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
-        ))),
-        (Some(expected_shape), Some(mem)) => {
-            invalid_if!(
-                mem.dims() != expected_shape || mem.device() != device || mem.dtype() != mem_dtype,
-                "{caller}: invalid memory ({:?}, {:?}, {}), expected ({expected_shape:?}, {:?}, {})",
-                mem.dims(),
-                mem.device(),
-                mem.dtype(),
-                device,
-                mem_dtype,
-            );
-            Ok(())
-        }
-        (Some(expected_shape), None) => Err(WorldError::Invalid(format!(
-            "{caller}: missing recurrent memory tensor (expected {expected_shape:?})"
-        ))),
-        (None, Some(mem)) => Err(WorldError::Invalid(format!(
-            "{caller}: unexpected recurrent memory tensor {:?} for stateless model",
-            mem.dims()
-        ))),
-    }
+    validate_memory_with_dtype(
+        model.memory_shape(batch_size, latent_hw),
+        memory,
+        batch_size,
+        latent_hw,
+        device,
+        model.memory_dtype(dtype),
+        caller,
+    )
 }
 
 pub(crate) type PlanSlotKey = ([u64; 15], usize, usize, usize);

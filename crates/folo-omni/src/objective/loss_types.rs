@@ -4,8 +4,7 @@
 use folo_core::{DType, Device, Tensor, with_autocast};
 use serde::{Deserialize, Serialize};
 
-#[cfg(target_arch = "wasm32")]
-use crate::error::OmniError;
+use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::error::Result;
 use crate::model::{FuturePyramid, OmniPerceptionContext};
 
@@ -175,16 +174,6 @@ pub(crate) struct OmniLossTensors {
     pub(crate) temporal_prior: Option<FuturePyramid>,
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(super) fn guard_wasm32_gpu_readback(device: Device, fn_name: &str) -> Result<()> {
-    if !device.is_cpu() {
-        return Err(OmniError::Invalid(format!(
-            "OmniObjective::{fn_name}: synchronous GPU scalar readback is unsupported on wasm32 WebGPU"
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 impl OmniLossTensors {
     fn components(&mut self) -> [&mut Option<Tensor>; NUM_LOSS_SLOTS - 1] {
@@ -269,8 +258,7 @@ impl OmniLossTensors {
     }
 
     pub(crate) fn download_values(&self, device: Device) -> Result<OmniLossValues> {
-        #[cfg(target_arch = "wasm32")]
-        guard_wasm32_gpu_readback(device, "download_values")?;
+        check_wasm_gpu_readback(device, "OmniObjective::download_values")?;
         let vals = with_autocast(false, || -> Result<Vec<f32>> {
             Ok(self.pack_12(device)?.to_device(Device::Cpu)?.to_vec::<f32>()?)
         })?;
@@ -282,8 +270,7 @@ impl OmniLossTensors {
         if packed.is_empty() {
             return Ok(Vec::new());
         }
-        #[cfg(target_arch = "wasm32")]
-        guard_wasm32_gpu_readback(packed[0].device(), "download_packed_many")?;
+        check_wasm_gpu_readback(packed[0].device(), "OmniObjective::download_packed_many")?;
         let vals = with_autocast(false, || -> Result<Vec<f32>> {
             let joined = if packed.len() == 1 { packed[0].clone() } else { Tensor::cat(packed, 0)? };
             Ok(joined.to_device(Device::Cpu)?.to_vec::<f32>()?)

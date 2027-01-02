@@ -25,8 +25,8 @@ use folo_world::{SymlogTwoHot, WorldActionConfig, symexp, symlog};
 
 use crate::engine::{BatchedOmniState, OmniRolloutState};
 use crate::error::{
-    OmniError, Result, check_nonneg_f32, check_pos_f32, check_prob_f32, check_unit_open_hi_f32, ensure_omni,
-    pub_accessors,
+    OmniError, Result, bail_omni, check_nonneg_f32, check_pos_f32, check_prob_f32, check_unit_open_hi_f32,
+    ensure_omni, pub_accessors,
 };
 use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, FuturePyramid, OmniPerceptionContext};
@@ -296,11 +296,9 @@ impl OmniActorCritic {
             [n] | [n, 1] if *n == b => {
                 action_indices.reshape([b, 1, 1])?.broadcast_to([b, 1, k])?.contiguous()?
             }
-            dims => {
-                return Err(OmniError::Invalid(format!(
-                    "OmniActorCritic::gather_action_q_logits: expected action_indices [{b}] or [{b}, 1], got {dims:?}"
-                )));
-            }
+            dims => bail_omni!(
+                "OmniActorCritic::gather_action_q_logits: expected action_indices [{b}] or [{b}, 1], got {dims:?}"
+            ),
         };
         with_autocast(false, || -> Result<Tensor> {
             let q_f32 = match_dtype(q_logits, DType::F32)?;
@@ -311,9 +309,7 @@ impl OmniActorCritic {
     /// Aggregate per-critic value tensors (`Vec<[B]>` or `Vec<[B, A]>`) via [`OmniCriticAgg::Min`]
     /// or [`OmniCriticAgg::Mean`].
     pub fn aggregate_values(&self, values: &[Tensor]) -> Result<Tensor> {
-        if values.is_empty() {
-            return Err(OmniError::Invalid("OmniActorCritic::aggregate_values: empty value list".into()));
-        }
+        ensure_omni!(!values.is_empty(), "OmniActorCritic::aggregate_values: empty value list");
         with_autocast(false, || -> Result<Tensor> {
             match self.config.critic_agg {
                 OmniCriticAgg::Min => {
@@ -558,7 +554,7 @@ pub fn expected_q_actor_loss(
     check_nonneg_f32("expected_q_actor_loss", "entropy_coef", entropy_coef)?;
     check_unit_open_hi_f32("expected_q_actor_loss", "ppo_clip_eps", ppo_clip_eps)?;
     let OmniPolicyDist::Discrete { logits, .. } = dist else {
-        return Err(OmniError::Invalid("expected_q_actor_loss: requires OmniPolicyDist::Discrete".into()));
+        bail_omni!("expected_q_actor_loss: requires OmniPolicyDist::Discrete");
     };
     let (b, a) = logits.dims2()?;
     let check_match = |t: &Tensor, want_dims: &[usize], name: &str| -> Result<()> {
@@ -642,9 +638,7 @@ pub(crate) fn validate_action_space_compat(
         (WorldActionConfig::Continuous { dim }, ActionSpace::Continuous { dim: sdim, .. }) if dim == sdim => {
             Ok(())
         }
-        _ => Err(OmniError::Invalid(format!(
-            "{caller}: ActionSpace {space:?} does not match actor config {cfg_action:?}"
-        ))),
+        _ => bail_omni!("{caller}: ActionSpace {space:?} does not match actor config {cfg_action:?}"),
     }
 }
 
@@ -729,11 +723,7 @@ fn twohot_loss_with_indices(
     let (b, k) = validate_twohot_logits(twohot, logits, "twohot_loss_with_indices")?;
     let target_b = match targets.dims() {
         [tb] | [tb, 1] => *tb,
-        dims => {
-            return Err(OmniError::Invalid(format!(
-                "twohot_loss_with_indices: expected targets [{b}] or [{b}, 1], got {dims:?}"
-            )));
-        }
+        dims => bail_omni!("twohot_loss_with_indices: expected targets [{b}] or [{b}, 1], got {dims:?}"),
     };
     ensure_omni!(
         target_b == b && targets.device() == logits.device(),

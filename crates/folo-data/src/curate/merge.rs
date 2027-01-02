@@ -5,7 +5,7 @@ use super::{ClassNormalize, build_normalized_map, remap_entry_boxes, unify_class
 use crate::convert::{YoloSplitItem, image_extension, write_yolo_dataset};
 use crate::dataset::soft_scores::validate_entry_weights;
 use crate::dataset::{ImageEntry, LoadReport, LoadedDataset, open};
-use crate::error::{Result, bail_cfg};
+use crate::error::{Result, bail_cfg, ensure_cfg};
 use crate::split::{SplitConfig, stratified_indices};
 use crate::{Format, Split};
 use std::collections::{HashMap, HashSet};
@@ -57,9 +57,7 @@ struct MergedInternal {
 }
 
 fn validate_merge_config(config: &MergeConfig, dataset_count: usize) -> Result<Vec<String>> {
-    if dataset_count == 0 {
-        bail_cfg!("merge requires at least one dataset");
-    }
+    ensure_cfg!(dataset_count > 0, "merge requires at least one dataset");
     if !config.source_prefixes.is_empty() && config.source_prefixes.len() != dataset_count {
         bail_cfg!(
             "source_prefixes length ({}) must match number of input datasets ({dataset_count})",
@@ -135,12 +133,10 @@ pub(super) fn validate_yolo_boxes(entry: &ImageEntry, num_classes: usize) -> Res
         if (b.class as usize) >= num_classes {
             bail_cfg!("box class id {} is out of range for {num_classes} classes ({})", b.class, shown());
         }
-        if !b.cx.is_finite() || !b.cy.is_finite() || !b.w.is_finite() || !b.h.is_finite() {
+        if ![b.cx, b.cy, b.w, b.h].into_iter().all(f32::is_finite) {
             bail_cfg!("non-finite box coordinates in {}", shown());
         }
-        if b.w <= 0.0 || b.h <= 0.0 {
-            bail_cfg!("non-positive box size ({}x{}) in {}", b.w, b.h, shown());
-        }
+        ensure_cfg!(b.w > 0.0 && b.h > 0.0, "non-positive box size ({}x{}) in {}", b.w, b.h, shown());
         let [x1, y1, x2, y2] = b.xyxy();
         if x1 < -0.01 || y1 < -0.01 || x2 > 1.01 || y2 > 1.01 {
             bail_cfg!("out-of-range normalised box [{x1}, {y1}, {x2}, {y2}] in {}", shown());
@@ -166,12 +162,8 @@ pub(super) fn check_yolo_split_counts(
     test_only_msg: &str,
 ) -> Result<()> {
     let [train, val, test] = counts;
-    if train + val + test == 0 {
-        bail_cfg!("{empty_msg}");
-    }
-    if train + val == 0 {
-        bail_cfg!("{test_only_msg}");
-    }
+    ensure_cfg!(train + val + test > 0, "{empty_msg}");
+    ensure_cfg!(train + val > 0, "{test_only_msg}");
     Ok(())
 }
 

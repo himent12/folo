@@ -23,10 +23,7 @@ use folo_world::SampleConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::PreparedObjectPrior;
 use crate::model::dynamics::DynamicsInput;
-use crate::model::fast_infer::{
-    GpuDetectSpec, candidate_tail_slice, checked_candidate_count, decode_cands_with_tail,
-    host_tensor_to_f32_vec, rgb8_u8_to_neg_one_gpu, slice_candidate_prefix,
-};
+use crate::model::fast_infer::{GpuDetectSpec, rgb8_u8_to_neg_one_gpu};
 use crate::uncertainty::surprise::{prepare_planned_reliability, resolve_planned_telemetry};
 
 use super::super::helpers::{
@@ -35,9 +32,9 @@ use super::super::helpers::{
 };
 use super::super::sampler::sample_next_frame_omni_prepared_opts;
 use super::super::{
-    OmniModel, cast_dtype, decode_symlog_reward, pack_flags, push_future_pyramid_inputs, push_opt_input,
-    push_slot, read_future_pyramid_inputs, resolve_slot_mask, take_future_pyramid, take_slot,
-    upload_or_encode_frame_gpu, validate_memory_out,
+    OmniModel, cast_dtype, decode_symlog_reward, download_gpu_candidates_and_f32, pack_flags,
+    push_future_pyramid_inputs, push_opt_input, push_slot, read_future_pyramid_inputs, resolve_slot_mask,
+    take_future_pyramid, take_slot, upload_or_encode_frame_gpu, validate_memory_out,
 };
 use super::anticipate::sample_prior_z0;
 use super::{
@@ -45,7 +42,11 @@ use super::{
     can_use_one_step_prior_shortcut, encode_neck_and_scene,
 };
 
-fn make_t0_tau(context_noise_level: f32, dtype: DType, device: Device) -> Result<(Tensor, Tensor)> {
+pub(super) fn make_t0_tau(
+    context_noise_level: f32,
+    dtype: DType,
+    device: Device,
+) -> Result<(Tensor, Tensor)> {
     let t0 = Tensor::zeros_with([1], dtype, device)?;
     let tau_v = if context_noise_level == 0.0 { 0.0 } else { context_noise_level };
     let tau = Tensor::full_with([1], tau_v as f64, dtype, device)?;
@@ -163,38 +164,28 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let use_history = model.supports_action_history() && context_len > 1;
             let [img_w, img_h] = omni.config().image_size;
             let pixel_hw = [img_h, img_w];
-            let det = GpuDetectSpec::prepare(
-                &omni.detect_head,
-                device,
-                pixel_hw,
-                omni.detect_head.active_strides(true),
-                &self.nms,
-                self.iou_alpha,
-            )?;
-            let ant = GpuDetectSpec::prepare(
-                &omni.detect_head,
-                device,
-                pixel_hw,
-                omni.detect_head.strides.to_vec(),
-                &self.nms,
-                self.iou_alpha,
-            )?;
+            let prep_spec = |strides| {
+                GpuDetectSpec::prepare(
+                    &omni.detect_head,
+                    device,
+                    pixel_hw,
+                    strides,
+                    &self.nms,
+                    self.iou_alpha,
+                )
+            };
+            let det = prep_spec(omni.detect_head.active_strides(true))?;
+            let ant = prep_spec(omni.detect_head.strides.to_vec())?;
 
             let prev_state = self.rollout.state();
             let (_, _, h_op, w_op) = prev_state.context.dims4()?;
-            let want_fusion = self.use_predictive_fusion && omni.predictive_gate.is_some();
-            let has_prev_action = prev_action_tensor.is_some();
-            let has_memory = prev_state.memory.is_some();
-            let has_pending_null_mem = self.pending_null_memory.is_some();
-            let run_action_transition = has_prev_action && (want_fusion || has_memory);
-            let need_null_mem = has_memory && !has_pending_null_mem;
-            let need_null_prior = want_fusion && self.pending_prior.is_none();
-            let run_null_transition = !has_prev_action && (need_null_mem || need_null_prior);
-            let run_transition = run_action_transition || run_null_transition;
-            let transition_emit_future =
-                (run_action_transition && want_fusion) || (run_null_transition && need_null_prior);
-            let use_pending_prior_in = want_fusion && !transition_emit_future && self.pending_prior.is_some();
-            let used_prior = transition_emit_future || use_pending_prior_in;
+            let tf = self.transition_flags(prev_action_tensor.is_some());
+            let (want_fusion, has_prev_action, has_memory) =
+                (tf.want_fusion, tf.has_prev_action, tf.has_memory);
+            let has_pending_null_mem = !tf.need_null_mem && has_memory;
+            let (run_null_transition, run_transition, transition_emit_future) =
+                (tf.run_null_transition, tf.run_transition, tf.transition_emit_future);
+            let (use_pending_prior_in, used_prior) = (tf.use_pending_prior_in, tf.used_prior);
             let feedback_fused_neck = self.feedback_fused_neck();
             let feedback_fused = used_prior && feedback_fused_neck;
             let need_prev_prior_spatial = transition_emit_future || omni.dynamics.has_memory_gate();
@@ -651,67 +642,22 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             };
 
             // ONE single GPU->CPU submission downloading ALL host-needed tensors together.
-            let (det_slice, det_cap, det_rw) = slice_candidate_prefix(&det_cands, det.num_anchors)?;
-            let ant_prep =
-                ant_cands.as_ref().map(|t| slice_candidate_prefix(t, ant.num_anchors)).transpose()?;
-
-            let mut dl: Vec<&Tensor> = Vec::with_capacity(4);
-            dl.push(&det_slice);
-            dl.extend(
-                [ant_prep.as_ref().map(|p| &p.0), reward_done_f32.as_ref(), telemetry_t.as_ref()]
-                    .into_iter()
-                    .flatten(),
-            );
-            let mut host = folo_gpu::download_many(&gpu_ctx, &dl)?.into_iter();
-            let det_h = host.next().expect("det_cands host").to_vec::<u32>()?;
-            let ant_h = ant_prep
-                .as_ref()
-                .map(|_| host.next().expect("ant_cands host").to_vec::<u32>())
-                .transpose()?;
-            let rd_h = reward_done_f32
-                .as_ref()
-                .map(|_| host_tensor_to_f32_vec(&host.next().expect("rd host")))
-                .transpose()?;
-            let tele_h = telemetry_t
-                .as_ref()
-                .map(|_| host_tensor_to_f32_vec(&host.next().expect("telemetry host")))
-                .transpose()?;
-
-            let det_n = checked_candidate_count(&det_h, det.num_anchors, "detect_candidates")?;
-            let ant_n = ant_h
-                .as_ref()
-                .map(|v| checked_candidate_count(v, ant.num_anchors, "detect_candidates"))
-                .transpose()?;
-
-            let det_tail_t = candidate_tail_slice(&det_cands, det_n, det_cap, det_rw)?;
-            let ant_tail_t = ant_cands
-                .as_ref()
-                .zip(ant_prep.as_ref())
-                .zip(ant_n)
-                .map(|((ac, &(_, cap, rw)), n)| candidate_tail_slice(ac, n, cap, rw))
-                .transpose()?
-                .flatten();
-            let tail_dl: Vec<&Tensor> =
-                [det_tail_t.as_ref(), ant_tail_t.as_ref()].into_iter().flatten().collect();
-            let mut th =
-                if tail_dl.is_empty() { Vec::new() } else { folo_gpu::download_many(&gpu_ctx, &tail_dl)? }
-                    .into_iter();
-            let det_tail_h =
-                det_tail_t.as_ref().map(|_| th.next().expect("det tail").to_vec::<u32>()).transpose()?;
-            let ant_tail_h =
-                ant_tail_t.as_ref().map(|_| th.next().expect("ant tail").to_vec::<u32>()).transpose()?;
-
-            let dfl_margin = omni.detect_head.dfl_margin;
-            let dec = |h: &[u32], tail: Option<&[u32]>, n, cap, mode| {
-                decode_cands_with_tail(h, tail, n, cap, mode, &self.nms, dfl_margin)
-            };
-            let detections = dec(&det_h, det_tail_h.as_deref(), det_n, det_cap, det.head_mode);
-            let anticipated_detections = match (&ant_h, ant_n, &ant_prep) {
-                (Some(h), Some(n), Some((_, cap, _))) => {
-                    dec(h, ant_tail_h.as_deref(), n, *cap, ant.head_mode)
-                }
-                _ => Vec::new(),
-            };
+            let mut cand_reqs: Vec<(&Tensor, &GpuDetectSpec)> = Vec::with_capacity(2);
+            cand_reqs.push((&det_cands, &det));
+            if let Some(ref ac) = ant_cands {
+                cand_reqs.push((ac, &ant));
+            }
+            let (mut det_batches, [rd_h, tele_h]) = download_gpu_candidates_and_f32(
+                &gpu_ctx,
+                &cand_reqs,
+                [reward_done_f32.as_ref(), telemetry_t.as_ref()],
+                &self.nms,
+                omni.detect_head.dfl_margin,
+                "detect_candidates",
+            )?;
+            let anticipated_detections =
+                if ant_cands.is_some() { det_batches.pop().unwrap_or_default() } else { Vec::new() };
+            let detections = det_batches.pop().expect("det_cands");
             let (reward, done_prob) = match rd_h {
                 Some(v) => {
                     ensure_omni!(

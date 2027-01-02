@@ -9,70 +9,59 @@ use super::spec::{
 };
 use crate::error::Result;
 use crate::world::types::ActionSpace;
-use crate::world::{bail_cfg, check_closed_f32};
+use crate::world::{check_closed_f32, ensure_cfg};
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 
 impl ProceduralEnvSpec {
     /// Strictly validates every field, numeric range, action space, wall, entity, and rule in this spec.
     pub fn validate(&self) -> Result<()> {
-        if self.name.trim().is_empty() || self.name.chars().count() > 80 {
-            bail_cfg!("procedural env name must be non-empty and at most 80 chars, got {:?}", self.name);
-        }
-        if self.description.chars().count() > 500 {
-            bail_cfg!("procedural env description exceeds 500 chars ({})", self.description.chars().count());
-        }
+        ensure_cfg!(
+            !self.name.trim().is_empty() && self.name.chars().count() <= 80,
+            "procedural env name must be non-empty and at most 80 chars, got {:?}",
+            self.name
+        );
+        ensure_cfg!(
+            self.description.chars().count() <= 500,
+            "procedural env description exceeds 500 chars ({})",
+            self.description.chars().count()
+        );
         for (axis, &dim) in self.resolution.iter().enumerate() {
-            if !(MIN_PROCEDURAL_DIM..=MAX_PROCEDURAL_DIM).contains(&dim) {
-                bail_cfg!(
-                    "procedural env resolution[{axis}] must be in {MIN_PROCEDURAL_DIM}..={MAX_PROCEDURAL_DIM}, got {dim}"
-                );
-            }
-        }
-        check_pos_max("procedural env fps", self.fps, 120.0)?;
-        if !(MIN_PROCEDURAL_STEPS..=MAX_PROCEDURAL_STEPS).contains(&self.max_steps) {
-            bail_cfg!(
-                "procedural env max_steps must be in {MIN_PROCEDURAL_STEPS}..={MAX_PROCEDURAL_STEPS}, got {}",
-                self.max_steps
+            ensure_cfg!(
+                (MIN_PROCEDURAL_DIM..=MAX_PROCEDURAL_DIM).contains(&dim),
+                "procedural env resolution[{axis}] must be in {MIN_PROCEDURAL_DIM}..={MAX_PROCEDURAL_DIM}, got {dim}"
             );
         }
+        check_pos_max("procedural env fps", self.fps, 120.0)?;
+        ensure_cfg!(
+            (MIN_PROCEDURAL_STEPS..=MAX_PROCEDURAL_STEPS).contains(&self.max_steps),
+            "procedural env max_steps must be in {MIN_PROCEDURAL_STEPS}..={MAX_PROCEDURAL_STEPS}, got {}",
+            self.max_steps
+        );
         self.action_space.validate()?;
-        if let ActionSpace::Discrete { names } = &self.action_space
-            && !self.action_bindings.is_empty()
-            && self.action_bindings.len() != names.len()
-        {
-            bail_cfg!(
+        if let ActionSpace::Discrete { names } = &self.action_space {
+            ensure_cfg!(
+                self.action_bindings.is_empty() || self.action_bindings.len() == names.len(),
                 "procedural env action_bindings length ({}) must match discrete action count ({})",
                 self.action_bindings.len(),
                 names.len()
             );
         }
-        for (i, b) in self.action_bindings.iter().enumerate() {
-            validate_binding(i, b)?;
-        }
+        self.action_bindings.iter().enumerate().try_for_each(|(i, b)| validate_binding(i, b))?;
         validate_player(&self.player)?;
-        if self.walls.len() > MAX_PROCEDURAL_WALLS {
-            bail_cfg!(
-                "procedural env supports at most {MAX_PROCEDURAL_WALLS} walls, got {}",
-                self.walls.len()
-            );
-        }
-        for (i, w) in self.walls.iter().enumerate() {
-            validate_wall(i, w)?;
-        }
-        if self.entities.is_empty() || self.entities.len() > MAX_PROCEDURAL_ENTITIES {
-            bail_cfg!(
-                "procedural env requires 1..={MAX_PROCEDURAL_ENTITIES} entity archetypes, got {}",
-                self.entities.len()
-            );
-        }
-        for (i, e) in self.entities.iter().enumerate() {
-            validate_entity(i, e)?;
-        }
+        ensure_cfg!(
+            self.walls.len() <= MAX_PROCEDURAL_WALLS,
+            "procedural env supports at most {MAX_PROCEDURAL_WALLS} walls, got {}",
+            self.walls.len()
+        );
+        self.walls.iter().enumerate().try_for_each(|(i, w)| validate_wall(i, w))?;
+        ensure_cfg!(
+            !self.entities.is_empty() && self.entities.len() <= MAX_PROCEDURAL_ENTITIES,
+            "procedural env requires 1..={MAX_PROCEDURAL_ENTITIES} entity archetypes, got {}",
+            self.entities.len()
+        );
+        self.entities.iter().enumerate().try_for_each(|(i, e)| validate_entity(i, e))?;
         validate_rules(&self.rules)?;
-        if let Some(ref dr) = self.domain_rand {
-            dr.validate()?;
-        }
-        Ok(())
+        self.domain_rand.as_ref().map_or(Ok(()), |dr| dr.validate())
     }
 
     /// Returns the deterministic deduplicated ordered semantic class list:
@@ -303,35 +292,28 @@ fn derive_binding(name: &str, has_turn: bool) -> ProceduralActionBinding {
 }
 
 fn check_pos_max(name: &str, v: f32, hi: f32) -> Result<()> {
-    if !v.is_finite() || v <= 0.0 || v > hi {
-        bail_cfg!("{name} must be finite in (0, {hi}], got {v}");
-    }
+    ensure_cfg!(v.is_finite() && v > 0.0 && v <= hi, "{name} must be finite in (0, {hi}], got {v}");
     Ok(())
 }
 
 fn validate_binding(idx: usize, b: &ProceduralActionBinding) -> Result<()> {
     use ProceduralActionBinding as B;
+    let f = |field| format!("action_bindings[{idx}].{field}");
     match *b {
         B::Noop => Ok(()),
         B::Move { dx, dy } => {
-            check_closed_f32(&format!("action_bindings[{idx}].dx"), dx, -10.0, 10.0)?;
-            check_closed_f32(&format!("action_bindings[{idx}].dy"), dy, -10.0, 10.0)
+            check_closed_f32(&f("dx"), dx, -10.0, 10.0)?;
+            check_closed_f32(&f("dy"), dy, -10.0, 10.0)
         }
-        B::Thrust { accel } => check_closed_f32(&format!("action_bindings[{idx}].accel"), accel, -10.0, 10.0),
-        B::Turn { radians } => {
-            check_closed_f32(&format!("action_bindings[{idx}].radians"), radians, -TAU, TAU)
-        }
-        B::Dash { speed_mult } => {
-            check_pos_max(&format!("action_bindings[{idx}].speed_mult"), speed_mult, 10.0)
-        }
-        B::Fire { speed } => check_pos_max(&format!("action_bindings[{idx}].speed"), speed, 0.5),
+        B::Thrust { accel } => check_closed_f32(&f("accel"), accel, -10.0, 10.0),
+        B::Turn { radians } => check_closed_f32(&f("radians"), radians, -TAU, TAU),
+        B::Dash { speed_mult } => check_pos_max(&f("speed_mult"), speed_mult, 10.0),
+        B::Fire { speed } => check_pos_max(&f("speed"), speed, 0.5),
     }
 }
 
 fn validate_player(p: &ProceduralPlayerSpec) -> Result<()> {
-    if p.class_name.trim().is_empty() {
-        bail_cfg!("player.class_name must be non-empty");
-    }
+    ensure_cfg!(!p.class_name.trim().is_empty(), "player.class_name must be non-empty");
     for (name, v, lo, hi) in [
         ("player.radius", p.radius, 0.02, 0.20),
         ("player.speed", p.speed, 0.005, 0.25),
@@ -340,43 +322,34 @@ fn validate_player(p: &ProceduralPlayerSpec) -> Result<()> {
     ] {
         check_closed_f32(name, v, lo, hi)?;
     }
-    if !(1..=20).contains(&p.hp) {
-        bail_cfg!("player.hp must be in 1..=20, got {}", p.hp);
-    }
+    ensure_cfg!((1..=20).contains(&p.hp), "player.hp must be in 1..=20, got {}", p.hp);
     Ok(())
 }
 
 fn validate_wall(idx: usize, w: &ProceduralWall) -> Result<()> {
     const SLACK: f32 = 1e-4;
-    if !(w.x.is_finite() && w.y.is_finite() && w.w.is_finite() && w.h.is_finite()) {
-        bail_cfg!("walls[{idx}] has non-finite coordinates");
-    }
-    if !(0.0..=1.0).contains(&w.x)
-        || !(0.0..=1.0).contains(&w.y)
-        || w.w <= 0.0
-        || w.h <= 0.0
-        || w.x + w.w > 1.0 + SLACK
-        || w.y + w.h > 1.0 + SLACK
-    {
-        bail_cfg!(
-            "walls[{idx}] rect ({}, {}, {}, {}) must lie inside [0, 1] with positive size",
-            w.x,
-            w.y,
-            w.w,
-            w.h
-        );
-    }
+    let finite = [w.x, w.y, w.w, w.h].into_iter().all(f32::is_finite);
+    ensure_cfg!(finite, "walls[{idx}] has non-finite coordinates");
+    ensure_cfg!(
+        (0.0..=1.0).contains(&w.x)
+            && (0.0..=1.0).contains(&w.y)
+            && w.w > 0.0
+            && w.h > 0.0
+            && w.x + w.w <= 1.0 + SLACK
+            && w.y + w.h <= 1.0 + SLACK,
+        "walls[{idx}] rect ({}, {}, {}, {}) must lie inside [0, 1] with positive size",
+        w.x,
+        w.y,
+        w.w,
+        w.h
+    );
     Ok(())
 }
 
 fn validate_entity(idx: usize, e: &ProceduralEntitySpec) -> Result<()> {
-    if e.class_name.trim().is_empty() {
-        bail_cfg!("entities[{idx}].class_name must be non-empty");
-    }
+    ensure_cfg!(!e.class_name.trim().is_empty(), "entities[{idx}].class_name must be non-empty");
     check_closed_f32(&format!("entities[{idx}].radius"), e.radius, 0.015, 0.20)?;
-    if !(1..=16).contains(&e.count) {
-        bail_cfg!("entities[{idx}].count must be in 1..=16, got {}", e.count);
-    }
+    ensure_cfg!((1..=16).contains(&e.count), "entities[{idx}].count must be in 1..=16, got {}", e.count);
     check_closed_f32(&format!("entities[{idx}].speed"), e.speed, 0.0, 0.20)
 }
 
@@ -395,25 +368,18 @@ fn validate_rules(r: &ProceduralRules) -> Result<()> {
         ("rules.avoid_class", &r.avoid_class),
         ("rules.align_class", &r.align_class),
     ] {
-        if opt.as_deref().is_some_and(|s| s.trim().is_empty()) {
-            bail_cfg!("{label} must be non-empty when set");
-        }
+        let ok = opt.as_deref().is_none_or(|s| !s.trim().is_empty());
+        ensure_cfg!(ok, "{label} must be non-empty when set");
     }
-    if let Some(axis) = r.align_axis.as_deref()
-        && !matches!(axis, "x" | "y")
-    {
-        bail_cfg!("rules.align_axis must be \"x\" or \"y\", got {axis:?}");
+    if let Some(axis) = r.align_axis.as_deref() {
+        ensure_cfg!(matches!(axis, "x" | "y"), "rules.align_axis must be \"x\" or \"y\", got {axis:?}");
     }
     for (i, c) in r.contacts.iter().enumerate() {
-        if c.with_class.trim().is_empty() {
-            bail_cfg!("rules.contacts[{i}].with_class must be non-empty");
-        }
+        ensure_cfg!(!c.with_class.trim().is_empty(), "rules.contacts[{i}].with_class must be non-empty");
         check_closed_f32(&format!("rules.contacts[{i}].reward"), c.reward, -1000.0, 1000.0)?;
     }
-    if let Some(goal) = r.goal_score
-        && (!goal.is_finite() || goal <= 0.0)
-    {
-        bail_cfg!("rules.goal_score must be finite and > 0.0, got {goal}");
+    if let Some(goal) = r.goal_score {
+        ensure_cfg!(goal.is_finite() && goal > 0.0, "rules.goal_score must be finite and > 0.0, got {goal}");
     }
     Ok(())
 }

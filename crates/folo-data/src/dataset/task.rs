@@ -5,7 +5,7 @@ use super::labels::{MAX_CLASSES, estimate_label_lines, strip_bom};
 use super::{Format, IssueKind, LoadReport, Source, Split, default_names, detect, yolo};
 use crate::bbox::BBox;
 use crate::convert::{format_yolo_yaml, mkdir};
-use crate::error::{DataError, Result, bail_cfg, read_string_guarded, write_io};
+use crate::error::{DataError, Result, bail_cfg, ensure_cfg, read_string_guarded, write_io};
 use crate::image::{Image, ImageFormat, probe_size, read_image, write_image};
 use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE};
 use crate::loader::MAX_SUBSTITUTES;
@@ -44,9 +44,7 @@ pub struct TaskSample<L> {
 impl<L: TaskLabel> TaskSample<L> {
     /// Mirrors the image and its labels. Fails, leaving both as they are, when the layout cannot be mirrored.
     pub fn flip_horizontal(&mut self, layout: &L::Layout) -> Result<()> {
-        if !L::can_flip(layout) {
-            bail_cfg!("these labels cannot be mirrored: the dataset has no flip_idx");
-        }
+        ensure_cfg!(L::can_flip(layout), "these labels cannot be mirrored: the dataset has no flip_idx");
         let mut labels = self.labels.clone();
         labels.iter_mut().try_for_each(|l| l.flip_horizontal(layout))?;
         crate::augment::flip_lr_image(&mut self.image);
@@ -393,9 +391,7 @@ pub(super) fn letterbox_all<S: Send, T: Send>(
     image: impl Fn(&S) -> &Image + Sync,
     place: impl Fn(S, &Letterbox) -> T + Sync,
 ) -> Result<Placed<T>> {
-    if imgsz == 0 {
-        bail_cfg!("imgsz must be positive");
-    }
+    ensure_cfg!(imgsz > 0, "imgsz must be positive");
     if let Some(i) = samples.iter().map(&image).find(|i| i.width == 0 || i.height == 0) {
         bail_cfg!("cannot batch an empty image ({}x{})", i.width, i.height);
     }
@@ -462,12 +458,8 @@ pub(super) fn epoch_samples<S: Send>(
     cfg: TaskLoaderConfig,
     epoch: usize,
 ) -> Result<impl ExactSizeIterator<Item = Result<(Vec<S>, Vec<Unreadable>)>>> {
-    if cfg.batch_size == 0 || cfg.imgsz == 0 {
-        bail_cfg!("batch_size and imgsz must be positive");
-    }
-    if !(0.0..=1.0).contains(&cfg.flip_lr) {
-        bail_cfg!("flip_lr must be in [0, 1], got {}", cfg.flip_lr);
-    }
+    ensure_cfg!(cfg.batch_size > 0 && cfg.imgsz > 0, "batch_size and imgsz must be positive");
+    ensure_cfg!((0.0..=1.0).contains(&cfg.flip_lr), "flip_lr must be in [0, 1], got {}", cfg.flip_lr);
     let mut order: Vec<usize> = (0..len).collect();
     if cfg.shuffle {
         Rng::derive(&[cfg.seed, epoch as u64]).shuffle(&mut order);

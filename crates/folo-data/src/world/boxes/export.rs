@@ -9,7 +9,7 @@ use crate::dataset::labels::BoxDedup;
 use crate::error::{DataError, Result, canonicalize_io, read_string_guarded, retry_windows_rm, write_io};
 use crate::image::{ImageFormat, is_image_path, write_image};
 use crate::world::dataset::{WorldDataset, open_world};
-use crate::world::{bail_cfg, bail_fmt, guard_io, strip_bom};
+use crate::world::{bail_cfg, bail_fmt, ensure_cfg, ensure_fmt, guard_io, strip_bom};
 use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::io::ErrorKind;
@@ -27,23 +27,19 @@ struct ExportLock {
 impl ExportLock {
     fn acquire(out_dir: &Path) -> Result<Self> {
         let path = out_dir.join(EXPORT_LOCK_FILE);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        let mut file = opts.open(&path).map_err(|e| {
-            if e.kind() == ErrorKind::AlreadyExists {
-                DataError::io(
-                    &path,
-                    std::io::Error::new(
-                        ErrorKind::AlreadyExists,
-                        format!(
-                            "another export is already committing to {} ({EXPORT_LOCK_FILE} is held)",
-                            crate::paths::shown(out_dir),
-                        ),
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| {
+            let err = if e.kind() == ErrorKind::AlreadyExists {
+                std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "another export is already committing to {} ({EXPORT_LOCK_FILE} is held)",
+                        crate::paths::shown(out_dir),
                     ),
                 )
             } else {
-                DataError::io(&path, e)
-            }
+                e
+            };
+            DataError::io(&path, err)
         })?;
         let _ = std::io::Write::write_all(&mut file, format!("pid={}\n", std::process::id()).as_bytes());
         Ok(ExportLock { path })
@@ -72,12 +68,11 @@ fn parse_existing_yolo_yaml(yaml_path: &Path) -> Result<ExistingYoloYaml> {
     let text = read_string_guarded(yaml_path)?;
     let v: serde_yaml::Value = serde_yaml::from_str(strip_bom(&text))
         .map_err(|e| DataError::Format(format!("{shown}: invalid YAML: {e}")))?;
-    if !v.is_mapping() {
-        bail_fmt!("{shown}: expected a mapping at the top level");
-    }
-    if v.get("path").is_some_and(|p| !p.is_null() && !matches!(p.as_str(), Some("" | "." | "./"))) {
-        bail_cfg!("{shown}: existing data.yaml declares unsupported `path` entry");
-    }
+    ensure_fmt!(v.is_mapping(), "{shown}: expected a mapping at the top level");
+    ensure_cfg!(
+        !v.get("path").is_some_and(|p| !p.is_null() && !matches!(p.as_str(), Some("" | "." | "./"))),
+        "{shown}: existing data.yaml declares unsupported `path` entry"
+    );
     if v.get("valid").is_some_and(|p| !p.is_null()) {
         bail_cfg!(
             "{shown}: existing data.yaml declares unsupported `valid` split key (expected canonical `val: images/val`)"
@@ -88,11 +83,10 @@ fn parse_existing_yolo_yaml(yaml_path: &Path) -> Result<ExistingYoloYaml> {
         let key = split.as_str();
         let Some(val) = v.get(key).filter(|val| !val.is_null()) else { continue };
         let expected = format!("images/{key}");
-        if val.as_str() != Some(expected.as_str()) {
-            bail_cfg!(
-                "{shown}: existing data.yaml declares unsupported `{key}` split path (expected \"{expected}\")"
-            );
-        }
+        ensure_cfg!(
+            val.as_str() == Some(expected.as_str()),
+            "{shown}: existing data.yaml declares unsupported `{key}` split path (expected \"{expected}\")"
+        );
         splits[split as usize] = true;
     }
     Ok(ExistingYoloYaml { classes: parse_yaml_class_names(&v, &shown)?, splits })
@@ -169,9 +163,7 @@ fn check_parent_dir_inside(out_dir: &Path, canon_out: &Path, name: &str) -> Resu
                     crate::paths::shown(&dir),
                 );
             }
-            if !canon.is_dir() {
-                bail_cfg!("expected {} to be a directory", crate::paths::shown(&dir));
-            }
+            ensure_cfg!(canon.is_dir(), "expected {} to be a directory", crate::paths::shown(&dir));
             Ok((dir, true))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok((dir, false)),
@@ -238,27 +230,22 @@ pub fn export_world_split_to_yolo(
     out_dir: &Path,
     frame_stride: usize,
 ) -> Result<usize> {
-    if frame_stride == 0 {
-        bail_cfg!("frame_stride must be at least 1");
-    }
+    ensure_cfg!(frame_stride > 0, "frame_stride must be at least 1");
     let split_enum = parse_split_name(split)?;
     let loaded = open_world(world_root)?;
     let ds = loaded.split(split_enum);
-    if ds.is_empty() {
-        bail_cfg!(
-            "world dataset at {} has zero episodes in split {split:?}",
-            crate::paths::shown(&loaded.root)
-        );
-    }
+    ensure_cfg!(
+        !ds.is_empty(),
+        "world dataset at {} has zero episodes in split {split:?}",
+        crate::paths::shown(&loaded.root)
+    );
     let sidecar = load_world_boxes(&loaded.root, split)?.ok_or_else(|| {
         DataError::Format(format!(
             "world dataset at {} is missing {split}_boxes.json sidecar",
             crate::paths::shown(&loaded.root)
         ))
     })?;
-    if sidecar.classes.is_empty() {
-        bail_fmt!("world box sidecar for split {split:?} declares zero classes");
-    }
+    ensure_fmt!(!sidecar.classes.is_empty(), "world box sidecar for split {split:?} declares zero classes");
 
     // Validate unique episode IDs and exact episode/frame alignment upfront before touching out_dir.
     let aligned = sidecar.align_to_dataset(ds, Some(split))?;
@@ -303,20 +290,23 @@ pub fn export_world_split_to_yolo(
         // Re-check `.folo-unfinished` after acquiring the lock in case a fresh writer raced in.
         crate::unfinished::check(out_dir)?;
         guard_io(&yaml_path)?;
-        if !yaml_path.is_file() {
-            bail_cfg!("output directory {} is non-empty and has no data.yaml", crate::paths::shown(out_dir));
-        }
+        ensure_cfg!(
+            yaml_path.is_file(),
+            "output directory {} is non-empty and has no data.yaml",
+            crate::paths::shown(out_dir)
+        );
         let existing = parse_existing_yolo_yaml(&yaml_path)?;
-        if existing.classes != sidecar.classes {
-            bail_cfg!(
-                "existing data.yaml classes {:?} do not match world box classes {:?}",
-                existing.classes,
-                sidecar.classes
-            );
-        }
-        if existing.splits[split_enum as usize] {
-            bail_cfg!("YOLO split {split_str:?} already exists in {}", crate::paths::shown(out_dir));
-        }
+        ensure_cfg!(
+            existing.classes == sidecar.classes,
+            "existing data.yaml classes {:?} do not match world box classes {:?}",
+            existing.classes,
+            sidecar.classes
+        );
+        ensure_cfg!(
+            !existing.splits[split_enum as usize],
+            "YOLO split {split_str:?} already exists in {}",
+            crate::paths::shown(out_dir)
+        );
         if split_enum == Split::Test {
             let mut has_train_or_val = false;
             for req in [Split::Train, Split::Val] {

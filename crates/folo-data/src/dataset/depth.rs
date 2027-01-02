@@ -22,7 +22,7 @@
 use super::task::{TaskLoaderConfig, Unreadable, collect_probed, epoch_samples, probe_entry};
 use super::{IssueKind, LoadReport, Split, yolo};
 use crate::convert::mkdir;
-use crate::error::{DataError, Result, bail_cfg, bail_fmt, write_io};
+use crate::error::{DataError, Result, bail_cfg, bail_fmt, ensure_cfg, ensure_fmt, write_io};
 use crate::image::{Image, ImageFormat, read_image, write_image};
 use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE};
 use crate::rng::Rng;
@@ -51,9 +51,7 @@ impl DepthUnits {
     /// Fails when a value is not finite and positive.
     pub fn check(&self) -> Result<()> {
         for (name, v) in [("depth_scale", self.depth_scale), ("normalized_max", self.normalized_max)] {
-            if !(v.is_finite() && v > 0.0) {
-                bail_cfg!("{name} must be finite and positive, got {v}");
-            }
+            ensure_cfg!(v.is_finite() && v > 0.0, "{name} must be finite and positive, got {v}");
         }
         Ok(())
     }
@@ -374,9 +372,8 @@ pub fn open_depth_splits(
     }
     crate::unfinished::check(root)?;
     let yolo::YoloScan { mut splits, mut report, .. } = yolo::scan_dir(root);
-    if splits.values().all(Vec::is_empty) {
-        bail_fmt!("{}: no images in images/train or images/val", crate::paths::shown(root));
-    }
+    let shown = crate::paths::shown(root);
+    ensure_fmt!(!splits.values().all(Vec::is_empty), "{shown}: no images in images/train or images/val");
     splits.retain(|split, images| wanted.contains(split) && !images.is_empty());
     let found = !splits.is_empty();
     let [train, val, test] = Split::ALL.map(|split| {
@@ -468,12 +465,8 @@ pub fn epoch_batches<'a>(
     epoch: usize,
 ) -> Result<impl ExactSizeIterator<Item = Result<DepthBatch>> + 'a> {
     let cfg = *cfg;
-    if cfg.batch_size == 0 {
-        bail_cfg!("batch_size must be positive");
-    }
-    if !(0.0..=1.0).contains(&cfg.flip_lr) {
-        bail_cfg!("flip_lr must be in [0, 1], got {}", cfg.flip_lr);
-    }
+    ensure_cfg!(cfg.batch_size > 0, "batch_size must be positive");
+    ensure_cfg!((0.0..=1.0).contains(&cfg.flip_lr), "flip_lr must be in [0, 1], got {}", cfg.flip_lr);
     collate(&[], cfg.imgsz, cfg.stride)?;
     let task_cfg = TaskLoaderConfig {
         batch_size: cfg.batch_size,

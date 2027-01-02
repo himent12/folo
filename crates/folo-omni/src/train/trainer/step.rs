@@ -20,7 +20,7 @@ use super::super::latent::auto_latent_encode_batch;
 use super::super::window::unscale_and_read;
 use super::{OmniTrainer, TrainDataSource};
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::FoloOmniModel;
 use crate::objective::flow_losses::TeacherPerceptionCacheGuard;
 use crate::objective::{JointStepOptions, NUM_LOSS_SLOTS, OmniLossTensors, OmniLossValues};
@@ -246,7 +246,7 @@ impl OmniTrainer {
                 (prefix_override.unwrap_or(*loader_prefix_offset), *has_rewards, *has_dones)
             }
             TrainDataSource::Vision { .. } => {
-                return Err(OmniError::Invalid("step_world_batch called on a VisionOnly OmniTrainer".into()));
+                bail_omni!("step_world_batch called on a VisionOnly OmniTrainer");
             }
         };
         let step_count = self.optimizer.step_count();
@@ -663,22 +663,38 @@ fn validate_vision_batch(batch: &Batch, label: &str) -> Result<(bool, usize)> {
     Ok((use_u8, frame_elems))
 }
 
-pub(crate) fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> Result<Tensor> {
-    let (use_u8, _) = validate_vision_batch(batch, "OmniTrainer VisionOnly")?;
+fn upload_vision_slice(
+    batch: &Batch,
+    use_u8: bool,
+    range: std::ops::Range<usize>,
+    shape: [usize; 4],
+    neg_one: bool,
+    device: Device,
+) -> Result<Tensor> {
     if !use_u8 {
-        let scaled: Vec<f32> = batch.images.iter().map(|&v| v * 2.0 - 1.0).collect();
-        let t = Tensor::from_vec(scaled, batch.shape)?;
+        let t = if neg_one {
+            Tensor::from_vec(batch.images[range].iter().map(|&v| v * 2.0 - 1.0).collect(), shape)?
+        } else {
+            Tensor::from_slice(&batch.images[range], shape)?
+        };
         return crate::rl::dist::move_to(t, device);
     }
+    let slice = &batch.images_u8[range];
     if device.is_cpu() {
-        let scaled: Vec<f32> = batch.images_u8.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]).collect();
-        return Ok(Tensor::from_vec(scaled, batch.shape)?);
+        let lut = if neg_one { &U8_TO_NEG_ONE_LUT } else { &crate::engine::helpers::U8_TO_ZERO_ONE_LUT };
+        return Ok(Tensor::from_vec(slice.iter().map(|&v| lut[v as usize]).collect(), shape)?);
     }
     let _ng = no_grad();
     with_autocast(false, || -> Result<Tensor> {
-        let u8_dev = Tensor::from_slice(&batch.images_u8, batch.shape)?.to_device(device)?;
-        Ok(u8_dev.u8_to_float_scale(2.0 / 255.0, DType::F32)?.sub_scalar(1.0)?)
+        let u8_dev = Tensor::from_slice(slice, shape)?.to_device(device)?;
+        let scaled = u8_dev.u8_to_float_scale(if neg_one { 2.0 / 255.0 } else { 1.0 / 255.0 }, DType::F32)?;
+        Ok(if neg_one { scaled.sub_scalar(1.0)? } else { scaled })
     })
+}
+
+pub(crate) fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> Result<Tensor> {
+    let (use_u8, frame_elems) = validate_vision_batch(batch, "OmniTrainer VisionOnly")?;
+    upload_vision_slice(batch, use_u8, 0..batch.shape[0] * frame_elems, batch.shape, true, device)
 }
 
 /// Slice a host RGB `[B, C, H, W]` (`[0, 1]` float or `0..=255` `u8`) [`Batch`] into chunks of at
@@ -695,27 +711,11 @@ pub(super) fn encode_vision_batch_chunked(
     let [b, c, h, w] = batch.shape;
     let (use_u8, frame_elems) = validate_vision_batch(batch, "OmniTrainer auxiliary vision")?;
     let mut chunks = Vec::with_capacity(b.div_ceil(max_enc));
-    let mut start = 0usize;
-    while start < b {
+    for start in (0..b).step_by(max_enc) {
         let len = (b - start).min(max_enc);
         let range = start * frame_elems..(start + len) * frame_elems;
-        let sub = if use_u8 {
-            let slice = &batch.images_u8[range];
-            if device.is_cpu() {
-                let scaled: Vec<f32> =
-                    slice.iter().map(|&v| crate::engine::helpers::U8_TO_ZERO_ONE_LUT[v as usize]).collect();
-                Tensor::from_vec(scaled, [len, c, h, w])?
-            } else {
-                with_autocast(false, || -> Result<Tensor> {
-                    let sub_u8 = Tensor::from_slice(slice, [len, c, h, w])?.to_device(device)?;
-                    Ok(sub_u8.u8_to_float_scale(1.0 / 255.0, DType::F32)?)
-                })?
-            }
-        } else {
-            crate::rl::dist::move_to(Tensor::from_slice(&batch.images[range], [len, c, h, w])?, device)?
-        };
+        let sub = upload_vision_slice(batch, use_u8, range, [len, c, h, w], false, device)?;
         chunks.push(vae.encode(&sub)?);
-        start += len;
     }
     if chunks.len() == 1 { Ok(chunks.pop().expect("non-empty")) } else { Ok(Tensor::cat(&chunks, 0)?) }
 }

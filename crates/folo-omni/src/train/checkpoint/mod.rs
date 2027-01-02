@@ -29,7 +29,7 @@ use super::latent::vae_fingerprint;
 use super::trainer::{BestWeights, OmniTrainer, TaskBalanceState};
 use super::vision_transfer::{commit_staged_tensors, transfer_from_vision_detector};
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result, bail_omni, ensure_omni};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni, world_to_omni_err};
 use crate::io::{OMNI_TASK, OmniWeightsMeta, parse_folo_meta, save_omni_weights_with_extra};
 use crate::model::FoloOmniModel;
 
@@ -549,46 +549,17 @@ impl OmniTrainer {
                 "cannot resume: dataset action space {cur_space:?} does not match checkpoint action space {saved_space:?}"
             );
         }
-        let want_sched = self.schedule.contract();
-        let got_sched = resumed.resumed.schedule.contract();
-        ensure_omni!(
-            want_sched.steps_per_epoch == got_sched.steps_per_epoch && want_sched.kind == got_sched.kind,
-            "cannot resume: checkpoint schedule ({} epochs x {} steps, {:?}) does not match dataset/config ({} epochs x {} steps, {:?})",
-            got_sched.epochs,
-            got_sched.steps_per_epoch,
-            got_sched.kind,
-            want_sched.epochs,
-            want_sched.steps_per_epoch,
-            want_sched.kind
-        );
-        ensure_omni!(
-            want_sched.epochs >= got_sched.epochs,
-            "cannot resume: requested epochs ({}) < checkpoint epochs ({})",
-            want_sched.epochs,
-            got_sched.epochs
-        );
-        self.scaler = match (self.cfg.amp, resumed.scaler) {
-            (true, Some(sc)) => Some(sc),
-            (true, None) => {
-                bail_omni!("checkpoint was saved with amp=true but is missing folo.amp scaler state")
-            }
-            (false, Some(_)) => {
-                bail_omni!("checkpoint contains folo.amp scaler state and cannot be resumed with amp=false")
-            }
-            (false, None) => None,
-        };
+        let next_schedule =
+            folo_world::train::validate_resume_schedule_and_extend(&self.schedule, resumed.resumed.schedule)
+                .map_err(world_to_omni_err)?;
+        self.scaler = folo_world::train::resolve_resume_amp_scaler(self.cfg.amp, resumed.scaler)
+            .map_err(world_to_omni_err)?;
         ensure_omni!(
             resumed.resumed.rng.streams.contains_key("omni"),
             "checkpoint folo.rng is missing required `omni` stream"
         );
 
-        self.schedule = if want_sched.epochs > got_sched.epochs {
-            let mut extended = got_sched.clone();
-            extended.epochs = want_sched.epochs;
-            LrSchedule::from_contract(extended)?
-        } else {
-            resumed.resumed.schedule
-        };
+        self.schedule = next_schedule;
         self.meta = resumed.meta;
         self.meta.default_solver = self.cfg.sample.solver;
         self.meta.default_denoise_steps = self.cfg.sample.num_steps;

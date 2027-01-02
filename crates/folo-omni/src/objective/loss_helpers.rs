@@ -55,12 +55,11 @@ pub(crate) fn frame_boxes_to_image_targets(
     for (bi, sample) in boxes_per_sample.iter().enumerate() {
         let mut tgt = ImageTargets::default();
         for (k, b) in sample.iter().enumerate() {
-            if (b.class_id as usize) >= num_classes {
-                return Err(OmniError::Invalid(format!(
-                    "sample {bi} box {k}: class_id {} out of range for num_classes={num_classes}",
-                    b.class_id
-                )));
-            }
+            ensure_omni!(
+                (b.class_id as usize) < num_classes,
+                "sample {bi} box {k}: class_id {} out of range for num_classes={num_classes}",
+                b.class_id
+            );
             if !(b.cx.is_finite() && b.cy.is_finite() && b.w.is_finite() && b.h.is_finite())
                 || b.w <= 0.0
                 || b.h <= 0.0
@@ -81,6 +80,23 @@ pub(crate) fn frame_boxes_to_image_targets(
     Ok(out)
 }
 
+fn sample_action_drop_mask(
+    action: &Tensor,
+    batch: usize,
+    context_len: usize,
+    drop_prob: f32,
+    device: Device,
+    rng: &mut Rng,
+) -> Result<(Tensor, Option<Vec<bool>>)> {
+    ensure_omni!(context_len >= 1, "apply_current_action_dropout: context_len must be >= 1");
+    let action_dev = to_device_if_needed(action, device)?;
+    if drop_prob <= 0.0 {
+        return Ok((action_dev, None));
+    }
+    let dropped: Vec<bool> = (0..batch).map(|_| rng.next_f32() < drop_prob).collect();
+    Ok((action_dev, dropped.iter().any(|&d| d).then_some(dropped)))
+}
+
 /// Apply classifier-free guidance (CFG) action dropout to discrete or continuous action tensors.
 pub(super) fn apply_cfg_dropout(
     action: &Tensor,
@@ -91,15 +107,11 @@ pub(super) fn apply_cfg_dropout(
     device: Device,
     rng: &mut Rng,
 ) -> Result<Tensor> {
-    ensure_omni!(context_len >= 1, "apply_current_action_dropout: context_len must be >= 1");
-    let action_dev = to_device_if_needed(action, device)?;
-    if drop_prob <= 0.0 {
+    let (action_dev, dropped_opt) =
+        sample_action_drop_mask(action, batch, context_len, drop_prob, device, rng)?;
+    let Some(dropped) = dropped_opt else {
         return Ok(action_dev);
-    }
-    let dropped: Vec<bool> = (0..batch).map(|_| rng.next_f32() < drop_prob).collect();
-    if !dropped.iter().any(|&d| d) {
-        return Ok(action_dev);
-    }
+    };
     folo_world::flow::mask_cfg_actions(&action_dev, cfg, context_len, &dropped, device)
         .map_err(objective_error)
 }
@@ -134,15 +146,11 @@ pub fn apply_current_action_dropout(
     device: Device,
     rng: &mut Rng,
 ) -> Result<Tensor> {
-    ensure_omni!(context_len >= 1, "apply_current_action_dropout: context_len must be >= 1");
-    let action_dev = to_device_if_needed(action, device)?;
-    if drop_prob <= 0.0 {
+    let (action_dev, dropped_opt) =
+        sample_action_drop_mask(action, batch, context_len, drop_prob, device, rng)?;
+    let Some(dropped) = dropped_opt else {
         return Ok(action_dev);
-    }
-    let dropped: Vec<bool> = (0..batch).map(|_| rng.next_f32() < drop_prob).collect();
-    if !dropped.iter().any(|&d| d) {
-        return Ok(action_dev);
-    }
+    };
     let drop_u32: Vec<u32> = dropped.iter().map(|&d| u32::from(d)).collect();
     let dt = action_dev.dtype();
     match *cfg {

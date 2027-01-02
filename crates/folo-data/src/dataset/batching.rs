@@ -1,7 +1,7 @@
 //! What the image-classification and rotated-box datasets share: image checks, epoch order and `NCHW` batches.
 
 use super::{Candidate, ImageEntry, LabelSource, LoadReport, OpenOptions, build_entries};
-use crate::error::{Result, bail_cfg};
+use crate::error::{Result, ensure_cfg};
 use crate::image::Image;
 use crate::rng::Rng;
 use rayon::prelude::*;
@@ -97,12 +97,8 @@ impl EpochCursor {
 
 /// Validates shared `batch_size` (`>= 1`) and `imgsz` (`1..=16384`) loader settings.
 pub(super) fn check_batching(batch_size: usize, imgsz: u32) -> Result<()> {
-    if batch_size == 0 {
-        bail_cfg!("batch_size must be at least 1");
-    }
-    if imgsz == 0 || imgsz > 16_384 {
-        bail_cfg!("imgsz must be in 1..=16384, got {imgsz}");
-    }
+    ensure_cfg!(batch_size > 0, "batch_size must be at least 1");
+    ensure_cfg!(imgsz > 0 && imgsz <= 16_384, "imgsz must be in 1..=16384, got {imgsz}");
     Ok(())
 }
 

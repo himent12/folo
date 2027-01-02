@@ -105,7 +105,8 @@ impl SpatialCodec for PixelIdentityCodec {
 }
 
 /// Exact lookup table mapping `u8` pixel values `0..=255` to `[-1.0, 1.0]`.
-const U8_TO_NEG_ONE_ONE: [f32; 256] = {
+#[doc(hidden)]
+pub const U8_TO_NEG_ONE_ONE: [f32; 256] = {
     let mut t = [0.0f32; 256];
     let mut i = 0usize;
     while i < 256 {
@@ -547,7 +548,10 @@ pub(crate) fn images_batch_to_context_tensor(
     pack_context_episodes(episodes, context_len, expected_size, device, dtype, true)
 }
 
-pub(crate) fn decode_neg_one_plane(vals: &[f32], h: usize, w: usize, check_finite: bool) -> (bool, Image) {
+/// Convert one planar `[3, H, W]` `[-1.0, 1.0]` `f32` frame into an RGB [`Image`], optionally
+/// reporting whether every channel value was finite.
+#[doc(hidden)]
+pub fn decode_neg_one_plane(vals: &[f32], h: usize, w: usize, check_finite: bool) -> (bool, Image) {
     let plane = h * w;
     let (r, rest) = vals.split_at(plane);
     let (g, b) = rest.split_at(plane);
@@ -623,8 +627,10 @@ pub fn neg_one_planar_to_rgba(planar: &[f32], width: u32, height: u32) -> Result
     Ok(rgba)
 }
 
+/// Quantize a `[-1.0, 1.0]` `f32` pixel value to `u8` (`0` for non-finite values).
+#[doc(hidden)]
 #[inline]
-fn neg_one_to_u8(v: f32) -> u8 {
+pub fn neg_one_to_u8(v: f32) -> u8 {
     if !v.is_finite() {
         return 0;
     }

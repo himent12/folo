@@ -11,7 +11,7 @@ use crate::world::boxes::{
 use crate::world::dataset::{LoadedWorldDataset, WorldDataset, open_world};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
 use crate::world::shard::{FepHeader, ShardRoller, finalize_packed_manifest, prepare_shards_dir};
-use crate::world::{bail_cfg, guard_io};
+use crate::world::{ensure_cfg, guard_io};
 use std::io::Write;
 use std::path::Path;
 
@@ -25,9 +25,7 @@ pub fn pack_frames_to_fep(
     max_shard_bytes: Option<u64>,
 ) -> Result<WorldManifest> {
     let ds = open_world(src_path)?;
-    if ds.has_no_episodes() {
-        bail_cfg!("cannot pack an empty world dataset");
-    }
+    ensure_cfg!(!ds.has_no_episodes(), "cannot pack an empty world dataset");
     let mut split_sidecars = Vec::new();
     for split in Split::ALL {
         if ds.split(split).is_empty() {
@@ -89,9 +87,7 @@ fn push_file(
 }
 
 fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) -> Result<()>) -> Result<()> {
-    if ds.has_no_episodes() {
-        bail_cfg!("nothing to pack: {} has no episodes", crate::paths::shown(&ds.root));
-    }
+    ensure_cfg!(!ds.has_no_episodes(), "nothing to pack: {} has no episodes", crate::paths::shown(&ds.root));
     let mut canonical_splits = WorldSplits::default();
     let mut entries = Vec::new();
     for split in Split::ALL {

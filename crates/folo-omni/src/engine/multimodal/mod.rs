@@ -12,15 +12,13 @@ use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{BatchedNoiseMode, OdeSolver, SampleConfig};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{OmniError, Result, builder_setters, check_prob_f32, ensure_omni, pub_accessors};
+use crate::error::{OmniError, Result, builder_setters, check_fields, ensure_omni, pub_accessors};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
 
 use super::batched::{BatchedOmniRolloutEngine, BatchedPriorMode};
-use super::helpers::{
-    check_wasm_gpu_readback, done_and_alive_probs_f64, ensure_tight_dense, tensor_neg_one_batch_to_images,
-};
+use super::helpers::{check_wasm_gpu_readback, ensure_tight_dense, tensor_neg_one_batch_to_images};
 use super::rollout::OmniRolloutState;
-use super::{OmniModel, decode_symlog_rewards, to_cpu_f32_vec};
+use super::{OmniModel, decode_batch_rewards_and_dones, to_cpu_f32_vec};
 
 pub use cluster::{
     ClassHorizonConsensus, FutureBranch, FutureStepSample, HorizonConsensus, OutcomeMode,
@@ -135,7 +133,12 @@ impl MultiFutureConfig {
     pub fn validate(&self) -> Result<()> {
         const C: &str = "MultiFutureConfig";
         self.sample.validate()?;
-        ensure_omni!(self.num_futures >= 1, "{C}: num_futures must be >= 1, got {}", self.num_futures);
+        check_fields!(
+            self, C,
+            ge1: [num_futures],
+            nonneg_f64: [cluster_distance_threshold],
+            prob: [iou_alpha],
+        );
         ensure_omni!(
             !self.sample.deterministic_init,
             "{C}: sample.deterministic_init must be false (z0 = 0 collapses all K futures to a single conditional mean)"
@@ -152,12 +155,6 @@ impl MultiFutureConfig {
             self.num_futures,
             self.sample.num_steps
         );
-        ensure_omni!(
-            self.cluster_distance_threshold.is_finite() && self.cluster_distance_threshold >= 0.0,
-            "{C}: cluster_distance_threshold must be finite and >= 0.0, got {}",
-            self.cluster_distance_threshold
-        );
-        check_prob_f32(C, "iou_alpha", self.iou_alpha)?;
         Ok(())
     }
 }
@@ -285,41 +282,13 @@ fn decode_step_scalars_and_spread(
             done_logits.map(to_cpu_f32_vec).transpose()?,
         )
     };
-    let (rewards, done_probs) = decode_rewards_and_dones_host(rew_host, done_host, k)?;
+    let (rewards, done_probs) = decode_batch_rewards_and_dones(
+        rew_host.as_deref(),
+        done_host.as_deref(),
+        k,
+        "MultiFutureForecaster",
+    )?;
     Ok(StepScalarTelemetry { rewards, done_probs, latent_spread })
-}
-
-fn decode_rewards_and_dones_host(
-    rew_host: Option<Vec<f32>>,
-    done_host: Option<Vec<f32>>,
-    k: usize,
-) -> Result<super::OptF32Pair> {
-    let rewards = rew_host
-        .map(|vals| {
-            ensure_omni!(
-                vals.len() == k,
-                "MultiFutureForecaster: reward_tensor len {} != num_futures {k}",
-                vals.len()
-            );
-            decode_symlog_rewards(&vals, "MultiFutureForecaster")
-        })
-        .transpose()?;
-    let done_probs = done_host
-        .map(|vals| {
-            ensure_omni!(
-                vals.len() == 2 * k,
-                "MultiFutureForecaster: done_logits len {} != 2 * num_futures ({})",
-                vals.len(),
-                2 * k
-            );
-            vals.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&[l0, l1]| Ok(done_and_alive_probs_f64(l0, l1, "MultiFutureForecaster")?.0 as f32))
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?;
-    Ok((rewards, done_probs))
 }
 
 /// First-class stochastic multimodal future forecaster over any [`OmniModel`] (`FoloOmniModel` or

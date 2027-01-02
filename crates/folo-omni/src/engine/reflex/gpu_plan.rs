@@ -5,18 +5,15 @@ use folo_data::Image;
 
 use crate::error::{OmniError, Result};
 use crate::model::each_module_tensor;
-use crate::model::fast_infer::{
-    GpuDetectSpec, candidate_tail_slice, checked_candidate_count, decode_cands_with_tail,
-    host_tensor_to_f32_vec, rgb8_u8_to_neg_one_gpu, slice_candidate_prefix,
-};
+use crate::model::fast_infer::{GpuDetectSpec, rgb8_u8_to_neg_one_gpu};
 use crate::rl::features::geospatial_static_externals;
 use crate::rl::{OmniActorCritic, OmniCriticAgg, OmniRlFeatureMode};
 use crate::uncertainty::surprise::{prepare_planned_reliability, resolve_planned_telemetry};
 
 use super::super::helpers::{ensure_tight_dense, fuse_neck_in_plan};
 use super::super::{
-    OmniModel, pack_flags, push_future_pyramid_inputs, push_opt_input, read_future_pyramid_inputs,
-    upload_or_encode_frame_gpu,
+    OmniModel, download_gpu_candidates_and_f32, pack_flags, push_future_pyramid_inputs, push_opt_input,
+    read_future_pyramid_inputs, upload_or_encode_frame_gpu,
 };
 use super::{OmniReflexRunner, ReflexOutput, eval_reflex_ac};
 
@@ -44,12 +41,8 @@ impl OmniReflexRunner {
             return Ok(None);
         };
 
-        let [img_w, img_h] = omni.config().image_size;
-        let pixel_hw = [img_h, img_w];
-        let ds_percept = omni.config().perception_downsample();
-        let (h_percept, w_percept) = (img_h / ds_percept, img_w / ds_percept);
-        let ds_dyn = omni.config().effective_downsample();
-        let (h_dyn, w_dyn) = (img_h / ds_dyn, img_w / ds_dyn);
+        let prep = self.prepare_step_inputs(omni, ac, clear_temporal)?;
+        let (pixel_hw, h_percept, w_percept) = (prep.pixel_hw, prep.h_percept, prep.w_percept);
         let det = GpuDetectSpec::prepare(
             &omni.detect_head,
             device,
@@ -59,13 +52,7 @@ impl OmniReflexRunner {
             self.iou_alpha,
         )?;
 
-        let stale_prior = !clear_temporal && self.is_prior_stale(omni);
-        let prior_in = if clear_temporal || stale_prior {
-            None
-        } else {
-            self.resolve_prior_input(omni, device, dtype, h_percept, w_percept)?
-        };
-        let used_prior = prior_in.is_some();
+        let used_prior = prep.prior_in.is_some();
         let (frame_energy, rel_params) = prepare_planned_reliability(
             &self.reliability_policy,
             &self.surprise_tracker,
@@ -75,14 +62,8 @@ impl OmniReflexRunner {
         )?;
         let use_reliability_gate = rel_params.is_some();
         let emit_no_prior_obs = self.reliability_policy.enabled && !use_reliability_gate;
-        let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_dyn, w_dyn, clear_temporal)?;
         let context_len = omni.config().context_len;
         let has_ac = ac.is_some();
-        let prev_n3_in = if has_ac && !clear_temporal {
-            self.resolve_prev_n3_input(omni, device, dtype, h_percept, w_percept)?
-        } else {
-            None
-        };
         let track_prev_n3 = context_len >= 2;
 
         let actor_only = has_ac && self.actor_only;
@@ -98,9 +79,9 @@ impl OmniReflexRunner {
 
         let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(7);
         active_inputs.push(&frame_input);
-        let prior_idxs = push_future_pyramid_inputs(&mut active_inputs, prior_in.as_ref());
-        let prev_n3_idx = push_opt_input(&mut active_inputs, prev_n3_in.as_ref());
-        let mem_idx = push_opt_input(&mut active_inputs, mem_in.as_ref());
+        let prior_idxs = push_future_pyramid_inputs(&mut active_inputs, prep.prior_in.as_ref());
+        let prev_n3_idx = push_opt_input(&mut active_inputs, prep.prev_n3_in.as_ref());
+        let mem_idx = push_opt_input(&mut active_inputs, prep.mem_in.as_ref());
         let rel_params_idx = push_opt_input(&mut active_inputs, rel_params.as_ref());
 
         let flags = pack_flags(&[
@@ -243,84 +224,40 @@ impl OmniReflexRunner {
         let telemetry_t =
             (use_reliability_gate || emit_no_prior_obs).then(|| iter.next().expect("telemetry"));
 
-        // ONE single GPU->CPU batched readback for detections + policy/Q scores + optional value + telemetry!
-        let (det_cands_slice, cap, row_words) = slice_candidate_prefix(&det_cands, det.num_anchors)?;
-
-        let mut dl: Vec<&Tensor> = Vec::with_capacity(4);
-        dl.push(&det_cands_slice);
-        for opt in [scores_t.as_ref(), val_t.as_ref(), telemetry_t.as_ref()].into_iter().flatten() {
-            dl.push(opt);
-        }
-
-        let mut host = folo_gpu::download_many(&gpu_ctx, &dl)?.into_iter();
-        let det_cands_h = host.next().expect("det_cands host").to_vec::<u32>()?;
-        let policy_scores = scores_t
-            .as_ref()
-            .map(|_| host_tensor_to_f32_vec(&host.next().expect("scores host")))
-            .transpose()?;
-        let state_value = val_t
-            .as_ref()
-            .map(|_| -> Result<f32> {
-                Ok(host_tensor_to_f32_vec(&host.next().expect("val host"))?
-                    .first()
-                    .copied()
-                    .unwrap_or(f32::NAN))
-            })
-            .transpose()?;
-        let tele_h = telemetry_t
-            .as_ref()
-            .map(|_| host_tensor_to_f32_vec(&host.next().expect("telemetry host")))
-            .transpose()?;
-
-        let det_n = checked_candidate_count(&det_cands_h, det.num_anchors, "OmniReflexRunner")?;
-        let tail_h = candidate_tail_slice(&det_cands, det_n, cap, row_words)?
-            .map(|t| -> Result<Vec<u32>> {
-                Ok(folo_gpu::download_many(&gpu_ctx, &[&t])?.pop().expect("det tail").to_vec::<u32>()?)
-            })
-            .transpose()?;
-        let detections = decode_cands_with_tail(
-            &det_cands_h,
-            tail_h.as_deref(),
-            det_n,
-            cap,
-            det.head_mode,
+        let (mut det_batches, [policy_scores, val_vec, tele_h]) = download_gpu_candidates_and_f32(
+            &gpu_ctx,
+            &[(&det_cands, &det)],
+            [scores_t.as_ref(), val_t.as_ref(), telemetry_t.as_ref()],
             &self.nms,
             omni.detect_head.dfl_margin,
-        );
+            "OmniReflexRunner",
+        )?;
+        let detections = det_batches.pop().expect("det_cands");
+        let state_value = val_vec.map(|v| v.first().copied().unwrap_or(f32::NAN));
         // Materialize fallible `next_prev_n3` and telemetry BEFORE mutating `self.tracker`,
         // `self.prev_n3`, or `self.frame_index` so an error leaves the runner strictly unchanged.
         let next_prev_n3_dense = next_prev_n3.as_ref().map(ensure_tight_dense).transpose()?;
         let (uncertainty, final_used_prior) = resolve_planned_telemetry(
             tele_h,
             used_prior,
-            stale_prior,
+            prep.stale_prior,
             &self.reliability_policy,
             &mut self.surprise_tracker,
             frame_energy,
         )?;
-        if clear_temporal {
-            self.clear_temporal_state();
-        }
-        let tracks = self
-            .tracker
-            .as_mut()
-            .map_or_else(Vec::new, |trk| trk.update(&detections, &[], [img_w as u32, img_h as u32]));
-        if let Some(n3) = next_prev_n3_dense {
-            self.prev_n3 = Some(n3);
-        }
-        let frame_index = self.finish_frame_counters();
         let used_plan = self.plans.replays() > replays_before;
-
-        Ok(Some(ReflexOutput {
-            frame_index,
+        Ok(Some(self.finish_step(
+            clear_temporal,
+            track_prev_n3,
+            next_prev_n3_dense,
             detections,
             policy_scores,
             state_value,
-            is_q_values: ac_is_q,
-            used_prior: final_used_prior,
+            ac_is_q,
+            final_used_prior,
             used_plan,
-            tracks,
             uncertainty,
-        }))
+            [pixel_hw[1] as u32, pixel_hw[0] as u32],
+        )))
     }
 }

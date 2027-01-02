@@ -96,17 +96,6 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         let rollout_seed = mix_seed(&[self.cfg.seed, iter_idx as u64, 0x494D_4147]);
         self.engine_mut().reset_tensor_with_history(init_ctx, init_ah, Some(rollout_seed))?;
 
-        // 2. Roll out B parallel trajectories of horizon H inside imagination under `no_grad`.
-        //    - Step h == 0 reuses pre-cached episode features (zero perception passes).
-        //    - Steps h >= 1 use `FuturePyramid` directly when `use_future_pyramid_features == true`
-        //      (zero duplicate encoder + neck passes).
-        //    - When `use_future_pyramid_features == false`, `FullEncode` rollouts of a pixel-space
-        //      `FoloOmniModel` with an object prior (CPU F32 and GPU) share one perception pass of each
-        //      intermediate state `1..H` between policy features and the following dynamics step via
-        //      `prepare_imagination`/`step_imagination`.
-        //    - Rewards, done logits and candidate boxes stay on the device and share one download with
-        //      curiosity, target critic and logged bootstrap values, or one per full `ScoreQueue` on
-        //      longer horizons.
         let sample_cfg = self.cfg.sample;
         let needs_dets = self.scorer.needs_detections();
         let emit_future = needs_dets || self.cfg.use_future_pyramid_features;
@@ -207,14 +196,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             step_feats.push(cur_feats);
         }
 
-        // Concatenate all `H + 1` steps once and slice views for `0..H` (`imag_feats`) and `1..=H` (`next_feats`).
         let hb = h * b;
         let all_feats = Tensor::cat(&step_feats, 0)?.detach();
         let imag_feats = all_feats.narrow(0, 0, hb)?;
         let next_feats = all_feats.narrow(0, b, hb)?;
 
-        // 2b + 3. Optional epistemic curiosity ensemble values and slow-EMA target critic values
-        //         V_target(s_0..=s_H) join the queued scores in one download.
         let want_per = self.cfg.prioritized_replay_alpha > 0.0;
         let want_curiosity = self.cfg.curiosity_beta > 0.0 && self.actor_critic.config().num_critics >= 2;
         let (curiosity_dev_opt, v_packed_dev, target_q_all_flat, q_num_actions_opt) = {
@@ -298,8 +284,6 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             self.cfg.lambda,
         )?;
 
-        // 3b. Update per-episode & per-transition prioritized replay weights from root TD errors
-        //     (`|G_0 - Q_target(s_0, a_0)|` for Q-critics, `|G_0 - V_target(s_0)|` for V-critics).
         if want_per {
             for (root, &(ep_idx, t)) in roots.iter().enumerate() {
                 // A replay transition has one priority regardless of branch order.
@@ -361,14 +345,12 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             .transpose()?;
         let flat_raw_u = (!step_raw_u.is_empty()).then(|| Tensor::cat(&step_raw_u, 0)).transpose()?;
 
-        // 3c. Optional periodic MPC expert distillation on sampled root states.
         let mpc_distill_batch = (self.cfg.mpc_distill_weight > 0.0
             && self.cfg.mpc_distill_planner.is_some()
             && iter_idx.is_multiple_of(self.cfg.mpc_distill_every))
         .then(|| self.sample_mpc_distill_batch(&roots, &root_feats, iter_idx))
         .transpose()?;
 
-        // 4. Critic Update (V-critic or Q-critic, multi-epoch reuse, slow-EMA reg, offline TD(λ)).
         self.actor_critic.critics.train();
         if let Some(ref qc) = self.actor_critic.q_critics {
             qc.train();
@@ -395,7 +377,6 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             offline_batch.as_ref(),
         )?;
 
-        // 5. Actor Update (Exact Discrete Expected-Q or PPO/REINFORCE + entropy + BC + MPC distill).
         self.actor_critic.actor.train();
         let bc_batch = (self.cfg.bc_weight > 0.0)
             .then(|| sample_offline_bc_batch(&self.episodes, &self.actor_critic, b, dev, &mut self.rng))
@@ -411,7 +392,6 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             mpc_distill_batch.as_ref(),
         )?;
 
-        // 6. Slow EMA target critic update.
         if critic_ok {
             self.actor_critic.ema_update_targets(self.cfg.critic_ema_tau)?;
         }

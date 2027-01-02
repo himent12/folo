@@ -3,7 +3,7 @@
 use super::ClassifySource;
 use crate::convert::mkdir;
 use crate::dataset::Split;
-use crate::error::{DataError, Result, bail_cfg};
+use crate::error::{DataError, Result, ensure_cfg};
 use crate::image::{Image, ImageFormat, write_image};
 use crate::rng::Rng;
 use crate::synthetic::{SHAPES, check_names, render_shapes, shape_prims};
@@ -35,13 +35,9 @@ pub struct SyntheticClassify {
 impl SyntheticClassify {
     /// The `split` part of the dataset. The test split is empty.
     pub fn new(mut cfg: SyntheticClassifyConfig, split: Split) -> Result<Self> {
-        if cfg.classes.is_empty() {
-            bail_cfg!("synthetic dataset needs at least one class");
-        }
+        ensure_cfg!(!cfg.classes.is_empty(), "synthetic dataset needs at least one class");
         check_names(&cfg.classes)?;
-        if cfg.imgsz < 32 {
-            bail_cfg!("synthetic imgsz must be at least 32, got {}", cfg.imgsz);
-        }
+        ensure_cfg!(cfg.imgsz >= 32, "synthetic imgsz must be at least 32, got {}", cfg.imgsz);
         cfg.classes.sort_unstable();
         let kinds = crate::synthetic::resolve_shape_kinds(&cfg.classes, &SHAPES, "synthetic class", false)?;
         Ok(SyntheticClassify { cfg, kinds, split })

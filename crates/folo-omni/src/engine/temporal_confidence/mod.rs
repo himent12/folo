@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use folo_vision::nms::Detection;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, builder_setters, check_fields, check_unit_open_lo_f32, ensure_omni};
+use crate::error::{Result, builder_setters, check_fields, ensure_omni};
 
 /// Maximum supported rolling stationary history length (`stationary_window`).
 pub const MAX_STATIONARY_WINDOW: usize = 1_024;
@@ -232,30 +232,15 @@ impl TemporalConfidenceConfig {
             ],
             unit_open_lo: [base_radius_frac, velocity_ema],
             pos: [obs_weight],
+            range_f32: [(stationary_radius_frac, 0.0, 0.5)],
+            range: [(stationary_window, 0, MAX_STATIONARY_WINDOW)],
+            opt_unit_open_lo: [stationary_max_area_frac, max_area_frac],
         );
         ensure_omni!(
             self.min_confirm_hits >= 1,
             "{CTX}: min_confirm_hits must be >= 1, got {}",
             self.min_confirm_hits
         );
-        ensure_omni!(
-            self.stationary_radius_frac.is_finite() && (0.0..=0.5).contains(&self.stationary_radius_frac),
-            "{CTX}: stationary_radius_frac must be finite and in [0.0, 0.5], got {}",
-            self.stationary_radius_frac
-        );
-        ensure_omni!(
-            self.stationary_window <= MAX_STATIONARY_WINDOW,
-            "{CTX}: stationary_window ({}) exceeds maximum {MAX_STATIONARY_WINDOW}",
-            self.stationary_window
-        );
-        for (name, opt) in [
-            ("stationary_max_area_frac", self.stationary_max_area_frac),
-            ("max_area_frac", self.max_area_frac),
-        ] {
-            if let Some(max_area) = opt {
-                check_unit_open_lo_f32(CTX, name, max_area)?;
-            }
-        }
         ensure_omni!(
             self.log_odds_clamp.is_finite()
                 && self.log_odds_clamp > 0.0

@@ -122,11 +122,9 @@ impl SequenceAugmentConfig {
 
     /// Validates all scalar parameter ranges independent of an [`ActionSpace`].
     pub fn validate_params(&self) -> Result<()> {
-        use crate::world::{bail_cfg, check_closed_f32};
+        use crate::world::{check_closed_f32, ensure_cfg};
         for (i, g) in self.hsv.into_iter().enumerate() {
-            if !g.is_finite() || g < 0.0 {
-                bail_cfg!("augment hsv[{i}] must be finite and >= 0, got {g}");
-            }
+            ensure_cfg!(g.is_finite() && g >= 0.0, "augment hsv[{i}] must be finite and >= 0, got {g}");
         }
         for (name, v) in [
             ("augment flip_lr", self.flip_lr),
@@ -140,14 +138,16 @@ impl SequenceAugmentConfig {
             check_closed_f32(name, v, 0.0, 1.0)?;
         }
         let [cmin, cmax] = self.crop_scale;
-        if !cmin.is_finite() || !cmax.is_finite() || cmin <= 0.0 || cmin > cmax || cmax > 1.0 {
-            bail_cfg!("augment crop_scale must satisfy 0 < min <= max <= 1, got [{cmin}, {cmax}]");
-        }
-        if !self.translate_frac.is_finite() || !(0.0..1.0).contains(&self.translate_frac) {
-            bail_cfg!("augment translate_frac must be finite in [0, 1), got {}", self.translate_frac);
+        ensure_cfg!(
+            cmin.is_finite() && cmax.is_finite() && cmin > 0.0 && cmin <= cmax && cmax <= 1.0,
+            "augment crop_scale must satisfy 0 < min <= max <= 1, got [{cmin}, {cmax}]"
+        );
+        let tf = self.translate_frac;
+        if !tf.is_finite() || !(0.0..1.0).contains(&tf) {
+            crate::world::bail_cfg!("augment translate_frac must be finite in [0, 1), got {tf}");
         }
         if self.flip_lr > 0.0 && self.flip_action_map.is_none() {
-            bail_cfg!("augment flip_lr > 0 requires an explicit flip_action_map");
+            crate::world::bail_cfg!("augment flip_lr > 0 requires an explicit flip_action_map");
         }
         Ok(())
     }

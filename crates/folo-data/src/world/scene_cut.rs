@@ -11,7 +11,7 @@
 use crate::error::{DataError, Result};
 use crate::image::Image;
 use crate::world::dataset::WorldDataset;
-use crate::world::{bail_cfg, checked_rgb_bytes};
+use crate::world::{checked_rgb_bytes, ensure_cfg};
 
 /// Number of uniform bins per RGB channel (`0..=255` mapped via `val >> 4`).
 const HIST_BINS_PER_CHANNEL: usize = 16;
@@ -49,16 +49,12 @@ impl SceneCutConfig {
     /// Validates every threshold and cooldown field, returning [`DataError::Config`] on invalid input.
     pub fn validate(&self) -> Result<()> {
         for (name, v) in [("l1_threshold", self.l1_threshold), ("hist_threshold", self.hist_threshold)] {
-            if !v.is_finite() || v <= 0.0 || v > 1.0 {
-                bail_cfg!("scene cut {name} must be finite and in (0.0, 1.0], got {v}");
-            }
+            let ok = v.is_finite() && v > 0.0 && v <= 1.0;
+            ensure_cfg!(ok, "scene cut {name} must be finite and in (0.0, 1.0], got {v}");
         }
-        if !self.adaptive_ratio.is_finite() || self.adaptive_ratio < 1.0 {
-            bail_cfg!("scene cut adaptive_ratio must be finite and >= 1.0, got {}", self.adaptive_ratio);
-        }
-        if self.min_shot_len == 0 {
-            bail_cfg!("scene cut min_shot_len must be >= 1, got 0");
-        }
+        let r = self.adaptive_ratio;
+        ensure_cfg!(r.is_finite() && r >= 1.0, "scene cut adaptive_ratio must be finite and >= 1.0, got {r}");
+        ensure_cfg!(self.min_shot_len > 0, "scene cut min_shot_len must be >= 1, got 0");
         Ok(())
     }
 }
@@ -78,16 +74,17 @@ impl ShotSpan {
 }
 
 fn validate_rgb24(width: u32, height: u32, data: &[u8]) -> Result<usize> {
-    if width == 0 || height == 0 {
-        bail_cfg!("scene cut image must be non-empty, got {width}x{height}");
-    }
+    ensure_cfg!(width > 0 && height > 0, "scene cut image must be non-empty, got {width}x{height}");
     let need = checked_rgb_bytes(width, height)
         .ok_or_else(|| DataError::Config(format!("scene cut image dimensions overflow: {width}x{height}")))?;
     if (need as u64) > u64::MAX / 255 {
-        bail_cfg!("scene cut image byte size {need} exceeds 64-bit L1 accumulator bound");
+        crate::world::bail_cfg!("scene cut image byte size {need} exceeds 64-bit L1 accumulator bound");
     }
     if data.len() != need {
-        bail_cfg!("scene cut image buffer has {} bytes, expected {width}x{height}x3 ({need})", data.len());
+        crate::world::bail_cfg!(
+            "scene cut image buffer has {} bytes, expected {width}x{height}x3 ({need})",
+            data.len()
+        );
     }
     Ok(need / 3)
 }
@@ -96,7 +93,13 @@ fn validate_pair(a: &Image, b: &Image) -> Result<usize> {
     let pixels = validate_rgb24(a.width, a.height, &a.data)?;
     validate_rgb24(b.width, b.height, &b.data)?;
     if a.width != b.width || a.height != b.height {
-        bail_cfg!("scene cut image size mismatch: {}x{} vs {}x{}", a.width, a.height, b.width, b.height);
+        crate::world::bail_cfg!(
+            "scene cut image size mismatch: {}x{} vs {}x{}",
+            a.width,
+            a.height,
+            b.width,
+            b.height
+        );
     }
     Ok(pixels)
 }
@@ -208,7 +211,7 @@ impl SceneCutDetector {
             return Ok(None);
         };
         if width != prev_w || height != prev_h {
-            bail_cfg!("scene cut image size mismatch: {prev_w}x{prev_h} vs {width}x{height}");
+            crate::world::bail_cfg!("scene cut image size mismatch: {prev_w}x{prev_h} vs {width}x{height}");
         }
 
         let idx = self.s.frame_index;

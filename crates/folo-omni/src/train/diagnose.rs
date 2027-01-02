@@ -26,7 +26,7 @@ use super::trainer::step::{validate_dataset_classes, vision_batch_to_neg_one_ten
 use super::trainer::val::{
     U8_TO_ZERO_ONE, append_image_planar_lut, clip_detections_to_image, fit_frame, val_det_chunk_size,
 };
-use crate::error::{OmniError, Result, check_ge1, check_prob_f32, ensure_omni};
+use crate::error::{OmniError, Result, bail_omni, check_ge1, check_prob_f32, ensure_omni};
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniObjectiveConfig, frame_boxes_to_image_targets};
 
@@ -281,9 +281,7 @@ pub fn diagnose_omni_world_split(
     validate_dataset_classes("world box sidecar", &sidecar.classes, mcfg)?;
     let encode_for_vision = if mcfg.latent_space && !mcfg.pixel_perception {
         let Some(v) = vae else {
-            return Err(OmniError::Invalid(
-                "diagnose_omni_world_split: latent-space model requires a matching WorldVae".into(),
-            ));
+            bail_omni!("diagnose_omni_world_split: latent-space model requires a matching WorldVae");
         };
         Some(v)
     } else {

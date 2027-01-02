@@ -135,6 +135,18 @@ macro_rules! check_fields {
         $( $crate::error::check_unit_open_hi_f32($ctx, stringify!($f), $self.$f)?; )+
         $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
     }};
+    ($self:expr, $ctx:expr, range_f32: [$(($f:ident, $lo:expr, $hi:expr)),+ $(,)?] $(, $($rest:tt)*)?) => {{
+        $( $crate::error::check_range_f32($ctx, stringify!($f), $self.$f, $lo, $hi)?; )+
+        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
+    }};
+    ($self:expr, $ctx:expr, ge_f32: [$(($f:ident, $lo:expr)),+ $(,)?] $(, $($rest:tt)*)?) => {{
+        $( $crate::error::check_ge_f32($ctx, stringify!($f), $self.$f, $lo)?; )+
+        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
+    }};
+    ($self:expr, $ctx:expr, opt_unit_open_lo: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
+        $( if let Some(v) = $self.$f { $crate::error::check_unit_open_lo_f32($ctx, stringify!($f), v)?; } )+
+        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
+    }};
     ($self:expr, $ctx:expr, pos_f64: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
         $( $crate::error::check_pos_f64($ctx, stringify!($f), $self.$f)?; )+
         $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
@@ -150,6 +162,14 @@ macro_rules! check_fields {
 }
 
 pub(crate) use {bail_omni, builder_setters, check_fields, ensure_omni, pub_accessors};
+
+/// Convert a [`folo_world::WorldError`] into [`OmniError`], preserving [`OmniError::Invalid`].
+pub(crate) fn world_to_omni_err(err: folo_world::WorldError) -> OmniError {
+    match err {
+        folo_world::WorldError::Invalid(msg) => OmniError::Invalid(msg),
+        other => other.into(),
+    }
+}
 
 /// Convert an [`OmniError`] into a [`folo_world::WorldError`] for [`folo_world::WorldModel`] impls.
 pub(crate) fn omni_to_world_err(err: OmniError) -> folo_world::WorldError {
@@ -184,6 +204,19 @@ pub(crate) fn check_range_usize(ctx: &str, name: &str, v: usize, min: usize, max
     Ok(())
 }
 
+pub(crate) fn check_range_f32(ctx: &str, name: &str, v: f32, min: f32, max: f32) -> Result<()> {
+    ensure_omni!(
+        v.is_finite() && (min..=max).contains(&v),
+        "{ctx}: {name} must be finite in [{min}, {max}], got {v}"
+    );
+    Ok(())
+}
+
+pub(crate) fn check_ge_f32(ctx: &str, name: &str, v: f32, min: f32) -> Result<()> {
+    ensure_omni!(v.is_finite() && v >= min, "{ctx}: {name} must be finite and >= {min}, got {v}");
+    Ok(())
+}
+
 macro_rules! def_check_float {
     ($($(#[$meta:meta])* $name:ident($ty:ty, $desc:literal, |$v:ident| $pred:expr);)+) => {
         $(
@@ -203,7 +236,7 @@ def_check_float! {
     check_unit_open_lo_f32(f32, "in (0.0, 1.0]", |v| v > 0.0 && v <= 1.0);
     check_unit_open_hi_f32(f32, "in [0.0, 1.0)", |v| (0.0..1.0).contains(&v));
     #[cfg(not(target_arch = "wasm32"))] check_pos_f64(f64, "> 0.0", |v| v > 0.0);
-    #[cfg(not(target_arch = "wasm32"))] check_nonneg_f64(f64, ">= 0.0", |v| v >= 0.0);
+    check_nonneg_f64(f64, ">= 0.0", |v| v >= 0.0);
     #[cfg(not(target_arch = "wasm32"))] check_unit_open_lo_f64(f64, "in (0.0, 1.0]", |v| v > 0.0 && v <= 1.0);
 }
 

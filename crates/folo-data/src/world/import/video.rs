@@ -9,7 +9,7 @@ use crate::world::import::writer::{StagedEpisode, sanitize_episode_id, write_wor
 use crate::world::import::{
     WorldImportConfig, WorldImportReport, collect_image_files, passive_action_space, passive_transitions,
 };
-use crate::world::{bail_cfg, bail_fmt, guard_io};
+use crate::world::{bail_cfg, bail_fmt, ensure_cfg, guard_io};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,14 +31,15 @@ impl VideoImportConfig {
     pub fn validate(&self) -> Result<()> {
         self.import.validate()?;
         if let Some(len) = self.episode_len {
-            if len < 2 {
-                bail_cfg!("episode_len must be >= 2 frames, got {len}");
-            }
-            if self.chunk_overlap >= len - 1 {
-                bail_cfg!("chunk_overlap ({}) must be < episode_len - 1 ({})", self.chunk_overlap, len - 1);
-            }
-        } else if self.chunk_overlap > 0 {
-            bail_cfg!("chunk_overlap requires episode_len to be set");
+            ensure_cfg!(len >= 2, "episode_len must be >= 2 frames, got {len}");
+            ensure_cfg!(
+                self.chunk_overlap < len - 1,
+                "chunk_overlap ({}) must be < episode_len - 1 ({})",
+                self.chunk_overlap,
+                len - 1
+            );
+        } else {
+            ensure_cfg!(self.chunk_overlap == 0, "chunk_overlap requires episode_len to be set");
         }
         if self.chunk_overlap > 0 && (self.import.val_fraction > 0.0 || self.import.test_fraction > 0.0) {
             bail_cfg!(
@@ -63,12 +64,8 @@ pub fn chunk_episode_ranges(
     episode_len: usize,
     overlap: usize,
 ) -> Result<Vec<(usize, usize)>> {
-    if num_frames < 2 {
-        bail_cfg!("cannot chunk {num_frames} frames (need >= 2)");
-    }
-    if episode_len < 2 {
-        bail_cfg!("episode_len must be >= 2, got {episode_len}");
-    }
+    ensure_cfg!(num_frames >= 2, "cannot chunk {num_frames} frames (need >= 2)");
+    ensure_cfg!(episode_len >= 2, "episode_len must be >= 2, got {episode_len}");
     if overlap >= episode_len - 1 {
         bail_cfg!("chunk_overlap ({overlap}) must be < episode_len - 1 ({})", episode_len - 1);
     }

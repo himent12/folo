@@ -135,9 +135,43 @@ impl TimeSchedule {
 }
 
 /// Canonical bit pattern for finite `f32` plan keys (normalizes `-0.0` to `+0.0`).
+#[doc(hidden)]
 #[inline]
-pub(crate) fn canonical_f32_bits(v: f32) -> u32 {
+pub fn canonical_f32_bits(v: f32) -> u32 {
     if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+}
+
+/// Validate codec compatibility and `[B, C_z, H, W]` / `[B, C_z * L, H, W]` shapes for ODE sampling,
+/// returning batch size `B`.
+#[doc(hidden)]
+pub fn validate_sampler_inputs<W: WorldModel + ?Sized>(
+    model: &W,
+    context: &Tensor,
+    z0: &Tensor,
+    cfg: &SampleConfig,
+    caller: &str,
+) -> Result<usize> {
+    cfg.validate_for_codec(model.codec())?;
+    let c_z = model.codec().latent_channels();
+    invalid_if!(
+        c_z != model.config().latent_channels,
+        "{caller}: codec latent_channels ({c_z}) != model.config().latent_channels ({})",
+        model.config().latent_channels
+    );
+    invalid_if!(
+        model.config().latent_space && model.codec().is_pixel_identity(),
+        "{caller}: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec"
+    );
+    let expected_ctx_c = c_z * model.config().context_len;
+    let (b, cz, hz, wz) = expect_dims!(z0, dims4, "{caller}: z0 must be [B, {c_z}, H, W]")?;
+    invalid_if!(cz != c_z, "{caller}: z0 must have {c_z} latent channels, got {cz}");
+    let (bc, cc, hc, wc) =
+        expect_dims!(context, dims4, "{caller}: context must be [B, {expected_ctx_c}, H, W]")?;
+    invalid_if!(
+        (bc, cc, hc, wc) != (b, expected_ctx_c, hz, wz),
+        "{caller}: z0 [{b}, {c_z}, {hz}, {wz}] incompatible with context [{bc}, {cc}, {hc}, {wc}] (expected {expected_ctx_c} context channels)"
+    );
+    Ok(b)
 }
 
 /// Configuration for [`sample_next_frame`] and [`sample_next_frame_from_noise`].
@@ -315,26 +349,8 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
     memory: Option<&Tensor>,
     cfg: &SampleConfig,
 ) -> Result<SampleOutput> {
-    cfg.validate_for_codec(model.codec())?;
-    let c_z = model.codec().latent_channels();
-    invalid_if!(
-        c_z != model.config().latent_channels,
-        "sample_next_frame: codec latent_channels ({c_z}) != model.config().latent_channels ({})",
-        model.config().latent_channels
-    );
-    invalid_if!(
-        model.config().latent_space && model.codec().is_pixel_identity(),
-        "sample_next_frame: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec via LatentFlowWorldModel"
-    );
-    let expected_ctx_c = c_z * model.config().context_len;
-    let (b, cz, hz, wz) = expect_dims!(z0, dims4, "sample_next_frame: z0 must be [B, {c_z}, H, W]")?;
-    invalid_if!(cz != c_z, "sample_next_frame: z0 must have {c_z} latent channels, got {cz}");
-    let (bc, cc, hc, wc) =
-        expect_dims!(context, dims4, "sample_next_frame: context must be [B, {expected_ctx_c}, H, W]")?;
-    invalid_if!(
-        (bc, cc, hc, wc) != (b, expected_ctx_c, hz, wz),
-        "sample_next_frame: z0 [{b}, {c_z}, {hz}, {wz}] incompatible with context [{bc}, {cc}, {hc}, {wc}] (expected {expected_ctx_c} context channels)"
-    );
+    let b = validate_sampler_inputs(model, context, z0, cfg, "sample_next_frame")?;
+    let (_, _, hz, wz) = z0.dims4()?;
 
     let device = z0.device();
     let dtype = z0.dtype();

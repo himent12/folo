@@ -7,7 +7,7 @@ use folo_data::world::DoneFlag;
 use folo_world::codec::{neg_one_tensor_to_image_checked, tensor_all_finite};
 use folo_world::neg_one_tensor_to_image;
 
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, bail_omni, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid};
 
 use super::super::helpers::{
@@ -339,12 +339,7 @@ impl BatchedOmniStep {
 
     /// Download and convert all `B` decoded RGB frames in a single CPU transfer.
     pub fn frame_images(&self) -> Result<Vec<Image>> {
-        let Some(ref frames) = self.frames else {
-            return Err(OmniError::Invalid(
-                "BatchedOmniStep::frame_images: frames were not decoded (use step_batch or decode_latents)"
-                    .into(),
-            ));
-        };
+        let frames = self.require_frames_tensor("frame_images")?;
         check_wasm_gpu_readback(frames.device(), "BatchedOmniStep::frame_images")?;
         tensor_neg_one_batch_to_images(frames, "BatchedOmniStep::frame_images")
     }
@@ -363,12 +358,17 @@ impl BatchedOmniStep {
         Ok(Some(to_cpu_f32_vec(t)?))
     }
 
-    fn require_frames(&self, caller: &str, branch: usize) -> Result<&Tensor> {
+    fn require_frames_tensor(&self, caller: &str) -> Result<&Tensor> {
         let Some(ref frames) = self.frames else {
-            return Err(OmniError::Invalid(format!(
+            bail_omni!(
                 "BatchedOmniStep::{caller}: frames were not decoded (use step_batch or decode_latents)"
-            )));
+            );
         };
+        Ok(frames)
+    }
+
+    fn require_frames(&self, caller: &str, branch: usize) -> Result<&Tensor> {
+        let frames = self.require_frames_tensor(caller)?;
         let (b, c, _, _) = expect_dims!(frames, dims4, "BatchedOmniStep::{caller}: expected [B, 3, H, W]")?;
         ensure_omni!(c == 3, "BatchedOmniStep::{caller}: expected 3 channels, got {c}");
         ensure_omni!(branch < b, "BatchedOmniStep::{caller}: branch {branch} out of range 0..{b}");
