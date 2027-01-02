@@ -288,12 +288,14 @@ def load_coco_res_quiet(coco_gt, dets):
         return coco_gt.loadRes(dets) if len(dets) else load_coco_quiet({**coco_gt.dataset, "annotations": []})
 
 
-def run_cocoeval_quiet(coco_gt, dets, *, quiet: bool = True):
-    """Run bbox `COCOeval` (evaluate + accumulate + summarize), optionally muting stdout."""
+def run_cocoeval_quiet(coco_gt, dets, *, iou_type: str = "bbox", quiet: bool = True, summarize: bool = True, allow_empty: bool = False):
+    """Run `COCOeval` (evaluate + accumulate + optional summarize), optionally muting stdout."""
     from pycocotools.cocoeval import COCOeval
     with contextlib.redirect_stdout(io.StringIO()) if quiet else contextlib.nullcontext():
-        ev = COCOeval(coco_gt, coco_gt.loadRes(dets), "bbox")
-        ev.evaluate(); ev.accumulate(); ev.summarize()
+        dt = load_coco_res_quiet(coco_gt, dets) if allow_empty else coco_gt.loadRes(dets)
+        ev = COCOeval(coco_gt, dt, iou_type)
+        ev.evaluate(); ev.accumulate()
+        if summarize: ev.summarize()
     return ev
 
 

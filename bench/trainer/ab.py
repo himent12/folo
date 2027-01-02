@@ -16,8 +16,7 @@ _ft = lambda ft: ((ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 1e7
 
 
 def _win_cpu(proc: subprocess.Popen | None = None) -> float | None:
-    if sys.platform != "win32":
-        return None
+    if sys.platform != "win32": return None
     from ctypes import wintypes
     if proc is None:
         i, k, u = (wintypes.FILETIME() for _ in range(3))
@@ -39,30 +38,25 @@ def run(cmd: list[str], log: Path) -> dict:
     return row
 
 
+def _json_lines(path: Path):
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not (s := line.strip()).startswith("{"): continue
+        try: yield json.loads(s)
+        except json.JSONDecodeError: continue
+
+
 def train_row(run_dir: Path) -> dict:
     last_step, durations = {}, {}
-    for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines():
-        try:
-            r = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if r.get("event") == "step":
-            last_step[r["epoch"]] = r["imgs_per_s"]
-        elif r.get("event") == "epoch":
-            durations[r["epoch"]] = r["duration_s"]
+    for r in _json_lines(run_dir / "metrics.jsonl"):
+        if r.get("event") == "step": last_step[r["epoch"]] = r["imgs_per_s"]
+        elif r.get("event") == "epoch": durations[r["epoch"]] = r["duration_s"]
     epochs = sorted(last_step)
     return {"train_img_s": [round(last_step[e], 1) for e in epochs], "epoch_s": [round(durations.get(e, float("nan")), 2) for e in epochs]}
 
 
 def val_row(log: Path) -> dict:
     out = {}
-    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not (s := line.strip()).startswith("{"):
-            continue
-        try:
-            r = json.loads(s)
-        except json.JSONDecodeError:
-            continue
+    for r in _json_lines(log):
         out.update({k: r[k] for k in ("seconds", "images", "imgs_per_s", "map50", "map50_95") if k in r})
         if isinstance(r.get("metrics"), dict):
             out.update({k: r["metrics"][k] for k in ("map50", "map50_95") if k in r["metrics"]})
@@ -79,27 +73,21 @@ def main() -> int:
         ("--keep", {"action": "store_true", "help": "keep the run folders (default: only logs and metrics)"}),
         ("--json", {"type": Path, "help": "also write every row to this JSON file"}),
     ), __doc__, head, raw=True)
-    bins = [b.split("=", 1) for b in args.bin]
+    bins, rows = [b.split("=", 1) for b in args.bin], []
     args.out.mkdir(parents=True, exist_ok=True)
-    rows = []
     for r in range(args.rounds):
         for name, path in bins:
-            tag = f"{name}-r{r}"
-            log = args.out / f"{tag}.log"
+            tag, log = f"{name}-r{r}", args.out / f"{name}-r{r}.log"
             if args.kind == "train":
-                run_dir = args.out / tag
-                shutil.rmtree(run_dir, ignore_errors=True)
+                run_dir = args.out / tag; shutil.rmtree(run_dir, ignore_errors=True)
                 row = {"bin": name, "round": r, **run([path, "train", *rest, "--project", str(args.out), "--name", tag, "--json", "--json-events", "epoch"], log)}
                 if row["exit"] == 0:
-                    row.update(train_row(run_dir))
-                    shutil.copy(run_dir / "metrics.jsonl", args.out / f"{tag}.metrics.jsonl")
-                if not args.keep:
-                    shutil.rmtree(run_dir, ignore_errors=True)
+                    row.update(train_row(run_dir)); shutil.copy(run_dir / "metrics.jsonl", args.out / f"{tag}.metrics.jsonl")
+                if not args.keep: shutil.rmtree(run_dir, ignore_errors=True)
             else:
                 row = {"bin": name, "round": r, **run([path, "val", *rest, "--json"], log)}
                 row.update(val_row(log))
-            rows.append(row)
-            print(json.dumps(row), flush=True)
+            rows.append(row); print(json.dumps(row), flush=True)
     print()
     show = lambda name, vals, unit: print(fmt_median_range(name, vals, unit, best=True, nd=1))
     for name, _ in bins:
@@ -111,8 +99,7 @@ def main() -> int:
         show(f"{name} process wall", [r["wall_s"] for r in mine], "s")
         if others := [r["cores_others"] for r in mine if "cores_others" in r]:
             show(f"{name} cores used by other processes", others, "cores")
-    if args.json:
-        args.json.write_text(json.dumps(rows, indent=1))
+    if args.json: args.json.write_text(json.dumps(rows, indent=1))
     return 0 if all(r["exit"] == 0 for r in rows) else 1
 
 

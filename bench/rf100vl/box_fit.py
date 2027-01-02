@@ -41,8 +41,7 @@ class Scene:
     def __init__(self, gt: dict, dets: list[dict], imgsz: int = 640):
         gt = scoring._truth(gt)
         dets = scoring._check(gt, dets)
-        if any(a["iscrowd"] for a in gt["annotations"]):
-            raise ValueError("crowd boxes are not supported")
+        if any(a["iscrowd"] for a in gt["annotations"]): raise ValueError("crowd boxes are not supported")
         images = sorted(gt["images"], key=lambda im: im["id"])
         image, cat = {im["id"]: i for i, im in enumerate(images)}, {c: i for i, c in enumerate(sorted(c["id"] for c in gt["categories"]))}
         self.cats, scale = len(cat), np.array([imgsz / max(im["width"], im["height"]) for im in images])
@@ -67,11 +66,9 @@ class Scene:
         box, score = self.box if box is None else box, self.score if score is None else score
         out, level = np.full((len(IOUS), len(score)), -1), np.arange(len(IOUS))
         for key, rows in self.found.items():
-            if (objects := self.objects.get(key)) is None:
-                continue
+            if (objects := self.objects.get(key)) is None: continue
             rows = rows[np.argsort(-score[rows], kind="stable")]
-            iou = iou_matrix(box[rows], self.t_box[objects])
-            free = np.ones((len(IOUS), len(objects)), dtype=bool)
+            iou, free = iou_matrix(box[rows], self.t_box[objects]), np.ones((len(IOUS), len(objects)), dtype=bool)
             for r in np.flatnonzero(iou.max(axis=1) >= IOUS[0]):
                 open_to = np.where(free & (iou[r] >= IOUS[:, None]), iou[r], -1.0)
                 best = len(objects) - 1 - open_to[:, ::-1].argmax(axis=1)  # COCO takes the last of equal overlaps
@@ -172,16 +169,13 @@ def averaged(a: Scene, b: Scene) -> dict:
     A box without a partner keeps its place and half its score."""
     box, other = a.box.copy(), np.zeros(len(a.score))
     for key, rows in a.found.items():
-        if (theirs := b.found.get(key)) is None:
-            continue
+        if (theirs := b.found.get(key)) is None: continue
         iou = iou_matrix(a.box[rows], b.box[theirs])
         for r in np.argsort(-a.score[rows], kind="stable"):  # each box has one partner, and better boxes choose first
-            if iou[r, best := int(iou[r].argmax())] < PARTNER:
-                continue
+            if iou[r, best := int(iou[r].argmax())] < PARTNER: continue
             mine, partner = a.box[rows[r]], b.box[theirs[best]]
             low, high = (mine[:2] + partner[:2]) / 2, (mine[:2] + mine[2:] + partner[:2] + partner[2:]) / 2
-            box[rows[r]], other[rows[r]] = np.concatenate([low, high - low]), b.score[theirs[best]]
-            iou[:, best] = -1
+            box[rows[r]], other[rows[r]], iou[:, best] = np.concatenate([low, high - low]), b.score[theirs[best]], -1
     score, ap = (a.score + other) / 2, float(a.ap.mean())
     return {name: float(a.ap_by_iou(a.matched(bx, s), s).mean()) - ap for name, bx, s in (("boxes", box, None), ("confidence", None, score), ("both", box, score))}
 
@@ -196,10 +190,8 @@ def gain(a: Scene, b: Scene) -> dict:
 def load(folder: Path, row: dict, gt: dict) -> Scene:
     """The saved boxes of a finished job. They must give the AP that its result has."""
     path = folder / "predictions.json.gz"
-    if not path.is_file():
-        raise SystemExit(f"{path} is missing; only runs that kept their boxes can be explained")
-    with gzip.open(path, "rt", encoding="utf-8") as f:
-        scene = Scene(gt, json.load(f), row["identity"]["test"]["imgsz"])
+    if not path.is_file(): raise SystemExit(f"{path} is missing; only runs that kept their boxes can be explained")
+    with gzip.open(path, "rt", encoding="utf-8") as f: scene = Scene(gt, json.load(f), row["identity"]["test"]["imgsz"])
     if np.abs(scene.ap - np.array(row["ap_by_iou"])).max() > 1e-9:
         raise SystemExit(f"{path} gives AP {scene.ap.mean():.6f}, its result.json {row['metrics']['ap']:.6f}; the boxes, the result or the labels were changed")
     return scene
@@ -259,22 +251,17 @@ def main(argv: list[str] | None = None) -> int:
     names = [d.name for d in suite.select(args.datasets)] if args.datasets else done
     if missing := [n for n in names if n not in done or n not in suite.datasets]:
         raise SystemExit(f"not finished for every variant, or not a dataset of the suite: {', '.join(missing)}")
-    if not names:
-        raise SystemExit("no dataset is finished for every variant")
+    if not names: raise SystemExit("no dataset is finished for every variant")
     data = {"datasets": names, "losses": {v: {} for v in variants}, "pairs": [{"variants": [a, b], "by_dataset": {}} for i, a in enumerate(variants) for b in variants[i + 1:]]}
     for n in names:
         gt = read_json(suite.datasets[n].truth(args.data))
         scenes = {v: load(args.results / v / n, results[v][n], gt) for v in variants}
-        for v, scene in scenes.items():
-            data["losses"][v][n] = losses(scene)
+        for v, scene in scenes.items(): data["losses"][v][n] = losses(scene)
         for pair in data["pairs"]:
             a, b = (scenes[v] for v in pair["variants"])
             pair["by_dataset"][n] = {**shared(a, b), "gain": gain(a, b)}
-    if args.json:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        write_json_atomic(args.json, data, indent=1)
-    print(markdown(data, suite.datasets))
-    return 0
+    if args.json: args.json.parent.mkdir(parents=True, exist_ok=True); write_json_atomic(args.json, data, indent=1)
+    print(markdown(data, suite.datasets)); return 0
 
 
 if __name__ == "__main__":

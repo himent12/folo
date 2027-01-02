@@ -1,31 +1,20 @@
 """Weighted match records against COCOeval on sets whose drawn images are really copied."""
 
-import contextlib
-import io
-import itertools
-import pickle
-import sys
+import contextlib, io, itertools, pickle, sys
 from pathlib import Path
 from unittest.mock import patch
-
 import numpy as np
 
 FUSION_DIR = Path(__file__).resolve().parent
 sys.path[:0] = [str(FUSION_DIR), str(FUSION_DIR.parent)]
 from _common import load_coco_quiet, run_cocoeval_quiet  # noqa: E402
 from _test_support import TempDirCase  # noqa: E402
-import bootstrap  # noqa: E402
-import coco  # noqa: E402
+import bootstrap, coco  # noqa: E402
 
 HIT, NEAR, AWAY = 10, 13, 200  # x of a 20 px box: on the first object, IoU 0.74 with it, on nothing
-
-
-def truth(image, x=HIT, category=1, crowd=0):
-    return {"image_id": image, "category_id": category, "bbox": [x, 10, 20, 20], "area": 400, "iscrowd": crowd}
-
-
-def detection(image, x, score, category=1):
-    return [image, x, 10, 20, 20, score, category]
+def truth(image, x=HIT, category=1, crowd=0): return {"image_id": image, "category_id": category, "bbox": [x, 10, 20, 20], "area": 400, "iscrowd": crowd}
+def detection(image, x, score, category=1): return [image, x, 10, 20, 20, score, category]
+def weighted(records, weights): return coco.ap_from_records(records, np.array(weights), bootstrap.REC_THRS)
 
 
 def evaluate(images, truths, detections):
@@ -35,10 +24,6 @@ def evaluate(images, truths, detections):
     gt = load_coco_quiet({"info": {}, "images": [{"id": new} for new, _ in copies], "categories": [{"id": 1}, {"id": 2}],
                           "annotations": [{**t, "id": k} for k, t in enumerate(annotations, 1)]})
     return run_cocoeval_quiet(gt, np.array([[new, *d[1:]] for new, old in copies for d in detections if d[0] == old], dtype=float))
-
-
-def weighted(records, weights):
-    return coco.ap_from_records(records, np.array(weights), bootstrap.REC_THRS)
 
 
 class MatchRecordTests(TempDirCase):
@@ -121,33 +106,21 @@ class MatchRecordTests(TempDirCase):
             for prefix, saved in (("new", records), ("old", old)):
                 (self.root / f"{prefix}{name}.pkl").write_bytes(pickle.dumps((saved, positions)))
 
-        save("", [1, 2, 3, 4])
-        save("-more-images", [1, 2, 3, 4, 5])
+        save("", [1, 2, 3, 4]); save("-more-images", [1, 2, 3, 4, 5])
         same = "diff +0.0000  95% [+0.0000, +0.0000]"
         out, err = self.bootstrap("new", "new")
-        self.assertIn(same, out)
-        self.assertEqual(err, "")
+        self.assertIn(same, out); self.assertEqual(err, "")
         out, err = self.bootstrap("old", "old")
-        self.assertIn(same, out)
-        self.assertRegex(err, "^warning: old, old: saved before .* may be off")
+        self.assertIn(same, out); self.assertRegex(err, "^warning: old, old: saved before .* may be off")
         # The same predictions would seem to differ, because the two kinds order repeated ties differently.
         for names, error in [(("new", "old"), "^old: .* cannot be compared"), (("old", "new"), "^old: .* cannot be compared"),
                              (("new", "new-more-images"), "^new-more-images: .* other images than those of new$")]:
-            with self.subTest(names=names), self.assertRaisesRegex(SystemExit, error):
-                self.bootstrap(*names)
+            with self.subTest(names=names), self.assertRaisesRegex(SystemExit, error): self.bootstrap(*names)
 
 
 class InProcess:
     """Runs the bootstrap workers in the test process."""
-
-    def __init__(self, _workers, initializer, initargs):
-        initializer(*initargs)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        return False
-
-    def map(self, function, items, chunksize):
-        return map(function, items)
+    def __init__(self, _workers, initializer, initargs): initializer(*initargs)
+    def __enter__(self): return self
+    def __exit__(self, *_): return False
+    def map(self, function, items, chunksize): return map(function, items)

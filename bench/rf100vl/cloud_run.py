@@ -108,8 +108,7 @@ def script(*, variants: str, datasets: str, index: int, count: int, work: str, d
            max_hours: float | None = None, on_exit: str | None = None) -> str:
     word = r"[A-Za-z0-9._-]+"
     for what, value, pattern in (("--folo-version", version, word), ("--ref", ref, r"[A-Za-z0-9._/-]+"), ("--repo", repo, f"{word}/{word}")):
-        if not re.fullmatch(pattern, value):
-            raise SystemExit(f"{what} {value!r} is not usable")
+        if not re.fullmatch(pattern, value): raise SystemExit(f"{what} {value!r} is not usable")
     for what, value in (("--work", work), ("--data-dir", data)):
         # These go inside double quotes in the script, where ${...} defaults stay editable.
         if not re.fullmatch(r"/[A-Za-z0-9._/ -]*", value) or not value.strip("/"):
@@ -117,8 +116,8 @@ def script(*, variants: str, datasets: str, index: int, count: int, work: str, d
     # `timeout 0` would mean no limit at all.
     if max_hours is not None and not (math.isfinite(max_hours) and round(max_hours * 3600) >= 1):
         raise SystemExit("--max-hours must be a number of at least one second")
-    run = shlex.join([f"--variants={variants}", f"--datasets={datasets}", f"--shard={index}/{count}"])
-    values = {"INDEX": index, "COUNT": count, "NAME": f"rf100vl-{index}-of-{count}", "RUN": run,
+    values = {"INDEX": index, "COUNT": count, "NAME": f"rf100vl-{index}-of-{count}",
+              "RUN": shlex.join([f"--variants={variants}", f"--datasets={datasets}", f"--shard={index}/{count}"]),
               "WORK": work.rstrip("/"), "DATA": data.rstrip("/"), "VERSION": version, "REF": ref, "REPO": repo,
               # SIGTERM makes the runner stop folo cleanly, so the time limit loses at most one epoch.
               "LIMIT": f"timeout --signal=TERM --kill-after=300 {round(max_hours * 3600)} " if max_hours else "",
@@ -142,15 +141,13 @@ def _members(source: Path):
     """(variant, dataset, file name, reader) of every result file in a folder or a .tgz."""
     if source.is_dir():
         for path in sorted(source.glob("*/*/*")):
-            if path.name in KEPT:
-                yield (*path.parts[-3:], path.read_bytes)
+            if path.name in KEPT: yield (*path.parts[-3:], path.read_bytes)
         return
     # Members are read one by one and never unpacked, so a path inside the archive cannot escape.
     with tarfile.open(source, "r:*") as tar:
         for m in tar:
             parts = Path(m.name).parts
-            if m.isfile() and len(parts) == 3 and parts[-1] in KEPT:
-                yield (*parts, lambda m=m: tar.extractfile(m).read())
+            if m.isfile() and len(parts) == 3 and parts[-1] in KEPT: yield (*parts, lambda m=m: tar.extractfile(m).read())
 
 
 def _scores(row: dict) -> dict:
@@ -159,8 +156,7 @@ def _scores(row: dict) -> dict:
 
 
 def _same_boxes(mine: Path, theirs: bytes | None) -> bool:
-    if theirs is None or not mine.is_file() or (here := mine.read_bytes()) == theirs:
-        return True
+    if theirs is None or not mine.is_file() or (here := mine.read_bytes()) == theirs: return True
     return gzip.decompress(here) == gzip.decompress(theirs)  # two versions of zlib pack the same boxes differently
 
 
@@ -168,21 +164,17 @@ def merge(suite: Suite, sources: list[Path], into: Path) -> dict[str, int]:
     """Copy finished results together. Two different results of one job are an error."""
     count = {"added": 0, "already there": 0}
     for source in sources:
-        if not source.exists():
-            raise SystemExit(f"{source} does not exist")
+        if not source.exists(): raise SystemExit(f"{source} does not exist")
         found: dict[tuple[str, str], dict[str, bytes]] = {}
         for variant, dataset, name, read in _members(source):
             if dataset not in suite.datasets or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", variant):
                 raise SystemExit(f"{source}: {variant}/{dataset} is not an RF100-VL result")
             files = found.setdefault((variant, dataset), {})
-            if name in files:
-                raise SystemExit(f"{source} holds {variant}/{dataset}/{name} twice")
+            if name in files: raise SystemExit(f"{source} holds {variant}/{dataset}/{name} twice")
             files[name] = read()
-        if not any("result.json" in files for files in found.values()):
-            raise SystemExit(f"{source} has no results")
+        if not any("result.json" in files for files in found.values()): raise SystemExit(f"{source} has no results")
         for (variant, dataset), files in sorted(found.items()):
-            if "result.json" not in files:
-                continue  # interrupted between the test and its score
+            if "result.json" not in files: continue  # interrupted between the test and its score
             row = json.loads(files["result.json"])
             if row.get("format") != RESULT_FORMAT or (row["variant"], row["dataset"]) != (variant, dataset):
                 raise SystemExit(f"{source}: {variant}/{dataset}/result.json is not a result of that job")
@@ -200,8 +192,7 @@ def merge(suite: Suite, sources: list[Path], into: Path) -> dict[str, int]:
             if boxes := files.get("predictions.json.gz"):
                 (home / "predictions.json.gz.tmp").write_bytes(boxes)
                 os.replace(home / "predictions.json.gz.tmp", home / "predictions.json.gz")
-            write_json_atomic(home / "result.json", row, indent=1)
-            count["added"] += 1
+            write_json_atomic(home / "result.json", row, indent=1); count["added"] += 1
     return count
 
 
@@ -222,28 +213,21 @@ def main(argv: list[str] | None = None) -> int:
     add_args(sub.add_parser("merge", help="combine results from several machines"), [
         ("--into", {"type": Path, "required": True}), ("sources", {"type": Path, "nargs": "+", "help": ".tgz files or result folders"}),
     ])
-    args = ap.parse_args(argv)
-    suite = load_suite()
+    args, suite = ap.parse_args(argv), load_suite()
     if args.command == "merge":
-        print(", ".join(f"{n} {what}" for what, n in merge(suite, args.sources, args.into).items()))
-        return 0
+        print(", ".join(f"{n} {what}" for what, n in merge(suite, args.sources, args.into).items())); return 0
     chosen, datasets = choose(load_variants(VARIANTS), args.variants), suite.select(args.datasets)
-    if not 1 <= args.shards <= len(datasets):
-        raise SystemExit(f"--shards must be 1 to {len(datasets)} for these datasets")
-    if args.command == "plan" and args.images_per_second is not None and not 0 < args.images_per_second < math.inf:
-        raise SystemExit("--images-per-second must be above 0")
+    if not 1 <= args.shards <= len(datasets): raise SystemExit(f"--shards must be 1 to {len(datasets)} for these datasets")
     if args.command == "plan":
-        print(plan(suite, chosen, datasets, args.shards, args.images_per_second))
-        return 0
-    if not 0 <= args.shard < args.shards:
-        raise SystemExit(f"--shard must be 0 to {args.shards - 1}")
+        if args.images_per_second is not None and not 0 < args.images_per_second < math.inf: raise SystemExit("--images-per-second must be above 0")
+        print(plan(suite, chosen, datasets, args.shards, args.images_per_second)); return 0
+    if not 0 <= args.shard < args.shards: raise SystemExit(f"--shard must be 0 to {args.shards - 1}")
     text = script(variants=args.variants, datasets=args.datasets, index=args.shard, count=args.shards, work=args.work, data=args.data_dir,
                   version=args.folo_version, ref=args.ref, repo=args.repo, max_hours=args.max_hours, on_exit=args.on_exit)
     # Bash needs LF line ends, also when this runs on Windows.
     out = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", newline="\n") if hasattr(sys.stdout, "buffer") else sys.stdout
     out.write(text); out.flush()
-    if out is not sys.stdout:
-        out.detach()
+    if out is not sys.stdout: out.detach()
     return 0
 
 

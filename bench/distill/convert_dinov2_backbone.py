@@ -71,11 +71,9 @@ _TIMM_POST_KEYS = (
 
 def _to_f32_array(x: Any) -> np.ndarray:
     """Convert a NumPy array or torch.Tensor into a contiguous little-endian float32 ndarray."""
-    if not isinstance(x, np.ndarray) and hasattr(x, "detach"):
-        x = x.detach().cpu().float().numpy()
+    if not isinstance(x, np.ndarray) and hasattr(x, "detach"): x = x.detach().cpu().float().numpy()
     arr = np.asarray(x, dtype="<f4")
-    if not np.all(np.isfinite(arr)):
-        raise ValueError("Input tensor contains NaN or Inf values")
+    if not np.all(np.isfinite(arr)): raise ValueError("Input tensor contains NaN or Inf values")
     return np.ascontiguousarray(arr, dtype="<f4")
 
 
@@ -89,19 +87,14 @@ def _cubic_keys_weight(t: np.ndarray, a: float = -0.5) -> np.ndarray:
 
 def bicubic_matrix_1d(src_len: int, dst_len: int) -> np.ndarray:
     """1-D bicubic (`align_corners=False`, Keys `a=-0.5`) resampling matrix `[dst_len, src_len]`."""
-    if src_len < 1 or dst_len < 1:
-        raise ValueError(f"Invalid lengths ({src_len}, {dst_len})")
-    if src_len == dst_len:
-        return np.eye(src_len, dtype=np.float64)
+    if src_len < 1 or dst_len < 1: raise ValueError(f"Invalid lengths ({src_len}, {dst_len})")
+    if src_len == dst_len: return np.eye(src_len, dtype=np.float64)
     mat, scale = np.zeros((dst_len, src_len), dtype=np.float64), src_len / float(dst_len)
     for y in range(dst_len):
-        pos = (y + 0.5) * scale - 0.5
-        c = math.floor(pos)
+        pos = (y + 0.5) * scale - 0.5; c = math.floor(pos)
         ks = np.array([c - 1, c, c + 1, c + 2], dtype=np.int64)
-        ws = _cubic_keys_weight(pos - ks)
-        ws /= ws.sum()
-        for k, w in zip(ks, ws):
-            mat[y, int(min(max(k, 0), src_len - 1))] += float(w)
+        ws = _cubic_keys_weight(pos - ks); ws /= ws.sum()
+        for k, w in zip(ks, ws): mat[y, int(min(max(k, 0), src_len - 1))] += float(w)
     return mat
 
 
@@ -113,57 +106,38 @@ def resample_patch_embed(weight: np.ndarray, target_size: int | tuple[int, int])
     for every `14×14` patch `X`.
     """
     w = _to_f32_array(weight)
-    if w.ndim != 4:
-        raise ValueError(f"patch_embed weight must be 4-D [Cout, Cin, kh, kw], got {w.shape}")
+    if w.ndim != 4: raise ValueError(f"patch_embed weight must be 4-D [Cout, Cin, kh, kw], got {w.shape}")
     th, tw = (target_size, target_size) if isinstance(target_size, int) else target_size
-    if th < 1 or tw < 1:
-        raise ValueError(f"Target patch size must be positive, got {(th, tw)}")
+    if th < 1 or tw < 1: raise ValueError(f"Target patch size must be positive, got {(th, tw)}")
     _, _, kh, kw = w.shape
-    if (kh, kw) == (th, tw):
-        return w
-
-    def _op(src: int, dst: int) -> np.ndarray:
-        if dst == src: return np.eye(src, dtype=np.float64)
-        return np.linalg.pinv(bicubic_matrix_1d(src, dst)).T if dst > src else bicubic_matrix_1d(dst, src).T
-
-    return np.ascontiguousarray(np.einsum("ai,ocij,bj->ocab", _op(kh, th), w.astype(np.float64), _op(kw, tw)), dtype="<f4")
+    if (kh, kw) == (th, tw): return w
+    op = lambda src, dst: np.eye(src, dtype=np.float64) if dst == src else (np.linalg.pinv(bicubic_matrix_1d(src, dst)).T if dst > src else bicubic_matrix_1d(dst, src).T)
+    return np.ascontiguousarray(np.einsum("ai,ocij,bj->ocab", op(kh, th), w.astype(np.float64), op(kw, tw)), dtype="<f4")
 
 
 def bilinear_matrix_1d(src_len: int, dst_len: int) -> np.ndarray:
     """1-D bilinear (`align_corners=False`) interpolation matrix `[dst_len, src_len]` matching FOLO Rust."""
-    if src_len < 1 or dst_len < 1:
-        raise ValueError(f"Invalid lengths ({src_len}, {dst_len})")
-    if src_len == dst_len:
-        return np.eye(src_len, dtype=np.float64)
+    if src_len < 1 or dst_len < 1: raise ValueError(f"Invalid lengths ({src_len}, {dst_len})")
+    if src_len == dst_len: return np.eye(src_len, dtype=np.float64)
     mat, scale, max_src = np.zeros((dst_len, src_len), dtype=np.float64), src_len / float(dst_len), float(src_len - 1)
     for y in range(dst_len):
-        pos = min(max((y + 0.5) * scale - 0.5, 0.0), max_src)
-        i0 = int(math.floor(pos))
-        w1 = pos - i0
-        mat[y, i0] += 1.0 - w1
-        mat[y, min(i0 + 1, src_len - 1)] += w1
+        pos = min(max((y + 0.5) * scale - 0.5, 0.0), max_src); i0 = int(math.floor(pos)); w1 = pos - i0
+        mat[y, i0] += 1.0 - w1; mat[y, min(i0 + 1, src_len - 1)] += w1
     return mat
 
 
 def resample_pos_embed(pos_embed: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
     """Strip optional leading CLS token from `[1, N, D]` `pos_embed` and bilinearly resize to `[1, target_h*target_w, D]`."""
     pe = _to_f32_array(pos_embed)
-    if pe.ndim == 2:
-        pe = pe[None, :, :]
-    if pe.ndim != 3 or pe.shape[0] != 1:
-        raise ValueError(f"pos_embed must have shape [1, N, D] or [N, D], got {pe.shape}")
+    if pe.ndim == 2: pe = pe[None, :, :]
+    if pe.ndim != 3 or pe.shape[0] != 1: raise ValueError(f"pos_embed must have shape [1, N, D] or [N, D], got {pe.shape}")
     _, n, dim = pe.shape
     g_exact, g_minus1 = math.isqrt(n), (math.isqrt(n - 1) if n > 1 else 0)
-    if g_exact * g_exact == n:
-        spatial, src_g = pe[0], g_exact
-    elif g_minus1 * g_minus1 == n - 1:
-        spatial, src_g = pe[0, 1:, :], g_minus1
-    else:
-        raise ValueError(f"pos_embed token count {n} is neither a square grid G*G nor 1 + G*G (CLS + patch grid)")
-    if (src_g, src_g) == (target_h, target_w):
-        return np.ascontiguousarray(spatial.reshape(1, target_h * target_w, dim), dtype="<f4")
-    resized = np.einsum("yh,xw,hwd->yxd", bilinear_matrix_1d(src_g, target_h), bilinear_matrix_1d(src_g, target_w),
-                        spatial.reshape(src_g, src_g, dim).astype(np.float64))
+    if g_exact * g_exact == n: spatial, src_g = pe[0], g_exact
+    elif g_minus1 * g_minus1 == n - 1: spatial, src_g = pe[0, 1:, :], g_minus1
+    else: raise ValueError(f"pos_embed token count {n} is neither a square grid G*G nor 1 + G*G (CLS + patch grid)")
+    if (src_g, src_g) == (target_h, target_w): return np.ascontiguousarray(spatial.reshape(1, target_h * target_w, dim), dtype="<f4")
+    resized = np.einsum("yh,xw,hwd->yxd", bilinear_matrix_1d(src_g, target_h), bilinear_matrix_1d(src_g, target_w), spatial.reshape(src_g, src_g, dim).astype(np.float64))
     return np.ascontiguousarray(resized.reshape(1, target_h * target_w, dim), dtype="<f4")
 
 
@@ -173,20 +147,14 @@ def fold_imagenet_norm(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fold `(x - mean) / std` directly into `patch_embed` `(weight, bias)` for `[0, 1]` RGB FOLO inputs."""
     w, b = _to_f32_array(weight).astype(np.float64), _to_f32_array(bias).astype(np.float64)
-    if w.ndim != 4 or w.shape[1] != len(mean) or len(mean) != len(std):
-        raise ValueError(f"Expected weight [Cout, {len(mean)}, kh, kw], got {w.shape}")
-    if b.shape != (w.shape[0],):
-        raise ValueError(f"Expected bias [{w.shape[0]}], got {b.shape}")
-    mean_arr = np.asarray(mean, dtype=np.float64).reshape(1, -1, 1, 1)
-    std_arr = np.asarray(std, dtype=np.float64).reshape(1, -1, 1, 1)
-    if np.any(std_arr <= 0.0):
-        raise ValueError(f"std must be strictly positive, got {std}")
-    return (np.ascontiguousarray(w / std_arr, dtype="<f4"),
-            np.ascontiguousarray(b - np.sum(w * (mean_arr / std_arr), axis=(1, 2, 3)), dtype="<f4"))
+    if w.ndim != 4 or w.shape[1] != len(mean) or len(mean) != len(std): raise ValueError(f"Expected weight [Cout, {len(mean)}, kh, kw], got {w.shape}")
+    if b.shape != (w.shape[0],): raise ValueError(f"Expected bias [{w.shape[0]}], got {b.shape}")
+    mean_arr, std_arr = np.asarray(mean, dtype=np.float64).reshape(1, -1, 1, 1), np.asarray(std, dtype=np.float64).reshape(1, -1, 1, 1)
+    if np.any(std_arr <= 0.0): raise ValueError(f"std must be strictly positive, got {std}")
+    return np.ascontiguousarray(w / std_arr, dtype="<f4"), np.ascontiguousarray(b - np.sum(w * (mean_arr / std_arr), axis=(1, 2, 3)), dtype="<f4")
 
 
-def _has_direct_backbone(keys: Iterable[str]) -> bool:
-    return any(k.startswith(_BACKBONE_MARKERS) for k in keys)
+def _has_direct_backbone(keys: Iterable[str]) -> bool: return any(k.startswith(_BACKBONE_MARKERS) for k in keys)
 
 
 def _strip_prefix(state: Mapping[str, Any]) -> dict[str, Any]:
@@ -196,46 +164,39 @@ def _strip_prefix(state: Mapping[str, Any]) -> dict[str, Any]:
         best = next(
             (sub for check in (_has_direct_backbone, lambda ks: any(k.startswith(_WRAPPER_PREFIXES) for k in ks))
              for prefix in _WRAPPER_PREFIXES
-             if (sub := {k[len(prefix):]: v for k, v in out.items() if k.startswith(prefix)}) and check(sub)),
-            None,
+             if (sub := {k[len(prefix):]: v for k, v in out.items() if k.startswith(prefix)}) and check(sub)), None,
         )
-        if best is None:
-            break
+        if best is None: break
         out = best
     return out
 
 
 def _parse_rgb_triple(val: Any, *, positive: bool = False) -> tuple[float, float, float] | None:
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        vals = (float(val),) * 3
+    if isinstance(val, (int, float)) and not isinstance(val, bool): vals = (float(val),) * 3
     elif isinstance(val, (list, tuple)) and len(val) == 3 and not any(isinstance(v, bool) for v in val):
         try: vals = (float(val[0]), float(val[1]), float(val[2]))
         except (TypeError, ValueError): return None
-    else:
-        return None
-    if not all(math.isfinite(x) for x in vals) or (positive and any(x <= 0.0 for x in vals)):
-        return None
-    return vals
+    else: return None
+    return vals if all(math.isfinite(x) for x in vals) and (not positive or all(x > 0.0 for x in vals)) else None
 
 
 def _parse_cli_triple(raw: str, *, name: str, positive: bool = False) -> tuple[float, float, float]:
     parts = [p.strip() for p in raw.split(",")]
-    if len(parts) != 3:
-        raise ValueError(f"--{name} expects 3 comma-separated floats (R,G,B), got `{raw}`")
+    if len(parts) != 3: raise ValueError(f"--{name} expects 3 comma-separated floats (R,G,B), got `{raw}`")
     if (parsed := _parse_rgb_triple(parts, positive=positive)) is None:
         raise ValueError(f"--{name} expects 3 {'strictly positive finite' if positive else 'finite'} floats, got `{raw}`")
     return parsed
 
 
-def read_hf_preprocessor_norm(
-    path: Path,
-) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None]:
+def _norm_pair(do_norm: Any, mean: Any, std: Any) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None]:
+    return ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)) if do_norm is False else (_parse_rgb_triple(mean), _parse_rgb_triple(std, positive=True))
+
+
+def read_hf_preprocessor_norm(path: Path) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None]:
     """Read `(image_mean, image_std)` from a HuggingFace `preprocessor_config.json` when present."""
     try: data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError): return None, None
-    if not isinstance(data, dict): return None, None
-    if data.get("do_normalize") is False: return (0.0, 0.0, 0.0), (1.0, 1.0, 1.0)
-    return _parse_rgb_triple(data.get("image_mean")), _parse_rgb_triple(data.get("image_std"), positive=True)
+    return _norm_pair(data.get("do_normalize"), data.get("image_mean"), data.get("image_std")) if isinstance(data, dict) else (None, None)
 
 
 def _detect_format(keys: set[str]) -> str:
@@ -251,22 +212,14 @@ def convert_state_dict(
     mean: tuple[float, float, float] | None = None, std: tuple[float, float, float] | None = None,
 ) -> dict[str, np.ndarray]:
     """Map a HuggingFace (`Dinov2Model`/`ViTModel`/`ViTForImageClassification`) or timm ViT state_dict into FOLO."""
-    if vit_backbone not in VIT_SPECS:
-        raise ValueError(f"Unknown vit_backbone `{vit_backbone}` (expected {sorted(VIT_SPECS)})")
+    if vit_backbone not in VIT_SPECS: raise ValueError(f"Unknown vit_backbone `{vit_backbone}` (expected {sorted(VIT_SPECS)})")
     spec = VIT_SPECS[vit_backbone]
-    d = spec["dim"] if dim is None else int(dim)
-    n_blocks = spec["depth"] if depth is None else int(depth)
-    ratio = spec["mlp_ratio"] if mlp_ratio is None else int(mlp_ratio)
-    ps = spec["patch_size"] if patch_size is None else int(patch_size)
-    grid = spec["base_grid"] if base_grid is None else int(base_grid)
-    n_reg = spec["num_register_tokens"] if num_register_tokens is None else int(num_register_tokens)
-    require_ls = bool(spec["requires_layer_scale"]) if requires_layer_scale is None else bool(requires_layer_scale)
-    eff_mean = tuple(spec["norm_mean"]) if mean is None else mean
-    eff_std = tuple(spec["norm_std"]) if std is None else std
-    hidden = d * ratio
-
-    src = _strip_prefix(state)
-    fmt = _detect_format(set(src))
+    d, n_blocks, ratio, ps, grid, n_reg = (int(spec[k] if v is None else v) for k, v in (
+        ("dim", dim), ("depth", depth), ("mlp_ratio", mlp_ratio), ("patch_size", patch_size), ("base_grid", base_grid), ("num_register_tokens", num_register_tokens),
+    ))
+    require_ls = bool(spec["requires_layer_scale"] if requires_layer_scale is None else requires_layer_scale)
+    eff_mean, eff_std, hidden = (tuple(spec["norm_mean"]) if mean is None else mean), (tuple(spec["norm_std"]) if std is None else std), d * ratio
+    src = _strip_prefix(state); fmt = _detect_format(set(src))
 
     def req_any(*keys: str) -> np.ndarray:
         for key in keys:
@@ -275,9 +228,7 @@ def convert_state_dict(
 
     def opt_ls(*keys: str) -> np.ndarray:
         if require_ls: return req_any(*keys)
-        for key in keys:
-            if key in src: return _to_f32_array(src[key])
-        return np.ones((d,), "<f4")
+        return next((_to_f32_array(src[k]) for k in keys if k in src), np.ones((d,), "<f4"))
 
     out: dict[str, np.ndarray] = {}
     if fmt == "hf":
@@ -288,66 +239,49 @@ def convert_state_dict(
         reg_key = next((k for k in ("reg_token", "register_tokens") if k in src), None)
 
     pw = resample_patch_embed(pw, ps)
-    if fold_norm:
-        pw, pb = fold_imagenet_norm(pw, pb, mean=eff_mean, std=eff_std)
-    out["backbone.patch_embed.weight"], out["backbone.patch_embed.bias"] = pw, pb
-    out["backbone.pos_embed"] = resample_pos_embed(pe, grid, grid)
+    if fold_norm: pw, pb = fold_imagenet_norm(pw, pb, mean=eff_mean, std=eff_std)
+    out["backbone.patch_embed.weight"], out["backbone.patch_embed.bias"], out["backbone.pos_embed"] = pw, pb, resample_pos_embed(pe, grid, grid)
 
     if n_reg > 0:
-        if reg_key is None:
-            raise KeyError(f"vit_backbone `{vit_backbone}` requires {n_reg} register tokens, but source checkpoint has none")
+        if reg_key is None: raise KeyError(f"vit_backbone `{vit_backbone}` requires {n_reg} register tokens, but source checkpoint has none")
         reg = req_any(reg_key)
         if reg.ndim == 4 and reg.shape[:2] == (1, 1): reg = reg.reshape(1, reg.shape[2], reg.shape[3])
         if reg.ndim == 2: reg = reg[None, :, :]
-        if reg.shape != (1, n_reg, d):
-            raise ValueError(f"register_tokens shape {reg.shape} != expected {(1, n_reg, d)}")
+        if reg.shape != (1, n_reg, d): raise ValueError(f"register_tokens shape {reg.shape} != expected {(1, n_reg, d)}")
         out["backbone.register_tokens"] = np.ascontiguousarray(reg, dtype="<f4")
 
     for i in range(n_blocks):
         dst = f"backbone.block{i}"
         if fmt == "hf":
             p = f"encoder.layer.{i}"
-            for suffix, cands in _HF_NORM1_KEYS:
-                out[f"{dst}.{suffix}"] = req_any(*(f"{p}.{c}" for c in cands))
+            for suffix, cands in _HF_NORM1_KEYS: out[f"{dst}.{suffix}"] = req_any(*(f"{p}.{c}" for c in cands))
             for kind in ("weight", "bias"):
-                out[f"{dst}.qkv.{kind}"] = np.ascontiguousarray(
-                    np.concatenate([req_any(f"{p}.attention.attention.{part}.{kind}") for part in ("query", "key", "value")], axis=0), dtype="<f4"
-                )
-            for kind in ("weight", "bias"):
+                out[f"{dst}.qkv.{kind}"] = np.ascontiguousarray(np.concatenate([req_any(f"{p}.attention.attention.{part}.{kind}") for part in ("query", "key", "value")], axis=0), dtype="<f4")
                 out[f"{dst}.proj.{kind}"] = req_any(f"{p}.attention.output.dense.{kind}")
-            out[f"{dst}.ls1"] = opt_ls(f"{p}.layer_scale1.lambda1")
-            for suffix, cands in _HF_POST_KEYS:
-                out[f"{dst}.{suffix}"] = req_any(*(f"{p}.{c}" for c in cands))
-            out[f"{dst}.ls2"] = opt_ls(f"{p}.layer_scale2.lambda1")
+            out[f"{dst}.ls1"], out[f"{dst}.ls2"] = opt_ls(f"{p}.layer_scale1.lambda1"), opt_ls(f"{p}.layer_scale2.lambda1")
+            for suffix, cands in _HF_POST_KEYS: out[f"{dst}.{suffix}"] = req_any(*(f"{p}.{c}" for c in cands))
         else:
             p = f"blocks.{i}"
-            for suffix, key in _TIMM_PRE_KEYS:
-                out[f"{dst}.{suffix}"] = req_any(f"{p}.{key}")
-            out[f"{dst}.ls1"] = opt_ls(f"{p}.ls1.gamma", f"{p}.gamma_1")
-            for suffix, key in _TIMM_POST_KEYS:
-                out[f"{dst}.{suffix}"] = req_any(f"{p}.{key}")
-            out[f"{dst}.ls2"] = opt_ls(f"{p}.ls2.gamma", f"{p}.gamma_2")
+            for suffix, key in (*_TIMM_PRE_KEYS, *_TIMM_POST_KEYS): out[f"{dst}.{suffix}"] = req_any(f"{p}.{key}")
+            out[f"{dst}.ls1"], out[f"{dst}.ls2"] = opt_ls(f"{p}.ls1.gamma", f"{p}.gamma_1"), opt_ls(f"{p}.ls2.gamma", f"{p}.gamma_2")
 
     for kind in ("weight", "bias"):
         out[f"backbone.norm.{kind}"] = req_any(f"layernorm.{kind}", f"norm.{kind}") if fmt == "hf" else req_any(f"norm.{kind}")
 
     # Strict shape verification against VitStaBackbone contract.
-    expected_shapes: dict[str, tuple[int, ...]] = {
-        "backbone.patch_embed.weight": (d, 3, ps, ps), "backbone.patch_embed.bias": (d,),
-        "backbone.pos_embed": (1, grid * grid, d), "backbone.norm.weight": (d,), "backbone.norm.bias": (d,),
-        **({"backbone.register_tokens": (1, n_reg, d)} if n_reg > 0 else {}),
-    }
     block_shapes = (
         ("norm1.weight", (d,)), ("norm1.bias", (d,)), ("qkv.weight", (3 * d, d)), ("qkv.bias", (3 * d,)),
         ("proj.weight", (d, d)), ("proj.bias", (d,)), ("ls1", (d,)), ("norm2.weight", (d,)), ("norm2.bias", (d,)),
         ("fc1.weight", (hidden, d)), ("fc1.bias", (hidden,)), ("fc2.weight", (d, hidden)), ("fc2.bias", (d,)), ("ls2", (d,)),
     )
-    for i in range(n_blocks):
-        for suffix, want in block_shapes:
-            expected_shapes[f"backbone.block{i}.{suffix}"] = want
+    expected_shapes = {
+        "backbone.patch_embed.weight": (d, 3, ps, ps), "backbone.patch_embed.bias": (d,),
+        "backbone.pos_embed": (1, grid * grid, d), "backbone.norm.weight": (d,), "backbone.norm.bias": (d,),
+        **({"backbone.register_tokens": (1, n_reg, d)} if n_reg > 0 else {}),
+        **{f"backbone.block{i}.{suffix}": want for i in range(n_blocks) for suffix, want in block_shapes},
+    }
     for name, want in expected_shapes.items():
-        if (got := tuple(out[name].shape)) != want:
-            raise ValueError(f"Converted tensor `{name}` has shape {got}, expected {want}")
+        if (got := tuple(out[name].shape)) != want: raise ValueError(f"Converted tensor `{name}` has shape {got}, expected {want}")
     return out
 
 
@@ -357,16 +291,11 @@ def build_folo_metadata(
     norm_mean: tuple[float, float, float] | None = None, norm_std: tuple[float, float, float] | None = None,
 ) -> dict[str, str]:
     """Build `.folo` `__metadata__` compatible with `folo-nn::io::ModelFile::open` and `folo train --weights`."""
-    if vit_backbone not in VIT_SPECS:
-        raise ValueError(f"Unknown vit_backbone `{vit_backbone}`")
-    spec = VIT_SPECS[vit_backbone]
-    sc = scale or spec["default_scale"]
-    if sc not in SCALE_ROWS_V2_SPEC3:
-        raise ValueError(f"Unknown folo2 scale `{sc}` (expected {sorted(SCALE_ROWS_V2_SPEC3)})")
-    if num_classes < 1:
-        raise ValueError(f"num_classes must be >= 1, got {num_classes}")
-    if imgsz < 32 or imgsz % 32 != 0:
-        raise ValueError(f"imgsz must be a positive multiple of 32, got {imgsz}")
+    if vit_backbone not in VIT_SPECS: raise ValueError(f"Unknown vit_backbone `{vit_backbone}`")
+    spec = VIT_SPECS[vit_backbone]; sc = scale or spec["default_scale"]
+    if sc not in SCALE_ROWS_V2_SPEC3: raise ValueError(f"Unknown folo2 scale `{sc}` (expected {sorted(SCALE_ROWS_V2_SPEC3)})")
+    if num_classes < 1: raise ValueError(f"num_classes must be >= 1, got {num_classes}")
+    if imgsz < 32 or imgsz % 32 != 0: raise ValueError(f"imgsz must be a positive multiple of 32, got {imgsz}")
     depth, width, max_ch = SCALE_ROWS_V2_SPEC3[sc]
     cfg = {
         "family": "folo2", "spec": 3, "scale": sc, "depth": depth, "width": width, "max_channels": max_ch,
@@ -374,115 +303,87 @@ def build_folo_metadata(
         "bn_eps": 0.001, "bn_momentum": 0.03, "iou_head": False, "spd_stem": True, "plus": False,
         "fullpad": True, "mal_bias_prior": False, "vit_backbone": vit_backbone,
     }
-    def dump(obj): return json.dumps(obj, separators=(",", ":"))
-    eff_mean = tuple(spec["norm_mean"]) if norm_mean is None else norm_mean
-    eff_std = tuple(spec["norm_std"]) if norm_std is None else norm_std
-    meta = {
+    dump = lambda obj: json.dumps(obj, separators=(",", ":"))
+    eff_mean, eff_std = (tuple(spec["norm_mean"]) if norm_mean is None else norm_mean), (tuple(spec["norm_std"]) if norm_std is None else norm_std)
+    return {
         "folo.format": "1", "folo.kind": "weights", "folo.arch": f"folo2-{sc}",
         "folo.config": dump(cfg), "folo.classes": dump([f"class{k}" for k in range(num_classes)]),
         "folo.imgsz": str(imgsz), "folo.dtype": "F32", "folo.source_license": source_license,
         "folo.imagenet_norm_folded": "true" if fold_norm else "false",
+        **({"folo.norm_mean": dump(list(eff_mean)), "folo.norm_std": dump(list(eff_std))} if fold_norm else {}),
+        **({"folo.source_model": source_model} if source_model else {}),
     }
-    if fold_norm:
-        meta["folo.norm_mean"], meta["folo.norm_std"] = dump(list(eff_mean)), dump(list(eff_std))
-    if source_model:
-        meta["folo.source_model"] = source_model
-    return meta
 
 
 def read_safetensors_numpy(path: Path) -> tuple[dict[str, str], dict[str, np.ndarray]]:
     """Read a `.safetensors` file (F32/F16/BF16/F64) using only stdlib + NumPy."""
-    buf = Path(path).read_bytes()
-    start = 8 + struct.unpack_from("<Q", buf, 0)[0]
+    buf = Path(path).read_bytes(); start = 8 + struct.unpack_from("<Q", buf, 0)[0]
     header = json.loads(buf[8:start].decode("utf-8"))
     meta, tensors = header.pop("__metadata__", {}), {}
     for name, info in header.items():
         dtype_tag, shape, (a, b) = info["dtype"], tuple(info["shape"]), info["data_offsets"]
         raw = buf[start + a : start + b]
-        if dtype_tag == "BF16":
-            tensors[name] = (np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16).view("<f4").reshape(shape).copy()
-        elif dtype_tag in _SAFETENSORS_DTYPE:
-            tensors[name] = np.frombuffer(raw, dtype=_SAFETENSORS_DTYPE[dtype_tag]).reshape(shape).astype("<f4")
-        else:
-            raise ValueError(f"Unsupported safetensors dtype `{dtype_tag}` for `{name}`")
+        if dtype_tag == "BF16": tensors[name] = (np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16).view("<f4").reshape(shape).copy()
+        elif dtype_tag in _SAFETENSORS_DTYPE: tensors[name] = np.frombuffer(raw, dtype=_SAFETENSORS_DTYPE[dtype_tag]).reshape(shape).astype("<f4")
+        else: raise ValueError(f"Unsupported safetensors dtype `{dtype_tag}` for `{name}`")
     return meta, tensors
 
 
-def write_folo_safetensors(
-    path: Path, meta: Mapping[str, str], tensors: Mapping[str, np.ndarray], *, overwrite: bool = False,
-) -> None:
+def write_folo_safetensors(path: Path, meta: Mapping[str, str], tensors: Mapping[str, np.ndarray], *, overwrite: bool = False) -> None:
     """Atomically write a `.folo` safetensors weights file (`F32`, pure stdlib + NumPy)."""
     out_path = Path(path)
-    if out_path.exists() and not overwrite:
-        raise FileExistsError(f"Output file already exists: {out_path} (pass --overwrite to replace)")
+    if out_path.exists() and not overwrite: raise FileExistsError(f"Output file already exists: {out_path} (pass --overwrite to replace)")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    header: dict[str, Any] = {"__metadata__": dict(meta)}
-    offset, ordered = 0, []
+    header, offset, ordered = {"__metadata__": dict(meta)}, 0, []
     for name in sorted(tensors):
         arr = np.ascontiguousarray(tensors[name], dtype="<f4")
         header[name] = {"dtype": "F32", "shape": list(arr.shape), "data_offsets": [offset, offset + arr.nbytes]}
-        offset += arr.nbytes
-        ordered.append(arr)
+        offset += arr.nbytes; ordered.append(arr)
     js = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     js += b" " * (-len(js) % 8)
     tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         with tmp_path.open("wb") as f:
-            f.write(struct.pack("<Q", len(js)))
-            f.write(js)
+            f.write(struct.pack("<Q", len(js))); f.write(js)
             for arr in ordered:
                 if arr.nbytes: f.write(memoryview(arr.ravel()).cast("B"))
             f.flush(); os.fsync(f.fileno())
         os.replace(tmp_path, out_path)
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+        tmp_path.unlink(missing_ok=True); raise
 
 
-def _load_source_state(
-    args: argparse.Namespace,
-) -> tuple[dict[str, Any], str, tuple[float, float, float] | None, tuple[float, float, float] | None]:
+def _load_source_state(args: argparse.Namespace):
     spec = VIT_SPECS[args.vit_backbone]
     if args.checkpoint is not None:
-        cp = Path(args.checkpoint)
-        preproc_path = cp.parent / "preprocessor_config.json"
-        det_mean, det_std = (read_hf_preprocessor_norm(preproc_path) if cp.name in _HF_STANDARD_CHECKPOINT_NAMES and preproc_path.is_file() else (None, None))
-        if cp.suffix.lower() in (".safetensors", ".folo"):
-            return read_safetensors_numpy(cp)[1], str(cp), det_mean, det_std
+        cp, preproc_path = Path(args.checkpoint), Path(args.checkpoint).parent / "preprocessor_config.json"
+        det_mean, det_std = read_hf_preprocessor_norm(preproc_path) if cp.name in _HF_STANDARD_CHECKPOINT_NAMES and preproc_path.is_file() else (None, None)
+        if cp.suffix.lower() in (".safetensors", ".folo"): return read_safetensors_numpy(cp)[1], str(cp), det_mean, det_std
         try: import torch
         except ImportError as exc: raise RuntimeError("Loading .pt/.pth/.bin checkpoints requires PyTorch (`pip install torch`).") from exc
         raw = torch.load(cp, map_location="cpu", weights_only=True)
-        if isinstance(raw, dict):
-            raw = next((raw[k] for k in ("model", "state_dict", "teacher", "student") if isinstance(raw.get(k), dict)), raw)
+        if isinstance(raw, dict): raw = next((raw[k] for k in ("model", "state_dict", "teacher", "student") if isinstance(raw.get(k), dict)), raw)
         return dict(raw), str(cp), det_mean, det_std
 
-    source = args.source
-    model_id = args.model or (spec["default_timm"] if source == "timm" else spec["default_hf"])
+    source, model_id = args.source, args.model or (spec["default_timm"] if args.source == "timm" else spec["default_hf"])
     if source in ("auto", "hf"):
         try:
             from huggingface_hub import hf_hub_download
             _, state = read_safetensors_numpy(Path(hf_hub_download(repo_id=model_id, filename="model.safetensors")))
             det_mean = det_std = None
-            with contextlib.suppress(Exception):
-                det_mean, det_std = read_hf_preprocessor_norm(Path(hf_hub_download(repo_id=model_id, filename="preprocessor_config.json")))
+            with contextlib.suppress(Exception): det_mean, det_std = read_hf_preprocessor_norm(Path(hf_hub_download(repo_id=model_id, filename="preprocessor_config.json")))
             return state, model_id, det_mean, det_std
         except Exception as hf_err:
             try:
                 from transformers import AutoModel
-                model = AutoModel.from_pretrained(model_id)
-                det_mean = det_std = None
+                model, det_mean, det_std = AutoModel.from_pretrained(model_id), None, None
                 with contextlib.suppress(Exception):
                     from transformers import AutoImageProcessor
                     proc = AutoImageProcessor.from_pretrained(model_id)
-                    if getattr(proc, "do_normalize", True) is False:
-                        det_mean, det_std = (0.0, 0.0, 0.0), (1.0, 1.0, 1.0)
-                    else:
-                        det_mean = _parse_rgb_triple(getattr(proc, "image_mean", None))
-                        det_std = _parse_rgb_triple(getattr(proc, "image_std", None), positive=True)
+                    det_mean, det_std = _norm_pair(getattr(proc, "do_normalize", True), getattr(proc, "image_mean", None), getattr(proc, "image_std", None))
                 return dict(model.state_dict()), model_id, det_mean, det_std
             except Exception as tr_err:
-                if source == "hf":
-                    raise RuntimeError(f"Failed to load `{model_id}` via huggingface_hub ({hf_err}) or transformers ({tr_err})") from tr_err
+                if source == "hf": raise RuntimeError(f"Failed to load `{model_id}` via huggingface_hub ({hf_err}) or transformers ({tr_err})") from tr_err
 
     if source in ("auto", "timm"):
         timm_id = args.model or spec["default_timm"]

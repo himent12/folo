@@ -26,8 +26,7 @@ DEFAULT_INPUT_SIZE, DEFAULT_GRID_H, DEFAULT_GRID_W, DEFAULT_CHANNELS, DEFAULT_PR
 def _contains_val2017(path: Path) -> bool:
     candidates = [path]
     with contextlib.suppress(OSError):
-        if (resolved := path.resolve(strict=False)) != path:
-            candidates.append(resolved)
+        if (resolved := path.resolve(strict=False)) != path: candidates.append(resolved)
     return any("val2017" in str(p).lower() or any("val2017" in part.lower() for part in p.parts) for p in candidates)
 
 
@@ -43,8 +42,7 @@ def load_val_blocklist(val_annotations: Path | None = None, val_images_dir: Path
     if val_annotations is not None:
         stems.update(Path(str(name)).stem.lower() for im in read_json(val_annotations).get("images", []) if (name := im.get("file_name")))
     if val_images_dir is not None:
-        if not val_images_dir.is_dir():
-            raise FileNotFoundError(f"--val-images-dir is not a directory: {val_images_dir}")
+        if not val_images_dir.is_dir(): raise FileNotFoundError(f"--val-images-dir is not a directory: {val_images_dir}")
         stems.update(p.stem.lower() for p in val_images_dir.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
     return stems
 
@@ -54,13 +52,11 @@ def discover_images(
     val_stems: set[str] | None = None, limit: int | None = None,
 ) -> list[tuple[str, Path]]:
     """Discover sorted `(rel_path, abs_path)` images under `images_dir`, enforcing val2017 leakage guards and optional limit."""
-    if not images_dir.is_dir():
-        raise FileNotFoundError(f"--images-dir does not exist or is not a directory: {images_dir}")
+    if not images_dir.is_dir(): raise FileNotFoundError(f"--images-dir does not exist or is not a directory: {images_dir}")
     check_val2017_guard([images_dir], allow_val=allow_val)
     found: list[tuple[str, Path]] = []
     for p in (images_dir.rglob("*") if recursive else images_dir.iterdir()):
-        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
-            continue
+        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS: continue
         check_val2017_guard([p], allow_val=allow_val)
         rel = p.relative_to(images_dir).as_posix() if recursive else p.name
         if not allow_val and val_stems and p.stem.lower() in val_stems:
@@ -70,8 +66,7 @@ def discover_images(
     if limit is not None:
         if limit < 1: raise ValueError(f"--limit must be >= 1, got {limit}")
         found = found[:limit]
-    if not found:
-        raise ValueError(f"No supported images found in {images_dir}")
+    if not found: raise ValueError(f"No supported images found in {images_dir}")
     return found
 
 
@@ -80,8 +75,7 @@ def make_ortho_projection(in_dim: int, out_dim: int, seed: int = DEFAULT_PROJ_SE
     if out_dim > in_dim: raise ValueError(f"Cannot orthogonally project {in_dim} -> {out_dim} (out_dim > in_dim)")
     if out_dim == in_dim: return np.eye(in_dim, dtype=np.float32)
     q, r = np.linalg.qr(np.random.default_rng(seed).standard_normal((in_dim, out_dim), dtype=np.float64), mode="reduced")
-    signs = np.sign(np.diag(r))
-    signs[signs == 0.0] = 1.0
+    signs = np.sign(np.diag(r)); signs[signs == 0.0] = 1.0
     return np.ascontiguousarray(q * signs[None, :], dtype=np.float32)
 
 
@@ -97,8 +91,7 @@ def l2_normalize_hwc(feat_hwc: np.ndarray, eps: float = 1e-6) -> np.ndarray:
 
 
 def resize_hwc_bilinear(feat_hwc: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
-    arr = _as_hwc(feat_hwc)
-    in_h, in_w, _ = arr.shape
+    arr = _as_hwc(feat_hwc); in_h, in_w, _ = arr.shape
     if (in_h, in_w) == (out_h, out_w): return np.ascontiguousarray(arr, dtype=np.float32)
     if out_h < 1 or out_w < 1: raise ValueError(f"Output grid must be positive, got {out_h}x{out_w}")
     ys = np.clip((np.arange(out_h, dtype=np.float32) + 0.5) * (in_h / float(out_h)) - 0.5, 0.0, max(in_h - 1, 0))
@@ -125,8 +118,7 @@ def encode_fvfm_record(feat_hwc: np.ndarray, *, normalize_tokens: bool = True) -
 
 
 def decode_fvfm_record(record: bytes, grid_h: int, grid_w: int, channels: int) -> np.ndarray:
-    if len(record) != (expected := 4 + grid_h * grid_w * channels):
-        raise ValueError(f"Record length mismatch: got {len(record)}, expected {expected}")
+    if len(record) != (expected := 4 + grid_h * grid_w * channels): raise ValueError(f"Record length mismatch: got {len(record)}, expected {expected}")
     (scale,) = struct.unpack("<f", record[:4])
     if not math.isfinite(scale) or scale <= 0.0: raise ValueError(f"Invalid record scale: {scale}")
     return np.frombuffer(record, dtype=np.int8, offset=4).reshape((grid_h, grid_w, channels)).astype(np.float32) * np.float32(scale)
@@ -140,8 +132,7 @@ class FvfmWriter:
         self.output_dir, self.model, self.license_name = Path(output_dir), model, license_name
         self.grid_h, self.grid_w, self.channels = int(grid_h), int(grid_w), int(channels)
         self.record_bytes, self.files = 4 + self.grid_h * self.grid_w * self.channels, []
-        if self.output_dir.exists() and not self.output_dir.is_dir():
-            raise ValueError(f"--output exists and is not a directory: {self.output_dir}")
+        if self.output_dir.exists() and not self.output_dir.is_dir(): raise ValueError(f"--output exists and is not a directory: {self.output_dir}")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self._lock_path, self._lock_fh = self.output_dir / ".fvfm.lock", None
         lock_fh = self._lock_path.open("a+b")
@@ -161,31 +152,26 @@ class FvfmWriter:
 
     def _release_lock(self) -> None:
         if (fh := self._lock_fh) is not None:
-            self._lock_fh = None
-            _release_file_lock(fh)
+            self._lock_fh = None; _release_file_lock(fh)
             with contextlib.suppress(OSError): fh.close()
 
     def write(self, entry_name: str, feat_hwc: np.ndarray, *, normalize_tokens: bool = True) -> None:
         if self._closed: raise RuntimeError("FvfmWriter is already closed")
-        if tuple(feat_hwc.shape) != (expected := (self.grid_h, self.grid_w, self.channels)):
-            raise ValueError(f"Feature shape {feat_hwc.shape} != expected {expected}")
-        rec = encode_fvfm_record(feat_hwc, normalize_tokens=normalize_tokens)
-        assert len(rec) == self.record_bytes
+        if tuple(feat_hwc.shape) != (expected := (self.grid_h, self.grid_w, self.channels)): raise ValueError(f"Feature shape {feat_hwc.shape} != expected {expected}")
+        rec = encode_fvfm_record(feat_hwc, normalize_tokens=normalize_tokens); assert len(rec) == self.record_bytes
         self._fh.write(rec); self.files.append(entry_name)
 
     def finish(self) -> dict[str, Any]:
         if self._closed: raise RuntimeError("FvfmWriter is already finished")
         self._fh.flush(); os.fsync(self._fh.fileno()); self._fh.close(); self._closed = True
         meta = {
-            "version": 1, "model": self.model, "license": self.license_name,
-            "grid_h": self.grid_h, "grid_w": self.grid_w, "channels": self.channels,
-            "dtype": "i8", "layout": "hwc", "count": len(self.files), "record_bytes": self.record_bytes, "files": self.files,
+            "version": 1, "model": self.model, "license": self.license_name, "grid_h": self.grid_h, "grid_w": self.grid_w,
+            "channels": self.channels, "dtype": "i8", "layout": "hwc", "count": len(self.files), "record_bytes": self.record_bytes, "files": self.files,
         }
         self._meta_tmp.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8", newline="\n")
         try:
             (self.output_dir / "meta.json").unlink(missing_ok=True)
-            os.replace(self._bin_tmp, self.output_dir / "features.bin")
-            os.replace(self._meta_tmp, self.output_dir / "meta.json")
+            os.replace(self._bin_tmp, self.output_dir / "features.bin"); os.replace(self._meta_tmp, self.output_dir / "meta.json")
         finally:
             self._release_lock()
         return meta
@@ -203,11 +189,9 @@ class FvfmWriter:
 
 def read_fvfm_record(bank_dir: Path, slot: int) -> np.ndarray:
     meta = read_json(Path(bank_dir) / "meta.json")
-    if meta.get("version") != 1 or meta.get("dtype") != "i8" or meta.get("layout") != "hwc":
-        raise ValueError(f"Unsupported .fvfm metadata in {bank_dir}")
+    if meta.get("version") != 1 or meta.get("dtype") != "i8" or meta.get("layout") != "hwc": raise ValueError(f"Unsupported .fvfm metadata in {bank_dir}")
     count = int(meta["count"])
-    if not (0 <= slot < count):
-        raise IndexError(f"Slot {slot} out of range [0, {count})")
+    if not (0 <= slot < count): raise IndexError(f"Slot {slot} out of range [0, {count})")
     rec_bytes = int(meta["record_bytes"])
     with (Path(bank_dir) / "features.bin").open("rb") as f:
         f.seek(slot * rec_bytes)
@@ -217,9 +201,7 @@ def read_fvfm_record(bank_dir: Path, slot: int) -> np.ndarray:
 class _ImageDataset:
     def __init__(self, entries: list[tuple[str, Path]], input_size: int) -> None:
         self.entries, self.input_size = entries, int(input_size)
-
     def __len__(self) -> int: return len(self.entries)
-
     def __getitem__(self, idx: int) -> tuple[str, Any]:
         import torch
         rel, path = self.entries[idx]
@@ -234,9 +216,8 @@ def _load_resized_rgb(path: Path, input_size: int) -> np.ndarray:
 
 
 def validate_extract_args(args: argparse.Namespace) -> None:
-    if args.input_size < 1: raise ValueError(f"--input-size must be >= 1, got {args.input_size}")
     if args.grid_h < 1 or args.grid_w < 1: raise ValueError(f"--grid-h and --grid-w must be >= 1, got {args.grid_h}x{args.grid_w}")
-    for flag, val, lo in (("--channels", args.channels, 1), ("--batch-size", args.batch_size, 1), ("--workers", args.workers, 0)):
+    for flag, val, lo in (("--input-size", args.input_size, 1), ("--channels", args.channels, 1), ("--batch-size", args.batch_size, 1), ("--workers", args.workers, 0)):
         if val < lo: raise ValueError(f"{flag} must be >= {lo}, got {val}")
     if args.limit is not None and args.limit < 1: raise ValueError(f"--limit must be >= 1, got {args.limit}")
 
@@ -245,9 +226,7 @@ def grid_summary(args: argparse.Namespace, native: tuple[int, int], count: int) 
     """Report the storage cost and flag interpolation beyond the teacher's patch resolution."""
     h, w = args.grid_h, args.grid_w
     gib = count * (4 + h * w * args.channels) / (1 << 30)
-    note = ""
-    if h > native[0] or w > native[1]:
-        note = " (upsampling adds no teacher patches, FOLO can upsample at training time)"
+    note = " (upsampling adds no teacher patches, FOLO can upsample at training time)" if (h > native[0] or w > native[1]) else ""
     return f"native {native[0]}x{native[1]}, stored {h}x{w}x{args.channels}, features.bin {gib:.2f} GiB{note}"
 
 
@@ -269,22 +248,20 @@ def _extract_with_timm(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(f"--input-size {args.input_size} must be divisible by patch size ({patch_h}, {patch_w})")
     grid_in_h, grid_in_w = args.input_size // patch_h, args.input_size // patch_w
     print("[extract_vfm]", grid_summary(args, (grid_in_h, grid_in_w), len(entries)), file=sys.stderr)
-    num_prefix = int(getattr(model, "num_prefix_tokens", 1))
-    model_dim = int(getattr(model, "num_features", getattr(model, "embed_dim", 1024)))
+    num_prefix, model_dim = int(getattr(model, "num_prefix_tokens", 1)), int(getattr(model, "num_features", getattr(model, "embed_dim", 1024)))
     if args.channels > model_dim: raise ValueError(f"--channels {args.channels} exceeds model feature dim {model_dim}")
 
     proj_t = None
     if args.proj_matrix is not None:
         proj_np = np.asarray(np.load(args.proj_matrix), dtype=np.float32)
-        if proj_np.shape != (model_dim, args.channels):
-            raise ValueError(f"--proj-matrix shape {proj_np.shape} != expected ({model_dim}, {args.channels})")
+        if proj_np.shape != (model_dim, args.channels): raise ValueError(f"--proj-matrix shape {proj_np.shape} != expected ({model_dim}, {args.channels})")
         proj_t = torch.from_numpy(proj_np).to(device=device, dtype=torch.float32)
     elif args.channels < model_dim:
         proj_t = torch.from_numpy(make_ortho_projection(model_dim, args.channels, seed=args.proj_seed)).to(device=device, dtype=torch.float32)
 
     data_cfg = timm.data.resolve_model_data_config(model)
-    mean = torch.tensor(data_cfg.get("mean", (0.485, 0.456, 0.406)), dtype=torch.float32, device=device).view(1, 3, 1, 1)
-    std = torch.tensor(data_cfg.get("std", (0.229, 0.224, 0.225)), dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    mean, std = (torch.tensor(data_cfg.get(k, d), dtype=torch.float32, device=device).view(1, 3, 1, 1)
+                 for k, d in (("mean", (0.485, 0.456, 0.406)), ("std", (0.229, 0.224, 0.225))))
     loader = torch.utils.data.DataLoader(_ImageDataset(entries, args.input_size), batch_size=args.batch_size,
                                          shuffle=False, num_workers=args.workers, pin_memory=(device.type == "cuda"))
     ac_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(args.precision) if device.type == "cuda" else None
@@ -294,8 +271,8 @@ def _extract_with_timm(args: argparse.Namespace) -> dict[str, Any]:
         with torch.inference_mode():
             for rels, imgs_u8 in loader:
                 x = (imgs_u8.to(device=device, non_blocking=True).to(torch.float32).div_(255.0) - mean) / std
-                ctx = torch.autocast(device_type="cuda", dtype=ac_dtype) if ac_dtype is not None else contextlib.nullcontext()
-                with ctx: tokens = model.forward_features(x)
+                with (torch.autocast(device_type="cuda", dtype=ac_dtype) if ac_dtype is not None else contextlib.nullcontext()):
+                    tokens = model.forward_features(x)
                 patch_tokens = tokens[:, num_prefix:, :].to(torch.float32)
                 if patch_tokens.shape[1] != grid_in_h * grid_in_w:
                     raise RuntimeError(f"Unexpected spatial token count {patch_tokens.shape[1]} (expected {grid_in_h}*{grid_in_w} after stripping {num_prefix} prefix tokens)")

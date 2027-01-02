@@ -168,51 +168,46 @@ class TestTeacher(TeacherCase):
                 self.assertFalse(self.out.exists())
             load.assert_not_called()
 
+    def _assert_not_loaded(self, exc, pat, *args):
+        with patch.object(runner, "load_predictor") as load, (self.assertRaisesRegex(exc, pat) if pat else self.assertRaises(exc)):
+            self.invoke(runner, *args)
+        load.assert_not_called()
+
     @unittest.skipUnless(Image, "requires Pillow")
     def test_reencoded_dhash_match(self):
         img = Image.linear_gradient("L").rotate(90); img.save(self.source, format="PNG")
         for manifest in (self.val, self.dev):
             for im in json.loads(manifest.read_text())["images"]: img.save(self.root / im["file_name"], format="JPEG")
-        with patch.object(runner, "load_predictor") as load, self.assertRaisesRegex(ValueError, "holdout"):
-            self.invoke(runner, "--dedup", "dhash", "--val-root", self.root, "--dev-root", self.root)
-        load.assert_not_called()
+        self._assert_not_loaded(ValueError, "holdout", "--dedup", "dhash", "--val-root", self.root, "--dev-root", self.root)
 
     @unittest.skipUnless(Image, "requires Pillow")
     def test_rgb_dedup_excludes_reencoded_before_loading_and_enforces_guards(self):
         fx = self.make_rgb_dedup_fixture()
         self.assertNotEqual(fx.reenc_src.read_bytes(), (fx.dev_root / fx.dev_names[0]).read_bytes())
         _write_json(self.ann, {"images": [
-            dict(self.im, id=42, file_name="patch1/obj42.jpg", width=16, height=10),
-            dict(self.im, id=43, file_name="patch1/non_jpeg_exif.png", width=10, height=16),
-            dict(self.im, id=44, file_name="patch1/reenc.jpg", width=16, height=10),
-            dict(self.im, id=45, file_name="patch1/retag_exif6.jpg", width=16, height=10),
-            dict(self.im, id=46, file_name="patch1/stripped_exif.jpg", width=10, height=16),
-            dict(self.im, id=47, file_name="patch1/upright_from_exif.png", width=16, height=10),
+            dict(self.im, id=42 + i, file_name=f"patch1/{fn}", width=w, height=h) for i, (fn, w, h) in enumerate((
+                ("obj42.jpg", 16, 10), ("non_jpeg_exif.png", 10, 16), ("reenc.jpg", 16, 10),
+                ("retag_exif6.jpg", 16, 10), ("stripped_exif.jpg", 10, 16), ("upright_from_exif.png", 16, 10),
+            ))
         ]})
 
-        with patch.object(runner, "load_predictor") as load:
-            with self.assertRaisesRegex(ValueError, "holdout leakage"): self.invoke(runner, *fx.rgb_flags)
-            self.assertFalse(self.out.exists())
-            with patch.dict(sys.modules, {"PIL": None}), self.assertRaisesRegex(ValueError, "requires Pillow"):
-                self.invoke(runner, *fx.rgb_flags)
-            load.assert_not_called()
+        self._assert_not_loaded(ValueError, "holdout leakage", *fx.rgb_flags)
+        self.assertFalse(self.out.exists())
+        with patch.dict(sys.modules, {"PIL": None}): self._assert_not_loaded(ValueError, "requires Pillow", *fx.rgb_flags)
 
-        with patch.object(runner, "load_predictor", return_value=(lambda views, *_: [[] for _ in views], {}, "abc")), redirect_stdout(io.StringIO()):
+        empty_pred = patch.object(runner, "load_predictor", return_value=(lambda views, *_: [[] for _ in views], {}, "abc"))
+        with empty_pred, redirect_stdout(io.StringIO()):
             runner.main([*self.argv, "--dedup", "sha256", "--val-root", str(fx.val_root), "--dev-root", str(fx.dev_root)])
         self.assertEqual([json.loads(ln)["image_id"] for ln in self.out.read_text().splitlines()], [42, 43, 44, 45, 46, 47])
 
-        with patch.object(runner, "load_predictor") as load:
-            with self.assertRaisesRegex(ValueError, "approved shard"): self.invoke(runner, *fx.rgb_flags, "--exclude-holdouts", "--resume")
-            load.assert_not_called()
+        self._assert_not_loaded(ValueError, "approved shard", *fx.rgb_flags, "--exclude-holdouts", "--resume")
 
-        with patch.object(runner, "load_predictor", return_value=(lambda views, *_: [[] for _ in views], {}, "abc")), redirect_stdout(io.StringIO()) as out_buf:
+        with empty_pred, redirect_stdout(io.StringIO()) as out_buf:
             runner.main([*self.argv, *map(str, fx.rgb_flags), "--exclude-holdouts"])
         self.assertEqual(([json.loads(ln)["image_id"] for ln in self.out.read_text().splitlines()], json.loads(out_buf.getvalue())["excluded"]), ([42, 43], 4))
 
         (fx.dev_root / fx.dev_names[0]).write_bytes(b"\xff\xd8\xff\xd9")
-        with patch.object(runner, "load_predictor") as load:
-            with self.assertRaises(OSError): self.invoke(runner, *fx.rgb_flags, "--exclude-holdouts")
-            load.assert_not_called()
+        self._assert_not_loaded(OSError, None, *fx.rgb_flags, "--exclude-holdouts")
 
     def test_cli_limits(self):
         with patch.object(runner, "load_predictor") as load, redirect_stderr(io.StringIO()):

@@ -29,25 +29,19 @@ _NUMPY_GROUP_THRESHOLD = 24
 
 def validate_weights(weights: Sequence[float] | None, num_models: int) -> list[float]:
     """Validate and normalize positive finite per-model weights, raising ValueError on mismatch or invalid values."""
-    if num_models < 1:
-        raise ValueError(f"At least 1 model input is required, got {num_models}")
-    if weights is None:
-        return [1.0] * num_models
-    if len(weights) != num_models:
-        raise ValueError(f"Expected {num_models} model weights, got {len(weights)}")
+    if num_models < 1: raise ValueError(f"At least 1 model input is required, got {num_models}")
+    if weights is None: return [1.0] * num_models
+    if len(weights) != num_models: raise ValueError(f"Expected {num_models} model weights, got {len(weights)}")
     out = []
     for idx, w in enumerate(weights):
-        if (val := _to_finite_float(w, f"weight[{idx}]")) <= 0.0:
-            raise ValueError(f"weight[{idx}] must be > 0, got {val}")
+        if (val := _to_finite_float(w, f"weight[{idx}]")) <= 0.0: raise ValueError(f"weight[{idx}] must be > 0, got {val}")
         out.append(val)
     return out
 
 
 def parse_weights(raw: str | None, num_models: int) -> list[float]:
-    if num_models < 1:
-        raise ValueError(f"At least 1 model input is required, got {num_models}")
-    if raw is None:
-        return [1.0] * num_models
+    if num_models < 1: raise ValueError(f"At least 1 model input is required, got {num_models}")
+    if raw is None: return [1.0] * num_models
     parts = [p.strip() for p in raw.split(",")]
     if len(parts) != num_models or any(not p for p in parts):
         raise ValueError(f"--weights must supply {num_models} comma-separated positive numbers, got {raw!r}")
@@ -55,21 +49,18 @@ def parse_weights(raw: str | None, num_models: int) -> list[float]:
     for idx, tok in enumerate(parts):
         try: val = float(tok)
         except ValueError as exc: raise ValueError(f"Invalid weight at index {idx}: {tok!r}") from exc
-        if not math.isfinite(val) or val <= 0.0:
-            raise ValueError(f"Weight at index {idx} must be finite and > 0, got {val!r}")
+        if not math.isfinite(val) or val <= 0.0: raise ValueError(f"Weight at index {idx} must be finite and > 0, got {val!r}")
         vals.append(val)
     return vals
 
 
 def load_coco_results(path: Path) -> list[dict[str, Any]]:
     raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(raw, list):
-        raise ValueError(f"COCO results file {path} must contain a JSON list")
+    if not isinstance(raw, list): raise ValueError(f"COCO results file {path} must contain a JSON list")
     return raw
 
 
-def write_json_atomic(path: Path, payload: Any) -> None:
-    write_jsonl_atomic(path, [payload])
+def write_json_atomic(path: Path, payload: Any) -> None: write_jsonl_atomic(path, [payload])
 
 
 def _cluster_final_score(
@@ -84,14 +75,8 @@ def _cluster_final_score(
 
 
 def _fuse_group(candidates, iou_thr: float, *, use_numpy: bool):
-    if use_numpy:
-        assert _np is not None
-        c_x1, c_y1, c_x2, c_y2, c_area = (_np.empty(len(candidates), dtype=_np.float64) for _ in range(5))
-    else:
-        c_x1, c_y1, c_x2, c_y2, c_area = [], [], [], [], []
-    acc: list[list[Any]] = []
-    n_clusters = 0
-
+    c_x1, c_y1, c_x2, c_y2, c_area = ((_np.empty(len(candidates), dtype=_np.float64) for _ in range(5)) if use_numpy else ([], [], [], [], []))
+    acc, n_clusters = [], 0
     for ws, _score, model_idx, x1, y1, x2, y2, weight, _orig_idx in candidates:
         area, best_idx = (x2 - x1) * (y2 - y1), -1
         if n_clusters > 0:
@@ -99,43 +84,31 @@ def _fuse_group(candidates, iou_thr: float, *, use_numpy: bool):
                 inter = _np.maximum(0.0, _np.minimum(x2, c_x2[:n_clusters]) - _np.maximum(x1, c_x1[:n_clusters])) * _np.maximum(0.0, _np.minimum(y2, c_y2[:n_clusters]) - _np.maximum(y1, c_y1[:n_clusters]))
                 union = area + c_area[:n_clusters] - inter
                 ious = _np.divide(inter, union, out=_np.zeros_like(inter), where=union > 0.0)
-                cand_idx = int(_np.argmax(ious))
-                if float(ious[cand_idx]) >= iou_thr: best_idx = cand_idx
+                if float(ious[cand_idx := int(_np.argmax(ious))]) >= iou_thr: best_idx = cand_idx
             else:
                 best_iou = -1.0
                 for idx in range(n_clusters):
-                    iw = min(x2, c_x2[idx]) - max(x1, c_x1[idx])
-                    if iw <= 0.0: continue
-                    ih = min(y2, c_y2[idx]) - max(y1, c_y1[idx])
-                    if ih <= 0.0: continue
-                    inter = iw * ih
-                    union = area + c_area[idx] - inter
-                    iou = (inter / union) if union > 0.0 else 0.0
-                    if iou >= iou_thr and iou > best_iou:
-                        best_iou, best_idx = iou, idx
+                    if (iw := min(x2, c_x2[idx]) - max(x1, c_x1[idx])) <= 0.0 or (ih := min(y2, c_y2[idx]) - max(y1, c_y1[idx])) <= 0.0: continue
+                    inter = iw * ih; union = area + c_area[idx] - inter
+                    if (iou := (inter / union) if union > 0.0 else 0.0) >= iou_thr and iou > best_iou: best_iou, best_idx = iou, idx
 
         if best_idx < 0:
-            if use_numpy:
-                c_x1[n_clusters], c_y1[n_clusters], c_x2[n_clusters], c_y2[n_clusters], c_area[n_clusters] = x1, y1, x2, y2, area
-            else:
-                c_x1.append(x1); c_y1.append(y1); c_x2.append(x2); c_y2.append(y2); c_area.append(area)
+            if use_numpy: c_x1[n_clusters], c_y1[n_clusters], c_x2[n_clusters], c_y2[n_clusters], c_area[n_clusters] = x1, y1, x2, y2, area
+            else: c_x1.append(x1); c_y1.append(y1); c_x2.append(x2); c_y2.append(y2); c_area.append(area)
             acc.append([ws, weight, ws * x1, ws * y1, ws * x2, ws * y2, weight * x1, weight * y1, weight * x2, weight * y2, ws, 1, {model_idx}])
             n_clusters += 1
         else:
             st = acc[best_idx]
-            new_ws = st[0] = st[0] + ws
-            new_w = st[1] = st[1] + weight
+            new_ws = st[0] = st[0] + ws; new_w = st[1] = st[1] + weight
             st[2] += ws * x1; st[3] += ws * y1; st[4] += ws * x2; st[5] += ws * y2
             st[6] += weight * x1; st[7] += weight * y1; st[8] += weight * x2; st[9] += weight * y2
             if ws > st[10]: st[10] = ws
             st[11] += 1; st[12].add(model_idx)
             off, denom = (2, new_ws) if new_ws > 0.0 else (6, new_w)
             nx1, ny1, nx2, ny2 = st[off] / denom, st[off + 1] / denom, st[off + 2] / denom, st[off + 3] / denom
-            c_x1[best_idx], c_y1[best_idx], c_x2[best_idx], c_y2[best_idx] = nx1, ny1, nx2, ny2
-            c_area[best_idx] = (nx2 - nx1) * (ny2 - ny1)
+            c_x1[best_idx], c_y1[best_idx], c_x2[best_idx], c_y2[best_idx], c_area[best_idx] = nx1, ny1, nx2, ny2, (nx2 - nx1) * (ny2 - ny1)
 
-    return [(float(c_x1[i]), float(c_y1[i]), float(c_x2[i]), float(c_y2[i]), st[0], st[1], st[10], st[11], st[12])
-            for i, st in enumerate(acc)]
+    return [(float(c_x1[i]), float(c_y1[i]), float(c_x2[i]), float(c_y2[i]), st[0], st[1], st[10], st[11], st[12]) for i, st in enumerate(acc)]
 
 
 def _fuse_group_python(candidates, iou_thr: float): return _fuse_group(candidates, iou_thr, use_numpy=False)
@@ -150,9 +123,8 @@ class _WbfParams:
 
 
 def _fuse_grouped_candidates(grouped, params: _WbfParams, *, use_numpy: bool | None):
-    fused_items: list[tuple[Any, int, float, float, float, float, float]] = []
+    fused_items, used_numpy = [], False
     tc = mmc = dropped = cb = fcb = distinct_sum = 0
-    used_numpy = False
     for img_key, cls_id in sorted(grouped):
         candidates = grouped[(img_key, cls_id)]
         candidates.sort(key=lambda c: (-c[0], -c[1], c[2], c[3], c[4], c[5], c[6], c[8]))
@@ -160,18 +132,15 @@ def _fuse_grouped_candidates(grouped, params: _WbfParams, *, use_numpy: bool | N
         used_numpy = used_numpy or run_numpy
         for cx1, cy1, cx2, cy2, sum_ws, sum_w, max_ws, num_boxes, models in _fuse_group(candidates, params.iou_thr, use_numpy=run_numpy):
             tc += 1; n_distinct = len(models); mmc += int(n_distinct >= 2)
-            if n_distinct < params.min_models:
-                dropped += 1; continue
+            if n_distinct < params.min_models: dropped += 1; continue
             score = _cluster_final_score(
                 conf_type=params.conf_type, sum_ws=sum_ws, sum_w=sum_w, max_ws=max_ws, num_boxes=num_boxes,
                 num_models=params.num_models, models=models, weights=params.weights, total_weight=params.total_weight, max_weight=params.max_weight,
             )
             cb += int(n_distinct >= 2); fcb += int(n_distinct == params.num_models); distinct_sum += n_distinct
             fused_items.append((img_key, cls_id, cx1, cy1, cx2, cy2, score))
-    return fused_items, {
-        "total_clusters": tc, "multi_model_clusters": mmc, "dropped_min_models": dropped,
-        "consensus_boxes": cb, "full_consensus_boxes": fcb, "total_distinct_models_sum": distinct_sum, "used_numpy": used_numpy,
-    }
+    return fused_items, {"total_clusters": tc, "multi_model_clusters": mmc, "dropped_min_models": dropped,
+                         "consensus_boxes": cb, "full_consensus_boxes": fcb, "total_distinct_models_sum": distinct_sum, "used_numpy": used_numpy}
 
 
 def _validate_wbf_params(
@@ -181,24 +150,16 @@ def _validate_wbf_params(
 ) -> _WbfParams:
     model_weights = validate_weights(weights, num_models)
     total_weight, max_weight = sum(model_weights), max(model_weights)
-    if not math.isfinite(total_weight) or total_weight <= 0.0:
-        raise ValueError(f"Sum of model weights must be finite and > 0, got {total_weight}")
-    if not (0.0 < (iou_thr_f := _to_finite_float(iou_thr, "iou_thr")) <= 1.0):
-        raise ValueError(f"--iou-thr must be finite in (0, 1], got {iou_thr_f}")
-    if not (0.0 <= (skip_thr_f := _to_finite_float(skip_box_thr, "skip_box_thr")) <= 1.0):
-        raise ValueError(f"--skip-box-thr must be finite in [0, 1], got {skip_thr_f}")
-    if conf_type not in CONF_TYPES:
-        raise ValueError(f"--conf-type must be one of {CONF_TYPES}, got {conf_type!r}")
-    if not _is_strict_int(min_models) or not (1 <= min_models <= num_models):
-        raise ValueError(f"--min-models must be an integer in [1, {num_models}], got {min_models!r}")
-    if use_numpy is True and _np is None:
-        raise RuntimeError("NumPy fast path requested (use_numpy=True) but numpy is not installed")
+    if not math.isfinite(total_weight) or total_weight <= 0.0: raise ValueError(f"Sum of model weights must be finite and > 0, got {total_weight}")
+    if not (0.0 < (iou_thr_f := _to_finite_float(iou_thr, "iou_thr")) <= 1.0): raise ValueError(f"--iou-thr must be finite in (0, 1], got {iou_thr_f}")
+    if not (0.0 <= (skip_thr_f := _to_finite_float(skip_box_thr, "skip_box_thr")) <= 1.0): raise ValueError(f"--skip-box-thr must be finite in [0, 1], got {skip_thr_f}")
+    if conf_type not in CONF_TYPES: raise ValueError(f"--conf-type must be one of {CONF_TYPES}, got {conf_type!r}")
+    if not _is_strict_int(min_models) or not (1 <= min_models <= num_models): raise ValueError(f"--min-models must be an integer in [1, {num_models}], got {min_models!r}")
+    if use_numpy is True and _np is None: raise RuntimeError("NumPy fast path requested (use_numpy=True) but numpy is not installed")
     val_guard_requested = any(p is not None for p in (val_annotations, val_images_dir, forbidden_ids_path))
-    if exclude_val and not val_guard_requested:
-        raise ValueError("--exclude-val requires --val-annotations, --val-images-dir, or --forbidden-ids")
+    if exclude_val and not val_guard_requested: raise ValueError("--exclude-val requires --val-annotations, --val-images-dir, or --forbidden-ids")
     val_ids, val_stems = load_forbidden_set(val_annotations, val_images_dir, forbidden_ids_path) if val_guard_requested else (set(), set())
-    if val_guard_requested and not (val_ids or val_stems):
-        raise ValueError("Validation leakage guard is empty: provided validation reference contained no images")
+    if val_guard_requested and not (val_ids or val_stems): raise ValueError("Validation leakage guard is empty: provided validation reference contained no images")
     return _WbfParams(num_models, model_weights, total_weight, max_weight, iou_thr_f, skip_thr_f,
                       conf_type, min_models, val_guard_requested, val_ids, val_stems)
 

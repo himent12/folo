@@ -108,29 +108,44 @@ class TestConvertDinov2Backbone(TempDirCase):
         with self.assertRaises(ValueError):
             conv.resample_pos_embed(np.zeros((1, 7, 3), dtype=np.float32), 4, 4)
 
+    def _cli_convert(self, vit_backbone: str, src: Path, out: Path, *extra: str) -> tuple[dict[str, str], dict[str, np.ndarray]]:
+        self.assertEqual(conv.main(["--vit-backbone", vit_backbone, "--checkpoint", str(src), *extra, "--output", str(out)]), 0)
+        return conv.read_safetensors_numpy(out)
+
+    def _assert_folded(self, converted: dict[str, np.ndarray], raw: dict[str, np.ndarray], prefix: str, mean, std, *, resample_to: int | None = None) -> None:
+        w, b = raw[f"{prefix}embeddings.patch_embeddings.projection.weight"], raw[f"{prefix}embeddings.patch_embeddings.projection.bias"]
+        if resample_to is not None: w = conv.resample_patch_embed(w, resample_to)
+        w_exp, b_exp = conv.fold_imagenet_norm(w, b, mean=mean, std=std)
+        np.testing.assert_allclose(converted["backbone.patch_embed.weight"], w_exp, atol=1e-6)
+        np.testing.assert_allclose(converted["backbone.patch_embed.bias"], b_exp, atol=1e-6)
+
+    def _check_converted(self, fmt: str, vit_name: str, *, depth: int = 2, n_reg: int = 0) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        raw = _make_state(fmt, dim=16, depth=depth, mlp_ratio=4, patch_size=14, grid=4, num_reg=n_reg)
+        converted = conv.convert_state_dict(raw, vit_backbone=vit_name, dim=16, depth=depth, mlp_ratio=4, patch_size=16, base_grid=6, num_register_tokens=n_reg, fold_norm=True)
+        last = f"backbone.block{depth - 1}"
+        self.assertEqual(len(converted), 5 + int(n_reg > 0) + depth * 14, f"{fmt}/{vit_name}")
+        self.assertEqual(
+            (converted["backbone.patch_embed.weight"].shape, converted["backbone.pos_embed"].shape,
+             converted[f"{last}.qkv.weight"].shape, converted[f"{last}.fc1.weight"].shape,
+             converted[f"{last}.fc2.weight"].shape, converted[f"{last}.ls1"].shape, converted[f"{last}.ls2"].shape),
+            ((16, 3, 16, 16), (1, 36, 16), (48, 16), (64, 16), (16, 64), (16,), (16,)),
+        )
+        if n_reg > 0: self.assertEqual(converted["backbone.register_tokens"].shape, (1, 4, 16))
+        else: self.assertNotIn("backbone.register_tokens", converted)
+        return raw, converted
+
     def test_hf_and_timm_key_mapping_and_folo_safetensors_roundtrip(self) -> None:
         for fmt in ("hf", "timm"):
             for vit_name, n_reg in [("dinov2_s", 0), ("dinov2_s_reg4", 4)]:
-                raw = _make_state(fmt, dim=16, depth=2, mlp_ratio=4, patch_size=14, grid=4, num_reg=n_reg)
-                converted = conv.convert_state_dict(raw, vit_backbone=vit_name, dim=16, depth=2, mlp_ratio=4, patch_size=16, base_grid=6, num_register_tokens=n_reg, fold_norm=True)
-                self.assertEqual(len(converted), 5 + int(n_reg > 0) + 2 * 14, f"{fmt}/{vit_name}")
-                self.assertEqual(
-                    (converted["backbone.patch_embed.weight"].shape, converted["backbone.pos_embed"].shape,
-                     converted["backbone.block0.qkv.weight"].shape, converted["backbone.block1.fc1.weight"].shape,
-                     converted["backbone.block1.fc2.weight"].shape, converted["backbone.block0.ls1"].shape),
-                    ((16, 3, 16, 16), (1, 36, 16), (48, 16), (64, 16), (16, 64), (16,)),
-                )
-                if n_reg > 0: self.assertEqual(converted["backbone.register_tokens"].shape, (1, 4, 16))
-                else: self.assertNotIn("backbone.register_tokens", converted)
+                raw, converted = self._check_converted(fmt, vit_name, n_reg=n_reg)
                 if fmt == "hf":
                     for sl, part in ((slice(None, 16), "query"), (slice(16, 32), "key"), (slice(32, None), "value")):
                         np.testing.assert_array_equal(converted["backbone.block0.qkv.weight"][sl], raw[f"encoder.layer.0.attention.attention.{part}.weight"])
 
         src_path, out_path = self.root / "synthetic_dinov2_s.safetensors", self.root / "dinov2_s.folo"
         conv.write_folo_safetensors(src_path, {"source": "synthetic"}, _make_state("hf", dim=384, depth=12, patch_size=14, grid=4, fast_fill=True))
-        self.assertEqual(conv.main(["--vit-backbone", "dinov2_s", "--checkpoint", str(src_path), "--output", str(out_path)]), 0)
+        meta, loaded = self._cli_convert("dinov2_s", src_path, out_path)
         self.assertTrue(out_path.is_file())
-        meta, loaded = conv.read_safetensors_numpy(out_path)
         cfg = json.loads(meta["folo.config"])
         self.assertEqual(
             (meta["folo.format"], meta["folo.kind"], meta["folo.arch"], meta["folo.dtype"], meta["folo.source_license"], meta["folo.imagenet_norm_folded"],
@@ -154,41 +169,30 @@ class TestConvertDinov2Backbone(TempDirCase):
             np.testing.assert_array_equal(converted[dst], raw[src_k])
         for k in ("backbone.block0.ls1", "backbone.block1.ls2"):
             np.testing.assert_array_equal(converted[k], np.ones((16,), "<f4"))
-
-        w_exp, b_exp = conv.fold_imagenet_norm(raw["vit.embeddings.patch_embeddings.projection.weight"], raw["vit.embeddings.patch_embeddings.projection.bias"], mean=conv.VIT_DEFAULT_MEAN, std=conv.VIT_DEFAULT_STD)
-        np.testing.assert_allclose(converted["backbone.patch_embed.weight"], w_exp, atol=1e-6)
-        np.testing.assert_allclose(converted["backbone.patch_embed.bias"], b_exp, atol=1e-6)
+        self._assert_folded(converted, raw, "vit.", conv.VIT_DEFAULT_MEAN, conv.VIT_DEFAULT_STD)
 
         dino_raw = _make_state("hf", dim=16, depth=2, patch_size=16, grid=4)
         dino_conv = conv.convert_state_dict(dino_raw, vit_backbone="dinov2_s", dim=16, depth=2, patch_size=16, base_grid=4, fold_norm=True)
-        dw_exp, db_exp = conv.fold_imagenet_norm(dino_raw["embeddings.patch_embeddings.projection.weight"], dino_raw["embeddings.patch_embeddings.projection.bias"], mean=conv.IMAGENET_MEAN, std=conv.IMAGENET_STD)
-        np.testing.assert_allclose(dino_conv["backbone.patch_embed.weight"], dw_exp, atol=1e-6)
-        np.testing.assert_allclose(dino_conv["backbone.patch_embed.bias"], db_exp, atol=1e-6)
+        self._assert_folded(dino_conv, dino_raw, "", conv.IMAGENET_MEAN, conv.IMAGENET_STD)
 
         # CLI auto-reads sibling preprocessor_config.json only for standard HF checkpoint names.
         hf_dir = self.root / "hf_repo"; hf_dir.mkdir()
-        src_path, out_pre, out_cli = hf_dir / "model.safetensors", self.root / "vit_t_pre.folo", self.root / "vit_t_cli.folo"
+        src_path = hf_dir / "model.safetensors"
         conv.write_folo_safetensors(src_path, {"source": "synthetic"}, _make_state("hf_cls", dim=192, depth=12, patch_size=16, grid=14))
         (hf_dir / "preprocessor_config.json").write_text(json.dumps({"image_mean": [0.4, 0.5, 0.6], "image_std": [0.2, 0.25, 0.3]}), encoding="utf-8")
-        self.assertEqual(conv.main(["--vit-backbone", "vit_t", "--checkpoint", str(src_path), "--output", str(out_pre)]), 0)
-        meta_pre, _ = conv.read_safetensors_numpy(out_pre)
+        meta_pre, _ = self._cli_convert("vit_t", src_path, self.root / "vit_t_pre.folo")
         self.assertEqual((meta_pre["folo.arch"], json.loads(meta_pre["folo.norm_mean"]), json.loads(meta_pre["folo.norm_std"])), ("folo2-s", [0.4, 0.5, 0.6], [0.2, 0.25, 0.3]))
 
-        self.assertEqual(conv.main(["--vit-backbone", "vit_t", "--checkpoint", str(src_path), "--norm-mean", "0.5,0.5,0.5", "--norm-std", "0.5,0.5,0.5", "--output", str(out_cli)]), 0)
-        meta_cli, _ = conv.read_safetensors_numpy(out_cli)
+        meta_cli, _ = self._cli_convert("vit_t", src_path, self.root / "vit_t_cli.folo", "--norm-mean", "0.5,0.5,0.5", "--norm-std", "0.5,0.5,0.5")
         self.assertEqual((json.loads(meta_cli["folo.norm_mean"]), json.loads(meta_cli["folo.norm_std"])), ([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]))
 
         shared_dir = self.root / "shared"; shared_dir.mkdir()
         (shared_dir / "preprocessor_config.json").write_text(json.dumps({"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}), encoding="utf-8")
-        custom_dino, out_dino = shared_dir / "dinov2_s.safetensors", self.root / "dinov2_s_shared.folo"
-        full_dino = _make_state("hf", dim=384, depth=12, patch_size=14, grid=4, fast_fill=True)
+        custom_dino, full_dino = shared_dir / "dinov2_s.safetensors", _make_state("hf", dim=384, depth=12, patch_size=14, grid=4, fast_fill=True)
         conv.write_folo_safetensors(custom_dino, {"source": "synthetic"}, full_dino)
-        self.assertEqual(conv.main(["--vit-backbone", "dinov2_s", "--checkpoint", str(custom_dino), "--output", str(out_dino)]), 0)
-        meta_dino, loaded_dino = conv.read_safetensors_numpy(out_dino)
+        meta_dino, loaded_dino = self._cli_convert("dinov2_s", custom_dino, self.root / "dinov2_s_shared.folo")
         self.assertEqual((json.loads(meta_dino["folo.norm_mean"]), json.loads(meta_dino["folo.norm_std"])), (list(conv.IMAGENET_MEAN), list(conv.IMAGENET_STD)))
-        pw_exp, pb_exp = conv.fold_imagenet_norm(conv.resample_patch_embed(full_dino["embeddings.patch_embeddings.projection.weight"], 16), full_dino["embeddings.patch_embeddings.projection.bias"], mean=conv.IMAGENET_MEAN, std=conv.IMAGENET_STD)
-        np.testing.assert_allclose(loaded_dino["backbone.patch_embed.weight"], pw_exp, atol=1e-6)
-        np.testing.assert_allclose(loaded_dino["backbone.patch_embed.bias"], pb_exp, atol=1e-6)
+        self._assert_folded(loaded_dino, full_dino, "", conv.IMAGENET_MEAN, conv.IMAGENET_STD, resample_to=16)
 
     def test_dinov2_requires_layer_scale_while_vit_t_defaults_to_ones(self) -> None:
         for fmt, ls1_key, ls2_key in (
@@ -223,24 +227,14 @@ class TestConvertDinov2Backbone(TempDirCase):
                 (f"folo2-{scale}", "Apache-2.0", hf_id, "true", name, scale),
             )
             for fmt in ("hf", "timm"):
-                raw = _make_state(fmt, dim=16, depth=depth, patch_size=14, grid=4, num_reg=n_reg)
-                converted = conv.convert_state_dict(raw, vit_backbone=name, dim=16, depth=depth, mlp_ratio=4, patch_size=16, base_grid=6, num_register_tokens=n_reg, fold_norm=True)
-                self.assertEqual(len(converted), 5 + int(n_reg > 0) + depth * 14, f"{fmt}/{name}")
-                self.assertEqual(
-                    (converted["backbone.patch_embed.weight"].shape, converted["backbone.pos_embed"].shape,
-                     converted[f"backbone.block{depth - 1}.qkv.weight"].shape, converted[f"backbone.block{depth - 1}.ls2"].shape),
-                    ((16, 3, 16, 16), (1, 36, 16), (48, 16), (16,)),
-                )
-                if n_reg > 0: self.assertEqual(converted["backbone.register_tokens"].shape, (1, 4, 16))
-                else: self.assertNotIn("backbone.register_tokens", converted)
+                self._check_converted(fmt, name, depth=depth, n_reg=n_reg)
             if n_reg > 0:
                 with self.assertRaises(KeyError):
                     conv.convert_state_dict(_make_state("hf", dim=16, depth=depth, patch_size=14, grid=4, num_reg=0), vit_backbone=name, dim=16, depth=depth, base_grid=6)
 
-        src_path, out_path = self.root / "dinov2_b_reg4_src.safetensors", self.root / "dinov2_b_reg4.folo"
+        src_path = self.root / "dinov2_b_reg4_src.safetensors"
         conv.write_folo_safetensors(src_path, {"source": "synthetic"}, _make_state("hf", dim=768, depth=12, patch_size=14, grid=4, num_reg=4, fast_fill=True))
-        self.assertEqual(conv.main(["--vit-backbone", "dinov2_b_reg4", "--checkpoint", str(src_path), "--output", str(out_path)]), 0)
-        meta_b, loaded_b = conv.read_safetensors_numpy(out_path)
+        meta_b, loaded_b = self._cli_convert("dinov2_b_reg4", src_path, self.root / "dinov2_b_reg4.folo")
         self.assertEqual(
             (meta_b["folo.arch"], meta_b["folo.source_license"], json.loads(meta_b["folo.config"])["vit_backbone"], len(loaded_b),
              loaded_b["backbone.patch_embed.weight"].shape, loaded_b["backbone.pos_embed"].shape,
