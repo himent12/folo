@@ -7,7 +7,7 @@
 use std::arch::x86_64::*;
 
 mod avx2;
-pub(super) use avx2::{accum_part_f32_256, apply_epi_256_raw, apply_epi_256_regs};
+pub(super) use avx2::{accum_part_f32_256, apply_epi_256_raw, apply_epi_256_regs, c4_transpose_mask};
 
 use super::conv::GroupGrid;
 use super::fused_3x3::Conv3x3Params;

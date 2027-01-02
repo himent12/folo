@@ -179,42 +179,34 @@ mod wasm {
     }
 }
 
+macro_rules! dispatch_inplace {
+    ($fn512:ident, $fn2:ident, $fnw:ident, $fns:ident; $op:expr, $dst:expr, $rhs:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        if $dst.len() >= 16 && super::avx512_ops::has_avx512f() {
+            // SAFETY: AVX-512F detected above; slice lengths match when `rhs` is a slice.
+            return unsafe { avx512::$fn512($op, $dst, $rhs) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        if $dst.len() >= 8 && super::simd::has_avx2() {
+            // SAFETY: AVX2 detected above; slice lengths match when `rhs` is a slice.
+            return unsafe { avx2::$fn2($op, $dst, $rhs) };
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if $dst.len() >= 4 {
+            return wasm::$fnw($op, $dst, $rhs);
+        }
+        $fns($op, $dst, $rhs);
+    }};
+}
+
 #[inline]
 fn update_slice_vv(op: InplaceOp, dst: &mut [f32], src: &[f32]) {
-    #[cfg(target_arch = "x86_64")]
-    if dst.len() >= 16 && super::avx512_ops::has_avx512f() {
-        // SAFETY: AVX-512F was detected above and `dst.len() == src.len()`.
-        return unsafe { avx512::update_vv_avx512(op, dst, src) };
-    }
-    #[cfg(target_arch = "x86_64")]
-    if dst.len() >= 8 && super::simd::has_avx2() {
-        // SAFETY: AVX2 was detected above and `dst.len() == src.len()`.
-        return unsafe { avx2::update_vv_avx2(op, dst, src) };
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if dst.len() >= 4 {
-        return wasm::update_vv_wasm(op, dst, src);
-    }
-    update_slice_vv_scalar(op, dst, src);
+    dispatch_inplace!(update_vv_avx512, update_vv_avx2, update_vv_wasm, update_slice_vv_scalar; op, dst, src);
 }
 
 #[inline]
 fn update_slice_vs(op: InplaceOp, dst: &mut [f32], s: f32) {
-    #[cfg(target_arch = "x86_64")]
-    if dst.len() >= 16 && super::avx512_ops::has_avx512f() {
-        // SAFETY: AVX-512F was detected above.
-        return unsafe { avx512::update_vs_avx512(op, dst, s) };
-    }
-    #[cfg(target_arch = "x86_64")]
-    if dst.len() >= 8 && super::simd::has_avx2() {
-        // SAFETY: AVX2 was detected above.
-        return unsafe { avx2::update_vs_avx2(op, dst, s) };
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if dst.len() >= 4 {
-        return wasm::update_vs_wasm(op, dst, s);
-    }
-    update_slice_vs_scalar(op, dst, s);
+    dispatch_inplace!(update_vs_avx512, update_vs_avx2, update_vs_wasm, update_slice_vs_scalar; op, dst, s);
 }
 
 /// Serial SIMD-accelerated `dst[i] += src[i]` over equal-length contiguous slices.

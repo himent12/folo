@@ -362,7 +362,7 @@ fn reduce_block(op: ReduceOp, x: &[f32]) -> f32 {
 
 /// Deterministic blocked row reduction using [`REDUCE_BLOCK`] chunks and [`tree_combine`].
 #[inline]
-fn blocked_reduce(
+pub(crate) fn blocked_reduce(
     x: &[f32],
     id: f32,
     block: impl Fn(&[f32]) -> f32 + Sync,

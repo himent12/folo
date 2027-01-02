@@ -22,6 +22,20 @@ pub(super) struct RopeTables<'a> {
     pub q: usize,
 }
 
+impl<'a> RopeTables<'a> {
+    #[inline(always)]
+    fn row(&self, ni: usize) -> RopeRow<'a> {
+        let (yi, xi, q) = (ni / self.gw, ni % self.gw, self.q);
+        RopeRow {
+            ch: &self.ch[yi * q..(yi + 1) * q],
+            sh: &self.sh[yi * q..(yi + 1) * q],
+            cw: &self.cw[xi * q..(xi + 1) * q],
+            sw: &self.sw[xi * q..(xi + 1) * q],
+            q,
+        }
+    }
+}
+
 /// Pre-sliced per-token 2-D RoPE `(cos_h, sin_h, cos_w, sin_w)` rows of length `q = head_dim / 4`.
 #[derive(Clone, Copy)]
 pub(super) struct RopeRow<'a> {
@@ -97,19 +111,8 @@ fn rms_rstd_cold(xs: &[f32], eps: f32) -> (f32, f32, f32) {
     (1.0 / (ms + eps).sqrt(), 0.0, 0.0)
 }
 
-#[cold]
-pub(super) fn norm_head_cold(
-    src: &[f32],
-    dst: &mut [f32],
-    w: Option<&[f32]>,
-    eps: f32,
-    rope_rows: Option<RopeRow<'_>>,
-) -> f32 {
-    let (r, si, ir) = rms_rstd_cold(src, eps);
-    let scale = |j: usize| {
-        let xh = if si == 0.0 { src[j] * r } else { (src[j] * si) * ir };
-        w.map_or(xh, |wv| xh * wv[j])
-    };
+#[inline(always)]
+fn apply_scale_rope(dst: &mut [f32], rope_rows: Option<RopeRow<'_>>, scale: impl Fn(usize) -> f32) {
     if let Some(rr) = rope_rows {
         let q = rr.q;
         for j in 0..q {
@@ -125,6 +128,21 @@ pub(super) fn norm_head_cold(
             *out = scale(j);
         }
     }
+}
+
+#[cold]
+pub(super) fn norm_head_cold(
+    src: &[f32],
+    dst: &mut [f32],
+    w: Option<&[f32]>,
+    eps: f32,
+    rope_rows: Option<RopeRow<'_>>,
+) -> f32 {
+    let (r, si, ir) = rms_rstd_cold(src, eps);
+    apply_scale_rope(dst, rope_rows, |j| {
+        let xh = if si == 0.0 { src[j] * r } else { (src[j] * si) * ir };
+        w.map_or(xh, |wv| xh * wv[j])
+    });
     r
 }
 
@@ -145,26 +163,27 @@ fn norm_head_scalar(
         return norm_head_cold(src, dst, w, eps, rope_rows);
     }
     let r = 1.0 / (ms + eps).sqrt();
-    let scale = |j: usize| {
+    apply_scale_rope(dst, rope_rows, |j| {
         let xh = src[j] * r;
         w.map_or(xh, |wv| xh * wv[j])
-    };
-    if let Some(rr) = rope_rows {
-        let q = rr.q;
-        for j in 0..q {
-            let (a, b, c, s) = (scale(j), scale(q + j), rr.ch[j], rr.sh[j]);
-            dst[j] = a * c - b * s;
-            dst[q + j] = a * s + b * c;
-            let (a, b, c, s) = (scale(2 * q + j), scale(3 * q + j), rr.cw[j], rr.sw[j]);
-            dst[2 * q + j] = a * c - b * s;
-            dst[3 * q + j] = a * s + b * c;
-        }
-    } else {
-        for (j, out) in dst.iter_mut().enumerate() {
-            *out = scale(j);
-        }
-    }
+    });
     r
+}
+
+#[inline(always)]
+fn rotate_2d_head<const INV: bool>(
+    src: &[f32],
+    dst: &mut [f32],
+    rr: RopeRow<'_>,
+    #[cfg(target_arch = "x86_64")] use_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && rr.q >= 4 {
+        // SAFETY: AVX2 detected by caller; slice bounds validated by caller.
+        unsafe { super::avx2::rotate_2d_head_avx2::<INV>(src, dst, rr.q, rr.ch, rr.sh, rr.cw, rr.sw) };
+        return;
+    }
+    rotate_2d_head_scalar::<INV>(src, dst, rr.q, rr.ch, rr.sh, rr.cw, rr.sw);
 }
 
 // ---------- Dispatching slice drivers called by `mod.rs` ----------
@@ -193,6 +212,7 @@ pub(super) fn rope2d_rows(
     }
     let (gh, gw, q) = (tabs.gh, tabs.gw, tabs.q);
     let row_len = gw * d;
+    let rot = if inverse { rotate_2d_head_scalar::<true> } else { rotate_2d_head_scalar::<false> };
     for r in 0..row_count {
         let yi = (row0 + r) % gh;
         let (ch_r, sh_r) = (&tabs.ch[yi * q..(yi + 1) * q], &tabs.sh[yi * q..(yi + 1) * q]);
@@ -201,27 +221,7 @@ pub(super) fn rope2d_rows(
         for xi in 0..gw {
             let off = xi * d;
             let (cw_r, sw_r) = (&tabs.cw[xi * q..(xi + 1) * q], &tabs.sw[xi * q..(xi + 1) * q]);
-            if inverse {
-                rotate_2d_head_scalar::<true>(
-                    &src_row[off..off + d],
-                    &mut dst_row[off..off + d],
-                    q,
-                    ch_r,
-                    sh_r,
-                    cw_r,
-                    sw_r,
-                );
-            } else {
-                rotate_2d_head_scalar::<false>(
-                    &src_row[off..off + d],
-                    &mut dst_row[off..off + d],
-                    q,
-                    ch_r,
-                    sh_r,
-                    cw_r,
-                    sw_r,
-                );
-            }
+            rot(&src_row[off..off + d], &mut dst_row[off..off + d], q, ch_r, sh_r, cw_r, sw_r);
         }
     }
 }
@@ -247,13 +247,13 @@ fn process_qk_head_fwd(
         return norm_head_scalar(src, dst, w, eps, rope_rows);
     }
     if let Some(rr) = rope_rows {
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 && rr.q >= 4 {
-            // SAFETY: AVX2 detected by caller; lengths validated by caller.
-            unsafe { super::avx2::rotate_2d_head_avx2::<false>(src, dst, rr.q, rr.ch, rr.sh, rr.cw, rr.sw) };
-            return 0.0;
-        }
-        rotate_2d_head_scalar::<false>(src, dst, rr.q, rr.ch, rr.sh, rr.cw, rr.sw);
+        rotate_2d_head::<false>(
+            src,
+            dst,
+            rr,
+            #[cfg(target_arch = "x86_64")]
+            use_avx2,
+        );
     } else {
         dst.copy_from_slice(src);
     }
@@ -285,16 +285,7 @@ pub(super) unsafe fn qkv_fwd_tile(
     let run_span = |h0: usize, h1: usize, t0: usize, t1: usize| {
         for ni in t0..t1 {
             let row = (bi * n + ni) * (3 * d);
-            let rope_rows = cfg.rope.map(|rt| {
-                let (yi, xi, q) = (ni / rt.gw, ni % rt.gw, rt.q);
-                RopeRow {
-                    ch: &rt.ch[yi * q..(yi + 1) * q],
-                    sh: &rt.sh[yi * q..(yi + 1) * q],
-                    cw: &rt.cw[xi * q..(xi + 1) * q],
-                    sw: &rt.sw[xi * q..(xi + 1) * q],
-                    q,
-                }
-            });
+            let rope_rows = cfg.rope.map(|rt| rt.row(ni));
             for hi in h0..h1 {
                 let qs = &xs[row + hi * hd..row + (hi + 1) * hd];
                 let ks = &xs[row + d + hi * hd..row + d + (hi + 1) * hd];
@@ -427,16 +418,7 @@ pub(super) fn qkv_bwd_block(
         let (bi, ni) = (tok / n, tok % n);
         let row_qkv = tok * (3 * d);
         let dqkv_row = dqkv_block.as_deref_mut().map(|s| &mut s[local_t * (3 * d)..(local_t + 1) * (3 * d)]);
-        let rope_rows = cfg.rope.map(|rt| {
-            let (yi, xi, q) = (ni / rt.gw, ni % rt.gw, rt.q);
-            RopeRow {
-                ch: &rt.ch[yi * q..(yi + 1) * q],
-                sh: &rt.sh[yi * q..(yi + 1) * q],
-                cw: &rt.cw[xi * q..(xi + 1) * q],
-                sw: &rt.sw[xi * q..(xi + 1) * q],
-                q,
-            }
-        });
+        let rope_rows = cfg.rope.map(|rt| rt.row(ni));
 
         let (dq_part, dk_part, dv_part) = match dqkv_row {
             Some(row) => {
@@ -469,17 +451,13 @@ pub(super) fn qkv_bwd_block(
                 if !cfg.qk_norm {
                     if let Some(dx_h) = dx_head {
                         if let Some(rr) = rope_rows {
-                            #[cfg(target_arch = "x86_64")]
-                            if use_avx2 && rr.q >= 4 {
-                                // SAFETY: AVX2 detected above; slice bounds validated.
-                                unsafe {
-                                    super::avx2::rotate_2d_head_avx2::<true>(
-                                        g_head, dx_h, rr.q, rr.ch, rr.sh, rr.cw, rr.sw,
-                                    );
-                                }
-                                continue;
-                            }
-                            rotate_2d_head_scalar::<true>(g_head, dx_h, rr.q, rr.ch, rr.sh, rr.cw, rr.sw);
+                            rotate_2d_head::<true>(
+                                g_head,
+                                dx_h,
+                                rr,
+                                #[cfg(target_arch = "x86_64")]
+                                use_avx2,
+                            );
                         } else {
                             dx_h.copy_from_slice(g_head);
                         }
@@ -489,23 +467,13 @@ pub(super) fn qkv_bwd_block(
 
                 let gp: &[f32] = if let Some(rr) = rope_rows {
                     let buf: &mut [f32] = if hd <= 256 { &mut stack_gp[..hd] } else { &mut gp_scratch[..hd] };
-                    #[cfg(target_arch = "x86_64")]
-                    let done_simd = if use_avx2 && rr.q >= 4 {
-                        // SAFETY: AVX2 detected above; slice bounds validated.
-                        unsafe {
-                            super::avx2::rotate_2d_head_avx2::<true>(
-                                g_head, buf, rr.q, rr.ch, rr.sh, rr.cw, rr.sw,
-                            );
-                        }
-                        true
-                    } else {
-                        false
-                    };
-                    #[cfg(not(target_arch = "x86_64"))]
-                    let done_simd = false;
-                    if !done_simd {
-                        rotate_2d_head_scalar::<true>(g_head, buf, rr.q, rr.ch, rr.sh, rr.cw, rr.sw);
-                    }
+                    rotate_2d_head::<true>(
+                        g_head,
+                        buf,
+                        rr,
+                        #[cfg(target_arch = "x86_64")]
+                        use_avx2,
+                    );
                     buf
                 } else {
                     g_head

@@ -42,6 +42,7 @@ pub(crate) use polyphase::try_conv2d_act_cat_polyphase;
 pub use polyphase::try_downsample_silu;
 #[cfg(target_arch = "x86_64")]
 pub use project_spd::try_project_spd2x_silu;
+pub(crate) use shifted::deinterleave_f32_even_odd;
 use shifted::{ShiftedRows, shifted_scratch};
 pub(crate) use sites::{pointwise_forward_at, winograd_tiles_at, winograd4_tiles_at};
 use small_c::{small_c_forward, uses_small_c};
@@ -163,12 +164,12 @@ impl<'a> ConvInput<'a> {
 /// Bias (one per output channel) and activation applied to every finished output element once.
 pub(crate) type ChannelEpilogue<'a> = BiasAct<'a>;
 
-/// Borrow a thread-local `Vec<f32>` scratch buffer, dropping oversized allocations past `cap` on release,
+/// Borrow a thread-local `Vec<T>` scratch buffer, dropping oversized allocations past `cap` on release,
 /// with a local `Vec` fallback on re-entrant borrow or TLS teardown.
-pub(super) fn with_tls_scratch<R>(
-    tls: &'static LocalKey<RefCell<Vec<f32>>>,
+pub(crate) fn with_tls_scratch<T, R>(
+    tls: &'static LocalKey<RefCell<Vec<T>>>,
     cap: usize,
-    f: impl FnOnce(&mut Vec<f32>) -> R,
+    f: impl FnOnce(&mut Vec<T>) -> R,
 ) -> R {
     let mut f = Some(f);
     let res = tls.try_with(|cell| {

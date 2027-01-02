@@ -122,6 +122,43 @@ macro_rules! adaln_row_simd {
     }};
 }
 
+/// Shared 2× unrolled + stack-padded tail loop for in-place AVX-512F (`16` lanes) and AVX2 (`8` lanes) passes.
+#[cfg(target_arch = "x86_64")]
+macro_rules! inplace_vec_padded {
+    ($dst:expr, $lanes:literal, $step2:literal, $load:ident, $store:ident, |$v:ident| $eval:expr) => {{
+        let (n, dp, mut i) = ($dst.len(), $dst.as_mut_ptr(), 0usize);
+        // SAFETY: loop bounds ensure `i + $step2 <= n` or `i + $lanes <= n`.
+        unsafe {
+            while i + $step2 <= n {
+                let $v = $load(dp.add(i));
+                let r0 = $eval;
+                let $v = $load(dp.add(i + $lanes));
+                let r1 = $eval;
+                $store(dp.add(i), r0);
+                $store(dp.add(i + $lanes), r1);
+                i += $step2;
+            }
+            if i + $lanes <= n {
+                let $v = $load(dp.add(i));
+                let r0 = $eval;
+                $store(dp.add(i), r0);
+                i += $lanes;
+            }
+        }
+        let rem = n - i;
+        if rem > 0 {
+            let mut pad = [0.0f32; $lanes];
+            pad[..rem].copy_from_slice(&$dst[i..]);
+            // SAFETY: `$lanes`-float stack pad; load completes before store.
+            unsafe {
+                let $v = $load(pad.as_ptr());
+                $store(pad.as_mut_ptr(), $eval);
+            }
+            $dst[i..].copy_from_slice(&pad[..rem]);
+        }
+    }};
+}
+
 /// Single-pass 16-wide AVX-512F channel plane update: normalize, apply affine + optional FiLM, and GELU.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
@@ -148,29 +185,7 @@ unsafe fn group_gelu_plane_avx512<const HAS_FILM: bool>(
             crate::cpu::elementwise::gelu16(norm_affine_vec!($v, vm, vi, vg, vb, vs, vt, HAS_FILM; add: _mm512_add_ps, sub: _mm512_sub_ps, mul: _mm512_mul_ps))
         };
     }
-    let (n, dp, mut i) = (dst.len(), dst.as_mut_ptr(), 0usize);
-    // SAFETY: loop bounds ensure `i + 32 <= n` or `i + 16 <= n`.
-    unsafe {
-        while i + 32 <= n {
-            let (r0, r1) = (eval16!(_mm512_loadu_ps(dp.add(i))), eval16!(_mm512_loadu_ps(dp.add(i + 16))));
-            _mm512_storeu_ps(dp.add(i), r0);
-            _mm512_storeu_ps(dp.add(i + 16), r1);
-            i += 32;
-        }
-        if i + 16 <= n {
-            let r0 = eval16!(_mm512_loadu_ps(dp.add(i)));
-            _mm512_storeu_ps(dp.add(i), r0);
-            i += 16;
-        }
-    }
-    let rem = n - i;
-    if rem > 0 {
-        let mut pad = [0.0f32; 16];
-        pad[..rem].copy_from_slice(&dst[i..]);
-        // SAFETY: 16-float stack pad; load completes before store.
-        unsafe { _mm512_storeu_ps(pad.as_mut_ptr(), eval16!(_mm512_loadu_ps(pad.as_ptr()))) };
-        dst[i..].copy_from_slice(&pad[..rem]);
-    }
+    inplace_vec_padded!(dst, 16, 32, _mm512_loadu_ps, _mm512_storeu_ps, |v| eval16!(v));
 }
 
 /// 16-wide AVX-512F AdaLN row update: `((out[i] - mean) * inv) * (1 + s[i]) + t[i]`.
@@ -190,34 +205,7 @@ unsafe fn adaln_row_avx512(out: &mut [f32], s: &[f32], t: &[f32], mean: f32, inv
 #[inline(never)]
 unsafe fn gelu_inplace_avx2(dst: &mut [f32]) {
     use std::arch::x86_64::*;
-    let (n, dp, mut i) = (dst.len(), dst.as_mut_ptr(), 0usize);
-    // SAFETY: loop bounds ensure `i + 16 <= n` or `i + 8 <= n`.
-    unsafe {
-        while i + 16 <= n {
-            let (r0, r1) = (
-                crate::cpu::elementwise::gelu8(_mm256_loadu_ps(dp.add(i))),
-                crate::cpu::elementwise::gelu8(_mm256_loadu_ps(dp.add(i + 8))),
-            );
-            _mm256_storeu_ps(dp.add(i), r0);
-            _mm256_storeu_ps(dp.add(i + 8), r1);
-            i += 16;
-        }
-        if i + 8 <= n {
-            let r0 = crate::cpu::elementwise::gelu8(_mm256_loadu_ps(dp.add(i)));
-            _mm256_storeu_ps(dp.add(i), r0);
-            i += 8;
-        }
-    }
-    let rem = n - i;
-    if rem > 0 {
-        let mut pad = [0.0f32; 8];
-        pad[..rem].copy_from_slice(&dst[i..]);
-        // SAFETY: 8-float stack pad; load completes before store.
-        unsafe {
-            _mm256_storeu_ps(pad.as_mut_ptr(), crate::cpu::elementwise::gelu8(_mm256_loadu_ps(pad.as_ptr())))
-        };
-        dst[i..].copy_from_slice(&pad[..rem]);
-    }
+    inplace_vec_padded!(dst, 8, 16, _mm256_loadu_ps, _mm256_storeu_ps, |v| crate::cpu::elementwise::gelu8(v));
 }
 
 /// L1-tiled 8-wide AVX2 channel plane update: normalize, apply affine + optional FiLM, and GELU.
@@ -512,7 +500,7 @@ pub(crate) fn adaln(x: &Tensor, scale: &Tensor, shift: &Tensor, eps: f32) -> Res
 mod tests {
     use super::*;
     use crate::cpu::test_support::{assert_tensor_bits_eq, assert_tensor_same, with_threads_no_grad};
-    use crate::{NormAct, no_grad, rng::Rng};
+    use crate::{NormAct, rng::Rng};
 
     #[cfg(target_arch = "x86_64")]
     #[test]
@@ -528,10 +516,16 @@ mod tests {
             let x = Tensor::randn([2, 32, h, w], 0., 1., &mut rng).narrow(0, 1, 1)?;
             with_threads_no_grad(threads, || -> Result<()> {
                 let want = x.group_norm(8, Some(&g), Some(&b), 1e-5)?.silu()?;
-                let got = group_silu(&x, 8, &g, &b, 1e-5)?.expect("eligible");
-                assert_tensor_bits_eq(&got, &want, "GroupNorm + unary SiLU");
-                let auto = x.group_norm_act(8, Some(&g), Some(&b), 1e-5, NormAct::Silu)?;
-                assert_tensor_bits_eq(&auto, &want, "dispatch");
+                assert_tensor_bits_eq(
+                    &group_silu(&x, 8, &g, &b, 1e-5)?.expect("eligible"),
+                    &want,
+                    "GroupNorm + unary SiLU",
+                );
+                assert_tensor_bits_eq(
+                    &x.group_norm_act(8, Some(&g), Some(&b), 1e-5, NormAct::Silu)?,
+                    &want,
+                    "dispatch",
+                );
                 Ok(())
             })?;
         }
@@ -542,9 +536,11 @@ mod tests {
     #[test]
     fn group_silu_preserves_gradients_and_declines_other_layouts() -> Result<()> {
         let mut rng = Rng::seed(4902);
-        let x = Tensor::randn([1, 32, 64, 64], 0., 1., &mut rng).requires_grad_();
-        let g = Tensor::randn([32], 1., 0.2, &mut rng).requires_grad_();
-        let b = Tensor::randn([32], 0., 0.2, &mut rng).requires_grad_();
+        let (x, g, b) = (
+            Tensor::randn([1, 32, 64, 64], 0., 1., &mut rng).requires_grad_(),
+            Tensor::randn([32], 1., 0.2, &mut rng).requires_grad_(),
+            Tensor::randn([32], 0., 0.2, &mut rng).requires_grad_(),
+        );
         let direct = |input: &Tensor| group_silu(input, 8, &g, &b, 1e-5);
         crate::cpu::test_support::with_threads(4, || -> Result<()> {
             assert!(direct(&x)?.is_none());
@@ -554,17 +550,24 @@ mod tests {
             for input in [&x, &g, &b] {
                 assert_tensor_bits_eq(got.get(input).unwrap(), expected.get(input).unwrap(), "gradient");
             }
-            let _ng = no_grad();
-            assert!(direct(&x.transpose(2, 3)?)?.is_none());
-            assert!(direct(&x.narrow(2, 0, 32)?.contiguous()?)?.is_none());
-            assert!(direct(&Tensor::zeros([1, 32, 65, 65]))?.is_none());
-            assert!(direct(&x.to_dtype(DType::F16)?)?.is_none());
+            let _ng = crate::no_grad();
+            for bad in [
+                x.transpose(2, 3)?,
+                x.narrow(2, 0, 32)?.contiguous()?,
+                Tensor::zeros([1, 32, 65, 65]),
+                x.to_dtype(DType::F16)?,
+            ] {
+                assert!(direct(&bad)?.is_none());
+            }
             assert!(group_silu(&x, 4, &g, &b, 1e-5)?.is_none());
             let scale = Tensor::full([1, 32], -0.5);
             let film =
                 x.group_norm_film_act(8, Some(&g), Some(&b), Some(&scale), None, 1e-5, NormAct::Silu)?;
-            let reference = x.group_norm(8, Some(&g), Some(&b), 1e-5)?.mul_scalar(0.5)?.silu()?;
-            assert_tensor_bits_eq(&film, &reference, "partial FiLM");
+            assert_tensor_bits_eq(
+                &film,
+                &x.group_norm(8, Some(&g), Some(&b), 1e-5)?.mul_scalar(0.5)?.silu()?,
+                "partial FiLM",
+            );
             Ok(())
         })?;
         with_threads_no_grad(1, || assert!(direct(&x).unwrap().is_none()));
@@ -574,8 +577,37 @@ mod tests {
     fn assert_edge_bits(vals: &[f32], tag: &str) {
         assert!(vals.iter().any(|v| v.to_bits() == (-0.0f32).to_bits()), "{tag}: missing -0.0");
         assert!(vals.iter().any(|v| v.to_bits() == 0.0f32.to_bits()), "{tag}: missing +0.0");
-        assert!(vals.iter().any(|v| v.is_infinite()), "{tag}: missing inf");
-        assert!(vals.iter().any(|v| v.is_nan()), "{tag}: missing NaN");
+        assert!(
+            vals.iter().any(|v| v.is_infinite()) && vals.iter().any(|v| v.is_nan()),
+            "{tag}: missing inf/NaN"
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_gn_film(
+        x: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        s: &Tensor,
+        t: &Tensor,
+        eps: f32,
+        same_nan: bool,
+        tag: &str,
+    ) -> Result<()> {
+        for film in [false, true] {
+            let (so, to) = (film.then_some(s), film.then_some(t));
+            let want = x.group_norm_film_act(4, Some(g), Some(beta), so, to, eps, NormAct::Gelu)?;
+            let got =
+                crate::with_no_grad(|| group_gelu(x, 4, g, beta, film.then_some((s, t)), eps))?.unwrap();
+            let lbl = format!("{tag} film={film}");
+            if same_nan {
+                assert_tensor_same(&got, &want, &lbl);
+                assert_edge_bits(&got.to_vec::<f32>()?, &lbl);
+            } else {
+                assert_tensor_bits_eq(&got, &want, &lbl);
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -589,27 +621,18 @@ mod tests {
             Tensor::randn([3, 32], 0., 0.3, &mut rng),
         );
         let (a, t) = (pair.narrow(1, 0, 16)?, pair.narrow(1, 16, 16)?);
-        let run_gn = |film: bool| {
-            x.group_norm_film_act(
-                4,
-                Some(&g),
-                Some(&b),
-                film.then_some(&a),
-                film.then_some(&t),
-                1e-4,
-                NormAct::Gelu,
-            )
-        };
         assert!(group_gelu(&x, 4, &g, &b, None, 1e-4)?.is_none());
+        check_gn_film(&x, &g, &b, &a, &t, 1e-4, false, "direct")?;
         for film in [false, true] {
-            let want = run_gn(film)?;
-            let _ng = no_grad();
+            let (so, to) = (film.then_some(&a), film.then_some(&t));
+            let want = x.group_norm_film_act(4, Some(&g), Some(&b), so, to, 1e-4, NormAct::Gelu)?;
             assert_tensor_bits_eq(
-                &group_gelu(&x, 4, &g, &b, film.then_some((&a, &t)), 1e-4)?.unwrap(),
+                &crate::with_no_grad(|| {
+                    x.group_norm_film_act(4, Some(&g), Some(&b), so, to, 1e-4, NormAct::Gelu)
+                })?,
                 &want,
-                "direct",
+                "auto",
             );
-            assert_tensor_bits_eq(&run_gn(film)?, &want, "auto");
         }
         crate::with_no_grad(|| -> Result<()> {
             assert!(group_gelu(&x.to_dtype(DType::F16)?, 4, &g, &b, None, 1e-4)?.is_none());
@@ -664,8 +687,8 @@ mod tests {
 
         // 4. Odd channel/width tails + f64 stat fallback (1e20) across threads.
         let mut r2 = Rng::seed(610);
-        let xbig = Tensor::randn([2, 15, 31, 41], 0., 1., &mut r2).mul_scalar(1e20)?;
-        let (gb, bb, sb, tb) = (
+        let (xbig, gb, bb, sb, tb) = (
+            Tensor::randn([2, 15, 31, 41], 0., 1., &mut r2).mul_scalar(1e20)?,
             Tensor::randn([15], 1., 0.05, &mut r2),
             Tensor::randn([15], 0., 0.1, &mut r2),
             Tensor::randn([2, 15, 1, 1], 0., 0.1, &mut r2),
@@ -684,47 +707,13 @@ mod tests {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn check_gn_film(
-        x: &Tensor,
-        g: &Tensor,
-        beta: &Tensor,
-        s: &Tensor,
-        t: &Tensor,
-        eps: f32,
-        same_nan: bool,
-        tag: &str,
-    ) -> Result<()> {
-        for film in [false, true] {
-            let want = x.group_norm_film_act(
-                4,
-                Some(g),
-                Some(beta),
-                film.then_some(s),
-                film.then_some(t),
-                eps,
-                NormAct::Gelu,
-            )?;
-            let got =
-                crate::with_no_grad(|| group_gelu(x, 4, g, beta, film.then_some((s, t)), eps))?.unwrap();
-            let lbl = format!("{tag} film={film}");
-            if same_nan {
-                assert_tensor_same(&got, &want, &lbl);
-                assert_edge_bits(&got.to_vec::<f32>()?, &lbl);
-            } else {
-                assert_tensor_bits_eq(&got, &want, &lbl);
-            }
-        }
-        Ok(())
-    }
-
     #[test]
     fn avx2_widths_and_signed_zeros_nonfinite_match_composite() -> Result<()> {
         let mut rng = Rng::seed(202_602);
         for &w in &[8usize, 15, 16, 23, 31, 32, 64, 128, 256] {
-            let b = 4096usize.div_ceil(16 * w).max(2);
-            let x = Tensor::randn([b, 16, 1, w], 0.0, 1.3, &mut rng);
-            let (g, beta, pair) = (
+            let (b, tokens) = (4096usize.div_ceil(16 * w).max(2), 4096usize.div_ceil(2 * w).max(2));
+            let (x, g, beta, pair) = (
+                Tensor::randn([b, 16, 1, w], 0.0, 1.3, &mut rng),
                 Tensor::randn([16], 1.0, 0.25, &mut rng),
                 Tensor::randn([16], 0.0, 0.25, &mut rng),
                 Tensor::randn([b, 32], 0.0, 0.25, &mut rng),
@@ -739,15 +728,17 @@ mod tests {
                 false,
                 &format!("group_gelu plane={w}"),
             )?;
-            let tokens = 4096usize.div_ceil(2 * w).max(2);
             let (xa, pa) = (
                 Tensor::randn([2, tokens, w], 0.0, 1.3, &mut rng),
                 Tensor::randn([2, 1, 6 * w], 0.0, 0.3, &mut rng),
             );
             let (sc, sh) = (pa.narrow(2, w, w)?, pa.narrow(2, 0, w)?);
             let want = xa.layer_norm_adaln(None, None, Some(&sc), Some(&sh), 1e-5)?;
-            let got = crate::with_no_grad(|| adaln(&xa, &sc, &sh, 1e-5))?.unwrap();
-            assert_tensor_bits_eq(&got, &want, &format!("adaln d={w}"));
+            assert_tensor_bits_eq(
+                &crate::with_no_grad(|| adaln(&xa, &sc, &sh, 1e-5))?.unwrap(),
+                &want,
+                &format!("adaln d={w}"),
+            );
         }
 
         // Signed zeros & non-finite propagation for GroupNorm+FiLM+GELU and AdaLN.
@@ -766,17 +757,13 @@ mod tests {
         };
         let (b, c, plane) = (2usize, 16, 131);
         let mut xd = vec![0.0f32; b * c * plane];
-        for i in 0..b * c {
-            seed_edge_row(&mut xd[i * plane..(i + 1) * plane], i / c == 1 && i % c >= 12);
-        }
-        let x = Tensor::from_vec(xd, [b, c, 1, plane])?;
+        (0..b * c)
+            .for_each(|i| seed_edge_row(&mut xd[i * plane..(i + 1) * plane], i / c == 1 && i % c >= 12));
         let (mut gd, mut bd) = (vec![1.0f32; c], vec![0.0f32; c]);
-        for ch in (1..c).step_by(2) {
-            (gd[ch], bd[ch]) = (-1.0, -0.0);
-        }
+        (1..c).step_by(2).for_each(|ch| (gd[ch], bd[ch]) = (-1.0, -0.0));
         (bd[6], bd[8]) = (f32::INFINITY, f32::NEG_INFINITY);
         check_gn_film(
-            &x,
+            &Tensor::from_vec(xd, [b, c, 1, plane])?,
             &Tensor::from_vec(gd, [c])?,
             &Tensor::from_vec(bd, [c])?,
             &Tensor::zeros([b, c]),
@@ -788,9 +775,7 @@ mod tests {
 
         let (ab, tokens, d) = (2usize, 70, 31);
         let mut ax = vec![0.0f32; ab * tokens * d];
-        for r in 0..ab * tokens {
-            seed_edge_row(&mut ax[r * d..(r + 1) * d], r + 1 == ab * tokens);
-        }
+        (0..ab * tokens).for_each(|r| seed_edge_row(&mut ax[r * d..(r + 1) * d], r + 1 == ab * tokens));
         let (mut s_ln, mut t_ln) = (vec![0.0f32; ab * d], vec![-0.0f32; ab * d]);
         (1..ab * d).step_by(2).for_each(|i| s_ln[i] = -2.0);
         (t_ln[0], t_ln[4], t_ln[5]) = (0.0, f32::INFINITY, f32::NEG_INFINITY);

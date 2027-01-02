@@ -307,25 +307,23 @@ fn fast_exp_erf_and_silu_accuracy() {
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
         let mut x2_in = tails.clone();
         x2_in.extend(special_f32());
-        for ch in x2_in.chunks(8) {
-            let (mut v, mut got) = ([0f32; 8], [0f32; 8]);
-            v[..ch.len()].copy_from_slice(ch);
-            unsafe {
-                use std::arch::x86_64::*;
-                _mm256_storeu_ps(got.as_mut_ptr(), silu8(_mm256_loadu_ps(v.as_ptr())));
-            }
-            v.iter().zip(&got).for_each(|(&x, &y)| assert_same_val(y, silu_epilogue_scalar(x), "silu8"));
-        }
         for ch in x2_in.chunks(16) {
-            let (mut v, mut got) = ([0f32; 16], [0f32; 16]);
+            let (mut v, mut g1, mut g2) = ([0f32; 16], [0f32; 16], [0f32; 16]);
             v[..ch.len()].copy_from_slice(ch);
             unsafe {
                 use std::arch::x86_64::*;
-                let [y0, y1] = silu8_x2([_mm256_loadu_ps(v.as_ptr()), _mm256_loadu_ps(v.as_ptr().add(8))]);
-                _mm256_storeu_ps(got.as_mut_ptr(), y0);
-                _mm256_storeu_ps(got.as_mut_ptr().add(8), y1);
+                let (v0, v1) = (_mm256_loadu_ps(v.as_ptr()), _mm256_loadu_ps(v.as_ptr().add(8)));
+                _mm256_storeu_ps(g1.as_mut_ptr(), silu8(v0));
+                _mm256_storeu_ps(g1.as_mut_ptr().add(8), silu8(v1));
+                let [y0, y1] = silu8_x2([v0, v1]);
+                _mm256_storeu_ps(g2.as_mut_ptr(), y0);
+                _mm256_storeu_ps(g2.as_mut_ptr().add(8), y1);
             }
-            v.iter().zip(&got).for_each(|(&x, &y)| assert_same_val(y, silu_epilogue_scalar(x), "silu8_x2"));
+            for i in 0..16 {
+                let w = silu_epilogue_scalar(v[i]);
+                assert_same_val(g1[i], w, "silu8");
+                assert_same_val(g2[i], w, "silu8_x2");
+            }
         }
     }
     assert!(silu_epilogue_scalar(f32::NAN).is_nan());
@@ -392,15 +390,15 @@ fn exp_sigmoid_silu_simd_accuracy_and_edges() {
         }
     }
     assert_eq!(
-        (
+        [
             simd::exp_scalar(0.0),
             simd::exp_scalar(-0.0),
             simd::sigmoid_scalar(0.0),
             simd::sigmoid_scalar(-0.0),
             simd::silu_bwd_scalar(0.0, 2.0),
             simd::silu_bwd_scalar(90.0, 2.0)
-        ),
-        (1.0, 1.0, 0.5, 0.5, 1.0, 2.0)
+        ],
+        [1.0, 1.0, 0.5, 0.5, 1.0, 2.0]
     );
     assert!(simd::exp_scalar(-90.0) > 0.0 && simd::exp_scalar(-90.0) < 1e-38);
     assert!(
@@ -551,24 +549,16 @@ fn log_tanh_softplus_gelu_simd_accuracy_and_edges() {
             assert!((o[5][i] as f64 - g as f64 * wd).abs() <= 1e-6 * (g as f64).abs().max(1.0));
         }
     }
-    assert_eq!(
-        (
-            simd_log_tanh::tanh_scalar(0.0).to_bits(),
-            simd_log_tanh::tanh_scalar(-0.0).to_bits(),
-            simd_log_tanh::gelu_scalar(0.0).to_bits(),
-            simd_log_tanh::gelu_scalar(-0.0).to_bits(),
-            simd_log_tanh::gelu_deriv_scalar(f32::INFINITY).to_bits(),
-            simd_log_tanh::gelu_deriv_scalar(f32::NEG_INFINITY).to_bits(),
-        ),
-        (
-            0.0f32.to_bits(),
-            (-0.0f32).to_bits(),
-            0.0f32.to_bits(),
-            (-0.0f32).to_bits(),
-            1.0f32.to_bits(),
-            0.0f32.to_bits()
-        )
-    );
+    for (got, want) in [
+        (simd_log_tanh::tanh_scalar(0.0), 0.0f32),
+        (simd_log_tanh::tanh_scalar(-0.0), -0.0),
+        (simd_log_tanh::gelu_scalar(0.0), 0.0),
+        (simd_log_tanh::gelu_scalar(-0.0), -0.0),
+        (simd_log_tanh::gelu_deriv_scalar(f32::INFINITY), 1.0),
+        (simd_log_tanh::gelu_deriv_scalar(f32::NEG_INFINITY), 0.0),
+    ] {
+        assert_eq!(got.to_bits(), want.to_bits());
+    }
     assert!(
         simd_log_tanh::tanh_deriv_scalar(1e-6) <= 1.0
             && simd_log_tanh::tanh_deriv_scalar(1e-6) * f32::MAX <= f32::MAX
@@ -630,17 +620,21 @@ fn vectorized_ops_and_bias_segments_match_across_layouts() {
         );
         let (ref_b, tb) =
             (unary_backward(op, &xc, &l_c, &gc, &l_c), unary_backward(op, &x_data, &l_t, &g_data, &l_t));
-        assert_same_slice(&unary_backward(op, &x_data, &l_u, &g_data, &l_u), &ref_b, "bwd (1,1)");
-        assert_same_slice(
-            &unary_backward(op, &x_data, &l_u, &g_data, &l_bc),
-            &unary_backward(op, &xc, &l_c, &gbc, &l_c),
-            "bwd (1,0)",
-        );
-        assert_same_slice(
-            &unary_backward(op, &x_data, &l_bc, &g_data, &l_u),
-            &unary_backward(op, &xbc, &l_c, &gc, &l_c),
-            "bwd (0,1)",
-        );
+        for (label, got, want) in [
+            ("bwd (1,1)", unary_backward(op, &x_data, &l_u, &g_data, &l_u), &ref_b),
+            (
+                "bwd (1,0)",
+                unary_backward(op, &x_data, &l_u, &g_data, &l_bc),
+                &unary_backward(op, &xc, &l_c, &gbc, &l_c),
+            ),
+            (
+                "bwd (0,1)",
+                unary_backward(op, &x_data, &l_bc, &g_data, &l_u),
+                &unary_backward(op, &xbc, &l_c, &gc, &l_c),
+            ),
+        ] {
+            assert_same_slice(&got, want, label);
+        }
         for r in 0..rows {
             for c in 0..cols {
                 assert_eq!(ty[c * rows + r].to_bits(), ref_y[r * cols + c].to_bits());

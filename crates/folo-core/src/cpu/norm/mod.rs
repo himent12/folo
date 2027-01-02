@@ -121,44 +121,34 @@ unsafe fn sum_block_avx512<const SUB_MEAN: bool>(x: &[f32], mean: f32) -> f32 {
     acc.into_iter().sum()
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn blocked_sum_avx512(row: &[f32], block: impl Fn(&[f32]) -> f32 + Sync) -> f32 {
-    if row.len() <= REDUCE_BLOCK {
-        return block(row);
-    }
-    let n_chunks = row.len().div_ceil(REDUCE_BLOCK);
-    let mut parts = vec![0.0f32; n_chunks];
-    let pp = SendPtr(parts.as_mut_ptr());
-    run_par(n_chunks, row.len() >= PAR_MIN, |c| {
-        let (s, e) = (c * REDUCE_BLOCK, ((c + 1) * REDUCE_BLOCK).min(row.len()));
-        // SAFETY: each chunk index `c` writes a distinct slot in `0..n_chunks`.
-        unsafe { *pp.ptr().add(c) = block(&row[s..e]) };
-    });
-    tree_combine(parts, |a, b| a + b).unwrap_or(0.0)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn ln_row_stats_avx512(row: &[f32], inv_d: f32, eps: f32) -> (f32, f32) {
-    // SAFETY: caller verified `has_avx512f()`.
-    let m = blocked_sum_avx512(row, |c| unsafe { sum_block_avx512::<false>(c, 0.0) }) * inv_d;
-    // SAFETY: caller verified `has_avx512f()`.
-    let v = blocked_sum_avx512(row, |c| unsafe { sum_block_avx512::<true>(c, m) }) * inv_d;
-    if !m.is_finite() || !v.is_finite() || (v < 1e-30 && eps < 1e-30) {
-        return ln_stats_f64(row, eps);
-    }
-    (m, 1.0 / (v + eps).sqrt())
-}
-
 #[inline]
 fn ln_row_stats(row: &[f32], inv_d: f32, eps: f32) -> (f32, f32) {
+    let stats = || {
+        let m = sum_row(row) * inv_d;
+        (m, sum_sq_diff_row(row, m) * inv_d)
+    };
     #[cfg(target_arch = "x86_64")]
-    if row.len() >= 16 && super::elementwise::has_avx512f() {
-        return ln_row_stats_avx512(row, inv_d, eps);
-    }
-    let m = sum_row(row) * inv_d;
-    let v = sum_sq_diff_row(row, m) * inv_d;
+    let (m, v) = if row.len() >= 16 && super::elementwise::has_avx512f() {
+        // SAFETY: `has_avx512f()` was verified above.
+        let m = super::reduce::blocked_reduce(
+            row,
+            0.0,
+            |c| unsafe { sum_block_avx512::<false>(c, 0.0) },
+            |a, b| a + b,
+        ) * inv_d;
+        // SAFETY: `has_avx512f()` was verified above.
+        let v = super::reduce::blocked_reduce(
+            row,
+            0.0,
+            |c| unsafe { sum_block_avx512::<true>(c, m) },
+            |a, b| a + b,
+        ) * inv_d;
+        (m, v)
+    } else {
+        stats()
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (m, v) = stats();
     if !m.is_finite() || !v.is_finite() || (v < 1e-30 && eps < 1e-30) {
         return ln_stats_f64(row, eps);
     }

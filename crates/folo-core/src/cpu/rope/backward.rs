@@ -14,12 +14,12 @@ use crate::cpu::elementwise::SendPtr;
 use crate::cpu::reduce::{col_sum_slice, tree_combine};
 use crate::cpu::{CHUNK, PAR_MIN, PooledSlice, alloc_uninit, alloc_zeroed, f32s, recycle, run_par};
 use crate::ops::try_with_views_dyn;
-use crate::{CpuStorage, Result, Shape, Storage, Tensor};
+use crate::{Result, Shape, Tensor};
 
-use super::kernels::{QkvKernelCfg, RopeTables, qkv_bwd_block};
+use super::kernels::{QkvKernelCfg, qkv_bwd_block};
 use super::{
-    FlatBuf, ParInput, ParPrealloc, QkvCpuParams, SerialPrep, TableLayout, cast_dt, checked_f32_len,
-    gather_float_into, with_views_deadlock_free,
+    FlatBuf, ParInput, ParPrealloc, QkvCpuParams, SerialPrep, TableLayout, checked_f32_len,
+    gather_float_into, with_views_deadlock_free, wrap_f32_cast,
 };
 
 fn tree_sum_vecs(parts: Vec<Vec<f32>>) -> Vec<f32> {
@@ -146,17 +146,7 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
 
     if !parallel {
         let mut all_lens: SmallVec<[usize; 11]> = primary_lens.iter().copied().collect();
-        if tlayout.wq.is_some() {
-            all_lens.push(hd);
-        }
-        if tlayout.wk.is_some() {
-            all_lens.push(hd);
-        }
-        if let Some(ref rl) = tlayout.rope {
-            for r in &rl.ranges {
-                all_lens.push(r.len());
-            }
-        }
+        tlayout.push_lens(hd, &mut all_lens);
         let mut preps: SmallVec<[SerialPrep; 11]> =
             ts.iter().zip(all_lens).map(|(t, len)| SerialPrep::new(t, len)).collect();
         with_views_deadlock_free(&ts, |vs| -> Result<()> {
@@ -164,25 +154,10 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
             for (prep, v) in preps.iter_mut().zip(vs) {
                 slices.push(prep.as_slice(v, OP)?);
             }
-            let cfg = QkvKernelCfg {
-                qk_norm: p.qk_norm,
-                wq: tlayout.wq.as_ref().map(|(i, _)| slices[*i]),
-                wk: tlayout.wk.as_ref().map(|(i, _)| slices[*i]),
-                eps_q: p.eps_q,
-                eps_k: p.eps_k,
-                rope: tlayout.rope.as_ref().map(|rl| RopeTables {
-                    ch: slices[rl.idxs[0]],
-                    sh: slices[rl.idxs[1]],
-                    cw: slices[rl.idxs[2]],
-                    sw: slices[rl.idxs[3]],
-                    gh: rl.gh,
-                    gw: rl.gw,
-                    q: hd / 4,
-                }),
-            };
+            let cfg = tlayout.as_cfg_from_slices(p, &slices);
             run_serial(
                 slices[0],
-                [g_idx[0].map(|i| slices[i]), g_idx[1].map(|i| slices[i]), g_idx[2].map(|i| slices[i])],
+                g_idx.map(|o| o.map(|i| slices[i])),
                 r_idx.map(|i| slices[i]),
                 &cfg,
                 &mut dqkv_vec,
@@ -333,11 +308,7 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
             let cfg = tlayout.as_cfg(p, tab_buf.as_slice());
             run_serial(
                 &bufs[0],
-                [
-                    g_idx[0].map(|i| &bufs[i][..]),
-                    g_idx[1].map(|i| &bufs[i][..]),
-                    g_idx[2].map(|i| &bufs[i][..]),
-                ],
+                g_idx.map(|o| o.map(|i| &bufs[i][..])),
                 r_idx.map(|i| &bufs[i][..]),
                 &cfg,
                 &mut dqkv_vec,
@@ -348,24 +319,9 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
         }
     }
 
-    let dqkv = need_dqkv
-        .then(|| {
-            cast_dt(Tensor::from_storage(Storage::Cpu(CpuStorage::F32(dqkv_vec)), qkv.shape().clone())?, dt)
-        })
-        .transpose()?;
-    let dw_q = if need_dwq {
-        let sum = tree_sum_vecs(dwq_parts);
-        let t = Tensor::from_storage(Storage::Cpu(CpuStorage::F32(sum)), Shape::new(&[hd]))?;
-        Some(cast_dt(t, p.w_q.unwrap().dtype())?)
-    } else {
-        None
+    let finish_dw = |need_w: bool, parts: Vec<Vec<f32>>, w: Option<&Tensor>| -> Result<Option<Tensor>> {
+        need_w.then(|| wrap_f32_cast(tree_sum_vecs(parts), Shape::new(&[hd]), w.unwrap().dtype())).transpose()
     };
-    let dw_k = if need_dwk {
-        let sum = tree_sum_vecs(dwk_parts);
-        let t = Tensor::from_storage(Storage::Cpu(CpuStorage::F32(sum)), Shape::new(&[hd]))?;
-        Some(cast_dt(t, p.w_k.unwrap().dtype())?)
-    } else {
-        None
-    };
-    Ok((dqkv, dw_q, dw_k))
+    let dqkv = need_dqkv.then(|| wrap_f32_cast(dqkv_vec, qkv.shape().clone(), dt)).transpose()?;
+    Ok((dqkv, finish_dw(need_dwq, dwq_parts, p.w_q)?, finish_dw(need_dwk, dwk_parts, p.w_k)?))
 }

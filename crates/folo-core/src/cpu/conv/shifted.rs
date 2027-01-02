@@ -20,7 +20,7 @@ thread_local! {
 
 /// Split `src[0..2 * pairs]` into `even[j] = src[2 * j]` and `odd[j] = src[2 * j + 1]`, using AVX2
 /// `vshufps` + `vpermq` or Wasm SIMD128 `i32x4_shuffle` when available.
-pub(super) fn deinterleave_f32_even_odd(src: &[f32], even: &mut [f32], odd: &mut [f32]) {
+pub(crate) fn deinterleave_f32_even_odd(src: &[f32], even: &mut [f32], odd: &mut [f32]) {
     let pairs = even.len();
     assert!(odd.len() == pairs && src.len() >= 2 * pairs, "deinterleave_f32_even_odd: bad lengths");
     // SAFETY: AVX2 detected when selected and slice lengths asserted above.

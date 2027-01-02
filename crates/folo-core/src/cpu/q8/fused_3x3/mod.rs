@@ -26,30 +26,12 @@ thread_local! {
 
 #[inline]
 fn with_scratch_u32<R>(len: usize, f: impl FnOnce(&mut [u32]) -> R) -> R {
-    let mut loaned = FUSED_3X3_SCRATCH
-        .try_with(|cell| {
-            let Ok(mut v) = cell.try_borrow_mut() else { return None };
-            if v.len() < len {
-                v.resize(len, 0);
-            }
-            Some(std::mem::take(&mut *v))
-        })
-        .ok()
-        .flatten();
-    if let Some(mut v) = loaned.take() {
-        let r = f(&mut v[..len]);
-        if v.capacity() <= MAX_RETAINED_WORDS {
-            let _ = FUSED_3X3_SCRATCH.try_with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut()
-                    && v.capacity() >= slot.capacity()
-                {
-                    *slot = v;
-                }
-            });
+    crate::cpu::conv::with_tls_scratch(&FUSED_3X3_SCRATCH, MAX_RETAINED_WORDS, |v| {
+        if v.len() < len {
+            v.resize(len, 0);
         }
-        return r;
-    }
-    f(&mut vec![0u32; len])
+        f(&mut v[..len])
+    })
 }
 
 /// Read-only parameters for one `3×3` (`stride ∈ {1, 2}`, `pad = 1`) fused row-strip conv.

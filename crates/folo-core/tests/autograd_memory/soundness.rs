@@ -10,6 +10,13 @@ use folo_core::{DType, Device, Error, Result, Tensor, autocast, checkpoint, is_g
 
 use super::{TrackingBackend, assert_bit_exact, assert_both_bwd_err};
 
+fn leaf1(vals: &[f32]) -> Result<Tensor> {
+    Ok(Tensor::from_slice(vals, [vals.len()])?.requires_grad_())
+}
+fn gvec(g: &folo_core::Grads, t: &Tensor) -> Result<Vec<f32>> {
+    g.get(t).unwrap().to_vec::<f32>()
+}
+
 #[test]
 fn modified_in_place_remains_sound_for_all_saved_ops() -> Result<()> {
     let expect_mod = |label: &str, r: Result<folo_core::Grads>| {
@@ -86,20 +93,19 @@ fn modified_in_place_remains_sound_for_all_saved_ops() -> Result<()> {
 
 #[test]
 fn leaf_requires_grad_toggles_are_sound() -> Result<()> {
-    let x = Tensor::from_slice(&[2.0f32, 3.0], [2])?.requires_grad_();
-    let w = Tensor::from_slice(&[4.0f32, 5.0], [2])?.requires_grad_();
+    let (x, w) = (leaf1(&[2.0, 3.0])?, leaf1(&[4.0, 5.0])?);
     let loss = x.mul(&w)?.add_scalar(1.0)?.sum_all()?;
     x.set_requires_grad(false);
     let g_keep = loss.backward()?;
-    assert!(g_keep.get(&x).is_none() && g_keep.get(&w).unwrap().to_vec::<f32>()? == [2.0, 3.0]);
+    assert!(g_keep.get(&x).is_none() && gvec(&g_keep, &w)? == [2.0, 3.0]);
 
     x.set_requires_grad(true);
-    assert_eq!(loss.backward()?.get(&x).unwrap().to_vec::<f32>()?, [4.0, 5.0]);
+    assert_eq!(gvec(&loss.backward()?, &x)?, [4.0, 5.0]);
     x.set_requires_grad(false);
     let g_cons = loss.backward_consuming()?;
-    assert!(g_cons.get(&x).is_none() && g_cons.get(&w).unwrap().to_vec::<f32>()? == [2.0, 3.0]);
+    assert!(g_cons.get(&x).is_none() && gvec(&g_cons, &w)? == [2.0, 3.0]);
 
-    let solo = Tensor::from_slice(&[1.0f32, 2.0], [2])?.requires_grad_();
+    let solo = leaf1(&[1.0, 2.0])?;
     let solo_loss = solo.add_scalar(1.0)?.sum_all()?;
     solo.set_requires_grad(false);
     assert!(solo_loss.backward()?.is_empty() && solo_loss.backward_consuming()?.is_empty());
@@ -130,16 +136,14 @@ fn leaf_requires_grad_toggles_are_sound() -> Result<()> {
 fn live_leaf_inplace_dtype_and_device_mutation_rejected() -> Result<()> {
     let dev = Device::Gpu(58);
     register_backend(dev, TrackingBackend::new(dev, false).0)?;
-    let leaf =
-        |vals: &[f32]| -> Result<Tensor> { Ok(Tensor::from_slice(vals, [vals.len()])?.requires_grad_()) };
     for to_dev in [false, true] {
         let mut_t = |t: &Tensor| if to_dev { t.to_device_(dev) } else { t.to_dtype_(DType::F16) };
-        let x = leaf(&[1.0, 2.0, 3.0, 4.0])?;
+        let x = leaf1(&[1.0, 2.0, 3.0, 4.0])?;
         let (ys, yv) = (x.add_scalar(1.0)?.sum_all()?, x.reshape([2, 2])?.add_scalar(1.0)?.sum_all()?);
         mut_t(&x)?;
         assert_both_bwd_err(&ys);
         assert_both_bwd_err(&yv);
-        let (a, b) = (leaf(&[1.0, 2.0])?, leaf(&[3.0, 4.0])?);
+        let (a, b) = (leaf1(&[1.0, 2.0])?, leaf1(&[3.0, 4.0])?);
         let y_add = a.add(&b)?.sum_all()?;
         mut_t(if to_dev { &a } else { &b })?;
         assert_both_bwd_err(&y_add);
@@ -149,7 +153,7 @@ fn live_leaf_inplace_dtype_and_device_mutation_rejected() -> Result<()> {
 
 #[test]
 fn panicking_custom_op_recovers_without_deadlock_or_poison() -> Result<()> {
-    let x = Tensor::from_slice(&[2.0f32, 3.0], [2])?.requires_grad_();
+    let x = leaf1(&[2.0, 3.0])?;
     let flag = Arc::new(AtomicBool::new(true));
     let out = with_no_grad(|| x.mul_scalar(3.0))?;
     let y = Tensor::custom_op("panic_once", &[&x], out, move |g| {
@@ -161,8 +165,8 @@ fn panicking_custom_op_recovers_without_deadlock_or_poison() -> Result<()> {
     .sum_all()?;
 
     assert!(catch_unwind(AssertUnwindSafe(|| y.backward())).is_err() && is_grad_enabled());
-    assert_eq!(y.backward()?.get(&x).unwrap().to_vec::<f32>()?, [3.0, 3.0]);
-    assert_eq!(y.backward_consuming()?.get(&x).unwrap().to_vec::<f32>()?, [3.0, 3.0]);
+    assert_eq!(gvec(&y.backward()?, &x)?, [3.0, 3.0]);
+    assert_eq!(gvec(&y.backward_consuming()?, &x)?, [3.0, 3.0]);
 
     let shared = x.mul_scalar(5.0)?;
     let top = Tensor::custom_op("panic_consuming", &[&shared], shared.detach(), |_| {
@@ -172,14 +176,13 @@ fn panicking_custom_op_recovers_without_deadlock_or_poison() -> Result<()> {
     let top_clone = top.clone();
     assert!(catch_unwind(AssertUnwindSafe(|| top.backward_consuming())).is_err() && is_grad_enabled());
     assert_both_bwd_err(&top_clone);
-    assert_eq!(shared.sum_all()?.backward()?.get(&x).unwrap().to_vec::<f32>()?, [5.0, 5.0]);
+    assert_eq!(gvec(&shared.sum_all()?.backward()?, &x)?, [5.0, 5.0]);
     Ok(())
 }
 
 #[test]
 fn dead_branch_mid_err_and_leaf_or_detached_backward_consuming() -> Result<()> {
-    let x = Tensor::from_slice(&[2.0f32, 3.0], [2])?.requires_grad_();
-    let w = Tensor::from_slice(&[5.0f32, -1.5], [2])?.requires_grad_();
+    let (x, w) = (leaf1(&[2.0, 3.0])?, leaf1(&[5.0, -1.5])?);
     let (shared, live) = (x.mul(&w)?.silu()?, x.mul_scalar(4.0)?);
     let out = with_no_grad(|| live.add(&shared))?;
     let root1 =
@@ -188,7 +191,7 @@ fn dead_branch_mid_err_and_leaf_or_detached_backward_consuming() -> Result<()> {
     let root2 = shared.sum_all()?;
 
     let g1 = root1.backward_consuming()?;
-    assert!(g1.get(&x).unwrap().to_vec::<f32>()? == [4.0, 4.0] && g1.get(&w).is_none());
+    assert!(gvec(&g1, &x)? == [4.0, 4.0] && g1.get(&w).is_none());
     let (g2, g2_cons) = (root2.backward()?, root2.backward_consuming()?);
     assert_bit_exact("shared x", g2.get(&x).unwrap(), g2_cons.get(&x).unwrap())?;
     assert_bit_exact("shared w", g2.get(&w).unwrap(), g2_cons.get(&w).unwrap())?;
@@ -198,45 +201,34 @@ fn dead_branch_mid_err_and_leaf_or_detached_backward_consuming() -> Result<()> {
     let failing = Tensor::custom_op("fail_mid", &[&shared2], shared2.detach(), |_| {
         Err(Error::Autograd("mid-chain failure".into()))
     })?;
-    let top = failing.mul_scalar(2.0)?.sum_all()?;
+    let (top, shared_root) = (failing.mul_scalar(2.0)?.sum_all()?, shared2.sum_all()?);
     let top_clone = top.clone();
-    let shared_root = shared2.sum_all()?;
     assert!(matches!(top.backward_consuming(), Err(Error::Autograd(_))));
     assert_both_bwd_err(&top_clone);
     let gs = shared_root.backward()?;
-    assert_eq!(
-        (gs.get(&x).unwrap().to_vec::<f32>()?, gs.get(&w).unwrap().to_vec::<f32>()?),
-        (vec![5.0, -1.5], vec![2.0, 3.0])
-    );
+    assert_eq!((gvec(&gs, &x)?, gvec(&gs, &w)?), (vec![5.0, -1.5], vec![2.0, 3.0]));
 
     // Leaves and detached tensors.
-    let leaf1 = Tensor::from_slice(&[3.0f32], [1])?.requires_grad_();
-    let g_l1 = leaf1.clone().backward_consuming()?;
+    let leaf_1 = leaf1(&[3.0])?;
+    let g_l1 = leaf_1.clone().backward_consuming()?;
     assert_eq!(
         (
             g_l1.len(),
-            g_l1.get(&leaf1).unwrap().item::<f32>()?,
-            leaf1.backward()?.get(&leaf1).unwrap().item::<f32>()?
+            g_l1.get(&leaf_1).unwrap().item::<f32>()?,
+            leaf_1.backward()?.get(&leaf_1).unwrap().item::<f32>()?
         ),
         (1, 1.0, 1.0)
     );
-    let leaf3 = Tensor::from_slice(&[1.0f32, 2.0, 3.0], [3])?.requires_grad_();
+    let leaf3 = leaf1(&[1.0, 2.0, 3.0])?;
     assert!(matches!(leaf3.clone().backward_consuming(), Err(Error::Autograd(_))));
-    assert_eq!(
-        leaf3
-            .clone()
-            .backward_with_consuming(&Tensor::from_slice(&[4.0f32, 5.0, 6.0], [3])?)?
-            .get(&leaf3)
-            .unwrap()
-            .to_vec::<f32>()?,
-        [4.0, 5.0, 6.0]
-    );
+    let g3 = leaf3.clone().backward_with_consuming(&Tensor::from_slice(&[4.0f32, 5.0, 6.0], [3])?)?;
+    assert_eq!(gvec(&g3, &leaf3)?, [4.0, 5.0, 6.0]);
 
-    let y = leaf1.mul_scalar(7.0)?;
+    let y = leaf_1.mul_scalar(7.0)?;
     let d = y.detach();
     assert!(matches!(d.clone().backward_consuming(), Err(Error::Autograd(_))));
     assert!(matches!(d.backward_with_consuming(&Tensor::ones([1])), Err(Error::Autograd(_))));
-    assert_eq!(y.backward_consuming()?.get(&leaf1).unwrap().item::<f32>()?, 7.0);
+    assert_eq!(y.backward_consuming()?.get(&leaf_1).unwrap().item::<f32>()?, 7.0);
     Ok(())
 }
 

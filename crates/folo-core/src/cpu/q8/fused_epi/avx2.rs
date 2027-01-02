@@ -10,7 +10,7 @@ use super::{AlignedTile, AlignedTileF32, GroupEpi, PartSlice};
 
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn c4_transpose_mask() -> __m256i {
+pub(in super::super) unsafe fn c4_transpose_mask() -> __m256i {
     _mm256_setr_epi8(
         0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7,
         11, 15,

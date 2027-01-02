@@ -156,12 +156,9 @@ unsafe fn pack_rgb0_8_avx2(
 ) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::*;
     let (scale, zero, z_i) = (_mm256_set1_ps(255.0), _mm256_setzero_ps(), _mm256_setzero_si256());
-    let transpose = _mm256_setr_epi8(
-        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7,
-        11, 15,
-    );
-    // SAFETY: caller guarantees `off + 8` fits in `r`, `g`, `b`.
+    // SAFETY: caller guarantees `off + 8` fits in `r`, `g`, `b` and AVX2+FMA is enabled.
     unsafe {
+        let transpose = super::fused_epi::c4_transpose_mask();
         let cvt = |p: *const f32| {
             _mm256_cvtps_epi32(_mm256_min_ps(
                 _mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(p.add(off)), scale), zero),
@@ -459,20 +456,7 @@ fn stem_run_bands(
     (oh, ow, o): (usize, usize, usize),
     out: QOut<'_>,
     label: &str,
-    body: impl Fn(
-        usize,
-        usize,
-        usize,
-        usize,
-        &dyn Fn(
-            bool,
-            &[*const u32],
-            usize,
-            usize,
-            StemWeights<'_>,
-            (&mut Tile, &mut [u32; NR], &mut [[f32; NR]; MR]),
-        ),
-    ) + Sync,
+    body: impl Fn(usize, usize, usize, usize, &StemDispatch<'_>) + Sync,
 ) {
     let hw = h.checked_mul(w).unwrap_or_else(|| panic!("{label}: h * w overflow"));
     let n_hw = n.checked_mul(hw).unwrap_or_else(|| panic!("{label}: n * h * w overflow"));
@@ -541,6 +525,42 @@ fn stem_run_bands(
     });
 }
 
+type StemDispatch<'d> = dyn Fn(bool, &[*const u32], usize, usize, StemWeights<'_>, (&mut Tile, &mut [u32; NR], &mut [[f32; NR]; MR]))
+    + 'd;
+
+fn assert_spd12(h: usize, w: usize, cv: &QConv, label: &str) {
+    assert!(h.is_multiple_of(2) && w.is_multiple_of(2), "{label}: spatial dims ({h}, {w}) must be even");
+    assert!(
+        cv.c == 12 && cv.pointwise() && cv.parts.len() == 1,
+        "{label}: expected single-part 1×1 conv with 12 input channels"
+    );
+}
+
+#[inline]
+fn run_spd12_band(
+    (r0, r1, oh, ow, strip_w): (usize, usize, usize, usize, usize),
+    winfo: StemWeights<'_>,
+    dispatch: &StemDispatch<'_>,
+    pack_row: impl Fn(usize, usize, (&mut [u32], &mut [u32], &mut [u32])),
+) {
+    let mut strip: smallvec::SmallVec<[u32; 3 * 512]> = smallvec::smallvec![0u32; 3 * strip_w];
+    let (mut acc, mut qw, mut fv) = ([[0; NR]; MR], [0u32; NR], [[0f32; NR]; MR]);
+    let (s0, rest) = strip.split_at_mut(strip_w);
+    let (s1, s2) = rest.split_at_mut(strip_w);
+    for row_idx in r0..r1 {
+        let (img, oy) = (row_idx / oh, row_idx % oh);
+        pack_row(img, oy, (&mut s0[..ow], &mut s1[..ow], &mut s2[..ow]));
+        dispatch(
+            true,
+            &[s0.as_ptr(), s1.as_ptr(), s2.as_ptr()],
+            img,
+            oy,
+            winfo,
+            (&mut acc, &mut qw, &mut fv),
+        );
+    }
+}
+
 fn stem_spd12_with(
     x_len: usize,
     in_mul: usize,
@@ -550,30 +570,13 @@ fn stem_spd12_with(
     label: &str,
     pack_row: impl Fn(usize, usize, usize, (&mut [u32], &mut [u32], &mut [u32])) + Sync,
 ) {
-    assert!(h.is_multiple_of(2) && w.is_multiple_of(2), "{label}: spatial dims ({h}, {w}) must be even");
-    assert!(
-        cv.c == 12 && cv.pointwise() && cv.parts.len() == 1,
-        "{label}: expected single-part 1×1 conv with 12 input channels"
-    );
+    assert_spd12(h, w, cv, label);
     let ((oh, ow), p0) = ((h / 2, w / 2), &cv.parts[0]);
     let winfo = (&p0.a[..], Some(&p0.corr[..]), &p0.scale[..], &cv.bias[..], 3usize, cv.silu);
     stem_run_bands(x_len, in_mul, (n, h, w), (oh, ow, cv.o), out, label, |r0, r1, hw, strip_w, dispatch| {
-        let mut strip: smallvec::SmallVec<[u32; 3 * 512]> = smallvec::smallvec![0u32; 3 * strip_w];
-        let (mut acc, mut qw, mut fv) = ([[0; NR]; MR], [0u32; NR], [[0f32; NR]; MR]);
-        let (s0, rest) = strip.split_at_mut(strip_w);
-        let (s1, s2) = rest.split_at_mut(strip_w);
-        for row_idx in r0..r1 {
-            let (img, oy) = (row_idx / oh, row_idx % oh);
-            pack_row(img, hw, oy, (&mut s0[..ow], &mut s1[..ow], &mut s2[..ow]));
-            dispatch(
-                true,
-                &[s0.as_ptr(), s1.as_ptr(), s2.as_ptr()],
-                img,
-                oy,
-                winfo,
-                (&mut acc, &mut qw, &mut fv),
-            );
-        }
+        run_spd12_band((r0, r1, oh, ow, strip_w), winfo, dispatch, |img, oy, outs| {
+            pack_row(img, hw, oy, outs);
+        });
     });
 }
 
@@ -627,11 +630,7 @@ pub fn stem_spd12_f32_tensor(x: &crate::Tensor, cv: &QConv, mut out: QOut<'_>) -
     if c != 3 {
         return Err(crate::Error::invalid_arg(OP, format!("expected 3 input channels, got {c}")));
     }
-    assert!(h.is_multiple_of(2) && w.is_multiple_of(2), "{OP}: spatial dims ({h}, {w}) must be even");
-    assert!(
-        cv.c == 12 && cv.pointwise() && cv.parts.len() == 1,
-        "{OP}: expected single-part 1×1 conv with 12 input channels"
-    );
+    assert_spd12(h, w, cv, OP);
     if n == 0 || h == 0 || w == 0 {
         stem_spd12_f32(&[], n, h, w, cv, out);
         return Ok(());
@@ -660,46 +659,20 @@ pub fn stem_spd12_f32_tensor(x: &crate::Tensor, cv: &QConv, mut out: QOut<'_>) -
                 if raced.load(Ordering::Relaxed) {
                     return;
                 }
-                let Some(guard) = x.cell().try_read() else {
+                let Some(guard) = x.cell().try_read().filter(|_| x.cell().write_generation() == generation)
+                else {
                     raced.store(true, Ordering::Relaxed);
                     return;
                 };
-                if x.cell().write_generation() != generation {
-                    raced.store(true, Ordering::Relaxed);
-                    return;
-                }
-                let Ok(xs) = guard.as_cpu(OP).and_then(|c| c.as_f32(OP)) else {
-                    raced.store(true, Ordering::Relaxed);
-                    return;
-                };
-                let Some(src) = xs.get(range.clone()) else {
+                let Some(src) =
+                    guard.as_cpu(OP).and_then(|c| c.as_f32(OP)).ok().and_then(|xs| xs.get(range.clone()))
+                else {
                     raced.store(true, Ordering::Relaxed);
                     return;
                 };
-                let mut strip: smallvec::SmallVec<[u32; 3 * 512]> = smallvec::smallvec![0u32; 3 * strip_w];
-                let (mut acc, mut qw, mut fv) = ([[0; NR]; MR], [0u32; NR], [[0f32; NR]; MR]);
-                let (s0, rest) = strip.split_at_mut(strip_w);
-                let (s1, s2) = rest.split_at_mut(strip_w);
-                for row_idx in r0..r1 {
-                    let (img, oy) = (row_idx / oh, row_idx % oh);
-                    pack_f32_to_spd12_row(
-                        src,
-                        img,
-                        hw,
-                        w,
-                        oy,
-                        (&mut s0[..ow], &mut s1[..ow], &mut s2[..ow]),
-                        ow,
-                    );
-                    dispatch(
-                        true,
-                        &[s0.as_ptr(), s1.as_ptr(), s2.as_ptr()],
-                        img,
-                        oy,
-                        winfo,
-                        (&mut acc, &mut qw, &mut fv),
-                    );
-                }
+                run_spd12_band((r0, r1, oh, ow, strip_w), winfo, dispatch, |img, oy, outs| {
+                    pack_f32_to_spd12_row(src, img, hw, w, oy, outs, ow);
+                });
             },
         );
         if !raced.load(Ordering::Relaxed) && x.cell().write_generation() == generation {

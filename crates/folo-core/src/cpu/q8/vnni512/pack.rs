@@ -3,63 +3,27 @@
 
 use std::arch::x86_64::*;
 
-use super::super::fused_epi::{AlignedTile, BMode, GroupEpi, MultiPartTask, Scratch256, SinglePartTask};
-use super::super::fused_pack::bmode_parts;
+use super::super::fused_epi::{AlignedTile, GroupEpi, MultiPartTask, Scratch256, SinglePartTask};
+use super::super::fused_pack::{
+    PACK_WORDS, PackedB, bmode_parts, should_pack_1x1_multi_with, should_pack_1x1_with,
+};
 use super::super::kernel::{MR, NR};
 use super::{
     AlignedTile512, AlignedTileF32_512, NR512, Scratch512, a_ptrs_n, accum_part_f32_512, emit_contig_8_n,
     emit_contig_512_n, for_og_groups, load_and_dp_8_n, load_and_dp_512_n, run_k_8, run_k_512, sweep_zmm_cols,
 };
 
-/// Stack-allocated packed B buffer capacity in `u32` words (`24 KiB`, exact multiple of `NR512 = 48`).
-const PACK_WORDS_512: usize = 6144;
 /// Maximum `ks` (`c_in / 4`) eligible for stack 512-bit B-panel packing (`128` groups = `512` channels).
-const PACK_MAX_KS_512: usize = PACK_WORDS_512 / NR512;
-const PACK_MIN_OG_512: usize = 4;
-
-/// 64-byte aligned L1-resident stack buffer for packed `[chunk][ks][NR512]` `u32` C4 words.
-#[repr(align(64))]
-struct PackedB512(std::mem::MaybeUninit<[u32; PACK_WORDS_512]>);
-
-impl PackedB512 {
-    #[inline(always)]
-    fn uninit() -> Self {
-        Self(std::mem::MaybeUninit::uninit())
-    }
-    #[inline(always)]
-    fn as_ptr(&self) -> *const u32 {
-        self.0.as_ptr() as *const u32
-    }
-    #[inline(always)]
-    fn as_mut_ptr(&mut self) -> *mut u32 {
-        self.0.as_mut_ptr() as *mut u32
-    }
-}
-
-#[inline]
-fn pack_eligible_512(wq: usize, ow: usize, ob_len: usize, total_ks: usize, hw: usize) -> bool {
-    wq == ow
-        && ob_len >= PACK_MIN_OG_512
-        && (8..=PACK_MAX_KS_512).contains(&total_ks)
-        && (hw >= 1024 || total_ks >= 48)
-}
+const PACK_MAX_KS_512: usize = PACK_WORDS / NR512;
 
 #[inline]
 pub(super) fn should_pack_1x1_512(t: &SinglePartTask<'_>) -> bool {
-    let hw = match t.b_mode {
-        BMode::Pointwise1x1 { hw, .. } | BMode::Pointwise1x1Parts { hw, .. } => hw,
-        BMode::Rows => return false,
-    };
-    pack_eligible_512(t.c.wq, t.c.ow, t.c.ob_end.saturating_sub(t.c.ob_start), t.ks, hw)
+    should_pack_1x1_with(t, PACK_MAX_KS_512)
 }
 
 #[inline]
 pub(super) fn should_pack_1x1_multi_512(t: &MultiPartTask<'_>) -> bool {
-    if t.pointwise_hw == 0 || t.parts.is_empty() {
-        return false;
-    }
-    let total_ks: usize = t.parts.iter().map(|p| p.ks).sum();
-    pack_eligible_512(t.c.wq, t.c.ow, t.c.ob_end.saturating_sub(t.c.ob_start), total_ks, t.pointwise_hw)
+    should_pack_1x1_multi_with(t, PACK_MAX_KS_512)
 }
 
 /// Pack `count` full `NR512`-word (`48`-col) chunks across `parts` into 64-byte-aligned `[chunk][ks][NR512]`.
@@ -85,14 +49,12 @@ unsafe fn pack_chunks_48(
             for _ in 0..g_cnt {
                 let (mut sp, mut dp) = (src_p, dst.add(pg * NR512));
                 for _ in 0..count {
-                    let (v0, v1, v2) = (
-                        _mm512_loadu_si512(sp as *const __m512i),
-                        _mm512_loadu_si512(sp.add(16) as *const __m512i),
-                        _mm512_loadu_si512(sp.add(32) as *const __m512i),
-                    );
-                    _mm512_store_si512(dp as *mut __m512i, v0);
-                    _mm512_store_si512(dp.add(16) as *mut __m512i, v1);
-                    _mm512_store_si512(dp.add(32) as *mut __m512i, v2);
+                    for v in 0..3 {
+                        _mm512_store_si512(
+                            dp.add(16 * v) as *mut __m512i,
+                            _mm512_loadu_si512(sp.add(16 * v) as *const __m512i),
+                        );
+                    }
                     sp = sp.wrapping_add(NR512);
                     dp = dp.wrapping_add(stride);
                 }
@@ -220,6 +182,57 @@ unsafe fn k_loop_packed_256<const GROUPS: usize>(
     }
 }
 
+/// Shared full-chunk + tail-chunk L1-packed 512-bit driver loop for single-part and multi-part `1×1` convs.
+macro_rules! drive_packed_512 {
+    (
+        $tc:expr, $total_ks:expr, $hw:expr, $parts_iter:expr, $packed:ident,
+        |$g:ident, $gr:ident| setup => { $($setup:stmt;)* },
+        |$b_ptr:ident, $col:ident, $len:ident, $zv:ident| on_z => $on_z:block,
+        on_8 => |$col8:ident, $len8:ident| $on_8:block
+    ) => {{
+        let cb_pack = (PACK_WORDS / ($total_ks * NR512)).clamp(1, 8);
+        let (col_start, col_end) = ($tc.cb_start * NR, ($tc.cb_end * NR).min($tc.r_n));
+        let full_n = (col_end - col_start) / NR512;
+        let mut b0 = 0usize;
+        while b0 < full_n {
+            let count = (full_n - b0).min(cb_pack);
+            let base_col = col_start + b0 * NR512;
+            pack_chunks_48($parts_iter, $total_ks, $hw, base_col, count, $packed.as_mut_ptr());
+            for_og_groups!($tc.ob_start, $tc.ob_end, |$g, $gr| {
+                const $zv: usize = 3;
+                let $len = NR512;
+                $($setup)*
+                for i in 0..count {
+                    let ($b_ptr, $col) = ($packed.as_ptr().add(i * $total_ks * NR512), base_col + i * NR512);
+                    $on_z
+                }
+            });
+            b0 += count;
+        }
+        let rem_col = col_start + full_n * NR512;
+        if rem_col < col_end {
+            macro_rules! tail_z {
+                ($c:expr, $zlit:literal, $l:expr) => {{
+                    pack_tail_512::<$zlit>($parts_iter, $hw, $c, $packed.as_mut_ptr());
+                    for_og_groups!($tc.ob_start, $tc.ob_end, |$g, $gr| {
+                        const $zv: usize = $zlit;
+                        let ($b_ptr, $col, $len) = ($packed.as_ptr(), $c, $l);
+                        $($setup)*
+                        $on_z
+                    });
+                }};
+            }
+            macro_rules! tail_8 {
+                ($c:expr, $l:expr) => {{
+                    let ($col8, $len8) = ($c, $l);
+                    $on_8
+                }};
+            }
+            sweep_zmm_cols!(rem_col, col_end, tail_z, tail_8);
+        }
+    }};
+}
+
 /// Packed L1-resident single-part `1×1` driver on 512-bit AVX-512 VNNI (`8 × 48` paired + `4 × 48` tail).
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 pub(super) unsafe fn run_packed_1x1_512_spec<const SILU: bool, const HAS_RES: bool, const OUT_U8: bool>(
@@ -228,73 +241,36 @@ pub(super) unsafe fn run_packed_1x1_512_spec<const SILU: bool, const HAS_RES: bo
     let (tc, ks) = (&t.c, t.ks);
     let mut slot = [(std::ptr::null(), 0); 1];
     let (parts, hw) = bmode_parts(t.b_mode, ks, &mut slot);
-    let cb_pack = (PACK_WORDS_512 / (ks * NR512)).clamp(1, 8);
-    let mut packed = PackedB512::uninit();
+    let mut packed = PackedB::uninit();
     let (mut sc512, mut sc24, mut acc24_1) =
         (Scratch512::new(), Scratch256::new(), AlignedTile([[0; NR]; MR]));
-    let (col_start, col_end) = (tc.cb_start * NR, (tc.cb_end * NR).min(tc.r_n));
-    let full_n = (col_end - col_start) / NR512;
-    let mut b0 = 0usize;
     // SAFETY: caller validated all slice extents, disjoint task ranges, and `should_pack_1x1_512(t)`.
     unsafe {
-        while b0 < full_n {
-            let count = (full_n - b0).min(cb_pack);
-            let base_col = col_start + b0 * NR512;
-            pack_chunks_48(parts.iter().copied(), ks, hw, base_col, count, packed.as_mut_ptr());
-            for_og_groups!(tc.ob_start, tc.ob_end, |g, G| {
-                let (a, ge) = (
-                    a_ptrs_n!(t.a, g, ks, G),
-                    std::array::from_fn(|gi| GroupEpi::single::<HAS_RES, OUT_U8>(t, g + gi)),
+        drive_packed_512!(
+            tc, ks, hw, parts.iter().copied(), packed,
+            |g, G| setup => {
+                let a = a_ptrs_n!(t.a, g, ks, G);
+                let ge: [GroupEpi; G] =
+                    std::array::from_fn(|gi| GroupEpi::single::<HAS_RES, OUT_U8>(t, g + gi));
+            },
+            |b_ptr, col, len, ZV| on_z => {
+                k_loop_packed_512::<ZV, G>(ks, a, b_ptr, &mut sc512.acc);
+                emit_contig_512_n::<SILU, HAS_RES, OUT_U8, ZV, false, G>(
+                    &ge, [std::ptr::null(); G], &mut sc512, col, len,
                 );
-                for i in 0..count {
-                    k_loop_packed_512::<3, G>(ks, a, packed.as_ptr().add(i * ks * NR512), &mut sc512.acc);
-                    emit_contig_512_n::<SILU, HAS_RES, OUT_U8, 3, false, G>(
-                        &ge,
-                        [std::ptr::null(); G],
-                        &mut sc512,
-                        base_col + i * NR512,
-                        NR512,
+            },
+            on_8 => |col, len| {
+                pack_tail_8(parts.iter().copied(), hw, col, packed.as_mut_ptr());
+                for_og_groups!(tc.ob_start, tc.ob_end, |g, G| {
+                    let (a, ge) = (
+                        a_ptrs_n!(t.a, g, ks, G),
+                        std::array::from_fn(|gi| GroupEpi::single::<HAS_RES, OUT_U8>(t, g + gi)),
                     );
-                }
-            });
-            b0 += count;
-        }
-        let rem_col = col_start + full_n * NR512;
-        if rem_col < col_end {
-            macro_rules! tail_z {
-                ($col:expr, $zv:literal, $len:expr) => {{
-                    pack_tail_512::<$zv>(parts.iter().copied(), hw, $col, packed.as_mut_ptr());
-                    for_og_groups!(tc.ob_start, tc.ob_end, |g, G| {
-                        let (a, ge) = (
-                            a_ptrs_n!(t.a, g, ks, G),
-                            std::array::from_fn(|gi| GroupEpi::single::<HAS_RES, OUT_U8>(t, g + gi)),
-                        );
-                        k_loop_packed_512::<$zv, G>(ks, a, packed.as_ptr(), &mut sc512.acc);
-                        emit_contig_512_n::<SILU, HAS_RES, OUT_U8, $zv, false, G>(
-                            &ge,
-                            [std::ptr::null(); G],
-                            &mut sc512,
-                            $col,
-                            $len,
-                        );
-                    });
-                }};
+                    k_loop_packed_256::<G>(ks, a, packed.as_ptr(), (&mut sc24.acc, &mut acc24_1));
+                    emit_contig_8_n::<SILU, HAS_RES, OUT_U8, G>(&ge, &mut sc24, &acc24_1, col, len);
+                });
             }
-            macro_rules! tail_8 {
-                ($col:expr, $len:expr) => {{
-                    pack_tail_8(parts.iter().copied(), hw, $col, packed.as_mut_ptr());
-                    for_og_groups!(tc.ob_start, tc.ob_end, |g, G| {
-                        let (a, ge) = (
-                            a_ptrs_n!(t.a, g, ks, G),
-                            std::array::from_fn(|gi| GroupEpi::single::<HAS_RES, OUT_U8>(t, g + gi)),
-                        );
-                        k_loop_packed_256::<G>(ks, a, packed.as_ptr(), (&mut sc24.acc, &mut acc24_1));
-                        emit_contig_8_n::<SILU, HAS_RES, OUT_U8, G>(&ge, &mut sc24, &acc24_1, $col, $len);
-                    });
-                }};
-            }
-            sweep_zmm_cols!(rem_col, col_end, tail_z, tail_8);
-        }
+        );
     }
 }
 
@@ -309,17 +285,13 @@ pub(super) unsafe fn run_packed_1x1_multi_512_spec<
 ) {
     let tc = &t.c;
     let total_ks: usize = t.parts.iter().map(|p| p.ks).sum();
-    let cb_pack = (PACK_WORDS_512 / (total_ks * NR512)).clamp(1, 8);
-    let mut packed = PackedB512::uninit();
+    let mut packed = PackedB::uninit();
     let mut sc512 = Scratch512::new();
     let mut tiles = [AlignedTileF32_512([[0.0; NR512]; MR]), AlignedTileF32_512([[0.0; NR512]; MR])];
-    let (col_start, col_end) = (tc.cb_start * NR, (tc.cb_end * NR).min(tc.r_n));
-    let full_n = (col_end - col_start) / NR512;
-    let mut b0 = 0usize;
     // SAFETY: caller validated all slice extents, disjoint task ranges, and `should_pack_1x1_multi_512(t)`.
     unsafe {
         macro_rules! run_packed_parts {
-            ($zv:literal, $groups:ident, $g:expr, $ge:expr, $b_base:expr, $col:expr, $len:expr) => {{
+            ($zv:ident, $groups:ident, $g:expr, $ge:expr, $b_base:expr, $col:expr, $len:expr) => {{
                 let mut p_off = 0usize;
                 for (pi, part) in t.parts.iter().enumerate() {
                     let a: [*const i32; $groups] =
@@ -342,57 +314,29 @@ pub(super) unsafe fn run_packed_1x1_multi_512_spec<
                 );
             }};
         }
-        while b0 < full_n {
-            let count = (full_n - b0).min(cb_pack);
-            let base_col = col_start + b0 * NR512;
-            pack_chunks_48(
-                t.parts.iter().map(|p| (p.b_base, p.ks)),
-                total_ks,
-                t.pointwise_hw,
-                base_col,
-                count,
-                packed.as_mut_ptr(),
-            );
-            for_og_groups!(tc.ob_start, tc.ob_end, |g, G| {
+        drive_packed_512!(
+            tc, total_ks, t.pointwise_hw, t.parts.iter().map(|p| (p.b_base, p.ks)), packed,
+            |g, G| setup => {
                 let ge: [GroupEpi; G] =
                     std::array::from_fn(|gi| GroupEpi::multi::<HAS_RES, OUT_U8>(tc, g + gi));
-                for i in 0..count {
-                    run_packed_parts!(
-                        3,
-                        G,
-                        g,
-                        ge,
-                        packed.as_ptr().add(i * total_ks * NR512),
-                        base_col + i * NR512,
-                        NR512
-                    );
-                }
-            });
-            b0 += count;
-        }
-        let rem_col = col_start + full_n * NR512;
-        if rem_col < col_end {
-            macro_rules! multi_tail_z {
-                ($col:expr, $zv:literal, $len:expr) => {{
-                    pack_tail_512::<$zv>(
-                        t.parts.iter().map(|p| (p.b_base, p.ks)),
-                        t.pointwise_hw,
-                        $col,
-                        packed.as_mut_ptr(),
-                    );
-                    for_og_groups!(tc.ob_start, tc.ob_end, |g, G| {
-                        let ge: [GroupEpi; G] =
-                            std::array::from_fn(|gi| GroupEpi::multi::<HAS_RES, OUT_U8>(tc, g + gi));
-                        run_packed_parts!($zv, G, g, ge, packed.as_ptr(), $col, $len);
-                    });
-                }};
+            },
+            |b_ptr, col, len, ZV| on_z => {
+                run_packed_parts!(ZV, G, g, ge, b_ptr, col, len);
+            },
+            on_8 => |col, len| {
+                pack_tail_512::<1>(
+                    t.parts.iter().map(|p| (p.b_base, p.ks)),
+                    t.pointwise_hw,
+                    col,
+                    packed.as_mut_ptr(),
+                );
+                for_og_groups!(tc.ob_start, tc.ob_end, |g, G| {
+                    const ZV1: usize = 1;
+                    let ge: [GroupEpi; G] =
+                        std::array::from_fn(|gi| GroupEpi::multi::<HAS_RES, OUT_U8>(tc, g + gi));
+                    run_packed_parts!(ZV1, G, g, ge, packed.as_ptr(), col, len);
+                });
             }
-            macro_rules! multi_tail_8 {
-                ($col:expr, $len:expr) => {{
-                    multi_tail_z!($col, 1, $len);
-                }};
-            }
-            sweep_zmm_cols!(rem_col, col_end, multi_tail_z, multi_tail_8);
-        }
+        );
     }
 }
