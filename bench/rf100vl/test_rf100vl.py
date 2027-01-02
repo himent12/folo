@@ -64,6 +64,7 @@ class Fetching(TempDirCase):
         return suites.Dataset(**{**vars(dataset), "bytes": len(archive), "sha256": hashlib.sha256(archive).hexdigest()})
 
     def opener(self, *bodies: bytes, ranged: bool = True):
+        """Answers each request with the next body, or with the rest of the archive."""
         queue = list(bodies)
         def open_url(request, timeout):
             self.asked.append(request.headers.get("Range"))
@@ -363,6 +364,7 @@ class Reports(TempDirCase):
         self.assertEqual(self.warnings("--variants-file", str(own)), ["n, s trained with epochs 100, not 50 (own.json says otherwise)"])
 
     def variants_with(self, name: str, **changed) -> tuple[str, str]:
+        """The option for a variants file of one's own, in which one variant is another."""
         raw = read_json(variant_file.VARIANTS)
         write_json(self.root / "own.json", {**raw, "variants": {**raw["variants"], name: {"about": "", **changed}}})
         return "--variants-file", str(self.root / "own.json")
@@ -387,11 +389,13 @@ class Reports(TempDirCase):
                 self.assertEqual(self.warnings(*self.variants_with("s-fast", **changed)), [f"{w} (own.json says otherwise)" for w in want])
 
     def test_a_result_without_the_declared_source_is_named(self) -> None:
+        """`s-fast` tests the checkpoints of `s`. Trained by itself with the settings of `s`, only the missing `from` shows it."""
         self.fill("s", "s-fast")
         self.write("s-fast", {"pill": 0.5}, **{"from": None}, training={"best": None, "seconds": 1, "best_sha256": "its own"})
         self.assertEqual(self.warnings(), ["s-fast tested with own checkpoints, not checkpoints of s on pill (variants.json says otherwise)"])
 
     def write_from(self, variant: str, sha: str, *datasets: str) -> None:
+        """Results that started from another file of the same weights."""
         self.write_identity(variant, datasets, "train", {"weights_sha256": sha})
 
     def test_one_weights_name_for_two_files_is_named(self) -> None:
@@ -410,11 +414,13 @@ class Reports(TempDirCase):
         self.assertEqual(self.warnings("--datasets", "actions"), [], "pill is not in the table")
 
     def test_variants_without_a_weights_name_are_not_compared(self) -> None:
+        """`s-scratch` has no weights. `s-flip` and here `s-fast` test the checkpoints of two variants with different ones."""
         self.fill("s", "s-flip", "s-scratch"); self.write_from("n", "of folo-n", *self.names)
         self.write_identity("s-fast", self.names, "train", {"weights_sha256": "of folo-n"}, **{"from": "n"})
         self.assertEqual(self.warnings(*self.variants_with("s-fast", **{"from": "n", "val": ["--preset", "fast"]})), [])
 
     def test_results_of_another_variants_checkpoints_do_not_count_for_the_weights_name(self) -> None:
+        """An old `s` that tested the checkpoints of `n`: its hash is the one of `folo-n`, not of `folo-s`."""
         self.fill("s", "s-transfer"); self.write_from("n", "of folo-n", *self.names)
         self.write_identity("s", ("pill",), "train", {"weights_sha256": "of folo-n"}, **{"from": "n"})
         self.assertFalse([w for w in self.warnings() if "same file" in w], "one dataset")

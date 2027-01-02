@@ -45,11 +45,11 @@ _BACKBONE_MARKERS = ("embeddings.patch_embeddings.", "encoder.layer.", "patch_em
 _WRAPPER_PREFIXES = ("dinov2.", "vit.", "backbone.", "model.", "encoder_model.")
 _HF_STANDARD_CHECKPOINT_NAMES = frozenset({"model.safetensors", "pytorch_model.bin"})
 
-_HF_BLOCK_KEYS = (
+_HF_NORM1_KEYS = (
     ("norm1.weight", ("norm1.weight", "layernorm_before.weight")),
     ("norm1.bias", ("norm1.bias", "layernorm_before.bias")),
-    ("proj.weight", ("attention.output.dense.weight",)),
-    ("proj.bias", ("attention.output.dense.bias",)),
+)
+_HF_POST_KEYS = (
     ("norm2.weight", ("norm2.weight", "layernorm_after.weight")),
     ("norm2.bias", ("norm2.bias", "layernorm_after.bias")),
     ("fc1.weight", ("mlp.fc1.weight", "intermediate.dense.weight")),
@@ -57,10 +57,12 @@ _HF_BLOCK_KEYS = (
     ("fc2.weight", ("mlp.fc2.weight", "output.dense.weight")),
     ("fc2.bias", ("mlp.fc2.bias", "output.dense.bias")),
 )
-_TIMM_BLOCK_KEYS = (
+_TIMM_PRE_KEYS = (
     ("norm1.weight", "norm1.weight"), ("norm1.bias", "norm1.bias"),
     ("qkv.weight", "attn.qkv.weight"), ("qkv.bias", "attn.qkv.bias"),
     ("proj.weight", "attn.proj.weight"), ("proj.bias", "attn.proj.bias"),
+)
+_TIMM_POST_KEYS = (
     ("norm2.weight", "norm2.weight"), ("norm2.bias", "norm2.bias"),
     ("fc1.weight", "mlp.fc1.weight"), ("fc1.bias", "mlp.fc1.bias"),
     ("fc2.weight", "mlp.fc2.weight"), ("fc2.bias", "mlp.fc2.bias"),
@@ -305,18 +307,26 @@ def convert_state_dict(
         dst = f"backbone.block{i}"
         if fmt == "hf":
             p = f"encoder.layer.{i}"
-            for suffix, cands in _HF_BLOCK_KEYS:
+            for suffix, cands in _HF_NORM1_KEYS:
                 out[f"{dst}.{suffix}"] = req_any(*(f"{p}.{c}" for c in cands))
             for kind in ("weight", "bias"):
                 out[f"{dst}.qkv.{kind}"] = np.ascontiguousarray(
                     np.concatenate([req_any(f"{p}.attention.attention.{part}.{kind}") for part in ("query", "key", "value")], axis=0), dtype="<f4"
                 )
-            out[f"{dst}.ls1"], out[f"{dst}.ls2"] = opt_ls(f"{p}.layer_scale1.lambda1"), opt_ls(f"{p}.layer_scale2.lambda1")
+            for kind in ("weight", "bias"):
+                out[f"{dst}.proj.{kind}"] = req_any(f"{p}.attention.output.dense.{kind}")
+            out[f"{dst}.ls1"] = opt_ls(f"{p}.layer_scale1.lambda1")
+            for suffix, cands in _HF_POST_KEYS:
+                out[f"{dst}.{suffix}"] = req_any(*(f"{p}.{c}" for c in cands))
+            out[f"{dst}.ls2"] = opt_ls(f"{p}.layer_scale2.lambda1")
         else:
             p = f"blocks.{i}"
-            for suffix, key in _TIMM_BLOCK_KEYS:
+            for suffix, key in _TIMM_PRE_KEYS:
                 out[f"{dst}.{suffix}"] = req_any(f"{p}.{key}")
-            out[f"{dst}.ls1"], out[f"{dst}.ls2"] = opt_ls(f"{p}.ls1.gamma", f"{p}.gamma_1"), opt_ls(f"{p}.ls2.gamma", f"{p}.gamma_2")
+            out[f"{dst}.ls1"] = opt_ls(f"{p}.ls1.gamma", f"{p}.gamma_1")
+            for suffix, key in _TIMM_POST_KEYS:
+                out[f"{dst}.{suffix}"] = req_any(f"{p}.{key}")
+            out[f"{dst}.ls2"] = opt_ls(f"{p}.ls2.gamma", f"{p}.gamma_2")
 
     for kind in ("weight", "bias"):
         out[f"backbone.norm.{kind}"] = req_any(f"layernorm.{kind}", f"norm.{kind}") if fmt == "hf" else req_any(f"norm.{kind}")

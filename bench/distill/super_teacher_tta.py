@@ -9,7 +9,7 @@ from contextlib import closing, nullcontext
 from itertools import chain, islice
 from pathlib import Path
 
-from teacher_data import COCO_NAMES, Holdouts, add_source_args, checked_coco_class, checked_id, source_images
+from teacher_data import COCO_NAMES, Holdouts, add_source_args, checked_id, source_images
 from _common import add_args, is_strict_int, to_finite_float, write_jsonl_atomic
 from _shared import require_dict_keys
 from wbf_ensemble import fuse_jsonl_records
@@ -85,7 +85,10 @@ def load_predictor(repo, revision, device, dtype="fp32"):
         if not torch.isfinite(outputs.pred_boxes).all(): raise ValueError("non-finite detector pred_boxes")
         results = processor.post_process_object_detection(outputs, threshold=threshold, target_sizes=[(im.height, im.width) for im in images])
         detections = [zip(r["boxes"].tolist(), r["scores"].tolist(), r["labels"].tolist(), strict=True) for r in results]
-        return detections[0] if single else detections
+        if single:
+            result, = detections
+            return result
+        return detections
 
     return predict, labels, info.sha
 
@@ -168,10 +171,11 @@ def _validate_record(rec, guard):
     w, h = checked_id(image["width"]), checked_id(image["height"])
     for box in rec["boxes"]:
         require_dict_keys(box, ("class", "score", "x1", "y1", "x2", "y2"), "box")
-        checked_coco_class(box, f"image {iid}")
+        cls = checked_id(box["class"])
         score, x1, y1, x2, y2 = (to_finite_float(box[k], k) for k in ("score", "x1", "y1", "x2", "y2"))
         # Allow rounding at the image boundary after weighted averaging.
-        if not 0 <= score <= 1 or not 0 <= x1 < x2 <= w + 1e-6 or not 0 <= y1 < y2 <= h + 1e-6:
+        if (cls >= len(COCO_NAMES) or box.get("name", COCO_NAMES[cls]) != COCO_NAMES[cls]
+                or not 0 <= score <= 1 or not 0 <= x1 < x2 <= w + 1e-6 or not 0 <= y1 < y2 <= h + 1e-6):
             raise ValueError(f"invalid box for image {iid}")
     return iid
 

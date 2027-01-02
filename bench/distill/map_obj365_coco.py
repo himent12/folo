@@ -8,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 
 from teacher_data import (
-    COCO_CATEGORIES, COCO_IDS, COCO_NAMES, Holdouts, add_source_args, checked_coco_class, checked_id, rows, source_images,
+    COCO_CATEGORIES, COCO_IDS, COCO_NAMES, Holdouts, add_source_args, checked_id, rows, source_images,
 )
 from _common import _write_atomic, add_args, is_strict_int, to_finite_float
 from _shared import extract_basename
@@ -60,7 +60,9 @@ def merged_boxes(im, human, predictions, min_score, min_active, stats):
         if bbox is None: stats["dropped_degenerate"] += 1; continue
         boxes.append((cid, bbox, 1., False)); covered.add(cid)
     for box in predictions:
-        cls = checked_coco_class(box)
+        cls = checked_id(box["class"])
+        if cls >= 80 or box.get("name", COCO_NAMES[cls]) != COCO_NAMES[cls]:
+            raise ValueError(f"invalid COCO class/name {box}")
         score = to_finite_float(box["score"], "score")
         if not 0 <= score <= 1: raise ValueError(f"invalid score {score}")
         bbox = clipped_box([box[k] for k in ("x1", "y1", "x2", "y2")], im["width"], im["height"])
@@ -111,7 +113,10 @@ def index_sources(db, args, guard, stats):
                 if any(not is_strict_int(rec["image"][k]) or rec["image"][k] != dim for k, dim in (("width", w), ("height", h))):
                     raise ValueError(f"dimension mismatch: {name}")
                 if not isinstance(rec["boxes"], list): raise ValueError(f"invalid predictions: {name}")
-                for box in rec["boxes"]: checked_coco_class(box, str(path))
+                for box in rec["boxes"]:
+                    cls = checked_id(box["class"])
+                    if cls >= 80 or box.get("name", COCO_NAMES[cls]) != COCO_NAMES[cls]:
+                        raise ValueError(f"invalid COCO class/name in {path}: {box}")
                 try: db.execute("INSERT INTO teachers VALUES (?,?,?)", (iid, model, line))
                 except sqlite3.IntegrityError as exc: raise ValueError(f"duplicate prediction: {name}") from exc
 

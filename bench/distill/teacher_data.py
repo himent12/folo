@@ -80,13 +80,6 @@ def checked_id(value):
     return value
 
 
-def checked_coco_class(box, label: str = "box") -> int:
-    cls = checked_id(box["class"])
-    if cls >= len(COCO_NAMES) or box.get("name", COCO_NAMES[cls]) != COCO_NAMES[cls]:
-        raise ValueError(f"invalid COCO class/name in {label}: {box}")
-    return cls
-
-
 def image_path(root, name):
     path = PureWindowsPath(name)
     if path.anchor or ".." in path.parts or path.suffix.lower() not in IMAGE_EXTS:

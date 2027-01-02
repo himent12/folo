@@ -67,7 +67,8 @@ def load_results(root: Path) -> Results:
 
 
 def mismatches(results: Results, everything: Results, names: list[str], baseline: str) -> list[str]:
-    """Results that must not be compared: made from other data than the baseline's, or from a checkpoint that is gone."""
+    """Results that must not be compared: made from other data than the baseline's, or from a checkpoint that is gone.
+    A variant that only tests cannot be checked without the result of the one that trains, so that counts too."""
     def data(row: dict): return row["identity"]["train"]["sha256"], row["training"].get("labels")
     out = []
     for v, rows in results.items():
@@ -94,7 +95,10 @@ def other_builds(results: Results, names: list[str]) -> list[str]:
 
 
 def undeclared(results: Results, names: list[str], variants: dict[str, Variant], file: str) -> list[str]:
-    """What results were made with, if the variants file says something else."""
+    """What results were made with, if the variants file says something else: the settings, the model that was trained from
+    scratch, and the variant whose checkpoints were tested. Differences that the file asks for are not listed.
+    It cannot tell whether the weights are the right ones: the file only has their name, a result only their hash. So
+    `weights_files` compares the hashes of variants that share a name."""
     found: dict[tuple, list[str]] = {}
     for v in (v for v in results if v in variants):
         wrong: dict[str, list[str]] = {}
@@ -116,7 +120,9 @@ def undeclared(results: Results, names: list[str], variants: dict[str, Variant],
 
 
 def weights_files(results: Results, names: list[str], variants: dict[str, Variant]) -> list[str]:
-    """Names of pretrained weights that stood for different files."""
+    """Names of pretrained weights that stood for different files. Variants without such a name are left out: they start
+    from scratch or test the checkpoints of another one. So are results that tested another variant's checkpoints although
+    the file says otherwise: their hash belongs to that variant's weights."""
     groups: dict[str, list[str]] = {}
     for v in results:
         if v in variants and variants[v].weights: groups.setdefault(variants[v].weights, []).append(v)

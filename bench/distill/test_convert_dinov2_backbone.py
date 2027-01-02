@@ -18,6 +18,7 @@ def _make_state(
     fmt: str, *, dim: int = 16, depth: int = 2, mlp_ratio: int = 4, patch_size: int = 14, grid: int = 4,
     num_reg: int = 0, fast_fill: bool = False, num_classes: int = 1000,
 ) -> dict[str, np.ndarray]:
+    """Build a synthetic ViT state_dict for `hf`, `timm`, or `hf_cls` (`ViTForImageClassification`, e.g. `WinKawaks/vit-tiny-patch16-224`)."""
     seeds = {"hf": 42 + num_reg, "timm": 77 + num_reg, "hf_cls": 1337}
     rng = np.random.default_rng(seeds[fmt])
     f = (lambda *s: np.full(s, 0.02, dtype="<f4")) if fast_fill else (lambda *s: rng.standard_normal(s).astype("<f4") * np.float32(0.1))

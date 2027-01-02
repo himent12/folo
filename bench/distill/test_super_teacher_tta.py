@@ -117,7 +117,8 @@ class TestTeacher(TeacherCase):
         calls = []
 
         def predict(views, size, threshold):
-            flipped = views[0].getpixel((99, 0))[0] == 255
+            view, = views
+            flipped = view.getpixel((99, 0))[0] == 255
             calls.append((size, flipped, threshold))
             return [[([70, 10, 90, 40] if flipped else [10, 10, 30, 40], .8, 72)]]
 
@@ -134,7 +135,8 @@ class TestTeacher(TeacherCase):
     def test_duplicate_queries_in_one_of_four_views_get_one_vote(self):
         det = ([10., 10., 30., 40.], .8, 72)
         rec = runner.predict_image(Image.new("RGB", (100, 60)), self.im, Mock(side_effect=[[det, det], [], [], []]), {72: 62}, [640, 800], True, .05, .55)
-        self.assertAlmostEqual(rec["boxes"][0]["score"], .8 / 4)
+        box, = rec["boxes"]
+        self.assertAlmostEqual(box["score"], .8 / 4)
 
     @unittest.skipUnless(Image, "requires Pillow")
     def test_preflight_rejects_late_holdout_and_unknown_missing_before_loading(self):

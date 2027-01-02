@@ -35,8 +35,13 @@ def fingerprint(identity: dict) -> str:
     return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
 
 
-def cost(d: Dataset) -> int: return d.images[0] + d.images[1] // 3
+def cost(d: Dataset) -> int:
+    """Images per epoch: every training image, and the validation images, which only need a forward pass."""
+    return d.images[0] + d.images[1] // 3
+
+
 def _tail(path: Path, start: int = 0, lines: int = 6) -> str:
+    """The end of what was written to a log after byte `start`."""
     return " | ".join(path.read_bytes()[start:].decode("utf-8", "replace").strip().splitlines()[-lines:])[-1200:] if path.is_file() else ""
 def _reason(e: BaseException) -> str: return str(e) if isinstance(e, (JobFailed, SystemExit)) else f"{type(e).__name__}: {e}"
 def _terminated(*_): raise KeyboardInterrupt
@@ -92,9 +97,11 @@ class Job:
 
     @functools.cached_property
     def source(self) -> Job:
+        """The job that trains this job's checkpoint."""
         return Job(self.folo, self.suite, self.variants, self.variants[self.variant.source], self.dataset, self.options) if self.variant.source else self
 
     def train_identity(self) -> dict:
+        """Everything that decides the trained weights, except the folo build, which every result records."""
         v = self.source.variant
         start = {"weights_sha256": self.folo.weights(v.weights)[1]} if v.weights else {"model": v.model}
         return {"dataset": self.dataset.name, "sha256": self.dataset.sha256, **start, **v.training()}
@@ -102,6 +109,8 @@ class Job:
     def identity(self) -> dict: return {"train": self.train_identity(), "test": self.variant.testing()}
 
     def labels(self) -> dict[str, str] | None:
+        """Hashes of the local labels that training reads, or None when the dataset is not here. The manifest only has
+        the hash of the test labels, so the first training records these."""
         paths = {split: self.dataset.truth(self.options.data, split) for split in ("train", "valid")}
         return {split: sha256_file(p) for split, p in paths.items()} if all(p.is_file() for p in paths.values()) else None
 
@@ -119,10 +128,12 @@ class Job:
     def state(self) -> dict: return read_json(self.state_file) if self.state_file.is_file() else {}
 
     def trained_last(self) -> str | None:
+        """The hash of the checkpoint this job trained last, empty while it trains, None if that is not known here."""
         if "best_sha256" in (state := self.state()): return state["best_sha256"]
         return read_json(self.result_file)["training"]["best_sha256"] if self.result_file.is_file() else None
 
     def replaced(self) -> bool:
+        """Whether best.folo is here but is not the file that this job trained."""
         mine, best = self.state().get("best_sha256"), self.checkpoint("best")
         return bool(mine and best and sha256_file(best) != mine)
 
@@ -136,6 +147,7 @@ class Job:
         return found[-1] if found else None
 
     def earlier(self) -> dict:
+        """The state of an earlier training that this one can build on, empty if there is none."""
         state, other = self.state(), None
         if state.get("train_fingerprint") not in (None, fingerprint(self.train_identity())): other = "was trained with other settings"
         elif state.get("labels") and (labels := self.labels()) and labels != state["labels"]: other = "was trained on other labels"
@@ -145,6 +157,7 @@ class Job:
         raise JobFailed(f"{self.home} {other}; use another --out, or --redo to replace it")
 
     def trained(self) -> dict | None:
+        """FOLO's summary of the finished training, if its checkpoint is still here and nothing has changed."""
         done = next((r for r in reversed(json_lines(self.home / "train.jsonl")) if r.get("event") == "done"), None)
         return done if self.earlier() and done and done.get("status") == "completed" and self.checkpoint("best") else None
 
@@ -198,6 +211,8 @@ class Job:
                 "--device", o.device, *(["--workers", str(o.workers)] if o.workers is not None else []), *v.val, "--coco", "--save-json", str(predictions), "--diagnostics", "--worst", "20", "--json"]
 
     def test_settings(self) -> dict:
+        """What `folo val` must report for test_command(). An option that the variant leaves out has folo's default:
+        the balanced preset and a square canvas. `val` has no option to keep only the best class of an anchor."""
         v, preset = self.variant, "balanced"
         for i, arg in enumerate(v.val):
             flag, _, value = arg.partition("=")
