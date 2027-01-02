@@ -80,7 +80,7 @@ impl Bench {
         );
     }
 
-    /// Hash `losses` and trained/EMA weights, then report timing and GPU peak stats.
+    /// Capture `waits` before weight readbacks, hash `losses` and trained/EMA weights, and report stats.
     fn finish_trained(
         &self,
         label: &str,
@@ -90,13 +90,14 @@ impl Bench {
         losses: &[f32],
         models: (&dyn Module, Option<&dyn Module>),
     ) {
+        let waits = self.waits() - w0;
         let mut fp = FNV_OFFSET;
         fnv_f32s(&mut fp, losses.iter().copied(), false);
         fnv_module(&mut fp, models.0);
         if let Some(e) = models.1 {
             fnv_module(&mut fp, e);
         }
-        self.report(label, epoch_s, steps, self.waits() - w0, fp);
+        self.report(label, epoch_s, steps, waits, fp);
     }
 
     fn world(
@@ -190,15 +191,23 @@ impl Bench {
         );
     }
 
-    fn timed_loop(&self, label: &str, steps: usize, mut step: impl FnMut(&mut u64)) {
-        self.reset_peak();
+    /// Time `run` for `self.epochs` iterations, hashing each output outside the timed window.
+    fn timed_loop<T>(
+        &self,
+        label: &str,
+        steps: usize,
+        mut run: impl FnMut() -> T,
+        mut hash: impl FnMut(&mut u64, T),
+    ) {
         let (mut fp, mut times, w0) = (FNV_OFFSET, Vec::with_capacity(self.epochs as usize), self.waits());
         for _ in 0..self.epochs {
             let t0 = Instant::now();
-            step(&mut fp);
+            let out = run();
             times.push(t0.elapsed().as_secs_f64());
+            hash(&mut fp, out);
         }
-        self.report(label, &times, steps, self.waits() - w0, fp);
+        let waits = self.waits() - w0;
+        self.report(label, &times, steps, waits, fp);
     }
 
     fn latent_cache(&self, label: &str, ds: &dyn WorldDataset, vae: &WorldVae, batch: usize) {
@@ -206,12 +215,17 @@ impl Bench {
             return;
         }
         let batches: usize = (0..ds.len()).map(|ep| ds.episode_len(ep).div_ceil(batch)).sum();
-        self.timed_loop(label, batches, |fp| {
-            let cache = LatentEpisodeCache::build(ds, vae, ds.episode_resolution(0), batch).unwrap();
-            for ep in 0..cache.len() {
-                fnv_f32s(fp, cache.episode(ep).unwrap().latents.iter().copied(), false);
-            }
-        });
+        self.reset_peak();
+        self.timed_loop(
+            label,
+            batches,
+            || LatentEpisodeCache::build(ds, vae, ds.episode_resolution(0), batch).unwrap(),
+            |fp, cache| {
+                for ep in 0..cache.len() {
+                    fnv_f32s(fp, cache.episode(ep).unwrap().latents.iter().copied(), false);
+                }
+            },
+        );
     }
 
     fn vae_eval(&self, label: &str, ds: &Arc<dyn WorldDataset>, cfg: WorldVaeConfig, batch: usize) {
@@ -227,10 +241,14 @@ impl Bench {
             device: self.dev,
             ..WorldVaeTrainConfig::default()
         };
+        self.reset_peak();
         let trainer = WorldVaeTrainer::new(cfg, ds.clone(), None).unwrap();
-        self.timed_loop(label, frames.div_ceil(batch), |fp| {
-            fnv_f32s(fp, [trainer.evaluate(ds).unwrap()], false)
-        });
+        self.timed_loop(
+            label,
+            frames.div_ceil(batch),
+            || trainer.evaluate(ds).unwrap(),
+            |fp, mse| fnv_f32s(fp, [mse], false),
+        );
     }
 
     fn value(&self, label: &str, ds: &dyn WorldDataset, amp: bool) {
