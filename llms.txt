@@ -172,7 +172,7 @@ Fastest path for an agent:
   testing it, platforms, developer switches and the design record (`DESIGN.md`)
 - [Design system](design/README.md): the shared design tokens (`design/tokens.json`) both apps generate their
   themes from
-- Design direction and review rubrics, for UI work only:
+- Design direction, for UI work only:
   - Studio: [direction](apps/studio/DESIGN_DIRECTION.md)
   - Desktop: [direction](apps/desktop/DIRECTION.md)
 

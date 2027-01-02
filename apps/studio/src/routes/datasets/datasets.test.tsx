@@ -94,7 +94,7 @@ describe('Datasets list: missing folders, sort, gating, ?add= dialogs, polling, 
     const { target: tEmp } = openDatasets(); await until(() => q('.state', tEmp)?.textContent?.includes('No datasets yet'), 'empty state');
     expect([q('a[href="#/datasets/label"]', tEmp), q('button[aria-label="More dataset actions"]', tEmp), tEmp.textContent?.includes('Label images'), tEmp.textContent?.includes('have an agent label your images'), q<HTMLSelectElement>('#datasets-sort', tEmp)!.disabled, tEmp.textContent?.includes('Register a folder of images you have labeled (YOLO or COCO)')]).toEqual([null, null, false, false, true, true]);
     click(btn(tEmp, 'Register folder')); const folderDlg = await until(() => q<HTMLDialogElement>('dialog[open]'), 'folder dialog');
-    expect(q('input[placeholder="e.g. /data/my-dataset"]', folderDlg)).not.toBeNull(); folderDlg.close();
+    expect(q('input[placeholder="e.g. /data/my-dataset or C:/data/my-dataset"]', folderDlg)).not.toBeNull(); folderDlg.close();
     hub.features = [LABEL_FEATURE]; flushSync();
     expect([qa('a[href="#/datasets/label"]', tEmp).length >= 2, Boolean(q('button[aria-label="More dataset actions"]', tEmp)), tEmp.textContent?.includes('have an agent label your images')]).toEqual([true, true, true]);
 

@@ -30,7 +30,7 @@ npm run qa        # the shoot's layout checks on the production build at tablet/
 FOLO_API=http://127.0.0.1:7979 npm run smoke   # core routes (excludes Labeling and Benchmarks) against a running `folo serve`, reports errors
 npm run live-smoke -- <out dir>                # a short training run through New run, watched (usage: its header)
 npm run label-smoke -- <out dir> --images <dir> # agent labeling end to end with a real agent CLI (spends tokens)
-npm run parity    # scripts/parity.mjs --run (Screenshot parity and performance, below)
+npm run parity    # scripts/parity.mjs --run (compares against shots/baseline by default, or pass -- --baseline <dir> / -- --self)
 npm run perf      # scripts/perf.mjs
 node scripts/release-smoke.mjs --folo <binary> --weights <model.folo>   # a release build's embedded Studio
 ```
@@ -288,7 +288,7 @@ node scripts/perf.mjs --folo <folo binary> --net 50,20 --only cold,warm   # serv
 - `parity.mjs` reports per shot: identical, N differing pixels + bounding box, size mismatch, or missing (a setup that
   timed out); `parity.md`, `parity.json` and `diff/<shot>.png` (magenta over a dimmed copy) in the out dir, with the
   first difference of the two DOM dumps. A state that differs is shot again (`--retries 1`) and passes if any of its
-  shots matches. Pass `--baseline <dir>` (a folder of `shoot.mjs --exact` shots) or `--self`. Exit 1 on any difference.
+  shots matches. `--baseline <dir>` defaults to `shots/baseline` (or `$FOLO_STUDIO_OUT/baseline`); pass `--self` to check determinism against a fresh pair of shoots. Exit 1 on any difference.
 - `perf.mjs` measures the production build (built into `<out>/.dist`, `vite preview`, Chrome + CDP): the bundle, cold
   loads of the main screens (FCP, content shown, script/task/layout/style time, long tasks, heap after GC, nodes,
   listeners), hash navigation cycles (with the heap growth), 15 s live on the Run page and Overview (busy %, rAF/s),

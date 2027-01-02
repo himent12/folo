@@ -492,8 +492,10 @@ pub fn requested_path(raw: &str) -> Result<String> {
         return Err(Error::invalid_body("path must not be empty"));
     }
     if !Path::new(t).is_absolute() {
-        return Err(Error::invalid_body(format!("'{t}' is not a full path"))
-            .hint("use the folder's full path on the machine running folo serve, such as /data/my-dataset"));
+        let example = if cfg!(windows) { "C:/data/my-dataset" } else { "/data/my-dataset" };
+        return Err(Error::invalid_body(format!("'{t}' is not a full path")).hint(format!(
+            "use the folder's full path on the machine running folo serve, such as {example}"
+        )));
     }
     Ok(t.to_string())
 }

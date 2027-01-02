@@ -161,10 +161,10 @@ The wheels are release assets only. Nothing uploads them to PyPI. Their names ca
 from there, so they have no `releases/latest/download/` address.
 
 ## Runners
-All release jobs run on GitHub-hosted runners (docs/CI.md): `ubuntu-22.04` for the Linux CLI build and Linux install
-test, `ubuntu-latest` for the other Linux jobs, `windows-latest` for Windows, `ubuntu-24.04-arm` for the arm64 Linux
-wheel, and `macos-latest` for macOS. The `plan` job writes each runner label into the CLI matrix entries and lists them
-in its summary.
+All release jobs run on GitHub-hosted runners (docs/CI.md): `ubuntu-22.04` for the Linux CLI build, x86-64 Linux wheel,
+and Linux install test, `ubuntu-latest` for the other Linux jobs, `windows-latest` for Windows, `ubuntu-24.04-arm` for
+the arm64 Linux wheel, and `macos-latest` for macOS. The `plan` job writes each runner label into the CLI and wheel
+matrix entries and records whether optional macOS and arm64 Linux builds are enabled in its summary.
 
 - **Linux on arm64 (optional):** its wheel builds on GitHub-hosted `ubuntu-24.04-arm`, and the release waits for it.
   Set `FOLO_RELEASE_LINUX_ARM64` to `false` (`gh variable set FOLO_RELEASE_LINUX_ARM64 --body false`) to skip it; the

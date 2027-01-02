@@ -86,7 +86,7 @@ export function AddImagesDialog(props: { open?: boolean; tab?: 'upload' | 'folde
         ) : (
           <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate>
             <Field label="Folder" for={`${uid}-path`} hint="On the machine running `folo serve`. Its images, in subfolders too, are read in place, never copied or changed." error={pathError.get()}>
-              <Input id={`${uid}-path`} bind:value={path} placeholder="e.g. /data/photos" icon={FolderOpen} class="mono-input" autocomplete="off" spellcheck={false} />
+              <Input id={`${uid}-path`} bind:value={path} placeholder="e.g. /data/photos or C:/data/photos" icon={FolderOpen} class="mono-input" autocomplete="off" spellcheck={false} />
             </Field>
             {error.get() ? <ErrorState error={error.get()} title="Could not add this folder" compact /> : null}
             {nothing.get() ? <div class="nothing" role="status"><p class="title">Nothing was added</p><p>{nothing.get()}</p></div> : null}

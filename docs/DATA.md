@@ -116,7 +116,7 @@ across both raw and JPEG EXIF-oriented views
 them (same classes, entries and order) and the others empty, without reading or probing their images and labels.
 COCO files of the other splits are still read for their categories (every file counts for the class ids); a YOLO
 dataset without class names (counted from all labels then) is opened whole. `folo val` uses it, so COCO val2017
-opens without checking train2017's 118 287 images (the probe of a file not opened before costs about 6 ms on our test
+opens without checking train2017's 118 287 images (the probe of a file not opened before costs about 6 ms on the reference
 machine (an i7-14700KF), 0.35 ms each at 28 threads: 40-50 s for train2017).
 
 `open_recorded(path, &opts, &splits)` is `open_splits` for a run that has to show what it was trained on

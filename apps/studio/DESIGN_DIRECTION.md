@@ -4,6 +4,11 @@ The design rules FOLO Studio's code follows. [README.md](README.md) maps Studio'
 [design/README.md](../../design/README.md) the tokens, and [design/UNIFIED.md](../../design/UNIFIED.md) the look Studio
 shares with FOLO Desktop.
 
+## 1. Scope
+
+This document defines Studio's layout grid, typographic scale, chart conventions, state handling, and automated QA
+checks. Screen changes follow the system rules in §2 before per-screen adjustments in §3.
+
 ## 2. Principles
 
 1. **Density.** List rows 40 px single-line; dense rows (per-class, detections, config, labels) 28 px; two-line rows only on phones (at least 56 px, rule 12). Allow at least 44 px for a panel header, 16 px padding for the body (12 dense) and 16–20 px between panels. Every panel-like surface (ui/Panel, KPI strips, Health, cards, folds, callouts and their skeletons) draws its outer edge with one alias, `--line-panel` (`base.css`: `line.default` for both modes), never a `--line-*` of its own or a theme override; a strip whose 1 px dividers are a line-coloured background clips it to the padding box (`background-clip: padding-box`), or the translucent edge composites over it and reads darker.
@@ -82,7 +87,7 @@ shares with FOLO Desktop.
 
 **Settings.** The section links follow §2.15. Preview each chosen theme with a small group of swatches beside its selector. Each section a panel, each setting a row (`settings/ConnectionPanel`) at least 56 px high with the panel's 16 px sides: its name and one line of description on the left, its control or its fact on the right, a hairline between rows; on phones the control drops under the text. Theme is a row with a Dark / Light / System segmented control, its description saying what System follows ("currently dark"). Connection is rows too: the state (mark, words, the address or why), Server URL with Test on the right (its error under the row, the input's description), then Technical details folded beside Reconnect. Link the `?` dialog from the shortcuts panel. Reconnect secondary until the URL changes. A value that states a fact ("gpu:0", "✓ Available") sits on its row's first line beside the name it answers (baseline, `Row fact`), never centred on a four-line description, while a control (a switch, a button) stays centred. Throughput is a panel of its own: a table (Device, Architecture, Image size, Batch, Precision, img/s or Latency, Range, Source, Updated) with Training / Inference in its header beside Measure now; a row measured on another adapter is listed one step quieter, "not used here"; phones keep two-line rows. Each capability is one plain sentence and at most one action that docs/CLI.md or docs/GPU.md backs ("Start `folo serve --tensor-cores` to use them"); the server's own words sit in a folded, copyable Driver report.
 
-## 4. What a 9 looks like here
+## 4. Design references
 
 1. **Vercel Analytics / Observability**: KPI tabs switching one large chart, legend as readout, cursor without a floating box → Compare; the legend as readout and the cursor → Run detail (on the chart being read) and the Overview live panel.
 2. **Linear issue list**: 40 px single-line rows, muted meta columns, visible checkboxes, group headers → Runs, Models (grouped by dataset).
@@ -107,14 +112,14 @@ shares with FOLO Desktop.
 | 9 | Phone concept: one top-bar pattern, rows not cards, run "monitor" | `shell/Topbar`, `TabBar`, `Page`, mobile blocks in `Runs`, `Models`, `Datasets`, `Run` |
 | 10 | Unified in-place empty / error / loading states | `ui/EmptyState`, `ErrorState`, `Skeleton`, `Overview`, `Models`, `NotFound`, queued state in `Run` |
 
-Items 1–4 remove the causes behind the data viz, typography, colour and consistency scores; 5 and 8 give the two
-densest screens a focal point. Do 1–4 before any further per-issue fixes.
+Items 1–4 establish the shared chart, colour, accent, and table primitives; 5 and 8 give the two
+densest screens a focal point.
 
 ## 6. Checks in the shoot
 
 `npm run shoot` runs three checks on every shot after its setup and lists what they find together, printed last, boxed,
 and saved to `qa.txt` beside the shots (`qa-<filter>.txt` with `--only`). The list never fails the shoot; review it with
-the screenshots. It must be empty before a round goes to review.
+the screenshots. It should be empty before merging UI changes.
 
 **`npm run qa`** (`shoot --qa`, run by CI's `web` workflow) runs the same checks without the shots and
 exits 1 if they find anything, printing the list. It builds the production bundle (into `node_modules/.qa-dist`, not

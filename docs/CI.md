@@ -186,8 +186,9 @@ redirected too, the check also catches a binary that writes to the temp dir. Loc
 ## Runners
 All workflows run on GitHub-hosted runners:
 
-- `ubuntu-latest` for Linux CI and release jobs (except the Linux CLI build and Linux install test in `release.yml`,
-  which use `ubuntu-22.04`, docs/RELEASE.md, Runners)
+- `ubuntu-latest` for Linux CI and release jobs (except `sdk (linux, 3.9)` in `python.yml`, which pins `ubuntu-24.04`,
+  and the Linux CLI build, x86-64 manylinux wheel, and Linux install test in `release.yml`, which use `ubuntu-22.04`,
+  docs/RELEASE.md, Runners)
 - `windows-latest` for Windows CI and release jobs
 - `macos-latest` for optional macOS release builds (`FOLO_RELEASE_MACOS=false` skips them)
 - `ubuntu-24.04-arm` for `arm.yml` and the optional arm64 Linux Python wheel (`FOLO_RELEASE_LINUX_ARM64=false` skips it)

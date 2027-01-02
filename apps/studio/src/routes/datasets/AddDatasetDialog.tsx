@@ -108,7 +108,7 @@ export default function AddDatasetDialog(props: { open?: boolean; mode?: Mode; k
   const errs = computed<Partial<Record<string, string | null>>>(() => {
     if (mode.get() === 'folder') {
       const n = folderName.get(), c = cleaned.get();
-      return { name: n ? nameError(n) : null, path: !c ? 'Required: an absolute folder path on the server.' : isFullPath(c) ? null : 'Use the full path, such as /data/my-dataset.' };
+      return { name: n ? nameError(n) : null, path: !c ? 'Required: an absolute folder path on the server.' : isFullPath(c) ? null : 'Use the full path, such as /data/my-dataset or C:/data/my-dataset.' };
     }
     const images = sImages.get();
     return {
@@ -216,7 +216,7 @@ export default function AddDatasetDialog(props: { open?: boolean; mode?: Mode; k
             {mode.get() === 'folder' ? (
               <>
                 <Field label="Folder" for={`${uid}-path`} error={show(errs.get().path)} hint="Absolute path on the machine running `folo serve`. Files are never modified.">
-                  <Input id={`${uid}-path`} bind:value={path} placeholder="e.g. /data/my-dataset" icon={FolderOpen} class="mono-input" autocomplete="off" spellcheck={false} invalid={!!show(errs.get().path)} />
+                  <Input id={`${uid}-path`} bind:value={path} placeholder="e.g. /data/my-dataset or C:/data/my-dataset" icon={FolderOpen} class="mono-input" autocomplete="off" spellcheck={false} invalid={!!show(errs.get().path)} />
                 </Field>{' '}
                 {nameField(`${uid}-name`, name, () => folderName.get(), () => derivedName.get() || 'my-dataset')}{' '}
                 <Field label="Format" hint={format.get() === 'auto' ? 'Detects data.yaml (YOLO) or annotations/*.json (COCO).' : undefined}>

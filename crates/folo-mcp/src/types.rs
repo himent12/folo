@@ -360,7 +360,7 @@ predict_args_struct! {
     /// `predict_batch`. Give `paths` or `glob`; at most 256 images after glob expansion.
     pub struct PredictBatchArgs {
         #[serde(default)] paths: Option<Vec<String>> => "Image files (absolute, or relative to `--data-dir`).",
-        #[serde(default)] glob: Option<String> => "A glob such as `/data/photos/*.jpg` (relative patterns are relative to `--data-dir`).",
+        #[serde(default)] glob: Option<String> => "A glob such as `/data/photos/*.jpg` or `C:/data/photos/*.jpg` (relative patterns are relative to `--data-dir`).",
     }
     after_iou {}
 }
