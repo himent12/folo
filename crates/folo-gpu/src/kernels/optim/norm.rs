@@ -702,6 +702,7 @@ fn dispatch_scaled_norm_stage1(
     ctx: &GpuContext,
     part: &wgpu::Buffer,
     n_partials: usize,
+    k_part: Option<&crate::pipeline::Kernel>,
     sg: bool,
 ) -> Result<Option<(crate::pool::GpuBuffer, usize)>> {
     if n_partials <= 1024 {
@@ -709,9 +710,16 @@ fn dispatch_scaled_norm_stage1(
     }
     let stage1_wgs = n_partials.div_ceil(1024).min(256);
     let tmp = ctx.alloc(DType::F32.bytes(stage1_wgs * 2))?;
-    let k_part = ctx.kernel(&NORM_SCALED_PART, Spec::new().subgroups(sg))?;
+    let owned_k;
+    let k = match k_part {
+        Some(k) => k,
+        None => {
+            owned_k = ctx.kernel(&NORM_SCALED_PART, Spec::new().subgroups(sg))?;
+            &owned_k
+        }
+    };
     ctx.dispatch(
-        &k_part,
+        k,
         &[part, tmp.raw()],
         &Params::new().uz(n_partials)?.uz(stage1_wgs)?,
         [stage1_wgs as u32, 1, 1],
@@ -731,9 +739,9 @@ pub fn reduce_scaled_norm(
     check_buf(out_scale_sq, 2, DType::F32, "reduce_scaled_norm out")?;
     check_no_rw_alias([out_scale_sq], [part], "reduce_scaled_norm")?;
     let sg = use_subgroups(ctx);
-    let stage1 = dispatch_scaled_norm_stage1(ctx, part, n_partials, sg)?;
-    let (src, count) = stage1.as_ref().map_or((part, n_partials), |(t, w)| (t.raw(), *w));
     let k = ctx.kernel(&NORM_SCALED_PART, Spec::new().subgroups(sg))?;
+    let stage1 = dispatch_scaled_norm_stage1(ctx, part, n_partials, Some(&k), sg)?;
+    let (src, count) = stage1.as_ref().map_or((part, n_partials), |(t, w)| (t.raw(), *w));
     ctx.dispatch(&k, &[src, out_scale_sq], &Params::new().uz(count)?.u(1), [1, 1, 1])
 }
 
@@ -758,7 +766,7 @@ pub fn reduce_scaled_norm_clip(
     }
     check_no_rw_alias([out_finite, out_f1, out_f2], [part], "reduce_scaled_norm_clip")?;
     let sg = use_subgroups(ctx);
-    let stage1 = dispatch_scaled_norm_stage1(ctx, part, n_partials, sg)?;
+    let stage1 = dispatch_scaled_norm_stage1(ctx, part, n_partials, None, sg)?;
     let (src, count) = stage1.as_ref().map_or((part, n_partials), |(t, w)| (t.raw(), *w));
     let k_clip = ctx.kernel(&NORM_SCALED_CLIP, Spec::new().subgroups(sg))?;
     ctx.dispatch(

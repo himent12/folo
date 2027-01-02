@@ -17,13 +17,17 @@ pub(super) fn is_gpu_float(dt: CoreDType) -> bool {
     matches!(dt, CoreDType::F32 | CoreDType::F16)
 }
 
-pub(super) fn align_grad(g: &Tensor, dt: CoreDType) -> Result<Tensor> {
-    if g.dtype() == dt {
-        Ok(g.detach())
+pub(super) fn cast_grad_owned(t: Tensor, dt: CoreDType) -> Result<Tensor> {
+    if t.dtype() == dt {
+        Ok(t)
     } else {
         let _ng = no_grad();
-        g.detach().to_dtype(dt)
+        t.to_dtype(dt)
     }
+}
+
+pub(super) fn align_grad(g: &Tensor, dt: CoreDType) -> Result<Tensor> {
+    cast_grad_owned(g.detach(), dt)
 }
 
 pub(super) fn prep_bwd_grad(
@@ -54,7 +58,7 @@ pub(super) fn prep_f32_grad(g: &Tensor, dev: Device, expected: &[usize], op: &'s
 }
 
 pub(super) fn wrap_param_grad(dev: Device, d: usize, target_dt: CoreDType, buf: GpuBuffer) -> Result<Tensor> {
-    align_grad(&tensor_from_buffer(dev, CoreDType::F32, [d], buf)?, target_dt)
+    cast_grad_owned(tensor_from_buffer(dev, CoreDType::F32, [d], buf)?, target_dt)
 }
 
 pub(super) fn split_part_fits_with(
@@ -107,6 +111,7 @@ pub(super) fn check_views_dev_dt(
     views: &[View<'_>],
     dts: &[CoreDType],
 ) -> Result<()> {
+    assert_eq!(views.len(), dts.len(), "{op}: views/dtypes length mismatch");
     for (v, &dt) in views.iter().zip(dts) {
         check_device_eq(op, dev, v.storage.device())?;
         if v.storage.dtype() != dt {

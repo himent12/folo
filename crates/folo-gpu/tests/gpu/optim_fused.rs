@@ -14,9 +14,9 @@ use folo_nn::{GradScaler, ModelEma, Module, ScaleUpdate, TensorKind};
 
 use crate::*;
 
-fn with_slots_cap(cap: u32) -> (std::sync::RwLockWriteGuard<'static, ()>, SlotsCapGuard) {
+fn with_slots_cap(cap: u32) -> (SlotsCapGuard, std::sync::RwLockWriteGuard<'static, ()>) {
     let lock = TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
-    (lock, SlotsCapGuard::set(Some(cap)))
+    (SlotsCapGuard::set(Some(cap)), lock)
 }
 
 struct FlatVecModel(Vec<(String, Tensor)>);

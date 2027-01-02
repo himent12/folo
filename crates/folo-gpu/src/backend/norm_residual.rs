@@ -443,7 +443,12 @@ fn try_norm_residual_impl(
     {
         return Ok(None);
     }
-    if track_ln && !split_part_fits(&ctx, outer, d, vec4) {
+    let need_param_bwd = track_ln
+        && (delta_bias.is_some_and(Tensor::requires_grad)
+            || gate.is_some_and(Tensor::requires_grad)
+            || scale.is_some_and(Tensor::requires_grad)
+            || shift.is_some_and(Tensor::requires_grad));
+    if track_ln && (outer > 0 || need_param_bwd) && !split_part_fits(&ctx, outer, d, vec4) {
         return Ok(None);
     }
 

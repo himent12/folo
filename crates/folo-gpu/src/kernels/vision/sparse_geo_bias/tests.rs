@@ -427,13 +427,10 @@ fn sparse_geo_bias_raw_kernels_match_cpu_f32_and_f16() {
                 (db1_16.raw(), &w_db1_16[..], "f16 d_b1"),
                 (dw2_16.raw(), &w_dw2_16[..], "f16 d_w2"),
             ] {
-                crate::tests::assert_close(
-                    &read_dtype(&ctx, buf, want.len(), DType::F16),
-                    want,
-                    2e-2,
-                    2e-3,
-                    &format!("{tag} {label}"),
-                );
+                let got = read_dtype(&ctx, buf, want.len(), DType::F16);
+                assert!(got.iter().all(|v| v.is_finite()), "{tag} {label}: non-finite GPU grad");
+                assert!(want.iter().all(|v| v.is_finite()), "{tag} {label}: non-finite CPU grad");
+                crate::tests::assert_close(&got, want, 2e-2, 2e-3, &format!("{tag} {label}"));
             }
         }
     }

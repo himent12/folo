@@ -308,15 +308,15 @@ pub fn try_sparse_cdn_box_loss(
     let iou_buf = alloc_poison_min4(&ctx, CoreDType::F32, n)?;
     let loss_buf = alloc_poison_min4(&ctx, CoreDType::F32, 1)?;
 
-    let mut lock_list = Vec::with_capacity(5);
-    lock_list.push(&base_saved);
-    lock_list.push(&dbox_saved);
-    lock_list.push(&anc_saved);
-    lock_list.push(&gt_saved);
-    if let Some(di) = &diou_saved {
-        lock_list.push(di);
-    }
-    let gens_opt = try_with_views_bounded(OP, &lock_list, |views| -> Result<Option<[u64; 5]>> {
+    let lock4 = [&base_saved, &dbox_saved, &anc_saved, &gt_saved];
+    let lock5;
+    let lock_list: &[&Tensor] = if let Some(di) = &diou_saved {
+        lock5 = [&base_saved, &dbox_saved, &anc_saved, &gt_saved, di];
+        &lock5
+    } else {
+        &lock4
+    };
+    let gens_opt = try_with_views_bounded(OP, lock_list, |views| -> Result<Option<[u64; 5]>> {
         check_views_f32(OP, dev, views)?;
         if !backing_bufs_fit(&ctx, views, OP)? {
             return Ok(None);
@@ -331,14 +331,20 @@ pub fn try_sparse_cdn_box_loss(
         if n == 0 {
             ctx.clear(loss_buf.raw(), 4);
         } else {
-            let s: Vec<_> = views.iter().map(|v| contiguous_raw_view(&ctx, v, OP)).collect::<Result<_>>()?;
+            let [s0, s1, s2, s3] = [
+                contiguous_raw_view(&ctx, &views[0], OP)?,
+                contiguous_raw_view(&ctx, &views[1], OP)?,
+                contiguous_raw_view(&ctx, &views[2], OP)?,
+                contiguous_raw_view(&ctx, &views[3], OP)?,
+            ];
+            let s4 = has_iou.then(|| contiguous_raw_view(&ctx, &views[4], OP)).transpose()?;
             vision::sparse_cdn_box_fwd(
                 &ctx,
-                slice_of(&s[0]),
-                slice_of(&s[1]),
-                slice_of(&s[2]),
-                slice_of(&s[3]),
-                has_iou.then(|| slice_of(&s[4])),
+                slice_of(&s0),
+                slice_of(&s1),
+                slice_of(&s2),
+                slice_of(&s3),
+                s4.as_ref().map(slice_of),
                 pd_buf.raw(),
                 iou_buf.raw(),
                 loss_buf.raw(),
@@ -380,17 +386,25 @@ pub fn try_sparse_cdn_box_loss(
             if n == 0 {
                 verify_gens()?;
             } else {
-                let mut locks = vec![&g_f32, &bs, &ds, &ans, &gts];
-                if let Some(di) = &dis {
-                    locks.push(di);
-                }
-                try_with_views_bounded(OP_BWD, &locks, |views| -> Result<()> {
+                let locks5 = [&g_f32, &bs, &ds, &ans, &gts];
+                let locks6;
+                let locks: &[&Tensor] = if let Some(di) = &dis {
+                    locks6 = [&g_f32, &bs, &ds, &ans, &gts, di];
+                    &locks6
+                } else {
+                    &locks5
+                };
+                try_with_views_bounded(OP_BWD, locks, |views| -> Result<()> {
                     check_views_f32(OP_BWD, dev, views)?;
                     verify_gens()?;
-                    let s: Vec<_> = views
-                        .iter()
-                        .map(|v| contiguous_raw_view(&ctx_bwd, v, OP_BWD))
-                        .collect::<Result<_>>()?;
+                    let [s0, s1, s2, s3, s4] = [
+                        contiguous_raw_view(&ctx_bwd, &views[0], OP_BWD)?,
+                        contiguous_raw_view(&ctx_bwd, &views[1], OP_BWD)?,
+                        contiguous_raw_view(&ctx_bwd, &views[2], OP_BWD)?,
+                        contiguous_raw_view(&ctx_bwd, &views[3], OP_BWD)?,
+                        contiguous_raw_view(&ctx_bwd, &views[4], OP_BWD)?,
+                    ];
+                    let s5 = has_iou.then(|| contiguous_raw_view(&ctx_bwd, &views[5], OP_BWD)).transpose()?;
                     let _p = profile::scope(|| {
                         format!(
                             "sparse_cdn_box_bwd n={n} r={} m={} box={need_box} iou={need_iou}",
@@ -399,12 +413,12 @@ pub fn try_sparse_cdn_box_loss(
                     });
                     vision::sparse_cdn_box_bwd(
                         &ctx_bwd,
-                        slice_of(&s[1]),
-                        slice_of(&s[2]),
-                        slice_of(&s[3]),
-                        slice_of(&s[4]),
-                        has_iou.then(|| slice_of(&s[5])),
-                        slice_of(&s[0]),
+                        slice_of(&s1),
+                        slice_of(&s2),
+                        slice_of(&s3),
+                        slice_of(&s4),
+                        s5.as_ref().map(slice_of),
+                        slice_of(&s0),
                         gb_buf.as_ref().map(GpuBuffer::raw),
                         gi_buf.as_ref().map(GpuBuffer::raw),
                         &params,
@@ -451,10 +465,12 @@ pub fn try_sparse_cdn_box_loss(
                     |views| -> Result<()> {
                         check_views_f32(OP_DEC_BWD, dev, views)?;
                         check_gens(OP_DEC_NODE, &dec_gens)?;
-                        let s: Vec<_> = views
-                            .iter()
-                            .map(|v| contiguous_raw_view(&ctx_dec, v, OP_DEC_BWD))
-                            .collect::<Result<_>>()?;
+                        let [s0, s1, s2, s3] = [
+                            contiguous_raw_view(&ctx_dec, &views[0], OP_DEC_BWD)?,
+                            contiguous_raw_view(&ctx_dec, &views[1], OP_DEC_BWD)?,
+                            contiguous_raw_view(&ctx_dec, &views[2], OP_DEC_BWD)?,
+                            contiguous_raw_view(&ctx_dec, &views[3], OP_DEC_BWD)?,
+                        ];
                         let _p = profile::scope(|| {
                             format!(
                                 "sparse_cdn_decode_bwd n={n} r={} m={}",
@@ -463,10 +479,10 @@ pub fn try_sparse_cdn_box_loss(
                         });
                         vision::sparse_cdn_decode_bwd(
                             &ctx_dec,
-                            slice_of(&s[1]),
-                            slice_of(&s[2]),
-                            slice_of(&s[3]),
-                            slice_of(&s[0]),
+                            slice_of(&s1),
+                            slice_of(&s2),
+                            slice_of(&s3),
+                            slice_of(&s0),
                             gb_buf.raw(),
                             n,
                             params.reg_max,
@@ -615,16 +631,22 @@ pub fn try_sparse_cdn_cls_loss(
             if total == 0 {
                 ctx.clear(loss_buf.raw(), 4);
             } else {
-                let s: Vec<_> =
-                    views.iter().map(|v| contiguous_raw_view(&ctx, v, OP)).collect::<Result<_>>()?;
+                let [s0, s1, s2, s3, s4, s5] = [
+                    contiguous_raw_view(&ctx, &views[0], OP)?,
+                    contiguous_raw_view(&ctx, &views[1], OP)?,
+                    contiguous_raw_view(&ctx, &views[2], OP)?,
+                    contiguous_raw_view(&ctx, &views[3], OP)?,
+                    contiguous_raw_view(&ctx, &views[4], OP)?,
+                    contiguous_raw_view(&ctx, &views[5], OP)?,
+                ];
                 vision::sparse_cdn_cls_fwd(
                     &ctx,
-                    slice_of(&s[0]),
-                    slice_of(&s[1]),
-                    slice_of(&s[2]),
-                    slice_of(&s[3]),
-                    slice_of(&s[4]),
-                    slice_of(&s[5]),
+                    slice_of(&s0),
+                    slice_of(&s1),
+                    slice_of(&s2),
+                    slice_of(&s3),
+                    slice_of(&s4),
+                    slice_of(&s5),
                     loss_buf.raw(),
                     &params,
                 )
@@ -663,21 +685,26 @@ pub fn try_sparse_cdn_cls_loss(
                 |views| -> Result<()> {
                     check_views_f32(OP_BWD, dev, views)?;
                     check_gens(OP_NODE, &cls_gens)?;
-                    let s: Vec<_> = views
-                        .iter()
-                        .map(|v| contiguous_raw_view(&ctx_bwd, v, OP_BWD))
-                        .collect::<Result<_>>()?;
+                    let [s0, s1, s2, s3, s4, s5, s6] = [
+                        contiguous_raw_view(&ctx_bwd, &views[0], OP_BWD)?,
+                        contiguous_raw_view(&ctx_bwd, &views[1], OP_BWD)?,
+                        contiguous_raw_view(&ctx_bwd, &views[2], OP_BWD)?,
+                        contiguous_raw_view(&ctx_bwd, &views[3], OP_BWD)?,
+                        contiguous_raw_view(&ctx_bwd, &views[4], OP_BWD)?,
+                        contiguous_raw_view(&ctx_bwd, &views[5], OP_BWD)?,
+                        contiguous_raw_view(&ctx_bwd, &views[6], OP_BWD)?,
+                    ];
                     let _p =
                         profile::scope(|| format!("sparse_cdn_cls_bwd n={n} nc={nc} {:?}", params.cls_loss));
                     vision::sparse_cdn_cls_bwd(
                         &ctx_bwd,
-                        slice_of(&s[1]),
-                        slice_of(&s[2]),
-                        slice_of(&s[3]),
-                        slice_of(&s[4]),
-                        slice_of(&s[5]),
-                        slice_of(&s[6]),
-                        slice_of(&s[0]),
+                        slice_of(&s1),
+                        slice_of(&s2),
+                        slice_of(&s3),
+                        slice_of(&s4),
+                        slice_of(&s5),
+                        slice_of(&s6),
+                        slice_of(&s0),
                         gc_buf.raw(),
                         &params,
                     )

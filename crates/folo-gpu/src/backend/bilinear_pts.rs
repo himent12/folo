@@ -8,7 +8,7 @@ use super::convert::{Core, kdt};
 use super::storage::{alloc_poison_min4, dense_raw_view};
 use super::tensor_from_buffer;
 use super::validate::{
-    align_grad, all_storage_fit, check_device_eq, check_empty_views, check_gen, check_gens,
+    all_storage_fit, cast_grad_owned, check_device_eq, check_empty_views, check_gen, check_gens,
     check_views_dev_dt, clear_opt_buf, ctx_ready, inv_arg, is_gpu_float, prep_bwd_grad, storage_bytes_fit,
 };
 use crate::DType;
@@ -329,7 +329,9 @@ pub fn try_bilinear_pts_sample(
         }
 
         let d_feat = df_f32
-            .map(|buf| align_grad(&tensor_from_buffer(dev, CoreDType::F32, [b, c, h, w], buf)?, work_feat_dt))
+            .map(|buf| {
+                cast_grad_owned(tensor_from_buffer(dev, CoreDType::F32, [b, c, h, w], buf)?, work_feat_dt)
+            })
             .transpose()?;
         let d_px = dpx_buf.map(|buf| tensor_from_buffer(dev, CoreDType::F32, [b, m], buf)).transpose()?;
         let d_py = dpy_buf.map(|buf| tensor_from_buffer(dev, CoreDType::F32, [b, m], buf)).transpose()?;

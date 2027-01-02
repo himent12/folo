@@ -7,8 +7,8 @@ use super::convert::{Core, kdt};
 use super::storage::{alloc_poison_min4, owned_dense_tensor};
 use super::tensor_from_buffer;
 use super::validate::{
-    align_grad, all_storage_fit, check_device_eq, check_dtype_eq, check_same_shape, check_shape_eq,
-    ctx_ready, inv_arg, inv_shape, is_gpu_float, wrap_param_grad,
+    align_grad, all_storage_fit, cast_grad_owned, check_device_eq, check_dtype_eq, check_same_shape,
+    check_shape_eq, ctx_ready, inv_arg, inv_shape, is_gpu_float, wrap_param_grad,
 };
 use super::vit::{dispatch_qkv_split, qkv_bias_fits};
 use crate::context::GpuContext;
@@ -310,7 +310,7 @@ pub fn try_flash_attn_key_mask(
             }
         }
         let finish = |buf: Option<crate::GpuBuffer>, shape: [usize; 4]| -> Result<Option<Tensor>> {
-            buf.map(|b| align_grad(&tensor_from_buffer(dev, bwd_dt, shape, b)?, dt)).transpose()
+            buf.map(|b| cast_grad_owned(tensor_from_buffer(dev, bwd_dt, shape, b)?, dt)).transpose()
         };
         let dq = finish(dq_buf, [b, heads, n_q, head_dim])?;
         let dk = finish(dk_buf, [b, heads, n_kv, head_dim])?;
@@ -539,7 +539,7 @@ pub fn try_vit_qkv_bias_flash_attn_key_mask(
             d_bias = Some(wrap_param_grad(dev, c3, bias_dt.expect("need_b => bias"), db_buf)?);
         } else {
             let narrow = |buf: crate::GpuBuffer| {
-                align_grad(&tensor_from_buffer(dev, bwd_dt, [b, heads, seq, head_dim], buf)?, dt)
+                cast_grad_owned(tensor_from_buffer(dev, bwd_dt, [b, heads, seq, head_dim], buf)?, dt)
             };
             let (dq_t, dk_t, dv_t) = (narrow(dq_buf)?, narrow(dk_buf)?, narrow(dv_buf)?);
             let (dq, dk, dv) = (

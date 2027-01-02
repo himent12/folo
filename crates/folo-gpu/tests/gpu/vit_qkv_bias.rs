@@ -8,7 +8,7 @@ use folo_gpu::{
 };
 
 use crate::{
-    TEST_LOCK, TcDevs, assert_close, assert_deterministic, assert_registered, check_grad, f32_bits, full_on,
+    TEST_LOCK, TcDevs, assert_close, assert_registered, check_grad, f32_bits, full_on,
     gpu_finite_diff_sampled, leaf, op_names, private_dev, private_no_f16_dev, randn, rounded, rounded_leaf,
     to_dev, to_f32_t, trace_ops, zeros_on,
 };
@@ -159,10 +159,11 @@ fn vit_qkv_bias_finite_differences_and_edges() {
     let names = op_names(&bwd);
     assert_eq!(names[names.len() - 2..], ["vit_qkv_pack_bias_bwd", "split_col_sum_finish"], "{names:?}");
     let (bits_q, bits_b) = (f32_bits(g.get(&qkv).unwrap()), f32_bits(g.get(&bias).unwrap()));
-    assert_deterministic(8, "vit_qkv_bias", || {
+    for rep in 0..8 {
         let g2 = attn(&qkv, &bias).backward_with(&go).unwrap();
-        (f32_bits(g2.get(&qkv).unwrap()), f32_bits(g2.get(&bias).unwrap()))
-    });
+        assert_eq!(f32_bits(g2.get(&qkv).unwrap()), bits_q, "vit_qkv_bias d_qkv rep {rep}");
+        assert_eq!(f32_bits(g2.get(&bias).unwrap()), bits_b, "vit_qkv_bias d_bias rep {rep}");
+    }
     let (frozen_q, frozen_b) = (qkv.detach(), bias.detach());
     let g_q = attn(&qkv, &frozen_b).backward_with(&go).unwrap();
     assert!(g_q.get(&frozen_b).is_none());
