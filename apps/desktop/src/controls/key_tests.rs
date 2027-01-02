@@ -1,7 +1,5 @@
 //! Keyboard activation, modal focus trap, tabs, select dismiss, and tiny-chart hover tests.
 
-use folo_ui::HeadlessApp;
-
 use crate::api::Model;
 use crate::app::Route;
 use crate::app::test_helpers::AppHarness;
@@ -191,8 +189,7 @@ fn buttons_selects_tabs_sliders_and_modal_focus_trap() {
 #[test]
 fn tiny_charts_do_not_panic_or_emit_nan_hover() {
     use folo_ui::{
-        AppContext, Bounds, HeadlessOptions, IntoElement, Modifiers, MouseMoveEvent, ParentElement,
-        PlatformInput, Styled, WindowBounds, WindowOptions, div, point, px, size,
+        IntoElement, Modifiers, MouseMoveEvent, ParentElement, PlatformInput, Styled, div, point, px,
     };
     use std::cell::Cell;
     use std::rc::Rc;
@@ -226,16 +223,8 @@ fn tiny_charts_do_not_panic_or_emit_nan_hover() {
         }
     }
     let saw_nan = Rc::new(Cell::new(false));
-    let mut app = HeadlessApp::new(HeadlessOptions { size: size(px(12.), px(12.)), ..Default::default() });
-    let win = app.update(|cx| {
-        cx.set_global(crate::theme::Theme::new(Mode::Dark));
-        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(12.), px(12.)));
-        cx.open_window(
-            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
-            |_, cx| cx.new(|_| TinyCharts(saw_nan.clone())),
-        )
-        .expect("open tiny chart window")
-    });
+    let (mut app, win) =
+        crate::app::test_helpers::open_view(12., 12., false, false, |_, _| TinyCharts(saw_nan.clone()));
     app.frame(win.into());
     app.simulate_input(
         win.into(),

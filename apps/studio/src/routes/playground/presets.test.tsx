@@ -9,7 +9,6 @@ import { MockApi } from '$lib/api/mock';
 import { jsonRes, stubFetchCalls } from '$lib/api/testHelpers.testing';
 import type { InferencePreset, PredictOptions } from '$lib/api/types';
 import { BrowserEngine, DEFAULT_INFERENCE_CONFIG, effectiveSummary } from '$lib/inference/browser';
-import Playground from '../Playground';
 import ImagePanel from './ImagePanel';
 import InferenceOptions, { useInferenceOptions } from './InferenceOptions';
 import { askWithFloors, filterIouFor, playgroundEffective, presetCacheKey, type RunOn, type Source } from './predict';
@@ -24,7 +23,6 @@ import {
 
 afterEach(() => { cleanupPlayground(); document.body.innerHTML = ''; });
 
-const pg = () => <Playground />;
 async function readPredictionJson(target: HTMLElement, what: string) {
   clickTab(target, 'JSON');
   return JSON.parse((await until(() => target.querySelector('#pg-panel pre'), what)).textContent!.replace(/\u00a0/g, ' '));
@@ -74,7 +72,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
   });
 
   it('preserves explicit 0.70 from the URL and slider, and resets only IoU', async () => {
-    const { target, predictSpy } = await openPlaygroundSample(pg, { path: '#/playground?model=folo-n&iou=0.7&conf=0.2&max=24&pcc=0:0.1', syncHistory: true });
+    const { target, predictSpy } = await openPlaygroundSample({ path: '#/playground?model=folo-n&iou=0.7&conf=0.2&max=24&pcc=0:0.1', syncHistory: true });
     const controls = q(target, '[data-preset-controls]'), last = () => predictSpy.mock.calls.at(-1)?.[1];
     expect(last()?.iou).toBe(0.7);
     const reset = btn(controls, /Reset to preset/);
@@ -96,7 +94,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
   });
 
   it('uses the live Fast client IoU in settings, timing, and JSON without refetching', async () => {
-    const { target, predictSpy } = await openPlaygroundSample(pg, { path: '#/playground?model=folo-n&preset=fast' });
+    const { target, predictSpy } = await openPlaygroundSample({ path: '#/playground?model=folo-n&preset=fast' });
     expect(predictSpy.mock.calls.at(-1)?.[1]).toMatchObject({ preset: 'fast', iou: 1 });
     const requests = predictSpy.mock.calls.length;
     expect(q(target, '[data-effective-inference]').textContent).toContain('IoU 0.70');
@@ -107,7 +105,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
   });
 
   it('discards old recommendations on edits, invalid budgets and cancelled re-profiles', async () => {
-    const { api, target } = await openPlaygroundSample(pg, { path: '#/playground?model=folo-n' });
+    const { api, target } = await openPlaygroundSample({ path: '#/playground?model=folo-n' });
     const controls = q(target, '[data-preset-profiler]'); click(btn(controls, /Auto-profile/));
     const budget = q<HTMLInputElement>(controls, 'input[aria-label="Latency budget (ms)"]');
     const run = () => click(btn(controls, /Profile device/)), report = () => controls.querySelector('[data-profile-report]');
@@ -125,7 +123,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
   });
 
   it('uses legacy capabilities in the no-throughput mock', async () => {
-    const { target, predictSpy } = await openPlaygroundSample(pg, { scenario: 'no-throughput', features: null }), controls = q(target, '[data-preset-controls]');
+    const { target, predictSpy } = await openPlaygroundSample({ scenario: 'no-throughput', features: null }), controls = q(target, '[data-preset-controls]');
     expect(btn(controls, /^Balanced$/).disabled).toBe(true);
     click(btn(controls, /Auto-profile/));
     expect([btn(controls, /Profile device/).disabled, predictSpy.mock.calls.at(-1)?.[1].preset]).toEqual([true, undefined]);
@@ -150,7 +148,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
 
   it('clears Standard profiles and blocks profiling for SAHI and TTA while retaining the preset IoU hint', async () => {
     const features = ['predict_options', 'inference_presets', 'inference_profile'], api = makeLiveApi(features); api.imageUrl = async () => PNG_1X1;
-    const spy = vi.spyOn(api, 'profileModel'), { target } = await openPlaygroundSample(pg, { api, mode: 'live', features, path: '#/playground?model=folo-n' });
+    const spy = vi.spyOn(api, 'profileModel'), { target } = await openPlaygroundSample({ api, mode: 'live', features, path: '#/playground?model=folo-n' });
     const controls = q(target, '[data-preset-controls]'); click(btn(controls, /Auto-profile/)); click(q<HTMLButtonElement>(target, 'button.inf-toggle'));
     const modes = q(target, '[role="radiogroup"][aria-label="Inference mode"]');
     for (const mode of ['SAHI', 'TTA']) {
@@ -242,7 +240,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
 
   it('defaults to Balanced without iou=1, switches Fast/Balanced/Accurate, renders effective settings, and profiles with budget apply & override', async () => {
     const api = new MockApi('normal', 0), seen = recordPredictions(api);
-    const { target } = await openPlaygroundSample(pg, { api, path: '#/playground?model=folo-n' });
+    const { target } = await openPlaygroundSample({ api, path: '#/playground?model=folo-n' });
     const waitEffective = (value: string, what: string) => until(() => target.querySelector('[data-effective-inference]')?.textContent?.includes(value), what);
     expect(seen.at(-1)).toMatchObject({ model_id: 'folo-n', preset: 'balanced' });
     expect([seen.at(-1)?.iou, q(target, '[data-effective-inference]').textContent?.includes('Balanced · COCO o2m · SEBF · dfl-rank · IoU 0.78'), q(target, '[data-timing-effective]').textContent?.includes('Balanced · COCO o2m')])
@@ -281,7 +279,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
   it('falls back cleanly to legacy plain NMS when connected to an older server lacking inference_presets', async () => {
     const features = ['export_onnx_switches'], api = makeLiveApi(features);
     const seen = recordPredictions(api, async (_input, opts) => makePred([makeBox(0, 'circle', 0.9, 10, 10, 60, 60)], { model_id: opts.model_id }));
-    const { target } = await openPlaygroundSample(pg, { api, mode: 'live', features, path: '#/playground?model=m_shapes_n&preset=accurate' });
+    const { target } = await openPlaygroundSample({ api, mode: 'live', features, path: '#/playground?model=m_shapes_n&preset=accurate' });
     flush();
     const controls = q(target, '[data-preset-controls]');
     expect([seen.at(-1)?.preset, seen.at(-1)?.iou, btn(controls, /^Balanced$/).disabled, btn(controls, /^Accurate$/).disabled, btn(controls, /^Fast$/).disabled,
@@ -332,7 +330,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
   it('displays effective preset/override IoU, calibrated/per-class conf, and omits o2o IoU in compact .vfoot', async () => {
     const fi = (root: HTMLElement, re: RegExp) => [...q(root, '.vfoot').querySelectorAll<HTMLElement>('.fi')].find((el) => re.test(el.textContent ?? ''));
     setViewportWidth(820);
-    const { target, view } = await openPlaygroundSample(pg, { path: '#/playground?model=folo-n&conf=0.453' });
+    const { target, view } = await openPlaygroundSample({ path: '#/playground?model=folo-n&conf=0.453' });
     const iouBadge = () => fi(target, /^IoU /), confBadge = () => fi(target, /conf|per-class/i);
 
     await until(() => iouBadge()?.textContent === 'IoU 0.78', 'effective Balanced IoU in .vfoot');
@@ -359,7 +357,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
     view.unmount(); cleanupPlayground();
 
     setViewportWidth(390);
-    const { target: o2oTarget, view: o2oView } = await openPlaygroundSample(pg, { path: '#/playground?model=m_shapes_s' });
+    const { target: o2oTarget, view: o2oView } = await openPlaygroundSample({ path: '#/playground?model=m_shapes_s' });
     expect(q(o2oTarget, '.vfoot').textContent).not.toContain('IoU');
     o2oView.unmount(); cleanupPlayground();
 
@@ -391,7 +389,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
   it('clears stale IoU overrides when switching from o2m to o2o, deep-linking to o2o, or running Fast on o2o', async () => {
     const eff = (r: HTMLElement) => q(r, '[data-effective-inference]').textContent ?? '';
     const api = new MockApi('normal', 0), seen = recordPredictions(api);
-    const { target } = await openPlaygroundSample(pg, { api, path: '#/playground?model=m_fast_n', syncHistory: true });
+    const { target } = await openPlaygroundSample({ api, path: '#/playground?model=m_fast_n', syncHistory: true });
     const controls = () => q(target, '[data-preset-controls]');
     const resetBtn = () => btn(q(target, 'section[aria-labelledby="pg-thresholds"]'), /^Reset$/);
 
@@ -420,13 +418,13 @@ describe('Playground inference presets & latency-budget profiling', () => {
     await expectClearedIou(target); cleanupPlayground();
 
     const api2 = new MockApi('normal', 0), seen2 = recordPredictions(api2);
-    const { target: t2 } = await openPlaygroundSample(pg, { api: api2, path: '#/playground?model=m_shapes_s&iou=0.5', syncHistory: true });
+    const { target: t2 } = await openPlaygroundSample({ api: api2, path: '#/playground?model=m_shapes_s&iou=0.5', syncHistory: true });
     await until(() => t2.querySelector('[data-effective-inference]')?.textContent?.includes('End-to-end o2o'), 'deep-linked o2o effective');
     expect([seen2.at(-1)?.model_id, seen2.at(-1)?.iou, eff(t2).includes('iou')]).toEqual(['m_shapes_s', undefined, false]);
     await expectClearedIou(t2); cleanupPlayground();
 
     const api3 = new MockApi('normal', 0), seen3 = recordPredictions(api3);
-    const { target: t3 } = await openPlaygroundSample(pg, { api: api3, path: '#/playground?model=m_shapes_s&compare=1&modelB=m_fast_n&iou=0.5', syncHistory: true });
+    const { target: t3 } = await openPlaygroundSample({ api: api3, path: '#/playground?model=m_shapes_s&compare=1&modelB=m_fast_n&iou=0.5', syncHistory: true });
     await until(() => seen3.some((o) => o.model_id === 'm_shapes_s') && seen3.some((o) => o.model_id === 'm_fast_n'), 'deep-linked mixed A/B');
     expect([seen3.find((o) => o.model_id === 'm_shapes_s')?.iou, seen3.find((o) => o.model_id === 'm_fast_n')?.iou,
       q<HTMLInputElement>(t3, '#pg-iou').value, Boolean(findBtn(q(t3, '[data-preset-controls]'), /Reset to preset/))]).toEqual([undefined, 0.5, '0.5', true]);
@@ -435,7 +433,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
 
   it('keeps IoU override scoped to o2m sides in Compare A/B, reuses swapped predictions, clears when all sides are o2o, and focuses visible sliders on phone', async () => {
     const api = new MockApi('normal', 0), seen = recordPredictions(api);
-    const { target } = await openPlaygroundSample(pg, { api, path: '#/playground?model=m_fast_n&compare=1&modelB=m_shapes_s', syncHistory: true });
+    const { target } = await openPlaygroundSample({ api, path: '#/playground?model=m_fast_n&compare=1&modelB=m_shapes_s', syncHistory: true });
     await until(() => seen.some((o) => o.model_id === 'm_fast_n') && seen.some((o) => o.model_id === 'm_shapes_s'), 'initial A/B predictions');
     const controls = () => q(target, '[data-preset-controls]');
     const resetBtn = () => btn(q(target, 'section[aria-labelledby="pg-thresholds"]'), /^Reset$/);
@@ -493,7 +491,7 @@ describe('Playground inference presets & latency-budget profiling', () => {
       [900, 'More settings', '#pg-more.pop', '[aria-label="Inference preset"] button[role="radio"][aria-checked="true"]', true],
     ] as const) {
       setViewportWidth(width);
-      const { target: t } = await openPlaygroundSample(pg, { path: '#/playground?model=m_fast_n&iou=0.5', syncHistory: true });
+      const { target: t } = await openPlaygroundSample({ path: '#/playground?model=m_fast_n&iou=0.5', syncHistory: true });
       click(btn(t, trigger, '.more-btn button'));
       const panel = await until(() => t.querySelector<HTMLElement>(panelSel), `${width}px panel`);
       click(btn(panel, /Reset to preset/));

@@ -661,21 +661,7 @@ pub(super) fn validate_key_mask(
     check_storage_buf(km.buf, mask_elems, DType::F32, op)
 }
 
-pub(super) fn check_no_rw_alias(
-    reads: &[&wgpu::Buffer],
-    writes: &[&wgpu::Buffer],
-    op: &'static str,
-) -> Result<()> {
-    for (i, w) in writes.iter().enumerate() {
-        if writes[i + 1..].contains(w) {
-            return Err(GpuError::Shape(format!("{op}: writable output buffers must not alias each other")));
-        }
-        if reads.contains(w) {
-            return Err(GpuError::Shape(format!("{op}: output buffer must not alias an input buffer")));
-        }
-    }
-    Ok(())
-}
+use super::check_no_rw_alias;
 
 /// Fused online-softmax FlashAttention forward pass.
 ///

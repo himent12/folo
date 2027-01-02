@@ -18,19 +18,16 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from ._converters import load_package
-from ._ffi import DEFAULT_PRESET, PathLike, _is_strict_int, _require_bool, get_lib
+from ._ffi import DEFAULT_PRESET, PathLike, _is_strict_int, _require_bool, _require_int, get_lib
 from ._images import FileImageSource, normalize_source, runs_no_user_code
 from ._weights import engine_card, exported_format
 from .errors import (
     FoloAbiMismatchError, FoloDeviceNotFoundError, FoloError, FoloInvalidImageError, FoloIoError, FoloLibraryNotFoundError,
-    FoloMissingToolError, FoloNotSupportedError, FoloStatus, _invalid_config, _status_error,
+    FoloMissingToolError, FoloNotSupportedError, FoloStatus, _invalid_config, _require_extra, _status_error,
 )
 from .types import DetectionBox, DetectorInfo, EffectiveInference, PredictionResult, Timing
 
-try:
-    import numpy as np
-except ImportError as _exc:
-    raise FoloMissingToolError("running an exported model needs NumPy: pip install numpy", code="missing_tool") from _exc
+np = _require_extra("numpy", "NumPy", "running an exported model", code="missing_tool")
 
 from ._balanced import Balanced, Fit
 from ._canvas import MAX_SIDE, STRIDE, check_side
@@ -622,13 +619,14 @@ class ExportedDetector:
         session = self._open()
         if isinstance(sources, (str, bytes, bytearray, memoryview, os.PathLike)):
             raise _invalid_config("predict_batch expects an iterable of image sources: use predict() for a single image")
-        for name, value in (("bgr", bgr), ("conf_inclusive", conf_inclusive), ("detailed_timing", detailed_timing)):
-            _require_bool(value, name=name)
+        _require_bool(bgr, name="bgr")
+        _require_bool(conf_inclusive, name="conf_inclusive")
+        _require_bool(detailed_timing, name="detailed_timing")
         self._check_preset(preset, head, native)
         conf, iou = _given_fraction(conf, "conf"), _given_fraction(iou, "iou")
         rules = Rules(
             self._thresholds(0.25 if conf is None else conf, per_class_conf),
-            0.7 if iou is None else iou, _count(max_det, 300, "max_det"),
+            0.7 if iou is None else iou, 300 if max_det is None else _require_int(max_det, "max_det"),
             _require_bool(multi_label if multi_label is not None else False, name="multi_label"), conf_inclusive,
         )
         balanced, notes = self._balanced(
@@ -805,8 +803,8 @@ class ExportedDetector:
         conf, iou = _given_fraction(conf, "conf"), _given_fraction(iou, "iou")
         balanced, notes = self._balanced(preset, task="val", conf=conf, iou=iou, max_det=max_det)
         side = self._side(imgsz) if imgsz is not None else self._imgsz
-        rules = Rules(0.001 if conf is None else conf, 0.7 if iou is None else iou, _count(max_det, 300, "max_det"), multi_label=True)
-        size, name = _count(batch, 8, "batch"), split if split is not None else "val"
+        rules = Rules(0.001 if conf is None else conf, 0.7 if iou is None else iou, 300 if max_det is None else _require_int(max_det, "max_det"), multi_label=True)
+        size, name = 8 if batch is None else _require_int(batch, "batch"), split if split is not None else "val"
         size = self._batch or size
         dataset = load_split(data, name, cli=cli)
         if len(dataset.names) > len(self._classes):
@@ -839,14 +837,6 @@ class ExportedDetector:
 def _head(outputs: Mapping[str, Any], count: int) -> Optional[Any]:
     quality = outputs.get("iou_raw")
     return quality[:count] if quality is not None else None
-
-
-def _count(value: Optional[int], default: int, name: str) -> int:
-    if value is None:
-        return default
-    if not _is_strict_int(value) or value < 1:
-        raise _invalid_config(f"{name} must be an integer of at least 1, got {value!r}")
-    return value
 
 
 __all__ = ("ExportedDetector",)

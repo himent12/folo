@@ -46,14 +46,13 @@ fn cut_opts(verify_frames: bool) -> WorldCheckOptions {
 }
 
 fn panning_stripes(w: u32, h: u32, offset: u32) -> Image {
-    let mut img = Image::new(w, h, [0, 0, 0]);
-    for y in 0..h {
-        for x in 0..w {
-            let color = if ((x + offset) / 4).is_multiple_of(2) { [15, 25, 35] } else { [235, 225, 215] };
-            img.set_pixel(x, y, color);
-        }
-    }
-    img
+    common::xy_img(
+        w,
+        h,
+        |x, _| {
+            if ((x + offset) / 4).is_multiple_of(2) { [15, 25, 35] } else { [235, 225, 215] }
+        },
+    )
 }
 
 #[test]

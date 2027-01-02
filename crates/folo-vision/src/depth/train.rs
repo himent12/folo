@@ -12,7 +12,7 @@ use super::eval::{DepthEvalConfig, DepthReport};
 use super::loss::{DepthLoss, DepthLossConfig, DepthLossItems, depth_loss};
 use super::model::{DEPTH_STRIDE, FoloDepthModel};
 use crate::error::{Error, Result};
-use crate::task_head::{BatchLoss, Recipe, Stepper};
+use crate::task_head::{BatchLoss, Recipe, Stepper, check_train_len, stepper_accessors};
 
 /// Training settings. The defaults are for AdamW, as usual for dense prediction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -166,27 +166,11 @@ impl DepthTrainer {
         Ok(DepthTrainer { stepper, loss, cfg, num_images, unreadable: BTreeMap::new() })
     }
 
-    /// The weights to use: the average when `ema` is on, else the model being trained. Both are in evaluation mode
-    /// during and after [`DepthTrainer::fit`]; the model being trained is in training mode after a
-    /// [`DepthTrainer::step`].
-    pub fn model(&self) -> &FoloDepthModel {
-        self.stepper.best()
-    }
-
-    /// Ends the training and returns the weights of [`DepthTrainer::model`], in evaluation mode.
-    pub fn into_model(self) -> Result<FoloDepthModel> {
-        self.stepper.into_model()
-    }
-
-    /// Optimizer steps so far.
-    pub fn steps(&self) -> u64 {
-        self.stepper.steps()
-    }
-
-    /// Training images that could not be read so far, by index, with the reason. Others took their places.
-    pub fn unreadable(&self) -> &BTreeMap<usize, String> {
-        &self.unreadable
-    }
+    stepper_accessors!(
+        FoloDepthModel,
+        "DepthTrainer",
+        " Without a measured depth in any of the batches, only the schedule moves on."
+    );
 
     /// One forward and backward pass. The optimizer steps once enough batches are summed.
     ///
@@ -207,13 +191,6 @@ impl DepthTrainer {
         Ok(loss.expect("a step without an error has a loss"))
     }
 
-    /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The gradients are then
-    /// dropped, and the model is what it was before the first of their batches. Without a measured depth in any of the
-    /// batches, only the schedule moves on.
-    pub fn update(&mut self) -> Result<()> {
-        self.stepper.update()
-    }
-
     /// Trains for all epochs. The training split must have the number of images the trainer was made for, which sets the
     /// length of the schedule.
     ///
@@ -227,10 +204,7 @@ impl DepthTrainer {
         val: Option<&dyn DepthDataset>,
         mut on_epoch: impl FnMut(&DepthEpoch, &FoloDepthModel, Option<&DepthReport>) -> Result<bool>,
     ) -> Result<()> {
-        if train.len() != self.num_images {
-            let (have, want) = (train.len(), self.num_images);
-            return Err(Error::Dataset(format!("the trainer was made for {want} images, not {have}")));
-        }
+        check_train_len(train.len(), self.num_images)?;
         if val.is_some_and(DepthDataset::is_empty) {
             return Err(Error::Dataset("the validation split has no images".into()));
         }

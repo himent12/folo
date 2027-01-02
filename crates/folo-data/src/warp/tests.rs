@@ -115,15 +115,19 @@ fn check_outputs(plane: &Plane, m: &Projective, want: &Image, hsv: Option<&HsvTa
     }
 }
 
+fn random_test_images() -> Vec<Image> {
+    [(1, 1), (2, 9), (5, 3), (7, 70), (64, 48), (90, 90), (150, 31)]
+        .into_iter()
+        .map(|(w, h)| crate::test_util::noisy_image(w as u64, w, h))
+        .collect()
+}
+
 /// Every sampling path against the definition: each number of pixels per load, both directions, blocks and tails of
 /// every length, tile seams, gaps and image ends, for scales from 1/32 up and any angle.
 #[test]
 fn warps_of_random_planes_match_the_definition() {
     let mut rng = Rng::new(2024);
-    let images: Vec<Image> = [(1, 1), (2, 9), (5, 3), (7, 70), (64, 48), (90, 90), (150, 31)]
-        .into_iter()
-        .map(|(w, h)| crate::test_util::noisy_image(w as u64, w, h))
-        .collect();
+    let images = random_test_images();
     for case in 0..500 {
         let plane = random_plane(&mut rng, &images);
         let (w, h) = (1 + rng.below(75) as u32, 1 + rng.below(12) as u32);
@@ -151,10 +155,7 @@ fn warps_of_random_planes_match_the_definition() {
 #[test]
 fn warps_with_perspective_match_the_definition() {
     let mut rng = Rng::new(77);
-    let images: Vec<Image> = [(1, 1), (2, 9), (5, 3), (7, 70), (64, 48), (90, 90), (150, 31)]
-        .into_iter()
-        .map(|(w, h)| crate::test_util::noisy_image(w as u64, w, h))
-        .collect();
+    let images = random_test_images();
     let (mut hidden, mut blended) = (0, 0);
     for case in 0..600 {
         let plane = random_plane(&mut rng, &images);

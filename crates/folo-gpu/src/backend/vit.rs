@@ -2,43 +2,21 @@
 //! partition & unpartition, and end-to-end fused ViT FlashAttention (`try_qkv_split_heads`,
 //! `try_vit_window_qkv_split`, `try_vit_window_unpartition`, `try_vit_qkv_flash_attn`).
 
-use folo_core::{DType as CoreDType, Result, Tensor, no_grad};
+use folo_core::{DType as CoreDType, Result, Tensor};
 
 use super::convert::{Core, kdt};
 use super::storage::{alloc_poison_min4, owned_dense_tensor};
 use super::tensor_from_buffer;
-use super::validate::{check_device_eq, check_shape_eq, ctx_ready, inv_arg, storage_bytes_fit};
+use super::validate::{
+    align_grad, all_storage_fit, check_device_eq, check_shape_eq, ctx_ready, inv_arg, is_gpu_float,
+    prep_bwd_grad, storage_bytes_fit, wrap_param_grad,
+};
 use crate::kernels::flash_attn::{self, FlashAttnConfig, FlashAttnGradOut};
 use crate::kernels::vit::{
     VitQkvConfig, VitWinUnpartConfig, VitWindowSpec, vit_qkv_pack_bias_bwd, vit_qkv_pack_bwd,
     vit_qkv_split_bias_fwd, vit_qkv_split_fwd, vit_win_unpart_bwd, vit_win_unpart_fwd,
 };
 use crate::profile;
-
-fn is_gpu_float(dt: CoreDType) -> bool {
-    matches!(dt, CoreDType::F32 | CoreDType::F16)
-}
-
-fn prep_unpart_grad(ctx: &crate::context::GpuContext, g: &Tensor, op: &'static str) -> Result<Tensor> {
-    match g.dtype() {
-        CoreDType::F32 => Ok(g.detach()),
-        CoreDType::F16 if ctx.caps().shader_f16 => Ok(g.detach()),
-        CoreDType::F16 => {
-            let _ng = no_grad();
-            g.detach().to_dtype(CoreDType::F32)
-        }
-        dtype => Err(folo_core::Error::UnsupportedDType { op, dtype }),
-    }
-}
-
-pub(super) fn align_grad(g: &Tensor, dt: CoreDType) -> Result<Tensor> {
-    if g.dtype() == dt {
-        Ok(g.detach())
-    } else {
-        let _ng = no_grad();
-        g.detach().to_dtype(dt)
-    }
-}
 
 /// Whether the fused QKV kernels can take `bias` for a `[.., c3]` input on `dev`.
 pub(super) fn qkv_bias_fits(
@@ -54,14 +32,21 @@ pub(super) fn qkv_bias_fits(
         && storage_bytes_fit(ctx, CoreDType::F32, c3).is_some()
 }
 
-/// The `F32` `[c3]` bias gradient in `buf`, cast to the bias dtype.
-pub(super) fn wrap_bias_grad(
-    dev: folo_core::Device,
-    c3: usize,
-    bias_dt: CoreDType,
-    buf: crate::GpuBuffer,
-) -> Result<Tensor> {
-    align_grad(&tensor_from_buffer(dev, CoreDType::F32, [c3], buf)?, bias_dt)
+pub(super) fn dispatch_qkv_split(
+    ctx: &crate::context::GpuContext,
+    qkv: &Tensor,
+    bias: Option<&Tensor>,
+    outs: [&wgpu::Buffer; 3],
+    cfg: VitQkvConfig,
+    op: &'static str,
+) -> Result<()> {
+    let qkv_d = owned_dense_tensor(ctx, qkv, op)?;
+    if let Some(b) = bias {
+        let bd = owned_dense_tensor(ctx, b, op)?;
+        vit_qkv_split_bias_fwd(ctx, qkv_d.raw(), (bd.raw(), kdt(b.dtype())), outs, cfg).core()
+    } else {
+        vit_qkv_split_fwd(ctx, qkv_d.raw(), outs[0], outs[1], outs[2], cfg).core()
+    }
 }
 
 struct SplitMeta {
@@ -248,7 +233,7 @@ pub fn try_vit_window_unpartition(
         return Ok(None);
     }
     let Some(ctx) = ctx_ready(dev, 2, dt == CoreDType::F16) else { return Ok(None) };
-    if storage_bytes_fit(&ctx, dt, win_elems).is_none() || storage_bytes_fit(&ctx, dt, out_elems).is_none() {
+    if !all_storage_fit(&ctx, &[(dt, win_elems), (dt, out_elems)]) {
         return Ok(None);
     }
     let cfg = VitWinUnpartConfig { b, c, window, dtype: kdt(dt) };
@@ -264,9 +249,7 @@ pub fn try_vit_window_unpartition(
     }
     let ctx_bwd = ctx.clone();
     Tensor::custom_op_no_saved("vit_win_unpart_gpu", &[out_w], out, move |g| {
-        check_device_eq(OP_BWD, dev, g.device())?;
-        check_shape_eq(OP_BWD, &[b, total_n, c], g.shape())?;
-        let g_work = prep_unpart_grad(&ctx_bwd, g, OP_BWD)?;
+        let g_work = prep_bwd_grad(&ctx_bwd, g, dev, &[b, total_n, c], OP_BWD)?;
         let din_buf = alloc_poison_min4(&ctx_bwd, dt, win_elems)?;
         if win_elems > 0 {
             let gd = owned_dense_tensor(&ctx_bwd, &g_work, OP_BWD)?;
@@ -397,16 +380,7 @@ pub fn try_vit_qkv_bias_flash_attn(
     let v_buf = alloc_poison_min4(&ctx, dt, m.out_elems)?;
     let ow_buf = alloc_poison_min4(&ctx, dt, m.out_elems)?;
     let lse_buf = track.then(|| alloc_poison_min4(&ctx, CoreDType::F32, lse_elems)).transpose()?;
-    {
-        let qkv_d = owned_dense_tensor(&ctx, qkv, OP)?;
-        if let Some(b) = bias {
-            let bd = owned_dense_tensor(&ctx, b, OP)?;
-            let outs = [q_buf.raw(), k_buf.raw(), v_buf.raw()];
-            vit_qkv_split_bias_fwd(&ctx, qkv_d.raw(), (bd.raw(), kdt(b.dtype())), outs, m.cfg).core()?;
-        } else {
-            vit_qkv_split_fwd(&ctx, qkv_d.raw(), q_buf.raw(), k_buf.raw(), v_buf.raw(), m.cfg).core()?;
-        }
-    }
+    dispatch_qkv_split(&ctx, qkv, bias, [q_buf.raw(), k_buf.raw(), v_buf.raw()], m.cfg, OP)?;
     flash_attn::flash_attn_forward(
         &ctx,
         q_buf.raw(),
@@ -470,7 +444,7 @@ pub fn try_vit_qkv_bias_flash_attn(
         let grad_fa_buf = if let Some(w) = win_spec {
             // Keep F32 upstream gradients in F32 so register-token `inv_win` division happens before
             // casting to `bwd_dt` (avoiding F16 overflow when `g > 65504` and `g / num_win <= 65504`).
-            g_work = prep_unpart_grad(&ctx_bwd, g, OP_BWD)?;
+            g_work = prep_bwd_grad(&ctx_bwd, g, dev, &[b, n, c], OP_BWD)?;
             g_dense = owned_dense_tensor(&ctx_bwd, &g_work, OP_BWD)?;
             g_win_buf = alloc_poison_min4(&ctx_bwd, bwd_dt, out_elems)?;
             let unpart_cfg = VitWinUnpartConfig { b, c, window: w, dtype: kdt(bwd_dt) };
@@ -515,7 +489,7 @@ pub fn try_vit_qkv_bias_flash_attn(
             let db_buf = alloc_poison_min4(&ctx_bwd, CoreDType::F32, 3 * c)?;
             let grads = ([dq_buf.raw(), dk_buf.raw(), dv_buf.raw()], kdt(bwd_dt));
             vit_qkv_pack_bias_bwd(&ctx_bwd, grads, dqkv_buf.raw(), db_buf.raw(), qkv_cfg).core()?;
-            Some(wrap_bias_grad(dev, 3 * c, bias_dt.expect("need_b => bias"), db_buf)?)
+            Some(wrap_param_grad(dev, 3 * c, bias_dt.expect("need_b => bias"), db_buf)?)
         } else {
             let (dq, dk, dv) = (Some(dq_buf.raw()), Some(dk_buf.raw()), Some(dv_buf.raw()));
             vit_qkv_pack_bwd(&ctx_bwd, dq, dk, dv, dqkv_buf.raw(), qkv_cfg).core()?;

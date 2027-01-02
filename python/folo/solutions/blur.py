@@ -8,8 +8,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..errors import _invalid_config
 from ..results import Results
-from ..types import DetectionBox, PredictionResult, TrackResult
-from ._common import Classes, Solution, Source, choice, count, number
+from ..types import DetectionBox, TrackResult
+from ._common import Classes, Solution, Source, choice, count, frame_size, number
 
 _MODES = ("blur", "pixelate", "fill")
 
@@ -64,14 +64,9 @@ class ObjectBlurrer(Solution):
         """
         from .._draw import open_rgb
 
-        boxes = self._select(result, tracked=self._hold > 0)
-        size: Optional[Tuple[int, int]] = None
-        if isinstance(result, Results):
-            size = result.orig_shape[1], result.orig_shape[0]
-            if image is None:
-                image, bgr = result._image(), result._bgr
-        elif isinstance(result, PredictionResult):
-            size = result.width, result.height
+        boxes, size = self._select(result, tracked=self._hold > 0), frame_size(result)
+        if isinstance(result, Results) and image is None:
+            image, bgr = result._image(), result._bgr
         if image is None:
             raise _invalid_config("these boxes come without their image: pass it as the second argument")
         original = open_rgb(image, bgr=bgr)

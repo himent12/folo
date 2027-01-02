@@ -1,35 +1,21 @@
 //! Finite-difference, edge-case, `GradScaler`, `ModifiedInPlace`, `PoisonGuard`, determinism,
 //! `ForwardPlans`, dispatch-collapse, and tape-VRAM tests for fused CDN loss kernels.
 
-use std::collections::HashSet;
-
 use folo_core::rng::Rng;
 use folo_core::{DType, Error as CoreError, Tensor, with_no_grad};
 use folo_gpu::detect::ClsLossKind;
 use folo_gpu::{
-    CdnBoxLossConfig, CdnClsLossConfig, set_storage_preflight_cap, try_sparse_cdn_box_loss,
-    try_sparse_cdn_cls_loss, try_sparse_cdn_decode,
+    CdnBoxLossConfig, CdnClsLossConfig, try_sparse_cdn_box_loss, try_sparse_cdn_cls_loss,
+    try_sparse_cdn_decode,
 };
 
 use super::super::{
-    PoisonGuard, TEST_LOCK, assert_modified_in_place, assert_nan_pattern_matches, assert_ops,
-    assert_registered, assert_slice_close, check_nan_grads, check_replay, dev_unif, f32_bits, f32s,
-    gpu_finite_diff_sampled, gpu_vec, leaf, measure_vram_delta, op_names, private_dev_with_buffers, to_dev,
-    trace_ops, zeros_on,
+    PoisonGuard, PreflightCapGuard, TEST_LOCK, assert_deterministic, assert_modified_in_place,
+    assert_nan_pattern_matches, assert_ops, assert_registered, assert_vram_less, check_grad, check_nan_grads,
+    check_replay, check_unscaled_grads, dev_unif, f32_bits, f32s, gpu_finite_diff_sampled, gpu_vec, leaf,
+    maybe_leaf, op_names, private_dev_with_buffers, to_dev, trace_ops, zeros_on,
 };
 use super::{box_loss_ref, cls_loss_ref, make_synth_cdn, pack_on_gpu};
-
-struct PreflightCapGuard(Option<u64>);
-impl PreflightCapGuard {
-    fn set(cap: u64) -> Self {
-        Self(set_storage_preflight_cap(Some(cap)))
-    }
-}
-impl Drop for PreflightCapGuard {
-    fn drop(&mut self) {
-        set_storage_preflight_cap(self.0);
-    }
-}
 
 /// CIoU aspect penalty `v` and its detached weight `alpha` for one decoded box, in `f64`.
 fn aspect_terms(pd: &[f32], gt: &[f32], iou: f64) -> (f64, f64) {
@@ -196,51 +182,19 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
         let pw_g = to_dev(&s.pos_weight, dev, DType::F32).detach();
         let am_g = to_dev(&s.active_mask, dev, DType::F32).detach();
         let iou_g = to_dev(&s.iou_det, dev, DType::F32).detach();
+        let base_c = CdnClsLossConfig {
+            cls_loss: ClsLossKind::Bce,
+            mal_gamma: 0.0,
+            vfl_alpha: 0.75,
+            vfl_gamma: 2.0,
+            qfl_beta: 2.0,
+            cls_scale: 1.0,
+        };
         for (tag, cfg_c) in [
-            (
-                "cdn_cls bce fd",
-                CdnClsLossConfig {
-                    cls_loss: ClsLossKind::Bce,
-                    mal_gamma: 0.0,
-                    vfl_alpha: 0.75,
-                    vfl_gamma: 2.0,
-                    qfl_beta: 2.0,
-                    cls_scale: 1.0,
-                },
-            ),
-            (
-                "cdn_cls mal fd",
-                CdnClsLossConfig {
-                    cls_loss: ClsLossKind::Bce,
-                    mal_gamma: 1.5,
-                    vfl_alpha: 0.75,
-                    vfl_gamma: 2.0,
-                    qfl_beta: 2.0,
-                    cls_scale: 1.0,
-                },
-            ),
-            (
-                "cdn_cls vfl fd",
-                CdnClsLossConfig {
-                    cls_loss: ClsLossKind::Vfl,
-                    mal_gamma: 0.0,
-                    vfl_alpha: 0.75,
-                    vfl_gamma: 2.0,
-                    qfl_beta: 2.0,
-                    cls_scale: 1.0,
-                },
-            ),
-            (
-                "cdn_cls qfl fd",
-                CdnClsLossConfig {
-                    cls_loss: ClsLossKind::Qfl,
-                    mal_gamma: 0.0,
-                    vfl_alpha: 0.75,
-                    vfl_gamma: 2.0,
-                    qfl_beta: 1.5,
-                    cls_scale: 1.0,
-                },
-            ),
+            ("cdn_cls bce fd", base_c),
+            ("cdn_cls mal fd", CdnClsLossConfig { mal_gamma: 1.5, ..base_c }),
+            ("cdn_cls vfl fd", CdnClsLossConfig { cls_loss: ClsLossKind::Vfl, ..base_c }),
+            ("cdn_cls qfl fd", CdnClsLossConfig { cls_loss: ClsLossKind::Qfl, qfl_beta: 1.5, ..base_c }),
         ] {
             let dc_g = leaf(&s.d_cls, dev, DType::F32);
             gpu_finite_diff_sampled(
@@ -295,10 +249,8 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
 
         // Partial requires_grad subsets on box+iou.
         for &(rb, ri) in &[(true, false), (false, true), (true, true), (false, false)] {
-            let db_g =
-                if rb { leaf(&s.d_box, dev, DType::F32) } else { to_dev(&s.d_box, dev, DType::F32).detach() };
-            let di_g =
-                if ri { leaf(&s.d_iou, dev, DType::F32) } else { to_dev(&s.d_iou, dev, DType::F32).detach() };
+            let (db_g, di_g) =
+                (maybe_leaf(&s.d_box, dev, DType::F32, rb), maybe_leaf(&s.d_iou, dev, DType::F32, ri));
             let o =
                 try_sparse_cdn_box_loss(&bb_g, &db_g, Some(&di_g), &anc_g, &gt_g, cfg_b).unwrap().unwrap();
             if !(rb || ri) {
@@ -308,29 +260,16 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
             let g = o.loss.backward().unwrap();
             assert_eq!((g.get(&db_g).is_some(), g.get(&di_g).is_some()), (rb, ri));
             if rb {
-                assert_slice_close(
-                    &f32s(g.get(&db_g).unwrap()),
-                    &f32s(gr_b.get(&db_r).unwrap()),
-                    5e-4,
-                    5e-4,
-                    "part db",
-                );
+                check_grad(&g, &gr_b, &db_g, &db_r, 5e-4, 5e-4, "part db");
             }
             if ri {
-                assert_slice_close(
-                    &f32s(g.get(&di_g).unwrap()),
-                    &f32s(gr_b.get(&di_r).unwrap()),
-                    2e-4,
-                    2e-4,
-                    "part di",
-                );
+                check_grad(&g, &gr_b, &di_g, &di_r, 2e-4, 2e-4, "part di");
             }
         }
 
         // d_iou = Some with iou_scale == 0.0 must NOT leak gradients into d_iou.
         {
-            let db_0 = leaf(&s.d_box, dev, DType::F32);
-            let di_0 = leaf(&s.d_iou, dev, DType::F32);
+            let (db_0, di_0) = (leaf(&s.d_box, dev, DType::F32), leaf(&s.d_iou, dev, DType::F32));
             let o = try_sparse_cdn_box_loss(
                 &bb_g,
                 &db_0,
@@ -342,64 +281,27 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
             .unwrap()
             .unwrap();
             let g = o.loss.backward().unwrap();
-            assert!(g.get(&db_0).is_some());
-            assert!(g.get(&di_0).is_none(), "iou_scale == 0 must not produce d_iou grad");
+            assert!(
+                g.get(&db_0).is_some() && g.get(&di_0).is_none(),
+                "iou_scale == 0 must not produce d_iou grad"
+            );
         }
 
         // GradScaler 65536x scaling (plus F16 scalar upstream when shader_f16 is available).
         let scale = 65536.0f32;
-        let db_g = leaf(&s.d_box, dev, DType::F32);
-        let di_g = leaf(&s.d_iou, dev, DType::F32);
-        let dc_g = leaf(&s.d_cls, dev, DType::F32);
+        let [db_g, di_g, dc_g] = [&s.d_box, &s.d_iou, &s.d_cls].map(|t| leaf(t, dev, DType::F32));
         let ob = try_sparse_cdn_box_loss(&bb_g, &db_g, Some(&di_g), &anc_g, &gt_g, cfg_b).unwrap().unwrap();
         let lc = try_sparse_cdn_cls_loss(&cb_g, &dc_g, &oh_g, &pw_g, &am_g, &iou_g, cfg_c).unwrap().unwrap();
-        let up = Tensor::from_slice(&[scale], &[] as &[usize]).unwrap().to_device(dev).unwrap();
-        let gb_s = ob.loss.backward_with(&up).unwrap();
-        let gc_s = lc.backward_with(&up).unwrap();
-        assert_slice_close(
-            &f32s(&gb_s.get(&db_g).unwrap().mul_scalar(1.0 / scale).unwrap()),
-            &f32s(gr_b.get(&db_r).unwrap()),
-            5e-4,
-            5e-4,
-            "gs db",
-        );
-        assert_slice_close(
-            &f32s(&gb_s.get(&di_g).unwrap().mul_scalar(1.0 / scale).unwrap()),
-            &f32s(gr_b.get(&di_r).unwrap()),
-            2e-4,
-            2e-4,
-            "gs di",
-        );
-        assert_slice_close(
-            &f32s(&gc_s.get(&dc_g).unwrap().mul_scalar(1.0 / scale).unwrap()),
-            &f32s(gr_c.get(&dc_r).unwrap()),
-            2e-4,
-            2e-4,
-            "gs dc",
-        );
+        let up = gpu_vec(vec![scale], &[] as &[usize], dev, DType::F32);
+        let (gb_s, gc_s) = (ob.loss.backward_with(&up).unwrap(), lc.backward_with(&up).unwrap());
+        check_unscaled_grads(&gb_s, &gr_b, scale, &[("db", &db_g, &db_r)], 5e-4, "gs");
+        check_unscaled_grads(&gb_s, &gr_b, scale, &[("di", &di_g, &di_r)], 2e-4, "gs");
+        check_unscaled_grads(&gc_s, &gr_c, scale, &[("dc", &dc_g, &dc_r)], 2e-4, "gs");
         if ctx.caps().shader_f16 {
-            let up16 = Tensor::from_slice(&[2.5f32], &[] as &[usize])
-                .unwrap()
-                .to_device(dev)
-                .unwrap()
-                .to_dtype(DType::F16)
-                .unwrap();
-            let gb_16 = ob.loss.backward_with(&up16).unwrap();
-            let gc_16 = lc.backward_with(&up16).unwrap();
-            assert_slice_close(
-                &f32s(&gb_16.get(&db_g).unwrap().mul_scalar(1.0 / 2.5).unwrap()),
-                &f32s(gr_b.get(&db_r).unwrap()),
-                5e-4,
-                5e-4,
-                "f16 up db",
-            );
-            assert_slice_close(
-                &f32s(&gc_16.get(&dc_g).unwrap().mul_scalar(1.0 / 2.5).unwrap()),
-                &f32s(gr_c.get(&dc_r).unwrap()),
-                2e-4,
-                2e-4,
-                "f16 up dc",
-            );
+            let up16 = gpu_vec(vec![2.5f32], &[] as &[usize], dev, DType::F16);
+            let (gb_16, gc_16) = (ob.loss.backward_with(&up16).unwrap(), lc.backward_with(&up16).unwrap());
+            check_unscaled_grads(&gb_16, &gr_b, 2.5, &[("db", &db_g, &db_r)], 5e-4, "f16 up");
+            check_unscaled_grads(&gc_16, &gr_c, 2.5, &[("dc", &dc_g, &dc_r)], 2e-4, "f16 up");
         }
 
         // DeviceMismatch and InvalidArgument checks.
@@ -561,11 +463,8 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
             cls_scale: 0.1,
         };
         let pd_w = dev_unif([200, 4], -0.1, 0.1, dev, DType::F32, &mut rng);
-        let mut hashes = HashSet::new();
-        for _ in 0..16 {
-            let db_g = leaf(&s.d_box, dev, DType::F32);
-            let di_g = leaf(&s.d_iou, dev, DType::F32);
-            let dc_g = leaf(&s.d_cls, dev, DType::F32);
+        assert_deterministic(16, "cdn_loss multi-WG determinism", || {
+            let [db_g, di_g, dc_g] = [&s.d_box, &s.d_iou, &s.d_cls].map(|t| leaf(t, dev, DType::F32));
             let ob =
                 try_sparse_cdn_box_loss(&bb_g, &db_g, Some(&di_g), &anc_g, &gt_g, cfg_b).unwrap().unwrap();
             let lc = try_sparse_cdn_cls_loss(&cb_g, &dc_g, &oh_g, &pw_g, &am_g, &ob.iou_det, cfg_c)
@@ -574,13 +473,8 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
             let tot =
                 ob.loss.add(&lc).unwrap().add(&ob.pd_boxes.mul(&pd_w).unwrap().sum_all().unwrap()).unwrap();
             let gs = tot.backward().unwrap();
-            let mut bits = f32_bits(&tot);
-            bits.extend(f32_bits(gs.get(&db_g).unwrap()));
-            bits.extend(f32_bits(gs.get(&di_g).unwrap()));
-            bits.extend(f32_bits(gs.get(&dc_g).unwrap()));
-            hashes.insert(bits);
-        }
-        assert_eq!(hashes.len(), 1, "expected 1/16 bit-exact replay hashes");
+            (f32_bits(&tot), [&db_g, &di_g, &dc_g].map(|t| f32_bits(gs.get(t).unwrap())))
+        });
     }
 
     // 4. Dispatch collapse, ForwardPlans replay, and tape VRAM savings (without poison_uninit noise).
@@ -664,39 +558,23 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
         let di_l = leaf(&s_lg.d_iou, dev, DType::F32);
         let dc_l = leaf(&s_lg.d_cls, dev, DType::F32);
 
-        let (_, unf_ops) = trace_ops(&ctx, || {
+        let run_unfused = || {
             let (lb, iou, _) = box_loss_ref(&bb_l, &db_l, Some(&di_l), &anc_l, &gt_l, cfg_b);
-            let lc = cls_loss_ref(&cb_l, &dc_l, &oh_l, &pw_l, &am_l, &iou, cfg_c);
-            lb.add(&lc).unwrap()
-        });
-        let (_, fus_ops) = trace_ops(&ctx, || {
+            lb.add(&cls_loss_ref(&cb_l, &dc_l, &oh_l, &pw_l, &am_l, &iou, cfg_c)).unwrap()
+        };
+        let run_fused = || {
             let ob =
                 try_sparse_cdn_box_loss(&bb_l, &db_l, Some(&di_l), &anc_l, &gt_l, cfg_b).unwrap().unwrap();
             let lc = try_sparse_cdn_cls_loss(&cb_l, &dc_l, &oh_l, &pw_l, &am_l, &ob.iou_det, cfg_c)
                 .unwrap()
                 .unwrap();
             ob.loss.add(&lc).unwrap()
-        });
+        };
+        let (_, unf_ops) = trace_ops(&ctx, run_unfused);
+        let (_, fus_ops) = trace_ops(&ctx, run_fused);
         assert!(unf_ops.len() >= 100, "expected >= 100 unfused fwd dispatches, got {}", unf_ops.len());
         assert_eq!(fus_ops.len(), 5, "expected 5 fused fwd dispatches (2+2+1), got {:?}", op_names(&fus_ops));
-
-        let unf_vram = measure_vram_delta(&ctx, || {
-            let (lb, iou, _) = box_loss_ref(&bb_l, &db_l, Some(&di_l), &anc_l, &gt_l, cfg_b);
-            let lc = cls_loss_ref(&cb_l, &dc_l, &oh_l, &pw_l, &am_l, &iou, cfg_c);
-            lb.add(&lc).unwrap()
-        });
-        let fus_vram = measure_vram_delta(&ctx, || {
-            let ob =
-                try_sparse_cdn_box_loss(&bb_l, &db_l, Some(&di_l), &anc_l, &gt_l, cfg_b).unwrap().unwrap();
-            let lc = try_sparse_cdn_cls_loss(&cb_l, &dc_l, &oh_l, &pw_l, &am_l, &ob.iou_det, cfg_c)
-                .unwrap()
-                .unwrap();
-            ob.loss.add(&lc).unwrap()
-        });
-        assert!(
-            fus_vram * 4 < unf_vram,
-            "expected >4x tape VRAM savings: unfused={unf_vram}B vs fused={fus_vram}B"
-        );
+        assert_vram_less(&ctx, 4, "cdn_loss tape VRAM savings", run_fused, run_unfused);
     }
     assert_registered(&ctx, "cdn_loss edges");
 }

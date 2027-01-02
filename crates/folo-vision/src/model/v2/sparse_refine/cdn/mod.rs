@@ -13,10 +13,9 @@ use folo_core::rng::Rng;
 use folo_core::{Device, Tensor, no_grad};
 use folo_nn::{Error, Result};
 
-use super::super::to_f32;
 use super::SparseQueryRefiner;
 use super::layer::{layer_norm_f32, lin_f32};
-use super::sample::{TopkBoxes, box_geometry_embedding, canonical_9pt_coords, sample_9pt_level};
+use super::sample::TopkBoxes;
 use crate::assign::{is_pseudo_ignore, pseudo_gt_weight};
 use crate::boxes::Xyxy;
 use crate::loss::{ImageTargets, LossConfig, zero_connected};
@@ -578,23 +577,7 @@ pub(super) fn prepare_dn_batch_within(
     }
 
     let _g = no_grad();
-    let (
-        dn_box_base,
-        dn_cls_base,
-        dn_max_cls,
-        dn_iou_base,
-        dn_anchors_and_weight,
-        dn_ax,
-        dn_ay,
-        dn_st,
-        sampling_boxes,
-        grouped_boxes,
-        group_mask,
-        gt_boxes,
-        pos_onehot,
-        pos_weight,
-        active_mask,
-    ) = folo_core::with_autocast(false, || -> Result<_> {
+    let batch = folo_core::with_autocast(false, || -> Result<DnBatch> {
         // One host→device upload for all CDN staging tensors when the device can bind it.
         let staged = DnStaging::upload(packed, dev, limit)?;
 
@@ -640,7 +623,16 @@ pub(super) fn prepare_dn_batch_within(
         let sampling_boxes = topk_boxes_from_xyxy(sx1, sy1, sx2, sy2, [b, n_dn], img_h, img_w)?;
         let grouped_boxes = reshape_topk_boxes(&sampling_boxes, [b * g_eff, group_size])?;
 
-        Ok((
+        Ok(DnBatch {
+            b,
+            g_eff,
+            #[cfg(test)]
+            max_gt,
+            group_size,
+            n_dn,
+            norm_pos: (sum_pos_w as f32).max(1.0),
+            #[cfg(test)]
+            gt_counts,
             dn_box_base,
             dn_cls_base,
             dn_max_cls,
@@ -656,35 +648,10 @@ pub(super) fn prepare_dn_batch_within(
             pos_onehot,
             pos_weight,
             active_mask,
-        ))
+        })
     })?;
 
-    Ok(Some(DnBatch {
-        b,
-        g_eff,
-        #[cfg(test)]
-        max_gt,
-        group_size,
-        n_dn,
-        norm_pos: (sum_pos_w as f32).max(1.0),
-        #[cfg(test)]
-        gt_counts,
-        dn_box_base,
-        dn_cls_base,
-        dn_max_cls,
-        dn_iou_base,
-        dn_anchors_and_weight,
-        dn_ax,
-        dn_ay,
-        dn_st,
-        sampling_boxes,
-        grouped_boxes,
-        group_mask,
-        gt_boxes,
-        pos_onehot,
-        pos_weight,
-        active_mask,
-    }))
+    Ok(Some(batch))
 }
 
 /// Run the full Contrastive Denoising Training branch sharing `p3/p4/p5`, `query_proj`, `layers`,
@@ -715,15 +682,16 @@ pub(super) fn run_cdn_branch(
     };
 
     // 1. Sample 9-point multi-scale features & 7-D box geometry using the exact same refiner sampler.
-    let (dn_s3, dn_s4, dn_s5, dn_geom) = folo_core::with_autocast(false, || -> Result<_> {
-        let (px, py) = canonical_9pt_coords(&dn.sampling_boxes)?;
-        let s3 = sample_9pt_level(p3, &px, &py, sp.strides[0], dn.n_dn)?;
-        let s4 = sample_9pt_level(p4, &px, &py, sp.strides[1], dn.n_dn)?;
-        let s5 = sample_9pt_level(p5, &px, &py, sp.strides[2], dn.n_dn)?;
-        let geom = box_geometry_embedding(&dn.sampling_boxes, &dn.dn_max_cls, &dn.dn_iou_base, img_h, img_w)?;
-        Ok((s3, s4, s5, geom))
+    let q_in = folo_core::with_autocast(false, || {
+        sp.sample_query_inputs(
+            [p3, p4, p5],
+            &dn.sampling_boxes,
+            &dn.dn_max_cls,
+            &dn.dn_iou_base,
+            dn.n_dn,
+            (img_h, img_w),
+        )
     })?;
-    let q_in = Tensor::cat(&[&dn_s3, &dn_s4, &dn_s5, &dn_geom], 2)?;
     let mut q = lin_f32(&sp.query_proj, &q_in)?.reshape([dn.b * dn.g_eff, dn.group_size, sp.d_q])?;
 
     // 2. Run L decoder layers on factored per-group DN sequences [B * G, S, d_q] (exact mathematical
@@ -780,21 +748,19 @@ pub(super) fn run_cdn_branch(
                 let (r_q_in, r_grouped) = folo_core::with_autocast(false, || -> Result<_> {
                     let r_sampling = topk_boxes_from_xyxy(rx1, ry1, rx2, ry2, [dn.b, dn.n_dn], img_h, img_w)?;
                     let r_grouped = reshape_topk_boxes(&r_sampling, [dn.b * dn.g_eff, dn.group_size])?;
-                    let (px, py) = canonical_9pt_coords(&r_sampling)?;
-                    let r_s3 = sample_9pt_level(p3, &px, &py, sp.strides[0], dn.n_dn)?;
-                    let r_s4 = sample_9pt_level(p4, &px, &py, sp.strides[1], dn.n_dn)?;
-                    let r_s5 = sample_9pt_level(p5, &px, &py, sp.strides[2], dn.n_dn)?;
-                    let r_geom =
-                        box_geometry_embedding(&r_sampling, &dn.dn_max_cls, &dn.dn_iou_base, img_h, img_w)?;
-                    let r_q_in = Tensor::cat(&[&r_s3, &r_s4, &r_s5, &r_geom], 2)?;
+                    let r_q_in = sp.sample_query_inputs(
+                        [p3, p4, p5],
+                        &r_sampling,
+                        &dn.dn_max_cls,
+                        &dn.dn_iou_base,
+                        dn.n_dn,
+                        (img_h, img_w),
+                    )?;
                     Ok((r_q_in, r_grouped))
                 })?;
                 let q_ref =
                     lin_f32(&sp.query_proj, &r_q_in)?.reshape([dn.b * dn.g_eff, dn.group_size, sp.d_q])?;
-                q = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-                    let gamma = to_f32(sp.iter_gammas()[li].clone())?.reshape([1, 1, sp.d_q])?;
-                    q.add(&q_ref.mul(&gamma)?)
-                })?;
+                q = sp.apply_iter_gamma(li, &q, &q_ref)?;
                 cur_grouped = Some(r_grouped);
                 boxes_xyxy = None;
                 geo_rel = None;

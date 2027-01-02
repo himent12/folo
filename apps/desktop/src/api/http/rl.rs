@@ -11,7 +11,7 @@ pub(super) fn is_final(ev: &RlEvent) -> bool {
 mod tests {
     use super::super::{
         HttpBackend,
-        tests::{assert_req_line, canned_server, http_resp, json, png_resp},
+        tests::{assert_api, canned_server, http_resp, json, no_content, ok_json, png_resp},
     };
     use crate::api::*;
 
@@ -30,10 +30,10 @@ mod tests {
         let fake_png = b"\x89PNG\r\n\x1a\nRLPNG";
 
         let (url, reqs) = canned_server(vec![
-            json("200 OK", &format!(r#"{{"agents":[{agent_j}]}}"#)),
-            json("200 OK", &format!(r#"{{"models":[{base_j}]}}"#)),
+            ok_json(&format!(r#"{{"agents":[{agent_j}]}}"#)),
+            ok_json(&format!(r#"{{"models":[{base_j}]}}"#)),
             json("201 Created", base_j),
-            json("200 OK", &format!(r#"{{"envs":[{env_j}]}}"#)),
+            ok_json(&format!(r#"{{"envs":[{env_j}]}}"#)),
             json(
                 "201 Created",
                 &format!(
@@ -41,23 +41,23 @@ mod tests {
                 ),
             ),
             png_resp(fake_png),
-            http_resp("204 No Content", "", ""),
-            json("200 OK", &format!(r#"{{"runs":[{run_j}]}}"#)),
+            no_content(),
+            ok_json(&format!(r#"{{"runs":[{run_j}]}}"#)),
             json("201 Created", &run_j),
-            json("200 OK", &run_j),
-            json("200 OK", &run_j.replace("\"running\"", "\"stopped\"")),
-            json("200 OK", metrics_j),
+            ok_json(&run_j),
+            ok_json(&run_j.replace("\"running\"", "\"stopped\"")),
+            ok_json(metrics_j),
             http_resp("200 OK", "content-type: text/event-stream\r\n", sse),
-            http_resp("204 No Content", "", ""),
-            json("200 OK", &format!(r#"{{"policies":[{policy_j}]}}"#)),
-            http_resp("204 No Content", "", ""),
+            no_content(),
+            ok_json(&format!(r#"{{"policies":[{policy_j}]}}"#)),
+            no_content(),
         ]);
         let api = HttpBackend::new(&url);
 
         assert_eq!(api.rl_agents().unwrap()[0].id, LabelAgentId::Codex);
-        assert_req_line(&reqs, "GET /api/rl/agents HTTP/1.1");
+        assert_api(&reqs, "GET", "/rl/agents");
         assert_eq!(api.rl_base_models().unwrap()[0].id, "omni:om_1");
-        assert_req_line(&reqs, "GET /api/rl/base-models HTTP/1.1");
+        assert_api(&reqs, "GET", "/rl/base-models");
         assert_eq!(
             api.register_rl_base_model(&RegisterRlBaseModel {
                 name: Some("arena-omni".into()),
@@ -68,9 +68,9 @@ mod tests {
             .id,
             "omni:om_1"
         );
-        assert_req_line(&reqs, "POST /api/rl/base-models HTTP/1.1");
+        assert_api(&reqs, "POST", "/rl/base-models");
         assert_eq!(api.rl_envs().unwrap()[0].id, "rlenv_1");
-        assert_req_line(&reqs, "GET /api/rl/envs HTTP/1.1");
+        assert_api(&reqs, "GET", "/rl/envs");
         let generated = api
             .generate_rl_envs(&GenerateRlEnvsRequest {
                 agent: LabelAgentId::Codex,
@@ -86,50 +86,33 @@ mod tests {
             })
             .unwrap();
         assert_eq!(generated.envs.len(), 1);
-        assert_req_line(&reqs, "POST /api/rl/envs/generate HTTP/1.1");
+        assert_api(&reqs, "POST", "/rl/envs/generate");
         assert_eq!(api.rl_env_preview("rlenv_1", 7).unwrap(), fake_png);
-        assert_req_line(&reqs, "GET /api/rl/envs/rlenv_1/preview?seed=7 HTTP/1.1");
+        assert_api(&reqs, "GET", "/rl/envs/rlenv_1/preview?seed=7");
         api.delete_rl_env("rlenv_1").unwrap();
-        assert_req_line(&reqs, "DELETE /api/rl/envs/rlenv_1 HTTP/1.1");
+        assert_api(&reqs, "DELETE", "/rl/envs/rlenv_1");
 
         assert_eq!(api.rl_runs().unwrap()[0].id, "rlrun_1");
-        assert_req_line(&reqs, "GET /api/rl/runs HTTP/1.1");
-        let cfg = RlRunConfig {
-            name: None,
-            base_model_id: "omni:om_1".into(),
-            env_ids: vec!["rlenv_1".into()],
-            preset: RlPreset::Balanced,
-            iterations: 10,
-            episodes_per_env: 4,
-            dyna_rounds: 2,
-            horizon: 6,
-            batch_size: 8,
-            adapt_epochs: 1,
-            device: "auto".into(),
-            amp: false,
-            ranked: false,
-            seed: 42,
-            objectives: Vec::new(),
-        };
+        assert_api(&reqs, "GET", "/rl/runs");
+        let cfg: RlRunConfig = serde_json::from_str(cfg_j).unwrap();
         assert_eq!(api.create_rl_run(&cfg).unwrap().id, "rlrun_1");
-        assert_req_line(&reqs, "POST /api/rl/runs HTTP/1.1");
+        assert_api(&reqs, "POST", "/rl/runs");
         assert_eq!(api.rl_run("rlrun_1").unwrap().iteration, 1);
-        assert_req_line(&reqs, "GET /api/rl/runs/rlrun_1 HTTP/1.1");
+        assert_api(&reqs, "GET", "/rl/runs/rlrun_1");
         assert_eq!(api.stop_rl_run("rlrun_1").unwrap().status, RlRunStatus::Stopped);
-        assert_req_line(&reqs, "POST /api/rl/runs/rlrun_1/stop HTTP/1.1");
+        assert_api(&reqs, "POST", "/rl/runs/rlrun_1/stop");
         assert_eq!(api.rl_run_metrics("rlrun_1").unwrap().iterations.len(), 1);
-        assert_req_line(&reqs, "GET /api/rl/runs/rlrun_1/metrics HTTP/1.1");
+        assert_api(&reqs, "GET", "/rl/runs/rlrun_1/metrics");
         let sub = api.rl_run_events("rlrun_1").unwrap();
-        assert_req_line(&reqs, "GET /api/rl/runs/rlrun_1/events HTTP/1.1");
+        assert_api(&reqs, "GET", "/rl/runs/rlrun_1/events");
         let evs: Vec<RlEvent> = std::iter::from_fn(|| sub.recv().ok()).collect();
-        assert_eq!(evs.len(), 2);
-        assert!(matches!(evs[1], RlEvent::Done(_)));
+        assert!(evs.len() == 2 && matches!(evs[1], RlEvent::Done(_)));
         api.delete_rl_run("rlrun_1").unwrap();
-        assert_req_line(&reqs, "DELETE /api/rl/runs/rlrun_1 HTTP/1.1");
+        assert_api(&reqs, "DELETE", "/rl/runs/rlrun_1");
         assert_eq!(api.rl_policies().unwrap()[0].id, "rlpol_1");
-        assert_req_line(&reqs, "GET /api/rl/policies HTTP/1.1");
+        assert_api(&reqs, "GET", "/rl/policies");
         api.delete_rl_policy("rlpol_1").unwrap();
-        assert_req_line(&reqs, "DELETE /api/rl/policies/rlpol_1 HTTP/1.1");
+        assert_api(&reqs, "DELETE", "/rl/policies/rlpol_1");
     }
 
     #[test]
@@ -144,8 +127,7 @@ mod tests {
             );
             let (url, _reqs) =
                 canned_server(vec![http_resp("200 OK", "content-type: text/event-stream\r\n", &sse)]);
-            let api = HttpBackend::new(&url);
-            let sub = api.rl_run_events("rlrun_1").unwrap();
+            let sub = HttpBackend::new(&url).rl_run_events("rlrun_1").unwrap();
             let evs: Vec<RlEvent> = std::iter::from_fn(|| sub.recv().ok()).collect();
             assert_eq!(evs.len(), 2, "stream should stop after terminal status {wire}");
             assert!(matches!(&evs[0], RlEvent::Status(s) if s.status == RunStatus::Running));

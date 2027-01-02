@@ -333,8 +333,7 @@ impl Element for VirtualLogRows {
 #[cfg(test)]
 mod tests {
     use folo_ui::{
-        AppContext, Context, HeadlessApp, HeadlessOptions, InteractiveElement, Render, ScrollHandle,
-        StatefulInteractiveElement, TextBackend, WindowBounds, WindowOptions,
+        Context, InteractiveElement, Render, ScrollHandle, StatefulInteractiveElement, TextBackend,
     };
 
     use super::*;
@@ -461,37 +460,21 @@ mod tests {
             .collect();
 
         let open = |scale: f32, virtualized: bool| {
-            let sz = size(px(520.), px(160.));
-            let mut app = HeadlessApp::new(HeadlessOptions {
-                size: sz,
-                scale_factor: scale,
-                text: TextBackend::Native,
-            });
             let mut cache = LogFilterCache::default();
             cache.ensure("run_t", 1, &lines, LogFilter::All, "");
-            let view = cache.view();
-            let scroll = ScrollHandle::new();
-            let mut entity = None;
-            let win: folo_ui::AnyWindowHandle = app.update(|cx| {
-                cx.text_system()
-                    .add_fonts(crate::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect())
-                    .unwrap();
-                cx.set_global(Theme::new(crate::theme::Mode::Dark));
-                let opts = WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), sz))),
-                    ..Default::default()
-                };
-                let s = scroll.clone();
-                let v = Rc::clone(&view);
-                cx.open_window(opts, |_, cx| {
-                    let e = cx.new(|_| Pane { virtualized, hide_offscreen: false, scroll: s, view: v });
-                    entity = Some(e.clone());
-                    e
-                })
-                .unwrap()
-                .into()
-            });
-            (app, win, entity.unwrap(), scroll, view)
+            let (view, scroll) = (cache.view(), ScrollHandle::new());
+            let (s, v) = (scroll.clone(), Rc::clone(&view));
+            let (mut app, win) = crate::app::test_helpers::open_view_ext(
+                520.,
+                160.,
+                scale,
+                TextBackend::Native,
+                false,
+                true,
+                |_, _| Pane { virtualized, hide_offscreen: false, scroll: s, view: v },
+            );
+            let entity = app.update(|cx| win.entity(cx).unwrap());
+            (app, folo_ui::AnyWindowHandle::from(win), entity, scroll, view)
         };
 
         // At fractional DPI (1.25x / 1.5x), Taffy carries sub-pixel `cum_y` through a nested flex
@@ -597,30 +580,28 @@ mod tests {
             app.store.install_logs("run_52e8", Ok(make_logs("52e8")));
         });
 
+        let log_scroll = |h: &mut AppHarness| {
+            h.read(|app| {
+                (
+                    f32::from(-app.log_scroll.offset().y),
+                    f32::from(app.log_scroll.max_offset().height),
+                    app.log_follow,
+                )
+            })
+        };
+
         // Establish a wide `last_width` on run_a19f, then leave and resize narrower before
         // switching to run_52e8 so Frame 1 lays out with the stale wide width and reflows taller.
         h.nav(Route::Run("run_a19f".into()));
         h.settle();
-        let (wide_y, wide_max, wide_follow) = h.read(|app| {
-            (
-                f32::from(-app.log_scroll.offset().y),
-                f32::from(app.log_scroll.max_offset().height),
-                app.log_follow,
-            )
-        });
+        let (wide_y, wide_max, wide_follow) = log_scroll(&mut h);
         assert!(wide_follow && wide_max > 100. && wide_max - wide_y < 8., "wide: {wide_y}/{wide_max}");
 
         h.nav(Route::Runs);
         h.resize(620., 900.);
         h.nav(Route::Run("run_52e8".into()));
         h.settle();
-        let (switched_y, switched_max, switched_follow) = h.read(|app| {
-            (
-                f32::from(-app.log_scroll.offset().y),
-                f32::from(app.log_scroll.max_offset().height),
-                app.log_follow,
-            )
-        });
+        let (switched_y, switched_max, switched_follow) = log_scroll(&mut h);
         assert!(switched_max > wide_max + 100., "expected narrow wrap growth: {switched_max} <= {wide_max}");
         assert!(
             switched_follow && switched_max - switched_y < 8.,
@@ -630,16 +611,10 @@ mod tests {
         // Direct live resize from wide to narrow while following stays pinned to bottom.
         h.resize(1600., 900.);
         h.settle();
-        let max_before = h.read(|app| f32::from(app.log_scroll.max_offset().height));
+        let max_before = log_scroll(&mut h).1;
         h.resize(620., 900.);
         h.settle();
-        let (y_after, max_after, follow_after) = h.read(|app| {
-            (
-                f32::from(-app.log_scroll.offset().y),
-                f32::from(app.log_scroll.max_offset().height),
-                app.log_follow,
-            )
-        });
+        let (y_after, max_after, follow_after) = log_scroll(&mut h);
         assert!(max_after > max_before + 100., "expected resize wrap growth: {max_after} <= {max_before}");
         assert!(
             follow_after && max_after - y_after < 8.,
@@ -656,8 +631,7 @@ mod tests {
         assert!(!h.read(|app| app.log_follow));
         h.resize(1600., 900.);
         h.settle();
-        let (y_unfollow, follow_unfollow) =
-            h.read(|app| (f32::from(-app.log_scroll.offset().y), app.log_follow));
+        let (y_unfollow, _, follow_unfollow) = log_scroll(&mut h);
         assert!(!follow_unfollow && y_unfollow < 8., "reflow jumped unfollowed scroll: {y_unfollow}");
     }
 }

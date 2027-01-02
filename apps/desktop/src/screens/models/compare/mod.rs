@@ -33,9 +33,11 @@ struct CompareExportInputs {
     comparison: Comparison,
 }
 
-fn duplicate_names(all: &[Model]) -> std::collections::HashSet<&str> {
-    let mut seen = std::collections::HashSet::new();
-    all.iter().map(|m| m.name.as_str()).filter(|s| !seen.insert(*s)).collect()
+crate::impl_fns! {
+    fn duplicate_names(all: &[Model]) -> std::collections::HashSet<&str> => { let mut seen = std::collections::HashSet::new(); all.iter().map(|m| m.name.as_str()).filter(|s| !seen.insert(*s)).collect() };
+    fn missing_delta(t: &Theme, slot: usize) -> Option<Div> => (slot > 0).then(|| xs(t.text_tertiary, "—").w_fix(46.).text_right());
+    // Keep enough room for the score and signed difference on a four-model laptop view.
+    fn score_bar(t: &Theme, slot: usize, value: Option<f32>, count: usize, lead: f32) -> Option<Div> => { let w = match (count, lead < 150.) { (2, _) => 96., (3, false) => 54., _ => return None }; Some(fixed_cell(w, progress(t, value?, t.chart_series[slot], 4.))) };
 }
 
 fn disambiguate(chosen: &mut [Model], all: &[Model]) {
@@ -81,10 +83,6 @@ fn compact_trigger_titles(all: &[Model]) -> std::collections::HashMap<&str, Shar
         .collect()
 }
 
-fn missing_delta(t: &Theme, slot: usize) -> Option<Div> {
-    (slot > 0).then(|| xs(t.text_tertiary, "—").w_fix(46.).text_right())
-}
-
 fn delta_span(t: &Theme, d: f32, decimals: usize, dir: bool) -> Div {
     let eps = if decimals == 2 { 0.005 } else { 0.0005 };
     let ink = if !dir || d.abs() <= eps {
@@ -97,16 +95,6 @@ fn delta_span(t: &Theme, d: f32, decimals: usize, dir: bool) -> Div {
     xs_tnum(ink, if decimals == 2 { fmt_signed_delta2(d) } else { fmt_signed_delta(d) })
         .w_fix(46.)
         .text_right()
-}
-
-// Keep enough room for the score and signed difference on a four-model laptop view.
-fn score_bar(t: &Theme, slot: usize, value: Option<f32>, count: usize, lead: f32) -> Option<Div> {
-    let width = match (count, lead < 150.) {
-        (2, _) => 96.,
-        (3, false) => 54.,
-        _ => return None,
-    };
-    Some(fixed_cell(width, progress(t, value?, t.chart_series[slot], 4.)))
 }
 
 fn compare_table_head(
@@ -145,24 +133,13 @@ impl FoloApp {
         self.navigate(Route::ModelCompare, window, cx);
     }
 
-    pub fn model_compare_add(&mut self, id: String, cx: &mut Cx<'_>) {
-        if self.model_compare.ids.len() < MODEL_COMPARE_MAX && !self.model_compare.ids.contains(&id) {
-            self.model_compare.ids.push(id);
-            cx.notify();
-        }
-    }
-
-    pub fn model_compare_remove(&mut self, id: &str, cx: &mut Cx<'_>) {
-        if self.model_compare.ids.len() > 2 {
-            self.model_compare.ids.retain(|x| x != id);
-            cx.notify();
-        }
-    }
-
-    pub fn model_compare_make_baseline(&mut self, id: &str, cx: &mut Cx<'_>) {
-        if compare_make_baseline(&mut self.model_compare.ids, id) {
-            cx.notify();
-        }
+    crate::impl_fns! {
+        pub fn model_compare_add(&mut self, id: String, cx: &mut Cx<'_>) => if self.model_compare.ids.len() < MODEL_COMPARE_MAX && !self.model_compare.ids.contains(&id) { self.model_compare.ids.push(id); cx.notify(); };
+        pub fn model_compare_remove(&mut self, id: &str, cx: &mut Cx<'_>) => if self.model_compare.ids.len() > 2 { self.model_compare.ids.retain(|x| x != id); cx.notify(); };
+        pub fn model_compare_make_baseline(&mut self, id: &str, cx: &mut Cx<'_>) => if compare_make_baseline(&mut self.model_compare.ids, id) { cx.notify(); };
+        fn comparison_context_settled(&self) -> bool => (self.store.runs.ready().is_some() || self.store.runs.error().is_some()) && (self.store.datasets.ready().is_some() || self.store.datasets.error().is_some());
+        /// Options in the same order as the visible menu. Each slot owns its current model.
+        pub(crate) fn comparison_options(&self, slot: Option<usize>) -> Vec<&Model> => { let cur = slot.and_then(|i| self.model_compare.ids.get(i)); self.store.detectors().filter(|m| cur == Some(&m.id) || !self.model_compare.ids.contains(&m.id)).collect() };
     }
 
     fn model_compare_export_inputs(&self) -> Option<CompareExportInputs> {
@@ -218,11 +195,6 @@ impl FoloApp {
                 cx,
             );
         }
-    }
-
-    fn comparison_context_settled(&self) -> bool {
-        (self.store.runs.ready().is_some() || self.store.runs.error().is_some())
-            && (self.store.datasets.ready().is_some() || self.store.datasets.error().is_some())
     }
 
     pub fn model_compare_view(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
@@ -346,15 +318,6 @@ impl FoloApp {
             ),
             cx,
         )
-    }
-
-    /// Options in the same order as the visible menu. Each slot owns its current model.
-    pub(crate) fn comparison_options(&self, slot: Option<usize>) -> Vec<&Model> {
-        let current = slot.and_then(|i| self.model_compare.ids.get(i));
-        self.store
-            .detectors()
-            .filter(|m| current == Some(&m.id) || !self.model_compare.ids.contains(&m.id))
-            .collect()
     }
 
     fn comparison_labels(

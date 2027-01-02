@@ -35,7 +35,6 @@ import {
 import { useTracking } from './tracking';
 import ZoomStage, { clampPan, zoomToward } from './ZoomStage';
 
-const pg = () => <Playground />;
 const THREE_BOXES = [makeBox(0, 'circle', 0.92, 10, 10, 80, 80), makeBox(0, 'circle', 0.64, 100, 20, 180, 90), makeBox(1, 'square', 0.35, 200, 30, 260, 120)];
 const mountJson = (value: unknown, props: { label?: string; filename?: string } = {}) => {
   const val = signal(value);
@@ -120,7 +119,7 @@ describe('ImagePanel sheet focus, backend switches, and viewport transitions', (
   it('clears stale server boxes, timing, and hidden class filters across missing-weights backend and model switches', async () => {
     const api = new MockApi('normal', 0); api.imageUrl = async () => 'data:,';
     api.predictInPage = async () => { throw new ApiError(501, 'not_implemented', 'This server cannot send weights.'); };
-    const { target } = await openPlaygroundSample(pg, { api, path: '#/playground?model=m_hard_s' });
+    const { target } = await openPlaygroundSample({ api, path: '#/playground?model=m_hard_s' });
     clickTab(target, 'Classes'); click(q<HTMLButtonElement>(target, '#pg-panel button[aria-pressed="true"]'));
     expect(target.querySelector('.vb-facts')?.textContent).toContain('1 class hidden');
 
@@ -134,7 +133,7 @@ describe('ImagePanel sheet focus, backend switches, and viewport transitions', (
   });
 
   it('keeps phone model setup available without putting it ahead of every A/B result and resets narrow sheets across breakpoints', async () => {
-    const { target, view } = mountPlaygroundView(pg, { path: '#/playground?model=m_hard_s&compare=1&modelB=m_shapes_n' });
+    const { target, view } = mountPlaygroundView({ path: '#/playground?model=m_hard_s&compare=1&modelB=m_shapes_n' });
     setViewportWidth(390);
     const panel = () => q<HTMLElement>(target, '#compare-models'), sample = await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'sample');
     expect(panel().hidden).toBe(false); click(sample);
@@ -151,7 +150,7 @@ describe('ImagePanel sheet focus, backend switches, and viewport transitions', (
     view.unmount(); cleanupPlayground();
 
     setViewportWidth(1280);
-    const { target: t2 } = mountPlaygroundView(pg, { path: '#/playground?model=m_hard_s' });
+    const { target: t2 } = mountPlaygroundView({ path: '#/playground?model=m_hard_s' });
     await until(() => t2.querySelector('aside.rail'), 'initial desktop rail');
     setViewportWidth(390); await until(() => !t2.querySelector('aside.rail'), 'phone layout');
     (await until(() => t2.querySelector<HTMLButtonElement>('button.sample'), 'sample')).click();
@@ -217,7 +216,7 @@ describe('ZoomStage, confidence summary, quick JSON copy, and deep-link recovery
 
   it('shows confidence summary, preserves selection on zoom, copies filtered/unfiltered JSON, and announces clipboard failures', async () => {
     const writeText = mockClipboard();
-    const { target } = await openPlaygroundSample(pg, { path: '#/playground?model=m_shapes_s', predict: async (_input, opts) => makePred(THREE_BOXES, { model_id: opts.model_id }) });
+    const { target } = await openPlaygroundSample({ path: '#/playground?model=m_shapes_s', predict: async (_input, opts) => makePred(THREE_BOXES, { model_id: opts.model_id }) });
     await until(() => qa(target, '#pg-panel tbody tr').length === 3, 'three detections');
     const summary = q(target, '.conf-summary').textContent!;
     expect([summary.includes('3 detections'), summary.includes('0.64'), summary.includes('0.35–0.92'), Boolean(target.querySelector('.zoom-stage + .zoom-tools .zoom-hud'))]).toEqual([true, true, true, true]);
@@ -252,7 +251,7 @@ describe('ZoomStage, confidence summary, quick JSON copy, and deep-link recovery
 
   it('recovers from Image unavailable errors, preserves deep links on model fallback, respects router.holdWhile, and handles 503/404 deep-link failures', async () => {
     let urlAttempt = 0;
-    const s0 = await openPlaygroundSample(pg, {
+    const s0 = await openPlaygroundSample({
       path: '#/playground?model=m_shapes_s', waitForRows: false,
       imageUrl: async (_ds, _img, thumb) => (thumb !== undefined ? 'data:,' : ++urlAttempt === 1 ? Promise.reject(new Error('404 not found')) : 'https://example.test/img.jpg'),
     });
@@ -270,7 +269,7 @@ describe('ZoomStage, confidence summary, quick JSON copy, and deep-link recovery
     const { ds, images: [firstImg, secondImg] } = await firstDatasetImages(api, 2), origDataset = api.dataset.bind(api);
     let gate = makeDeferred(); api.dataset = async (id: string) => (await gate.promise, origDataset(id));
 
-    const s1 = mountPlaygroundView(pg, { api, path: `#/playground?model=m_vanished&dataset=${ds.id}&image=${firstImg!.id}&split=val&at=0` });
+    const s1 = mountPlaygroundView({ api, path: `#/playground?model=m_vanished&dataset=${ds.id}&image=${firstImg!.id}&split=val&at=0` });
     await until(() => router.route.query.get('model') && router.route.query.get('model') !== 'm_vanished', 'fallback 1');
     expect([router.route.query.get('dataset'), router.route.query.get('image')]).toEqual([ds.id, firstImg!.id]);
     gate.resolve(); await until(() => s1.target.querySelector('.stage img'), 'linked image loaded');
@@ -295,7 +294,7 @@ describe('ZoomStage, confidence summary, quick JSON copy, and deep-link recovery
       return origImages(id, params);
     };
     const deep = `/playground?model=m_hard_s&dataset=${ds.id}&image=${firstImg!.id}&split=val&at=0`;
-    mountPlaygroundView(pg, { api: api2, path: `#${deep}&conf=0.7` });
+    mountPlaygroundView({ api: api2, path: `#${deep}&conf=0.7` });
     await until(() => toast.items.some((t) => t.title.includes('could not be loaded')), '503 toast'); await waitUrlSettled();
     expect(Object.fromEntries(router.location.query)).toMatchObject({ dataset: ds.id, image: firstImg!.id, split: 'val', at: '0', conf: '0.7' });
 
@@ -531,7 +530,7 @@ describe('Playtest R26-R28 regressions', () => {
 
     mockWebcam({ withCanvas: true });
     const secondGate = makeDeferred(), fastPred = makePred([makeBox(0, 'circle', 0.9)], { model_id: 'm_hard_s', image: { width: 320, height: 240 } }); let calls = 0;
-    const { target: tCam } = mountPlaygroundView(() => <Playground />, { path: '#/playground?model=m_hard_s', syncHistory: true, predict: async () => (++calls === 2 ? (await secondGate.promise, fastPred) : fastPred) });
+    const { target: tCam } = mountPlaygroundView({ path: '#/playground?model=m_hard_s', syncHistory: true, predict: async () => (++calls === 2 ? (await secondGate.promise, fastPred) : fastPred) });
     click(await until(() => findBtn(tCam, 'Live camera'), 'Live camera'));
     setupVideoElement(await until(() => tCam.querySelector<HTMLVideoElement>('video.media-decoder'), 'decoder'), { width: 320, height: 240 });
     await until(() => calls >= 2, 'second frame started'); expect(tCam.querySelector('[data-webcam-fps]')).toBeNull();

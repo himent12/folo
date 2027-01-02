@@ -114,24 +114,19 @@ impl RlPolicies {
         }
     }
 
+    crate::util::delegate_methods! {
+        pub(crate) fn records(&self) -> Vec<PolicyRecord> => read_rw(&self.records).clone();
+        pub(crate) fn find_record(&self, id: &str) -> Option<PolicyRecord> => read_rw(&self.records).iter().find(|r| r.policy.id == id).cloned();
+        /// Returns one saved RL policy by id.
+        pub fn get(&self, id: &str) -> Result<RlPolicy> => self.find_record(id).map(|r| r.policy).ok_or_else(|| err_policy_not_found(id));
+        fn persist_locked(&self, records: &[PolicyRecord]) -> Result<()> => crate::util::write_pretty(&self.index_path, &PolicyCatalogFile { policies: records.to_vec() });
+    }
+
     /// Lists all saved RL policies, newest first.
     pub fn list(&self) -> Vec<RlPolicy> {
         let mut policies: Vec<RlPolicy> = read_rw(&self.records).iter().map(|r| r.policy.clone()).collect();
         sort_newest(&mut policies, |p| (&p.created, &p.id));
         policies
-    }
-
-    pub(crate) fn records(&self) -> Vec<PolicyRecord> {
-        read_rw(&self.records).clone()
-    }
-
-    pub(crate) fn find_record(&self, id: &str) -> Option<PolicyRecord> {
-        read_rw(&self.records).iter().find(|r| r.policy.id == id).cloned()
-    }
-
-    /// Returns one saved RL policy by id.
-    pub fn get(&self, id: &str) -> Result<RlPolicy> {
-        self.find_record(id).map(|r| r.policy).ok_or_else(|| err_policy_not_found(id))
     }
 
     /// Opens the `.folo` weights file of policy `id` for raw streaming download.
@@ -243,10 +238,6 @@ impl RlPolicies {
             return Err(e);
         }
         Ok(policy)
-    }
-
-    fn persist_locked(&self, records: &[PolicyRecord]) -> Result<()> {
-        crate::util::write_pretty(&self.index_path, &PolicyCatalogFile { policies: records.to_vec() })
     }
 }
 

@@ -156,7 +156,7 @@ impl FoloApp {
                     )
                     .child(div().size_full().rad(radius::MD).overflow_hidden().child(painted));
                 let retry_key = format!("eimg-retry-{}", im.image.id);
-                let retry_stop = (!failed).then(|| self.passing_stop(&retry_key, false, cx)).flatten();
+                let retry_stop = (!failed).then(|| self.passing_anchor(&retry_key, false, cx)).flatten();
                 let mut u = self.kit(w, cx);
                 let frame = if failed {
                     u.app.passing_stop(&retry_key, true, u.cx);
@@ -209,7 +209,7 @@ impl FoloApp {
                 .id(format!("eimg-{}", im.image.id))
                 .tip(tip_text)
                 .child(frame)
-                .child_some(retry_stop, |fh| div().track_focus(&fh))
+                .children(retry_stop)
                 .child(tile_error_badges(&t, stats))
                 .any()
             })

@@ -23,16 +23,20 @@ use crate::{
     wait_rl_run_done,
 };
 
-fn save_tiny_world(path: &Path, actions: &[&str], res: u32) {
+fn save_tiny_world(path: &Path, actions: &[&str], res: u32, latent: bool) {
     let space = ActionSpace::Discrete { names: actions.iter().map(|s| (*s).to_string()).collect() };
-    let cfg = WorldModelConfig::new(
+    let mut cfg = WorldModelConfig::new(
         WorldScale::TinyTest,
         [res, res],
         2,
         WorldActionConfig::Discrete { num_actions: actions.len() },
     )
     .with_reward_done(true);
-    let model = FlowWorldModel::new(cfg.clone(), &mut Rng::seed(19)).unwrap();
+    if latent {
+        cfg = cfg.with_latent_channels(4);
+        cfg.latent_space = true;
+    }
+    let model = FlowWorldModel::new(cfg.clone(), &mut Rng::seed(if latent { 29 } else { 19 })).unwrap();
     let meta = WorldWeightsMeta::new(cfg, OdeSolver::Euler, 1, Some(space)).unwrap();
     save_world_weights(path, &model, &meta, None).unwrap();
 }
@@ -185,7 +189,7 @@ async fn real_rl_training_from_world_model_transfers_adapts_and_saves_policy() {
     let (c, claude) = scripted_rl(&dir);
 
     let world_path = dir.join("tiny_world.folo");
-    save_tiny_world(&world_path, &["stay", "up", "down", "left", "right"], 32);
+    save_tiny_world(&world_path, &["stay", "up", "down", "left", "right"], 32, false);
     let base = c.register_base("tiny-world", &world_path).await;
     assert_eq!(base.kind, RlBaseModelKind::World);
 
@@ -286,19 +290,7 @@ async fn rl_run_validation_rejects_duplicates_cap_budget_action_order_and_latent
 
     // 5. Latent `folo.task = "world"` checkpoint rejected cleanly at registration.
     let latent_world_path = dir.join("latent_world.folo");
-    let mut lw_cfg = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [32, 32],
-        2,
-        WorldActionConfig::Discrete { num_actions: 3 },
-    )
-    .with_latent_channels(4)
-    .with_reward_done(true);
-    lw_cfg.latent_space = true;
-    let lw_model = FlowWorldModel::new(lw_cfg.clone(), &mut Rng::seed(29)).unwrap();
-    let lw_space = ActionSpace::Discrete { names: vec!["stay".into(), "left".into(), "right".into()] };
-    let lw_meta = WorldWeightsMeta::new(lw_cfg, OdeSolver::Euler, 1, Some(lw_space)).unwrap();
-    save_world_weights(&latent_world_path, &lw_model, &lw_meta, None).unwrap();
+    save_tiny_world(&latent_world_path, &["stay", "left", "right"], 32, true);
 
     let lw_err = c
         .err_post(

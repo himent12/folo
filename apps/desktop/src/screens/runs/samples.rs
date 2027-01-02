@@ -25,13 +25,8 @@ pub enum SampleErrorFilter {
 }
 
 impl SampleErrorFilter {
-    pub fn matches(self, st: &SampleErrorStats) -> bool {
-        match self {
-            Self::All => true,
-            Self::Fp => st.fp > 0,
-            Self::Fn => st.fn_count > 0,
-            Self::Tp => st.tp > 0,
-        }
+    crate::impl_fns! {
+        pub fn matches(self, st: &SampleErrorStats) -> bool => match self { Self::All => true, Self::Fp => st.fp > 0, Self::Fn => st.fn_count > 0, Self::Tp => st.tp > 0 };
     }
 }
 
@@ -46,13 +41,8 @@ pub enum SampleSort {
 
 impl SampleSort {
     pub const ALL: [Self; 4] = [Self::Default, Self::WorstErrors, Self::MostFp, Self::MostFn];
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Order",
-            Self::WorstErrors => "Worst",
-            Self::MostFp => "Most FP",
-            Self::MostFn => "Most FN",
-        }
+    crate::impl_fns! {
+        pub fn label(self) -> &'static str => match self { Self::Default => "Order", Self::WorstErrors => "Worst", Self::MostFp => "Most FP", Self::MostFn => "Most FN" };
     }
 }
 
@@ -65,11 +55,9 @@ pub struct SampleErrorStats {
 }
 
 impl SampleErrorStats {
-    pub fn total_errors(&self) -> u32 {
-        self.fp.saturating_add(self.fn_count)
-    }
-    pub fn has_errors(&self) -> bool {
-        self.fp > 0 || self.fn_count > 0
+    crate::impl_fns! {
+        pub fn total_errors(&self) -> u32 => self.fp.saturating_add(self.fn_count);
+        pub fn has_errors(&self) -> bool => self.fp > 0 || self.fn_count > 0;
     }
 }
 
@@ -81,11 +69,13 @@ pub struct SampleFilterCounts {
     pub tp: usize,
 }
 
-/// Classifies a validation sample's predictions (`score >= min_conf`) against its ground truth
-/// using greedy highest-confidence same-class matching at IoU ≥ 0.50.
-pub fn analyze_sample(sample: &Sample, min_conf: f32) -> SampleErrorStats {
-    let st = analyze_boxes(&sample.truth, &sample.pred, Some(min_conf));
-    SampleErrorStats { tp: st.tp, fp: st.fp, fn_count: st.fn_count, mean_iou: st.mean_iou }
+crate::impl_fns! {
+    /// Classifies a validation sample's predictions (`score >= min_conf`) against its ground truth
+    /// using greedy highest-confidence same-class matching at IoU ≥ 0.50.
+    pub fn analyze_sample(sample: &Sample, min_conf: f32) -> SampleErrorStats => { let st = analyze_boxes(&sample.truth, &sample.pred, Some(min_conf)); SampleErrorStats { tp: st.tp, fp: st.fp, fn_count: st.fn_count, mean_iou: st.mean_iou } };
+    pub fn ordered_filtered_samples(samples: &[Sample], min_conf: f32, filter: SampleErrorFilter, sort: SampleSort) -> Vec<Sample> => filter_and_sort_samples(samples.iter().enumerate().map(|(i, s)| (i, s, analyze_sample(s, min_conf))).collect(), filter, sort).into_iter().map(|(_, s, _)| s.clone()).collect();
+    /// Saved sample epochs in dropdown order, excluding the live "Latest" slot.
+    pub(crate) fn sample_epochs(latest: u32) -> Vec<u32> => (1..latest).rev().filter(|&e| e == 1 || e % 5 == 0).collect();
 }
 
 pub fn count_sample_filters(analyzed: &[(usize, &Sample, SampleErrorStats)]) -> SampleFilterCounts {
@@ -129,21 +119,6 @@ pub fn filter_and_sort_samples(
         }),
     }
     out
-}
-
-pub fn ordered_filtered_samples(
-    samples: &[Sample],
-    min_conf: f32,
-    filter: SampleErrorFilter,
-    sort: SampleSort,
-) -> Vec<Sample> {
-    let analyzed = samples.iter().enumerate().map(|(i, s)| (i, s, analyze_sample(s, min_conf))).collect();
-    filter_and_sort_samples(analyzed, filter, sort).into_iter().map(|(_, s, _)| s.clone()).collect()
-}
-
-/// Saved sample epochs in dropdown order, excluding the live "Latest" slot.
-pub(crate) fn sample_epochs(latest: u32) -> Vec<u32> {
-    (1..latest).rev().filter(|&e| e == 1 || e % 5 == 0).collect()
 }
 
 impl FoloApp {

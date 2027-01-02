@@ -38,14 +38,9 @@ pub enum ResizeHandle {
 }
 
 impl ResizeHandle {
-    /// Cursor shown when hovering or dragging this handle.
-    pub fn cursor(self) -> CursorStyle {
-        match self {
-            Self::Nw | Self::Se => CursorStyle::ResizeUpLeftDownRight,
-            Self::Ne | Self::Sw => CursorStyle::ResizeUpRightDownLeft,
-            Self::N | Self::S => CursorStyle::ResizeUpDown,
-            Self::E | Self::W => CursorStyle::ResizeLeftRight,
-        }
+    crate::impl_fns! {
+        /// Cursor shown when hovering or dragging this handle.
+        pub fn cursor(self) -> CursorStyle => match self { Self::Nw | Self::Se => CursorStyle::ResizeUpLeftDownRight, Self::Ne | Self::Sw => CursorStyle::ResizeUpRightDownLeft, Self::N | Self::S => CursorStyle::ResizeUpDown, Self::E | Self::W => CursorStyle::ResizeLeftRight };
     }
 }
 
@@ -67,18 +62,10 @@ pub struct DragCoords {
 }
 
 impl DragCoords {
-    fn new(start_img: (f32, f32), start_px: (f32, f32)) -> Self {
-        Self { start_img, cur_img: start_img, start_px, cur_px: start_px, moved: false }
-    }
-
-    fn update(&mut self, cur_img: (f32, f32), cur_px: (f32, f32)) {
-        (self.cur_img, self.cur_px) = (cur_img, cur_px);
-        let (dx, dy) = (cur_px.0 - self.start_px.0, cur_px.1 - self.start_px.1);
-        self.moved |= dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX;
-    }
-
-    fn delta_img(self) -> (f32, f32) {
-        (self.cur_img.0 - self.start_img.0, self.cur_img.1 - self.start_img.1)
+    crate::impl_fns! {
+        fn new(start_img: (f32, f32), start_px: (f32, f32)) -> Self => Self { start_img, cur_img: start_img, start_px, cur_px: start_px, moved: false };
+        fn update(&mut self, cur_img: (f32, f32), cur_px: (f32, f32)) => { (self.cur_img, self.cur_px) = (cur_img, cur_px); let (dx, dy) = (cur_px.0 - self.start_px.0, cur_px.1 - self.start_px.1); self.moved |= dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX; };
+        fn delta_img(self) -> (f32, f32) => (self.cur_img.0 - self.start_img.0, self.cur_img.1 - self.start_img.1);
     }
 }
 
@@ -99,34 +86,18 @@ pub struct BoxTransform {
     pub start_draft_gen: u64,
 }
 
-fn apply_transform(orig: BBox, kind: TransformKind, delta: (f32, f32), img_w: f32, img_h: f32) -> BBox {
-    match kind {
-        TransformKind::Move => apply_box_move(orig, delta.0, delta.1, img_w, img_h),
-        TransformKind::Resize(handle) => apply_box_resize(orig, handle, delta, img_w, img_h),
-    }
+crate::impl_fns! {
+    fn apply_transform(orig: BBox, kind: TransformKind, delta: (f32, f32), img_w: f32, img_h: f32) -> BBox => match kind { TransformKind::Move => apply_box_move(orig, delta.0, delta.1, img_w, img_h), TransformKind::Resize(h) => apply_box_resize(orig, h, delta, img_w, img_h) };
 }
 
 impl BoxTransform {
-    /// Starts a new transform gesture on `draft[index]`.
-    pub fn new(
-        index: usize,
-        orig: BBox,
-        start_img: (f32, f32),
-        start_px: (f32, f32),
-        kind: TransformKind,
-        start_draft_gen: u64,
-    ) -> Self {
-        Self { index, orig, drag: DragCoords::new(start_img, start_px), kind, start_draft_gen }
-    }
-
-    /// Updates pointer coordinates; marks `moved` once travel passes `DRAG_THRESHOLD_PX`.
-    pub fn update(&mut self, cur_img: (f32, f32), cur_px: (f32, f32)) {
-        self.drag.update(cur_img, cur_px);
-    }
-
-    /// Computes the clamped preview/final bounding box using pointer delta from mouse-down.
-    pub fn apply(&self, img_w: f32, img_h: f32) -> BBox {
-        apply_transform(self.orig, self.kind, self.drag.delta_img(), img_w, img_h)
+    crate::impl_fns! {
+        /// Starts a new transform gesture on `draft[index]`.
+        pub fn new(index: usize, orig: BBox, start_img: (f32, f32), start_px: (f32, f32), kind: TransformKind, start_draft_gen: u64) -> Self => Self { index, orig, drag: DragCoords::new(start_img, start_px), kind, start_draft_gen };
+        /// Updates pointer coordinates; marks `moved` once travel passes `DRAG_THRESHOLD_PX`.
+        pub fn update(&mut self, cur_img: (f32, f32), cur_px: (f32, f32)) => self.drag.update(cur_img, cur_px);
+        /// Computes the clamped preview/final bounding box using pointer delta from mouse-down.
+        pub fn apply(&self, img_w: f32, img_h: f32) -> BBox => apply_transform(self.orig, self.kind, self.drag.delta_img(), img_w, img_h);
     }
 }
 
@@ -196,12 +167,9 @@ pub fn clamp_box_coords(
     Some((x1, y1, x2, y2))
 }
 
-fn to_tenths(v: f32) -> i64 {
-    (f64::from(v) * 10.0).round() as i64
-}
-
-fn from_tenths(t: i64) -> f32 {
-    (t as f64 / 10.0) as f32
+crate::impl_fns! {
+    fn to_tenths(v: f32) -> i64 => (f64::from(v) * 10.0).round() as i64;
+    fn from_tenths(t: i64) -> f32 => (t as f64 / 10.0) as f32;
 }
 
 fn move_axis(orig_lo: f32, orig_hi: f32, delta: f32, max_t: i64) -> (f32, f32) {

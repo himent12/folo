@@ -1,14 +1,16 @@
 //! Differentiable fused WebGPU-portable pairwise geometric relation bias wrapper
 //! ([`try_sparse_geo_bias`]) for `SparseQueryRefiner`.
 
-use folo_core::{DType as CoreDType, Error, Result, Tensor};
+use folo_core::{DType as CoreDType, Result, Tensor};
 
 use super::bilinear_pts::try_with_views_bounded;
 use super::convert::{Core, kdt};
-use super::fdr_mhc::prep_grad_tensor;
 use super::storage::{alloc_poison_min4, dense_raw_view};
 use super::tensor_from_buffer;
-use super::validate::{check_device_eq, check_layout_fits, ctx_ready, not_supported, storage_bytes_fit};
+use super::validate::{
+    all_storage_fit, check_device_eq, check_empty_views, check_gens, check_views_dev_dt, clear_opt_buf,
+    ctx_ready, is_gpu_float, prep_bwd_grad,
+};
 use crate::DType;
 use crate::kernels::vision::{
     self, SPARSE_GEO_BIAS_MAX_HEADS, SPARSE_GEO_BIAS_MAX_HIDDEN, sparse_geo_bias_bwd_param_splits,
@@ -49,9 +51,7 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
     }
 
     let (w1_dt, b1_dt, w2_dt) = (w1.dtype(), b1.dtype(), w2.dtype());
-    if boxes.dtype() != CoreDType::F32
-        || [w1_dt, b1_dt, w2_dt].iter().any(|dt| !matches!(dt, CoreDType::F32 | CoreDType::F16))
-    {
+    if boxes.dtype() != CoreDType::F32 || [w1_dt, b1_dt, w2_dt].iter().any(|&dt| !is_gpu_float(dt)) {
         return Ok(None);
     }
     let (Ok((b, n, c4)), Ok((h_geo, c5)), &[h_b1], Ok((heads, h_w2))) =
@@ -108,12 +108,16 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
     let work_dt = |dt: CoreDType| if dt == CoreDType::F16 && !has_f16 { CoreDType::F32 } else { dt };
     let (work_w1_dt, work_b1_dt, work_w2_dt) = (work_dt(w1_dt), work_dt(b1_dt), work_dt(w2_dt));
 
-    if storage_bytes_fit(&ctx, CoreDType::F32, boxes_elems).is_none()
-        || storage_bytes_fit(&ctx, work_w1_dt, w1_elems).is_none()
-        || storage_bytes_fit(&ctx, work_b1_dt, b1_elems).is_none()
-        || storage_bytes_fit(&ctx, work_w2_dt, w2_elems).is_none()
-        || storage_bytes_fit(&ctx, CoreDType::F32, out_elems).is_none()
-    {
+    if !all_storage_fit(
+        &ctx,
+        &[
+            (CoreDType::F32, boxes_elems),
+            (work_w1_dt, w1_elems),
+            (work_b1_dt, b1_elems),
+            (work_w2_dt, w2_elems),
+            (CoreDType::F32, out_elems),
+        ],
+    ) {
         return Ok(None);
     }
     if need_params && out_elems > 0 && sparse_geo_bias_bwd_param_splits(&ctx, b, n, h_geo, heads).is_none() {
@@ -138,15 +142,7 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
         OP,
         &[&boxes_saved, &w1_saved, &b1_saved, &w2_saved],
         |views| -> Result<(u64, u64, u64, u64)> {
-            let (bv, w1v, b1v, w2v) = (&views[0], &views[1], &views[2], &views[3]);
-            for (v, expected_dt) in
-                [(bv, CoreDType::F32), (w1v, work_w1_dt), (b1v, work_b1_dt), (w2v, work_w2_dt)]
-            {
-                check_device_eq(OP, dev, v.storage.device())?;
-                if v.storage.dtype() != expected_dt {
-                    return Err(Error::UnsupportedDType { op: OP, dtype: v.storage.dtype() });
-                }
-            }
+            check_views_dev_dt(OP, dev, views, &[CoreDType::F32, work_w1_dt, work_b1_dt, work_w2_dt])?;
             let gens = (
                 boxes_saved.storage_write_generation(),
                 w1_saved.storage_write_generation(),
@@ -154,15 +150,12 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
                 w2_saved.storage_write_generation(),
             );
             if out_elems == 0 {
-                for v in [bv, w1v, b1v, w2v] {
-                    check_layout_fits(v.layout, v.storage.len(), OP)?;
-                    super::raw_storage_buf(v.storage).ok_or_else(|| not_supported(OP))?;
-                }
+                check_empty_views(OP, views)?;
             } else {
-                let bd = dense_raw_view(&ctx, bv, OP)?;
-                let w1d = dense_raw_view(&ctx, w1v, OP)?;
-                let b1d = dense_raw_view(&ctx, b1v, OP)?;
-                let w2d = dense_raw_view(&ctx, w2v, OP)?;
+                let bd = dense_raw_view(&ctx, &views[0], OP)?;
+                let w1d = dense_raw_view(&ctx, &views[1], OP)?;
+                let b1d = dense_raw_view(&ctx, &views[2], OP)?;
+                let w2d = dense_raw_view(&ctx, &views[3], OP)?;
                 vision::sparse_geo_bias_fwd(
                     &ctx,
                     bd.raw(),
@@ -185,16 +178,9 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
     }
 
     let ctx_bwd = ctx.clone();
-    let check_gen = |t: &Tensor, recorded: u64| -> Result<()> {
-        let current = t.storage_write_generation();
-        if current != recorded {
-            return Err(Error::ModifiedInPlace { op: OP_NODE, recorded, current });
-        }
-        Ok(())
-    };
     let inputs = [boxes, w1_ref, b1_ref, w2_ref];
     Tensor::custom_op_only_saved(OP_NODE, &inputs, &inputs, out, move |g| {
-        let g_work = prep_grad_tensor(&ctx_bwd, g, dev, &[b, heads, n, n], OP_BWD)?;
+        let g_work = prep_bwd_grad(&ctx_bwd, g, dev, &[b, heads, n, n], OP_BWD)?;
         let g_dt = g_work.dtype();
 
         let dboxes_buf =
@@ -203,53 +189,36 @@ pub fn try_sparse_geo_bias(boxes: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor
         let db1_buf = need_b1.then(|| alloc_poison_min4(&ctx_bwd, work_b1_dt, b1_elems)).transpose()?;
         let dw2_buf = need_w2.then(|| alloc_poison_min4(&ctx_bwd, work_w2_dt, w2_elems)).transpose()?;
 
+        let gen_pairs = [
+            (&boxes_saved, boxes_gen),
+            (&w1_saved, w1_gen),
+            (&b1_saved, b1_gen),
+            (&w2_saved, w2_gen),
+        ];
         if out_elems == 0 {
-            check_gen(&boxes_saved, boxes_gen)?;
-            check_gen(&w1_saved, w1_gen)?;
-            check_gen(&b1_saved, b1_gen)?;
-            check_gen(&w2_saved, w2_gen)?;
-            if let Some(buf) = &dboxes_buf
-                && boxes_elems > 0
-            {
-                ctx_bwd.clear(buf.raw(), DType::F32.bytes(boxes_elems));
-            }
-            if let Some(buf) = &dw1_buf {
-                ctx_bwd.clear(buf.raw(), kdt(work_w1_dt).bytes(w1_elems));
-            }
-            if let Some(buf) = &db1_buf {
-                ctx_bwd.clear(buf.raw(), kdt(work_b1_dt).bytes(b1_elems));
-            }
-            if let Some(buf) = &dw2_buf {
-                ctx_bwd.clear(buf.raw(), kdt(work_w2_dt).bytes(w2_elems));
-            }
+            check_gens(OP_NODE, &gen_pairs)?;
+            clear_opt_buf(&ctx_bwd, &dboxes_buf, DType::F32, boxes_elems);
+            clear_opt_buf(&ctx_bwd, &dw1_buf, kdt(work_w1_dt), w1_elems);
+            clear_opt_buf(&ctx_bwd, &db1_buf, kdt(work_b1_dt), b1_elems);
+            clear_opt_buf(&ctx_bwd, &dw2_buf, kdt(work_w2_dt), w2_elems);
         } else {
             try_with_views_bounded(
                 OP_BWD,
                 &[&g_work, &boxes_saved, &w1_saved, &b1_saved, &w2_saved],
                 |views| -> Result<()> {
-                    let (gv, bv, w1v, b1v, w2v) = (&views[0], &views[1], &views[2], &views[3], &views[4]);
-                    for (v, expected_dt) in [
-                        (gv, g_dt),
-                        (bv, CoreDType::F32),
-                        (w1v, work_w1_dt),
-                        (b1v, work_b1_dt),
-                        (w2v, work_w2_dt),
-                    ] {
-                        check_device_eq(OP_BWD, dev, v.storage.device())?;
-                        if v.storage.dtype() != expected_dt {
-                            return Err(Error::UnsupportedDType { op: OP_BWD, dtype: v.storage.dtype() });
-                        }
-                    }
-                    check_gen(&boxes_saved, boxes_gen)?;
-                    check_gen(&w1_saved, w1_gen)?;
-                    check_gen(&b1_saved, b1_gen)?;
-                    check_gen(&w2_saved, w2_gen)?;
+                    check_views_dev_dt(
+                        OP_BWD,
+                        dev,
+                        views,
+                        &[g_dt, CoreDType::F32, work_w1_dt, work_b1_dt, work_w2_dt],
+                    )?;
+                    check_gens(OP_NODE, &gen_pairs)?;
 
-                    let gd = dense_raw_view(&ctx_bwd, gv, OP_BWD)?;
-                    let bd = dense_raw_view(&ctx_bwd, bv, OP_BWD)?;
-                    let w1d = dense_raw_view(&ctx_bwd, w1v, OP_BWD)?;
-                    let b1d = dense_raw_view(&ctx_bwd, b1v, OP_BWD)?;
-                    let w2d = dense_raw_view(&ctx_bwd, w2v, OP_BWD)?;
+                    let gd = dense_raw_view(&ctx_bwd, &views[0], OP_BWD)?;
+                    let bd = dense_raw_view(&ctx_bwd, &views[1], OP_BWD)?;
+                    let w1d = dense_raw_view(&ctx_bwd, &views[2], OP_BWD)?;
+                    let b1d = dense_raw_view(&ctx_bwd, &views[3], OP_BWD)?;
+                    let w2d = dense_raw_view(&ctx_bwd, &views[4], OP_BWD)?;
                     let dts = [kdt(work_w1_dt), kdt(work_b1_dt), kdt(work_w2_dt), kdt(g_dt)];
 
                     let _p = profile::scope(|| {

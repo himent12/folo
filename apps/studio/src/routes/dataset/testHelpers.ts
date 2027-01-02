@@ -1,20 +1,16 @@
 // Dataset(s) test helpers built on the shared throw-safe LIFO `routeTestHarness`, plus fixtures and download mocks.
-import { flush as flushSync } from 'fw';
 import type { Api } from '$lib/api/client';
 import type { Scenario } from '$lib/api/mock';
 import type { Dataset, DatasetImage, DatasetImagesQuery, DatasetStats } from '$lib/api/types';
-import { toast } from '$lib/ui/toast';
 import {
-  captureDownloads as baseCaptureDownloads, click, deferred, findByText, pressKey, qa, radio,
-  stubClientSize, stubClipboard as stubClip, stubMatchMedia, typeIn, until, useRouteDom,
+  button, captureDownloads as baseCaptureDownloads, clearToasts, click, deferred, pressKey, qa, qMust as q, radio,
+  stubClientSize, stubClipboard as stubClip, stubMatchMedia, submitFormSync, typeIn as typeInput, until, useRouteDom,
 } from '../routeTestHarness.testing';
 import { PAGE } from './ImageGrid';
 
-export { click, deferred, pressKey, qa, radio, stubClientSize, typeIn as typeInput, until };
+export { button, clearToasts, click, deferred, pressKey, q, qa, radio, stubClientSize, typeInput, until };
 
-export type DatasetDomEnv = ReturnType<typeof useDatasetDom>;
-
-export const clearToasts = () => { for (const t of [...toast.items]) toast.dismiss(t.id); toast.hold(false); };
+type DatasetDomEnv = ReturnType<typeof useDatasetDom>;
 
 export function useDatasetDom(opts: { scenario?: Scenario; latency?: number } = {}) {
   return useRouteDom(opts, () => {
@@ -23,9 +19,7 @@ export function useDatasetDom(opts: { scenario?: Scenario; latency?: number } = 
   });
 }
 
-export const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;
-export const submitForm = (form: HTMLFormElement = q<HTMLFormElement>('form')) => { form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true })); flushSync(); };
-export const button = (match: string | RegExp, root: ParentNode = document) => findByText(root, match, 'button');
+export const submitForm = (form: HTMLFormElement = q<HTMLFormElement>('form')) => submitFormSync(form);
 export const captureDownloads = (_env?: DatasetDomEnv) => baseCaptureDownloads('blob:test/', { strictDownload: true });
 export const stubClipboard = (_env?: DatasetDomEnv) => stubClip();
 

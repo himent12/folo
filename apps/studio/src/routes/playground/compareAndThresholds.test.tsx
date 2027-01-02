@@ -9,7 +9,6 @@ import { filterDetections } from '$lib/detect/nms';
 import { BrowserEngine } from '$lib/inference/browser';
 import { router } from '$lib/router';
 import { pendingBlobRevokeCount, revokePendingBlobUrls } from '$lib/tableExport';
-import Playground from '../Playground';
 import { resolveInferenceAvailability, useInferenceOptions } from './InferenceOptions';
 import { exportThresholdsJson, mapPerClassConfToClasses, normalizePerClassConf, parseThresholdsJson, type PerClassConfMap } from './perClassConf';
 import PerClassThresholds from './PerClassThresholds';
@@ -32,8 +31,7 @@ import { useTracking } from './tracking';
 import { batchPredKey, batchQaCounts, buildBatchCsvRows, buildBatchJson, filterBatchBoxes, useBatchSession } from './useBatchSession';
 import { comparePredictionJson, createCompareController, summarizeComparison } from './useCompare';
 
-const pg = () => <Playground />;
-const openCompare = (opts: MountOpts & { waitForRows?: boolean } = {}) => openPlaygroundSample(pg, { path: '#/playground?model=m_hard_s', syncHistory: true, ...opts });
+const openCompare = (opts: MountOpts & { waitForRows?: boolean } = {}) => openPlaygroundSample({ path: '#/playground?model=m_hard_s', syncHistory: true, ...opts });
 async function openInfPanel(target: HTMLElement) {
   click(await until(() => target.querySelector<HTMLButtonElement>('[data-inference-options] button.inf-toggle'), 'inf toggle'));
   return until(() => target.querySelector('[role="radiogroup"][aria-label="Inference mode"]'), 'mode selector');
@@ -93,13 +91,13 @@ describe('Playground: Compare A/B, Export & Inference Options (SAHI / TTA)', () 
     failB = false; retryB.click(); await until(() => s1.target.querySelector('.ab-sum .delta') !== null, 'delta restored after Retry B');
     cleanupPlayground();
 
-    const sNoCam = mountPlaygroundView(pg, { path: '#/playground', syncHistory: true });
+    const sNoCam = mountPlaygroundView({ path: '#/playground', syncHistory: true });
     click(await until(() => findBtn(sNoCam.target, 'Live camera'), 'live camera button'));
     expect((await until(() => sNoCam.target.querySelector('[data-live-media="webcam"] [role="alert"]'), 'inline camera error')).textContent).toContain('Camera access is unavailable');
     cleanupPlayground();
 
     const stop = vi.fn(), pending = makeDeferred<MediaStream>(); mockWebcam({ getUserMedia: () => pending.promise });
-    const sCam = mountPlaygroundView(pg, { path: '#/playground', syncHistory: true });
+    const sCam = mountPlaygroundView({ path: '#/playground', syncHistory: true });
     click(await until(() => findBtn(sCam.target, 'Live camera'), 'live camera button'));
     click(btn(await until(() => sCam.target.querySelector('[data-media-bar="webcam"]'), 'webcam bar'), 'Stop camera'));
     pending.resolve({ getTracks: () => [{ stop }] } as unknown as MediaStream); await sleep(10); expect(stop).toHaveBeenCalledTimes(1);
@@ -144,7 +142,7 @@ describe('Playground: Compare A/B, Export & Inference Options (SAHI / TTA)', () 
     cleanupPlayground();
 
     let holdSecondB: (() => void) | null = null, bCalls = 0;
-    const s2 = mountPlaygroundView(pg, {
+    const s2 = mountPlaygroundView({
       path: '#/playground?model=m_hard_s&compare=1&modelB=m_shapes_n', syncHistory: true,
       predict: async (_input, opts) => opts.model_id === 'm_shapes_n'
         ? (++bCalls === 2 && (await new Promise<void>((res) => (holdSecondB = res))), makePred([makeBox(0, 'triangle', 0.9, 20, 20, 80, 80)], { model_id: opts.model_id }))
@@ -191,7 +189,7 @@ describe('Playground: Compare A/B, Export & Inference Options (SAHI / TTA)', () 
 
     const api = makeLiveApi(['run_cli', 'predict_options']), seen: PredictOptions[] = [], signals: (AbortSignal | undefined)[] = [], origPredict = api.predict.bind(api);
     api.predict = vi.fn(async (input, opts, sig?: AbortSignal) => (seen.push(opts), signals.push(sig), origPredict(input, opts)));
-    const { target } = await openPlaygroundSample(pg, { api, mode: 'live', features: ['run_cli', 'predict_options'] });
+    const { target } = await openPlaygroundSample({ api, mode: 'live', features: ['run_cli', 'predict_options'] });
     expect([seen.length, seen[0]?.tile, seen[0]?.tta]).toEqual([1, undefined, undefined]);
     const modeGroup = await openInfPanel(target);
     btn(modeGroup, /^SAHI$/).click(); await until(() => seen.length === 2, 'SAHI call');
@@ -208,28 +206,28 @@ describe('Playground: Compare A/B, Export & Inference Options (SAHI / TTA)', () 
     click(btn(modeGroup, /^Standard$/)); expect(signals[4]!.aborted).toBe(true);
     cleanupPlayground();
 
-    const sOld = mountPlaygroundView(pg, { mode: 'live', features: ['run_cli'] }), g1 = await openInfPanel(sOld.target), note = q(sOld.target, '.inf-note');
+    const sOld = mountPlaygroundView({ mode: 'live', features: ['run_cli'] }), g1 = await openInfPanel(sOld.target), note = q(sOld.target, '.inf-note');
     expect([btn(g1, /^SAHI$/).disabled, btn(g1, /^TTA$/).disabled, /predict_options|does not support SAHI/i.test(note.textContent ?? ''), g1.getAttribute('aria-describedby')?.includes(note.id)]).toEqual([true, true, true, true]);
     cleanupPlayground();
 
-    const sMock = mountPlaygroundView(pg, { mode: 'live', features: ['run_cli', 'predict_options'], serverMock: true }), g2 = await openInfPanel(sMock.target);
+    const sMock = mountPlaygroundView({ mode: 'live', features: ['run_cli', 'predict_options'], serverMock: true }), g2 = await openInfPanel(sMock.target);
     expect([btn(g2, /^SAHI$/).disabled, btn(g2, /^TTA$/).disabled]).toEqual([true, true]);
     hub.serverMock = false; hub.features = ['run_cli']; flushSync(); expect([btn(g2, /^SAHI$/).disabled, btn(g2, /^TTA$/).disabled]).toEqual([true, true]);
     cleanupPlayground();
 
     const apiK = makeLiveApi(['run_cli', 'predict_options']), seenK: PredictOptions[] = [], origK = apiK.predict.bind(apiK);
     apiK.predict = vi.fn(async (input, opts) => (seenK.push(opts), origK(input, opts)));
-    const sK1 = await openPlaygroundSample(pg, { api: apiK, mode: 'live', features: ['run_cli', 'predict_options'], waitForRows: false });
+    const sK1 = await openPlaygroundSample({ api: apiK, mode: 'live', features: ['run_cli', 'predict_options'], waitForRows: false });
     await until(() => seenK.length === 1, 'initial standard run'); btn(await openInfPanel(sK1.target), /^SAHI$/).click(); await until(() => seenK.length === 2, 'SAHI run');
     await until(() => sK1.target.querySelector('section[aria-labelledby="pg-timing"]')?.textContent?.includes('SAHI 640px'), 'SAHI settled'); sK1.view.unmount();
-    const sK2 = mountPlaygroundView(pg, { api: apiK, mode: 'live', features: ['run_cli', 'predict_options'] });
+    const sK2 = mountPlaygroundView({ api: apiK, mode: 'live', features: ['run_cli', 'predict_options'] });
     await until(() => sK2.target.querySelector('#pg-panel tbody tr'), 'restored SAHI detections');
     expect([sK2.target.querySelector('[data-inference-options] .inf-badge')?.textContent, seenK.length]).toEqual(['Fast · SAHI 640px', 2]);
     btn(await openInfPanel(sK2.target), /^Standard$/).click(); await until(() => seenK.length === 3, 'standard re-run');
     expect([seenK[2]?.tile, seenK[2]?.tta]).toEqual([undefined, undefined]); await until(() => session.get()?.pred !== null, 'standard saved');
     const cur = session.get()!; sK2.view.unmount();
     session.set({ ...cur, inference: { mode: 'sahi', tile: { tileSize: 640, overlap: 0.2, fullImage: true }, tta: { hflip: true, scales: [0.83, 1, 1.17] } }, pred: { ...cur.pred!, inference: { mode: 'sahi', tile_size: 640, overlap: 0.2, full_image: true } } });
-    mountPlaygroundView(pg, { api: apiK, mode: 'live', features: ['run_cli'] }); await until(() => seenK.length === 4, 're-run as standard');
+    mountPlaygroundView({ api: apiK, mode: 'live', features: ['run_cli'] }); await until(() => seenK.length === 4, 're-run as standard');
     expect([seenK[3]?.tile, seenK[3]?.tta]).toEqual([undefined, undefined]);
     cleanupPlayground();
 
@@ -238,7 +236,7 @@ describe('Playground: Compare A/B, Export & Inference Options (SAHI / TTA)', () 
     expect([isPredictionCutAt(denseSahi, 0.01), needsCompletionAt(denseSahi, 0.01), isPredictionCutAt(cappedSahi, 0.01), needsCompletionAt(cappedSahi, 0.01)]).toEqual([false, false, true, false]);
     const seenDense: PredictOptions[] = [], apiDense = makeLiveApi(['run_cli', 'predict_options']), origDense = apiDense.predict.bind(apiDense);
     apiDense.predict = vi.fn(async (input, opts) => (seenDense.push(opts), opts.tile ? denseSahi : origDense(input, opts)));
-    const sDense = await openPlaygroundSample(pg, { api: apiDense, mode: 'live', features: ['run_cli', 'predict_options'], path: '#/playground?model=m_hard_s&conf=0.01', waitForRows: false });
+    const sDense = await openPlaygroundSample({ api: apiDense, mode: 'live', features: ['run_cli', 'predict_options'], path: '#/playground?model=m_hard_s&conf=0.01', waitForRows: false });
     await until(() => seenDense.length === 1, 'initial run'); btn(await openInfPanel(sDense.target), /^SAHI$/).click();
     await until(() => seenDense.length === 2, 'single SAHI run'); await until(() => sDense.target.querySelector('section[aria-labelledby="pg-timing"]')?.textContent?.includes('SAHI 640px'), 'SAHI settled');
     await sleep(60); flushSync(); expect([seenDense.length, seenDense[1]?.max_det]).toEqual([2, ALL.max_det]);
@@ -405,7 +403,7 @@ describe('Per-class confidence thresholds, candidate floors, ByteTrack threshold
     cleanupPlayground();
 
     let predictCalls = 0;
-    const { target, view } = await openPlaygroundSample(pg, { path: '#/playground?model=m_shapes_s', predict: async (_input, opts) => (predictCalls++, makePred([makeBox(0, 'circle', 0.85, 10, 10, 80, 80), makeBox(0, 'circle', 0.4, 100, 10, 160, 80), makeBox(1, 'square', 0.5, 200, 100, 280, 180)], { model_id: opts.model_id })) });
+    const { target, view } = await openPlaygroundSample({ path: '#/playground?model=m_shapes_s', predict: async (_input, opts) => (predictCalls++, makePred([makeBox(0, 'circle', 0.85, 10, 10, 80, 80), makeBox(0, 'circle', 0.4, 100, 10, 160, 80), makeBox(1, 'square', 0.5, 200, 100, 280, 180)], { model_id: opts.model_id })) });
     await until(() => qa(target, '#pg-panel tbody tr').length === 3, '3 detections'); expect(predictCalls).toBe(1);
     click(q<HTMLButtonElement>(target, '[data-per-class-thresholds] button.pc-toggle'));
     setInput(q<HTMLInputElement>(target, '[data-class-threshold-row="0"] input[type="number"]'), '0.7', 'change');
@@ -423,7 +421,7 @@ describe('Per-class confidence thresholds, candidate floors, ByteTrack threshold
     const apiS = new MockApi('normal', 0); apiS.imageUrl = async () => 'data:,'; hub.api = apiS; hub.mode = 'mock';
     session.set({ source: null, pred: null, runOn: 'server', conf: 0.25, iou: 0.7, maxDet: 300, perClassConf: { 0: 0.85 }, perClassModelId: 'm_shapes_s', perClassClasses: ['circle', 'square', 'triangle'], labels: true, scores: true, truth: false, hidden: [] });
     const other = (await apiS.models()).find((m) => m.id !== 'm_shapes_s' && m.classes[0] !== 'circle')!;
-    const s2u = mountPlaygroundView(pg, { api: apiS, path: `#/playground?model=${other.id}` });
+    const s2u = mountPlaygroundView({ api: apiS, path: `#/playground?model=${other.id}` });
     await until(() => s2u.target.querySelector('[data-per-class-badge]')?.textContent === 'Default', 'cleared override'); expect(session.get()?.perClassConf).toEqual({});
 
     const emptyPred = makePred([], { model_id: 'm_q8', image: { width: 640, height: 640 }, device: 'cpu', backend: 'cpu' });

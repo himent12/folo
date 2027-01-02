@@ -18,10 +18,6 @@ use folo_vision::{Detector, TrainConfig, Trainer};
 
 use crate::*;
 
-fn vit_cfg(scale: &str, nc: usize, vit: &str) -> FoloV2Config {
-    v2_cfg(scale, nc).with_vit_backbone(Some(vit.into()))
-}
-
 #[test]
 fn vit_sta_grad_checkpoint_cpu_parity_frozen_and_footprint() {
     // 1. Default-disabled JSON omission on TrainConfig & AutoBatchRequest, and never persisted in ModelConfig.
@@ -79,26 +75,14 @@ fn vit_sta_grad_checkpoint_cpu_parity_frozen_and_footprint() {
             "{vit} CPU cls_raw mismatch"
         );
 
-        let g_ref = mean_sq(&o_ref.box_raw).add(&mean_sq(&o_ref.cls_raw)).unwrap().backward().unwrap();
-        let g_ckpt = mean_sq(&o_ckpt.box_raw).add(&mean_sq(&o_ckpt.cls_raw)).unwrap().backward().unwrap();
+        let (g_ref, g_ckpt) =
+            (v2_loss(&o_ref, false).backward().unwrap(), v2_loss(&o_ckpt, false).backward().unwrap());
 
         let dx_diff = max_abs_diff(&f32s(g_ref.get(&x_ref).unwrap()), &f32s(g_ckpt.get(&x_ckpt).unwrap()));
         assert!(dx_diff < 2e-4, "{vit} CPU dx grad diff={dx_diff}");
-
-        let mut vit_block_params = 0usize;
-        for ((name, p_ref), (_, p_ckpt)) in
-            m_ref.named_parameters().into_iter().zip(m_ckpt.named_parameters())
-        {
-            if name.starts_with("backbone.block") {
-                vit_block_params += 1;
-            }
-            let gr = f32s(g_ref.get(&p_ref).unwrap_or_else(|| panic!("{vit} ref grad missing for `{name}`")));
-            let gc =
-                f32s(g_ckpt.get(&p_ckpt).unwrap_or_else(|| panic!("{vit} ckpt grad missing for `{name}`")));
-            assert!(gc.iter().all(|v| v.is_finite()), "{vit} non-finite ckpt grad for `{name}`");
-            let d = max_abs_diff(&gr, &gc);
-            assert!(d < 2e-4, "{vit} CPU grad diff for `{name}`: {d}");
-        }
+        assert_grad_parity(&m_ref, &m_ckpt, &g_ref, &g_ckpt, 1.0, 2e-4, true, &format!("{vit} CPU"));
+        let vit_block_params =
+            m_ref.named_parameters().into_iter().filter(|(n, _)| n.starts_with("backbone.block")).count();
         assert_eq!(vit_block_params, 12 * 14, "{vit}: expected all 12*14 VitBlock params");
     }
 
@@ -141,15 +125,7 @@ fn vit_sta_grad_checkpoint_cpu_parity_frozen_and_footprint() {
         let x = rand_img_tensor(1, 32, 64, 716);
         let loss_bb = |bb: &VitStaBackbone, inp: &Tensor| {
             let (p2, p3, p4, p5, gs) = bb.forward_pyramid(inp).unwrap();
-            let loss = mean_sq(&p2)
-                .add(&mean_sq(&p3))
-                .unwrap()
-                .add(&mean_sq(&p4))
-                .unwrap()
-                .add(&mean_sq(&p5))
-                .unwrap()
-                .add(&mean_sq(&gs))
-                .unwrap();
+            let loss = pyr_mean_sq(&[&p2, &p3, &p4, &p5, &gs], false);
             (p5, loss)
         };
         // All backbone params frozen + non-grad input: forward succeeds with zero panic & matching output.
@@ -188,20 +164,7 @@ fn vit_sta_grad_checkpoint_cpu_parity_frozen_and_footprint() {
         let (_, lr2) = loss_bb(&bb_ref, &x);
         let (_, lc2) = loss_bb(&bb_ckpt, &x);
         let (gr2, gc2) = (lr2.backward().unwrap(), lc2.backward().unwrap());
-        for ((name, pr), (_, pc)) in bb_ref.named_parameters().into_iter().zip(bb_ckpt.named_parameters()) {
-            match (gr2.get(&pr), gc2.get(&pc)) {
-                (Some(a), Some(b)) => {
-                    let d = max_abs_diff(&f32s(a), &f32s(b));
-                    assert!(d < 2e-4, "partial-freeze grad diff `{name}`: {d}");
-                }
-                (None, None) => {}
-                (a, b) => panic!(
-                    "partial-freeze grad presence mismatch for `{name}`: ref={} ckpt={}",
-                    a.is_some(),
-                    b.is_some()
-                ),
-            }
-        }
+        assert_grad_parity(&bb_ref, &bb_ckpt, &gr2, &gc2, 1.0, 2e-4, false, "partial-freeze");
     }
 
     // 5. auto_batch/footprint.rs VRAM reduction for folo2-l + dinov2_s_reg4 at 640 and 800 (F32 & AMP),
@@ -370,75 +333,48 @@ fn vit_sta_grad_checkpoint_gpu_f32_amp_and_forward_plans() {
             max_abs_diff(&f32_host(&o_ref.cls_raw), &f32_host(&o_ckpt.cls_raw)) < 1e-4,
             "{vit} GPU F32 cls_raw diff"
         );
-        let g_ref = mean_sq(&o_ref.box_raw).add(&mean_sq(&o_ref.cls_raw)).unwrap().backward().unwrap();
-        let g_ckpt = mean_sq(&o_ckpt.box_raw).add(&mean_sq(&o_ckpt.cls_raw)).unwrap().backward().unwrap();
+        let (g_ref, g_ckpt) =
+            (v2_loss(&o_ref, false).backward().unwrap(), v2_loss(&o_ckpt, false).backward().unwrap());
         assert!(
             max_abs_diff(&f32_host(g_ref.get(&x_ref).unwrap()), &f32_host(g_ckpt.get(&x_ckpt).unwrap()))
                 < 1e-4,
             "{vit} GPU F32 dx grad diff"
         );
-        for ((name, pr), (_, pc)) in m_ref.named_parameters().into_iter().zip(m_ckpt.named_parameters()) {
-            let dr =
-                f32_host(g_ref.get(&pr).unwrap_or_else(|| panic!("{vit} GPU F32 ref grad missing `{name}`")));
-            let dc = f32_host(
-                g_ckpt.get(&pc).unwrap_or_else(|| panic!("{vit} GPU F32 ckpt grad missing `{name}`")),
-            );
-            let d = max_abs_diff(&dr, &dc);
-            assert!(d < 2e-4, "{vit} GPU F32 grad diff `{name}`: {d}");
-        }
+        assert_grad_parity(&m_ref, &m_ckpt, &g_ref, &g_ckpt, 1.0, 2e-4, true, &format!("{vit} GPU F32"));
 
         // GPU F16 AMP forward + ALL-parameter + input gradient parity.
         if ctx.caps().shader_f16 {
-            let scaler = GradScaler::new();
+            let scale = GradScaler::new().scale() as f32;
             let (xa_ref, xa_ckpt) = (x_base.detach().requires_grad_(), x_base.detach().requires_grad_());
             let oa_ref = folo_core::with_autocast(true, || m_ref.forward(&xa_ref)).unwrap();
             let oa_ckpt = folo_core::with_autocast(true, || m_ckpt.forward(&xa_ckpt)).unwrap();
             assert!(
-                max_abs_diff(&f32_host(&oa_ref.box_raw), &f32_host(&oa_ckpt.box_raw)) < 1e-3,
-                "{vit} GPU AMP box_raw diff"
+                max_abs_diff(&f32_host(&oa_ref.box_raw), &f32_host(&oa_ckpt.box_raw)) < 1e-3
+                    && max_abs_diff(&f32_host(&oa_ref.cls_raw), &f32_host(&oa_ckpt.cls_raw)) < 1e-3,
+                "{vit} GPU AMP fwd diff"
             );
+            let (ga_ref, ga_ckpt) = (
+                v2_loss(&oa_ref, true).mul_scalar(scale).unwrap().backward().unwrap(),
+                v2_loss(&oa_ckpt, true).mul_scalar(scale).unwrap().backward().unwrap(),
+            );
+            let unscale = |t: &Tensor| f32_host(t).into_iter().map(|v| v / scale).collect::<Vec<_>>();
             assert!(
-                max_abs_diff(&f32_host(&oa_ref.cls_raw), &f32_host(&oa_ckpt.cls_raw)) < 1e-3,
-                "{vit} GPU AMP cls_raw diff"
+                max_abs_diff(
+                    &unscale(ga_ref.get(&xa_ref).unwrap()),
+                    &unscale(ga_ckpt.get(&xa_ckpt).unwrap())
+                ) < 1e-4,
+                "{vit} GPU AMP unscaled dx grad diff"
             );
-            let scale = scaler.scale() as f32;
-            let ga_ref = mean_sq_f32(&oa_ref.box_raw)
-                .add(&mean_sq_f32(&oa_ref.cls_raw))
-                .unwrap()
-                .mul_scalar(scale)
-                .unwrap()
-                .backward()
-                .unwrap();
-            let ga_ckpt = mean_sq_f32(&oa_ckpt.box_raw)
-                .add(&mean_sq_f32(&oa_ckpt.cls_raw))
-                .unwrap()
-                .mul_scalar(scale)
-                .unwrap()
-                .backward()
-                .unwrap();
-            let dx_r: Vec<f32> =
-                f32_host(ga_ref.get(&xa_ref).unwrap()).into_iter().map(|v| v / scale).collect();
-            let dx_c: Vec<f32> =
-                f32_host(ga_ckpt.get(&xa_ckpt).unwrap()).into_iter().map(|v| v / scale).collect();
-            let dx_d = max_abs_diff(&dx_r, &dx_c);
-            assert!(dx_d < 1e-4, "{vit} GPU AMP unscaled dx grad diff={dx_d}");
-            for ((name, pr), (_, pc)) in m_ref.named_parameters().into_iter().zip(m_ckpt.named_parameters()) {
-                let dr: Vec<f32> = f32_host(
-                    ga_ref.get(&pr).unwrap_or_else(|| panic!("{vit} AMP ref grad missing `{name}`")),
-                )
-                .into_iter()
-                .map(|v| v / scale)
-                .collect();
-                let dc: Vec<f32> = f32_host(
-                    ga_ckpt.get(&pc).unwrap_or_else(|| panic!("{vit} AMP ckpt grad missing `{name}`")),
-                )
-                .into_iter()
-                .map(|v| v / scale)
-                .collect();
-                assert!(dc.iter().all(|v| v.is_finite()), "{vit} AMP non-finite grad `{name}`");
-                let d = max_abs_diff(&dr, &dc);
-                assert!(d < 1e-4, "{vit} GPU AMP unscaled grad diff `{name}`: {d}");
-            }
+            assert_grad_parity(
+                &m_ref,
+                &m_ckpt,
+                &ga_ref,
+                &ga_ckpt,
+                scale,
+                1e-4,
+                true,
+                &format!("{vit} GPU AMP"),
+            );
 
             // Eval mode + ForwardPlans must be 100% unaffected when grad_checkpoint is enabled.
             let m_eval_ref = m_ref.fused_eval_clone().unwrap();

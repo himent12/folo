@@ -75,6 +75,24 @@ struct ValResponse {
     thresholds: Option<ThresholdCalibration>,
 }
 
+macro_rules! spec_from {
+    ($b:ident) => {
+        InferenceSpec {
+            preset: $b.preset,
+            conf: $b.conf,
+            iou: $b.iou,
+            max_det: $b.max_det,
+            rect: $b.rect,
+            fusion: $b.fusion,
+            fusion_iou: $b.fusion_iou,
+            score: $b.score,
+            nms_kind: parse_nms_kind_value($b.nms_kind)?,
+            iou_alpha: $b.iou_alpha,
+            refine_edges: $b.refine_edges,
+        }
+    };
+}
+
 fn val(s: &dyn Store, body: ValBody) -> Result<ValResponse> {
     let enabled = body.diagnostics || body.worst.is_some();
     if !enabled && (body.diag_conf.is_some() || body.diag_tp_iou.is_some() || body.diag_bg_iou.is_some()) {
@@ -88,19 +106,7 @@ fn val(s: &dyn Store, body: ValBody) -> Result<ValResponse> {
         tp_iou: body.diag_tp_iou.unwrap_or(DEFAULT_VAL_DIAG_TP_IOU),
         bg_iou: body.diag_bg_iou.unwrap_or(DEFAULT_VAL_DIAG_BG_IOU),
     });
-    let spec = InferenceSpec {
-        preset: body.preset,
-        conf: body.conf,
-        iou: body.iou,
-        max_det: body.max_det,
-        rect: body.rect,
-        fusion: body.fusion,
-        fusion_iou: body.fusion_iou,
-        score: body.score,
-        nms_kind: parse_nms_kind_value(body.nms_kind)?,
-        iou_alpha: body.iou_alpha,
-        refine_edges: body.refine_edges,
-    };
+    let spec = spec_from!(body);
     check_val_inference_spec(&spec)?;
     let base = ValRequest {
         model_id: body.model_id,
@@ -191,32 +197,27 @@ async fn parse_multipart(mut mp: Multipart) -> Result<(PredictInput, InferenceSp
             "conf" => spec.conf = Some(parse_str("conf", text)?),
             "iou" => spec.iou = Some(parse_str("iou", text)?),
             "max_det" => spec.max_det = Some(parse_str("max_det", text)?),
-            "rect" if !text.is_empty() => spec.rect = Some(parse_str("rect", text)?),
-            "preset" if !text.is_empty() => spec.preset = Some(parse_str("preset", text)?),
-            "tile" if !text.is_empty() => tile_raw = Some(parse_json("tile", text)?),
-            "tta" if !text.is_empty() => tta = Some(parse_json("tta", text)?),
-            "per_class_conf" if !text.is_empty() => {
-                per_class_conf = Some(parse_json("per_class_conf", text)?)
-            }
-            "conf_inclusive" if !text.is_empty() => conf_inclusive = parse_str("conf_inclusive", text)?,
-            "fusion" if !text.is_empty() => spec.fusion = Some(parse_enum_str("fusion", text)?),
-            "fusion_iou" if !text.is_empty() => spec.fusion_iou = Some(parse_str("fusion_iou", text)?),
-            "score" if !text.is_empty() => spec.score = Some(parse_enum_str("score", text)?),
-            "nms_kind" if !text.is_empty() => spec.nms_kind = Some(parse_nms_kind_str(text)?),
-            "iou_alpha" if !text.is_empty() => spec.iou_alpha = Some(parse_str("iou_alpha", text)?),
-            "refine_edges" if !text.is_empty() => spec.refine_edges = Some(parse_str("refine_edges", text)?),
-            "classes" if !text.is_empty() => output.classes = Some(parse_classes(text)?),
-            "agnostic_nms" if !text.is_empty() => {
-                output.agnostic_nms = Some(parse_str("agnostic_nms", text)?)
-            }
-            "top_k" if !text.is_empty() => output.top_k = Some(parse_str("top_k", text)?),
-            "mask_format" if !text.is_empty() => {
-                output.mask_format = Some(parse_enum_str("mask_format", text)?)
-            }
-            "mask_size" if !text.is_empty() => output.mask_size = Some(parse_str("mask_size", text)?),
-            "mask_threshold" if !text.is_empty() => {
-                output.mask_threshold = Some(parse_str("mask_threshold", text)?)
-            }
+            _ if !text.is_empty() => match name.as_str() {
+                "rect" => spec.rect = Some(parse_str("rect", text)?),
+                "preset" => spec.preset = Some(parse_str("preset", text)?),
+                "tile" => tile_raw = Some(parse_json("tile", text)?),
+                "tta" => tta = Some(parse_json("tta", text)?),
+                "per_class_conf" => per_class_conf = Some(parse_json("per_class_conf", text)?),
+                "conf_inclusive" => conf_inclusive = parse_str("conf_inclusive", text)?,
+                "fusion" => spec.fusion = Some(parse_enum_str("fusion", text)?),
+                "fusion_iou" => spec.fusion_iou = Some(parse_str("fusion_iou", text)?),
+                "score" => spec.score = Some(parse_enum_str("score", text)?),
+                "nms_kind" => spec.nms_kind = Some(parse_nms_kind_str(text)?),
+                "iou_alpha" => spec.iou_alpha = Some(parse_str("iou_alpha", text)?),
+                "refine_edges" => spec.refine_edges = Some(parse_str("refine_edges", text)?),
+                "classes" => output.classes = Some(parse_classes(text)?),
+                "agnostic_nms" => output.agnostic_nms = Some(parse_str("agnostic_nms", text)?),
+                "top_k" => output.top_k = Some(parse_str("top_k", text)?),
+                "mask_format" => output.mask_format = Some(parse_enum_str("mask_format", text)?),
+                "mask_size" => output.mask_size = Some(parse_str("mask_size", text)?),
+                "mask_threshold" => output.mask_threshold = Some(parse_str("mask_threshold", text)?),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -278,19 +279,7 @@ fn parse_json_predict(body: PredictJsonBody) -> Result<(PredictInput, InferenceS
     }
     let max_det = body.max_det.unwrap_or_else(folo_api::default_max_det);
     let tile = parse_tile_value(body.tile, max_det)?;
-    let spec = InferenceSpec {
-        preset: body.preset,
-        conf: body.conf,
-        iou: body.iou,
-        max_det: body.max_det,
-        rect: body.rect,
-        fusion: body.fusion,
-        fusion_iou: body.fusion_iou,
-        score: body.score,
-        nms_kind: parse_nms_kind_value(body.nms_kind)?,
-        iou_alpha: body.iou_alpha,
-        refine_edges: body.refine_edges,
-    };
+    let spec = spec_from!(body);
     Ok((
         PredictInput {
             model_id: body.model_id,

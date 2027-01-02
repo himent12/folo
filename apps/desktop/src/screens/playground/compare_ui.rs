@@ -17,7 +17,7 @@ use super::{
 };
 use crate::api::{Model, PredictResponse};
 use crate::screens::{loading_rows, th};
-use crate::viz::{DrawBox, Fit};
+use crate::viz::DrawBox;
 
 #[derive(Default)]
 struct PaneReadout {
@@ -49,19 +49,11 @@ fn pane_readout(
     }
 }
 
-fn fmt_opt_count(n: Option<usize>) -> String {
-    n.map_or_else(|| "—".into(), |v| v.to_string())
-}
-
-// A/B panes share their width. Use space beyond the fitted image for the
-// biggest count changes, leaving the full canvas available at any zoom.
-fn inspection_rows(height: f32, width: f32, (iw, ih): (f32, f32)) -> usize {
-    if iw <= 0. || ih <= 0. || width < 440. {
-        return 0;
-    }
-    let fitted = (width * 0.5 - 24.).max(0.) * ih / iw + 24.;
-    let chrome = 160. + 86.; // page header & gutters, then toolbar & model headings
-    ((height - chrome - fitted - 44.) / 32.).clamp(0., 5.) as usize
+crate::impl_fns! {
+    fn fmt_opt_count(n: Option<usize>) -> String => n.map_or_else(|| "—".into(), |v| v.to_string());
+    // A/B panes share their width. Use space beyond the fitted image for the
+    // biggest count changes, leaving the full canvas available at any zoom.
+    fn inspection_rows(height: f32, width: f32, (iw, ih): (f32, f32)) -> usize => if iw <= 0. || ih <= 0. || width < 440. { 0 } else { let fitted = (width * 0.5 - 24.).max(0.) * ih / iw + 24.; ((height - (160. + 86.) - fitted - 44.) / 32.).clamp(0., 5.) as usize };
 }
 
 fn class_delta_row(
@@ -136,23 +128,11 @@ fn class_preview_never_takes_space_from_portrait_or_short_views() {
 }
 
 impl FoloApp {
-    /// Show the selected pane's detections and highlight its first result.
-    pub(crate) fn reveal_play_detections(&mut self, is_b: bool, window: &mut Window, cx: &mut Cx<'_>) {
-        let (tab, target) =
-            if is_b { (CompareSideTab::ModelB, "det-b-0") } else { (CompareSideTab::ModelA, "det-0") };
-        self.play_compare.side_tab = tab;
-        self.play_side_scroll.scroll_to_bottom();
-        self.focus_key_and_reveal(target, window, cx);
-    }
-
-    /// Compute the A/B summary once per render and only from responses for the current inputs.
-    pub(super) fn play_comparison(&self) -> CompareSummary {
-        let eff_class = self.play_effective_class();
-        let fresh_a = self.pred_a_is_fresh().then(|| self.play_pred.ready()).flatten();
-        let fresh_b = self.pred_b_is_fresh().then(|| self.play_compare.pred_b.ready()).flatten();
-        let refs_a = fresh_a.map(|p| self.play_filter_a(&p.boxes, eff_class));
-        let refs_b = fresh_b.map(|p| self.filter_detections_b(&p.boxes));
-        summarize_comparison(refs_a.as_deref(), refs_b.as_deref(), fresh_a, fresh_b)
+    crate::impl_fns! {
+        /// Show the selected pane's detections and highlight its first result.
+        pub(crate) fn reveal_play_detections(&mut self, is_b: bool, window: &mut Window, cx: &mut Cx<'_>) => { let (tab, target) = if is_b { (CompareSideTab::ModelB, "det-b-0") } else { (CompareSideTab::ModelA, "det-0") }; self.play_compare.side_tab = tab; self.play_side_scroll.scroll_to_bottom(); self.focus_key_and_reveal(target, window, cx); };
+        /// Compute the A/B summary once per render and only from responses for the current inputs.
+        pub(super) fn play_comparison(&self) -> CompareSummary => { let eff = self.play_effective_class(); let (fa, fb) = (self.pred_a_is_fresh().then(|| self.play_pred.ready()).flatten(), self.pred_b_is_fresh().then(|| self.play_compare.pred_b.ready()).flatten()); let (ra, rb) = (fa.map(|p| self.play_filter_a(&p.boxes, eff)), fb.map(|p| self.filter_detections_b(&p.boxes))); summarize_comparison(ra.as_deref(), rb.as_deref(), fa, fb) };
     }
 
     /// Side-by-side dual canvas stage for Playground Compare A/B mode with synchronized zoom and pan.
@@ -183,10 +163,7 @@ impl FoloApp {
             self.visible_boxes_b(p, active_b)
         });
 
-        if let Some(b) = self.play_view.get() {
-            self.play_pan =
-                crate::viz::clamp_pan(b, dims.0, dims.1, Fit::Contain, self.play_zoom, self.play_pan);
-        }
+        self.clamp_play_pan(dims);
         let zoom_bar = self.play_zoom_bar(
             "Synchronized A/B view · scroll, + or − zoom · drag or arrows pan · 0 fits",
             self.play_zoom,
@@ -622,11 +599,8 @@ impl FoloApp {
             });
             Some(div().flex().flex_wrap().gap(px(5.)).children(chips).any())
         } else {
-            let anchors: Vec<_> = buckets
-                .into_iter()
-                .filter_map(|(k, _, _, _)| self.passing_stop(k, false, cx))
-                .map(|fh| div().track_focus(&fh).any())
-                .collect();
+            let anchors: Vec<_> =
+                buckets.into_iter().filter_map(|(k, _, _, _)| self.passing_anchor(k, false, cx)).collect();
             (!anchors.is_empty()).then(|| div().flex().children(anchors).any())
         };
 

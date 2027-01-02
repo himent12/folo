@@ -61,29 +61,15 @@ pub(crate) fn useful_calibration(cal: &folo_vision::ThresholdCalibration) -> boo
 }
 
 pub(super) use kit::panel_col;
-pub(super) fn row_rule(t: &Theme, gap: f32) -> Div {
-    kit::hrow(t, gap, 16.)
-}
-pub(super) fn muted(t: &Theme, s: impl Into<SharedString>) -> Div {
-    sm(t.text_tertiary, s)
-}
-pub(super) fn arch_badge(t: &Theme, ma: ModelArch) -> Div {
-    badge(t, ma.as_str(), if ma.is_v2() { Tone::Accent } else { Tone::Neutral })
-}
 
-/// Ready evaluation report for model `id`, if loaded.
-pub(super) fn model_eval<'a>(store: &'a Store, id: &str) -> Option<&'a ModelEval> {
-    store.evals.get(id)?.ready().map(std::sync::Arc::as_ref)
-}
-
-/// `(dataset_name, split)` directly recorded on an evaluation report, if present.
-pub(super) fn eval_dataset_split(ev: &ModelEval) -> Option<(String, &'static str)> {
-    ev.dataset_name.clone().zip(ev.split.map(|s| s.as_str()))
-}
-
-/// `(dataset_id, dataset_name, split)` inferred from `m`'s source run, if both exist in `store`.
-pub(super) fn run_dataset_split(store: &Store, m: &Model) -> Option<(String, String, &'static str)> {
-    let r = store.run(m.run_id.as_deref()?)?;
-    let d = store.dataset_summary(&r.config.dataset_id)?;
-    Some((d.id.clone(), d.name.clone(), if d.splits.val == 0 { "train" } else { "val" }))
+crate::impl_fns! {
+    pub(super) fn row_rule(t: &Theme, gap: f32) -> Div => kit::hrow(t, gap, 16.);
+    pub(super) fn muted(t: &Theme, s: impl Into<SharedString>) -> Div => sm(t.text_tertiary, s);
+    pub(super) fn arch_badge(t: &Theme, ma: ModelArch) -> Div => badge(t, ma.as_str(), if ma.is_v2() { Tone::Accent } else { Tone::Neutral });
+    /// Ready evaluation report for model `id`, if loaded.
+    pub(super) fn model_eval<'a>(store: &'a Store, id: &str) -> Option<&'a ModelEval> => store.evals.get(id)?.ready().map(std::sync::Arc::as_ref);
+    /// `(dataset_name, split)` directly recorded on an evaluation report, if present.
+    pub(super) fn eval_dataset_split(ev: &ModelEval) -> Option<(String, &'static str)> => ev.dataset_name.clone().zip(ev.split.map(|s| s.as_str()));
+    /// `(dataset_id, dataset_name, split)` inferred from `m`'s source run, if both exist in `store`.
+    pub(super) fn run_dataset_split(store: &Store, m: &Model) -> Option<(String, String, &'static str)> => { let d = store.dataset_summary(&store.run(m.run_id.as_deref()?)?.config.dataset_id)?; Some((d.id.clone(), d.name.clone(), if d.splits.val == 0 { "train" } else { "val" })) };
 }

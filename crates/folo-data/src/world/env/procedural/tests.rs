@@ -1,20 +1,11 @@
 //! Unit tests for the deterministic procedural RL environment engine.
 
 use super::*;
-use crate::world::env::Environment;
-use crate::world::types::{Action, ActionSpace, DoneFlag, event};
+use crate::world::env::{Environment, discrete_space as discrete, unit_continuous_space as cont_space};
+use crate::world::types::{Action, DoneFlag, event};
 
-fn discrete(names: &[&str]) -> ActionSpace {
-    ActionSpace::Discrete { names: names.iter().map(|&s| s.into()).collect() }
-}
-
-fn cont2(names: [&str; 2]) -> ActionSpace {
-    ActionSpace::Continuous {
-        dim: 2,
-        names: names.map(Into::into).to_vec(),
-        low: vec![-1.0; 2],
-        high: vec![1.0; 2],
-    }
+fn cont2(names: [&str; 2]) -> crate::world::types::ActionSpace {
+    cont_space(&names)
 }
 
 fn wall(x: f32, y: f32, w: f32, h: f32, solid: bool, deadly: bool) -> ProceduralWall {

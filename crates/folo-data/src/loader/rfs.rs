@@ -224,33 +224,25 @@ mod tests {
     use crate::bbox::BBox;
     use crate::dataset::{Dataset, InMemoryDataset, Split};
     use crate::image::{Image, Sample};
+    use crate::test_util::{HookDataset, strings};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct CountingDs {
-        inner: InMemoryDataset,
-        gets: AtomicUsize,
-    }
-
-    impl Dataset for CountingDs {
-        fn len(&self) -> usize {
-            self.inner.len()
-        }
-        fn get(&self, index: usize) -> Result<Sample> {
-            self.gets.fetch_add(1, Ordering::Relaxed);
-            self.inner.get(index)
-        }
-        fn boxes(&self, index: usize) -> &[BBox] {
-            self.inner.boxes(index)
-        }
-        fn weights(&self, index: usize) -> Option<&[f32]> {
-            self.inner.weights(index)
-        }
-        fn class_names(&self) -> &[String] {
-            self.inner.class_names()
-        }
-        fn split(&self) -> Split {
-            self.inner.split()
-        }
+    fn counting_ds(samples: Vec<Sample>, classes: &[&str]) -> (Arc<dyn Dataset>, Arc<AtomicUsize>) {
+        let gets = Arc::new(AtomicUsize::new(0));
+        let inner: Arc<dyn Dataset> =
+            Arc::new(InMemoryDataset { samples, classes: strings(classes), split: Split::Train });
+        let (ds, g) = (inner.clone(), gets.clone());
+        (
+            Arc::new(HookDataset {
+                inner,
+                on_get: move |i| {
+                    g.fetch_add(1, Ordering::Relaxed);
+                    ds.get(i)
+                },
+            }),
+            gets,
+        )
     }
 
     fn mk_sample(classes: &[u32]) -> Sample {
@@ -273,18 +265,11 @@ mod tests {
         samples.extend(std::iter::repeat_n(mk_sample(&[1]), 4));
         samples.push(mk_sample(&[99, 99, 0, 99]));
         samples.extend(std::iter::repeat_n(mk_sample(&[]), 6));
-        let ds = CountingDs {
-            inner: InMemoryDataset {
-                samples,
-                classes: vec!["common".into(), "rare".into()],
-                split: Split::Train,
-            },
-            gets: AtomicUsize::new(0),
-        };
+        let (ds, gets) = counting_ds(samples, &["common", "rare"]);
 
-        let factors = compute_repeat_factors(&ds, 0.25, 0.0).unwrap();
-        assert_eq!(compute_repeat_factors(&ds, 0.25, 0.3).unwrap(), factors);
-        assert_eq!(ds.gets.load(Ordering::Relaxed), 0, "RFS must never decode images");
+        let factors = compute_repeat_factors(ds.as_ref(), 0.25, 0.0).unwrap();
+        assert_eq!(compute_repeat_factors(ds.as_ref(), 0.25, 0.3).unwrap(), factors);
+        assert_eq!(gets.load(Ordering::Relaxed), 0, "RFS must never decode images");
         assert_eq!(factors.len(), 36);
         for (i, &r) in factors.iter().enumerate() {
             let want = match i {
@@ -296,8 +281,8 @@ mod tests {
             assert!((r - want).abs() < 1e-12, "image {i}: got {r}, want {want}");
         }
 
-        let sampler = RepeatFactorSampler::new(&ds, 0.25, 0.0).unwrap();
-        assert_eq!(ds.gets.load(Ordering::Relaxed), 0);
+        let sampler = RepeatFactorSampler::new(ds.as_ref(), 0.25, 0.0).unwrap();
+        assert_eq!(gets.load(Ordering::Relaxed), 0);
         // base_total = 25*1 + 4*1 + 1*3 + 6*1 = 38; frac_total = 4*0.5 = 2.0 => extra_count = 2 => epoch_len = 40.
         assert_eq!((sampler.epoch_len(), sampler.extra_count), (40, 2));
 
@@ -324,7 +309,6 @@ mod tests {
     #[test]
     fn rfs_uses_only_active_classes_in_both_passes_and_keeps_mask_targets() {
         use crate::{DataLoader, LoaderConfig};
-        use std::sync::Arc;
 
         // N=16, t=1/4: each singleton class gets two copies. Class 1 appears in three
         // images, but only image 2 has a positive, exactly at the threshold.
@@ -333,14 +317,7 @@ mod tests {
         samples[1] = Sample { weights: Some(vec![0.15]), ..mk_sample(&[1]) };
         samples[2] = Sample { weights: Some(vec![0.2, 0.3]), ..mk_sample(&[1, 1]) };
         samples[3] = mk_sample(&[2]); // No scores, still a positive.
-        let ds = Arc::new(CountingDs {
-            inner: InMemoryDataset {
-                samples,
-                classes: ["common", "rare", "unscored"].map(String::from).into(),
-                split: Split::Train,
-            },
-            gets: AtomicUsize::new(0),
-        });
+        let (ds, gets) = counting_ds(samples, &["common", "rare", "unscored"]);
         let cfg = LoaderConfig {
             batch_size: 18,
             imgsz: 32,
@@ -363,7 +340,7 @@ mod tests {
             assert_eq!(&order[6..], &(4..16).collect::<Vec<_>>());
             assert_eq!(legacy.order(epoch), disabled.order(epoch));
         }
-        assert_eq!(ds.gets.load(Ordering::Relaxed), 0);
+        assert_eq!(gets.load(Ordering::Relaxed), 0);
         assert_eq!(legacy.epoch(0).next().unwrap().unwrap(), disabled.epoch(0).next().unwrap().unwrap());
         let batch = loader.epoch(0).next().unwrap().unwrap();
         let weights = batch.target_weights.unwrap();

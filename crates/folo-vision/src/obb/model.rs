@@ -5,9 +5,8 @@ use folo_core::{DType, Device, Tensor, is_grad_enabled, no_grad};
 use folo_data::dataset::obb::unletterbox;
 use folo_data::{Letterbox, LetterboxOptions};
 use folo_nn::io::{
-    FileMetadata, FloatDType, FoloFile, LoadOptions, LoadReport, ModelConfig, ModelFile, Purpose,
+    FileMetadata, FloatDType, FoloFile, LoadReport, ModelConfig, ModelFile, Purpose, save_weights_any,
 };
-use folo_nn::io::{export_module_any, save_weights_any};
 use folo_nn::{Error, Mode, Module, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -15,9 +14,9 @@ use std::path::Path;
 use super::head::{AngleHead, ObbBranch, ObbOutput};
 use super::{ObbDetection, ObbNmsConfig};
 use crate::model::blocks::{Fuse, Init};
-use crate::model::{Detector, HeadMode, copy_named_tensors};
+use crate::model::{Detector, HeadMode};
 use crate::predict::InputSize;
-use crate::tasks::io::{TaskFormat, check_classes};
+use crate::tasks::io::{TaskFormat, check_classes, export_fused, finalize_from_file};
 
 /// How OBB files are marked: `folo.task = "obb"`.
 pub(crate) const FORMAT: TaskFormat = TaskFormat { task: "obb", family: "folo-obb", spec: 1 };
@@ -255,8 +254,16 @@ impl FoloObbModel {
 
     /// Writes a fused copy of the weights in `dtype`, for inference. The model does not change.
     pub fn export(&self, path: impl AsRef<Path>, dtype: FloatDType) -> Result<()> {
-        let fused = self.fused_copy()?;
-        export_module_any(path, &fused.metadata()?, &fused, dtype, false)
+        export_fused(
+            self,
+            self.is_fused(),
+            "FoloObbModel::export",
+            Self::twin,
+            Self::fuse,
+            Self::metadata,
+            path,
+            dtype,
+        )
     }
 
     /// An unfused `F32` model of the same shape on the CPU. Its weights do not matter.
@@ -269,17 +276,6 @@ impl FoloObbModel {
         Ok(twin)
     }
 
-    /// A fused `F32` copy on the CPU.
-    fn fused_copy(&self) -> Result<Self> {
-        let mut copy = self.twin()?;
-        if self.is_fused() {
-            copy.fuse()?;
-        }
-        copy_named_tensors(self, &copy, "FoloObbModel::export", true)?;
-        copy.fuse()?;
-        Ok(copy)
-    }
-
     /// Builds the model an OBB `.folo` file describes and loads its weights.
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
         let config = FORMAT.config::<ObbSettings>(file)?;
@@ -290,14 +286,7 @@ impl FoloObbModel {
         check_classes(&config.classes, model.num_classes())?;
         model.set_classes(config.classes)?;
         model.set_imgsz(config.imgsz);
-        if file.file_metadata().fused() {
-            model.fuse()?;
-        }
-        file.load(&model, &LoadOptions::strict(purpose))?;
-        if purpose == Purpose::Inference {
-            model.eval();
-        }
-        Ok(model)
+        finalize_from_file(file, purpose, model, Self::fuse)
     }
 
     /// Opens an OBB `.folo` file for inference.

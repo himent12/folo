@@ -4,10 +4,9 @@
 use folo_core::{DType as CoreDType, Result, Tensor};
 
 use super::convert::{Core, kdt};
-use super::fdr_mhc::prep_grad_tensor;
 use super::storage::{alloc_opt_min4, detached_dense_tensor, require_dense_buf};
 use super::tensor_from_buffer;
-use super::validate::{check_device_eq, ctx_ready, inv_arg, storage_bytes_fit};
+use super::validate::{check_device_eq, ctx_ready, inv_arg, is_gpu_float, prep_bwd_grad, storage_bytes_fit};
 use crate::kernels::vision;
 use crate::pool::GpuBuffer;
 use crate::profile;
@@ -39,9 +38,7 @@ pub fn try_fdr_edge_sample(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -
         return Err(inv_arg(OP, format!("offset_scale must be finite, got {offset_scale}")));
     }
     let (feat_dt, off_dt) = (feat.dtype(), offsets.dtype());
-    if !matches!(feat_dt, CoreDType::F32 | CoreDType::F16)
-        || !matches!(off_dt, CoreDType::F32 | CoreDType::F16)
-    {
+    if !is_gpu_float(feat_dt) || !is_gpu_float(off_dt) {
         return Ok(None);
     }
     let (Ok((b, c_e, h, w)), Ok((ob, c_off, oh, ow))) = (feat.dims4(), offsets.dims4()) else {
@@ -107,7 +104,7 @@ pub fn try_fdr_edge_sample(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -
         let (need_feat, need_off) = (feat_ref.requires_grad(), off_ref.requires_grad());
         let ctx_bwd = ctx.clone();
         out = Tensor::custom_op("fdr_edge_sample_gpu", &[feat_ref, off_ref], out, move |g| {
-            let g_work = prep_grad_tensor(&ctx_bwd, g, dev, &[b, 4 * c_e, h, w], OP_BWD)?;
+            let g_work = prep_bwd_grad(&ctx_bwd, g, dev, &[b, 4 * c_e, h, w], OP_BWD)?;
             let g_dt = g_work.dtype();
             let (_g_dense, g_buf) = detached_dense_tensor(&ctx_bwd, dev, &g_work, OP_BWD)?;
             let fb = require_dense_buf(&feat_saved, OP_BWD)?;

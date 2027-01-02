@@ -3,6 +3,7 @@ import Check from '$icons/check';
 import ChevronDown from '$icons/chevron-down';
 import Repeat from '$icons/repeat';
 import { computed, css, effect, For, signal } from 'fw';
+import { ordinal } from '$lib/api/queue';
 import type { Bench, BenchCatalog, BenchEntry, BenchResult } from '$lib/api/types';
 import { AXIS_ASKS, AXIS_NAME, GROUP_NAME, SEVERITIES, TARGET_PRECISION } from '$lib/bench/rules';
 import { axisShares, localizationAxis, MIN_LABELS } from '$lib/bench/score';
@@ -28,7 +29,6 @@ import {
 } from '../words';
 import { usePhone } from '../../routeUi';
 
-const ordinal = (n: number) => `${n}${n % 10 === 1 && n % 100 !== 11 ? 'st' : n % 10 === 2 && n % 100 !== 12 ? 'nd' : n % 10 === 3 && n % 100 !== 13 ? 'rd' : 'th'}`;
 const ACC_SHOWN = 10, ACC_TICKS = [0, 0.25, 0.5, 0.75, 1], ROB_PLOT = 200;
 const clampPct = (v: number) => `${(Math.max(0, Math.min(1, v)) * 100).toFixed(2)}%`;
 const CAL_TONE = { close: 'Well calibrated', over: 'Overconfident', under: 'Underconfident' } as const;

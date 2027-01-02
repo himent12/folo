@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::dataset::{Dataset, LoadedDataset, OpenOptions, Split, open_with};
+use crate::test_util::{age_file, set_mtime, write_file, write_png};
 use folo_test_support::TestDir;
 use std::time::Duration;
 
@@ -14,11 +15,8 @@ fn uncached() -> Settings {
 fn mtime(path: &Path) -> SystemTime {
     std::fs::metadata(path).unwrap().modified().unwrap()
 }
-fn set_mtime(path: &Path, t: SystemTime) {
-    std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
-}
 fn age(path: &Path) {
-    set_mtime(path, SystemTime::now() - Duration::from_secs(3600));
+    age_file(path, 3600);
 }
 fn rewrite_same_mtime(path: &Path, body: &str) {
     let mt = mtime(path);
@@ -26,14 +24,11 @@ fn rewrite_same_mtime(path: &Path, body: &str) {
     set_mtime(path, mt);
 }
 fn png(path: &Path, w: u32, h: u32) {
-    image::RgbImage::from_pixel(w, h, image::Rgb([90, 120, 30])).save(path).unwrap();
+    write_png(path, w, h, [90, 120, 30]);
     age(path);
 }
-fn mkdirs(root: &Path, dirs: &[&str]) {
-    dirs.iter().for_each(|d| std::fs::create_dir_all(root.join(d)).unwrap());
-}
 fn write(path: &Path, text: &str) {
-    std::fs::write(path, text).unwrap();
+    write_file(path, text);
     age(path);
 }
 #[track_caller]
@@ -107,7 +102,6 @@ impl Env {
 }
 
 fn yolo(root: &Path) {
-    mkdirs(root, &["images/train", "images/val", "labels/train", "labels/val"]);
     write(&root.join("data.yaml"), "path: .\ntrain: images/train\nval: images/val\nnames: [a, b]\n");
     for i in 0..4 {
         png(&root.join(format!("images/train/{i}.png")), 20 + i, 10);
@@ -129,7 +123,6 @@ fn yolo(root: &Path) {
 }
 
 fn coco(root: &Path) {
-    mkdirs(root, &["annotations", "train2017", "val2017"]);
     for (dir, n) in [("train2017", 5), ("val2017", 2)] {
         (0..n).for_each(|i| png(&root.join(dir).join(format!("{i}.png")), 40, 30));
     }
@@ -335,7 +328,6 @@ fn coco_cache_codec_corrupt_fallback_and_skipped_label_images() {
     assert!(warning.starts_with(start), "{warning}");
     let warning = check(
         &Env::new("skipped-coco", |c| {
-            mkdirs(c, &["images/train", "annotations"]);
             ["a.png", "b.png"].into_iter().for_each(|f| png(&c.join("images/train").join(f), 20, 20));
             write(
                 &c.join("annotations/instances_train.json"),
@@ -348,7 +340,6 @@ fn coco_cache_codec_corrupt_fallback_and_skipped_label_images() {
     assert_eq!(warning, "2 image(s) are left out (2 with a broken label); `folo dataset check` names them");
     let warning = check(
         &Env::new("missing-coco", |c| {
-            mkdirs(c, &["images/train", "annotations"]);
             png(&c.join("images/train/a.png"), 20, 20);
             write(
                 &c.join("annotations/instances_train.json"),
@@ -399,7 +390,6 @@ fn soft_scores_cache_roundtrip_and_invalidation() {
 
     // 2. Sibling images sharing a label stem (`a.jpg` + `a.png` -> `labels/train/a.txt`) keep distinct scores.
     let es = Env::new("yolo-shared-stem", |root| {
-        mkdirs(root, &["images/train", "labels/train"]);
         write(&root.join("data.yaml"), "path: .\ntrain: images/train\nnames: [cat]\n");
         png(&root.join("images/train/a.png"), 16, 16);
         image::RgbImage::from_pixel(16, 16, image::Rgb([40, 80, 120]))

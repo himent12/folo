@@ -185,6 +185,20 @@ fn validated_batched_future_and_prev<'a>(
     Some((fp, valid_prev, b))
 }
 
+fn extract_mapped_future(
+    omni: &FoloOmniModel,
+    fp: &FuturePyramid,
+    valid_prev: Option<&Tensor>,
+    memory: Option<&Tensor>,
+    mode: OmniRlFeatureMode,
+    map: impl Fn(&Tensor) -> Result<Tensor>,
+) -> Result<OmniRlFeatures> {
+    let fp_sel = map_future_pyramid(fp, &map)?;
+    let mem_sel = memory.map(&map).transpose()?;
+    let prev_sel = valid_prev.map(&map).transpose()?;
+    extract_rl_features_from_future_mode(omni, &fp_sel, prev_sel.as_ref(), mem_sel.as_ref(), mode)
+}
+
 /// Extract `[active, feature_dim]` RL features for the leading `active` slots of `state`,
 /// using [`extract_rl_features_from_future_mode`] directly from authenticated `step_future` /
 /// `state.last_future` when `fast_future` is enabled (skipping `OmniPerceptionEncoder + OmniNeck`),
@@ -202,11 +216,12 @@ pub(crate) fn extract_batched_rl_features(
         && active > 0
         && active <= b
     {
-        let slice = |t: &Tensor| if active == b { Ok(t.clone()) } else { Ok(t.narrow(0, 0, active)?) };
-        let fp_in = if active == b { fp.clone() } else { map_future_pyramid(fp, slice)? };
-        let mem_in = state.memory.as_ref().map(slice).transpose()?;
-        let prev_in = valid_prev.map(slice).transpose()?;
-        return extract_rl_features_from_future_mode(omni, &fp_in, prev_in.as_ref(), mem_in.as_ref(), mode);
+        if active == b {
+            return extract_rl_features_from_future_mode(omni, fp, valid_prev, state.memory.as_ref(), mode);
+        }
+        return extract_mapped_future(omni, fp, valid_prev, state.memory.as_ref(), mode, |t| {
+            Ok(t.narrow(0, 0, active)?)
+        });
     }
     extract_rl_features_from_batched_state_mode(omni, state, Some(active), mode)
 }
@@ -230,21 +245,10 @@ pub(crate) fn extract_batched_slots_rl_features(
         && slots.iter().all(|&s| s < b)
     {
         let ids: Vec<u32> = slots.iter().map(|&s| s as u32).collect();
-        let dev = fp.f3.device();
-        let mut idx = Tensor::from_vec(ids, [slots.len()])?;
-        if !dev.is_cpu() {
-            idx = idx.to_device(dev)?;
-        }
-        let fp_sel = map_future_pyramid(fp, |t| Ok(t.index_select(0, &idx)?))?;
-        let mem_sel = state.memory.as_ref().map(|m| m.index_select(0, &idx)).transpose()?;
-        let prev_sel = valid_prev.map(|p| p.index_select(0, &idx)).transpose()?;
-        return extract_rl_features_from_future_mode(
-            omni,
-            &fp_sel,
-            prev_sel.as_ref(),
-            mem_sel.as_ref(),
-            mode,
-        );
+        let idx = crate::rl::dist::move_to(Tensor::from_vec(ids, [slots.len()])?, fp.f3.device())?;
+        return extract_mapped_future(omni, fp, valid_prev, state.memory.as_ref(), mode, |t| {
+            Ok(t.index_select(0, &idx)?)
+        });
     }
     extract_rl_features_for_batched_slots(omni, state, slots, mode)
 }

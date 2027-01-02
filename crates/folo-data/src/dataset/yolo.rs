@@ -14,6 +14,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+/// Replaces the last `images` directory component of `image` with `folder` and sets the extension to `ext`.
+/// Returns `None` if `image` has no `images` directory component.
+pub(super) fn sibling_path_for(image: &Path, folder: &Path, ext: &str) -> Option<PathBuf> {
+    let parts: Vec<_> = image.components().collect();
+    let at =
+        parts[..parts.len().checked_sub(1)?].iter().rposition(|c| c.as_os_str() == OsStr::new("images"))?;
+    let mut out: PathBuf = parts[..at].iter().collect();
+    out.push(folder);
+    out.extend(&parts[at + 1..]);
+    out.set_extension(ext);
+    Some(out)
+}
+
 /// The YOLO label path for an image: the last `images` directory component becomes `labels` and the extension
 /// becomes `.txt` (`ds/images/train/a.jpg` → `ds/labels/train/a.txt`). Without an `images` component the label sits
 /// next to the image.
@@ -125,6 +138,8 @@ pub(crate) struct YoloScan {
     pub splits: BTreeMap<Split, Vec<PathBuf>>,
     pub report: LoadReport,
     pub sources: Vec<PathBuf>,
+    /// Parsed top-level YAML document (`Value::Null` for directory scans).
+    pub yaml: Value,
 }
 
 pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
@@ -132,6 +147,11 @@ pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
     let shown = crate::paths::shown(yaml);
     let v: Value = serde_yaml::from_str(strip_bom(&text))
         .map_err(|e| DataError::Format(format!("{shown}: invalid YAML: {e}")))?;
+    scan_yaml_value(yaml, v)
+}
+
+pub(crate) fn scan_yaml_value(yaml: &Path, v: Value) -> Result<YoloScan> {
+    let shown = crate::paths::shown(yaml);
     if !v.is_mapping() {
         bail_fmt!("{shown}: expected a mapping at the top level");
     }
@@ -197,6 +217,7 @@ pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
         report.issues.append(&mut scan.report.issues);
         scan.report = report;
         scan.sources.extend(deps);
+        scan.yaml = v;
         return Ok(scan);
     }
     if splits.get(&Split::Train).is_none_or(Vec::is_empty)
@@ -209,7 +230,7 @@ pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
             .map(|i| format!(" ({})", i.message));
         bail_fmt!("{shown}: no train or val images found{}", why.unwrap_or_default());
     }
-    Ok(YoloScan { root, names, splits, report, sources: deps })
+    Ok(YoloScan { root, names, splits, report, sources: deps, yaml: v })
 }
 
 pub(crate) fn scan_dir(root: &Path) -> YoloScan {
@@ -234,11 +255,18 @@ pub(crate) fn scan_dir(root: &Path) -> YoloScan {
         .map(|n| root.join(n))
         .find(|p| p.is_file())
         .and_then(|p| read_classes_file(&p, &mut report, false));
-    YoloScan { root: root.to_path_buf(), names, splits, report, sources: vec![root.to_path_buf()] }
+    YoloScan {
+        root: root.to_path_buf(),
+        names,
+        splits,
+        report,
+        sources: vec![root.to_path_buf()],
+        yaml: Value::Null,
+    }
 }
 
 pub(crate) fn finish(scan: YoloScan, opts: &OpenOptions, wanted: &[Split]) -> Result<LoadedDataset> {
-    let YoloScan { root, names, mut splits, mut report, sources } = scan;
+    let YoloScan { root, names, mut splits, mut report, sources, .. } = scan;
     let mut sidecar = super::soft_scores::SoftScoresSidecar::load(&root)?;
     if let Some(sc) = sidecar.as_mut() {
         // Compute ambiguous basenames across ALL scanned splits before filtering to `wanted`,
@@ -445,6 +473,10 @@ mod tests {
             PathBuf::from("x/images/ds/labels/v/b.txt")
         );
         assert_eq!(label_path_for(Path::new("flat/c.jpeg")), PathBuf::from("flat/c.txt"));
+        assert_eq!(
+            label_path_for(Path::new("ds/images/train/images")),
+            PathBuf::from("ds/images/train/images.txt")
+        );
 
         let dir = folo_test_support::TestDir::new("yolo-bad-classes-txt");
         std::fs::create_dir_all(dir.join("images")).unwrap();

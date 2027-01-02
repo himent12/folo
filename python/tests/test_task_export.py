@@ -5,12 +5,12 @@ from __future__ import annotations
 import json, sys, unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Tuple
+from typing import Any, List
 from unittest import mock
 
 import _helpers
 import folo
-from folo import _serving, export_formats
+from folo import export_formats
 
 CLASSES = ("cat", "dog")
 # What `folo export --json` says about its tensors, by task and `--decode`. Two classes, 32 prototypes, 5 keypoints with visibility.
@@ -41,20 +41,13 @@ print(json.dumps({
 '''
 
 
-def tensors(specs: Any) -> List[List[Tuple[str, str, List[Any]]]]:
-    """Names, types and sizes. An open size is ``None``, whatever it is called."""
-    return [[(t.name, t.dtype, [d if isinstance(d, int) else None for d in t.shape]) for t in side] for side in specs]
-
-
 class TestTaskExport(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = _helpers.make_temp_dir("task-export")
-        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.tmp = _helpers.temp_dir(self, "task-export")
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         for patch in (mock.patch("folo._converters._has_module", sys.modules.__contains__), mock.patch("folo._converters.shutil.which", return_value=None)):
-            patch.start()
-            self.addCleanup(patch.stop)
+            _helpers.start_patch(self, patch)
         self.cli = _helpers.write_program(self.bin / "folo", _PROGRAM)
         self.models = {task: self.model(task) for task in ("segment", "pose")}
 
@@ -62,11 +55,8 @@ class TestTaskExport(unittest.TestCase):
         self.assertEqual(list(self.tmp.glob("**/.folo-*")), [], "a temporary folder was left behind")
 
     def model(self, task: str, **options: Any) -> folo.Folo:
-        path = self.tmp / f"{task}.folo"
         head = {"segment": {"num_protos": 32}, "pose": {"kpt_shape": [5, 3]}}.get(task, {})
-        config = {"classes": CLASSES, "imgsz": 64, "detector": {"strides": [8, 16, 32]}, **head}
-        header = json.dumps({"__metadata__": {"folo.format": "1", "folo.task": task, "folo.config": json.dumps(config)}}).encode()
-        path.write_bytes(len(header).to_bytes(8, "little") + header)
+        path = _helpers.write_folo_header(self.tmp / f"{task}.folo", CLASSES, task=task, config={"detector": {"strides": [8, 16, 32]}, **head})
         return folo.Folo(path, device="cpu", **{"cli": self.cli, **options})
 
     def calls(self) -> List[List[str]]:
@@ -92,20 +82,15 @@ class TestTaskExport(unittest.TestCase):
 
     def test_the_plan_names_the_tensors_that_the_export_has(self) -> None:
         for model in self.models.values():
-            for options in ({}, {"decode": False}, {"half": True, "batch": 3, "imgsz": 96}, {"frame": (1280, 480)}):
-                settings: Dict[str, Any] = {"half": False, "int8": False, "dynamic": False, "dynamic_batch": False, "imgsz": None, "batch": None, **options}
-                decode = {"decode": settings.pop("decode")} if "decode" in settings else {}
-                request = export_formats._Request(model.weights, "onnx", None, options=decode, **settings)  # type: ignore[arg-type]
-                record = model.export("onnx", self.tmp / "a.onnx", **options).raw_json  # type: ignore[arg-type,union-attr]
-                with self.subTest(model.weights, **options): self.assertEqual(tensors(request.expected_specs()), tensors(_serving.tensor_specs(record)))
+            _helpers.assert_plan_matches_export(
+                self, model, self.tmp / "a.onnx", ({}, {"decode": False}, {"half": True, "batch": 3, "imgsz": 96}, {"frame": (1280, 480)}),
+            )
 
     def test_the_plan_of_a_v2_model_has_its_iou_output(self) -> None:
         network, path = {"strides": [8, 16, 32], "reg_max": 8, "iou_head": True}, self.tmp / "v2.folo"
         for task, own in (("detect", []), ("segment", [("coef_raw", 8), ("proto_out", 8)]), ("pose", [("kpt_raw", 10)])):
             config = network if task == "detect" else {"classes": CLASSES, "detector": network, "num_protos": 8, "kpt_shape": [5, 2]}
-            metadata = {"folo.format": "1", "folo.task": task, "folo.classes": json.dumps(CLASSES), "folo.config": json.dumps(config)}
-            header = json.dumps({"__metadata__": metadata}).encode()
-            path.write_bytes(len(header).to_bytes(8, "little") + header)
+            _helpers.write_folo_header(path, metadata={"folo.format": "1", "folo.task": task, "folo.classes": json.dumps(CLASSES), "folo.config": json.dumps(config)})
             request = export_formats._Request(
                 path, "onnx", None, half=False, int8=False, dynamic=False, dynamic_batch=False, imgsz=64, batch=None, options={"decode": False})
             outputs = [(t.name, t.shape[1]) for t in request.expected_specs()[1]]
@@ -186,8 +171,7 @@ class TestRealTaskExports(unittest.TestCase):
         if (models := _helpers.task_models()) is None: self.skipTest("no built folo program")
         self.models = {name: folo.Folo(models[name], device="cpu", imgsz=self.SIDE) for name in ("segment", "pose", "pose2")}
         for model in self.models.values(): self.addCleanup(model.close)
-        self.tmp = _helpers.make_temp_dir("real-task-export")
-        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.tmp = _helpers.temp_dir(self, "real-task-export")
         self.rgb = _helpers.synthetic_rgb_bytes(self.SIDE, self.SIDE)
 
     def test_fused_weights_find_the_same(self) -> None:
@@ -204,13 +188,8 @@ class TestRealTaskExports(unittest.TestCase):
             self.assertLess(half.bytes, 0.6 * result.bytes)
 
     def test_graphs_have_the_tensors_of_the_plan(self) -> None:
-        for name, model in self.models.items():
-            for options in ({}, {"decode": False}, {"dynamic": True}, {"half": True, "batch": 2}, {"frame": (1280, 720)}, {"frame": (480, 1280), "decode": False}):
-                settings: Dict[str, Any] = {"half": False, "int8": False, "dynamic": False, "dynamic_batch": False, "imgsz": self.SIDE, "batch": None, **options}
-                decode = {"decode": settings.pop("decode")} if "decode" in settings else {}
-                request = export_formats._Request(model.weights, "onnx", None, options=decode, **settings)  # type: ignore[arg-type]
-                record = model.export("onnx", self.tmp / "a.onnx", **options).raw_json  # type: ignore[arg-type,union-attr]
-                with self.subTest(name, **options): self.assertEqual(tensors(request.expected_specs()), tensors(_serving.tensor_specs(record)))
+        cases = ({}, {"decode": False}, {"dynamic": True}, {"half": True, "batch": 2}, {"frame": (1280, 720)}, {"frame": (480, 1280), "decode": False})
+        for model in self.models.values(): _helpers.assert_plan_matches_export(self, model, self.tmp / "a.onnx", cases, imgsz=self.SIDE)
 
     def test_graphs_find_the_same(self) -> None:
         ort, np = _helpers.optional_import("onnxruntime"), _helpers.optional_import("numpy")

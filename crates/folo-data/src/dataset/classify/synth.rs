@@ -43,12 +43,7 @@ impl SyntheticClassify {
             bail_cfg!("synthetic imgsz must be at least 32, got {}", cfg.imgsz);
         }
         cfg.classes.sort_unstable();
-        let find = |c: &String| {
-            SHAPES.iter().position(|s| s.eq_ignore_ascii_case(c)).ok_or_else(|| {
-                DataError::Config(format!("unknown synthetic class {c:?}; available: {}", SHAPES.join(", ")))
-            })
-        };
-        let kinds = cfg.classes.iter().map(find).collect::<Result<_>>()?;
+        let kinds = crate::synthetic::resolve_shape_kinds(&cfg.classes, &SHAPES, "synthetic class", false)?;
         Ok(SyntheticClassify { cfg, kinds, split })
     }
 

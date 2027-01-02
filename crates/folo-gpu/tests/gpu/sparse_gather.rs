@@ -2,16 +2,14 @@
 //! and its deterministic two-pass bucketed bitmap backward (`gather_last_shared_bwd_mark` +
 //! `gather_last_shared_bwd_accum`).
 
-use std::collections::HashSet;
-
 use folo_core::rng::Rng;
 use folo_core::{DType, Error as CoreError, Tensor, with_no_grad};
 use folo_gpu::kernels::strided::{self, GATHER_SHARED_DEFAULT_BUCKETS};
 use folo_gpu::{set_storage_preflight_cap, try_gather_last_shared};
 
 use super::{
-    PoisonGuard, TEST_LOCK, assert_ops, assert_registered, f32_bits, f32s, gpu_finite_diff_sampled, leaf,
-    measure_vram_delta, private_dev_with_buffers, private_no_f16_dev, to_dev,
+    PoisonGuard, PreflightCapGuard, TEST_LOCK, assert_ops, assert_registered, f32_bits, f32s,
+    gpu_finite_diff_sampled, leaf, measure_vram_delta, private_dev_with_buffers, private_no_f16_dev, to_dev,
 };
 
 fn cpu_gather_shared_ref(x: &Tensor, idx: &Tensor) -> Tensor {
@@ -19,15 +17,6 @@ fn cpu_gather_shared_ref(x: &Tensor, idx: &Tensor) -> Tensor {
     let (_, e) = idx.dims2().unwrap();
     let idx_exp = idx.unsqueeze(1).unwrap().broadcast_to([b, d, e]).unwrap().contiguous().unwrap();
     x.gather(2, &idx_exp).unwrap()
-}
-
-fn hash_u32_bits(bits: &[u32]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bits {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
 }
 
 fn make_indices(b: usize, e: usize, hw: usize, mode: &str, rng: &mut Rng) -> Vec<u32> {
@@ -333,17 +322,11 @@ fn sparse_gather_poison_zero_dims_vram_tape_and_bucket_fallback() {
     );
 
     // 3. Bucket-selection adaptive halving & fallback under tight storage preflight cap.
-    struct CapGuard(Option<u64>);
-    impl Drop for CapGuard {
-        fn drop(&mut self) {
-            set_storage_preflight_cap(self.0);
-        }
-    }
     let (r_full, direct_full, _, bytes_full) =
         strided::gather_last_shared_buckets(&ctx, 2, 400, 10_800, GATHER_SHARED_DEFAULT_BUCKETS).unwrap();
     assert_eq!((r_full, direct_full), (128, false));
     // Cap strictly below full R=128 bitmap but above R=32 bitmap -> shrinks to a power of 2 < 128!
-    let _cap = CapGuard(set_storage_preflight_cap(Some(bytes_full / 2)));
+    let _cap = PreflightCapGuard::set(bytes_full / 2);
     let shrink = strided::gather_last_shared_buckets(&ctx, 2, 400, 10_800, GATHER_SHARED_DEFAULT_BUCKETS);
     let (r_shrunk, direct_shrunk, _, _) = shrink.expect("shrunk bucket fits");
     assert!(r_shrunk < 128 && r_shrunk.is_power_of_two() && !direct_shrunk);
@@ -386,55 +369,24 @@ fn sparse_gather_gpu_finite_diff_and_16_run_determinism() {
 
     // 2. Dispatch trace checks: 1 dispatch forward, 3 ops (DIRECT: clear BM + mark + accum) or
     //    4 ops (bucketed: clear BM + clear dP + mark + accum) backward.
-    {
-        let x_dir = leaf(&Tensor::randn([2, 8, 64], 0.0, 1.0, &mut rng), dev, DType::F32);
-        let i_dir = Tensor::from_vec(make_indices(2, 128, 64, "heavy_coll", &mut rng), [2, 128])
+    let direct_bwd: &[&str] = &["clear", "gather_last_shared_bwd_mark", "gather_last_shared_bwd_accum"];
+    let bucket_bwd: &[&str] =
+        &["clear", "clear", "gather_last_shared_bwd_mark", "gather_last_shared_bwd_accum"];
+    for &(tag, hw, e, want_bwd) in &[
+        ("direct", 64usize, 128usize, direct_bwd),
+        ("p5 direct", 400, 512, direct_bwd),
+        ("bucketed", 600, 512, bucket_bwd),
+    ] {
+        let x = leaf(&Tensor::randn([2, 8, hw], 0.0, 1.0, &mut rng), dev, DType::F32);
+        let idx = Tensor::from_vec(make_indices(2, e, hw, "heavy_coll", &mut rng), [2, e])
             .unwrap()
             .to_device(dev)
             .unwrap();
-        let u_dir = to_dev(&Tensor::randn([2, 8, 128], 0.0, 1.0, &mut rng), dev, DType::F32);
-        let y_dir = assert_ops(&ctx, &["gather_last_shared"], "direct fwd", || {
-            try_gather_last_shared(&x_dir, &i_dir).unwrap().unwrap()
+        let u = to_dev(&Tensor::randn([2, 8, e], 0.0, 1.0, &mut rng), dev, DType::F32);
+        let y = assert_ops(&ctx, &["gather_last_shared"], &format!("{tag} fwd"), || {
+            try_gather_last_shared(&x, &idx).unwrap().unwrap()
         });
-        assert_ops(
-            &ctx,
-            &["clear", "gather_last_shared_bwd_mark", "gather_last_shared_bwd_accum"],
-            "direct bwd",
-            || y_dir.backward_with(&u_dir).unwrap(),
-        );
-
-        // P5 (hw=400 <= 512) also takes the zero-clear DIRECT path under the default policy.
-        let x_p5 = leaf(&Tensor::randn([2, 8, 400], 0.0, 1.0, &mut rng), dev, DType::F32);
-        let i_p5 = Tensor::from_vec(make_indices(2, 512, 400, "heavy_coll", &mut rng), [2, 512])
-            .unwrap()
-            .to_device(dev)
-            .unwrap();
-        let u_p5 = to_dev(&Tensor::randn([2, 8, 512], 0.0, 1.0, &mut rng), dev, DType::F32);
-        let y_p5 = assert_ops(&ctx, &["gather_last_shared"], "p5 direct fwd", || {
-            try_gather_last_shared(&x_p5, &i_p5).unwrap().unwrap()
-        });
-        assert_ops(
-            &ctx,
-            &["clear", "gather_last_shared_bwd_mark", "gather_last_shared_bwd_accum"],
-            "p5 direct bwd",
-            || y_p5.backward_with(&u_p5).unwrap(),
-        );
-
-        let x_bkt = leaf(&Tensor::randn([2, 8, 600], 0.0, 1.0, &mut rng), dev, DType::F32);
-        let i_bkt = Tensor::from_vec(make_indices(2, 512, 600, "heavy_coll", &mut rng), [2, 512])
-            .unwrap()
-            .to_device(dev)
-            .unwrap();
-        let u_bkt = to_dev(&Tensor::randn([2, 8, 512], 0.0, 1.0, &mut rng), dev, DType::F32);
-        let y_bkt = assert_ops(&ctx, &["gather_last_shared"], "bucketed fwd", || {
-            try_gather_last_shared(&x_bkt, &i_bkt).unwrap().unwrap()
-        });
-        assert_ops(
-            &ctx,
-            &["clear", "clear", "gather_last_shared_bwd_mark", "gather_last_shared_bwd_accum"],
-            "bucketed bwd",
-            || y_bkt.backward_with(&u_bkt).unwrap(),
-        );
+        assert_ops(&ctx, want_bwd, &format!("{tag} bwd"), || y.backward_with(&u).unwrap());
     }
 
     // 3. 16-replay bitwise determinism across collision-heavy (P5/P3 scale), 1x1, DIRECT, and unique cases.
@@ -455,16 +407,12 @@ fn sparse_gather_gpu_finite_diff_and_16_run_determinism() {
 
         let ig = idx_cpu.to_device(dev).unwrap();
         let ug = to_dev(&up_cpu, dev, DType::F32);
-        let mut hashes = HashSet::new();
         for run in 0..16 {
             let xg = leaf(&x_cpu, dev, DType::F32);
             let yg = try_gather_last_shared(&xg, &ig).unwrap().unwrap();
             let gg = yg.backward_with(&ug).unwrap();
-            let bits = f32_bits(gg.get(&xg).unwrap());
-            assert_eq!(bits, cpu_dx_bits, "{label} replay {run} diverged from CPU");
-            hashes.insert(hash_u32_bits(&bits));
+            assert_eq!(f32_bits(gg.get(&xg).unwrap()), cpu_dx_bits, "{label} replay {run} diverged from CPU");
         }
-        assert_eq!(hashes.len(), 1, "{label}: expected 1/16 distinct grad hashes, got {}", hashes.len());
     }
 
     assert_registered(&ctx, "sparse_gather determinism");

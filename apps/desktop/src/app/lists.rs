@@ -82,13 +82,9 @@ impl ListTickets {
     }
 }
 
-fn copy_dataset_summary(dst: &mut Dataset, src: &Dataset) {
-    (dst.name, dst.path, dst.format, dst.classes, dst.splits) =
-        (src.name.clone(), src.path.clone(), src.format, src.classes.clone(), src.splits);
-}
-
-fn load_state<T>(l: &Load<T>) -> (bool, bool, bool) {
-    (l.needs_fetch(), l.ready().is_some(), l.error().is_some())
+crate::impl_fns! {
+    fn copy_dataset_summary(dst: &mut Dataset, src: &Dataset) => { (dst.name, dst.path, dst.format, dst.classes, dst.splits) = (src.name.clone(), src.path.clone(), src.format, src.classes.clone(), src.splits); };
+    fn load_state<T>(l: &Load<T>) -> (bool, bool, bool) => (l.needs_fetch(), l.ready().is_some(), l.error().is_some());
 }
 
 macro_rules! list_slot_mut {

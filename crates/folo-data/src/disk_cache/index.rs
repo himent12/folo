@@ -315,11 +315,15 @@ mod tests {
         std::fs::write(entry::path(dir, key), vec![0; len]).unwrap();
     }
 
-    /// Stores an entry as one thread does.
-    fn store(index: &mut Index, dir: &Path, key: u128, len: usize) {
-        let reserved = index.reserve(dir, key, len as u64, None).unwrap();
+    /// Stores an entry as one thread does, optionally within a byte limit.
+    fn store_limited(index: &mut Index, dir: &Path, key: u128, len: usize, max: Option<u64>) {
+        let reserved = index.reserve(dir, key, len as u64, max).unwrap();
         file(dir, key, len);
         index.finish(dir, key, reserved, End::Written);
+    }
+
+    fn store(index: &mut Index, dir: &Path, key: u128, len: usize) {
+        store_limited(index, dir, key, len, None);
     }
 
     #[test]
@@ -330,9 +334,7 @@ mod tests {
         let mut index = Index::scan(&dir, SystemTime::now(), None).unwrap();
         let seen = index.look(1);
         // 1 is the older one, but 2 has to go.
-        let reserved = index.reserve(&dir, 3, 100, Some(200)).unwrap();
-        file(&dir, 3, 100);
-        index.finish(&dir, 3, reserved, End::Written);
+        store_limited(&mut index, &dir, 3, 100, Some(200));
         assert!(index.reserve(&dir, 4, 100, Some(200)).is_none());
         index.hit(&dir, 1, seen, 100);
         assert_eq!((counted(&index, &dir), index.evicted), ((2, 200), 1));
@@ -348,9 +350,7 @@ mod tests {
         index.look(2);
         assert!(index.reserve(&dir, 3, 60, Some(100)).is_none());
         assert_eq!((counted(&index, &dir), index.evicted), ((2, 90), 0));
-        let reserved = index.reserve(&dir, 3, 50, Some(100)).unwrap();
-        file(&dir, 3, 50);
-        index.finish(&dir, 3, reserved, End::Written);
+        store_limited(&mut index, &dir, 3, 50, Some(100));
         assert_eq!((counted(&index, &dir), index.evicted), ((2, 100), 1));
     }
 

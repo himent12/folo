@@ -22,9 +22,9 @@ use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
 use crate::kernels::{
-    WGSL_LANE_SUM, WGSL_MAIN_1D, check_storage_buf, check_storage_slots, check_strided_view, check_u32_span,
-    emit_binds, prod, push_uz, scalar_io, spec_opt_flags, typed_io, use_subgroups, wg_entry, wg256_entry,
-    wg256_reduce_sum_fn, wgsl_sh_decls,
+    WGSL_LANE_SUM, WGSL_MAIN_1D, check_no_rw_alias, check_storage_buf, check_storage_slots,
+    check_strided_view, check_u32_span, emit_binds, prod, push_uz, scalar_io, spec_opt_flags, typed_io,
+    use_subgroups, wg_entry, wg256_entry, wg256_reduce_sum_fn, wgsl_sh_decls,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -275,24 +275,6 @@ fn check_mixed_strided(
         )));
     }
     check_strided_view(p.buf, p.offset, p.row_stride, rows, cols, p.dtype, op)
-}
-
-pub(super) fn check_no_rw_alias(
-    reads: &[&wgpu::Buffer],
-    writes: &[&wgpu::Buffer],
-    op: &'static str,
-) -> Result<()> {
-    for (i, w) in writes.iter().enumerate() {
-        if writes[i + 1..].contains(w) {
-            return Err(GpuError::Shape(format!("{op}: writable output buffers must not alias each other")));
-        }
-        if reads.contains(w) {
-            return Err(GpuError::Shape(format!(
-                "{op}: writable output buffer must not alias an input buffer"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Verify `(wid.y * nwg.x + wid.x) * 2u + sg` cannot overflow `u32` across 2-D `grid_1d` padding.

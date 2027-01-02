@@ -3,17 +3,14 @@
 mod common;
 
 use common::{
-    TempDir, assert_splits_boxes_close, cimg, link_folder, write, write_coco, write_png, write_yolo_item,
+    TempDir, assert_err_contains, assert_splits_boxes_close, check_default, cimg, link_folder, write,
+    write_coco, write_png, write_yolo_item,
 };
 use folo_data::check::{CheckKind, CheckOptions, Severity, check};
 use folo_data::convert::convert;
 use folo_data::synthetic::{SyntheticConfig, shapes_for, write_yolo};
 use folo_data::{Dataset, Format, ImageFormat, Split, detect_format, open};
 use serde_json::json;
-
-fn check_default(p: impl AsRef<std::path::Path>) -> folo_data::check::CheckReport {
-    check(p, &CheckOptions::default()).unwrap()
-}
 
 fn kinds(report: &folo_data::check::CheckReport) -> Vec<(CheckKind, String, Option<usize>)> {
     report
@@ -275,8 +272,8 @@ fn convert_refuses_outputs_it_cannot_read_back() {
     let t = TempDir::new("convert-test-only");
     let ds = open(coco_test_only(&t, (16, 16))).unwrap();
     assert_eq!(ds.split_sizes(), [0, 0, 1]);
-    let err = convert(&ds, &t.join("yolo"), Format::Yolo).unwrap_err();
-    assert!(err.to_string().contains("test images") && !t.join("yolo").exists());
+    assert_err_contains(convert(&ds, &t.join("yolo"), Format::Yolo), "test images");
+    assert!(!t.join("yolo").exists());
     assert_eq!(convert(&ds, &t.join("coco2"), Format::Coco).unwrap().splits, [0, 0, 1]);
     let back = open(t.join("coco2")).unwrap();
     assert_eq!((back.split_sizes(), back.classes), ([0, 0, 1], vec!["thing".into()]));
@@ -286,9 +283,7 @@ fn convert_refuses_outputs_it_cannot_read_back() {
     write(&t.join("images/train/bad.jpg"), b"not an image");
     let ds = open(t.join("data.yaml")).unwrap();
     assert_eq!(ds.split_sizes(), [0, 0, 0]);
-    assert!(
-        convert(&ds, &t.join("out"), Format::Coco).unwrap_err().to_string().contains("no readable images")
-    );
+    assert_err_contains(convert(&ds, &t.join("out"), Format::Coco), "no readable images");
     assert!(!t.join("out").exists());
 }
 

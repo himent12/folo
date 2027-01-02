@@ -58,25 +58,16 @@ impl SyntheticObbConfig {
         if !(a0 >= 1.0 && a0 <= a1 && a1 <= 50.0) {
             bail_cfg!("aspect must be a range inside [1, 50], got {a0}..{a1}");
         }
-        for (name, f) in [("val_fraction", self.val_fraction), ("max_overlap", self.max_overlap)] {
-            if !(0.0..=1.0).contains(&f) {
-                bail_cfg!("{name} must be in [0, 1], got {f}");
-            }
-        }
-        let known = OBB_SHAPES.join(", ");
-        let find = |c: &String| {
-            OBB_SHAPES
-                .iter()
-                .position(|s| s.eq_ignore_ascii_case(c))
-                .ok_or_else(|| DataError::Config(format!("unknown rotated shape {c:?}; available: {known}")))
-        };
-        self.classes.iter().map(find).collect()
+        crate::synthetic::check_unit_fractions(&[
+            ("val_fraction", self.val_fraction),
+            ("max_overlap", self.max_overlap),
+        ])?;
+        crate::synthetic::resolve_shape_kinds(&self.classes, &OBB_SHAPES, "rotated shape", false)
     }
 
     /// Number of training images; the rest are validation.
     pub fn train_count(&self) -> usize {
-        let val = (self.images as f64 * f64::from(self.val_fraction)).round() as usize;
-        self.images - val.min(self.images)
+        crate::synthetic::train_count(self.images, self.val_fraction)
     }
 }
 
@@ -145,11 +136,7 @@ impl SyntheticObb {
     /// The `split` part of the dataset. The test split is empty.
     pub fn new(cfg: SyntheticObbConfig, split: Split) -> Result<Self> {
         let kinds = cfg.kinds()?;
-        let range = match split {
-            Split::Train => 0..cfg.train_count(),
-            Split::Val => cfg.train_count()..cfg.images,
-            Split::Test => cfg.images..cfg.images,
-        };
+        let range = crate::synthetic::split_range(cfg.images, cfg.val_fraction, split);
         Ok(SyntheticObb { cfg, kinds, range })
     }
 }

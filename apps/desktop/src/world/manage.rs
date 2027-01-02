@@ -293,12 +293,7 @@ impl FoloApp {
         else {
             return;
         };
-        if self
-            .cloud
-            .connections
-            .ready()
-            .is_some_and(|l| !l.iter().any(|c| c.id == conn && c.status == CloudConnectionStatus::Ok))
-        {
+        if self.cloud_connection_bad(&conn) {
             if let Some(f) = self.world.new_run_form.as_mut() {
                 (f.run_on, f.offer) = (None, None);
             }

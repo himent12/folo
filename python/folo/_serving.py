@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from ._ffi import _require_int
 from .errors import _invalid_config
 
 Dim = Union[int, str]
@@ -61,9 +62,7 @@ def _triton_tensor(tensor: TensorSpec, *, batched: bool) -> str:
 
 
 def _positive(name: str, value: Any, *, zero: bool = False) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < (0 if zero else 1):
-        raise _invalid_config(f"{name} must be an integer of at least {0 if zero else 1}, got {value!r}")
-    return value
+    return _require_int(value, name, least=0 if zero else 1)
 
 
 def triton_config(

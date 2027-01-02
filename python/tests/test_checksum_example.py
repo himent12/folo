@@ -17,8 +17,7 @@ class TestChecksumExample(unittest.TestCase):
             for code in re.findall(r"^```python\n(.*?)^```", PAGE.read_text(encoding="utf-8"), re.M | re.S)
             if "data_crc32" in code
         )
-        self.folder = _helpers.make_temp_dir("checksum-example")
-        self.addCleanup(_helpers.remove_temp_dir, self.folder)
+        self.folder = _helpers.temp_dir(self, "checksum-example")
 
     def new_values(self, changed: bytes) -> dict:
         """What the example writes for the checkpoint ``changed``."""
@@ -26,27 +25,23 @@ class TestChecksumExample(unittest.TestCase):
         subprocess.run([sys.executable, "-c", self.example], cwd=self.folder, check=True, timeout=60)
         return json.loads(_helpers.read_folo(self.folder / "new.folo")[0]["folo.train"])
 
+    def _pack(self, tensors: dict, data: bytes) -> bytes:
+        header = json.dumps({"__metadata__": {"folo.train": json.dumps({"epochs": 1, "data_crc32": 1, "ema_crc32": 2})}, **tensors}).encode()
+        return struct.pack("<Q", len(header)) + header + data
+
     def test_the_value_of_removed_averaged_weights_goes_too(self) -> None:
-        train = {"epochs": 1, "data_crc32": 1, "ema_crc32": 2}
-        tensors = {"a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}
-        header = json.dumps({"__metadata__": {"folo.train": json.dumps(train)}, **tensors}).encode()
-        new = self.new_values(struct.pack("<Q", len(header)) + header + b"1234")
+        new = self.new_values(self._pack({"a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}, b"1234"))
         self.assertEqual(new, {"epochs": 1, "data_crc32": zlib.crc32(b"1234")})
 
     def test_averaged_weights_checksum_follows_offset_order(self) -> None:
-        train = {"epochs": 1, "data_crc32": 1, "ema_crc32": 2}
         tensors = {
             "ema.b": {"dtype": "F32", "shape": [1], "data_offsets": [8, 12]},
             "a": {"dtype": "F32", "shape": [1], "data_offsets": [4, 8]},
             "ema.a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
         }
         data = b"aaaaXXXXbbbb"
-        header = json.dumps({"__metadata__": {"folo.train": json.dumps(train)}, **tensors}).encode()
-        new = self.new_values(struct.pack("<Q", len(header)) + header + data)
-        self.assertEqual(
-            new,
-            {"epochs": 1, "data_crc32": zlib.crc32(data), "ema_crc32": zlib.crc32(b"aaaabbbb")},
-        )
+        new = self.new_values(self._pack(tensors, data))
+        self.assertEqual(new, {"epochs": 1, "data_crc32": zlib.crc32(data), "ema_crc32": zlib.crc32(b"aaaabbbb")})
 
     @_helpers.needs_library
     def test_a_run_starts_from_a_changed_checkpoint_after_the_example(self) -> None:

@@ -9,10 +9,11 @@ use folo_core::{DType, Tensor, no_grad};
 use folo_gpu::{BiasAct, try_bias_act, try_bias_mask_softmax};
 
 use crate::{
-    PoisonGuard, TEST_LOCK, assert_all_finite, assert_all_zero, assert_close, assert_modified_in_place,
-    assert_nan_pattern_matches, assert_ops, assert_plan_replays, assert_registered, check_grad,
-    check_unscaled_grads, f32_bits, f32s, gpu_finite_diff_sampled, leaf, measure_vram_delta, op_names,
-    private_dev, private_no_f16_dev, randn, rounded, rounded_leaf, to_dev, to_f32_t, trace_ops, zeros_on,
+    PoisonGuard, TEST_LOCK, assert_all_finite, assert_all_zero, assert_close, assert_deterministic,
+    assert_modified_in_place, assert_nan_pattern_matches, assert_ops, assert_plan_replays, assert_registered,
+    assert_vram_less, check_grad, check_named_grads, check_unscaled_grads, f32_bits, f32s,
+    gpu_finite_diff_sampled, leaf, maybe_leaf, maybe_leaf_cpu, op_names, private_dev, private_no_f16_dev,
+    randn, randn_s, rounded, rounded_leaf, to_dev, to_f32_t, trace_ops, zeros_on,
 };
 
 fn unfused_bias_act(x: &Tensor, bias: Option<&Tensor>, act: BiasAct, out_dt: DType) -> Tensor {
@@ -66,9 +67,8 @@ fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
     for (si, &(label, shape)) in shapes.iter().enumerate() {
         let d = *shape.last().unwrap();
         let seed = 16000 + si as u64 * 31;
-        let x_c = randn(shape, seed).mul_scalar(0.9).unwrap();
-        let b_c = randn(&[d], seed + 1).mul_scalar(0.3).unwrap();
-        let g_c = randn(shape, seed + 2).mul_scalar(0.35).unwrap();
+        let (x_c, b_c, g_c) =
+            (randn_s(shape, seed, 0.9), randn_s(&[d], seed + 1, 0.3), randn_s(shape, seed + 2, 0.35));
 
         for &act in &[BiasAct::Gelu, BiasAct::Silu] {
             for &(mlbl, x_dt, b_dt, y_dt) in &modes {
@@ -96,10 +96,15 @@ fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
                 assert_close(&yg, &yr, atol, rtol, &format!("ba fwd {act:?} {label} {mlbl}"));
 
                 let g_got = yg.backward_with(&gg_up).unwrap();
-                assert_eq!(g_got.get(&xg).unwrap().dtype(), x_dt);
-                assert_eq!(g_got.get(&bg).unwrap().dtype(), b_dt);
-                check_grad(&g_got, &g_ref, &xg, &xr, atol, rtol, &format!("ba dx {act:?} {label} {mlbl}"));
-                check_grad(&g_got, &g_ref, &bg, &br, atol, rtol, &format!("ba db {act:?} {label} {mlbl}"));
+                assert_eq!((g_got.get(&xg).unwrap().dtype(), g_got.get(&bg).unwrap().dtype()), (x_dt, b_dt));
+                check_named_grads(
+                    &g_got,
+                    &g_ref,
+                    &[("dx", &xg, &xr), ("db", &bg, &br)],
+                    atol,
+                    rtol,
+                    &format!("ba {act:?} {label} {mlbl}"),
+                );
             }
         }
     }
@@ -107,22 +112,19 @@ fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
     // 2. Partial-grad subsets, bias=None, and non-contiguous strided views.
     {
         let (b, s, d) = (2usize, 6usize, 32usize);
-        let x_c = randn(&[b, s, d], 16401).mul_scalar(0.7).unwrap();
-        let b_c = randn(&[d], 16402).mul_scalar(0.3).unwrap();
-        let g_c = randn(&[b, s, d], 16403).mul_scalar(0.4).unwrap();
+        let (x_c, b_c, g_c) =
+            (randn_s(&[b, s, d], 16401, 0.7), randn_s(&[d], 16402, 0.3), randn_s(&[b, s, d], 16403, 0.4));
         let g_g = to_dev(&g_c, dev, DType::F32);
-        let mk_g = |t: &Tensor, req: bool| {
-            let g = to_dev(t, dev, DType::F32);
-            if req { g.requires_grad_() } else { g }
-        };
-        let mk_c = |t: &Tensor, req: bool| if req { t.detach().requires_grad_() } else { t.detach() };
 
         for &act in &[BiasAct::Gelu, BiasAct::Silu] {
             for (rx, rb, has_b) in
                 [(true, false, true), (true, false, false), (false, true, true), (false, false, true)]
             {
-                let (xg, bg) = (mk_g(&x_c, rx), has_b.then(|| mk_g(&b_c, rb)));
-                let (xr, br) = (mk_c(&x_c, rx), has_b.then(|| mk_c(&b_c, rb)));
+                let (xg, bg) = (
+                    maybe_leaf(&x_c, dev, DType::F32, rx),
+                    has_b.then(|| maybe_leaf(&b_c, dev, DType::F32, rb)),
+                );
+                let (xr, br) = (maybe_leaf_cpu(&x_c, rx), has_b.then(|| maybe_leaf_cpu(&b_c, rb)));
                 let yr = unfused_bias_act(&xr, br.as_ref(), act, DType::F32);
                 let yg = try_bias_act(&xg, bg.as_ref(), act, DType::F32).unwrap().unwrap();
                 assert_close(&yg, &yr, 1e-4, 1e-4, "sub ba fwd");
@@ -132,12 +134,8 @@ fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
                 }
                 let gr = yr.backward_with(&g_c).unwrap();
                 let (gg, bwd_ops) = trace_ops(&ctx, || yg.backward_with(&g_g).unwrap());
-                let names = op_names(&bwd_ops);
-                if rx && !rb {
-                    assert_eq!(names, vec!["bias_act_bwd_dx"], "dx-only should use bias_act_bwd_dx");
-                } else {
-                    assert_eq!(names, vec!["bias_act_bwd"], "small db should use single bias_act_bwd");
-                }
+                let want = if rx && !rb { "bias_act_bwd_dx" } else { "bias_act_bwd" };
+                assert_eq!(op_names(&bwd_ops), vec![want]);
                 if rx {
                     check_grad(&gg, &gr, &xg, &xr, 2e-4, 2e-4, "sub ba dx");
                 } else {
@@ -152,10 +150,9 @@ fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
         }
 
         // Non-contiguous offset + transposed input view.
-        let wide_c = randn(&[3, 10, 24], 16420).mul_scalar(0.6).unwrap();
-        let x_nc_c = wide_c.narrow(0, 1, 2).unwrap().transpose(1, 2).unwrap();
-        let b_nc_c = randn(&[10], 16421).mul_scalar(0.3).unwrap();
-        let x_nc_r = x_nc_c.detach().requires_grad_();
+        let wide_c = randn_s(&[3, 10, 24], 16420, 0.6);
+        let x_nc_r = wide_c.narrow(0, 1, 2).unwrap().transpose(1, 2).unwrap().detach().requires_grad_();
+        let b_nc_c = randn_s(&[10], 16421, 0.3);
         let b_nc_r = b_nc_c.detach().requires_grad_();
         let y_nc_r = unfused_bias_act(&x_nc_r, Some(&b_nc_r), BiasAct::Gelu, DType::F32);
         let g_nc_r = y_nc_r.mul(&y_nc_r).unwrap().sum_all().unwrap().backward().unwrap();
@@ -166,8 +163,14 @@ fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
         let y_nc_g = try_bias_act(&x_nc_g, Some(&b_nc_g), BiasAct::Gelu, DType::F32).unwrap().unwrap();
         assert_close(&y_nc_g, &y_nc_r, 1e-4, 1e-4, "non-contiguous ba fwd");
         let g_nc_g = y_nc_g.mul(&y_nc_g).unwrap().sum_all().unwrap().backward().unwrap();
-        check_grad(&g_nc_g, &g_nc_r, &x_nc_g, &x_nc_r, 2e-4, 2e-4, "non-contiguous ba dx");
-        check_grad(&g_nc_g, &g_nc_r, &b_nc_g, &b_nc_r, 2e-4, 2e-4, "non-contiguous ba db");
+        check_named_grads(
+            &g_nc_g,
+            &g_nc_r,
+            &[("dx", &x_nc_g, &x_nc_r), ("db", &b_nc_g, &b_nc_r)],
+            2e-4,
+            2e-4,
+            "non-contiguous ba",
+        );
     }
 
     // 3. GPU finite-difference checks (GELU & SiLU, vec4 & odd scalar).
@@ -177,10 +180,9 @@ fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
         ("fd silu vec4", [2, 4, 12], BiasAct::Silu),
         ("fd silu odd", [2, 3, 9], BiasAct::Silu),
     ] {
-        let x0 = to_dev(&randn(&shape, 16500 + act.code() as u64).mul_scalar(0.8).unwrap(), dev, DType::F32);
-        let b0 =
-            to_dev(&randn(&[shape[2]], 16510 + act.code() as u64).mul_scalar(0.4).unwrap(), dev, DType::F32);
-        let w = to_dev(&randn(&shape, 16520).mul_scalar(0.5).unwrap(), dev, DType::F32);
+        let x0 = to_dev(&randn_s(&shape, 16500 + act.code() as u64, 0.8), dev, DType::F32);
+        let b0 = to_dev(&randn_s(&[shape[2]], 16510 + act.code() as u64, 0.4), dev, DType::F32);
+        let w = to_dev(&randn_s(&shape, 16520, 0.5), dev, DType::F32);
         gpu_finite_diff_sampled(
             &[x0, b0],
             |xs| try_bias_act(&xs[0], Some(&xs[1]), act, DType::F32).unwrap().unwrap().mul(&w).unwrap(),
@@ -197,9 +199,11 @@ fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
             ("scaler gelu F16->F16", BiasAct::Gelu, DType::F16),
             ("scaler silu F16->F32", BiasAct::Silu, DType::F32),
         ] {
-            let x_c = randn(&[2, 16, 64], 16601).mul_scalar(0.6).unwrap();
-            let b_c = randn(&[64], 16602).mul_scalar(0.2).unwrap();
-            let g_c = randn(&[2, 16, 64], 16603).mul_scalar(0.25).unwrap();
+            let (x_c, b_c, g_c) = (
+                randn_s(&[2, 16, 64], 16601, 0.6),
+                randn_s(&[64], 16602, 0.2),
+                randn_s(&[2, 16, 64], 16603, 0.25),
+            );
             let (xr, br) = (rounded_leaf(&x_c, DType::F16), rounded_leaf(&b_c, DType::F32));
             let gr =
                 unfused_bias_act(&xr, Some(&br), act, out_dt).backward_with(&rounded(&g_c, out_dt)).unwrap();
@@ -291,39 +295,47 @@ fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
     {
         let shape = [1usize, 1604, 1536];
         let x_dt = if has_f16 { DType::F16 } else { DType::F32 };
-        let x_b = to_dev(&randn(&shape, 16801).mul_scalar(0.6).unwrap(), dev, x_dt);
-        let b_b = to_dev(&randn(&[1536], 16802).mul_scalar(0.2).unwrap(), dev, DType::F32);
-        let go = to_dev(&randn(&shape, 16803).mul_scalar(0.3).unwrap(), dev, x_dt);
+        let x_b = to_dev(&randn_s(&shape, 16801, 0.6), dev, x_dt);
+        let b_b = to_dev(&randn_s(&[1536], 16802, 0.2), dev, DType::F32);
+        let go = to_dev(&randn_s(&shape, 16803, 0.3), dev, x_dt);
 
-        let run_step = || {
+        assert_deterministic(16, "bias_act split-K determinism", || {
             let (x, b) = (x_b.detach().requires_grad_(), b_b.detach().requires_grad_());
             let y = try_bias_act(&x, Some(&b), BiasAct::Gelu, x_dt).unwrap().unwrap();
             let gs = y.backward_with(&go).unwrap();
             (f32_bits(&y), f32_bits(gs.get(&x).unwrap()), f32_bits(gs.get(&b).unwrap()))
-        };
-        let ref_bits = run_step();
-        for rep in 1..16 {
-            assert_eq!(run_step(), ref_bits, "bias_act split-K determinism rep {rep}");
-        }
+        });
 
         let (x_tr, b_tr) = (x_b.detach().requires_grad_(), b_b.detach().requires_grad_());
         let y_tr = assert_ops(&ctx, &["bias_act_fwd"], "bias_act single fwd dispatch", || {
             try_bias_act(&x_tr, Some(&b_tr), BiasAct::Gelu, x_dt).unwrap().unwrap()
         });
-        let (_, bwd_ops) = trace_ops(&ctx, || y_tr.backward_with(&go).unwrap());
-        assert_eq!(op_names(&bwd_ops), vec!["bias_act_bwd", "split_col_sum_finish"]);
+        assert_ops(&ctx, &["bias_act_bwd", "split_col_sum_finish"], "bias_act bwd", || {
+            y_tr.backward_with(&go).unwrap()
+        });
 
-        let vram_unfused = measure_vram_delta(&ctx, || {
-            let (x, b) = (x_b.detach().requires_grad_(), b_b.detach().requires_grad_());
-            unfused_bias_act(&x, Some(&b), BiasAct::Gelu, x_dt)
-        });
-        let vram_fused = measure_vram_delta(&ctx, || {
-            let (x, b) = (x_b.detach().requires_grad_(), b_b.detach().requires_grad_());
-            try_bias_act(&x, Some(&b), BiasAct::Gelu, x_dt).unwrap().unwrap()
-        });
-        assert!(
-            vram_fused < vram_unfused,
-            "fused bias_act tape VRAM ({vram_fused}) must be < unfused ({vram_unfused})"
+        assert_vram_less(
+            &ctx,
+            1,
+            "fused bias_act tape VRAM",
+            || {
+                try_bias_act(
+                    &x_b.detach().requires_grad_(),
+                    Some(&b_b.detach().requires_grad_()),
+                    BiasAct::Gelu,
+                    x_dt,
+                )
+                .unwrap()
+                .unwrap()
+            },
+            || {
+                unfused_bias_act(
+                    &x_b.detach().requires_grad_(),
+                    Some(&b_b.detach().requires_grad_()),
+                    BiasAct::Gelu,
+                    x_dt,
+                )
+            },
         );
     }
 
@@ -513,26 +525,23 @@ fn bias_mask_softmax_parity_fd_plans_determinism_and_edges() {
     // 3. 16-replay bitwise determinism + single forward & single backward dispatch.
     {
         let sh = [2usize, 6, 32, 300];
-        let s_b = to_dev(&randn(&sh, 17401).mul_scalar(0.5).unwrap(), dev, DType::F32);
-        let b_b = to_dev(&randn(&sh, 17402).mul_scalar(0.5).unwrap(), dev, DType::F32);
-        let g_b = to_dev(&randn(&sh, 17403).mul_scalar(0.3).unwrap(), dev, DType::F32);
-        let run_step = || {
+        let (s_b, b_b, g_b) = (
+            to_dev(&randn_s(&sh, 17401, 0.5), dev, DType::F32),
+            to_dev(&randn_s(&sh, 17402, 0.5), dev, DType::F32),
+            to_dev(&randn_s(&sh, 17403, 0.3), dev, DType::F32),
+        );
+        assert_deterministic(16, "sbm determinism", || {
             let (s, b) = (s_b.detach().requires_grad_(), b_b.detach().requires_grad_());
             let y = try_bias_mask_softmax(&s, &b, None).unwrap().unwrap();
             let gs = y.backward_with(&g_b).unwrap();
             (f32_bits(&y), f32_bits(gs.get(&s).unwrap()), f32_bits(gs.get(&b).unwrap()))
-        };
-        let ref_bits = run_step();
-        for rep in 1..16 {
-            assert_eq!(run_step(), ref_bits, "sbm determinism rep {rep}");
-        }
+        });
 
         let (s_tr, b_tr) = (s_b.detach().requires_grad_(), b_b.detach().requires_grad_());
         let y_tr = assert_ops(&ctx, &["softmax_bias_mask_fwd"], "sbm single fwd dispatch", || {
             try_bias_mask_softmax(&s_tr, &b_tr, None).unwrap().unwrap()
         });
-        let (_, bwd_ops) = trace_ops(&ctx, || y_tr.backward_with(&g_b).unwrap());
-        assert_eq!(op_names(&bwd_ops), vec!["softmax_bwd_rows"]);
+        assert_ops(&ctx, &["softmax_bwd_rows"], "sbm bwd", || y_tr.backward_with(&g_b).unwrap());
     }
 
     assert_registered(&ctx, "bias_mask_softmax");

@@ -101,14 +101,19 @@ fn fmt_signed(delta: f32, d: usize) -> String {
     }
 }
 
-/// Formats a signed 3-decimal delta (`+0.042`, `-0.018`, `0.000`).
-pub fn fmt_signed_delta(delta: f32) -> String {
-    fmt_signed(delta, 3)
-}
-
-/// Formats a signed 2-decimal delta (`+0.04`, `-0.02`, `0.00`).
-pub fn fmt_signed_delta2(delta: f32) -> String {
-    fmt_signed(delta, 2)
+crate::impl_fns! {
+    /// Formats a signed 3-decimal delta (`+0.042`, `-0.018`, `0.000`).
+    pub fn fmt_signed_delta(delta: f32) -> String => fmt_signed(delta, 3);
+    /// Formats a signed 2-decimal delta (`+0.04`, `-0.02`, `0.00`).
+    pub fn fmt_signed_delta2(delta: f32) -> String => fmt_signed(delta, 2);
+    fn slug_part(raw: &str, max_chars: usize) -> String => crate::screens::kit::slugify(raw, max_chars, "model");
+    fn head_label(h: Head) -> &'static str => if h == Head::O2o { "end-to-end (o2o)" } else { "NMS (o2m)" };
+    /// Builds an RFC 4180 CRLF CSV comparing `models` side by side (summary metrics + per-class AP
+    /// deltas vs baseline slot 0). Every row has identical column count and formula-injection protection.
+    pub(super) fn build_model_compare_csv(models: &[&Model], archs: &[ModelArch], comparison: &Comparison) -> String => build_compare_report(false, models, archs, comparison);
+    /// Builds a GitHub-Flavored Markdown comparison report (summary metrics table + per-class AP50-95
+    /// and AP50 delta tables vs baseline slot 0).
+    pub(super) fn build_model_compare_markdown(models: &[&Model], archs: &[ModelArch], comparison: &Comparison) -> String => build_compare_report(true, models, archs, comparison);
 }
 
 fn fmt_metric_cells(vals: &[Option<f32>], d: usize, md: bool, comparable: Option<&[bool]>) -> Vec<String> {
@@ -152,10 +157,6 @@ fn compare_header(lead: &[&str], models: &[&Model], delta_sfx: &str) -> Vec<Stri
     hdr
 }
 
-fn slug_part(raw: &str, max_chars: usize) -> String {
-    crate::screens::kit::slugify(raw, max_chars, "model")
-}
-
 /// Suggested filename for a model comparison export (`<m0>-vs-<m1>-compare.<ext>`).
 pub fn model_compare_filename(models: &[&Model], ext: &str) -> String {
     match models {
@@ -169,10 +170,6 @@ pub fn model_compare_filename(models: &[&Model], ext: &str) -> String {
             rest.len()
         ),
     }
-}
-
-fn head_label(h: Head) -> &'static str {
-    if h == Head::O2o { "end-to-end (o2o)" } else { "NMS (o2m)" }
 }
 
 fn csv_row(out: &mut String, cols: &[String], numeric_from: usize) {
@@ -297,24 +294,4 @@ fn build_compare_report(md: bool, models: &[&Model], archs: &[ModelArch], compar
         }
     }
     out
-}
-
-/// Builds an RFC 4180 CRLF CSV comparing `models` side by side (summary metrics + per-class AP
-/// deltas vs baseline slot 0). Every row has identical column count and formula-injection protection.
-pub(super) fn build_model_compare_csv(
-    models: &[&Model],
-    archs: &[ModelArch],
-    comparison: &Comparison,
-) -> String {
-    build_compare_report(false, models, archs, comparison)
-}
-
-/// Builds a GitHub-Flavored Markdown comparison report (summary metrics table + per-class AP50-95
-/// and AP50 delta tables vs baseline slot 0).
-pub(super) fn build_model_compare_markdown(
-    models: &[&Model],
-    archs: &[ModelArch],
-    comparison: &Comparison,
-) -> String {
-    build_compare_report(true, models, archs, comparison)
 }

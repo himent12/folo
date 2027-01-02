@@ -29,7 +29,7 @@ use crate::store::{SseFrame, Store};
 use super::{
     DEFAULT_LOG_LINES, LogsParams, MAX_LOG_LINES, MAX_UPLOAD_BYTES, Path1, Path2, St, bad_query, blocking,
     clamp_limit, clamp_thumb, created, deserialize_err, field_err, invalid_body, is_multipart, json,
-    resync_sse_frames, serve_image, sse_response,
+    parse_query_enum, resync_sse_frames, serve_image, sse_response,
 };
 
 pub(super) fn routes() -> Router<AppState> {
@@ -176,27 +176,24 @@ async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Re
 /// Parses a JSON array of [`UploadImageMeta`] with streaming entry, per-image box, and total box
 /// bounds so malformed or amplified payloads fail immediately before allocating unbounded structures.
 fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
+    use crate::label::{MAX_IMAGES, prompt::MAX_BOXES};
     use serde::de::{
         DeserializeSeed, Deserializer, Error as DeError, IgnoredAny, MapAccess, SeqAccess, Visitor,
     };
+    type DeRes<T, E> = std::result::Result<T, E>;
+    type Fmt<'a> = std::fmt::Formatter<'a>;
 
     struct BoundedBoxes<'a>(&'a mut usize);
     impl<'de> Visitor<'de> for BoundedBoxes<'_> {
         type Value = Vec<folo_api::BBox>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "a JSON array of at most {} boxes", crate::label::prompt::MAX_BOXES)
+        fn expecting(&self, f: &mut Fmt<'_>) -> std::fmt::Result {
+            write!(f, "a JSON array of at most {MAX_BOXES} boxes")
         }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
-            let cap = seq.size_hint().unwrap_or(0).min(crate::label::prompt::MAX_BOXES.min(*self.0));
-            let mut out = Vec::with_capacity(cap);
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> DeRes<Self::Value, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_BOXES.min(*self.0)));
             while let Some(b) = seq.next_element::<folo_api::BBox>()? {
-                if out.len() >= crate::label::prompt::MAX_BOXES {
-                    return Err(A::Error::custom(format!(
-                        "an image takes at most {} boxes",
-                        crate::label::prompt::MAX_BOXES
-                    )));
+                if out.len() >= MAX_BOXES {
+                    return Err(A::Error::custom(format!("an image takes at most {MAX_BOXES} boxes")));
                 }
                 if *self.0 == 0 {
                     return Err(A::Error::custom(format!(
@@ -213,25 +210,25 @@ fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
     struct OptBoxes<'a>(&'a mut usize);
     impl<'de> DeserializeSeed<'de> for OptBoxes<'_> {
         type Value = Option<Vec<folo_api::BBox>>;
-        fn deserialize<D: Deserializer<'de>>(self, de: D) -> std::result::Result<Self::Value, D::Error> {
+        fn deserialize<D: Deserializer<'de>>(self, de: D) -> DeRes<Self::Value, D::Error> {
             de.deserialize_option(self)
         }
     }
     impl<'de> Visitor<'de> for OptBoxes<'_> {
         type Value = Option<Vec<folo_api::BBox>>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "null or a JSON array of boxes")
+        fn expecting(&self, f: &mut Fmt<'_>) -> std::fmt::Result {
+            f.write_str("null or a JSON array of boxes")
         }
-        fn visit_none<E: DeError>(self) -> std::result::Result<Self::Value, E> {
+        fn visit_none<E: DeError>(self) -> DeRes<Self::Value, E> {
             Ok(None)
         }
-        fn visit_unit<E: DeError>(self) -> std::result::Result<Self::Value, E> {
+        fn visit_unit<E: DeError>(self) -> DeRes<Self::Value, E> {
             Ok(None)
         }
-        fn visit_some<D: Deserializer<'de>>(self, de: D) -> std::result::Result<Self::Value, D::Error> {
+        fn visit_some<D: Deserializer<'de>>(self, de: D) -> DeRes<Self::Value, D::Error> {
             de.deserialize_seq(BoundedBoxes(self.0)).map(Some)
         }
-        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<Self::Value, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> DeRes<Self::Value, A::Error> {
             BoundedBoxes(self.0).visit_seq(seq).map(Some)
         }
     }
@@ -239,16 +236,16 @@ fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
     struct EntrySeed<'a>(&'a mut usize);
     impl<'de> DeserializeSeed<'de> for EntrySeed<'_> {
         type Value = UploadImageMeta;
-        fn deserialize<D: Deserializer<'de>>(self, de: D) -> std::result::Result<Self::Value, D::Error> {
+        fn deserialize<D: Deserializer<'de>>(self, de: D) -> DeRes<Self::Value, D::Error> {
             de.deserialize_map(self)
         }
     }
     impl<'de> Visitor<'de> for EntrySeed<'_> {
         type Value = UploadImageMeta;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn expecting(&self, f: &mut Fmt<'_>) -> std::fmt::Result {
             f.write_str("an UploadImageMeta JSON object")
         }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> DeRes<Self::Value, A::Error> {
             let (mut file, mut provenance, mut boxes) = (None, None, None);
             while let Some(key) = map.next_key::<String>()? {
                 match key.as_str() {
@@ -276,18 +273,15 @@ fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
     struct MetaVec;
     impl<'de> Visitor<'de> for MetaVec {
         type Value = Vec<UploadImageMeta>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "a JSON array of at most {} UploadImageMeta entries", crate::label::MAX_IMAGES)
+        fn expecting(&self, f: &mut Fmt<'_>) -> std::fmt::Result {
+            write!(f, "a JSON array of at most {MAX_IMAGES} UploadImageMeta entries")
         }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
-            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(crate::label::MAX_IMAGES));
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> DeRes<Self::Value, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_IMAGES));
             let mut remaining_boxes = MAX_META_TOTAL_BOXES;
             while let Some(entry) = seq.next_element_seed(EntrySeed(&mut remaining_boxes))? {
-                if out.len() >= crate::label::MAX_IMAGES {
-                    return Err(A::Error::custom(format!(
-                        "meta holds at most {} entries",
-                        crate::label::MAX_IMAGES
-                    )));
+                if out.len() >= MAX_IMAGES {
+                    return Err(A::Error::custom(format!("meta holds at most {MAX_IMAGES} entries")));
                 }
                 out.push(entry);
             }
@@ -405,16 +399,12 @@ async fn label_images(
     ApiPath(id): Path1,
     ApiQuery(p): ApiQuery<LabelImagesParams>,
 ) -> Result<Response> {
-    let status = p
-        .status
-        .as_deref()
-        .map(|s| {
-            LabelImageStatus::parse(s).ok_or_else(|| {
-                bad_query(format!("unknown image status '{s}'"))
-                    .hint("status is one of pending, labeling, labeled, failed")
-            })
-        })
-        .transpose()?;
+    let status = parse_query_enum(
+        p.status.as_deref(),
+        "image status",
+        "status is one of pending, labeling, labeled, failed",
+        LabelImageStatus::parse,
+    )?;
     let ids =
         p.ids.map(|s| s.split(',').map(str::trim).filter(|i| !i.is_empty()).map(String::from).collect());
     let q = crate::label::LabelImageQuery {

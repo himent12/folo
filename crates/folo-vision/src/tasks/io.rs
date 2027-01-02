@@ -1,9 +1,16 @@
 //! `.folo` files of the task models (docs/FORMAT.md, Non-detection files).
 
-use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, ModelConfig, TaskKind};
-use folo_nn::{Error, Result};
+use std::path::Path;
+
+use folo_nn::io::{
+    CustomMetadata, FileKind, FileMetadata, FloatDType, FoloFile, LoadOptions, ModelConfig, Purpose,
+    TaskKind, export_module_any,
+};
+use folo_nn::{Error, Module, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+use crate::model::copy_named_tensors;
 
 /// The `folo.config` object of a task model: what a detection file keeps in `folo.arch`, `folo.classes` and
 /// `folo.imgsz`, the config of the detector whose backbone it uses, and the task's own settings `E`.
@@ -89,4 +96,42 @@ pub(crate) fn check_classes(classes: &[String], n: usize) -> Result<()> {
         return Err(Error::Invalid(format!("the model has {n} classes, got {} names", classes.len())));
     }
     Ok(())
+}
+
+/// Fuses `model` if `file` is fused, strictly loads weights, and switches to eval mode for inference.
+pub(crate) fn finalize_from_file<M: Module>(
+    file: &FoloFile,
+    purpose: Purpose,
+    mut model: M,
+    fuse: impl FnOnce(&mut M) -> Result<()>,
+) -> Result<M> {
+    if file.file_metadata().fused() {
+        fuse(&mut model)?;
+    }
+    file.load(&model, &LoadOptions::strict(purpose))?;
+    if purpose == Purpose::Inference {
+        model.eval();
+    }
+    Ok(model)
+}
+
+/// Build a fused `F32` CPU copy of `model` and write it as an exported `.folo` file in `dtype`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_fused<M: Module>(
+    model: &M,
+    is_fused: bool,
+    context: &str,
+    twin: impl FnOnce(&M) -> Result<M>,
+    mut fuse: impl FnMut(&mut M) -> Result<()>,
+    metadata: impl FnOnce(&M) -> Result<FileMetadata>,
+    path: impl AsRef<Path>,
+    dtype: FloatDType,
+) -> Result<()> {
+    let mut copy = twin(model)?;
+    if is_fused {
+        fuse(&mut copy)?;
+    }
+    copy_named_tensors(model, &copy, context, true)?;
+    fuse(&mut copy)?;
+    export_module_any(path, &metadata(&copy)?, &copy, dtype, false)
 }

@@ -18,7 +18,7 @@ use crate::export::onnx::proto::Dim;
 use crate::export::onnx::{DynamicAxes, OnnxOptions};
 use crate::model::v2::FoloV2Config;
 use crate::model::{Detector, HeadMode};
-use crate::task_head::tests::{assert_same, configs, random_images, randomize};
+use crate::task_head::tests::{assert_grad_norms_close, assert_same, configs, random_images, randomize};
 use crate::test_util::{f32v, test_gpu_context};
 
 const RANGE: DepthRange = DepthRange { min_depth: 0.5, max_depth: 12.0 };
@@ -636,13 +636,7 @@ fn check_step(cfg: &ModelConfig) {
     m.to_device(device).unwrap();
     let (on_gpu, got) = run(&m, device);
     assert!((on_gpu - loss).abs() < 1e-3 * loss, "{on_gpu} is not {loss}");
-    let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|x| x * x).sum::<f32>().sqrt();
-    let noise = 1e-5 * norm(&mut want.iter().flat_map(|(_, g)| g.iter().copied()));
-    for ((name, want), (_, got)) in want.iter().zip(&got) {
-        let off = norm(&mut got.iter().zip(want).map(|(a, b)| a - b));
-        let size = norm(&mut want.iter().copied());
-        assert!(off <= 2e-2 * size + noise, "{name}: gradient off by {off} of {size}");
-    }
+    assert_grad_norms_close(&got, &want, 2e-2, 1e-5);
     let cfg = DepthTrainConfig { batch: 2, nbs: 2, epochs: 1, ..overfit_config() };
     let mut trainer = DepthTrainer::new(m, Default::default(), cfg, 2).unwrap();
     let loss = trainer.step(batch.clone()).unwrap();

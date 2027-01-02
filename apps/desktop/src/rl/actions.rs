@@ -57,25 +57,17 @@ impl FoloApp {
         req: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static,
         done: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static,
     ) {
-        let epoch = self.rl.epoch;
-        self.fetch(cx, req, move |this, r, cx| {
-            if this.rl.epoch == epoch {
-                done(this, r, cx);
-            }
-        });
+        self.fetch_epoch(|a| a.rl.epoch, cx, req, done);
     }
 
     fn rl_fetch_if_needed<T: Send + 'static>(
         &mut self,
-        slot: fn(&mut RlState) -> &mut Load<T>,
+        slot: fn(&mut Self) -> &mut Load<T>,
         req: fn(&dyn Backend) -> ApiResult<T>,
         done: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        if slot(&mut self.rl).needs_fetch() {
-            *slot(&mut self.rl) = Load::Loading;
-            self.fetch_rl(cx, req, done);
-        }
+        self.fetch_slot_epoch(|a| a.rl.epoch, slot, req, done, cx);
     }
 
     fn rl_busy_op<T: Send + 'static>(
@@ -102,25 +94,15 @@ impl FoloApp {
 
     /// Drops cached RL state, closes any SSE stream, and releases preview textures.
     pub fn clear_rl(&mut self, cx: &mut Cx<'_>) {
-        let textures = self.rl.take_textures();
-        if !textures.is_empty() {
-            cx.defer(move |cx| {
-                for img in textures {
-                    cx.drop_image(img, None);
-                }
-            });
-        }
+        crate::app::drop_textures(self.rl.take_textures(), cx);
         self.rl = RlState { epoch: self.rl.epoch + 1, tab: self.rl.tab, ..Default::default() };
     }
 
     /// Picks the first available coding agent if the current selection is unavailable.
     pub(crate) fn sync_default_rl_agent(&mut self, agents: &[LabelAgent]) {
-        let cur_ok = agents.iter().any(|a| a.id == self.rl.agent_id && a.available);
-        if !cur_ok && let Some(first) = agents.iter().find(|a| a.available).or_else(|| agents.first()) {
-            self.rl.agent_id = first.id;
-            self.rl.model_idx = 0;
-            self.rl.effort = first.default_effort;
-            self.rl.fast = false;
+        if let Some(first) = crate::screens::kit::pick_default_agent(agents, Some(self.rl.agent_id)) {
+            (self.rl.agent_id, self.rl.model_idx, self.rl.effort, self.rl.fast) =
+                (first.id, 0, first.default_effort, false);
         }
     }
 
@@ -130,7 +112,7 @@ impl FoloApp {
             return;
         }
         self.rl_fetch_if_needed(
-            |s| &mut s.agents,
+            |a| &mut a.rl.agents,
             Backend::rl_agents,
             |this, r, _| {
                 if let Ok(list) = &r {
@@ -141,7 +123,7 @@ impl FoloApp {
             cx,
         );
         self.rl_fetch_if_needed(
-            |s| &mut s.base_models,
+            |a| &mut a.rl.base_models,
             Backend::rl_base_models,
             |this, r, _| {
                 if let Ok(list) = &r
@@ -158,7 +140,7 @@ impl FoloApp {
         );
         if self.rl.envs.needs_fetch() {
             self.rl_fetch_if_needed(
-                |s| &mut s.envs,
+                |a| &mut a.rl.envs,
                 Backend::rl_envs,
                 |this, r, cx| {
                     let ids: Vec<String> =
@@ -191,7 +173,7 @@ impl FoloApp {
             }
         }
         self.rl_fetch_if_needed(
-            |s| &mut s.runs,
+            |a| &mut a.rl.runs,
             Backend::rl_runs,
             |this, r, cx| {
                 if let Ok(list) = &r
@@ -212,7 +194,7 @@ impl FoloApp {
             cx,
         );
         self.rl_fetch_if_needed(
-            |s| &mut s.policies,
+            |a| &mut a.rl.policies,
             Backend::rl_policies,
             |this, r, _| this.rl.policies = r.into(),
             cx,

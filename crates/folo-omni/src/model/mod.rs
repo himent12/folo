@@ -154,6 +154,22 @@ struct ObjectPriorEval {
     grounding: Option<(Tensor, Tensor)>,
 }
 
+pub(crate) fn delta_n3_from_prev(n3: &Tensor, prev_n3: Option<&Tensor>, caller: &str) -> Result<Tensor> {
+    match prev_n3 {
+        Some(prev) => {
+            let prev_c = ops::match_dtype(prev, n3.dtype())?;
+            ensure_omni!(
+                prev_c.dims() == n3.dims(),
+                "{caller}: prev_n3 shape {:?} != n3 shape {:?}",
+                prev_c.dims(),
+                n3.dims()
+            );
+            Ok(n3.sub(&prev_c)?)
+        }
+        None => Ok(Tensor::zeros_with(n3.dims(), n3.dtype(), n3.device())?),
+    }
+}
+
 impl FoloOmniModel {
     /// Construct and validate a new [`FoloOmniModel`] deterministically from `rng`.
     pub fn new(config: OmniModelConfig, rng: &mut Rng) -> Result<Self> {
@@ -528,19 +544,11 @@ impl FoloOmniModel {
             let pyr = self.encoder.forward_neck_inputs(&last_cast)?;
             drop(last_cast);
             let (neck, scene_vec) = self.neck.forward_into_inputs_opt(pyr, include_p2)?;
-            let delta_n3 = match prev_n3 {
-                Some(n3_prev) => {
-                    let n3_prev_c = ops::match_dtype(n3_prev, neck.n3.dtype())?;
-                    ensure_omni!(
-                        n3_prev_c.dims() == neck.n3.dims(),
-                        "FoloOmniModel::extract_perception_context_with_prev_n3: prev_n3 shape {:?} != n3 shape {:?}",
-                        n3_prev_c.dims(),
-                        neck.n3.dims()
-                    );
-                    neck.n3.sub(&n3_prev_c)?
-                }
-                None => Tensor::zeros_with(neck.n3.dims(), neck.n3.dtype(), neck.n3.device())?,
-            };
+            let delta_n3 = delta_n3_from_prev(
+                &neck.n3,
+                prev_n3,
+                "FoloOmniModel::extract_perception_context_with_prev_n3",
+            )?;
             (neck, delta_n3, scene_vec)
         };
 

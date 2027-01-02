@@ -244,7 +244,6 @@ export default function ImagesArea(props: {
 css`
   .area { display: grid; gap: var(--space-3); align-content: start; min-width: 0; }
   .lj-toolbar { position: sticky; top: var(--size-topbar); z-index: calc(var(--z-sticky) - 1); display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); margin: calc(var(--space-2) * -1) 0 0; padding: var(--space-2) 0; background: color-mix(in srgb, var(--bg-app) 92%, transparent); backdrop-filter: blur(8px); }
-  .spacer { flex: 1; }
   .lj-toolbar.compact { flex-wrap: nowrap; gap: var(--space-2); }
   .filters { display: flex; flex: 1; min-width: 0; gap: var(--space-2); }
   .filters.wrap { flex-wrap: wrap; }

@@ -3,11 +3,10 @@
 
 use folo_core::{DType as CoreDType, Result, Tensor};
 
-use super::bias_act::{is_gpu_float, prep_bwd_grad, wrap_param_grad};
 use super::convert::{Core, kdt};
 use super::storage::{OwnedDense, alloc_poison_min4, owned_dense_tensor};
 use super::tensor_from_buffer;
-use super::validate::{ctx_ready, storage_bytes_fit};
+use super::validate::{ctx_ready, is_gpu_float, prep_bwd_grad, storage_bytes_fit, wrap_param_grad};
 use crate::context::GpuContext;
 use crate::kernels::layer_norm::{Planes, norm_planes_backward, norm_planes_forward, planes_split_values};
 use crate::pool::GpuBuffer;

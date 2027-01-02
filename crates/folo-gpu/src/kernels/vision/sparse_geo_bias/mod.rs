@@ -16,12 +16,15 @@ mod shader;
 #[cfg(test)]
 mod tests;
 
-use super::fdr_mhc::{check_storage_buf_fit, check_u32_len};
+use super::fdr_mhc::{check_aligned_storage_fit, check_u32_len};
 use crate::DType;
 use crate::backend::{ctx_storage_limit, storage_fits_limit};
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
-use crate::kernels::{check_dtypes, check_storage_slots, prod, push_uz, spec_f16_flags};
+use crate::kernels::{
+    check_dtypes, check_no_rw_alias, check_no_rw_alias_opt, check_storage_slots, prod, push_uz,
+    spec_f16_flags,
+};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
@@ -151,38 +154,23 @@ fn check_geo_dims([b, n, h_geo, heads]: [usize; 4], op: &'static str) -> Result<
     Ok(GeoDims { boxes_elems, w1_elems, b1_elems, w2_elems, out_elems })
 }
 
-fn check_aligned_storage_fit(
+#[allow(clippy::too_many_arguments)]
+fn check_geo_common(
     ctx: &GpuContext,
-    buf: &wgpu::Buffer,
-    elems: usize,
-    dtype: DType,
-    label: &str,
-) -> Result<()> {
-    check_storage_buf_fit(ctx, buf, elems, dtype, false, label)?;
-    shape_error_if!(
-        !buf.size().is_multiple_of(4),
-        format!("{label}: storage buffer size {} must be a multiple of 4 bytes", buf.size())
-    );
-    Ok(())
-}
-
-fn check_no_alias(
+    boxes: &wgpu::Buffer,
+    w1: &wgpu::Buffer,
+    b1: &wgpu::Buffer,
+    w2: &wgpu::Buffer,
+    dims: [usize; 4],
+    [w1_dt, b1_dt, w2_dt]: [DType; 3],
     op: &'static str,
-    outputs: &[(&str, &wgpu::Buffer)],
-    inputs: &[(&str, &wgpu::Buffer)],
-) -> Result<()> {
-    for (i, &(oname, obuf)) in outputs.iter().enumerate() {
-        for &(other_name, other_buf) in &outputs[i + 1..] {
-            shape_error_if!(
-                obuf == other_buf,
-                format!("{op}: writable output `{oname}` aliases writable output `{other_name}`")
-            );
-        }
-        for &(iname, ibuf) in inputs {
-            shape_error_if!(obuf == ibuf, format!("{op}: writable output `{oname}` aliases input `{iname}`"));
-        }
-    }
-    Ok(())
+) -> Result<GeoDims> {
+    let d = check_geo_dims(dims, op)?;
+    check_aligned_storage_fit(ctx, boxes, d.boxes_elems, DType::F32, "boxes")?;
+    check_aligned_storage_fit(ctx, w1, d.w1_elems, w1_dt, "w1")?;
+    check_aligned_storage_fit(ctx, b1, d.b1_elems, b1_dt, "b1")?;
+    check_aligned_storage_fit(ctx, w2, d.w2_elems, w2_dt, "w2")?;
+    Ok(d)
 }
 
 /// Single-dispatch WebGPU-portable fused pairwise geometric relation bias forward:
@@ -202,13 +190,9 @@ pub fn sparse_geo_bias_fwd(
     const OP: &str = "sparse_geo_bias_fwd";
     check_storage_slots(ctx, 5, OP)?;
     check_dtypes(ctx, &[w1_dt, b1_dt, w2_dt], OP)?;
-    let d = check_geo_dims([b, n, h_geo, heads], OP)?;
-    check_aligned_storage_fit(ctx, boxes, d.boxes_elems, DType::F32, "sparse_geo_bias_fwd boxes")?;
-    check_aligned_storage_fit(ctx, w1, d.w1_elems, w1_dt, "sparse_geo_bias_fwd w1")?;
-    check_aligned_storage_fit(ctx, b1, d.b1_elems, b1_dt, "sparse_geo_bias_fwd b1")?;
-    check_aligned_storage_fit(ctx, w2, d.w2_elems, w2_dt, "sparse_geo_bias_fwd w2")?;
+    let d = check_geo_common(ctx, boxes, w1, b1, w2, [b, n, h_geo, heads], [w1_dt, b1_dt, w2_dt], OP)?;
     check_aligned_storage_fit(ctx, out, d.out_elems, DType::F32, "sparse_geo_bias_fwd out")?;
-    check_no_alias(OP, &[("out", out)], &[("boxes", boxes), ("w1", w1), ("b1", b1), ("w2", w2)])?;
+    check_no_rw_alias(&[boxes, w1, b1, w2], &[out], OP)?;
     if d.out_elems == 0 {
         return Ok(());
     }
@@ -243,18 +227,10 @@ pub fn sparse_geo_bias_bwd_boxes(
     const OP: &str = "sparse_geo_bias_bwd_boxes";
     check_storage_slots(ctx, 6, OP)?;
     check_dtypes(ctx, &[w1_dt, b1_dt, w2_dt, grad_dt], OP)?;
-    let d = check_geo_dims([b, n, h_geo, heads], OP)?;
-    check_aligned_storage_fit(ctx, boxes, d.boxes_elems, DType::F32, "sparse_geo_bias_bwd_boxes boxes")?;
-    check_aligned_storage_fit(ctx, w1, d.w1_elems, w1_dt, "sparse_geo_bias_bwd_boxes w1")?;
-    check_aligned_storage_fit(ctx, b1, d.b1_elems, b1_dt, "sparse_geo_bias_bwd_boxes b1")?;
-    check_aligned_storage_fit(ctx, w2, d.w2_elems, w2_dt, "sparse_geo_bias_bwd_boxes w2")?;
+    let d = check_geo_common(ctx, boxes, w1, b1, w2, [b, n, h_geo, heads], [w1_dt, b1_dt, w2_dt], OP)?;
     check_aligned_storage_fit(ctx, grad_out, d.out_elems, grad_dt, "sparse_geo_bias_bwd_boxes grad_out")?;
     check_aligned_storage_fit(ctx, d_boxes, d.boxes_elems, DType::F32, "sparse_geo_bias_bwd_boxes d_boxes")?;
-    check_no_alias(
-        OP,
-        &[("d_boxes", d_boxes)],
-        &[("boxes", boxes), ("w1", w1), ("b1", b1), ("w2", w2), ("grad_out", grad_out)],
-    )?;
+    check_no_rw_alias(&[boxes, w1, b1, w2, grad_out], &[d_boxes], OP)?;
     if d.out_elems == 0 {
         return Ok(());
     }
@@ -295,29 +271,21 @@ pub fn sparse_geo_bias_bwd_params(
     let (need_w1, need_b1, need_w2) = (d_w1.is_some(), d_b1.is_some(), d_w2.is_some());
     check_storage_slots(ctx, 6, OP)?;
     check_dtypes(ctx, &[w1_dt, b1_dt, w2_dt, grad_dt], OP)?;
-    let d = check_geo_dims([b, n, h_geo, heads], OP)?;
-    check_aligned_storage_fit(ctx, boxes, d.boxes_elems, DType::F32, "sparse_geo_bias_bwd_params boxes")?;
-    check_aligned_storage_fit(ctx, w1, d.w1_elems, w1_dt, "sparse_geo_bias_bwd_params w1")?;
-    check_aligned_storage_fit(ctx, b1, d.b1_elems, b1_dt, "sparse_geo_bias_bwd_params b1")?;
-    check_aligned_storage_fit(ctx, w2, d.w2_elems, w2_dt, "sparse_geo_bias_bwd_params w2")?;
+    let d = check_geo_common(ctx, boxes, w1, b1, w2, [b, n, h_geo, heads], [w1_dt, b1_dt, w2_dt], OP)?;
     check_aligned_storage_fit(ctx, grad_out, d.out_elems, grad_dt, "sparse_geo_bias_bwd_params grad_out")?;
-    let mut outputs = Vec::with_capacity(3);
     if let Some(buf) = d_w1 {
         check_aligned_storage_fit(ctx, buf, d.w1_elems, w1_dt, "sparse_geo_bias_bwd_params d_w1")?;
-        outputs.push(("d_w1", buf));
     }
     if let Some(buf) = d_b1 {
         check_aligned_storage_fit(ctx, buf, d.b1_elems, b1_dt, "sparse_geo_bias_bwd_params d_b1")?;
-        outputs.push(("d_b1", buf));
     }
     if let Some(buf) = d_w2 {
         check_aligned_storage_fit(ctx, buf, d.w2_elems, w2_dt, "sparse_geo_bias_bwd_params d_w2")?;
-        outputs.push(("d_w2", buf));
     }
-    check_no_alias(
+    check_no_rw_alias_opt(
+        &[Some(boxes), Some(w1), Some(b1), Some(w2), Some(grad_out)],
+        &[d_w1, d_b1, d_w2],
         OP,
-        &outputs,
-        &[("boxes", boxes), ("w1", w1), ("b1", b1), ("w2", w2), ("grad_out", grad_out)],
     )?;
     if !(need_w1 || need_b1 || need_w2) {
         return Ok(());

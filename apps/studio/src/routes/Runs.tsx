@@ -48,7 +48,7 @@ import SortHeader from '$lib/ui/SortHeader';
 import StatusBadge, { statusWord } from '$lib/ui/StatusBadge';
 import TableState from '$lib/ui/TableState';
 import { tooltip } from '$lib/ui/tooltip';
-import FirstStepAction, { firstStepHref, firstStepLabel, noDatasetsYet, refreshOnDatasetChange } from './firstStep';
+import FirstStepAction, { firstStepHref, firstStepLabel, useDatasets } from './firstStep';
 import { followNewDatasets } from './overview/newDatasets';
 import { focusInput, shallowEqual, tickingNow, useAnnounce, useFilterStatus, useSyncedList, usePhone, useSystem } from './routeUi';
 import Callout from './run/Callout';
@@ -78,8 +78,7 @@ const fetchRuns = (signal: AbortSignal) =>
 
 export default function Runs() {
   setCrumbs({ label: 'Runs' }); ownCreateAction();
-  const runs = new Resource(fetchRuns, { poll: 3000, startFrom: () => watched.source }), datasets = new Resource((s) => hub.api.datasets(s));
-  const noDatasets = computed(() => noDatasetsYet(datasets.data)); refreshOnDatasetChange(datasets);
+  const runs = new Resource(fetchRuns, { poll: 3000, startFrom: () => watched.source }), { datasets, noDatasets } = useDatasets();
   const dsName = computed(() => new Map((datasets.data ?? []).map((d) => [d.id, d]))), lookingUp = followNewDatasets(datasets, () => runs.data);
   const datasetName = (r: Run) => (lookingUp(r.config.dataset_id) ? r.dataset?.name : runDatasetLabel(r, datasets.data ? dsName.get() : undefined, !!datasets.error)) ?? r.dataset?.name ?? '';
   const models = modelsResource(), modelById = computed(() => new Map<string, Model>((models.data ?? []).map((m) => [m.id, m])));

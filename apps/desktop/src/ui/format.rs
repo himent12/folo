@@ -53,16 +53,26 @@ pub fn queue_wait_text(position: Option<u32>, ahead: Option<(&str, Option<f64>)>
     }
 }
 
-pub fn gpu_label(g: &GpuInfo) -> String {
-    if g.memory_bytes > 0 {
-        let (vram, unit) = bytes(g.memory_bytes);
-        format!("{} · {vram} {unit} VRAM", short_gpu(&g.name))
-    } else {
-        short_gpu(&g.name)
-    }
+pub fn share_spare<const N: usize>(spare: f32, cols: [(f32, f32, f32); N]) -> [f32; N] {
+    let w: f32 = cols.iter().map(|c| c.1).sum();
+    let share = if w > 0. { spare.max(0.) / w } else { 0. };
+    cols.map(|(b, wt, cap)| (b + share * wt).min(cap.max(b)).floor())
 }
 
 crate::impl_fns! {
+    pub fn gpu_label(g: &GpuInfo) -> String => if g.memory_bytes > 0 { let (vram, unit) = bytes(g.memory_bytes); format!("{} · {vram} {unit} VRAM", short_gpu(&g.name)) } else { short_gpu(&g.name) };
+    pub fn fmt_lr(v: f64) -> String => { let v = format!("{v:.6e}").parse::<f64>().unwrap_or(v); if v != 0. && v.abs() < 0.01 { crate::charts::in_pow(v, v.abs().log10().floor() as i32) } else { format!("{v:.6}").trim_end_matches('0').trim_end_matches('.').into() } };
+    pub fn lr_sci(x: f64) -> String => if x == 0. { "0".into() } else if !x.is_finite() { "–".into() } else { let mut e = x.abs().log10().floor() as i32; if (x / 10f64.powi(e) * 100.).round().abs() >= 1000. { e += 1; } crate::charts::in_pow(x, e) };
+    pub fn fmt_score(v: f32) -> String => if !(v > 0. && v < 0.000_5) { f3(v) } else { let s = fmt_score_on(v, v); if s.bytes().all(|c| c == b'0' || c == b'.') { "<0.00001".into() } else { s } };
+    fn push_csv_field(out: &mut String, field: &str) => if field.contains([',', '"', '\n', '\r']) { out.push('"'); out.push_str(&field.replace('"', "\"\"")); out.push('"'); } else { out.push_str(field); };
+    pub fn push_csv_safe_text(out: &mut String, field: &str) => if field.starts_with(['=', '+', '-', '@', '\t', '\r']) || field.trim_start().starts_with(['=', '+', '-', '@']) { push_csv_field(out, &format!("'{field}")); } else { push_csv_field(out, field); };
+    pub fn short_gpu(name: &str) -> String => ["NVIDIA GeForce ", "NVIDIA ", "AMD ", "Intel(R) "].iter().fold(name.trim(), |n, p| n.strip_prefix(p).unwrap_or(n)).into();
+    pub fn score_delta(d: f32) -> (String, Ordering) => { let s = (d * 1000.).round() / 1000.; if s == 0. { ("±0.000".into(), Ordering::Equal) } else if s > 0. { (format!("+{s:.3}"), Ordering::Greater) } else { (format!("{s:.3}"), Ordering::Less) } };
+    /// Dollar amount (`"$0.42"`, `"<$0.01"` under a cent, whole dollars from `$100`).
+    pub fn fmt_cost(usd: f64) -> String => { let u = usd.max(0.); if u > 0. && u < 0.01 { "<$0.01".into() } else if u >= 100. { format!("${}", int(u.round() as u64)) } else { format!("${u:.2}") } };
+    fn phase_text(c: &RunCloud) -> String => match c.progress.as_ref().and_then(transfer_frac) { Some(f) => format!("{} · {:.0}%", c.phase.label(), f * 100.), None => c.phase.label().into() };
+    /// Sentence-case title while a cloud run is starting up.
+    pub fn cloud_wait_title(c: &RunCloud, provider: &str) -> String => match c.phase { CloudPhase::Provisioning => format!("Provisioning {} at {provider}", with_article(&c.offer.gpu)), CloudPhase::Booting => "Booting the instance".into(), _ => phase_text(c) };
     pub fn fmt_conf(c: f32) -> String => { let three = format!("{c:.3}"); if three.ends_with('0') { format!("{c:.2}") } else { three } };
     pub fn latency_text(ms: f64, simulated: bool) -> String => if simulated { format!("{ms:.1} ms simulated") } else { format!("{ms:.1} ms") };
     pub fn waiting_text(r: &Run) -> String => match r.cloud_pending() { Some(c) => c.progress.as_ref().map_or("–".into(), fmt_transfer), None => queue_text(r.queue_position) };
@@ -123,12 +133,6 @@ pub fn int(n: u64) -> String {
     out
 }
 
-pub fn share_spare<const N: usize>(spare: f32, cols: [(f32, f32, f32); N]) -> [f32; N] {
-    let weights: f32 = cols.iter().map(|c| c.1).sum();
-    let share = if weights > 0. { spare.max(0.) / weights } else { 0. };
-    cols.map(|(base, weight, cap)| (base + share * weight).min(cap.max(base)).floor())
-}
-
 pub fn may_overflow(s: &str, size: f32, width: f32) -> bool {
     let em: f32 = s
         .chars()
@@ -151,25 +155,6 @@ fn scale_units(n: u64, table: &[(f64, usize, &'static str)], base: &'static str)
         }
     }
     (n.to_string(), base)
-}
-
-pub fn fmt_lr(v: f64) -> String {
-    let v = format!("{v:.6e}").parse::<f64>().unwrap_or(v);
-    if v != 0. && v.abs() < 0.01 {
-        return crate::charts::in_pow(v, v.abs().log10().floor() as i32);
-    }
-    format!("{v:.6}").trim_end_matches('0').trim_end_matches('.').into()
-}
-
-pub fn lr_sci(x: f64) -> String {
-    if x == 0. || !x.is_finite() {
-        return if x == 0. { "0".into() } else { "–".into() };
-    }
-    let mut e = x.abs().log10().floor() as i32;
-    if (x / 10f64.powi(e) * 100.).round().abs() >= 1000. {
-        e += 1;
-    }
-    crate::charts::in_pow(x, e)
 }
 
 pub fn sci(size: TypeStep, color: Hsla, s: String) -> Div {
@@ -201,14 +186,6 @@ pub fn sci(size: TypeStep, color: Hsla, s: String) -> Div {
         })
 }
 
-pub fn fmt_score(v: f32) -> String {
-    if !(v > 0. && v < 0.000_5) {
-        return f3(v);
-    }
-    let s = fmt_score_on(v, v);
-    if s.bytes().all(|c| c == b'0' || c == b'.') { "<0.00001".into() } else { s }
-}
-
 /// Escapes Markdown syntax characters and collapses newlines so arbitrary run, model, dataset or class
 /// names render literally in GitHub-Flavored Markdown prose and tables.
 pub fn escape_md_cell(s: &str) -> String {
@@ -226,25 +203,6 @@ pub fn escape_md_cell(s: &str) -> String {
     out
 }
 
-fn push_csv_field(out: &mut String, field: &str) {
-    if field.contains([',', '"', '\n', '\r']) {
-        out.push('"');
-        out.push_str(&field.replace('"', "\"\""));
-        out.push('"');
-    } else {
-        out.push_str(field);
-    }
-}
-
-pub fn push_csv_safe_text(out: &mut String, field: &str) {
-    let trig = ['=', '+', '-', '@'];
-    if field.starts_with(['=', '+', '-', '@', '\t', '\r']) || field.trim_start().starts_with(trig) {
-        push_csv_field(out, &format!("'{field}"));
-    } else {
-        push_csv_field(out, field);
-    }
-}
-
 pub fn device_label(device: &str) -> String {
     match device.split_once(" (") {
         Some((name, rest)) => {
@@ -258,37 +216,6 @@ pub fn device_label(device: &str) -> String {
             format!("{} · {api}", short_gpu(name))
         }
         None => short_gpu(device),
-    }
-}
-
-pub fn short_gpu(name: &str) -> String {
-    let mut n = name.trim();
-    for p in ["NVIDIA GeForce ", "NVIDIA ", "AMD ", "Intel(R) "] {
-        n = n.strip_prefix(p).unwrap_or(n);
-    }
-    n.into()
-}
-
-pub fn score_delta(d: f32) -> (String, Ordering) {
-    let shown = (d * 1000.).round() / 1000.;
-    if shown == 0. {
-        ("±0.000".into(), Ordering::Equal)
-    } else if shown > 0. {
-        (format!("+{shown:.3}"), Ordering::Greater)
-    } else {
-        (format!("{shown:.3}"), Ordering::Less)
-    }
-}
-
-/// Dollar amount (`"$0.42"`, `"<$0.01"` under a cent, whole dollars from `$100`).
-pub fn fmt_cost(usd: f64) -> String {
-    let usd = usd.max(0.);
-    if usd > 0. && usd < 0.01 {
-        "<$0.01".to_string()
-    } else if usd >= 100. {
-        format!("${}", int(usd.round() as u64))
-    } else {
-        format!("${usd:.2}")
     }
 }
 
@@ -317,22 +244,6 @@ pub fn fmt_transfer(p: &TransferProgress) -> String {
         format!("{done} of {total} {total_u}")
     } else {
         format!("{done} {done_u} of {total} {total_u}")
-    }
-}
-
-fn phase_text(c: &RunCloud) -> String {
-    match c.progress.as_ref().and_then(transfer_frac) {
-        Some(f) => format!("{} · {:.0}%", c.phase.label(), f * 100.),
-        None => c.phase.label().to_string(),
-    }
-}
-
-/// Sentence-case title while a cloud run is starting up.
-pub fn cloud_wait_title(c: &RunCloud, provider: &str) -> String {
-    match c.phase {
-        CloudPhase::Provisioning => format!("Provisioning {} at {provider}", with_article(&c.offer.gpu)),
-        CloudPhase::Booting => "Booting the instance".to_string(),
-        _ => phase_text(c),
     }
 }
 

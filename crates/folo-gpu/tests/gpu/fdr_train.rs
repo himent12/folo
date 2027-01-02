@@ -9,10 +9,10 @@ use folo_gpu::{try_fdr_edge_sample, try_fdr_film_silu, try_fdr_summary};
 
 use super::{
     PoisonGuard, TEST_LOCK, assert_all_finite, assert_close, assert_modified_in_place,
-    assert_nan_pattern_matches, assert_ops, assert_registered, assert_slice_close, check_grad,
-    check_nan_grads, check_replay, close, dev_unif, f32_bits, f32s, full_on, gpu_finite_diff_check,
-    gpu_finite_diff_sampled, gpu_vec, leaf, leaf_vec, measure_vram_delta, private_dev_with_buffers,
-    private_no_f16_dev, rounded, rounded_leaf, to_dev, to_f32_t, zeros_on,
+    assert_nan_pattern_matches, assert_ops, assert_registered, assert_slice_close, assert_vram_less,
+    check_grad, check_nan_grads, check_replay, close, dev_unif, f32_bits, f32s, full_on,
+    gpu_finite_diff_check, gpu_finite_diff_sampled, gpu_vec, leaf, leaf_vec, maybe_leaf,
+    private_dev_with_buffers, private_no_f16_dev, rounded, rounded_leaf, to_dev, to_f32_t, zeros_on,
 };
 
 fn fdr_s(x: &Tensor, rm: usize, dt: DType) -> Tensor {
@@ -20,6 +20,9 @@ fn fdr_s(x: &Tensor, rm: usize, dt: DType) -> Tensor {
 }
 fn fdr_f(h: &Tensor, g: &Tensor, b: &Tensor) -> Tensor {
     try_fdr_film_silu(h, g, b).unwrap().unwrap()
+}
+fn fdr_e(f: &Tensor, o: &Tensor, s: f32) -> Tensor {
+    try_fdr_edge_sample(f, o, s).unwrap().unwrap()
 }
 
 fn fdr_summary_ref(box_logits: &Tensor, reg_max: usize, out_dt: DType) -> Tensor {
@@ -439,10 +442,11 @@ fn fdr_train_extremes_nan_inf_partial_grad_scaler_inplace_and_poison() {
             (true, true, false),
             (false, false, false),
         ] {
-            let mk = |t: &Tensor, req: bool| {
-                if req { leaf(t, dev, DType::F32) } else { to_dev(t, dev, DType::F32).detach() }
-            };
-            let (ht, gt, bt) = (mk(&h_cpu, rh), mk(&g_cpu, rg), mk(&b_cpu, rb));
+            let (ht, gt, bt) = (
+                maybe_leaf(&h_cpu, dev, DType::F32, rh),
+                maybe_leaf(&g_cpu, dev, DType::F32, rg),
+                maybe_leaf(&b_cpu, dev, DType::F32, rb),
+            );
             let out = fdr_f(&ht, &gt, &bt);
             if !(rh || rg || rb) {
                 assert!(!out.requires_grad());
@@ -455,14 +459,14 @@ fn fdr_train_extremes_nan_inf_partial_grad_scaler_inplace_and_poison() {
             };
             let gs = assert_ops(&ctx, want_ops, "film partial", || out.backward_with(&up_gpu).unwrap());
             assert_eq!((gs.get(&ht).is_some(), gs.get(&gt).is_some(), gs.get(&bt).is_some()), (rh, rg, rb));
-            if rh {
-                check_grad(&gs, &g_ref, &ht, &hr, 2e-5, 2e-5, "partial dh");
-            }
-            if rg {
-                check_grad(&gs, &g_ref, &gt, &gr, 5e-5, 5e-5, "partial dg");
-            }
-            if rb {
-                check_grad(&gs, &g_ref, &bt, &br, 5e-5, 5e-5, "partial db");
+            for (on, tol, tag, g_t, r_t) in [
+                (rh, 2e-5, "partial dh", &ht, &hr),
+                (rg, 5e-5, "partial dg", &gt, &gr),
+                (rb, 5e-5, "partial db", &bt, &br),
+            ] {
+                if on {
+                    check_grad(&gs, &g_ref, g_t, r_t, tol, tol, tag);
+                }
             }
         }
     }
@@ -576,9 +580,13 @@ fn fdr_train_forward_plans_dispatch_collapse_and_tape_vram_savings() {
     let h = dev_unif([8, 64, 40, 40], -2.0, 2.0, dev, dt, &mut rng).requires_grad_();
     let g = dev_unif([64], -0.5, 0.5, dev, DType::F32, &mut rng).requires_grad_();
     let b = dev_unif([64], -0.5, 0.5, dev, DType::F32, &mut rng).requires_grad_();
-    let unfused = measure_vram_delta(&ctx, || (fdr_summary_ref(&bx, 16, dt), fdr_film_ref(&h, &g, &b)));
-    let fused = measure_vram_delta(&ctx, || (fdr_s(&bx, 16, dt), fdr_f(&h, &g, &b)));
-    assert!(fused * 3 < unfused, "expected >3x tape VRAM savings: unfused={unfused}B vs fused={fused}B");
+    assert_vram_less(
+        &ctx,
+        3,
+        "fdr_train tape VRAM savings",
+        || (fdr_s(&bx, 16, dt), fdr_f(&h, &g, &b)),
+        || (fdr_summary_ref(&bx, 16, dt), fdr_film_ref(&h, &g, &b)),
+    );
     assert_registered(&ctx, "fdr_train plans+vram");
 }
 
@@ -677,7 +685,7 @@ fn fdr_edge_sample_diff_parity_edges_plans_and_nof16() {
                 scale,
             );
             let (fg, og) = (leaf(&f_cpu, dev, f_dt), leaf(&o_cpu, dev, o_dt));
-            let yg = try_fdr_edge_sample(&fg, &og, scale).unwrap().unwrap();
+            let yg = fdr_e(&fg, &og, scale);
             assert_eq!((yg.dtype(), yg.dims()), (f_dt, &[b, 4 * c_e, h, w][..]));
             let gg = yg.backward_with(&to_dev(&u_cpu, dev, u_dt)).unwrap();
             let (dfg, dog) = (gg.get(&fg).unwrap(), gg.get(&og).unwrap());
@@ -697,53 +705,33 @@ fn fdr_edge_sample_diff_parity_edges_plans_and_nof16() {
     let u_cpu = Tensor::rand_uniform([b, 4 * c_e, h, w], -0.8, 0.8, &mut rng);
     let (wf, wdf, wdo) =
         edge_sample_cpu_ref(&f32s(&f_cpu), &f32s(&o_cpu), &f32s(&u_cpu), [b, c_e, h, w], 4, 1.0);
-    let f_t = leaf(&f_cpu.transpose(2, 3).unwrap().contiguous().unwrap(), dev, DType::F32);
-    let o_t = leaf(&o_cpu.transpose(2, 3).unwrap().contiguous().unwrap(), dev, DType::F32);
-    let y_nc = try_fdr_edge_sample(&f_t.transpose(2, 3).unwrap(), &o_t.transpose(2, 3).unwrap(), 1.0)
-        .unwrap()
-        .unwrap();
-    let g_nc = y_nc
-        .backward_with(
-            &to_dev(&u_cpu.transpose(2, 3).unwrap().contiguous().unwrap(), dev, DType::F32)
-                .transpose(2, 3)
-                .unwrap(),
-        )
-        .unwrap();
+    let t23 = |t: &Tensor| t.transpose(2, 3).unwrap().contiguous().unwrap();
+    let (f_t, o_t) = (leaf(&t23(&f_cpu), dev, DType::F32), leaf(&t23(&o_cpu), dev, DType::F32));
+    let y_nc = fdr_e(&f_t.transpose(2, 3).unwrap(), &o_t.transpose(2, 3).unwrap(), 1.0);
+    let g_nc = y_nc.backward_with(&to_dev(&t23(&u_cpu), dev, DType::F32).transpose(2, 3).unwrap()).unwrap();
     assert_slice_close(&f32s(&y_nc), &wf, 2e-5, 2e-5, "noncontig fwd");
-    assert_slice_close(
-        &f32s(&g_nc.get(&f_t).unwrap().transpose(2, 3).unwrap()),
-        &wdf,
-        3e-5,
-        3e-5,
-        "noncontig df",
-    );
-    assert_slice_close(
-        &f32s(&g_nc.get(&o_t).unwrap().transpose(2, 3).unwrap()),
-        &wdo,
-        3e-5,
-        3e-5,
-        "noncontig do",
-    );
+    assert_slice_close(&f32s(&g_nc.get(&f_t).unwrap().transpose(2, 3).unwrap()), &wdf, 3e-5, 3e-5, "nc df");
+    assert_slice_close(&f32s(&g_nc.get(&o_t).unwrap().transpose(2, 3).unwrap()), &wdo, 3e-5, 3e-5, "nc do");
 
-    let (fl, ol) = (leaf(&f_cpu, dev, DType::F32), leaf(&o_cpu, dev, DType::F32));
-    let ug = to_dev(&u_cpu, dev, DType::F32);
-    let g_fonly = try_fdr_edge_sample(&fl, &ol.detach(), 1.0).unwrap().unwrap().backward_with(&ug).unwrap();
+    let (fl, ol, ug) =
+        (leaf(&f_cpu, dev, DType::F32), leaf(&o_cpu, dev, DType::F32), to_dev(&u_cpu, dev, DType::F32));
+    let g_fonly = fdr_e(&fl, &ol.detach(), 1.0).backward_with(&ug).unwrap();
     assert!(g_fonly.get(&ol).is_none());
     assert_slice_close(&f32s(g_fonly.get(&fl).unwrap()), &wdf, 3e-5, 3e-5, "feat-only df");
-    let g_oonly = try_fdr_edge_sample(&fl.detach(), &ol, 1.0).unwrap().unwrap().backward_with(&ug).unwrap();
+    let g_oonly = fdr_e(&fl.detach(), &ol, 1.0).backward_with(&ug).unwrap();
     assert!(g_oonly.get(&fl).is_none());
     assert_slice_close(&f32s(g_oonly.get(&ol).unwrap()), &wdo, 3e-5, 3e-5, "off-only do");
 
     gpu_finite_diff_sampled(
         &[fl.clone(), ol.clone()],
-        |xs| try_fdr_edge_sample(&xs[0], &xs[1], 1.0).unwrap().unwrap().mul(&ug).unwrap(),
+        |xs| fdr_e(&xs[0], &xs[1], 1.0).mul(&ug).unwrap(),
         Some(24),
         1e-2,
         "fdr_edge",
     );
 
     // 3. ModifiedInPlace, DeviceMismatch, NaN, zero-dim (under PoisonGuard), and !shader_f16 fallback.
-    assert_modified_in_place(&fl, &try_fdr_edge_sample(&fl, &ol, 1.0).unwrap().unwrap().sum_all().unwrap());
+    assert_modified_in_place(&fl, &fdr_e(&fl, &ol, 1.0).sum_all().unwrap());
     assert!(matches!(try_fdr_edge_sample(&fl, &o_cpu, 1.0), Err(CoreError::DeviceMismatch { .. })));
     assert!(matches!(try_fdr_edge_sample(&f_cpu, &ol, 1.0), Err(CoreError::DeviceMismatch { .. })));
 
@@ -752,7 +740,7 @@ fn fdr_edge_sample_diff_parity_edges_plans_and_nof16() {
     o_nan[1] = f32::NAN;
     let on_g = leaf_vec(o_nan, [1, 4, 2, 2], dev, DType::F32);
     let fn_g = dev_unif([1, 2, 2, 2], -1.0, 1.0, dev, DType::F32, &mut rng).requires_grad_();
-    let yn_g = try_fdr_edge_sample(&fn_g, &on_g, 1.0).unwrap().unwrap();
+    let yn_g = fdr_e(&fn_g, &on_g, 1.0);
     let yn_v = f32s(&yn_g);
     assert!(yn_v[1].is_nan() && yn_v[5].is_nan() && yn_v[0].is_finite());
     let gn = yn_g.backward_with(&full_on([1, 8, 2, 2], 1.0, DType::F32, dev)).unwrap();
@@ -760,7 +748,7 @@ fn fdr_edge_sample_diff_parity_edges_plans_and_nof16() {
 
     let f_gn = dev_unif([1, 2, 2, 2], -1.0, 1.0, dev, DType::F32, &mut rng).requires_grad_();
     let o_gn = leaf_vec(vec![0.4f32; 4 * 2 * 2], [1, 4, 2, 2], dev, DType::F32);
-    let y_gn = try_fdr_edge_sample(&f_gn, &o_gn, 1.0).unwrap().unwrap();
+    let y_gn = fdr_e(&f_gn, &o_gn, 1.0);
     let mut u_nan = vec![1.0f32; 8 * 2 * 2];
     // Side 0 (left) at (y=0, x=1): raw = 1 - 0.4 = 0.6 (in_bounds), taps p0=0 and p1=1 on channel 0.
     u_nan[1] = f32::NAN;
@@ -771,16 +759,15 @@ fn fdr_edge_sample_diff_parity_edges_plans_and_nof16() {
 
     let zf = zeros_on([1, 0, 2, 2], DType::F32, dev).requires_grad_();
     let zo = dev_unif([1, 4, 2, 2], 0.0, 1.0, dev, DType::F32, &mut rng).requires_grad_();
-    let zy = try_fdr_edge_sample(&zf, &zo, 1.0).unwrap().unwrap();
+    let zy = fdr_e(&zf, &zo, 1.0);
     assert_eq!(zy.dims(), &[1, 0, 2, 2]);
     let zgs = zy.backward_with(&zeros_on([1, 0, 2, 2], DType::F32, dev)).unwrap();
     assert_eq!(f32s(zgs.get(&zo).unwrap()), vec![0.0; 16]);
 
     // !shader_f16 adapter fallback for F16 inputs (zero host-device syncs).
     if let Some((nf_dev, nf_ctx)) = private_no_f16_dev() {
-        let f16 = leaf(&f_cpu, nf_dev, DType::F16);
-        let o16 = leaf(&o_cpu, nf_dev, DType::F16);
-        let y16 = try_fdr_edge_sample(&f16, &o16, 1.0).unwrap().unwrap();
+        let (f16, o16) = (leaf(&f_cpu, nf_dev, DType::F16), leaf(&o_cpu, nf_dev, DType::F16));
+        let y16 = fdr_e(&f16, &o16, 1.0);
         assert_eq!(y16.dtype(), DType::F16);
         let g16 = y16.backward_with(&to_dev(&u_cpu, nf_dev, DType::F16)).unwrap();
         assert_eq!(
@@ -802,15 +789,13 @@ fn fdr_edge_sample_diff_parity_edges_plans_and_nof16() {
         dev_unif([2, 8, 8, 8], 0.0, 1.0, dev, dt, &mut rng).requires_grad_(),
         full_on([2, 32, 8, 8], 1.0, dt, dev),
     );
-    let yd = assert_ops(&ctx, &["fdr_edge_sample_fwd"], "edge fwd", || {
-        try_fdr_edge_sample(&fd, &od, 15.0).unwrap().unwrap()
-    });
+    let yd = assert_ops(&ctx, &["fdr_edge_sample_fwd"], "edge fwd", || fdr_e(&fd, &od, 15.0));
     assert_ops(&ctx, &["fdr_edge_sample_bwd", "fdr_edge_feat_bwd"], "edge bwd", || {
         yd.backward_with(&ud).unwrap()
     });
 
     let (fd_ng, od_ng) = (fd.detach(), od.detach());
-    let y_ng = with_no_grad(|| try_fdr_edge_sample(&fd_ng, &od_ng, 15.0).unwrap().unwrap());
+    let y_ng = with_no_grad(|| fdr_e(&fd_ng, &od_ng, 15.0));
     check_replay(&ctx, 1, &[&y_ng], |plans| {
         plans.run(&[44], &fd_ng, &|f| f(&od_ng), |inp| {
             Ok(vec![try_fdr_edge_sample(inp, &od_ng, 15.0)?.unwrap()])

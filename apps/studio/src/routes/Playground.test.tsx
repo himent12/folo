@@ -11,7 +11,6 @@ import { prefs } from '$lib/prefs';
 import { parse, router } from '$lib/router';
 import { betterModel } from '$lib/scoreSummary';
 import { toast } from '$lib/ui/toast';
-import Playground from './Playground';
 import { session } from './playground/session';
 import {
   btn, chooseRunOn, cleanupPlayground, clearToasts, click, clickTab, firstDatasetImages,
@@ -20,10 +19,9 @@ import {
 } from './playground/testHelpers';
 import { q, qa, resetSubcase, saveRouteState, teardownRoute } from './routeTestHarness.testing';
 
-const pg = () => <Playground />;
-const mountPg = (opts: MountOpts = {}) => mountPlaygroundView(pg, opts);
+const mountPg = (opts: MountOpts = {}) => mountPlaygroundView(opts);
 const runSample = (scenario: Scenario, model: string, waitForRows = true) =>
-  openPlaygroundSample(pg, { scenario, path: `#/playground?model=${model}`, waitForRows });
+  openPlaygroundSample({ scenario, path: `#/playground?model=${model}`, waitForRows });
 const rowsOf = (root: ParentNode) => qa<HTMLTableRowElement>('#pg-panel tbody tr', root);
 const setConf = (root: ParentNode, v: number) => setInput(q<HTMLInputElement>('.slider input[type="range"]', root)!, String(v));
 const drop = (v: { unmount(): void }, clear = true) => { v.unmount(); if (clear) session.set(null); };
@@ -107,7 +105,7 @@ describe('Playground: errors, responsive sheets, selection, runtime probe, and o
 
     for (const [model, head, expectedRows] of [['m_shapes_s', 'o2o', 2], ['m_shapes_n', 'o2m', 1]] as const) {
       session.set(null);
-      const { target: tM, api, view: vM } = await openPlaygroundSample(pg, {
+      const { target: tM, api, view: vM } = await openPlaygroundSample({
         path: `#/playground?model=${model}`,
         predict: async (_input, opts) => makePred([makeBox(0, 'circle', 0.9, 0, 0, 100, 100), makeBox(0, 'circle', 0.8, 5, 0, 105, 100)], { model_id: opts.model_id, image: { width: 640, height: 640 } }),
       });
@@ -123,7 +121,7 @@ describe('Playground: busy image (>1000 candidates)', () => {
 
   async function openBusy(floor: number, firstAll: 'answer' | 'hang' | 'fail' = 'answer') {
     const asked: number[] = [];
-    const res = await openPlaygroundSample(pg, {
+    const res = await openPlaygroundSample({
       path: '#/playground?model=m_shapes_n',
       predict: async (_input, opts) => {
         asked.push(opts.max_det ?? 300);
@@ -250,13 +248,13 @@ describe('Playground: session, URL/history sync, cold note, and initial model se
     const slow = makeDeferred(), origDs = api.dataset.bind(api);
     api.dataset = async (id) => (await slow.promise, origDs(id));
     const { ds, images } = await firstDatasetImages(api, 6), linked = images[5]!;
-    const s1 = await openPlaygroundSample(pg, { api, path: `#/playground?model=m_hard_s&dataset=${ds.id}&image=${encodeURIComponent(linked.id)}&split=val&at=5` });
+    const s1 = await openPlaygroundSample({ api, path: `#/playground?model=m_hard_s&dataset=${ds.id}&image=${encodeURIComponent(linked.id)}&split=val&at=5` });
     const chosen = (session.get()?.source as { img: { id: string } }).img.id;
     expect(chosen).not.toBe(linked.id); slow.resolve(); await waitUrlSettled();
     expect([session.get()?.source, router.route.query.get('image')]).toEqual([expect.objectContaining({ img: expect.objectContaining({ id: chosen }) }), chosen]);
     drop(s1.view);
 
-    const { target: tErr, view: vErr } = await openPlaygroundSample(pg, {
+    const { target: tErr, view: vErr } = await openPlaygroundSample({
       path: '#/playground?model=m_hard_s', waitForRows: false,
       predict: async () => { throw new ApiError(422, 'image_decode_failed', 'not an image', 'send a JPEG, PNG, BMP or WebP file'); },
     });
@@ -324,7 +322,7 @@ describe('Playground: rail, mid-flight clear, and hidden-class / maxDet focus tr
     drop(v2);
 
     const pending = makeDeferred<Awaited<ReturnType<MockApi['predict']>>>();
-    const { target: t3, view: v3 } = await openPlaygroundSample(pg, { path: '#/playground?model=m_hard_s', waitForRows: false, predict: () => pending.promise });
+    const { target: t3, view: v3 } = await openPlaygroundSample({ path: '#/playground?model=m_hard_s', waitForRows: false, predict: () => pending.promise });
     await until(() => q('.t-sk', t3), 'skeleton');
     click(q<HTMLButtonElement>('button[aria-label="Clear image"]', t3)!);
     expect([q('.t-sk', t3), textOf(q('section[aria-labelledby="pg-timing"]', t3)).includes('Timing appears after a run.')]).toEqual([null, true]);
@@ -352,7 +350,7 @@ describe('Playground: rail, mid-flight clear, and hidden-class / maxDet focus tr
 
     const twoBoxes = (circleScore: number) =>
       makePred([makeBox(0, 'circle', circleScore, 10, 10, 100, 100), makeBox(1, 'square', 0.15, 120, 120, 200, 200)], { model_id: 'm_shapes_s', image: { width: 640, height: 640 }, device: 'cpu', cold: false });
-    const { target: t2, view: v2 } = await openPlaygroundSample(pg, { path: '#/playground?model=m_shapes_s&conf=0.25&max=1', predict: async () => twoBoxes(0.9) });
+    const { target: t2, view: v2 } = await openPlaygroundSample({ path: '#/playground?model=m_shapes_s&conf=0.25&max=1', predict: async () => twoBoxes(0.9) });
     expect(rowsOf(t2)).toHaveLength(1);
     clickTab(t2, 'Classes'); click(q<HTMLButtonElement>('#pg-panel ul.counts button[aria-pressed]', t2)!); clickTab(t2, 'Detections');
     const ph2 = q<HTMLElement>('#pg-panel p.placeholder', t2)!;
@@ -360,7 +358,7 @@ describe('Playground: rail, mid-flight clear, and hidden-class / maxDet focus tr
     click(btn(ph2, /^Show all classes$/)); expect(rowsOf(t2)).toHaveLength(1);
     drop(v2);
 
-    const { target: t3 } = await openPlaygroundSample(pg, { path: '#/playground?model=m_shapes_s&conf=0.25', predict: async () => twoBoxes(0.3) });
+    const { target: t3 } = await openPlaygroundSample({ path: '#/playground?model=m_shapes_s&conf=0.25', predict: async () => twoBoxes(0.3) });
     clickTab(t3, 'Classes'); click(q<HTMLButtonElement>('#pg-panel ul.counts button[aria-pressed]', t3)!);
     setConf(t3, 0.8); clickTab(t3, 'Detections');
     const lowerBtn = () => btn(t3, /^Lower the threshold$/, '#pg-panel p.placeholder button'), lb = lowerBtn();

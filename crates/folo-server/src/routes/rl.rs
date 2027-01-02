@@ -5,7 +5,6 @@ use std::convert::Infallible;
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post};
@@ -19,9 +18,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::error::{ApiQuery, Result};
 use crate::rl::{RlEnvFilter, RlRunSseSubscription};
-use crate::routes::{
-    Path1, St, bad_query, blocking, json, resync_sse_frames, serve_image, serve_weights, sse_response,
-};
+use crate::routes::{Path1, St, blocking, json, parse_query_enum, resync_sse_frames, sse_response};
 use crate::store::SseFrame;
 
 /// Router mounted under `/api/rl`.
@@ -46,7 +43,10 @@ pub(super) fn routes() -> Router<AppState> {
             get(handler!(json | s, id | s.rl()?.get_env(id)))
                 .delete(handler!(no_content | s, id | s.rl()?.delete_env(id))),
         )
-        .route("/envs/{id}/preview", get(env_preview))
+        .route(
+            "/envs/{id}/preview",
+            get(handler!(img1 |s, id, ?p: PreviewParams| s.rl()?.preview_env(id, p.seed, p.step))),
+        )
         .route(
             "/runs",
             get(handler!(json | s | Ok(RlRunList { runs: s.rl()?.list_runs()? })))
@@ -66,7 +66,7 @@ pub(super) fn routes() -> Router<AppState> {
             get(handler!(json | s, id | s.rl()?.get_policy(id)))
                 .delete(handler!(no_content | s, id | s.rl()?.delete_policy(id))),
         )
-        .route("/policies/{id}/weights", get(policy_weights))
+        .route("/policies/{id}/weights", get(handler!(weights | s, id | s.rl()?.policy_weights(id))))
 }
 
 #[derive(Deserialize)]
@@ -79,28 +79,17 @@ struct RlEnvsQuery {
     difficulty: Option<String>,
 }
 
-fn parse_opt_enum<T>(
-    raw: Option<&str>,
-    what: &str,
-    hint: &str,
-    parse: fn(&str) -> Option<T>,
-) -> Result<Option<T>> {
-    crate::util::trimmed(raw)
-        .map(|s| parse(s).ok_or_else(|| bad_query(format!("unknown {what} '{s}'")).hint(hint)))
-        .transpose()
-}
-
 async fn list_envs(State(st): St, ApiQuery(q): ApiQuery<RlEnvsQuery>) -> Result<Response> {
     let filter = RlEnvFilter {
-        source: parse_opt_enum(
-            q.source.as_deref(),
+        source: parse_query_enum(
+            crate::util::trimmed(q.source.as_deref()),
             "source",
             "source is one of builtin, agent, custom",
             RlEnvSource::parse,
         )?,
         base_model_id: crate::util::trimmed(q.base_model_id.as_deref()).map(str::to_string),
-        difficulty: parse_opt_enum(
-            q.difficulty.as_deref(),
+        difficulty: parse_query_enum(
+            crate::util::trimmed(q.difficulty.as_deref()),
             "difficulty",
             "difficulty is one of easy, medium, hard, adversarial",
             RlEnvDifficulty::parse,
@@ -115,15 +104,6 @@ struct PreviewParams {
     seed: u64,
     #[serde(default)]
     step: u32,
-}
-
-async fn env_preview(
-    State(st): St,
-    crate::error::ApiPath(id): Path1,
-    ApiQuery(params): ApiQuery<PreviewParams>,
-    headers: HeaderMap,
-) -> Result<Response> {
-    serve_image(&st, &headers, move |s| s.rl()?.preview_env(&id, params.seed, params.step)).await
 }
 
 fn rl_sse_frames(sub: RlRunSseSubscription) -> impl Stream<Item = SseFrame> + Send {
@@ -142,13 +122,4 @@ async fn run_events(
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
     let sub = blocking(&st, move |s| s.rl()?.subscribe_run_sse(&id)).await?;
     Ok(sse_response(&st, rl_sse_frames(sub)))
-}
-
-async fn policy_weights(
-    State(st): St,
-    crate::error::ApiPath(id): Path1,
-    headers: HeaderMap,
-) -> Result<Response> {
-    let w = blocking(&st, move |s| s.rl()?.policy_weights(&id)).await?;
-    serve_weights(&headers, w).await
 }

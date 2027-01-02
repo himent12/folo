@@ -137,9 +137,21 @@ pub struct BuiltCliCommand {
     pub server_export: Option<ModelExportOptions>,
 }
 
-/// True when `--iou` affects `folo predict` output: always for `o2m`, and also for `o2o` with `--tta`.
-pub fn predict_uses_iou(m: &Model, state: &ModelCliState) -> bool {
-    m.head != Head::O2o || state.predict_tta
+crate::impl_fns! {
+    /// True when `--iou` affects `folo predict` output: always for `o2m`, and also for `o2o` with `--tta`.
+    pub fn predict_uses_iou(m: &Model, state: &ModelCliState) -> bool => m.head != Head::O2o || state.predict_tta;
+    /// True when `path` already names an INT8-calibrated `.folo` checkpoint (`-int8*.folo`).
+    pub fn is_int8_model_path(path: &str) -> bool => strip_ascii_suffix_ignore_case(path, b".folo").and_then(strip_int8_stem_suffix).is_some();
+    /// True when `m` already points to a calibrated INT8 `.folo` file on disk.
+    pub fn model_is_int8_file(m: &Model) -> bool => m.path.as_deref().filter(|p| !p.trim().is_empty()).is_some_and(is_int8_model_path);
+    /// Resolves which INT8 checkpoint `folo predict --precision int8` targets.
+    pub fn effective_predict_int8_target(m: &Model, state: &ModelCliState) -> PredictInt8Target => state.predict_int8_target.unwrap_or_else(|| if model_is_int8_file(m) { PredictInt8Target::Current } else { PredictInt8Target::QuantizedOutput });
+    fn quote_or_note(candidate: &str, placeholder: &str, notes: &mut Vec<String>) -> String => { let (arg, note) = crate::screens::kit::quote_or_note(candidate, placeholder); notes.extend(note); arg };
+    fn resolve_dataset_arg(run_dataset_path: Option<&str>, notes: &mut Vec<String>) -> String => run_dataset_path.filter(|p| !p.trim().is_empty()).map_or_else(|| "<dataset>".into(), |p| quote_or_note(p, "<dataset>", notes));
+    fn push_args(parts: &mut Vec<String>, args: &[&str]) => parts.extend(args.iter().map(|&s| s.to_string()));
+    fn push_flags(parts: &mut Vec<String>, flags: &[(bool, &str)]) => parts.extend(flags.iter().filter(|(on, _)| *on).map(|(_, f)| (*f).into()));
+    fn push_precision_flag(parts: &mut Vec<String>, precision: PredictPrecision) => if precision != PredictPrecision::F32 { parts.push(format!("--precision {}", precision.label())); };
+    pub(super) fn fmt_thresh(v: f32) -> String => format!("{:.2}", v.clamp(0.0, 1.0));
 }
 
 fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &[u8]) -> Option<&'a str> {
@@ -177,16 +189,6 @@ fn strip_int8_stem_suffix(stem: &str) -> Option<&str> {
     (end < bytes.len()).then(|| strip_ascii_suffix_ignore_case(&s[..end], b"-int8-")).flatten()
 }
 
-/// True when `path` already names an INT8-calibrated `.folo` checkpoint (`-int8*.folo`).
-pub fn is_int8_model_path(path: &str) -> bool {
-    strip_ascii_suffix_ignore_case(path, b".folo").and_then(strip_int8_stem_suffix).is_some()
-}
-
-/// True when `m` already points to a calibrated INT8 `.folo` file on disk.
-pub fn model_is_int8_file(m: &Model) -> bool {
-    m.path.as_deref().filter(|p| !p.trim().is_empty()).is_some_and(is_int8_model_path)
-}
-
 /// Derives an explicit per-method/policy INT8 output path shared by `folo quantize --output` and
 /// `folo predict --precision int8`.
 pub(super) fn derive_quant_output_path(
@@ -204,25 +206,6 @@ pub(super) fn derive_quant_output_path(
     let suffix = format_int8_suffix(method, policy, macs);
     let derived = format!("{base}-{suffix}.folo");
     if derived.eq_ignore_ascii_case(path) { format!("{base}-{suffix}-recal.folo") } else { derived }
-}
-
-/// Resolves which INT8 checkpoint `folo predict --precision int8` targets.
-pub fn effective_predict_int8_target(m: &Model, state: &ModelCliState) -> PredictInt8Target {
-    state.predict_int8_target.unwrap_or_else(|| {
-        if model_is_int8_file(m) { PredictInt8Target::Current } else { PredictInt8Target::QuantizedOutput }
-    })
-}
-
-fn quote_or_note(candidate: &str, placeholder: &str, notes: &mut Vec<String>) -> String {
-    let (arg, note) = crate::screens::kit::quote_or_note(candidate, placeholder);
-    notes.extend(note);
-    arg
-}
-
-fn resolve_dataset_arg(run_dataset_path: Option<&str>, notes: &mut Vec<String>) -> String {
-    run_dataset_path
-        .filter(|p| !p.trim().is_empty())
-        .map_or_else(|| "<dataset>".into(), |p| quote_or_note(p, "<dataset>", notes))
 }
 
 fn resolved_model_path(
@@ -261,20 +244,6 @@ fn resolve_model_path_arg(
     }
 }
 
-fn push_args(parts: &mut Vec<String>, args: &[&str]) {
-    parts.extend(args.iter().map(|&s| s.to_string()));
-}
-
-fn push_flags(parts: &mut Vec<String>, flags: &[(bool, &str)]) {
-    parts.extend(flags.iter().filter(|(on, _)| *on).map(|(_, f)| (*f).into()));
-}
-
-fn push_precision_flag(parts: &mut Vec<String>, precision: PredictPrecision) {
-    if precision != PredictPrecision::F32 {
-        parts.push(format!("--precision {}", precision.label()));
-    }
-}
-
 fn push_thresholds_arg(
     parts: &mut Vec<String>,
     notes: &mut Vec<String>,
@@ -308,10 +277,6 @@ fn push_thresholds_arg(
         format!("{stem}{prec_tag}-thresholds{split_ext}.json")
     };
     parts.extend([flag.into(), quote_or_note(&cand, "<thresholds.json>", notes)]);
-}
-
-pub(super) fn fmt_thresh(v: f32) -> String {
-    format!("{:.2}", v.clamp(0.0, 1.0))
 }
 
 /// Builds the exact, shell-safe CLI command matching `docs/CLI.md` for `m` under `state`.

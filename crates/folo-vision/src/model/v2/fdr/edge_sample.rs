@@ -16,6 +16,8 @@ use folo_core::{DType, Error as CoreError, Tensor, is_grad_enabled, no_grad};
 use folo_nn::{Error, Result};
 use rayon::prelude::*;
 
+use super::super::{to_dtype_if_needed, to_f32};
+
 const PAR_ELEMS_THRESHOLD: usize = 32_768;
 
 #[derive(Clone, Copy)]
@@ -254,18 +256,14 @@ fn fdr_edge_sample_impl(
     let out_elems = b * 4 * c_e * hw;
     let out = if out_elems == 0 {
         let _ng = no_grad();
-        let z = Tensor::zeros([b, 4 * c_e, h, w]);
-        if feat_dt == DType::F32 { z } else { z.to_dtype(feat_dt)? }
+        to_dtype_if_needed(Tensor::zeros([b, 4 * c_e, h, w]), feat_dt)?
     } else {
         let _ng = no_grad();
-        let f_f32 = if feat_dt == DType::F32 { feat.detach() } else { feat.detach().to_dtype(DType::F32)? };
-        let o_f32 =
-            if off_dt == DType::F32 { offsets.detach() } else { offsets.detach().to_dtype(DType::F32)? };
+        let (f_f32, o_f32) = (to_f32(feat.detach())?, to_f32(offsets.detach())?);
         let out_vec = f_f32.with_f32_slice(|fs| {
             o_f32.with_f32_slice(|os| fdr_edge_sample_cpu_fwd(fs, os, [b, c_e, h, w], c_off, offset_scale))
         })??;
-        let t = Tensor::from_vec(out_vec, [b, 4 * c_e, h, w])?;
-        if feat_dt == DType::F32 { t } else { t.to_dtype(feat_dt)? }
+        to_dtype_if_needed(Tensor::from_vec(out_vec, [b, 4 * c_e, h, w])?, feat_dt)?
     };
     if !track {
         return Ok(out);
@@ -294,24 +292,14 @@ fn fdr_edge_sample_impl(
         }
         let _ng = no_grad();
         if out_elems == 0 {
-            let df = need_feat
-                .then(|| {
-                    let z = Tensor::zeros([b, c_e, h, w]);
-                    if feat_dt == DType::F32 { Ok(z) } else { z.to_dtype(feat_dt) }
-                })
-                .transpose()?;
-            let doff = need_off
-                .then(|| {
-                    let z = Tensor::zeros([b, c_off, h, w]);
-                    if off_dt == DType::F32 { Ok(z) } else { z.to_dtype(off_dt) }
-                })
-                .transpose()?;
+            let df =
+                need_feat.then(|| to_dtype_if_needed(Tensor::zeros([b, c_e, h, w]), feat_dt)).transpose()?;
+            let doff =
+                need_off.then(|| to_dtype_if_needed(Tensor::zeros([b, c_off, h, w]), off_dt)).transpose()?;
             return Ok(vec![df, doff]);
         }
-        let f_f32 =
-            if feat_dt == DType::F32 { feat_saved.clone() } else { feat_saved.to_dtype(DType::F32)? };
-        let o_f32 = if off_dt == DType::F32 { off_saved.clone() } else { off_saved.to_dtype(DType::F32)? };
-        let g_f32 = if g.dtype() == DType::F32 { g.detach() } else { g.detach().to_dtype(DType::F32)? };
+        let (f_f32, o_f32, g_f32) =
+            (to_f32(feat_saved.clone())?, to_f32(off_saved.clone())?, to_f32(g.detach())?);
         let mut df_vec = if need_feat { vec![0.0f32; b * c_e * hw] } else { Vec::new() };
         let mut do_vec = if need_off { vec![0.0f32; b * c_off * hw] } else { Vec::new() };
 
@@ -363,16 +351,10 @@ fn fdr_edge_sample_impl(
         })???;
 
         let d_feat = need_feat
-            .then(|| {
-                let t = Tensor::from_vec(df_vec, [b, c_e, h, w])?;
-                if feat_dt == DType::F32 { Ok(t) } else { t.to_dtype(feat_dt) }
-            })
+            .then(|| to_dtype_if_needed(Tensor::from_vec(df_vec, [b, c_e, h, w])?, feat_dt))
             .transpose()?;
         let d_off = need_off
-            .then(|| {
-                let t = Tensor::from_vec(do_vec, [b, c_off, h, w])?;
-                if off_dt == DType::F32 { Ok(t) } else { t.to_dtype(off_dt) }
-            })
+            .then(|| to_dtype_if_needed(Tensor::from_vec(do_vec, [b, c_off, h, w])?, off_dt))
             .transpose()?;
         Ok(vec![d_feat, d_off])
     })?)
@@ -591,8 +573,8 @@ mod tests {
         let bx0 = Tensor::rand_uniform([2, 64, 5, 6], -2.0, 2.0, &mut rng);
         let cx0 = Tensor::rand_uniform([2, 80, 5, 6], -2.0, 2.0, &mut rng);
         let ix0 = Tensor::rand_uniform([2, 1, 5, 6], -1.0, 1.0, &mut rng);
-        let (bx_b, cx_b, ix_b, _) = base
-            .refine_level_with_cls_feat(
+        let run_ref = |h: &LoopedFdrHead| {
+            h.refine_level_with_cls_feat(
                 &feat,
                 Some(&feat_cls),
                 bx0.clone(),
@@ -600,36 +582,18 @@ mod tests {
                 Some(ix0.clone()),
                 false,
             )
-            .unwrap();
-        let (bx_e, cx_e, ix_e, _) = edge
-            .refine_level_with_cls_feat(
-                &feat,
-                Some(&feat_cls),
-                bx0.clone(),
-                cx0.clone(),
-                Some(ix0.clone()),
-                false,
-            )
-            .unwrap();
-        assert_eq!(f32v(&bx_e), f32v(&bx_b));
-        assert_eq!(f32v(&cx_e), f32v(&cx_b));
-        assert_eq!(f32v(&ix_e.unwrap()), f32v(&ix_b.unwrap()));
+            .unwrap()
+        };
+        let ((bx_b, cx_b, ix_b, _), (bx_e, cx_e, ix_e, _)) = (run_ref(&base), run_ref(&edge));
+        assert_eq!(
+            (f32v(&bx_e), f32v(&cx_e), f32v(&ix_e.unwrap())),
+            (f32v(&bx_b), f32v(&cx_b), f32v(&ix_b.unwrap()))
+        );
         // Also exact identity even after base delta weights are randomized, as long as edge_proj stays 0.
         randomize_fdr(&base, 0.2, 0.3, 0.15, &mut Rng::seed(44));
         randomize_fdr(&edge, 0.2, 0.3, 0.15, &mut Rng::seed(44));
         folo_nn::init::constant_(&edge.edge_proj.as_ref().unwrap().weight, 0.0).unwrap();
-        let (bx_b2, cx_b2, ix_b2, _) = base
-            .refine_level_with_cls_feat(
-                &feat,
-                Some(&feat_cls),
-                bx0.clone(),
-                cx0.clone(),
-                Some(ix0.clone()),
-                false,
-            )
-            .unwrap();
-        let (bx_e2, cx_e2, ix_e2, _) =
-            edge.refine_level_with_cls_feat(&feat, Some(&feat_cls), bx0, cx0, Some(ix0), false).unwrap();
+        let ((bx_b2, cx_b2, ix_b2, _), (bx_e2, cx_e2, ix_e2, _)) = (run_ref(&base), run_ref(&edge));
         assert_tensors_close(&bx_e2, &bx_b2, 1e-6, "zero edge_proj box identity");
         assert_tensors_close(&cx_e2, &cx_b2, 1e-6, "zero edge_proj cls identity");
         assert_tensors_close(&ix_e2.unwrap(), &ix_b2.unwrap(), 1e-6, "zero edge_proj iou identity");
@@ -696,25 +660,25 @@ mod tests {
             modes.push(("F16-AMP", true, 3e-2, 6e-2));
         }
         for (tag, amp, fwd_tol, bwd_tol) in modes {
-            let mut rng = Rng::seed(7733);
-            let fdr_cpu =
-                LoopedFdrHead::new_with_options(16, 12, 16, 5, 2, true, true, true, &mut Init::new(&mut rng))
-                    .unwrap();
-            randomize_fdr(&fdr_cpu, 0.2, 0.5, 0.2, &mut Rng::seed(7734));
-            let mut fdr_gpu = LoopedFdrHead::new_with_options(
-                16,
-                12,
-                16,
-                5,
-                2,
-                true,
-                true,
-                true,
-                &mut Init::new(&mut Rng::seed(7733)),
-            )
-            .unwrap();
-            randomize_fdr(&fdr_gpu, 0.2, 0.5, 0.2, &mut Rng::seed(7734));
+            let mk_fdr = || {
+                let h = LoopedFdrHead::new_with_options(
+                    16,
+                    12,
+                    16,
+                    5,
+                    2,
+                    true,
+                    true,
+                    true,
+                    &mut Init::new(&mut Rng::seed(7733)),
+                )
+                .unwrap();
+                randomize_fdr(&h, 0.2, 0.5, 0.2, &mut Rng::seed(7734));
+                h
+            };
+            let (fdr_cpu, mut fdr_gpu) = (mk_fdr(), mk_fdr());
             fdr_gpu.to_device(dev).unwrap();
+            let mut rng = Rng::seed(7735);
 
             let (b, h, w) = (2usize, 6usize, 7usize);
             let ins_cpu: [Tensor; 5] = [16, 12, 64, 5, 1]

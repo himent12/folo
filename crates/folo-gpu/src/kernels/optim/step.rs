@@ -32,23 +32,22 @@ pub(super) static OPTIM: KernelDef = KernelDef::generated(
     gen_optim_single,
 );
 
+fn optim_pgs_storage(ns: u32, j: usize) -> Vec<Access> {
+    let (r, rw) = (Access::Read, Access::ReadWrite);
+    (0..j).flat_map(|_| [rw, r].into_iter().chain(std::iter::repeat_n(rw, ns as usize))).collect()
+}
+
 pub(super) fn many_def(ns: u32, j: usize) -> &'static KernelDef {
     static DEFS: LayoutCache<(u32, usize)> = LayoutCache::new();
     cached_layout(&DEFS, (ns, j), "optim_many defs lock", || {
-        let (r, rw) = (Access::Read, Access::ReadWrite);
-        let storage =
-            (0..j).flat_map(|_| [rw, r].into_iter().chain(std::iter::repeat_n(rw, ns as usize))).collect();
-        ("optim_many", storage, gen_optim_many)
+        ("optim_many", optim_pgs_storage(ns, j), gen_optim_many)
     })
 }
 
 pub(super) fn many_hetero_def(ns: u32, j: usize) -> &'static KernelDef {
     static DEFS: LayoutCache<(u32, usize)> = LayoutCache::new();
     cached_layout(&DEFS, (ns, j), "optim_many_hetero defs lock", || {
-        let (r, rw) = (Access::Read, Access::ReadWrite);
-        let storage =
-            (0..j).flat_map(|_| [rw, r].into_iter().chain(std::iter::repeat_n(rw, ns as usize))).collect();
-        ("optim_many_hetero", storage, gen_optim_many_hetero)
+        ("optim_many_hetero", optim_pgs_storage(ns, j), gen_optim_many_hetero)
     })
 }
 
@@ -626,87 +625,15 @@ pub fn optimizer_step_many_hetero(ctx: &GpuContext, items: &[ManyHeteroItem<'_>]
     Ok(())
 }
 
-fn dispatch_hetero_adamw(
+#[allow(clippy::too_many_arguments)]
+fn dispatch_hetero_chunks<'a>(
     ctx: &GpuContext,
-    items: &[ManyHeteroItem<'_>],
-    (b1, ob1, b2, ob2, eps): (u32, u32, u32, u32, u32),
+    items: &[ManyHeteroItem<'a>],
+    (j_max, ns): (usize, usize),
+    init_params: impl Fn(u32) -> Params,
+    push_item: impl Fn(Params, &ManyHeteroItem<'a>, u32, usize, &mut Vec<&'a wgpu::Buffer>) -> Result<Params>,
+    spec_for: impl Fn(usize, bool) -> Spec,
 ) -> Result<()> {
-    let bc2_of = |it: &ManyHeteroItem<'_>| match it.update {
-        OptimUpdate::AdamW { bc2_sqrt, .. } => bc2_sqrt,
-        _ => unreachable!(),
-    };
-    let first_bc2 = bc2_of(&items[0]);
-    let per_bc2 = !items.iter().all(|it| bc2_of(it).to_bits() == first_bc2.to_bits());
-    let cap = if per_bc2 { HETERO_ADAMW_PER_BC2_MAX_J } else { HETERO_ADAMW_MAX_J };
-    let j_max = cap.min(storage_slots(ctx) / 4);
-    if j_max < 2 {
-        return items
-            .iter()
-            .try_for_each(|it| optimizer_step(ctx, &it.update, it.p, it.g, it.s0, it.s1, it.n));
-    }
-    let max_wgs = max_total_wgs(ctx);
-    let (aligned, unaligned): (Vec<_>, Vec<_>) = items.iter().copied().partition(|it| it.n.is_multiple_of(4));
-    let mut bufs = Vec::with_capacity(j_max * 4);
-    for (vec4, group) in [(true, aligned), (false, unaligned)] {
-        let mut start = 0;
-        while start < group.len() {
-            let (mut end, mut acc_wgs) = (start, 0u64);
-            while end < group.len() && (end - start) < j_max {
-                let u = (if vec4 { group[end].n / 4 } else { group[end].n }) as u64;
-                let wgs = u.div_ceil(256);
-                if end > start && acc_wgs.saturating_add(wgs) > max_wgs {
-                    break;
-                }
-                acc_wgs = acc_wgs.saturating_add(wgs);
-                end += 1;
-            }
-            let chunk = &group[start..end];
-            let total_wgs =
-                u32::try_from(acc_wgs).map_err(|_| GpuError::Limit("too many elements".into()))?;
-            let shared_bc2 = if per_bc2 { 0.0 } else { first_bc2 };
-            let mut p = Params::new().u(total_wgs).u(b1).u(ob1).u(b2).u(ob2).u(eps).f(shared_bc2).u(0);
-            let mut wg_off = 0u64;
-            bufs.clear();
-            for it in chunk {
-                let (decay, step_size, bc2) = match it.update {
-                    OptimUpdate::AdamW { decay, step_size, bc2_sqrt, .. } => {
-                        (decay.unwrap_or(1.0), step_size, bc2_sqrt)
-                    }
-                    _ => unreachable!(),
-                };
-                let units = if vec4 { it.n / 4 } else { it.n };
-                let wg_u32 =
-                    u32::try_from(wg_off).map_err(|_| GpuError::Limit("too many elements".into()))?;
-                p = p.u(wg_u32).uz(units)?.f(decay).f(step_size);
-                if per_bc2 {
-                    p = p.f(bc2);
-                }
-                wg_off += (units as u64).div_ceil(256);
-                bufs.extend([it.p, it.g, it.s0.expect("s0"), it.s1.expect("s1")]);
-            }
-            let spec = Spec::new()
-                .u32("MODE", 2)
-                .u32("NS", 2)
-                .u32("J", chunk.len() as u32)
-                .bool("PER_BC2", per_bc2)
-                .bool("VEC4", vec4);
-            let k = ctx.kernel(many_hetero_def(2, chunk.len()), spec)?;
-            ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(acc_wgs * 256, 256)?)?;
-            start = end;
-        }
-    }
-    Ok(())
-}
-
-fn dispatch_hetero_sgd(
-    ctx: &GpuContext,
-    items: &[ManyHeteroItem<'_>],
-    mode: u32,
-    nesterov: bool,
-    ns: usize,
-    mu: u32,
-) -> Result<()> {
-    let j_max = HETERO_SGD_MAX_J.min(storage_slots(ctx) / (2 + ns));
     if j_max < 2 {
         return items
             .iter()
@@ -731,36 +658,91 @@ fn dispatch_hetero_sgd(
             let chunk = &group[start..end];
             let total_wgs =
                 u32::try_from(acc_wgs).map_err(|_| GpuError::Limit("too many elements".into()))?;
-            let mut p = Params::new().u(total_wgs).u(mu).u(0).u(0);
+            let mut p = init_params(total_wgs);
             let mut wg_off = 0u64;
             bufs.clear();
             for it in chunk {
-                let (lr, wd) = match it.update {
-                    OptimUpdate::Sgd { lr, weight_decay, .. } => (lr, weight_decay),
-                    OptimUpdate::SgdDecoupled { lr, wd_step, .. } => (lr, wd_step),
-                    _ => unreachable!(),
-                };
                 let units = if vec4 { it.n / 4 } else { it.n };
                 let wg_u32 =
                     u32::try_from(wg_off).map_err(|_| GpuError::Limit("too many elements".into()))?;
-                p = p.u(wg_u32).uz(units)?.f(lr).f(wd);
+                p = push_item(p, it, wg_u32, units, &mut bufs)?;
                 wg_off += (units as u64).div_ceil(256);
-                bufs.extend([it.p, it.g].into_iter().chain(it.s0));
             }
-            let mut spec = Spec::new()
-                .u32("MODE", mode)
-                .u32("NS", ns as u32)
-                .u32("J", chunk.len() as u32)
-                .bool("VEC4", vec4);
-            if ns > 0 {
-                spec = spec.bool("NESTEROV", nesterov);
-            }
-            let k = ctx.kernel(many_hetero_def(ns as u32, chunk.len()), spec)?;
+            let k = ctx.kernel(many_hetero_def(ns as u32, chunk.len()), spec_for(chunk.len(), vec4))?;
             ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(acc_wgs * 256, 256)?)?;
             start = end;
         }
     }
     Ok(())
+}
+
+fn dispatch_hetero_adamw(
+    ctx: &GpuContext,
+    items: &[ManyHeteroItem<'_>],
+    (b1, ob1, b2, ob2, eps): (u32, u32, u32, u32, u32),
+) -> Result<()> {
+    let bc2_of = |it: &ManyHeteroItem<'_>| match it.update {
+        OptimUpdate::AdamW { bc2_sqrt, .. } => bc2_sqrt,
+        _ => unreachable!(),
+    };
+    let first_bc2 = bc2_of(&items[0]);
+    let per_bc2 = !items.iter().all(|it| bc2_of(it).to_bits() == first_bc2.to_bits());
+    let cap = if per_bc2 { HETERO_ADAMW_PER_BC2_MAX_J } else { HETERO_ADAMW_MAX_J };
+    let shared_bc2 = if per_bc2 { 0.0 } else { first_bc2 };
+    dispatch_hetero_chunks(
+        ctx,
+        items,
+        (cap.min(storage_slots(ctx) / 4), 2),
+        |wgs| Params::new().u(wgs).u(b1).u(ob1).u(b2).u(ob2).u(eps).f(shared_bc2).u(0),
+        |p, it, wg_u32, units, bufs| {
+            let (decay, step_size, bc2) = match it.update {
+                OptimUpdate::AdamW { decay, step_size, bc2_sqrt, .. } => {
+                    (decay.unwrap_or(1.0), step_size, bc2_sqrt)
+                }
+                _ => unreachable!(),
+            };
+            bufs.extend([it.p, it.g, it.s0.expect("s0"), it.s1.expect("s1")]);
+            let p = p.u(wg_u32).uz(units)?.f(decay).f(step_size);
+            Ok(if per_bc2 { p.f(bc2) } else { p })
+        },
+        |j, vec4| {
+            Spec::new()
+                .u32("MODE", 2)
+                .u32("NS", 2)
+                .u32("J", j as u32)
+                .bool("PER_BC2", per_bc2)
+                .bool("VEC4", vec4)
+        },
+    )
+}
+
+fn dispatch_hetero_sgd(
+    ctx: &GpuContext,
+    items: &[ManyHeteroItem<'_>],
+    mode: u32,
+    nesterov: bool,
+    ns: usize,
+    mu: u32,
+) -> Result<()> {
+    dispatch_hetero_chunks(
+        ctx,
+        items,
+        (HETERO_SGD_MAX_J.min(storage_slots(ctx) / (2 + ns)), ns),
+        |wgs| Params::new().u(wgs).u(mu).u(0).u(0),
+        |p, it, wg_u32, units, bufs| {
+            let (lr, wd) = match it.update {
+                OptimUpdate::Sgd { lr, weight_decay, .. } => (lr, weight_decay),
+                OptimUpdate::SgdDecoupled { lr, wd_step, .. } => (lr, wd_step),
+                _ => unreachable!(),
+            };
+            bufs.extend([it.p, it.g].into_iter().chain(it.s0));
+            Ok(p.u(wg_u32).uz(units)?.f(lr).f(wd))
+        },
+        |j, vec4| {
+            let sp = Spec::new().u32("MODE", mode).u32("NS", ns as u32).u32("J", j as u32).bool("VEC4", vec4);
+            if ns > 0 { sp.bool("NESTEROV", nesterov) } else { sp }
+        },
+    )
 }
 
 fn optimizer_step_cautious_many(

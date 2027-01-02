@@ -10,9 +10,9 @@ use std::fmt::Write as _;
 
 use super::detect::common_prelude;
 use super::{
-    WGSL_ISNAN1, WGSL_ISNAN4, WGSL_MAIN_64, check_buf, check_dtypes, check_storage_slots, emit_binds, prod,
-    push_f, push_uz, spec_f16_flags, typed_io, use_subgroups, wg_entry, wg256_entry, wg256_reduce_sum_fn,
-    wg256_reduce_sums, wgsl_sh_decls,
+    WGSL_ISNAN1, WGSL_ISNAN4, WGSL_MAIN_64, check_buf, check_dtypes, check_storage_slots, check_u32_span,
+    emit_binds, prod, push_f, push_uz, spec_f16_flags, typed_io, use_subgroups, wg_entry, wg256_entry,
+    wg256_reduce_sum_fn, wg256_reduce_sums, wgsl_sh_decls,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -449,11 +449,6 @@ static CWD_BWD: KernelDef = KernelDef::generated("cwd_bwd", &[R, R, R, RW], |s| 
 static VFM_FWD: KernelDef = KernelDef::generated("vfm_fwd", &[R, R, R, RW], gen_vfm_fwd);
 static VFM_COMBINE: KernelDef = KernelDef::generated("vfm_combine", &[R, RW, RW], gen_vfm_combine);
 static VFM_BWD: KernelDef = KernelDef::generated("vfm_bwd", &[R, R, R, R, R, RW], gen_vfm_bwd);
-
-fn check_u32_span(elems: usize, op: &'static str) -> Result<()> {
-    limit_error_if!(elems > u32::MAX as usize, format!("{op}: tensor span {elems} exceeds u32"));
-    Ok(())
-}
 
 #[allow(clippy::too_many_arguments)]
 fn cwd_level_setup(

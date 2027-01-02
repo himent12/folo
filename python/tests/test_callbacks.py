@@ -167,8 +167,7 @@ say(dict(event="done", status="completed", run_dir=str(here), weights=dict(best=
 
 class TestTraining(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = _helpers.make_temp_dir("callbacks")
-        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.tmp = _helpers.temp_dir(self, "callbacks")
         _helpers.write_folo_header(self.tmp / "best.folo")
         self.model = folo.Folo(_helpers.write_folo_header(self.tmp / "mine.folo"), device="cpu", cli=_helpers.write_program(self.tmp / "folo", _PROGRAM))
 
@@ -244,8 +243,7 @@ class TestTraining(unittest.TestCase):
 class TestARealRun(unittest.TestCase):
     def test_a_lora_run_that_a_callback_stops_goes_on_after_its_checkpoint(self) -> None:
         if (made := _helpers.synthetic_run()) is None: self.skipTest("no built folo program")
-        tmp = _helpers.make_temp_dir("lora")
-        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "lora")
         weights, first, second = tmp / "run" / "weights", Diary(fails="epoch"), Diary(fails="epoch")
         log = CsvCallback(tmp / "log.csv")
         with folo.Folo(made.model, device="cpu", cli=_helpers.find_folo_cli()) as model:
@@ -276,10 +274,19 @@ class Packages(unittest.TestCase):
     def package(self, name: str, **contents: Any) -> Any:
         module = types.ModuleType(name)
         for key, value in contents.items(): setattr(module, key, value)
-        patch = mock.patch.dict(sys.modules, {name: module})
-        patch.start()
-        self.addCleanup(patch.stop)
+        _helpers.start_patch(self, mock.patch.dict(sys.modules, {name: module}))
         return module
+
+    def wandb(self, active: bool = False, **init_kwargs: Any) -> Tuple[Any, mock.Mock]:
+        run = mock.Mock(id="r1")
+        mod = self.package("wandb", run=run if active else None, init=mock.Mock(return_value=run, **init_kwargs), Artifact=mock.Mock())
+        return mod, run
+
+    def clearml(self, active: bool = False) -> Tuple[mock.Mock, mock.Mock]:
+        task = mock.Mock()
+        kind = mock.Mock(current_task=mock.Mock(return_value=task if active else None), init=mock.Mock(return_value=task))
+        self.package("clearml", Task=kind)
+        return kind, task
 
     def mlflow(self, active: Any = None) -> Any:
         names = ("set_tracking_uri", "set_experiment", "start_run", "log_params", "log_metrics", "log_artifact", "end_run")
@@ -296,8 +303,7 @@ class TestLoggers(Packages):
             with mock.patch.dict(sys.modules, {name: types.ModuleType(name)}), self.assertRaisesRegex(folo.FoloMissingToolError, name): make()
 
     def test_wandb(self) -> None:
-        run = mock.Mock(id="r1")
-        wandb = self.package("wandb", run=None, init=mock.Mock(return_value=run), Artifact=mock.Mock())
+        wandb, run = self.wandb()
         logger = WandbCallback("shapes", config={"note": "x"}, upload_weights=True, mode="offline")
         wandb.init.assert_not_called()
         feed([logger], started(), step(1), epoch(1), epoch(2, train_loss={"box": None})).finish(outcome(weights=Path("best.folo")))
@@ -312,8 +318,7 @@ class TestLoggers(Packages):
         self.assertEqual(run.finish.call_args, mock.call(exit_code=1))
 
     def test_wandb_uses_a_run_that_is_active(self) -> None:
-        run = mock.Mock()
-        wandb = self.package("wandb", run=run, init=mock.Mock())
+        wandb, run = self.wandb(active=True)
         feed([WandbCallback()], started(), epoch(1)).finish(outcome())
         wandb.init.assert_not_called()
         run.finish.assert_not_called()
@@ -346,9 +351,7 @@ class TestLoggers(Packages):
 
     def test_clearml(self) -> None:
         for active in (False, True):
-            task, kind = mock.Mock(), mock.Mock()
-            kind.current_task.return_value, kind.init.return_value = task if active else None, task
-            self.package("clearml", Task=kind)
+            kind, task = self.clearml(active=active)
             feed([ClearmlCallback("shapes", upload_weights=True)], started(), epoch(1)).finish(outcome(weights=Path("best.folo")))
             self.assertEqual(task.connect.call_args, mock.call({"model": "folo-n", "epochs": 3, "lr0": 0.01}, name="FOLO"))
             points = [tuple(c.kwargs.values()) for c in task.get_logger().report_scalar.call_args_list]
@@ -361,8 +364,7 @@ class TestLoggers(Packages):
         task.mark_failed.assert_called_once_with(force=True)
 
     def test_other_names_of_our_options_are_refused(self) -> None:
-        self.mlflow()
-        self.package("clearml", Task=mock.Mock())
+        self.mlflow(); self.clearml()
         for make, options, why in (
             (MlflowCallback, {"run_name": "mine"}, "give name= instead of run_name="), (ClearmlCallback, {"task_name": "mine"}, "give name= instead of task_name="),
             (ClearmlCallback, {"project_name": "mine"}, "give project= instead of project_name="),
@@ -370,8 +372,7 @@ class TestLoggers(Packages):
             with self.subTest(why), self.assertRaisesRegex(folo.FoloInvalidConfigError, why): make(**options)
 
     def test_a_logger_that_breaks_does_not_end_the_training(self) -> None:
-        run = mock.Mock()
-        self.package("wandb", run=None, init=mock.Mock(return_value=run))
+        _, run = self.wandb()
         run.log.side_effect = [OSError("offline")] * 5 + [None] * 9
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -387,8 +388,7 @@ class TestLoggers(Packages):
         run.finish.assert_called_once()  # It is closed all the same.
 
     def test_warnings_that_are_errors_change_nothing(self) -> None:
-        run = mock.Mock()
-        self.package("wandb", run=None, init=mock.Mock(return_value=run))
+        _, run = self.wandb()
         run.log.side_effect = [OSError("offline"), OSError("offline"), None, None]
         with warnings.catch_warnings(), self.assertLogs("folo", "WARNING") as logs:
             warnings.simplefilter("error")
@@ -398,21 +398,18 @@ class TestLoggers(Packages):
         run.finish.assert_called_once_with(exit_code=1)
 
     def test_an_interrupt_in_the_last_report_still_closes_the_run(self) -> None:
-        run = mock.Mock()
-        self.package("wandb", run=None, init=mock.Mock(return_value=run))
+        _, run = self.wandb()
         run.log.side_effect = [OSError("offline"), KeyboardInterrupt]
         with self.assertWarns(RuntimeWarning): followers = feed([WandbCallback()], started(), epoch(1))
         with self.assertRaises(KeyboardInterrupt): followers.finish(outcome())
         run.finish.assert_called_once_with(exit_code=0)
 
     def test_a_logger_that_cannot_start_stops_the_run(self) -> None:
-        self.package("wandb", run=None, init=mock.Mock(side_effect=PermissionError("not logged in")))
+        self.wandb(side_effect=PermissionError("not logged in"))
         with self.assertRaisesRegex(PermissionError, "not logged in"): feed([WandbCallback()], started())
 
     def test_a_run_that_cannot_be_set_up_is_ended(self) -> None:
-        run, task, mlflow = mock.Mock(), mock.Mock(), self.mlflow()
-        self.package("wandb", run=None, init=mock.Mock(return_value=run))
-        self.package("clearml", Task=mock.Mock(current_task=mock.Mock(return_value=None), init=mock.Mock(return_value=task)))
+        (_, run), (_, task), mlflow = self.wandb(), self.clearml(), self.mlflow()
         for broken in (run.define_metric, task.connect, mlflow.log_params): broken.side_effect = OSError("full")
         for ending in (run.finish, task.mark_failed, mlflow.end_run): ending.side_effect = OSError("gone")  # The first error counts.
         for make in (WandbCallback, ClearmlCallback, MlflowCallback):
@@ -423,9 +420,7 @@ class TestLoggers(Packages):
         mlflow.end_run.assert_called_once_with("FAILED")
 
     def test_a_run_of_the_user_stays_open_when_it_cannot_be_set_up(self) -> None:
-        run, task = mock.Mock(), mock.Mock()
-        self.package("wandb", run=run, init=mock.Mock())
-        self.package("clearml", Task=mock.Mock(current_task=mock.Mock(return_value=task)))
+        (_, run), (_, task) = self.wandb(active=True), self.clearml(active=True)
         run.define_metric.side_effect = task.connect.side_effect = OSError("full")
         for make in (WandbCallback, ClearmlCallback):
             with self.assertRaisesRegex(OSError, "full"): feed([make()], started())
@@ -436,8 +431,7 @@ class TestTaskRuns(Packages):
     """Runs of segmentation and pose models: every logger gets the numbers of the masks or keypoints next to those of the boxes."""
 
     def setUp(self) -> None:
-        self.tmp = _helpers.make_temp_dir("task-runs")
-        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.tmp = _helpers.temp_dir(self, "task-runs")
 
     def each(self) -> List[Tuple[Dict[str, Any], Dict[str, float]]]:
         """The first epoch of a run of each task, and every number of it: first the losses, then the accuracy."""
@@ -466,9 +460,9 @@ class TestTaskRuns(Packages):
 
     def test_wandb(self) -> None:
         for record, scalars in self.each():
-            wandb = self.package("wandb", run=None, init=mock.Mock(), Artifact=mock.Mock())
+            _, run = self.wandb()
             feed([WandbCallback()], started(), record).finish(outcome())
-            wandb.init.return_value.log.assert_called_once_with({"epoch": 1, **scalars})
+            run.log.assert_called_once_with({"epoch": 1, **scalars})
 
     def test_mlflow_gets_names_that_it_takes(self) -> None:
         for record, scalars in self.each():
@@ -481,8 +475,7 @@ class TestTaskRuns(Packages):
 
     def test_clearml(self) -> None:
         for record, scalars in self.each():
-            task = mock.Mock()
-            self.package("clearml", Task=mock.Mock(**{"current_task.return_value": None, "init.return_value": task}))
+            _, task = self.clearml()
             feed([ClearmlCallback()], started(), record).finish(outcome())
             points = [tuple(c.kwargs.values()) for c in task.get_logger().report_scalar.call_args_list]
             self.assertEqual(points, [(*name.split("/"), value, 1) for name, value in scalars.items()])
@@ -508,8 +501,7 @@ class TestTaskRuns(Packages):
 
 class TestCsv(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = _helpers.make_temp_dir("csv")
-        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.tmp = _helpers.temp_dir(self, "csv")
         self.path = self.tmp / "logs" / "run.csv"
 
     def rows(self) -> List[List[str]]: return [line.split(",") for line in self.path.read_text(encoding="utf-8").splitlines()]

@@ -6,8 +6,16 @@ use super::*;
 const SSE_HEAD: &[u8] =
     b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
 
-fn chunk(data: &[u8]) -> Vec<u8> {
-    [format!("{:x}\r\n", data.len()).as_bytes(), data, b"\r\n"].concat()
+crate::impl_fns! {
+    fn chunk(data: &[u8]) -> Vec<u8> => [format!("{:x}\r\n", data.len()).as_bytes(), data, b"\r\n"].concat();
+    pub(super) fn json(status: &str, body: &str) -> Vec<u8> => http_resp(status, "content-type: application/json\r\n", body);
+    pub(super) fn ok_json(body: &str) -> Vec<u8> => json("200 OK", body);
+    pub(super) fn no_content() -> Vec<u8> => http_resp("204 No Content", "", "");
+    pub(super) fn png_resp(body: &[u8]) -> Vec<u8> => http_resp("200 OK", "content-type: image/png\r\n", body);
+    pub(super) fn req_body_json(raw: String) -> serde_json::Value => serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+    pub(super) fn assert_req(rx: &Receiver<String>, prefix: &str) => { let got = rx.recv().unwrap(); assert!(got.starts_with(prefix), "expected prefix {prefix:?}, got {got:?}"); };
+    pub(super) fn assert_req_line(rx: &Receiver<String>, expected: &str) => { let got = rx.recv().unwrap(); assert_eq!(got.lines().next().unwrap_or_default(), expected, "raw request: {got:?}"); };
+    pub(super) fn assert_api(rx: &Receiver<String>, method: &str, path: &str) => assert_req_line(rx, &format!("{method} /api{path} HTTP/1.1"));
 }
 
 fn tcp_once(f: impl FnOnce(std::net::TcpStream) + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
@@ -82,28 +90,6 @@ pub(super) fn http_resp(status: &str, headers: &str, body: impl AsRef<[u8]>) -> 
             .into_bytes();
     response.extend_from_slice(body);
     response
-}
-
-pub(super) fn json(status: &str, body: &str) -> Vec<u8> {
-    http_resp(status, "content-type: application/json\r\n", body)
-}
-
-pub(super) fn png_resp(body: &[u8]) -> Vec<u8> {
-    http_resp("200 OK", "content-type: image/png\r\n", body)
-}
-
-pub(super) fn req_body_json(raw: String) -> serde_json::Value {
-    serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
-}
-
-pub(super) fn assert_req(rx: &Receiver<String>, prefix: &str) {
-    let got = rx.recv().unwrap();
-    assert!(got.starts_with(prefix), "expected prefix {prefix:?}, got {got:?}");
-}
-
-pub(super) fn assert_req_line(rx: &Receiver<String>, expected: &str) {
-    let got = rx.recv().unwrap();
-    assert_eq!(got.lines().next().unwrap_or_default(), expected, "raw request: {got:?}");
 }
 
 #[test]
@@ -805,26 +791,17 @@ fn http_create_generated_bench_posts_exact_generated_source_schema() {
     let raw = reqs.recv().unwrap();
     assert!(raw.starts_with("POST /api/bench/benchmarks "), "{raw}");
     let v = req_body_json(raw);
-    assert_eq!(
-        (
-            &v["name"],
-            &v["source"]["kind"],
-            &v["source"]["images"],
-            &v["source"]["imgsz"],
-            &v["source"]["seed"],
-            &v["source"]["vary_aspect"],
-            &v["source"]["classes"]
-        ),
-        (
-            &serde_json::json!("Synth 16"),
-            &serde_json::json!("generated"),
-            &serde_json::json!(16),
-            &serde_json::json!(320),
-            &serde_json::json!(9),
-            &serde_json::json!(true),
-            &serde_json::json!(["circle", "square"])
-        )
-    );
+    assert_eq!(v["name"], "Synth 16");
+    for (k, want) in [
+        ("kind", serde_json::json!("generated")),
+        ("images", serde_json::json!(16)),
+        ("imgsz", serde_json::json!(320)),
+        ("seed", serde_json::json!(9)),
+        ("vary_aspect", serde_json::json!(true)),
+        ("classes", serde_json::json!(["circle", "square"])),
+    ] {
+        assert_eq!(v["source"][k], want, "{k}");
+    }
 }
 
 #[test]

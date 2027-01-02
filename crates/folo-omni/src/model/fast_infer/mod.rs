@@ -324,7 +324,7 @@ impl FoloOmniModel {
         let wdt = self.weight_dtype();
         let (f3, f4, f5) =
             (match_dtype(&future.f3, wdt)?, match_dtype(&future.f4, wdt)?, match_dtype(&future.f5, wdt)?);
-        let (b, c3, h3, w3) = f3.dims4()?;
+        let (b, c3, _, _) = f3.dims4()?;
         let ((b4, c4, _, _), (b5, c5, _, _)) = (f4.dims4()?, f5.dims4()?);
         ensure_omni!(
             c3 == spec.neck[0] && b4 == b && c4 == spec.neck[1] && b5 == b && c5 == spec.neck[2],
@@ -336,19 +336,11 @@ impl FoloOmniModel {
         );
         let neck_view = OmniNeckFeatures { n2: None, n3: f3.clone(), n4: f4.clone(), n5: f5.clone() };
         let [cls3, cls4, cls5] = self.detect_head.forward_cls_maps_only(&neck_view)?;
-        let delta_n3 = if self.config.context_len >= 2
-            && let Some(p) = prev_n3
-        {
-            let p_cast = match_dtype(p, f3.dtype())?;
-            ensure_omni!(
-                p_cast.dims() == [b, c3, h3, w3],
-                "extract_perception_context_from_future: prev_n3 shape {:?} != f3 shape [{b}, {c3}, {h3}, {w3}]",
-                p_cast.dims()
-            );
-            f3.sub(&p_cast)?
-        } else {
-            Tensor::zeros_with([b, c3, h3, w3], f3.dtype(), f3.device())?
-        };
+        let delta_n3 = crate::model::delta_n3_from_prev(
+            &f3,
+            prev_n3.filter(|_| self.config.context_len >= 2),
+            "extract_perception_context_from_future",
+        )?;
         let f5_mean = f5.mean([2, 3], false)?;
         let scene_vec = Tensor::cat(&[f5_mean.clone(), spatial_max_safe(&f5, f5_mean.dtype())?], 1)?;
         Ok(OmniPerceptionContext {

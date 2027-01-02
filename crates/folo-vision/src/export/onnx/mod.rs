@@ -321,6 +321,50 @@ pub fn export_with_axes(model: &FoloModel, opts: &OnnxOptions, axes: DynamicAxes
     build_export(ExportModel::V1(model), opts, axes, false, None)
 }
 
+/// Write the common `folo.onnx.*` graph properties (excluding `names` and `strides`).
+pub(super) fn add_common_onnx_props(
+    m: &mut BTreeMap<String, String>,
+    opts: &OnnxOptions,
+    axes: DynamicAxes,
+    kind: &str,
+    outputs: &[OnnxValue],
+) {
+    let output_names: Vec<&str> = outputs.iter().map(|o| o.name.as_str()).collect();
+    for (k, v) in [
+        ("folo.onnx.outputs", kind.to_string()),
+        ("folo.onnx.output_names", serde_json::json!(output_names).to_string()),
+        ("folo.onnx.imgsz", serde_json::json!([opts.height, opts.width]).to_string()),
+        ("folo.onnx.batch", if axes.batch { "dynamic".into() } else { opts.batch.to_string() }),
+        ("folo.onnx.dynamic", axes.is_any().to_string()),
+        ("folo.onnx.dynamic_batch", axes.batch.to_string()),
+        ("folo.onnx.dynamic_hw", axes.hw.to_string()),
+        ("folo.onnx.opset", OPSET.to_string()),
+    ] {
+        m.insert(k.into(), v);
+    }
+}
+
+/// Write the JSON `"names"` class-index map (`{"0":"...", ...}`) into `m`.
+pub(super) fn add_class_names(m: &mut BTreeMap<String, String>, classes: &[String]) {
+    let names: serde_json::Map<String, serde_json::Value> =
+        classes.iter().enumerate().map(|(i, c)| (i.to_string(), c.clone().into())).collect();
+    m.insert("names".into(), serde_json::Value::Object(names).to_string());
+}
+
+/// Verify that every tensor in `tensors` was emitted into `g` or is explicitly ignored by `unused`.
+fn check_mapped(
+    g: &Graph,
+    tensors: impl IntoIterator<Item = folo_nn::NamedTensor>,
+    unused: impl Fn(&str) -> bool,
+) -> Result<()> {
+    for t in tensors {
+        if !g.used.contains(&t.name) && !unused(&t.name) {
+            return Err(Error::Unsupported(format!("ONNX export: tensor `{}` is not mapped", t.name)));
+        }
+    }
+    Ok(())
+}
+
 /// Describes a graph and its classes in the metadata of its file.
 fn add_graph_metadata(
     m: &mut BTreeMap<String, String>,
@@ -331,25 +375,9 @@ fn add_graph_metadata(
     classes: &[String],
     outputs: &[OnnxValue],
 ) {
-    let names: serde_json::Map<String, serde_json::Value> =
-        classes.iter().enumerate().map(|(i, c)| (i.to_string(), c.clone().into())).collect();
-    for (k, v) in [
-        ("names", serde_json::Value::Object(names).to_string()),
-        ("folo.onnx.outputs", kind.to_string()),
-        (
-            "folo.onnx.output_names",
-            serde_json::Value::from(outputs.iter().map(|o| o.name.clone()).collect::<Vec<_>>()).to_string(),
-        ),
-        ("folo.onnx.imgsz", serde_json::json!([opts.height, opts.width]).to_string()),
-        ("folo.onnx.batch", if axes.batch { "dynamic".into() } else { opts.batch.to_string() }),
-        ("folo.onnx.dynamic", axes.is_any().to_string()),
-        ("folo.onnx.dynamic_batch", axes.batch.to_string()),
-        ("folo.onnx.dynamic_hw", axes.hw.to_string()),
-        ("folo.onnx.opset", OPSET.to_string()),
-        ("folo.onnx.strides", serde_json::json!(strides).to_string()),
-    ] {
-        m.insert(k.into(), v);
-    }
+    add_class_names(m, classes);
+    add_common_onnx_props(m, opts, axes, kind, outputs);
+    m.insert("folo.onnx.strides".into(), serde_json::json!(strides).to_string());
 }
 
 fn build_export(
@@ -441,22 +469,17 @@ fn build_export(
     outputs.extend(extra.into_iter().flat_map(|e| e.others));
 
     drop(anchors);
-    for t in named_tensors.into_iter().chain(task.map(|t| t.tensors()).unwrap_or_default()) {
-        let name = &t.name;
-        if g.used.contains(name) {
-            continue;
-        }
-        let dropped = match (e2e, model) {
+    check_mapped(
+        &g,
+        named_tensors.into_iter().chain(task.map(|t| t.tensors()).unwrap_or_default()),
+        |name| match (e2e, model) {
             (false, _) => name.starts_with("head.o2o."),
             (true, ExportModel::V1(_)) => name.starts_with("head.box.") || name.starts_with("head.cls."),
             (true, ExportModel::V2(_)) => {
                 name.starts_with("head.cls.") || name.starts_with("head.fdr.cls_delta.")
             }
-        };
-        if !dropped {
-            return Err(Error::Unsupported(format!("ONNX export: tensor `{name}` is not mapped")));
-        }
-    }
+        },
+    )?;
 
     let mut m = opts.metadata.clone();
     meta.dtype = if opts.half { folo_nn::io::FloatDType::F16 } else { folo_nn::io::FloatDType::F32 };

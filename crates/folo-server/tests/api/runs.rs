@@ -13,7 +13,7 @@ use folo_test_support::TestDir;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 
-use super::common::{Http, empty_req, merge, wait_async};
+use super::common::{Http, empty_req, merge, patch_folo_header, wait_async};
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -64,7 +64,7 @@ async fn runs_lifecycle() {
     let cfg = json!({ "dataset_id": ds, "arch": "folo-s", "epochs": 5 });
     let run: Run = c.created("/api/runs", cfg.clone()).await;
     assert_eq!(
-        (run.status, &*run.name, run.config.batch, c.get::<RunList>("/api/runs").await.runs[0].id.as_str()),
+        (run.status, &*run.name, run.config.batch, c.runs_list().await[0].id.as_str()),
         (RunStatus::Queued, "shapes-1k-s", 16, run.id.as_str())
     );
     c.del(&format!("/api/runs/{}", run.id)).await;
@@ -114,7 +114,7 @@ async fn runs_lifecycle() {
     );
 
     // Distillation is refused on create and resume without adding a run.
-    let before = c.get::<RunList>("/api/runs").await.runs.len();
+    let before = c.runs_list().await.len();
     for extra in [json!({}), json!({ "resume_run_id": "run_x" })] {
         let e = c
             .err_post(
@@ -126,13 +126,13 @@ async fn runs_lifecycle() {
             .await;
         assert!(e.message.contains("distill") && e.hint.as_deref().unwrap_or("").contains("--teacher"));
     }
-    assert_eq!(c.get::<RunList>("/api/runs").await.runs.len(), before);
+    assert_eq!(c.runs_list().await.len(), before);
 }
 
 #[tokio::test]
 async fn sse_live_finished_queued_and_errors() {
     let (c, server, store) = Http::mock();
-    let runs = c.get::<RunList>("/api/runs").await.runs;
+    let runs = c.runs_list().await;
     let live = runs.iter().find(|r| r.status == RunStatus::Running).unwrap().id.clone();
     let failed = runs.iter().find(|r| r.status == RunStatus::Failed).unwrap().id.clone();
 
@@ -573,26 +573,9 @@ async fn folo2_real_store_train_val_predict_and_export_end_to_end() {
 
     // Tamper `folo.arch` to `"folo-n"` on a `folo2-n` checkpoint: `folo.config` still resolves `folo2-n`.
     let src = std::fs::read(&ex_f16.path).unwrap();
-    let hlen = u64::from_le_bytes(src[..8].try_into().unwrap()) as usize;
-    let mut hdr: Value = serde_json::from_slice(&src[8..8 + hlen]).unwrap();
-    hdr["__metadata__"]["folo.arch"] = json!("folo-n");
-    let mut hb = serde_json::to_vec(&hdr).unwrap();
-    while !hb.len().is_multiple_of(8) {
-        hb.push(b' ');
-    }
-    std::fs::write(
-        mdir.join("tampered-v2.folo"),
-        [&(hb.len() as u64).to_le_bytes()[..], &hb, &src[8 + hlen..]].concat(),
-    )
-    .unwrap();
-    let tid = c
-        .get::<ModelList>("/api/models")
-        .await
-        .models
-        .into_iter()
-        .find(|m| m.name == "tampered-v2")
-        .unwrap()
-        .id;
+    let tampered = patch_folo_header(&src, |hdr| hdr["__metadata__"]["folo.arch"] = json!("folo-n"));
+    std::fs::write(mdir.join("tampered-v2.folo"), tampered).unwrap();
+    let tid = c.model_id("tampered-v2").await;
     assert_arch(&c, &tid, "folo2-n").await;
     for w in [&mid, &tid] {
         let remote = tiny(json!({ "weights": w, "compute": cloud }));
@@ -634,9 +617,7 @@ async fn folo2_real_store_train_val_predict_and_export_end_to_end() {
 #[tokio::test]
 async fn the_mock_cloud_has_a_connection_offers_and_a_finished_cloud_run() {
     let (_, app) = mock_cloud(MockCloud::On);
-    assert!(
-        app.get::<Value>("/api/system").await["features"].as_array().unwrap().iter().any(|f| f == "cloud")
-    );
+    assert!(app.has_feature("cloud").await);
     let p: Value = app.get("/api/cloud/providers").await;
     assert_eq!(
         p["providers"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(),

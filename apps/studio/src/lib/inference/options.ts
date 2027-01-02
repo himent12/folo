@@ -1,5 +1,5 @@
 // Inference presets & enhancement options (SAHI tiled inference and Test-Time Augmentation) shared by browser WASM, server API, and UI.
-import type { BoxFusion, EffectiveInference, InferencePreset, InferenceTask, NmsKind, ScoreRule } from '$lib/api/types';
+import type { BoxFusion, EffectiveInference, InferencePreset, InferenceTask, NmsKind, PresetProfileEntry, ScoreRule } from '$lib/api/types';
 
 export type InferenceMode = 'standard' | 'sahi' | 'tta';
 export type TtaScalePreset = 'multi' | 'single';
@@ -106,3 +106,20 @@ export const toWasmTtaOptions = (base: BaseDetectOptions, tta: TtaOptions): Wasm
 export const normalizeBrowserPrecision = (v: unknown): BrowserPrecision => (v === 'f32' || v === 'f16' || v === 'int8' ? v : 'auto');
 export const toServerTilePayload = (tile: TileOptions, maxDet: number): ServerTilePayload => ({ tile_width: tile.tileSize, tile_height: tile.tileSize, overlap_x: tile.overlap, overlap_y: tile.overlap, full_image: tile.fullImage, max_det: maxDet });
 export const toServerTtaPayload = (tta: TtaOptions, maxDet: number, iou?: number): ServerTtaPayload => ({ hflip: tta.hflip, scales: [...tta.scales], merge_iou: mergeIou(iou), max_det: maxDet });
+
+const sameProfileExec = (a: PresetProfileEntry, b: PresetProfileEntry) =>
+  a.effective.fusion === b.effective.fusion && a.effective.score === b.effective.score && a.effective.refine_edges === b.effective.refine_edges && a.effective.iou === b.effective.iou;
+
+/** Picks the best distinct preset meeting `budget` (or the fastest when all exceed it) and formats its summary reason. */
+export function selectProfilePreset(
+  presets: readonly PresetProfileEntry[], budget: number | null,
+  fallback: { recommended: InferencePreset; meets_budget: boolean | null; reason: string },
+): { recommended: InferencePreset; meets_budget: boolean | null; reason: string } {
+  if (budget === null) return fallback;
+  const bStr = budget >= 1 ? budget.toFixed(1) : budget >= 0.05 ? budget.toFixed(2) : String(budget);
+  const distinct = presets.filter((e, i) => !presets.slice(0, i).some((p) => sameProfileExec(p, e)));
+  const pick = [...distinct].reverse().find((e) => e.median_ms <= budget);
+  if (pick) return { recommended: pick.preset, meets_budget: true, reason: `${pick.preset} meets the ${bStr} ms budget (median ${pick.median_ms.toFixed(2)} ms, p90 ${pick.p90_ms.toFixed(2)} ms)` };
+  const fastest = distinct.reduce((best, cur) => (cur.median_ms < best.median_ms ? cur : best), distinct[0]!);
+  return { recommended: fastest.preset, meets_budget: false, reason: `fastest measured preset (${fastest.preset}, median ${fastest.median_ms.toFixed(2)} ms) exceeds the ${bStr} ms budget` };
+}

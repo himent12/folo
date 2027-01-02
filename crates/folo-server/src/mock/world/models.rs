@@ -72,13 +72,7 @@ impl MockWorlds {
                 Ok(meta)
             },
             |meta, vid| {
-                let vae = self.find_model(vid)?;
-                if !vae.is_vae {
-                    return Err(err_invalid_config(format!(
-                        "vae_id '{vid}' refers to a world flow model, not a `{WORLD_VAE_TASK}` spatial VAE"
-                    )));
-                }
-                if let Some(ref vcfg) = vae.vae_config {
+                if let Some(ref vcfg) = self.find_vae(vid)?.vae_config {
                     check_vae_compat(meta, vid, vcfg)?;
                 }
                 Ok(())
@@ -249,5 +243,34 @@ impl MockWorlds {
         write_rw(&self.models).retain(|m| m.model.id != id);
         lock_m(&self.weights_cache).remove(id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_models_breaks_equal_created_timestamps_by_id_ascending() {
+        let worlds = MockWorlds::new();
+        {
+            let mut models = write_rw(&worlds.models);
+            models.clear();
+            for (id, created) in [
+                ("wm_z", "2026-11-15T12:00:00Z"),
+                ("wm_a", "2026-11-15T12:00:00Z"),
+                ("wm_m", "2026-11-15T12:00:00Z"),
+                ("wm_old", "2026-11-14T12:00:00Z"),
+            ] {
+                models.push(MockModelEntry {
+                    model: build_vae_model(id.into(), id.into(), 1, 1, created.into(), None, None),
+                    env_name: "arena".into(),
+                    is_vae: true,
+                    vae_config: None,
+                });
+            }
+        }
+        let ids: Vec<String> = worlds.list_models_impl().unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["wm_a", "wm_m", "wm_z", "wm_old"]);
     }
 }

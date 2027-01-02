@@ -530,6 +530,37 @@ pub(crate) fn check_buf(
     Ok(())
 }
 
+/// Fails when a writable output buffer aliases another output or any read input buffer.
+pub(crate) fn check_no_rw_alias(
+    reads: &[&wgpu::Buffer],
+    writes: &[&wgpu::Buffer],
+    op: &'static str,
+) -> Result<()> {
+    for (i, w) in writes.iter().enumerate() {
+        if writes[i + 1..].contains(w) {
+            return Err(GpuError::Shape(format!("{op}: writable output buffers must not alias each other")));
+        }
+        if reads.contains(w) {
+            return Err(GpuError::Shape(format!("{op}: output buffer must not alias an input buffer")));
+        }
+    }
+    Ok(())
+}
+
+/// Optional-buffer variant of [`check_no_rw_alias`].
+pub(crate) fn check_no_rw_alias_opt(
+    reads: &[Option<&wgpu::Buffer>],
+    writes: &[Option<&wgpu::Buffer>],
+    op: &'static str,
+) -> Result<()> {
+    for (i, w) in writes.iter().enumerate().filter(|(_, w)| w.is_some()) {
+        if reads.contains(w) || writes[i + 1..].contains(w) {
+            return Err(GpuError::Shape(format!("{op}: an output buffer must not alias another operand")));
+        }
+    }
+    Ok(())
+}
+
 /// Fails unless `elems` fits in `u32` (required for 32-bit WGSL indexing).
 pub(crate) fn check_u32_span(elems: usize, op: &str) -> Result<()> {
     limit_error_if!(elems > u32::MAX as usize, format!("{op}: {elems} units exceed u32 indexing"));
@@ -753,6 +784,26 @@ pub(crate) fn assert_no_const_nonfinite(wgsl: &str, tag: &str) {
     for pat in ["bitcast<f32>(0xff800000u)", "bitcast<f32>(0x7f800000u)", "bitcast<f32>(0x7fc00000u)"] {
         assert!(!wgsl.contains(pat), "{tag} contains const-evaluated non-finite {pat}");
     }
+}
+
+/// Assert a kernel's portable WGSL is atomic-free, subgroup-free, matches `expect_f16`, avoids
+/// const-eval non-finite bitcasts, and contains none of `extra_banned`.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_clean_portable_wgsl(
+    def: &KernelDef,
+    spec: Spec,
+    expect_f16: bool,
+    extra_banned: &[&str],
+) {
+    let wgsl = crate::pipeline::portable_wgsl(def, spec);
+    assert!(!wgsl.contains("atomic"), "{}: unexpected atomic:\n{wgsl}", def.name);
+    assert!(!wgsl.contains("subgroup"), "{}: unexpected subgroup:\n{wgsl}", def.name);
+    assert_eq!(wgsl.contains("enable f16"), expect_f16, "{}: f16 mismatch:\n{wgsl}", def.name);
+    for pat in extra_banned {
+        assert!(!wgsl.contains(pat), "{}: unexpected `{pat}`:\n{wgsl}", def.name);
+    }
+    assert_no_const_nonfinite(&wgsl, def.name);
 }
 
 /// Check absolute differences using the caller's strict or inclusive tolerance.

@@ -658,11 +658,7 @@ fn convnext_backbone_matches_folo_in_onnxruntime() {
     let vit = v2_model(v2_cfg("n", 5).with_vit_backbone(Some("vit_t".into())), Some(83));
     assert!(matches!(vit.to_onnx_with_axes(&raw, DynamicAxes::ALL), Err(Error::Unsupported(_))));
 
-    let Some(py) = onnx_python() else {
-        assert!(!required(), "FOLO_ONNX_REQUIRED is set but there is no ONNX Python");
-        eprintln!("skipped: no ONNX Python");
-        return;
-    };
+    let Some(py) = python_or_skip() else { return };
     let xs = [rand_img_tensor(1, 128, 128, 84), rand_img_tensor(2, 64, 96, 85)];
     let mut cases = Vec::new();
     for (name, half, decode, axes) in [

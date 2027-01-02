@@ -14,7 +14,7 @@
 use std::fmt::Write as _;
 
 use super::fdr_mhc::{check_aligned_storage_fit, check_u32_len};
-use super::fdr_train::TANH_SAFE_HELPER;
+use super::fdr_train::{TANH_SAFE_HELPER, silu_fn};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
@@ -45,15 +45,6 @@ pub(super) static FDR_DWFILM_BWD: KernelDef =
 /// Kernel definition for `fdr_dwfilm_reduce`.
 pub(super) static FDR_DWFILM_REDUCE: KernelDef =
     KernelDef::generated("fdr_dwfilm_reduce", &[R, R, RW, RW, RW, RW], gen_reduce);
-
-/// `silu` for one scalar or vector type.
-fn silu_fn(name: &str, vec4: bool) -> String {
-    let (ty, one, zero) =
-        if vec4 { ("vec4<f32>", "vec4<f32>(1.0)", "vec4<f32>(0.0)") } else { ("f32", "1.0", "0.0") };
-    format!(
-        "fn {name}(x: {ty}) -> {ty} {{ let e = exp(-abs(x)); return select(x * e, x, x >= {zero}) * ({one} / ({one} + e)); }}\n"
-    )
-}
 
 /// `(silu(x), silu'(x))` with the CPU reference's formula: finite at any finite `x`, NaN wherever it is NaN.
 const SILU_PAIR: &str = "\

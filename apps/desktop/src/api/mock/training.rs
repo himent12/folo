@@ -49,16 +49,9 @@ impl Curve {
         }
     }
 
-    fn noise(&self, i: u64, k: u64) -> f32 {
-        Rng::new(self.seed ^ i.wrapping_mul(0x2545_F491) ^ k).normal()
-    }
-
-    fn lr(&self, frac: f32) -> f32 {
-        if frac < 3.0 {
-            self.lr0 * (0.1 + 0.9 * frac / 3.0)
-        } else {
-            self.lr0 * (1.0 - 0.99 * ((frac - 3.0) / (self.epochs as f32 - 3.0)).clamp(0.0, 1.0))
-        }
+    crate::impl_fns! {
+        fn noise(&self, i: u64, k: u64) -> f32 => Rng::new(self.seed ^ i.wrapping_mul(0x2545_F491) ^ k).normal();
+        fn lr(&self, frac: f32) -> f32 => if frac < 3.0 { self.lr0 * (0.1 + 0.9 * frac / 3.0) } else { self.lr0 * (1.0 - 0.99 * ((frac - 3.0) / (self.epochs as f32 - 3.0)).clamp(0.0, 1.0)) };
     }
 
     fn loss_at(&self, frac: f32) -> Loss {
@@ -192,17 +185,9 @@ impl Clock {
     }
 }
 
-pub(super) fn epoch_line(e: u32, epochs: u32, ep: &Epoch) -> String {
-    format!(
-        "epoch {e}/{epochs} · mAP50-95 {:.3} · mAP50 {:.3} · {:.1} s",
-        ep.val.map50_95, ep.val.map50, ep.duration_s
-    )
-}
-
-pub(super) fn log_cloud_end(f: &mut RunFixture) {
-    if let Some(now) = f.cloud.as_ref().map(|s| s.elapsed()) {
-        log_cloud_end_at(f, now);
-    }
+crate::impl_fns! {
+    pub(super) fn epoch_line(e: u32, epochs: u32, ep: &Epoch) -> String => format!("epoch {e}/{epochs} · mAP50-95 {:.3} · mAP50 {:.3} · {:.1} s", ep.val.map50_95, ep.val.map50, ep.duration_s);
+    pub(super) fn log_cloud_end(f: &mut RunFixture) => if let Some(now) = f.cloud.as_ref().map(|s| s.elapsed()) { log_cloud_end_at(f, now); };
 }
 
 pub(super) fn log_cloud_end_at(f: &mut RunFixture, now: f64) {
@@ -372,26 +357,10 @@ pub(super) fn resolve(
     }
 }
 
-fn arch_ref(arch: Arch) -> (f64, f64, f64) {
-    match arch.as_str() {
-        "folo-n" => (6.6, 420., 4.2),
-        "folo-s" => (21.5, 260., 6.1),
-        "folo-m" => (48.0, 140., 9.8),
-        "folo-l" => (104.0, 80., 15.0),
-        _ => (165.0, 52., 22.0),
-    }
-}
-
-fn reference_train(arch: Arch, imgsz: u32, amp: bool, cpu: bool) -> f64 {
-    arch_ref(arch).1 * (640. / imgsz as f64).powi(2).min(3.6) * if amp { 1.15 } else { 1. }
-        / if cpu { 25. } else { 1. }
-}
-
-fn reference_latency(arch: Arch, imgsz: u32, f16: bool, cpu: bool) -> f64 {
-    arch_ref(arch).2
-        * (imgsz as f64 / 640.).powi(2).max(0.3)
-        * if f16 { 0.7 } else { 1. }
-        * if cpu { 12. } else { 1. }
+crate::impl_fns! {
+    fn arch_ref(arch: Arch) -> (f64, f64, f64) => match arch.as_str() { "folo-n" => (6.6, 420., 4.2), "folo-s" => (21.5, 260., 6.1), "folo-m" => (48.0, 140., 9.8), "folo-l" => (104.0, 80., 15.0), _ => (165.0, 52., 22.0) };
+    fn reference_train(arch: Arch, imgsz: u32, amp: bool, cpu: bool) -> f64 => arch_ref(arch).1 * (640. / imgsz as f64).powi(2).min(3.6) * if amp { 1.15 } else { 1. } / if cpu { 25. } else { 1. };
+    fn reference_latency(arch: Arch, imgsz: u32, f16: bool, cpu: bool) -> f64 => arch_ref(arch).2 * (imgsz as f64 / 640.).powi(2).max(0.3) * if f16 { 0.7 } else { 1. } * if cpu { 12. } else { 1. };
 }
 
 fn train_row(

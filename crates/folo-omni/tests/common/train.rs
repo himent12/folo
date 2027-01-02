@@ -10,9 +10,10 @@ use folo_core::rng::Rng;
 use folo_core::{Device, Tensor};
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_data::world::{
-    ActionSpace, DoneFlag, EpisodeTransitions, FrameBox, FrameNormalize, LoadedWorldDataset, SequenceBatch,
-    SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling, WorldBoxSidecar, WorldDataset,
-    WorldSynthConfig, open_world, write_world_synth,
+    Action, ActionSpace, DoneFlag, EnvConfig, Environment, EpisodeTransitions, FrameBox, FrameNormalize,
+    LoadedWorldDataset, SequenceBatch, SequenceLoader, SequenceLoaderConfig, StartPadding, StepInfo, StepOut,
+    WindowSampling, WorldBoxSidecar, WorldDataset, WorldSynthConfig, create_env, open_world,
+    write_world_synth,
 };
 use folo_data::{BBox, Batch, DataLoader, Dataset, Image, ImageFormat, LoaderConfig, Sample, Split, open};
 use folo_nn::{Module, TensorKind};
@@ -376,6 +377,75 @@ impl WorldDataset for WrapWorldDs {
 pub struct RenamedVisionDs {
     pub inner: Arc<dyn Dataset>,
     pub classes: Vec<String>,
+}
+
+pub fn make_env(name: &str, side: u32, max_steps: u32, continuous: bool) -> Box<dyn Environment> {
+    create_env(
+        name,
+        EnvConfig { resolution: [side, side], fps: 15.0, max_steps, continuous: Some(continuous) },
+    )
+    .unwrap()
+}
+
+/// Wrapper over any [`Environment`] recording reset seeds and taken actions, with optional overrides.
+pub struct RecordingEnv {
+    pub inner: Box<dyn Environment>,
+    pub seeds: Vec<u64>,
+    pub actions: Vec<Action>,
+    pub force_done_step: Option<usize>,
+    pub force_nan_reward: bool,
+    step_count: usize,
+}
+
+impl RecordingEnv {
+    pub fn new(inner: Box<dyn Environment>) -> Self {
+        Self {
+            inner,
+            seeds: Vec::new(),
+            actions: Vec::new(),
+            force_done_step: None,
+            force_nan_reward: false,
+            step_count: 0,
+        }
+    }
+}
+
+impl Environment for RecordingEnv {
+    fwd_inner! {
+        fn name(&self) -> &'static str;
+        fn action_space(&self) -> ActionSpace;
+        fn resolution(&self) -> [u32; 2];
+        fn fps(&self) -> f32;
+        fn render(&self) -> Image;
+        fn state_info(&self) -> StepInfo;
+    }
+    fn reset(&mut self, seed: u64) -> StepOut {
+        self.seeds.push(seed);
+        self.step_count = 0;
+        self.inner.reset(seed)
+    }
+    fn step(&mut self, action: &Action) -> StepOut {
+        self.actions.push(action.clone());
+        let mut out = self.inner.step(action);
+        if self.force_done_step == Some(self.step_count) {
+            out.done = DoneFlag::Terminated;
+        }
+        if self.force_nan_reward {
+            out.reward = f32::NAN;
+        }
+        self.step_count += 1;
+        out
+    }
+    fn clone_box(&self) -> Box<dyn Environment> {
+        Box::new(Self {
+            inner: self.inner.clone_box(),
+            seeds: self.seeds.clone(),
+            actions: self.actions.clone(),
+            force_done_step: self.force_done_step,
+            force_nan_reward: self.force_nan_reward,
+            step_count: self.step_count,
+        })
+    }
 }
 
 impl Dataset for RenamedVisionDs {

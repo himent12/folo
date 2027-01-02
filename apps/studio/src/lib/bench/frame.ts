@@ -5,7 +5,7 @@ export interface Fit { s: number; ox: number; oy: number }
 type RectBox = Pick<Box, 'x1' | 'y1' | 'x2' | 'y2'>;
 
 export function containFit(cw: number, ch: number, width: number, height: number): Fit | null {
-  if (!(cw > 0 && ch > 0 && width > 0 && height > 0)) return null;
+  if (!(Number.isFinite(cw) && Number.isFinite(ch) && Number.isFinite(width) && Number.isFinite(height) && cw > 0 && ch > 0 && width > 0 && height > 0)) return null;
   const s = Math.min(cw / width, ch / height);
   return { s, ox: (cw - width * s) / 2, oy: (ch - height * s) / 2 };
 }

@@ -26,8 +26,7 @@ except folo.FoloIoError as exc: print(exc)
 class TestFailedExport(unittest.TestCase):
     def setUp(self) -> None:
         if (run := _helpers.synthetic_run()) is None: self.skipTest("no built folo program")
-        self.model, self.folder = run.model, _helpers.make_temp_dir("failed-export")
-        self.addCleanup(_helpers.remove_temp_dir, self.folder)
+        self.model, self.folder = run.model, _helpers.temp_dir(self, "failed-export")
 
     def test_a_full_disk_names_the_output(self) -> None:
         env = {**os.environ, "PYTHONPATH": str(_helpers.PYTHON_DIR)}

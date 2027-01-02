@@ -15,7 +15,7 @@ use crate::store::{DynamicAxes, ImageData, ImageQuery, IssueQuery, Store, Weight
 
 use super::{
     Path1, St, WEIGHTS_CHUNK, bad_query, blocking, clamp_limit, conditional_response, invalid_body, large,
-    sha256_etag,
+    parse_query_enum, sha256_etag,
 };
 
 pub(super) fn routes() -> Router<AppState> {
@@ -105,16 +105,12 @@ fn list_issues(s: &dyn Store, id: &str, p: IssuesParams) -> Result<folo_api::Iss
         return Err(bad_query(format!("unknown issue kind '{k}'"))
             .hint(format!("kind is one of {}", folo_api::ISSUE_KINDS.join(", "))));
     }
-    let severity = p
-        .severity
-        .as_deref()
-        .map(|s| {
-            folo_api::IssueSeverity::parse(s).ok_or_else(|| {
-                bad_query(format!("unknown issue severity '{s}'"))
-                    .hint("severity is one of error, warning, info")
-            })
-        })
-        .transpose()?;
+    let severity = parse_query_enum(
+        p.severity.as_deref(),
+        "issue severity",
+        "severity is one of error, warning, info",
+        folo_api::IssueSeverity::parse,
+    )?;
     s.list_issues(id, &IssueQuery { kind: p.kind, severity, offset: p.offset, limit: clamp_limit(p.limit) })
 }
 

@@ -4,7 +4,7 @@ use folo_core::rng::Rng;
 use folo_core::{Device, Tensor};
 
 use super::cdn::{DnBatch, DnLayout, cdn_layer_loss, prepare_dn_batch, prepare_dn_batch_within};
-use super::tests_cdn::{sample_targets_32, small_refiner};
+use super::tests::{sample_targets_32, small_refiner};
 use super::*;
 use crate::loss::{ClsLossKind, LossConfig};
 

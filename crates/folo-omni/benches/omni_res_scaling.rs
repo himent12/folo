@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::{default_nms, init_bench_device, measure_ms, measure_replays, place_eval};
+use common::{arg_value, default_nms, init_bench_device, measure_ms, measure_replays, place_eval};
 use folo_core::rng::Rng;
 use folo_core::{DType, Device};
 use folo_data::Image;
@@ -206,10 +206,9 @@ fn bench_pair<M: OmniModel>(
 }
 
 fn parse_scale(args: &[String], smoke: bool, is_cpu: bool) -> OmniScale {
-    args.windows(2)
-        .find(|w| w[0] == "--scale")
-        .map_or(if smoke && is_cpu { OmniScale::TinyTest } else { OmniScale::Nano }, |w| {
-            OmniScale::parse(&w[1]).expect("valid --scale (tiny|nano|small|medium)")
+    arg_value(args, "--scale")
+        .map_or(if smoke && is_cpu { OmniScale::TinyTest } else { OmniScale::Nano }, |v| {
+            OmniScale::parse(&v).expect("valid --scale (tiny|nano|small|medium)")
         })
 }
 

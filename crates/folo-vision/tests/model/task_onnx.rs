@@ -11,7 +11,7 @@ use folo_vision::segment::FoloSegmentModel;
 use folo_vision::semseg::FoloSemSegModel;
 use serde_json::{Value, json};
 
-use crate::onnx::{dump, push_case, randomize_and_copy, required, run_onnx_check};
+use crate::onnx::{dump, push_case, python_or_skip, randomize_and_copy, run_onnx_check};
 use crate::*;
 
 const CLASSES: usize = 3;
@@ -31,43 +31,42 @@ fn calibrated<M: Module>(
     seed: u64,
     new: impl Fn(&ModelConfig) -> M,
     forward: impl Fn(&M, &Tensor),
+    fuse: impl FnOnce(&mut M),
 ) -> M {
-    let (cal, m) = (new(&ModelConfig { bn_momentum: 0.999, ..cfg.clone() }), new(cfg));
+    let (cal, mut m) = (new(&ModelConfig { bn_momentum: 0.999, ..cfg.clone() }), new(cfg));
     randomize_and_copy(&cal, &m, seed, false, || forward(&cal, &images([4, 3, 128, 128], seed + 500)));
+    fuse(&mut m);
     m
 }
 
 fn segment(cfg: &ModelConfig, seed: u64) -> FoloSegmentModel {
-    let mut m = calibrated(
+    calibrated(
         cfg,
         seed,
         |c| FoloSegmentModel::new(c, &mut CoreRng::seed(0)).unwrap(),
         |m, x| drop(m.forward(x).unwrap()),
-    );
-    m.fuse().unwrap();
-    m
+        |m| m.fuse().unwrap(),
+    )
 }
 
 fn pose(cfg: &ModelConfig, layout: &KeypointLayout, seed: u64) -> FoloPoseModel {
-    let mut m = calibrated(
+    calibrated(
         cfg,
         seed,
         |c| FoloPoseModel::new(c, layout.clone(), &mut CoreRng::seed(0)).unwrap(),
         |m, x| drop(m.forward(x).unwrap()),
-    );
-    m.fuse().unwrap();
-    m
+        |m| m.fuse().unwrap(),
+    )
 }
 
 fn semseg(cfg: &ModelConfig, seed: u64) -> FoloSemSegModel {
-    let mut m = calibrated(
+    calibrated(
         cfg,
         seed,
         |c| FoloSemSegModel::new(c, &mut CoreRng::seed(0)).unwrap(),
         |m, x| drop(m.forward(x).unwrap()),
-    );
-    m.fuse().unwrap();
-    m
+        |m| m.fuse().unwrap(),
+    )
 }
 
 fn layouts() -> [KeypointLayout; 2] {
@@ -206,12 +205,7 @@ fn decoded(out: &DetectorOutput, columns: usize, extra: impl Fn(usize, usize) ->
 
 #[test]
 fn task_graphs_match_folo_in_onnxruntime() {
-    let Some(py) = onnx_python() else {
-        let why = "no ONNX Python (set FOLO_ONNX_PYTHON or FOLO_ONNX_VENV)";
-        assert!(!required(), "FOLO_ONNX_REQUIRED is set but there is {why}");
-        eprintln!("skipped: {why}");
-        return;
-    };
+    let Some(py) = python_or_skip() else { return };
     let (dir, mut cases) = (TestDir::new("vision-onnx-tasks"), Vec::new());
     let fixed = OnnxOptions::new(64);
     let decode = OnnxOptions { decode: true, ..fixed.clone() };

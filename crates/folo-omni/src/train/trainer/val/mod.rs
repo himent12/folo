@@ -18,7 +18,7 @@ use folo_nn::Module;
 use folo_vision::boxes::Xyxy;
 use folo_vision::loss::{ImageTargets, targets_from_normalized};
 use folo_vision::metrics::{Evaluator, Truth};
-use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, HeadOutputV2};
+use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::train::prepare_frozen_vae;
 use folo_world::{RolloutEngine, SpatialCodec, WorldEvalConfig, WorldEvaluator, WorldVae};
@@ -170,26 +170,71 @@ pub(crate) fn val_det_chunk_size(batch_size: usize, vae: Option<&WorldVae>, targ
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_head_to_evaluator(
-    head: &HeadOutputV2,
-    targets: &[ImageTargets],
-    metas: Option<&[ImageMeta]>,
+struct DetValAcc<'a> {
+    eval_model: &'a FoloOmniModel,
+    objective: &'a crate::objective::OmniObjective,
+    evaluator: Evaluator,
+    nms: NmsConfig,
+    sum_det: f64,
+    total_n: u64,
+    total_gt: usize,
     pixel_w: u32,
     pixel_h: u32,
-    iou_head: bool,
-    nms: &NmsConfig,
-    evaluator: &mut Evaluator,
-) -> Result<()> {
-    let iou_alpha = if iou_head { DEFAULT_IOU_FUSION_ALPHA } else { 0.0 };
-    let dets_batch = head.detections(nms, iou_alpha)?;
-    for (i, (preds, tgt)) in dets_batch.iter().zip(targets.iter()).enumerate() {
-        let clipped = clip_detections_to_image(preds, metas.and_then(|ms| ms.get(i)), pixel_w, pixel_h);
-        let truths: Vec<Truth> =
-            tgt.boxes.iter().zip(tgt.labels.iter()).map(|(&bbox, &class)| Truth { bbox, class }).collect();
-        evaluator.add_image(&clipped, &truths);
+    iou_alpha: f32,
+}
+
+impl<'a> DetValAcc<'a> {
+    fn new(eval_model: &'a FoloOmniModel, objective: &'a crate::objective::OmniObjective) -> Self {
+        let mcfg = eval_model.config();
+        Self {
+            eval_model,
+            objective,
+            evaluator: Evaluator::new(mcfg.num_classes),
+            nms: NmsConfig::val(),
+            sum_det: 0.0,
+            total_n: 0,
+            total_gt: 0,
+            pixel_w: mcfg.image_size[0] as u32,
+            pixel_h: mcfg.image_size[1] as u32,
+            iou_alpha: if mcfg.iou_head { DEFAULT_IOU_FUSION_ALPHA } else { 0.0 },
+        }
     }
-    Ok(())
+
+    fn add_batch(
+        &mut self,
+        inputs: &Tensor,
+        targets: &[ImageTargets],
+        metas: Option<&[ImageMeta]>,
+    ) -> Result<bool> {
+        let (loss, head) =
+            self.objective.compute_vision_only_targets_with_head(self.eval_model, inputs, targets, 0.5)?;
+        if !loss.det.is_finite() {
+            return Ok(false);
+        }
+        let b_n = targets.len();
+        self.sum_det += loss.det as f64 * b_n as f64;
+        self.total_n += b_n as u64;
+        self.total_gt += targets.iter().map(|t| t.boxes.len()).sum::<usize>();
+        let dets_batch = head.detections(&self.nms, self.iou_alpha)?;
+        for (i, (preds, tgt)) in dets_batch.iter().zip(targets.iter()).enumerate() {
+            let clipped =
+                clip_detections_to_image(preds, metas.and_then(|ms| ms.get(i)), self.pixel_w, self.pixel_h);
+            let truths: Vec<Truth> = tgt
+                .boxes
+                .iter()
+                .zip(tgt.labels.iter())
+                .map(|(&bbox, &class)| Truth { bbox, class })
+                .collect();
+            self.evaluator.add_image(&clipped, &truths);
+        }
+        Ok(true)
+    }
+
+    fn finish(self) -> (Option<f32>, Option<f32>, usize) {
+        let det_loss = (self.total_n > 0).then_some((self.sum_det / self.total_n as f64) as f32);
+        let map50 = (self.total_gt > 0).then(|| self.evaluator.compute().map50).filter(|v| v.is_finite());
+        (det_loss, map50, self.total_gt)
+    }
 }
 
 pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
@@ -211,14 +256,7 @@ pub(crate) fn append_image_planar_lut(img: &Image, lut: &[f32; 256], out: &mut V
     );
     let base = out.len();
     out.resize(base + 3 * plane, 0.0);
-    let dst = &mut out[base..];
-    let (r, rest) = dst.split_at_mut(plane);
-    let (g, b) = rest.split_at_mut(plane);
-    for (idx, px) in img.data.as_chunks::<3>().0.iter().enumerate() {
-        r[idx] = lut[px[0] as usize];
-        g[idx] = lut[px[1] as usize];
-        b[idx] = lut[px[2] as usize];
-    }
+    crate::engine::helpers::pack_rgb_lut(&img.data, plane, &mut out[base..], lut);
     Ok(())
 }
 
@@ -292,58 +330,31 @@ impl OmniTrainer {
             TrainDataSource::Vision { val_loader: Some(vloader), .. } => {
                 let eval_model = self.ema_model().unwrap_or(&self.model);
                 let _eval_guard = EvalModeGuard::enter(eval_model);
-                let mcfg = eval_model.config();
-                let nms = NmsConfig::val();
-                let mut evaluator = Evaluator::new(mcfg.num_classes);
                 let _ng = no_grad();
-                let mut sum_det = 0.0f64;
-                let mut total_n = 0u64;
-                let mut total_gt = 0usize;
-                let pixel_h = mcfg.image_size[1] as u32;
-                let pixel_w = mcfg.image_size[0] as u32;
+                let mut acc = DetValAcc::new(eval_model, &self.objective);
                 for batch_res in vloader.epoch(0) {
                     let batch = batch_res?;
-                    let b_n = batch.len();
-                    if b_n == 0 {
+                    if batch.is_empty() {
                         continue;
                     }
                     ensure_omni!(
-                        batch.shape[2] == pixel_h as usize && batch.shape[3] == pixel_w as usize,
+                        batch.shape[2] == acc.pixel_h as usize && batch.shape[3] == acc.pixel_w as usize,
                         "vision validation batch spatial shape {:?} does not match model image_size {:?}",
                         &batch.shape[2..],
-                        mcfg.image_size
+                        eval_model.config().image_size
                     );
                     let imgs = vision_batch_to_neg_one_tensor(&batch, self.cfg.device)?;
-                    let img_targets = targets_from_normalized(&batch.targets, b_n, pixel_h, pixel_w)?;
-                    let (loss, head) = self.objective.compute_vision_only_targets_with_head(
-                        eval_model,
-                        &imgs,
-                        &img_targets,
-                        0.5,
-                    )?;
-                    if !loss.det.is_finite() {
+                    let img_targets =
+                        targets_from_normalized(&batch.targets, batch.len(), acc.pixel_h, acc.pixel_w)?;
+                    if !acc.add_batch(&imgs, &img_targets, Some(&batch.meta))? {
                         return Ok(ValMetrics { expect_det: true, ..ValMetrics::default() });
                     }
-                    sum_det += loss.det as f64 * b_n as f64;
-                    total_n += b_n as u64;
-                    total_gt += img_targets.iter().map(|t| t.boxes.len()).sum::<usize>();
-                    add_head_to_evaluator(
-                        &head,
-                        &img_targets,
-                        Some(&batch.meta),
-                        pixel_w,
-                        pixel_h,
-                        mcfg.iou_head,
-                        &nms,
-                        &mut evaluator,
-                    )?;
                 }
-                let mean_det = (total_n > 0).then_some((sum_det / total_n as f64) as f32);
-                let map50 = (total_gt > 0).then(|| evaluator.compute().map50).filter(|v| v.is_finite());
+                let (val_det_loss, val_map50, total_gt) = acc.finish();
                 Ok(ValMetrics {
                     val_psnr_1step: None,
-                    val_det_loss: mean_det,
-                    val_map50: map50,
+                    val_det_loss,
+                    val_map50,
                     expect_psnr: false,
                     expect_det: total_gt > 0,
                 })
@@ -442,11 +453,7 @@ impl OmniTrainer {
         let _ng = no_grad();
         let target_size = [target_w, target_h];
         let chunk_size = val_det_chunk_size(self.cfg.batch_size, vae, target_size);
-        let nms = NmsConfig::val();
-        let mut evaluator = Evaluator::new(num_classes);
-        let mut sum_det = 0.0f64;
-        let mut total_n = 0u64;
-
+        let mut acc = DetValAcc::new(eval_model, &self.objective);
         let encode_for_vision = vae.filter(|_| !mcfg.pixel_perception);
         let lut = if encode_for_vision.is_some() { &U8_TO_ZERO_ONE } else { &U8_TO_NEG_ONE_ONE };
         for chunk in selected.chunks(chunk_size) {
@@ -463,31 +470,11 @@ impl OmniTrainer {
                 imgs = imgs.to_device(self.cfg.device)?;
             }
             let model_in = if let Some(v) = encode_for_vision { v.encode(&imgs)? } else { imgs };
-            let (loss, head) = self.objective.compute_vision_only_targets_with_head(
-                eval_model,
-                &model_in,
-                &chunk_targets,
-                0.5,
-            )?;
-            if !loss.det.is_finite() {
+            if !acc.add_batch(&model_in, &chunk_targets, None)? {
                 return Ok((None, None, true));
             }
-            sum_det += loss.det as f64 * b_n as f64;
-            total_n += b_n as u64;
-            add_head_to_evaluator(
-                &head,
-                &chunk_targets,
-                None,
-                target_w,
-                target_h,
-                mcfg.iou_head,
-                &nms,
-                &mut evaluator,
-            )?;
         }
-
-        let det_loss = (total_n > 0).then_some((sum_det / total_n as f64) as f32);
-        let map50 = (total_n > 0).then(|| evaluator.compute().map50).filter(|v| v.is_finite());
+        let (det_loss, map50, _) = acc.finish();
         Ok((det_loss, map50, true))
     }
 }

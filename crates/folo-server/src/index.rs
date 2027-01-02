@@ -282,27 +282,21 @@ pub fn data_error(e: folo_data::DataError, path: &str) -> Error {
             )
         }
         DataError::Format(m) if m.starts_with(folo_data::UNDETECTED) => {
+            let unknown = |msg: String| Error::new(StatusCode::BAD_REQUEST, "unknown_format", msg);
             if let Some(below) = dataset_below(Path::new(path), DIAGNOSE_ENTRIES) {
                 let (shown, below) = (folo_data::paths::shown(path), folo_data::paths::shown(below));
-                return Error::new(
-                    StatusCode::BAD_REQUEST,
-                    "unknown_format",
-                    format!("'{shown}' is not a dataset folder, but '{below}' inside it holds a dataset"),
-                )
+                return unknown(format!(
+                    "'{shown}' is not a dataset folder, but '{below}' inside it holds a dataset"
+                ))
                 .hint(format!(
                     "register '{below}': the folder holding data.yaml, images/ + labels/, annotations/, or Annotations/ + JPEGImages/"
                 ));
             }
             match images_under(Path::new(path), DIAGNOSE_ENTRIES) {
-                0 => Error::new(StatusCode::BAD_REQUEST, "unknown_format", m),
+                0 => unknown(m),
                 n => {
                     let (path, s) = (folo_data::paths::shown(path), if n == 1 { "" } else { "s" });
-                    Error::new(
-                        StatusCode::BAD_REQUEST,
-                        "unknown_format",
-                        format!("'{path}' has {n} image{s} but no labels"),
-                    )
-                    .hint(
+                    unknown(format!("'{path}' has {n} image{s} but no labels")).hint(
                         "label them first (FOLO Studio: Datasets, Label images), or add YOLO labels/, COCO \
                          annotations/ JSON, or Pascal VOC Annotations/ XML",
                     )
@@ -657,11 +651,10 @@ impl Index {
             watched = now;
         };
         if ds.classes.len() > MAX_CLASSES {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_dataset",
-                format!("the dataset has {} classes; at most {MAX_CLASSES} are supported", ds.classes.len()),
-            ));
+            return Err(Error::invalid_dataset(format!(
+                "the dataset has {} classes; at most {MAX_CLASSES} are supported",
+                ds.classes.len()
+            )));
         }
         let root = resolve_abs(&ds.root);
         let issues = report

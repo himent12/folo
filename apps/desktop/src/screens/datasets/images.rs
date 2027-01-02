@@ -147,7 +147,7 @@ impl FoloApp {
                     .any(),
             )
         } else {
-            self.passing_stop("ds-page-retry", false, cx).map(|fh| div().track_focus(&fh).any())
+            passing_anchor(self, "ds-page-retry", false, cx).map(IntoElement::into_any_element)
         };
         let img_search = self.search_field(
             "ds-img-search",
@@ -161,7 +161,7 @@ impl FoloApp {
             super::ImageSort::ALL.iter().map(|s| (s.label().into(), None)).collect();
         let sort_sel = super::ImageSort::ALL.iter().position(|s| *s == active_sort).unwrap_or(0);
         let filters_active = self.dataset_image_filters_active(&id);
-        let reset_stop = self.passing_stop("ds-img-reset", filters_active, cx);
+        let reset_stop = passing_anchor(self, "ds-img-reset", filters_active, cx);
         let sort_ds = id.clone();
         let img_sort = hstack(0.)
             .flex_none()
@@ -180,7 +180,7 @@ impl FoloApp {
                     },
                 ),
             ))
-            .when(!filters_active, |d| d.children(reset_stop.map(|fh| div().track_focus(&fh))));
+            .children(reset_stop);
         let (empty_only, boxes_on, size_at, ds_fill) = (
             self.empty_only(&id),
             self.ds_boxes,
@@ -426,11 +426,7 @@ impl FoloApp {
                                 })
                                 .h_full()
                                 .rad(radius::MD)
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(folo_ui::transparent_black())
-                                .hover(|s| s.border_color(t.line_strong))
-                                .active(|s| s.border_color(t.text_tertiary))
+                                .border_hover(&t)
                                 .on_hover({
                                     let (ds_id, mid) = (ds_id.clone(), img_id);
                                     cx.listener(move |this, h: &bool, _, cx| {
@@ -642,22 +638,12 @@ fn format_tile_counts(meta: &ImageInfo, class_names: &[SharedString], cap: Optio
     parts.join(" · ")
 }
 
-fn tile_caption(meta: &ImageInfo, class_names: &[SharedString]) -> String {
-    format_tile_counts(meta, class_names, Some(2))
-}
-
-fn tile_tip(meta: &ImageInfo, class_names: &[SharedString]) -> String {
-    format!("{} · {}", file_name(&meta.file), format_tile_counts(meta, class_names, None))
-}
-
-fn parse_hover_tile(value: &str) -> Option<(&str, usize, &str)> {
-    let (ds_id, rest) = value.split_once('\0')?;
-    let (idx, img_id) = rest.split_once('\0')?;
-    Some((ds_id, idx.parse().ok()?, img_id))
-}
-
-fn is_hovered_tile(hover: Option<&str>, ds_id: &str, img_id: &str) -> bool {
-    hover.and_then(parse_hover_tile).is_some_and(|(h_ds, _, h_id)| h_ds == ds_id && h_id == img_id)
+crate::impl_fns! {
+    fn tile_caption(meta: &ImageInfo, class_names: &[SharedString]) -> String => format_tile_counts(meta, class_names, Some(2));
+    fn tile_tip(meta: &ImageInfo, class_names: &[SharedString]) -> String => format!("{} · {}", file_name(&meta.file), format_tile_counts(meta, class_names, None));
+    fn parse_hover_tile(value: &str) -> Option<(&str, usize, &str)> => { let (ds_id, rest) = value.split_once('\0')?; let (idx, img_id) = rest.split_once('\0')?; Some((ds_id, idx.parse().ok()?, img_id)) };
+    fn is_hovered_tile(hover: Option<&str>, ds_id: &str, img_id: &str) -> bool => hover.and_then(parse_hover_tile).is_some_and(|(h_ds, _, h_id)| h_ds == ds_id && h_id == img_id);
+    pub(crate) fn file_name(file: &str) -> &str => file.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(file);
 }
 
 fn row_in_viewport(grid_bounds: Bounds<Pixels>, scroll_y: Pixels, row: usize, item_h: Pixels) -> bool {
@@ -691,10 +677,6 @@ fn tile_contains_point(
         folo_ui::size(px(cell_w), tile_h),
     )
     .contains(&pos)
-}
-
-pub(crate) fn file_name(file: &str) -> &str {
-    file.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(file)
 }
 
 #[cfg(test)]

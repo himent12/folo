@@ -6,34 +6,18 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Error as CoreError, Tensor, with_no_grad};
-use folo_gpu::{
-    set_storage_preflight_cap, set_storage_slots_cap, try_flash_attn_key_mask,
-    try_vit_qkv_flash_attn_key_mask,
-};
+use folo_gpu::{try_flash_attn_key_mask, try_vit_qkv_flash_attn_key_mask};
 
 use super::{
-    PoisonGuard, TEST_LOCK, TcDevs, assert_all_zero, assert_bwd_coop_ops, assert_modified_in_place,
-    assert_plan_replays, assert_registered, check_grad, check_grads, check_unscaled_grads, close, f32_bits,
-    f32s, gpu_finite_diff_sampled, gpu_vec, leaf, measure_vram_delta, op_names, private_dev,
-    private_no_f16_dev, to_dev, trace_ops, zeros_on,
+    PoisonGuard, PreflightCapGuard, SlotsCapGuard, TEST_LOCK, TcDevs, assert_all_zero, assert_bwd_coop_ops,
+    assert_deterministic, assert_modified_in_place, assert_plan_replays, assert_registered, check_grad,
+    check_grads, check_unscaled_grads, close, dev_randn, f32_bits, f32s, gpu_finite_diff_sampled, gpu_vec,
+    leaf, maybe_leaf, measure_vram_delta, op_names, private_dev, private_no_f16_dev, to_dev, trace_ops,
+    zeros_on,
 };
 
 mod dead_tiles;
 mod empty_rows;
-
-struct StorageCapGuard(Option<u32>);
-impl Drop for StorageCapGuard {
-    fn drop(&mut self) {
-        set_storage_slots_cap(self.0);
-    }
-}
-
-struct PreflightCapGuard(Option<u64>);
-impl Drop for PreflightCapGuard {
-    fn drop(&mut self) {
-        set_storage_preflight_cap(self.0);
-    }
-}
 
 /// Build an additive `F32` `[nw_h * nw_w, num_reg + wh * ww]` ViTDet window key-padding mask
 /// (`0.0` valid, `-1e9` padded spatial key).
@@ -134,6 +118,33 @@ fn bwd_weighted(o: &Tensor, go: &Tensor) -> folo_core::Grads {
     o.backward_with(go).unwrap()
 }
 
+fn fa_mask(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    m: &Tensor,
+    (scale, causal, past, bnhd): (f32, bool, usize, bool),
+) -> Tensor {
+    try_flash_attn_key_mask(q, k, v, m, scale, causal, past, bnhd).unwrap().unwrap()
+}
+
+fn rand_qkv_masked(
+    (b_tot, h, nq, nkv, hd): (usize, usize, usize, usize, usize),
+    mask_v: &[f32],
+    num_win: usize,
+    cfg: (f32, bool, usize, bool),
+    (qstd, gstd): (f32, f32),
+    rng: &mut Rng,
+) -> (Tensor, Tensor, Tensor, Tensor, Tensor, folo_core::Grads) {
+    let q_c = Tensor::randn([b_tot, h, nq, hd], 0.0, qstd, rng).requires_grad_();
+    let k_c = Tensor::randn([b_tot, h, nkv, hd], 0.0, qstd, rng).requires_grad_();
+    let v_c = Tensor::randn([b_tot, h, nkv, hd], 0.0, qstd, rng).requires_grad_();
+    let o_ref = unfused_masked_attn_ref(&q_c, &k_c, &v_c, mask_v, num_win, cfg);
+    let go_c = Tensor::randn(o_ref.dims(), 0.0, gstd, rng);
+    let gr = bwd_weighted(&o_ref, &go_c);
+    (q_c, k_c, v_c, o_ref, go_c, gr)
+}
+
 #[test]
 fn flash_attn_key_mask_parity_f32_f16_tc_nontc_and_nof16() {
     let _lk = TEST_LOCK.read().unwrap();
@@ -161,12 +172,14 @@ fn flash_attn_key_mask_parity_f32_f16_tc_nontc_and_nof16() {
         let b_tot = b_img * num_win;
         let scale = (hd as f32).powf(-0.5);
         let mask_v = random_window_mask(num_win, nkv, causal, &mut rng);
-        let q_c = Tensor::randn([b_tot, h, nq, hd], 0.0, 0.7, &mut rng).requires_grad_();
-        let k_c = Tensor::randn([b_tot, h, nkv, hd], 0.0, 0.7, &mut rng).requires_grad_();
-        let v_c = Tensor::randn([b_tot, h, nkv, hd], 0.0, 0.7, &mut rng).requires_grad_();
-        let o_ref = unfused_masked_attn_ref(&q_c, &k_c, &v_c, &mask_v, num_win, (scale, causal, past, bnhd));
-        let go_c = Tensor::randn(o_ref.dims(), 0.0, 0.5, &mut rng);
-        let gr = bwd_weighted(&o_ref, &go_c);
+        let (q_c, k_c, v_c, o_ref, go_c, gr) = rand_qkv_masked(
+            (b_tot, h, nq, nkv, hd),
+            &mask_v,
+            num_win,
+            (scale, causal, past, bnhd),
+            (0.7, 0.5),
+            &mut rng,
+        );
 
         let mut runs: Vec<(&str, _, _, DType, bool)> =
             vec![("F32", tc.dev_tc, &*tc.ctx_tc, DType::F32, false)];
@@ -188,9 +201,7 @@ fn flash_attn_key_mask_parity_f32_f16_tc_nontc_and_nof16() {
             let (qg, kg, vg, gog) =
                 (leaf(&q_c, dev, dt), leaf(&k_c, dev, dt), leaf(&v_c, dev, dt), to_dev(&go_c, dev, dt));
             let mg = gpu_vec(mask_v.clone(), [num_win, nkv], dev, DType::F32);
-            let (og, fops) = trace_ops(ctx, || {
-                try_flash_attn_key_mask(&qg, &kg, &vg, &mg, scale, causal, past, bnhd).unwrap().unwrap()
-            });
+            let (og, fops) = trace_ops(ctx, || fa_mask(&qg, &kg, &vg, &mg, (scale, causal, past, bnhd)));
             assert_eq!(og.dtype(), dt, "{tag}: output dtype");
             if ctx.caps().shader_f16 || dt == DType::F32 {
                 assert_eq!(fops.len(), 1, "{tag}: expected 1 fwd dispatch, got {:?}", op_names(&fops));
@@ -228,14 +239,15 @@ fn flash_attn_key_mask_parity_f32_f16_tc_nontc_and_nof16() {
     ];
     for &(b_img, gh, gw, ws, num_reg, h, hd) in &vit_cases {
         let (num_win, seq, mask_v) = vit_window_mask(gh, gw, ws, num_reg);
-        let b_tot = b_img * num_win;
-        let scale = (hd as f32).powf(-0.5);
-        let q_c = Tensor::randn([b_tot, h, seq, hd], 0.0, 0.7, &mut rng).requires_grad_();
-        let k_c = Tensor::randn([b_tot, h, seq, hd], 0.0, 0.7, &mut rng).requires_grad_();
-        let v_c = Tensor::randn([b_tot, h, seq, hd], 0.0, 0.7, &mut rng).requires_grad_();
-        let o_ref = unfused_masked_attn_ref(&q_c, &k_c, &v_c, &mask_v, num_win, (scale, false, 0, true));
-        let go_c = Tensor::randn(o_ref.dims(), 0.0, 0.5, &mut rng);
-        let gr = bwd_weighted(&o_ref, &go_c);
+        let (b_tot, scale) = (b_img * num_win, (hd as f32).powf(-0.5));
+        let (q_c, k_c, v_c, o_ref, go_c, gr) = rand_qkv_masked(
+            (b_tot, h, seq, seq, hd),
+            &mask_v,
+            num_win,
+            (scale, false, 0, true),
+            (0.7, 0.5),
+            &mut rng,
+        );
 
         for (mname, dev, dt, is_tc, tol) in tc.parity_targets(5e-4, 2e-2) {
             let ctx = if mname == "F16 non-TC" { &*tc.ctx_notc } else { &*tc.ctx_tc };
@@ -243,7 +255,7 @@ fn flash_attn_key_mask_parity_f32_f16_tc_nontc_and_nof16() {
             let (qg, kg, vg, gog) =
                 (leaf(&q_c, dev, dt), leaf(&k_c, dev, dt), leaf(&v_c, dev, dt), to_dev(&go_c, dev, dt));
             let mg = gpu_vec(mask_v.clone(), [num_win, seq], dev, DType::F32);
-            let og = try_flash_attn_key_mask(&qg, &kg, &vg, &mg, scale, false, 0, true).unwrap().unwrap();
+            let og = fa_mask(&qg, &kg, &vg, &mg, (scale, false, 0, true));
             close(&og, &o_ref, tol, &format!("{tag} fwd"));
             let (gg, bops) = trace_ops(ctx, || bwd_weighted(&og, &gog));
             if is_tc {
@@ -255,12 +267,12 @@ fn flash_attn_key_mask_parity_f32_f16_tc_nontc_and_nof16() {
             if is_tc && gh == 38 && num_reg == 4 && hd == 64 {
                 let (qd, kd, vd) = (q_c.detach(), k_c.detach(), v_c.detach());
                 for mode in 0..3u8 {
-                    let mk = |t: &Tensor, on: bool| {
-                        if on { leaf(t, dev, DType::F16) } else { to_dev(t, dev, DType::F16) }
-                    };
-                    let (q0, k0, v0) = (mk(&qd, mode == 0), mk(&kd, mode == 1), mk(&vd, mode == 2));
-                    let o0 =
-                        try_flash_attn_key_mask(&q0, &k0, &v0, &mg, scale, false, 0, true).unwrap().unwrap();
+                    let (q0, k0, v0) = (
+                        maybe_leaf(&qd, dev, DType::F16, mode == 0),
+                        maybe_leaf(&kd, dev, DType::F16, mode == 1),
+                        maybe_leaf(&vd, dev, DType::F16, mode == 2),
+                    );
+                    let o0 = fa_mask(&q0, &k0, &v0, &mg, (scale, false, 0, true));
                     let (g0, pops) = trace_ops(ctx, || bwd_weighted(&o0, &gog));
                     assert_eq!(
                         (
@@ -310,13 +322,14 @@ fn flash_attn_key_mask_zero_leakage_nonfinite_all_masked_and_valid_nan() {
             valid_k[3 * nkv + k] = false;
         }
 
-        let q_c = Tensor::randn([b_tot, h, nq, hd], 0.0, 0.7, &mut rng).requires_grad_();
-        let k_clean = Tensor::randn([b_tot, h, nkv, hd], 0.0, 0.7, &mut rng).requires_grad_();
-        let v_clean = Tensor::randn([b_tot, h, nkv, hd], 0.0, 0.7, &mut rng).requires_grad_();
-        let o_ref =
-            unfused_masked_attn_ref(&q_c, &k_clean, &v_clean, &mask_v, num_win, (scale, false, 0, false));
-        let go_c = Tensor::randn(o_ref.dims(), 0.0, 0.5, &mut rng);
-        let gr = bwd_weighted(&o_ref, &go_c);
+        let (q_c, k_clean, v_clean, o_ref, go_c, gr) = rand_qkv_masked(
+            (b_tot, h, nq, nkv, hd),
+            &mask_v,
+            num_win,
+            (scale, false, 0, false),
+            (0.7, 0.5),
+            &mut rng,
+        );
 
         // Poison every masked key row in K and V with Inf / -Inf / NaN.
         let mut k_dirty = f32s(&k_clean);
@@ -349,7 +362,7 @@ fn flash_attn_key_mask_zero_leakage_nonfinite_all_masked_and_valid_nan() {
             let (qg, kg, vg, gog) =
                 (leaf(&q_c, dev, dt), leaf(&k_bad, dev, dt), leaf(&v_bad, dev, dt), to_dev(&go_c, dev, dt));
             let mg = gpu_vec(mask_v.clone(), [num_win, nkv], dev, DType::F32);
-            let og = try_flash_attn_key_mask(&qg, &kg, &vg, &mg, scale, false, 0, false).unwrap().unwrap();
+            let og = fa_mask(&qg, &kg, &vg, &mg, (scale, false, 0, false));
             close(&og, &o_ref, tol, &format!("{tag} O"));
             let gg = bwd_weighted(&og, &gog);
             check_grads(&gg, &gr, &[(&qg, &q_c), (&kg, &k_clean), (&vg, &v_clean)], tol, &tag);
@@ -436,12 +449,14 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_inplace_cap_determinism_and_vram() {
         let (num_win, seq, mask_v) = vit_window_mask(18, 18, 10, 4); // 2x2=4 windows, seq=104
         let (b_tot, h, hd) = (2 * num_win, 4usize, 64usize);
         let scale = (hd as f32).powf(-0.5);
-        let q_c = Tensor::randn([b_tot, h, seq, hd], 0.0, 0.8, &mut rng).requires_grad_();
-        let k_c = Tensor::randn([b_tot, h, seq, hd], 0.0, 0.8, &mut rng).requires_grad_();
-        let v_c = Tensor::randn([b_tot, h, seq, hd], 0.0, 0.8, &mut rng).requires_grad_();
-        let o_ref = unfused_masked_attn_ref(&q_c, &k_c, &v_c, &mask_v, num_win, (scale, false, 0, true));
-        let go_c = Tensor::randn(o_ref.dims(), 0.0, 0.05, &mut rng);
-        let gr = bwd_weighted(&o_ref, &go_c);
+        let (q_c, k_c, v_c, _, go_c, gr) = rand_qkv_masked(
+            (b_tot, h, seq, seq, hd),
+            &mask_v,
+            num_win,
+            (scale, false, 0, true),
+            (0.8, 0.05),
+            &mut rng,
+        );
 
         let mut scaler_runs = vec![("non-TC", tc.dev_notc, &*tc.ctx_notc, false)];
         if tc.has_tc() {
@@ -450,7 +465,7 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_inplace_cap_determinism_and_vram() {
         for (lbl, dev, ctx, is_tc) in scaler_runs {
             let [q16, k16, v16] = [&q_c, &k_c, &v_c].map(|t| leaf(t, dev, DType::F16));
             let mg = gpu_vec(mask_v.clone(), [num_win, seq], dev, DType::F32);
-            let o16 = try_flash_attn_key_mask(&q16, &k16, &v16, &mg, scale, false, 0, true).unwrap().unwrap();
+            let o16 = fa_mask(&q16, &k16, &v16, &mg, (scale, false, 0, true));
             let (gs, bops) = trace_ops(ctx, || {
                 o16.backward_with(&to_dev(&go_c.mul_scalar(65536.0).unwrap(), dev, DType::F16)).unwrap()
             });
@@ -475,32 +490,12 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_inplace_cap_determinism_and_vram() {
     ] {
         let (b_tot, scale) = (b_img * num_win, (hd as f32).powf(-0.5));
         let mask_v = random_window_mask(num_win, nkv, causal, &mut rng);
-        let q = gpu_vec(
-            Tensor::randn([b_tot, h, nq, hd], 0.0, 0.5, &mut rng).to_vec::<f32>().unwrap(),
-            [b_tot, h, nq, hd],
-            tc.dev_tc,
-            DType::F32,
-        );
-        let k = gpu_vec(
-            Tensor::randn([b_tot, h, nkv, hd], 0.0, 0.5, &mut rng).to_vec::<f32>().unwrap(),
-            [b_tot, h, nkv, hd],
-            tc.dev_tc,
-            DType::F32,
-        );
-        let v = gpu_vec(
-            Tensor::randn([b_tot, h, nkv, hd], 0.0, 0.5, &mut rng).to_vec::<f32>().unwrap(),
-            [b_tot, h, nkv, hd],
-            tc.dev_tc,
-            DType::F32,
-        );
+        let q = dev_randn([b_tot, h, nq, hd], 0.5, tc.dev_tc, DType::F32, &mut rng);
+        let k = dev_randn([b_tot, h, nkv, hd], 0.5, tc.dev_tc, DType::F32, &mut rng);
+        let v = dev_randn([b_tot, h, nkv, hd], 0.5, tc.dev_tc, DType::F32, &mut rng);
         let m = gpu_vec(mask_v, [num_win, nkv], tc.dev_tc, DType::F32);
         let o_shape = if bnhd { [b_tot, nq, h, hd] } else { [b_tot, h, nq, hd] };
-        let w = gpu_vec(
-            Tensor::randn(o_shape, 0.0, 0.5, &mut rng).to_vec::<f32>().unwrap(),
-            o_shape,
-            tc.dev_tc,
-            DType::F32,
-        );
+        let w = dev_randn(o_shape, 0.5, tc.dev_tc, DType::F32, &mut rng);
         gpu_finite_diff_sampled(
             &[q, k, v],
             |xs| {
@@ -537,46 +532,28 @@ fn flash_attn_key_mask_grad_scaler_fd_plans_inplace_cap_determinism_and_vram() {
 
     // 4. `ModifiedInPlace` checks on `q`, `k`, `v`, `key_mask`, and `out`.
     for target in 0..5u8 {
-        let q = leaf(&Tensor::randn([4, 2, 16, 32], 0.0, 0.5, &mut rng), tc.dev_tc, DType::F32);
-        let k = leaf(&Tensor::randn([4, 2, 16, 32], 0.0, 0.5, &mut rng), tc.dev_tc, DType::F32);
-        let v = leaf(&Tensor::randn([4, 2, 16, 32], 0.0, 0.5, &mut rng), tc.dev_tc, DType::F32);
+        let [q, k, v] =
+            [(); 3].map(|_| leaf(&Tensor::randn([4, 2, 16, 32], 0.0, 0.5, &mut rng), tc.dev_tc, DType::F32));
         let m = gpu_vec(random_window_mask(2, 16, false, &mut rng), [2, 16], tc.dev_tc, DType::F32);
-        let o = try_flash_attn_key_mask(&q, &k, &v, &m, 0.25, false, 0, false).unwrap().unwrap();
+        let o = fa_mask(&q, &k, &v, &m, (0.25, false, 0, false));
         let loss = o.sum_all().unwrap();
-        let mutated = match target {
-            0 => &q,
-            1 => &k,
-            2 => &v,
-            3 => &m,
-            _ => &o,
-        };
-        assert_modified_in_place(mutated, &loss);
+        assert_modified_in_place([&q, &k, &v, &m, &o][target as usize], &loss);
     }
 
     // 5. 16-replay bitwise determinism across forward & backward (`O`, `dQ`, `dK`, `dV`).
     {
         let dt = if tc.has_f16() { DType::F16 } else { DType::F32 };
-        let q0 = to_dev(&Tensor::randn([8, 4, 52, 64], 0.0, 0.7, &mut rng), tc.dev_tc, dt);
-        let k0 = to_dev(&Tensor::randn([8, 4, 52, 64], 0.0, 0.7, &mut rng), tc.dev_tc, dt);
-        let v0 = to_dev(&Tensor::randn([8, 4, 52, 64], 0.0, 0.7, &mut rng), tc.dev_tc, dt);
+        let [q0, k0, v0] =
+            [(); 3].map(|_| to_dev(&Tensor::randn([8, 4, 52, 64], 0.0, 0.7, &mut rng), tc.dev_tc, dt));
         let m0 = gpu_vec(random_window_mask(4, 52, false, &mut rng), [4, 52], tc.dev_tc, DType::F32);
         let go0 = to_dev(&Tensor::randn([8, 52, 4, 64], 0.0, 0.5, &mut rng), tc.dev_tc, dt);
-        let run_once = || {
+        assert_deterministic(16, "masked FlashAttention", || {
             let (q, k, v) =
                 (q0.detach().requires_grad_(), k0.detach().requires_grad_(), v0.detach().requires_grad_());
-            let o = try_flash_attn_key_mask(&q, &k, &v, &m0, 0.125, false, 0, true).unwrap().unwrap();
+            let o = fa_mask(&q, &k, &v, &m0, (0.125, false, 0, true));
             let g = bwd_weighted(&o, &go0);
-            (
-                f32_bits(&o),
-                f32_bits(g.get(&q).unwrap()),
-                f32_bits(g.get(&k).unwrap()),
-                f32_bits(g.get(&v).unwrap()),
-            )
-        };
-        let first = run_once();
-        for rep in 1..16 {
-            assert_eq!(run_once(), first, "masked FlashAttention non-deterministic on replay {rep}");
-        }
+            (f32_bits(&o), [&q, &k, &v].map(|t| f32_bits(g.get(t).unwrap())))
+        });
     }
 
     // 7. VRAM non-materialization audit: `736×736` (`B=24, num_win=25, H=6, seq=104, hd=64`, F16):
@@ -668,16 +645,18 @@ fn flash_attn_key_mask_zero_dim_and_poison_guard() {
 
         // 4. Non-empty ragged padded shape under PoisonGuard (verifies zero uninit reads in tail/masked lanes).
         let (num_win, seq, mask_v) = vit_window_mask(13, 13, 10, 4); // 2x2=4 windows, seq=104
-        let q_c = Tensor::randn([num_win, 2, seq, 64], 0.0, 0.6, &mut rng).requires_grad_();
-        let k_c = Tensor::randn([num_win, 2, seq, 64], 0.0, 0.6, &mut rng).requires_grad_();
-        let v_c = Tensor::randn([num_win, 2, seq, 64], 0.0, 0.6, &mut rng).requires_grad_();
-        let o_ref = unfused_masked_attn_ref(&q_c, &k_c, &v_c, &mask_v, num_win, (0.125, false, 0, true));
-        let go_c = Tensor::randn(o_ref.dims(), 0.0, 0.5, &mut rng);
-        let gr = bwd_weighted(&o_ref, &go_c);
+        let (q_c, k_c, v_c, o_ref, go_c, gr) = rand_qkv_masked(
+            (num_win, 2, seq, seq, 64),
+            &mask_v,
+            num_win,
+            (0.125, false, 0, true),
+            (0.6, 0.5),
+            &mut rng,
+        );
         let (qg, kg, vg, gog) =
             (leaf(&q_c, dev, dt), leaf(&k_c, dev, dt), leaf(&v_c, dev, dt), to_dev(&go_c, dev, dt));
         let mg = gpu_vec(mask_v, [num_win, seq], dev, DType::F32);
-        let og = try_flash_attn_key_mask(&qg, &kg, &vg, &mg, 0.125, false, 0, true).unwrap().unwrap();
+        let og = fa_mask(&qg, &kg, &vg, &mg, (0.125, false, 0, true));
         let tol = if dt == DType::F16 { 2e-2 } else { 5e-4 };
         close(&og, &o_ref, tol, &format!("poison non-empty {dt} fwd"));
         let gg = bwd_weighted(&og, &gog);
@@ -700,7 +679,7 @@ fn flash_attn_key_mask_zero_dim_and_poison_guard() {
     let qkv = leaf(&Tensor::randn([4, 32, 3 * 128], 0.0, 0.5, &mut rng), dev, cap_dt);
     let m = gpu_vec(random_window_mask(2, 32, false, &mut rng), [2, 32], dev, DType::F32);
     {
-        let _cap8 = StorageCapGuard(set_storage_slots_cap(Some(8)));
+        let _cap8 = SlotsCapGuard::set(Some(8));
         let o = try_flash_attn_key_mask(&q, &k, &v, &m, 0.125, false, 0, true).unwrap().unwrap();
         let g = bwd_weighted(&o, &to_dev(&Tensor::randn(o.dims(), 0.0, 0.5, &mut rng), dev, cap_dt));
         assert!(g.get(&q).is_some() && g.get(&k).is_some() && g.get(&v).is_some());
@@ -709,7 +688,7 @@ fn flash_attn_key_mask_zero_dim_and_poison_guard() {
         assert!(gp.get(&qkv).is_some());
     }
     {
-        let _cap7 = StorageCapGuard(set_storage_slots_cap(Some(7)));
+        let _cap7 = SlotsCapGuard::set(Some(7));
         assert!(try_flash_attn_key_mask(&q, &k, &v, &m, 0.125, false, 0, false).unwrap().is_none());
         assert!(try_vit_qkv_flash_attn_key_mask(&qkv, 2, &m, 0.125).unwrap().is_none());
         assert!(
@@ -717,12 +696,10 @@ fn flash_attn_key_mask_zero_dim_and_poison_guard() {
                 .unwrap()
                 .is_some()
         );
-        with_no_grad(|| {
-            assert!(try_vit_qkv_flash_attn_key_mask(&qkv, 2, &m, 0.125).unwrap().is_some());
-        });
+        with_no_grad(|| assert!(try_vit_qkv_flash_attn_key_mask(&qkv, 2, &m, 0.125).unwrap().is_some()));
     }
     {
-        let _cap4 = StorageCapGuard(set_storage_slots_cap(Some(4)));
+        let _cap4 = SlotsCapGuard::set(Some(4));
         with_no_grad(|| {
             assert!(try_flash_attn_key_mask(&q, &k, &v, &m, 0.125, false, 0, false).unwrap().is_none());
             assert!(try_vit_qkv_flash_attn_key_mask(&qkv, 2, &m, 0.125).unwrap().is_none());
@@ -737,11 +714,11 @@ fn flash_attn_key_mask_zero_dim_and_poison_guard() {
         let g32 = to_dev(&Tensor::randn([4, 2, 32, 64], 0.0, 0.5, &mut rng), dev, DType::F32);
         let run = || try_flash_attn_key_mask(&q, &k, &v, &m, 0.125, false, 0, false).unwrap();
         {
-            let _cap = PreflightCapGuard(set_storage_preflight_cap(Some(f16_bytes)));
+            let _cap = PreflightCapGuard::set(f16_bytes);
             assert!(run().is_none(), "tracked F16 op must preflight its F32 backward");
             assert!(with_no_grad(run).is_some(), "no_grad needs only the F16 operands to fit");
         }
-        let _cap = PreflightCapGuard(set_storage_preflight_cap(Some(2 * f16_bytes)));
+        let _cap = PreflightCapGuard::set(2 * f16_bytes);
         let g = run().expect("F32 backward operands fit").backward_with(&g32).unwrap();
         assert!([&q, &k, &v].iter().all(|t| g.get(t).unwrap().dtype() == DType::F16));
     }
@@ -931,17 +908,19 @@ fn flash_attn_key_mask_mixed_f32_grad_and_mask_edges() {
         assert!(!mask_nc.is_contiguous());
         let mask_c = gpu_vec(mask_v.clone(), [num_win, n], tc.dev_tc, DType::F32);
 
-        let q_c = Tensor::randn([4, h, n, hd], 0.0, 0.6, &mut rng).requires_grad_();
-        let k_c = Tensor::randn([4, h, n, hd], 0.0, 0.6, &mut rng).requires_grad_();
-        let v_c = Tensor::randn([4, h, n, hd], 0.0, 0.6, &mut rng).requires_grad_();
-        let o_ref = unfused_masked_attn_ref(&q_c, &k_c, &v_c, &mask_v, num_win, (scale, false, 0, true));
-        let go_c = Tensor::randn(o_ref.dims(), 0.0, 0.5, &mut rng);
-        let gr = bwd_weighted(&o_ref, &go_c);
+        let (q_c, k_c, v_c, o_ref, go_c, gr) = rand_qkv_masked(
+            (4, h, n, n, hd),
+            &mask_v,
+            num_win,
+            (scale, false, 0, true),
+            (0.6, 0.5),
+            &mut rng,
+        );
 
         let [qg, kg, vg] = [&q_c, &k_c, &v_c].map(|t| leaf(t, tc.dev_tc, DType::F32));
         let gog = to_dev(&go_c, tc.dev_tc, DType::F32);
-        let o_nc = try_flash_attn_key_mask(&qg, &kg, &vg, &mask_nc, scale, false, 0, true).unwrap().unwrap();
-        let o_ct = try_flash_attn_key_mask(&qg, &kg, &vg, &mask_c, scale, false, 0, true).unwrap().unwrap();
+        let o_nc = fa_mask(&qg, &kg, &vg, &mask_nc, (scale, false, 0, true));
+        let o_ct = fa_mask(&qg, &kg, &vg, &mask_c, (scale, false, 0, true));
         assert_eq!(f32_bits(&o_nc), f32_bits(&o_ct), "non-contiguous key_mask must match contiguous bitwise");
         close(&o_nc, &o_ref, 5e-4, "boundary mask fwd");
         let gg = bwd_weighted(&o_nc, &gog);

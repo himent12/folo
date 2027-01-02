@@ -12,25 +12,12 @@ from ._canvas import check_frame, check_side
 from ._decode import PREDICTION, decode_prediction
 from ._ffi import (
     DEFAULT_PRESET, CFoloBatchPrediction, CFoloImageView, CFoloPrediction, PathLike,
-    _NativeHandle, _is_strict_int, _options, _require_bool,
+    _NativeHandle, _decode_fspath, _is_strict_int, _options, _require_bool,
     encode_cstr, encode_options_json, get_lib,
 )
 from ._images import FileImageSource, MemoryImageSource, NormalizedSource, normalize_source, runs_no_user_code
-from .errors import FoloStatus, _invalid_config, _status_error
+from .errors import _invalid_config
 from .types import DetectorInfo, DevicesReport, ExportResult, PredictionResult, ProfileReport
-
-
-def _fspath_str(path: PathLike, *, name: str) -> str:
-    if not isinstance(path, (str, os.PathLike)):
-        raise _invalid_config(f"{name} must be a str or PathLike, got {type(path).__name__}")
-    raw = os.fspath(path)
-    if isinstance(raw, bytes):
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise _status_error(FoloStatus.INVALID_UTF8, f"{name} bytes are not valid UTF-8: {exc}") from exc
-    return raw
-
 
 def _enabled_flags(**flags: bool) -> Dict[str, bool]:
     return {name: True for name, value in flags.items() if _require_bool(value, name=name)}
@@ -83,7 +70,7 @@ class LoadedModel(_NativeHandle):
     ) -> None:
         native = get_lib(lib)
         super().__init__(native, type(self).__name__, self._function(native, "free"))
-        weights_bytes = encode_cstr(_fspath_str(weights, name="weights"), name="weights")
+        weights_bytes = encode_cstr(_decode_fspath(weights, name="weights"), name="weights")
         load_opts = {**_options(device=device, precision=precision, imgsz=imgsz), **_enabled_flags(tensor_cores=tensor_cores)}
         self._open(self._function(native, "load"), weights_bytes, encode_options_json(load_opts))
         try:
@@ -274,9 +261,9 @@ def export(
     }
     data = native._call_json(
         native.folo_export,
-        encode_cstr(_fspath_str(model_path, name="model_path"), name="model_path"),
+        encode_cstr(_decode_fspath(model_path, name="model_path"), name="model_path"),
         encode_cstr(format, name="format"),
-        encode_cstr(_fspath_str(output_path, name="output_path"), name="output_path"),
+        encode_cstr(_decode_fspath(output_path, name="output_path"), name="output_path"),
         encode_options_json(opts),
     )
     return ExportResult.from_dict(data)

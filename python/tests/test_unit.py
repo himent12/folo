@@ -151,7 +151,7 @@ class TestAbiAndDevices(unittest.TestCase):
         with self.assertRaises(FoloInvalidConfigError): encode_cstr("abc\x00def", name="test")
 
     def test_library_discovery_ignores_untrusted_cwd_checkout(self) -> None:
-        tmp = _helpers.make_temp_dir("cwd-sec"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "cwd-sec")
         (tmp / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
         for sub in ("crates/folo-ffi", "target/release"): (tmp / sub).mkdir(parents=True)
         prev_cwd = os.getcwd()
@@ -404,7 +404,7 @@ class TestImageNormalization(unittest.TestCase):
         for version in ("13.0.0", "13.1.0.dev0", "20.0"):
             with _pillow(version): self.assertIsNone(borrow_pixels(Capsules(None), 2, 2))
         self.assertEqual(len(exports), 3)
-        supported = _pillow("13.0.0"); supported.start(); self.addCleanup(supported.stop)  # type: ignore[attr-defined]
+        _helpers.start_patch(self, _pillow("13.0.0"))
         for source in (object(), Capsules(ValueError("too big")), Capsules(None), Capsules((1, 2)), Capsules((None,))):
             self.assertIsNone(borrow_pixels(source, 2, 2))
 

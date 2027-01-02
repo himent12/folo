@@ -103,22 +103,20 @@ impl FoloApp {
                     .collect();
                 let status = (StatusKind::of_loop(l.status), l.status.label());
                 let name_el = name_with_badges(&t, w, &l.name, Some(status), &verdict, name_w, &key);
-                let mut u = self.kit(w, cx);
-                let actions: AnyElement = if busy {
-                    sm(t.text_tertiary, "…").any()
-                } else if confirming {
-                    u.del_confirm(&key)
-                } else if l.status == BenchLoopStatus::Running {
-                    let (bid, lid) = (b.id.clone(), l.id.clone());
-                    u.ico(&format!("{key}-stop"), "icons/stop.svg", "Stop this loop", move |this, _, cx| {
-                        this.stop_bench_loop(&bid, &lid, cx)
-                    })
-                    .any()
-                } else if l.status.is_active() {
-                    div().any()
-                } else {
-                    u.del_icon(&key, "Delete this loop", b.id.clone(), l.id.clone()).any()
-                };
+                let actions = self.kit(w, cx).item_actions(
+                    &t,
+                    &key,
+                    busy,
+                    confirming,
+                    l.status.is_active(),
+                    l.status == BenchLoopStatus::Running,
+                    "Stop this loop",
+                    || {
+                        let (bid, lid) = (b.id.clone(), l.id.clone());
+                        move |this: &mut FoloApp, _, cx: &mut Cx<'_>| this.stop_bench_loop(&bid, &lid, cx)
+                    },
+                    |u| u.del_icon(&key, "Delete this loop", b.id.clone(), l.id.clone()).any(),
+                );
                 let ago = time::parse(&l.created).map_or(String::new(), |c| time::ago(c, now));
                 hrow(&t, 16., 16.)
                     .min_h(px(56.))

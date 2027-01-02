@@ -109,18 +109,13 @@ impl FoloApp {
         })
     }
 
-    /// A dataset card's badge: its format, or what is wrong with it when its own read failed.
-    pub(crate) fn dataset_card_badge(&self, d: &crate::api::Dataset) -> (&'static str, Tone, Option<String>) {
-        let failed = self.store.dataset.get(&d.id).and_then(|l| l.error());
-        match failed.and_then(|e| dataset_problem(e).map(|label| (label, e.message.clone()))) {
-            Some((label, why)) => (label, Tone::Warning, Some(why)),
-            None => (d.format.label(), Tone::Neutral, None),
-        }
-    }
-
-    /// The server can't read this listed dataset itself now.
-    pub(crate) fn dataset_unreadable(&self, id: &str) -> bool {
-        self.store.dataset.get(id).and_then(|l| l.error()).is_some_and(|e| dataset_problem(e).is_some())
+    crate::impl_fns! {
+        /// A dataset card's badge: its format, or what is wrong with it when its own read failed.
+        pub(crate) fn dataset_card_badge(&self, d: &crate::api::Dataset) -> (&'static str, Tone, Option<String>) => match self.store.dataset.get(&d.id).and_then(|l| l.error()).and_then(|e| dataset_problem(e).map(|label| (label, e.message.clone()))) { Some((label, why)) => (label, Tone::Warning, Some(why)), None => (d.format.label(), Tone::Neutral, None) };
+        /// The server can't read this listed dataset itself now.
+        pub(crate) fn dataset_unreadable(&self, id: &str) -> bool => self.store.dataset.get(id).and_then(|l| l.error()).is_some_and(|e| dataset_problem(e).is_some());
+        /// The quiet link from a panel to the list it previews ("All datasets →").
+        pub fn view_all(&self, key: &str, label: &'static str, route: Route, window: &Window, cx: &mut Cx<'_>) -> El => self.quiet_link(key, label, window, cx, act(move |this, w, cx| this.navigate(route.clone(), w, cx)));
     }
 
     /// A panel header's quiet link to where it leads ("All runs →").
@@ -152,38 +147,13 @@ impl FoloApp {
             );
         self.bind(el, key, radius::SM, w, cx, action).any()
     }
-
-    /// The quiet link from a panel to the list it previews ("All datasets →").
-    pub fn view_all(
-        &self,
-        key: &str,
-        label: &'static str,
-        route: Route,
-        window: &Window,
-        cx: &mut Cx<'_>,
-    ) -> El {
-        self.quiet_link(key, label, window, cx, act(move |this, w, cx| this.navigate(route.clone(), w, cx)))
-    }
 }
 
-/// A card's counts, "24 images · 3 classes".
-pub(crate) fn card_facts(d: &crate::api::Dataset, last_known: bool) -> String {
-    format!(
-        "{}{} · {}",
-        counted(d.splits.total(), "image", "images"),
-        if last_known { " (last known)" } else { "" },
-        counted(d.classes.len() as u64, "class", "classes")
-    )
-}
-
-/// What a failed read of a listed dataset means for its card, in Studio's words.
-pub(crate) fn dataset_problem(e: &crate::api::ApiError) -> Option<&'static str> {
-    match e.code.as_str() {
-        "path_not_found" => Some("Folder missing"),
-        "server_unreachable" | "unauthorized" | "http_error" | "bad_response" | "not_supported"
-        | "dataset_not_found" | "internal" => None,
-        _ => Some("Can't read"),
-    }
+crate::impl_fns! {
+    /// A card's counts, "24 images · 3 classes".
+    pub(crate) fn card_facts(d: &crate::api::Dataset, last_known: bool) -> String => format!("{}{} · {}", counted(d.splits.total(), "image", "images"), if last_known { " (last known)" } else { "" }, counted(d.classes.len() as u64, "class", "classes"));
+    /// What a failed read of a listed dataset means for its card, in Studio's words.
+    pub(crate) fn dataset_problem(e: &crate::api::ApiError) -> Option<&'static str> => match e.code.as_str() { "path_not_found" => Some("Folder missing"), "server_unreachable" | "unauthorized" | "http_error" | "bad_response" | "not_supported" | "dataset_not_found" | "internal" => None, _ => Some("Can't read") };
 }
 
 fn class_strip(t: &crate::theme::Theme, counts: Option<&[u64]>) -> folo_ui::Div {
@@ -209,9 +179,8 @@ pub(crate) fn balance_text(classes: &[String], counts: &[u64]) -> String {
     if ranked.is_empty() {
         return "no boxes yet".to_string();
     }
-    let name = |i: usize| classes.get(i).cloned().unwrap_or_else(|| format!("class {i}"));
     let mut parts: Vec<String> =
-        ranked.iter().take(10).map(|&(i, n)| format!("{} {}", name(i), int(n))).collect();
+        ranked.iter().take(10).map(|&(i, n)| format!("{} {}", class_name(classes, i), int(n))).collect();
     let rest = &ranked[ranked.len().min(10)..];
     if !rest.is_empty() {
         parts.push(format!("{} more classes {}", rest.len(), int(rest.iter().map(|r| r.1).sum())));

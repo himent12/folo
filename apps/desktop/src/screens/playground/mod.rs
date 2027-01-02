@@ -111,6 +111,7 @@ impl FoloApp {
         /// Keeps keyboard focus continuous when a control switches between enabled and `-disabled`.
         pub(super) fn sync_disabled_focus(&self, key: &'static str, enabled: bool, w: &mut Window, cx: &mut Cx<'_>) => kit::sync_disabled_focus(self, key, !enabled, w, cx);
         pub(super) fn play_model_meta(&self, t: &Theme, m: &Model) -> El => sm(t.text_tertiary, format!("{} · {} px{}", self.store.model_arch(m).as_str(), m.imgsz, model_storage(m).map_or(String::new(), |s| format!(" · {s}")))).any();
+        pub(super) fn clamp_play_pan(&mut self, dims: (f32, f32)) => if let Some(b) = self.play_view.get() { self.play_pan = crate::viz::clamp_pan(b, dims.0, dims.1, crate::viz::Fit::Contain, self.play_zoom, self.play_pan); };
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -11,7 +11,6 @@ use folo_api::{
 use folo_data::world::{ActionSpace, EnvConfig, Environment, create_env};
 
 use crate::error::{Error, Result};
-use crate::store::ImageData;
 use crate::util::{lock_m, rfc3339, unix_now};
 use crate::world::envs::canonical_env;
 use crate::world::sessions::{
@@ -26,7 +25,7 @@ use crate::world::{
 use super::MockWorlds;
 
 pub(super) struct MockSession {
-    h: SessionHeader,
+    pub(super) h: SessionHeader,
     denoise_steps: u32,
     solver: WorldOdeSolver,
     model_env_name: String,
@@ -35,17 +34,14 @@ pub(super) struct MockSession {
 }
 
 impl SessionActivity for MockSession {
-    fn touch(&mut self) -> Instant {
-        self.h.last_used = Instant::now();
-        self.h.last_used
-    }
-    fn last_used(&self) -> Instant {
-        self.h.last_used
+    crate::util::delegate_methods! {
+        fn touch(&mut self) -> Instant => { self.h.last_used = Instant::now(); self.h.last_used };
+        fn last_used(&self) -> Instant => self.h.last_used;
     }
 }
 
 impl MockSession {
-    fn to_api(&self, format: WorldStepFormat) -> WorldSession {
+    pub(super) fn to_api(&self, format: WorldStepFormat) -> WorldSession {
         self.h.to_api(self.step, self.denoise_steps, self.solver, format)
     }
 }
@@ -172,10 +168,6 @@ impl MockWorlds {
         }))
     }
 
-    pub(super) fn get_session_impl(&self, id: &str) -> Result<WorldSession> {
-        self.sessions.with(id, |s| Ok(s.to_api(WorldStepFormat::Url)))
-    }
-
     pub(super) fn step_session_impl(&self, id: &str, req: WorldStepRequest) -> Result<WorldStepResponse> {
         validate_step_repeat(req.steps)?;
         validate_sample_overrides(req.denoise_steps, req.solver)?;
@@ -239,13 +231,5 @@ impl MockWorlds {
             )?;
             Ok(s.h.finish_rollout(s.step, req.format, batch, t0))
         })
-    }
-
-    pub(super) fn session_frame_impl(&self, id: &str, key: &str) -> Result<ImageData> {
-        self.sessions.with(id, |s| s.h.frames.get(id, key))
-    }
-
-    pub(super) fn delete_session_impl(&self, id: &str) -> Result<()> {
-        self.sessions.delete(id)
     }
 }

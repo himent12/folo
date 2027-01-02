@@ -5,7 +5,7 @@ import {
   captureDownloads, mountView, saveRouteState, setupHub, stubDialogEnv, stubMatchMedia, stubResizeObserver, textOf, unmountViews, withClientWidth,
 } from '../routeTestHarness.testing';
 
-export { click, mountView, openRoute, q, qa, resetSubcase, setupHub, stubClipboard, teardownRoute, textOf, typeIn, until, withClientWidth } from '../routeTestHarness.testing';
+export { chooseOpt, click, mountView, openRoute, q, qa, resetSubcase, setupHub, stubClipboard, teardownRoute, textOf, typeIn, until, withClientWidth } from '../routeTestHarness.testing';
 
 export const GiB = 2 ** 30;
 export const SHORT_WARN = 'this run takes only 125 optimizer steps (5 epochs × 25: 800 training images, batch 32); a detector trained from scratch usually needs a few hundred steps to learn anything, so expect an mAP near 0. Train for at least 8 epochs, add images, or start from pretrained weights';

@@ -1,15 +1,13 @@
 //! [`FoloPoseModel`]: a FOLO detector with a keypoint branch.
 
-use std::path::Path;
-
+use folo_core::Tensor;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
 use folo_data::dataset::pose::KeypointLayout;
 use folo_nn::io::{CustomMetadata, FoloFile, ModelConfig, Purpose};
 use folo_nn::{Mode, Module};
 
 use crate::error::Result;
-use crate::model::blocks::{Fuse, Init};
+use crate::model::blocks::Init;
 use crate::model::{Detector, DetectorOutput, HeadMode};
 use crate::task_head::{self, AnchorBranch, check_detector};
 
@@ -68,9 +66,7 @@ impl FoloPoseModel {
         layout.check()?;
         let outputs = layout.kpt_shape.iter().product();
         let mut kpt = AnchorBranch::new(detector.neck_channels(), outputs, &mut Init::new(rng));
-        kpt.to_dtype(detector.dtype())?;
-        kpt.to_device(detector.device())?;
-        kpt.set_training(detector.is_training());
+        task_head::place_like_detector(&detector, &mut [&mut kpt])?;
         Ok(FoloPoseModel { detector, kpt, layout })
     }
 
@@ -85,54 +81,16 @@ impl FoloPoseModel {
         Ok(PoseOutput { detect, kpt_raw: self.kpt.forward(&feats)? })
     }
 
-    /// Folds every BatchNorm into its convolution and switches to evaluation mode.
-    pub fn fuse(&mut self) -> Result<()> {
-        self.eval();
-        self.detector.fuse()?;
-        Ok(self.kpt.fuse_()?)
-    }
-
-    /// Whether the model is fused.
-    pub fn is_fused(&self) -> bool {
-        self.detector.is_fused()
-    }
-
-    /// Device of the weights.
-    pub fn device(&self) -> Device {
-        self.detector.device()
-    }
-
-    /// Type of the weights, `F32` or `F16`.
-    pub fn dtype(&self) -> DType {
-        self.detector.dtype()
-    }
+    task_head::task_model_common!(fuse: kpt; io);
 
     /// The `.folo` metadata of this model (`folo.task = "pose"`, with `kpt_shape` and `flip_idx`).
     pub fn metadata(&self) -> Result<CustomMetadata> {
         task_head::metadata(&self.detector, TASK, &self.layout)
     }
 
-    /// Writes the weights as a `.folo` file.
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        task_head::save(path, self.metadata()?, self)
-    }
-
     /// Reads a model. Fused files can be loaded for inference only.
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
-        let cfg = task_head::read_config::<KeypointLayout>(file, TASK)?;
-        let mut rng = Rng::seed(0);
-        let detector = task_head::build_detector(file, &cfg, purpose, &mut rng)?;
-        let mut model = Self::from_detector(detector, cfg.head, &mut rng)?;
-        if file.file_metadata().fused() && purpose == Purpose::Inference {
-            model.fuse()?;
-        }
-        task_head::load(file, &model, purpose)?;
-        Ok(model)
-    }
-
-    /// Opens a `.folo` file for inference.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_file(&FoloFile::open(path)?, Purpose::Inference)
+        task_head::from_file(file, TASK, purpose, Self::from_detector, Self::fuse)
     }
 
     pub(super) fn same_shape(&self) -> Result<Self> {

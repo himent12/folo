@@ -53,16 +53,6 @@ impl PlayProfileState {
     }
 }
 
-/// Parses an optional positive latency budget in milliseconds from user text input.
-pub fn parse_budget_ms(raw: &str) -> Result<Option<f64>, &'static str> {
-    const ERR: &str = "Latency budget must be a positive number in milliseconds.";
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    trimmed.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(Some).ok_or(ERR)
-}
-
 /// Compact human-readable summary of resolved [`EffectiveInference`] settings (matching Studio).
 pub fn format_effective_summary(eff: &EffectiveInference) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(6);
@@ -102,6 +92,8 @@ pub fn format_effective_summary(eff: &EffectiveInference) -> String {
 }
 
 crate::impl_fns! {
+    /// Parses an optional positive latency budget in milliseconds from user text input.
+    pub fn parse_budget_ms(raw: &str) -> Result<Option<f64>, &'static str> => { let t = raw.trim(); if t.is_empty() { Ok(None) } else { t.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(Some).ok_or("Latency budget must be a positive number in milliseconds.") } };
     fn preset_index(preset: InferencePreset) -> usize => match preset { InferencePreset::Fast => 0, InferencePreset::Balanced | InferencePreset::Unknown => 1, InferencePreset::Accurate => 2 };
     fn preset_from_index(i: usize) -> InferencePreset => match i { 0 => InferencePreset::Fast, 2 => InferencePreset::Accurate, _ => InferencePreset::Balanced };
     fn render_effective_card(t: &Theme, eff: &EffectiveInference) -> El => col(0.).child(xs_tnum(t.text_primary, format_effective_summary(eff)).wrap()).child_if(!eff.overrides.is_empty(), || xs_wrap(t.text_tertiary, format!("Overrides: {}", eff.overrides.join(", ")))).children(eff.notes.iter().map(|n| xs_wrap(t.text_tertiary, format!("• {n}")))).any();
@@ -119,53 +111,13 @@ impl FoloApp {
         pub fn reset_play_iou_override(&mut self, cx: &mut Cx<'_>) => { if self.play_iou_override { self.clear_play_iou_override(); self.refresh_play_inference(cx); } cx.notify(); };
         /// Cancels an active device/model profiling run.
         pub fn cancel_play_profile(&mut self, cx: &mut Cx<'_>) => { self.play_profile.seq += 1; let _ = crate::local::Ticket::take(&self.play_profile.line); if matches!(self.play_profile.report, Load::Loading) { self.play_profile.report = Load::Idle; } cx.notify(); };
-    }
-
-    pub(super) fn play_iou_hint(&self) -> Option<String> {
-        let label = match self.play_differing_ious() {
-            [Some(a), Some(b)] => format!("IoU A {a:.2} / B {b:.2}"),
-            [Some(a), None] if self.play_compare.enabled => format!("Model A uses IoU {a:.2}"),
-            [Some(a), None] => format!("Preset uses IoU {a:.2}"),
-            [None, Some(b)] => format!("Model B uses IoU {b:.2}"),
-            [None, None] => return None,
-        };
-        Some(format!("{label} · drag slider to override"))
-    }
-
-    pub(crate) fn reconcile_play_preset(&mut self) -> bool {
-        if !self.play_server_lacks_presets() || self.play_inference.preset == InferencePreset::Fast {
-            return false;
-        }
-        self.play_inference.preset = InferencePreset::Fast;
-        self.clear_play_iou_override();
-        true
-    }
-
-    /// Returns a reason string when `Balanced`/`Accurate` presets cannot run on the active target.
-    pub(crate) fn play_presets_unavailable(&self) -> Option<&'static str> {
-        (self.play_target.is_none() && self.store.api.local_inference()).then(|| {
-            self.play_server_feature_unavailable(
-                self.store.supports_inference_presets(),
-                "Cannot confirm server preset support. Check the connection.",
-                "Checking server preset support…",
-                "This server does not advertise inference presets. Choose Local CPU or GPU, or upgrade folo serve.",
-            )
-        })?
-    }
-
-    /// Returns a reason string when automatic preset profiling cannot run on the active target.
-    pub(crate) fn play_profile_unavailable(&self) -> Option<&'static str> {
-        if self.play_inference.active().is_some() {
-            return Some("Auto-profile measures a single pass. Switch Inference to Standard to profile.");
-        }
-        (self.play_target.is_none() && self.store.api.local_inference()).then(|| {
-            self.play_server_feature_unavailable(
-                self.store.supports_inference_profile(),
-                "Cannot confirm server profiling support. Check the connection.",
-                "Checking server profiling support…",
-                "This server does not support preset profiling. Choose Local CPU or GPU, or upgrade folo serve.",
-            )
-        })?
+        pub(super) fn play_iou_hint(&self) -> Option<String> => Some(format!("{} · drag slider to override", match self.play_differing_ious() { [Some(a), Some(b)] => format!("IoU A {a:.2} / B {b:.2}"), [Some(a), None] if self.play_compare.enabled => format!("Model A uses IoU {a:.2}"), [Some(a), None] => format!("Preset uses IoU {a:.2}"), [None, Some(b)] => format!("Model B uses IoU {b:.2}"), [None, None] => return None }));
+        pub(crate) fn reconcile_play_preset(&mut self) -> bool => if !self.play_server_lacks_presets() || self.play_inference.preset == InferencePreset::Fast { false } else { self.play_inference.preset = InferencePreset::Fast; self.clear_play_iou_override(); true };
+        fn play_local_feature_unavailable(&self, supported: bool, err: &'static str, checking: &'static str, unsupported: &'static str) -> Option<&'static str> => (self.play_target.is_none() && self.store.api.local_inference()).then(|| self.play_server_feature_unavailable(supported, err, checking, unsupported))?;
+        /// Returns a reason string when `Balanced`/`Accurate` presets cannot run on the active target.
+        pub(crate) fn play_presets_unavailable(&self) -> Option<&'static str> => self.play_local_feature_unavailable(self.store.supports_inference_presets(), "Cannot confirm server preset support. Check the connection.", "Checking server preset support…", "This server does not advertise inference presets. Choose Local CPU or GPU, or upgrade folo serve.");
+        /// Returns a reason string when automatic preset profiling cannot run on the active target.
+        pub(crate) fn play_profile_unavailable(&self) -> Option<&'static str> => if self.play_inference.active().is_some() { Some("Auto-profile measures a single pass. Switch Inference to Standard to profile.") } else { self.play_local_feature_unavailable(self.store.supports_inference_profile(), "Cannot confirm server profiling support. Check the connection.", "Checking server profiling support…", "This server does not support preset profiling. Choose Local CPU or GPU, or upgrade folo serve.") };
     }
 
     /// Selects a Playground inference preset (`Fast`, `Balanced`, or `Accurate`) and reruns inference.

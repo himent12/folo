@@ -34,8 +34,18 @@ fn upsert<T>(rows: &mut Vec<T>, matches: impl Fn(&T) -> bool, make: impl FnOnce(
 }
 
 impl Throughput {
-    fn new(path: Option<PathBuf>, file: TableFile) -> Throughput {
-        Throughput { path, inner: Mutex::new(Inner { file, dirty: false, last_write: None }) }
+    crate::util::delegate_methods! {
+        fn new(path: Option<PathBuf>, file: TableFile) -> Throughput => Throughput { path, inner: Mutex::new(Inner { file, dirty: false, last_write: None }) };
+        /// Creates a table that is never persisted.
+        pub fn in_memory(file: TableFile) -> Throughput => Self::new(None, file);
+        /// Returns a snapshot of the persisted table.
+        pub fn file(&self) -> TableFile => self.inner.lock().unwrap().file.clone();
+        /// Writes any pending samples to disk.
+        pub fn flush(&self) => self.write(&mut self.inner.lock().unwrap());
+        /// `GET /api/system/throughput`.
+        pub fn table(&self, auto: &DeviceId, devices: &[DeviceId]) -> ThroughputTable => table(&self.inner.lock().unwrap().file, auto, devices);
+        /// `POST /api/runs/estimate`.
+        pub fn estimate(&self, input: &EstimateInput) -> RunEstimate => estimate(&self.inner.lock().unwrap().file.training, input);
     }
 
     /// Opens `path` (missing or malformed files start an empty table).
@@ -49,16 +59,6 @@ impl Throughput {
             })
             .unwrap_or_default();
         Self::new(Some(path), file)
-    }
-
-    /// Creates a table that is never persisted.
-    pub fn in_memory(file: TableFile) -> Throughput {
-        Self::new(None, file)
-    }
-
-    /// Returns a snapshot of the persisted table.
-    pub fn file(&self) -> TableFile {
-        self.inner.lock().unwrap().file.clone()
     }
 
     /// Adds a training sample and writes the file immediately.
@@ -125,11 +125,6 @@ impl Throughput {
         out
     }
 
-    /// Writes any pending samples to disk.
-    pub fn flush(&self) {
-        self.write(&mut self.inner.lock().unwrap());
-    }
-
     fn write(&self, inner: &mut Inner) {
         let Some(path) = self.path.as_ref().filter(|_| inner.dirty) else { return };
         let bytes = serde_json::to_vec_pretty(&inner.file).expect("the table serializes");
@@ -140,15 +135,5 @@ impl Throughput {
             }
             Err(e) => tracing::warn!("writing {}: {e}", path.display()),
         }
-    }
-
-    /// `GET /api/system/throughput`.
-    pub fn table(&self, auto: &DeviceId, devices: &[DeviceId]) -> ThroughputTable {
-        table(&self.inner.lock().unwrap().file, auto, devices)
-    }
-
-    /// `POST /api/runs/estimate`.
-    pub fn estimate(&self, input: &EstimateInput) -> RunEstimate {
-        estimate(&self.inner.lock().unwrap().file.training, input)
     }
 }

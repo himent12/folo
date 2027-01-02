@@ -8,7 +8,7 @@ import { click, enabledButton, openRoute, q, typeIn, until } from '../routeTestH
 import VideoActiveLearning from '../VideoActiveLearning';
 
 /** Per-class validation metrics fixture with ground-truth box count. */
-export type CourtScore = ClassMetrics & { truths: number };
+type CourtScore = ClassMetrics & { truths: number };
 
 /** Builds a deterministic 64×36 24-bit BMP `File` with solid RGB color derived from `shade` and `delta`. */
 export function makeBmpFile(name: string, shade: number, delta = 35): File {
@@ -85,20 +85,23 @@ export const makeEffective = (overrides: Partial<EffectiveInference> = {}): Effe
 });
 
 /** Stubs `<video>` metadata and 2D `<canvas>` contexts in happy-dom for clip scanning tests. */
-export function stubHtmlVideoMetadata(durationSec = 18, width = 640, height = 360) {
-  const origCreate = document.createElement.bind(document);
+export function stubHtmlVideoMetadata(
+  durationSec = 18, width = 640, height = 360,
+  opts: { readyState?: number; fireLoaded?: boolean; src?: string; stubCanvas?: boolean } = {},
+) {
+  const origCreate = document.createElement.bind(document), fireLoaded = opts.fireLoaded ?? true;
   vi.spyOn(document, 'createElement').mockImplementation(((tag: string, options?: ElementCreationOptions) => {
     const el = origCreate(tag, options);
     if (tag.toLowerCase() === 'video') {
       Object.defineProperties(el, {
         videoWidth: { configurable: true, value: width }, videoHeight: { configurable: true, value: height },
-        duration: { configurable: true, value: durationSec }, readyState: { configurable: true, value: 4 },
-        src: { configurable: true, set() { queueMicrotask(() => el.dispatchEvent(new Event('loadedmetadata'))); }, get() { return 'blob:stub'; } },
+        duration: { configurable: true, value: durationSec }, readyState: { configurable: true, value: opts.readyState ?? 4 },
+        src: { configurable: true, set() { if (fireLoaded) queueMicrotask(() => el.dispatchEvent(new Event('loadedmetadata'))); }, get() { return opts.src ?? 'blob:stub'; } },
       });
       vi.spyOn(el as HTMLVideoElement, 'pause').mockImplementation(() => {});
       vi.spyOn(el as HTMLVideoElement, 'load').mockImplementation(() => {});
     }
-    if (tag.toLowerCase() === 'canvas') {
+    if (opts.stubCanvas !== false && tag.toLowerCase() === 'canvas') {
       vi.spyOn(el as HTMLCanvasElement, 'getContext').mockReturnValue({
         drawImage: vi.fn(), putImageData: vi.fn(),
         getImageData: vi.fn((_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h })),
@@ -116,7 +119,7 @@ export async function openUploadQueue(api: MockApi, samples = '18', budget = '4'
   await until(() => q<HTMLSelectElement>('select[id$="-primary"]', target)?.options.length, 'models loaded');
   click(q<HTMLButtonElement>('button[data-load-demo="three-clip"]', target)!);
   await enabledButton(target, 'button[data-start-scan]', 'scan ready');
-  typeIn(q<HTMLInputElement>('input[id$="-samples"]', target)!, samples);
+  typeIn(q<HTMLInputElement>('input[id$="-max-samples"]', target)!, samples);
   typeIn(q<HTMLInputElement>('input[id$="-budget"]', target)!, budget);
   click(q<HTMLButtonElement>('button[data-start-scan]', target)!);
   await until(() => q('[data-step-panel="queue"]', target), 'Step 2 queue');

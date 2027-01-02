@@ -195,8 +195,8 @@ impl FoloApp {
 
         let (toolbar, table) = {
             let mut u = self.kit(w, cx);
-            let mut sort_col = |key: &'static str, label: &'static str, cw: f32, right: bool| {
-                u.app.sort_th_on(
+            let mut sort_col = |key, label, cw, right| {
+                u.sort_th(
                     u.app.bench.list_sort,
                     |a| &mut a.bench.list_sort,
                     "bench-list-sort",
@@ -204,8 +204,6 @@ impl FoloApp {
                     label,
                     cw,
                     right,
-                    u.w,
-                    u.cx,
                 )
             };
             let head = table_head(&t, 16., 16.)
@@ -221,42 +219,40 @@ impl FoloApp {
                     sort_col("leader", "Leader", leader_w, false),
                 )
                 .child_if(c.created, || sort_col("created", "Created", 84., true));
-            let toolbar =
-                list.as_ref().filter(|l| !l.is_empty()).map(|l| {
-                    let buckets = [
-                        (BenchListFilter::All, "All", l.len()),
-                        (BenchListFilter::Running, "Running", l.iter().filter(|b| b.active).count()),
-                        (BenchListFilter::Scored, "Scored", l.iter().filter(|b| b.best.is_some()).count()),
-                    ];
-                    let seg = u.count_seg(
-                        "bench-filter",
-                        buckets.map(|(f, label, n)| (f, label, int(n as u64))),
-                        filter,
-                        |app, filter, cx| {
-                            app.bench.list_filter = filter;
-                            cx.notify();
-                        },
-                    );
-                    let search = u.app.search_field(
-                        "bench-search",
-                        u.app.bench_search.clone(),
-                        if u.w.viewport_size().width < px(1120.) { 180. } else { 220. },
-                        u.w,
-                        u.cx,
-                    );
-                    let reset_stop = u.app.passing_stop("bench-filter-reset", filters_active, u.cx);
-                    let search_wrap =
-                        div().flex().flex_none().items_center().child(search).when(!filters_active, |d| {
-                            d.children(reset_stop.map(|fh| div().track_focus(&fh)))
-                        });
-                    let reset_btn = filters_active.then(|| {
-                        u.plain("bench-filter-reset", "Reset", |this, w, cx| {
-                            this.reset_bench_list_filters(false, w, cx)
-                        })
-                        .tip("Reset filter, search and sort")
-                    });
-                    hwrap(8.).trio(seg, div().flex_1(), search_wrap).children(reset_btn)
+            let toolbar = list.as_ref().filter(|l| !l.is_empty()).map(|l| {
+                let buckets = [
+                    (BenchListFilter::All, "All", l.len()),
+                    (BenchListFilter::Running, "Running", l.iter().filter(|b| b.active).count()),
+                    (BenchListFilter::Scored, "Scored", l.iter().filter(|b| b.best.is_some()).count()),
+                ];
+                let seg = u.count_seg(
+                    "bench-filter",
+                    buckets.map(|(f, label, n)| (f, label, int(n as u64))),
+                    filter,
+                    |app, filter, cx| {
+                        app.bench.list_filter = filter;
+                        cx.notify();
+                    },
+                );
+                let search = u.app.search_field(
+                    "bench-search",
+                    u.app.bench_search.clone(),
+                    if u.w.viewport_size().width < px(1120.) { 180. } else { 220. },
+                    u.w,
+                    u.cx,
+                );
+                let reset_anchor =
+                    crate::screens::kit::passing_anchor(u.app, "bench-filter-reset", filters_active, u.cx);
+                let search_wrap =
+                    div().flex().flex_none().items_center().child(search).children(reset_anchor);
+                let reset_btn = filters_active.then(|| {
+                    u.plain("bench-filter-reset", "Reset", |this, w, cx| {
+                        this.reset_bench_list_filters(false, w, cx)
+                    })
+                    .tip("Reset filter, search and sort")
                 });
+                hwrap(8.).trio(seg, div().flex_1(), search_wrap).children(reset_btn)
+            });
             let table = match list {
                 None => crate::screens::kit::titled_loading_panel(&t, head, "benches", 3),
                 Some(l) if l.is_empty() => empty_panel(

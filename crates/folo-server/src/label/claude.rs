@@ -40,22 +40,16 @@ impl Default for ClaudeCode {
 }
 
 impl Agent for ClaudeCode {
-    fn id(&self) -> LabelAgentId {
-        LabelAgentId::Claude
+    crate::util::delegate_methods! {
+        fn id(&self) -> LabelAgentId => LabelAgentId::Claude;
+        fn default_batch(&self) -> usize => 4;
+        fn label(&self, req: &AgentRequest<'_>) -> Result<AgentReply, AgentError> => ended(run_kept(command(&self.cli.path()?, req), Some(stdin(req)), CALL_TIMEOUT, req.cancel));
     }
 
     fn info(&self) -> LabelAgent {
         let models =
             MODELS.map(|(id, l)| LabelModel { id: id.into(), label: l.into(), fast: false }).to_vec();
         self.cli.agent_info(self.id(), INSTALL, self.cli.version(), models, Some(DEFAULT_MODEL.into()), false)
-    }
-
-    fn default_batch(&self) -> usize {
-        4
-    }
-
-    fn label(&self, req: &AgentRequest<'_>) -> Result<AgentReply, AgentError> {
-        ended(run_kept(command(&self.cli.path()?, req), Some(stdin(req)), CALL_TIMEOUT, req.cancel))
     }
 
     fn hint(&self, message: &str) -> Option<String> {

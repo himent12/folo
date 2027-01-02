@@ -26,23 +26,10 @@ impl MockLabelImage {
     }
 }
 
-fn new_label_image(id: String, file: String) -> LabelImage {
-    LabelImage {
-        id,
-        file,
-        width: 640,
-        height: 480,
-        status: LabelImageStatus::Pending,
-        boxes: Vec::new(),
-        source: None,
-        error: None,
-        reviewed: false,
-        provenance: None,
-    }
-}
-
-fn push_log(logs: &mut HashMap<String, Vec<LogLine>>, id: &str, now: i64, message: String) {
-    logs.entry(id.into()).or_default().push(LogLine { t: time::format(now), level: LogLevel::Info, message });
+crate::impl_fns! {
+    fn new_label_image(id: String, file: String) -> LabelImage => LabelImage { id, file, width: 640, height: 480, status: LabelImageStatus::Pending, boxes: Vec::new(), source: None, error: None, reviewed: false, provenance: None };
+    fn push_log(logs: &mut HashMap<String, Vec<LogLine>>, id: &str, now: i64, message: String) => logs.entry(id.into()).or_default().push(LogLine { t: time::format(now), level: LogLevel::Info, message });
+    fn no_image(id: &str) -> ApiError => err("image_not_found", format!("No image {id}"));
 }
 
 fn sync_counts(d: &mut MockBenchData, job_id: &str) {
@@ -62,10 +49,6 @@ fn sync_counts(d: &mut MockBenchData, job_id: &str) {
             job.counts = c;
         }
     }
-}
-
-fn no_image(id: &str) -> ApiError {
-    err("image_not_found", format!("No image {id}"))
 }
 
 fn editable_image_pos(imgs: Option<&[MockLabelImage]>, image_id: &str) -> ApiResult<usize> {

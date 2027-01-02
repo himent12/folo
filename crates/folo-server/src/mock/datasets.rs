@@ -3,7 +3,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::http::StatusCode;
 use folo_api::{
     BBox, Dataset, DatasetFormat, DatasetIssue, ImageInfo, ImagePage, IssuePage, IssueSeverity,
     RegisterDataset, Split, Splits, SyntheticDataset,
@@ -625,7 +624,7 @@ impl MockStore {
             ((32..=4096).contains(&req.imgsz), "imgsz must be in 32..=4096"),
         ] {
             if !ok {
-                return Err(Error::new(StatusCode::BAD_REQUEST, "invalid_body", msg));
+                return Err(Error::invalid_body(msg));
             }
         }
         let seed = fnv1a(req.name.as_bytes()) ^ req.seed ^ unix_now().to_bits();
@@ -656,9 +655,7 @@ impl MockStore {
 
     pub(super) fn delete_dataset_files_impl(&self, id: &str) -> Result<()> {
         if matches!(&*self.dataset(id)?, DatasetEntry::Disk(..)) {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_query",
+            return Err(Error::invalid_query(
                 "a folder registered from disk is not one this server wrote; its files are never deleted",
             ));
         }

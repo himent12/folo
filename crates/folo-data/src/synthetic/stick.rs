@@ -13,7 +13,6 @@ use crate::error::{DataError, Result, bail_cfg};
 use crate::image::ImageFormat;
 use crate::rng::Rng;
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 
@@ -59,40 +58,18 @@ pub fn stick_layout() -> KeypointLayout {
     KeypointLayout { kpt_shape: [STICK_KEYPOINTS.len(), 3], flip_idx: Some(flip.collect()) }
 }
 
-/// Settings of the stick-figure dataset.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct StickConfig {
-    /// Number of images (train + val).
-    pub images: usize,
-    /// Side of the square images in pixels.
-    pub imgsz: u32,
-    /// Seed. The same seed gives byte-identical datasets.
-    pub seed: u64,
-    /// Fewest figures in an image.
-    pub min_figures: usize,
-    /// Most figures in an image. Crowded images can hold fewer, because figures do not overlap.
-    pub max_figures: usize,
-    /// Fraction of figures with a board in front of them. The keypoints behind it are labelled as hidden.
-    pub hidden_fraction: f32,
-    /// Fraction of images in the validation split.
-    pub val_fraction: f32,
-    /// Sensor grain amplitude in 8-bit levels.
-    pub grain: f32,
-}
-
-impl Default for StickConfig {
-    fn default() -> Self {
-        StickConfig {
-            images: 200,
-            imgsz: 640,
-            seed: 0,
-            min_figures: 1,
-            max_figures: 4,
-            hidden_fraction: 0.25,
-            val_fraction: 0.2,
-            grain: 5.0,
-        }
+crate::data_structs! {
+    /// Settings of the stick-figure dataset.
+    #[serde(default)]
+    @default StickConfig {
+        pub images: usize = 200 => "Number of images (train + val).",
+        pub imgsz: u32 = 640 => "Side of the square images in pixels.",
+        pub seed: u64 => "Seed. The same seed gives byte-identical datasets.",
+        pub min_figures: usize = 1 => "Fewest figures in an image.",
+        pub max_figures: usize = 4 => "Most figures in an image. Crowded images can hold fewer, because figures do not overlap.",
+        pub hidden_fraction: f32 = 0.25 => "Fraction of figures with a board in front of them. The keypoints behind it are labelled as hidden.",
+        pub val_fraction: f32 = 0.2 => "Fraction of images in the validation split.",
+        pub grain: f32 = 5.0 => "Sensor grain amplitude in 8-bit levels.",
     }
 }
 
@@ -105,11 +82,10 @@ impl StickConfig {
         if self.min_figures > self.max_figures {
             bail_cfg!("min_figures must not exceed max_figures");
         }
-        for (name, f) in [("hidden_fraction", self.hidden_fraction), ("val_fraction", self.val_fraction)] {
-            if !(0.0..=1.0).contains(&f) {
-                bail_cfg!("{name} must be in [0, 1], got {f}");
-            }
-        }
+        super::check_unit_fractions(&[
+            ("hidden_fraction", self.hidden_fraction),
+            ("val_fraction", self.val_fraction),
+        ])?;
         if !(self.grain.is_finite() && self.grain >= 0.0) {
             bail_cfg!("grain must be finite and not negative, got {}", self.grain);
         }
@@ -117,12 +93,7 @@ impl StickConfig {
     }
 
     fn split_range(&self, split: Split) -> std::ops::Range<usize> {
-        let val = ((self.images as f64 * f64::from(self.val_fraction)).round() as usize).min(self.images);
-        match split {
-            Split::Train => 0..self.images - val,
-            Split::Val => self.images - val..self.images,
-            Split::Test => self.images..self.images,
-        }
+        super::split_range(self.images, self.val_fraction, split)
     }
 }
 

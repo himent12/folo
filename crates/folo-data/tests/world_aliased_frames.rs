@@ -33,10 +33,6 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
-}
-
 #[test]
 fn checking_many_overlapping_frames_takes_little_memory() {
     const FRAMES: usize = 8000;
@@ -60,7 +56,7 @@ fn checking_many_overlapping_frames_takes_little_memory() {
         bytes[offsets + i * 8..][..8].copy_from_slice(&(i as u64 % 1000).to_le_bytes());
         bytes[offsets + FRAMES * 8 + i * 4..][..4].copy_from_slice(&(LEN as u32).to_le_bytes());
     }
-    let digest = fnv1a(&bytes[64..]);
+    let digest = common::fnv1a(&bytes[64..]);
     bytes[48..56].copy_from_slice(&digest.to_le_bytes());
     std::fs::write(&path, &bytes).unwrap();
     let shard = FepShard::open(&path).unwrap();

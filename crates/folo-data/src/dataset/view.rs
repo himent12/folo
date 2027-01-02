@@ -245,13 +245,9 @@ mod tests {
     use super::*;
     use crate::dataset::InMemoryDataset;
     use crate::synthetic::{SyntheticConfig, write_yolo};
-    use crate::test_util::noisy_image;
-    use crate::{Batch, CacheMode, DataLoader, ImageFormat, LoaderConfig, open};
+    use crate::test_util::{assert_err_contains, load_batches, noisy_image, strings};
+    use crate::{Batch, CacheMode, ImageFormat, LoaderConfig, open};
     use folo_test_support::TestDir;
-
-    fn strings(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| (*s).to_string()).collect()
-    }
 
     /// Image `i` is `16 + i` pixels wide and has the classes `i % 3` and `(i + 1) % 3`, weighted when `i` is even.
     fn base(images: usize) -> Arc<InMemoryDataset> {
@@ -288,11 +284,12 @@ mod tests {
             (&["id:cat"], "not a class"),
             (&[""], "not a class"),
         ] {
-            let e = map(keep).unwrap_err().to_string();
-            assert!(e.contains(message), "{e}");
+            assert_err_contains(map(keep), message);
         }
-        let e = ClassMap::new(&strings(&["a", "0"]), Some(&strings(&["0"])), false).unwrap_err().to_string();
-        assert!(e.contains("`id:0` or `id:1`"), "{e}");
+        assert_err_contains(
+            ClassMap::new(&strings(&["a", "0"]), Some(&strings(&["0"])), false),
+            "`id:0` or `id:1`",
+        );
     }
 
     #[test]
@@ -369,8 +366,10 @@ mod tests {
         let mut ds = InMemoryDataset::clone(&base(2));
         ds.samples[1].boxes[0].class = 3;
         let map = ClassMap::new(&ds.classes, None, true).unwrap();
-        let e = DatasetView::new(Arc::new(ds)).with_classes(&map).err().unwrap().to_string();
-        assert!(e.contains("image 1 has a box of class 3"), "{e}");
+        assert_err_contains(
+            DatasetView::new(Arc::new(ds)).with_classes(&map),
+            "image 1 has a box of class 3",
+        );
     }
 
     #[test]
@@ -414,8 +413,7 @@ mod tests {
     fn a_view_refuses_a_map_that_misses_classes() {
         let map = |names: &[&str]| ClassMap::new(&strings(names), None, false).unwrap();
         let view = |map| DatasetView::new(base(3)).with_classes(&map);
-        let e = view(map(&["a", "b"])).err().unwrap().to_string();
-        assert!(e.contains("for 2 classes, but the dataset has 3"), "{e}");
+        assert_err_contains(view(map(&["a", "b"])), "for 2 classes, but the dataset has 3");
         assert_eq!(view(map(&["a", "b", "c", "d"])).unwrap().class_names().len(), 4);
     }
 
@@ -432,9 +430,7 @@ mod tests {
         let view: Arc<dyn Dataset> = Arc::new(view);
         assert!(view.encoded_image(0).is_some());
         let run = |cfg: LoaderConfig| {
-            let cfg = LoaderConfig { batch_size: 2, imgsz: 64, workers: 2, ..cfg };
-            let loader = DataLoader::new(view.clone(), cfg).unwrap();
-            loader.epoch(0).map(|b| b.unwrap()).collect::<Vec<_>>()
+            load_batches(&view, LoaderConfig { batch_size: 2, imgsz: 64, workers: 2, ..cfg }, 0)
         };
         let boxes = |batches: &[Batch]| -> Vec<usize> {
             assert!(batches.iter().flat_map(|b| &b.targets).all(|t| t[1] == 0.0));

@@ -67,29 +67,14 @@ impl Rect {
 
 const GRAB_WIDTH: f32 = 96.;
 
-/// Whether this launch reads and writes `desktop.json` (disabled for screenshots/fixed sizes).
-pub fn remembers(scenario: bool, size_given: bool) -> bool {
-    !scenario && !size_given
-}
-
-/// Preserve the last drawn mode when closed while minimized (minimized windows report `Windowed`).
-pub fn closing_mode(reported: WindowMode, shown: WindowMode) -> WindowMode {
-    match reported {
-        WindowMode::Windowed => shown,
-        other => other,
-    }
-}
-
-/// `$FOLO_DESKTOP_STATE`, else `desktop.json` in FOLO's home folder.
-pub fn path() -> PathBuf {
-    match std::env::var_os("FOLO_DESKTOP_STATE") {
-        Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => folo_api::weights::home_dir().join("desktop.json"),
-    }
-}
-
-pub fn load(path: &Path) -> State {
-    std::fs::read(path).ok().map(|b| parse(&b)).unwrap_or_default()
+crate::impl_fns! {
+    /// Whether this launch reads and writes `desktop.json` (disabled for screenshots/fixed sizes).
+    pub fn remembers(scenario: bool, size_given: bool) -> bool => !scenario && !size_given;
+    /// Preserve the last drawn mode when closed while minimized (minimized windows report `Windowed`).
+    pub fn closing_mode(reported: WindowMode, shown: WindowMode) -> WindowMode => match reported { WindowMode::Windowed => shown, other => other };
+    /// `$FOLO_DESKTOP_STATE`, else `desktop.json` in FOLO's home folder.
+    pub fn path() -> PathBuf => match std::env::var_os("FOLO_DESKTOP_STATE") { Some(p) if !p.is_empty() => PathBuf::from(p), _ => folo_api::weights::home_dir().join("desktop.json") };
+    pub fn load(path: &Path) -> State => std::fs::read(path).ok().map(|b| parse(&b)).unwrap_or_default();
 }
 
 /// Parse field-by-field so one unreadable or future field is dropped without losing the rest.
@@ -121,18 +106,9 @@ fn parse(bytes: &[u8]) -> State {
 }
 
 impl State {
-    pub fn theme_prefs(&self) -> ThemePrefs {
-        let d = ThemePrefs::default();
-        ThemePrefs {
-            mode: self.theme.as_deref().and_then(ModePref::parse).unwrap_or(d.mode),
-            dark: self.dark_theme.clone().unwrap_or(d.dark),
-            light: self.light_theme.clone().unwrap_or(d.light),
-        }
-    }
-
-    pub fn set_theme_prefs(&mut self, prefs: &ThemePrefs) {
-        (self.theme, self.dark_theme, self.light_theme) =
-            (Some(prefs.mode.as_str().into()), Some(prefs.dark.clone()), Some(prefs.light.clone()));
+    crate::impl_fns! {
+        pub fn theme_prefs(&self) -> ThemePrefs => { let d = ThemePrefs::default(); ThemePrefs { mode: self.theme.as_deref().and_then(ModePref::parse).unwrap_or(d.mode), dark: self.dark_theme.clone().unwrap_or(d.dark), light: self.light_theme.clone().unwrap_or(d.light) } };
+        pub fn set_theme_prefs(&mut self, prefs: &ThemePrefs) => (self.theme, self.dark_theme, self.light_theme) = (Some(prefs.mode.as_str().into()), Some(prefs.dark.clone()), Some(prefs.light.clone()));
     }
 }
 

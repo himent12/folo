@@ -3,8 +3,7 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_nn::io::{
-    FileMetadata, FloatDType, FoloFile, LoadOptions, LoadReport, ModelConfig, Purpose, export_module_any,
-    save_weights_any,
+    FileMetadata, FloatDType, FoloFile, LoadOptions, LoadReport, ModelConfig, Purpose, save_weights_any,
 };
 use folo_nn::{
     ConvBnAct, Error, Forward, Linear, Mode, Module, NamedTensor, Result, TensorKind, impl_module_children,
@@ -16,9 +15,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::ClassificationResult;
 use crate::model::blocks::{Fuse, Init};
 use crate::model::v2::V2Backbone;
-use crate::model::{Backbone, Detector, copy_named_tensors};
+use crate::model::{Backbone, Detector};
 use crate::tasks::host_f32;
-use crate::tasks::io::{TaskFormat, check_classes};
+use crate::tasks::io::{TaskFormat, check_classes, export_fused, finalize_from_file};
 
 /// How classifier files are marked: `folo.task = "classify"`.
 pub(crate) const FORMAT: TaskFormat = TaskFormat { task: "classify", family: "folo-classify", spec: 1 };
@@ -189,17 +188,6 @@ impl FoloClassifier {
         Ok(twin)
     }
 
-    /// A fused `F32` copy on the CPU.
-    fn fused_copy(&self) -> Result<Self> {
-        let mut copy = self.twin()?;
-        if self.fused {
-            copy.fuse()?;
-        }
-        copy_named_tensors(self, &copy, "FoloClassifier::export", true)?;
-        copy.fuse()?;
-        Ok(copy)
-    }
-
     /// The config this model was built from.
     pub fn config(&self) -> &ModelConfig {
         &self.config
@@ -358,8 +346,16 @@ impl FoloClassifier {
 
     /// Writes a fused copy of the weights in `dtype`, for inference. The model does not change.
     pub fn export(&self, path: impl AsRef<Path>, dtype: FloatDType) -> Result<()> {
-        let fused = self.fused_copy()?;
-        export_module_any(path, &fused.metadata()?, &fused, dtype, false)
+        export_fused(
+            self,
+            self.fused,
+            "FoloClassifier::export",
+            Self::twin,
+            Self::fuse,
+            Self::metadata,
+            path,
+            dtype,
+        )
     }
 
     /// Builds the model a classifier `.folo` file describes and loads its weights.
@@ -371,14 +367,7 @@ impl FoloClassifier {
         let mut model = Self::on_backbone_of(detector, &config.detector, config.task, &mut rng)?;
         model.set_classes(config.classes)?;
         model.set_imgsz(config.imgsz);
-        if file.file_metadata().fused() {
-            model.fuse()?;
-        }
-        file.load(&model, &LoadOptions::strict(purpose))?;
-        if purpose == Purpose::Inference {
-            model.eval();
-        }
-        Ok(model)
+        finalize_from_file(file, purpose, model, Self::fuse)
     }
 
     /// Opens a classifier `.folo` file for inference.

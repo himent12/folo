@@ -273,14 +273,10 @@ fn sub_not_found(code: &str, noun: &str, plural: &str, bench: &str, id: &str) ->
         .hint(format!("GET /api/bench/benchmarks/{{id}}/{plural} lists its {plural}"))
 }
 
-pub fn entry_not_found(bench: &str, id: &str) -> Error {
-    sub_not_found("bench_entry_not_found", "entry", "entries", bench, id)
-}
-pub fn loop_not_found(bench: &str, id: &str) -> Error {
-    sub_not_found("bench_loop_not_found", "loop", "loops", bench, id)
-}
-pub fn image_not_found(bench: &str, id: &str) -> Error {
-    sub_not_found("image_not_found", "image", "images", bench, id)
+crate::util::delegate_methods! {
+    pub fn entry_not_found(bench: &str, id: &str) -> Error => sub_not_found("bench_entry_not_found", "entry", "entries", bench, id);
+    pub fn loop_not_found(bench: &str, id: &str) -> Error => sub_not_found("bench_loop_not_found", "loop", "loops", bench, id);
+    pub fn image_not_found(bench: &str, id: &str) -> Error => sub_not_found("image_not_found", "image", "images", bench, id);
 }
 
 /// A live benchmark slot holding its directory, mutex state, and SSE broadcast channel.
@@ -295,10 +291,6 @@ impl Slot {
     pub fn new(dir: PathBuf, state: State) -> Slot {
         let events = broadcast::channel(EVENT_BUFFER).0;
         Slot { id: state.file.id.clone(), dir, state: Mutex::new(state), events }
-    }
-
-    pub fn readable(bytes: &[u8]) -> bool {
-        serde_json::from_slice::<BenchFile>(bytes).is_ok_and(|f| f.version == VERSION)
     }
 
     /// Loads `bench.json`, entries, and loops from `dir`, recovering records left active by a previous process.
@@ -375,6 +367,7 @@ impl Slot {
     }
 
     crate::util::delegate_methods! {
+        pub fn readable(bytes: &[u8]) -> bool => serde_json::from_slice::<BenchFile>(bytes).is_ok_and(|f| f.version == VERSION);
         pub fn lock(&self) -> MutexGuard<'_, State> => lock(&self.state);
         pub fn live(&self) -> Result<MutexGuard<'_, State>> => { let st = self.lock(); if st.deleted { Err(bench_not_found(&self.id)) } else { Ok(st) } };
         pub fn image_path(&self, im: &ImageRecord) -> PathBuf => self.dir.join("images").join(&im.file);

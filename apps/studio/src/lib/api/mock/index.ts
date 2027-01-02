@@ -3,19 +3,16 @@
 
 import { ApiError, type Api, type BenchEventHandlers, type LabelEventHandlers, type RlEventHandlers, type RunEventHandlers, type WeightsFormat, type WorldEventHandlers } from '../client';
 import type {
-  Bench, BenchCatalog, BenchDesign, BenchEntry, BenchEntryImagePage, BenchEntryImagesQuery, BenchImageOptions,
-  BenchImagePage, BenchImagesQuery, BenchLoop, BenchPrediction, BenchResult, Box, CliCommand, CloudConnection,
+  BenchEntryImagesQuery, BenchImageOptions, BenchImagesQuery, BenchPrediction, Box, CliCommand, CloudConnection,
   CloudOffer, CreateBench, CreateLabelJob, CreateRlEnvRequest, CreateRunOptions, CreateWorldRun, CreateWorldSession,
-  Dataset, DesignBench, GenerateRlEnvsRequest, GenerateRlEnvsResponse, InferencePreset, InferenceProfileReport,
-  InferenceProfileRequest, LabelAgent, LabelDatasetRequest, LabelImage, PresetProfileEntry,
-  LabelImagePage, LabelImagesAdded, LabelImagesQuery, LabelJob, LabelSplitSummary, LogLine, PredictBox, PredictInput, PredictOptions,
-  Prediction, QueueRequest, RegisterRlBaseModel, RegisterWorldDataset, RlBaseModel, RlEnv, RlEnvsQuery, RlPolicy,
-  RlRun, RlRunConfig, RlRunMetrics, Run, RunCloud, RunEstimate, RunLogs, RunMetrics, RunSamples, Sample,
-  StartBenchEntry, StartBenchLoop, StartLabeling, SyntheticWorldDataset, TrainConfig, UpdateBench, UpdateLabelJob, UploadImageMeta,
-  WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodePage, WorldEpisodesQuery, WorldEvalReport,
-  WorldEvalRequest, WorldExportResult, WorldExportSpec, WorldModel, WorldResetRequest, WorldRolloutRequest,
-  WorldRolloutResponse, WorldRun, WorldRunMetrics, WorldRunSamples, WorldSession, WorldStepRequest, WorldStepResponse,
+  DesignBench, GenerateRlEnvsRequest, InferenceProfileReport, InferenceProfileRequest, LabelDatasetRequest,
+  LabelImagesQuery, LogLine, PredictBox, PredictInput, PredictOptions, Prediction, PresetProfileEntry, QueueRequest,
+  RegisterRlBaseModel, RegisterWorldDataset, RlEnvsQuery, RlRunConfig, Run, RunCloud, RunEstimate, RunLogs,
+  RunMetrics, RunSamples, Sample, StartBenchEntry, StartBenchLoop, StartLabeling, SyntheticWorldDataset, TrainConfig,
+  UpdateBench, UpdateLabelJob, UploadImageMeta, WorldEpisodesQuery, WorldEvalRequest, WorldExportSpec,
+  WorldResetRequest, WorldRolloutRequest, WorldStepRequest,
 } from '../types';
+import { selectProfilePreset } from '$lib/inference/options';
 import { applyQueueMove } from '../queue';
 import { resolveUploadMeta, sliceChunkMeta, uploadInChunks, type UploadProgress } from '../upload';
 import { archScaleRank, isFolo2Arch } from '../../arch';
@@ -343,25 +340,25 @@ export class MockApi extends MockServer implements Api {
   #lbl = <T>(path: string, fn: (l: typeof this.state.label, now: number) => T | Promise<T>, latency?: number): Promise<T> =>
     this.featureCall(this.labeling(), path, 'Agent labeling needs a real server.', 'Start folo serve without --mock to label images.', () => fn(this.state.label, Date.now()), latency);
 
-  labelAgents(): Promise<LabelAgent[]> { return this.#lbl('GET /api/label/agents', () => mockAgents(this.scenario === 'all-agents'), 80); }
-  labelJobs(): Promise<LabelJob[]> { return this.#lbl('GET /api/label/jobs', (l, t) => l.jobs(t)); }
-  labelJob(id: string): Promise<LabelJob> { return this.#lbl(`GET /api/label/jobs/${id}`, (l, t) => l.job(id, t)); }
-  createLabelJob(body: CreateLabelJob, signal?: AbortSignal): Promise<LabelJob> {
+  labelAgents() { return this.#lbl('GET /api/label/agents', () => mockAgents(this.scenario === 'all-agents'), 80); }
+  labelJobs() { return this.#lbl('GET /api/label/jobs', (l, t) => l.jobs(t)); }
+  labelJob(id: string) { return this.#lbl(`GET /api/label/jobs/${id}`, (l, t) => l.job(id, t)); }
+  createLabelJob(body: CreateLabelJob, signal?: AbortSignal) {
     return this.#abortable(signal, 'Request aborted.', () => this.#lbl('POST /api/label/jobs', (l, t) => { if (signal?.aborted) throw new DOMException('Request aborted.', 'AbortError'); return l.create(body, t); }, 300));
   }
-  updateLabelJob(id: string, body: UpdateLabelJob): Promise<LabelJob> { return this.#lbl(`PUT /api/label/jobs/${id}`, (l, t) => l.update(id, body, t)); }
-  deleteLabelJob(id: string): Promise<void> { return this.#lbl(`DELETE /api/label/jobs/${id}`, (l, t) => l.delete(id, t)); }
-  labelImages(jobId: string, q: LabelImagesQuery = {}): Promise<LabelImagePage> { return this.#lbl(`GET /api/label/jobs/${jobId}/images`, (l, t) => l.images(jobId, q, t), 90); }
-  importLabelImages(jobId: string, path: string): Promise<LabelImagesAdded> { return this.#lbl(`POST /api/label/jobs/${jobId}/images`, (l, t) => l.importPath(jobId, path, t), 500); }
-  updateLabelImage(jobId: string, imageId: string, boxes: Box[], expect?: string): Promise<LabelImage> { return this.#lbl(`PUT /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.updateImage(jobId, imageId, boxes, t, expect)); }
-  reviewLabelImage(jobId: string, imageId: string, reviewed: boolean, expect?: string): Promise<LabelImage> { return this.#lbl(`PUT /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.reviewImage(jobId, imageId, reviewed, t, expect)); }
-  deleteLabelImage(jobId: string, imageId: string): Promise<void> { return this.#lbl(`DELETE /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.deleteImage(jobId, imageId, t)); }
-  startLabeling(jobId: string, body: StartLabeling): Promise<LabelJob> { return this.#lbl(`POST /api/label/jobs/${jobId}/start`, (l, t) => l.start(jobId, body, t), 200); }
-  stopLabeling(jobId: string): Promise<LabelJob> { return this.#lbl(`POST /api/label/jobs/${jobId}/stop`, (l, t) => l.stop(jobId, t)); }
-  labelLogs(jobId: string, limit = 500): Promise<{ lines: LogLine[] }> { return this.#lbl(`GET /api/label/jobs/${jobId}/logs`, (l, t) => l.logs(jobId, limit, t), 120); }
-  async labelImageUrl(jobId: string, imageId: string, thumb?: number): Promise<string> { return this.state.label.imageUrl(jobId, imageId, thumb); }
+  updateLabelJob(id: string, body: UpdateLabelJob) { return this.#lbl(`PUT /api/label/jobs/${id}`, (l, t) => l.update(id, body, t)); }
+  deleteLabelJob(id: string) { return this.#lbl(`DELETE /api/label/jobs/${id}`, (l, t) => l.delete(id, t)); }
+  labelImages(jobId: string, q: LabelImagesQuery = {}) { return this.#lbl(`GET /api/label/jobs/${jobId}/images`, (l, t) => l.images(jobId, q, t), 90); }
+  importLabelImages(jobId: string, path: string) { return this.#lbl(`POST /api/label/jobs/${jobId}/images`, (l, t) => l.importPath(jobId, path, t), 500); }
+  updateLabelImage(jobId: string, imageId: string, boxes: Box[], expect?: string) { return this.#lbl(`PUT /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.updateImage(jobId, imageId, boxes, t, expect)); }
+  reviewLabelImage(jobId: string, imageId: string, reviewed: boolean, expect?: string) { return this.#lbl(`PUT /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.reviewImage(jobId, imageId, reviewed, t, expect)); }
+  deleteLabelImage(jobId: string, imageId: string) { return this.#lbl(`DELETE /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.deleteImage(jobId, imageId, t)); }
+  startLabeling(jobId: string, body: StartLabeling) { return this.#lbl(`POST /api/label/jobs/${jobId}/start`, (l, t) => l.start(jobId, body, t), 200); }
+  stopLabeling(jobId: string) { return this.#lbl(`POST /api/label/jobs/${jobId}/stop`, (l, t) => l.stop(jobId, t)); }
+  labelLogs(jobId: string, limit = 500) { return this.#lbl(`GET /api/label/jobs/${jobId}/logs`, (l, t) => l.logs(jobId, limit, t), 120); }
+  async labelImageUrl(jobId: string, imageId: string, thumb?: number) { return this.state.label.imageUrl(jobId, imageId, thumb); }
 
-  addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[], signal?: AbortSignal): Promise<LabelImagesAdded> {
+  addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[], signal?: AbortSignal) {
     return this.#abortable(signal, 'Upload aborted.', () => this.#lbl(`POST /api/label/jobs/${jobId}/images`, async (l) => {
       const resolved = resolveUploadMeta(files, meta, badBody);
       const send = async (chunk: File[], offset: number) => {
@@ -375,11 +372,11 @@ export class MockApi extends MockServer implements Api {
     }));
   }
 
-  previewLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal): Promise<LabelSplitSummary> {
+  previewLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal) {
     return this.#abortable(signal, 'Request aborted.', () => this.#lbl(`POST /api/label/jobs/${jobId}/dataset/preview`, (l, t) => l.previewDataset(jobId, body, t), 120));
   }
 
-  createLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal): Promise<Dataset> {
+  createLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal) {
     return this.#abortable(signal, 'Request aborted.', () => this.#lbl(`POST /api/label/jobs/${jobId}/dataset`, (l, t) => {
       if (signal?.aborted) throw new DOMException('Request aborted.', 'AbortError');
       const spec = l.dataset(jobId, body, this.state.datasets.map((d) => d.name), t);
@@ -404,29 +401,29 @@ export class MockApi extends MockServer implements Api {
   #bn = <T>(path: string, fn: (b: MockBench, now: number) => T | Promise<T>, latency?: number): Promise<T> =>
     this.featureCall(this.benching(), path, 'Vision benchmarks need a real server.', 'Start folo serve without --mock to make benchmarks.', () => fn(this.#benchState(), Date.now()), latency);
 
-  benchCatalog(): Promise<BenchCatalog> { return this.#bn('GET /api/bench/catalog', (b) => b.catalog(), 60); }
-  benches(): Promise<Bench[]> { return this.#bn('GET /api/bench/benchmarks', (b, t) => b.list(t)); }
-  bench(id: string): Promise<Bench> { return this.#bn(`GET /api/bench/benchmarks/${id}`, (b, t) => b.get(id, t)); }
-  createBench(body: CreateBench): Promise<Bench> { return this.#bn('POST /api/bench/benchmarks', (b, t) => b.create(body, t), 600); }
-  updateBench(id: string, body: UpdateBench): Promise<Bench> { return this.#bn(`PUT /api/bench/benchmarks/${id}`, (b, t) => b.update(id, body, t)); }
-  deleteBench(id: string): Promise<void> { return this.#bn(`DELETE /api/bench/benchmarks/${id}`, (b, t) => b.delete(id, t)); }
-  benchImages(id: string, q: BenchImagesQuery = {}): Promise<BenchImagePage> { return this.#bn(`GET /api/bench/benchmarks/${id}/images`, (b, t) => b.images(id, q, t), 90); }
-  async benchImageUrl(id: string, imageId: string, opts: BenchImageOptions = {}): Promise<string> { return this.#benchState().imageUrl(id, imageId, opts); }
-  benchEntries(id: string): Promise<BenchEntry[]> { return this.#bn(`GET /api/bench/benchmarks/${id}/entries`, (b, t) => b.entries(id, t)); }
-  startBenchEntry(id: string, body: StartBenchEntry): Promise<BenchEntry> { return this.#bn(`POST /api/bench/benchmarks/${id}/entries`, (b, t) => b.start(id, body, t), body.contestant.kind === 'external' ? 900 : 250); }
-  benchEntry(id: string, entryId: string): Promise<BenchEntry> { return this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}`, (b, t) => b.entry(id, entryId, t)); }
-  benchResult(id: string, entryId: string): Promise<BenchResult> { return this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}/result`, (b, t) => b.result(id, entryId, t), 160); }
-  benchEntryImages(id: string, entryId: string, q: BenchEntryImagesQuery = {}): Promise<BenchEntryImagePage> { return this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}/images`, (b, t) => b.entryImages(id, entryId, q, t), 160); }
-  stopBenchEntry(id: string, entryId: string): Promise<BenchEntry> { return this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/stop`, (b, t) => b.stopEntry(id, entryId, t)); }
-  sendBenchPredictions(id: string, entryId: string, predictions: BenchPrediction[]): Promise<BenchEntry> { return this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/predictions`, (b, t) => b.sendPredictions(id, entryId, predictions, t), 300); }
-  finishBenchEntry(id: string, entryId: string): Promise<BenchEntry> { return this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/finish`, (b, t) => b.finishEntry(id, entryId, t), 600); }
-  deleteBenchEntry(id: string, entryId: string): Promise<void> { return this.#bn(`DELETE /api/bench/benchmarks/${id}/entries/${entryId}`, (b, t) => b.deleteEntry(id, entryId, t)); }
-  benchLoops(id: string): Promise<BenchLoop[]> { return this.#bn(`GET /api/bench/benchmarks/${id}/loops`, (b, t) => b.loops(id, t)); }
-  startBenchLoop(id: string, body: StartBenchLoop): Promise<BenchLoop> { return this.#bn(`POST /api/bench/benchmarks/${id}/loops`, (b, t) => b.startLoop(id, body, t), 300); }
-  benchLoop(id: string, loopId: string): Promise<BenchLoop> { return this.#bn(`GET /api/bench/benchmarks/${id}/loops/${loopId}`, (b, t) => b.loop(id, loopId, t)); }
-  stopBenchLoop(id: string, loopId: string): Promise<BenchLoop> { return this.#bn(`POST /api/bench/benchmarks/${id}/loops/${loopId}/stop`, (b, t) => b.stopLoop(id, loopId, t)); }
-  deleteBenchLoop(id: string, loopId: string): Promise<void> { return this.#bn(`DELETE /api/bench/benchmarks/${id}/loops/${loopId}`, (b, t) => b.deleteLoop(id, loopId, t)); }
-  designBench(id: string, body: DesignBench): Promise<BenchDesign> {
+  benchCatalog() { return this.#bn('GET /api/bench/catalog', (b) => b.catalog(), 60); }
+  benches() { return this.#bn('GET /api/bench/benchmarks', (b, t) => b.list(t)); }
+  bench(id: string) { return this.#bn(`GET /api/bench/benchmarks/${id}`, (b, t) => b.get(id, t)); }
+  createBench(body: CreateBench) { return this.#bn('POST /api/bench/benchmarks', (b, t) => b.create(body, t), 600); }
+  updateBench(id: string, body: UpdateBench) { return this.#bn(`PUT /api/bench/benchmarks/${id}`, (b, t) => b.update(id, body, t)); }
+  deleteBench(id: string) { return this.#bn(`DELETE /api/bench/benchmarks/${id}`, (b, t) => b.delete(id, t)); }
+  benchImages(id: string, q: BenchImagesQuery = {}) { return this.#bn(`GET /api/bench/benchmarks/${id}/images`, (b, t) => b.images(id, q, t), 90); }
+  async benchImageUrl(id: string, imageId: string, opts: BenchImageOptions = {}) { return this.#benchState().imageUrl(id, imageId, opts); }
+  benchEntries(id: string) { return this.#bn(`GET /api/bench/benchmarks/${id}/entries`, (b, t) => b.entries(id, t)); }
+  startBenchEntry(id: string, body: StartBenchEntry) { return this.#bn(`POST /api/bench/benchmarks/${id}/entries`, (b, t) => b.start(id, body, t), body.contestant.kind === 'external' ? 900 : 250); }
+  benchEntry(id: string, entryId: string) { return this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}`, (b, t) => b.entry(id, entryId, t)); }
+  benchResult(id: string, entryId: string) { return this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}/result`, (b, t) => b.result(id, entryId, t), 160); }
+  benchEntryImages(id: string, entryId: string, q: BenchEntryImagesQuery = {}) { return this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}/images`, (b, t) => b.entryImages(id, entryId, q, t), 160); }
+  stopBenchEntry(id: string, entryId: string) { return this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/stop`, (b, t) => b.stopEntry(id, entryId, t)); }
+  sendBenchPredictions(id: string, entryId: string, predictions: BenchPrediction[]) { return this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/predictions`, (b, t) => b.sendPredictions(id, entryId, predictions, t), 300); }
+  finishBenchEntry(id: string, entryId: string) { return this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/finish`, (b, t) => b.finishEntry(id, entryId, t), 600); }
+  deleteBenchEntry(id: string, entryId: string) { return this.#bn(`DELETE /api/bench/benchmarks/${id}/entries/${entryId}`, (b, t) => b.deleteEntry(id, entryId, t)); }
+  benchLoops(id: string) { return this.#bn(`GET /api/bench/benchmarks/${id}/loops`, (b, t) => b.loops(id, t)); }
+  startBenchLoop(id: string, body: StartBenchLoop) { return this.#bn(`POST /api/bench/benchmarks/${id}/loops`, (b, t) => b.startLoop(id, body, t), 300); }
+  benchLoop(id: string, loopId: string) { return this.#bn(`GET /api/bench/benchmarks/${id}/loops/${loopId}`, (b, t) => b.loop(id, loopId, t)); }
+  stopBenchLoop(id: string, loopId: string) { return this.#bn(`POST /api/bench/benchmarks/${id}/loops/${loopId}/stop`, (b, t) => b.stopLoop(id, loopId, t)); }
+  deleteBenchLoop(id: string, loopId: string) { return this.#bn(`DELETE /api/bench/benchmarks/${id}/loops/${loopId}`, (b, t) => b.deleteLoop(id, loopId, t)); }
+  designBench(id: string, body: DesignBench) {
     return this.#bn(`POST /api/bench/benchmarks/${id}/design`, async (b, t) => {
       b.design(id, body, t);
       if (this.latency > 0) await sleep(this.scenario === 'bench-agent-fails' ? 2200 : 3800);
@@ -441,21 +438,21 @@ export class MockApi extends MockServer implements Api {
   #w = <T>(path: string, fn: (w: typeof this.state.world, now: number) => T, latency?: number): Promise<T> =>
     this.featureCall(this.worldOn(), path, 'World models are not enabled on this server.', 'Upgrade folo serve to a build with world_models support.', () => fn(this.state.world, Date.now()), latency);
 
-  worldEnvs(): Promise<WorldEnvInfo[]> { return this.#w('GET /api/world/envs', (w) => w.envs(), 50); }
+  worldEnvs() { return this.#w('GET /api/world/envs', (w) => w.envs(), 50); }
   async startWorldRl(): Promise<never> { throw new ApiError(501, 'not_implemented', 'Demo mode cannot train a policy.'); }
-  worldRl(): Promise<never> { return this.startWorldRl(); }
-  cancelWorldRl(): Promise<never> { return this.startWorldRl(); }
-  worldDatasets(): Promise<WorldDataset[]> { return this.#w('GET /api/world/datasets', (w) => w.datasets()); }
-  worldDataset(id: string): Promise<WorldDataset> { return this.#w(`GET /api/world/datasets/${id}`, (w) => w.dataset(id)); }
-  registerWorldDataset(body: RegisterWorldDataset): Promise<WorldDataset> { return this.#w('POST /api/world/datasets', (w) => w.registerDataset(body), 240); }
-  createSyntheticWorldDataset(body: SyntheticWorldDataset): Promise<WorldDataset> { return this.#w('POST /api/world/datasets/synthetic', (w) => w.createSyntheticDataset(body), 350); }
-  deleteWorldDataset(id: string): Promise<void> { return this.#w(`DELETE /api/world/datasets/${id}`, (w) => w.deleteDataset(id)); }
-  worldDatasetEpisodes(id: string, q: WorldEpisodesQuery = {}): Promise<WorldEpisodePage> { return this.#w(`GET /api/world/datasets/${id}/episodes`, (w) => w.datasetEpisodes(id, q), 70); }
-  worldEpisode(datasetId: string, episodeId: string): Promise<WorldEpisodeDetail> { return this.#w(`GET /api/world/datasets/${datasetId}/episodes/${episodeId}`, (w) => w.episode(datasetId, episodeId), 70); }
-  async worldFrameUrl(url: string): Promise<string> { return this.state.world.frameUrl(url); }
-  worldRuns(): Promise<WorldRun[]> { return this.#w('GET /api/world/runs', (w, t) => w.runs(t)); }
-  worldRun(id: string): Promise<WorldRun> { return this.#w(`GET /api/world/runs/${id}`, (w, t) => w.run(id, t)); }
-  createWorldRun(body: CreateWorldRun): Promise<WorldRun> {
+  worldRl() { return this.startWorldRl(); }
+  cancelWorldRl() { return this.startWorldRl(); }
+  worldDatasets() { return this.#w('GET /api/world/datasets', (w) => w.datasets()); }
+  worldDataset(id: string) { return this.#w(`GET /api/world/datasets/${id}`, (w) => w.dataset(id)); }
+  registerWorldDataset(body: RegisterWorldDataset) { return this.#w('POST /api/world/datasets', (w) => w.registerDataset(body), 240); }
+  createSyntheticWorldDataset(body: SyntheticWorldDataset) { return this.#w('POST /api/world/datasets/synthetic', (w) => w.createSyntheticDataset(body), 350); }
+  deleteWorldDataset(id: string) { return this.#w(`DELETE /api/world/datasets/${id}`, (w) => w.deleteDataset(id)); }
+  worldDatasetEpisodes(id: string, q: WorldEpisodesQuery = {}) { return this.#w(`GET /api/world/datasets/${id}/episodes`, (w) => w.datasetEpisodes(id, q), 70); }
+  worldEpisode(datasetId: string, episodeId: string) { return this.#w(`GET /api/world/datasets/${datasetId}/episodes/${episodeId}`, (w) => w.episode(datasetId, episodeId), 70); }
+  async worldFrameUrl(url: string) { return this.state.world.frameUrl(url); }
+  worldRuns() { return this.#w('GET /api/world/runs', (w, t) => w.runs(t)); }
+  worldRun(id: string) { return this.#w(`GET /api/world/runs/${id}`, (w, t) => w.run(id, t)); }
+  createWorldRun(body: CreateWorldRun) {
     return this.#w('POST /api/world/runs', (w, now) => {
       let cloud: RunCloud | null = null;
       if (body.compute && this.state.cloudOn) {
@@ -470,10 +467,10 @@ export class MockApi extends MockServer implements Api {
       return w.createRun(body, now, cloud);
     }, 260);
   }
-  stopWorldRun(id: string): Promise<WorldRun> { return this.#w(`POST /api/world/runs/${id}/stop`, (w, t) => w.stopRun(id, t)); }
-  deleteWorldRun(id: string): Promise<void> { return this.#w(`DELETE /api/world/runs/${id}`, (w, t) => w.deleteRun(id, t)); }
-  worldRunMetrics(id: string): Promise<WorldRunMetrics> { return this.#w(`GET /api/world/runs/${id}/metrics`, (w, t) => w.runMetrics(id, t), 120); }
-  worldRunSamples(id: string): Promise<WorldRunSamples> { return this.#w(`GET /api/world/runs/${id}/samples`, (w, t) => w.runSamples(id, t), 120); }
+  stopWorldRun(id: string) { return this.#w(`POST /api/world/runs/${id}/stop`, (w, t) => w.stopRun(id, t)); }
+  deleteWorldRun(id: string) { return this.#w(`DELETE /api/world/runs/${id}`, (w, t) => w.deleteRun(id, t)); }
+  worldRunMetrics(id: string) { return this.#w(`GET /api/world/runs/${id}/metrics`, (w, t) => w.runMetrics(id, t), 120); }
+  worldRunSamples(id: string) { return this.#w(`GET /api/world/runs/${id}/samples`, (w, t) => w.runSamples(id, t), 120); }
   worldRunEvents(id: string, h: WorldEventHandlers): () => void {
     return this.#pollStream(
       this.worldOn() && this.scenario !== 'no-throughput', 300, (s) => h.connection?.(s), () => this.state.world.subscribeRun(id, h),
@@ -481,39 +478,39 @@ export class MockApi extends MockServer implements Api {
       (now) => this.state.world.tickRun(id, now),
     );
   }
-  worldModels(): Promise<WorldModel[]> { return this.#w('GET /api/world/models', (w, t) => w.models(t)); }
-  worldModel(id: string): Promise<WorldModel> { return this.#w(`GET /api/world/models/${id}`, (w, t) => w.model(id, t)); }
-  evalWorldModel(id: string, body: WorldEvalRequest = {}): Promise<WorldEvalReport> { return this.#w(`POST /api/world/models/${id}/eval`, (w) => w.evalModel(id, body), 260); }
-  exportWorldModel(id: string, body: WorldExportSpec): Promise<WorldExportResult> { return this.#w(`POST /api/world/models/${id}/export`, (w) => w.exportModel(id, body), 300); }
+  worldModels() { return this.#w('GET /api/world/models', (w, t) => w.models(t)); }
+  worldModel(id: string) { return this.#w(`GET /api/world/models/${id}`, (w, t) => w.model(id, t)); }
+  evalWorldModel(id: string, body: WorldEvalRequest = {}) { return this.#w(`POST /api/world/models/${id}/eval`, (w) => w.evalModel(id, body), 260); }
+  exportWorldModel(id: string, body: WorldExportSpec) { return this.#w(`POST /api/world/models/${id}/export`, (w) => w.exportModel(id, body), 300); }
   worldModelWeights(id: string): Promise<ArrayBuffer> { return Promise.reject(notImpl(`Demo world model ${id} has no binary weights file.`, 'Connect to a live folo serve instance to run world models in the browser.')); }
-  worldModelWeightsUrl(id: string): string { return `/api/world/models/${encodeURIComponent(id)}/weights`; }
-  deleteWorldModel(id: string): Promise<void> { return this.#w(`DELETE /api/world/models/${id}`, (w, t) => w.deleteModel(id, t)); }
-  createWorldSession(body: CreateWorldSession): Promise<WorldSession> { return this.#w('POST /api/world/sessions', (w, t) => w.createSession(body, t), 120); }
-  worldSession(id: string): Promise<WorldSession> { return this.#w(`GET /api/world/sessions/${id}`, (w) => w.session(id)); }
-  stepWorldSession(id: string, body: WorldStepRequest): Promise<WorldStepResponse> { return this.#w(`POST /api/world/sessions/${id}/step`, (w) => w.stepSession(id, body), 35); }
-  resetWorldSession(id: string, body: WorldResetRequest = {}): Promise<WorldSession> { return this.#w(`POST /api/world/sessions/${id}/reset`, (w) => w.resetSession(id, body), 80); }
-  rolloutWorldSession(id: string, body: WorldRolloutRequest): Promise<WorldRolloutResponse> { return this.#w(`POST /api/world/sessions/${id}/rollout`, (w) => w.rolloutSession(id, body), 120); }
-  deleteWorldSession(id: string): Promise<void> { return this.#w(`DELETE /api/world/sessions/${id}`, (w) => w.deleteSession(id)); }
+  worldModelWeightsUrl(id: string) { return `/api/world/models/${encodeURIComponent(id)}/weights`; }
+  deleteWorldModel(id: string) { return this.#w(`DELETE /api/world/models/${id}`, (w, t) => w.deleteModel(id, t)); }
+  createWorldSession(body: CreateWorldSession) { return this.#w('POST /api/world/sessions', (w, t) => w.createSession(body, t), 120); }
+  worldSession(id: string) { return this.#w(`GET /api/world/sessions/${id}`, (w) => w.session(id)); }
+  stepWorldSession(id: string, body: WorldStepRequest) { return this.#w(`POST /api/world/sessions/${id}/step`, (w) => w.stepSession(id, body), 35); }
+  resetWorldSession(id: string, body: WorldResetRequest = {}) { return this.#w(`POST /api/world/sessions/${id}/reset`, (w) => w.resetSession(id, body), 80); }
+  rolloutWorldSession(id: string, body: WorldRolloutRequest) { return this.#w(`POST /api/world/sessions/${id}/rollout`, (w) => w.rolloutSession(id, body), 120); }
+  deleteWorldSession(id: string) { return this.#w(`DELETE /api/world/sessions/${id}`, (w) => w.deleteSession(id)); }
 
   // ---------- reinforcement learning ----------
   #rl = <T>(path: string, fn: (rl: typeof this.state.rl, now: number) => T, latency?: number): Promise<T> =>
     this.featureCall(this.rlOn(), path, 'Reinforcement learning is not enabled on this server.', 'Upgrade folo serve to a build with `rl` support.', () => fn(this.state.rl, Date.now()), latency);
 
-  rlAgents(): Promise<LabelAgent[]> { return this.#rl('GET /api/rl/agents', () => mockAgents(true), 60); }
-  rlBaseModels(): Promise<RlBaseModel[]> { return this.#rl('GET /api/rl/base-models', (rl) => rl.baseModels(), 80); }
-  registerRlBaseModel(req: RegisterRlBaseModel): Promise<RlBaseModel> { return this.#rl('POST /api/rl/base-models', (rl, t) => rl.registerBaseModel(req, t), 160); }
-  rlEnvs(params?: RlEnvsQuery): Promise<RlEnv[]> { return this.#rl('GET /api/rl/envs', (rl) => rl.envs(params), 80); }
-  createRlEnv(req: CreateRlEnvRequest): Promise<RlEnv> { return this.#rl('POST /api/rl/envs', (rl, t) => rl.createEnv(req, t), 180); }
-  generateRlEnvs(req: GenerateRlEnvsRequest): Promise<GenerateRlEnvsResponse> { return this.#rl('POST /api/rl/envs/generate', (rl, t) => rl.generateEnvs(req, t), 450); }
-  rlEnv(id: string): Promise<RlEnv> { return this.#rl(`GET /api/rl/envs/${id}`, (rl) => rl.env(id), 60); }
-  deleteRlEnv(id: string): Promise<void> { return this.#rl(`DELETE /api/rl/envs/${id}`, (rl) => rl.deleteEnv(id)); }
-  rlEnvPreviewUrl(id: string, seed?: number, step?: number): string { return this.state.rl.previewUrl(id, seed, step); }
-  rlRuns(): Promise<RlRun[]> { return this.#rl('GET /api/rl/runs', (rl, t) => rl.runs(t), 80); }
-  createRlRun(cfg: RlRunConfig): Promise<RlRun> { return this.#rl('POST /api/rl/runs', (rl, t) => rl.createRun(cfg, t), 200); }
-  rlRun(id: string): Promise<RlRun> { return this.#rl(`GET /api/rl/runs/${id}`, (rl, t) => rl.run(id, t), 60); }
-  stopRlRun(id: string): Promise<RlRun> { return this.#rl(`POST /api/rl/runs/${id}/stop`, (rl, t) => rl.stopRun(id, t), 120); }
-  deleteRlRun(id: string): Promise<void> { return this.#rl(`DELETE /api/rl/runs/${id}`, (rl, t) => rl.deleteRun(id, t)); }
-  rlRunMetrics(id: string): Promise<RlRunMetrics> { return this.#rl(`GET /api/rl/runs/${id}/metrics`, (rl, t) => rl.runMetrics(id, t), 80); }
+  rlAgents() { return this.#rl('GET /api/rl/agents', () => mockAgents(true), 60); }
+  rlBaseModels() { return this.#rl('GET /api/rl/base-models', (rl) => rl.baseModels(), 80); }
+  registerRlBaseModel(req: RegisterRlBaseModel) { return this.#rl('POST /api/rl/base-models', (rl, t) => rl.registerBaseModel(req, t), 160); }
+  rlEnvs(params?: RlEnvsQuery) { return this.#rl('GET /api/rl/envs', (rl) => rl.envs(params), 80); }
+  createRlEnv(req: CreateRlEnvRequest) { return this.#rl('POST /api/rl/envs', (rl, t) => rl.createEnv(req, t), 180); }
+  generateRlEnvs(req: GenerateRlEnvsRequest) { return this.#rl('POST /api/rl/envs/generate', (rl, t) => rl.generateEnvs(req, t), 450); }
+  rlEnv(id: string) { return this.#rl(`GET /api/rl/envs/${id}`, (rl) => rl.env(id), 60); }
+  deleteRlEnv(id: string) { return this.#rl(`DELETE /api/rl/envs/${id}`, (rl) => rl.deleteEnv(id)); }
+  rlEnvPreviewUrl(id: string, seed?: number, step?: number) { return this.state.rl.previewUrl(id, seed, step); }
+  rlRuns() { return this.#rl('GET /api/rl/runs', (rl, t) => rl.runs(t), 80); }
+  createRlRun(cfg: RlRunConfig) { return this.#rl('POST /api/rl/runs', (rl, t) => rl.createRun(cfg, t), 200); }
+  rlRun(id: string) { return this.#rl(`GET /api/rl/runs/${id}`, (rl, t) => rl.run(id, t), 60); }
+  stopRlRun(id: string) { return this.#rl(`POST /api/rl/runs/${id}/stop`, (rl, t) => rl.stopRun(id, t), 120); }
+  deleteRlRun(id: string) { return this.#rl(`DELETE /api/rl/runs/${id}`, (rl, t) => rl.deleteRun(id, t)); }
+  rlRunMetrics(id: string) { return this.#rl(`GET /api/rl/runs/${id}/metrics`, (rl, t) => rl.runMetrics(id, t), 80); }
   rlRunEvents(id: string, h: RlEventHandlers): () => void {
     const interval = this.latency === 0 ? 25 : 150;
     return this.#pollStream(
@@ -525,9 +522,9 @@ export class MockApi extends MockServer implements Api {
       (now) => this.state.rl.tickRun(id, now),
     );
   }
-  rlPolicies(): Promise<RlPolicy[]> { return this.#rl('GET /api/rl/policies', (rl) => rl.policies(), 80); }
-  deleteRlPolicy(id: string): Promise<void> { return this.#rl(`DELETE /api/rl/policies/${id}`, (rl) => rl.deletePolicy(id)); }
-  rlPolicyWeightsUrl(id: string): string { return `/api/rl/policies/${encodeURIComponent(id)}/weights`; }
+  rlPolicies() { return this.#rl('GET /api/rl/policies', (rl) => rl.policies(), 80); }
+  deleteRlPolicy(id: string) { return this.#rl(`DELETE /api/rl/policies/${id}`, (rl) => rl.deletePolicy(id)); }
+  rlPolicyWeightsUrl(id: string) { return `/api/rl/policies/${encodeURIComponent(id)}/weights`; }
 
   // ---------- inference ----------
   modelWeightsTag(_id: string, _signal?: AbortSignal, _format?: WeightsFormat): Promise<string | null> { return Promise.resolve(null); }
@@ -571,17 +568,10 @@ export class MockApi extends MockServer implements Api {
           postprocess_ms: round(postBase, 2), mean_detections: 4, meets_budget: budget === null ? null : med <= budget,
         };
       });
-      const sameExec = (a: PresetProfileEntry, b: PresetProfileEntry) =>
-        a.effective.fusion === b.effective.fusion && a.effective.score === b.effective.score && a.effective.refine_edges === b.effective.refine_edges && a.effective.iou === b.effective.iou;
-      const distinct = presets.filter((e, i) => !presets.slice(0, i).some((p) => sameExec(p, e)));
-      let recommended: InferencePreset = 'balanced', meetsBudget: boolean | null = null;
-      let reason = `balanced is the checkpoint-aware default (${presets.map((e) => `${e.preset} ${e.median_ms.toFixed(2)} ms`).join(', ')}); pass budget_ms to auto-select for a latency target`;
-      if (budget !== null) {
-        const bStr = budget >= 1 ? budget.toFixed(1) : budget >= 0.05 ? budget.toFixed(2) : String(budget);
-        const pick = [...distinct].reverse().find((e) => e.median_ms <= budget);
-        if (pick) { recommended = pick.preset; meetsBudget = true; reason = `${pick.preset} meets the ${bStr} ms budget (median ${pick.median_ms.toFixed(2)} ms, p90 ${pick.p90_ms.toFixed(2)} ms)`; }
-        else { const fastest = distinct.reduce((best, cur) => (cur.median_ms < best.median_ms ? cur : best), distinct[0]!); recommended = fastest.preset; meetsBudget = false; reason = `fastest measured preset (${fastest.preset}, median ${fastest.median_ms.toFixed(2)} ms) exceeds the ${bStr} ms budget`; }
-      }
+      let { recommended, meets_budget: meetsBudget, reason } = selectProfilePreset(presets, budget, {
+        recommended: 'balanced', meets_budget: null,
+        reason: `balanced is the checkpoint-aware default (${presets.map((e) => `${e.preset} ${e.median_ms.toFixed(2)} ms`).join(', ')}); pass budget_ms to auto-select for a latency target`,
+      });
       const selected = body.override_preset ?? recommended, overridden = body.override_preset != null;
       if (overridden) reason += selected === recommended ? ` (explicit override matches recommendation: ${selected})` : ` (overridden to ${selected} by explicit selection)`;
       return {

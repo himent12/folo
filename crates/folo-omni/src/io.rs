@@ -160,16 +160,24 @@ pub fn load_omni_weights_from_bytes(bytes: Vec<u8>) -> Result<(FoloOmniModel, Om
     load_from_opened_file(&file)
 }
 
-fn parse_meta_from_file(file: &FoloFile) -> Result<OmniWeightsMeta> {
+pub(crate) fn parse_folo_meta<T: serde::de::DeserializeOwned>(
+    file: &FoloFile,
+    expected_task: &str,
+    label: &str,
+) -> Result<T> {
     ensure_omni!(
-        file.task() == omni_task_kind(),
-        "expected folo.task = `{OMNI_TASK}`, found `{}`",
+        file.task() == TaskKind::Other(expected_task.to_string()),
+        "expected {label} (folo.task = `{expected_task}`), found `{}`",
         file.task()
     );
     let cm = file
         .as_custom_metadata()
-        .ok_or_else(|| OmniError::Invalid("omni .folo file is missing CustomMetadata".into()))?;
-    let meta: OmniWeightsMeta = cm.parse_config()?;
+        .ok_or_else(|| OmniError::Invalid(format!("{label} is missing CustomMetadata")))?;
+    Ok(cm.parse_config()?)
+}
+
+fn parse_meta_from_file(file: &FoloFile) -> Result<OmniWeightsMeta> {
+    let meta: OmniWeightsMeta = parse_folo_meta(file, OMNI_TASK, "omni .folo file")?;
     meta.validate()?;
     Ok(meta)
 }

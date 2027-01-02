@@ -46,26 +46,16 @@ pub fn parse(s: &str) -> Option<i64> {
     Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se - offset)
 }
 
-pub fn format(t: i64) -> String {
-    let (y, m, d, h, mi, s) = ymd_hms(t);
-    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
-}
-
-/// Clock time `HH:MM:SS` (UTC).
-pub fn clock(t: i64) -> String {
-    let s = t.rem_euclid(86_400);
-    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-}
-
-/// `HH:MM:SS` in the machine's local time for the date of `t`.
-pub fn local_clock(t: i64) -> String {
-    clock(t + local_offset_at(t))
-}
-
-/// `YYYY-MM-DD HH:MM` in local time.
-pub fn local_datetime(t: i64) -> String {
-    let (y, m, d, h, mi, _) = ymd_hms(t + local_offset_at(t));
-    format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}")
+crate::impl_fns! {
+    pub fn format(t: i64) -> String => { let (y, m, d, h, mi, s) = ymd_hms(t); format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z") };
+    /// Clock time `HH:MM:SS` (UTC).
+    pub fn clock(t: i64) -> String => { let s = t.rem_euclid(86_400); format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) };
+    /// `HH:MM:SS` in the machine's local time for the date of `t`.
+    pub fn local_clock(t: i64) -> String => clock(t + local_offset_at(t));
+    /// `YYYY-MM-DD HH:MM` in local time.
+    pub fn local_datetime(t: i64) -> String => { let (y, m, d, h, mi, _) = ymd_hms(t + local_offset_at(t)); format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}") };
+    /// [`ago`] showing exact seconds under a minute (for live run elapsed displays).
+    pub fn ago_live(then: i64, now: i64) -> String => match (now - then).max(0) { d @ 0..60 => format!("{d} s ago"), _ => ago(then, now) };
 }
 
 /// Local deadline: `HH:MM` on the same local day as `now`, else `YYYY-MM-DD HH:MM`.
@@ -157,14 +147,6 @@ fn calendar_date(t: i64, offset: i64) -> String {
         ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let (y, m, dd) = civil_from_days((t + offset).div_euclid(86_400));
     format!("{} {dd}, {y}", MONTHS[(m - 1) as usize])
-}
-
-/// [`ago`] showing exact seconds under a minute (for live run elapsed displays).
-pub fn ago_live(then: i64, now: i64) -> String {
-    match (now - then).max(0) {
-        d @ 0..60 => format!("{d} s ago"),
-        _ => ago(then, now),
-    }
 }
 
 /// Compact duration: "42s", "12m 05s", "3h 20m".

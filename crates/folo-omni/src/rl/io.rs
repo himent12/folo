@@ -152,15 +152,7 @@ pub fn load_omni_actor_critic_from_bytes(
 }
 
 fn parse_meta_from_file(file: &FoloFile) -> Result<OmniActorCriticMeta> {
-    ensure_omni!(
-        file.task() == omni_rl_task_kind(),
-        "expected folo.task = `{OMNI_RL_TASK}`, found `{}`",
-        file.task()
-    );
-    let cm = file
-        .as_custom_metadata()
-        .ok_or_else(|| OmniError::Invalid("omni-rl .folo file is missing CustomMetadata".into()))?;
-    let meta: OmniActorCriticMeta = cm.parse_config()?;
+    let meta: OmniActorCriticMeta = crate::io::parse_folo_meta(file, OMNI_RL_TASK, "omni-rl .folo file")?;
     meta.validate()?;
     Ok(meta)
 }

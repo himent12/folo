@@ -9,8 +9,10 @@ use folo_nn::Module;
 use serde::Serialize;
 
 use super::{FoloSemSegModel, SemSegLossConfig, SemSegLossItems, SemSegReport, semseg_loss};
-use crate::error::{Error, Result};
-use crate::task_head::{BatchLoss, Stepper, TaskTrainConfig};
+use crate::error::Result;
+use crate::task_head::{
+    BatchLoss, Stepper, TaskTrainConfig, check_train_len, check_val_classes, stepper_accessors,
+};
 
 /// Means over one epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -51,27 +53,7 @@ impl SemSegTrainer {
         Ok(SemSegTrainer { stepper, loss, cfg, num_images, unreadable: BTreeMap::new() })
     }
 
-    /// The weights to use: the average when `ema` is on, else the model being trained. Both are in evaluation mode
-    /// during and after [`SemSegTrainer::fit`]. The model being trained is in training mode after a
-    /// [`SemSegTrainer::step`].
-    pub fn model(&self) -> &FoloSemSegModel {
-        self.stepper.best()
-    }
-
-    /// Ends the training and returns the weights of [`SemSegTrainer::model`], in evaluation mode.
-    pub fn into_model(self) -> Result<FoloSemSegModel> {
-        self.stepper.into_model()
-    }
-
-    /// Optimizer steps so far.
-    pub fn steps(&self) -> u64 {
-        self.stepper.steps()
-    }
-
-    /// Training images that could not be read so far, by index, with the reason. Others took their places.
-    pub fn unreadable(&self) -> &BTreeMap<usize, String> {
-        &self.unreadable
-    }
+    stepper_accessors!(FoloSemSegModel, "SemSegTrainer");
 
     /// One forward and backward pass. The optimizer steps once enough batches are summed.
     ///
@@ -89,12 +71,6 @@ impl SemSegTrainer {
         })
     }
 
-    /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The gradients are then
-    /// dropped, and the model is what it was after the last step.
-    pub fn update(&mut self) -> Result<()> {
-        self.stepper.update()
-    }
-
     /// Trains for all epochs, and gives the model the class names of the training split. That split must have the
     /// number of images the trainer was made for, which sets the length of the schedule.
     ///
@@ -109,16 +85,9 @@ impl SemSegTrainer {
         for data in [Some(train), val].into_iter().flatten() {
             self.stepper.model.check_dataset(data)?;
         }
-        if train.len() != self.num_images {
-            let (have, want) = (train.len(), self.num_images);
-            return Err(Error::Dataset(format!("the trainer was made for {want} images, not {have}")));
-        }
+        check_train_len(train.len(), self.num_images)?;
         let classes = train.class_names();
-        if val.is_some_and(|val| val.class_names() != classes) {
-            return Err(Error::Dataset(
-                "the training and validation splits have different class names".into(),
-            ));
-        }
+        check_val_classes(classes, val.map(SemSegDataset::class_names))?;
         self.stepper.configure(|m| Ok(m.detector.set_classes(classes.to_vec())?))?;
         let loader = TaskLoaderConfig {
             batch_size: self.cfg.batch,

@@ -810,30 +810,35 @@ mod tests {
         h.check_eq(|t| t.route.clone(), Route::Bench(first_bench_id));
     }
 
-    #[test]
-    fn palette_tracks_the_same_run_when_matching_names_reorder() {
+    fn open_same_name_runs(n: usize) -> (AppHarness, Vec<crate::api::Run>) {
         let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Settings);
         h.settle();
-        let wanted = h.upd(|app| {
+        let orig = h.upd(|app| {
             let mut runs = app.store.api.runs().unwrap();
             runs.retain(|r| r.status != RunStatus::Running);
-            runs.truncate(2);
+            runs.truncate(n);
             for run in &mut runs {
                 run.name = "evening-orchard".into();
             }
-            let id = runs[1].id.clone();
+            let orig = runs.clone();
             app.store.runs = Load::Ready(runs);
-            id
+            orig
         });
         h.press_settle("ctrl-k");
         h.set_input(|app| app.pal().input.clone(), "evening-orchard");
         h.settle();
+        (h, orig)
+    }
+
+    #[test]
+    fn palette_tracks_the_same_run_when_matching_names_reorder() {
+        let (mut h, orig) = open_same_name_runs(2);
         h.press_settle("down");
         h.check_eq(|app| (app.pal().shown.len(), app.pal().selected), (2, 1));
         h.notify_settle(|app, _| app.run_list_mut().swap(0, 1));
         h.check_eq(|app| app.pal().selected, 0);
         h.press("enter");
-        h.check_eq(|app| app.route.clone(), Route::Run(wanted));
+        h.check_eq(|app| app.route.clone(), Route::Run(orig[1].id.clone()));
     }
 
     #[test]
@@ -860,23 +865,8 @@ mod tests {
             PaletteTarget::Command
         )));
 
-        let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Settings);
-        h.settle();
-        let (b_id, runs_orig) = h.upd(|app| {
-            let mut runs = app.store.api.runs().unwrap();
-            runs.retain(|r| r.status != RunStatus::Running);
-            runs.truncate(3);
-            for run in &mut runs {
-                run.name = "evening-orchard".into();
-            }
-            let b_id = runs[1].id.clone();
-            let orig = runs.clone();
-            app.store.runs = Load::Ready(runs);
-            (b_id, orig)
-        });
-        h.press_settle("ctrl-k");
-        h.set_input(|app| app.pal().input.clone(), "evening-orchard");
-        h.settle();
+        let (mut h, runs_orig) = open_same_name_runs(3);
+        let b_id = runs_orig[1].id.clone();
         h.press_settle("down");
         h.press_settle("down");
         h.check_eq(|app| (app.pal().shown.len(), app.pal().selected), (3, 2));

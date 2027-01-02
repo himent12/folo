@@ -1,12 +1,11 @@
 use super::*;
-use crate::image::{Image, ImageFormat, write_image};
+use crate::image::{Image, ImageFormat};
+use crate::test_util::{assert_err_contains, write_png};
 use folo_test_support::TestDir;
 use std::sync::Arc;
 
 fn put(dir: &TestDir, path: &str) {
-    let path = dir.join(path);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    write_image(&Image::new(12, 8, [7; 3]), &path, ImageFormat::Png).unwrap();
+    write_png(&dir.join(path), 12, 8, [7; 3]);
 }
 
 #[test]
@@ -39,11 +38,11 @@ fn classes_are_the_sorted_train_folders() {
 #[test]
 fn splits_are_validated() {
     let dir = TestDir::new("classify-splits");
-    assert!(open_image_folder(dir.path()).unwrap_err().to_string().contains("expected train/"));
+    assert_err_contains(open_image_folder(dir.path()), "expected train/");
     std::fs::create_dir_all(dir.join("train")).unwrap();
-    assert!(open_image_folder(dir.path()).unwrap_err().to_string().contains("no class folders"));
+    assert_err_contains(open_image_folder(dir.path()), "no class folders");
     std::fs::create_dir_all(dir.join("train/a")).unwrap();
-    assert!(open_image_folder(dir.path()).unwrap_err().to_string().contains("no readable images"));
+    assert_err_contains(open_image_folder(dir.path()), "no readable images");
     put(&dir, "train/a/1.png");
     put(&dir, "test/a/1.png");
     let ds = open_image_folder(dir.path()).unwrap();
@@ -53,8 +52,7 @@ fn splits_are_validated() {
     let ds = open_image_folder(dir.path()).unwrap();
     assert_eq!((ds.val.len(), ds.test.len(), ds.report.issues.len()), (1, 1, 0));
     put(&dir, "valid/b/1.png");
-    let e = open_image_folder(dir.path()).unwrap_err().to_string();
-    assert!(e.contains("classes that train/ does not: b"), "{e}");
+    assert_err_contains(open_image_folder(dir.path()), "classes that train/ does not: b");
 }
 
 #[test]

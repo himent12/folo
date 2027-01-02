@@ -118,8 +118,10 @@ pub(crate) fn not_found(id: &str) -> Error {
 }
 
 impl Connections {
-    pub fn new(cloud_dir: &Path, lock: PathBuf) -> Connections {
-        Connections { path: cloud_dir.join("connections.json"), lock }
+    crate::util::delegate_methods! {
+        pub fn new(cloud_dir: &Path, lock: PathBuf) -> Connections => Connections { path: cloud_dir.join("connections.json"), lock };
+        pub fn list(&self) -> Result<Vec<Stored>> => Ok(self.read()?.connections);
+        pub fn get(&self, id: &str) -> Result<Stored> => self.list()?.into_iter().find(|c| c.id == id).ok_or_else(|| not_found(id));
     }
 
     fn read(&self) -> Result<ConnectionsFile> {
@@ -140,13 +142,6 @@ impl Connections {
         let out = change(&mut file)?;
         files::write_json_private(&self.path, &file)?;
         Ok(out)
-    }
-
-    pub fn list(&self) -> Result<Vec<Stored>> {
-        Ok(self.read()?.connections)
-    }
-    pub fn get(&self, id: &str) -> Result<Stored> {
-        self.list()?.into_iter().find(|c| c.id == id).ok_or_else(|| not_found(id))
     }
 
     pub fn add(

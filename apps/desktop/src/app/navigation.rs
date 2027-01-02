@@ -161,17 +161,8 @@ impl Route {
     }
 }
 
-pub(super) fn deleted_route(deleted: &Deleted, route: &Route) -> Option<(String, Route)> {
-    let (id, list) = match route {
-        Route::Run(id) => (id, Route::Runs),
-        Route::Model(id) => (id, Route::Models),
-        Route::Dataset(id) => (id, Route::Datasets),
-        _ => return None,
-    };
-    deleted.get(id).map(|name| (name.clone(), list))
-}
-
 crate::impl_fns! {
+    pub(super) fn deleted_route(deleted: &Deleted, route: &Route) -> Option<(String, Route)> => { let (id, list) = match route { Route::Run(id) => (id, Route::Runs), Route::Model(id) => (id, Route::Models), Route::Dataset(id) => (id, Route::Datasets), _ => return None }; deleted.get(id).map(|n| (n.clone(), list)) };
     pub(super) fn gone_title(name: &str, route: &Route) -> String => match route { Route::Dataset(_) => format!("{name} was removed"), _ => format!("{name} was deleted") };
     fn push_history(stack: &mut Vec<Route>, route: Route) => { stack.push(route); if stack.len() > 50 { stack.remove(0); } };
     fn input_focused(input: &Entity<TextInput>, window: &Window, cx: &App) -> bool => input.read(cx).focus_handle(cx).is_focused(window);
@@ -180,11 +171,8 @@ crate::impl_fns! {
 type PressListener = Box<dyn Fn(&folo_ui::MouseDownEvent, &mut Window, &mut App)>;
 
 impl FoloApp {
-    pub(super) fn reset_run_filters(&mut self, filter: RunFilter, cx: &mut Cx<'_>) {
-        self.run_filter = filter;
-        self.run_family_filter = None;
-        self.run_arch_filter = None;
-        set_input(&self.run_search.clone(), "", cx);
+    crate::impl_fns! {
+        pub(super) fn reset_run_filters(&mut self, filter: RunFilter, cx: &mut Cx<'_>) => { (self.run_filter, self.run_family_filter, self.run_arch_filter) = (filter, None, None); set_input(&self.run_search.clone(), "", cx); };
     }
 
     pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Cx<'_>) {

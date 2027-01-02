@@ -4,10 +4,9 @@
 mod common;
 
 use common::{
-    TempDir, assert_ds, assert_err_contains, assert_err_uncreated, cimg, save_img, with_train_box, write,
-    write_coco, write_png, write_voc_item, write_yolo_ds, write_yolo_encoded,
+    TempDir, assert_ds, assert_err_contains, assert_err_uncreated, cimg, save_img, synth_images,
+    with_train_box, write, write_coco, write_png, write_voc_item, write_yolo_ds, write_yolo_encoded, xy_img,
 };
-use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{
     AuditOptions, AuditReport, BBox, ClassNormalize, CollisionPolicy, CrossSplitPolicy, Dataset,
     DedupKeepPolicy, DedupMatchKind, DedupOptions, FileDataset, FilterConfig, Format, Image, ImageEntry,
@@ -21,37 +20,26 @@ use std::collections::HashMap;
 use std::path::Path;
 
 fn crop_border(img: &Image, mx: u32, my: u32) -> Image {
-    let (nw, nh) = (img.width - 2 * mx, img.height - 2 * my);
-    let mut out = Image::new(nw, nh, [0; 3]);
-    for y in 0..nh {
-        for x in 0..nw {
-            out.set_pixel(x, y, img.pixel(x + mx, y + my));
-        }
-    }
-    out
+    xy_img(img.width - 2 * mx, img.height - 2 * my, |x, y| img.pixel(x + mx, y + my))
 }
 
 fn patterned_image(w: u32, h: u32, variant: u32) -> Image {
-    let mut img = Image::new(w, h, [0; 3]);
-    for y in 0..h {
-        for x in 0..w {
-            let (fx, fy) = (x * 255 / w.max(1), y * 255 / h.max(1));
-            let (r, g, b) = match variant {
-                0 => (fx.saturating_sub(if x > w / 2 && y < h / 2 { 110 } else { 0 }), fy, 255 - fx),
-                1 => (
-                    (255 - fx).saturating_add(if x > w / 3 && x < (2 * w) / 3 { 90 } else { 0 }).min(255),
-                    fx,
-                    fy,
-                ),
-                _ => {
-                    let hi = if (((x * 4 / w.max(1)) ^ (y * 4 / h.max(1))) & 1) == 1 { 235 } else { 25 };
-                    (hi, 255 - hi, (fx + fy) / 2)
-                }
-            };
-            img.set_pixel(x, y, [r as u8, g as u8, b as u8]);
-        }
-    }
-    img
+    xy_img(w, h, |x, y| {
+        let (fx, fy) = (x * 255 / w.max(1), y * 255 / h.max(1));
+        let (r, g, b) = match variant {
+            0 => (fx.saturating_sub(if x > w / 2 && y < h / 2 { 110 } else { 0 }), fy, 255 - fx),
+            1 => (
+                (255 - fx).saturating_add(if x > w / 3 && x < (2 * w) / 3 { 90 } else { 0 }).min(255),
+                fx,
+                fy,
+            ),
+            _ => {
+                let hi = if (((x * 4 / w.max(1)) ^ (y * 4 / h.max(1))) & 1) == 1 { 235 } else { 25 };
+                (hi, 255 - hi, (fx + fy) / 2)
+            }
+        };
+        [r as u8, g as u8, b as u8]
+    })
 }
 
 fn build_dedup_fixture(root: &Path) {
@@ -359,12 +347,7 @@ fn perceptual_dhash_audit_and_deduplication_policies_and_edge_cases() {
     // 1. Perceptual dHash leakage across recompressed/resized/cropped copies + legacy serde compat.
     let ar = t.join("audit");
     write(&ar.join("data.yaml"), "train: images/train\nval: images/val\ntest: images/test\nnames: [obj]\n");
-    let synth = SyntheticDataset::new(
-        SyntheticConfig { images: 8, imgsz: 160, seed: 2026, ..Default::default() },
-        Split::Train,
-    )
-    .unwrap();
-    let [s1, s2, s3, s4] = std::array::from_fn(|i| synth.get(i).unwrap().image);
+    let [s1, s2, s3, s4] = synth_images(8, 160, 2026, 4).try_into().unwrap();
     let (s1_sm, _) = letterbox(&s1, s1.width / 2, s1.height / 2, &LetterboxOptions::default());
     let s2_cr = crop_border(&s2, 4, 4);
     for (sp, name, img, fmt, lbl) in [

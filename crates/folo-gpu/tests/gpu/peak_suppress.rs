@@ -15,7 +15,7 @@ use folo_gpu::{DType as GpuDType, GpuBackend, tensor_from_buffer};
 use super::{
     PoisonGuard, TEST_LOCK, assert_all_zero, assert_nan_pattern_matches, assert_ops, check_grad, check_grads,
     check_replay, close, dev_unif, f32s, float_dtypes, from_storage_t, full_on, gpu_finite_diff_sampled,
-    gpu_vec, leaf, private_dev, private_dev_with_buffers, private_no_f16_dev, quant_f16, rounded,
+    gpu_vec, leaf, maybe_leaf, private_dev, private_dev_with_buffers, private_no_f16_dev, quant_f16, rounded,
     rounded_leaf, to_dev, trace_ops, zeros_on,
 };
 
@@ -61,21 +61,22 @@ fn peak_suppress_fwd_bwd_parity_f32_f16_mixed_and_nof16() {
             &[[true, true, true]]
         };
         for &need in subsets {
-            let mk = |t: &Tensor, req: bool| {
-                if req { leaf(t, dev, DType::F32) } else { to_dev(t, dev, DType::F32) }
-            };
-            let (cg, ag, gg) = (mk(&cls, need[0]), mk(&alpha, need[1]), mk(&gate, need[2]));
+            let (cg, ag, gg) = (
+                maybe_leaf(&cls, dev, DType::F32, need[0]),
+                maybe_leaf(&alpha, dev, DType::F32, need[1]),
+                maybe_leaf(&gate, dev, DType::F32, need[2]),
+            );
             let y_gpu = cg.peak_suppress(&ag, &gg).unwrap();
             close(&y_gpu, &y_cpu, 1e-5, &format!("F32 fwd {b}x{c}x{h}x{w}"));
             let gs = y_gpu.backward_with(&dy.to_device(dev).unwrap()).unwrap();
-            if need[0] {
-                check_grad(&gs, &g_cpu, &cg, &cc, 2e-5, 2e-5, "F32 d_cls");
-            }
-            if need[1] {
-                check_grad(&gs, &g_cpu, &ag, &ac, 1e-4, 1e-4, "F32 d_alpha");
-            }
-            if need[2] {
-                check_grad(&gs, &g_cpu, &gg, &gc, 2e-5, 2e-5, "F32 d_gate");
+            for (on, g, r, tol, tag) in [
+                (need[0], &cg, &cc, 2e-5, "F32 d_cls"),
+                (need[1], &ag, &ac, 1e-4, "F32 d_alpha"),
+                (need[2], &gg, &gc, 2e-5, "F32 d_gate"),
+            ] {
+                if on {
+                    check_grad(&gs, &g_cpu, g, r, tol, tol, tag);
+                }
             }
         }
     }

@@ -161,8 +161,8 @@ fn vit_qkv_bias_finite_differences_and_edges() {
     let (bits_q, bits_b) = (f32_bits(g.get(&qkv).unwrap()), f32_bits(g.get(&bias).unwrap()));
     for rep in 0..8 {
         let g2 = attn(&qkv, &bias).backward_with(&go).unwrap();
-        assert_eq!(f32_bits(g2.get(&qkv).unwrap()), bits_q, "d_qkv repeat {rep}");
-        assert_eq!(f32_bits(g2.get(&bias).unwrap()), bits_b, "d_bias repeat {rep}");
+        assert_eq!(f32_bits(g2.get(&qkv).unwrap()), bits_q, "vit_qkv_bias d_qkv rep {rep}");
+        assert_eq!(f32_bits(g2.get(&bias).unwrap()), bits_b, "vit_qkv_bias d_bias rep {rep}");
     }
     let (frozen_q, frozen_b) = (qkv.detach(), bias.detach());
     let g_q = attn(&qkv, &frozen_b).backward_with(&go).unwrap();

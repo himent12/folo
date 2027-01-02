@@ -9,8 +9,8 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
-from ._ffi import PathLike, _is_strict_int
-from .errors import FoloError, FoloMissingToolError, _invalid_config
+from ._ffi import PathLike, _require_int
+from .errors import FoloError, _invalid_config, _require_extra
 from .export_formats import _size, get_format
 from .types import ValMetrics
 
@@ -95,11 +95,7 @@ class BenchmarkReport:
 
     def to_df(self) -> Any:
         """The table as a ``pandas.DataFrame``."""
-        try:
-            import pandas
-        except ImportError as exc:
-            raise FoloMissingToolError("BenchmarkReport.to_df() needs pandas: pip install pandas") from exc
-        return pandas.DataFrame(self.summary())
+        return _require_extra("pandas", "pandas", "BenchmarkReport.to_df()").DataFrame(self.summary())
 
     def __str__(self) -> str:
         head = f"{self.data} ({self.split}, {self.images} images, {self.imgsz} px, tolerance {self.tolerance:g} mAP50-95)"
@@ -130,8 +126,7 @@ def run_benchmark(
     from ._draw import _pillow
 
     names = _formats(formats)
-    if not _is_strict_int(runs) or runs < 1:
-        raise _invalid_config(f"runs must be an integer of at least 1, got {runs!r}")
+    _require_int(runs, "runs")
     if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not 0.0 <= tolerance <= 1.0:
         raise _invalid_config(f"tolerance must be a number in 0..=1, got {tolerance!r}")
     _pillow()  # Pictures are decoded before they are timed. Without it, this fails here and not after a long validation.

@@ -503,10 +503,10 @@ mod tests {
         out.into_inner()
     }
 
-    fn test_req(model_id: &str, bytes: Vec<u8>) -> PredictRequest {
+    fn test_req_input(model_id: &str, input: PredictInput) -> PredictRequest {
         PredictRequest {
             model_id: model_id.into(),
-            input: PredictInput::File { name: "x.png".into(), bytes: Arc::new(bytes) },
+            input,
             preset: Some(crate::api::InferencePreset::Balanced),
             conf: 0.05,
             iou: 0.7,
@@ -516,6 +516,10 @@ mod tests {
             conf_inclusive: false,
             options: Default::default(),
         }
+    }
+
+    fn test_req(model_id: &str, bytes: Vec<u8>) -> PredictRequest {
+        test_req_input(model_id, PredictInput::File { name: "x.png".into(), bytes: Arc::new(bytes) })
     }
 
     #[test]
@@ -745,18 +749,7 @@ mod tests {
             .unwrap()
             .images
             .remove(0);
-        let req = PredictRequest {
-            model_id: model.id,
-            input: PredictInput::Dataset { dataset_id: ds.id, image_id: image.id },
-            preset: Some(crate::api::InferencePreset::Balanced),
-            conf: 0.05,
-            iou: 0.7,
-            iou_override: false,
-            max_det: 300,
-            per_class_conf: None,
-            conf_inclusive: false,
-            options: Default::default(),
-        };
+        let req = test_req_input(&model.id, PredictInput::Dataset { dataset_id: ds.id, image_id: image.id });
         let server = api.predict(&req).unwrap();
         let top = |r: &PredictResponse| r.boxes.iter().filter(|b| b.score >= 0.25).count();
         for target in [Target::Cpu, Target::Gpu] {

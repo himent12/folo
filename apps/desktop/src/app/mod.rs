@@ -92,12 +92,13 @@ use crate::ui::*;
 pub(crate) use actions::picked as picked_path;
 pub use chrome::logo;
 pub(crate) use chrome::{MAIN_NAV, SETTINGS_NAV};
-pub(crate) use connection::persistable_server_url;
 pub use connection::{Connector, Reason};
+pub(crate) use connection::{drop_textures, persistable_server_url};
 pub use forms::{
     ARCHS, BATCHES, IMGSZ, NewRunForm, SYNTH_CLASSES, SYNTH_IMGSZ, SynthForm, device_label, format_lr,
     gpu_index, retry_batch, synth_errors,
 };
+pub(crate) use forms::{parse_grouped_u64, trim_optional_plus};
 pub(crate) use navigation::reveal_bounds_in_scroll;
 pub use navigation::{Route, Section, focus_ring};
 pub use overlay_state::{

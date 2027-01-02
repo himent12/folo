@@ -13,7 +13,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Instant;
 
-use common::{WorkMeter, init_bench_device, make_arena_omni, make_synth_arena, module_hash, sync};
+use common::{WorkMeter, arg_value, init_bench_device, make_arena_omni, make_synth_arena, module_hash, sync};
 use folo_api::OmniTrainMode;
 use folo_core::{DType, Device};
 use folo_data::world::WorldDataset;
@@ -211,8 +211,8 @@ fn main() {
             mk("Joint 128x128 B=4 AMP  sota_v2()", 128, 4, true, 5, 8, sota2),
         ]);
     }
-    let only = args.iter().position(|a| a == "--only").and_then(|i| args.get(i + 1));
-    for case in cases.iter().filter(|c| only.is_none_or(|s| c.label.contains(s.as_str()))) {
+    let only = arg_value(&args, "--only");
+    for case in cases.iter().filter(|c| only.as_deref().is_none_or(|s| c.label.contains(s))) {
         run_train_case(case, if case.size == 64 { ds64.clone() } else { ds128.clone() }, dev);
     }
 

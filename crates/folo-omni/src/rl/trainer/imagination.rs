@@ -128,26 +128,19 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             };
             // Seed `prev_future_f3 = n3(s_0)` before step 0 when `object_prior` is absent so
             // `use_future_pyramid_features` computes true `delta_n3 = fp.f3(s_1) - n3(s_0)` at h = 1.
-            let mut prev_future_f3: Option<Tensor> = if self.cfg.use_future_pyramid_features {
+            let mut prev_future_f3: Option<Tensor> = {
                 let eng = self.engine();
                 let omni = eng.omni_model();
                 let mcfg = omni.config();
-                if mcfg.context_len >= 2 && omni.object_prior.is_none() {
-                    with_autocast(false, || -> Result<Option<Tensor>> {
-                        let c_z = mcfg.latent_channels;
-                        let l = mcfg.context_len;
-                        let ctx_cast = match_dtype(&eng.state().context, omni.weight_dtype())?;
-                        let c_last = ctx_cast.narrow(1, c_z * (l - 1), c_z)?;
-                        let pyr = omni.encoder.forward_neck_inputs_opt(&c_last, false)?;
-                        let n3 = omni.neck.forward_n3_only(&pyr)?;
-                        drop(pyr);
-                        Ok(Some(n3.detach()))
-                    })?
-                } else {
-                    None
-                }
-            } else {
-                None
+                (self.cfg.use_future_pyramid_features && mcfg.context_len >= 2 && omni.object_prior.is_none())
+                    .then(|| {
+                        with_autocast(false, || -> Result<Tensor> {
+                            let c_z = mcfg.latent_channels;
+                            let c_last = eng.state().context.narrow(1, c_z * (mcfg.context_len - 1), c_z)?;
+                            Ok(omni.encode_frame_n3(&c_last)?.detach())
+                        })
+                    })
+                    .transpose()?
             };
 
             let mut next_prior = None;

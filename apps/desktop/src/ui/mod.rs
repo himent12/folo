@@ -61,7 +61,6 @@ pub(crate) mod ui_ext {
             fn nw(self) => self.whitespace_nowrap();
             fn wrap(self) => self.whitespace_normal();
             fn row_end(self) => self.row().justify_end();
-            fn row_between(self, gap: f32) => self.row().justify_between().gap(px(gap));
             fn wrap_gaps(self, h: f32, v: f32) => self.row().flex_wrap().gap_x(px(h)).gap_y(px(v));
             fn wrap_between(self, gap: f32) => self.flex().flex_wrap().items_center().justify_between().gap(px(gap));
             fn surface_box(self, bg: Hsla, border: Hsla, r: f32) => self.rad(r).bg(bg).border_col(border);
@@ -192,37 +191,17 @@ pub(super) fn open_headless<V: folo_ui::Render + 'static>(
     fonts: bool,
     make: impl FnOnce(&mut folo_ui::Context<V>) -> V,
 ) -> (folo_ui::HeadlessApp, folo_ui::AnyWindowHandle, folo_ui::Entity<V>) {
-    use folo_ui::{
-        AppContext, Bounds, HeadlessApp, HeadlessOptions, TextBackend, WindowBounds, WindowOptions, point,
-        px, size,
-    };
-    let window_size = size(px(200.), px(120.));
-    let mut app = HeadlessApp::new(HeadlessOptions {
-        size: window_size,
-        scale_factor: scale,
-        text: TextBackend::Native,
-    });
-    let mut view = None;
-    let window = app.update(|cx| {
-        if fonts {
-            cx.text_system()
-                .add_fonts(crate::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect())
-                .expect("bundled fonts load");
-        }
-        cx.set_global(crate::theme::Theme::new(crate::theme::Mode::Dark));
-        let opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), window_size))),
-            ..Default::default()
-        };
-        cx.open_window(opts, |_, cx| {
-            let e = cx.new(make);
-            view = Some(e.clone());
-            e
-        })
-        .expect("open window")
-        .into()
-    });
-    (app, window, view.expect("the view"))
+    let (mut app, win) = crate::app::test_helpers::open_view_ext(
+        200.,
+        120.,
+        scale,
+        folo_ui::TextBackend::Native,
+        false,
+        fonts,
+        |_, cx| make(cx),
+    );
+    let view = app.update(|cx| win.entity(cx).expect("the view"));
+    (app, win.into(), view)
 }
 
 #[cfg(test)]

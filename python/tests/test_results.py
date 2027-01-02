@@ -65,7 +65,7 @@ class TestResults(unittest.TestCase):
         self.assertEqual(folo.Results(prediction(), NAMES).boxes.numpy().shape, (0, 6))
 
     def test_yolo_labels(self) -> None:
-        tmp = _helpers.make_temp_dir("txt"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "txt")
         path = tmp / "labels" / "a.txt"
         self.assertEqual(folo.Results(prediction(CAT, DOG), NAMES).save_txt(path), str(path))
         self.assertEqual(path.read_text(), "0 0.200000 0.300000 0.200000 0.400000\n1 0.700000 0.500000 0.400000 0.600000\n")
@@ -104,7 +104,7 @@ class TestDrawing(unittest.TestCase):
 
     def test_plot_draws_on_a_copy_and_save_keeps_the_input(self) -> None:
         if (Image := _helpers.optional_import("PIL.Image")) is None: self.skipTest("Pillow not installed")
-        tmp = _helpers.make_temp_dir("draw"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "draw")
         source = tmp / "in.png"
         Image.new("RGB", (100, 50), "white").save(source)
         tracked = folo.DetectionBox(-5.0, 0.0, 130.0, 49.0, 0.5, 9, "", track_id=3)  # Past the edges, and a class without a name.
@@ -122,7 +122,7 @@ class TestDrawing(unittest.TestCase):
 
     def test_crops_go_to_one_folder_per_class(self) -> None:
         if (Image := _helpers.optional_import("PIL.Image")) is None: self.skipTest("Pillow not installed")
-        tmp = _helpers.make_temp_dir("crop"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "crop")
         # A class name comes from the weights file, so it must not be able to leave the folder.
         nasty = folo.DetectionBox(50.2, 10.0, 200.0, 40.0, 0.5, 2, "../up")
         outside = folo.DetectionBox(150.0, 10.0, 200.0, 40.0, 0.5, 0, "cat")
@@ -141,7 +141,7 @@ class TestDrawing(unittest.TestCase):
 
     def test_jpegs_are_drawn_upright_like_the_detector_sees_them(self) -> None:
         if (Image := _helpers.optional_import("PIL.Image")) is None: self.skipTest("Pillow not installed")
-        tmp = _helpers.make_temp_dir("exif"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "exif")
         exif = Image.Exif()
         exif[0x0112] = 6  # Rotate by 90 degrees to view.
         Image.new("RGB", (50, 100), "white").save(tmp / "turned.jpg", exif=exif)

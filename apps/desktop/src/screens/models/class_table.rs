@@ -2,29 +2,15 @@
 //! Recall. Hovering a row isolates its curve, a click (Enter, Space) pins it; the rows scroll inside
 //! the panel.
 
-use std::ops::Range;
 use std::sync::Arc;
 
-use crate::screens::kit::prelude::*;
+use crate::screens::kit::{VirtualList, prelude::*};
 
 use super::{cmp_opt_f64, col, row, row_rule};
 use crate::api::{ClassMetrics, Model, ModelEval};
 
 const COL_W: [f32; 4] = [56., 66., 68., 56.];
-const ROW: f32 = 32.;
-const SCROLL_PAD: f32 = 4.;
-const OVERSCAN: usize = 2;
-
-crate::impl_fns! {
-    /// Computes the visible row index window `[start..end)` for a fixed-height virtualised list
-    /// inside a padded scroll container (`SCROLL_PAD` top padding, `ROW` px per row).
-    pub(super) fn visible_row_range(total: usize, scroll_y: f32, viewport_h: f32) -> Range<usize> => if total == 0 { 0..0 } else {
-        let (sy, vh) = (scroll_y.max(0.0), viewport_h.max(ROW));
-        (((sy - SCROLL_PAD).max(0.0) / ROW).floor() as usize).saturating_sub(OVERSCAN).min(total)
-            ..(((sy + vh - SCROLL_PAD).max(0.0) / ROW).ceil() as usize).saturating_add(OVERSCAN).min(total)
-    };
-    fn row_spacer(rows: usize) -> Option<AnyElement> => (rows > 0).then(|| div().h(px(rows as f32 * ROW)).flex_none().any());
-}
+const CLASS_LIST: VirtualList = VirtualList { row_h: 32., gap: 0., pad: 4., overscan: 2 };
 
 /// Order row indices so equal metrics keep ascending class IDs and non-finite values
 /// come last in either direction. A name sort folds each class name only once.
@@ -78,32 +64,34 @@ impl FoloApp {
         let nums = |vals: [f32; 4], ink: folo_ui::Hsla| {
             vals.into_iter().zip(COL_W).map(move |(v, w)| sm_tnum(ink, f3(v)).w_fix(w).text_right())
         };
-        let sort_th =
-            |key: &'static str, label: &'static str, w: f32, right: bool, cx: &mut Context<Self>| {
-                self.sort_th_on(
-                    self.class_table_sort,
+        let (class_th, metric_ths) = {
+            let mut u = self.kit(window, cx);
+            let mut sort_th = |key, label, w, right| {
+                u.sort_th(
+                    u.app.class_table_sort,
                     |a| &mut a.class_table_sort,
                     "pc-sort",
                     key,
                     label,
                     w,
                     right,
-                    window,
-                    cx,
                 )
             };
-        let class_th = sort_th("class", "Class", 52., false, cx);
-        let metric_ths = [
-            ("AP50", "map50", COL_W[0]),
-            ("AP50-95", "map50_95", COL_W[1]),
-            ("Precision", "precision", COL_W[2]),
-            ("Recall", "recall", COL_W[3]),
-        ]
-        .map(|(label, key, w)| sort_th(key, label, w, true, cx));
+            (
+                sort_th("class", "Class", 52., false),
+                [
+                    ("AP50", "map50", COL_W[0]),
+                    ("AP50-95", "map50_95", COL_W[1]),
+                    ("Precision", "precision", COL_W[2]),
+                    ("Recall", "recall", COL_W[3]),
+                ]
+                .map(|(label, key, w)| sort_th(key, label, w, true)),
+            )
+        };
         let head = row_rule(&t, 8.).h(px(36.)).flex_none().child(flex_cell(class_th)).children(metric_ths);
         let all = super::detail::run_metrics(m).map(|mm| {
             row_rule(&t, 8.)
-                .h(px(ROW))
+                .h(px(CLASS_LIST.row_h))
                 .flex_none()
                 .child(row(8.).grow().pair(
                     fixed_cell(10., line_swatch(t.text_primary, false, false, 2.)),
@@ -115,21 +103,8 @@ impl FoloApp {
         let order = self.model_eval_cache.sorted_per_class(ev, &m.classes, self.class_table_sort);
         let total_rows = order.len();
         let accessible = window.accessibility_requested();
-        let vis = if accessible {
-            0..total_rows
-        } else {
-            let measured_h = f32::from(self.pc_scroll.bounds().size.height);
-            let viewport_h = if measured_h > 0.0 {
-                measured_h
-            } else if beside {
-                f32::from(window.viewport_size().height).min(480.0)
-            } else {
-                320.0
-            };
-            let max_scroll = (total_rows as f32 * ROW + SCROLL_PAD * 2.0 - viewport_h).max(0.0);
-            let scroll_y = f32::from(-self.pc_scroll.offset().y).clamp(0.0, max_scroll);
-            visible_row_range(total_rows, scroll_y, viewport_h)
-        };
+        let fallback_h = if beside { f32::from(window.viewport_size().height).min(480.0) } else { 320.0 };
+        let vis = CLASS_LIST.window_for(total_rows, &self.pc_scroll, fallback_h, accessible);
         let focused_pos =
             focused_class.and_then(|fc| order.iter().position(|&idx| ev.per_class[idx].class == fc));
         let hovered_pos =
@@ -164,7 +139,7 @@ impl FoloApp {
                         },
                     )
                 })
-                .h(px(ROW))
+                .h(px(CLASS_LIST.row_h))
                 .flex_none()
                 .cursor_pointer()
                 .tip(tip_txt)
@@ -211,43 +186,12 @@ impl FoloApp {
         // and any hovered row mounted so off-screen hover-out still clears `pr_focus`.
         let focus = focused_pos.map_or(0..0, |p| p.saturating_sub(1)..(p + 2).min(total_rows));
         let hover = hovered_pos.map_or(0..0, |p| p..p + 1);
-        let mut ranges =
-            [0..total_rows.min(1), vis.clone(), focus, hover, total_rows.saturating_sub(1)..total_rows];
-        ranges.sort_by_key(|r| r.start);
-        let mut children = Vec::with_capacity(vis.len() + 10);
-        let mut next = 0;
-        for range in ranges {
-            if range.end <= next {
-                continue;
-            }
-            let start = range.start.max(next);
-            children.extend(row_spacer(start - next));
-            for &idx in &order[start..range.end] {
-                children.push(build_row(&ev.per_class[idx], self, cx));
-            }
-            next = range.end;
-        }
-        // If layout changes the scrollport height or clamps the scroll offset after `vis` was
-        // chosen, schedule one follow-up draw so newly exposed rows never stay blank spacers.
-        let sync_viewport = (!accessible && total_rows > 0).then(|| {
-            let scroll = self.pc_scroll.clone();
-            let built = vis;
-            folo_ui::canvas(
-                move |_, window, _| {
-                    let post_h = f32::from(scroll.bounds().size.height);
-                    if post_h > 0.0 {
-                        let post_y = f32::from(-scroll.offset().y).max(0.0);
-                        let needed = visible_row_range(total_rows, post_y, post_h);
-                        if needed.start < built.start || needed.end > built.end {
-                            window.on_next_frame(|w, _| w.refresh());
-                        }
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .h(px(0.))
-            .flex_none()
-        });
+        let children = CLASS_LIST.mount_ranges(
+            total_rows,
+            [0..total_rows.min(1), vis.clone(), focus, hover, total_rows.saturating_sub(1)..total_rows],
+            |pos| build_row(&ev.per_class[order[pos]], self, cx),
+        );
+        let sync_viewport = CLASS_LIST.sync_viewport(total_rows, &self.pc_scroll, vis, accessible);
 
         let row_focused = self.kb && focused_class.is_some_and(|fc| ev.pr.iter().any(|c| c.class == fc));
         if row_focused {
@@ -265,7 +209,8 @@ impl FoloApp {
         };
         let list = div()
             .id("pc-scroll")
-            .pad(SCROLL_PAD)
+            .relative()
+            .pad(CLASS_LIST.pad)
             .col()
             .overflow_y_scroll()
             .track_scroll(&self.pc_scroll)
@@ -292,9 +237,12 @@ impl FoloApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{ROW, SCROLL_PAD, sorted_class_indices, visible_row_range};
+    use super::{CLASS_LIST, sorted_class_indices};
     use crate::api::ClassMetrics;
     use crate::app::test_helpers::AppHarness;
+
+    const ROW: f32 = CLASS_LIST.row_h;
+    const SCROLL_PAD: f32 = CLASS_LIST.pad;
 
     fn cm(class: u32, map50: f32, map50_95: f32, precision: f32, recall: f32) -> ClassMetrics {
         ClassMetrics { class, map50, map50_95, precision, recall }
@@ -302,14 +250,14 @@ mod tests {
 
     #[test]
     fn visible_row_range_handles_empty_edges_and_overscan() {
-        assert_eq!(visible_row_range(0, 0.0, 320.0), 0..0);
-        assert_eq!(visible_row_range(5, -20.0, 320.0), 0..5);
-        assert_eq!(visible_row_range(80, 0.0, 0.0), 0..3);
-        let top = visible_row_range(80, 0.0, 320.0);
+        assert_eq!(CLASS_LIST.visible_range(0, 0.0, 320.0), 0..0);
+        assert_eq!(CLASS_LIST.visible_range(5, -20.0, 320.0), 0..5);
+        assert_eq!(CLASS_LIST.visible_range(80, 0.0, 0.0), 0..3);
+        let top = CLASS_LIST.visible_range(80, 0.0, 320.0);
         assert_eq!(top, 0..12);
-        let mid = visible_row_range(80, 20.0 * ROW + SCROLL_PAD, 320.0);
+        let mid = CLASS_LIST.visible_range(80, 20.0 * ROW + SCROLL_PAD, 320.0);
         assert_eq!(mid, 18..32);
-        let bot = visible_row_range(80, 75.0 * ROW, 320.0);
+        let bot = CLASS_LIST.visible_range(80, 75.0 * ROW, 320.0);
         assert_eq!(bot.end, 80);
         assert!(bot.start <= 73);
     }
@@ -380,7 +328,7 @@ mod tests {
         h.resize(1280., 1200.);
         h.settle();
         let vp_h = h.read(|t| f32::from(t.pc_scroll.bounds().size.height));
-        let want = visible_row_range(80, 0.0, vp_h);
+        let want = CLASS_LIST.visible_range(80, 0.0, vp_h);
         for idx in want {
             assert!(h.is_mounted(&format!("pc-row-{idx}")), "expected pc-row-{idx} mounted after resize");
         }

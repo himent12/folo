@@ -1,15 +1,13 @@
 //! [`FoloSegmentModel`]: a FOLO detector with mask prototypes and per-anchor mask coefficients.
 
-use std::path::Path;
-
+use folo_core::Tensor;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
 use folo_nn::io::{CustomMetadata, FoloFile, ModelConfig, Purpose};
 use folo_nn::{Conv2d, Conv2dConfig, ConvBnAct, Forward, Mode, Module};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::model::blocks::{Fuse, Init, impl_fuse, impl_module_children};
+use crate::model::blocks::{Init, impl_fuse, impl_module_children};
 use crate::model::{Detector, DetectorOutput, HeadMode};
 use crate::task_head::{self, AnchorBranch, check_detector};
 
@@ -107,15 +105,10 @@ impl FoloSegmentModel {
             "num_protos must be in 1..=1024, got {num_protos}"
         );
         let channels = detector.neck_channels();
-        let (device, dtype) = (detector.device(), detector.dtype());
         let mut init = Init::new(rng);
         let mut proto = ProtoNet::new(channels[0], num_protos, &mut init);
         let mut coef = AnchorBranch::new(channels, num_protos, &mut init);
-        for m in [&mut proto as &mut dyn Module, &mut coef] {
-            m.to_dtype(dtype)?;
-            m.to_device(device)?;
-            m.set_training(detector.is_training());
-        }
+        task_head::place_like_detector(&detector, &mut [&mut proto, &mut coef])?;
         Ok(FoloSegmentModel { detector, proto, coef })
     }
 
@@ -130,55 +123,22 @@ impl FoloSegmentModel {
         Ok(SegOutput { detect, coef_raw: self.coef.forward(&feats)?, protos: self.proto.forward(&feats[0])? })
     }
 
-    /// Folds every BatchNorm into its convolution and switches to evaluation mode.
-    pub fn fuse(&mut self) -> Result<()> {
-        self.eval();
-        self.detector.fuse()?;
-        self.proto.fuse_()?;
-        Ok(self.coef.fuse_()?)
-    }
-
-    /// Whether the model is fused.
-    pub fn is_fused(&self) -> bool {
-        self.detector.is_fused()
-    }
-
-    /// Device of the weights.
-    pub fn device(&self) -> Device {
-        self.detector.device()
-    }
-
-    /// Type of the weights, `F32` or `F16`.
-    pub fn dtype(&self) -> DType {
-        self.detector.dtype()
-    }
+    task_head::task_model_common!(fuse: proto, coef; io);
 
     /// The `.folo` metadata of this model (`folo.task = "segment"`).
     pub fn metadata(&self) -> Result<CustomMetadata> {
         task_head::metadata(&self.detector, TASK, SegHeadConfig { num_protos: self.num_protos() })
     }
 
-    /// Writes the weights as a `.folo` file.
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        task_head::save(path, self.metadata()?, self)
-    }
-
     /// Reads a model. Fused files can be loaded for inference only.
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
-        let cfg = task_head::read_config::<SegHeadConfig>(file, TASK)?;
-        let mut rng = Rng::seed(0);
-        let detector = task_head::build_detector(file, &cfg, purpose, &mut rng)?;
-        let mut model = Self::from_detector(detector, cfg.head.num_protos, &mut rng)?;
-        if file.file_metadata().fused() && purpose == Purpose::Inference {
-            model.fuse()?;
-        }
-        task_head::load(file, &model, purpose)?;
-        Ok(model)
-    }
-
-    /// Opens a `.folo` file for inference.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_file(&FoloFile::open(path)?, Purpose::Inference)
+        task_head::from_file(
+            file,
+            TASK,
+            purpose,
+            |d, h: SegHeadConfig, rng| Self::from_detector(d, h.num_protos, rng),
+            Self::fuse,
+        )
     }
 
     pub(super) fn same_shape(&self) -> Result<Self> {

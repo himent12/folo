@@ -121,7 +121,7 @@ async fn mock_world_envs_datasets_runs_models_and_errors() {
     let c = Http::mock_app();
 
     assert!(c.get::<Health>("/api/health").await.features.iter().any(|f| f == FEATURE_WORLD_MODELS));
-    assert!(c.get::<SystemResponse>("/api/system").await.features.iter().any(|f| f == FEATURE_WORLD_MODELS));
+    assert!(c.has_feature(FEATURE_WORLD_MODELS).await);
 
     let envs: WorldEnvList = c.get("/api/world/envs").await;
     assert_eq!(envs.envs.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["arena", "breakout", "drive"]);
@@ -335,12 +335,11 @@ async fn lab_requires_its_own_capability_and_refuses_unbounded_inputs() {
     let route = "/api/world/rl/experiments";
     let valid = json!({"environment":"breakout", "seed":42, "iterations":8});
     let demo = Http::mock_app();
-    let supported = |sys: SystemResponse| sys.features.iter().any(|f| f == FEATURE_WORLD_RL);
-    assert!(!supported(demo.get("/api/system").await));
+    assert!(!demo.has_feature(FEATURE_WORLD_RL).await);
     demo.err_post(route, valid.clone(), 501, "not_implemented").await;
 
     let (_dir, _store, c) = real_world("world-rl-api");
-    assert!(supported(c.get("/api/system").await));
+    assert!(c.has_feature(FEATURE_WORLD_RL).await);
     c.err_post(route, json!(["arena", 42, 1]), 400, "invalid_body").await;
     for extra in [
         json!({"seed": -1}),
@@ -431,7 +430,7 @@ async fn lab_cancellation_is_pollable_and_idempotent() {
 async fn real_store_world_end_to_end_cpu() {
     let (_dir, store, c) = real_world("world-real-e2e");
 
-    assert!(c.get::<SystemResponse>("/api/system").await.features.iter().any(|f| f == FEATURE_WORLD_MODELS));
+    assert!(c.has_feature(FEATURE_WORLD_MODELS).await);
     let ds = synth_world(&c, "tiny-arena", "arena", json!({})).await;
     assert_eq!(
         (ds.format, ds.episodes, ds.splits.train, ds.splits.val),

@@ -7,19 +7,19 @@ use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::Image;
-use folo_data::world::{Action, ActionSpace, FrameBox, env_entity_classes};
+use folo_data::world::{Action, ActionSpace, DoneFlag, FrameBox, env_entity_classes};
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, safetensors, write_weights_any};
 use folo_nn::{Module, TensorKind};
 use folo_omni::{
     FoloOmniModel, FuturePyramid, LatentOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModelConfig,
-    OmniObjectiveConfig, OmniPerceptionContext, OmniScale, OmniWeightsMeta, load_omni_weights_from_bytes,
-    omni_task_kind, save_omni_weights, write_omni_weights_to_bytes,
+    OmniObjectiveConfig, OmniPerceptionContext, OmniRlEpisode, OmniRlFeatureMode, OmniScale, OmniWeightsMeta,
+    load_omni_weights_from_bytes, omni_task_kind, save_omni_weights, write_omni_weights_to_bytes,
 };
 use folo_vision::boxes::Xyxy;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{OdeSolver, SampleConfig, SymlogTwoHot, WorldActionConfig, WorldVae, WorldVaeConfig};
 
-use super::with_named_params;
+use super::{to_dev_eval, with_named_params};
 
 pub fn tiny_cfg(w: usize, h: usize, nc: usize, ctx_len: usize) -> OmniModelConfig {
     tiny_disc_cfg([w, h], nc, ctx_len, 5)
@@ -89,6 +89,10 @@ pub fn nms_conf_iou(conf: f32, iou: f32) -> NmsConfig {
     NmsConfig { conf, iou, ..NmsConfig::default() }
 }
 
+pub fn nms_conf_iou_max(conf: f32, iou: f32, max_det: usize) -> NmsConfig {
+    NmsConfig { conf, iou, max_det, ..NmsConfig::default() }
+}
+
 pub fn permissive_nms() -> NmsConfig {
     NmsConfig { conf: 0.01, iou: 0.5, max_det: 32, ..NmsConfig::default() }
 }
@@ -145,6 +149,45 @@ pub fn clone_eval_on(base: &FoloOmniModel, dev: Device, dt: DType) -> FoloOmniMo
     }
     m.eval();
     m
+}
+
+pub fn clone_latent_on(omni: &FoloOmniModel, vae: &WorldVae, dev: Device, dt: DType) -> LatentOmniModel {
+    let mut v = vae.clone_weights().unwrap();
+    if dt != DType::F32 {
+        v.to_dtype(dt).unwrap();
+    }
+    LatentOmniModel::new(clone_eval_on(omni, dev, dt), to_dev_eval(v, dev)).unwrap()
+}
+
+pub fn seed_rl_episode(shape: [usize; 3], fill: f32, continuous_dim: Option<usize>) -> OmniRlEpisode {
+    let elems = 2 * shape[0] * shape[1] * shape[2];
+    OmniRlEpisode {
+        num_frames: 2,
+        frame_shape: shape,
+        frames: vec![fill; elems],
+        actions_discrete: if continuous_dim.is_some() { Vec::new() } else { vec![0] },
+        actions_continuous: continuous_dim.map_or_else(Vec::new, |d| vec![0.0; d]),
+        rewards: Some(vec![0.0]),
+        dones: vec![DoneFlag::Running],
+    }
+}
+
+pub fn planar_rgb_f32(img: &Image, to_neg_one: bool) -> Vec<f32> {
+    let plane = (img.width * img.height) as usize;
+    let mut out = vec![0.0f32; 3 * plane];
+    for c in 0..3 {
+        for p in 0..plane {
+            let b = img.data[p * 3 + c];
+            out[c * plane + p] = if to_neg_one {
+                if b == 255 { 1.0 } else { f32::from(b) * (2.0 / 255.0) - 1.0 }
+            } else if b == 255 {
+                1.0
+            } else {
+                f32::from(b) * (1.0 / 255.0)
+            };
+        }
+    }
+    out
 }
 
 pub fn freeze_model(model: &dyn Module) {
@@ -404,6 +447,18 @@ pub fn small_sota_ac_cfg(
     bins: usize,
 ) -> OmniActorCriticConfig {
     sized_ac_cfg(OmniActorCriticConfig::sota_for_model(mcfg), hidden, layers, critics, bins)
+}
+
+pub fn small_mode_ac_cfg(
+    mcfg: &OmniModelConfig,
+    mode: OmniRlFeatureMode,
+    hidden: usize,
+    critics: usize,
+) -> OmniActorCriticConfig {
+    OmniActorCriticConfig::for_model_mode(mcfg, mode)
+        .with_hidden_dim(hidden)
+        .with_num_layers(1)
+        .with_num_critics(critics)
 }
 
 pub fn new_ac(cfg: OmniActorCriticConfig, seed: u64) -> OmniActorCritic {

@@ -23,8 +23,12 @@ const NOT_SENT: &str = "folo-not-sent";
 const BODY_LIMIT: u64 = 10 << 20;
 const IMAGE_LIMIT: u64 = 64 << 20;
 
-fn json<T: DeserializeOwned>(body: &mut ureq::Body, limit: u64) -> Result<T, ureq::Error> {
-    serde_json::from_slice(&body.with_config().limit(limit).read_to_vec()?).map_err(ureq::Error::Json)
+crate::impl_fns! {
+    fn json<T: DeserializeOwned>(body: &mut ureq::Body, limit: u64) -> Result<T, ureq::Error> => serde_json::from_slice(&body.with_config().limit(limit).read_to_vec()?).map_err(ureq::Error::Json);
+    fn agent(timeout: Option<Duration>) -> ureq::Agent => build_agent(timeout, None, None);
+    pub(crate) fn needs_token() -> ApiError => ApiError::new("unauthorized", "This server needs a token").with_hint("It was started with `folo serve --token`, and FOLO Desktop can't send one. Start it without `--token`, or connect to another server.");
+    fn status_error(status: u16) -> ApiError => if status == 401 { needs_token() } else { ApiError::new("http_error", format!("folo serve answered HTTP {status}")).with_status(status) };
+    fn cond_query(sep: char, condition: Option<(&str, u8)>) -> String => condition.map_or_else(String::new, |(c, s)| format!("{sep}condition={}&severity={s}", seg(c)));
 }
 
 pub(super) fn tls_config() -> ureq::tls::TlsConfig {
@@ -49,10 +53,6 @@ fn build_agent(global: Option<Duration>, recv: Option<Duration>, per_read: Optio
         .into()
 }
 
-fn agent(timeout: Option<Duration>) -> ureq::Agent {
-    build_agent(timeout, None, None)
-}
-
 /// Format a server message/hint as a sentence (capitalized, ending in punctuation; backtick names preserved).
 fn sentence(s: &str) -> String {
     let t = s.trim();
@@ -66,20 +66,6 @@ fn sentence(s: &str) -> String {
         out.push('.');
     }
     out
-}
-
-pub(crate) fn needs_token() -> ApiError {
-    ApiError::new("unauthorized", "This server needs a token").with_hint(
-        "It was started with `folo serve --token`, and FOLO Desktop can't send one. Start it without `--token`, or connect to another server.",
-    )
-}
-
-fn status_error(status: u16) -> ApiError {
-    if status == 401 {
-        needs_token()
-    } else {
-        ApiError::new("http_error", format!("folo serve answered HTTP {status}")).with_status(status)
-    }
 }
 
 fn server_error(b: folo_api::ErrorBody, status: u16) -> ApiError {
@@ -204,20 +190,20 @@ impl HttpBackend {
         }
     }
 
-    pub fn base(&self) -> &str {
-        &self.base
-    }
-
-    fn url(&self, path: &str) -> String {
-        if self.not_an_address.is_some() {
-            format!("{NOT_SENT}:///api{path}")
-        } else {
-            format!("{}/api{path}", self.base)
-        }
-    }
-
-    fn host(&self) -> String {
-        self.base.trim_start_matches("http://").trim_start_matches("https://").to_string()
+    crate::impl_fns! {
+        pub fn base(&self) -> &str => &self.base;
+        fn url(&self, path: &str) -> String => if self.not_an_address.is_some() { format!("{NOT_SENT}:///api{path}") } else { format!("{}/api{path}", self.base) };
+        fn host(&self) -> String => self.base.trim_start_matches("http://").trim_start_matches("https://").to_string();
+        fn not_folo_log(&self, status: u16) -> String => format!("folo-desktop: {} answered HTTP {status}, not as a FOLO server", self.origin());
+        fn check_status(&self, resp: ureq::http::Response<ureq::Body>) -> ApiResult<ureq::http::Response<ureq::Body>> => if resp.status().as_u16() >= 400 { Err(self.error_response(resp)) } else { Ok(resp) };
+        fn finish<T: DeserializeOwned>(&self, res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> ApiResult<T> => self.decode(res.map_err(|e| self.unreachable(&e))?);
+        fn get<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> => self.finish(self.agent.get(&self.url(path)).call());
+        fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> => self.finish(self.agent.post(&self.url(path)).send_json(body));
+        fn post_slow<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> => self.finish(agent(Some(Duration::from_secs(600))).post(&self.url(path)).send_json(body));
+        fn post_empty<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> => self.finish(self.agent.post(&self.url(path)).header("Content-Type", "application/json").send("{}"));
+        fn put<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> => self.finish(self.agent.put(&self.url(path)).send_json(body));
+        fn delete<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> => self.finish(self.agent.delete(&self.url(path)).call());
+        fn arch_gen(&self) -> u64 => self.arch_cache.lock().unwrap().generation;
     }
 
     /// Scheme + host + port only (never logs path, query, or userinfo, which may contain tokens).
@@ -254,23 +240,12 @@ impl HttpBackend {
             .with_hint(hint)
     }
 
-    fn not_folo_log(&self, status: u16) -> String {
-        format!("folo-desktop: {} answered HTTP {status}, not as a FOLO server", self.origin())
-    }
-
     fn error_response(&self, mut resp: ureq::http::Response<ureq::Body>) -> ApiError {
         let status = resp.status().as_u16();
         match json::<folo_api::ErrorBody>(resp.body_mut(), BODY_LIMIT).ok() {
             Some(b) => server_error(b, status),
             None => status_error(status),
         }
-    }
-
-    fn check_status(
-        &self,
-        resp: ureq::http::Response<ureq::Body>,
-    ) -> ApiResult<ureq::http::Response<ureq::Body>> {
-        if resp.status().as_u16() >= 400 { Err(self.error_response(resp)) } else { Ok(resp) }
     }
 
     fn body_failed(&self, e: ureq::Error, what: &str) -> ApiError {
@@ -292,32 +267,6 @@ impl HttpBackend {
         }
         json(resp.body_mut(), 256 << 20)
             .map_err(|e| self.body_failed(e, "Unexpected response from folo serve: "))
-    }
-
-    fn finish<T: DeserializeOwned>(
-        &self,
-        res: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-    ) -> ApiResult<T> {
-        self.decode(res.map_err(|e| self.unreachable(&e))?)
-    }
-
-    fn get<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
-        self.finish(self.agent.get(&self.url(path)).call())
-    }
-    fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> {
-        self.finish(self.agent.post(&self.url(path)).send_json(body))
-    }
-    fn post_slow<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> {
-        self.finish(agent(Some(Duration::from_secs(600))).post(&self.url(path)).send_json(body))
-    }
-    fn post_empty<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
-        self.finish(self.agent.post(&self.url(path)).header("Content-Type", "application/json").send("{}"))
-    }
-    fn put<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> {
-        self.finish(self.agent.put(&self.url(path)).send_json(body))
-    }
-    fn delete<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
-        self.finish(self.agent.delete(&self.url(path)).call())
     }
 
     fn get_image_bytes(&self, path: &str) -> ApiResult<Vec<u8>> {
@@ -423,10 +372,6 @@ impl HttpBackend {
             }
         }
         Ok(body)
-    }
-
-    fn arch_gen(&self) -> u64 {
-        self.arch_cache.lock().unwrap().generation
     }
 
     fn cache_arch(&self, cache_gen: u64, run_id: Option<String>, model_id: Option<String>, arch: String) {
@@ -572,17 +517,16 @@ macro_rules! http_routes {
 }
 
 impl Backend for HttpBackend {
-    fn describe(&self) -> String {
-        self.host()
-    }
-    fn now(&self) -> i64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
-    }
-    fn local_inference(&self) -> bool {
-        true
-    }
-    fn is_remote(&self) -> bool {
-        self.not_an_address.is_none() && !is_loopback(&self.base)
+    crate::impl_fns! {
+        fn describe(&self) -> String => self.host();
+        fn now(&self) -> i64 => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        fn local_inference(&self) -> bool => true;
+        fn is_remote(&self) -> bool => self.not_an_address.is_none() && !is_loopback(&self.base);
+        fn export_download_url(&self, id: &str, format: &str) -> Option<String> => self.not_an_address.is_none().then(|| self.url(&format!("/models/{}/weights?format={}", seg(id), if format == "onnx" { "onnx" } else { "f16" })));
+        fn known_archs(&self) -> (HashMap<String, String>, HashMap<String, String>) => { let c = self.arch_cache.lock().unwrap(); (c.runs.clone(), c.models.clone()) };
+        fn create_label_job(&self, req: &CreateLabelJob) -> ApiResult<LabelJob> => if req.path.is_some() { self.post_slow("/label/jobs", req) } else { self.post("/label/jobs", req) };
+        fn bench_images(&self, id: &str, offset: u32, limit: u32, condition: Option<(&str, u8)>) -> ApiResult<BenchImagePage> => self.get(&format!("/bench/benchmarks/{}/images?offset={offset}&limit={limit}{}", seg(id), cond_query('&', condition)));
+        fn bench_image(&self, id: &str, image_id: &str, condition: Option<(&str, u8)>, thumb: Option<u32>) -> ApiResult<ImageData> => self.get_image(&format!("/bench/benchmarks/{}/images/{}{}", seg(id), seg(image_id), cond_query('?', condition)), thumb);
     }
 
     fn health(&self) -> ApiResult<Health> {
@@ -682,11 +626,6 @@ impl Backend for HttpBackend {
         self.post(&format!("/models/{}/export", seg(id)), &body)
     }
 
-    fn export_download_url(&self, id: &str, format: &str) -> Option<String> {
-        let q = if format == "onnx" { "onnx" } else { "f16" };
-        self.not_an_address.is_none().then(|| self.url(&format!("/models/{}/weights?format={q}", seg(id))))
-    }
-
     fn export_download_url_with_options(&self, id: &str, opts: ModelExportOptions) -> Option<String> {
         if self.not_an_address.is_some() {
             return None;
@@ -724,11 +663,6 @@ impl Backend for HttpBackend {
             return Ok(Some(s));
         }
         Ok(None)
-    }
-
-    fn known_archs(&self) -> (HashMap<String, String>, HashMap<String, String>) {
-        let cache = self.arch_cache.lock().unwrap();
-        (cache.runs.clone(), cache.models.clone())
     }
 
     fn clear_arch_cache(&self) {
@@ -810,38 +744,6 @@ impl Backend for HttpBackend {
             |p: ImagePage| (p.total, p.images),
         )?;
         Ok(ImagePage { total, images })
-    }
-
-    fn bench_images(
-        &self,
-        id: &str,
-        offset: u32,
-        limit: u32,
-        condition: Option<(&str, u8)>,
-    ) -> ApiResult<BenchImagePage> {
-        let mut path = format!("/bench/benchmarks/{}/images?offset={offset}&limit={limit}", seg(id));
-        if let Some((c, s)) = condition {
-            path.push_str(&format!("&condition={}&severity={s}", seg(c)));
-        }
-        self.get(&path)
-    }
-
-    fn bench_image(
-        &self,
-        id: &str,
-        image_id: &str,
-        condition: Option<(&str, u8)>,
-        thumb: Option<u32>,
-    ) -> ApiResult<ImageData> {
-        let mut path = format!("/bench/benchmarks/{}/images/{}", seg(id), seg(image_id));
-        if let Some((c, s)) = condition {
-            path.push_str(&format!("?condition={}&severity={s}", seg(c)));
-        }
-        self.get_image(&path, thumb)
-    }
-
-    fn create_label_job(&self, req: &CreateLabelJob) -> ApiResult<LabelJob> {
-        if req.path.is_some() { self.post_slow("/label/jobs", req) } else { self.post("/label/jobs", req) }
     }
 
     fn label_images(&self, id: &str, offset: u32, limit: u32) -> ApiResult<LabelImagePage> {

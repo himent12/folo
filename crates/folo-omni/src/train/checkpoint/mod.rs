@@ -30,7 +30,7 @@ use super::trainer::{BestWeights, OmniTrainer, TaskBalanceState};
 use super::vision_transfer::{commit_staged_tensors, transfer_from_vision_detector};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, bail_omni, ensure_omni};
-use crate::io::{OMNI_TASK, OmniWeightsMeta, omni_task_kind, save_omni_weights_with_extra};
+use crate::io::{OMNI_TASK, OmniWeightsMeta, parse_folo_meta, save_omni_weights_with_extra};
 use crate::model::FoloOmniModel;
 
 /// Filename used for the two-phase crash-safe staging write before promoting to `weights/best.folo`.
@@ -145,25 +145,20 @@ fn save_omni_checkpoint_with_extra(
     put("folo.omni.vae_fingerprint", extra.vae_fingerprint.map(|v| v.to_string()));
     put("folo.omni.vae_latent_scale", extra.vae_latent_scale.map(|v| v.to_string()));
     put("folo.omni.teacher_fingerprint", extra.teacher_fingerprint.map(|v| v.to_string()));
-    if let Some(aux_state) = extra.aux_vision_state {
-        put(
-            "folo.omni.aux_vision_state",
-            Some(
-                serde_json::to_string(&aux_state).map_err(|e| {
-                    OmniError::Invalid(format!("serialising folo.omni.aux_vision_state: {e}"))
-                })?,
-            ),
-        );
+    fn put_json<T: serde::Serialize>(
+        extra_map: &mut std::collections::BTreeMap<String, String>,
+        k: &str,
+        v: &T,
+    ) -> Result<()> {
+        let s = serde_json::to_string(v).map_err(|e| OmniError::Invalid(format!("serialising {k}: {e}")))?;
+        extra_map.insert(k.into(), s);
+        Ok(())
     }
-    if let Some(tb_state) = extra.task_balance_state {
-        put(
-            "folo.omni.task_balance_state",
-            Some(
-                serde_json::to_string(&tb_state).map_err(|e| {
-                    OmniError::Invalid(format!("serialising folo.omni.task_balance_state: {e}"))
-                })?,
-            ),
-        );
+    if let Some(ref aux_state) = extra.aux_vision_state {
+        put_json(&mut cm.extra, "folo.omni.aux_vision_state", aux_state)?;
+    }
+    if let Some(ref tb_state) = extra.task_balance_state {
+        put_json(&mut cm.extra, "folo.omni.task_balance_state", tb_state)?;
     }
     let nn_parts = CheckpointParts {
         model: parts.model,
@@ -181,15 +176,7 @@ fn save_omni_checkpoint_with_extra(
 
 fn open_omni_ckpt_header(path: impl AsRef<Path>) -> Result<(FoloFile, OmniWeightsMeta)> {
     let file = FoloFile::open(path)?;
-    ensure_omni!(
-        file.task() == omni_task_kind(),
-        "expected omni checkpoint (folo.task = `{OMNI_TASK}`), found `{}`",
-        file.task()
-    );
-    let cm = file
-        .as_custom_metadata()
-        .ok_or_else(|| OmniError::Invalid("omni checkpoint is missing CustomMetadata".into()))?;
-    let meta: OmniWeightsMeta = cm.parse_config()?;
+    let meta: OmniWeightsMeta = parse_folo_meta(&file, OMNI_TASK, "omni checkpoint")?;
     meta.validate()?;
     Ok((file, meta))
 }
@@ -418,7 +405,7 @@ pub fn transfer_from_world_or_vision(
         return transfer_from_vision_detector(model, &file);
     }
     let source_task = file.task().to_string();
-    let skip_box_out = if file.task() == omni_task_kind() {
+    let skip_box_out = if file.task() == crate::io::omni_task_kind() {
         let cm = file
             .as_custom_metadata()
             .ok_or_else(|| OmniError::Invalid("omni .folo file is missing CustomMetadata".into()))?;
