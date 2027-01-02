@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{TempDir, age_hours, assert_err_contains, write, write_png};
+use common::{TempDir, age_hours, assert_err_contains, img_entry, write, write_png};
 use folo_data::{FileDataset, Format, ImageEntry, LoadedDataset, OpenOptions, Split, open, open_with};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -71,13 +71,7 @@ fn refused_reads_are_reported_and_not_descended() {
     }
 
     let cls = vec!["x".into()];
-    let entry = ImageEntry {
-        image: voc.join("forbidden/secret.png"),
-        label: None,
-        size: Some((16, 12)),
-        boxes: vec![],
-        weights: None,
-    };
+    let entry = ImageEntry { size: Some((16, 12)), ..img_entry(voc.join("forbidden/secret.png"), vec![]) };
     let forbidden_ds = LoadedDataset {
         format: Format::Yolo,
         root: voc.path().to_path_buf(),
@@ -126,19 +120,11 @@ fn check_denied_disk_cache() {
 }
 
 fn check_denied_world_frame() {
-    use common::world::{train_splits, write_discrete_world_manifest};
-    use folo_data::world::{FrameCodec, WorldCheckKind, WorldStorage, check_world, open_world};
+    use common::world::write_loose_train_manifest;
+    use folo_data::world::{WorldCheckKind, check_world, open_world};
 
     let root = TempDir::new("guard-world");
-    write_discrete_world_manifest(
-        root.path(),
-        WorldStorage::Frames,
-        FrameCodec::Png,
-        [16, 16],
-        &["noop"],
-        false,
-        train_splits(&["episode"]),
-    );
+    write_loose_train_manifest(root.path(), [16, 16], &["noop"], false, "episode");
     let denied = root.join("episode/frames/denied.png");
     write_png(&root.join("episode/frames/a.png"), 16, 16, [1, 2, 3]);
     write_png(&denied, 16, 16, [4, 5, 6]);

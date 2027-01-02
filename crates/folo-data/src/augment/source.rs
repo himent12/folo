@@ -411,35 +411,21 @@ pub(super) fn fetch_mosaic_raw<F: Fn(usize) -> Result<FetchedSample>>(
     rng: &mut Rng,
 ) -> Result<([FetchedSample; 4], PrimaryMeta)> {
     let ids = [index, rng.below(len), rng.below(len), rng.below(len)];
-    let p0 = fetch(ids[0])?;
+    let mut slots: [Option<FetchedSample>; 4] = [const { None }; 4];
+    for (slot, id) in slots.iter_mut().zip(ids) {
+        match fetch(id) {
+            Ok(p) => *slot = Some(p),
+            Err(e) => {
+                slots.into_iter().flatten().for_each(FetchedSample::recycle);
+                return Err(e);
+            }
+        }
+    }
+    let samples = slots.map(Option::unwrap);
     let meta = PrimaryMeta {
-        index: p0.index(),
-        orig_size: p0.orig_size(),
+        index: samples[0].index(),
+        orig_size: samples[0].orig_size(),
         letterbox: Letterbox::identity(out[0], out[1]),
     };
-    let p1 = match fetch(ids[1]) {
-        Ok(p) => p,
-        Err(e) => {
-            p0.recycle();
-            return Err(e);
-        }
-    };
-    let p2 = match fetch(ids[2]) {
-        Ok(p) => p,
-        Err(e) => {
-            p0.recycle();
-            p1.recycle();
-            return Err(e);
-        }
-    };
-    let p3 = match fetch(ids[3]) {
-        Ok(p) => p,
-        Err(e) => {
-            p0.recycle();
-            p1.recycle();
-            p2.recycle();
-            return Err(e);
-        }
-    };
-    Ok(([p0, p1, p2, p3], meta))
+    Ok((samples, meta))
 }

@@ -136,25 +136,17 @@ fn main() -> folo_data::Result<()> {
         folo_data::set_scan_cache_dir(Some(dir.into()));
     }
     let s = args.imgsz;
-    let mut scratch = None;
-    let dir = match &args.data {
-        Some(p) => p.clone(),
+    let (_scratch, dir) = match &args.data {
+        Some(p) => (None, p.clone()),
         None => {
-            let root = std::env::var_os("FOLO_TEST_TMP").map_or_else(std::env::temp_dir, PathBuf::from);
-            let dir = root.join(format!("folo-data-bench-{}-{}", args.images, std::process::id()));
-            let cfg = SyntheticConfig {
-                images: args.images,
-                imgsz: 640,
-                seed: 0,
-                val_fraction: 0.0,
-                ..Default::default()
-            };
+            let td = folo_test_support::TestDir::new(&format!("data-bench-{}", args.images));
+            let cfg =
+                SyntheticConfig { images: args.images, imgsz: 640, val_fraction: 0.0, ..Default::default() };
             let t = Instant::now();
-            let _ = std::fs::remove_dir_all(&dir);
-            write_yolo(&cfg, &dir, ImageFormat::Jpeg(90))?;
+            write_yolo(&cfg, td.path(), ImageFormat::Jpeg(90))?;
             println!("wrote {} synthetic 640px JPEGs in {:.2}s\n", args.images, t.elapsed().as_secs_f64());
-            scratch = Some(dir.clone());
-            dir
+            let dir = td.to_path_buf();
+            (Some(td), dir)
         }
     };
     let t = Instant::now();
@@ -177,36 +169,34 @@ fn main() -> folo_data::Result<()> {
         let (m, w, h) = (samples.len(), samples[0].image.width, samples[0].image.height);
         folo_data::par::serial(|| {
             per_image(&format!("decode ({w}x{h} first image)"), n.min(128), |i| {
-                black_box(train.get(i).unwrap());
+                drop(black_box(train.get(i).unwrap()))
             });
             per_image(&format!("resize long side to {s}"), m, |i| {
-                black_box(resize_long_side(samples[i].clone(), s));
+                drop(black_box(resize_long_side(samples[i].clone(), s)))
             });
-            per_image("  (of which: clone the sample)", m, |i| {
-                black_box(samples[i].clone());
-            });
+            per_image("  (of which: clone the sample)", m, |i| drop(black_box(samples[i].clone())));
             per_image(&format!("letterbox {s} (resize + pad)"), m, |i| {
-                black_box(letterbox_sample(&samples[i], s, s, &LetterboxOptions::default()));
+                drop(black_box(letterbox_sample(&samples[i], s, s, &LetterboxOptions::default())))
             });
             let resized: Vec<_> = samples.iter().map(|x| resize_long_side(x.clone(), s)).collect();
             let mut rng = Rng::new(1);
             per_image(&format!("mosaic4 ({} canvas)", 2 * s), m, |i| {
-                black_box(mosaic4(
+                drop(black_box(mosaic4(
                     [&resized[i], &resized[(i + 1) % m], &resized[(i + 2) % m], &resized[(i + 3) % m]],
                     s,
                     &mut rng,
-                ));
+                )))
             });
             let canvas =
                 mosaic4([&resized[0], &resized[1 % m], &resized[2 % m], &resized[3 % m]], s, &mut rng);
             let aug = AugmentConfig::default();
-            per_image(&format!("random affine {} -> {s} (default)", 2 * s), m, |_| {
-                black_box(random_affine(&canvas, s, s, &aug, &mut rng));
-            });
-            let rot = AugmentConfig { degrees: 10.0, shear: 2.0, ..aug };
-            per_image(&format!("random affine {} -> {s} (rotate)", 2 * s), m, |_| {
-                black_box(random_affine(&canvas, s, s, &rot, &mut rng));
-            });
+            for (tag, cfg) in
+                [("default", aug), ("rotate", AugmentConfig { degrees: 10.0, shear: 2.0, ..aug })]
+            {
+                per_image(&format!("random affine {} -> {s} ({tag})", 2 * s), m, |_| {
+                    drop(black_box(random_affine(&canvas, s, s, &cfg, &mut rng)))
+                });
+            }
             let mut lb = letterbox_sample(&samples[0], s, s, &LetterboxOptions::default()).0;
             per_image(&format!("HSV jitter {s}x{s}"), m, |_| {
                 random_hsv(&mut lb.image, [0.015, 0.7, 0.4], &mut rng)
@@ -246,8 +236,5 @@ fn main() -> folo_data::Result<()> {
         )?;
     }
     drop(own_cache);
-    if let Some(dir) = scratch {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
     Ok(())
 }

@@ -80,11 +80,13 @@ fn voc_classic_layout_with_imagesets_entities_difficult_one_based_and_roundtrip(
     let val_only = open_splits(r, &OpenOptions::default(), &[Split::Val]).unwrap();
     assert_eq!((&val_only.classes, val_only.split_sizes()), (&ds.classes, [0, 1, 0]));
 
+    let check_eq = |back: &folo_data::LoadedDataset| {
+        assert_eq!((&back.classes, back.split_sizes()), (&ds.classes, ds.split_sizes()));
+    };
     for (sub, fmt) in [("as_yolo", Format::Yolo), ("as_coco", Format::Coco)] {
         let out = t.join(sub);
         convert(&ds, &out, fmt).unwrap();
-        let back = open(&out).unwrap();
-        assert_eq!((&back.classes, back.split_sizes()), (&ds.classes, ds.split_sizes()));
+        check_eq(&open(&out).unwrap());
     }
     let from_yolo = open(t.join("as_yolo")).unwrap();
     let voc2_dir = t.join("as_voc2");
@@ -99,7 +101,7 @@ fn voc_classic_layout_with_imagesets_entities_difficult_one_based_and_roundtrip(
     }
     assert!(!raw_xml.contains(".0000"), "{raw_xml}");
     let from_voc2 = open(&voc2_dir).unwrap();
-    assert_eq!((&from_voc2.classes, from_voc2.split_sizes()), (&ds.classes, ds.split_sizes()));
+    check_eq(&from_voc2);
     assert_splits_boxes_close(&ds, &from_voc2, &Split::ALL, 1e-4);
 }
 
@@ -266,12 +268,13 @@ fn voc_malformed_xml_errors_check_reconciliation_and_shared_file_leakage() {
 
     let rep = check_default(r);
     assert_eq!(rep.format, Format::Voc);
-    assert!(rep.issues.iter().any(|i| i.kind == CheckKind::BrokenLabel));
-    assert!(rep.issues.iter().any(|i| i.kind == CheckKind::Other
-        && i.message.contains("XML says 64x64")
-        && i.message.contains("16x16")));
-    assert!(rep.issues.iter().any(|i| i.kind == CheckKind::ZeroSizeBox && i.file.ends_with("mismatch.xml")));
-    assert!(rep.issues.iter().any(|i| i.kind == CheckKind::EmptyImage && i.file.ends_with("mismatch.png")));
+    let has = |k: CheckKind, f: &dyn Fn(&folo_data::check::CheckIssue) -> bool| {
+        rep.issues.iter().any(|i| i.kind == k && f(i))
+    };
+    assert!(has(CheckKind::BrokenLabel, &|_| true));
+    assert!(has(CheckKind::Other, &|i| i.message.contains("XML says 64x64") && i.message.contains("16x16")));
+    assert!(has(CheckKind::ZeroSizeBox, &|i| i.file.ends_with("mismatch.xml")));
+    assert!(has(CheckKind::EmptyImage, &|i| i.file.ends_with("mismatch.png")));
 
     write_voc_item(r, "copy_of_good", (32, 32), [200, 0, 0], &[("cat", [2.0, 2.0, 12.0, 12.0], false)]);
     write(&r.join("ImageSets/Main/train.txt"), "copy_of_good\ngood\nmismatch\nbad\n");

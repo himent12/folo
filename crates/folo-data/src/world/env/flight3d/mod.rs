@@ -332,15 +332,8 @@ impl Environment for Flight3dEnv {
             };
             if collided {
                 hz.active = false;
-                s.shields = s.shields.saturating_sub(1);
                 s.hit_flash = 3;
-                let (pen, ev) = if s.shields == 0 {
-                    done = DoneFlag::Terminated;
-                    (-2.0, event::COLLISION | event::MISS)
-                } else {
-                    (-0.75, event::COLLISION)
-                };
-                self.base.award(&mut reward, &mut events, pen, ev);
+                self.base.damage(&mut s.shields, -0.75, -2.0, &mut reward, &mut events, &mut done);
             }
         }
 

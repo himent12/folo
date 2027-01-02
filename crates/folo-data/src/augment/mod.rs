@@ -183,14 +183,10 @@ impl AugmentConfig {
     pub fn none() -> Self {
         AugmentConfig {
             mosaic: 0.0,
-            mixup: 0.0,
             hsv: [0.0; 3],
             fliplr: 0.0,
-            flipud: 0.0,
             scale: 0.0,
             translate: 0.0,
-            degrees: 0.0,
-            shear: 0.0,
             close_mosaic: 0,
             ..AugmentConfig::default()
         }

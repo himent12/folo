@@ -4,16 +4,17 @@
 mod common;
 
 use common::{
-    TempDir, assert_ds, assert_err_contains, assert_err_uncreated, cimg, save_img, synth_images,
-    with_train_box, write, write_coco, write_png, write_voc_item, write_yolo_ds, write_yolo_encoded, xy_img,
+    TempDir, assert_ds, assert_err_contains, assert_err_uncreated, ccats, cimg, img_entry, save_img,
+    synth_images, with_train_box, write, write_coco, write_png, write_voc_item, write_yolo_ds,
+    write_yolo_encoded, xy_img,
 };
 use folo_data::{
     AuditOptions, AuditReport, BBox, ClassNormalize, CollisionPolicy, CrossSplitPolicy, Dataset,
-    DedupKeepPolicy, DedupMatchKind, DedupOptions, FileDataset, FilterConfig, Format, Image, ImageEntry,
-    ImageFormat, LetterboxOptions, MergeConfig, MergeSplitPolicy, OpenOptions, RemapConfig, Split,
-    SplitConfig, deduplicate_dataset, deduplicate_path, dhash_file, dhash_image, encode, filter_dataset,
-    hamming_distance, letterbox, merge_datasets, merge_paths, open, open_with, remap_classes,
-    write_deduplicated, write_filtered, write_merged,
+    DedupKeepPolicy, DedupMatchKind, DedupOptions, FileDataset, FilterConfig, Format, Image, ImageFormat,
+    LetterboxOptions, MergeConfig, MergeSplitPolicy, OpenOptions, RemapConfig, Split, SplitConfig,
+    deduplicate_dataset, deduplicate_path, dhash_file, dhash_image, encode, filter_dataset, hamming_distance,
+    letterbox, merge_datasets, merge_paths, open, open_with, remap_classes, write_deduplicated,
+    write_filtered, write_merged,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -87,7 +88,7 @@ fn merge_remap_filter_and_curation_edge_cases() {
     );
     write_png(&coco_d.join("images/train/0001.png"), 100, 100, [10, 200, 10]);
     write_png(&coco_d.join("images/val/v2.png"), 100, 100, [20, 180, 30]);
-    let cats = json!([{"id": 1, "name": "person"}, {"id": 2, "name": "Truck"}]);
+    let cats = ccats(&[(1, "person"), (2, "Truck")]);
     write_coco(
         &coco_d.join("annotations/instances_train.json"),
         json!([cimg(1, "0001.png", 100, 100)]),
@@ -293,13 +294,7 @@ fn merge_remap_filter_and_curation_edge_cases() {
     }
     let mut ne = dst.train.entries()[0].clone();
     ne.boxes = vec![BBox::new(0, 0.5, 0.5, -0.5, -0.5), BBox::new(0, 0.5, 0.5, -0.5, 0.5)];
-    let miss = ImageEntry {
-        image: t.join("nope.png"),
-        label: None,
-        size: None,
-        boxes: vec![BBox::new(1, 0.5, 0.5, 0.4, 0.4)],
-        weights: None,
-    };
+    let miss = img_entry(t.join("nope.png"), vec![BBox::new(1, 0.5, 0.5, 0.4, 0.4)]);
     let mut nd = dst.clone();
     nd.classes = vec!["dot".into(), "ignored".into()];
     nd.train = FileDataset::new(Split::Train, nd.classes.clone(), vec![ne, miss]);
@@ -320,7 +315,7 @@ fn merge_remap_filter_and_curation_edge_cases() {
         &sc.join("annotations/instances_train.json"),
         json!([cimg(1, "a.png", 1280, 720)]),
         json!([{"id": 1, "image_id": 1, "category_id": 1, "bbox": [100, 100, 200, 200], "area": 40000, "iscrowd": 0}]),
-        json!([{"id": 1, "name": "obj"}]),
+        ccats(&[(1, "obj")]),
     );
     let uc = open_with(&sc, &OpenOptions { format: Format::Coco, verify_images: false }).unwrap();
     assert_err_contains(

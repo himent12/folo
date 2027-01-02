@@ -102,6 +102,14 @@ impl Args {
         }
         println!("{name}\t{:.4}\t{unit}", best * 1e3);
     }
+
+    fn run<T>(&self, name: &str, unit: &str, mut f: impl FnMut() -> T) {
+        self.case(name, unit, || (), |()| drop(black_box(f())));
+    }
+
+    fn in_dir<T>(&self, name: &str, unit: &str, tag: &str, mut f: impl FnMut(&Path) -> T) {
+        self.case(name, unit, || TestDir::new(tag), |d| drop(black_box(f(&d.join("o")))));
+    }
 }
 
 /// `images` JPEGs with YOLO labels, COCO JSON (with segmentation polygons, as in COCO) and VOC XML for the same boxes.
@@ -232,50 +240,32 @@ fn bench_datasets(a: &Args, root: &Path) {
         assert!(!d.train.is_empty());
         black_box(d);
     };
-    a.case("open yolo", "images+labels", || (), |()| train(&yaml, true));
-    a.case("open yolo labels only", "no header probe", || (), |()| train(&yaml, false));
+    a.run("open yolo", "images+labels", || train(&yaml, true));
+    a.run("open yolo labels only", "no header probe", || train(&yaml, false));
     let cache = TestDir::new("formats-world-cache");
     if a.wants("open yolo scan cache") {
         set_scan_cache_dir(Some(cache.path().to_path_buf()));
         train(&yaml, true);
-        a.case("open yolo scan cache", "warm cache", || (), |()| train(&yaml, true));
+        a.run("open yolo scan cache", "warm cache", || train(&yaml, true));
         set_scan_cache_dir(None);
     }
-    a.case("open coco json", "no header probe", || (), |()| train(&json, false));
-    a.case(
-        "coco ground truth",
-        "strict parse",
-        || (),
-        |()| {
-            black_box(read_coco_ground_truth(&json).unwrap());
-        },
-    );
-    a.case(
-        "open voc",
-        "xml+headers",
-        || (),
-        |()| {
-            black_box(open_with(&voc, &opts(true)).unwrap());
-        },
-    );
+    a.run("open coco json", "no header probe", || train(&json, false));
+    a.run("coco ground truth", "strict parse", || read_coco_ground_truth(&json).unwrap());
+    a.run("open voc", "xml+headers", || open_with(&voc, &opts(true)).unwrap());
     if a.wants_any(&DATASET_CASES[6..]) {
         let ds = folo_data::open_splits(&yaml, &opts(true), &[Split::Train]).unwrap();
         let small = open_with(root.join("ds/small.yaml"), &opts(true)).unwrap();
-        let out = || TestDir::new("formats-world-convert");
-        a.case("convert coco reference", "json only", out, |d| {
-            let o = CocoExportOptions { images: CocoImageMode::Reference, ..Default::default() };
-            black_box(export_coco(&ds, &d.join("o"), &o).unwrap());
+        a.in_dir("convert coco reference", "json only", "formats-world-convert", |o| {
+            let opt = CocoExportOptions { images: CocoImageMode::Reference, ..Default::default() };
+            export_coco(&ds, o, &opt).unwrap()
         });
-        a.case("convert voc no images", "2000 xml", out, |d| {
-            let o = VocExportOptions { images: VocImageMode::None, ..Default::default() };
-            black_box(export_voc(&small, &d.join("o"), &o).unwrap());
+        a.in_dir("convert voc no images", "2000 xml", "formats-world-convert", |o| {
+            let opt = VocExportOptions { images: VocImageMode::None, ..Default::default() };
+            export_voc(&small, o, &opt).unwrap()
         });
-        a.case("convert coco copy", "2000 images", out, |d| {
-            black_box(convert(&small, &d.join("o"), Format::Coco).unwrap());
-        });
-        a.case("convert yolo copy", "2000 images", out, |d| {
-            black_box(convert(&small, &d.join("o"), Format::Yolo).unwrap());
-        });
+        for (name, fmt) in [("convert coco copy", Format::Coco), ("convert yolo copy", Format::Yolo)] {
+            a.in_dir(name, "2000 images", "formats-world-convert", |o| convert(&small, o, fmt).unwrap());
+        }
     }
 }
 
@@ -344,48 +334,24 @@ fn bench_fep(a: &Args) {
     }
     let dir = TestDir::new("formats-world-fep");
     let raw = Episode::rollout(FrameCodec::RawRgb24, 128);
-    a.case(
-        "fep write raw",
-        "16x128 frames, memory",
-        || (),
-        |()| {
-            black_box(raw.write(FrameCodec::RawRgb24, 16));
-        },
-    );
+    a.run("fep write raw", "16x128 frames, memory", || raw.write(FrameCodec::RawRgb24, 16));
     let bytes: Arc<[u8]> = raw.write(FrameCodec::RawRgb24, 32).into();
     let path = dir.join("raw.fep");
     std::fs::write(&path, &bytes).unwrap();
-    a.case(
-        "fep open",
-        "200 MB shard",
-        || (),
-        |()| {
-            black_box(FepShard::open(&path).unwrap());
-        },
-    );
+    a.run("fep open", "200 MB shard", || FepShard::open(&path).unwrap());
     let shard = FepShard::from_bytes(bytes).unwrap();
-    a.case("fep verify digest", "200 MB shard", || (), |()| shard.verify_digest().unwrap());
-    a.case(
-        "fep random frames",
-        "65536 zero-copy",
-        || (),
-        |()| {
-            for i in 0..65_536usize {
-                black_box(shard.frame_bytes(i * 7 % 32, i * 31 % 128).unwrap());
-            }
-        },
-    );
-    a.case(
-        "fep transitions",
-        "32768 reads",
-        || (),
-        |()| {
-            for i in 0..8_192usize {
-                let b = shard.episode(i % 32).unwrap();
-                black_box((b.discrete_actions().unwrap(), b.rewards().unwrap(), b.dones().unwrap()));
-            }
-        },
-    );
+    a.run("fep verify digest", "200 MB shard", || shard.verify_digest().unwrap());
+    a.run("fep random frames", "65536 zero-copy", || {
+        for i in 0..65_536usize {
+            black_box(shard.frame_bytes(i * 7 % 32, i * 31 % 128).unwrap());
+        }
+    });
+    a.run("fep transitions", "32768 reads", || {
+        for i in 0..8_192usize {
+            let b = shard.episode(i % 32).unwrap();
+            black_box((b.discrete_actions().unwrap(), b.rewards().unwrap(), b.dones().unwrap()));
+        }
+    });
     let synth = |codec, environment: &str| WorldSynthConfig {
         environment: environment.into(),
         episodes: 24,
@@ -395,48 +361,28 @@ fn bench_fep(a: &Args) {
         ..Default::default()
     };
     for (name, codec) in [("raw", FrameCodec::RawRgb24), ("png", FrameCodec::Png)] {
-        a.case(
-            &format!("fep synth {name}"),
-            "24 arena episodes",
-            || TestDir::new("fw-synth"),
-            |d| {
-                black_box(write_world_synth(&synth(codec, "arena"), &d.join("o")).unwrap());
-            },
-        );
+        a.in_dir(&format!("fep synth {name}"), "24 arena episodes", "fw-synth", |o| {
+            write_world_synth(&synth(codec, "arena"), o).unwrap()
+        });
     }
     let png = dir.join("png");
     write_world_synth(&synth(FrameCodec::Png, "arena"), &png).unwrap();
     let ds = open_world(&png).unwrap();
-    a.case(
-        "fep decode png",
-        "sequential frames",
-        || (),
-        |()| {
-            for ep in 0..ds.train.len() {
-                for f in 0..ds.train.episode_len(ep) {
-                    black_box(ds.train.get_frame(ep, f).unwrap());
-                }
+    a.run("fep decode png", "sequential frames", || {
+        for ep in 0..ds.train.len() {
+            for f in 0..ds.train.episode_len(ep) {
+                black_box(ds.train.get_frame(ep, f).unwrap());
             }
-        },
-    );
+        }
+    });
     for (name, codec) in [("raw", FrameCodec::RawRgb24), ("jpeg", FrameCodec::Jpeg)] {
-        a.case(
-            &format!("fep repack png to {name}"),
-            "24 episodes",
-            || TestDir::new("fw-pack"),
-            |d| {
-                black_box(pack_frames_to_fep(&png, &d.join("o"), codec, 90, None).unwrap());
-            },
-        );
+        a.in_dir(&format!("fep repack png to {name}"), "24 episodes", "fw-pack", |o| {
+            pack_frames_to_fep(&png, o, codec, 90, None).unwrap()
+        });
     }
-    a.case(
-        "fep check png",
-        "digest+decode",
-        || (),
-        |()| {
-            assert!(!check_world(&png, &WorldCheckOptions::default()).unwrap().has_errors());
-        },
-    );
+    a.run("fep check png", "digest+decode", || {
+        assert!(!check_world(&png, &WorldCheckOptions::default()).unwrap().has_errors());
+    });
 }
 
 fn procedural_spec(res: u32, domain_rand: bool) -> ProceduralEnvSpec {
@@ -478,15 +424,11 @@ fn bench_envs(a: &Args) {
     for name in ALL_ENV_NAMES {
         a.case(&format!("env {name}"), "2000 steps 128x128", || env_of(name), |mut e| run(&mut *e, STEPS));
     }
-    for (label, res, dr) in [
-        ("env procedural 64", 64, false),
-        ("env procedural 128", 128, false),
-        ("env procedural 256", 256, false),
-    ] {
+    for res in [64, 128, 256] {
         a.case(
-            label,
+            &format!("env procedural {res}"),
             "2000 steps",
-            || ProceduralEnv::new(procedural_spec(res, dr)).unwrap(),
+            || ProceduralEnv::new(procedural_spec(res, false)).unwrap(),
             |mut e| run(&mut e, STEPS),
         );
     }
@@ -512,24 +454,10 @@ fn main() {
     let root = a.work.clone().unwrap_or_else(|| tmp.path().to_path_buf());
     bench_datasets(&a, &root);
     if let Some(coco) = &a.coco {
-        a.case(
-            "real coco open",
-            "all splits, headers",
-            || (),
-            |()| {
-                black_box(open_with(coco, &OpenOptions::default()).unwrap());
-            },
-        );
-        a.case(
-            "real coco json",
-            "all splits, no headers",
-            || (),
-            |()| {
-                black_box(
-                    open_with(coco, &OpenOptions { verify_images: false, ..Default::default() }).unwrap(),
-                );
-            },
-        );
+        a.run("real coco open", "all splits, headers", || open_with(coco, &OpenOptions::default()).unwrap());
+        a.run("real coco json", "all splits, no headers", || {
+            open_with(coco, &OpenOptions { verify_images: false, ..Default::default() }).unwrap()
+        });
     }
     bench_fep(&a);
     bench_envs(&a);

@@ -2,15 +2,14 @@ mod common;
 
 use common::assert_bad_cfgs;
 use common::world::{
-    discrete_episode, discrete_world_ds, train_splits, write_discrete_world_manifest, write_loose_ep,
-    write_packed_train_world,
+    discrete_episode, discrete_world_ds, write_loose_ep, write_loose_train_manifest, write_packed_train_world,
 };
 use folo_data::Image;
 use folo_data::check::Severity;
 use folo_data::world::{
     FrameCodec, SceneCut, SceneCutConfig, SceneCutDetector, ShotSpan, WorldCheckKind, WorldCheckOptions,
-    WorldStorage, check_world, detect_dataset_scene_cuts, detect_scene_cuts, frame_hist_delta,
-    frame_l1_delta, open_world, split_into_shots,
+    check_world, detect_dataset_scene_cuts, detect_scene_cuts, frame_hist_delta, frame_l1_delta, open_world,
+    split_into_shots,
 };
 use folo_test_support::TestDir;
 
@@ -211,15 +210,7 @@ fn write_loose(dir: &TestDir, id: &str, frames: &[Option<Image>]) {
 }
 
 fn write_loose_manifest(dir: &TestDir) {
-    write_discrete_world_manifest(
-        dir.path(),
-        WorldStorage::Frames,
-        FrameCodec::Png,
-        [24, 24],
-        &["left", "right"],
-        true,
-        train_splits(&["episodes/train"]),
-    );
+    write_loose_train_manifest(dir.path(), [24, 24], &["left", "right"], true, "episodes/train");
 }
 
 fn venue_switch(len: i64) -> Vec<Image> {

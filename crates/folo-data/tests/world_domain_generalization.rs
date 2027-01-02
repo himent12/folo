@@ -5,20 +5,22 @@
 
 mod common;
 
-use common::sequence::{assert_batches_bit_exact, collect_epoch, load_epoch, sequence_config};
+use common::sequence::{
+    assert_batches_bit_exact, assert_seq_ram_parity, assert_seq_workers_parity, collect_epoch, load_epoch,
+    sequence_config,
+};
 use common::world::{
-    box_sidecar, cont, disc, discrete_episode, discrete_world_ds, fb, find_planar_color_bbox, train_splits,
-    write_discrete_world_manifest, write_loose_ep,
+    box_sidecar, cont, disc, discrete_episode, discrete_world_ds, fb, find_planar_color_bbox, write_loose_ep,
+    write_loose_train_manifest,
 };
 use common::world_dataset::TestWorld;
 use common::{assert_bad_cfgs, assert_f32_bits_eq};
 use folo_data::world::{
-    Action, DomainBalanceMode, DoneFlag, Environment, FlipActionMap, FrameCodec, FrameNormalize,
-    InMemoryWorldDataset, MultiWorldDataset, ProceduralBackdrop, ProceduralDomainRandConfig,
-    ProceduralEntitySpec, ProceduralEnv, ProceduralEnvSpec, ProceduralMotion, ProceduralRole,
-    ProceduralShape, ProceduralTheme, ProceduralWall, ResizeMode, SequenceAugmentConfig, SequenceLoader,
-    SequenceLoaderConfig, StartPadding, WorldBoxSidecar, WorldDataset, WorldStorage, merge_box_sidecars,
-    open_world, save_world_boxes,
+    Action, DomainBalanceMode, DoneFlag, Environment, FlipActionMap, FrameNormalize, InMemoryWorldDataset,
+    MultiWorldDataset, ProceduralBackdrop, ProceduralDomainRandConfig, ProceduralEntitySpec, ProceduralEnv,
+    ProceduralEnvSpec, ProceduralMotion, ProceduralRole, ProceduralShape, ProceduralTheme, ProceduralWall,
+    ResizeMode, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig, StartPadding, WorldBoxSidecar,
+    WorldDataset, merge_box_sidecars, open_world, save_world_boxes,
 };
 use folo_data::{CacheMode, Image, Split};
 use folo_test_support::TestDir;
@@ -155,11 +157,18 @@ fn sequence_augment_temporal_consistency_workers_determinism_and_ram_cache_parit
             seed: 777,
             ..box_loader(64, 4)
         };
-        let run = |workers, cache| {
-            load_epoch(wrapped.clone(), SequenceLoaderConfig { workers, cache, ..base_cfg.clone() }, 1)
-        };
-        let (b0, b4, b_ram) = (run(0, base_cfg.cache), run(4, base_cfg.cache), run(4, CacheMode::Ram));
-        assert_batches_bit_exact(&b0, &b4, &format!("workers 0 vs 4 u8={u8_frames} {normalize:?}"));
+        let b0 = assert_seq_workers_parity(
+            wrapped.clone(),
+            base_cfg.clone(),
+            &[4],
+            1,
+            &format!("u8={u8_frames} {normalize:?}"),
+        );
+        let b_ram = load_epoch(
+            wrapped.clone(),
+            SequenceLoaderConfig { workers: 4, cache: CacheMode::Ram, ..base_cfg },
+            1,
+        );
         assert_batches_bit_exact(&b0, &b_ram, &format!("ram cache parity u8={u8_frames} {normalize:?}"));
 
         // Temporal consistency across all T slots: since source frames are identical in each episode,
@@ -258,9 +267,7 @@ fn sequence_augment_grayscale_blur_crop_and_translate_box_alignment() {
         seed: 55,
         ..box_loader(32, 2)
     };
-    let uncached = load_epoch(wrapped.clone(), resized_crop_cfg.clone(), 0);
-    let cached = load_epoch(wrapped, SequenceLoaderConfig { cache: CacheMode::Ram, ..resized_crop_cfg }, 0);
-    assert_batches_bit_exact(&uncached, &cached, "crop before resize RAM cache parity");
+    assert_seq_ram_parity(wrapped, resized_crop_cfg, 0, "crop before resize RAM cache parity");
 }
 
 #[test]
@@ -636,15 +643,7 @@ fn multi_world_dataset_loads_on_disk_world_box_sidecars_automatically() {
              {\"action\":0,\"reward\":0.0,\"done\":\"terminated\"}\n",
             None,
         );
-        write_discrete_world_manifest(
-            root,
-            WorldStorage::Frames,
-            FrameCodec::Png,
-            [32, 32],
-            &["stay", "go"],
-            true,
-            train_splits(&["train"]),
-        );
+        write_loose_train_manifest(root, [32, 32], &["stay", "go"], true, "train");
         save_world_boxes(
             root,
             "train",
